@@ -1,0 +1,1191 @@
+//! The server's end of its OCR worker: a bridge that looks to the scheduler like a
+//! local processor that is always there, and runs the OCR in a child process that
+//! starts when work arrives and exits when it has had none for a while.
+//!
+//! ```text
+//!                ops closed (retire / stop) from any state ───────────────► ends
+//! Down ──open_session|bench──► Starting ──hello──► Up ──idle──► Leaving ──exit──► Down
+//!   ▲                             │ failed / ended / no hello / overflow   │ ended
+//!   └── fatal+exit for the buffered sessions and benchmarks ◄─┘   crash ◄───┘
+//! ```
+//!
+//! * **Down**: no child. An `open_session` or `bench` spawns one (at least
+//!   [`RESPAWN_GAP`] after the last one ended) and waits for it with the op; any other op
+//!   names nothing open and is dropped. A change of the pause is said here
+//!   (`availability`), as the child's hub would, so the scheduler's view of it stays
+//!   current while no child runs.
+//! * **Starting**: ops wait (at most [`BUFFER_MAX`]). On `hello` the child is told the
+//!   pause, then the ops that waited. A child that says `failed`, ends, or says nothing
+//!   within [`HELLO_WAIT`] is a start failure: each waiting `open_session` and `bench`
+//!   gets `fatal` + `exit{1}` (the scheduler's start backoff), and the host is Down.
+//! * **Up**: ops and events pass through (the activity is fed both, as the in-process
+//!   hub feeds it). With no session and no benchmark open for [`IDLE_EXIT`] the child is
+//!   told to `leave`. A session cancelled that says no `exit` within [`CANCEL_WAIT`]
+//!   has a wedged runner: the child is killed.
+//! * **Leaving**: ops wait; once the child is gone, a waiting `open_session` or `bench`
+//!   starts the next (never two children at once).
+//! * **Crash** (the child ends, is killed, or breaks the protocol while Up): the events
+//!   it said before are passed on first, then every open session gets `fatal` + `exit`
+//!   (its exit status as the returncode) and every open benchmark `fatal` + `exit{1}`,
+//!   after the scratch they leave is removed (every claim directory but those whose
+//!   `volume_done` was passed on: the server owns those). The scheduler treats that as
+//!   it treats a runner that died. The next demand starts a new child.
+//! * **Retiring** (the op sender dropped): the child is told to `leave`, given
+//!   `leave_wait` plus [`KILL_GRACE`], then killed. Nothing is synthesized: the
+//!   scheduler already let go of the machine.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bunko_control::{Activity, PauseState};
+use bunko_proto::{Availability, Catalog, Event, HostInfo, Op, valid_id};
+use futures_util::future::BoxFuture;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use super::wire::{
+    FrameError, FromWorker, Hello, MAX_FRAME_BYTES, ToWorker, WORKER_PROTOCOL, read_frame,
+    write_frame,
+};
+
+/// A child with no session and no benchmark for this long is told to leave.
+pub const IDLE_EXIT: Duration = Duration::from_secs(60);
+/// How long a child may take to say `hello` (loading a GPU runtime can be slow).
+pub const HELLO_WAIT: Duration = Duration::from_secs(120);
+/// How long a leaving child gives its sessions to wind down.
+pub const LEAVE_WAIT: Duration = Duration::from_secs(10);
+/// How long past its leave's wait a child has to exit before it is killed.
+pub const KILL_GRACE: Duration = Duration::from_secs(2);
+/// How long a cancelled session may take to say its `exit`.
+pub const CANCEL_WAIT: Duration = Duration::from_secs(60);
+/// The least time between one child's end and the next spawn.
+pub const RESPAWN_GAP: Duration = Duration::from_secs(2);
+/// The most ops that wait for a child to start (or to finish leaving).
+pub const BUFFER_MAX: usize = 256;
+/// Ops queued towards the host.
+const OPS_CAPACITY: usize = 64;
+/// How long one half of an ended child (its output, its process) is waited for once the
+/// other half ended, and how long a killed one is waited for.
+const REAP_WAIT: Duration = Duration::from_secs(2);
+/// Frames read ahead of the host.
+const READ_AHEAD: usize = 16;
+
+/// How a child ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExitInfo {
+    pub code: Option<i32>,
+    /// The signal that ended it (Unix).
+    pub signal: Option<i32>,
+}
+
+impl ExitInfo {
+    pub fn code(code: i32) -> ExitInfo {
+        ExitInfo {
+            code: Some(code),
+            signal: None,
+        }
+    }
+
+    pub fn signal(signal: i32) -> ExitInfo {
+        ExitInfo {
+            code: None,
+            signal: Some(signal),
+        }
+    }
+
+    /// The `exit` returncode of a session it took down: its code, or minus the signal.
+    pub fn returncode(&self) -> i32 {
+        self.code.or(self.signal.map(|s| -s)).unwrap_or(1)
+    }
+}
+
+impl std::fmt::Display for ExitInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.code, self.signal) {
+            (Some(code), _) => write!(f, "exit status {code}"),
+            (None, Some(signal)) => write!(f, "signal {signal}"),
+            (None, None) => f.write_str("unknown exit status"),
+        }
+    }
+}
+
+/// A started child: its pipes and its end.
+pub struct Spawned {
+    /// Its standard input: frames to it.
+    pub stdin: Box<dyn AsyncWrite + Send + Unpin>,
+    /// Its standard output: frames from it.
+    pub stdout: Box<dyn AsyncRead + Send + Unpin>,
+    pub pid: Option<u32>,
+    /// Resolves once it has exited (and is reaped).
+    pub exit: BoxFuture<'static, ExitInfo>,
+    /// Kill it now (it may already be gone). Called at most once.
+    pub kill: Box<dyn FnOnce() + Send>,
+    /// The last line it wrote to its standard error, if any: what a start failure says
+    /// when the child said nothing itself.
+    pub last_words: Box<dyn Fn() -> Option<String> + Send + Sync>,
+}
+
+/// Starts children (the binary runs `mokuro-bunko ocr-worker`; tests run one in-process,
+/// see [`super::in_process`]).
+pub trait Spawn: Send + Sync {
+    fn spawn(&self) -> BoxFuture<'static, std::io::Result<Spawned>>;
+}
+
+/// Told every `hello` (the worker's pid, its catalog, its report).
+pub type OnHello = Arc<dyn Fn(&Hello) + Send + Sync>;
+/// Told every end of a child that was spawned.
+pub type OnExit = Arc<dyn Fn(ExitInfo) + Send + Sync>;
+
+/// How the host runs.
+#[derive(Clone)]
+pub struct HostOptions {
+    /// `<storage>/.processing`, as the children are told (their scratch is removed here
+    /// after a crash).
+    pub results_dir: PathBuf,
+    /// The owner's pause the children obey.
+    pub pause: Option<watch::Receiver<Option<PauseState>>>,
+    /// Fed the ops and events the in-process hub would feed it.
+    pub activity: Option<Arc<Activity>>,
+    pub idle_exit: Duration,
+    pub hello_wait: Duration,
+    pub leave_wait: Duration,
+    pub cancel_wait: Duration,
+    pub respawn_gap: Duration,
+    pub on_hello: Option<OnHello>,
+    pub on_exit: Option<OnExit>,
+}
+
+impl HostOptions {
+    /// The defaults ([`IDLE_EXIT`], [`HELLO_WAIT`], ...), no pause, no activity.
+    pub fn new(results_dir: PathBuf) -> HostOptions {
+        HostOptions {
+            results_dir,
+            pause: None,
+            activity: None,
+            idle_exit: IDLE_EXIT,
+            hello_wait: HELLO_WAIT,
+            leave_wait: LEAVE_WAIT,
+            cancel_wait: CANCEL_WAIT,
+            respawn_gap: RESPAWN_GAP,
+            on_hello: None,
+            on_exit: None,
+        }
+    }
+}
+
+/// A running host: what [`start`] hands back.
+pub struct HostLink {
+    /// Ops in. Dropping it retires the host: its child leaves, and `finished` ends.
+    pub ops: mpsc::Sender<Op>,
+    /// Events out, bounded ([`crate::local::EVENTS_CAPACITY`]).
+    pub events: mpsc::Receiver<Event>,
+    /// The first child's `hello`: what this machine registers with.
+    pub hello: Hello,
+    /// Ends once the host retired and its child is gone.
+    pub finished: tokio::task::JoinHandle<()>,
+    /// Bumped when a later child's catalog or host differs from the first's.
+    pub changed: watch::Receiver<u64>,
+}
+
+/// Start a host and its first child, and wait for that child's `hello`. A first child
+/// that does not start is an `Err` (the caller retries later); so is `cancel` (the child
+/// is killed before this returns).
+pub async fn start(
+    spawn: Arc<dyn Spawn>,
+    options: HostOptions,
+    cancel: CancellationToken,
+) -> Result<HostLink, String> {
+    let (events_tx, events) = mpsc::channel(crate::local::EVENTS_CAPACITY);
+    let (ops, ops_rx) = mpsc::channel(OPS_CAPACITY);
+    let (changed_tx, changed) = watch::channel(0u64);
+    let (first_tx, first_rx) = oneshot::channel();
+    let host = Host {
+        spawn,
+        options,
+        events: events_tx,
+        ops: ops_rx,
+        changed: changed_tx,
+        first: Some(first_tx),
+        registered: None,
+        told_pause: None,
+        said: None,
+        open_sids: HashSet::new(),
+        open_bids: HashSet::new(),
+        done: HashSet::new(),
+        cancelled_at: HashMap::new(),
+        last_exit: None,
+        phase: Phase::Starting {
+            child: None,
+            buffer: Vec::new(),
+            spawn_at: Instant::now(),
+            hello_by: None,
+        },
+        ended: false,
+    };
+    let finished = tokio::spawn(host.run());
+    let outcome = tokio::select! {
+        outcome = first_rx => outcome.unwrap_or_else(|_| Err("the OCR worker's host stopped".to_string())),
+        _ = cancel.cancelled() => Err("cancelled".to_string()),
+    };
+    match outcome {
+        Ok(hello) => Ok(HostLink {
+            ops,
+            events,
+            hello,
+            finished,
+            changed,
+        }),
+        Err(error) => {
+            // Retire it: a child still starting is killed and reaped.
+            drop(ops);
+            let _ = finished.await;
+            Err(error)
+        }
+    }
+}
+
+// --- one child -----------------------------------------------------------------------------
+
+// As the frames themselves (wire.rs): one at a time, on its way through.
+#[allow(clippy::large_enum_variant)]
+enum Incoming {
+    Frame(FromWorker),
+    /// It broke the protocol: it cannot be read any further.
+    Violation(String),
+}
+
+struct Child {
+    pid: Option<u32>,
+    /// Frames to its input (None: closed).
+    to: Option<mpsc::UnboundedSender<ToWorker>>,
+    from: mpsc::Receiver<Incoming>,
+    output_ended: bool,
+    exit: oneshot::Receiver<ExitInfo>,
+    exited: Option<(ExitInfo, Instant)>,
+    kill: Option<Box<dyn FnOnce() + Send>>,
+    killed_at: Option<Instant>,
+    last_words: Box<dyn Fn() -> Option<String> + Send + Sync>,
+    spawned_at: Instant,
+}
+
+impl Child {
+    async fn spawn(spawn: &Arc<dyn Spawn>) -> std::io::Result<Child> {
+        let spawned = spawn.spawn().await?;
+        let (to, to_rx) = mpsc::unbounded_channel();
+        tokio::spawn(write_frames(spawned.stdin, to_rx));
+        let (from_tx, from) = mpsc::channel(READ_AHEAD);
+        tokio::spawn(read_frames(spawned.stdout, from_tx));
+        let (exit_tx, exit) = oneshot::channel();
+        let ended = spawned.exit;
+        tokio::spawn(async move {
+            let _ = exit_tx.send(ended.await);
+        });
+        Ok(Child {
+            pid: spawned.pid,
+            to: Some(to),
+            from,
+            output_ended: false,
+            exit,
+            exited: None,
+            kill: Some(spawned.kill),
+            killed_at: None,
+            last_words: spawned.last_words,
+            spawned_at: Instant::now(),
+        })
+    }
+
+    fn send(&self, frame: ToWorker) {
+        if let Some(to) = &self.to {
+            let _ = to.send(frame);
+        }
+    }
+
+    fn kill(&mut self) {
+        if let Some(kill) = self.kill.take() {
+            kill();
+            self.killed_at = Some(Instant::now());
+        }
+    }
+
+    fn gone(&self) -> bool {
+        self.output_ended && self.exited.is_some()
+    }
+
+    fn status(&self) -> ExitInfo {
+        self.exited.map(|(e, _)| e).unwrap_or_default()
+    }
+
+    fn pid_text(&self) -> String {
+        self.pid.map(|p| format!("pid {p}")).unwrap_or_default()
+    }
+}
+
+async fn write_frames(
+    mut stdin: Box<dyn AsyncWrite + Send + Unpin>,
+    mut frames: mpsc::UnboundedReceiver<ToWorker>,
+) {
+    while let Some(frame) = frames.recv().await {
+        if let Err(e) = write_frame(&mut stdin, &frame).await {
+            tracing::debug!("could not write to the OCR worker: {e}");
+            return;
+        }
+    }
+    let _ = stdin.shutdown().await;
+}
+
+async fn read_frames(stdout: Box<dyn AsyncRead + Send + Unpin>, to: mpsc::Sender<Incoming>) {
+    let mut reader = BufReader::new(stdout);
+    loop {
+        let incoming = match read_frame::<_, FromWorker>(&mut reader, MAX_FRAME_BYTES).await {
+            Ok(Some(frame)) => Incoming::Frame(frame),
+            Ok(None) => return,
+            Err(FrameError::NotFrame(line)) => {
+                tracing::warn!("OCR worker: {line}");
+                continue;
+            }
+            Err(FrameError::Truncated) => {
+                tracing::warn!("the OCR worker's output ended inside a line; dropped it");
+                return;
+            }
+            Err(e) => Incoming::Violation(format!("its output could not be read: {e}")),
+        };
+        let violation = matches!(incoming, Incoming::Violation(_));
+        if to.send(incoming).await.is_err() || violation {
+            return;
+        }
+    }
+}
+
+// --- the host ------------------------------------------------------------------------------
+
+enum Phase {
+    Down,
+    Starting {
+        /// None until `spawn_at` (the gap after the last child).
+        child: Option<Child>,
+        buffer: Vec<Op>,
+        spawn_at: Instant,
+        hello_by: Option<Instant>,
+    },
+    Up {
+        child: Child,
+        /// Nothing open since then.
+        idle_since: Option<Instant>,
+    },
+    Leaving {
+        child: Child,
+        buffer: Vec<Op>,
+        kill_at: Instant,
+    },
+}
+
+enum Wake {
+    Op(Op),
+    OpsClosed,
+    Pause,
+    PauseGone,
+    Frame(FromWorker),
+    Violation(String),
+    OutputEnded,
+    Exited(ExitInfo),
+    Timer,
+}
+
+struct Host {
+    spawn: Arc<dyn Spawn>,
+    options: HostOptions,
+    events: mpsc::Sender<Event>,
+    ops: mpsc::Receiver<Op>,
+    changed: watch::Sender<u64>,
+    /// [`start`] waits for the first child's hello (or why there is none).
+    first: Option<oneshot::Sender<Result<Hello, String>>>,
+    registered: Option<(Catalog, HostInfo)>,
+    /// The pause the child in Up was last told (what its hub obeys).
+    told_pause: Option<PauseState>,
+    /// The `availability` last said (None: none, or not paused).
+    said: Option<Availability>,
+    open_sids: HashSet<String>,
+    open_bids: HashSet<String>,
+    /// Claims whose `volume_done` was passed on: the server owns their directories.
+    done: HashSet<(String, String)>,
+    /// Cancelled sessions and benchmarks not yet ended, and since when.
+    cancelled_at: HashMap<String, Instant>,
+    last_exit: Option<Instant>,
+    phase: Phase,
+    ended: bool,
+}
+
+async fn recv_opt<T>(rx: Option<&mut mpsc::Receiver<T>>) -> Option<T> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn exit_opt(exit: Option<&mut oneshot::Receiver<ExitInfo>>) -> ExitInfo {
+    match exit {
+        Some(exit) => exit.await.unwrap_or_default(),
+        None => std::future::pending().await,
+    }
+}
+
+async fn changed_opt(pause: Option<&mut watch::Receiver<Option<PauseState>>>) -> bool {
+    match pause {
+        Some(rx) => rx.changed().await.is_ok(),
+        None => std::future::pending().await,
+    }
+}
+
+async fn sleep_opt(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+impl Host {
+    async fn run(mut self) {
+        while !self.ended {
+            let wake = self.next().await;
+            self.on_wake(wake).await;
+        }
+    }
+
+    async fn next(&mut self) -> Wake {
+        let deadline = self.deadline();
+        let Host {
+            ops,
+            options,
+            phase,
+            ..
+        } = self;
+        let child = match phase {
+            Phase::Starting {
+                child: Some(child), ..
+            }
+            | Phase::Up { child, .. }
+            | Phase::Leaving { child, .. } => Some(child),
+            _ => None,
+        };
+        let (from, exit) = match child {
+            Some(c) => (
+                (!c.output_ended).then_some(&mut c.from),
+                c.exited.is_none().then_some(&mut c.exit),
+            ),
+            None => (None, None),
+        };
+        tokio::select! {
+            incoming = recv_opt(from) => match incoming {
+                Some(Incoming::Frame(frame)) => Wake::Frame(frame),
+                Some(Incoming::Violation(why)) => Wake::Violation(why),
+                None => Wake::OutputEnded,
+            },
+            exit = exit_opt(exit) => Wake::Exited(exit),
+            op = ops.recv() => match op {
+                Some(op) => Wake::Op(op),
+                None => Wake::OpsClosed,
+            },
+            changed = changed_opt(options.pause.as_mut()) => {
+                if changed { Wake::Pause } else { Wake::PauseGone }
+            },
+            _ = sleep_opt(deadline) => Wake::Timer,
+        }
+    }
+
+    /// The next time something is due.
+    fn deadline(&self) -> Option<Instant> {
+        match &self.phase {
+            Phase::Down => None,
+            Phase::Starting {
+                child: None,
+                spawn_at,
+                ..
+            } => Some(*spawn_at),
+            Phase::Starting { hello_by, .. } => *hello_by,
+            Phase::Up { idle_since, .. } => {
+                let idle = idle_since.map(|t| t + self.options.idle_exit);
+                let wedged = self
+                    .cancelled_at
+                    .values()
+                    .min()
+                    .map(|t| *t + self.options.cancel_wait);
+                idle.into_iter().chain(wedged).min()
+            }
+            Phase::Leaving { kill_at, .. } => Some(*kill_at),
+        }
+    }
+
+    async fn on_wake(&mut self, wake: Wake) {
+        match wake {
+            Wake::Op(op) => self.on_op(op).await,
+            Wake::OpsClosed => self.retire().await,
+            Wake::Pause => self.on_pause().await,
+            Wake::PauseGone => self.options.pause = None,
+            Wake::Frame(frame) => self.on_frame(frame).await,
+            Wake::Violation(why) => self.on_child_end(Some(why), true).await,
+            Wake::OutputEnded => {
+                if let Some(child) = self.child_mut() {
+                    child.output_ended = true;
+                }
+                self.on_child_end(None, false).await;
+            }
+            Wake::Exited(exit) => {
+                if let Some(child) = self.child_mut() {
+                    child.exited = Some((exit, Instant::now()));
+                }
+                self.on_child_end(None, false).await;
+            }
+            Wake::Timer => self.on_timer().await,
+        }
+    }
+
+    fn phase_name(&self) -> &'static str {
+        match &self.phase {
+            Phase::Down => "down",
+            Phase::Starting { .. } => "starting",
+            Phase::Up { .. } => "up",
+            Phase::Leaving { .. } => "leaving",
+        }
+    }
+
+    fn child_mut(&mut self) -> Option<&mut Child> {
+        match &mut self.phase {
+            Phase::Starting {
+                child: Some(child), ..
+            }
+            | Phase::Up { child, .. }
+            | Phase::Leaving { child, .. } => Some(child),
+            _ => None,
+        }
+    }
+
+    fn pause_now(&self) -> Option<PauseState> {
+        self.options
+            .pause
+            .as_ref()
+            .and_then(|rx| rx.borrow().clone())
+    }
+
+    // --- ops ---------------------------------------------------------------------------
+
+    async fn on_op(&mut self, op: Op) {
+        match &mut self.phase {
+            Phase::Down => {
+                if !matches!(op, Op::OpenSession { .. } | Op::Bench(_)) {
+                    tracing::debug!("this server's OCR worker is not running; dropped {op:?}");
+                    return;
+                }
+                let now = Instant::now();
+                let spawn_at = self
+                    .last_exit
+                    .map_or(now, |t| (t + self.options.respawn_gap).max(now));
+                self.phase = Phase::Starting {
+                    child: None,
+                    buffer: vec![op],
+                    spawn_at,
+                    hello_by: None,
+                };
+                if spawn_at <= now {
+                    self.spawn_child().await;
+                }
+            }
+            Phase::Starting { buffer, .. } | Phase::Leaving { buffer, .. } => {
+                buffer.push(op);
+                if buffer.len() > BUFFER_MAX {
+                    let error =
+                        format!("more than {BUFFER_MAX} ops waited for this server's OCR worker");
+                    match std::mem::replace(&mut self.phase, Phase::Down) {
+                        Phase::Starting {
+                            mut child, buffer, ..
+                        } => {
+                            if let Some(child) = child.as_mut() {
+                                child.kill();
+                            }
+                            self.start_failed(child, buffer, error).await
+                        }
+                        Phase::Leaving {
+                            mut child, buffer, ..
+                        } => {
+                            child.kill();
+                            self.reap(&mut child, Instant::now(), true).await;
+                            self.child_gone(&child);
+                            self.start_failed(None, buffer, error).await
+                        }
+                        other => self.phase = other,
+                    }
+                }
+            }
+            Phase::Up { .. } => self.forward(op),
+        }
+    }
+
+    /// Hand an op to the child in Up, and keep the books the crash handling needs.
+    fn forward(&mut self, op: Op) {
+        let now = Instant::now();
+        match &op {
+            Op::OpenSession { sid, .. } => {
+                self.open_sids.insert(sid.clone());
+            }
+            Op::Bench(b) => {
+                self.open_bids.insert(b.bid.clone());
+            }
+            Op::Cancel { sid, bid, .. } => {
+                for id in [sid, bid].into_iter().flatten() {
+                    if self.open_sids.contains(id) || self.open_bids.contains(id) {
+                        self.cancelled_at.entry(id.clone()).or_insert(now);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(a) = &self.options.activity
+            && hub_takes(&op, self.told_pause.is_some())
+        {
+            a.op(&op);
+        }
+        let opens = matches!(op, Op::OpenSession { .. } | Op::Bench(_));
+        if let Phase::Up { child, idle_since } = &mut self.phase {
+            child.send(ToWorker::Op(op));
+            if opens {
+                *idle_since = None;
+            }
+        }
+    }
+
+    // --- the pause -----------------------------------------------------------------------
+
+    async fn on_pause(&mut self) {
+        let state = match self.options.pause.as_mut() {
+            Some(rx) => rx.borrow_and_update().clone(),
+            None => return,
+        };
+        if let Phase::Up { child, .. } = &self.phase {
+            child.send(ToWorker::Pause(state.clone()));
+            self.told_pause = state;
+        } else if matches!(self.phase, Phase::Down) {
+            self.announce().await;
+        }
+        // Starting or Leaving: told at the hello, or said at the next Down.
+    }
+
+    /// Say the pause in force, unless it was the last thing said of it (as the hub's
+    /// `announce` does): the scheduler gives no lanes to a machine it thinks is paused.
+    async fn announce(&mut self) {
+        let now = self.pause_now().map(|s| s.availability());
+        if self.said == now {
+            return;
+        }
+        self.say(Event::Availability(now.unwrap_or_default())).await;
+    }
+
+    // --- frames ----------------------------------------------------------------------------
+
+    async fn on_frame(&mut self, frame: FromWorker) {
+        let phase = self.phase_name();
+        match (phase, frame) {
+            ("starting", FromWorker::Hello(hello)) => self.on_hello(*hello).await,
+            ("starting", FromWorker::Failed { error }) => {
+                if let Phase::Starting { child, buffer, .. } =
+                    std::mem::replace(&mut self.phase, Phase::Down)
+                {
+                    self.start_failed(child, buffer, error).await;
+                }
+            }
+            ("starting", FromWorker::Event(_)) => {
+                self.on_child_end(Some("it spoke before its hello".into()), true)
+                    .await;
+            }
+            ("up" | "leaving", FromWorker::Event(event)) => {
+                self.say(event).await;
+            }
+            ("up", _) => {
+                self.on_child_end(Some("it said hello twice".into()), true)
+                    .await;
+            }
+            _ => {}
+        }
+    }
+
+    async fn on_hello(&mut self, hello: Hello) {
+        let Phase::Starting {
+            child: Some(child),
+            buffer,
+            ..
+        } = std::mem::replace(&mut self.phase, Phase::Down)
+        else {
+            return;
+        };
+        let refused = if hello.protocol != WORKER_PROTOCOL {
+            Some(format!(
+                "it speaks worker protocol {} and this server {WORKER_PROTOCOL}",
+                hello.protocol
+            ))
+        } else if hello.version != super::VERSION {
+            Some(format!(
+                "it is version {} and this server {} (restart the server)",
+                hello.version,
+                super::VERSION
+            ))
+        } else {
+            None
+        };
+        if let Some(error) = refused {
+            let mut child = child;
+            child.kill();
+            self.start_failed(Some(child), buffer, error).await;
+            return;
+        }
+        let machine = (hello.catalog.clone(), hello.host.clone());
+        match &self.registered {
+            None => self.registered = Some(machine),
+            Some(registered) if *registered != machine => {
+                tracing::warn!(
+                    "this server's OCR worker offers other engines or devices than when its OCR started; turn OCR on this machine off and on to use them"
+                );
+                self.changed.send_modify(|n| *n += 1);
+            }
+            Some(_) => {}
+        }
+        tracing::info!(
+            "This server's OCR worker started ({}, {:.1} s)",
+            child.pid_text(),
+            child.spawned_at.elapsed().as_secs_f64()
+        );
+        if let Some(on_hello) = &self.options.on_hello {
+            on_hello(&hello);
+        }
+        let pause = self.pause_now();
+        child.send(ToWorker::Pause(pause.clone()));
+        self.told_pause = pause;
+        self.phase = Phase::Up {
+            child,
+            idle_since: None,
+        };
+        for op in buffer {
+            self.forward(op);
+        }
+        self.check_idle();
+        if let Some(first) = self.first.take() {
+            let _ = first.send(Ok(hello));
+        }
+    }
+
+    /// Pass an event on, keeping the books.
+    async fn say(&mut self, event: Event) {
+        match &event {
+            Event::Exit { sid, .. } => {
+                self.open_sids.remove(sid);
+                self.open_bids.remove(sid);
+                self.cancelled_at.remove(sid);
+                self.done.retain(|(s, _)| s != sid);
+            }
+            Event::VolumeDone { sid, id, .. } => {
+                self.done.insert((sid.clone(), id.clone()));
+            }
+            Event::Availability(a) => {
+                self.said = (*a != Availability::default()).then(|| a.clone());
+            }
+            _ => {}
+        }
+        if let Some(a) = &self.options.activity {
+            a.event(&event);
+        }
+        let _ = self.events.send(event).await;
+        self.check_idle();
+    }
+
+    /// Start the idle clock in Up once nothing is open.
+    fn check_idle(&mut self) {
+        let idle = self.open_sids.is_empty() && self.open_bids.is_empty();
+        if let Phase::Up { idle_since, .. } = &mut self.phase {
+            match (idle, &idle_since) {
+                (true, None) => *idle_since = Some(Instant::now()),
+                (false, Some(_)) => *idle_since = None,
+                _ => {}
+            }
+        }
+    }
+
+    // --- time --------------------------------------------------------------------------------
+
+    async fn on_timer(&mut self) {
+        let now = Instant::now();
+        match &mut self.phase {
+            Phase::Starting {
+                child: None,
+                spawn_at,
+                ..
+            } if *spawn_at <= now => self.spawn_child().await,
+            Phase::Starting {
+                hello_by: Some(at), ..
+            } if *at <= now => {
+                let error = format!(
+                    "it did not start within {} s",
+                    self.options.hello_wait.as_secs()
+                );
+                if let Phase::Starting { child, buffer, .. } =
+                    std::mem::replace(&mut self.phase, Phase::Down)
+                {
+                    let mut child = child;
+                    if let Some(c) = child.as_mut() {
+                        c.kill();
+                    }
+                    self.start_failed(child, buffer, error).await;
+                }
+            }
+            Phase::Up { idle_since, child } => {
+                let wedged = self
+                    .cancelled_at
+                    .iter()
+                    .find(|(_, t)| **t + self.options.cancel_wait <= now)
+                    .map(|(id, _)| id.clone());
+                if let Some(id) = wedged {
+                    tracing::error!(
+                        "{id} did not end within {} s of its cancel: killing this server's OCR worker",
+                        self.options.cancel_wait.as_secs()
+                    );
+                    self.on_child_end(Some(format!("{id} would not end")), true)
+                        .await;
+                    return;
+                }
+                if idle_since.is_some_and(|t| t + self.options.idle_exit <= now) {
+                    child.send(ToWorker::Leave {
+                        wait_ms: self.options.leave_wait.as_millis() as u64,
+                    });
+                    child.to = None;
+                    let kill_at = now + self.options.leave_wait + KILL_GRACE;
+                    if let Phase::Up { child, .. } = std::mem::replace(&mut self.phase, Phase::Down)
+                    {
+                        self.phase = Phase::Leaving {
+                            child,
+                            buffer: Vec::new(),
+                            kill_at,
+                        };
+                    }
+                }
+            }
+            Phase::Leaving { kill_at, .. } if *kill_at <= now => {
+                tracing::warn!("this server's OCR worker did not leave in time: killing it");
+                self.on_child_end(Some("it did not leave in time".into()), true)
+                    .await;
+            }
+            _ => {}
+        }
+    }
+
+    // --- children coming and going ------------------------------------------------------
+
+    /// Starting, at `spawn_at`: spawn the child.
+    async fn spawn_child(&mut self) {
+        match Child::spawn(&self.spawn).await {
+            Ok(child) => {
+                if let Phase::Starting {
+                    child: slot,
+                    hello_by,
+                    ..
+                } = &mut self.phase
+                {
+                    *hello_by = Some(Instant::now() + self.options.hello_wait);
+                    *slot = Some(child);
+                }
+            }
+            Err(e) => {
+                if let Phase::Starting { buffer, .. } =
+                    std::mem::replace(&mut self.phase, Phase::Down)
+                {
+                    self.start_failed(None, buffer, format!("it could not be started: {e}"))
+                        .await;
+                }
+            }
+        }
+    }
+
+    /// The child ended, was found broken (`why`; `kill`: it may still run), or is to be
+    /// killed: what that means depends on the phase.
+    async fn on_child_end(&mut self, why: Option<String>, kill: bool) {
+        if kill && let Some(child) = self.child_mut() {
+            child.kill();
+        }
+        match std::mem::replace(&mut self.phase, Phase::Down) {
+            Phase::Starting {
+                child: Some(mut child),
+                buffer,
+                ..
+            } => {
+                self.reap(&mut child, Instant::now() + REAP_WAIT, false)
+                    .await;
+                let error = why.or_else(|| (child.last_words)()).unwrap_or_else(|| {
+                    format!("it ended ({}) before it was ready", child.status())
+                });
+                self.start_failed(Some(child), buffer, error).await;
+            }
+            Phase::Up { mut child, .. } => {
+                self.reap(&mut child, Instant::now() + REAP_WAIT, true)
+                    .await;
+                self.crashed(child, why).await;
+            }
+            Phase::Leaving {
+                mut child, buffer, ..
+            } => {
+                let kill_at = if kill {
+                    Instant::now()
+                } else {
+                    Instant::now() + REAP_WAIT
+                };
+                self.reap(&mut child, kill_at, true).await;
+                self.child_gone(&child);
+                let status = child.status();
+                if status.code == Some(0) {
+                    tracing::info!(
+                        "This server's OCR worker stopped: idle for {} s",
+                        self.options.idle_exit.as_secs()
+                    );
+                } else {
+                    tracing::warn!(
+                        "This server's OCR worker stopped while leaving ({status}){}",
+                        why.map(|w| format!(": {w}")).unwrap_or_default()
+                    );
+                }
+                self.down().await;
+                for op in buffer {
+                    Box::pin(self.on_op(op)).await;
+                }
+            }
+            other => self.phase = other,
+        }
+    }
+
+    /// Wait until both halves of `child` ended: its output and its process. At `kill_at`
+    /// a child still running is killed; one killed (or one whose output still runs after
+    /// it exited, held open by something it started) is waited for [`REAP_WAIT`] more.
+    /// Events read meanwhile are passed on when `forward`.
+    async fn reap(&mut self, child: &mut Child, kill_at: Instant, forward: bool) {
+        loop {
+            if child.gone() {
+                return;
+            }
+            let deadline = match (child.exited, child.killed_at) {
+                (Some((_, at)), _) => at + REAP_WAIT,
+                (None, Some(at)) => at + REAP_WAIT,
+                (None, None) => kill_at,
+            };
+            tokio::select! {
+                incoming = child.from.recv(), if !child.output_ended => match incoming {
+                    Some(Incoming::Frame(FromWorker::Event(event))) if forward => self.say(event).await,
+                    Some(_) => {}
+                    None => child.output_ended = true,
+                },
+                exit = &mut child.exit, if child.exited.is_none() => {
+                    child.exited = Some((exit.unwrap_or_default(), Instant::now()));
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    if child.exited.is_some() {
+                        child.output_ended = true;
+                    } else if child.killed_at.is_none() {
+                        child.kill();
+                    } else {
+                        tracing::warn!("this server's OCR worker did not end after it was killed");
+                        child.exited = Some((ExitInfo::default(), Instant::now()));
+                        child.output_ended = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// A spawned child is gone (reaped).
+    fn child_gone(&mut self, child: &Child) {
+        self.last_exit = Some(Instant::now());
+        if let Some(on_exit) = &self.options.on_exit {
+            on_exit(child.status());
+        }
+    }
+
+    /// No child: say the pause if it changed meanwhile.
+    async fn down(&mut self) {
+        self.phase = Phase::Down;
+        self.told_pause = None;
+        self.announce().await;
+    }
+
+    /// A child (or its spawn) did not start: every session and benchmark that waited for
+    /// it fails as a session whose models would not load does.
+    async fn start_failed(&mut self, child: Option<Child>, buffer: Vec<Op>, error: String) {
+        if let Some(mut child) = child {
+            if !child.gone() {
+                self.reap(&mut child, Instant::now() + REAP_WAIT, false)
+                    .await;
+            }
+            self.child_gone(&child);
+        }
+        if let Some(first) = self.first.take() {
+            tracing::error!("This server's OCR worker did not start: {error}");
+            let _ = first.send(Err(error));
+            self.ended = true;
+            return;
+        }
+        let error = format!("this server's OCR worker did not start: {error}");
+        tracing::error!("{error}");
+        self.down().await;
+        for op in buffer {
+            let id = match op {
+                Op::OpenSession { sid, .. } => sid,
+                Op::Bench(b) => b.bid,
+                _ => continue,
+            };
+            self.say(Event::Fatal {
+                sid: id.clone(),
+                error: error.clone(),
+            })
+            .await;
+            self.say(Event::Exit {
+                sid: id,
+                returncode: Some(1),
+            })
+            .await;
+        }
+    }
+
+    /// The child in Up is gone: its sessions and benchmarks end as a crash.
+    async fn crashed(&mut self, child: Child, why: Option<String>) {
+        self.child_gone(&child);
+        let status = child.status();
+        let mut sids: Vec<String> = self.open_sids.drain().collect();
+        let mut bids: Vec<String> = self.open_bids.drain().collect();
+        sids.sort();
+        bids.sort();
+        let why = why.map(|w| format!(": {w}")).unwrap_or_default();
+        if sids.is_empty() && bids.is_empty() {
+            tracing::warn!("This server's OCR worker stopped while idle ({status}){why}");
+        } else {
+            tracing::error!(
+                "This server's OCR worker stopped unexpectedly ({status}){why}; its {} session(s) end as a crash",
+                sids.len() + bids.len()
+            );
+        }
+        let done = std::mem::take(&mut self.done);
+        self.cancelled_at.clear();
+        let results = self.options.results_dir.clone();
+        let scratch = (sids.clone(), bids.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            clean_scratch(&results, &scratch.0, &scratch.1, &done)
+        })
+        .await;
+        self.down().await;
+        let error = format!("this server's OCR worker stopped unexpectedly ({status})");
+        for sid in sids {
+            self.say(Event::Fatal {
+                sid: sid.clone(),
+                error: error.clone(),
+            })
+            .await;
+            self.say(Event::Exit {
+                sid,
+                returncode: Some(status.returncode()),
+            })
+            .await;
+        }
+        for bid in bids {
+            self.say(Event::Fatal {
+                sid: bid.clone(),
+                error: error.clone(),
+            })
+            .await;
+            self.say(Event::Exit {
+                sid: bid,
+                returncode: Some(1),
+            })
+            .await;
+        }
+    }
+
+    /// The op sender is gone: the child leaves (or is killed), and the host ends. The
+    /// scheduler dropped this machine, so nothing more is said.
+    async fn retire(&mut self) {
+        self.ended = true;
+        let now = Instant::now();
+        match std::mem::replace(&mut self.phase, Phase::Down) {
+            Phase::Down => {}
+            Phase::Starting { child, .. } => {
+                if let Some(mut child) = child {
+                    child.kill();
+                    self.reap(&mut child, now, false).await;
+                    self.child_gone(&child);
+                }
+            }
+            Phase::Up { mut child, .. } => {
+                child.send(ToWorker::Leave {
+                    wait_ms: self.options.leave_wait.as_millis() as u64,
+                });
+                child.to = None;
+                let kill_at = now + self.options.leave_wait + KILL_GRACE;
+                self.reap(&mut child, kill_at, false).await;
+                self.child_gone(&child);
+            }
+            Phase::Leaving {
+                mut child, kill_at, ..
+            } => {
+                self.reap(&mut child, kill_at, false).await;
+                self.child_gone(&child);
+            }
+        }
+        if let Some(a) = &self.options.activity {
+            a.clear();
+        }
+        if let Some(first) = self.first.take() {
+            let _ = first.send(Err("cancelled".to_string()));
+        }
+    }
+}
+
+/// Would the child's hub take this op (and tap it into its activity)? Ids must be ids,
+/// and work offered while paused goes straight back untapped.
+fn hub_takes(op: &Op, paused: bool) -> bool {
+    let ids: Vec<Option<&String>> = match op {
+        Op::OpenSession { sid, .. } | Op::CloseSession { sid } => vec![Some(sid)],
+        Op::Volume(v) => vec![Some(&v.sid), Some(&v.claim)],
+        Op::Cancel { sid, claim, bid } => vec![sid.as_ref(), claim.as_ref(), bid.as_ref()],
+        Op::Bench(b) => vec![Some(&b.bid)],
+        Op::Heartbeat => Vec::new(),
+    };
+    if ids.into_iter().flatten().any(|id| !valid_id(id)) {
+        return false;
+    }
+    !(paused && matches!(op, Op::Volume(_) | Op::OpenSession { .. } | Op::Bench(_)))
+}
+
+/// The scratch a crashed child leaves: every claim directory of its open sessions but
+/// those whose `volume_done` was passed on (the server collects them), a session's
+/// directory once empty, and each open benchmark's directory.
+fn clean_scratch(
+    results: &std::path::Path,
+    sids: &[String],
+    bids: &[String],
+    done: &HashSet<(String, String)>,
+) {
+    for sid in sids {
+        let dir = results.join(sid);
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let claim = entry.file_name().to_string_lossy().into_owned();
+                if done.contains(&(sid.clone(), claim)) {
+                    continue;
+                }
+                let path = entry.path();
+                let _ = if path.is_dir() {
+                    std::fs::remove_dir_all(&path)
+                } else {
+                    std::fs::remove_file(&path)
+                };
+            }
+        }
+        let _ = std::fs::remove_dir(&dir);
+    }
+    for bid in bids {
+        let _ = std::fs::remove_dir_all(results.join(bid));
+    }
+}
