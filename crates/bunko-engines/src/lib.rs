@@ -1803,6 +1803,12 @@ impl PagePipeline for EnginePipeline {
         self.open_session(spec)
             .map(|r| Box::new(r) as Box<dyn VolumeRunner>)
     }
+
+    /// The session's models and stage threads are gone: their freed buffers sit in the
+    /// C heap's arenas until trimmed, hundreds of MB after a GPU or CPU session.
+    fn session_ended(&self) {
+        runtime::trim_heap();
+    }
 }
 
 /// A recognizer that failed on the GPU and then on the CPU fallback: the GPU's error

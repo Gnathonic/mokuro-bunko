@@ -41,6 +41,13 @@ pub trait PagePipeline: Send + Sync {
     /// for it on the library (a session that never became ready is an environment
     /// failure).
     fn open(&self, spec: &RowSpec) -> Result<Box<dyn VolumeRunner>, String>;
+
+    /// A session ended (closed, cancelled, failed, or its models never loaded): its
+    /// runner and models are dropped by now. Called once per `open`, on the session's
+    /// runner thread, before its `exit` is said. An engine whose freed memory stays in
+    /// the C heap's arenas gives it back to the OS here, so a processor between sessions
+    /// holds only what it still uses.
+    fn session_ended(&self) {}
 }
 
 /// One loaded session: the models of one row on this machine.

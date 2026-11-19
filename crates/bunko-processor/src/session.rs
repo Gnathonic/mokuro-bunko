@@ -1520,6 +1520,7 @@ impl RunnerCtx {
                 session.stopping.cancel();
                 session.close_intake();
                 while jobs.try_recv().is_ok() {}
+                session_ended(pipeline.as_ref());
                 let _ = reports.send(Msg::Fatal(error));
                 let _ = reports.send(Msg::Exit(Some(1)));
                 return;
@@ -1528,6 +1529,8 @@ impl RunnerCtx {
         if session.abandon.is_cancelled() {
             session.close_intake();
             while jobs.try_recv().is_ok() {}
+            drop(runner);
+            session_ended(pipeline.as_ref());
             let _ = reports.send(Msg::Exit(None));
             return;
         }
@@ -1579,6 +1582,7 @@ impl RunnerCtx {
         // the process exits -- finds them freed, not freed under the exit.
         drop(shared);
         drop(runner);
+        session_ended(pipeline.as_ref());
         if let Some(error) = fatal {
             let _ = reports.send(Msg::Fatal(error));
             let _ = reports.send(Msg::Exit(Some(1)));
@@ -1588,6 +1592,14 @@ impl RunnerCtx {
             tracing::info!("session {}: closed", session.sid);
             let _ = reports.send(Msg::Exit(Some(0)));
         }
+    }
+}
+
+/// Tell the engine a session's models are gone (a panic in it costs nothing: the
+/// session still says its `exit`).
+fn session_ended(pipeline: &dyn PagePipeline) {
+    if std::panic::catch_unwind(AssertUnwindSafe(|| pipeline.session_ended())).is_err() {
+        tracing::warn!("the OCR engine panicked tidying up after a session");
     }
 }
 
