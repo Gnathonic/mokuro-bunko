@@ -2436,3 +2436,69 @@ fn a_benchmark_cut_short_by_turning_this_servers_ocr_off_says_so() {
         .join(format!("{}.cbz", op.bid));
     assert!(!sample.exists(), "its sample is removed");
 }
+
+/// The ended sessions kept for late events (a `volume_done` or result upload after a
+/// session ended answers 409 `session_ended`) live an hour: after that the map holds
+/// none of them, so a server that runs for months does not keep every session it ever
+/// ended.
+#[test]
+fn ended_sessions_are_forgotten_after_an_hour() {
+    let mut h = harness(vec![primary()]);
+    for rel in [
+        "A/V1.cbz", "A/V2.cbz", "B/V1.cbz", "B/V2.cbz", "C/V1.cbz", "C/V2.cbz",
+    ] {
+        h.add(rel, 2);
+    }
+    h.at(0.0);
+    let mut sids = Vec::new();
+    for name in ["a", "b", "c"] {
+        let mut p = h.connect(name, 1);
+        let ops = p.drain();
+        sids.push(opened(&ops)[0].clone());
+        h.s.handle(Msg::Drop {
+            pid: p.pid.clone(),
+            reason: "the socket closed".into(),
+        });
+    }
+    for sid in &sids {
+        assert!(
+            h.s.ended_sessions.contains_key(sid),
+            "{sid} kept for late events"
+        );
+    }
+    h.at(1800.0);
+    assert_eq!(h.s.ended_sessions.len(), 3, "half an hour on: still kept");
+    h.at(3601.0);
+    assert!(
+        h.s.ended_sessions.is_empty(),
+        "an hour on: forgotten ({:?})",
+        h.s.ended_sessions
+    );
+}
+
+/// However many sessions end within the hour, the map keeps the newest
+/// `ENDED_SESSIONS_MAX` of them.
+#[test]
+fn ended_sessions_keep_at_most_the_newest_few_thousand() {
+    use bunko_server::ocr::sched::ENDED_SESSIONS_MAX;
+    let mut h = harness(vec![primary()]);
+    h.at(0.0);
+    let extra = 10;
+    for i in 0..ENDED_SESSIONS_MAX + extra {
+        h.s.ended_sessions
+            .insert(format!("s{i}"), h.t0 + i as f64 * 0.1);
+    }
+    h.at(600.0);
+    assert_eq!(h.s.ended_sessions.len(), ENDED_SESSIONS_MAX);
+    for i in 0..extra {
+        assert!(
+            !h.s.ended_sessions.contains_key(&format!("s{i}")),
+            "s{i} is among the oldest"
+        );
+    }
+    assert!(h.s.ended_sessions.contains_key(&format!("s{extra}")));
+    assert!(
+        h.s.ended_sessions
+            .contains_key(&format!("s{}", ENDED_SESSIONS_MAX + extra - 1))
+    );
+}
