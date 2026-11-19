@@ -24,10 +24,10 @@ pub struct ServerMachine {
     hooks: Mutex<Option<MachineHooks>>,
     #[cfg(feature = "ocr")]
     installer: Option<crate::ocr_install::Installer>,
-    /// This server's OCR worker: what it loaded when it last started, whether one runs.
+    /// This server's OCR worker: what it loaded and planned when it last started, and
+    /// whether one runs now (the overview and the removal read it: the server opens no
+    /// OCR backend itself).
     #[cfg(feature = "ocr")]
-    #[allow(dead_code)]
-    // The overview and the removal read it once they stop opening packs here.
     worker: std::sync::Arc<crate::local_ocr::state::WorkerState>,
 }
 
@@ -71,20 +71,6 @@ impl ServerMachine {
     }
 
     #[cfg_attr(not(feature = "ocr"), allow(dead_code))]
-    /// Restart the whole server in a moment (after the current answer went out).
-    fn restart_soon(&self, why: &str) {
-        let Some(h) = self.hooks() else { return };
-        tracing::info!("Restarting the server: {why}");
-        let restart = h.restart.clone();
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-                restart();
-            });
-        }
-    }
-
-    #[cfg_attr(not(feature = "ocr"), allow(dead_code))]
     /// Restart this server's OCR (its local processor) with what the config says now.
     fn restart_local(&self, why: &'static str) {
         let Some(h) = self.hooks() else { return };
@@ -109,9 +95,6 @@ impl ServerMachine {
 
 impl Machine for ServerMachine {
     fn attach(&self, hooks: MachineHooks) {
-        // OCR started again after its loaded pack was removed restarts the server.
-        #[cfg(feature = "ocr")]
-        crate::pack_removal::set_restart(hooks.restart.clone());
         *self.hooks.lock() = Some(hooks);
     }
 
@@ -487,47 +470,47 @@ mod full {
         out
     }
 
-    /// The libtorch pack this process has loaded (None: no OCR ran yet, none opened,
-    /// or it was removed since). (its folder, its variant, the release it belongs to).
-    fn loaded() -> Option<(PathBuf, String, String)> {
-        bunko_engines::torch::backend_if_open()
-            .filter(|b| b.pack.dir.is_dir())
-            .map(|b| {
-                (
-                    b.pack.dir.clone(),
-                    b.pack.manifest.variant.clone(),
-                    b.pack.manifest.bunko_version.clone(),
-                )
-            })
-    }
+    /// ONNX Runtime's GPU execution providers are in this build (none ships one in
+    /// 0.7): what the models plan assumes before a worker has said.
+    const GPU_PROVIDERS_BUILT: bool = cfg!(any(
+        feature = "cuda",
+        feature = "webgpu",
+        feature = "directml",
+        feature = "coreml"
+    ));
 
-    /// Every pack whose libraries this process has loaded (libtorch, Vulkan).
-    fn loaded_dirs() -> Vec<PathBuf> {
-        let mut out = Vec::new();
-        if let Some(b) = bunko_engines::torch::backend_if_open() {
-            out.push(b.pack.dir.clone());
-        }
-        if let Some(b) = bunko_engines::vulkan::backend_if_open() {
-            out.push(b.pack.dir.clone());
-        }
-        out
-    }
+    /// How long the removal waits for this server's OCR worker to exit. The admin panel
+    /// turned OCR on this machine off and waited for its OCR to stop first; the process
+    /// itself is gone a moment later.
+    const REMOVE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
     fn same_dir(a: &Path, b: &Path) -> bool {
         let c = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         c(a) == c(b)
     }
 
+    /// This server's page of the machine. The server opens no OCR backend for it: what
+    /// the engines run, the models they plan and the Vulkan runtimes are what this
+    /// server's OCR worker said when it last started (`as_of`: how long ago; null before
+    /// the first start, when the models are planned without the backend), and a pack is
+    /// in use only while a worker runs.
     pub(super) fn overview(m: &ServerMachine, config: &Config) -> Vec<(String, Value)> {
         let t = target(m, config);
         let hw = hwdetect::detect();
         let pref = t.backend_preference();
         let wanted = install_ocr::wanted_choice(&t, &hw, &t.backends_dir());
-        let loaded = loaded();
+        let report = m.worker.report();
+        let running = m.worker.running().is_some();
+        let open_now = report.as_ref().filter(|_| running).map(|(r, _)| r);
+        let in_use = |p: &Path| {
+            open_now.is_some_and(|r| {
+                r.torch_pack.as_ref().is_some_and(|t| same_dir(&t.dir, p))
+                    || r.vulkan_pack.as_ref().is_some_and(|v| same_dir(v, p))
+            })
+        };
         let mut packs = Vec::new();
         let mut seen: Vec<PathBuf> = Vec::new();
         let own = t.backends_dir();
-        let removing = crate::pack_removal::pending(&own);
         for dir in t.backends_dirs() {
             for (p, man) in bunko_update::backend::installed(&dir) {
                 if seen.contains(&p) {
@@ -546,9 +529,7 @@ mod full {
                     "complete": install_ocr::pack_complete(&p, &man),
                     "current": man.bunko_version == bunko_core::VERSION,
                     "removable": dir == own,
-                    "in_use": loaded.as_ref().is_some_and(|(d, _, _)| same_dir(d, &p)),
-                    // Removed while loaded here: it goes when the server next starts.
-                    "removing": dir == own && p.file_name().is_some_and(|n| removing.iter().any(|r| *r == *n.to_string_lossy())),
+                    "in_use": in_use(&p),
                 }));
             }
         }
@@ -570,14 +551,32 @@ mod full {
             }
         };
         // What the enabled generations need here, engine by engine: the same plan as
-        // `models list` / `models download`. The compiled packages need the libtorch
-        // backend: planned when this process has it open, or opens it the way its own
-        // OCR would (local OCR on, no install running); never loaded just for a page
-        // otherwise.
-        let store = t.engine_config(bunko_engines::Backend::Auto).store();
-        let open =
-            t.local_ocr_off().is_none() && !m.installer.as_ref().is_some_and(|i| i.running());
-        let plan = crate::cmd::models::plan(&t, &crate::cmd::models::wanted_rows(&t, None), open);
+        // `models list` / `models download`, as the worker made it with the backend
+        // open; before a worker has said, planned here without it (the compiled
+        // packages are not known then).
+        let models = report
+            .as_ref()
+            .map(|(r, _)| r.models.clone())
+            .filter(|v| !v.is_null())
+            .unwrap_or_else(|| {
+                let store = t.engine_config(bunko_engines::Backend::Auto).store();
+                let gpu = report
+                    .as_ref()
+                    .map_or(GPU_PROVIDERS_BUILT, |(r, _)| r.gpu_providers);
+                crate::cmd::models::plan_unopened(
+                    &t,
+                    &crate::cmd::models::wanted_rows(&t, None),
+                    gpu,
+                )
+                .overview_json(store.can_download())
+            });
+        let loaded = open_now.and_then(|r| r.torch_pack.as_ref()).map(|p| {
+            json!({
+                "name": p.dir.file_name().map(|n| n.to_string_lossy().into_owned()),
+                "variant": p.variant,
+                "version": p.bunko_version,
+            })
+        });
         vec![
             ("hardware".into(), hardware_json(&hw)),
             (
@@ -591,41 +590,30 @@ mod full {
                     "hint": wanted.hint,
                     "need": need,
                     "auto_install": auto,
-                    "loaded": loaded.map(|(dir, variant, version)| json!({
-                        "name": dir.file_name().map(|n| n.to_string_lossy().into_owned()),
-                        "variant": variant,
-                        "version": version,
-                    })),
+                    // The libtorch pack the running worker has open (null: none runs).
+                    "loaded": loaded,
                 }),
             ),
             ("packs".into(), Value::Array(packs)),
             (
-                // The Vulkan runtimes per GPU (candidates / skipped and why); opened only
-                // when this process's own OCR would open its packs anyway.
+                // The Vulkan runtimes per GPU (candidates / skipped and why), as the
+                // worker found them.
                 "vulkan".into(),
-                if open {
-                    serde_json::to_value(
-                        bunko_engines::EnginePipeline::new(
-                            t.engine_config(bunko_engines::Backend::parse(&pref)),
-                        )
-                        .vulkan_report(),
-                    )
-                    .unwrap_or(Value::Null)
-                } else {
-                    Value::Null
-                },
+                report
+                    .as_ref()
+                    .map_or(Value::Null, |(r, _)| r.vulkan.clone()),
             ),
+            (
+                "as_of".into(),
+                json!(report.as_ref().map(|(_, age)| age.as_secs_f64())),
+            ),
+            ("worker_running".into(), json!(running)),
             (
                 "install".into(),
                 serde_json::to_value(m.installer.as_ref().and_then(|i| i.view()))
                     .unwrap_or(Value::Null),
             ),
-            (
-                "models".into(),
-                json!({"dir": plan.dir, "engines": plan.engines, "total": plan.total,
-                       "total_text": plan.total_text(),
-                       "shared": plan.shared, "downloads": store.can_download()}),
-            ),
+            ("models".into(), models),
         ]
     }
 
@@ -644,22 +632,6 @@ mod full {
             "local_locked": std::env::var("MOKURO_OCR_LOCAL_PROCESSING").ok().filter(|v| !v.trim().is_empty()),
             "auto_install": auto,
         })
-    }
-
-    /// A process restart is needed to use `config`'s backend: a pack is loaded and
-    /// it is not the GPU pack the preference now wants (a GPU pack also runs on the
-    /// CPU, so going to `cpu` never needs one).
-    fn needs_process_restart(m: &ServerMachine, config: &Config) -> bool {
-        // The pack it had loaded was removed: OCR may not run on what is left of it.
-        if crate::pack_removal::loaded_pack_removed() {
-            return true;
-        }
-        let Some((_, variant, _)) = loaded() else {
-            return false;
-        };
-        let t = target(m, config);
-        let want = install_ocr::wanted_choice(&t, &hwdetect::detect(), &t.backends_dir());
-        want.variant != "cpu" && want.variant != variant
     }
 
     pub(super) fn ocr_changed(
@@ -689,21 +661,13 @@ mod full {
                 return json!({"installing": false, "restarting": false, "message": ""});
             }
         }
-        let restart = backend_changed && needs_process_restart(m, config);
-        // `true` only for an install whose end is waited for: a fetch of the optional
-        // pack on the side never ends with `finished`, so nothing may wait for it.
+        // The server never restarts for a backend: its OCR runs in a worker process that
+        // reads the backend each time it starts. `true` only for an install whose end is
+        // waited for (its end restarts this server's OCR on what it installed); a fetch
+        // of the optional pack on the side never ends with `finished`.
         match installer.start_for_settings() {
-            Ok(true) => {
-                if restart {
-                    restart_after_install(m, &installer);
-                }
-                json!({"installing": true, "restarting": false,
-                       "message": if restart { "Installing; the server restarts to use it." } else { "Installing in the background." }})
-            }
-            Ok(false) if restart => {
-                m.restart_soon("another OCR backend was chosen");
-                json!({"installing": false, "restarting": true, "message": "Restarting to use it."})
-            }
+            Ok(true) => json!({"installing": true, "restarting": false,
+                               "message": "Installing in the background."}),
             Ok(false) => {
                 if backend_changed {
                     m.restart_local("the OCR backend preference changed");
@@ -712,27 +676,6 @@ mod full {
             }
             Err(e) => json!({"installing": false, "restarting": false, "message": e}),
         }
-    }
-
-    /// When this install ends well, restart the server (another backend is loaded).
-    fn restart_after_install(m: &ServerMachine, installer: &crate::ocr_install::Installer) {
-        let Some(h) = m.hooks() else { return };
-        let Ok(rt) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let mut done = BackgroundInstall::finished(installer);
-        done.borrow_and_update();
-        let installer = installer.clone();
-        rt.spawn(async move {
-            if done.changed().await.is_err() {
-                return;
-            }
-            if installer.view().is_some_and(|v| !v.failed()) {
-                tracing::info!("Restarting the server to use the new OCR backend");
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                (h.restart)();
-            }
-        });
     }
 
     pub(super) fn install(m: &ServerMachine, reinstall: bool) -> Result<Value, String> {
@@ -758,11 +701,7 @@ mod full {
             .write(&t.backends_dir())
             .map_err(|e| e.to_string())?;
         }
-        let restart = needs_process_restart(m, &config);
         let running = installer.start_manual()?;
-        if running && restart {
-            restart_after_install(m, &installer);
-        }
         let message = if running {
             ""
         } else if installer.fetching_extra() {
@@ -788,36 +727,34 @@ mod full {
 
     /// Remove this server's packs. The admin panel turned OCR on this machine off and
     /// waited for it to stop first; nothing installs a pack again while it is off (the
-    /// installer reads the saved setting). A pack never stays half deleted: see
+    /// installer reads the saved setting). The packs go only once no OCR worker runs
+    /// (it has them open), then all at once; a worker still running after
+    /// [`REMOVE_WAIT`] refuses the removal. A pack never stays half deleted: see
     /// [`crate::pack_removal`].
     pub(super) fn remove(m: &ServerMachine) -> Result<Value, String> {
+        remove_after(m, REMOVE_WAIT)
+    }
+
+    /// [`remove`], waiting at most `wait` for the worker to be gone.
+    pub(super) fn remove_after(
+        m: &ServerMachine,
+        wait: std::time::Duration,
+    ) -> Result<Value, String> {
         if let Some(why) = remove_refused(m) {
             return Err(why);
+        }
+        if !m.worker.wait_gone_blocking(wait) {
+            return Err("This server's OCR is still stopping: try again in a moment".into());
         }
         let config = m.config();
         let t = target(m, &config);
         let root = t.backends_dir();
-        let r = crate::pack_removal::remove_installed(
-            &root,
-            &loaded_dirs(),
-            crate::pack_removal::LOADED_LOCKED,
-            super::dir_size,
-        );
-        if r.removed_loaded {
-            crate::pack_removal::note_loaded_removed();
-        }
+        let r = crate::pack_removal::remove_installed(&root, super::dir_size);
         if r.failed.is_empty() {
             let _ = std::fs::remove_file(InstallRequest::path(&root));
             let _ = std::fs::remove_file(root.join(install_ocr::HardwareRecord::FILE));
         }
         let mut notes = Vec::new();
-        if !r.deferred.is_empty() {
-            notes.push(format!(
-                "{} {} in use by this server: removed when the server next starts.",
-                r.deferred.join(", "),
-                if r.deferred.len() == 1 { "is" } else { "are" }
-            ));
-        }
         for (name, why) in &r.failed {
             notes.push(format!(
                 "{name} could not be removed ({why}); it is left as it was."
@@ -825,7 +762,6 @@ mod full {
         }
         Ok(json!({
             "removed": r.removed,
-            "deferred": r.deferred,
             "failed": r.failed.iter().map(|(n, e)| json!({"name": n, "error": e})).collect::<Vec<_>>(),
             "freed": r.freed,
             "message": notes.join(" "),
@@ -857,6 +793,277 @@ mod full {
             assert_eq!(ids(choices(&none, "vulkan")), ["auto", "cpu", "vulkan"]);
         }
 
+        use crate::local_ocr::state::{LoadedPack, WorkerReport, WorkerState};
+        use std::sync::Arc;
+
+        /// A server over `dir/storage` with OCR on this machine on, and its worker state.
+        fn server(dir: &Path) -> (ServerMachine, Arc<WorkerState>, PathBuf) {
+            let storage = dir.join("storage");
+            let config = dir.join("config.yaml");
+            std::fs::write(
+                &config,
+                format!(
+                    "storage:\n  base_path: {:?}\nocr:\n  local_processing: true\n  backend: cpu\n  autobench: false\n",
+                    storage.display().to_string()
+                ),
+            )
+            .unwrap();
+            let worker = Arc::new(WorkerState::new());
+            let m = ServerMachine::new(config, storage.clone(), None, None, worker.clone());
+            (m, worker, storage.join("backends"))
+        }
+
+        fn overview_of(m: &ServerMachine) -> Value {
+            m.overview()
+        }
+
+        /// Before any worker said hello: nothing is in use, no Vulkan report, no `as_of`,
+        /// and the models are planned here without the backend (the compiled packages
+        /// are not known yet).
+        #[test]
+        fn the_overview_before_a_worker_started_plans_without_the_backend() {
+            let dir = tempfile::tempdir().unwrap();
+            let (m, _, root) = server(dir.path());
+            crate::pack_removal::tests::pack(&root, "torch-cpu-2.13.0", "cpu");
+            let v = overview_of(&m);
+            assert!(v["as_of"].is_null(), "{v:#}");
+            assert_eq!(v["worker_running"], false);
+            assert!(v["backend"]["loaded"].is_null(), "{v:#}");
+            assert!(v["vulkan"].is_null(), "{v:#}");
+            let packs = v["packs"].as_array().unwrap();
+            assert_eq!(packs.len(), 1, "{v:#}");
+            assert_eq!(packs[0]["in_use"], false);
+            assert!(packs[0].get("removing").is_none(), "{v:#}");
+            let engines = v["models"]["engines"].as_array().unwrap();
+            assert!(!engines.is_empty(), "{v:#}");
+            let text = v["models"].to_string();
+            assert!(
+                text.contains("not known until the OCR backend has loaded"),
+                "{text}"
+            );
+            assert!(
+                bunko_engines::torch::backend_if_open().is_none(),
+                "no backend opened here"
+            );
+        }
+
+        /// Once a worker said hello, the overview shows what it found as of then
+        /// (`as_of`), and its packs as in use only while it runs.
+        #[test]
+        fn the_overview_shows_the_last_workers_report_and_its_packs_only_while_it_runs() {
+            let dir = tempfile::tempdir().unwrap();
+            let (m, worker, root) = server(dir.path());
+            let torch = crate::pack_removal::tests::pack(&root, "torch-cpu-2.13.0", "cpu");
+            let vulkan = crate::pack_removal::tests::pack(&root, "vulkan-0.8.0", "vulkan");
+            let report = WorkerReport {
+                torch_pack: Some(LoadedPack {
+                    dir: torch.clone(),
+                    variant: "cpu".into(),
+                    bunko_version: "0.8.0".into(),
+                }),
+                vulkan_pack: Some(vulkan.clone()),
+                vulkan: json!({"mode": "auto", "order": ["ncnn"], "devices": []}),
+                models: json!({"dir": "models", "engines": [{"engine": "made-up"}], "total": null}),
+                gpu_providers: false,
+                load_seconds: 2.5,
+            };
+            worker.hello(&serde_json::to_value(&report).unwrap());
+            let in_use = |v: &Value| -> Vec<bool> {
+                let mut packs: Vec<(String, bool)> = v["packs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| (p["name"].as_str().unwrap().to_string(), p["in_use"] == true))
+                    .collect();
+                packs.sort();
+                packs.into_iter().map(|(_, u)| u).collect()
+            };
+
+            // It said hello, and has gone since.
+            let idle = overview_of(&m);
+            assert!(idle["as_of"].as_f64().is_some_and(|a| a >= 0.0), "{idle:#}");
+            assert_eq!(idle["worker_running"], false);
+            assert!(idle["backend"]["loaded"].is_null(), "{idle:#}");
+            assert_eq!(in_use(&idle), [false, false]);
+            assert_eq!(idle["vulkan"], report.vulkan);
+            assert_eq!(idle["models"], report.models);
+
+            // One runs.
+            worker.spawned(4242);
+            let running = overview_of(&m);
+            assert_eq!(running["worker_running"], true);
+            assert_eq!(
+                running["backend"]["loaded"],
+                json!({"name": "torch-cpu-2.13.0", "variant": "cpu", "version": "0.8.0"})
+            );
+            assert_eq!(in_use(&running), [true, true]);
+            assert_eq!(running["models"], report.models);
+
+            // It exits.
+            worker.exited(4242);
+            let after = overview_of(&m);
+            assert!(after["backend"]["loaded"].is_null(), "{after:#}");
+            assert_eq!(in_use(&after), [false, false]);
+        }
+
+        /// A worker that is still running after the wait (it has the packs open)
+        /// refuses the removal and nothing goes; one that exits during the wait lets
+        /// it go ahead.
+        #[test]
+        fn remove_waits_for_the_worker_and_refuses_while_it_runs() {
+            let dir = tempfile::tempdir().unwrap();
+            let (m, worker, root) = server(dir.path());
+            crate::pack_removal::tests::pack(&root, "torch-cpu-2.13.0", "cpu");
+            worker.spawned(77);
+            let e = remove_after(&m, std::time::Duration::from_millis(100)).unwrap_err();
+            assert!(e.contains("still stopping"), "{e}");
+            assert_eq!(bunko_update::backend::installed(&root).len(), 1);
+
+            let leaving = worker.clone();
+            let t = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                leaving.exited(77);
+            });
+            let v = remove_after(&m, std::time::Duration::from_secs(10)).unwrap();
+            t.join().unwrap();
+            assert_eq!(v["removed"], json!(["torch-cpu-2.13.0"]));
+            assert!(v.get("deferred").is_none(), "{v:#}");
+            assert!(bunko_update::backend::installed(&root).is_empty());
+        }
+
+        /// A local processor that counts its starts and does nothing.
+        struct Counting {
+            starts: Arc<std::sync::atomic::AtomicUsize>,
+            held: Mutex<Vec<Box<dyn Send>>>,
+        }
+
+        impl bunko_server::ocr::LocalProcessorFactory for Counting {
+            fn start(
+                &self,
+                _results_dir: &Path,
+                _cancel: tokio_util::sync::CancellationToken,
+            ) -> bunko_server::ocr::LocalStart {
+                self.starts
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (ops, ops_rx) = tokio::sync::mpsc::channel(8);
+                let (events_tx, events) = tokio::sync::mpsc::channel(8);
+                self.held.lock().push(Box::new((ops_rx, events_tx)));
+                Box::pin(std::future::ready(Ok(bunko_server::ocr::LocalChannels {
+                    ops,
+                    events,
+                    catalog: Default::default(),
+                    host: Default::default(),
+                    finished: None,
+                })))
+            }
+        }
+
+        /// Another backend chosen in This server, with nothing to install, restarts this
+        /// server's OCR (its next worker reads the backend), never the server, and the
+        /// answer says no restart.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_backend_change_restarts_only_this_servers_ocr() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let dir = tempfile::tempdir().unwrap();
+            let (_, worker, _) = server(dir.path());
+            let config_path = dir.path().join("config.yaml");
+            let installer = crate::ocr_install::Installer::with_exe(
+                crate::ocr_install::Who::Library {
+                    config_path: config_path.clone(),
+                    backend: None,
+                },
+                dir.path().join("no-such-program"),
+            )
+            .with_probe(|_| crate::ocr_install::Lack {
+                need: install_ocr::Need::Satisfied("the cpu pack is in place".into()),
+                models: false,
+                variant: "cpu".into(),
+            });
+            let m = ServerMachine::new(
+                config_path,
+                dir.path().join("storage"),
+                None,
+                Some(installer),
+                worker,
+            );
+            let config = m.config();
+            let layout = config.storage.layout();
+            layout.ensure_directories().unwrap();
+            let db = Arc::new(
+                bunko_db::Database::open_with(
+                    layout.database(),
+                    &bunko_db::DbOptions {
+                        bcrypt_cost: 4,
+                        ..bunko_db::DbOptions::default()
+                    },
+                )
+                .unwrap(),
+            );
+            let backend = Arc::new(bunko_server::backend::DbAuthBackend::new(
+                db.clone(),
+                layout.clone(),
+            ));
+            let core = bunko_server::core::Core::new(
+                Arc::new(parking_lot::RwLock::new(config.clone())),
+                None,
+                backend,
+            );
+            let starts = Arc::new(AtomicUsize::new(0));
+            let ocr = bunko_server::ocr::OcrControl::new(bunko_server::ocr::OcrDeps {
+                core,
+                db: Some(db),
+                facts: Arc::new(bunko_server::ocr::FileFacts),
+                locks: Arc::new(bunko_server::ocr::DavLocks(bunko_dav::PathWriteLocks::new())),
+                local: Some(Arc::new(Counting {
+                    starts: starts.clone(),
+                    held: Mutex::new(Vec::new()),
+                })),
+                clock: None,
+            });
+            let stop = tokio_util::sync::CancellationToken::new();
+            ocr.start(stop.clone());
+            let until = |n: usize| {
+                let starts = starts.clone();
+                async move {
+                    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                    while starts.load(Ordering::SeqCst) < n {
+                        assert!(std::time::Instant::now() < end, "start {n} not within 20 s");
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                }
+            };
+            until(1).await;
+            let restarts = Arc::new(AtomicUsize::new(0));
+            let counted = restarts.clone();
+            m.attach(MachineHooks {
+                restart: Arc::new(move || {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }),
+                stop: Arc::new(|| {}),
+                ocr: ocr.clone(),
+            });
+            let m = Arc::new(m);
+            let asked = m.clone();
+            let answer =
+                tokio::task::spawn_blocking(move || asked.ocr_changed(&config, true, false))
+                    .await
+                    .unwrap();
+            assert_eq!(
+                answer,
+                json!({"installing": false, "restarting": false, "message": ""})
+            );
+            until(2).await;
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            assert_eq!(
+                restarts.load(Ordering::SeqCst),
+                0,
+                "the server is not restarted"
+            );
+            assert_eq!(starts.load(Ordering::SeqCst), 2);
+            stop.cancel();
+            ocr.stop().await;
+        }
+
         /// Remove takes every pack of this server's storage out and says what it did;
         /// what the setup asked of the next install goes with them.
         #[test]
@@ -885,7 +1092,6 @@ mod full {
                 .collect();
             removed.sort();
             assert_eq!(removed, ["torch-rocm7.1-2.13.0", "vulkan-0.8.0"]);
-            assert_eq!(v["deferred"], json!([]));
             assert_eq!(v["failed"], json!([]));
             assert!(bunko_update::backend::installed(&root).is_empty());
             assert!(!InstallRequest::path(&root).exists());

@@ -69,7 +69,7 @@ pub struct WorkerSetup {
 /// (GUI.md §2, §3): the host taps the ops and events as the in-process hub did.
 #[cfg(feature = "ocr")]
 pub fn factory(
-    config: &bunko_core::Config,
+    _config: &bunko_core::Config,
     control: Option<bunko_control::Control>,
     installer: Option<Installer>,
     worker: WorkerSetup,
@@ -77,7 +77,6 @@ pub fn factory(
     Some(Arc::new(full::Factory {
         control,
         installer,
-        backends_dir: engine_config(config).backends_dir(),
         worker,
     }))
 }
@@ -85,7 +84,7 @@ pub fn factory(
 #[cfg(feature = "ocr")]
 mod full {
     use std::ffi::OsString;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::sync::Arc;
 
     use bunko_processor::HubControl;
@@ -102,7 +101,6 @@ mod full {
     pub struct Factory {
         pub control: Option<bunko_control::Control>,
         pub installer: Option<super::Installer>,
-        pub backends_dir: PathBuf,
         pub worker: WorkerSetup,
     }
 
@@ -114,19 +112,6 @@ mod full {
         }
 
         fn start(&self, results_dir: &Path, cancel: CancellationToken) -> LocalStart {
-            // The pack this process loaded was removed (This server's Remove): OCR
-            // starts again in a new process, on the pack installed now.
-            if crate::pack_removal::loaded_pack_removed() {
-                let restarting = crate::pack_removal::restart_for_removed_pack();
-                return Box::pin(std::future::ready(Err(if restarting {
-                    "the OCR backend this server had loaded was removed; the server restarts to load the one installed now".into()
-                } else {
-                    "the OCR backend this server had loaded was removed; restart the server to run OCR".into()
-                })));
-            }
-            // OCR on this machine is on again: a pack recorded for removal at the next
-            // start (Windows: removed while loaded here) stays.
-            crate::pack_removal::call_off(&self.backends_dir);
             let spawner = Arc::new(ProcessSpawner::new(
                 WorkerCommand::this_exe(self.args(results_dir)),
                 self.worker.state.clone(),

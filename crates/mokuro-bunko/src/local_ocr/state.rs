@@ -59,7 +59,6 @@ impl Default for WorkerState {
 }
 
 // What the admin overview, the backend removal and the updater read of the worker.
-#[allow(dead_code)]
 impl WorkerState {
     pub fn new() -> WorkerState {
         WorkerState::default()
@@ -92,7 +91,22 @@ impl WorkerState {
             .is_ok_and(|r| r.is_ok())
     }
 
+    /// [`Self::wait_gone`] from a thread that may block (no runtime needed).
+    pub fn wait_gone_blocking(&self, wait: Duration) -> bool {
+        let end = Instant::now() + wait;
+        loop {
+            if self.running().is_none() {
+                return true;
+            }
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// How the last worker ended (None: none ended yet).
+    #[allow(dead_code)] // Kept for the log and tests; nothing reads it yet.
     pub fn last_exit(&self) -> Option<ExitInfo> {
         *self.last_exit.lock()
     }
@@ -162,6 +176,21 @@ mod tests {
         assert_eq!(s.report().unwrap().0, report);
         s.hello(&serde_json::json!("not a report"));
         assert_eq!(s.report().unwrap().0, WorkerReport::default());
+    }
+
+    #[test]
+    fn wait_gone_blocking_waits_for_the_exit() {
+        let s = std::sync::Arc::new(WorkerState::new());
+        assert!(s.wait_gone_blocking(Duration::from_millis(10)));
+        s.spawned(3);
+        assert!(!s.wait_gone_blocking(Duration::from_millis(30)));
+        let s2 = s.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            s2.exited(3);
+        });
+        assert!(s.wait_gone_blocking(Duration::from_secs(5)));
+        t.join().unwrap();
     }
 
     #[tokio::test]

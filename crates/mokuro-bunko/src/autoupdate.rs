@@ -14,7 +14,8 @@
 //!    installed pack is one X opens (the same pack), it loads that one instead and stages
 //!    nothing: only the executable switches. Nothing installed has changed yet; any
 //!    failure ends the attempt here;
-//! 3. switch both together: the running executable is copied aside
+//! 3. switch both together (once this server's OCR worker, which has the pack open, is
+//!    gone: [`WORKER_GONE_WAIT`]): the running executable is copied aside
 //!    (`.mokuro-bunko-previous`), the installed pack moves to `.prev-<name>`, the staged
 //!    one takes its place, the executable is replaced, and `<storage>/.update.json`
 //!    ([`Marker`]) says what happened. The caller restarts.
@@ -32,6 +33,13 @@ use bunko_update::tools::Windowless;
 use futures_util::future::BoxFuture;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// How long an update waits for this server's OCR worker to be gone before the switch.
+/// While the update waits nothing new is claimed, so the worker leaves when idle (a
+/// minute after its last volume). Windows cannot move a pack whose libraries a process
+/// has loaded; elsewhere the worker would read files of a pack moved away.
+#[cfg(feature = "ocr")]
+pub const WORKER_GONE_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
 
 /// Exit code of `update prefetch` when only the owner can fix what failed.
 pub const PREFETCH_NEEDS_OWNER: i32 = 3;
@@ -93,6 +101,9 @@ struct InstallerInner {
     who: Who,
     /// Where the marker goes (the instance's storage).
     storage: PathBuf,
+    /// The library server's OCR worker, waited for before the switch.
+    #[cfg(feature = "ocr")]
+    worker: std::sync::OnceLock<Arc<crate::local_ocr::state::WorkerState>>,
 }
 
 impl Installer {
@@ -122,8 +133,17 @@ impl Installer {
                 updater,
                 who,
                 storage: storage.to_path_buf(),
+                #[cfg(feature = "ocr")]
+                worker: std::sync::OnceLock::new(),
             }),
         }
+    }
+
+    /// The switch waits (at most [`WORKER_GONE_WAIT`]) for this server's OCR worker to
+    /// be gone.
+    #[cfg(feature = "ocr")]
+    pub fn wait_for_worker(&self, worker: Arc<crate::local_ocr::state::WorkerState>) {
+        let _ = self.inner.worker.set(worker);
     }
 
     async fn run(&self, version: String) -> Result<String, InstallFailure> {
@@ -150,6 +170,10 @@ impl Installer {
             }
         };
         let to = staged.version.clone();
+        #[cfg(feature = "ocr")]
+        if let Some(worker) = i.worker.get() {
+            worker_gone(worker, WORKER_GONE_WAIT).await;
+        }
         let switched = tokio::task::spawn_blocking({
             let storage = i.storage.clone();
             move || switch(staged, prefetch.pack.as_ref(), &storage)
@@ -273,6 +297,28 @@ pub fn update_failure(e: bunko_update::UpdateError) -> InstallFailure {
         ),
         _ => InstallFailure::retry(message),
     }
+}
+
+/// Wait (at most `wait`) for this server's OCR worker to be gone; true when it is. Still
+/// running after that, the switch goes ahead anyway: where the system refuses to move a
+/// pack in use, the switch fails with nothing changed and is retried.
+#[cfg(feature = "ocr")]
+async fn worker_gone(
+    worker: &crate::local_ocr::state::WorkerState,
+    wait: std::time::Duration,
+) -> bool {
+    let Some(pid) = worker.running() else {
+        return true;
+    };
+    tracing::info!("Update: waiting for this server's OCR worker (pid {pid}) to stop");
+    if worker.wait_gone(wait).await {
+        return true;
+    }
+    tracing::warn!(
+        "Update: this server's OCR worker still runs after {} s; switching anyway",
+        wait.as_secs()
+    );
+    false
 }
 
 /// Switch the binary and the pack together (see the module docs). On an error nothing
@@ -671,6 +717,31 @@ pub fn probe_child(who: &Who) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The switch waits for the worker to leave, and not past the bound.
+    #[cfg(feature = "ocr")]
+    #[tokio::test]
+    async fn the_switch_waits_for_the_ocr_worker_to_be_gone() {
+        use crate::local_ocr::state::WorkerState;
+        use std::time::{Duration, Instant};
+        let worker = Arc::new(WorkerState::new());
+        let wait = Duration::from_secs(10);
+        assert!(worker_gone(&worker, wait).await, "none runs");
+        worker.spawned(41);
+        let leaving = worker.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            leaving.exited(41);
+        });
+        let t = Instant::now();
+        assert!(worker_gone(&worker, wait).await);
+        assert!(t.elapsed() >= Duration::from_millis(200), "it waited");
+        assert!(t.elapsed() < wait, "not the whole bound");
+        worker.spawned(42);
+        let t = Instant::now();
+        assert!(!worker_gone(&worker, Duration::from_millis(300)).await);
+        assert!(t.elapsed() >= Duration::from_millis(300), "bounded");
+    }
 
     #[test]
     fn prefetch_result_line() {

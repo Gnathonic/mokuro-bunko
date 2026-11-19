@@ -43,7 +43,9 @@ fn list(target: &OcrTarget) -> CmdResult {
     if let Some(dir) = &store.options().override_dir {
         println!("Override directory (MOKURO_MODELS_DIR): {}", dir.display());
     }
-    let plan = plan(target, &wanted_rows(target, None), true);
+    bunko_engines::runtime::init();
+    let gpu = bunko_ocr::runtime::ep_compiled().len() > 1;
+    let plan = plan(target, &wanted_rows(target, None), true, gpu);
     for line in plan.table_lines() {
         println!("{line}");
     }
@@ -317,22 +319,56 @@ pub struct ModelsPlan {
     pub shared: Vec<SharedFile>,
 }
 
+impl ModelsPlan {
+    /// The admin overview's `models` (and what the OCR worker reports of them):
+    /// `{dir, engines, total, total_text, shared, downloads}`.
+    pub fn overview_json(&self, downloads: bool) -> serde_json::Value {
+        serde_json::json!({
+            "dir": self.dir, "engines": self.engines, "total": self.total,
+            "total_text": self.total_text(), "shared": self.shared, "downloads": downloads,
+        })
+    }
+}
+
 /// Plan `rows` (as [`wanted_rows`]) on this machine. `open_backend`: the compiled
-/// packages are planned on the libtorch backend (opened if needed); false plans them
-/// only when this process already has it open (the server's admin page does not load
-/// libtorch on its own), else says why not.
-pub fn plan(target: &OcrTarget, rows: &[(String, String)], open_backend: bool) -> ModelsPlan {
+/// packages are planned on the libtorch backend, which this process opens (false: as
+/// [`plan_unopened`]). `gpu`: ONNX Runtime runs a GPU execution provider here (the
+/// commands pass `ep_compiled().len() > 1`).
+pub fn plan(
+    target: &OcrTarget,
+    rows: &[(String, String)],
+    open_backend: bool,
+    gpu: bool,
+) -> ModelsPlan {
+    let pipeline = open_backend.then(|| {
+        bunko_engines::EnginePipeline::new(
+            target.engine_config(Backend::parse(&target.backend_preference())),
+        )
+    });
+    plan_on(target, rows, pipeline.as_ref(), gpu)
+}
+
+/// [`plan`] without the OCR backend, which it never opens (the server, which loads no
+/// OCR runtime, before its OCR worker has said what it planned): the compiled packages
+/// are "not known until the OCR backend has loaded".
+pub fn plan_unopened(target: &OcrTarget, rows: &[(String, String)], gpu: bool) -> ModelsPlan {
+    plan_on(target, rows, None, gpu)
+}
+
+fn plan_on(
+    target: &OcrTarget,
+    rows: &[(String, String)],
+    pipeline: Option<&bunko_engines::EnginePipeline>,
+    gpu: bool,
+) -> ModelsPlan {
     let config = target.engine_config(Backend::parse(&target.backend_preference()));
     let store = config.store();
-    let pipeline = (open_backend || bunko_engines::torch::backend_if_open().is_some())
-        .then(|| bunko_engines::EnginePipeline::new(config.clone()));
-    let backend = match &pipeline {
+    let backend = match pipeline {
         Some(p) => p.torch().map(|_| ()).map_err(|e| {
             format!("the OCR backend is not installed here ({e}): run 'mokuro-bunko install-ocr'")
         }),
         None => Err("not known until the OCR backend has loaded".to_string()),
     };
-    let gpu = bunko_ocr::runtime::ep_compiled().len() > 1;
     let mut engines = Vec::new();
     for &engine in models::ENGINES {
         let used = if engine == models::PPOCR {
@@ -365,7 +401,7 @@ pub fn plan(target: &OcrTarget, rows: &[(String, String)], open_backend: bool) -
                 modes.push("auto-accuracy");
             }
             modes.dedup();
-            match (&pipeline, &backend) {
+            match (pipeline, &backend) {
                 (Some(p), Ok(())) => {
                     for mode in modes {
                         match p.package_plan(engine, mode) {
@@ -680,7 +716,7 @@ pub fn download(target: &OcrTarget, engine: Option<&str>) -> CmdResult {
     let gpu = bunko_ocr::runtime::ep_compiled().len() > 1;
     let ids = planned_ids(&rows, gpu);
     // The same plan as `models list` and the admin panel: host files and packages.
-    let total = plan(target, &rows, true).total.to_download;
+    let total = plan(target, &rows, true, gpu).total.to_download;
     println!(
         "Fetching {} into {} ({} to download)",
         engine.unwrap_or("the enabled generations"),
@@ -931,7 +967,7 @@ mod tests {
             std::fs::write(p.with_extension("verified"), "ok").unwrap();
             want += f.size;
         }
-        let p = plan(&target, &wanted_rows(&target, None), false);
+        let p = plan_unopened(&target, &wanted_rows(&target, None), false);
         assert_eq!(p.total.in_use, want);
         assert_eq!(p.total.other, 3 * 2);
         assert_eq!(p.total.disk, want + 6);

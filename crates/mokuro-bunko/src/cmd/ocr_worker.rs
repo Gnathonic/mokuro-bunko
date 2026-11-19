@@ -122,10 +122,12 @@ fn worker_report(
         library: Some(config.clone()),
         reason: String::new(),
     };
+    let gpu_providers = bunko_ocr::runtime::ep_compiled().len() > 1;
     let plan = crate::cmd::models::plan(
         &target,
         &crate::cmd::models::wanted_rows(&target, None),
         true,
+        gpu_providers,
     );
     let store = target.engine_config(bunko_engines::Backend::Auto).store();
     WorkerReport {
@@ -136,12 +138,8 @@ fn worker_report(
         }),
         vulkan_pack: bunko_engines::vulkan::backend_if_open().map(|b| b.pack.dir.clone()),
         vulkan: serde_json::to_value(pipeline.vulkan_report()).unwrap_or_default(),
-        models: serde_json::json!({
-            "dir": plan.dir, "engines": plan.engines, "total": plan.total,
-            "total_text": plan.total_text(), "shared": plan.shared,
-            "downloads": store.can_download(),
-        }),
-        gpu_providers: bunko_ocr::runtime::ep_compiled().len() > 1,
+        models: plan.overview_json(store.can_download()),
+        gpu_providers,
         load_seconds: started.elapsed().as_secs_f64(),
     }
 }

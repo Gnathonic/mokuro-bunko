@@ -68,6 +68,15 @@ impl Server {
     /// `volumes`: put in the library before the server starts. `idle_ms`: the worker's
     /// idle exit (None: the built-in minute).
     fn start(volumes: &[&str], idle_ms: Option<u64>) -> Server {
+        Server::start_with(volumes, idle_ms, |_| {})
+    }
+
+    /// [`Server::start`], with `prepare` run on the storage before the server starts.
+    fn start_with(
+        volumes: &[&str],
+        idle_ms: Option<u64>,
+        prepare: impl FnOnce(&std::path::Path),
+    ) -> Server {
         let env = Env::new();
         let port = free_port();
         env.write_config(&format!(
@@ -86,6 +95,7 @@ impl Server {
         for v in volumes {
             std::fs::write(series.join(format!("{v}.cbz")), cbz(2)).unwrap();
         }
+        prepare(&env.storage());
         let hold = env.root().join("release-the-volumes");
         let fake = serde_json::json!({"hold_file": hold, "page_delay_ms": 5});
         let log = env.root().join("serve.log");
@@ -316,15 +326,68 @@ fn ocr_threads(pid: u32) -> Vec<String> {
     out
 }
 
-/// What the server maps of an OCR backend (the libtorch pack, the Vulkan pack).
+/// What the server maps of an OCR backend (the libtorch pack, the Vulkan pack, anything
+/// under the storage's packs).
 #[cfg(target_os = "linux")]
 fn backend_maps(pid: u32) -> Vec<String> {
     std::fs::read_to_string(format!("/proc/{pid}/maps"))
         .unwrap()
         .lines()
-        .filter(|l| l.contains("libbunko_torch") || l.contains("libtorch") || l.contains("vulkan-"))
+        .filter(|l| {
+            l.contains("libbunko_torch")
+                || l.contains("libtorch")
+                || l.contains("vulkan-")
+                || l.contains("/backends/torch-")
+        })
         .map(str::to_string)
         .collect()
+}
+
+/// A libtorch pack for this release and platform in `<storage>/backends` whose CPU half
+/// (`libc10.so`, which the loader maps first and never unloads) is a real, empty shared
+/// object: a process that opens the pack maps it, though the pack itself does not load.
+#[cfg(target_os = "linux")]
+fn fake_torch_pack(storage: &std::path::Path) -> PathBuf {
+    let dir = storage.join("backends").join("torch-cpu-2.13.0");
+    let lib = dir.join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    let source = dir.join("empty.c");
+    std::fs::write(&source, "int bunko_test_pack_marker(void) { return 1; }\n").unwrap();
+    let built = std::process::Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(lib.join("libc10.so"))
+        .arg(&source)
+        .status()
+        .expect("cc runs (the Rust toolchain links with it)");
+    assert!(built.success(), "cc could not build the fake libc10.so");
+    // Not a library: opening the pack fails right after its CPU half is mapped.
+    std::fs::write(lib.join("libbunko_torch.so"), b"not a library").unwrap();
+    let manifest = serde_json::json!({
+        "format": bunko_update::backend::PACK_FORMAT,
+        "name": "torch-cpu-2.13.0",
+        "variant": "cpu",
+        "torch": "2.13.0",
+        "target": bunko_update::TARGET,
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "abi": 1,
+        "library": "lib/libbunko_torch.so",
+        "bunko_version": bunko_core::VERSION,
+        "lib_dir": "lib",
+        "files": [],
+    });
+    std::fs::write(
+        dir.join(bunko_update::backend::PACK_JSON),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        bunko_update::backend::installed(&storage.join("backends"))
+            .iter()
+            .any(|(p, _)| p == &dir),
+        "the fake pack reads as installed"
+    );
+    dir
 }
 
 fn wait_gone(pid: u32, within: Duration) -> bool {
@@ -468,4 +531,122 @@ fn a_worker_killed_mid_volume_is_a_crash_and_the_server_goes_on() {
     s.wait(90, "the next volume's sidecar", |_| {
         sidecar.exists().then_some(())
     });
+}
+
+/// The admin panel's This server overview opens no OCR backend in the server, whether
+/// this server's OCR worker runs or not (it used to open the libtorch and Vulkan packs
+/// on every request while OCR on this machine was on). What it shows of the engines
+/// comes from the worker's last start (`as_of`), and a pack is in use only while a
+/// worker runs.
+#[test]
+fn the_admin_overview_opens_no_backend_in_the_server() {
+    #[cfg(target_os = "linux")]
+    let mut s = Server::start_with(&["Vol 1"], Some(500), |storage| {
+        fake_torch_pack(storage);
+    });
+    #[cfg(not(target_os = "linux"))]
+    let mut s = Server::start(&["Vol 1"], Some(500));
+    s.new_worker(60, &[]);
+    s.wait(60, "the worker's session", session_opened);
+    // The first worker may have left when idle before the volume was claimed: the one
+    // holding it is the last one started.
+    let worker = *s.workers().last().unwrap();
+    assert!(alive(worker), "{}", s.log());
+    let overview = |s: &mut Server| -> serde_json::Value {
+        let (code, body) = s.wait(30, "the overview", |s| {
+            s.http("GET", "/_admin/api/machine", None)
+        });
+        assert_eq!(code, 200, "{body}");
+        serde_json::from_str(&body).unwrap()
+    };
+
+    // A worker runs (it holds the volume).
+    let running = overview(&mut s);
+    assert!(running["as_of"].is_number(), "{running:#}");
+    assert!(running["models"]["engines"].is_array(), "{running:#}");
+    // The fake worker opened no pack: none is in use.
+    assert!(running["backend"]["loaded"].is_null(), "{running:#}");
+    #[cfg(target_os = "linux")]
+    {
+        let packs = running["packs"].as_array().unwrap();
+        assert_eq!(packs.len(), 1, "{running:#}");
+        assert_eq!(packs[0]["in_use"], false, "{running:#}");
+        let maps = backend_maps(s.pid());
+        assert!(
+            maps.is_empty(),
+            "the overview opened a pack in the server: {maps:?}"
+        );
+    }
+
+    // No worker runs.
+    s.release();
+    let sidecar = s.sidecar("Vol 1");
+    s.wait(60, "the sidecar", |_| sidecar.exists().then_some(()));
+    assert!(
+        wait_gone(worker, Duration::from_secs(10)),
+        "the idle worker {worker} exits\n{}",
+        s.log()
+    );
+    let idle = overview(&mut s);
+    assert!(idle["as_of"].is_number(), "{idle:#}");
+    assert!(idle["backend"]["loaded"].is_null(), "{idle:#}");
+    assert!(idle["models"]["engines"].is_array(), "{idle:#}");
+    #[cfg(target_os = "linux")]
+    {
+        let maps = backend_maps(s.pid());
+        assert!(
+            maps.is_empty(),
+            "the overview opened a pack in the server: {maps:?}"
+        );
+    }
+    assert_eq!(
+        s.workers().last(),
+        Some(&worker),
+        "the overview woke no worker"
+    );
+}
+
+/// Removing the OCR backend while this server's worker reads a volume: OCR on this
+/// machine is turned off first, the volume goes back to the queue, the worker is gone
+/// before anything is deleted, and then the pack goes at once (no removal put off to
+/// the next start, on any system).
+#[test]
+fn removing_the_backend_ends_the_worker_first_then_removes_the_pack() {
+    #[cfg(target_os = "linux")]
+    let mut s = Server::start_with(&["Vol 1"], None, |storage| {
+        fake_torch_pack(storage);
+    });
+    #[cfg(not(target_os = "linux"))]
+    let mut s = Server::start(&["Vol 1"], None);
+    s.new_worker(60, &[]);
+    s.wait(60, "the worker's session", session_opened);
+    let worker = *s.workers().last().unwrap();
+    assert!(alive(worker), "{}", s.log());
+    let (code, body) = s
+        .http("POST", "/_admin/api/machine/remove", Some("{}"))
+        .expect("an answer");
+    assert_eq!(code, 200, "{body}\n{}", s.log());
+    assert!(
+        !alive(worker),
+        "the worker {worker} is gone once the removal answers"
+    );
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["local_turned_off"], true, "{v:#}");
+    assert_eq!(v["returned"], 1, "{v:#}");
+    assert!(v.get("deferred").is_none(), "{v:#}");
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(
+            v["removed"],
+            serde_json::json!(["torch-cpu-2.13.0"]),
+            "{v:#}"
+        );
+        assert!(
+            bunko_update::backend::installed(&s.env.storage().join("backends")).is_empty(),
+            "the pack is gone"
+        );
+    }
+    // OCR on this machine stays off: no worker starts again.
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(s.workers().last(), Some(&worker), "{}", s.log());
 }

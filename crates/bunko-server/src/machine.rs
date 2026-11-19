@@ -61,9 +61,8 @@ pub trait Machine: Send + Sync {
     }
 
     /// Remove the installed backend packs of this server's storage. Called once OCR on
-    /// this machine is off and its processor has stopped. Returns `{removed, deferred,
-    /// failed, freed, message}`: `deferred` are packs this process has loaded where they
-    /// cannot be deleted while loaded (removed when the server next starts).
+    /// this machine is off and its processor has stopped; an `Err` when its OCR is still
+    /// stopping. Returns `{removed, failed, freed, message}`.
     fn remove(&self) -> Result<Value, String>;
 
     /// Start a job (`doctor`, `models-download`, `models-verify`); its summary.

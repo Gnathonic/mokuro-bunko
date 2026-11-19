@@ -110,6 +110,8 @@ mslnk = "0.1"
 
 [dev-dependencies]
 tempfile.workspace = true
+# server_machine's tests run a real OcrControl (it takes the DAV write locks).
+bunko-dav.workspace = true
 # processor-fake's test volume
 zip.workspace = true
 tower = { workspace = true, features = ["util"] }

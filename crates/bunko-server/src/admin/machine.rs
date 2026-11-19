@@ -70,8 +70,8 @@ pub(super) async fn overview(s: &AdminState) -> Response {
 
 /// `PUT /api/machine/ocr {local_processing?, backend?}`: OCR on this machine, and the
 /// backend it prefers (auto, cpu, cuda, rocm). Saved, then applied: the install starts
-/// when something is missing, and a backend switch restarts this server's OCR (the
-/// whole server when another backend is already loaded in it).
+/// when something is missing, and a backend switch restarts this server's OCR (never
+/// the server: its OCR runs in a worker process that reads the backend at its start).
 pub(super) async fn ocr(s: &AdminState, req: &ApiRequest) -> Response {
     let m = match machine(s) {
         Ok(m) => m,
@@ -177,9 +177,9 @@ pub(super) async fn install(s: &AdminState, req: &ApiRequest) -> Response {
 /// packs go. OCR on this machine is turned off first, saved and applied as its toggle
 /// does (`ocr.local_processing: false`: what it was reading goes back to the queue, its
 /// engine shuts down, and nothing installs a pack again while it is off), and the
-/// removal waits for it to have stopped. Answers the machine's `{removed, deferred,
-/// failed, freed, message}` plus `local_turned_off`, `returned` (volumes back in the
-/// queue) and `config`.
+/// removal waits for it to have stopped. Answers the machine's `{removed, failed,
+/// freed, message}` plus `local_turned_off`, `returned` (volumes back in the queue)
+/// and `config`.
 pub(super) async fn remove(s: &AdminState, req: &ApiRequest) -> Response {
     let m = match machine(s) {
         Ok(m) => m,
