@@ -180,17 +180,3 @@ pub(crate) fn bounded_events() -> (mpsc::UnboundedSender<Event>, mpsc::Receiver<
     });
     (hub_tx, rx)
 }
-
-/// `events` as an unbounded receiver, for an owner that still takes one (forwarded on
-/// a task of the current runtime; it ends with `events`).
-pub fn unbounded_events(mut events: mpsc::Receiver<Event>) -> mpsc::UnboundedReceiver<Event> {
-    let (tx, rx) = mpsc::unbounded_channel::<Event>();
-    tokio::spawn(async move {
-        while let Some(event) = events.recv().await {
-            if tx.send(event).is_err() {
-                return;
-            }
-        }
-    });
-    rx
-}

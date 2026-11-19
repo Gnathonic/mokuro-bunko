@@ -44,8 +44,8 @@ pub struct LocalChannels {
     /// Ops in (bunko-processor's `LocalLink.ops`).
     pub ops: mpsc::Sender<Op>,
     /// Events out, at most [`LOCAL_EVENTS`] waiting: a processor faster than the
-    /// scheduler waits instead of queueing in the server's memory. An in-process link
-    /// whose events are unbounded goes through [`bounded_events`].
+    /// scheduler waits instead of queueing in the server's memory (bunko-processor's
+    /// `LocalLink.events`, as it comes).
     pub events: mpsc::Receiver<Event>,
     pub catalog: Catalog,
     pub host: HostInfo,
@@ -95,21 +95,6 @@ pub const LOCAL_EVENTS: usize = 16;
 
 /// A start of this server's local processor under way ([`LocalProcessorFactory::start`]).
 pub type LocalStart = BoxFuture<'static, Result<LocalChannels, String>>;
-
-/// [`LocalChannels::events`] out of an unbounded event stream (an in-process
-/// processor's link): a task hands them on, at most [`LOCAL_EVENTS`] unread. It ends
-/// when either side does.
-pub fn bounded_events(mut events: mpsc::UnboundedReceiver<Event>) -> mpsc::Receiver<Event> {
-    let (tx, rx) = mpsc::channel(LOCAL_EVENTS);
-    tokio::spawn(async move {
-        while let Some(event) = events.recv().await {
-            if tx.send(event).await.is_err() {
-                return;
-            }
-        }
-    });
-    rx
-}
 
 /// The binary's hook that starts this server's local processor over the real engines.
 /// The lite build passes none: `ocr.local_processing` is then off.
