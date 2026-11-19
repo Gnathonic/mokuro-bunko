@@ -916,11 +916,16 @@ impl Host {
                 buffer,
                 ..
             } => {
-                self.reap(&mut child, Instant::now() + REAP_WAIT, false)
+                // Its end may be seen before what it said last (`failed`) is read.
+                let said = self
+                    .reap(&mut child, Instant::now() + REAP_WAIT, false)
                     .await;
-                let error = why.or_else(|| (child.last_words)()).unwrap_or_else(|| {
-                    format!("it ended ({}) before it was ready", child.status())
-                });
+                let error = why
+                    .or(said)
+                    .or_else(|| (child.last_words)())
+                    .unwrap_or_else(|| {
+                        format!("it ended ({}) before it was ready", child.status())
+                    });
                 self.start_failed(Some(child), buffer, error).await;
             }
             Phase::Up { mut child, .. } => {
@@ -962,11 +967,13 @@ impl Host {
     /// Wait until both halves of `child` ended: its output and its process. At `kill_at`
     /// a child still running is killed; one killed (or one whose output still runs after
     /// it exited, held open by something it started) is waited for [`REAP_WAIT`] more.
-    /// Events read meanwhile are passed on when `forward`.
-    async fn reap(&mut self, child: &mut Child, kill_at: Instant, forward: bool) {
+    /// Events read meanwhile are passed on when `forward`; what a `failed` read meanwhile
+    /// says is returned.
+    async fn reap(&mut self, child: &mut Child, kill_at: Instant, forward: bool) -> Option<String> {
+        let mut failed = None;
         loop {
             if child.gone() {
-                return;
+                return failed;
             }
             let deadline = match (child.exited, child.killed_at) {
                 (Some((_, at)), _) => at + REAP_WAIT,
@@ -976,6 +983,7 @@ impl Host {
             tokio::select! {
                 incoming = child.from.recv(), if !child.output_ended => match incoming {
                     Some(Incoming::Frame(FromWorker::Event(event))) if forward => self.say(event).await,
+                    Some(Incoming::Frame(FromWorker::Failed { error })) => failed = Some(error),
                     Some(_) => {}
                     None => child.output_ended = true,
                 },

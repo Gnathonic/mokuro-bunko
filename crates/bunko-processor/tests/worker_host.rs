@@ -464,6 +464,52 @@ async fn a_first_worker_that_does_not_start_fails_the_start() {
     assert!(error.contains("no such file"), "{error}");
 }
 
+/// A process whose exit is seen at once while what it said last (`failed`) is still in
+/// its output pipe, as a process that writes and exits can be reaped before its pipe is
+/// read.
+struct ExitsBeforeItsOutput;
+
+impl host::Spawn for ExitsBeforeItsOutput {
+    fn spawn(&self) -> futures_util::future::BoxFuture<'static, std::io::Result<host::Spawned>> {
+        let (mut said, stdout) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let failed = FromWorker::Failed {
+                error: "the backend pack did not load".into(),
+            };
+            let _ = write_frame(&mut said, &failed).await;
+        });
+        Box::pin(async move {
+            Ok(host::Spawned {
+                stdin: Box::new(tokio::io::sink()),
+                stdout: Box::new(stdout),
+                pid: Some(7),
+                exit: Box::pin(async { ExitInfo::code(1) }),
+                kill: Box::new(|| {}),
+                last_words: Box::new(|| None),
+            })
+        })
+    }
+}
+
+/// Regression: a worker that said `failed` and exited at once, its exit seen before its
+/// output was read, failed its start as "it ended before it was ready": what it said
+/// was read while it was reaped, and dropped.
+#[tokio::test(start_paused = true)]
+async fn what_a_worker_said_before_its_exit_was_seen_is_why_it_did_not_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let (options, _) = options(dir.path());
+    let error = host::start(
+        Arc::new(ExitsBeforeItsOutput),
+        options,
+        CancellationToken::new(),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(error.contains("the backend pack did not load"), "{error}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn cancelling_a_start_kills_the_starting_worker() {
     let dir = tempfile::tempdir().unwrap();
