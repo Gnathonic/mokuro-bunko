@@ -550,15 +550,23 @@ impl Hub {
                 if hub.leaving.load(Ordering::SeqCst) {
                     return;
                 }
-                if hub.draining.load(Ordering::SeqCst)
-                    && state.as_ref().map(|s| s.mode) != Some(PauseMode::Now)
-                {
-                    // The update's drain stays; the owner's pause applies after it.
-                    continue;
-                }
-                hub.apply_pause(state.as_ref());
+                hub.owner_paused(state.as_ref());
             }
         });
+    }
+
+    /// The owner's pause changed (to `state`; None: lifted). Applied now, in order with
+    /// the ops handled before and after it: how the OCR worker applies the pause frames
+    /// its server sends between ops.
+    pub(crate) fn owner_paused(&self, state: Option<&PauseState>) {
+        if self.leaving.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.draining.load(Ordering::SeqCst) && state.map(|s| s.mode) != Some(PauseMode::Now) {
+            // The update's drain stays; the owner's pause applies after it.
+            return;
+        }
+        self.apply_pause(state);
     }
 
     /// A pause began, changed or ended (GUI.md §3):
