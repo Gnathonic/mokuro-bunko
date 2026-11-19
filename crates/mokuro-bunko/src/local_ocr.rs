@@ -57,7 +57,8 @@ mod full {
 
     use bunko_engines::{EngineConfig, EnginePipeline};
     use bunko_processor::{LocalConfig, LocalProcessor, PagePipeline};
-    use bunko_server::ocr::{LocalChannels, LocalProcessorFactory};
+    use bunko_server::ocr::{LocalChannels, LocalProcessorFactory, LocalStart};
+    use tokio_util::sync::CancellationToken;
 
     pub struct Factory {
         pub engines: EngineConfig,
@@ -73,7 +74,14 @@ mod full {
                 .map(|i| Arc::new(i) as Arc<dyn bunko_server::ocr::BackgroundInstall>)
         }
 
-        fn start(&self, results_dir: &Path) -> Result<LocalChannels, String> {
+        fn start(&self, results_dir: &Path, _cancel: CancellationToken) -> LocalStart {
+            // In process the start is over before it returns: nothing to call off.
+            Box::pin(std::future::ready(self.start_in_process(results_dir)))
+        }
+    }
+
+    impl Factory {
+        fn start_in_process(&self, results_dir: &Path) -> Result<LocalChannels, String> {
             // The pack this process loaded was removed (This server's Remove): OCR
             // starts again in a new process, on the pack installed now.
             if crate::pack_removal::loaded_pack_removed() {
@@ -129,8 +137,7 @@ mod full {
             let finished = link.take_finished();
             Ok(LocalChannels {
                 ops: link.ops,
-                // The server still takes an unbounded stream.
-                events: bunko_processor::local::unbounded_events(link.events),
+                events: link.events,
                 catalog: machine.catalog,
                 host: machine.host,
                 finished,

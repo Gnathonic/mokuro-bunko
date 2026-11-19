@@ -25,6 +25,7 @@ use bunko_core::Config;
 use bunko_db::Database;
 use bunko_proto::{Catalog, Event, HostInfo, Op};
 use bunko_sched::rate::{Clock, SystemClock};
+use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -38,12 +39,14 @@ use crate::core::Core;
 pub use super::sched::BenchRequest;
 pub use super::types::{DavLocks, FileFacts, Job};
 
-/// What the in-process processor hands back when started (full build).
+/// What this server's local processor hands back when started (full build).
 pub struct LocalChannels {
     /// Ops in (bunko-processor's `LocalLink.ops`).
     pub ops: mpsc::Sender<Op>,
-    /// Events out (bunko-processor's `LocalLink.events`).
-    pub events: mpsc::UnboundedReceiver<Event>,
+    /// Events out, at most [`LOCAL_EVENTS`] waiting: a processor faster than the
+    /// scheduler waits instead of queueing in the server's memory. An in-process link
+    /// whose events are unbounded goes through [`bounded_events`].
+    pub events: mpsc::Receiver<Event>,
     pub catalog: Catalog,
     pub host: HostInfo,
     /// Ends once the processor has left (its op sender dropped) and its sessions wound
@@ -57,11 +60,66 @@ pub struct LocalChannels {
 /// processor itself gives its sessions 10 s; a stage finishing its page can add to it).
 const LOCAL_STOP_WAIT: Duration = Duration::from_secs(15);
 
-/// The binary's hook that starts `bunko_processor::LocalProcessor` over the real engines.
+/// The waits before this server's OCR is started again after a start failed while
+/// local processing is on: after the first failure, the second, the third, and then
+/// after every later one.
+pub const LOCAL_RETRY_STEPS: [Duration; 4] = [
+    Duration::from_secs(30),
+    Duration::from_secs(120),
+    Duration::from_secs(600),
+    Duration::from_secs(1800),
+];
+
+/// The wait after the `failures`-th failed start in a row: the steps in turn, the last
+/// one from then on.
+fn local_retry_delay(steps: &[Duration], failures: u32) -> Duration {
+    let i = (failures.max(1) as usize - 1).min(steps.len().saturating_sub(1));
+    steps.get(i).copied().unwrap_or(LOCAL_RETRY_STEPS[0])
+}
+
+/// A wait for the log: `30 s`, `2 min`.
+fn wait_text(wait: Duration) -> String {
+    let secs = wait.as_secs();
+    if secs == 0 {
+        format!("{} ms", wait.as_millis())
+    } else if secs >= 60 && secs.is_multiple_of(60) {
+        format!("{} min", secs / 60)
+    } else {
+        format!("{secs} s")
+    }
+}
+
+/// How many events of this server's processor may wait for the scheduler
+/// ([`LocalChannels::events`]).
+pub const LOCAL_EVENTS: usize = 16;
+
+/// A start of this server's local processor under way ([`LocalProcessorFactory::start`]).
+pub type LocalStart = BoxFuture<'static, Result<LocalChannels, String>>;
+
+/// [`LocalChannels::events`] out of an unbounded event stream (an in-process
+/// processor's link): a task hands them on, at most [`LOCAL_EVENTS`] unread. It ends
+/// when either side does.
+pub fn bounded_events(mut events: mpsc::UnboundedReceiver<Event>) -> mpsc::Receiver<Event> {
+    let (tx, rx) = mpsc::channel(LOCAL_EVENTS);
+    tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            if tx.send(event).await.is_err() {
+                return;
+            }
+        }
+    });
+    rx
+}
+
+/// The binary's hook that starts this server's local processor over the real engines.
 /// The lite build passes none: `ocr.local_processing` is then off.
 pub trait LocalProcessorFactory: Send + Sync {
-    /// Start it; sidecars land in `<results_dir>/<sid>/<claim>/<name>`.
-    fn start(&self, results_dir: &Path) -> Result<LocalChannels, String>;
+    /// Start it; sidecars land in `<results_dir>/<sid>/<claim>/<name>`. Starting may take
+    /// long and may fail. `cancel` is cancelled when the start is no longer wanted
+    /// (OCR on this machine turned off, restarted, the server stopping): the server
+    /// stops waiting at once and drops this future, so whatever a start must undo (a
+    /// process it spawned) it undoes on the token, not on being polled.
+    fn start(&self, results_dir: &Path, cancel: CancellationToken) -> LocalStart;
 
     /// The background install of this server's OCR backend (the pack for its GPU and
     /// the models), when the binary runs one. While it runs the local processor waits;
@@ -142,6 +200,17 @@ struct Inner {
     /// One (re)start or stop of the local processor at a time. The server's stop takes
     /// it too: a wind-down under way (OCR on this machine just turned off) ends first.
     local_restart: tokio::sync::Mutex<()>,
+    /// The start of the local processor under way, to call it off: turning OCR on this
+    /// machine off, restarting it and the server's stop cancel it before they wait for
+    /// `local_restart` (which the start holds), so none of them waits a slow start out.
+    local_start_cancel: Mutex<Option<CancellationToken>>,
+    /// Failed starts in a row (reset by a start that works and by a settings apply).
+    local_failures: Mutex<u32>,
+    /// The retry waiting after a failed start; a newer one (or the server's stop)
+    /// cancels it, so one retry at most is ever pending.
+    local_retry: Mutex<Option<CancellationToken>>,
+    /// [`LOCAL_RETRY_STEPS`] (tests shorten them).
+    local_retry_steps: Mutex<Vec<Duration>>,
     /// The server is stopping: no local processor starts any more.
     stopped: std::sync::atomic::AtomicBool,
     /// The runtime `start` ran in (restarts from synchronous code use it).
@@ -267,6 +336,10 @@ impl OcrControl {
             local_finished: Mutex::new(None),
             local_gen: std::sync::atomic::AtomicU64::new(0),
             local_restart: tokio::sync::Mutex::new(()),
+            local_start_cancel: Mutex::new(None),
+            local_failures: Mutex::new(0),
+            local_retry: Mutex::new(None),
+            local_retry_steps: Mutex::new(LOCAL_RETRY_STEPS.to_vec()),
             stopped: std::sync::atomic::AtomicBool::new(false),
             runtime: Mutex::new(None),
             upgrade: up,
@@ -379,7 +452,11 @@ impl OcrControl {
                     "This server's OCR starts once its OCR backend is installed (installing in the background)"
                 );
             } else {
-                self.start_local(factory.as_ref());
+                let me = self.clone();
+                tokio::spawn(async move {
+                    let _one = me.0.local_restart.lock().await;
+                    me.start_local(factory).await;
+                });
             }
         }
         // Each finished install (re)starts this server's OCR with the new backend.
@@ -432,6 +509,8 @@ impl OcrControl {
         let Some(factory) = self.0.local.clone() else {
             return;
         };
+        // A start under way is the old one: called off, not waited out.
+        self.cancel_local_start();
         let _one = self.0.local_restart.lock().await;
         let state = self
             .ask(|s| {
@@ -455,7 +534,7 @@ impl OcrControl {
             if !running {
                 tracing::info!("Starting this server's OCR: {why}");
             }
-            self.start_local(factory.as_ref());
+            self.start_local(factory).await;
         }
     }
 
@@ -467,6 +546,15 @@ impl OcrControl {
     pub async fn stop_local(&self, why: &str) {
         if self.0.local.is_none() {
             return;
+        }
+        // A start under way is called off, not waited out (it holds `local_restart`).
+        // Taken before the question: a start that turning it on again begins after the
+        // answer is not this one.
+        let starting = self.0.local_start_cancel.lock().clone();
+        if let Some(start) = starting
+            && self.ask(|s| s.settings().local_processing).await == Some(false)
+        {
+            start.cancel();
         }
         let _one = self.0.local_restart.lock().await;
         let wanted = self.ask(|s| s.settings().local_processing).await;
@@ -554,7 +642,7 @@ impl OcrControl {
         if let Some((true, false)) = state {
             self.wind_down_local("starting the new one anyway").await;
             tracing::info!("Starting this server's OCR: {why}");
-            self.start_local(factory.as_ref());
+            self.start_local(factory).await;
         }
     }
 
@@ -580,7 +668,54 @@ impl OcrControl {
         handle.spawn(async move { me.stop_local(&why).await });
     }
 
-    fn start_local(&self, factory: &dyn LocalProcessorFactory) {
+    /// Tests only: shorter waits than [`LOCAL_RETRY_STEPS`] (at least one).
+    #[doc(hidden)]
+    pub fn set_local_retry_steps(&self, steps: &[Duration]) {
+        if !steps.is_empty() {
+            *self.0.local_retry_steps.lock() = steps.to_vec();
+        }
+    }
+
+    /// Call off the start of this server's OCR under way, if one is.
+    fn cancel_local_start(&self) {
+        if let Some(start) = self.0.local_start_cancel.lock().take() {
+            start.cancel();
+        }
+    }
+
+    /// A start failed while it was wanted: try again after the next wait in
+    /// [`LOCAL_RETRY_STEPS`], if local processing is still on and nothing started it
+    /// meanwhile. A retry already waiting is replaced.
+    fn retry_local_later(&self, error: &str) {
+        let failures = {
+            let mut n = self.0.local_failures.lock();
+            *n = n.saturating_add(1);
+            *n
+        };
+        let delay = local_retry_delay(&self.0.local_retry_steps.lock(), failures);
+        let token = CancellationToken::new();
+        if let Some(old) = self.0.local_retry.lock().replace(token.clone()) {
+            old.cancel();
+        }
+        tracing::error!(
+            "could not start this server's OCR: {error}; trying again in {} while OCR on this machine is on",
+            wait_text(delay)
+        );
+        let me = self.clone();
+        let why = format!("retrying after a failed start ({error})");
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = token.cancelled() => return,
+                _ = tokio::time::sleep(delay) => {}
+            }
+            me.start_local_if_stopped(&why).await;
+        });
+    }
+
+    /// Start this server's OCR. The caller holds `local_restart`. A start called off
+    /// meanwhile ([`Self::cancel_local_start`]), or one whose generation moved or the
+    /// server stopping, brings nothing up: what it opened is let go at once.
+    async fn start_local(&self, factory: Arc<dyn LocalProcessorFactory>) {
         if self.0.stopped.load(std::sync::atomic::Ordering::SeqCst) {
             return; // The server is stopping.
         }
@@ -596,15 +731,45 @@ impl OcrControl {
         // unmounted: the `.processing` spool, beside the library.
         #[allow(clippy::disallowed_methods)]
         let _ = std::fs::create_dir_all(&results);
-        let channels = match factory.start(&results) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::error!("could not start this server's OCR: {e}");
+        let cancel = CancellationToken::new();
+        *self.0.local_start_cancel.lock() = Some(cancel.clone());
+        let started = tokio::select! {
+            started = factory.start(&results, cancel.clone()) => Some(started),
+            _ = cancel.cancelled() => None,
+        };
+        // Starts take `local_restart`, so the slot holds this one's token (or nothing,
+        // when it was called off).
+        self.0.local_start_cancel.lock().take();
+        let stopping = || self.0.stopped.load(std::sync::atomic::Ordering::SeqCst);
+        let channels = match started {
+            None => {
+                tracing::info!("This server's OCR was still starting: called off");
                 return;
             }
+            Some(Err(e)) if cancel.is_cancelled() || stopping() => {
+                tracing::info!("This server's OCR was still starting: called off ({e})");
+                return;
+            }
+            Some(Err(e)) => {
+                self.retry_local_later(&e);
+                return;
+            }
+            Some(Ok(c)) => c,
         };
         if let Some(f) = channels.finished {
+            // Whoever stops or restarts it next waits for this end.
             *self.0.local_finished.lock() = Some(f);
+        }
+        let moved = self.0.local_gen.load(std::sync::atomic::Ordering::SeqCst) != generation;
+        if cancel.is_cancelled() || moved || stopping() {
+            // Turned off, restarted or the server stopping while it started: no `LocalUp`;
+            // its op sender dropped here is the processor leaving.
+            tracing::info!("This server's OCR came up after it was called off: stopped again");
+            return;
+        }
+        *self.0.local_failures.lock() = 0;
+        if let Some(retry) = self.0.local_retry.lock().take() {
+            retry.cancel();
         }
         let (ops_tx, mut ops_rx) = mpsc::unbounded_channel::<Op>();
         let bounded = channels.ops;
@@ -625,9 +790,11 @@ impl OcrControl {
         let tx = self.0.tx.clone();
         let mut events = channels.events;
         let me = self.clone();
+        let pace = self.clone();
         let current =
             move || me.0.local_gen.load(std::sync::atomic::Ordering::SeqCst) == generation;
         tokio::spawn(async move {
+            let mut queued: u32 = 0;
             while let Some(event) = events.recv().await {
                 // A restarted processor's last events are not its successor's.
                 if !current() {
@@ -641,6 +808,14 @@ impl OcrControl {
                     .is_err()
                 {
                     return;
+                }
+                queued += 1;
+                if queued >= api::MAILBOX_WINDOW {
+                    // The mailbox is unbounded: once this no-op is answered, everything
+                    // sent before it has been handled, so the bounded event channel (and
+                    // the processor behind it) waits instead of the server's memory.
+                    queued = 0;
+                    let _ = pace.ask(|_| ()).await;
                 }
             }
             // Judged when the scheduler takes it: a successor whose `LocalUp` came first
@@ -662,6 +837,11 @@ impl OcrControl {
         self.0
             .stopped
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        // A start under way is called off, a retry waiting dropped: neither is waited out.
+        self.cancel_local_start();
+        if let Some(retry) = self.0.local_retry.lock().take() {
+            retry.cancel();
+        }
         // A paced direct-upgrade job ends after its current volume.
         self.0.upgrade.halt();
         self.send(Msg::Stop);
@@ -814,6 +994,8 @@ impl OcrControl {
     pub fn apply_config(&self, config: &Config) -> Value {
         let settings = settings_from_config(config, self.has_local());
         self.0.upgrade.configure(&settings.upgrade, &settings.rows);
+        // The next failed start of this server's OCR waits the first step again.
+        *self.0.local_failures.lock() = 0;
         let wanted_local = settings.local_processing;
         let (local_was_running, local_running, returned) = if self.0.pending.lock().is_some() {
             // Not started yet: the new settings simply become the starting ones.
@@ -842,7 +1024,9 @@ impl OcrControl {
         if !wanted_local
             && self.has_local()
             && self.0.pending.lock().is_none()
-            && (local_was_running || self.0.local_finished.lock().is_some())
+            && (local_was_running
+                || self.0.local_finished.lock().is_some()
+                || self.0.local_start_cancel.lock().is_some())
         {
             // Its processor winds down (its models freed) and its scratch goes.
             self.stop_local_soon("local processing was turned off");
@@ -1024,5 +1208,24 @@ mod tests {
         config.storage.library.backend = LibraryBackend::GDrive;
         config.ocr.queue_order = Some(QueueOrder::Volume);
         assert!(settings_from_config(&config, true).by_volume);
+    }
+
+    /// A failed start of this server's OCR is tried again after 30 s, 2 min, 10 min,
+    /// then every 30 min.
+    #[test]
+    fn failed_local_starts_wait_longer_each_time_up_to_half_an_hour() {
+        let waits: Vec<String> = (1..=6)
+            .map(|n| wait_text(local_retry_delay(&LOCAL_RETRY_STEPS, n)))
+            .collect();
+        assert_eq!(
+            waits,
+            ["30 s", "2 min", "10 min", "30 min", "30 min", "30 min"]
+        );
+        assert_eq!(
+            local_retry_delay(&LOCAL_RETRY_STEPS, u32::MAX),
+            Duration::from_secs(1800)
+        );
+        assert_eq!(wait_text(Duration::from_millis(200)), "200 ms");
+        assert_eq!(wait_text(Duration::from_secs(90)), "90 s");
     }
 }

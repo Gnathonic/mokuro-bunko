@@ -1249,24 +1249,27 @@ impl bunko_server::ocr::LocalProcessorFactory for FakeLocal {
     fn start(
         &self,
         results_dir: &std::path::Path,
-    ) -> Result<bunko_server::ocr::LocalChannels, String> {
-        use bunko_processor::PagePipeline;
-        let info = self.0.describe();
-        let mut link = bunko_processor::LocalProcessor::spawn(
-            Arc::new(self.0.clone()),
-            bunko_processor::LocalConfig {
-                results_dir: results_dir.to_path_buf(),
-            },
-        );
-        let finished = link.take_finished();
-        let ops = link.ops;
-        let events = bunko_processor::local::unbounded_events(link.events);
-        Ok(bunko_server::ocr::LocalChannels {
-            ops,
-            events,
-            catalog: info.catalog,
-            host: info.host,
-            finished,
+        _cancel: CancellationToken,
+    ) -> bunko_server::ocr::LocalStart {
+        let fake = self.0.clone();
+        let results_dir = results_dir.to_path_buf();
+        Box::pin(async move {
+            use bunko_processor::PagePipeline;
+            let info = fake.describe();
+            let mut link = bunko_processor::LocalProcessor::spawn(
+                Arc::new(fake),
+                bunko_processor::LocalConfig { results_dir },
+            );
+            let finished = link.take_finished();
+            let ops = link.ops;
+            let events = link.events;
+            Ok(bunko_server::ocr::LocalChannels {
+                ops,
+                events,
+                catalog: info.catalog,
+                host: info.host,
+                finished,
+            })
         })
     }
 }
@@ -1410,10 +1413,11 @@ impl bunko_server::ocr::LocalProcessorFactory for InstallingLocal {
     fn start(
         &self,
         results_dir: &std::path::Path,
-    ) -> Result<bunko_server::ocr::LocalChannels, String> {
+        cancel: CancellationToken,
+    ) -> bunko_server::ocr::LocalStart {
         self.starts
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.inner.lock().start(results_dir)
+        self.inner.lock().start(results_dir, cancel)
     }
     fn installer(&self) -> Option<Arc<dyn bunko_server::ocr::BackgroundInstall>> {
         Some(self.install.clone())
@@ -2522,21 +2526,25 @@ impl bunko_server::ocr::LocalProcessorFactory for CountedLocal {
     fn start(
         &self,
         results_dir: &std::path::Path,
-    ) -> Result<bunko_server::ocr::LocalChannels, String> {
+        cancel: CancellationToken,
+    ) -> bunko_server::ocr::LocalStart {
         self.starts
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let mut channels = FakeLocal(self.fake.clone()).start(results_dir)?;
+        let start = FakeLocal(self.fake.clone()).start(results_dir, cancel);
         let ended = self.ended.clone();
         let delay = self.end_delay_ms.clone();
-        channels.finished = channels.finished.map(|f| {
-            tokio::spawn(async move {
-                let _ = f.await;
-                let ms = delay.load(std::sync::atomic::Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(ms)).await;
-                ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-        });
-        Ok(channels)
+        Box::pin(async move {
+            let mut channels = start.await?;
+            channels.finished = channels.finished.map(|f| {
+                tokio::spawn(async move {
+                    let _ = f.await;
+                    let ms = delay.load(std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                })
+            });
+            Ok(channels)
+        })
     }
     fn installer(&self) -> Option<Arc<dyn bunko_server::ocr::BackgroundInstall>> {
         Some(self.install.clone())
@@ -2896,4 +2904,235 @@ async fn turning_off_to_remove_the_backend_waits_until_this_servers_ocr_stopped(
     assert_eq!(run.local_state().await, (false, false, false, false));
     run.stop.cancel();
     run.ocr.stop().await;
+}
+
+// --- a start of this server's OCR that is slow, or fails -------------------------------------
+
+/// An OCR control whose local processor comes from `factory`, local processing on.
+fn local_ocr(
+    dir: &std::path::Path,
+    factory: Arc<dyn bunko_server::ocr::LocalProcessorFactory>,
+) -> (Core, OcrControl) {
+    let mut config = Config::default();
+    config.storage.base_path = dir.join("storage");
+    config.ocr.autobench = false;
+    config.ocr.local_processing = true;
+    config.ocr.concurrency = 1;
+    let layout = config.storage.layout();
+    layout.ensure_directories().unwrap();
+    let db = Arc::new(
+        Database::open_with(
+            layout.database(),
+            &DbOptions {
+                bcrypt_cost: 4,
+                ..DbOptions::default()
+            },
+        )
+        .unwrap(),
+    );
+    let backend = Arc::new(DbAuthBackend::new(db.clone(), layout.clone()));
+    let core = Core::new(Arc::new(RwLock::new(config)), None, backend);
+    let ocr = OcrControl::new(OcrDeps {
+        core: core.clone(),
+        db: Some(db),
+        facts: Arc::new(FileFacts),
+        locks: Arc::new(DavLocks(bunko_dav::PathWriteLocks::new())),
+        local: Some(factory),
+        clock: None,
+    });
+    (core, ocr)
+}
+
+/// `ocr.local_processing` saved and applied, as the settings pages do.
+async fn apply_local(core: &Core, ocr: &OcrControl, on: bool) -> Value {
+    core.config.write().ocr.local_processing = on;
+    let config = core.config.read().clone();
+    let ocr = ocr.clone();
+    tokio::task::spawn_blocking(move || ocr.apply_config(&config))
+        .await
+        .unwrap()
+}
+
+/// A start of this server's OCR that takes 30 s (a backend pack loading, a driver that
+/// hangs) and heeds nothing meanwhile. It counts the starts whose token was cancelled.
+struct SlowLocal {
+    inner: FakeLocal,
+    starts: std::sync::atomic::AtomicUsize,
+    cancelled: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl bunko_server::ocr::LocalProcessorFactory for SlowLocal {
+    fn start(
+        &self,
+        results_dir: &std::path::Path,
+        cancel: CancellationToken,
+    ) -> bunko_server::ocr::LocalStart {
+        self.starts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let cancelled = self.cancelled.clone();
+        let token = cancel.clone();
+        tokio::spawn(async move {
+            token.cancelled().await;
+            cancelled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let start = self.inner.start(results_dir, cancel);
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            start.await
+        })
+    }
+}
+
+/// Turning this server's OCR off while it is still starting calls the start off at
+/// once: the stop does not wait the 30 s start out, the start is told to stop, and this
+/// server never comes up as a machine. The server stopping during a start does not wait
+/// it out either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turning_this_servers_ocr_off_while_it_starts_calls_the_start_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = Arc::new(SlowLocal {
+        inner: FakeLocal(bunko_processor::FakePipeline::new(
+            bunko_processor::FakeConfig {
+                engines: vec!["hayai-nova".into()],
+                ..Default::default()
+            },
+        )),
+        starts: std::sync::atomic::AtomicUsize::new(0),
+        cancelled: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let (core, ocr) = local_ocr(dir.path(), factory.clone());
+    let stop = CancellationToken::new();
+    ocr.start(stop.clone());
+    let starts = || factory.starts.load(std::sync::atomic::Ordering::SeqCst);
+    let cancelled = || factory.cancelled.load(std::sync::atomic::Ordering::SeqCst);
+    eventually("its start is under way", 10, || {
+        let n = starts();
+        async move { n == 1 }
+    })
+    .await;
+
+    apply_local(&core, &ocr, false).await;
+    let began = std::time::Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        ocr.stop_local("local processing was turned off"),
+    )
+    .await
+    .expect("stop_local waited for the start");
+    assert!(began.elapsed() < Duration::from_secs(1));
+    eventually("the start is told to stop", 1, || {
+        let n = cancelled();
+        async move { n == 1 }
+    })
+    .await;
+    let (was_up, machine) = ocr
+        .ask(|s| (s.local_was_up, s.machines.contains_key("local")))
+        .await
+        .unwrap();
+    assert_eq!((was_up, machine), (false, false), "no LocalUp");
+
+    // On again; the server stops while it starts.
+    apply_local(&core, &ocr, true).await;
+    eventually("its second start is under way", 10, || {
+        let n = starts();
+        async move { n == 2 }
+    })
+    .await;
+    stop.cancel();
+    let began = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(2), ocr.stop())
+        .await
+        .expect("the server's stop waited for the start");
+    assert!(began.elapsed() < Duration::from_secs(2));
+    eventually("the second start is told to stop", 1, || {
+        let n = cancelled();
+        async move { n == 2 }
+    })
+    .await;
+    assert_eq!(starts(), 2);
+}
+
+/// A start of this server's OCR that fails the first `fails` times (a backend pack
+/// that does not load), then works. It notes when each start began.
+struct FlakyLocal {
+    inner: FakeLocal,
+    fails: parking_lot::Mutex<usize>,
+    began: parking_lot::Mutex<Vec<std::time::Instant>>,
+}
+
+impl bunko_server::ocr::LocalProcessorFactory for FlakyLocal {
+    fn start(
+        &self,
+        results_dir: &std::path::Path,
+        cancel: CancellationToken,
+    ) -> bunko_server::ocr::LocalStart {
+        self.began.lock().push(std::time::Instant::now());
+        let failing = {
+            let mut left = self.fails.lock();
+            let failing = *left > 0;
+            *left = left.saturating_sub(1);
+            failing
+        };
+        if failing {
+            return Box::pin(async { Err("the OCR backend did not load".to_string()) });
+        }
+        self.inner.start(results_dir, cancel)
+    }
+}
+
+/// A start of this server's OCR that fails is tried again by itself while local
+/// processing is on, each wait longer than the last (the steps shortened here): after
+/// two failures the third start brings it up, and no further start follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_of_this_servers_ocr_that_fails_is_tried_again_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = Arc::new(FlakyLocal {
+        inner: FakeLocal(bunko_processor::FakePipeline::new(
+            bunko_processor::FakeConfig {
+                engines: vec!["hayai-nova".into()],
+                page_delay: Duration::from_millis(5),
+                ..Default::default()
+            },
+        )),
+        fails: parking_lot::Mutex::new(2),
+        began: parking_lot::Mutex::new(Vec::new()),
+    });
+    let (core, ocr) = local_ocr(dir.path(), factory.clone());
+    ocr.set_local_retry_steps(&[
+        Duration::from_millis(200),
+        Duration::from_secs(1),
+        Duration::from_secs(60),
+    ]);
+    let stop = CancellationToken::new();
+    ocr.start(stop.clone());
+    eventually("this server's OCR is up", 10, || {
+        let ocr = ocr.clone();
+        async move { ocr.ask(|s| s.machines.contains_key("local")).await == Some(true) }
+    })
+    .await;
+    let began = factory.began.lock().clone();
+    assert_eq!(began.len(), 3, "two failures, then the start that worked");
+    let first = began[1] - began[0];
+    let second = began[2] - began[1];
+    assert!(
+        first >= Duration::from_millis(200) && first < Duration::from_secs(1),
+        "first wait {first:?}"
+    );
+    assert!(
+        second >= Duration::from_secs(1) && second < Duration::from_secs(10),
+        "second wait {second:?}"
+    );
+    // Up, it reads what arrives; nothing starts it again.
+    let lib = core.layout.library();
+    ocr_common::write_cbz(&lib.join("A/V1.cbz"), 2);
+    ocr.archive_arrived(&lib.join("A/V1.cbz"));
+    eventually("A/V1 read by this server", 20, || {
+        let done = lib.join("A/V1.mokuro").is_file();
+        async move { done }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(factory.began.lock().len(), 3);
+    stop.cancel();
+    ocr.stop().await;
 }
