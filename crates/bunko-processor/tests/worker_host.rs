@@ -242,6 +242,11 @@ fn is_fatal(e: &Event, sid: &str, says: &str) -> bool {
     matches!(e, Event::Fatal { sid: s, error } if s == sid && error.contains(says))
 }
 
+/// A start failure: the runner was never started (the scheduler blames no volume).
+fn is_spawn_failed(e: &Event, sid: &str, says: &str) -> bool {
+    matches!(e, Event::SpawnFailed { sid: s, error } if s == sid && error.contains(says))
+}
+
 /// Let the idle child leave (it is told to after `IDLE_EXIT`) and exit.
 async fn idle_out(child: &mut Script) {
     child.expect(ToWorker::Leave { wait_ms: 10_000 }).await;
@@ -383,11 +388,15 @@ async fn a_start_failure_fails_what_waited_for_it() {
         event(&mut link).await,
     ];
     assert!(
-        is_fatal(&said[0], "s2", "the config could not be read"),
+        is_spawn_failed(&said[0], "s2", "the config could not be read"),
         "{said:#?}"
     );
     assert_eq!(said[1], exit("s2", Some(1)));
-    assert!(is_fatal(&said[2], "b2", "the config could not be read"));
+    assert!(is_spawn_failed(
+        &said[2],
+        "b2",
+        "the config could not be read"
+    ));
     assert_eq!(said[3], exit("b2", Some(1)));
     assert_eq!(exits.lock().last(), Some(&ExitInfo::code(1)));
 
@@ -395,14 +404,18 @@ async fn a_start_failure_fails_what_waited_for_it() {
     link.ops.send(open("s3")).await.unwrap();
     let mut child = next_child(&mut children).await;
     child.exit(3);
-    assert!(is_fatal(&event(&mut link).await, "s3", "exit status 3"));
+    assert!(is_spawn_failed(
+        &event(&mut link).await,
+        "s3",
+        "exit status 3"
+    ));
     assert_eq!(event(&mut link).await, exit("s3", Some(1)));
 
     // It says nothing for two minutes: killed.
     link.ops.send(open("s4")).await.unwrap();
     let t = Instant::now();
     let _silent = next_child(&mut children).await;
-    assert!(is_fatal(
+    assert!(is_spawn_failed(
         &event(&mut link).await,
         "s4",
         "did not start within 120 s"
@@ -417,14 +430,22 @@ async fn a_start_failure_fails_what_waited_for_it() {
     child
         .send(FromWorker::Hello(Box::new(hello("0.0.1-other"))))
         .await;
-    assert!(is_fatal(&event(&mut link).await, "s5", "0.0.1-other"));
+    assert!(is_spawn_failed(
+        &event(&mut link).await,
+        "s5",
+        "0.0.1-other"
+    ));
     assert_eq!(event(&mut link).await, exit("s5", Some(1)));
     assert!(spawner.last().unwrap().killed_by_host());
 
     // It cannot be spawned at all.
     fail_spawn.store(true, Ordering::SeqCst);
     link.ops.send(open("s6")).await.unwrap();
-    assert!(is_fatal(&event(&mut link).await, "s6", "no such file"));
+    assert!(is_spawn_failed(
+        &event(&mut link).await,
+        "s6",
+        "no such file"
+    ));
     assert_eq!(event(&mut link).await, exit("s6", Some(1)));
 
     // And the next demand tries again.
@@ -541,7 +562,7 @@ async fn more_ops_than_the_buffer_holds_fail_the_start() {
     for _ in 0..host::BUFFER_MAX {
         link.ops.send(Op::Heartbeat).await.unwrap();
     }
-    assert!(is_fatal(
+    assert!(is_spawn_failed(
         &event(&mut link).await,
         "s1",
         &format!("more than {} ops", host::BUFFER_MAX)

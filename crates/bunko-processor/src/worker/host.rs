@@ -6,7 +6,7 @@
 //!                ops closed (retire / stop) from any state ───────────────► ends
 //! Down ──open_session|bench──► Starting ──hello──► Up ──idle──► Leaving ──exit──► Down
 //!   ▲                             │ failed / ended / no hello / overflow   │ ended
-//!   └── fatal+exit for the buffered sessions and benchmarks ◄─┘   crash ◄───┘
+//!   └ spawn_failed+exit for the buffered sessions, benchmarks ◄┘  crash ◄───┘
 //! ```
 //!
 //! * **Down**: no child. An `open_session` or `bench` spawns one (at least
@@ -17,7 +17,8 @@
 //! * **Starting**: ops wait (at most [`BUFFER_MAX`]). On `hello` the child is told the
 //!   pause, then the ops that waited. A child that says `failed`, ends, or says nothing
 //!   within [`HELLO_WAIT`] is a start failure: each waiting `open_session` and `bench`
-//!   gets `fatal` + `exit{1}` (the scheduler's start backoff), and the host is Down.
+//!   gets `spawn_failed` + `exit{1}`, and the host is Down. No child saw the volumes, so
+//!   the scheduler only backs the start off: it blames no volume and counts no strike.
 //! * **Up**: ops and events pass through (the activity is fed both, as the in-process
 //!   hub feeds it). With no session and no benchmark open for [`IDLE_EXIT`] the child is
 //!   told to `leave`. A session cancelled that says no `exit` within [`CANCEL_WAIT`]
@@ -1021,7 +1022,8 @@ impl Host {
     }
 
     /// A child (or its spawn) did not start: every session and benchmark that waited for
-    /// it fails as a session whose models would not load does.
+    /// it fails as one whose runner could not be started (`spawn_failed`), which backs
+    /// the start off and blames none of the volumes it never saw.
     async fn start_failed(&mut self, child: Option<Child>, buffer: Vec<Op>, error: String) {
         if let Some(mut child) = child {
             if !child.gone() {
@@ -1045,7 +1047,7 @@ impl Host {
                 Op::Bench(b) => b.bid,
                 _ => continue,
             };
-            self.say(Event::Fatal {
+            self.say(Event::SpawnFailed {
                 sid: id.clone(),
                 error: error.clone(),
             })

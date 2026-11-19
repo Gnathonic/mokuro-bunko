@@ -52,6 +52,8 @@ struct Engine {
     held: Arc<Mutex<HashSet<String>>>,
     /// Stems waiting at their hold now.
     waiting: Arc<Mutex<HashSet<String>>>,
+    /// While set, a session's models do not load (`open` fails with this).
+    fail_open: Arc<Mutex<Option<String>>>,
 }
 
 impl Engine {
@@ -65,6 +67,7 @@ impl Engine {
             }),
             held: Arc::default(),
             waiting: Arc::default(),
+            fail_open: Arc::default(),
         }
     }
 }
@@ -75,6 +78,9 @@ impl PagePipeline for Engine {
     }
 
     fn open(&self, spec: &RowSpec) -> Result<Box<dyn VolumeRunner>, String> {
+        if let Some(error) = self.fail_open.lock().clone() {
+            return Err(error);
+        }
         Ok(Box::new(HeldRunner {
             inner: self.fake.open(spec)?,
             engine: self.clone(),
@@ -323,6 +329,7 @@ struct WorkerLocal {
     workers: Arc<Workers>,
     pause: watch::Receiver<Option<PauseState>>,
     idle_exit: Duration,
+    hello_wait: Duration,
     starts: AtomicUsize,
     /// Every worker's end, as the host reports it.
     exits: Arc<Mutex<Vec<ExitInfo>>>,
@@ -335,6 +342,7 @@ impl LocalProcessorFactory for WorkerLocal {
         let mut options = HostOptions::new(results_dir.to_path_buf());
         options.pause = Some(self.pause.clone());
         options.idle_exit = self.idle_exit;
+        options.hello_wait = self.hello_wait;
         options.respawn_gap = Duration::from_millis(100);
         let exits = self.exits.clone();
         options.on_exit = Some(Arc::new(move |e| exits.lock().push(e)));
@@ -379,11 +387,15 @@ struct Setup {
     volumes: &'static [&'static str],
     pages: usize,
     idle_exit: Duration,
+    /// How long the host waits for a worker's hello.
+    hello_wait: Duration,
     kinds: Vec<(usize, Kind)>,
     /// Stems held mid-volume from the start.
     held: &'static [&'static str],
     /// `ocr.poll_interval` (s): how soon the next scan offers again what this one tried.
     poll_interval: u32,
+    /// Sessions' models do not load (`open` fails with this) from the start.
+    fail_open: Option<&'static str>,
 }
 
 impl Default for Setup {
@@ -393,9 +405,11 @@ impl Default for Setup {
             pages: 3,
             // Longer than any test: a worker leaves only where a test says so.
             idle_exit: Duration::from_secs(600),
+            hello_wait: HostOptions::new(PathBuf::new()).hello_wait,
             kinds: Vec::new(),
             held: &[],
             poll_interval: Config::default().ocr.poll_interval,
+            fail_open: None,
         }
     }
 }
@@ -463,6 +477,7 @@ impl Env {
             .held
             .lock()
             .extend(setup.held.iter().map(|s| s.to_string()));
+        *engine.fail_open.lock() = setup.fail_open.map(str::to_string);
         let workers = Arc::new(Workers {
             engine,
             results: Mutex::new(layout.base.join(".processing")),
@@ -480,6 +495,7 @@ impl Env {
             workers: workers.clone(),
             pause: watched,
             idle_exit: setup.idle_exit,
+            hello_wait: setup.hello_wait,
             starts: AtomicUsize::new(0),
             exits: Arc::default(),
         });
@@ -810,14 +826,19 @@ async fn two_worker_crashes_in_a_row_stop_the_row_on_this_server_for_the_scan() 
 // --- a worker that does not start ------------------------------------------------------------
 
 /// The first worker comes up and leaves when idle; the next one, woken by a volume,
-/// does not start (`kind`). The session it was for ends as a runner that never became
-/// ready on this server: a start backoff for its row (its error naming why), the
-/// volume blamed and a strike, nothing left claimed; this server's OCR stays registered
-/// and no worker runs.
+/// does not start (`kind`). A worker that never said hello never saw the volume, so the
+/// failure is this server's, not the volume's: a start backoff for its row (its error
+/// naming why) and nothing else. The volume goes back to the queue with no failure
+/// record, the session is no strike, this server's OCR stays registered and no worker
+/// runs. Once the backoff is over, the next worker (which starts) reads it.
 async fn a_wake_that_does_not_start(kind: Kind, says: &str) {
     let env = Env::start(Setup {
         idle_exit: Duration::from_millis(300),
         kinds: vec![(1, kind)],
+        // A worker that never says hello is given up on soon.
+        hello_wait: Duration::from_secs(2),
+        // The backoff after one start failure: one poll interval.
+        poll_interval: 1,
         ..Default::default()
     });
     env.until_local("this server's OCR is up", 10, |l| l.machine && l.lanes == 1)
@@ -838,19 +859,26 @@ async fn a_wake_that_does_not_start(kind: Kind, says: &str) {
         "{error}"
     );
     assert!(after.claims.is_empty(), "{after:#?}");
-    // The scheduler's rule for this server's runner (0.5.2's: only a processor's runner
-    // that never became ready blames nothing): the volume it was opened for is blamed
-    // too, and the session is a strike.
-    assert_eq!(after.failures, ["A/V1.cbz"], "{after:#?}");
-    assert_eq!(after.strikes, 1, "{after:#?}");
+    assert!(after.failures.is_empty(), "no failure record: {after:#?}");
+    assert_eq!(after.strikes, 0, "no strike: {after:#?}");
     assert!(after.sessions.is_empty(), "{after:#?}");
     assert!(after.machine && after.lanes == 1, "{after:#?}");
     assert_eq!(env.running(), 0);
-    assert_eq!(env.workers.attempts.load(Ordering::SeqCst), 2);
-    // Backed off: no further wake within the wait.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(env.workers.attempts.load(Ordering::SeqCst), 2);
     assert_eq!(env.factory.starts.load(Ordering::SeqCst), 1);
+
+    // The volume was only put back: after the backoff a third worker reads it.
+    env.until_installed(&["A/V1.mokuro"]).await;
+    assert_eq!(env.workers.attempts.load(Ordering::SeqCst), 3);
+    let end = env
+        .until_local("nothing claimed", 10, |l| l.claims.is_empty())
+        .await;
+    assert!(end.failures.is_empty(), "{end:#?}");
+    assert_eq!(end.strikes, 0, "{end:#?}");
+    assert_eq!(
+        env.factory.starts.load(Ordering::SeqCst),
+        1,
+        "no LocalUp again"
+    );
     env.stop().await;
 }
 
@@ -871,6 +899,49 @@ async fn a_worker_that_says_failed_at_a_wake_backs_the_row_off() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_worker_that_exits_before_its_hello_at_a_wake_backs_the_row_off() {
     a_wake_that_does_not_start(Kind::ExitEarly(3), "exit status 3").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_that_never_says_hello_at_a_wake_backs_the_row_off() {
+    a_wake_that_does_not_start(Kind::SlowHello, "did not start within").await;
+}
+
+/// A session whose models do not load in a worker that is up (it said hello) keeps the
+/// rule of a runner that failed to open on this server: the volume it was opened for
+/// gets a failure record, the session is a strike and its row backs off. The worker
+/// itself stays up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_that_fails_to_open_in_a_running_worker_blames_its_volume() {
+    let env = Env::start(Setup {
+        volumes: &["A/V1.cbz"],
+        fail_open: Some("the models did not load on gpu:0"),
+        ..Default::default()
+    });
+    let after = env
+        .until_local("the open failure settled", 10, |l| !l.failures.is_empty())
+        .await;
+    assert_eq!(after.failures, ["A/V1.cbz"], "{after:#?}");
+    assert!(
+        after
+            .failure_text
+            .contains("the models did not load on gpu:0"),
+        "{}",
+        after.failure_text
+    );
+    assert_eq!(after.strikes, 1, "{after:#?}");
+    assert_eq!(after.backoffs.len(), 1, "{after:#?}");
+    let error = after.backoffs[0]["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("the models did not load on gpu:0"),
+        "{error}"
+    );
+    assert!(
+        after.claims.is_empty() && after.sessions.is_empty(),
+        "{after:#?}"
+    );
+    assert_eq!(env.spawner.spawned(), 1);
+    assert_eq!(env.running(), 1, "the worker stays up");
+    env.stop().await;
 }
 
 // --- no worker running ----------------------------------------------------------------------
