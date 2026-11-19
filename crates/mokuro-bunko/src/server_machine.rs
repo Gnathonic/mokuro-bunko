@@ -24,6 +24,11 @@ pub struct ServerMachine {
     hooks: Mutex<Option<MachineHooks>>,
     #[cfg(feature = "ocr")]
     installer: Option<crate::ocr_install::Installer>,
+    /// This server's OCR worker: what it loaded when it last started, whether one runs.
+    #[cfg(feature = "ocr")]
+    #[allow(dead_code)]
+    // The overview and the removal read it once they stop opening packs here.
+    worker: std::sync::Arc<crate::local_ocr::state::WorkerState>,
 }
 
 impl ServerMachine {
@@ -32,6 +37,7 @@ impl ServerMachine {
         storage: PathBuf,
         cli_backend: Option<String>,
         #[cfg(feature = "ocr")] installer: Option<crate::ocr_install::Installer>,
+        #[cfg(feature = "ocr")] worker: std::sync::Arc<crate::local_ocr::state::WorkerState>,
     ) -> ServerMachine {
         ServerMachine {
             config_path,
@@ -44,6 +50,8 @@ impl ServerMachine {
             hooks: Mutex::new(None),
             #[cfg(feature = "ocr")]
             installer,
+            #[cfg(feature = "ocr")]
+            worker,
         }
     }
 
@@ -859,7 +867,13 @@ mod full {
             crate::pack_removal::tests::pack(&root, "torch-rocm7.1-2.13.0", "rocm7.1");
             crate::pack_removal::tests::pack(&root, "vulkan-0.8.0", "vulkan");
             InstallRequest::default().write(&root).unwrap();
-            let m = ServerMachine::new(dir.path().join("config.yaml"), storage.clone(), None, None);
+            let m = ServerMachine::new(
+                dir.path().join("config.yaml"),
+                storage.clone(),
+                None,
+                None,
+                Default::default(),
+            );
             assert_eq!(target(&m, &m.config()).backends_dir(), root);
             assert_eq!(m.remove_refused(), None);
             let v = m.remove().unwrap();
@@ -892,6 +906,8 @@ mod tests {
             None,
             #[cfg(feature = "ocr")]
             None,
+            #[cfg(feature = "ocr")]
+            Default::default(),
         );
         assert!(m.start_job("rm", None).is_err());
         assert!(m.start_job("models-download", Some("../x")).is_err());

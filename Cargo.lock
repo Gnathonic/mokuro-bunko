@@ -3136,6 +3136,7 @@ dependencies = [
  "fs4",
  "futures-util",
  "libc",
+ "log",
  "mimalloc",
  "mslnk",
  "parking_lot",

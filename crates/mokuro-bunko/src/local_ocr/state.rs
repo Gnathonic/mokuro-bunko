@@ -1,0 +1,180 @@
+//! What the server knows of its OCR worker while none may be running: the report of the
+//! last one that started (what it loaded, the models it planned) and whether one runs
+//! now. The admin overview and the backend removal read it instead of opening an OCR
+//! backend in the server.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use bunko_processor::worker::ExitInfo;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::watch;
+
+/// A worker's account of itself, sent in its `hello` (`report`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkerReport {
+    /// The libtorch pack it opened (None: none, or none is installed).
+    pub torch_pack: Option<LoadedPack>,
+    /// The Vulkan pack it opened.
+    pub vulkan_pack: Option<PathBuf>,
+    /// Its Vulkan runtimes per GPU (`EnginePipeline::vulkan_report`).
+    pub vulkan: Value,
+    /// The models the enabled generations need on it, as the admin overview shows them
+    /// (`cmd::models::plan` with the backend open).
+    pub models: Value,
+    /// It runs ONNX Runtime with a GPU execution provider.
+    pub gpu_providers: bool,
+    /// From its start to its `hello`.
+    pub load_seconds: f64,
+}
+
+/// A libtorch pack a worker loaded.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LoadedPack {
+    pub dir: PathBuf,
+    pub variant: String,
+    /// The release the pack belongs to.
+    pub bunko_version: String,
+}
+
+/// Shared by the factory, its spawner and the admin overview.
+#[derive(Debug)]
+pub struct WorkerState {
+    report: Mutex<Option<(WorkerReport, Instant)>>,
+    running: watch::Sender<Option<u32>>,
+    last_exit: Mutex<Option<ExitInfo>>,
+}
+
+impl Default for WorkerState {
+    fn default() -> Self {
+        WorkerState {
+            report: Mutex::new(None),
+            running: watch::channel(None).0,
+            last_exit: Mutex::new(None),
+        }
+    }
+}
+
+// What the admin overview, the backend removal and the updater read of the worker.
+#[allow(dead_code)]
+impl WorkerState {
+    pub fn new() -> WorkerState {
+        WorkerState::default()
+    }
+
+    /// The last report and how old it is (None: no worker said hello yet).
+    pub fn report(&self) -> Option<(WorkerReport, Duration)> {
+        self.report
+            .lock()
+            .as_ref()
+            .map(|(r, at)| (r.clone(), at.elapsed()))
+    }
+
+    /// The pid of the worker process running now: from its spawn until the OS says it
+    /// exited (a worker still loading its backend counts).
+    pub fn running(&self) -> Option<u32> {
+        *self.running.borrow()
+    }
+
+    /// Every change of [`Self::running`].
+    pub fn watch_running(&self) -> watch::Receiver<Option<u32>> {
+        self.running.subscribe()
+    }
+
+    /// Wait (at most `wait`) until no worker runs: true when none does.
+    pub async fn wait_gone(&self, wait: Duration) -> bool {
+        let mut rx = self.watch_running();
+        tokio::time::timeout(wait, rx.wait_for(Option::is_none))
+            .await
+            .is_ok_and(|r| r.is_ok())
+    }
+
+    /// How the last worker ended (None: none ended yet).
+    pub fn last_exit(&self) -> Option<ExitInfo> {
+        *self.last_exit.lock()
+    }
+
+    /// A worker said hello with this report (a report that does not parse is kept as
+    /// the default, so its age still says a worker started).
+    pub(crate) fn hello(&self, report: &Value) {
+        let report = serde_json::from_value(report.clone()).unwrap_or_default();
+        *self.report.lock() = Some((report, Instant::now()));
+    }
+
+    /// The host saw a worker end.
+    pub(crate) fn ended(&self, exit: ExitInfo) {
+        *self.last_exit.lock() = Some(exit);
+    }
+
+    /// The spawner started process `pid`.
+    pub(crate) fn spawned(&self, pid: u32) {
+        self.running.send_replace(Some(pid));
+    }
+
+    /// Process `pid` exited (and was reaped).
+    pub(crate) fn exited(&self, pid: u32) {
+        self.running.send_if_modified(|now| {
+            if *now == Some(pid) {
+                *now = None;
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn running_follows_the_process() {
+        let s = WorkerState::new();
+        assert_eq!(s.running(), None);
+        s.spawned(7);
+        assert_eq!(s.running(), Some(7));
+        // An older process's end does not clear a newer one.
+        s.exited(6);
+        assert_eq!(s.running(), Some(7));
+        s.exited(7);
+        assert_eq!(s.running(), None);
+    }
+
+    #[test]
+    fn the_report_round_trips_and_a_bad_one_is_the_default() {
+        let s = WorkerState::new();
+        assert!(s.report().is_none());
+        let report = WorkerReport {
+            torch_pack: Some(LoadedPack {
+                dir: PathBuf::from("backends/cpu"),
+                variant: "cpu".into(),
+                bunko_version: "0.8.0".into(),
+            }),
+            gpu_providers: true,
+            load_seconds: 1.5,
+            ..WorkerReport::default()
+        };
+        s.hello(&serde_json::to_value(&report).unwrap());
+        assert_eq!(s.report().unwrap().0, report);
+        s.hello(&serde_json::json!("not a report"));
+        assert_eq!(s.report().unwrap().0, WorkerReport::default());
+    }
+
+    #[tokio::test]
+    async fn wait_gone_waits_for_the_exit() {
+        let s = std::sync::Arc::new(WorkerState::new());
+        assert!(s.wait_gone(Duration::from_millis(10)).await);
+        s.spawned(3);
+        assert!(!s.wait_gone(Duration::from_millis(20)).await);
+        let s2 = s.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            s2.exited(3);
+        });
+        assert!(s.wait_gone(Duration::from_secs(5)).await);
+    }
+}

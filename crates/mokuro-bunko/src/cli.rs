@@ -112,6 +112,31 @@ pub enum Command {
     #[cfg(feature = "testing")]
     #[command(name = "processor-fake", hide = true)]
     ProcessorFake(ProcessorFakeArgs),
+    /// The server's OCR worker: `serve` starts it when there is OCR to do (frames on
+    /// stdin/stdout, its log on stderr). Not for running by hand.
+    #[cfg(feature = "ocr")]
+    #[command(name = "ocr-worker", hide = true)]
+    OcrWorker(OcrWorkerArgs),
+}
+
+/// `ocr-worker` options (set by the server that starts it).
+#[cfg(feature = "ocr")]
+#[derive(Args, Debug)]
+pub struct OcrWorkerArgs {
+    /// `<storage>/.processing`: where its sidecars land
+    #[arg(long, value_name = "DIR")]
+    pub results: PathBuf,
+    /// The server's `serve --ocr` (wins over `ocr.backend`)
+    #[arg(long, value_name = "BACKEND")]
+    pub ocr: Option<String>,
+    /// The server's pid: the worker exits once it is no longer its parent
+    #[arg(long, value_name = "PID")]
+    pub parent: Option<u32>,
+    /// Testing build: serve with `bunko-processor`'s FakePipeline, configured by this
+    /// JSON (`hold_file`, `page_delay_ms`, `load_delay_ms`, `engines`, `page_text`)
+    #[cfg(feature = "testing")]
+    #[arg(long, value_name = "JSON")]
+    pub fake: Option<String>,
 }
 
 /// `processor-fake` options: the library and account, then what the fake does.

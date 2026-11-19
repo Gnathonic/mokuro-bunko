@@ -134,12 +134,17 @@ pub fn run(args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Res
                 }
                 i
             };
+            // This server's OCR worker, as the admin overview and the removal see it.
+            #[cfg(feature = "ocr")]
+            let worker = std::sync::Arc::new(crate::local_ocr::state::WorkerState::new());
             let machine = std::sync::Arc::new(crate::server_machine::ServerMachine::new(
                 config_path.clone(),
                 config.storage.base_path.clone(),
                 args.ocr.clone(),
                 #[cfg(feature = "ocr")]
                 Some(ocr_installer.clone()),
+                #[cfg(feature = "ocr")]
+                worker.clone(),
             ));
             let opts = ServeOptions {
                 verbose: args.verbose,
@@ -149,7 +154,12 @@ pub fn run(args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Res
                     &config,
                     control.clone(),
                     Some(ocr_installer.clone()),
-                    Some((config_path.clone(), args.ocr.clone())),
+                    crate::local_ocr::WorkerSetup {
+                        config_path: config_path.clone(),
+                        cli_backend: args.ocr.clone(),
+                        verbose: args.verbose,
+                        state: worker,
+                    },
                 ),
                 #[cfg(not(feature = "ocr"))]
                 local: crate::local_ocr::factory(&config, control.clone()),

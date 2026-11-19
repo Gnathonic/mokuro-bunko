@@ -21,8 +21,8 @@ clap tree and fails when:
 - a row links an `/app/` page or a settings section that does not exist, an admin panel
   tab (`/_admin#tab`) the panel does not have, or a tray item the menu does not have;
 - a row names something the CLI no longer has (checked in the full build; the
-  `processor-fake` rows only in a full build with the `testing` feature, which alone
-  has that command).
+  `processor-fake` and `ocr-worker --fake` rows only in a full build with the `testing`
+  feature, which alone has them).
 
 Hidden flags and subcommands (internal ones such as `update prefetch` and
 `install-ocr --probe`, and the 0.5 spellings) are walked like any other, so each has a
@@ -232,10 +232,16 @@ front (`--config`).
 | `processor-fake --engine` | CLI-only because `processor-fake` is |
 | `processor-fake --hold-file` | CLI-only because `processor-fake` is |
 | `processor-fake --engine-revision` | CLI-only because `processor-fake` is |
+| `processor-fake --page-text` | CLI-only because `processor-fake` is |
 | `processor-fake --page-delay-ms` | CLI-only because `processor-fake` is |
 | `processor-fake --load-delay-ms` | CLI-only because `processor-fake` is |
 | `processor-fake --max-sessions` | CLI-only because `processor-fake` is |
 | `processor-fake --verbose` | CLI-only because `processor-fake` is |
+| `ocr-worker` | CLI-only because it is internal (hidden): the server starts it to run its own OCR in a process of its own, and turning OCR on this machine off in [This server](/_admin#server) ends it |
+| `ocr-worker --results` | CLI-only because `ocr-worker` is |
+| `ocr-worker --ocr` | CLI-only because `ocr-worker` is |
+| `ocr-worker --parent` | CLI-only because `ocr-worker` is |
+| `ocr-worker --fake` | CLI-only because `ocr-worker` is (and it is only in the `testing` build) |
 
 ## The desktop app itself
 

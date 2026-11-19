@@ -1,0 +1,471 @@
+//! This server's OCR runs in a worker process of its own (`mokuro-bunko ocr-worker`),
+//! never in the server: while a volume is read the worker is a child of the server and
+//! the server itself runs no OCR thread and maps no OCR backend; the worker exits when
+//! it has had no work for a while and a new one starts for the next volume; turning OCR
+//! on this machine off ends it; it never outlives the server; and a worker that dies
+//! mid-volume costs that volume, not the server.
+//!
+//! The worker runs `bunko-processor`'s `FakePipeline` (`MOKURO_TEST_OCR_WORKER`, testing
+//! build only): no models, no GPU, and each volume waits for a hold file.
+
+#![cfg(all(feature = "testing", feature = "ocr"))]
+
+mod common;
+use common::Env;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Stdio};
+use std::time::{Duration, Instant};
+
+/// A child process killed when the test ends, pass or fail.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// A volume of `pages` small images.
+fn cbz(pages: usize) -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    {
+        let mut w = zip::ZipWriter::new(&mut out);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for i in 0..pages {
+            w.start_file(format!("{:03}.jpg", i + 1), opts).unwrap();
+            w.write_all(&[i as u8; 64]).unwrap();
+        }
+        w.finish().unwrap();
+    }
+    out.into_inner()
+}
+
+const PASSWORD: &str = "password123";
+
+/// One server with local OCR on over a made-up library, its worker faked.
+struct Server {
+    env: Env,
+    port: u16,
+    log: PathBuf,
+    hold: PathBuf,
+    series: PathBuf,
+    child: Running,
+}
+
+impl Server {
+    /// `volumes`: put in the library before the server starts. `idle_ms`: the worker's
+    /// idle exit (None: the built-in minute).
+    fn start(volumes: &[&str], idle_ms: Option<u64>) -> Server {
+        let env = Env::new();
+        let port = free_port();
+        env.write_config(&format!(
+            "server:\n  host: \"127.0.0.1\"\n  port: {port}\n\
+             update:\n  check: false\n\
+             ocr:\n  local_processing: true\n  backend: cpu\n  autobench: false\n  poll_interval: 1\n\
+             registration:\n  mode: disabled\n"
+        ));
+        env.cmd()
+            .args(["admin", "add-user", "admin", "--role", "admin"])
+            .args(["--password", PASSWORD])
+            .assert()
+            .success();
+        let series = env.storage().join("library").join("Series A");
+        std::fs::create_dir_all(&series).unwrap();
+        for v in volumes {
+            std::fs::write(series.join(format!("{v}.cbz")), cbz(2)).unwrap();
+        }
+        let hold = env.root().join("release-the-volumes");
+        let fake = serde_json::json!({"hold_file": hold, "page_delay_ms": 5});
+        let log = env.root().join("serve.log");
+        let out = std::fs::File::create(&log).unwrap();
+        let mut cmd = env.std_cmd();
+        cmd.arg("serve")
+            .env("MOKURO_OCR_AUTO_INSTALL", "false")
+            .env("MOKURO_MODELS_DOWNLOAD", "0")
+            .env("MOKURO_TEST_OCR_WORKER", fake.to_string())
+            .stdout(out.try_clone().unwrap())
+            .stderr(out)
+            .stdin(Stdio::null());
+        if let Some(ms) = idle_ms {
+            cmd.env("MOKURO_TEST_OCR_WORKER_IDLE_MS", ms.to_string());
+        }
+        let child = Running(cmd.spawn().unwrap());
+        Server {
+            env,
+            port,
+            log,
+            hold,
+            series,
+            child,
+        }
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.0.id()
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    /// Wait (up to `secs`) for `f` to answer, failing with the server's log.
+    fn wait<T>(&mut self, secs: u64, what: &str, mut f: impl FnMut(&Server) -> Option<T>) -> T {
+        let end = Instant::now() + Duration::from_secs(secs);
+        loop {
+            if let Some(v) = f(self) {
+                return v;
+            }
+            let exited = self.child.0.try_wait().unwrap();
+            assert!(
+                exited.is_none() && Instant::now() < end,
+                "timed out waiting for {what} (server: {exited:?})\n--- server log\n{}",
+                self.log()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// The pids of the workers started so far, in order (from the server's log).
+    fn workers(&self) -> Vec<u32> {
+        let marker = "This server's OCR worker started (pid ";
+        self.log()
+            .match_indices(marker)
+            .filter_map(|(i, _)| {
+                let rest = &self.log()[i + marker.len()..];
+                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                digits.parse().ok()
+            })
+            .collect()
+    }
+
+    /// Wait for a worker that is not one of `seen` to start: its pid.
+    fn new_worker(&mut self, secs: u64, seen: &[u32]) -> u32 {
+        self.wait(secs, "a new OCR worker", |s| {
+            s.workers().into_iter().find(|p| !seen.contains(p))
+        })
+    }
+
+    /// Add a volume while the server runs (written aside, then renamed in).
+    fn add_volume(&self, name: &str) {
+        let part = self.env.root().join(format!("{name}.part"));
+        std::fs::write(&part, cbz(2)).unwrap();
+        std::fs::rename(&part, self.series.join(format!("{name}.cbz"))).unwrap();
+    }
+
+    fn sidecar(&self, name: &str) -> PathBuf {
+        self.series.join(format!("{name}.mokuro"))
+    }
+
+    fn release(&self) {
+        std::fs::write(&self.hold, b"go").unwrap();
+    }
+
+    fn http(&self, method: &str, path: &str, body: Option<&str>) -> Option<(u16, String)> {
+        http(self.port, method, path, body)
+    }
+}
+
+/// A plain HTTP/1.1 request as the admin: (status, body).
+fn http(port: u16, method: &str, path: &str, body: Option<&str>) -> Option<(u16, String)> {
+    let mut conn = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    conn.set_read_timeout(Some(Duration::from_secs(30))).ok()?;
+    let body = body.unwrap_or("");
+    let auth = base64(format!("admin:{PASSWORD}").as_bytes());
+    let kind = if body.is_empty() {
+        String::new()
+    } else {
+        "Content-Type: application/json\r\n".to_string()
+    };
+    write!(
+        conn,
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Basic {auth}\r\n{kind}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .ok()?;
+    let mut text = String::new();
+    conn.read_to_string(&mut text).ok()?;
+    let status = text.split(' ').nth(1)?.parse().ok()?;
+    let body = text.split_once("\r\n\r\n").map(|(_, b)| b.to_string())?;
+    Some((status, body))
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ABC[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+// --- processes -----------------------------------------------------------------------------
+
+/// The process is running (not gone, not a zombie).
+fn alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat_field(&stat, 0).is_some_and(|state| state != "Z" && state != "X"),
+            Err(_) => false,
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        // SAFETY: signal 0 only checks that the process exists.
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: a handle opened here, closed here; the exit code is written into a
+        // local.
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            let mut code = 0u32;
+            let ok = GetExitCodeProcess(h, &mut code);
+            CloseHandle(h);
+            ok != 0 && code == STILL_ACTIVE as u32
+        }
+    }
+}
+
+/// Kill a process outright (SIGKILL, TerminateProcess).
+fn kill(pid: u32) {
+    #[cfg(unix)]
+    {
+        // SAFETY: sends a signal; no memory is involved.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+        };
+        // SAFETY: a handle opened here, closed here.
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if !h.is_null() {
+                TerminateProcess(h, 1);
+                CloseHandle(h);
+            }
+        }
+    }
+}
+
+/// The `n`-th field of `/proc/<pid>/stat` after `(comm)` (0: the state).
+#[cfg(target_os = "linux")]
+fn stat_field(stat: &str, n: usize) -> Option<String> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(n).map(str::to_string)
+}
+
+#[cfg(target_os = "linux")]
+fn parent_of(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat_field(&stat, 1)?.parse().ok()
+}
+
+/// The server's OCR threads: the session runners, their volumes and stats, a
+/// benchmark's (the scheduler's own `ocr-scheduler` and `ocr-helper` are no OCR).
+#[cfg(target_os = "linux")]
+fn ocr_threads(pid: u32) -> Vec<String> {
+    let mut out = Vec::new();
+    for task in std::fs::read_dir(format!("/proc/{pid}/task"))
+        .unwrap()
+        .flatten()
+    {
+        let comm = std::fs::read_to_string(task.path().join("comm")).unwrap_or_default();
+        let comm = comm.trim();
+        if comm.starts_with("ocr-") && comm != "ocr-scheduler" && comm != "ocr-helper" {
+            out.push(comm.to_string());
+        }
+    }
+    out
+}
+
+/// What the server maps of an OCR backend (the libtorch pack, the Vulkan pack).
+#[cfg(target_os = "linux")]
+fn backend_maps(pid: u32) -> Vec<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/maps"))
+        .unwrap()
+        .lines()
+        .filter(|l| l.contains("libbunko_torch") || l.contains("libtorch") || l.contains("vulkan-"))
+        .map(str::to_string)
+        .collect()
+}
+
+fn wait_gone(pid: u32, within: Duration) -> bool {
+    let end = Instant::now() + within;
+    while Instant::now() < end {
+        if !alive(pid) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    !alive(pid)
+}
+
+/// A session of the worker opened (its log line, passed on into the server's log).
+fn session_opened(s: &Server) -> Option<()> {
+    s.log()
+        .lines()
+        .any(|l| l.contains("bunko_processor::session") && l.contains(": opening "))
+        .then_some(())
+}
+
+// --- the tests -----------------------------------------------------------------------------
+
+#[test]
+fn a_held_volume_runs_in_a_worker_child_not_in_the_server() {
+    let mut s = Server::start(&["Vol 1"], None);
+    let worker = s.new_worker(60, &[]);
+    s.wait(60, "the worker's session", session_opened);
+    // Held mid-volume.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!s.sidecar("Vol 1").exists(), "{}", s.log());
+    assert!(alive(worker), "the worker {worker} runs\n{}", s.log());
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(parent_of(worker), Some(s.pid()), "a child of the server");
+        let threads = ocr_threads(s.pid());
+        assert!(threads.is_empty(), "OCR threads in the server: {threads:?}");
+        let maps = backend_maps(s.pid());
+        assert!(maps.is_empty(), "the server maps an OCR backend: {maps:?}");
+    }
+    // The worker's own lines reach the server's log.
+    assert!(
+        s.log().contains("mokuro_bunko::cmd::ocr_worker"),
+        "{}",
+        s.log()
+    );
+    s.release();
+    let sidecar = s.sidecar("Vol 1");
+    s.wait(60, "the sidecar", |_| sidecar.exists().then_some(()));
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+    assert_eq!(v["volume"], "Vol 1");
+    assert_eq!(v["pages"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn an_idle_worker_exits_and_the_next_volume_starts_another() {
+    let mut s = Server::start(&[], Some(500));
+    // The first worker starts with the server (what this machine can run), then has
+    // nothing to do.
+    let first = s.new_worker(60, &[]);
+    assert!(
+        wait_gone(first, Duration::from_secs(5)),
+        "the idle worker {first} exits\n{}",
+        s.log()
+    );
+    s.wait(10, "the idle exit's line", |s| {
+        s.log()
+            .contains("This server's OCR worker stopped: idle")
+            .then_some(())
+    });
+    s.release();
+    s.add_volume("Vol 2");
+    let second = s.new_worker(60, &[first]);
+    assert_ne!(first, second);
+    let sidecar = s.sidecar("Vol 2");
+    s.wait(60, "the sidecar", |_| sidecar.exists().then_some(()));
+}
+
+#[test]
+fn turning_ocr_on_this_machine_off_ends_the_worker() {
+    let mut s = Server::start(&[], None);
+    let worker = s.new_worker(60, &[]);
+    s.wait(60, "the server to answer", |s| {
+        s.http("GET", "/api/health", None)
+            .filter(|(c, _)| *c == 200)
+    });
+    let (code, body) = s
+        .http(
+            "PUT",
+            "/_admin/api/machine/ocr",
+            Some(r#"{"local_processing": false}"#),
+        )
+        .expect("an answer");
+    assert_eq!(code, 200, "{body}");
+    assert!(
+        wait_gone(worker, Duration::from_secs(15)),
+        "the worker {worker} ends\n{}",
+        s.log()
+    );
+    // And no new one starts.
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(s.workers(), vec![worker], "{}", s.log());
+}
+
+#[test]
+fn the_worker_never_outlives_the_server() {
+    let mut s = Server::start(&["Vol 1"], None);
+    let worker = s.new_worker(60, &[]);
+    s.wait(60, "the worker's session", session_opened);
+    // SIGKILL (TerminateProcess on Windows): nothing of the server runs to stop it.
+    s.child.0.kill().unwrap();
+    s.child.0.wait().unwrap();
+    assert!(
+        wait_gone(worker, Duration::from_secs(5)),
+        "the worker {worker} outlived its server\n{}",
+        s.log()
+    );
+}
+
+#[test]
+fn a_worker_killed_mid_volume_is_a_crash_and_the_server_goes_on() {
+    let mut s = Server::start(&["Vol 1"], None);
+    let worker = s.new_worker(60, &[]);
+    s.wait(60, "the worker's session", session_opened);
+    std::thread::sleep(Duration::from_millis(500));
+    kill(worker);
+    s.wait(15, "the crash line", |s| {
+        s.log()
+            .contains("This server's OCR worker stopped unexpectedly")
+            .then_some(())
+    });
+    assert!(alive(s.pid()), "the server runs on\n{}", s.log());
+    let (code, _) = s.http("GET", "/api/health", None).expect("an answer");
+    assert_eq!(code, 200);
+    // The next volume gets a new worker and completes.
+    s.release();
+    s.add_volume("Vol 2");
+    let next = s.new_worker(60, &[worker]);
+    assert_ne!(next, worker);
+    let sidecar = s.sidecar("Vol 2");
+    s.wait(90, "the next volume's sidecar", |_| {
+        sidecar.exists().then_some(())
+    });
+}

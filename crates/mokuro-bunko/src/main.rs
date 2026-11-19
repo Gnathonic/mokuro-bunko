@@ -142,6 +142,8 @@ fn run(cli: Cli) -> out::CmdResult {
         Command::Tray(args) => cmd::tray::run(&ctx, args),
         #[cfg(feature = "testing")]
         Command::ProcessorFake(args) => cmd::processor_fake::run(&ctx, args),
+        #[cfg(feature = "ocr")]
+        Command::OcrWorker(args) => cmd::ocr_worker::run(&ctx, args),
     }
 }
 
