@@ -8,12 +8,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use bunko_control::{Control, ControlConfig, PauseMode, Role, State};
+use bunko_control::{Control, ControlConfig, PauseMode, PauseState, Role, State};
 use bunko_processor::{
-    BenchConfig, FakeConfig, FakePipeline, LocalConfig, LocalLink, LocalProcessor,
+    BenchConfig, FakeConfig, FakePipeline, HubControl, LocalConfig, LocalLink, LocalProcessor,
 };
 use bunko_proto::{Availability, Event, Op, VolumeOp};
 use common::*;
+use tokio::sync::watch;
 
 fn control(storage: &Path) -> Control {
     let c = Control::new(ControlConfig::new(
@@ -238,4 +239,73 @@ async fn a_pause_survives_a_restart_and_is_announced_first() {
         Event::Exit { .. }
     ));
     link.shutdown().await;
+}
+
+/// A hub needs no control API: a bare pause watch (what the OCR worker process gets
+/// from its server) pauses and resumes it the same way, and nothing is written to
+/// storage (the server keeps `.pause.json` and `.stats.json`, not its worker).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_pause_watch_pauses_and_resumes_without_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = write_volume(dir.path(), "Vol 1.cbz", 6);
+    let b = write_volume(dir.path(), "Vol 2.cbz", 6);
+    let hold = Arc::new(AtomicBool::new(true));
+    let (pause, watched) = watch::channel::<Option<PauseState>>(None);
+    let mut link = LocalProcessor::spawn_with_control(
+        Arc::new(FakePipeline::new(slow(&hold))),
+        LocalConfig {
+            results_dir: dir.path().join("results"),
+        },
+        BenchConfig::default(),
+        HubControl {
+            pause: Some(watched),
+            activity: None,
+        },
+    );
+    link.ops.send(open("s1")).await.unwrap();
+    link.ops.send(volume_op("s1", "v1", &a)).await.unwrap();
+    link.ops.send(volume_op("s1", "v2", &b)).await.unwrap();
+    wait_for(&mut link, "volume_started:v1", 10).await;
+    pause.send_replace(Some(PauseState {
+        mode: PauseMode::AfterVolume,
+        until: None,
+        reason: "user".into(),
+        since: chrono::Utc::now(),
+    }));
+    assert_eq!(
+        next_said(&mut link).await,
+        Event::Availability(Availability {
+            paused: true,
+            until: None,
+            reason: Some("user".into()),
+            install: None,
+        })
+    );
+    assert_eq!(
+        next_said(&mut link).await,
+        Event::Released {
+            claims: vec!["v2".into()]
+        }
+    );
+    hold.store(false, Ordering::SeqCst);
+    let rest = wait_for(&mut link, "volume_done:v1", 10).await;
+    assert!(
+        !names(&rest).iter().any(|n| n.ends_with(":v2")),
+        "{rest:#?}"
+    );
+    pause.send_replace(None);
+    assert_eq!(
+        next_said(&mut link).await,
+        Event::Availability(Availability::default())
+    );
+    link.ops
+        .send(Op::CloseSession { sid: "s1".into() })
+        .await
+        .unwrap();
+    until_exit(&mut link.events, "s1", 10).await;
+    link.shutdown().await;
+    for file in [".pause.json", ".stats.json"] {
+        assert!(!dir.path().join(file).exists(), "{file}");
+        assert!(!dir.path().join("results").join(file).exists(), "{file}");
+    }
 }

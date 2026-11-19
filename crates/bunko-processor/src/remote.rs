@@ -589,7 +589,7 @@ async fn run_connection(
         tx,
         leaving.clone(),
         options.bench.clone(),
-        options.control.clone(),
+        crate::session::HubControl::from_control(options.control.as_ref()),
         options.install.clone(),
     );
     let mut last_heard = Instant::now();

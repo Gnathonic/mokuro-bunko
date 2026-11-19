@@ -1260,7 +1260,7 @@ impl bunko_server::ocr::LocalProcessorFactory for FakeLocal {
         );
         let finished = link.take_finished();
         let ops = link.ops;
-        let events = link.events;
+        let events = bunko_processor::local::unbounded_events(link.events);
         Ok(bunko_server::ocr::LocalChannels {
             ops,
             events,

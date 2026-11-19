@@ -129,7 +129,8 @@ mod full {
             let finished = link.take_finished();
             Ok(LocalChannels {
                 ops: link.ops,
-                events: link.events,
+                // The server still takes an unbounded stream.
+                events: bunko_processor::local::unbounded_events(link.events),
                 catalog: machine.catalog,
                 host: machine.host,
                 finished,
