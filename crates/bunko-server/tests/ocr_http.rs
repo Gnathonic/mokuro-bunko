@@ -2424,6 +2424,9 @@ async fn the_queue_names_the_backend_being_installed() {
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert!(v.get("backend_installing").is_none(), "{v}");
     assert_ne!(v["backend"], "rocm", "{v}");
+    // The install's end started this server's OCR: stopped before the temp dir goes.
+    e.stop.cancel();
+    e.ocr.stop().await;
 }
 
 /// Regression: Settings → OCR said "Auto — install state not reported" whatever the
@@ -2455,6 +2458,8 @@ async fn the_ocr_runtime_says_whether_the_backend_is_installed_and_which() {
     assert_eq!(r["installed"], true, "{r}");
     // The fake pipeline runs on the CPU.
     assert_eq!(r["installed_backend"], "cpu", "{r}");
+    e.stop.cancel();
+    e.ocr.stop().await;
 }
 
 /// A testing build tells its admin how many library walks have finished (`walks`), so
