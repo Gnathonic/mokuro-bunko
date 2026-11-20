@@ -434,3 +434,51 @@ async fn an_event_over_the_frame_cap_fails_its_session() {
     worker.send(ToWorker::Leave { wait_ms: 1000 }).await;
     worker.ends().await;
 }
+
+/// While the server does not read its output, the worker holds at most a bounded
+/// backlog of progress events (`page`, `stats`: later ones say as much) and drops the
+/// rest; every other event is kept, so the volume's start and end and the session's
+/// exit still arrive once the server reads again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unread_output_keeps_the_events_that_matter_and_drops_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let results = dir.path().join("results");
+    let pages = 4000;
+    let a = write_volume(dir.path(), "Vol 1.cbz", pages);
+    let fake = FakePipeline::new(FakeConfig::default());
+    let mut worker = Worker::start(&fake, &results);
+    worker.hello().await;
+    worker.send(ToWorker::Pause(None)).await;
+    worker.send(ToWorker::Op(open("s1"))).await;
+    worker.send(ToWorker::Op(volume_op("s1", "v1", &a))).await;
+    let mut events = worker.until("volume_started:v1").await;
+    worker
+        .send(ToWorker::Op(Op::CloseSession { sid: "s1".into() }))
+        .await;
+    // Nothing more is read until the volume is done (its sidecar is there).
+    let sidecar = results.join("s1/v1").join(bunko_proto::RESULT_FILE);
+    let t = std::time::Instant::now();
+    while !sidecar.exists() {
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "the volume never ended"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    events.extend(worker.until("exit").await);
+    let page_events = events
+        .iter()
+        .filter(|e| matches!(e, Event::Page { .. }))
+        .count();
+    assert!(
+        page_events < pages / 2,
+        "{page_events} of {pages} page events were held"
+    );
+    assert_eq!(
+        names(&events),
+        ["ready", "volume_started:v1", "volume_done:v1", "exit"]
+    );
+    worker.send(ToWorker::Leave { wait_ms: 1000 }).await;
+    worker.ends().await;
+}

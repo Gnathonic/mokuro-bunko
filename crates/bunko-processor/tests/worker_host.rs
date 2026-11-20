@@ -1307,7 +1307,7 @@ async fn killed_but_running(
 async fn the_next_worker_waits_for_a_killed_one_to_exit() {
     let dir = tempfile::tempdir().unwrap();
     let (spawner, mut children) = stubborn();
-    let (mut link, mut first) = killed_but_running(&spawner, &mut children, dir.path()).await;
+    let (link, mut first) = killed_but_running(&spawner, &mut children, dir.path()).await;
     link.ops.send(open("s2")).await.unwrap();
     tokio::time::sleep(Duration::from_secs(20)).await;
     assert_eq!(spawner.spawned.load(Ordering::SeqCst), 1, "none beside it");

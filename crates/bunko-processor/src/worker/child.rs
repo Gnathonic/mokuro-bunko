@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use bunko_proto::{Event, Op};
+use futures_util::future::BoxFuture;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -140,43 +141,120 @@ pub(crate) async fn run<R, W>(
 /// Write the hub's events until it is gone, or until `flush`: then only what is already
 /// queued (nothing new is said once the hub leaves), and the output is closed. An event
 /// too big for a frame fails its session or benchmark ([`too_big`]).
-async fn write_events<W: AsyncWrite + Unpin>(
-    mut output: W,
+///
+/// The hub never waits to say something, so its events are taken as they come, also
+/// while a write waits for a server that does not read: what waits is held here, and
+/// bounded ([`PROGRESS_QUEUED_MAX`]).
+async fn write_events<W: AsyncWrite + Unpin + Send + 'static>(
+    output: W,
     mut events: mpsc::UnboundedReceiver<Event>,
     flush: CancellationToken,
     hub: Arc<Hub>,
 ) {
+    let mut queue = Backlog::default();
+    let mut output = Some(output);
+    // The write under way; it hands the output back when done.
+    let mut writing: Option<BoxFuture<'static, std::io::Result<W>>> = None;
+    let mut taking = true;
     loop {
-        let event = tokio::select! {
+        if writing.is_none()
+            && let Some(line) = queue.pop()
+            && let Some(mut out) = output.take()
+        {
+            writing = Some(Box::pin(async move {
+                out.write_all(&line).await?;
+                out.flush().await?;
+                Ok(out)
+            }));
+        }
+        if writing.is_none() && !taking {
+            break;
+        }
+        tokio::select! {
             biased;
-            event = events.recv() => match event {
-                Some(event) => event,
-                None => break,
+            written = async {
+                match writing.as_mut() {
+                    Some(w) => w.await,
+                    None => std::future::pending().await,
+                }
+            } => match written {
+                Ok(out) => {
+                    output = Some(out);
+                    writing = None;
+                }
+                // The server is gone: the input ends too, and the worker leaves.
+                Err(_) => return,
             },
-            _ = flush.cancelled() => match events.try_recv() {
-                Ok(event) => event,
-                Err(_) => break,
+            event = events.recv(), if taking => match event {
+                Some(event) => queue.push(event, &hub),
+                None => taking = false,
             },
-        };
+            _ = flush.cancelled(), if taking => {
+                while let Ok(event) = events.try_recv() {
+                    queue.push(event, &hub);
+                }
+                taking = false;
+            }
+        }
+    }
+    if let Some(mut out) = output {
+        let _ = out.shutdown().await;
+    }
+}
+
+/// While this many events wait for the output, new progress events (`page`, `stats`,
+/// `bench_progress`) are dropped: a later one says as much, and they are what a busy
+/// session says most. Every other event is kept: a handful per volume and per session,
+/// so what waits is bounded by the sessions' volumes (themselves bounded by what the
+/// server hands out) plus this.
+const PROGRESS_QUEUED_MAX: usize = 1024;
+
+/// The encoded events that wait for the output, oldest first.
+#[derive(Default)]
+struct Backlog {
+    lines: std::collections::VecDeque<Vec<u8>>,
+    /// Progress events dropped since the backlog was last empty.
+    dropped: u64,
+}
+
+impl Backlog {
+    fn push(&mut self, event: Event, hub: &Arc<Hub>) {
+        let progress = matches!(
+            event,
+            Event::Page { .. } | Event::Stats { .. } | Event::BenchProgress { .. }
+        );
+        if progress && self.lines.len() >= PROGRESS_QUEUED_MAX {
+            if self.dropped == 0 {
+                tracing::warn!(
+                    "the server reads this OCR worker's events slowly: progress events are dropped until it catches up"
+                );
+            }
+            self.dropped += 1;
+            return;
+        }
         let frame = FromWorker::Event(event);
         let line = match (encode_frame(&frame), &frame) {
             (Ok(line), _) => line,
-            (Err(e), FromWorker::Event(event)) => match too_big(event, &e, &hub) {
+            (Err(e), FromWorker::Event(event)) => match too_big(event, &e, hub) {
                 Some(fatal) => fatal,
-                None => continue,
+                None => return,
             },
-            (Err(_), _) => continue,
+            (Err(_), _) => return,
         };
-        let written = async {
-            output.write_all(&line).await?;
-            output.flush().await
-        };
-        // The server is gone: the input ends too, and the worker leaves.
-        if written.await.is_err() {
-            return;
-        }
+        self.lines.push_back(line);
     }
-    let _ = output.shutdown().await;
+
+    fn pop(&mut self) -> Option<Vec<u8>> {
+        let line = self.lines.pop_front();
+        if self.lines.is_empty() && self.dropped > 0 {
+            tracing::info!(
+                "the server caught up with this OCR worker's events ({} progress events dropped)",
+                self.dropped
+            );
+            self.dropped = 0;
+        }
+        line
+    }
 }
 
 /// An event that cannot be sent (`e`: over the frame cap): the session or benchmark it

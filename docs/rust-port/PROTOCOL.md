@@ -145,7 +145,10 @@ that big fails what it is for (a `volume` its volume, with `volume_failed`; an
 event that big fails its session or benchmark (the worker cancels it and says `fatal`
 instead). The server never waits on its worker's input: it holds what the input has no
 room for, up to 8 MiB, and a worker that takes none of it for 60 s, or falls further
-behind, is wedged and killed (as is one whose input can no longer be written).
+behind, is wedged and killed (as is one whose input can no longer be written). The
+worker, whose sessions never wait to say something, holds what the server has not
+read yet: past 1024 waiting events it drops new progress events (`page`, `stats`,
+`bench_progress`, which a later one supersedes) and keeps every other one.
 
 | Direction | Frame | Content | When |
 |---|---|---|---|

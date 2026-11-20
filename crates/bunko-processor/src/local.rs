@@ -15,9 +15,11 @@
 //!   for every other ending the processor removes it itself.
 //! * Dropping the op sender (or [`LocalLink::shutdown`]) is the processor leaving:
 //!   every session is abandoned and nothing more is said.
-//! * Events come out on a bounded channel ([`EVENTS_CAPACITY`]): an owner that reads
-//!   them slowly holds the processor's events back rather than queueing them up on its
-//!   side.
+//! * Events come out on a bounded channel ([`EVENTS_CAPACITY`]), so an owner that reads
+//!   them slowly holds them back rather than queueing them up on its side. They wait in
+//!   the hub's own queue instead, which is not bounded (the hub never waits to say
+//!   something): this link is for tests and in-process use. This server's OCR worker
+//!   does not use it; its output bounds what waits (`worker::child`).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -167,7 +169,9 @@ impl LocalProcessor {
 }
 
 /// The hub's event sender, and the bounded receiver its events reach through a
-/// forwarder (the hub itself never waits to say something).
+/// forwarder. Only the receiver's side is bounded: the hub never waits to say
+/// something, so while the reader lags its events wait, unbounded, in front of the
+/// forwarder.
 pub(crate) fn bounded_events() -> (mpsc::UnboundedSender<Event>, mpsc::Receiver<Event>) {
     let (hub_tx, mut hub_rx) = mpsc::unbounded_channel::<Event>();
     let (tx, rx) = mpsc::channel::<Event>(EVENTS_CAPACITY);
