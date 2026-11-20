@@ -886,30 +886,33 @@ pub(super) mod http {
         let db = s.db();
         let actor = req.actor();
         let (f, v) = (from.clone(), version.clone());
-        // An audit failure must not hide that the binary was replaced.
-        if let Ok(Err(e)) = blocking(move || {
-            db.log_audit_event(
-                &NewAuditEvent::new("admin_update_server")
-                    .actor(actor.as_deref())
-                    .target_type("server")
-                    .details(AuditDetails::new().with("from", f).with("to", v)),
-            )
-        })
-        .await
-        {
-            tracing::warn!("could not audit the update: {e}");
-        }
-        let restarting = match &s.deps.restart {
-            Some(restart) => {
-                let restart = restart.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(RESTART_DELAY).await;
-                    restart();
-                });
-                true
+        let restart = s.deps.restart.clone();
+        let restarting = restart.is_some();
+        // The new release is on disk: the audit entry and the restart are the server's
+        // from here, in a task of their own, so a client gone now (the request's future
+        // dropped) still gets both. The answer waits for the audit entry, as before.
+        let (audited, audit_written) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            // An audit failure must not hide that the binary was replaced.
+            if let Ok(Err(e)) = blocking(move || {
+                db.log_audit_event(
+                    &NewAuditEvent::new("admin_update_server")
+                        .actor(actor.as_deref())
+                        .target_type("server")
+                        .details(AuditDetails::new().with("from", f).with("to", v)),
+                )
+            })
+            .await
+            {
+                tracing::warn!("could not audit the update: {e}");
             }
-            None => false,
-        };
+            let _ = audited.send(());
+            if let Some(restart) = restart {
+                tokio::time::sleep(RESTART_DELAY).await;
+                restart();
+            }
+        });
+        let _ = audit_written.await;
         ok(
             json!({"ok": true, "success": true, "version": version, "previous": from, "restarting": restarting}),
         )

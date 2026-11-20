@@ -583,7 +583,8 @@
     pack: nothing is switched, and the update fails with that reason (the automatic
     one tries again later). An **Update now** that fails, or whose request is cut off
     (the tab closed, a proxy's timeout), lets the held work go again and can be asked
-    for again.
+    for again; one cut off after its install worked is still audited and still
+    restarts the server into the new release.
   - The worker's log lines are in the server log with their own level and target, as
     when the OCR ran in the server, and the server logs when a worker starts
     (`This server's OCR worker started (pid N, X s)`), stops when idle (`This
