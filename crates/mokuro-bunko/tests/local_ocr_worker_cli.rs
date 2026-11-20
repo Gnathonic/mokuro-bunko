@@ -13,7 +13,7 @@
 mod common;
 use common::Env;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
@@ -26,14 +26,6 @@ impl Drop for Running {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// A volume of `pages` small images.
@@ -54,14 +46,27 @@ fn cbz(pages: usize) -> Vec<u8> {
 
 const PASSWORD: &str = "password123";
 
-/// One server with local OCR on over a made-up library, its worker faked.
+/// One server with local OCR on over a made-up library, its worker faked. It binds a
+/// port of the system's choosing (read from its log). Dropped, it kills the server and
+/// waits for its workers to be gone before its temp dir goes.
 struct Server {
-    env: Env,
+    child: Running,
     port: u16,
     log: PathBuf,
     hold: PathBuf,
     series: PathBuf,
-    child: Running,
+    env: Env,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.0.kill();
+        let _ = self.child.0.wait();
+        // A worker the kernel ends with its server may write for a moment more.
+        for pid in self.workers() {
+            wait_gone(pid, Duration::from_secs(5));
+        }
+    }
 }
 
 impl Server {
@@ -78,13 +83,12 @@ impl Server {
         prepare: impl FnOnce(&std::path::Path),
     ) -> Server {
         let env = Env::new();
-        let port = free_port();
-        env.write_config(&format!(
-            "server:\n  host: \"127.0.0.1\"\n  port: {port}\n\
+        env.write_config(
+            "server:\n  host: \"127.0.0.1\"\n  port: 0\n\
              update:\n  check: false\n\
              ocr:\n  local_processing: true\n  backend: cpu\n  autobench: false\n  poll_interval: 1\n\
-             registration:\n  mode: disabled\n"
-        ));
+             registration:\n  mode: disabled\n",
+        );
         env.cmd()
             .args(["admin", "add-user", "admin", "--role", "admin"])
             .args(["--password", PASSWORD])
@@ -112,14 +116,22 @@ impl Server {
             cmd.env("MOKURO_TEST_OCR_WORKER_IDLE_MS", ms.to_string());
         }
         let child = Running(cmd.spawn().unwrap());
-        Server {
-            env,
-            port,
+        let mut s = Server {
+            child,
+            port: 0,
             log,
             hold,
             series,
-            child,
-        }
+            env,
+        };
+        s.port = s.wait(60, "the server's port", |s| {
+            let marker = "Starting mokuro-bunko server on http://127.0.0.1:";
+            let log = s.log();
+            let at = log.find(marker)? + marker.len();
+            let digits: String = log[at..].chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().ok()
+        });
+        s
     }
 
     fn pid(&self) -> u32 {
@@ -130,17 +142,23 @@ impl Server {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
 
-    /// Wait (up to `secs`) for `f` to answer, failing with the server's log.
+    /// Wait (up to `secs`) for `f` to answer, failing with the server's log; at once
+    /// when the server has exited.
     fn wait<T>(&mut self, secs: u64, what: &str, mut f: impl FnMut(&Server) -> Option<T>) -> T {
         let end = Instant::now() + Duration::from_secs(secs);
         loop {
             if let Some(v) = f(self) {
                 return v;
             }
-            let exited = self.child.0.try_wait().unwrap();
+            if let Some(status) = self.child.0.try_wait().unwrap() {
+                panic!(
+                    "the server exited ({status}) while waiting for {what}\n--- server log\n{}",
+                    self.log()
+                );
+            }
             assert!(
-                exited.is_none() && Instant::now() < end,
-                "timed out waiting for {what} (server: {exited:?})\n--- server log\n{}",
+                Instant::now() < end,
+                "timed out waiting for {what}\n--- server log\n{}",
                 self.log()
             );
             std::thread::sleep(Duration::from_millis(100));
@@ -343,25 +361,19 @@ fn backend_maps(pid: u32) -> Vec<String> {
         .collect()
 }
 
-/// A libtorch pack for this release and platform in `<storage>/backends` whose CPU half
-/// (`libc10.so`, which the loader maps first and never unloads) is a real, empty shared
-/// object: a process that opens the pack maps it, though the pack itself does not load.
-#[cfg(target_os = "linux")]
-fn fake_torch_pack(storage: &std::path::Path) -> PathBuf {
+/// A libtorch pack for this release and platform in `<storage>/backends`, as the lookup
+/// reads it (nothing in it loads): what a removal takes out, on every system.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn plain_torch_pack(storage: &std::path::Path) -> PathBuf {
     let dir = storage.join("backends").join("torch-cpu-2.13.0");
     let lib = dir.join("lib");
     std::fs::create_dir_all(&lib).unwrap();
-    let source = dir.join("empty.c");
-    std::fs::write(&source, "int bunko_test_pack_marker(void) { return 1; }\n").unwrap();
-    let built = std::process::Command::new("cc")
-        .args(["-shared", "-fPIC", "-o"])
-        .arg(lib.join("libc10.so"))
-        .arg(&source)
-        .status()
-        .expect("cc runs (the Rust toolchain links with it)");
-    assert!(built.success(), "cc could not build the fake libc10.so");
-    // Not a library: opening the pack fails right after its CPU half is mapped.
     std::fs::write(lib.join("libbunko_torch.so"), b"not a library").unwrap();
+    write_pack_json(&dir);
+    dir
+}
+
+fn write_pack_json(dir: &std::path::Path) {
     let manifest = serde_json::json!({
         "format": bunko_update::backend::PACK_FORMAT,
         "name": "torch-cpu-2.13.0",
@@ -381,13 +393,49 @@ fn fake_torch_pack(storage: &std::path::Path) -> PathBuf {
         serde_json::to_vec(&manifest).unwrap(),
     )
     .unwrap();
+    let backends = dir.parent().unwrap();
     assert!(
-        bunko_update::backend::installed(&storage.join("backends"))
+        bunko_update::backend::installed(backends)
             .iter()
-            .any(|(p, _)| p == &dir),
+            .any(|(p, _)| p == dir),
         "the fake pack reads as installed"
     );
+}
+
+/// A libtorch pack for this release and platform in `<storage>/backends` whose CPU half
+/// (`libc10.so`, which the loader maps first and never unloads) is a real, empty shared
+/// object: a process that opens the pack maps it, though the pack itself does not load.
+#[cfg(target_os = "linux")]
+fn fake_torch_pack(storage: &std::path::Path) -> PathBuf {
+    let dir = storage.join("backends").join("torch-cpu-2.13.0");
+    let lib = dir.join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    let source = dir.join("empty.c");
+    std::fs::write(&source, "int bunko_test_pack_marker(void) { return 1; }\n").unwrap();
+    let built = std::process::Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(lib.join("libc10.so"))
+        .arg(&source)
+        .status()
+        .expect("cc runs (the Rust toolchain links with it)");
+    assert!(built.success(), "cc could not build the fake libc10.so");
+    // Not a library: opening the pack fails right after its CPU half is mapped.
+    std::fs::write(lib.join("libbunko_torch.so"), b"not a library").unwrap();
+    write_pack_json(&dir);
     dir
+}
+
+/// The test's pack: on Linux one whose CPU half maps (so `/proc/<pid>/maps` shows a
+/// process that opened it), elsewhere one that only reads as installed.
+fn test_pack(storage: &std::path::Path) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        fake_torch_pack(storage)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        plain_torch_pack(storage)
+    }
 }
 
 fn wait_gone(pid: u32, within: Duration) -> bool {
@@ -541,12 +589,9 @@ fn a_worker_killed_mid_volume_is_a_crash_and_the_server_goes_on() {
 /// opened, and the recognizers on a "Fake CPU".)
 #[test]
 fn the_admin_overview_opens_no_backend_in_the_server() {
-    #[cfg(target_os = "linux")]
     let mut s = Server::start_with(&["Vol 1"], Some(500), |storage| {
-        fake_torch_pack(storage);
+        test_pack(storage);
     });
-    #[cfg(not(target_os = "linux"))]
-    let mut s = Server::start(&["Vol 1"], Some(500));
     s.new_worker(60, &[]);
     s.wait(60, "the worker's session", session_opened);
     // The first worker may have left when idle before the volume was claimed: the one
@@ -578,15 +623,15 @@ fn the_admin_overview_opens_no_backend_in_the_server() {
     let hayai = recognizer(&running);
     assert_eq!(hayai["used"], true, "{hayai:#}");
     assert_eq!(hayai["packages"][0]["label"], "Fake CPU", "{hayai:#}");
+    assert_eq!(
+        running["backend"]["loaded"]["name"], "torch-cpu-2.13.0",
+        "{running:#}"
+    );
+    let packs = running["packs"].as_array().unwrap();
+    assert_eq!(packs.len(), 1, "{running:#}");
+    assert_eq!(packs[0]["in_use"], true, "{running:#}");
     #[cfg(target_os = "linux")]
     {
-        assert_eq!(
-            running["backend"]["loaded"]["name"], "torch-cpu-2.13.0",
-            "{running:#}"
-        );
-        let packs = running["packs"].as_array().unwrap();
-        assert_eq!(packs.len(), 1, "{running:#}");
-        assert_eq!(packs[0]["in_use"], true, "{running:#}");
         let maps = backend_maps(s.pid());
         assert!(
             maps.is_empty(),
@@ -612,9 +657,9 @@ fn the_admin_overview_opens_no_backend_in_the_server() {
     assert!(idle["as_of"].is_number(), "{idle:#}");
     assert!(idle["backend"]["loaded"].is_null(), "{idle:#}");
     assert_eq!(recognizer(&idle)["packages"][0]["label"], "Fake CPU");
+    assert_eq!(idle["packs"][0]["in_use"], false, "{idle:#}");
     #[cfg(target_os = "linux")]
     {
-        assert_eq!(idle["packs"][0]["in_use"], false, "{idle:#}");
         let maps = backend_maps(s.pid());
         assert!(
             maps.is_empty(),
@@ -634,12 +679,9 @@ fn the_admin_overview_opens_no_backend_in_the_server() {
 /// the next start, on any system).
 #[test]
 fn removing_the_backend_ends_the_worker_first_then_removes_the_pack() {
-    #[cfg(target_os = "linux")]
     let mut s = Server::start_with(&["Vol 1"], None, |storage| {
-        fake_torch_pack(storage);
+        test_pack(storage);
     });
-    #[cfg(not(target_os = "linux"))]
-    let mut s = Server::start(&["Vol 1"], None);
     s.new_worker(60, &[]);
     s.wait(60, "the worker's session", session_opened);
     let worker = *s.workers().last().unwrap();
@@ -656,19 +698,64 @@ fn removing_the_backend_ends_the_worker_first_then_removes_the_pack() {
     assert_eq!(v["local_turned_off"], true, "{v:#}");
     assert_eq!(v["returned"], 1, "{v:#}");
     assert!(v.get("deferred").is_none(), "{v:#}");
-    #[cfg(target_os = "linux")]
-    {
-        assert_eq!(
-            v["removed"],
-            serde_json::json!(["torch-cpu-2.13.0"]),
-            "{v:#}"
-        );
-        assert!(
-            bunko_update::backend::installed(&s.env.storage().join("backends")).is_empty(),
-            "the pack is gone"
-        );
-    }
+    assert_eq!(
+        v["removed"],
+        serde_json::json!(["torch-cpu-2.13.0"]),
+        "{v:#}"
+    );
+    assert!(
+        bunko_update::backend::installed(&s.env.storage().join("backends")).is_empty(),
+        "the pack is gone"
+    );
+    assert!(
+        !s.env.storage().join("backends/torch-cpu-2.13.0").exists(),
+        "nothing of it is left"
+    );
     // OCR on this machine stays off: no worker starts again.
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(s.workers().last(), Some(&worker), "{}", s.log());
+}
+
+/// The server stopped gracefully (SIGTERM, as a service manager or `docker stop` stops
+/// it) while its worker reads a volume: the worker is told to leave and is gone, the
+/// server exits cleanly, and nothing of either is left running.
+#[cfg(unix)]
+#[test]
+fn a_graceful_stop_ends_the_worker_and_the_server_cleanly() {
+    let mut s = Server::start(&["Vol 1"], None);
+    s.new_worker(60, &[]);
+    s.wait(60, "the worker's session", session_opened);
+    let worker = *s.workers().last().unwrap();
+    assert!(alive(worker), "{}", s.log());
+    // SAFETY: sends a signal; no memory is involved.
+    unsafe {
+        libc::kill(s.pid() as libc::pid_t, libc::SIGTERM);
+    }
+    let end = Instant::now() + Duration::from_secs(40);
+    let status = loop {
+        if let Some(status) = s.child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < end,
+            "the server did not stop within 40 s\n{}",
+            s.log()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(
+        status.success(),
+        "the server exited with {status}\n{}",
+        s.log()
+    );
+    assert!(
+        wait_gone(worker, Duration::from_secs(5)),
+        "the worker {worker} outlived the graceful stop\n{}",
+        s.log()
+    );
+    for pid in s.workers() {
+        assert!(!alive(pid), "worker {pid} still runs\n{}", s.log());
+    }
+    // It was told to leave, not killed for its silence.
+    assert!(!s.log().contains("stopped unexpectedly"), "{}", s.log());
 }

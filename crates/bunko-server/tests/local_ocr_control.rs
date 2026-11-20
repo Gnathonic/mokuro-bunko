@@ -529,6 +529,29 @@ async fn saving_settings_with_local_ocr_still_on_keeps_the_retry_backoff() {
     ocr.stop().await;
 }
 
+/// A retry waiting after a failed start does nothing once OCR on this machine is turned
+/// off: its time comes and goes with no start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retry_waiting_when_local_ocr_is_turned_off_starts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = StepLocal::new(vec![Step::Fail]);
+    let (core, ocr) = local_ocr(dir.path(), factory.clone());
+    ocr.set_local_retry_steps(&[Duration::from_millis(400)]);
+    let stop = CancellationToken::new();
+    ocr.start(stop.clone());
+    eventually("the first start failed", 10, || {
+        let n = factory.starts();
+        async move { n == 1 }
+    })
+    .await;
+    apply_local(&core, &ocr, false).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(factory.log(), ["start 1"], "a start while off");
+    assert!(!up(&ocr).await);
+    stop.cancel();
+    ocr.stop().await;
+}
+
 // --- what the worker runs with ------------------------------------------------------------------
 
 /// Records the OCR settings it was given, and starts as [`StepLocal`] does.
