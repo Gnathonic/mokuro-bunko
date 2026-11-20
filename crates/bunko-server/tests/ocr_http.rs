@@ -3007,7 +3007,8 @@ async fn apply_local(core: &Core, ocr: &OcrControl, on: bool) -> Value {
 }
 
 /// A start of this server's OCR that takes 30 s (a backend pack loading, a driver that
-/// hangs) and heeds nothing meanwhile. It counts the starts whose token was cancelled.
+/// hangs) unless it is called off, when it ends at once, as a start must (the factory's
+/// contract). It counts the starts whose token was cancelled.
 struct SlowLocal {
     inner: FakeLocal,
     starts: std::sync::atomic::AtomicUsize,
@@ -3028,10 +3029,12 @@ impl bunko_server::ocr::LocalProcessorFactory for SlowLocal {
             token.cancelled().await;
             cancelled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         });
-        let start = self.inner.start(results_dir, cancel);
+        let start = self.inner.start(results_dir, cancel.clone());
         Box::pin(async move {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            start.await
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(30)) => start.await,
+                _ = cancel.cancelled() => Err("called off".to_string()),
+            }
         })
     }
 }

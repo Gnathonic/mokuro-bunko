@@ -509,7 +509,7 @@ mod full {
         let running = m.worker.running().is_some();
         let open_now = report
             .as_ref()
-            .filter(|h| m.worker.running() == Some(h.pid))
+            .filter(|h| m.worker.is_running(h.pid))
             .map(|h| &h.report);
         let in_use = |p: &Path| {
             open_now.is_some_and(|r| {

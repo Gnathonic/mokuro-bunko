@@ -28,6 +28,8 @@ use bunko_server::ocr::{
     DavLocks, FileFacts, LocalChannels, LocalProcessorFactory, LocalStart, OcrControl, OcrDeps,
 };
 use parking_lot::{Mutex, RwLock};
+use serde_json::Value;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 /// An OCR control whose local processor comes from `factory`, local processing on.
@@ -61,6 +63,16 @@ fn local_ocr(dir: &Path, factory: Arc<dyn LocalProcessorFactory>) -> (Core, OcrC
         clock: None,
     });
     (core, ocr)
+}
+
+/// `ocr.local_processing` saved and applied, as the settings pages do.
+async fn apply_local(core: &Core, ocr: &OcrControl, on: bool) -> Value {
+    core.config.write().ocr.local_processing = on;
+    let config = core.config.read().clone();
+    let ocr = ocr.clone();
+    tokio::task::spawn_blocking(move || ocr.apply_config(&config))
+        .await
+        .unwrap()
 }
 
 /// Wait up to `secs` for `f` to hold.
@@ -210,6 +222,309 @@ async fn a_later_worker_with_other_engines_registers_this_machine_again_once_its
     assert_eq!(pipelines.lock()[1].ran().len(), 1, "V1 ran once, there");
     let failures = ocr.ask(|s| s.failures.len()).await.unwrap();
     assert_eq!(failures, 0);
+    stop.cancel();
+    ocr.stop().await;
+}
+
+// --- starts and stops that race ----------------------------------------------------------------
+
+/// This server's OCR in-process over the fake engine, as a start that worked hands it.
+fn fake_channels(results_dir: &Path) -> LocalChannels {
+    use bunko_processor::PagePipeline;
+    let fake = FakePipeline::new(FakeConfig {
+        engines: vec!["hayai-nova".into()],
+        page_delay: Duration::from_millis(5),
+        ..Default::default()
+    });
+    let info = fake.describe();
+    let mut link = bunko_processor::LocalProcessor::spawn(
+        Arc::new(fake),
+        bunko_processor::LocalConfig {
+            results_dir: results_dir.to_path_buf(),
+        },
+    );
+    let finished = link.take_finished();
+    LocalChannels {
+        ops: link.ops,
+        events: link.events,
+        catalog: info.catalog,
+        host: info.host,
+        finished,
+        changed: None,
+    }
+}
+
+/// What a start does.
+enum Step {
+    /// Comes up at once.
+    Up,
+    /// Waits until called off, then fails as called off.
+    UntilCalledOff,
+    /// Waits until called off, then comes up all the same (its worker's hello won the
+    /// race with the cancel); its end comes once `release` is notified.
+    UpAsCalledOff { release: Arc<Notify> },
+    /// Fails.
+    Fail,
+}
+
+/// A factory whose n-th start (from 0) does `steps[n]` (`Up` past the end), noting in
+/// `log` each start, each call-off it saw and each end of what came up.
+#[derive(Default)]
+struct StepLocal {
+    steps: Mutex<Vec<Step>>,
+    log: Arc<Mutex<Vec<String>>>,
+    starts: AtomicUsize,
+}
+
+impl StepLocal {
+    fn new(steps: Vec<Step>) -> Arc<StepLocal> {
+        Arc::new(StepLocal {
+            steps: Mutex::new(steps.into_iter().rev().collect()),
+            ..Default::default()
+        })
+    }
+
+    fn log(&self) -> Vec<String> {
+        self.log.lock().clone()
+    }
+
+    fn starts(&self) -> usize {
+        self.starts.load(Ordering::SeqCst)
+    }
+}
+
+impl LocalProcessorFactory for StepLocal {
+    fn start(&self, results_dir: &Path, cancel: CancellationToken) -> LocalStart {
+        let n = self.starts.fetch_add(1, Ordering::SeqCst) + 1;
+        let step = self.steps.lock().pop().unwrap_or(Step::Up);
+        let log = self.log.clone();
+        log.lock().push(format!("start {n}"));
+        let results_dir = results_dir.to_path_buf();
+        Box::pin(async move {
+            match step {
+                Step::Up => Ok(fake_channels(&results_dir)),
+                Step::Fail => Err("the OCR backend did not load".to_string()),
+                Step::UntilCalledOff => {
+                    cancel.cancelled().await;
+                    log.lock().push(format!("called off {n}"));
+                    Err("called off".to_string())
+                }
+                Step::UpAsCalledOff { release } => {
+                    cancel.cancelled().await;
+                    log.lock().push(format!("called off {n}"));
+                    let mut up = fake_channels(&results_dir);
+                    let inner = up.finished.take();
+                    up.finished = Some(tokio::spawn(async move {
+                        release.notified().await;
+                        if let Some(f) = inner {
+                            let _ = f.await;
+                        }
+                        log.lock().push(format!("ended {n}"));
+                    }));
+                    Ok(up)
+                }
+            }
+        })
+    }
+}
+
+/// Whether this machine is registered, its OCR up.
+async fn up(ocr: &OcrControl) -> bool {
+    ocr.ask(|s| s.machines.contains_key("local")).await == Some(true)
+}
+
+/// OCR on this machine turned off in the moment between a start's look at the
+/// settings and the start taking its cancel token (an off then finds no start to call
+/// off): the start sees it is no longer wanted and starts nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn turning_off_as_a_start_begins_still_calls_that_start_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = StepLocal::new(vec![]);
+    let (core, ocr) = local_ocr(dir.path(), factory.clone());
+    core.config.write().ocr.local_processing = false;
+    let config = core.config.read().clone();
+    let ocr2 = ocr.clone();
+    tokio::task::spawn_blocking(move || ocr2.apply_config(&config))
+        .await
+        .unwrap();
+    let stop = CancellationToken::new();
+    ocr.start(stop.clone());
+    // The next start waits at its gate, just before it takes its token.
+    let reached = Arc::new(Notify::new());
+    let go = Arc::new(Notify::new());
+    let (r, g) = (reached.clone(), go.clone());
+    ocr.set_local_start_gate(Some(Arc::new(move || {
+        let (r, g) = (r.clone(), g.clone());
+        Box::pin(async move {
+            r.notify_one();
+            g.notified().await;
+        })
+    })));
+    apply_local(&core, &ocr, true).await;
+    tokio::time::timeout(Duration::from_secs(10), reached.notified())
+        .await
+        .expect("the start reached its gate");
+    // Turned off now: no start under way has a token yet, nothing runs.
+    apply_local(&core, &ocr, false).await;
+    go.notify_one();
+    // Whatever the start does, it has done it once stop_local has its turn.
+    tokio::time::timeout(Duration::from_secs(5), ocr.stop_local("turned off"))
+        .await
+        .expect("prompt");
+    assert_eq!(
+        factory.starts(),
+        0,
+        "a start that was not wanted: {:?}",
+        factory.log()
+    );
+    assert!(!up(&ocr).await);
+    stop.cancel();
+    ocr.stop().await;
+}
+
+/// A start called off just as its worker said hello comes up all the same: it is not
+/// left behind. The restart that called it off waits for its end before it starts the
+/// next one (never two at once).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_that_comes_up_as_it_is_called_off_is_waited_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let release = Arc::new(Notify::new());
+    let factory = StepLocal::new(vec![Step::UpAsCalledOff {
+        release: release.clone(),
+    }]);
+    let (_core, ocr) = local_ocr(dir.path(), factory.clone());
+    let stop = CancellationToken::new();
+    ocr.start(stop.clone());
+    eventually("the first start under way", 10, || {
+        let n = factory.starts();
+        async move { n == 1 }
+    })
+    .await;
+    let restarting = {
+        let ocr = ocr.clone();
+        tokio::spawn(async move { ocr.restart_local("the backend changed").await })
+    };
+    eventually("the first start called off", 10, || {
+        let called = factory.log().contains(&"called off 1".to_string());
+        async move { called }
+    })
+    .await;
+    // What came up regardless is still ending: no second start beside it.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(factory.starts(), 1, "{:?}", factory.log());
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(20), restarting)
+        .await
+        .expect("the restart ends")
+        .unwrap();
+    assert_eq!(
+        factory.log(),
+        ["start 1", "called off 1", "ended 1", "start 2"],
+        "the second start only after the first one's end"
+    );
+    assert!(up(&ocr).await);
+    stop.cancel();
+    ocr.stop().await;
+}
+
+/// The server's stop waits for a start that came up as it was called off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_servers_stop_waits_for_a_start_that_came_up_as_it_was_called_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let release = Arc::new(Notify::new());
+    let factory = StepLocal::new(vec![Step::UpAsCalledOff {
+        release: release.clone(),
+    }]);
+    let (_core, ocr) = local_ocr(dir.path(), factory.clone());
+    let stop = CancellationToken::new();
+    ocr.start(stop.clone());
+    eventually("the first start under way", 10, || {
+        let n = factory.starts();
+        async move { n == 1 }
+    })
+    .await;
+    stop.cancel();
+    let stopping = {
+        let ocr = ocr.clone();
+        tokio::spawn(async move { ocr.stop().await })
+    };
+    eventually("the start called off", 10, || {
+        let called = factory.log().contains(&"called off 1".to_string());
+        async move { called }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !stopping.is_finished(),
+        "the stop left what came up running"
+    );
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(20), stopping)
+        .await
+        .expect("the stop ends")
+        .unwrap();
+    assert_eq!(factory.log(), ["start 1", "called off 1", "ended 1"]);
+}
+
+/// Settings saved while OCR on this machine stays on change nothing about its start: a
+/// slow first start goes on (not called off and begun again).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn saving_settings_with_local_ocr_still_on_leaves_a_slow_start_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = StepLocal::new(vec![Step::UntilCalledOff]);
+    let (core, ocr) = local_ocr(dir.path(), factory.clone());
+    let stop = CancellationToken::new();
+    ocr.start(stop.clone());
+    eventually("the first start under way", 10, || {
+        let n = factory.starts();
+        async move { n == 1 }
+    })
+    .await;
+    apply_local(&core, &ocr, true).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        factory.log(),
+        ["start 1"],
+        "the start was called off and begun again"
+    );
+    stop.cancel();
+    ocr.stop().await;
+}
+
+/// Settings saved while OCR on this machine stays on keep the retry's backoff: after two
+/// failed starts the third comes at its step, not at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn saving_settings_with_local_ocr_still_on_keeps_the_retry_backoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = StepLocal::new(vec![Step::Fail, Step::Fail, Step::Fail]);
+    let (core, ocr) = local_ocr(dir.path(), factory.clone());
+    ocr.set_local_retry_steps(&[Duration::from_millis(200), Duration::from_secs(3)]);
+    let stop = CancellationToken::new();
+    ocr.start(stop.clone());
+    eventually("two failed starts", 10, || {
+        let n = factory.starts();
+        async move { n == 2 }
+    })
+    .await;
+    let second = Instant::now();
+    apply_local(&core, &ocr, true).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(
+        factory.starts(),
+        2,
+        "started again at once: {:?}",
+        factory.log()
+    );
+    eventually("the third start at its step", 10, || {
+        let n = factory.starts();
+        async move { n == 3 }
+    })
+    .await;
+    assert!(
+        second.elapsed() >= Duration::from_millis(2500),
+        "{:?}",
+        second.elapsed()
+    );
     stop.cancel();
     ocr.stop().await;
 }

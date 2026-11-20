@@ -105,14 +105,20 @@ pub const LOCAL_EVENTS: usize = 16;
 /// A start of this server's local processor under way ([`LocalProcessorFactory::start`]).
 pub type LocalStart = BoxFuture<'static, Result<LocalChannels, String>>;
 
+/// Tests only: what a start awaits just before it takes its cancel token
+/// ([`OcrControl::set_local_start_gate`]).
+pub type LocalStartGate = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+
 /// The binary's hook that starts this server's local processor over the real engines.
 /// The lite build passes none: `ocr.local_processing` is then off.
 pub trait LocalProcessorFactory: Send + Sync {
     /// Start it; sidecars land in `<results_dir>/<sid>/<claim>/<name>`. Starting may take
     /// long and may fail. `cancel` is cancelled when the start is no longer wanted
-    /// (OCR on this machine turned off, restarted, the server stopping): the server
-    /// stops waiting at once and drops this future, so whatever a start must undo (a
-    /// process it spawned) it undoes on the token, not on being polled.
+    /// (OCR on this machine turned off, restarted, the server stopping). The future must
+    /// then end promptly: with an error once it has undone what it started (a process it
+    /// spawned is killed), or with the channels of what came up all the same (a worker
+    /// whose hello won the race), which the server lets go and whose `finished` it waits
+    /// for before the next start. The server waits for it at most 15 s.
     fn start(&self, results_dir: &Path, cancel: CancellationToken) -> LocalStart;
 
     /// The background install of this server's OCR backend (the pack for its GPU and
@@ -198,13 +204,15 @@ struct Inner {
     /// machine off, restarting it and the server's stop cancel it before they wait for
     /// `local_restart` (which the start holds), so none of them waits a slow start out.
     local_start_cancel: Mutex<Option<CancellationToken>>,
-    /// Failed starts in a row (reset by a start that works and by a settings apply).
+    /// Failed starts in a row (reset by a start that works and by turning it on).
     local_failures: Mutex<u32>,
     /// The retry waiting after a failed start; a newer one (or the server's stop)
     /// cancels it, so one retry at most is ever pending.
     local_retry: Mutex<Option<CancellationToken>>,
     /// [`LOCAL_RETRY_STEPS`] (tests shorten them).
     local_retry_steps: Mutex<Vec<Duration>>,
+    /// Tests only: awaited by a start just before it takes its cancel token.
+    local_start_gate: Mutex<Option<LocalStartGate>>,
     /// The server is stopping: no local processor starts any more.
     stopped: std::sync::atomic::AtomicBool,
     /// The runtime `start` ran in (restarts from synchronous code use it).
@@ -334,6 +342,7 @@ impl OcrControl {
             local_failures: Mutex::new(0),
             local_retry: Mutex::new(None),
             local_retry_steps: Mutex::new(LOCAL_RETRY_STEPS.to_vec()),
+            local_start_gate: Mutex::new(None),
             stopped: std::sync::atomic::AtomicBool::new(false),
             runtime: Mutex::new(None),
             upgrade: up,
@@ -670,6 +679,13 @@ impl OcrControl {
         }
     }
 
+    /// Tests only: every later start of this server's OCR awaits `gate` just before it
+    /// takes its cancel token (a test puts something in that moment).
+    #[doc(hidden)]
+    pub fn set_local_start_gate(&self, gate: Option<LocalStartGate>) {
+        *self.0.local_start_gate.lock() = gate;
+    }
+
     /// Call off the start of this server's OCR under way, if one is.
     fn cancel_local_start(&self) {
         if let Some(start) = self.0.local_start_cancel.lock().take() {
@@ -725,11 +741,32 @@ impl OcrControl {
         // unmounted: the `.processing` spool, beside the library.
         #[allow(clippy::disallowed_methods)]
         let _ = std::fs::create_dir_all(&results);
+        let gate = self.0.local_start_gate.lock().clone();
+        if let Some(gate) = gate {
+            gate().await;
+        }
         let cancel = CancellationToken::new();
         *self.0.local_start_cancel.lock() = Some(cancel.clone());
+        // Turned off between the caller's look at the settings and the token above: that
+        // off found no start to call off, so this start sees it itself (the settings are
+        // applied before the token is looked for, the token is in place before this).
+        if self.ask(|s| s.settings().local_processing).await != Some(true) {
+            self.0.local_start_cancel.lock().take();
+            tracing::info!("This server's OCR was turned off as its start began: not started");
+            return;
+        }
+        let start = factory.start(&results, cancel.clone());
+        tokio::pin!(start);
         let started = tokio::select! {
-            started = factory.start(&results, cancel.clone()) => Some(started),
-            _ = cancel.cancelled() => None,
+            started = &mut start => Some(started),
+            _ = cancel.cancelled() => {
+                // Called off. The start ends on its token (a worker still starting is
+                // killed); one whose worker came up all the same (its hello won the race)
+                // is let go below, its end kept for whoever stops or starts this server's
+                // OCR next, so none starts beside it. A start that does not end in time
+                // is the factory's to undo.
+                tokio::time::timeout(LOCAL_STOP_WAIT, &mut start).await.ok()
+            }
         };
         // Starts take `local_restart`, so the slot holds this one's token (or nothing,
         // when it was called off).
@@ -737,7 +774,10 @@ impl OcrControl {
         let stopping = || self.0.stopped.load(std::sync::atomic::Ordering::SeqCst);
         let channels = match started {
             None => {
-                tracing::info!("This server's OCR was still starting: called off");
+                tracing::warn!(
+                    "This server's OCR was still starting {} s after it was called off; going on without it",
+                    LOCAL_STOP_WAIT.as_secs()
+                );
                 return;
             }
             Some(Err(e)) if cancel.is_cancelled() || stopping() => {
@@ -752,7 +792,7 @@ impl OcrControl {
         };
         if let Some(f) = channels.finished {
             // Whoever stops or restarts it next waits for this end.
-            *self.0.local_finished.lock() = Some(f);
+            self.keep_local_finished(f);
         }
         let moved = self.0.local_gen.load(std::sync::atomic::Ordering::SeqCst) != generation;
         if cancel.is_cancelled() || moved || stopping() {
@@ -822,6 +862,19 @@ impl OcrControl {
                     s.drop_processor(types::LOCAL, "the local processor stopped");
                 }
             })));
+        });
+    }
+
+    /// Keep `f` as the end of this server's OCR to wait for. One still kept (it cannot be,
+    /// starts and stops take turns; kept anyway) is waited for as well.
+    fn keep_local_finished(&self, f: tokio::task::JoinHandle<()>) {
+        let mut slot = self.0.local_finished.lock();
+        *slot = Some(match slot.take() {
+            Some(old) => tokio::spawn(async move {
+                let _ = old.await;
+                let _ = f.await;
+            }),
+            None => f,
         });
     }
 
@@ -1039,33 +1092,40 @@ impl OcrControl {
     pub fn apply_config(&self, config: &Config) -> Value {
         let settings = settings_from_config(config, self.has_local());
         self.0.upgrade.configure(&settings.upgrade, &settings.rows);
-        // The next failed start of this server's OCR waits the first step again.
-        *self.0.local_failures.lock() = 0;
         let wanted_local = settings.local_processing;
-        let (local_was_running, local_running, returned) = if self.0.pending.lock().is_some() {
-            // Not started yet: the new settings simply become the starting ones.
-            if let Some((s, _)) = self.0.pending.lock().as_mut() {
-                s.apply_settings(settings);
-            }
-            (false, wanted_local, 0)
-        } else {
-            // Turned off, the scheduler drops this server's OCR in this same step: what
-            // it held (not being installed) goes back to the queue.
-            self.ask_blocking(Duration::from_secs(10), move |s| {
-                let was = s.machines.contains_key(types::LOCAL);
-                let held = |s: &Scheduler| {
-                    s.claims
-                        .values()
-                        .filter(|c| c.pid == types::LOCAL && !c.settling)
-                        .count()
-                };
-                let before = held(s);
-                s.apply_settings(settings);
-                let returned = before.saturating_sub(held(s));
-                (was, s.machines.contains_key(types::LOCAL), returned)
-            })
-            .unwrap_or((false, false, 0))
-        };
+        let (local_was_on, local_was_running, local_running, returned) =
+            if self.0.pending.lock().is_some() {
+                // Not started yet: the new settings simply become the starting ones.
+                if let Some((s, _)) = self.0.pending.lock().as_mut() {
+                    s.apply_settings(settings);
+                }
+                (false, false, wanted_local, 0)
+            } else {
+                // Turned off, the scheduler drops this server's OCR in this same step: what
+                // it held (not being installed) goes back to the queue.
+                self.ask_blocking(Duration::from_secs(10), move |s| {
+                    let was_on = s.settings().local_processing;
+                    let was = s.machines.contains_key(types::LOCAL);
+                    let held = |s: &Scheduler| {
+                        s.claims
+                            .values()
+                            .filter(|c| c.pid == types::LOCAL && !c.settling)
+                            .count()
+                    };
+                    let before = held(s);
+                    s.apply_settings(settings);
+                    let returned = before.saturating_sub(held(s));
+                    (was_on, was, s.machines.contains_key(types::LOCAL), returned)
+                })
+                .unwrap_or((false, false, false, 0))
+            };
+        // Turned on just now: its start is a new one, the first failure waits the first
+        // step again. Still on, nothing about its start changes: a slow start goes on and
+        // a retry keeps its backoff.
+        let turned_on = wanted_local && !local_was_on;
+        if turned_on {
+            *self.0.local_failures.lock() = 0;
+        }
         if !wanted_local
             && self.has_local()
             && self.0.pending.lock().is_none()
@@ -1082,7 +1142,7 @@ impl OcrControl {
         if config.ocr.local_processing && !self.has_local() && config.ocr.backend != "skip" {
             reason = "this build runs no OCR of its own; only a connected processor reads volumes"
                 .into();
-        } else if wanted_local && !local_running && self.0.pending.lock().is_none() {
+        } else if turned_on && !local_running && self.0.pending.lock().is_none() {
             // Turned on: install the OCR backend first if it is missing (in the
             // background; its end starts this server's OCR), else start it now.
             match self.installer().map(|i| i.start_for_settings()) {

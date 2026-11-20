@@ -88,7 +88,9 @@ pub struct LoadedPack {
 #[derive(Debug)]
 pub struct WorkerState {
     report: Mutex<Option<LastHello>>,
-    running: watch::Sender<Option<u32>>,
+    /// Every worker process alive now, oldest first: two may be, briefly (one leaving
+    /// while the next starts), and the pack is in use until both are gone.
+    running: watch::Sender<Vec<u32>>,
     last_exit: Mutex<Option<ExitInfo>>,
     /// A spawn holds it shared from before its process starts until it counts as
     /// running; a switch of the OCR backend (an update, a removal) holds it whole, so no
@@ -100,7 +102,7 @@ impl Default for WorkerState {
     fn default() -> Self {
         WorkerState {
             report: Mutex::new(None),
-            running: watch::channel(None).0,
+            running: watch::channel(Vec::new()).0,
             last_exit: Mutex::new(None),
             spawns: Arc::new(RwLock::new(())),
         }
@@ -124,21 +126,21 @@ impl WorkerState {
         *self.report.lock() = None;
     }
 
-    /// The pid of the worker process running now: from its spawn until the OS says it
-    /// exited (a worker still loading its backend counts).
+    /// The pid of the newest worker process alive now: from its spawn until the OS says
+    /// it exited (a worker still loading its backend counts). None: none is.
     pub fn running(&self) -> Option<u32> {
-        *self.running.borrow()
+        self.running.borrow().last().copied()
     }
 
-    /// Every change of [`Self::running`].
-    pub fn watch_running(&self) -> watch::Receiver<Option<u32>> {
-        self.running.subscribe()
+    /// Process `pid` is a worker alive now.
+    pub fn is_running(&self, pid: u32) -> bool {
+        self.running.borrow().contains(&pid)
     }
 
     /// Wait (at most `wait`) until no worker runs: true when none does.
     pub async fn wait_gone(&self, wait: Duration) -> bool {
-        let mut rx = self.watch_running();
-        tokio::time::timeout(wait, rx.wait_for(Option::is_none))
+        let mut rx = self.running.subscribe();
+        tokio::time::timeout(wait, rx.wait_for(Vec::is_empty))
             .await
             .is_ok_and(|r| r.is_ok())
     }
@@ -219,18 +221,19 @@ impl WorkerState {
 
     /// The spawner started process `pid`.
     pub(crate) fn spawned(&self, pid: u32) {
-        self.running.send_replace(Some(pid));
+        self.running.send_modify(|now| {
+            if !now.contains(&pid) {
+                now.push(pid);
+            }
+        });
     }
 
     /// Process `pid` exited (and was reaped).
     pub(crate) fn exited(&self, pid: u32) {
         self.running.send_if_modified(|now| {
-            if *now == Some(pid) {
-                *now = None;
-                true
-            } else {
-                false
-            }
+            let before = now.len();
+            now.retain(|p| *p != pid);
+            now.len() != before
         });
     }
 }
@@ -250,6 +253,27 @@ mod tests {
         assert_eq!(s.running(), Some(7));
         s.exited(7);
         assert_eq!(s.running(), None);
+    }
+
+    /// Two workers alive at once (one leaving, one started by a start called off as its
+    /// hello won): the first one's end does not make "no worker runs" true while the
+    /// other still has the pack open.
+    #[test]
+    fn every_live_worker_counts_until_it_exits() {
+        let s = WorkerState::new();
+        s.spawned(7);
+        s.spawned(8);
+        assert!(s.is_running(7) && s.is_running(8));
+        s.exited(8);
+        assert_eq!(s.running(), Some(7));
+        assert!(!s.wait_gone_blocking(Duration::from_millis(20)));
+        assert!(
+            s.lock_out_when_gone_blocking(Duration::from_millis(20))
+                .is_none()
+        );
+        s.exited(7);
+        assert_eq!(s.running(), None);
+        assert!(s.wait_gone_blocking(Duration::from_millis(20)));
     }
 
     #[test]
