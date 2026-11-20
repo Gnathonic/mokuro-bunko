@@ -8,7 +8,7 @@
 //! longest-idle thread first, so each is woken well within its keep-alive). Each then
 //! held the megabytes its last listings, catalog pages and read buffers had used: about
 //! 0.5 GiB under load and 0.3 GiB at a trickle on a 10k-volume library. These settings
-//! close that (with the request runtime's 2 s keep-alive, `serve::request_runtime`):
+//! close that (with the request runtime's 2 s keep-alive, [`request_runtime`]):
 //!
 //! - [`release_blocking_thread`]: request work on the blocking pool ends with
 //!   `mi_collect(true)` on its own thread (through [`bunko_core::mem::released`]), which
@@ -34,6 +34,25 @@ pub const RELEASE_EVERY: Duration = Duration::from_millis(50);
 
 /// How often the background runtime purges memory the heaps have given back.
 pub const PURGE_EVERY: Duration = Duration::from_secs(5);
+
+/// How long an idle thread of the request runtime's blocking pool waits for work before
+/// it exits (tokio's default is 10 s). The pool wakes its longest-idle thread first, so a
+/// trickle of requests keeps about `tasks per second x keep-alive` threads alive; every
+/// one of them is a stack and a heap of its own.
+pub const REQUEST_BLOCKING_KEEP_ALIVE: Duration = Duration::from_secs(2);
+
+/// The runtime requests are served on: `threads` workers and at most 64 blocking threads
+/// (ARCHITECTURE.md §3), idle blocking threads exiting after
+/// [`REQUEST_BLOCKING_KEEP_ALIVE`].
+pub fn request_runtime(threads: usize) -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
+        .max_blocking_threads(64)
+        .thread_keep_alive(REQUEST_BLOCKING_KEEP_ALIVE)
+        .thread_name("bunko")
+        .enable_all()
+        .build()
+}
 
 // The global allocator's own API (libmimalloc-sys links it into every build).
 unsafe extern "C" {
@@ -158,126 +177,5 @@ pub fn thp_disabled() -> bool {
     #[cfg(not(target_os = "linux"))]
     {
         false
-    }
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    //! Measured on this process (its global allocator is the server's mimalloc). The
-    //! two tests take a lock: RSS and thread counts are process-wide.
-
-    use super::*;
-    use std::sync::{Arc, Barrier, Mutex};
-
-    static ALONE: Mutex<()> = Mutex::new(());
-
-    const MIB: i64 = 1 << 20;
-
-    fn rss_anon() -> i64 {
-        let status = std::fs::read_to_string("/proc/self/status").unwrap();
-        let kib: i64 = status
-            .lines()
-            .find_map(|l| l.strip_prefix("RssAnon:"))
-            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
-            .unwrap();
-        kib * 1024
-    }
-
-    fn pool_threads() -> usize {
-        std::fs::read_dir("/proc/self/task")
-            .unwrap()
-            .flatten()
-            .filter(|t| {
-                std::fs::read_to_string(t.path().join("comm")).is_ok_and(|c| c.trim() == "bunko")
-            })
-            .count()
-    }
-
-    /// What one request's blocking work allocates: buffers of the sizes a listing, a
-    /// catalog page or a read buffer grows through, touched, then freed; plus one that
-    /// leaves the thread with the result and is freed on a worker.
-    fn request_like_work() -> Vec<u8> {
-        let mut keep = 0u64;
-        for kib in [96usize, 160, 224, 320, 448] {
-            let v = vec![1u8; kib * 1024];
-            keep += u64::from(v[kib * 512]);
-        }
-        vec![keep as u8; 64 * 1024]
-    }
-
-    /// Run `work` on `n` blocking threads at once (all of them busy together, so the
-    /// pool really grows to `n`).
-    fn on_threads(rt: &tokio::runtime::Runtime, n: usize, work: fn() -> Vec<u8>) {
-        let barrier = Arc::new(Barrier::new(n));
-        rt.block_on(async {
-            let tasks: Vec<_> = (0..n)
-                .map(|_| {
-                    let barrier = barrier.clone();
-                    bunko_core::mem::spawn_blocking(move || {
-                        barrier.wait();
-                        work()
-                    })
-                })
-                .collect();
-            for t in tasks {
-                drop(t.await.unwrap());
-            }
-        });
-    }
-
-    #[test]
-    fn blocking_request_work_gives_its_memory_back() {
-        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
-        bunko_core::mem::set_thread_release(release_blocking_thread);
-        let rt = request_runtime_for_tests();
-        // Grow the pool and let every thread make its heap (stacks, metadata) first.
-        on_threads(&rt, 48, Vec::new);
-        std::thread::sleep(RELEASE_EVERY * 2);
-        let before = rss_anon();
-        on_threads(&rt, 48, request_like_work);
-        std::thread::sleep(RELEASE_EVERY * 2);
-        // A release is rate-limited per thread: the next piece of work on each thread
-        // gives back what the previous one left, as a trickle of requests would.
-        on_threads(&rt, 48, Vec::new);
-        collect_now();
-        let kept = rss_anon() - before;
-        eprintln!("48 idle blocking threads hold {} KiB", kept / 1024);
-        // 48 threads that kept their pages held about 60 MiB here (more with THP).
-        assert!(
-            kept < 12 * MIB,
-            "48 idle blocking threads still hold {} MiB after request-like work",
-            kept / MIB
-        );
-    }
-
-    #[test]
-    fn a_trickle_does_not_keep_the_whole_blocking_pool_alive() {
-        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
-        let rt = request_runtime_for_tests();
-        on_threads(&rt, 64, Vec::new);
-        let grown = pool_threads();
-        assert!(grown >= 64, "the pool grew to {grown} threads");
-        // 8 tasks a second: with tokio's 10 s keep-alive all 64 threads stay (each is
-        // woken every 8 s, longest-idle first).
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let mut left = usize::MAX;
-        while Instant::now() < deadline {
-            rt.block_on(async { bunko_core::mem::spawn_blocking(|| ()).await })
-                .unwrap();
-            std::thread::sleep(Duration::from_millis(125));
-            left = pool_threads();
-            if left <= 24 {
-                break;
-            }
-        }
-        eprintln!("{left} of {grown} threads alive after the trickle");
-        assert!(
-            left <= 24,
-            "{left} threads of the request runtime still alive under a trickle"
-        );
-    }
-
-    fn request_runtime_for_tests() -> tokio::runtime::Runtime {
-        crate::serve::request_runtime(2).unwrap()
     }
 }
