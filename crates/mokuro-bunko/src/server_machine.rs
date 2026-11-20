@@ -499,22 +499,30 @@ mod full {
     /// Vulkan runtimes) is what this server's OCR worker said when it last started
     /// (`as_of`: how long ago; null before the first start, or when the packs it spoke
     /// of were removed or replaced since, and then the compiled packages are not
-    /// known), and a pack is in use only while the worker that said so runs.
+    /// known), and a pack is in use only while the worker that said so runs (also once
+    /// the backend preference changed under it: then only what its backend compiled
+    /// for is not taken from its report).
     pub(super) fn overview(m: &ServerMachine, config: &Config) -> Vec<(String, Value)> {
         let t = target(m, config);
         let hw = hwdetect::detect();
         let pref = t.backend_preference();
         let wanted = install_ocr::wanted_choice(&t, &hw, &t.backends_dir());
-        let report = m.worker.report().filter(|h| {
-            h.report.backend == pref
-                && h.report.installed
-                    == crate::local_ocr::state::installed_packs(&t.backends_dirs())
+        // The last report, while the packs it saw are the ones installed.
+        let last = m.worker.report().filter(|h| {
+            h.report.installed == crate::local_ocr::state::installed_packs(&t.backends_dirs())
         });
+        // What its backend compiled for holds for the preference it ran with only.
+        let report = last.clone().filter(|h| h.report.backend == pref);
         let running = m.worker.running().is_some();
-        let open_now = report
+        // The worker that said it and runs still, whatever the preference is now: its
+        // packs are in use and its runtimes are what it found.
+        let open_now = last
             .as_ref()
             .filter(|h| m.worker.is_running(h.pid))
             .map(|h| &h.report);
+        let shown = report
+            .as_ref()
+            .or(last.as_ref().filter(|_| open_now.is_some()));
         let in_use = |p: &Path| {
             open_now.is_some_and(|r| {
                 r.torch_pack.as_ref().is_some_and(|t| same_dir(&t.dir, p))
@@ -607,14 +615,9 @@ mod full {
                 // The Vulkan runtimes per GPU (candidates / skipped and why), as the
                 // worker found them.
                 "vulkan".into(),
-                report
-                    .as_ref()
-                    .map_or(Value::Null, |h| h.report.vulkan.clone()),
+                shown.map_or(Value::Null, |h| h.report.vulkan.clone()),
             ),
-            (
-                "as_of".into(),
-                json!(report.as_ref().map(|h| h.age().as_secs_f64())),
-            ),
+            ("as_of".into(), json!(shown.map(|h| h.age().as_secs_f64()))),
             ("worker_running".into(), json!(running)),
             (
                 // How the last worker ended (null: none did yet).
@@ -972,6 +975,49 @@ mod full {
             assert_eq!(starting["worker_running"], true);
             assert!(starting["backend"]["loaded"].is_null(), "{starting:#}");
             assert_eq!(in_use(&starting), [false, false]);
+        }
+
+        /// The backend preference changed (saved) while the worker that started with the
+        /// old one still runs: that worker is still shown running, its packs in use and
+        /// its Vulkan runtimes; only the compiled packages, which its backend found for
+        /// the old preference, are not taken for the new one's. Once it exits, nothing
+        /// of it is shown.
+        #[test]
+        fn a_changed_backend_preference_still_shows_the_worker_that_runs() {
+            let dir = tempfile::tempdir().unwrap();
+            let (m, worker, root) = server(dir.path());
+            let torch = crate::pack_removal::tests::pack(&root, "torch-cpu-2.13.0", "cpu");
+            let vulkan = crate::pack_removal::tests::pack(&root, "vulkan-0.8.0", "vulkan");
+            let report = report_of(&torch, Some(&vulkan), &root);
+            worker.hello(4242, &serde_json::to_value(&report).unwrap());
+            worker.spawned(4242);
+            let config = dir.path().join("config.yaml");
+            let text = std::fs::read_to_string(&config).unwrap();
+            std::fs::write(&config, text.replace("backend: cpu", "backend: auto")).unwrap();
+
+            let v = overview_of(&m);
+            assert_eq!(v["backend"]["preference"], "auto", "{v:#}");
+            assert_eq!(v["worker_running"], true);
+            assert_eq!(
+                v["backend"]["loaded"],
+                json!({"name": "torch-cpu-2.13.0", "variant": "cpu", "version": bunko_core::VERSION}),
+                "{v:#}"
+            );
+            assert_eq!(in_use(&v), [true, true]);
+            assert_eq!(v["vulkan"], report.vulkan);
+            assert!(v["as_of"].as_f64().is_some(), "{v:#}");
+            let models = v["models"].to_string();
+            assert!(
+                models.contains("not known until the OCR backend has loaded"),
+                "{models}"
+            );
+
+            worker.exited(4242);
+            let after = overview_of(&m);
+            assert!(after["backend"]["loaded"].is_null(), "{after:#}");
+            assert_eq!(in_use(&after), [false, false]);
+            assert!(after["vulkan"].is_null(), "{after:#}");
+            assert!(after["as_of"].is_null(), "{after:#}");
         }
 
         /// The overview says how the last worker ended (null before one did).

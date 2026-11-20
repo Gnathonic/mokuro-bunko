@@ -66,7 +66,8 @@ volume" and "now" (plus timed pauses); tray on Windows, macOS and Linux.
     the worker found it when it last started (`as_of`, seconds ago; null before its
     first start, or once the packs it saw were removed or replaced, when the compiled
     packages are not known), and a pack is `in_use` only while the worker that opened it
-    runs (`worker_running`; a worker still starting shows none in use; `worker_last_exit`
+    runs, also once the backend preference changed under it (then only the compiled
+    packages are not taken from it) (`worker_running`; a worker still starting shows none in use; `worker_last_exit`
     is how the last one ended, `{code, signal}`, and the page says when it did not end
     cleanly). Remove takes effect at once on
     every system, and is refused ("This server's OCR is still stopping: try again in a
