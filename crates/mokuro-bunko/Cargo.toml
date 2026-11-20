@@ -97,6 +97,8 @@ log = { version = "0.4", optional = true }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+# The OCR worker: the C runtime's standard output pointed at standard error.
+libc = "0.2"
 # `gui` on a double-click: is this console ours alone (started from Explorer)? Whether a
 # process it started is still running (gui::spawn::pid_alive).
 # The OCR worker: a job object that ends it with the server, its frames' handle.

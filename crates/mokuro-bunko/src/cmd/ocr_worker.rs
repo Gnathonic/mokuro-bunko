@@ -217,21 +217,27 @@ fn protocol_output() -> std::io::Result<std::fs::File> {
     }
 }
 
-/// A handle for the frames, and the standard output handle pointed at standard error
-/// (each DLL's C runtime takes its standard output from that handle when it loads).
+/// A handle for the frames, and standard output pointed at standard error: the
+/// process's standard output handle (what a DLL with a C runtime of its own takes when
+/// it loads) and the shared C runtime's descriptor 1 (what `printf` and `std::cout`
+/// write through in this executable and in every DLL built against the shared UCRT,
+/// libtorch and the MSVC C++ runtime among them: that runtime set it up from the
+/// original handle when the process started, so moving the handle alone leaves it on
+/// a handle that is closed here, or reused).
 #[cfg(windows)]
 fn protocol_output() -> std::io::Result<std::fs::File> {
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, INVALID_HANDLE_VALUE,
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::System::Console::{
         GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    // SAFETY: the standard handles are this process's own; the duplicate (not
-    // inheritable, so nothing the worker starts holds the pipe open) is owned by the
-    // File returned; the original is closed once standard output no longer names it.
+    // SAFETY: the standard handles and the C runtime's descriptors are this process's
+    // own, and nothing else runs yet. The duplicate (not inheritable, so nothing the
+    // worker starts holds the pipe open) is owned by the File returned. The original is
+    // closed once: by `_dup2`, when the runtime's descriptor 1 held it, else here.
     unsafe {
         let out = GetStdHandle(STD_OUTPUT_HANDLE);
         if out.is_null() || out == INVALID_HANDLE_VALUE {
@@ -247,7 +253,20 @@ fn protocol_output() -> std::io::Result<std::fs::File> {
             CloseHandle(dup);
             return Err(e);
         }
-        CloseHandle(out);
+        // The handle the runtime's descriptor 1 holds (-1 or -2: none).
+        let crt_out = libc::get_osfhandle(1) as HANDLE;
+        // Descriptor 1 becomes a duplicate of descriptor 2 (closing what it held; a
+        // console program's runtime also points the standard output handle at it).
+        if libc::dup2(2, 1) != 0 {
+            let e = std::io::Error::last_os_error();
+            CloseHandle(dup);
+            return Err(std::io::Error::other(format!(
+                "the C runtime's standard output could not be pointed at standard error ({e})"
+            )));
+        }
+        if crt_out != out {
+            CloseHandle(out);
+        }
         Ok(std::fs::File::from_raw_handle(dup as _))
     }
 }
