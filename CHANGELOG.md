@@ -541,11 +541,14 @@
     session(s) end as a crash, M go back to the queue`. A worker that fails before
     it is ready, or before a session's models are loaded, blames that session's
     volumes for nothing and counts no strike: they go back to the queue and their
-    generation waits before it tries again. A worker the server kills (it broke the
-    protocol, or a cancelled session never ended) blames only that session. A
-    session cancelled while its models load is given until it is ready to end. When this server's OCR cannot start at
-    all, it is tried again after 30 s, 2 min, 10 min, then every 30 min while OCR on
-    this machine is on.
+    generation waits before it tries again. A worker the server kills for a
+    cancelled session that never ended blames only that session, and one it kills
+    for anything else (it broke the protocol, stopped reading its input or did not
+    leave in time) blames none. A session cancelled while its models load is given
+    until it is ready to end. A worker killed and still exiting keeps the next one
+    back, also across a restart of this server's OCR, so two never share the GPU.
+    When this server's OCR cannot start at all, it is tried again after 30 s,
+    2 min, 10 min, then every 30 min while OCR on this machine is on.
   - Choosing another OCR backend, or an install of one finishing, restarts only this
     server's OCR, never the server.
   - Each worker runs with the OCR settings the server runs with when it starts the

@@ -337,8 +337,9 @@ A session whose models were still loading when the worker died had read no
 volume: its volumes go back to the queue unrecorded and its generation waits
 before it tries again (longer each time it happens again). The same holds when
 the server killed the worker itself (`This server's OCR worker was killed (<why>)`):
-it does so when the worker breaks the protocol or a cancelled session never
-ends, and only that session, if it was reading, is counted as a crash.
+it does so when the worker breaks the protocol, stops reading its input, does
+not leave in time or a cancelled session never ends, and only that last session,
+if it was reading, is counted as a crash.
 
 - **`This server's OCR worker stopped while idle (...)`**: it crashed with
   nothing to do; no volume is affected.

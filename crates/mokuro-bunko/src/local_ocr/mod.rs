@@ -95,6 +95,34 @@ impl WorkerSettings {
     }
 }
 
+/// Wait (at most `wait`) until no worker of an earlier start of this server's OCR runs.
+/// The host that killed one lets go of it after a short wait if it has not exited (stuck
+/// in a GPU driver's teardown) and keeps its own next worker back until it has; a
+/// restart (another backend, an install's end, a worker that offers other engines, OCR
+/// turned off and on) starts a new host, which keeps that rule only through this. Err:
+/// one still runs after `wait` (the start fails, and is tried again later), or the start
+/// was called off.
+#[cfg(feature = "ocr")]
+async fn earlier_workers_gone(
+    state: &state::WorkerState,
+    wait: std::time::Duration,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(), String> {
+    tokio::select! {
+        gone = state.wait_gone(wait) => {
+            if gone {
+                return Ok(());
+            }
+            let pid = state.running().map(|p| format!(" (pid {p})")).unwrap_or_default();
+            Err(format!(
+                "the last one{pid} has not exited {} s after this server's OCR let it go: none starts beside it",
+                wait.as_secs()
+            ))
+        }
+        _ = cancel.cancelled() => Err("cancelled".to_string()),
+    }
+}
+
 /// How the server starts its OCR worker.
 #[cfg(feature = "ocr")]
 pub struct WorkerSetup {
@@ -190,9 +218,14 @@ mod full {
                 state: self.worker.state.clone(),
             });
             let options = self.host_options(results_dir);
+            let state = self.worker.state.clone();
             // In a task of its own: called off, it kills a worker still starting even
-            // once the server has stopped waiting for this future.
-            let started = tokio::spawn(worker::start(spawner, options, cancel));
+            // once the server has stopped waiting for this future. Its first worker
+            // never starts beside one an earlier start left exiting.
+            let started = tokio::spawn(async move {
+                super::earlier_workers_gone(&state, worker::host::EXIT_WAIT, &cancel).await?;
+                worker::start(spawner, options, cancel).await
+            });
             Box::pin(async move {
                 let link = started
                     .await
@@ -410,5 +443,84 @@ mod tests {
                 .any(|a| a.to_string_lossy().contains("\"jobs\":2")),
             "{args:?}"
         );
+    }
+
+    /// A worker an earlier start's host killed and let go of before it exited keeps the
+    /// next start's first worker back until it has (two never share the GPU), up to a
+    /// bound that fails the start; a start called off meanwhile ends at once.
+    #[tokio::test]
+    async fn a_start_waits_for_a_worker_an_earlier_start_left_exiting() {
+        use std::time::{Duration, Instant};
+        let s = Arc::new(state::WorkerState::new());
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let long = Duration::from_secs(10);
+        earlier_workers_gone(&s, long, &cancel).await.unwrap();
+
+        s.spawned(4242);
+        let s2 = s.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            s2.exited(4242);
+        });
+        let t = Instant::now();
+        earlier_workers_gone(&s, long, &cancel).await.unwrap();
+        assert!(
+            t.elapsed() >= Duration::from_millis(60),
+            "{:?}",
+            t.elapsed()
+        );
+
+        s.spawned(4343);
+        let error = earlier_workers_gone(&s, Duration::from_millis(50), &cancel)
+            .await
+            .unwrap_err();
+        assert!(error.contains("pid 4343"), "{error}");
+
+        let off = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            off.cancel();
+        });
+        let t = Instant::now();
+        let error = earlier_workers_gone(&s, long, &cancel).await.unwrap_err();
+        assert_eq!(error, "cancelled");
+        assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    /// The factory's start spawns nothing while an earlier worker still runs: called
+    /// off, it ends without a worker of its own ever having started.
+    #[tokio::test]
+    async fn the_factorys_start_spawns_no_worker_beside_an_exiting_one() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let worker = Arc::new(state::WorkerState::new());
+        let factory = full::Factory::new(
+            None,
+            None,
+            WorkerSetup {
+                config_path: dir.path().join("config.yaml"),
+                cli_backend: None,
+                verbose: false,
+                state: worker.clone(),
+            },
+        );
+        worker.spawned(4242);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let start = factory.start(&dir.path().join(".processing"), cancel.clone());
+        tokio::pin!(start);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut start)
+                .await
+                .is_err(),
+            "the start waits"
+        );
+        assert!(worker.is_running(4242));
+        assert_eq!(worker.running(), Some(4242), "no worker was spawned");
+        cancel.cancel();
+        let ended = tokio::time::timeout(Duration::from_secs(5), start)
+            .await
+            .expect("a start called off ends");
+        assert!(ended.is_err());
+        assert_eq!(worker.running(), Some(4242), "no worker was spawned");
     }
 }

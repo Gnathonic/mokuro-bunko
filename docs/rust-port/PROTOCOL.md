@@ -194,16 +194,18 @@ and it is always there while OCR on this machine is on:
   worker that was killed and has not exited 2 s later (stuck in a GPU driver's
   teardown) is let go of for its sessions, but the next starts only once it has
   exited; still there 30 s after its kill, it fails the starts that wait for it (their
-  rows back off) rather than put a second worker on the GPU beside it.
+  rows back off) rather than put a second worker on the GPU beside it. So it is across
+  a retire: the first worker of the next start of this server's OCR waits (at most
+  30 s, else that start fails and is retried) for every earlier one to have exited.
 - **Crash.** A worker that ends while it runs, or that the server kills (it breaks the
   protocol: a line over the cap, a second `hello`; it is wedged: its input is not read,
-  or a cancelled session does not end),
-  takes its sessions down. The events it said before are passed on first, and the
+  a cancelled session does not end, or it does not leave in time), takes its sessions
+  down. The events it said before are passed on first, and the
   scratch the open sessions and benchmarks leave is removed (every claim directory but
   those whose `volume_done` was passed on). Then each open session ends by who answers
   for it:
-  - A session that was `ready` when the worker ended by itself (a crash, an OOM kill),
-    or the one the server killed it for, is a runner that died: `fatal` + `exit` (the
+  - A session that was `ready` when the worker ended by itself (a crash, an OOM kill)
+    or was killed for that very session is a runner that died: `fatal` + `exit` (the
     worker's exit code, or minus its signal, as the returncode; never 0). The scheduler
     handles it as a local runner crash: the oldest delivered claim gets a failure
     record, the others go back unrecorded, and a session that finished nothing is a
@@ -219,9 +221,10 @@ and it is always there while OCR on this machine is on:
   runner, and the worker is killed for it. A runner sees its cancel only once its
   models are loaded (and loads take turns), so for a session cancelled while they load
   the 60 s start at its `ready`; one that says neither `ready` nor `exit` within 10 min
-  (the scheduler's own wedge time) is wedged too.
+  (the scheduler's own wedge time) is wedged too, and that kill blames no session.
 - **Retire.** Turning OCR on this machine off, a restart of this server's OCR (another
-  backend, an install's end) and the server's stop drop the op channel: the worker is
+  backend, an install's end, a worker that offers other engines or devices) and the
+  server's stop drop the op channel: the worker is
   told to `leave` (10 s), killed 2 s after that, and nothing is synthesized, since the
   scheduler already let go of the machine.
 - **Never an orphan.** The worker exits when its input ends or its parent is no longer
