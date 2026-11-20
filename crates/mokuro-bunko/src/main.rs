@@ -12,6 +12,7 @@ mod hwdetect;
 mod local_ocr;
 mod logging;
 mod machine;
+mod memory;
 mod no_args;
 #[cfg(feature = "ocr")]
 mod ocr_install;
@@ -83,6 +84,14 @@ fn main() {
     } else {
         Cli::parse_from(args)
     };
+    // `serve` turns transparent huge pages off for itself (memory.rs), and the setting
+    // survives fork and exec. Every other command of this binary may be a child `serve`
+    // started (its OCR worker, `install-ocr --probe`, `update prefetch`, a processor of
+    // the no-arguments start) and turns them back on before anything else; a self-update
+    // re-runs `serve`, which turns them off again.
+    if !matches!(cli.command, Some(Command::Serve(_))) {
+        memory::restore_transparent_huge_pages();
+    }
     if cli.version {
         println!("mokuro-bunko, version {}", bunko_core::VERSION);
         println!("flavor: {FLAVOR}, target: {}", bunko_update::TARGET);

@@ -29,12 +29,9 @@ pub fn run(args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Res
             .min(4),
         n => n as usize,
     };
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(threads)
-        .max_blocking_threads(64)
-        .thread_name("bunko")
-        .enable_all()
-        .build()?;
+    // Before the runtimes start their threads (crate::memory).
+    crate::memory::configure_server();
+    let runtime = request_runtime(threads)?;
     // Background work (metadata passes, cache refreshes, thumbnails, OCR control, update
     // checks) runs on a runtime of its own, so no burst of it can make a request wait
     // (bunko_server::rt).
@@ -48,6 +45,7 @@ pub fn run(args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Res
     ));
     if let Some(rt) = &background.0 {
         bunko_server::rt::set_background(rt.handle().clone());
+        rt.spawn(crate::memory::purge_periodically());
     }
     // Before anything loads an OCR backend pack (the update probe below, OCR): delete
     // what a removal left, and honour an older 0.8's removal put off to this start
@@ -225,6 +223,24 @@ pub fn run(args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Res
             }
             Ok(())
         })
+}
+
+/// How long an idle thread of the request runtime's blocking pool waits for work before
+/// it exits (tokio's default is 10 s). The pool wakes its longest-idle thread first, so a
+/// trickle of requests keeps about `tasks per second x keep-alive` threads alive; every
+/// one of them is a stack and a heap of its own (crate::memory).
+pub const REQUEST_BLOCKING_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The runtime requests are served on: `threads` workers and at most 64 blocking threads
+/// (ARCHITECTURE.md §3).
+pub fn request_runtime(threads: usize) -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
+        .max_blocking_threads(64)
+        .thread_keep_alive(REQUEST_BLOCKING_KEEP_ALIVE)
+        .thread_name("bunko")
+        .enable_all()
+        .build()
 }
 
 /// The background runtime, shut down when `run` returns: a background job stuck in a

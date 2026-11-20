@@ -158,7 +158,29 @@ Target steady-state RSS ≤ 64 MB with a 10k-volume library; peak ≤ 256 MB (me
   still kept, with a warning in the log.
 - SQLite's page cache is 8 MiB split across all connections; `mmap` stays off.
 - mimalloc is the global allocator (returns memory to the OS better than glibc malloc
-  under fragmentation; musl's allocator is too slow for the static Linux build).
+  under fragmentation; musl's allocator is too slow for the static Linux build). It keeps
+  what a thread frees in that thread's heap, and the request runtime's blocking pool has
+  up to 64 threads, so the budget relies on these settings of `serve` (`mokuro-bunko`
+  `memory.rs`):
+  - request work handed to `spawn_blocking` runs inside `bunko_core::mem::released`,
+    which ends it with a collect of that thread's heap (at most every 50 ms per
+    thread). New request work on the blocking pool must go through it too;
+  - the request runtime's idle blocking threads exit after 2 s: the pool wakes its
+    longest-idle thread first, so with tokio's 10 s a trickle of requests kept all 64
+    alive;
+  - the background runtime purges freed memory every 5 s (an idle server allocates
+    nothing that would trigger it), and on glibc trims the C heap SQLite uses, which
+    may have at most two arenas (one per blocking thread left 15 MiB of free space
+    resident);
+  - transparent huge pages are off for the server process (`PR_SET_THP_DISABLE`). The
+    setting is inherited by child processes: one that wants huge pages calls
+    `memory::restore_transparent_huge_pages`.
+
+  Measured on a synthetic library of 12,800 volumes (lite build, glibc, 32 cores), 128
+  clients for 5 min, then 10 requests a second: at most about 160 MiB during the burst
+  (was 0.6 GiB), 40-60 MiB under the trickle (was 0.35 GiB), at the same throughput.
+  The cold first metadata pass still peaks at 230-290 MiB with or without these
+  settings: a sidecar (28 MB here) is read whole and parsed into a full JSON tree.
 - The only image decoding on the server is cover thumbnails: one at a time, the decode
   capped, so a hostile "cover" cannot take a small host's memory.
 - The same budget applies to a full build's server process: it loads no OCR backend,

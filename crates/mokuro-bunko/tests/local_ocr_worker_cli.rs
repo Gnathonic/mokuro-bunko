@@ -326,6 +326,17 @@ fn parent_of(pid: u32) -> Option<u32> {
     stat_field(&stat, 1)?.parse().ok()
 }
 
+/// Whether transparent huge pages may back a process's memory (`THP_enabled` in its
+/// status; None on a kernel that does not show it, before 5.0).
+#[cfg(target_os = "linux")]
+fn thp_enabled(pid: u32) -> Option<bool> {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("THP_enabled:"))
+        .map(|v| v.trim() == "1")
+}
+
 /// The server's OCR threads: the session runners, their volumes and stats, a
 /// benchmark's (the scheduler's own `ocr-scheduler` and `ocr-helper` are no OCR).
 #[cfg(target_os = "linux")]
@@ -475,6 +486,16 @@ fn a_held_volume_runs_in_a_worker_child_not_in_the_server() {
         assert!(threads.is_empty(), "OCR threads in the server: {threads:?}");
         let maps = backend_maps(s.pid());
         assert!(maps.is_empty(), "the server maps an OCR backend: {maps:?}");
+        // The server turns transparent huge pages off for itself (memory.rs), a setting
+        // its children inherit across exec; the worker turns them back on.
+        if let Some(server) = thp_enabled(s.pid()) {
+            assert!(!server, "the server's transparent huge pages are off");
+            assert_eq!(
+                thp_enabled(worker),
+                Some(true),
+                "the worker's transparent huge pages are back on"
+            );
+        }
     }
     // The worker's own lines reach the server's log.
     assert!(

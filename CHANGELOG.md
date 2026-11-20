@@ -800,6 +800,19 @@
   that ended, to answer a late result for it, and never forgot one, so a server that
   ran OCR for a long time held one more entry for every session. It now forgets them
   after an hour, and keeps at most 4096.
+- **The server gives memory back after a busy spell, and a few readers no longer keep
+  it high.** Each thread of the server's request pool kept the memory its last
+  requests had used (folder listings, the catalog's library page, file read buffers)
+  for as long as the thread lived, and a light steady trickle of requests (a few open
+  reader tabs) kept all 64 of them alive: on a library of about 10,000 volumes the
+  server held 0.5 GiB after a burst of 128 clients and over 0.3 GiB at ten requests a
+  second, against a budget of 64 MiB. A thread now hands its unused memory back when
+  its request work ends, idle threads of the pool exit after 2 s instead of 10 s, freed
+  memory is returned to the system every few seconds even when nothing else runs (on
+  glibc systems the C heap SQLite uses too, in at most two arenas), and transparent huge
+  pages are off for the server process (they doubled what each thread kept). On the
+  same library and load the server now peaks at about 160 MiB during the burst and
+  stays under 64 MiB at a trickle, at the same throughput.
 - **The OCR walk no longer downloads every sidecar again after a start or a settings
   change.** With generation upgrades on, every walk asks of each volume whether its main
   `.mokuro` is outdated and whether each generation layer is Bunko's own output at an
