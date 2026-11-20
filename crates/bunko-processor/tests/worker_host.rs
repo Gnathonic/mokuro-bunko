@@ -1029,7 +1029,8 @@ async fn each_end_says_who_ended_the_worker() {
         ends.lock()[0],
         WorkerEnd {
             by: EndedBy::Leaving,
-            status: ExitInfo::code(0)
+            status: ExitInfo::code(0),
+            pid: Some(spawner.child(0).unwrap().pid()),
         }
     );
 
@@ -1051,14 +1052,16 @@ async fn each_end_says_who_ended_the_worker() {
         ends[1],
         WorkerEnd {
             by: EndedBy::Itself,
-            status: ExitInfo::code(139)
+            status: ExitInfo::code(139),
+            pid: Some(spawner.child(1).unwrap().pid()),
         }
     );
     assert_eq!(
         ends[2],
         WorkerEnd {
             by: EndedBy::Host("it said hello twice".into()),
-            status: ExitInfo::signal(9)
+            status: ExitInfo::signal(9),
+            pid: Some(spawner.child(2).unwrap().pid()),
         }
     );
 }

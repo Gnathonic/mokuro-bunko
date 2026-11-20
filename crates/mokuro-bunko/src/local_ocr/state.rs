@@ -3,6 +3,7 @@
 //! on, its Vulkan runtimes) and whether one runs now. The admin overview and the backend
 //! removal read it instead of opening an OCR backend in the server.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -84,6 +85,9 @@ pub struct LoadedPack {
     pub bunko_version: String,
 }
 
+/// The most workers whose start order is kept until their end is told.
+const MAX_STARTS_KEPT: usize = 64;
+
 /// Shared by the factory, its spawner and the admin overview.
 #[derive(Debug)]
 pub struct WorkerState {
@@ -91,7 +95,12 @@ pub struct WorkerState {
     /// Every worker process alive now, oldest first: two may be, briefly (one leaving
     /// while the next starts), and the pack is in use until both are gone.
     running: watch::Sender<Vec<u32>>,
-    last_exit: Mutex<Option<WorkerEnd>>,
+    /// The newest worker's end so far, and that worker's place in the start order
+    /// (None: not known).
+    last_exit: Mutex<Option<(WorkerEnd, Option<u64>)>>,
+    /// The start order: the last number given, and the number of each worker spawned
+    /// whose end is not told yet (by pid).
+    starts: Mutex<(u64, HashMap<u32, u64>)>,
     /// A spawn holds it shared from before its process starts until it counts as
     /// running; a switch of the OCR backend (an update, a removal) holds it whole, so no
     /// worker starts between "none runs" and the switch ([`Self::lock_out_when_gone`]).
@@ -104,6 +113,7 @@ impl Default for WorkerState {
             report: Mutex::new(None),
             running: watch::channel(Vec::new()).0,
             last_exit: Mutex::new(None),
+            starts: Mutex::new((0, HashMap::new())),
             spawns: Arc::new(RwLock::new(())),
         }
     }
@@ -197,10 +207,10 @@ impl WorkerState {
         }
     }
 
-    /// How the last worker ended and who ended it (None: none ended yet; the admin
-    /// overview says it).
+    /// How the last worker ended and who ended it: of the workers that ended, the one
+    /// started last (None: none ended yet; the admin overview says it).
     pub fn last_exit(&self) -> Option<WorkerEnd> {
-        self.last_exit.lock().clone()
+        self.last_exit.lock().as_ref().map(|(end, _)| end.clone())
     }
 
     /// Worker `pid` said hello with this report (a report that does not parse is kept
@@ -214,13 +224,32 @@ impl WorkerState {
         });
     }
 
-    /// The host saw a worker end.
+    /// The host saw a worker end. A killed worker that lingered is told only once it
+    /// has exited, maybe after a newer one ended: an end of a worker started before the
+    /// one recorded is not kept. One whose start is not known is kept.
     pub(crate) fn ended(&self, end: &WorkerEnd) {
-        *self.last_exit.lock() = Some(end.clone());
+        let order = end.pid.and_then(|pid| self.starts.lock().1.remove(&pid));
+        let mut last = self.last_exit.lock();
+        let older = matches!((&*last, order), (Some((_, Some(kept))), Some(n)) if n < *kept);
+        if !older {
+            *last = Some((end.clone(), order));
+        }
     }
 
     /// The spawner started process `pid`.
     pub(crate) fn spawned(&self, pid: u32) {
+        {
+            let mut starts = self.starts.lock();
+            starts.0 += 1;
+            let n = starts.0;
+            starts.1.insert(pid, n);
+            // Bounded: an end never told (none should be) is forgotten.
+            if starts.1.len() > MAX_STARTS_KEPT
+                && let Some(oldest) = starts.1.iter().min_by_key(|(_, n)| **n).map(|(p, _)| *p)
+            {
+                starts.1.remove(&oldest);
+            }
+        }
         self.running.send_modify(|now| {
             if !now.contains(&pid) {
                 now.push(pid);
@@ -378,6 +407,40 @@ mod tests {
                 .is_some()
         );
         t.join().unwrap();
+    }
+
+    /// A killed worker that lingers is told ended only once it has exited, which may be
+    /// after a newer one already ended: the record stays the newest worker's end, so
+    /// the overview never shows an older worker's end over it.
+    #[test]
+    fn the_last_end_is_the_newest_workers_that_ended() {
+        use bunko_processor::worker::{EndedBy, ExitInfo};
+        let end = |pid, by, status| WorkerEnd {
+            by,
+            status,
+            pid: Some(pid),
+        };
+        let s = WorkerState::new();
+        s.spawned(7);
+        s.exited(7);
+        s.spawned(8);
+        s.ended(&end(8, EndedBy::Leaving, ExitInfo::code(0)));
+        assert_eq!(s.last_exit().unwrap().pid, Some(8));
+        // 7's late end: older than 8, so 8's stays.
+        s.ended(&end(
+            7,
+            EndedBy::Host("it said hello twice".into()),
+            ExitInfo::signal(9),
+        ));
+        let last = s.last_exit().unwrap();
+        assert_eq!(
+            (last.pid, last.by, last.status),
+            (Some(8), EndedBy::Leaving, ExitInfo::code(0))
+        );
+        // A newer one's end is recorded.
+        s.spawned(9);
+        s.ended(&end(9, EndedBy::Itself, ExitInfo::signal(11)));
+        assert_eq!(s.last_exit().unwrap().pid, Some(9));
     }
 
     #[tokio::test]

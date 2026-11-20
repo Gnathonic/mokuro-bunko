@@ -208,6 +208,8 @@ pub enum EndedBy {
 pub struct WorkerEnd {
     pub by: EndedBy,
     pub status: ExitInfo,
+    /// Its process (None: its spawn reported none).
+    pub pid: Option<u32>,
 }
 
 /// Told every end of a child that was spawned (one killed that lingers: once it has
@@ -759,7 +761,11 @@ impl Host {
         if let (Some(l), Some(on_exit)) = (self.lingering.take(), self.options.on_exit.clone()) {
             tokio::spawn(async move {
                 if let Ok(status) = l.exit.await {
-                    on_exit(&WorkerEnd { by: l.by, status });
+                    on_exit(&WorkerEnd {
+                        by: l.by,
+                        status,
+                        pid: l.pid,
+                    });
                 }
             });
         }
@@ -880,6 +886,7 @@ impl Host {
                         on_exit(&WorkerEnd {
                             by: l.by,
                             status: exit,
+                            pid: l.pid,
                         });
                     }
                 }
@@ -1652,6 +1659,7 @@ impl Host {
             on_exit(&WorkerEnd {
                 by: child.ended_by(),
                 status: child.status(),
+                pid: child.pid,
             });
         }
     }

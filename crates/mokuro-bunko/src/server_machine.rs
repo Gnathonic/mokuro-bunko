@@ -1038,7 +1038,11 @@ mod full {
             let (m, worker, _) = server(dir.path());
             use bunko_processor::worker::{EndedBy, ExitInfo, WorkerEnd};
             assert!(overview_of(&m)["worker_last_exit"].is_null());
-            let end = |by, status| WorkerEnd { by, status };
+            let end = |by, status| WorkerEnd {
+                by,
+                status,
+                pid: None,
+            };
             worker.ended(&end(EndedBy::Leaving, ExitInfo::code(0)));
             assert_eq!(
                 overview_of(&m)["worker_last_exit"],
