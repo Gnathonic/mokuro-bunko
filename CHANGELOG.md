@@ -573,7 +573,9 @@
     compiled packages are not known. A pack is "in use" only while the worker that
     opened it runs. The machine overview's JSON gains `as_of` (seconds since that
     start, null when there is no such report), `worker_running` and
-    `worker_last_exit` (how the last worker ended); Remove's answer
+    `worker_last_exit` (how the last worker ended, and whether it left as told,
+    crashed, or was killed by the server and why; the page says the last two);
+    Remove's answer
     loses `deferred` and the packs lose `removing`.
   - An update (automatic, or **Update now**) holds new OCR work and benchmarks, then
     waits up to 90 s for the worker to exit before it switches the backend pack; no

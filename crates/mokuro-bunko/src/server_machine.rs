@@ -620,13 +620,24 @@ mod full {
             ("as_of".into(), json!(shown.map(|h| h.age().as_secs_f64()))),
             ("worker_running".into(), json!(running)),
             (
-                // How the last worker ended (null: none did yet).
+                // How the last worker ended (null: none did yet): its exit status, and
+                // who ended it (`left` as told, `by_itself`, or `killed` by this server
+                // for `reason`).
                 "worker_last_exit".into(),
-                json!(
-                    m.worker
-                        .last_exit()
-                        .map(|e| json!({"code": e.code, "signal": e.signal}))
-                ),
+                json!(m.worker.last_exit().map(|e| {
+                    use bunko_processor::worker::EndedBy;
+                    let (ended, reason) = match &e.by {
+                        EndedBy::Leaving => ("left", None),
+                        EndedBy::Itself => ("by_itself", None),
+                        EndedBy::Host(why) => ("killed", Some(why.clone())),
+                    };
+                    json!({
+                        "code": e.status.code,
+                        "signal": e.status.signal,
+                        "ended": ended,
+                        "reason": reason,
+                    })
+                })),
             ),
             (
                 "install".into(),
@@ -1025,16 +1036,26 @@ mod full {
         fn the_overview_says_how_the_last_worker_ended() {
             let dir = tempfile::tempdir().unwrap();
             let (m, worker, _) = server(dir.path());
+            use bunko_processor::worker::{EndedBy, ExitInfo, WorkerEnd};
             assert!(overview_of(&m)["worker_last_exit"].is_null());
-            worker.ended(bunko_processor::worker::ExitInfo::code(0));
+            let end = |by, status| WorkerEnd { by, status };
+            worker.ended(&end(EndedBy::Leaving, ExitInfo::code(0)));
             assert_eq!(
                 overview_of(&m)["worker_last_exit"],
-                json!({"code": 0, "signal": null})
+                json!({"code": 0, "signal": null, "ended": "left", "reason": null})
             );
-            worker.ended(bunko_processor::worker::ExitInfo::signal(9));
+            worker.ended(&end(EndedBy::Itself, ExitInfo::signal(11)));
             assert_eq!(
                 overview_of(&m)["worker_last_exit"],
-                json!({"code": null, "signal": 9})
+                json!({"code": null, "signal": 11, "ended": "by_itself", "reason": null})
+            );
+            worker.ended(&end(
+                EndedBy::Host("it did not leave in time".into()),
+                ExitInfo::signal(9),
+            ));
+            assert_eq!(
+                overview_of(&m)["worker_last_exit"],
+                json!({"code": null, "signal": 9, "ended": "killed", "reason": "it did not leave in time"})
             );
         }
 

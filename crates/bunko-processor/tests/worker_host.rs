@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bunko_control::{Activity, Changes, PauseMode, PauseState};
-use bunko_processor::worker::host::{self, ExitInfo, HostLink, HostOptions};
+use bunko_processor::worker::host::{self, EndedBy, ExitInfo, HostLink, HostOptions, WorkerEnd};
 use bunko_processor::worker::in_process::{ChildIo, ChildMain, InProcessSpawner};
 use bunko_processor::worker::wire::{
     FromWorker, Hello, MAX_FRAME_BYTES, ToWorker, WORKER_PROTOCOL, read_frame, write_frame,
@@ -143,8 +143,30 @@ fn options(dir: &Path) -> (HostOptions, Exits) {
     let exits: Exits = Arc::default();
     let mut options = HostOptions::new(dir.join("results"));
     let seen = exits.clone();
-    options.on_exit = Some(Arc::new(move |e| seen.lock().push(e)));
+    options.on_exit = Some(Arc::new(move |e: &WorkerEnd| seen.lock().push(e.status)));
     (options, exits)
+}
+
+/// Every child's end with who ended it, as the host reported it.
+type Ends = Arc<Mutex<Vec<WorkerEnd>>>;
+
+fn options_ends(dir: &Path) -> (HostOptions, Ends) {
+    let ends: Ends = Arc::default();
+    let mut options = HostOptions::new(dir.join("results"));
+    let seen = ends.clone();
+    options.on_exit = Some(Arc::new(move |e: &WorkerEnd| seen.lock().push(e.clone())));
+    (options, ends)
+}
+
+/// Wait (on paused time) until `ends` holds `n`.
+async fn until_ends(ends: &Ends, n: usize) {
+    for _ in 0..1000 {
+        if ends.lock().len() >= n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("not {n} ends: {:?}", ends.lock());
 }
 
 /// Start a host whose first child is a script that says hello; that child, told the
@@ -990,6 +1012,55 @@ async fn a_crash_passes_on_what_was_said_then_ends_what_was_open() {
     child.exit(139);
     no_event(&mut link, Duration::from_secs(5)).await;
     assert_eq!(exits.lock().last(), Some(&ExitInfo::code(139)));
+}
+
+/// Each worker's end says who ended it: one that left as told, one that crashed by
+/// itself, and one the host killed (with the reason), so the admin panel does not call
+/// a clean leave or the host's own kill a crash.
+#[tokio::test(start_paused = true)]
+async fn each_end_says_who_ended_the_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (options, ends) = options_ends(dir.path());
+    let (link, mut child) = start_up(&spawner, &mut children, options).await;
+    idle_out(&mut child).await;
+    until_ends(&ends, 1).await;
+    assert_eq!(
+        ends.lock()[0],
+        WorkerEnd {
+            by: EndedBy::Leaving,
+            status: ExitInfo::code(0)
+        }
+    );
+
+    for (n, sid) in [(1, "s1"), (2, "s2")] {
+        link.ops.send(open(sid)).await.unwrap();
+        let mut child = next_child(&mut children).await;
+        child.hello().await;
+        child.expect(ToWorker::Pause(None)).await;
+        child.expect(ToWorker::Op(open(sid))).await;
+        if n == 1 {
+            child.exit(139);
+        } else {
+            child.hello().await;
+        }
+        until_ends(&ends, n + 1).await;
+    }
+    let ends = ends.lock().clone();
+    assert_eq!(
+        ends[1],
+        WorkerEnd {
+            by: EndedBy::Itself,
+            status: ExitInfo::code(139)
+        }
+    );
+    assert_eq!(
+        ends[2],
+        WorkerEnd {
+            by: EndedBy::Host("it said hello twice".into()),
+            status: ExitInfo::signal(9)
+        }
+    );
 }
 
 #[tokio::test(start_paused = true)]

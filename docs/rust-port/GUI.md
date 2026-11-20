@@ -68,8 +68,9 @@ volume" and "now" (plus timed pauses); tray on Windows, macOS and Linux.
     packages are not known), and a pack is `in_use` only while the worker that opened it
     runs, also once the backend preference changed under it (then only the compiled
     packages are not taken from it) (`worker_running`; a worker still starting shows none in use; `worker_last_exit`
-    is how the last one ended, `{code, signal}`, and the page says when it did not end
-    cleanly). Remove takes effect at once on
+    is how the last one ended, `{code, signal, ended, reason}`, `ended` being `left` (as
+    told), `by_itself` (a crash) or `killed` (by this server, for `reason`); the page
+    says when it crashed or was killed, and why). Remove takes effect at once on
     every system, and is refused ("This server's OCR is still stopping: try again in a
     moment") while the worker has not exited. Installs come only from the signed release
     or the `ocr-offline` folder next to the program; no page names a folder. One install

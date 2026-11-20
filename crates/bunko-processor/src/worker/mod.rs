@@ -20,7 +20,7 @@ pub mod in_process;
 pub mod wire;
 
 pub use child::{ChildOptions, serve_child};
-pub use host::{ExitInfo, HostLink, HostOptions, Spawn, Spawned, start};
+pub use host::{EndedBy, ExitInfo, HostLink, HostOptions, Spawn, Spawned, WorkerEnd, start};
 
 /// This build's version: a worker's `hello` says it, and a server refuses a worker of
 /// another build.

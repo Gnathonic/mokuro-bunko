@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use bunko_control::PauseState;
 use bunko_core::Config;
 use bunko_db::{Database, DbOptions};
-use bunko_processor::worker::host::{ExitInfo, HostOptions, Spawn};
+use bunko_processor::worker::host::{ExitInfo, HostOptions, Spawn, WorkerEnd};
 use bunko_processor::worker::in_process::{self, ChildIo, ChildMain, InProcessSpawner};
 use bunko_processor::worker::wire::{
     FromWorker, Hello, MAX_FRAME_BYTES, WORKER_PROTOCOL, read_frame, write_frame,
@@ -358,7 +358,7 @@ impl LocalProcessorFactory for WorkerLocal {
         options.hello_wait = self.hello_wait;
         options.respawn_gap = Duration::from_millis(100);
         let exits = self.exits.clone();
-        options.on_exit = Some(Arc::new(move |e| exits.lock().push(e)));
+        options.on_exit = Some(Arc::new(move |e: &WorkerEnd| exits.lock().push(e.status)));
         let spawner: Arc<dyn Spawn> = self.spawner.clone();
         Box::pin(async move {
             let link = bunko_processor::worker::start(spawner, options, cancel).await?;

@@ -336,7 +336,7 @@ mod full {
                 }
             }));
             let state = self.worker.state.clone();
-            options.on_exit = Some(Arc::new(move |exit| state.ended(exit)));
+            options.on_exit = Some(Arc::new(move |end| state.ended(end)));
             options
         }
     }

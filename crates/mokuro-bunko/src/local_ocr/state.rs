@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bunko_processor::worker::ExitInfo;
+use bunko_processor::worker::WorkerEnd;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -91,7 +91,7 @@ pub struct WorkerState {
     /// Every worker process alive now, oldest first: two may be, briefly (one leaving
     /// while the next starts), and the pack is in use until both are gone.
     running: watch::Sender<Vec<u32>>,
-    last_exit: Mutex<Option<ExitInfo>>,
+    last_exit: Mutex<Option<WorkerEnd>>,
     /// A spawn holds it shared from before its process starts until it counts as
     /// running; a switch of the OCR backend (an update, a removal) holds it whole, so no
     /// worker starts between "none runs" and the switch ([`Self::lock_out_when_gone`]).
@@ -197,9 +197,10 @@ impl WorkerState {
         }
     }
 
-    /// How the last worker ended (None: none ended yet; the admin overview says it).
-    pub fn last_exit(&self) -> Option<ExitInfo> {
-        *self.last_exit.lock()
+    /// How the last worker ended and who ended it (None: none ended yet; the admin
+    /// overview says it).
+    pub fn last_exit(&self) -> Option<WorkerEnd> {
+        self.last_exit.lock().clone()
     }
 
     /// Worker `pid` said hello with this report (a report that does not parse is kept
@@ -214,8 +215,8 @@ impl WorkerState {
     }
 
     /// The host saw a worker end.
-    pub(crate) fn ended(&self, exit: ExitInfo) {
-        *self.last_exit.lock() = Some(exit);
+    pub(crate) fn ended(&self, end: &WorkerEnd) {
+        *self.last_exit.lock() = Some(end.clone());
     }
 
     /// The spawner started process `pid`.

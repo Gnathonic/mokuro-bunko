@@ -5116,12 +5116,16 @@ function renderMachine(m) {
         ? 'Compiled packages and GPU runtimes as this server\'s OCR worker found them when it last started (' +
             agoShort(Date.now() / 1000 - m.as_of) + ').'
         : '';
-    // A worker that did not end cleanly (`worker_last_exit`: {code, signal} or null).
+    // How the last worker ended (`worker_last_exit`: {code, signal, ended, reason} or
+    // null): nothing is said of one that left as told; one that ended by itself
+    // crashed; one this server killed says why.
     const ended = m.worker_last_exit || null;
-    const crashed = ended && (ended.signal != null || (ended.code != null && ended.code !== 0))
-        ? 'The last OCR worker stopped unexpectedly (' +
-            (ended.signal != null ? 'signal ' + ended.signal : 'exit code ' + ended.code) + ').'
-        : '';
+    const status = ended && (ended.signal != null ? 'signal ' + ended.signal
+        : ended.code != null ? 'exit code ' + ended.code : 'exit status unknown');
+    const crashed = !ended || ended.ended === 'left' ? ''
+        : ended.ended === 'killed'
+            ? 'This server stopped its last OCR worker (' + (ended.reason || status) + ').'
+            : 'The last OCR worker stopped unexpectedly (' + status + ').';
     document.getElementById('machine-models-dir').textContent = [mm.downloads === false
         ? 'Downloads are off here (MOKURO_MODELS_DOWNLOAD).' : '', asOf, crashed].filter(Boolean).join(' ');
     const inUse = loadedPack || (m.packs || []).find((p) => p.in_use) || (m.packs || [])[0];

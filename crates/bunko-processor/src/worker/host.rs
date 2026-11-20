@@ -116,6 +116,8 @@ const OPS_CAPACITY: usize = 64;
 /// How long one half of an ended child (its output, its process) is waited for once the
 /// other half ended, and how long a killed one is waited for.
 const REAP_WAIT: Duration = Duration::from_secs(2);
+/// Why a child told to leave was killed when its time was up.
+const LEFT_LATE: &str = "it did not leave in time";
 /// Frames read ahead of the host.
 const READ_AHEAD: usize = 16;
 /// Frames queued for the task that writes a child's input.
@@ -188,8 +190,28 @@ pub trait Spawn: Send + Sync {
 
 /// Told every `hello` (the worker's pid, its catalog, its report).
 pub type OnHello = Arc<dyn Fn(&Hello) + Send + Sync>;
-/// Told every end of a child that was spawned.
-pub type OnExit = Arc<dyn Fn(ExitInfo) + Send + Sync>;
+/// Who ended a child.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EndedBy {
+    /// It left when told to (idle, or its host retired) and exited 0.
+    Leaving,
+    /// It ended by itself: a crash, an OOM kill, an exit nobody asked for (also when
+    /// what was left of it had to be killed to be reaped).
+    Itself,
+    /// The host decided to kill it, for this reason.
+    Host(String),
+}
+
+/// How a child that was spawned ended: who ended it and how its process went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerEnd {
+    pub by: EndedBy,
+    pub status: ExitInfo,
+}
+
+/// Told every end of a child that was spawned (one killed that lingers: once it has
+/// exited, with its real status).
+pub type OnExit = Arc<dyn Fn(&WorkerEnd) + Send + Sync>;
 
 /// How the host runs.
 #[derive(Clone)]
@@ -336,6 +358,11 @@ struct Child {
     exited: Option<(ExitInfo, Instant)>,
     kill: Option<Box<dyn FnOnce() + Send>>,
     killed_at: Option<Instant>,
+    /// Why the host decided to kill it (None: it did not; a kill only to reap one that
+    /// ended by itself is no decision).
+    killed_for: Option<String>,
+    /// It was told to leave.
+    told_to_leave: bool,
     /// Killed and not exited when the host stopped waiting for it ([`Host::lingering`]
     /// waits for its exit): `exited` holds no status of its own.
     lingers: bool,
@@ -376,6 +403,8 @@ impl Child {
             exited: None,
             kill: Some(spawned.kill),
             killed_at: None,
+            killed_for: None,
+            told_to_leave: false,
             lingers: false,
             last_words: spawned.last_words,
             spawned_at: Instant::now(),
@@ -470,6 +499,21 @@ impl Child {
         if let Some(kill) = self.kill.take() {
             kill();
             self.killed_at = Some(Instant::now());
+        }
+    }
+
+    /// The host decided to kill it, for `why` (the first reason holds).
+    fn kill_for(&mut self, why: &str) {
+        self.killed_for.get_or_insert_with(|| why.to_string());
+        self.kill();
+    }
+
+    /// Who ended it, as far as is known now.
+    fn ended_by(&self) -> EndedBy {
+        match &self.killed_for {
+            Some(why) => EndedBy::Host(why.clone()),
+            None if self.told_to_leave && self.status().code == Some(0) => EndedBy::Leaving,
+            None => EndedBy::Itself,
         }
     }
 
@@ -623,6 +667,8 @@ enum Wake {
 
 struct Lingering {
     exit: oneshot::Receiver<ExitInfo>,
+    /// Who ended it (its status is told with it once it has exited).
+    by: EndedBy,
     pid: Option<u32>,
     /// When the starts that wait for it fail.
     give_up_at: Instant,
@@ -705,8 +751,8 @@ impl Host {
         // A killed child still exiting: its end is still told, when it comes.
         if let (Some(l), Some(on_exit)) = (self.lingering.take(), self.options.on_exit.clone()) {
             tokio::spawn(async move {
-                if let Ok(exit) = l.exit.await {
-                    on_exit(exit);
+                if let Ok(status) = l.exit.await {
+                    on_exit(&WorkerEnd { by: l.by, status });
                 }
             });
         }
@@ -824,7 +870,10 @@ impl Host {
                     );
                     // Its end is told now that it is known (`child_gone` did not).
                     if let Some(on_exit) = &self.options.on_exit {
-                        on_exit(exit);
+                        on_exit(&WorkerEnd {
+                            by: l.by,
+                            status: exit,
+                        });
                     }
                 }
                 self.last_exit = Some(now);
@@ -924,15 +973,15 @@ impl Host {
                             mut child, buffer, ..
                         } => {
                             if let Some(child) = child.as_mut() {
-                                child.kill();
+                                child.kill_for(&error);
                             }
                             self.start_failed(child, buffer, error).await
                         }
                         Phase::Leaving {
                             mut child, buffer, ..
                         } => {
-                            child.kill();
-                            self.reap(&mut child, Instant::now(), true).await;
+                            child.kill_for(&error);
+                            self.reap(&mut child, Instant::now(), None, true).await;
                             self.child_gone(&child);
                             self.start_failed(None, buffer, error).await
                         }
@@ -1163,7 +1212,7 @@ impl Host {
         };
         if let Some(error) = refused {
             let mut child = child;
-            child.kill();
+            child.kill_for(&error);
             self.start_failed(Some(child), buffer, error).await;
             return;
         }
@@ -1333,7 +1382,7 @@ impl Host {
                 {
                     let mut child = child;
                     if let Some(c) = child.as_mut() {
-                        c.kill();
+                        c.kill_for(&error);
                     }
                     self.start_failed(child, buffer, error).await;
                 }
@@ -1379,6 +1428,7 @@ impl Host {
                     let _ = child.send(&ToWorker::Leave {
                         wait_ms: self.options.leave_wait.as_millis() as u64,
                     });
+                    child.told_to_leave = true;
                     child.close();
                     let kill_at = now + self.options.leave_wait + KILL_GRACE;
                     if let Phase::Up { child, .. } = std::mem::replace(&mut self.phase, Phase::Down)
@@ -1393,7 +1443,7 @@ impl Host {
             }
             Phase::Leaving { kill_at, .. } if *kill_at <= now => {
                 tracing::warn!("this server's OCR worker did not leave in time: killing it");
-                let why = Some("it did not leave in time".into());
+                let why = Some(LEFT_LATE.into());
                 self.on_child_end(why, Ending::Killed(None)).await;
             }
             _ => {}
@@ -1432,7 +1482,7 @@ impl Host {
     async fn on_child_end(&mut self, why: Option<String>, ending: Ending) {
         let kill = matches!(ending, Ending::Killed(_));
         if kill && let Some(child) = self.child_mut() {
-            child.kill();
+            child.kill_for(why.as_deref().unwrap_or("this server killed it"));
         }
         match std::mem::replace(&mut self.phase, Phase::Down) {
             Phase::Starting {
@@ -1442,7 +1492,7 @@ impl Host {
             } => {
                 // Its end may be seen before what it said last (`failed`) is read.
                 let said = self
-                    .reap(&mut child, Instant::now() + REAP_WAIT, false)
+                    .reap(&mut child, Instant::now() + REAP_WAIT, None, false)
                     .await;
                 // How it ended is always said: a crash's signal is often the reason.
                 let status = child.status();
@@ -1453,7 +1503,7 @@ impl Host {
                 self.start_failed(Some(child), buffer, error).await;
             }
             Phase::Up { mut child, .. } => {
-                self.reap(&mut child, Instant::now() + REAP_WAIT, true)
+                self.reap(&mut child, Instant::now() + REAP_WAIT, None, true)
                     .await;
                 // What ended it decides, not how its process went: one whose output
                 // ended or whose input broke before the host had decided to kill it
@@ -1473,7 +1523,7 @@ impl Host {
                 } else {
                     Instant::now() + REAP_WAIT
                 };
-                self.reap(&mut child, kill_at, true).await;
+                self.reap(&mut child, kill_at, None, true).await;
                 self.child_gone(&child);
                 let status = child.status();
                 if status.code == Some(0) {
@@ -1497,11 +1547,18 @@ impl Host {
     }
 
     /// Wait until both halves of `child` ended: its output and its process. At `kill_at`
-    /// a child still running is killed; one killed (or one whose output still runs after
-    /// it exited, held open by something it started) is waited for [`REAP_WAIT`] more.
-    /// Events read meanwhile are passed on when `forward`; what a `failed` read meanwhile
-    /// says is returned.
-    async fn reap(&mut self, child: &mut Child, kill_at: Instant, forward: bool) -> Option<String> {
+    /// a child still running is killed (for `why`, the host's decision; None: only to
+    /// reap one that ended); one killed (or one whose output still runs after it exited,
+    /// held open by something it started) is waited for [`REAP_WAIT`] more. Events read
+    /// meanwhile are passed on when `forward`; what a `failed` read meanwhile says is
+    /// returned.
+    async fn reap(
+        &mut self,
+        child: &mut Child,
+        kill_at: Instant,
+        why: Option<&str>,
+        forward: bool,
+    ) -> Option<String> {
         let mut failed = None;
         loop {
             if child.gone() {
@@ -1528,7 +1585,10 @@ impl Host {
                     if child.exited.is_some() {
                         child.output_ended = true;
                     } else if child.killed_at.is_none() {
-                        child.kill();
+                        match why {
+                            Some(why) => child.kill_for(why),
+                            None => child.kill(),
+                        }
                     } else {
                         // Gone as far as its sessions go; the next child waits for its exit.
                         tracing::warn!(
@@ -1540,6 +1600,7 @@ impl Host {
                         let exit = std::mem::replace(&mut child.exit, oneshot::channel().1);
                         self.lingering = Some(Lingering {
                             exit,
+                            by: child.ended_by(),
                             pid: child.pid,
                             give_up_at: killed_at + EXIT_WAIT,
                         });
@@ -1559,7 +1620,10 @@ impl Host {
         if let Some(on_exit) = &self.options.on_exit
             && !child.lingers
         {
-            on_exit(child.status());
+            on_exit(&WorkerEnd {
+                by: child.ended_by(),
+                status: child.status(),
+            });
         }
     }
 
@@ -1576,7 +1640,7 @@ impl Host {
     async fn start_failed(&mut self, child: Option<Child>, buffer: Vec<Op>, error: String) {
         if let Some(mut child) = child {
             if !child.gone() {
-                self.reap(&mut child, Instant::now() + REAP_WAIT, false)
+                self.reap(&mut child, Instant::now() + REAP_WAIT, None, false)
                     .await;
             }
             self.child_gone(&child);
@@ -1723,8 +1787,8 @@ impl Host {
             Phase::Down => {}
             Phase::Starting { child, .. } => {
                 if let Some(mut child) = child {
-                    child.kill();
-                    self.reap(&mut child, now, false).await;
+                    child.kill_for("its start was called off");
+                    self.reap(&mut child, now, None, false).await;
                     self.child_gone(&child);
                 }
             }
@@ -1732,15 +1796,16 @@ impl Host {
                 let _ = child.send(&ToWorker::Leave {
                     wait_ms: self.options.leave_wait.as_millis() as u64,
                 });
+                child.told_to_leave = true;
                 child.close();
                 let kill_at = now + self.options.leave_wait + KILL_GRACE;
-                self.reap(&mut child, kill_at, false).await;
+                self.reap(&mut child, kill_at, Some(LEFT_LATE), false).await;
                 self.child_gone(&child);
             }
             Phase::Leaving {
                 mut child, kill_at, ..
             } => {
-                self.reap(&mut child, kill_at, false).await;
+                self.reap(&mut child, kill_at, Some(LEFT_LATE), false).await;
                 self.child_gone(&child);
             }
         }
