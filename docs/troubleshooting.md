@@ -97,9 +97,15 @@ mokuro-bunko install-ocr
 
 It prints the pack it chose and why (`OCR backend: cu130 (NVIDIA GeForce RTX
 4090 (driver 595.58.03))`), downloads it, checks it against the signed
-release manifest and fetches the models. Then restart the server: the pack
-is opened once per process. `install-ocr --list` shows what it detects
-without installing anything.
+release manifest and fetches the models. A server that is running uses the
+new pack the next time its OCR worker starts (the worker exits a minute after
+its last volume, and the next volume starts a new one). Engines the pack adds
+(hayai-nova and paddle-manga, where there was no pack before) are offered once
+OCR on this machine is turned off and on in the admin panel's **This server**
+(or the server is restarted); until then the log says `this server's OCR
+worker offers other engines or devices than when its OCR started; turn OCR on
+this machine off and on to use them`. To use the new pack at once, do the
+same. `install-ocr --list` shows what it detects without installing anything.
 
 - **"release X has no <variant> backend pack for <target>"**: there are packs
   for Linux x86_64 (`cpu`, `cu130`, `rocm7.1`), Windows x86_64 (`cpu`,
@@ -302,6 +308,41 @@ Other load errors:
 - **`built for a newer system: needs GLIBC_2.xx`**: the full build and the
   Linux packs need glibc 2.28 or newer (Debian 11+, Ubuntu 20.04+, RHEL 8+).
 
+## "This server's OCR worker stopped unexpectedly"
+
+OCR on this machine runs in a process of its own, which the server starts with
+its OCR and whenever there is a volume or a benchmark to run (on Linux it shows
+as `bunko-ocr` in `ps` and `top`) and which exits a minute after the last one. If it crashes, the
+server log says
+
+```text
+This server's OCR worker stopped unexpectedly (exit status 1); its 1 session(s) end as a crash
+```
+
+(or `signal 9`, `signal 11`, ...), usually after the worker's own last lines,
+which the server log shows with their own level and target (a panic or a native
+library's message shows as a warning starting `OCR worker:`). The server keeps
+running. The crash counts against the volume the worker was reading: it is
+listed under **Failed** on the Queue page with `this server's OCR worker stopped
+unexpectedly (...)` and retried with the usual backoff, and the other volumes it
+held go back to the queue. Two sessions in a row that end so without finishing a
+volume stop that generation on this server until the next scan. The next volume
+starts a new worker. A volume that crashes it every time points at the pack, the
+driver or the GPU: run `mokuro-bunko doctor`, and see the sections above.
+
+- **`This server's OCR worker stopped while idle (...)`**: it crashed with
+  nothing to do; no volume is affected.
+- **`This server's OCR worker did not start: <why>`**: it never got as far as
+  saying what it can run (it crashed while it opened the backend, the
+  configuration could not be read, or `it is version X and this server Y
+  (restart the server)` after the executable was replaced under a running
+  server). No volume is blamed: the volumes that waited go back to the queue
+  and their generation waits before it tries again. If the first worker fails
+  to start when this server's OCR starts (with the server, or when OCR on this
+  machine is turned on or restarted), the log says `could not start this
+  server's OCR: <why>; trying again in 30 s while OCR on this machine is on`,
+  and it is retried after 30 s, 2 min, 10 min, then every 30 min.
+
 ## A processor connects but never does any work
 
 Almost always a proxy between the processor and the library that does not
@@ -393,7 +434,9 @@ card and the queue page's detailed level show each machine's speeds; see
   starting it again.
 - **Automatic update "waiting" for a long time.** It installs only when no OCR
   volume is in flight anywhere (on this server and on remote processors) and no
-  upload is running; new OCR work is held meanwhile. The admin panel's Updates
+  upload is running; new OCR work is held meanwhile. Then it waits up to 90 s
+  more for this server's OCR worker to exit (it does a minute after its last
+  volume) before it switches the backend pack. The admin panel's Updates
   card and the server log say what it waits for. Turning `update.auto` off
   releases the hold.
 - **"The update to X was rolled back: <reason>".** "its OCR backend failed to

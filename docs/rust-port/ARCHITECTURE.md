@@ -95,8 +95,8 @@ crates/
                    (`--features libtorch`) with a small C ABI; the workspace build has only
                    the ABI types (`abi`), so the binary never links libtorch.
   bunko-processor  [ocr] the processor runtime: the remote link (WebSocket + HTTP fetch and
-                   PUT) and the local one (in-process channels), bench, processor.yaml and
-                   the `processor` commands.
+                   PUT) and the local one (the server's OCR worker, a child process over a
+                   pipe: `worker/`), bench, processor.yaml and the `processor` commands.
   bunko-engines    [ocr] `EnginePipeline`: the staged page pipeline over bunko-ocr, bunko-vlm,
                    bunko-layout and the pack loader (`torch`), devices, precision, model fetch.
   bunko-tray       [tray] the desktop tray: discovery, the control API client, the menu
@@ -135,7 +135,8 @@ free of ONNX Runtime.
   at most 64 blocking threads; at most 1024 connections served at once (past that,
   accepting waits). Blocking work (SQLite, archive reads, fs walks, image decode) goes
   through `spawn_blocking`.
-- OCR runs on dedicated OS threads, never on tokio workers: a volume's pages flow through
+- OCR runs in a process of its own (this server's OCR worker, §6, or a processor), on
+  dedicated OS threads, never on tokio workers: a volume's pages flow through
   stages (detect → engine → post for hayai-nova and paddle-manga, detect → layout for
   ppocr-manga) that are pools of threads joined by small bounded queues (`bunko-engines`
   `stages.rs`, widths from `plan.rs`). Models are shared: one PP-OCR detector/recognizer
@@ -160,6 +161,9 @@ Target steady-state RSS ≤ 64 MB with a 10k-volume library; peak ≤ 256 MB (me
   under fragmentation; musl's allocator is too slow for the static Linux build).
 - The only image decoding on the server is cover thumbnails: one at a time, the decode
   capped, so a hostile "cover" cannot take a small host's memory.
+- The same budget applies to a full build's server process: it loads no OCR backend,
+  model or GPU runtime. OCR on this machine runs in its worker process (§6), which exits
+  when it has had no OCR for a minute, returning its memory and GPU memory.
 
 ## 5. HTTP surface
 
@@ -187,8 +191,10 @@ JSON-over-stdio, and remote processors used an HTTP API. 0.7 has one path:
               ┌──────────── bunko-server ────────────┐
  library ───► │ watcher → JobQueue → Scheduler/ETA    │◄── WebSocket + HTTP (bunko-proto) ── remote processor(s)
               │                   ▲                   │
-              │                   └── LocalProcessor ─┼── in-process channels (full build only)
-              └───────────────────────────────────────┘
+              │                   └── worker host ────┼── JSON lines over stdin/stdout (full build only)
+              └───────────────────────────────────────┘                    │
+                                                                  mokuro-bunko ocr-worker
+                                                                  (session hub, engines)
 ```
 
 - A processor (local or remote) reports a profile (engines, devices, measured
@@ -197,10 +203,23 @@ JSON-over-stdio, and remote processors used an HTTP API. 0.7 has one path:
 - A remote processor holds one WebSocket for every op and event, fetches archives with
   ordinary `GET`s (`Range` / `If-Range` resume) and `PUT`s each finished sidecar before
   its `volume_done` (PROTOCOL.md).
-- The local processor is the same `bunko-processor` code (`local::LocalProcessor`) over
-  channels, reading archives from disk.
+- - The local processor is the same `bunko-processor` code (the session hub over the local
+  link, as `local::LocalProcessor` runs it), reading archives from disk, in a child
+  process of the server: `mokuro-bunko ocr-worker` (hidden), which speaks JSON lines over
+  its standard input and output (`bunko-processor` `worker/wire.rs`, PROTOCOL.md "Local
+  processing") and logs on its standard error, which the server logs as its own. The
+  server process loads no OCR backend, model or GPU runtime. Its side, `worker::host`,
+  looks to the scheduler like a local processor that is always there: the first worker
+  starts with the server's OCR (to say what this machine can run), later ones when there
+  is a volume or a benchmark to run, and each leaves 60 s after its last session or
+  benchmark, returning its memory and GPU memory. Turning OCR on this machine off,
+  removing the backend or stopping the server ends it, and it never outlives the server
+  (Linux `PR_SET_PDEATHSIG`, a Windows job object, and everywhere a watch on its parent
+  and the end of its input). A worker that crashes is a runner that died: the volume it
+  was reading is blamed and the server goes on.
 - The binary plugs the full build into the server through hooks of `bunko-server`:
-  `ocr::LocalProcessorFactory` (local OCR over `bunko_engines::EnginePipeline`),
+  `ocr::LocalProcessorFactory` (local OCR: the worker host over `ocr-worker` processes,
+  which run `bunko_engines::EnginePipeline`),
   `ocr::BackgroundInstall` (the OCR backend install, `ocr_install.rs`) and
   `machine::Machine` (This server and the setup's OCR step, `server_machine.rs`). The
   lite build passes no `LocalProcessorFactory` or `BackgroundInstall`; its
@@ -226,7 +245,8 @@ JSON-over-stdio, and remote processors used an HTTP API. 0.7 has one path:
 The binary never links libtorch, so it starts (and serves) with no backend installed. A
 **backend pack** (`<storage>/backends/torch-<variant>-2.13.0/`, variant `cpu`, `cu130` or
 `rocm7.1`) holds a trimmed libtorch and `libbunko_torch` (the `bunko-torch` cdylib built
-against it); `bunko-engines` opens it at run time through its C ABI. A pack belongs to
+against it); `bunko-engines` opens it at run time through its C ABI, in the process that
+runs the OCR (this server's OCR worker, or `processor serve`). A pack belongs to
 exactly one release. `install-ocr` installs the pack for this hardware and `ocr.backend`,
 and `serve` / `processor serve` run the same install in the background when local OCR
 needs a missing backend (a new server only after its first-run setup). An update installs

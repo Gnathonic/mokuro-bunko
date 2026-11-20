@@ -18,7 +18,11 @@ the reference is 0.5.3 (`4016476`, at `../ref-0.5.3`).
   and the Python OCR installer, `EngineProcess`/multiprocessing. Never reintroduce GPL
   code or models. libtorch remains, but only in the `bunko-torch` backend pack
   (cpu/cu130/rocm7.1) that `install-ocr` downloads and the binary loads at run time for
-  hayai-nova and paddle-manga; the main binary never links it.
+  hayai-nova and paddle-manga; the main binary never links it. It is never loaded in
+  the server process either: only this server's OCR worker (`ocr-worker`), `processor
+  serve` and the `install-ocr`, `doctor` and `models` commands load it (the admin
+  panel's doctor and models jobs and the background install run those commands as
+  child processes). The same holds for the OCR models and the GPU runtimes.
 - **Memory matters** (lite build must run in 1 GB): stream files, never read a whole
   archive or upload into memory, bound every cache, avoid per-request big allocations.
 - Edition 2024, MSRV 1.89. `cargo clippy` clean (`-D warnings` for your crate).

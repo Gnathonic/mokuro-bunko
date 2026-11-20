@@ -126,10 +126,82 @@ Proxies: Caddy forwards WebSockets as-is. The bundled nginx template sets
 
 ## Local processing
 
-The full build runs the same `bunko-processor` code in-process. Ops and events travel over
-tokio channels. The archive path in `volume` is a local filesystem path, and the
-"upload" is the processor writing the sidecar into the volume's workspace. The scheduler
-registers it as machine `local` with a few rules of its own: it gets work only while
-`ocr.local_processing` is on, the silence timeout and the archive-download circuit
-breaker do not apply to it, its stage placement comes from the generation's hand-set
-pools rather than a per-machine profile, and the UI shows it as "this server".
+The full build runs the same `bunko-processor` code in a worker process of the server,
+`mokuro-bunko ocr-worker` (hidden), so the server process itself loads no OCR backend,
+model or GPU runtime. The archive path in `volume` is a local filesystem path, and the
+"upload" is the worker writing the sidecar into the volume's workspace under
+`<storage>/.processing`, which the server collects.
+
+The server and its worker speak JSON lines over the worker's standard input and
+output (`bunko-processor` `worker/wire.rs`): one object per line, adjacently tagged
+(`{"t": "op", "c": {...}}`), at most 1 MiB (`MAX_FRAME_BYTES`) each. The worker's
+standard error is its log, which the server logs as its own (each line keeps its level
+and target; any other line is a warning). Before anything loads, the worker points its
+standard output at standard error and keeps a descriptor of its own for the frames, so
+a native library that prints cannot corrupt a frame; a line on the frame stream that is
+not a frame is logged as a warning and skipped.
+
+| Direction | Frame | Content | When |
+|---|---|---|---|
+| worker → server | `hello` | `protocol`, `version`, `pid`, `catalog`, `host`, `report` | once, first, when the worker has opened its engines |
+| worker → server | `failed` | `error` | instead of `hello` when it cannot start; then it exits 1 |
+| worker → server | `event` | a protocol `Event`, as is | every event |
+| server → worker | `op` | a protocol `Op`, as is | every op the scheduler sends |
+| server → worker | `pause` | the owner's pause (`null`: none) | right after `hello`, then at every change |
+| server → worker | `leave` | `wait_ms` | the worker leaves silently, giving its sessions up to `wait_ms`, and exits 0; the end of its input does the same |
+
+`protocol` is `WORKER_PROTOCOL` (1); `report` is what the binary shows on the admin
+panel's This server (the packs open, the Vulkan runtimes, the models plan), opaque to
+`bunko-processor`. A worker whose `protocol` or `version` is not the server's own is
+refused (its executable was replaced under the server: the server says to restart it).
+
+The server's side (`worker::host`) is what the scheduler sees as the local processor,
+and it is always there while OCR on this machine is on:
+
+- **Registration.** The first worker starts with the server's OCR, to say what this
+  machine can run: machine `local` registers with its `hello`'s catalog and host and
+  stays registered while no worker runs. A later worker that offers other engines or
+  devices is logged as a warning; turning OCR on this machine off and on registers it
+  anew. A first worker
+  that does not start is retried after 30 s, 2 min, 10 min, then every 30 min while OCR
+  on this machine is on.
+- **Wake.** With no worker running, an `open_session` or `bench` starts one (at least
+  2 s after the last one ended) and waits for its `hello` with the op; other ops name
+  nothing open and are dropped. A change of the pause is announced (`availability`) by
+  the server's side meanwhile, as the worker's hub would. Up to 256 ops wait for a
+  worker that is starting or leaving.
+- - **Start failure.** A worker that cannot be spawned, says `failed`, ends, is refused,
+  says an `event` before its `hello`, or says no `hello` within 120 s did not start: every
+  waiting `open_session` and `bench` gets `spawn_failed` + `exit{1}`. No worker saw those
+  volumes, so the scheduler only backs the row's start off: it blames no volume, counts no
+  strike, and the claims go back to the queue unrecorded.
+- **Idle exit.** With no session and no benchmark open for 60 s the worker is told to
+  `leave`; its memory, GPU memory included, goes with it. Two workers never run at
+  once: ops that arrive while one leaves wait for it to be gone, then start the next.
+- **Crash.** A worker that ends, is killed or breaks the protocol (a line over the cap,
+  a second `hello`) while it runs is a runner that died. The events it
+  said before are passed on first; then every open session gets `fatal` + `exit` (the
+  worker's exit code, or minus its signal, as the returncode) and every open benchmark
+  `fatal` + `exit{1}`, after the scratch they leave is removed (every claim directory
+  but those whose `volume_done` was passed on). The scheduler handles that as a local
+  runner crash: the oldest delivered claim gets a failure record, the others go back
+  unrecorded, and a session that finished nothing is a strike (two in a row stop the row
+  on this server for the scan). The server goes on; the next volume starts a new
+  worker. A session cancelled that says no `exit` within 60 s has a wedged runner: the
+  worker is killed, as a crash.
+- **Retire.** Turning OCR on this machine off, a restart of this server's OCR (another
+  backend, an install's end) and the server's stop drop the op channel: the worker is
+  told to `leave` (10 s), killed 2 s after that, and nothing is synthesized, since the
+  scheduler already let go of the machine.
+- **Never an orphan.** The worker exits when its input ends or its parent is no longer
+  the server; on Linux it also gets `PR_SET_PDEATHSIG` (`SIGKILL`) and runs as
+  `/proc/self/exe`, so it is the server's own build even after an update replaced the
+  file; on Windows it is in a job object that kills it when the server goes.
+- **Configuration.** Each worker reads the configuration file (with the environment's
+  overrides and the server's `--ocr`) when it starts.
+
+The scheduler registers the local processor as machine `local` with a few rules of its
+own: it gets work only while `ocr.local_processing` is on, the silence timeout and the
+archive-download circuit breaker do not apply to it, its stage placement comes from the
+generation's hand-set pools rather than a per-machine profile, and the UI shows it as
+"this server".

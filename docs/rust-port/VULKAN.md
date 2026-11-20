@@ -132,13 +132,14 @@ is skipped there.
 * **Overrides.** `ocr.backend: vulkan` pins the Vulkan runtimes in `ocr.vulkan_backends`
   order (first that passes, no benchmark); `cuda`/`rocm` pin libtorch; `cpu` the CPU.
   `ocr.vulkan_backends` (default `[ncnn, webgpu]`) orders and limits the runtimes; the
-  processor reads `MOKURO_VULKAN_BACKENDS`.
+  processor reads `MOKURO_VULKAN_BACKENDS`. This server's OCR worker reads `ocr.backend`
+  and `ocr.vulkan_backends` each time it starts.
 * **Verdicts** are cached in `<backends>/vulkan-state.json` keyed by (runtime, pack release
   + `pack.json` stamp, driver, device UUID, engine, model files' sizes+mtimes): re-tested
   when any of them changes.
 * **Crash safety:** a marker is written before a runtime loads, self-tests and reads its
   first batch; one left by a dead process demotes that runtime on that device at the next
-  start (`reap_crashes`).
+  start (`reap_crashes`; for this server's OCR, the next start of its OCR worker).
 * **Runtime failure** mid-volume: the runtime is demoted on that device and the same read
   is retried on the next runtime; with none left the session's GPU→CPU fallback applies.
 * **Downloads stay on demand.** `install-ocr` fetches the Vulkan pack (~18 MB) first and
