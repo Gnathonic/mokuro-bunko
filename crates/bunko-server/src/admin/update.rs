@@ -67,6 +67,46 @@ pub trait Quiet: Send + Sync + 'static {
     fn busy(&self) -> BoxFuture<'_, Option<String>>;
 }
 
+/// A manual update under way ([`UpdateService::apply`]). Until it is settled, whatever
+/// ends it (an error, its request dropped because the client went away, a panic) lets
+/// the held OCR work go and then clears `applying`, in that order: an update asked for
+/// after this one cannot have its own hold let go by this one.
+struct Applying {
+    inner: Arc<Inner>,
+    /// What holds new OCR work for it.
+    held: Option<Arc<dyn Quiet>>,
+    settled: bool,
+}
+
+impl Applying {
+    async fn let_go(&mut self) {
+        self.settled = true;
+        if let Some(quiet) = self.held.take() {
+            quiet.drain(false).await;
+        }
+        self.inner.applying.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Applying {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let inner = self.inner.clone();
+        match (self.held.take(), tokio::runtime::Handle::try_current()) {
+            (Some(quiet), Ok(rt)) => {
+                rt.spawn(async move {
+                    quiet.drain(false).await;
+                    inner.applying.store(false, Ordering::SeqCst);
+                });
+            }
+            // No runtime: the server is going down, and its holds with it.
+            _ => inner.applying.store(false, Ordering::SeqCst),
+        }
+    }
+}
+
 /// Wired by `serve_router` / the binary: without it `update.auto` only reports.
 pub struct AutoDeps {
     pub installer: Arc<dyn ReleaseInstaller>,
@@ -317,18 +357,29 @@ impl UpdateService {
     }
 
     /// Install the latest release. `Err((status, message))` when it may not or failed.
+    /// One that worked stays `applying`, its hold on new OCR work kept, for the restart
+    /// that follows; any other end lets both go (see [`Applying`]).
     pub async fn apply(&self) -> Result<(String, String), (u16, String)> {
         if self.inner.applying.swap(true, Ordering::SeqCst) {
             return Err((409, "An update is already being applied".into()));
         }
-        let result = self.apply_inner().await;
-        if result.is_err() {
-            self.inner.applying.store(false, Ordering::SeqCst);
+        let mut applying = Applying {
+            inner: self.inner.clone(),
+            held: None,
+            settled: false,
+        };
+        let result = self.apply_inner(&mut applying).await;
+        match &result {
+            Ok(_) => applying.settled = true,
+            Err(_) => applying.let_go().await,
         }
         result
     }
 
-    async fn apply_inner(&self) -> Result<(String, String), (u16, String)> {
+    async fn apply_inner(
+        &self,
+        applying: &mut Applying,
+    ) -> Result<(String, String), (u16, String)> {
         let status = self.status(false).await;
         let status = if status.checked_at.is_none() {
             self.check_now().await
@@ -351,14 +402,15 @@ impl UpdateService {
                 // holds it: the switch waits for this server's OCR worker to be gone, and
                 // nothing may wake one meanwhile. A failure lets the work go again; an
                 // install that worked keeps it held for the restart that follows.
+                // Held from before it is asked for: a request dropped while the hold is
+                // being taken lets it go after it was taken.
+                applying.held = Some(deps.quiet.clone());
                 deps.quiet.drain(true).await;
-                let v = match deps.installer.install(latest).await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        deps.quiet.drain(false).await;
-                        return Err((500, format!("The update failed: {e}")));
-                    }
-                };
+                let v = deps
+                    .installer
+                    .install(latest)
+                    .await
+                    .map_err(|e| (500, format!("The update failed: {e}")))?;
                 Blocked::clear(&deps.storage);
                 v
             }
@@ -1079,6 +1131,67 @@ mod tests {
         // Not again before the backoff is over, whatever triggers it.
         svc.try_auto(&status, &CancellationToken::new()).await;
         assert_eq!(log.get().len(), 3, "{:?}", log.get());
+    }
+
+    /// An install that never ends, or that panics.
+    struct Stuck {
+        log: Arc<Log>,
+        panics: bool,
+    }
+
+    impl ReleaseInstaller for Stuck {
+        fn install(&self, version: String) -> BoxFuture<'static, Result<String, InstallFailure>> {
+            self.log.push(format!("install {version}"));
+            let panics = self.panics;
+            Box::pin(async move {
+                if panics {
+                    panic!("the installer broke");
+                }
+                std::future::pending().await
+            })
+        }
+    }
+
+    /// A manual update over an installer that never ends (or panics).
+    fn stuck_service(panics: bool) -> (UpdateService, Arc<Log>, tempfile::TempDir) {
+        let (svc, log, dir) = service(false, self_managed(), false, 0);
+        let l = log.clone();
+        svc.set_auto(AutoDeps {
+            installer: Arc::new(Stuck {
+                log: log.clone(),
+                panics,
+            }),
+            quiet: Arc::new(FakeQuiet {
+                log: log.clone(),
+                busy: AtomicUsize::new(0),
+            }),
+            restart: Arc::new(move || l.push("restart")),
+            storage: dir.path().to_path_buf(),
+        });
+        (svc, log, dir)
+    }
+
+    /// "Update now" whose request goes away mid-install (the client closed the tab or a
+    /// proxy timed out: the handler's future is dropped), or whose install panics, lets
+    /// the held OCR work go again and can be asked for again.
+    #[tokio::test(start_paused = true)]
+    async fn a_manual_update_that_never_finishes_lets_the_held_work_go() {
+        let (svc, log, _d) = stuck_service(false);
+        tokio::select! {
+            _ = svc.apply() => panic!("the install never ends"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(log.get(), ["drain true", "install 99.0.0", "drain false"]);
+        assert!(!svc.is_applying(), "it can be asked for again");
+
+        let (svc, log, _d) = stuck_service(true);
+        let applying = svc.clone();
+        let ended = tokio::spawn(async move { applying.apply().await }).await;
+        assert!(ended.unwrap_err().is_panic());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(log.get(), ["drain true", "install 99.0.0", "drain false"]);
+        assert!(!svc.is_applying(), "it can be asked for again");
     }
 
     #[tokio::test(start_paused = true)]
