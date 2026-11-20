@@ -1752,13 +1752,9 @@ impl Host {
             tracing::warn!("This server's OCR worker {how} while idle");
         } else {
             let crashes = sids.iter().filter(|s| blamed(s)).count();
-            let benches = match bids.len() {
-                0 => String::new(),
-                n => format!(", {n} benchmark(s) fail"),
-            };
             tracing::error!(
-                "This server's OCR worker {how}: {crashes} session(s) end as a crash, {} go back to the queue{benches}",
-                sids.len() - crashes
+                "This server's OCR worker {how}: {}",
+                what_ends(crashes, sids.len() - crashes, bids.len())
             );
         }
         let done = std::mem::take(&mut self.done);
@@ -1853,6 +1849,16 @@ impl Host {
             let _ = first.send(Err("cancelled".to_string()));
         }
     }
+}
+
+/// What a crash ends, as its log line says: sessions, counted as such (what becomes of
+/// their volumes is the scheduler's to say), and benchmarks.
+fn what_ends(crashes: usize, blame_free: usize, benches: usize) -> String {
+    let benches = match benches {
+        0 => String::new(),
+        n => format!(", {n} benchmark(s) fail"),
+    };
+    format!("{crashes} session(s) end as a crash, {blame_free} session(s) end blame-free{benches}")
 }
 
 /// Would the child's hub take this op (and tap it into its activity)? Ids must be ids,
@@ -2069,6 +2075,20 @@ mod tests {
             child.pending_bytes,
             (waiting - TO_CHILD) * LINE + 2 * LINE,
             "the writer's queue took what it had room for"
+        );
+    }
+
+    /// A crash's log line counts sessions and says so: those that end as a crash and
+    /// those that end blame-free (what becomes of their volumes is the scheduler's).
+    #[test]
+    fn the_crash_log_line_counts_sessions_as_sessions() {
+        assert_eq!(
+            what_ends(1, 1, 0),
+            "1 session(s) end as a crash, 1 session(s) end blame-free"
+        );
+        assert_eq!(
+            what_ends(0, 2, 1),
+            "0 session(s) end as a crash, 2 session(s) end blame-free, 1 benchmark(s) fail"
         );
     }
 

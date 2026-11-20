@@ -319,10 +319,11 @@ as `bunko-ocr` in `ps` and `top`) and which exits a minute after the last one. I
 server log says
 
 ```text
-This server's OCR worker stopped unexpectedly (exit status 1): 1 session(s) end as a crash, 0 go back to the queue
+This server's OCR worker stopped unexpectedly (exit status 1): 1 session(s) end as a crash, 0 session(s) end blame-free
 ```
 
-(or `signal 9`, `signal 11`, ...; `; still exiting 2 s on, it was killed to be
+(the numbers count OCR sessions, not volumes; `signal 9`, `signal 11`, ... in
+place of the exit status for a signal; `; still exiting 2 s on, it was killed to be
 reaped` when its process took longer to go, as a GPU driver's teardown can),
 usually after the worker's own last lines,
 which the server log shows with their own level and target (a panic or a native

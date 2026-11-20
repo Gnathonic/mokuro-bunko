@@ -540,7 +540,8 @@
     running; the next volume starts a new worker.
     Before, a crash of the backend took the whole server down. The log says `This
     server's OCR worker stopped unexpectedly (<exit status or signal>): N
-    session(s) end as a crash, M go back to the queue`. A worker that fails before
+    session(s) end as a crash, M session(s) end blame-free` (OCR sessions, not
+    volumes). A worker that fails before
     it is ready, or before a session's models are loaded, blames that session's
     volumes for nothing and counts no strike: they go back to the queue and their
     generation waits before it tries again. A worker the server kills for a
