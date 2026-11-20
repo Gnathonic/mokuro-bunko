@@ -61,7 +61,10 @@ pub fn check_period() -> (Duration, Duration) {
 /// What the automatic update needs to know about the rest of the server.
 pub trait Quiet: Send + Sync + 'static {
     /// Stop (`true`) or allow again (`false`) new OCR claims and benchmarks on every
-    /// machine; in force once this returns.
+    /// machine. Asked of the scheduler in the order the calls are made, so the last one
+    /// made is what holds. In force once this returns, unless the scheduler was too
+    /// busy to answer within its 30 s: this returns then, and the change follows when
+    /// the scheduler gets to it (still in order).
     fn drain(&self, on: bool) -> BoxFuture<'_, ()>;
     /// What a restart would break right now (OCR claims in flight, uploads), or None.
     fn busy(&self) -> BoxFuture<'_, Option<String>>;
