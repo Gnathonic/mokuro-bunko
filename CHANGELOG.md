@@ -803,16 +803,22 @@
 - **The server gives memory back after a busy spell, and a few readers no longer keep
   it high.** Each thread of the server's request pool kept the memory its last
   requests had used (folder listings, the catalog's library page, file read buffers)
-  for as long as the thread lived, and a light steady trickle of requests (a few open
-  reader tabs) kept all 64 of them alive: on a library of about 10,000 volumes the
-  server held 0.5 GiB after a burst of 128 clients and over 0.3 GiB at ten requests a
-  second, against a budget of 64 MiB. A thread now hands its unused memory back when
-  its request work ends, idle threads of the pool exit after 2 s instead of 10 s, freed
-  memory is returned to the system every few seconds even when nothing else runs (on
-  glibc systems the C heap SQLite uses too, in at most two arenas), and transparent huge
-  pages are off for the server process (they doubled what each thread kept). On the
-  same library and load the server now peaks at about 160 MiB during the burst and
-  stays under 64 MiB at a trickle, at the same throughput.
+  for as long as the thread lived, a light steady trickle of requests (a few open
+  reader tabs) kept all 64 of them alive, and SQLite's memory sat in the C library's
+  heap beside it. On a synthetic library of 12,800 volumes the lite server held
+  0.4-0.65 GiB during and after a burst of 128 clients and 0.33-0.45 GiB at ten
+  requests a second, against a budget of 64 MiB. A thread now hands its unused memory
+  back when its work on
+  the pool ends, idle threads of the pool exit after 2 s instead of 10 s, freed memory is
+  returned to the system every few seconds even when nothing else runs, SQLite allocates
+  through the server's allocator with its page cache in one 8 MiB region, and
+  transparent huge pages are off for the server process (every other command, this
+  server's OCR worker included, turns them back on). On the same library and load the
+  server's anonymous memory now peaks at 90-150 MiB during the burst and sits at 38-44
+  MiB at the trickle and 37-43 MiB idle afterwards, on glibc and in the static musl
+  build of the lite image alike (the mapped program adds about 25 MiB of resident
+  memory). It costs about 8% more CPU per request under heavy load. The first metadata
+  pass over a library with very large sidecars still peaks near 300 MiB.
 - **The OCR walk no longer downloads every sidecar again after a start or a settings
   change.** With generation upgrades on, every walk asks of each volume whether its main
   `.mokuro` is outdated and whether each generation layer is Bunko's own output at an

@@ -14,10 +14,10 @@
 //!   on its own thread (through [`bunko_core::mem::spawn_blocking`]), which frees the
 //!   thread's empty and retired pages and purges what the heaps have returned. At most
 //!   once per [`RELEASE_EVERY`] per thread. Under load it costs CPU: pages it returns are
-//!   faulted back in by the next request (7-8% more CPU per request than without it,
+//!   faulted back in by the next request (about 8% more CPU per request than without it,
 //!   measured). A longer limit did not make that cheaper (1 s: the same CPU, twice the
 //!   memory under load), nor did skipping the release while many tasks run (less CPU,
-//!   200-280 MiB under load). The metadata thread, which outlives every pass, releases
+//!   up to 280 MiB under load). The metadata thread, which outlives every pass, releases
 //!   after each piece of work the same way. The runtimes' few async worker threads do
 //!   not: a release when they park cost throughput for 3 MiB.
 //! - [`purge_periodically`]: what an exiting or releasing thread returned is purged on
@@ -115,8 +115,8 @@ pub fn sqlite_on_mimalloc() -> bool {
 /// the database's page-cache budget (`bunko_db::DbOptions::cache_size_kib`, 8 MiB), set
 /// aside once and touched only as pages fill it. Cached pages otherwise came from the
 /// heap of whichever blocking thread read them and stayed for as long as they were
-/// cached: a few MiB of cached pages pinned parts of many threads' heaps (16 MiB more at a
-/// trickle and idle). Pages that do not fit (a larger page size, the cloud stores' own
+/// cached: a few MiB of cached pages pinned parts of many threads' heaps (10-16 MiB more at
+/// a trickle and idle). Pages that do not fit (a larger page size, the cloud stores' own
 /// databases once it is full) come from SQLite's allocator as before. `false` when SQLite
 /// had started.
 pub fn sqlite_page_cache_region() -> bool {

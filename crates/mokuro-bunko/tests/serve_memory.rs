@@ -1,11 +1,18 @@
 //! The lite server's memory budget (ARCHITECTURE.md §4) end to end: a real `serve`
-//! process over a synthetic library of 1,100 series, 64 clients at once, then a light
-//! trickle of requests. Its anonymous resident memory must stay within the budget: at
-//! most 256 MiB at any time and at most 64 MiB while only the trickle runs.
+//! process over a synthetic library of 1,100 one-volume series, 64 clients at once for
+//! 20 s, then 10 requests a second for 30 s. Its anonymous resident memory (RssAnon,
+//! sampled every 200 ms from the start of the load) must stay at most 256 MiB, and be at
+//! most 64 MiB at the end of the trickle.
+//!
+//! What it does not cover: the first metadata pass (sampling starts after it, and these
+//! sidecars are small: the cold pass over large sidecars peaks above 256 MiB, ARCHITECTURE
+//! §4), file-backed memory (VmRSS adds the mapped binary), an idle server after the
+//! trickle, throughput, and the static musl build (it runs the `mokuro-bunko` cargo
+//! built for the host).
 //!
 //! Resident memory depends on the machine (THP, core count, page cache), so this is
 //! opt-in: `cargo test -p mokuro-bunko --test serve_memory -- --ignored`. Linux only
-//! (it reads `/proc`). The deterministic guards are the unit tests in `memory.rs`.
+//! (it reads `/proc`). The deterministic guards are in `tests/memory_settings.rs`.
 
 #![cfg(target_os = "linux")]
 

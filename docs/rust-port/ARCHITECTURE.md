@@ -148,8 +148,11 @@ free of ONNX Runtime.
 
 ## 4. Memory budget (lite build, 1 GB host)
 
-Target steady-state RSS ≤ 64 MB with a 10k-volume library; peak ≤ 256 MB (measured: about
-16 MiB idle in the lite Docker image).
+Target, counted as the server's anonymous resident memory (RssAnon in `/proc/<pid>/status`:
+its heaps and stacks): ≤ 64 MiB steady with a 10k-volume library, ≤ 256 MiB at peak
+(measured: about 16 MiB idle in the lite Docker image). VmRSS adds the resident pages of the
+executable and its libraries (23-28 MiB more here), which the kernel can drop and read
+again.
 
 - Responses stream from disk, never buffered; uploads stream to a temp file beside the
   destination, are checked, then renamed (atomic, as 0.5.2 batch 5).
@@ -161,26 +164,64 @@ Target steady-state RSS ≤ 64 MB with a 10k-volume library; peak ≤ 256 MB (me
   under fragmentation; musl's allocator is too slow for the static Linux build). It keeps
   what a thread frees in that thread's heap, and the request runtime's blocking pool has
   up to 64 threads, so the budget relies on these settings of `serve` (`mokuro-bunko`
-  `memory.rs`):
-  - request work handed to `spawn_blocking` runs inside `bunko_core::mem::released`,
-    which ends it with a collect of that thread's heap (at most every 50 ms per
-    thread). New request work on the blocking pool must go through it too;
+  `memory.rs`). They are process-wide (transparent huge pages, the C heap's arenas,
+  SQLite's allocator), which is sound for the full build only because OCR on the
+  server's machine runs in a process of its own (`mokuro-bunko ocr-worker`, §6): `serve`
+  never runs ONNX Runtime or libtorch.
+  - every hop to tokio's blocking pool in the server's crates (`bunko-dav`,
+    `bunko-server`, `bunko-store`, `bunko-remote`, `mokuro-bunko`) goes through
+    `bunko_core::mem::spawn_blocking` or `block_in_place`, which end the work with a
+    collect of that thread's heap (`mi_collect(true)`, at most every 50 ms per thread);
+    those crates' `clippy.toml` forbids tokio's own. The metadata thread does the same
+    after each piece of work. The runtimes' few async worker threads do not;
   - the request runtime's idle blocking threads exit after 2 s: the pool wakes its
     longest-idle thread first, so with tokio's 10 s a trickle of requests kept all 64
     alive;
+  - SQLite allocates through mimalloc (`SQLITE_CONFIG_MALLOC`), and its page cache comes
+    from one region of 8 MiB set aside at start (`SQLITE_CONFIG_PAGECACHE`). On the C
+    library's `malloc` its 8-10 MiB in use held 25-28 MiB on static musl (where
+    `malloc_trim` and `mallopt` do nothing) and 10-21 MiB in glibc's arenas; with its
+    cached pages spread over the blocking threads' heaps, mimalloc held 10-16 MiB more;
   - the background runtime purges freed memory every 5 s (an idle server allocates
-    nothing that would trigger it), and on glibc trims the C heap SQLite uses, which
-    may have at most two arenas (one per blocking thread left 15 MiB of free space
-    resident);
-  - transparent huge pages are off for the server process (`PR_SET_THP_DISABLE`). The
-    setting is inherited by child processes: one that wants huge pages calls
-    `memory::restore_transparent_huge_pages`.
+    nothing that would trigger it), and on glibc trims what is left on the C heap
+    (libwebp for cover thumbnails, zstd), in at most two arenas;
+  - transparent huge pages are off for `serve` (`PR_SET_THP_DISABLE`). The setting
+    survives fork and exec, so every other command of the binary turns them back on
+    first (`main.rs`): the OCR worker, `install-ocr --probe`, `update prefetch` and a
+    processor run with them, and a self-update re-runs `serve`. The other programs
+    `serve` starts (`nvidia-smi`, `ldconfig`, the tunnel) keep them off.
 
-  Measured on a synthetic library of 12,800 volumes (lite build, glibc, 32 cores), 128
-  clients for 5 min, then 10 requests a second: at most about 160 MiB during the burst
-  (was 0.6 GiB), 40-60 MiB under the trickle (was 0.35 GiB), at the same throughput.
-  The cold first metadata pass still peaks at 230-290 MiB with or without these
-  settings: a sidecar (28 MB here) is read whole and parsed into a full JSON tree.
+  Measured on a synthetic library of 12,800 volumes in 1,100 series (sidecars up to
+  28 MB), lite build, 32 cores: 128 clients for 5 min, then 10 requests a second for
+  5 min, then 5.5 min idle. RssAnon / VmRSS in MiB, the range over the runs; peaks are the
+  highest RssAnon sampled each second / the kernel's high-water mark (VmHWM, reset before
+  the load):
+
+  | | glibc, before | glibc, after | static musl, before | static musl, after |
+  |---|---|---|---|---|
+  | idle after the first pass | 54-78 / 72-105 | 29-32 / 55-58 | 52-54 / 75-77 | 24-28 / 47-51 |
+  | under load | 517-618 / 540-645 | 87-111 / 115-139 | 624-647 / 649-672 | 73-94 / 98-120 |
+  | peak from the load on | 578-659 / 601-685 | 122-141 / 157-181 | 677-680 / 705-713 | 91-150 / 120-179 |
+  | right after the load | 426-519 / 449-548 | 68-85 / 95-114 | 627-655 / 652-680 | 58-88 / 83-113 |
+  | trickle | 335-416 / 359-443 | 40-44 / 68-72 | 443-462 / 468-487 | 38-42 / 63-67 |
+  | idle after it | 82-102 / 105-129 | 40-43 / 68-71 | 121-128 / 146-154 | 37-40 / 62-65 |
+
+  glibc after, at the trickle and idle: one run of this build and two of an experiment
+  build with the same settings (a fourth, run while other work left the machine short of
+  memory, read 32 and 26). At the trickle 9-15 of the 64 blocking threads stay alive (all
+  64 before). Not free: under the 128 clients the release costs about 8% more CPU per
+  request (glibc 3046-3066 µs against 2830-2837 µs with it switched off; static musl 4108
+  µs against 3780-3811 µs before) and 1-6% fewer requests a second; p99 latency on static
+  musl stayed at 213-219 ms. A longer rate limit did not make it cheaper (1 s: the same
+  CPU, twice the memory under load): the cost is faulting back in the pages a release
+  gave back.
+
+  Not addressed: the cold first metadata pass peaks at 287-296 MiB (VmHWM; 304-318
+  before), above the 256 MiB peak budget: a sidecar (28 MB here) is read whole and parsed
+  into a full JSON tree. The catalog's library page is still built on a blocking thread
+  and freed from another once sent, so up to one page per thread still alive waits for that
+  thread's next release (2-5 MiB at most here: dropping the page on the blocking thread
+  instead saved no more).
 - The only image decoding on the server is cover thumbnails: one at a time, the decode
   capped, so a hostile "cover" cannot take a small host's memory.
 - The same budget applies to a full build's server process: it loads no OCR backend,
