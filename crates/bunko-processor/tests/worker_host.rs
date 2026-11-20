@@ -1064,6 +1064,128 @@ async fn a_worker_that_stops_reading_its_input_is_killed() {
     assert!(spawner.child(0).unwrap().killed_by_host());
 }
 
+/// Read the events after a stall until none comes for a while: true when the worker
+/// was ended (a session got `spawn_failed` or `fatal`).
+async fn ended_after_the_stall(link: &mut HostLink, said: &mut Vec<Event>) -> bool {
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), link.events.recv()).await {
+            Ok(Some(e @ (Event::SpawnFailed { .. } | Event::Fatal { .. }))) => {
+                said.push(e);
+                return true;
+            }
+            Ok(Some(e)) => said.push(e),
+            _ => return false,
+        }
+    }
+}
+
+/// The child is behind its input for a moment (40 ops of 16 KiB: its pipe and the
+/// writer's queue are full and the rest waits in the host), then the scheduler stops
+/// reading events for 61 s (the host waits to say one) while the child reads all that
+/// reached it. When the scheduler reads again, is the child, which never stopped
+/// reading, killed as one that read none of its input for 60 s?
+async fn killed_after_a_stall_while_it_read() -> bool {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (options, _) = options(dir.path());
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    link.ops.send(open("s1")).await.unwrap();
+    child.expect(ToWorker::Op(open("s1"))).await;
+    child.say(ready("s1")).await;
+    assert_eq!(event(&mut link).await, ready("s1"));
+    for n in 0..40 {
+        link.ops
+            .send(big_volume_op("s1", &format!("v{n}"), 16 * 1024))
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    for done in 1..=40u32 {
+        child
+            .say(Event::Page {
+                sid: "s1".into(),
+                id: "v0".into(),
+                done,
+                total: 40,
+            })
+            .await;
+    }
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let mut from_host =
+        std::mem::replace(&mut child.from_host, BufReader::new(tokio::io::duplex(1).0));
+    let reader = tokio::spawn(async move {
+        while let Ok(Some(_)) = read_frame::<_, ToWorker>(&mut from_host, MAX_FRAME_BYTES).await {}
+    });
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    let ended = ended_after_the_stall(&mut link, &mut Vec::new()).await;
+    reader.abort();
+    ended
+}
+
+/// The input clock runs only while the child's input is full and the host is trying to
+/// write to it, never while the host itself waits for the scheduler: a child that
+/// reads what it gets is never killed for a stall that was not its own (this killed
+/// it in 31 of 40 runs when the clock was the time since the host last moved a line).
+#[tokio::test(start_paused = true)]
+async fn a_scheduler_that_stalls_gets_no_reading_worker_killed_for_unread_input() {
+    let mut kills = 0;
+    for _ in 0..40 {
+        if killed_after_a_stall_while_it_read().await {
+            kills += 1;
+        }
+    }
+    assert_eq!(
+        kills, 0,
+        "{kills} of 40 runs killed a worker that read its input"
+    );
+}
+
+/// A session is cancelled and answers at once, but the scheduler has stopped reading
+/// events (the host waits to say one) and does not read again for 61 s: the answer that
+/// came is passed on, not taken for a cancel that went unanswered.
+async fn killed_after_a_stall_with_the_cancel_answered() -> (bool, Vec<Event>) {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (options, _) = options(dir.path());
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    ready_and_reading(&mut link, &mut child, "s1", "v1").await;
+    ready_and_reading(&mut link, &mut child, "s2", "v2").await;
+    link.ops.send(cancel("s1")).await.unwrap();
+    child.expect(ToWorker::Op(cancel("s1"))).await;
+    for done in 1..=40u32 {
+        child
+            .say(Event::Page {
+                sid: "s2".into(),
+                id: "v2".into(),
+                done,
+                total: 40,
+            })
+            .await;
+    }
+    child.say(exit("s1", None)).await;
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    let mut said = Vec::new();
+    let ended = ended_after_the_stall(&mut link, &mut said).await;
+    (ended, said)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancel_answered_while_the_scheduler_stalls_does_not_kill_the_worker() {
+    let mut kills = 0;
+    for _ in 0..40 {
+        let (ended, said) = killed_after_a_stall_with_the_cancel_answered().await;
+        if ended {
+            kills += 1;
+        } else {
+            assert!(said.contains(&exit("s1", None)), "{said:?}");
+        }
+    }
+    assert_eq!(
+        kills, 0,
+        "{kills} of 40 runs killed a worker whose cancel was answered"
+    );
+}
+
 /// What waits for a child's input is bounded in bytes too: past
 /// [`host::PENDING_MAX_BYTES`] the child is that far behind, and is killed at once.
 #[tokio::test(start_paused = true)]

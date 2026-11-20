@@ -144,8 +144,11 @@ that big fails what it is for (a `volume` its volume, with `volume_failed`; an
 `open_session` with `spawn_failed`; a `bench` with `fatal`) and the worker runs on; an
 event that big fails its session or benchmark (the worker cancels it and says `fatal`
 instead). The server never waits on its worker's input: it holds what the input has no
-room for, up to 8 MiB, and a worker that takes none of it for 60 s, or falls further
-behind, is wedged and killed (one whose input breaks has ended by itself: a crash). The
+room for, up to 8 MiB, and a worker that falls further behind, or whose input takes
+none of what is written to it for 60 s while more waits, is wedged and killed (that
+clock runs only while its input is full and the server is writing to it, never while
+the server waits on its own scheduler; one whose input breaks has ended by itself: a
+crash). The
 worker, whose sessions never wait to say something, holds what the server has not
 read yet: past 1024 waiting events it drops new progress events (`page`, `stats`,
 `bench_progress`, which a later one supersedes) and keeps every other one.
@@ -223,7 +226,9 @@ and it is always there while OCR on this machine is on:
 
   Every open benchmark gets `fatal` + `exit{1}`. The server goes on; the next volume
   starts a new worker. A cancelled session that says no `exit` within 60 s has a wedged
-  runner, and the worker is killed for it. A runner sees its cancel only once its
+  runner, and the worker is killed for it (time the server spends waiting on its own
+  scheduler does not count, and what the worker said already is read before the
+  server decides). A runner sees its cancel only once its
   models are loaded (and loads take turns), so for a session cancelled while they load
   the 60 s start at its `ready`; one that says neither `ready` nor `exit` within 10 min
   (the scheduler's own wedge time) is wedged too, and that kill blames no session.

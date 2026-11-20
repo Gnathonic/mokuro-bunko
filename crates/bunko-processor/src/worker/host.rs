@@ -25,11 +25,16 @@
 //!   the scheduler only backs the start off: it blames no volume and counts no strike.
 //! * **Up**: ops and events pass through (the activity is fed both, as the in-process
 //!   hub feeds it). The host never waits on the child's input: what it has no room for
-//!   waits here (up to [`PENDING_MAX_BYTES`]); a child that takes none of it for
-//!   [`INPUT_WAIT`], or falls further behind, is wedged and killed. An op too big for a
+//!   waits here (up to [`PENDING_MAX_BYTES`]); a child that falls further behind, or
+//!   whose input takes none of what its writer holds for [`INPUT_WAIT`] while more
+//!   waits here, is wedged and killed (that clock is the writer's own: it runs only while
+//!   the input is full and the host writes to it, never while the host waits on the
+//!   scheduler). An op too big for a
 //!   frame is never sent: it fails what it is for (`Host::refuse`). With no session
 //!   and no benchmark open for [`IDLE_EXIT`] the child is told to `leave`. A session cancelled that says no `exit` within [`CANCEL_WAIT`]
-//!   has a wedged runner: the child is killed. That wait starts at the session's `ready`
+//!   has a wedged runner: the child is killed (time the host spends waiting to pass an
+//!   event on does not count, and the frames already read are taken in, and the input
+//!   given what it has room for, before any wedge is decided). That wait starts at the session's `ready`
 //!   if its models were still loading (a runner sees its cancel only once they are
 //!   loaded); one that says neither within [`LOAD_CANCEL_WAIT`] is wedged too.
 //! * **Leaving**: ops wait; once the child is gone, a waiting `open_session` or `bench`
@@ -317,8 +322,10 @@ struct Child {
     /// Lines that task has no room for yet, oldest first, and their bytes.
     pending: VecDeque<Vec<u8>>,
     pending_bytes: usize,
-    /// Since when that task has taken none of `pending`.
-    stuck_since: Option<Instant>,
+    /// Since when that task has held bytes the child's input took none of (None: it
+    /// holds none): the clock of a child that does not read, kept by the task itself,
+    /// so it runs only while the input is full and the host is writing to it.
+    holding: Holding,
     /// Close the input once `pending` is handed over.
     closing: bool,
     /// Why writing its input failed (once).
@@ -341,7 +348,13 @@ impl Child {
         let spawned = spawn.spawn().await?;
         let (to, to_rx) = mpsc::channel(TO_CHILD);
         let (failed_tx, failed) = oneshot::channel();
-        tokio::spawn(write_frames(spawned.stdin, to_rx, failed_tx));
+        let holding = Holding::default();
+        tokio::spawn(write_frames(
+            spawned.stdin,
+            to_rx,
+            failed_tx,
+            holding.clone(),
+        ));
         let (from_tx, from) = mpsc::channel(READ_AHEAD);
         tokio::spawn(read_frames(spawned.stdout, from_tx));
         let (exit_tx, exit) = oneshot::channel();
@@ -354,7 +367,7 @@ impl Child {
             to: Some(to),
             pending: VecDeque::new(),
             pending_bytes: 0,
-            stuck_since: None,
+            holding,
             closing: false,
             write_failed: Some(failed),
             from,
@@ -392,9 +405,6 @@ impl Child {
                 PENDING_MAX_BYTES / (1024 * 1024)
             ));
         }
-        if self.pending.is_empty() {
-            self.stuck_since = None;
-        }
         self.pending_bytes += line.len();
         self.pending.push_back(line);
         self.flush();
@@ -408,13 +418,11 @@ impl Child {
             self.pending_bytes = 0;
             return;
         };
-        let mut moved = false;
         while let Some(line) = self.pending.pop_front() {
             let len = line.len();
             match to.try_send(line) {
                 Ok(()) => {
                     self.pending_bytes -= len;
-                    moved = true;
                 }
                 Err(mpsc::error::TrySendError::Full(line)) => {
                     self.pending.push_front(line);
@@ -429,14 +437,27 @@ impl Child {
                 }
             }
         }
-        if self.pending.is_empty() {
-            self.stuck_since = None;
-            if self.closing {
-                self.to = None;
-            }
-        } else if moved || self.stuck_since.is_none() {
-            self.stuck_since = Some(Instant::now());
+        if self.pending.is_empty() && self.closing {
+            self.to = None;
         }
+    }
+
+    /// Since when it has taken none of its input while lines wait for it here (None:
+    /// none wait, or its writer is not stuck).
+    fn unread_since(&self) -> Option<Instant> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        *self.holding.lock()
+    }
+
+    /// When it counts as wedged for not reading its input, as things stand now (lines
+    /// wait here but its writer holds none yet: looked at again `input_wait` from now).
+    fn unread_deadline(&self, input_wait: Duration) -> Option<Instant> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        Some(self.unread_since().unwrap_or_else(Instant::now) + input_wait)
     }
 
     /// Close its input once what waits for it is handed over.
@@ -474,19 +495,43 @@ impl Child {
     }
 }
 
-/// Write the lines to the child's input; a write that fails is said on `failed`, and
-/// nothing more is written.
+/// Since when the task that writes a child's input has held bytes the input took none
+/// of (None: it holds none).
+type Holding = Arc<parking_lot::Mutex<Option<Instant>>>;
+
+/// Write the lines to the child's input, saying in `holding` since when what it holds
+/// has not moved; a write that fails is said on `failed`, and nothing more is written.
 async fn write_frames(
     mut stdin: Box<dyn AsyncWrite + Send + Unpin>,
     mut lines: mpsc::Receiver<Vec<u8>>,
     failed: oneshot::Sender<String>,
+    holding: Holding,
 ) {
     while let Some(line) = lines.recv().await {
-        let written = async {
-            stdin.write_all(&line).await?;
-            stdin.flush().await
-        };
-        if let Err(e) = written.await {
+        *holding.lock() = Some(Instant::now());
+        let mut rest = &line[..];
+        let mut error = None;
+        while !rest.is_empty() {
+            match stdin.write(rest).await {
+                Ok(0) => {
+                    error = Some(std::io::Error::from(std::io::ErrorKind::WriteZero));
+                    break;
+                }
+                Ok(n) => {
+                    rest = &rest[n..];
+                    *holding.lock() = Some(Instant::now());
+                }
+                Err(e) => {
+                    error = Some(e);
+                    break;
+                }
+            }
+        }
+        if error.is_none() {
+            error = stdin.flush().await.err();
+        }
+        *holding.lock() = None;
+        if let Some(e) = error {
             let _ = failed.send(e.to_string());
             return;
         }
@@ -743,7 +788,7 @@ impl Host {
             Phase::Up { idle_since, child } => {
                 let idle = idle_since.map(|t| t + self.options.idle_exit);
                 let wedged = self.wedged_by.values().min().copied();
-                let stuck = child.stuck_since.map(|t| t + self.options.input_wait);
+                let stuck = child.unread_deadline(self.options.input_wait);
                 idle.into_iter().chain(wedged).chain(stuck).min()
             }
             Phase::Leaving { kill_at, .. } => Some(*kill_at),
@@ -1195,8 +1240,42 @@ impl Host {
         if let Some(a) = &self.options.activity {
             a.event(&event);
         }
+        let waiting = Instant::now();
         let _ = self.events.send(event).await;
+        // Meanwhile the host read nothing of the child: a cancel's answer may have come
+        // and waits to be read. Those clocks do not run while the host waits on the
+        // scheduler (the input's clock, kept by its writer, needs no such care).
+        let waited = waiting.elapsed();
+        if !waited.is_zero() {
+            for by in self.wedged_by.values_mut() {
+                *by += waited;
+            }
+        }
         self.check_idle();
+    }
+
+    /// Before a wedge decision in Up: hand the child's input what it has room for, and
+    /// take in the frames already read from it (at most a read-ahead's worth: what had
+    /// come when the timer fired). False: the child is no longer Up.
+    async fn catch_up(&mut self) -> bool {
+        for _ in 0..READ_AHEAD {
+            let Phase::Up { child, .. } = &mut self.phase else {
+                return false;
+            };
+            child.flush();
+            let wake = match child.from.try_recv() {
+                Ok(Incoming::Frame(frame)) => Wake::Frame(frame),
+                Ok(Incoming::Violation(why)) => Wake::Violation(why),
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => Wake::OutputEnded,
+            };
+            Box::pin(self.on_wake(wake)).await;
+        }
+        if let Phase::Up { child, .. } = &mut self.phase {
+            child.flush();
+            return true;
+        }
+        false
     }
 
     /// Start the idle clock in Up once nothing is open.
@@ -1214,6 +1293,11 @@ impl Host {
     // --- time --------------------------------------------------------------------------------
 
     async fn on_timer(&mut self) {
+        // Up: what the child said already and what its input has room for come first.
+        // No wedge is decided over an answer that came, or over input it would take.
+        if matches!(self.phase, Phase::Up { .. }) && !self.catch_up().await {
+            return;
+        }
         let now = Instant::now();
         match &mut self.phase {
             Phase::Starting {
@@ -1279,7 +1363,7 @@ impl Host {
                     return;
                 }
                 if child
-                    .stuck_since
+                    .unread_since()
                     .is_some_and(|t| t + self.options.input_wait <= now)
                 {
                     let why = format!(
