@@ -582,7 +582,8 @@
     worker starts during the switch. A worker still running after that keeps the
     pack: nothing is switched, and the update fails with that reason (the automatic
     one tries again later). An **Update now** that fails, or whose request is cut off
-    (the tab closed, a proxy's timeout), lets the held work go again.
+    (the tab closed, a proxy's timeout), lets the held work go again and can be asked
+    for again.
   - The worker's log lines are in the server log with their own level and target, as
     when the OCR ran in the server, and the server logs when a worker starts
     (`This server's OCR worker started (pid N, X s)`), stops when idle (`This

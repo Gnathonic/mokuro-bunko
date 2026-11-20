@@ -72,8 +72,8 @@ pub trait Quiet: Send + Sync + 'static {
 
 /// A manual update under way ([`UpdateService::apply`]). Until it is settled, whatever
 /// ends it (an error, its request dropped because the client went away, a panic) lets
-/// the held OCR work go and then clears `applying`, in that order: an update asked for
-/// after this one cannot have its own hold let go by this one.
+/// the held OCR work go and then clears `applying`, in that order, once each: an update
+/// asked for after this one cannot have its own hold let go by this one.
 struct Applying {
     inner: Arc<Inner>,
     /// What holds new OCR work for it.
@@ -81,32 +81,46 @@ struct Applying {
     settled: bool,
 }
 
+/// Clears `applying` when dropped: after the release of the hold, or if it panics.
+struct ClearApplying(Arc<Inner>);
+
+impl Drop for ClearApplying {
+    fn drop(&mut self) {
+        self.0.applying.store(false, Ordering::SeqCst);
+    }
+}
+
 impl Applying {
-    async fn let_go(&mut self) {
-        self.settled = true;
-        if let Some(quiet) = self.held.take() {
-            quiet.drain(false).await;
+    /// Settle it as a failure: let the held work go, then clear `applying`, in a task
+    /// of its own, so a request dropped meanwhile (the scheduler may take its 30 s to
+    /// answer) stops neither. None: settled already, or nothing to wait for.
+    fn release(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        if std::mem::replace(&mut self.settled, true) {
+            return None;
         }
-        self.inner.applying.store(false, Ordering::SeqCst);
+        let clear = ClearApplying(self.inner.clone());
+        match (self.held.take(), tokio::runtime::Handle::try_current()) {
+            (Some(quiet), Ok(rt)) => Some(rt.spawn(async move {
+                quiet.drain(false).await;
+                drop(clear);
+            })),
+            // Nothing held, or no runtime (the server is going down, and its holds
+            // with it): `clear` clears it now.
+            _ => None,
+        }
+    }
+
+    /// [`Self::release`], and wait for it.
+    async fn let_go(&mut self) {
+        if let Some(task) = self.release() {
+            let _ = task.await;
+        }
     }
 }
 
 impl Drop for Applying {
     fn drop(&mut self) {
-        if self.settled {
-            return;
-        }
-        let inner = self.inner.clone();
-        match (self.held.take(), tokio::runtime::Handle::try_current()) {
-            (Some(quiet), Ok(rt)) => {
-                rt.spawn(async move {
-                    quiet.drain(false).await;
-                    inner.applying.store(false, Ordering::SeqCst);
-                });
-            }
-            // No runtime: the server is going down, and its holds with it.
-            _ => inner.applying.store(false, Ordering::SeqCst),
-        }
+        self.release();
     }
 }
 
@@ -1195,6 +1209,62 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(log.get(), ["drain true", "install 99.0.0", "drain false"]);
         assert!(!svc.is_applying(), "it can be asked for again");
+    }
+
+    /// A scheduler slow to answer the release of the hold (its `ask` waits up to 30 s).
+    struct SlowQuiet {
+        log: Arc<Log>,
+    }
+
+    impl Quiet for SlowQuiet {
+        fn drain(&self, on: bool) -> BoxFuture<'_, ()> {
+            self.log.push(format!("drain {on}"));
+            Box::pin(async move {
+                if !on {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    self.log.push("let go");
+                }
+            })
+        }
+        fn busy(&self) -> BoxFuture<'_, Option<String>> {
+            Box::pin(async { None })
+        }
+    }
+
+    /// "Update now" whose install fails, its request dropped while the hold is being
+    /// let go (the client went away 5 s in, the scheduler takes 30 s to answer): the
+    /// hold is still let go, once, then `applying` is cleared, and the update can be
+    /// asked for again.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_manual_update_dropped_while_letting_go_can_be_asked_for_again() {
+        let (svc, log, dir) = service(false, self_managed(), true, 0);
+        svc.set_auto(AutoDeps {
+            installer: Arc::new(Installer {
+                log: log.clone(),
+                fail: true,
+            }),
+            quiet: Arc::new(SlowQuiet { log: log.clone() }),
+            restart: Arc::new(|| {}),
+            storage: dir.path().to_path_buf(),
+        });
+        tokio::select! {
+            r = svc.apply() => panic!("ended before its release was answered: {r:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+        }
+        assert_eq!(log.get(), ["drain true", "install 99.0.0", "drain false"]);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(
+            log.get(),
+            ["drain true", "install 99.0.0", "drain false", "let go"],
+            "let go once"
+        );
+        assert!(!svc.is_applying(), "applying is cleared");
+        let (status, message) = svc.apply().await.unwrap_err();
+        assert_eq!(
+            (status, message.contains("the download failed")),
+            (500, true)
+        );
+        assert!(!svc.is_applying());
     }
 
     #[tokio::test(start_paused = true)]
