@@ -18,15 +18,20 @@
 //!   of the throughput.
 //! - [`purge_periodically`]: what an exiting or releasing thread returned is purged on
 //!   the next allocation anywhere; an idle server makes none, so the background runtime
-//!   purges every [`PURGE_EVERY`]. On glibc it also trims the C heap (`malloc_trim`):
-//!   SQLite allocates there, from whichever blocking thread runs a query, so its pages
-//!   spread over one glibc arena per thread and freed space stayed resident (about
-//!   20 MiB more than SQLite's own caches after a busy spell); [`limit_c_arenas`] keeps
-//!   that to two arenas.
+//!   purges every [`PURGE_EVERY`].
+//! - SQLite allocates through mimalloc too ([`sqlite_on_mimalloc`]). With the C
+//!   library's `malloc` its 8-10 MiB of caches in use held 25-28 MiB of the static musl
+//!   build's memory at a trickle and idle (musl keeps the groups it frees; `malloc_trim`
+//!   and `mallopt` do nothing there), and glibc, whose arenas spread over the blocking
+//!   threads, kept freed space resident beside them. What is left in the C heap (cover
+//!   thumbnails' libwebp, a zstd archive) is trimmed with it on glibc
+//!   ([`trim_c_heap`], at most [`C_ARENAS`] arenas).
 //! - Transparent huge pages are off for the server process ([`disable_thp`]): with THP
 //!   `always`, every 2 MiB region a heap touches is backed by a whole huge page, which
 //!   doubled the server's resident memory for no measurable gain.
 
+use rusqlite::ffi;
+use std::ffi::{c_int, c_void};
 use std::time::{Duration, Instant};
 
 /// The shortest time between two releases on one blocking thread.
@@ -57,6 +62,11 @@ pub fn request_runtime(threads: usize) -> std::io::Result<tokio::runtime::Runtim
 // The global allocator's own API (libmimalloc-sys links it into every build).
 unsafe extern "C" {
     fn mi_collect(force: bool);
+    fn mi_malloc(size: usize) -> *mut c_void;
+    fn mi_realloc(p: *mut c_void, size: usize) -> *mut c_void;
+    fn mi_free(p: *mut c_void);
+    fn mi_usable_size(p: *const c_void) -> usize;
+    fn mi_good_size(size: usize) -> usize;
 }
 
 /// Free this thread's unused heap pages and purge the freed memory (`mi_collect(true)`).
@@ -71,8 +81,84 @@ pub fn collect_now() {
 pub fn configure_server() {
     disable_thp();
     limit_c_arenas();
+    if !sqlite_on_mimalloc() {
+        tracing::warn!("SQLite keeps the C library's allocator: it had started already");
+    }
     bunko_core::mem::set_thread_release(release_blocking_thread);
 }
+
+/// Make SQLite allocate through mimalloc (`SQLITE_CONFIG_MALLOC`), so that what it frees
+/// goes back with the rest of a thread's heap. SQLite takes this only before it starts
+/// (its first connection): `false` when it had started, and SQLite stays on `malloc`.
+pub fn sqlite_on_mimalloc() -> bool {
+    // SAFETY: SQLITE_CONFIG_MALLOC takes one pointer to a `sqlite3_mem_methods` that
+    // must stay valid for as long as SQLite runs (a static). SQLite accepts the call
+    // only while it is not initialized and refuses it otherwise (SQLITE_MISUSE).
+    let rc = unsafe {
+        ffi::sqlite3_config(
+            ffi::SQLITE_CONFIG_MALLOC,
+            &SQLITE_ON_MIMALLOC.0 as *const ffi::sqlite3_mem_methods,
+        )
+    };
+    rc == ffi::SQLITE_OK
+}
+
+/// The allocator SQLite uses after [`sqlite_on_mimalloc`].
+struct MemMethods(ffi::sqlite3_mem_methods);
+
+// SAFETY: the table holds function pointers and a null `pAppData`; nothing in it is
+// written after it is built, so threads may share it.
+unsafe impl Sync for MemMethods {}
+
+static SQLITE_ON_MIMALLOC: MemMethods = MemMethods(ffi::sqlite3_mem_methods {
+    xMalloc: Some(sqlite_malloc),
+    xFree: Some(sqlite_free),
+    xRealloc: Some(sqlite_realloc),
+    xSize: Some(sqlite_size),
+    xRoundup: Some(sqlite_roundup),
+    xInit: Some(sqlite_init),
+    xShutdown: Some(sqlite_shutdown),
+    pAppData: std::ptr::null_mut(),
+});
+
+// SQLite asks for at most 0x7fffff00 bytes (never 0, never negative), frees and resizes
+// only what these returned, and needs 8-byte alignment (mimalloc gives 16). A size it
+// is told is at least what it asked for, capped to its `int`.
+
+unsafe extern "C" fn sqlite_malloc(n: c_int) -> *mut c_void {
+    // SAFETY: mi_malloc takes any size and returns null when out of memory, as SQLite
+    // expects of xMalloc.
+    unsafe { mi_malloc(usize::try_from(n).unwrap_or(0)) }
+}
+
+unsafe extern "C" fn sqlite_free(p: *mut c_void) {
+    // SAFETY: SQLite frees only pointers sqlite_malloc or sqlite_realloc returned.
+    unsafe { mi_free(p) }
+}
+
+unsafe extern "C" fn sqlite_realloc(p: *mut c_void, n: c_int) -> *mut c_void {
+    // SAFETY: `p` came from sqlite_malloc or sqlite_realloc; on failure mi_realloc
+    // returns null and leaves `p` valid, as SQLite expects of xRealloc.
+    unsafe { mi_realloc(p, usize::try_from(n).unwrap_or(0)) }
+}
+
+unsafe extern "C" fn sqlite_size(p: *mut c_void) -> c_int {
+    // SAFETY: `p` came from sqlite_malloc or sqlite_realloc and is still allocated.
+    let size = unsafe { mi_usable_size(p) };
+    c_int::try_from(size).unwrap_or(c_int::MAX)
+}
+
+unsafe extern "C" fn sqlite_roundup(n: c_int) -> c_int {
+    // SAFETY: mi_good_size only computes a size.
+    let size = unsafe { mi_good_size(usize::try_from(n).unwrap_or(0)) };
+    c_int::try_from(size).unwrap_or(c_int::MAX)
+}
+
+unsafe extern "C" fn sqlite_init(_: *mut c_void) -> c_int {
+    ffi::SQLITE_OK
+}
+
+unsafe extern "C" fn sqlite_shutdown(_: *mut c_void) {}
 
 /// The release `bunko_core::mem::released` runs after request work on a blocking
 /// thread: [`collect_now`], unless this thread did so less than [`RELEASE_EVERY`] ago.
@@ -109,9 +195,9 @@ pub async fn purge_periodically() {
 /// At most [`C_ARENAS`] glibc arenas (glibc only; nothing with another C library).
 ///
 /// glibc gives each thread that meets contention an arena of its own, up to eight per
-/// core: SQLite's allocations (the only C heap user) spread over one arena per blocking
-/// thread, and the space freed in each stayed resident beside the pages in use. Two
-/// arenas kept the C heap within a few MiB of SQLite's own caches.
+/// core, and the space freed in each stays resident beside the pages in use. SQLite
+/// allocates through mimalloc ([`sqlite_on_mimalloc`]); what is left on the C heap
+/// (libwebp for cover thumbnails, zstd) stays in two arenas.
 pub fn limit_c_arenas() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
@@ -122,8 +208,7 @@ pub fn limit_c_arenas() {
 }
 
 /// How many glibc arenas the server process may use ([`limit_c_arenas`]).
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-const C_ARENAS: libc::c_int = 2;
+pub const C_ARENAS: i32 = 2;
 
 /// Return the free pages of every glibc arena to the system (`malloc_trim(0)`; nothing
 /// with another C library).

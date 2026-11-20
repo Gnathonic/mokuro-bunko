@@ -70,6 +70,8 @@ tracing-appender.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
 mimalloc = { version = "0.1", default-features = false }
+# `serve` points SQLite's allocator at mimalloc (memory.rs).
+rusqlite.workspace = true
 # `ssl status`: certificate subject/validity/SANs (same version bunko-server uses).
 x509-parser = "0.16"
 # Hidden password prompts on a terminal.

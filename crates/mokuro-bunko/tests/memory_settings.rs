@@ -1,6 +1,6 @@
-//! The server's memory settings (`src/memory.rs`) against what a parked blocking thread
-//! keeps, measured in a test binary of its own: resident memory and the thread count are
-//! process-wide, and the crate's unit tests allocate beside each other in theirs. This
+//! The server's memory settings (`src/memory.rs`), in a test binary of their own: they
+//! are process-wide (resident memory, the thread count, SQLite's allocator), and the
+//! crate's unit tests allocate and open databases beside each other in theirs. This
 //! binary has the server's global allocator (mimalloc) and only these tests, which take a
 //! lock, so nothing else allocates while one measures.
 
@@ -102,6 +102,32 @@ fn blocking_request_work_gives_its_memory_back() {
         "48 idle blocking threads still hold {} MiB after request-like work",
         kept / MIB
     );
+}
+
+#[test]
+fn sqlite_allocates_through_mimalloc() {
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    // Before this process's first connection, as in `serve`.
+    memory::configure_server();
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (randomblob(200000));")
+        .unwrap();
+    let len: i64 = conn
+        .query_row("SELECT length(x) FROM t", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(len, 200_000);
+    unsafe extern "C" {
+        fn mi_is_in_heap_region(p: *const std::ffi::c_void) -> bool;
+    }
+    // SAFETY: sqlite3_malloc and sqlite3_free are SQLite's own allocator entry points;
+    // mi_is_in_heap_region only compares the address with mimalloc's arenas.
+    unsafe {
+        let p = rusqlite::ffi::sqlite3_malloc(64 * 1024);
+        assert!(!p.is_null());
+        let ours = mi_is_in_heap_region(p);
+        rusqlite::ffi::sqlite3_free(p);
+        assert!(ours, "SQLite allocates outside mimalloc's heap");
+    }
 }
 
 #[test]
