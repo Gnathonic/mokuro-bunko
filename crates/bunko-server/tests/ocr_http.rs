@@ -2313,12 +2313,31 @@ async fn a_benchmark_during_the_install_says_the_ocr_is_still_being_set_up() {
 
     e.install.end("done", true);
     e.wait_starts(1).await;
-    if let Err(err) = bench(&e).await.unwrap() {
-        let msg = err.body["error"].as_str().unwrap_or_default().to_string();
-        assert!(
-            !msg.contains("still being set up") && !msg.contains("local_processing"),
-            "{msg}"
-        );
+    match bench(&e).await.unwrap() {
+        Err(err) => {
+            let msg = err.body["error"].as_str().unwrap_or_default().to_string();
+            assert!(
+                !msg.contains("still being set up") && !msg.contains("local_processing"),
+                "{msg}"
+            );
+        }
+        // Its sample is packed on a helper thread the server's stop does not wait for:
+        // packed before the temp dir goes, or that thread makes `.processing` again in
+        // a temp dir already removed.
+        Ok(_) => {
+            eventually("the benchmark's sample is packed", 10, || {
+                let (ocr, key) = (e.ocr.clone(), key.clone());
+                async move {
+                    let now = ocr
+                        .ask(move |s| s.bench_get(&key, "local"))
+                        .await
+                        .unwrap_or_default();
+                    !now["sample"].is_null()
+                        || !matches!(now["state"].as_str(), Some("queued" | "running"))
+                }
+            })
+            .await;
+        }
     }
     e.stop.cancel();
     e.ocr.stop().await;
