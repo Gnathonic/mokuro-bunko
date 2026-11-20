@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use bunko_control::{Control, ControlConfig, PauseMode, PauseState, Role, State};
+use bunko_control::{
+    Control, ControlConfig, PAUSE_FILE, PauseMode, PauseState, Role, STATS_FILE, State,
+};
 use bunko_processor::{
     BenchConfig, FakeConfig, FakePipeline, HubControl, LocalConfig, LocalLink, LocalProcessor,
 };
@@ -242,18 +244,25 @@ async fn a_pause_survives_a_restart_and_is_announced_first() {
 }
 
 /// A hub needs no control API: a bare pause watch (what the OCR worker process gets
-/// from its server) pauses and resumes it the same way.
+/// from its server) pauses and resumes it the same way, and it writes nothing of a
+/// control's to the storage it works in (as the worker's: its results go to
+/// `<storage>/.processing`), where the server keeps its own `.pause.json` and
+/// `.stats.json`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bare_pause_watch_pauses_and_resumes_without_files() {
     let dir = tempfile::tempdir().unwrap();
-    let a = write_volume(dir.path(), "Vol 1.cbz", 6);
-    let b = write_volume(dir.path(), "Vol 2.cbz", 6);
+    let library = dir.path().join("library");
+    std::fs::create_dir_all(&library).unwrap();
+    let a = write_volume(&library, "Vol 1.cbz", 6);
+    let b = write_volume(&library, "Vol 2.cbz", 6);
+    let storage = dir.path().join("storage");
+    let results = storage.join(".processing");
     let hold = Arc::new(AtomicBool::new(true));
     let (pause, watched) = watch::channel::<Option<PauseState>>(None);
     let mut link = LocalProcessor::spawn_with_control(
         Arc::new(FakePipeline::new(slow(&hold))),
         LocalConfig {
-            results_dir: dir.path().join("results"),
+            results_dir: results.clone(),
         },
         BenchConfig::default(),
         HubControl {
@@ -303,4 +312,11 @@ async fn a_bare_pause_watch_pauses_and_resumes_without_files() {
         .unwrap();
     until_exit(&mut link.events, "s1", 10).await;
     link.shutdown().await;
+    // It worked in that storage (v1's result is there), and left no control file.
+    assert!(results.join("s1").join("v1").is_dir(), "{results:?}");
+    for file in [PAUSE_FILE, STATS_FILE] {
+        for place in [dir.path(), &storage, &results] {
+            assert!(!place.join(file).exists(), "{}", place.join(file).display());
+        }
+    }
 }
