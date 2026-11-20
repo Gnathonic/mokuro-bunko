@@ -55,7 +55,12 @@ impl ServerMachine {
         }
     }
 
+    /// The configuration the server runs with (what its scheduler applied, `serve
+    /// --generations` included); before the server attached itself, the file's.
     fn config(&self) -> Config {
+        if let Some(h) = self.hooks() {
+            return h.ocr.core().config.read().clone();
+        }
         crate::cfgfile::load_effective_quiet(&self.config_path).unwrap_or_default()
     }
 
@@ -65,7 +70,6 @@ impl ServerMachine {
             .join(crate::logging::SERVER_LOG_NAME)
     }
 
-    #[cfg_attr(not(feature = "ocr"), allow(dead_code))]
     fn hooks(&self) -> Option<MachineHooks> {
         self.hooks.lock().clone()
     }
@@ -666,7 +670,7 @@ mod full {
             }
         }
         // The server never restarts for a backend: its OCR runs in a worker process that
-        // reads the backend each time it starts. `true` only for an install whose end is
+        // gets the backend from the server each time it starts. `true` only for an install whose end is
         // waited for (its end restarts this server's OCR on what it installed); a fetch
         // of the optional pack on the side never ends with `finished`.
         match installer.start_for_settings() {
@@ -1121,7 +1125,7 @@ mod full {
         }
 
         /// Another backend chosen in This server, with nothing to install, restarts this
-        /// server's OCR (its next worker reads the backend), never the server, and the
+        /// server's OCR (its next worker gets the backend), never the server, and the
         /// answer says no restart.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_backend_change_restarts_only_this_servers_ocr() {
@@ -1224,6 +1228,63 @@ mod full {
             assert_eq!(starts.load(Ordering::SeqCst), 2);
             stop.cancel();
             ocr.stop().await;
+        }
+
+        /// The page reads the configuration the server runs with (what its scheduler
+        /// applied, `serve --generations` included), not the file: here the server runs
+        /// paddle-manga while the file still names the default generation.
+        #[test]
+        fn the_overview_reads_the_configuration_the_server_runs_with() {
+            let dir = tempfile::tempdir().unwrap();
+            let (m, _, _) = server(dir.path());
+            let mut running = m.config();
+            running.ocr.generations = vec![bunko_core::generations::Generation {
+                engine: "paddle-manga".into(),
+                ..bunko_core::generations::default_generation("g-paddle")
+            }];
+            let layout = running.storage.layout();
+            layout.ensure_directories().unwrap();
+            let db = Arc::new(
+                bunko_db::Database::open_with(
+                    layout.database(),
+                    &bunko_db::DbOptions {
+                        bcrypt_cost: 4,
+                        ..bunko_db::DbOptions::default()
+                    },
+                )
+                .unwrap(),
+            );
+            let backend = Arc::new(bunko_server::backend::DbAuthBackend::new(
+                db.clone(),
+                layout.clone(),
+            ));
+            let core = bunko_server::core::Core::new(
+                Arc::new(parking_lot::RwLock::new(running)),
+                None,
+                backend,
+            );
+            let ocr = bunko_server::ocr::OcrControl::new(bunko_server::ocr::OcrDeps {
+                core,
+                db: Some(db),
+                facts: Arc::new(bunko_server::ocr::FileFacts),
+                locks: Arc::new(bunko_server::ocr::DavLocks(bunko_dav::PathWriteLocks::new())),
+                local: None,
+                clock: None,
+            });
+            let file = overview_of(&m);
+            assert_eq!(
+                engine(&file, "hayai-nova")["used"],
+                true,
+                "unattached: the file"
+            );
+            m.attach(MachineHooks {
+                restart: Arc::new(|| {}),
+                stop: Arc::new(|| {}),
+                ocr,
+            });
+            let v = overview_of(&m);
+            assert_eq!(engine(&v, "paddle-manga")["used"], true, "{v:#}");
+            assert_eq!(engine(&v, "hayai-nova")["used"], false, "{v:#}");
         }
 
         /// Remove takes every pack of this server's storage out and says what it did;

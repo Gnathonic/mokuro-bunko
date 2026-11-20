@@ -126,9 +126,13 @@ pub struct OcrWorkerArgs {
     /// `<storage>/.processing`: where its sidecars land
     #[arg(long, value_name = "DIR")]
     pub results: PathBuf,
-    /// The server's `serve --ocr` (wins over `ocr.backend`)
+    /// The server's `serve --ocr` (wins over `ocr.backend`; with `-c`, no `--settings`)
     #[arg(long, value_name = "BACKEND")]
     pub ocr: Option<String>,
+    /// The OCR settings the server runs with, as JSON (the server passes them; the
+    /// config file is then not read)
+    #[arg(long, value_name = "JSON")]
+    pub settings: Option<String>,
     /// The server's pid: the worker exits once it is no longer its parent
     #[arg(long, value_name = "PID")]
     pub parent: Option<u32>,

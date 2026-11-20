@@ -8,8 +8,9 @@
 //! 2. Plain log lines on standard error, which the server logs as its own.
 //! 3. A watchdog: the worker exits once the server is no longer its parent (the end of
 //!    its input makes it leave as well).
-//! 4. The configuration is read as the server's own OCR read it (`-c`, `--ocr`), the
-//!    engines opened (`describe()`), and `hello` says what they run.
+//! 4. The OCR settings are the server's (`--settings`, what its scheduler runs with;
+//!    started by hand, the configuration file and `--ocr`), the engines opened
+//!    (`describe()`), and `hello` says what they run.
 //! 5. It serves until told to leave, or until its input ends, then exits 0.
 //!
 //! A worker that cannot start says `failed` instead of `hello` and exits 1.
@@ -82,11 +83,7 @@ type Opened = (Arc<dyn PagePipeline>, MachineInfo, serde_json::Value);
 
 /// The pipeline the worker serves, what it runs and its report.
 fn open(ctx: &Ctx, args: &OcrWorkerArgs, started: Instant) -> Result<Opened, String> {
-    let mut config = crate::cfgfile::load_effective_quiet(&ctx.config_path)
-        .map_err(|e| format!("could not read {}: {e}", ctx.config_path.display()))?;
-    if let Some(b) = &args.ocr {
-        config.ocr.backend = b.clone();
-    }
+    let config = worker_config(ctx, args)?;
     #[cfg(feature = "testing")]
     if let Some(json) = &args.fake {
         let pipeline: Arc<dyn PagePipeline> = Arc::new(fake::pipeline(json)?);
@@ -99,6 +96,22 @@ fn open(ctx: &Ctx, args: &OcrWorkerArgs, started: Instant) -> Result<Opened, Str
     let machine = pipeline.describe();
     let report = worker_report(&config, &pipeline, started);
     Ok((pipeline, machine, to_value(&report)))
+}
+
+/// The configuration the worker runs with: the server's settings (`--settings`), else
+/// (started by hand) the configuration file with `--ocr`.
+fn worker_config(ctx: &Ctx, args: &OcrWorkerArgs) -> Result<bunko_core::Config, String> {
+    if let Some(json) = &args.settings {
+        let settings: crate::local_ocr::WorkerSettings =
+            serde_json::from_str(json).map_err(|e| format!("--settings is not valid: {e}"))?;
+        return Ok(settings.config());
+    }
+    let mut config = crate::cfgfile::load_effective_quiet(&ctx.config_path)
+        .map_err(|e| format!("could not read {}: {e}", ctx.config_path.display()))?;
+    if let Some(b) = &args.ocr {
+        config.ocr.backend = b.clone();
+    }
+    Ok(config)
 }
 
 fn to_value(report: &WorkerReport) -> serde_json::Value {

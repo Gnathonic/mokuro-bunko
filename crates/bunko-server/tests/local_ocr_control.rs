@@ -528,3 +528,65 @@ async fn saving_settings_with_local_ocr_still_on_keeps_the_retry_backoff() {
     stop.cancel();
     ocr.stop().await;
 }
+
+// --- what the worker runs with ------------------------------------------------------------------
+
+/// Records the OCR settings it was given, and starts as [`StepLocal`] does.
+#[derive(Default)]
+struct ConfiguredLocal {
+    seen: Mutex<Vec<(String, u32)>>,
+    starts: Mutex<Vec<usize>>,
+}
+
+impl LocalProcessorFactory for ConfiguredLocal {
+    fn configure(&self, config: &Config) {
+        self.seen
+            .lock()
+            .push((config.ocr.backend.clone(), config.ocr.concurrency));
+    }
+
+    fn start(&self, results_dir: &Path, _cancel: CancellationToken) -> LocalStart {
+        // How many settings it had been given when this start began.
+        self.starts.lock().push(self.seen.lock().len());
+        let up = fake_channels(results_dir);
+        Box::pin(async move { Ok(up) })
+    }
+}
+
+/// The local processor gets the settings the scheduler runs with: those it started
+/// with before its first start, and every settings apply at once (a worker started
+/// later by the running host runs with them), so worker and scheduler never disagree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_local_processor_runs_with_the_settings_the_scheduler_applied() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = Arc::new(ConfiguredLocal::default());
+    let (core, ocr) = local_ocr(dir.path(), factory.clone());
+    let stop = CancellationToken::new();
+    ocr.start(stop.clone());
+    eventually("this server's OCR is up", 10, || {
+        let ocr = ocr.clone();
+        async move { up(&ocr).await }
+    })
+    .await;
+    assert_eq!(*factory.starts.lock(), [1], "configured before its start");
+    let backend = core.config.read().ocr.backend.clone();
+    assert_eq!(factory.seen.lock().clone(), [(backend.clone(), 1)]);
+
+    core.config.write().ocr.concurrency = 3;
+    let config = core.config.read().clone();
+    let ocr2 = ocr.clone();
+    tokio::task::spawn_blocking(move || ocr2.apply_config(&config))
+        .await
+        .unwrap();
+    assert_eq!(factory.seen.lock().last(), Some(&(backend, 3)));
+
+    // Another backend chosen in This server: saved, then only this server's OCR is
+    // restarted (no settings apply); its new start runs with it.
+    core.config.write().ocr.backend = "cpu".into();
+    ocr.restart_local("the OCR backend preference changed")
+        .await;
+    assert_eq!(factory.starts.lock().len(), 2);
+    assert_eq!(factory.seen.lock().last(), Some(&("cpu".to_string(), 3)));
+    stop.cancel();
+    ocr.stop().await;
+}

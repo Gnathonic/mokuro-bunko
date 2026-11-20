@@ -548,8 +548,11 @@
     this machine is on.
   - Choosing another OCR backend, or an install of one finishing, restarts only this
     server's OCR, never the server.
-  - The worker reads the configuration each time it starts, so `ocr.vulkan_backends`
-    (and `ocr.backend`, as before) take effect at its next start. A backend pack
+  - Each worker runs with the OCR settings the server runs with when it starts the
+    worker (the backend, `serve --ocr` winning, `ocr.concurrency`,
+    `ocr.vulkan_backends`), never the config file's, so its jobs always match the
+    scheduler's lanes and a setting applied in the admin panel takes effect at the
+    next worker start. A backend pack
     installed by hand with `install-ocr` while the server runs is used the next time
     the worker starts (to use it at once, turn OCR on this machine off and on in
     **This server**). A worker that offers other engines or devices than this machine

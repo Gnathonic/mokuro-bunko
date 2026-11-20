@@ -121,6 +121,13 @@ pub trait LocalProcessorFactory: Send + Sync {
     /// for before the next start. The server waits for it at most 15 s.
     fn start(&self, results_dir: &Path, cancel: CancellationToken) -> LocalStart;
 
+    /// The configuration the server's scheduler runs with (its OCR settings: the backend,
+    /// `ocr.concurrency`, the Vulkan runtimes), given before every start and at every
+    /// settings apply: what this server's OCR runs with, so that it and the scheduler
+    /// never disagree (the binary's workers get it on their command line, not from the
+    /// config file).
+    fn configure(&self, _config: &Config) {}
+
     /// The background install of this server's OCR backend (the pack for its GPU and
     /// the models), when the binary runs one. While it runs the local processor waits;
     /// each install that finishes (re)starts it.
@@ -755,6 +762,13 @@ impl OcrControl {
             tracing::info!("This server's OCR was turned off as its start began: not started");
             return;
         }
+        // What the server runs with now (a backend chosen in This server is saved there
+        // without a settings apply), with the scheduler's own lanes as the jobs.
+        let mut config = self.0.core.config.read().clone();
+        if let Some(lanes) = self.ask(|s| s.settings().concurrency).await {
+            config.ocr.concurrency = lanes;
+        }
+        factory.configure(&config);
         let start = factory.start(&results, cancel.clone());
         tokio::pin!(start);
         let started = tokio::select! {
@@ -1092,6 +1106,11 @@ impl OcrControl {
     pub fn apply_config(&self, config: &Config) -> Value {
         let settings = settings_from_config(config, self.has_local());
         self.0.upgrade.configure(&settings.upgrade, &settings.rows);
+        // This server's OCR runs with what the scheduler runs with: a worker its host
+        // starts from now on gets these settings.
+        if let Some(factory) = &self.0.local {
+            factory.configure(config);
+        }
         let wanted_local = settings.local_processing;
         let (local_was_on, local_was_running, local_running, returned) =
             if self.0.pending.lock().is_some() {

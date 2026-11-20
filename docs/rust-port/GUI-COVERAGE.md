@@ -241,6 +241,7 @@ front (`--config`).
 | `ocr-worker --results` | CLI-only because `ocr-worker` is |
 | `ocr-worker --ocr` | CLI-only because `ocr-worker` is |
 | `ocr-worker --parent` | CLI-only because `ocr-worker` is |
+| `ocr-worker --settings` | CLI-only because `ocr-worker` is |
 | `ocr-worker --fake` | CLI-only because `ocr-worker` is (and it is only in the `testing` build) |
 
 ## The desktop app itself

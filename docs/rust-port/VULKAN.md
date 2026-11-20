@@ -132,8 +132,9 @@ is skipped there.
 * **Overrides.** `ocr.backend: vulkan` pins the Vulkan runtimes in `ocr.vulkan_backends`
   order (first that passes, no benchmark); `cuda`/`rocm` pin libtorch; `cpu` the CPU.
   `ocr.vulkan_backends` (default `[ncnn, webgpu]`) orders and limits the runtimes; the
-  processor reads `MOKURO_VULKAN_BACKENDS`. This server's OCR worker reads `ocr.backend`
-  and `ocr.vulkan_backends` each time it starts.
+  processor reads `MOKURO_VULKAN_BACKENDS`. This server's OCR worker gets `ocr.backend`
+  and `ocr.vulkan_backends` from the server when it starts (the settings the server runs
+  with, not the file's).
 * **Verdicts** are cached in `<backends>/vulkan-state.json` keyed by (runtime, pack release
   + `pack.json` stamp, driver, device UUID, engine, model files' sizes+mtimes): re-tested
   when any of them changes.

@@ -57,8 +57,8 @@ volume" and "now" (plus timed pauses); tray on Windows, macOS and Linux.
     it), install / reinstall / remove with live progress (the background installer),
     engines and models (download, verify, details), `doctor`, the server log. A backend
     switch installs what is missing, and it, or the end of that install, restarts only
-    this server's OCR, never the server: its OCR worker reads the backend each time it
-    starts. The server opens no backend for the page: it plans the engines and models
+    this server's OCR, never the server: each OCR worker gets the backend from the
+    server when it starts. The server opens no backend for the page: it plans the engines and models
     on each request from the configuration and the files as they are (a download or a
     generation change shows at once); what only an open backend knows, the device and
     precision each recognizer's compiled package is for and the Vulkan runtimes, is as

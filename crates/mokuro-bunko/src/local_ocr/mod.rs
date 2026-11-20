@@ -11,8 +11,11 @@
 //! limit the recognizer to the libtorch backend pack's NVIDIA / AMD GPUs
 //! (`webgpu`/`directml`/`coreml` are the deferred ONNX Runtime providers), `auto` takes
 //! the first GPU the installed pack can drive. `skip` turns local processing off (the
-//! server never starts the processor then). The worker reads the configuration (and the
-//! server's `--ocr`) each time it starts, so a backend chosen since is the one used.
+//! server never starts the processor then). Each worker runs with the OCR settings the
+//! server's scheduler runs with at its spawn ([`WorkerSettings`] on its command line:
+//! the backend, `serve --ocr` winning, `ocr.concurrency`, `ocr.vulkan_backends`), never
+//! the configuration file's, so a backend chosen since is the one used and its jobs
+//! are the scheduler's lanes.
 
 #[cfg(feature = "ocr")]
 pub mod spawn;
@@ -38,7 +41,7 @@ pub fn factory(
 pub type Installer = crate::ocr_install::Installer;
 
 /// The engines' configuration for `config`: what the OCR worker runs with (its
-/// `ocr.backend`, `ocr.concurrency` and `ocr.vulkan_backends` as of its start).
+/// `ocr.backend`, `ocr.concurrency` and `ocr.vulkan_backends`, from [`WorkerSettings`]).
 #[cfg(feature = "ocr")]
 pub fn engine_config(config: &bunko_core::Config) -> bunko_engines::EngineConfig {
     bunko_engines::EngineConfig {
@@ -51,10 +54,51 @@ pub fn engine_config(config: &bunko_core::Config) -> bunko_engines::EngineConfig
     }
 }
 
+/// The OCR settings a worker runs with, as the server's scheduler has them when it
+/// spawns the worker (`ocr-worker --settings <JSON>`). Nothing secret: it goes on the
+/// command line.
+#[cfg(feature = "ocr")]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorkerSettings {
+    /// The storage base path (the models and the backend packs are under it).
+    pub storage: std::path::PathBuf,
+    /// The device preference (`ocr.backend`; `serve --ocr` when it was given).
+    pub backend: String,
+    /// The engines' jobs: `ocr.concurrency`, the scheduler's lanes here.
+    pub jobs: u32,
+    /// `ocr.vulkan_backends`.
+    pub vulkan_backends: Vec<String>,
+}
+
+#[cfg(feature = "ocr")]
+impl WorkerSettings {
+    /// What the server's `config` (and `serve --ocr`) say.
+    pub fn of(config: &bunko_core::Config, cli_backend: Option<&str>) -> WorkerSettings {
+        WorkerSettings {
+            storage: config.storage.base_path.clone(),
+            backend: cli_backend
+                .unwrap_or(config.ocr.effective_backend())
+                .to_string(),
+            jobs: config.ocr.concurrency.max(1),
+            vulkan_backends: config.ocr.vulkan_backends.clone(),
+        }
+    }
+
+    /// A configuration holding these settings (the rest defaults), for the worker.
+    pub fn config(&self) -> bunko_core::Config {
+        let mut config = bunko_core::Config::default();
+        config.storage.base_path = self.storage.clone();
+        config.ocr.backend = self.backend.clone();
+        config.ocr.concurrency = self.jobs.max(1);
+        config.ocr.vulkan_backends = self.vulkan_backends.clone();
+        config
+    }
+}
+
 /// How the server starts its OCR worker.
 #[cfg(feature = "ocr")]
 pub struct WorkerSetup {
-    /// The config file the worker reads (`-c`).
+    /// The config file a worker started before any settings were given reads (`-c`).
     pub config_path: std::path::PathBuf,
     /// `serve --ocr` (wins over `ocr.backend`).
     pub cli_backend: Option<String>,
@@ -74,11 +118,7 @@ pub fn factory(
     installer: Option<Installer>,
     worker: WorkerSetup,
 ) -> Option<Arc<dyn LocalProcessorFactory>> {
-    Some(Arc::new(full::Factory {
-        control,
-        installer,
-        worker,
-    }))
+    Some(Arc::new(full::Factory::new(control, installer, worker)))
 }
 
 #[cfg(feature = "ocr")]
@@ -96,13 +136,31 @@ mod full {
     use parking_lot::Mutex;
     use tokio_util::sync::CancellationToken;
 
-    use super::WorkerSetup;
     use super::spawn::{ProcessSpawner, WorkerCommand};
+    use super::{WorkerSettings, WorkerSetup};
 
     pub struct Factory {
-        pub control: Option<bunko_control::Control>,
-        pub installer: Option<super::Installer>,
-        pub worker: WorkerSetup,
+        control: Option<bunko_control::Control>,
+        installer: Option<super::Installer>,
+        worker: WorkerSetup,
+        /// What the scheduler runs with ([`LocalProcessorFactory::configure`]); each
+        /// spawn takes it as it is then.
+        settings: Arc<Mutex<Option<WorkerSettings>>>,
+    }
+
+    impl Factory {
+        pub fn new(
+            control: Option<bunko_control::Control>,
+            installer: Option<super::Installer>,
+            worker: WorkerSetup,
+        ) -> Factory {
+            Factory {
+                control,
+                installer,
+                worker,
+                settings: Arc::default(),
+            }
+        }
     }
 
     impl LocalProcessorFactory for Factory {
@@ -112,12 +170,23 @@ mod full {
                 .map(|i| Arc::new(i) as Arc<dyn bunko_server::ocr::BackgroundInstall>)
         }
 
+        fn configure(&self, config: &bunko_core::Config) {
+            *self.settings.lock() = Some(WorkerSettings::of(
+                config,
+                self.worker.cli_backend.as_deref(),
+            ));
+        }
+
         fn start(&self, results_dir: &Path, cancel: CancellationToken) -> LocalStart {
+            let args = Args {
+                verbose: self.worker.verbose,
+                config_path: self.worker.config_path.clone(),
+                cli_backend: self.worker.cli_backend.clone(),
+                results_dir: results_dir.to_path_buf(),
+                settings: self.settings.clone(),
+            };
             let spawner = Arc::new(Gated {
-                inner: ProcessSpawner::new(
-                    WorkerCommand::this_exe(self.args(results_dir)),
-                    self.worker.state.clone(),
-                ),
+                args,
                 state: self.worker.state.clone(),
             });
             let options = self.host_options(results_dir);
@@ -142,24 +211,45 @@ mod full {
         }
     }
 
-    impl Factory {
-        /// `[-v] -c <config> ocr-worker --results <dir> --parent <pid> [--ocr B]`.
-        fn args(&self, results_dir: &Path) -> Vec<OsString> {
-            let w = &self.worker;
+    /// What a worker's command line is made of.
+    struct Args {
+        verbose: bool,
+        config_path: std::path::PathBuf,
+        cli_backend: Option<String>,
+        results_dir: std::path::PathBuf,
+        settings: Arc<Mutex<Option<WorkerSettings>>>,
+    }
+
+    impl Args {
+        /// `[-v] ocr-worker --results <dir> --parent <pid> --settings <JSON>`, the
+        /// settings as they are now; before any were given (never, once the server's
+        /// OCR runs), `-c <config> … [--ocr B]`, the worker reading the file.
+        fn build(&self) -> Vec<OsString> {
             let mut args: Vec<OsString> = Vec::new();
-            if w.verbose {
+            if self.verbose {
                 args.push("-v".into());
             }
-            args.push("-c".into());
-            args.push(w.config_path.clone().into());
+            let settings = self.settings.lock().clone();
+            if settings.is_none() {
+                args.push("-c".into());
+                args.push(self.config_path.clone().into());
+            }
             args.push("ocr-worker".into());
             args.push("--results".into());
-            args.push(results_dir.to_path_buf().into());
+            args.push(self.results_dir.clone().into());
             args.push("--parent".into());
             args.push(std::process::id().to_string().into());
-            if let Some(b) = &w.cli_backend {
-                args.push("--ocr".into());
-                args.push(b.into());
+            match settings {
+                Some(s) => {
+                    args.push("--settings".into());
+                    args.push(serde_json::to_string(&s).unwrap_or_default().into());
+                }
+                None => {
+                    if let Some(b) = &self.cli_backend {
+                        args.push("--ocr".into());
+                        args.push(b.into());
+                    }
+                }
             }
             // Testing build: the worker runs the fake pipeline (no models, no GPU).
             #[cfg(feature = "testing")]
@@ -168,6 +258,21 @@ mod full {
                 args.push(fake);
             }
             args
+        }
+    }
+
+    impl Factory {
+        /// The command line a worker spawned now gets.
+        #[cfg(test)]
+        pub(super) fn args(&self, results_dir: &Path) -> Vec<OsString> {
+            Args {
+                verbose: self.worker.verbose,
+                config_path: self.worker.config_path.clone(),
+                cli_backend: self.worker.cli_backend.clone(),
+                results_dir: results_dir.to_path_buf(),
+                settings: self.settings.clone(),
+            }
+            .build()
         }
 
         fn host_options(&self, results_dir: &Path) -> HostOptions {
@@ -203,18 +308,23 @@ mod full {
         }
     }
 
-    /// A spawner whose workers wait while a switch of the OCR backend (an update, a
-    /// removal) holds [`super::state::WorkerState::lock_out_when_gone`]: none starts
-    /// between "no worker runs" and the switch.
+    /// A spawner whose workers get the settings as they are at their spawn, and wait
+    /// while a switch of the OCR backend (an update, a removal) holds
+    /// [`super::state::WorkerState::lock_out_when_gone`]: none starts between "no worker
+    /// runs" and the switch.
     struct Gated {
-        inner: ProcessSpawner,
+        args: Args,
         state: Arc<super::state::WorkerState>,
     }
 
     impl Spawn for Gated {
         fn spawn(&self) -> BoxFuture<'static, std::io::Result<Spawned>> {
             let permit = self.state.clone();
-            let spawn = self.inner.spawn();
+            let spawn = ProcessSpawner::new(
+                WorkerCommand::this_exe(self.args.build()),
+                self.state.clone(),
+            )
+            .spawn();
             Box::pin(async move {
                 // Held until the process counts as running (the spawn says so before it
                 // hands the pipes over).
@@ -236,6 +346,69 @@ mod full {
             } else {
                 hello.catalog.engines.join(", ")
             }
+        );
+    }
+}
+
+#[cfg(all(test, feature = "ocr"))]
+mod tests {
+    use super::*;
+    use bunko_server::ocr::LocalProcessorFactory;
+
+    /// The worker runs with the OCR settings the server's scheduler runs with (the
+    /// configuration it last applied, `serve --ocr` winning for the backend), passed on
+    /// its command line: it reads no configuration file of its own.
+    #[test]
+    fn the_worker_is_started_with_the_servers_settings_not_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let factory = full::Factory::new(
+            None,
+            None,
+            WorkerSetup {
+                config_path: dir.path().join("config.yaml"),
+                cli_backend: Some("cpu".into()),
+                verbose: false,
+                state: Arc::new(state::WorkerState::new()),
+            },
+        );
+        let mut config = bunko_core::Config::default();
+        config.storage.base_path = dir.path().join("storage");
+        config.ocr.backend = "auto".into();
+        config.ocr.concurrency = 3;
+        config.ocr.vulkan_backends = vec!["ncnn".into()];
+        factory.configure(&config);
+        let args = factory.args(&dir.path().join("storage/.processing"));
+        let text: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!text.iter().any(|a| a == "-c"), "{text:?}");
+        let at = text
+            .iter()
+            .position(|a| a == "--settings")
+            .expect("--settings");
+        let settings: WorkerSettings = serde_json::from_str(&text[at + 1]).unwrap();
+        assert_eq!(
+            settings,
+            WorkerSettings {
+                storage: dir.path().join("storage"),
+                backend: "cpu".into(),
+                jobs: 3,
+                vulkan_backends: vec!["ncnn".into()],
+            }
+        );
+        let engines = engine_config(&settings.config());
+        assert_eq!(engines.jobs, 3);
+        assert_eq!(engines.models_dir, dir.path().join("storage/models"));
+        assert_eq!(engines.vulkan_backends, ["ncnn"]);
+        // Applied again (a settings save), the next worker gets the new ones.
+        config.ocr.concurrency = 2;
+        factory.configure(&config);
+        let args = factory.args(&dir.path().join("storage/.processing"));
+        assert!(
+            args.iter()
+                .any(|a| a.to_string_lossy().contains("\"jobs\":2")),
+            "{args:?}"
         );
     }
 }
