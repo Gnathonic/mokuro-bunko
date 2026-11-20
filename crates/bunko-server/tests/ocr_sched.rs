@@ -2438,7 +2438,7 @@ fn a_benchmark_cut_short_by_turning_this_servers_ocr_off_says_so() {
 }
 
 /// The ended sessions kept for late events (a `volume_done` or result upload after a
-/// session ended answers 409 `session_ended`) live an hour: after that the map holds
+/// session ended answers 409 `session_ended`) stay an hour: after that the map holds
 /// none of them, so a server that runs for months does not keep every session it ever
 /// ended.
 #[test]
