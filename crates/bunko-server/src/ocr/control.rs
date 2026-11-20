@@ -54,11 +54,20 @@ pub struct LocalChannels {
     /// server's stop awaits it, so no OCR thread is still running, and no model still
     /// held, when the process exits.
     pub finished: Option<tokio::task::JoinHandle<()>>,
+    /// Bumped when a later worker of this start says it runs other engines, devices or
+    /// host than `catalog` and `host` (bunko-processor's `HostLink.changed`): this
+    /// machine is then registered again once nothing of it is in flight. None: what it
+    /// runs never changes.
+    pub changed: Option<tokio::sync::watch::Receiver<u64>>,
 }
 
 /// How long the server's stop waits for its local processor to wind down (the
 /// processor itself gives its sessions 10 s; a stage finishing its page can add to it).
 const LOCAL_STOP_WAIT: Duration = Duration::from_secs(15);
+
+/// How often a registration of this server's OCR that waits for its claims to end
+/// ([`OcrControl::register_local_again`]) looks again.
+const LOCAL_CLAIMS_POLL: Duration = Duration::from_millis(250);
 
 /// The waits before this server's OCR is started again after a start failed while
 /// local processing is on: after the first failure, the second, the third, and then
@@ -772,6 +781,9 @@ impl OcrControl {
             catalog: channels.catalog,
             host: channels.host,
         });
+        if let Some(changed) = channels.changed {
+            self.watch_local_catalog(generation, changed);
+        }
         let tx = self.0.tx.clone();
         let mut events = channels.events;
         let me = self.clone();
@@ -811,6 +823,54 @@ impl OcrControl {
                 }
             })));
         });
+    }
+
+    /// Whether `generation` is the current start of this server's OCR.
+    fn local_current(&self, generation: u64) -> bool {
+        self.0.local_gen.load(std::sync::atomic::Ordering::SeqCst) == generation
+    }
+
+    /// A later worker of start `generation` says it runs other engines, devices or host
+    /// than this machine registered with (`LocalChannels::changed`): register again.
+    fn watch_local_catalog(&self, generation: u64, mut changed: tokio::sync::watch::Receiver<u64>) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            changed.borrow_and_update();
+            // Err: the host is gone (this start was let go), nothing to register.
+            if changed.changed().await.is_ok() && me.local_current(generation) {
+                me.register_local_again(generation).await;
+            }
+        });
+    }
+
+    /// Register this server's OCR again ([`Self::restart_local`]: its new first worker
+    /// says what it runs now) once the scheduler holds no claim of it. New local claims
+    /// are held meanwhile, so no session opens against engines or devices the worker no
+    /// longer has; the sessions running finish first. Turned off or restarted meanwhile,
+    /// nothing more is done.
+    async fn register_local_again(&self, generation: u64) {
+        tracing::info!(
+            "This server's OCR worker says it runs other engines or devices than this machine registered with: registering it again once its volumes in flight are done"
+        );
+        self.hold(types::LOCAL).await;
+        loop {
+            if !self.local_current(generation) {
+                break;
+            }
+            let busy = self
+                .ask(|s| s.claims.values().any(|c| c.pid == types::LOCAL))
+                .await;
+            match busy {
+                Some(true) => tokio::time::sleep(LOCAL_CLAIMS_POLL).await,
+                Some(false) => {
+                    self.restart_local("its OCR worker runs other engines or devices now")
+                        .await;
+                    break;
+                }
+                None => break, // the scheduler stopped
+            }
+        }
+        self.release(types::LOCAL).await;
     }
 
     /// Stop the scheduler (in-flight volumes go back unrecorded) and wait for it, then

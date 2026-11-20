@@ -551,8 +551,10 @@
   - The worker reads the configuration each time it starts, so `ocr.vulkan_backends`
     (and `ocr.backend`, as before) take effect at its next start. A backend pack
     installed by hand with `install-ocr` while the server runs is used the next time
-    the worker starts; to use it at once, or to have the engines it adds offered,
-    turn OCR on this machine off and on in **This server**.
+    the worker starts (to use it at once, turn OCR on this machine off and on in
+    **This server**). A worker that offers other engines or devices than this machine
+    registered with (models pruned, a pack added, a GPU no longer found) gets it
+    registered again once its volumes in flight are done, new ones held meanwhile.
   - The admin panel's **This server** plans the engines and models on each request
     from the configuration and the files as they are, so a model download or a
     generation change shows at once. What the compiled packages run on and the Vulkan

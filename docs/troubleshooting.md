@@ -99,13 +99,16 @@ It prints the pack it chose and why (`OCR backend: cu130 (NVIDIA GeForce RTX
 4090 (driver 595.58.03))`), downloads it, checks it against the signed
 release manifest and fetches the models. A server that is running uses the
 new pack the next time its OCR worker starts (the worker exits a minute after
-its last volume, and the next volume starts a new one). Engines the pack adds
-(hayai-nova and paddle-manga, where there was no pack before) are offered once
-OCR on this machine is turned off and on in the admin panel's **This server**
-(or the server is restarted); until then the log says `this server's OCR
-worker offers other engines or devices than when its OCR started; turn OCR on
-this machine off and on to use them`. To use the new pack at once, do the
-same. `install-ocr --list` shows what it detects without installing anything.
+its last volume, and the next volume starts a new one). When that worker offers
+other engines or devices (hayai-nova and paddle-manga, where there was no pack
+before), the server registers this machine again with them as soon as the
+volumes in flight on it are done, holding new ones meanwhile; the log says
+`this server's OCR worker offers other engines or devices than when its OCR
+started` and then `This server's OCR worker says it runs other engines or
+devices than this machine registered with: registering it again once its
+volumes in flight are done`. To use the new pack at once, turn OCR on this
+machine off and on in the admin panel's **This server**. `install-ocr --list`
+shows what it detects without installing anything.
 
 - **"release X has no <variant> backend pack for <target>"**: there are packs
   for Linux x86_64 (`cpu`, `cu130`, `rocm7.1`), Windows x86_64 (`cpu`,

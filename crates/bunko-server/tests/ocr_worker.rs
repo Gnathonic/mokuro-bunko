@@ -368,6 +368,7 @@ impl LocalProcessorFactory for WorkerLocal {
                 catalog: link.hello.catalog,
                 host: link.hello.host,
                 finished: Some(link.finished),
+                changed: None,
             })
         })
     }

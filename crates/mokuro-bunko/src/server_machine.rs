@@ -1115,6 +1115,7 @@ mod full {
                     catalog: Default::default(),
                     host: Default::default(),
                     finished: None,
+                    changed: None,
                 })))
             }
         }

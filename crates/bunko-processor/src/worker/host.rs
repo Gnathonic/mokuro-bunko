@@ -1097,7 +1097,7 @@ impl Host {
             None => self.registered = Some(machine),
             Some(registered) if *registered != machine => {
                 tracing::warn!(
-                    "this server's OCR worker offers other engines or devices than when its OCR started; turn OCR on this machine off and on to use them"
+                    "this server's OCR worker offers other engines or devices than when its OCR started"
                 );
                 self.changed.send_modify(|n| *n += 1);
             }

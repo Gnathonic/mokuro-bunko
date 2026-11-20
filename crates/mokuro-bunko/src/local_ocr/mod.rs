@@ -136,6 +136,7 @@ mod full {
                     catalog: link.hello.catalog,
                     host: link.hello.host,
                     finished: Some(link.finished),
+                    changed: Some(link.changed),
                 })
             })
         }

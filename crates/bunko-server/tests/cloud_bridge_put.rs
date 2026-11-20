@@ -127,6 +127,7 @@ impl bunko_server::ocr::LocalProcessorFactory for FakeLocal {
                 catalog: info.catalog,
                 host: info.host,
                 finished,
+                changed: None,
             })
         })
     }

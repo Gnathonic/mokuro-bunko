@@ -169,9 +169,11 @@ and it is always there while OCR on this machine is on:
 
 - **Registration.** The first worker starts with the server's OCR, to say what this
   machine can run: machine `local` registers with its `hello`'s catalog and host and
-  stays registered while no worker runs. A later worker that offers other engines or
-  devices is logged as a warning; turning OCR on this machine off and on registers it
-  anew. A first worker
+  stays registered while no worker runs. A later worker that offers other engines,
+  devices or host is logged as a warning and bumps `HostLink.changed`; the server then
+  holds new local claims and, once none of its claims is in flight (at once when idle),
+  registers the machine anew (`restart_local`), so no session opens against engines or
+  devices the worker no longer has. A first worker
   that does not start is retried after 30 s, 2 min, 10 min, then every 30 min while OCR
   on this machine is on.
 - **Wake.** With no worker running, an `open_session` or `bench` starts one (at least
