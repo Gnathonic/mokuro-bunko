@@ -203,13 +203,13 @@ fn wait_thread(
             }));
             if handed.is_err() {
                 // Nobody waits for it any more.
-                let _ = child.kill();
+                kill_all(&mut child);
                 killed = true;
             }
         }
         _ => {
             let _ = started.send(Err(io::Error::other("the OCR worker has no pipes")));
-            let _ = child.kill();
+            kill_all(&mut child);
             killed = true;
         }
     }
@@ -225,7 +225,7 @@ fn wait(child: &mut Child, kill: &Receiver<()>, mut killed: bool) -> Option<Exit
             Ok(None) => {}
             Err(e) => {
                 tracing::warn!("could not wait for the OCR worker: {e}");
-                let _ = child.kill();
+                kill_all(child);
                 return child.wait().ok();
             }
         }
@@ -236,11 +236,33 @@ fn wait(child: &mut Child, kill: &Receiver<()>, mut killed: bool) -> Option<Exit
         match kill.recv_timeout(POLL) {
             Err(RecvTimeoutError::Timeout) => {}
             Ok(()) | Err(RecvTimeoutError::Disconnected) => {
-                let _ = child.kill();
+                kill_all(child);
                 killed = true;
             }
         }
     }
+}
+
+/// Kill the worker and whatever it started: on Unix it leads a process group of its
+/// own (`process_group(0)`), which is killed whole, so a tool it ran (`nvidia-smi`, a
+/// shell) does not outlive it. Windows: its job object ends those when this thread's
+/// handle to it closes.
+fn kill_all(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as i32;
+        // Never 0 or 1 (kill(0) is this process's own group, kill(-1) everything):
+        // a spawned child's pid is neither.
+        if pid > 1 {
+            // SAFETY: kill(2) on the group the child leads. It is not reaped yet (only
+            // this thread reaps it, and it has not seen it exit), so its pid, which is
+            // the group's id, is still its own.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
 }
 
 fn exit_info(status: Option<ExitStatus>) -> ExitInfo {
@@ -380,6 +402,33 @@ mod tests {
             .unwrap();
         assert_eq!(exit, ExitInfo::signal(libc::SIGKILL));
         assert_eq!(state.running(), None);
+
+        // What it started goes with it (it leads a process group of its own).
+        let spawner = ProcessSpawner::new(sh("sleep 30 & echo $!; wait"), state.clone());
+        let spawned = spawner.spawn().await.unwrap();
+        let mut out = tokio::io::BufReader::new(spawned.stdout);
+        let mut line = String::new();
+        tokio::io::AsyncBufReadExt::read_line(&mut out, &mut line)
+            .await
+            .unwrap();
+        let grandchild: u32 = line.trim().parse().unwrap();
+        (spawned.kill)();
+        tokio::time::timeout(Duration::from_secs(5), spawned.exit)
+            .await
+            .unwrap();
+        let running = || {
+            std::fs::read_to_string(format!("/proc/{grandchild}/stat"))
+                .ok()
+                .and_then(|stat| stat.rsplit(')').next().map(|r| r.trim().to_string()))
+                .is_some_and(|rest| !rest.starts_with('Z'))
+        };
+        for _ in 0..100 {
+            if !running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!running(), "its child {grandchild} outlived it");
 
         // Dropped without a kill: nobody holds it, so it is killed.
         let spawned = spawner.spawn().await.unwrap();
