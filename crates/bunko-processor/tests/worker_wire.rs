@@ -411,3 +411,26 @@ async fn the_end_of_its_input_is_a_leave() {
     );
     hold.store(false, Ordering::SeqCst);
 }
+
+/// An event too big for a frame is not dropped (the server would wait for it until the
+/// session counts as wedged): its session fails with a `fatal` that says why, and ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_event_over_the_frame_cap_fails_its_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakePipeline::new(FakeConfig {
+        fail_open: Some("x".repeat(MAX_FRAME_BYTES)),
+        ..Default::default()
+    });
+    let mut worker = Worker::start(&fake, &dir.path().join("results"));
+    worker.hello().await;
+    worker.send(ToWorker::Pause(None)).await;
+    worker.send(ToWorker::Op(open("s1"))).await;
+    let said = worker.until("exit").await;
+    assert!(
+        matches!(&said[..], [Event::Fatal { sid, error }, Event::Exit { .. }]
+            if sid == "s1" && error.contains("over the 1048576-byte cap")),
+        "{said:#?}"
+    );
+    worker.send(ToWorker::Leave { wait_ms: 1000 }).await;
+    worker.ends().await;
+}

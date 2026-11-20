@@ -917,6 +917,250 @@ async fn a_later_worker_with_other_devices_bumps_changed() {
     assert_eq!(*link.changed.borrow(), 1);
 }
 
+/// A volume op whose title takes `bytes`.
+fn big_volume_op(sid: &str, claim: &str, bytes: usize) -> Op {
+    match volume_op(sid, claim, Path::new("/library/a.cbz")) {
+        Op::Volume(mut v) => {
+            v.title = "x".repeat(bytes);
+            Op::Volume(v)
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// A child that reads nothing past its first frames is wedged: the host keeps taking
+/// ops (never waiting on the child, so what the child says still passes), holds what
+/// its input has no room for, and kills it once it has taken nothing for
+/// [`host::INPUT_WAIT`]. Nothing the child's sessions did caused that.
+#[tokio::test(start_paused = true)]
+async fn a_worker_that_stops_reading_its_input_is_killed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (options, _) = options(dir.path());
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    link.ops.send(open("s1")).await.unwrap();
+    child.expect(ToWorker::Op(open("s1"))).await;
+    child.say(ready("s1")).await;
+    assert_eq!(event(&mut link).await, ready("s1"));
+    // From here on the child reads nothing: 40 ops of 16 KiB fill its pipe and more.
+    let t = Instant::now();
+    for n in 0..40 {
+        link.ops
+            .send(big_volume_op("s1", &format!("v{n}"), 16 * 1024))
+            .await
+            .unwrap();
+    }
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    child.say(volume_started("s1", "v0")).await;
+    assert_eq!(event(&mut link).await, volume_started("s1", "v0"));
+    let said = event(&mut link).await;
+    assert!(t.elapsed() >= host::INPUT_WAIT, "{:?}", t.elapsed());
+    assert!(
+        t.elapsed() < host::INPUT_WAIT + Duration::from_secs(1),
+        "{:?}",
+        t.elapsed()
+    );
+    assert!(
+        is_spawn_failed(&said, "s1", "it read none of its input for 60 s"),
+        "{said:?}"
+    );
+    assert!(
+        is_spawn_failed(&said, "s1", "not because of this session"),
+        "{said:?}"
+    );
+    assert_eq!(event(&mut link).await, exit("s1", Some(1)));
+    assert!(spawner.child(0).unwrap().killed_by_host());
+}
+
+/// What waits for a child's input is bounded in bytes too: past
+/// [`host::PENDING_MAX_BYTES`] the child is that far behind, and is killed at once.
+#[tokio::test(start_paused = true)]
+async fn a_worker_too_far_behind_its_input_is_killed_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (options, _) = options(dir.path());
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    link.ops.send(open("s1")).await.unwrap();
+    child.expect(ToWorker::Op(open("s1"))).await;
+    let t = Instant::now();
+    let n = host::PENDING_MAX_BYTES / (16 * 1024) + 64;
+    for i in 0..n {
+        if link
+            .ops
+            .send(big_volume_op("s1", &format!("v{i}"), 16 * 1024))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    let said = event(&mut link).await;
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    assert!(
+        is_spawn_failed(&said, "s1", "MiB of ops waited for it"),
+        "{said:?}"
+    );
+    assert_eq!(event(&mut link).await, exit("s1", Some(1)));
+    assert!(spawner.child(0).unwrap().killed_by_host());
+}
+
+/// An op too big for a frame never reaches the child, which runs on: a volume op is
+/// that volume's failure, a benchmark's is the benchmark's.
+#[tokio::test(start_paused = true)]
+async fn an_op_over_the_frame_cap_fails_what_it_was_for_and_the_worker_runs_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (options, _) = options(dir.path());
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    ready_and_reading(&mut link, &mut child, "s1", "v1").await;
+    link.ops
+        .send(big_volume_op("s1", "v2", MAX_FRAME_BYTES))
+        .await
+        .unwrap();
+    let said = event(&mut link).await;
+    assert!(
+        matches!(&said, Event::VolumeFailed { sid, id, error }
+            if sid == "s1" && id == "v2" && error.contains("over the 1048576-byte cap")),
+        "{said:?}"
+    );
+    let mut huge = bench("b1");
+    if let Op::Bench(b) = &mut huge {
+        b.sample = "x".repeat(MAX_FRAME_BYTES);
+    }
+    link.ops.send(huge).await.unwrap();
+    assert!(is_fatal(&event(&mut link).await, "b1", "over the"));
+    assert_eq!(event(&mut link).await, exit("b1", Some(1)));
+    // The child got neither, and still gets what comes next.
+    link.ops.send(Op::Heartbeat).await.unwrap();
+    child.expect(ToWorker::Op(Op::Heartbeat)).await;
+    assert!(!spawner.child(0).unwrap().killed_by_host());
+    no_event(&mut link, Duration::from_secs(5)).await;
+}
+
+/// A child that exits 0 while its sessions run (its input ended under it, say) still
+/// crashed: the `exit` said for them never carries 0, which reads as a clean end.
+#[tokio::test(start_paused = true)]
+async fn a_crash_never_says_returncode_0() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (options, _) = options(dir.path());
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    ready_and_reading(&mut link, &mut child, "s1", "v1").await;
+    child.exit(0);
+    assert!(is_fatal(
+        &event(&mut link).await,
+        "s1",
+        "stopped unexpectedly (exit status 0)"
+    ));
+    assert_eq!(event(&mut link).await, exit("s1", Some(1)));
+}
+
+/// The input of a child the test builds by hand, which breaks when told.
+struct Breakable(Arc<AtomicBool>);
+
+impl tokio::io::AsyncWrite for Breakable {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(if self.0.load(Ordering::SeqCst) {
+            Err(std::io::Error::other("the pipe broke"))
+        } else {
+            Ok(buf.len())
+        })
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// One child built by hand: it says what the test writes to `say`, its input breaks
+/// when `broken` is set, and it exits when killed.
+struct ByHand {
+    child: Mutex<Option<host::Spawned>>,
+}
+
+impl ByHand {
+    fn new() -> (Arc<ByHand>, DuplexStream, Arc<AtomicBool>) {
+        let (say, stdout) = tokio::io::duplex(64 * 1024);
+        let broken = Arc::new(AtomicBool::new(false));
+        let (exit_tx, exit_rx) = oneshot::channel();
+        let spawned = host::Spawned {
+            stdin: Box::new(Breakable(broken.clone())),
+            stdout: Box::new(stdout),
+            pid: Some(7),
+            exit: Box::pin(async move { exit_rx.await.unwrap_or_default() }),
+            kill: Box::new(move || {
+                let _ = exit_tx.send(ExitInfo::signal(9));
+            }),
+            last_words: Box::new(|| None),
+        };
+        let by_hand = Arc::new(ByHand {
+            child: Mutex::new(Some(spawned)),
+        });
+        (by_hand, say, broken)
+    }
+}
+
+impl host::Spawn for ByHand {
+    fn spawn(&self) -> futures_util::future::BoxFuture<'static, std::io::Result<host::Spawned>> {
+        let child = self.child.lock().take();
+        Box::pin(async move { child.ok_or_else(|| std::io::Error::other("only one child")) })
+    }
+}
+
+/// A child whose input can no longer be written is not left to find out by itself (it
+/// might never): the host says why and ends it, and a session it took down was not to
+/// blame for that.
+#[tokio::test(start_paused = true)]
+async fn a_worker_whose_input_cannot_be_written_is_ended_with_the_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let (by_hand, mut say, broken) = ByHand::new();
+    let (options, exits) = options(dir.path());
+    let starting = tokio::spawn(host::start(
+        by_hand.clone(),
+        options,
+        CancellationToken::new(),
+    ));
+    let hello = FromWorker::Hello(Box::new(hello(bunko_processor::worker::VERSION)));
+    write_frame(&mut say, &hello).await.unwrap();
+    let mut link = starting.await.unwrap().unwrap();
+    link.ops.send(open("s1")).await.unwrap();
+    write_frame(&mut say, &FromWorker::Event(ready("s1")))
+        .await
+        .unwrap();
+    assert_eq!(event(&mut link).await, ready("s1"));
+    broken.store(true, Ordering::SeqCst);
+    link.ops.send(Op::Heartbeat).await.unwrap();
+    let said = event(&mut link).await;
+    assert!(
+        is_spawn_failed(
+            &said,
+            "s1",
+            "its input could not be written (the pipe broke)"
+        ),
+        "{said:?}"
+    );
+    assert!(
+        is_spawn_failed(&said, "s1", "not because of this session"),
+        "{said:?}"
+    );
+    assert_eq!(event(&mut link).await, exit("s1", Some(1)));
+    assert_eq!(*exits.lock(), [ExitInfo::signal(9)]);
+}
+
 // --- real time: the fake engine in the child -------------------------------------------------
 
 fn serving(fake: &FakePipeline, results: &Path) -> Arc<InProcessSpawner> {

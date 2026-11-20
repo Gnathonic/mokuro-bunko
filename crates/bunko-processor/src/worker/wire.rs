@@ -139,13 +139,9 @@ async fn read_line<R: AsyncBufRead + Unpin>(
     }
 }
 
-/// Write one frame and flush it. A frame over [`MAX_FRAME_BYTES`] is refused
-/// (`InvalidData`) and nothing is written.
-pub async fn write_frame<W, T>(writer: &mut W, frame: &T) -> std::io::Result<()>
-where
-    W: AsyncWrite + Unpin,
-    T: Serialize,
-{
+/// One frame as the line written for it (its `\n` included). A frame over
+/// [`MAX_FRAME_BYTES`] is refused (`InvalidData`).
+pub fn encode_frame<T: Serialize>(frame: &T) -> std::io::Result<Vec<u8>> {
     let mut line = serde_json::to_vec(frame).map_err(std::io::Error::other)?;
     if line.len() > MAX_FRAME_BYTES {
         return Err(std::io::Error::new(
@@ -157,6 +153,17 @@ where
         ));
     }
     line.push(b'\n');
+    Ok(line)
+}
+
+/// Write one frame and flush it. A frame over [`MAX_FRAME_BYTES`] is refused
+/// (`InvalidData`) and nothing is written.
+pub async fn write_frame<W, T>(writer: &mut W, frame: &T) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+    T: Serialize,
+{
+    let line = encode_frame(frame)?;
     writer.write_all(&line).await?;
     writer.flush().await
 }

@@ -139,7 +139,13 @@ standard error is its log, which the server logs as its own (each line keeps its
 and target; any other line is a warning). Before anything loads, the worker points its
 standard output at standard error and keeps a descriptor of its own for the frames, so
 a native library that prints cannot corrupt a frame; a line on the frame stream that is
-not a frame is logged as a warning and skipped.
+not a frame is logged as a warning and skipped. Nothing over the cap is sent: an op
+that big fails what it is for (a `volume` its volume, with `volume_failed`; an
+`open_session` with `spawn_failed`; a `bench` with `fatal`) and the worker runs on; an
+event that big fails its session or benchmark (the worker cancels it and says `fatal`
+instead). The server never waits on its worker's input: it holds what the input has no
+room for, up to 8 MiB, and a worker that takes none of it for 60 s, or falls further
+behind, is wedged and killed (as is one whose input can no longer be written).
 
 | Direction | Frame | Content | When |
 |---|---|---|---|
@@ -179,7 +185,8 @@ and it is always there while OCR on this machine is on:
   `leave`; its memory, GPU memory included, goes with it. Two workers never run at
   once: ops that arrive while one leaves wait for it to be gone, then start the next.
 - **Crash.** A worker that ends while it runs, or that the server kills (it breaks the
-  protocol: a line over the cap, a second `hello`; a cancelled session does not end),
+  protocol: a line over the cap, a second `hello`; it is wedged: its input is not read,
+  or a cancelled session does not end),
   takes its sessions down. The events it said before are passed on first, and the
   scratch the open sessions and benchmarks leave is removed (every claim directory but
   those whose `volume_done` was passed on). Then each open session ends by who answers

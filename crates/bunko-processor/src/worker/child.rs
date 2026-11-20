@@ -6,15 +6,15 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use bunko_proto::Event;
+use bunko_proto::{Event, Op};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::wire::{
-    FrameError, FromWorker, Hello, MAX_FRAME_BYTES, ToWorker, WORKER_PROTOCOL, read_frame,
-    write_frame,
+    FrameError, FromWorker, Hello, MAX_FRAME_BYTES, ToWorker, WORKER_PROTOCOL, encode_frame,
+    read_frame, write_frame,
 };
 use crate::bench::BenchConfig;
 use crate::pipeline::{MachineInfo, PagePipeline};
@@ -97,7 +97,7 @@ pub(crate) async fn run<R, W>(
         None,
     );
     let flush = CancellationToken::new();
-    let writer = tokio::spawn(write_events(output, events_rx, flush.clone()));
+    let writer = tokio::spawn(write_events(output, events_rx, flush.clone(), hub.clone()));
     let mut input = BufReader::new(input);
     let wait = loop {
         let frame = tokio::select! {
@@ -138,11 +138,13 @@ pub(crate) async fn run<R, W>(
 }
 
 /// Write the hub's events until it is gone, or until `flush`: then only what is already
-/// queued (nothing new is said once the hub leaves), and the output is closed.
+/// queued (nothing new is said once the hub leaves), and the output is closed. An event
+/// too big for a frame fails its session or benchmark ([`too_big`]).
 async fn write_events<W: AsyncWrite + Unpin>(
     mut output: W,
     mut events: mpsc::UnboundedReceiver<Event>,
     flush: CancellationToken,
+    hub: Arc<Hub>,
 ) {
     loop {
         let event = tokio::select! {
@@ -156,14 +158,61 @@ async fn write_events<W: AsyncWrite + Unpin>(
                 Err(_) => break,
             },
         };
-        match write_frame(&mut output, &FromWorker::Event(event)).await {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                tracing::error!("an event could not be sent to the server: {e}");
-            }
-            // The server is gone: the input ends too, and the worker leaves.
-            Err(_) => return,
+        let frame = FromWorker::Event(event);
+        let line = match (encode_frame(&frame), &frame) {
+            (Ok(line), _) => line,
+            (Err(e), FromWorker::Event(event)) => match too_big(event, &e, &hub) {
+                Some(fatal) => fatal,
+                None => continue,
+            },
+            (Err(_), _) => continue,
+        };
+        let written = async {
+            output.write_all(&line).await?;
+            output.flush().await
+        };
+        // The server is gone: the input ends too, and the worker leaves.
+        if written.await.is_err() {
+            return;
         }
     }
     let _ = output.shutdown().await;
+}
+
+/// An event that cannot be sent (`e`: over the frame cap): the session or benchmark it
+/// is about is cancelled (it says nothing more but its `exit`), and the `fatal` to send
+/// instead is returned, so the server learns why it ended rather than waiting for what
+/// never comes. An event about neither is logged and dropped.
+fn too_big(event: &Event, e: &std::io::Error, hub: &Arc<Hub>) -> Option<Vec<u8>> {
+    let (id, cancel) = match event {
+        Event::BenchReady { bid, .. }
+        | Event::BenchProgress { bid, .. }
+        | Event::BenchTrial { bid, .. }
+        | Event::BenchDone { bid, .. } => (
+            bid.clone(),
+            Op::Cancel {
+                sid: None,
+                claim: None,
+                bid: Some(bid.clone()),
+            },
+        ),
+        other => match other.sid() {
+            Some(sid) => (
+                sid.to_string(),
+                Op::Cancel {
+                    sid: Some(sid.to_string()),
+                    claim: None,
+                    bid: None,
+                },
+            ),
+            None => {
+                tracing::error!("an event could not be sent to the server and was dropped: {e}");
+                return None;
+            }
+        },
+    };
+    let error = format!("this OCR worker could not send an event of {id} ({e}), so it ends");
+    tracing::error!("{error}");
+    hub.handle(cancel);
+    encode_frame(&FromWorker::Event(Event::Fatal { sid: id, error })).ok()
 }

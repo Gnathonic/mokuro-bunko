@@ -20,8 +20,11 @@
 //!   gets `spawn_failed` + `exit{1}`, and the host is Down. No child saw the volumes, so
 //!   the scheduler only backs the start off: it blames no volume and counts no strike.
 //! * **Up**: ops and events pass through (the activity is fed both, as the in-process
-//!   hub feeds it). With no session and no benchmark open for [`IDLE_EXIT`] the child is
-//!   told to `leave`. A session cancelled that says no `exit` within [`CANCEL_WAIT`]
+//!   hub feeds it). The host never waits on the child's input: what it has no room for
+//!   waits here (up to [`PENDING_MAX_BYTES`]); a child that takes none of it for
+//!   [`INPUT_WAIT`], or falls further behind, is wedged and killed. An op too big for a
+//!   frame is never sent: it fails what it is for (`Host::refuse`). With no session
+//!   and no benchmark open for [`IDLE_EXIT`] the child is told to `leave`. A session cancelled that says no `exit` within [`CANCEL_WAIT`]
 //!   has a wedged runner: the child is killed. That wait starts at the session's `ready`
 //!   if its models were still loading (a runner sees its cancel only once they are
 //!   loaded); one that says neither within [`LOAD_CANCEL_WAIT`] is wedged too.
@@ -46,7 +49,7 @@
 //!   `leave_wait` plus [`KILL_GRACE`], then killed. Nothing is synthesized: the
 //!   scheduler already let go of the machine.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -60,8 +63,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::wire::{
-    FrameError, FromWorker, Hello, MAX_FRAME_BYTES, ToWorker, WORKER_PROTOCOL, read_frame,
-    write_frame,
+    FrameError, FromWorker, Hello, MAX_FRAME_BYTES, ToWorker, WORKER_PROTOCOL, encode_frame,
+    read_frame,
 };
 
 /// A child with no session and no benchmark for this long is told to leave.
@@ -83,6 +86,12 @@ pub const CANCEL_WAIT: Duration = Duration::from_secs(60);
 /// so the worker is never killed for a load the scheduler would still wait for; and a
 /// kill at this bound blames no session (none that was loading had read a volume).
 pub const LOAD_CANCEL_WAIT: Duration = Duration::from_secs(bunko_proto::SESSION_WEDGE_SECONDS);
+/// How long a child may take none of the frames waiting for its input before it counts
+/// as wedged (its input is read by a task of its own, which never waits for OCR).
+pub const INPUT_WAIT: Duration = Duration::from_secs(60);
+/// The most bytes of frames that wait for a child's input beyond its pipe and the
+/// writer's queue (`TO_CHILD` frames): a child that far behind is wedged.
+pub const PENDING_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// The least time between one child's end and the next spawn.
 pub const RESPAWN_GAP: Duration = Duration::from_secs(2);
 /// The most ops that wait for a child to start (or to finish leaving).
@@ -94,6 +103,8 @@ const OPS_CAPACITY: usize = 64;
 const REAP_WAIT: Duration = Duration::from_secs(2);
 /// Frames read ahead of the host.
 const READ_AHEAD: usize = 16;
+/// Frames queued for the task that writes a child's input.
+const TO_CHILD: usize = 16;
 
 /// How a child ended.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -118,9 +129,13 @@ impl ExitInfo {
         }
     }
 
-    /// The `exit` returncode of a session it took down: its code, or minus the signal.
+    /// The `exit` returncode of a session it took down: its code, or minus the signal;
+    /// never 0 (the scheduler reads 0 as a clean end), so 1 for a child that exited 0.
     pub fn returncode(&self) -> i32 {
-        self.code.or(self.signal.map(|s| -s)).unwrap_or(1)
+        self.code
+            .filter(|c| *c != 0)
+            .or(self.signal.map(|s| -s))
+            .unwrap_or(1)
     }
 }
 
@@ -176,6 +191,7 @@ pub struct HostOptions {
     pub leave_wait: Duration,
     pub cancel_wait: Duration,
     pub load_cancel_wait: Duration,
+    pub input_wait: Duration,
     pub respawn_gap: Duration,
     pub on_hello: Option<OnHello>,
     pub on_exit: Option<OnExit>,
@@ -193,6 +209,7 @@ impl HostOptions {
             leave_wait: LEAVE_WAIT,
             cancel_wait: CANCEL_WAIT,
             load_cancel_wait: LOAD_CANCEL_WAIT,
+            input_wait: INPUT_WAIT,
             respawn_gap: RESPAWN_GAP,
             on_hello: None,
             on_exit: None,
@@ -284,8 +301,17 @@ enum Incoming {
 
 struct Child {
     pid: Option<u32>,
-    /// Frames to its input (None: closed).
-    to: Option<mpsc::UnboundedSender<ToWorker>>,
+    /// Lines to the task that writes its input (None: closed).
+    to: Option<mpsc::Sender<Vec<u8>>>,
+    /// Lines that task has no room for yet, oldest first, and their bytes.
+    pending: VecDeque<Vec<u8>>,
+    pending_bytes: usize,
+    /// Since when that task has taken none of `pending`.
+    stuck_since: Option<Instant>,
+    /// Close the input once `pending` is handed over.
+    closing: bool,
+    /// Why writing its input failed (once).
+    write_failed: Option<oneshot::Receiver<String>>,
     from: mpsc::Receiver<Incoming>,
     output_ended: bool,
     exit: oneshot::Receiver<ExitInfo>,
@@ -299,8 +325,9 @@ struct Child {
 impl Child {
     async fn spawn(spawn: &Arc<dyn Spawn>) -> std::io::Result<Child> {
         let spawned = spawn.spawn().await?;
-        let (to, to_rx) = mpsc::unbounded_channel();
-        tokio::spawn(write_frames(spawned.stdin, to_rx));
+        let (to, to_rx) = mpsc::channel(TO_CHILD);
+        let (failed_tx, failed) = oneshot::channel();
+        tokio::spawn(write_frames(spawned.stdin, to_rx, failed_tx));
         let (from_tx, from) = mpsc::channel(READ_AHEAD);
         tokio::spawn(read_frames(spawned.stdout, from_tx));
         let (exit_tx, exit) = oneshot::channel();
@@ -311,6 +338,11 @@ impl Child {
         Ok(Child {
             pid: spawned.pid,
             to: Some(to),
+            pending: VecDeque::new(),
+            pending_bytes: 0,
+            stuck_since: None,
+            closing: false,
+            write_failed: Some(failed),
             from,
             output_ended: false,
             exit,
@@ -322,10 +354,80 @@ impl Child {
         })
     }
 
-    fn send(&self, frame: ToWorker) {
-        if let Some(to) = &self.to {
-            let _ = to.send(frame);
+    /// Queue a frame for its input. `Err`: it is too far behind to take more (the
+    /// frame is dropped; the child is to be killed).
+    fn send(&mut self, frame: &ToWorker) -> Result<(), String> {
+        match encode_frame(frame) {
+            Ok(line) => self.send_line(line),
+            // Only an op can be that big, and ops are checked before (`Host::forward`).
+            Err(e) => {
+                tracing::error!("a frame for this server's OCR worker was dropped: {e}");
+                Ok(())
+            }
         }
+    }
+
+    fn send_line(&mut self, line: Vec<u8>) -> Result<(), String> {
+        if self.to.is_none() || self.closing {
+            return Ok(());
+        }
+        if self.pending_bytes + line.len() > PENDING_MAX_BYTES {
+            return Err(format!(
+                "more than {} MiB of ops waited for it to read them",
+                PENDING_MAX_BYTES / (1024 * 1024)
+            ));
+        }
+        if self.pending.is_empty() {
+            self.stuck_since = None;
+        }
+        self.pending_bytes += line.len();
+        self.pending.push_back(line);
+        self.flush();
+        Ok(())
+    }
+
+    /// Hand the writer what it has room for.
+    fn flush(&mut self) {
+        let Some(to) = &self.to else {
+            self.pending.clear();
+            self.pending_bytes = 0;
+            return;
+        };
+        let mut moved = false;
+        while let Some(line) = self.pending.pop_front() {
+            let len = line.len();
+            match to.try_send(line) {
+                Ok(()) => {
+                    self.pending_bytes -= len;
+                    moved = true;
+                }
+                Err(mpsc::error::TrySendError::Full(line)) => {
+                    self.pending.push_front(line);
+                    break;
+                }
+                // The writer is gone (its failure, if any, is said on `write_failed`).
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    self.pending.clear();
+                    self.pending_bytes = 0;
+                    self.to = None;
+                    return;
+                }
+            }
+        }
+        if self.pending.is_empty() {
+            self.stuck_since = None;
+            if self.closing {
+                self.to = None;
+            }
+        } else if moved || self.stuck_since.is_none() {
+            self.stuck_since = Some(Instant::now());
+        }
+    }
+
+    /// Close its input once what waits for it is handed over.
+    fn close(&mut self) {
+        self.closing = true;
+        self.flush();
     }
 
     fn kill(&mut self) {
@@ -348,17 +450,42 @@ impl Child {
     }
 }
 
+/// Write the lines to the child's input; a write that fails is said on `failed`, and
+/// nothing more is written.
 async fn write_frames(
     mut stdin: Box<dyn AsyncWrite + Send + Unpin>,
-    mut frames: mpsc::UnboundedReceiver<ToWorker>,
+    mut lines: mpsc::Receiver<Vec<u8>>,
+    failed: oneshot::Sender<String>,
 ) {
-    while let Some(frame) = frames.recv().await {
-        if let Err(e) = write_frame(&mut stdin, &frame).await {
-            tracing::debug!("could not write to the OCR worker: {e}");
+    while let Some(line) = lines.recv().await {
+        let written = async {
+            stdin.write_all(&line).await?;
+            stdin.flush().await
+        };
+        if let Err(e) = written.await {
+            let _ = failed.send(e.to_string());
             return;
         }
     }
     let _ = stdin.shutdown().await;
+}
+
+/// `to` (the writer of a child's input, while something waits for it) has room.
+async fn room_sender(to: Option<&mpsc::Sender<Vec<u8>>>) {
+    match to {
+        Some(to) => {
+            let _ = to.reserve().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// Why the writer failed (None: it ended without failing).
+async fn failed_opt(failed: Option<&mut oneshot::Receiver<String>>) -> Option<String> {
+    match failed {
+        Some(failed) => failed.await.ok(),
+        None => std::future::pending().await,
+    }
 }
 
 async fn read_frames(stdout: Box<dyn AsyncRead + Send + Unpin>, to: mpsc::Sender<Incoming>) {
@@ -416,6 +543,10 @@ enum Wake {
     Violation(String),
     OutputEnded,
     Exited(ExitInfo),
+    /// The writer of the child's input has room for what waits.
+    Room,
+    /// Writing the child's input failed (None: the writer just ended).
+    WriteFailed(Option<String>),
     Timer,
 }
 
@@ -506,14 +637,30 @@ impl Host {
             | Phase::Leaving { child, .. } => Some(child),
             _ => None,
         };
-        let (from, exit) = match child {
-            Some(c) => (
-                (!c.output_ended).then_some(&mut c.from),
-                c.exited.is_none().then_some(&mut c.exit),
-            ),
-            None => (None, None),
+        let (from, exit, failed, room) = match child {
+            Some(c) => {
+                let Child {
+                    from,
+                    exit,
+                    write_failed,
+                    output_ended,
+                    exited,
+                    to,
+                    pending,
+                    ..
+                } = c;
+                (
+                    (!*output_ended).then_some(from),
+                    exited.is_none().then_some(exit),
+                    write_failed.as_mut(),
+                    to.as_ref().filter(|_| !pending.is_empty()),
+                )
+            }
+            None => (None, None, None, None),
         };
         tokio::select! {
+            _ = room_sender(room) => Wake::Room,
+            failed = failed_opt(failed) => Wake::WriteFailed(failed),
             incoming = recv_opt(from) => match incoming {
                 Some(Incoming::Frame(frame)) => Wake::Frame(frame),
                 Some(Incoming::Violation(why)) => Wake::Violation(why),
@@ -541,10 +688,11 @@ impl Host {
                 ..
             } => Some(*spawn_at),
             Phase::Starting { hello_by, .. } => *hello_by,
-            Phase::Up { idle_since, .. } => {
+            Phase::Up { idle_since, child } => {
                 let idle = idle_since.map(|t| t + self.options.idle_exit);
                 let wedged = self.wedged_by.values().min().copied();
-                idle.into_iter().chain(wedged).min()
+                let stuck = child.stuck_since.map(|t| t + self.options.input_wait);
+                idle.into_iter().chain(wedged).chain(stuck).min()
             }
             Phase::Leaving { kill_at, .. } => Some(*kill_at),
         }
@@ -569,6 +717,23 @@ impl Host {
                     child.exited = Some((exit, Instant::now()));
                 }
                 self.on_child_end(None, Ending::ByItself).await;
+            }
+            Wake::Room => {
+                if let Some(child) = self.child_mut() {
+                    child.flush();
+                }
+            }
+            Wake::WriteFailed(failed) => {
+                let Some(child) = self.child_mut() else {
+                    return;
+                };
+                child.write_failed = None;
+                if let Some(e) = failed {
+                    tracing::warn!("could not write to this server's OCR worker: {e}");
+                    // It may be ending (its end is waited for); one that is not is killed.
+                    let why = Some(format!("its input could not be written ({e})"));
+                    self.on_child_end(why, Ending::ByItself).await;
+                }
             }
             Wake::Timer => self.on_timer().await,
         }
@@ -650,12 +815,26 @@ impl Host {
                     }
                 }
             }
-            Phase::Up { .. } => self.forward(op),
+            Phase::Up { .. } => {
+                self.forward(op).await;
+            }
         }
     }
 
     /// Hand an op to the child in Up, and keep the books the crash handling needs.
-    fn forward(&mut self, op: Op) {
+    /// False: the child is gone (killed: it is too far behind its input).
+    async fn forward(&mut self, op: Op) -> bool {
+        let line = match encode_frame(&ToWorker::Op(op.clone())) {
+            Ok(line) => line,
+            Err(e) => {
+                self.refuse(
+                    op,
+                    format!("its op could not be sent to this server's OCR worker: {e}"),
+                )
+                .await;
+                return true;
+            }
+        };
         let now = Instant::now();
         match &op {
             Op::OpenSession { sid, .. } => {
@@ -685,11 +864,59 @@ impl Host {
             a.op(&op);
         }
         let opens = matches!(op, Op::OpenSession { .. } | Op::Bench(_));
-        if let Phase::Up { child, idle_since } = &mut self.phase {
-            child.send(ToWorker::Op(op));
-            if opens {
-                *idle_since = None;
+        let Phase::Up { child, idle_since } = &mut self.phase else {
+            return true;
+        };
+        if opens {
+            *idle_since = None;
+        }
+        if let Err(why) = child.send_line(line) {
+            tracing::error!("{why}: killing this server's OCR worker");
+            self.on_child_end(Some(why), Ending::Killed(None)).await;
+            return false;
+        }
+        true
+    }
+
+    /// An op that cannot reach the child (too big for a frame) fails what it is for, as
+    /// the child would have failed it, and nothing else: the child runs on.
+    async fn refuse(&mut self, op: Op, error: String) {
+        tracing::error!("{error}");
+        match op {
+            Op::Volume(v) => {
+                self.say(Event::VolumeFailed {
+                    sid: v.sid,
+                    id: v.claim,
+                    error,
+                })
+                .await;
             }
+            // Its runner never started: the row backs off.
+            Op::OpenSession { sid, .. } => {
+                self.say(Event::SpawnFailed {
+                    sid: sid.clone(),
+                    error,
+                })
+                .await;
+                self.say(Event::Exit {
+                    sid,
+                    returncode: Some(1),
+                })
+                .await;
+            }
+            Op::Bench(b) => {
+                self.say(Event::Fatal {
+                    sid: b.bid.clone(),
+                    error,
+                })
+                .await;
+                self.say(Event::Exit {
+                    sid: b.bid,
+                    returncode: Some(1),
+                })
+                .await;
+            }
+            Op::Cancel { .. } | Op::CloseSession { .. } | Op::Heartbeat => {}
         }
     }
 
@@ -700,9 +927,13 @@ impl Host {
             Some(rx) => rx.borrow_and_update().clone(),
             None => return,
         };
-        if let Phase::Up { child, .. } = &self.phase {
-            child.send(ToWorker::Pause(state.clone()));
+        if let Phase::Up { child, .. } = &mut self.phase {
+            let sent = child.send(&ToWorker::Pause(state.clone()));
             self.told_pause = state;
+            if let Err(why) = sent {
+                tracing::error!("{why}: killing this server's OCR worker");
+                self.on_child_end(Some(why), Ending::Killed(None)).await;
+            }
         } else if matches!(self.phase, Phase::Down) {
             self.announce().await;
         }
@@ -802,14 +1033,22 @@ impl Host {
             on_hello(&hello);
         }
         let pause = self.pause_now();
-        child.send(ToWorker::Pause(pause.clone()));
+        let mut child = child;
+        // Its input has room for the first frame.
+        let _ = child.send(&ToWorker::Pause(pause.clone()));
         self.told_pause = pause;
         self.phase = Phase::Up {
             child,
             idle_since: None,
         };
-        for op in buffer {
-            self.forward(op);
+        let mut ops = buffer.into_iter();
+        while let Some(op) = ops.next() {
+            if !self.forward(op).await {
+                // Killed: what is left waits for the next child.
+                for op in ops.by_ref() {
+                    Box::pin(self.on_op(op)).await;
+                }
+            }
         }
         self.check_idle();
         if let Some(first) = self.first.take() {
@@ -914,11 +1153,24 @@ impl Host {
                     self.on_child_end(Some(why), Ending::Killed(Some(id))).await;
                     return;
                 }
+                if child
+                    .stuck_since
+                    .is_some_and(|t| t + self.options.input_wait <= now)
+                {
+                    let why = format!(
+                        "it read none of its input for {} s",
+                        self.options.input_wait.as_secs()
+                    );
+                    tracing::error!("{why}: killing this server's OCR worker");
+                    self.on_child_end(Some(why), Ending::Killed(None)).await;
+                    return;
+                }
                 if idle_since.is_some_and(|t| t + self.options.idle_exit <= now) {
-                    child.send(ToWorker::Leave {
+                    // One too far behind to take it is killed when the leave's wait ends.
+                    let _ = child.send(&ToWorker::Leave {
                         wait_ms: self.options.leave_wait.as_millis() as u64,
                     });
-                    child.to = None;
+                    child.close();
                     let kill_at = now + self.options.leave_wait + KILL_GRACE;
                     if let Phase::Up { child, .. } = std::mem::replace(&mut self.phase, Phase::Down)
                     {
@@ -1048,7 +1300,9 @@ impl Host {
                 (None, Some(at)) => at + REAP_WAIT,
                 (None, None) => kill_at,
             };
+            let room = child.to.clone().filter(|_| !child.pending.is_empty());
             tokio::select! {
+                _ = room_sender(room.as_ref()) => child.flush(),
                 incoming = child.from.recv(), if !child.output_ended => match incoming {
                     Some(Incoming::Frame(FromWorker::Event(event))) if forward => self.say(event).await,
                     Some(Incoming::Frame(FromWorker::Failed { error })) => failed = Some(error),
@@ -1234,10 +1488,10 @@ impl Host {
                 }
             }
             Phase::Up { mut child, .. } => {
-                child.send(ToWorker::Leave {
+                let _ = child.send(&ToWorker::Leave {
                     wait_ms: self.options.leave_wait.as_millis() as u64,
                 });
-                child.to = None;
+                child.close();
                 let kill_at = now + self.options.leave_wait + KILL_GRACE;
                 self.reap(&mut child, kill_at, false).await;
                 self.child_gone(&child);
