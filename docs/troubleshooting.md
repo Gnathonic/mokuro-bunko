@@ -341,7 +341,9 @@ before it tries again (longer each time it happens again). The same holds when
 the server killed the worker itself (`This server's OCR worker was killed (<why>)`):
 it does so when the worker breaks the protocol, stops reading its input, does
 not leave in time or a cancelled session never ends, and only that last session,
-if it was reading, is counted as a crash.
+if it was reading, is counted as a crash. The volumes the other sessions were
+reading are not retried before the next scan (the next library walk, or an
+upload).
 
 - **`This server's OCR worker stopped while idle (...)`**: it crashed with
   nothing to do; no volume is affected.

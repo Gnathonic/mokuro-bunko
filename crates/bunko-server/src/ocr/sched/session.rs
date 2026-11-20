@@ -1092,7 +1092,8 @@ impl Scheduler {
         // or that its worker took down for no doing of its own (models still loading, or
         // the worker killed for another session or for breaking the protocol): its
         // volumes go back unrecorded and it is no strike; a runner that was not ready
-        // also backs its row's start off (below). A processor's runner that never
+        // also backs its row's start off (below), and a ready one's volumes wait for
+        // the next scan (below). A processor's runner that never
         // became ready already blames no volume (below) but is a strike on that
         // machine, as in 0.5.2.
         let not_its_doing = s.local && s.spawn_failed;
@@ -1139,6 +1140,11 @@ impl Scheduler {
             .first()
             .filter(|c| blame_oldest && !environment && s.jobs.get(*c).is_some_and(|j| j.delivered))
             .cloned();
+        // A ready runner this server's worker took down for no doing of its own (the
+        // worker was killed for another session, a protocol break or a wedge) is not
+        // blamed, but what it read may be what brought the worker down: its volumes
+        // wait for the next scan, so none can bring worker after worker down at once.
+        let retry_this_scan = !(not_its_doing && ready);
         for claim in &s.order {
             let Some(entry) = s.jobs.get(claim) else {
                 continue;
@@ -1147,7 +1153,7 @@ impl Scheduler {
             if Some(claim) == oldest.as_ref() {
                 self.finish(&entry.job, false, Some(error.clone()), None);
             } else {
-                self.release(&entry.job, &error, true);
+                self.release(&entry.job, &error, retry_this_scan);
             }
         }
         if !blame_oldest || cancelled || killed || not_its_doing {

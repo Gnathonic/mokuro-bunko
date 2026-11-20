@@ -546,7 +546,8 @@
     generation waits before it tries again. A worker the server kills for a
     cancelled session that never ended blames only that session, and one it kills
     for anything else (it broke the protocol, stopped reading its input or did not
-    leave in time) blames none. A session cancelled while its models load is given
+    leave in time) blames none. What the sessions such a kill took down without
+    blame were reading waits for the next scan. A session cancelled while its models load is given
     until it is ready to end. A worker killed and still exiting keeps the next one
     back, also across a restart of this server's OCR, so two never share the GPU.
     When this server's OCR cannot start at all, it is tried again after 30 s,

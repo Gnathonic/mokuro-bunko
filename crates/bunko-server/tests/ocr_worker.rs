@@ -1106,15 +1106,19 @@ async fn a_worker_that_dies_before_its_session_is_ready_blames_no_volume() {
 }
 
 /// The host kills a worker that breaks the protocol (here: a second `hello`) while a
-/// ready session reads a volume. The session had nothing to do with that: its volume
-/// goes back to the queue unrecorded, it is no strike and its row does not back off
-/// (its runner had started), and the next worker reads the volume.
+/// ready session reads a volume. The session is not blamed for that: its volume goes
+/// back to the queue unrecorded, it is no strike and its row does not back off (its
+/// runner had started). But what it read may be what broke the worker, so the volume
+/// waits for the next scan (here an upload's) rather than bring a new worker down at
+/// once, again and again; then the next worker reads it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_worker_the_host_kills_blames_no_session_that_did_not_cause_it() {
+async fn a_worker_the_host_kills_blames_no_session_and_its_volumes_wait_for_the_next_scan() {
     let env = Env::start(Setup {
         volumes: &["A/V1.cbz"],
         held: &["V1"],
         kinds: vec![(0, Kind::Injecting)],
+        // No walk starts a scan while the test looks.
+        poll_interval: 600,
         ..Default::default()
     });
     env.until_held("V1").await;
@@ -1153,8 +1157,17 @@ async fn a_worker_the_host_kills_blames_no_session_that_did_not_cause_it() {
         after.claims.iter().all(|c| c.1.as_deref() != Some(&sid)),
         "{after:#?}"
     );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let between = env.local().await;
+    assert!(
+        between.claims.is_empty() && between.sessions.is_empty(),
+        "not again this scan: {between:#?}"
+    );
+    assert_eq!(env.spawner.spawned(), 1, "no worker woken for it this scan");
+    // An upload starts the next scan, which offers it again.
     env.release("V1");
-    env.until_installed(&["A/V1.mokuro"]).await;
+    env.arrive("A/V2.cbz", 3);
+    env.until_installed(&["A/V1.mokuro", "A/V2.mokuro"]).await;
     let end = env
         .until_local("nothing claimed", 10, |l| l.claims.is_empty())
         .await;

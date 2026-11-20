@@ -217,7 +217,9 @@ and it is always there while OCR on this machine is on:
     read no volume (its models were loading), and one beside the session the kill was
     for did nothing wrong. Its claims go back unrecorded and it is no strike; one that
     was not `ready` also backs its row's start off, as a worker that did not start
-    does (so a worker that dies at every load is tried less and less often).
+    does (so a worker that dies at every load is tried less and less often), and the
+    claims of one that was `ready` wait for the next scan (what it read may still be
+    what broke the worker, so it is not offered to the next one at once).
 
   Every open benchmark gets `fatal` + `exit{1}`. The server goes on; the next volume
   starts a new worker. A cancelled session that says no `exit` within 60 s has a wedged
