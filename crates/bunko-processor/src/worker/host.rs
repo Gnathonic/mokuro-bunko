@@ -39,8 +39,11 @@
 //!   benchmarks leave is removed (every claim directory but those whose `volume_done`
 //!   was passed on: the server owns those), each open session ends by who answers for
 //!   it:
-//!   - a session that was ready when the child ended by itself (a crash, an OOM kill), or
-//!     the one the host killed it for (a cancel it never answered), gets `fatal` +
+//!   - a session that was ready when the child ended by itself (a crash, an OOM kill:
+//!     its output ended or its input broke before the host had decided to kill it,
+//!     whatever signal it reports and even if what was left of it had to be killed to
+//!     be reaped), or the one the host killed it for (a cancel it never answered), gets
+//!     `fatal` +
 //!     `exit` (the exit status as the returncode, never 0): the scheduler treats it as a
 //!     runner that died (its oldest volume blamed, a strike);
 //!   - every other session gets `spawn_failed` + `exit{1}`: one that was not ready had
@@ -326,6 +329,9 @@ struct Child {
     exited: Option<(ExitInfo, Instant)>,
     kill: Option<Box<dyn FnOnce() + Send>>,
     killed_at: Option<Instant>,
+    /// Killed and not exited when the host stopped waiting for it ([`Host::lingering`]
+    /// waits for its exit): `exited` holds no status of its own.
+    lingers: bool,
     last_words: Box<dyn Fn() -> Option<String> + Send + Sync>,
     spawned_at: Instant,
 }
@@ -357,6 +363,7 @@ impl Child {
             exited: None,
             kill: Some(spawned.kill),
             killed_at: None,
+            lingers: false,
             last_words: spawned.last_words,
             spawned_at: Instant::now(),
         })
@@ -451,6 +458,15 @@ impl Child {
 
     fn status(&self) -> ExitInfo {
         self.exited.map(|(e, _)| e).unwrap_or_default()
+    }
+
+    /// How it ended, as a log line says it.
+    fn status_text(&self) -> String {
+        if self.lingers {
+            "it has not exited yet".to_string()
+        } else {
+            self.status().to_string()
+        }
     }
 
     fn pid_text(&self) -> String {
@@ -567,11 +583,13 @@ struct Lingering {
     give_up_at: Instant,
 }
 
-/// How a child's end came about.
+/// How a child's end came about: what ended it, never how its process went.
 enum Ending {
-    /// It ended (or its output did) by itself.
+    /// It ended by itself: it exited, its output ended or its input broke before the
+    /// host decided anything (a process still there then is killed only to be reaped).
     ByItself,
-    /// The host kills it, for the session or benchmark named, if any.
+    /// The host decided to kill it (a wedge, a protocol break, a leave that took too
+    /// long), for the session or benchmark named, if any.
     Killed(Option<String>),
 }
 
@@ -638,6 +656,14 @@ impl Host {
         while !self.ended {
             let wake = self.next().await;
             self.on_wake(wake).await;
+        }
+        // A killed child still exiting: its end is still told, when it comes.
+        if let (Some(l), Some(on_exit)) = (self.lingering.take(), self.options.on_exit.clone()) {
+            tokio::spawn(async move {
+                if let Ok(exit) = l.exit.await {
+                    on_exit(exit);
+                }
+            });
         }
     }
 
@@ -751,6 +777,10 @@ impl Host {
                         "the last OCR worker of this server ({}) has exited ({exit}) since it was killed",
                         l.pid.map(|p| format!("pid {p}")).unwrap_or_default()
                     );
+                    // Its end is told now that it is known (`child_gone` did not).
+                    if let Some(on_exit) = &self.options.on_exit {
+                        on_exit(exit);
+                    }
                 }
                 self.last_exit = Some(now);
                 if let Phase::Starting {
@@ -774,7 +804,7 @@ impl Host {
                 child.write_failed = None;
                 if let Some(e) = failed {
                     tracing::warn!("could not write to this server's OCR worker: {e}");
-                    // It may be ending (its end is waited for); one that is not is killed.
+                    // It ended by itself: one that does not exit is killed to be reaped.
                     let why = Some(format!("its input could not be written ({e})"));
                     self.on_child_end(why, Ending::ByItself).await;
                 }
@@ -1341,10 +1371,13 @@ impl Host {
             Phase::Up { mut child, .. } => {
                 self.reap(&mut child, Instant::now() + REAP_WAIT, true)
                     .await;
-                // One that is still there once its end was seen is killed too.
+                // What ended it decides, not how its process went: one whose output
+                // ended or whose input broke before the host had decided to kill it
+                // ended by itself, whatever signal it reports, even if what was left
+                // of it had to be killed to be reaped (a GPU driver's slow teardown).
                 let culprit = match ending {
                     Ending::Killed(culprit) => Some(culprit),
-                    Ending::ByItself => child.killed_at.is_some().then_some(None),
+                    Ending::ByItself => None,
                 };
                 self.crashed(child, why, culprit).await;
             }
@@ -1427,6 +1460,7 @@ impl Host {
                             give_up_at: killed_at + EXIT_WAIT,
                         });
                         child.exited = Some((ExitInfo::default(), Instant::now()));
+                        child.lingers = true;
                         child.output_ended = true;
                     }
                 }
@@ -1434,10 +1468,13 @@ impl Host {
         }
     }
 
-    /// A spawned child is gone (reaped).
+    /// A spawned child is gone (reaped, or let go of while it lingers: its end is told
+    /// once it has exited).
     fn child_gone(&mut self, child: &Child) {
         self.last_exit = Some(Instant::now());
-        if let Some(on_exit) = &self.options.on_exit {
+        if let Some(on_exit) = &self.options.on_exit
+            && !child.lingers
+        {
             on_exit(child.status());
         }
     }
@@ -1501,8 +1538,21 @@ impl Host {
         let how = match (&killed, why) {
             (Some(_), Some(why)) => format!("was killed ({why})"),
             (Some(_), None) => format!("was killed ({status})"),
-            (None, Some(why)) => format!("stopped unexpectedly ({status}): {why}"),
-            (None, None) => format!("stopped unexpectedly ({status})"),
+            (None, why) => {
+                let why = why.map(|w| format!(": {w}")).unwrap_or_default();
+                // Ended by itself, but its process was still exiting: killed to be reaped.
+                let reaped = match child.killed_at {
+                    Some(_) => format!(
+                        "; still exiting {} s on, it was killed to be reaped",
+                        REAP_WAIT.as_secs()
+                    ),
+                    None => String::new(),
+                };
+                format!(
+                    "stopped unexpectedly ({}){why}{reaped}",
+                    child.status_text()
+                )
+            }
         };
         // Who answers for it: a ready session when it ended by itself (what its runner
         // read may have brought it down), or the one it was killed for.

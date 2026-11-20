@@ -1213,11 +1213,11 @@ impl host::Spawn for ByHand {
     }
 }
 
-/// A child whose input can no longer be written is not left to find out by itself (it
-/// might never): the host says why and ends it, and a session it took down was not to
-/// blame for that.
+/// A child whose input breaks by itself (the host had not decided to end it) has ended
+/// by itself, however it goes: the host says why and kills what does not exit, and the
+/// ready session it took down is a runner that died.
 #[tokio::test(start_paused = true)]
-async fn a_worker_whose_input_cannot_be_written_is_ended_with_the_reason() {
+async fn a_worker_whose_input_breaks_by_itself_ends_as_a_crash_with_the_reason() {
     let dir = tempfile::tempdir().unwrap();
     let (by_hand, mut say, broken) = ByHand::new();
     let (options, exits) = options(dir.path());
@@ -1238,18 +1238,14 @@ async fn a_worker_whose_input_cannot_be_written_is_ended_with_the_reason() {
     link.ops.send(Op::Heartbeat).await.unwrap();
     let said = event(&mut link).await;
     assert!(
-        is_spawn_failed(
+        is_fatal(
             &said,
             "s1",
-            "its input could not be written (the pipe broke)"
+            "stopped unexpectedly (signal 9): its input could not be written (the pipe broke)"
         ),
         "{said:?}"
     );
-    assert!(
-        is_spawn_failed(&said, "s1", "not because of this session"),
-        "{said:?}"
-    );
-    assert_eq!(event(&mut link).await, exit("s1", Some(1)));
+    assert_eq!(event(&mut link).await, exit("s1", Some(-9)));
     assert_eq!(*exits.lock(), [ExitInfo::signal(9)]);
 }
 
@@ -1269,9 +1265,22 @@ struct Stub {
 
 impl Stub {
     fn die(&mut self) {
+        self.die_with(ExitInfo::signal(9));
+    }
+
+    /// Its process ends now, saying `status`.
+    fn die_with(&mut self, status: ExitInfo) {
         if let Some(die) = self.die.take() {
-            let _ = die.send(ExitInfo::signal(9));
+            let _ = die.send(status);
         }
+    }
+
+    /// Its output closes (a crashing process's descriptors close before it is reaped).
+    fn close_output(&mut self) {
+        drop(std::mem::replace(
+            &mut self.script.to_host,
+            tokio::io::duplex(1).0,
+        ));
     }
 }
 
@@ -1346,6 +1355,124 @@ async fn killed_but_running(
     assert_eq!(event(&mut link).await, exit("s1", Some(1)));
     assert!(first.killed.load(Ordering::SeqCst));
     (link, first)
+}
+
+/// A host over `spawner` whose first child said hello, with session `s1` ready and
+/// reading `v1`, and `s2` open (its models still loading).
+async fn up_and_reading(
+    spawner: &Arc<Stubborn>,
+    children: &mut mpsc::UnboundedReceiver<Stub>,
+    options: HostOptions,
+) -> (HostLink, Stub) {
+    let starting = tokio::spawn(host::start(
+        spawner.clone(),
+        options,
+        CancellationToken::new(),
+    ));
+    let mut child = next_stub(children).await;
+    child.script.hello().await;
+    let mut link = starting.await.unwrap().unwrap();
+    child.script.expect(ToWorker::Pause(None)).await;
+    ready_and_reading(&mut link, &mut child.script, "s1", "v1").await;
+    link.ops.send(open("s2")).await.unwrap();
+    child.script.expect(ToWorker::Op(open("s2"))).await;
+    (link, child)
+}
+
+/// A worker that crashes reading a volume: its output closes at once (the kernel closes
+/// its pipes early in the exit), but the process is reaped only later (a GPU driver's
+/// teardown). Quick or slow, that is the worker ending by itself: the ready session is a
+/// runner that died, blamed with the signal the process really ended with, even though
+/// the host killed what was left of a slow one to reap it. The session that was not
+/// ready read nothing and is given back.
+#[tokio::test(start_paused = true)]
+async fn a_crash_is_a_crash_however_long_the_process_takes_to_exit() {
+    for teardown in [Duration::from_millis(500), Duration::from_secs(3)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (spawner, mut children) = stubborn();
+        let (options, exits) = options(dir.path());
+        let (mut link, mut child) = up_and_reading(&spawner, &mut children, options).await;
+        child.close_output();
+        let die = child.die.take().unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(teardown).await;
+            let _ = die.send(ExitInfo::signal(11));
+        });
+        let said = event(&mut link).await;
+        assert!(
+            is_fatal(
+                &said,
+                "s1",
+                "this server's OCR worker stopped unexpectedly (signal 11)"
+            ),
+            "{teardown:?}: {said:?}"
+        );
+        assert!(
+            !matches!(&said, Event::Fatal { error, .. } if error.contains("was killed (")),
+            "{teardown:?}: {said:?}"
+        );
+        assert_eq!(
+            event(&mut link).await,
+            exit("s1", Some(-11)),
+            "{teardown:?}"
+        );
+        let said = event(&mut link).await;
+        assert!(
+            is_spawn_failed(&said, "s2", "before this session was ready"),
+            "{teardown:?}: {said:?}"
+        );
+        assert_eq!(event(&mut link).await, exit("s2", Some(1)));
+        assert_eq!(*exits.lock(), [ExitInfo::signal(11)], "{teardown:?}");
+        // A slow one had to be killed to be reaped; a quick one was left alone.
+        assert_eq!(
+            child.killed.load(Ordering::SeqCst),
+            teardown > Duration::from_secs(2),
+            "{teardown:?}"
+        );
+    }
+}
+
+/// A crash whose remains do not exit even once killed (stuck in a driver) is still the
+/// worker ending by itself, and its real exit status is recorded when it comes.
+#[tokio::test(start_paused = true)]
+async fn a_crash_whose_remains_linger_is_a_crash_and_its_exit_is_recorded_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children) = stubborn();
+    let (options, exits) = options(dir.path());
+    let (mut link, mut child) = up_and_reading(&spawner, &mut children, options).await;
+    child.close_output();
+    let said = event(&mut link).await;
+    assert!(
+        is_fatal(&said, "s1", "this server's OCR worker stopped unexpectedly"),
+        "{said:?}"
+    );
+    assert!(
+        !matches!(&said, Event::Fatal { error, .. } if error.contains("was killed (")),
+        "{said:?}"
+    );
+    assert_eq!(event(&mut link).await, exit("s1", Some(1)));
+    assert!(is_spawn_failed(
+        &event(&mut link).await,
+        "s2",
+        "before this session was ready"
+    ));
+    assert_eq!(event(&mut link).await, exit("s2", Some(1)));
+    assert!(child.killed.load(Ordering::SeqCst));
+    assert!(
+        exits.lock().is_empty(),
+        "not exited yet: {:?}",
+        exits.lock()
+    );
+    // It exits at last: that is what is recorded, and the next worker may start.
+    link.ops.send(open("s3")).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(spawner.spawned.load(Ordering::SeqCst), 1);
+    child.die_with(ExitInfo::signal(11));
+    let mut next = next_stub(&mut children).await;
+    assert_eq!(*exits.lock(), [ExitInfo::signal(11)]);
+    next.script.hello().await;
+    next.script.expect(ToWorker::Pause(None)).await;
+    next.script.expect(ToWorker::Op(open("s3"))).await;
 }
 
 /// After a kill the next worker starts only once the killed one has really exited (two

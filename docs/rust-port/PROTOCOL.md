@@ -145,7 +145,7 @@ that big fails what it is for (a `volume` its volume, with `volume_failed`; an
 event that big fails its session or benchmark (the worker cancels it and says `fatal`
 instead). The server never waits on its worker's input: it holds what the input has no
 room for, up to 8 MiB, and a worker that takes none of it for 60 s, or falls further
-behind, is wedged and killed (as is one whose input can no longer be written). The
+behind, is wedged and killed (one whose input breaks has ended by itself: a crash). The
 worker, whose sessions never wait to say something, holds what the server has not
 read yet: past 1024 waiting events it drops new progress events (`page`, `stats`,
 `bench_progress`, which a later one supersedes) and keeps every other one.
@@ -204,8 +204,11 @@ and it is always there while OCR on this machine is on:
   scratch the open sessions and benchmarks leave is removed (every claim directory but
   those whose `volume_done` was passed on). Then each open session ends by who answers
   for it:
-  - A session that was `ready` when the worker ended by itself (a crash, an OOM kill)
-    or was killed for that very session is a runner that died: `fatal` + `exit` (the
+  - A session that was `ready` when the worker ended by itself (a crash, an OOM kill:
+    its output ended or its input broke before the server decided to kill it, whatever
+    its process reports in the end, and also when the server had to kill what was left
+    of it, still exiting 2 s on, to reap it) or was killed for that very session is a
+    runner that died: `fatal` + `exit` (the
     worker's exit code, or minus its signal, as the returncode; never 0). The scheduler
     handles it as a local runner crash: the oldest delivered claim gets a failure
     record, the others go back unrecorded, and a session that finished nothing is a

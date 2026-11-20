@@ -535,7 +535,9 @@
   backend.
   - A worker that crashes counts against the volume it was reading, as a crashed
     runner did in 0.5.2 (a failure record, and a strike for a session that finished
-    nothing), and the server keeps running; the next volume starts a new worker.
+    nothing), however long its process takes to exit (the server kills one still
+    exiting 2 s after it crashed, and that is still the crash), and the server keeps
+    running; the next volume starts a new worker.
     Before, a crash of the backend took the whole server down. The log says `This
     server's OCR worker stopped unexpectedly (<exit status or signal>): N
     session(s) end as a crash, M go back to the queue`. A worker that fails before

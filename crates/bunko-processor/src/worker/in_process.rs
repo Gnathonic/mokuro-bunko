@@ -4,7 +4,8 @@
 //!
 //! A child's pipes behave as a process's do: what it wrote before it ended can still be
 //! read, then its output ends; writing to it after it ended fails. [`ChildHandle::crash`]
-//! ends one as a `SIGKILL` would (its sessions stop at once and say nothing).
+//! ends one as a `SIGKILL` would (its sessions stop at once and say nothing);
+//! [`ChildHandle::crash_slowly`] as a crash whose process takes a while to be reaped.
 
 use std::future::Future;
 use std::io;
@@ -140,6 +141,7 @@ fn start_child(pid: u32, main: ChildMain) -> (Spawned, ChildHandle) {
     let killed = CancellationToken::new();
     let gone = CancellationToken::new();
     let by_host = Arc::new(AtomicBool::new(false));
+    let slow: Slow = Arc::default();
     let (exit_tx, exit_rx) = watch::channel(None::<ExitInfo>);
     let mut task = tokio::spawn(main(ChildIo {
         input: child_in,
@@ -147,7 +149,7 @@ fn start_child(pid: u32, main: ChildMain) -> (Spawned, ChildHandle) {
         killed: killed.clone(),
     }));
     {
-        let (killed, gone) = (killed.clone(), gone.clone());
+        let (killed, gone, slow) = (killed.clone(), gone.clone(), slow.clone());
         tokio::spawn(async move {
             // A kill wins over whatever the child does about it, as a SIGKILL does.
             let exit = tokio::select! {
@@ -156,7 +158,16 @@ fn start_child(pid: u32, main: ChildMain) -> (Spawned, ChildHandle) {
                     if tokio::time::timeout(DIE_WAIT, &mut task).await.is_err() {
                         task.abort();
                     }
-                    ExitInfo::signal(SIGKILL)
+                    let slowly = slow.lock().take();
+                    match slowly {
+                        // Its pipes end now, its process only later, whatever kills it.
+                        Some((after, status)) => {
+                            gone.cancel();
+                            tokio::time::sleep(after).await;
+                            status
+                        }
+                        None => ExitInfo::signal(SIGKILL),
+                    }
                 }
                 code = &mut task => ExitInfo::code(code.unwrap_or(101)),
             };
@@ -168,6 +179,7 @@ fn start_child(pid: u32, main: ChildMain) -> (Spawned, ChildHandle) {
         pid,
         killed: killed.clone(),
         by_host: by_host.clone(),
+        slow,
         exit: exit_rx,
     };
     let waiting = handle.clone();
@@ -185,12 +197,16 @@ fn start_child(pid: u32, main: ChildMain) -> (Spawned, ChildHandle) {
     (spawned, handle)
 }
 
+/// How long a child that crashes slowly takes to be reaped, and the status it ends with.
+type Slow = Arc<Mutex<Option<(Duration, ExitInfo)>>>;
+
 /// One in-process child.
 #[derive(Clone)]
 pub struct ChildHandle {
     pid: u32,
     killed: CancellationToken,
     by_host: Arc<AtomicBool>,
+    slow: Slow,
     exit: watch::Receiver<Option<ExitInfo>>,
 }
 
@@ -202,6 +218,14 @@ impl ChildHandle {
 
     /// End it now, as a `SIGKILL` from outside would.
     pub fn crash(&self) {
+        self.killed.cancel();
+    }
+
+    /// Crash it now, its process reaped only `after` from now, ending with `status`
+    /// whatever kill it is sent meanwhile (a GPU driver's teardown at exit): its sessions
+    /// stop at once and its pipes end, as a crashed process's descriptors close first.
+    pub fn crash_slowly(&self, after: Duration, status: ExitInfo) {
+        *self.slow.lock() = Some((after, status));
         self.killed.cancel();
     }
 

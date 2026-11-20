@@ -841,6 +841,65 @@ async fn two_worker_crashes_in_a_row_stop_the_row_on_this_server_for_the_scan() 
     env.stop().await;
 }
 
+/// A volume that brings the worker down while its process takes longer to be reaped
+/// than the host waits (a GPU driver's teardown at exit, here 3 s, ending with
+/// SIGSEGV; the host kills what is left to reap it) is still a crash of the worker by
+/// itself: the volume it was reading gets a failure record with the signal it ended
+/// with and the session is a strike, and two such crashes in a row stop the row on this
+/// server for the scan. Nothing brings such a volume back at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_whose_process_exits_slowly_is_blamed_and_two_stop_the_row_for_the_scan() {
+    let env = Env::start(Setup {
+        volumes: &["A/V1.cbz", "A/V2.cbz", "A/V3.cbz", "A/V4.cbz"],
+        held: &["V1", "V2", "V3", "V4"],
+        ..Default::default()
+    });
+    let teardown = Duration::from_secs(3);
+    env.until_held("V1").await;
+    env.spawner
+        .child(0)
+        .unwrap()
+        .crash_slowly(teardown, ExitInfo::signal(11));
+    let after = env
+        .until_local("the first crash settled", 20, |l| l.strikes == 1)
+        .await;
+    assert_eq!(after.failures.len(), 1, "{after:#?}");
+    assert!(after.failures[0].contains("A/V1.cbz"), "{after:#?}");
+    assert!(
+        after
+            .failure_text
+            .contains("stopped unexpectedly (signal 11)"),
+        "{}",
+        after.failure_text
+    );
+    assert!(after.backoffs.is_empty(), "{:?}", after.backoffs);
+    assert!(env.spawner.child(0).unwrap().killed_by_host(), "reaped");
+
+    env.until_held("V2").await;
+    assert_eq!(env.spawner.spawned(), 2);
+    env.spawner
+        .child(1)
+        .unwrap()
+        .crash_slowly(teardown, ExitInfo::signal(11));
+    let after = env
+        .until_local("the second crash settled", 20, |l| l.stopped)
+        .await;
+    assert_eq!(after.strikes, 2, "{after:#?}");
+    assert_eq!(after.failures.len(), 2, "{after:#?}");
+    assert!(after.failures.iter().any(|f| f.contains("A/V2.cbz")));
+    assert!(after.claims.is_empty(), "{after:#?}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let later = env.local().await;
+    assert!(
+        later.claims.is_empty() && later.sessions.is_empty(),
+        "{later:#?}"
+    );
+    assert_eq!(env.spawner.spawned(), 2, "no third worker this scan");
+    env.until_gone(2).await;
+    assert_eq!(env.exits(), [ExitInfo::signal(11), ExitInfo::signal(11)]);
+    env.stop().await;
+}
+
 // --- a worker that does not start ------------------------------------------------------------
 
 /// The first worker comes up and leaves when idle; the next one, woken by a volume,
