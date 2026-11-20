@@ -428,6 +428,12 @@ impl Child {
         if self.to.is_none() || self.closing {
             return Ok(());
         }
+        // What the writer has room for first: the child may have read it all since the
+        // host last looked (a room wake not yet taken), and is not behind for that.
+        self.flush();
+        if self.to.is_none() {
+            return Ok(());
+        }
         if self.pending_bytes + line.len() > PENDING_MAX_BYTES {
             return Err(format!(
                 "more than {} MiB of ops waited for it to read them",
@@ -1871,6 +1877,77 @@ fn clean_scratch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, DuplexStream};
+
+    /// One child's pipes and end, handed over once.
+    struct Once(parking_lot::Mutex<Option<Spawned>>);
+
+    impl Spawn for Once {
+        fn spawn(&self) -> BoxFuture<'static, std::io::Result<Spawned>> {
+            let spawned = self.0.lock().take();
+            Box::pin(async move { spawned.ok_or_else(|| std::io::Error::other("only one")) })
+        }
+    }
+
+    /// The test's ends of a child over in-memory pipes.
+    struct Pipes {
+        /// Its input, as the child reads it.
+        input: DuplexStream,
+        /// Its output, as the child writes it.
+        _output: DuplexStream,
+        /// Its process ends when this says how.
+        _exit: oneshot::Sender<ExitInfo>,
+    }
+
+    async fn child_over_pipes() -> (Child, Pipes) {
+        let (host_in, input) = tokio::io::duplex(64 * 1024);
+        let (output, host_out) = tokio::io::duplex(64 * 1024);
+        let (exit, exit_rx) = oneshot::channel();
+        let spawned = Spawned {
+            stdin: Box::new(host_in),
+            stdout: Box::new(host_out),
+            pid: Some(7),
+            exit: Box::pin(async move { exit_rx.await.unwrap_or_default() }),
+            kill: Box::new(|| {}),
+            last_words: Box::new(|| None),
+        };
+        let spawn: Arc<dyn Spawn> = Arc::new(Once(parking_lot::Mutex::new(Some(spawned))));
+        let child = Child::spawn(&spawn).await.unwrap();
+        let pipes = Pipes {
+            input,
+            _output: output,
+            _exit: exit,
+        };
+        (child, pipes)
+    }
+
+    /// A child that fell behind (its writer's queue full and almost the cap waiting
+    /// here: more than the cap in all), then read everything its writer had before the
+    /// host looked again, is not killed by the next op for a backlog that has room now:
+    /// what has room is handed over before the backlog is counted.
+    #[tokio::test]
+    async fn the_backlog_is_counted_once_what_has_room_is_handed_over() {
+        let (mut child, mut pipes) = child_over_pipes().await;
+        const LINE: usize = 256 * 1024;
+        let waiting = PENDING_MAX_BYTES / LINE - 1;
+        for _ in 0..TO_CHILD + waiting {
+            child.send_line(vec![b'x'; LINE]).unwrap();
+        }
+        assert_eq!(child.pending_bytes, waiting * LINE);
+        // The child reads all its writer had; the host has not looked since.
+        let mut read = 0;
+        let mut buf = vec![0; 64 * 1024];
+        while read < TO_CHILD * LINE {
+            read += pipes.input.read(&mut buf).await.unwrap();
+        }
+        assert_eq!(child.pending_bytes, waiting * LINE, "nothing flushed yet");
+        assert_eq!(child.send_line(vec![b'y'; 2 * LINE]), Ok(()));
+        assert_eq!(
+            child.pending_bytes,
+            (waiting - TO_CHILD) * LINE + 2 * LINE,
+            "the writer's queue took what it had room for"
+        );
+    }
 
     /// Ids come from the scheduler; one that is not an id (empty, `.`, `..`, a path)
     /// never names a directory to remove, least of all the results directory itself.
