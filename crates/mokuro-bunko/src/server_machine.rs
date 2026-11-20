@@ -489,19 +489,28 @@ mod full {
         c(a) == c(b)
     }
 
-    /// This server's page of the machine. The server opens no OCR backend for it: what
-    /// the engines run, the models they plan and the Vulkan runtimes are what this
-    /// server's OCR worker said when it last started (`as_of`: how long ago; null before
-    /// the first start, when the models are planned without the backend), and a pack is
-    /// in use only while a worker runs.
+    /// This server's page of the machine. The server opens no OCR backend for it: the
+    /// models are planned here on each request (the configuration and the files as they
+    /// are now); what only an open backend knows (what the recognizers run on, the
+    /// Vulkan runtimes) is what this server's OCR worker said when it last started
+    /// (`as_of`: how long ago; null before the first start, or when the packs it spoke
+    /// of were removed or replaced since, and then the compiled packages are not
+    /// known), and a pack is in use only while the worker that said so runs.
     pub(super) fn overview(m: &ServerMachine, config: &Config) -> Vec<(String, Value)> {
         let t = target(m, config);
         let hw = hwdetect::detect();
         let pref = t.backend_preference();
         let wanted = install_ocr::wanted_choice(&t, &hw, &t.backends_dir());
-        let report = m.worker.report();
+        let report = m.worker.report().filter(|h| {
+            h.report.backend == pref
+                && h.report.installed
+                    == crate::local_ocr::state::installed_packs(&t.backends_dirs())
+        });
         let running = m.worker.running().is_some();
-        let open_now = report.as_ref().filter(|_| running).map(|(r, _)| r);
+        let open_now = report
+            .as_ref()
+            .filter(|h| m.worker.running() == Some(h.pid))
+            .map(|h| &h.report);
         let in_use = |p: &Path| {
             open_now.is_some_and(|r| {
                 r.torch_pack.as_ref().is_some_and(|t| same_dir(&t.dir, p))
@@ -551,25 +560,20 @@ mod full {
             }
         };
         // What the enabled generations need here, engine by engine: the same plan as
-        // `models list` / `models download`, as the worker made it with the backend
-        // open; before a worker has said, planned here without it (the compiled
-        // packages are not known then).
-        let models = report
-            .as_ref()
-            .map(|(r, _)| r.models.clone())
-            .filter(|v| !v.is_null())
-            .unwrap_or_else(|| {
-                let store = t.engine_config(bunko_engines::Backend::Auto).store();
-                let gpu = report
-                    .as_ref()
-                    .map_or(GPU_PROVIDERS_BUILT, |(r, _)| r.gpu_providers);
-                crate::cmd::models::plan_unopened(
-                    &t,
-                    &crate::cmd::models::wanted_rows(&t, None),
-                    gpu,
-                )
-                .overview_json(store.can_download())
-            });
+        // `models list` / `models download`, made now; the compiled packages from what
+        // the worker's backend runs them on (not known before a worker has said).
+        let models = {
+            let store = t.engine_config(bunko_engines::Backend::Auto).store();
+            let rows = crate::cmd::models::wanted_rows(&t, None);
+            let gpu = report
+                .as_ref()
+                .map_or(GPU_PROVIDERS_BUILT, |h| h.report.gpu_providers);
+            match report.as_ref().and_then(|h| h.report.packages.as_ref()) {
+                Some(reported) => crate::cmd::models::plan_reported(&t, &rows, reported, gpu),
+                None => crate::cmd::models::plan_unopened(&t, &rows, gpu),
+            }
+            .overview_json(store.can_download())
+        };
         let loaded = open_now.and_then(|r| r.torch_pack.as_ref()).map(|p| {
             json!({
                 "name": p.dir.file_name().map(|n| n.to_string_lossy().into_owned()),
@@ -601,11 +605,11 @@ mod full {
                 "vulkan".into(),
                 report
                     .as_ref()
-                    .map_or(Value::Null, |(r, _)| r.vulkan.clone()),
+                    .map_or(Value::Null, |h| h.report.vulkan.clone()),
             ),
             (
                 "as_of".into(),
-                json!(report.as_ref().map(|(_, age)| age.as_secs_f64())),
+                json!(report.as_ref().map(|h| h.age().as_secs_f64())),
             ),
             ("worker_running".into(), json!(running)),
             (
@@ -751,6 +755,10 @@ mod full {
         let t = target(m, &config);
         let root = t.backends_dir();
         let r = crate::pack_removal::remove_installed(&root, super::dir_size);
+        if !r.removed.is_empty() {
+            // What the last worker said of its backend was about these packs.
+            m.worker.clear_report();
+        }
         if r.failed.is_empty() {
             let _ = std::fs::remove_file(InstallRequest::path(&root));
             let _ = std::fs::remove_file(root.join(install_ocr::HardwareRecord::FILE));
@@ -848,37 +856,75 @@ mod full {
             );
         }
 
-        /// Once a worker said hello, the overview shows what it found as of then
-        /// (`as_of`), and its packs as in use only while it runs.
+        /// What a worker that opened `torch` (and `vulkan`) reports, its backend running
+        /// hayai-nova on the CPU (`installed`: the packs it saw installed).
+        fn report_of(torch: &Path, vulkan: Option<&Path>, root: &Path) -> WorkerReport {
+            use crate::cmd::models::{NeedFacts, ReportedNeed, ReportedPackages};
+            let needs = bunko_core::engines::PRECISION_MODES
+                .iter()
+                .map(|mode| ReportedNeed {
+                    engine: "hayai-nova".into(),
+                    mode: mode.to_string(),
+                    need: Ok(NeedFacts {
+                        device: "cpu".into(),
+                        label: "Made-up CPU".into(),
+                        precision: "fp32".into(),
+                        targets: vec!["made-up-target".into()],
+                        fallback: None,
+                        vulkan_runtimes: None,
+                    }),
+                })
+                .collect();
+            WorkerReport {
+                torch_pack: Some(LoadedPack {
+                    dir: torch.to_path_buf(),
+                    variant: "cpu".into(),
+                    bunko_version: bunko_core::VERSION.into(),
+                }),
+                vulkan_pack: vulkan.map(Path::to_path_buf),
+                vulkan: json!({"mode": "auto", "order": ["ncnn"], "devices": []}),
+                packages: Some(ReportedPackages {
+                    backend_error: None,
+                    needs,
+                }),
+                backend: "cpu".into(),
+                installed: crate::local_ocr::state::installed_packs(&[root.to_path_buf()]),
+                gpu_providers: false,
+                load_seconds: 2.5,
+            }
+        }
+
+        fn engine<'a>(v: &'a Value, name: &str) -> &'a Value {
+            v["models"]["engines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["engine"] == name)
+                .unwrap_or_else(|| panic!("no {name} in {v:#}"))
+        }
+
+        fn in_use(v: &Value) -> Vec<bool> {
+            let mut packs: Vec<(String, bool)> = v["packs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| (p["name"].as_str().unwrap().to_string(), p["in_use"] == true))
+                .collect();
+            packs.sort();
+            packs.into_iter().map(|(_, u)| u).collect()
+        }
+
+        /// Once a worker said hello, the overview shows what only its open backend knows
+        /// (the compiled packages' devices, the Vulkan runtimes) as of then (`as_of`),
+        /// and its packs as in use only while that worker runs.
         #[test]
         fn the_overview_shows_the_last_workers_report_and_its_packs_only_while_it_runs() {
             let dir = tempfile::tempdir().unwrap();
             let (m, worker, root) = server(dir.path());
             let torch = crate::pack_removal::tests::pack(&root, "torch-cpu-2.13.0", "cpu");
             let vulkan = crate::pack_removal::tests::pack(&root, "vulkan-0.8.0", "vulkan");
-            let report = WorkerReport {
-                torch_pack: Some(LoadedPack {
-                    dir: torch.clone(),
-                    variant: "cpu".into(),
-                    bunko_version: "0.8.0".into(),
-                }),
-                vulkan_pack: Some(vulkan.clone()),
-                vulkan: json!({"mode": "auto", "order": ["ncnn"], "devices": []}),
-                models: json!({"dir": "models", "engines": [{"engine": "made-up"}], "total": null}),
-                gpu_providers: false,
-                load_seconds: 2.5,
-            };
-            worker.hello(&serde_json::to_value(&report).unwrap());
-            let in_use = |v: &Value| -> Vec<bool> {
-                let mut packs: Vec<(String, bool)> = v["packs"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|p| (p["name"].as_str().unwrap().to_string(), p["in_use"] == true))
-                    .collect();
-                packs.sort();
-                packs.into_iter().map(|(_, u)| u).collect()
-            };
+            let report = report_of(&torch, Some(&vulkan), &root);
+            worker.hello(4242, &serde_json::to_value(&report).unwrap());
 
             // It said hello, and has gone since.
             let idle = overview_of(&m);
@@ -887,24 +933,138 @@ mod full {
             assert!(idle["backend"]["loaded"].is_null(), "{idle:#}");
             assert_eq!(in_use(&idle), [false, false]);
             assert_eq!(idle["vulkan"], report.vulkan);
-            assert_eq!(idle["models"], report.models);
+            let hayai = engine(&idle, "hayai-nova");
+            assert_eq!(hayai["packages"][0]["device"], "cpu", "{hayai:#}");
+            assert_eq!(hayai["packages"][0]["label"], "Made-up CPU", "{hayai:#}");
+            assert!(hayai["package_error"].is_null(), "{hayai:#}");
 
-            // One runs.
+            // It runs.
             worker.spawned(4242);
             let running = overview_of(&m);
             assert_eq!(running["worker_running"], true);
             assert_eq!(
                 running["backend"]["loaded"],
-                json!({"name": "torch-cpu-2.13.0", "variant": "cpu", "version": "0.8.0"})
+                json!({"name": "torch-cpu-2.13.0", "variant": "cpu", "version": bunko_core::VERSION})
             );
             assert_eq!(in_use(&running), [true, true]);
-            assert_eq!(running["models"], report.models);
 
-            // It exits.
+            // It exits; a new one is starting (no hello yet): what the old one had open
+            // is not shown as in use by the new one.
             worker.exited(4242);
             let after = overview_of(&m);
             assert!(after["backend"]["loaded"].is_null(), "{after:#}");
             assert_eq!(in_use(&after), [false, false]);
+            worker.spawned(4343);
+            let starting = overview_of(&m);
+            assert_eq!(starting["worker_running"], true);
+            assert!(starting["backend"]["loaded"].is_null(), "{starting:#}");
+            assert_eq!(in_use(&starting), [false, false]);
+        }
+
+        /// The models are planned on each request from the configuration and the files
+        /// as they are now: a model downloaded since the worker started shows at once,
+        /// and so does a generation turned off.
+        #[test]
+        fn the_models_are_planned_from_the_current_config_and_files() {
+            let dir = tempfile::tempdir().unwrap();
+            let (m, worker, root) = server(dir.path());
+            let torch = crate::pack_removal::tests::pack(&root, "torch-cpu-2.13.0", "cpu");
+            worker.hello(
+                7,
+                &serde_json::to_value(report_of(&torch, None, &root)).unwrap(),
+            );
+            let before = overview_of(&m);
+            let ppocr = engine(&before, bunko_engines::models::PPOCR);
+            assert_eq!(ppocr["present"], 0, "{ppocr:#}");
+            assert_eq!(engine(&before, "hayai-nova")["used"], true);
+
+            // A model file arrives (the admin page's download).
+            let store = bunko_ocr::models::ModelStore::new(
+                bunko_ocr::models::StoreOptions {
+                    root: dir.path().join("storage/models"),
+                    override_dir: None,
+                    download: false,
+                },
+                bunko_ocr::models::Manifest::builtin(),
+            );
+            let id = bunko_engines::models::ppocr_ids()[2];
+            let file = store.manifest().get(id).unwrap().clone();
+            let at = store.store_path(&file);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(&at, vec![0u8; file.size as usize]).unwrap();
+            let now = overview_of(&m);
+            assert_eq!(
+                engine(&now, bunko_engines::models::PPOCR)["present"],
+                1,
+                "{:#}",
+                engine(&now, bunko_engines::models::PPOCR)
+            );
+            // The compiled packages are still the worker's.
+            assert_eq!(
+                engine(&now, "hayai-nova")["packages"][0]["label"],
+                "Made-up CPU"
+            );
+
+            // The generations changed in the config file: paddle-manga instead.
+            assert_eq!(engine(&now, "paddle-manga")["used"], false);
+            let config = dir.path().join("config.yaml");
+            let text = std::fs::read_to_string(&config).unwrap();
+            std::fs::write(
+                &config,
+                format!(
+                    "{text}  generations: [{{name: paddle, engine: paddle-manga, primary: true}}]\n"
+                ),
+            )
+            .unwrap();
+            let changed = overview_of(&m);
+            assert_eq!(engine(&changed, "hayai-nova")["used"], false, "{changed:#}");
+            assert_eq!(engine(&changed, "paddle-manga")["used"], true);
+        }
+
+        /// A report whose packs are no longer what is installed (removed, replaced by an
+        /// update or an install) says nothing any more: no Vulkan report, no compiled
+        /// packages, no `as_of`. A removal forgets it at once.
+        #[test]
+        fn a_report_of_packs_since_removed_or_replaced_is_not_shown() {
+            let dir = tempfile::tempdir().unwrap();
+            let (m, worker, root) = server(dir.path());
+            let torch = crate::pack_removal::tests::pack(&root, "torch-cpu-2.13.0", "cpu");
+            worker.hello(
+                7,
+                &serde_json::to_value(report_of(&torch, None, &root)).unwrap(),
+            );
+            assert!(overview_of(&m)["as_of"].is_number());
+
+            // Replaced: another release's pack in its place.
+            let man = torch.join(bunko_update::backend::PACK_JSON);
+            let text = std::fs::read_to_string(&man).unwrap();
+            std::fs::write(
+                &man,
+                text.replace(
+                    &format!("\"bunko_version\":\"{}\"", bunko_core::VERSION),
+                    "\"bunko_version\":\"0.0.1-made-up\"",
+                ),
+            )
+            .unwrap();
+            let replaced = overview_of(&m);
+            assert!(replaced["as_of"].is_null(), "{replaced:#}");
+            assert!(replaced["vulkan"].is_null(), "{replaced:#}");
+            let hayai = engine(&replaced, "hayai-nova");
+            assert!(
+                hayai["package_error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("not known until the OCR backend has loaded")),
+                "{hayai:#}"
+            );
+
+            // Back as reported, then removed: the report is forgotten.
+            std::fs::write(&man, text).unwrap();
+            assert!(overview_of(&m)["as_of"].is_number());
+            remove_after(&m, std::time::Duration::from_secs(1)).unwrap();
+            assert!(worker.report().is_none());
+            let removed = overview_of(&m);
+            assert!(removed["as_of"].is_null(), "{removed:#}");
+            assert!(removed["vulkan"].is_null(), "{removed:#}");
         }
 
         /// A worker that is still running after the wait (it has the packs open)

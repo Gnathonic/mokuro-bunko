@@ -535,9 +535,10 @@ fn a_worker_killed_mid_volume_is_a_crash_and_the_server_goes_on() {
 
 /// The admin panel's This server overview opens no OCR backend in the server, whether
 /// this server's OCR worker runs or not (it used to open the libtorch and Vulkan packs
-/// on every request while OCR on this machine was on). What it shows of the engines
-/// comes from the worker's last start (`as_of`), and a pack is in use only while a
-/// worker runs.
+/// on every request while OCR on this machine was on). What only an open backend knows
+/// (what the recognizers run on) comes from the worker's last start (`as_of`), and the
+/// pack it opened is in use only while it runs. (The fake worker reports the pack as
+/// opened, and the recognizers on a "Fake CPU".)
 #[test]
 fn the_admin_overview_opens_no_backend_in_the_server() {
     #[cfg(target_os = "linux")]
@@ -560,17 +561,32 @@ fn the_admin_overview_opens_no_backend_in_the_server() {
         serde_json::from_str(&body).unwrap()
     };
 
+    let recognizer = |v: &serde_json::Value| -> serde_json::Value {
+        v["models"]["engines"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no engines: {v:#}"))
+            .iter()
+            .find(|e| e["engine"] == "hayai-nova")
+            .cloned()
+            .unwrap_or_else(|| panic!("no hayai-nova: {v:#}"))
+    };
+
     // A worker runs (it holds the volume).
     let running = overview(&mut s);
     assert!(running["as_of"].is_number(), "{running:#}");
-    assert!(running["models"]["engines"].is_array(), "{running:#}");
-    // The fake worker opened no pack: none is in use.
-    assert!(running["backend"]["loaded"].is_null(), "{running:#}");
+    assert_eq!(running["worker_running"], true, "{running:#}");
+    let hayai = recognizer(&running);
+    assert_eq!(hayai["used"], true, "{hayai:#}");
+    assert_eq!(hayai["packages"][0]["label"], "Fake CPU", "{hayai:#}");
     #[cfg(target_os = "linux")]
     {
+        assert_eq!(
+            running["backend"]["loaded"]["name"], "torch-cpu-2.13.0",
+            "{running:#}"
+        );
         let packs = running["packs"].as_array().unwrap();
         assert_eq!(packs.len(), 1, "{running:#}");
-        assert_eq!(packs[0]["in_use"], false, "{running:#}");
+        assert_eq!(packs[0]["in_use"], true, "{running:#}");
         let maps = backend_maps(s.pid());
         assert!(
             maps.is_empty(),
@@ -587,12 +603,18 @@ fn the_admin_overview_opens_no_backend_in_the_server() {
         "the idle worker {worker} exits\n{}",
         s.log()
     );
-    let idle = overview(&mut s);
+    // The server sees the exit once it has reaped the process (a moment after).
+    let idle = s.wait(10, "the overview without a worker", |s| {
+        let (code, body) = s.http("GET", "/_admin/api/machine", None)?;
+        let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+        (code == 200 && v["worker_running"] == false).then_some(v)
+    });
     assert!(idle["as_of"].is_number(), "{idle:#}");
     assert!(idle["backend"]["loaded"].is_null(), "{idle:#}");
-    assert!(idle["models"]["engines"].is_array(), "{idle:#}");
+    assert_eq!(recognizer(&idle)["packages"][0]["label"], "Fake CPU");
     #[cfg(target_os = "linux")]
     {
+        assert_eq!(idle["packs"][0]["in_use"], false, "{idle:#}");
         let maps = backend_maps(s.pid());
         assert!(
             maps.is_empty(),

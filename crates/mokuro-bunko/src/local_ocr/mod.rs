@@ -185,7 +185,7 @@ mod full {
             let state = self.worker.state.clone();
             let said: Mutex<Option<(Catalog, HostInfo)>> = Mutex::new(None);
             options.on_hello = Some(Arc::new(move |hello: &Hello| {
-                state.hello(&hello.report);
+                state.hello(hello.pid, &hello.report);
                 if let Some(c) = &control {
                     c.set_devices(&hello.catalog.devices);
                 }

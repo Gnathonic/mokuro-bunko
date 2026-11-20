@@ -58,10 +58,14 @@ volume" and "now" (plus timed pauses); tray on Windows, macOS and Linux.
     engines and models (download, verify, details), `doctor`, the server log. A backend
     switch installs what is missing, and it, or the end of that install, restarts only
     this server's OCR, never the server: its OCR worker reads the backend each time it
-    starts. The server opens no backend for the page: the engines, models and Vulkan
-    runtimes are as the worker found them when it last started (`as_of`, seconds ago; null
-    before its first start, when the compiled packages are not known yet), and a pack is
-    `in_use` only while a worker runs (`worker_running`). Remove takes effect at once on
+    starts. The server opens no backend for the page: it plans the engines and models
+    on each request from the configuration and the files as they are (a download or a
+    generation change shows at once); what only an open backend knows, the device and
+    precision each recognizer's compiled package is for and the Vulkan runtimes, is as
+    the worker found it when it last started (`as_of`, seconds ago; null before its
+    first start, or once the packs it saw were removed or replaced, when the compiled
+    packages are not known), and a pack is `in_use` only while the worker that opened it
+    runs (`worker_running`; a worker still starting shows none in use). Remove takes effect at once on
     every system, and is refused ("This server's OCR is still stopping: try again in a
     moment") while the worker has not exited. Installs come only from the signed release
     or the `ocr-offline` folder next to the program; no page names a folder. One install

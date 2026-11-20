@@ -553,12 +553,15 @@
     installed by hand with `install-ocr` while the server runs is used the next time
     the worker starts; to use it at once, or to have the engines it adds offered,
     turn OCR on this machine off and on in **This server**.
-  - The admin panel's **This server** shows the engines, models and Vulkan runtimes
-    as the worker found them when it last started, and says so. Before its first
-    start the compiled packages are not known yet; a model downloaded since shows
-    after the next start; a pack is "in use" only while a worker runs. The machine
-    overview's JSON gains `as_of` (seconds since that start, null before it) and
-    `worker_running`; Remove's answer loses `deferred` and the packs lose `removing`.
+  - The admin panel's **This server** plans the engines and models on each request
+    from the configuration and the files as they are, so a model download or a
+    generation change shows at once. What the compiled packages run on and the Vulkan
+    runtimes are as the worker found them when it last started, and it says so;
+    before its first start, or once the packs it saw were removed or replaced, the
+    compiled packages are not known. A pack is "in use" only while the worker that
+    opened it runs. The machine overview's JSON gains `as_of` (seconds since that
+    start, null when there is no such report) and `worker_running`; Remove's answer
+    loses `deferred` and the packs lose `removing`.
   - An update (automatic, or **Update now**) holds new OCR work and benchmarks, then
     waits up to 90 s for the worker to exit before it switches the backend pack; no
     worker starts during the switch. A worker still running after that keeps the

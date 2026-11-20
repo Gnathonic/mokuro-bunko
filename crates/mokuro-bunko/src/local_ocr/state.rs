@@ -1,7 +1,7 @@
 //! What the server knows of its OCR worker while none may be running: the report of the
-//! last one that started (what it loaded, the models it planned) and whether one runs
-//! now. The admin overview and the backend removal read it instead of opening an OCR
-//! backend in the server.
+//! last one that started (the packs it loaded, what its backend runs the recognizers
+//! on, its Vulkan runtimes) and whether one runs now. The admin overview and the backend
+//! removal read it instead of opening an OCR backend in the server.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, RwLockWriteGuard, watch};
 
-/// A worker's account of itself, sent in its `hello` (`report`).
+/// A worker's account of itself, sent in its `hello` (`report`): only what takes an
+/// open OCR backend to know. The models are planned by the server itself, from its
+/// configuration and the files as they are when it is asked.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkerReport {
@@ -23,13 +25,54 @@ pub struct WorkerReport {
     pub vulkan_pack: Option<PathBuf>,
     /// Its Vulkan runtimes per GPU (`EnginePipeline::vulkan_report`).
     pub vulkan: Value,
-    /// The models the enabled generations need on it, as the admin overview shows them
-    /// (`cmd::models::plan` with the backend open).
-    pub models: Value,
+    /// What its backend runs each recognizer's rows on (None: not known, a fake).
+    pub packages: Option<crate::cmd::models::ReportedPackages>,
+    /// The device preference it ran with (`ocr.backend`, or `serve --ocr`).
+    pub backend: String,
+    /// The packs installed when it started ([`installed_packs`]): a report whose packs
+    /// have been removed or replaced since speaks for none of them.
+    pub installed: Vec<InstalledPack>,
     /// It runs ONNX Runtime with a GPU execution provider.
     pub gpu_providers: bool,
     /// From its start to its `hello`.
     pub load_seconds: f64,
+}
+
+/// One installed backend pack, as a report saw it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct InstalledPack {
+    pub dir: PathBuf,
+    /// The release it belongs to (a new one in its place is another pack).
+    pub version: String,
+}
+
+/// The packs installed in `dirs` (the role's backends directories), sorted.
+pub fn installed_packs(dirs: &[PathBuf]) -> Vec<InstalledPack> {
+    let mut out: Vec<InstalledPack> = dirs
+        .iter()
+        .flat_map(|d| bunko_update::backend::installed(d))
+        .map(|(dir, man)| InstalledPack {
+            dir,
+            version: man.bunko_version,
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The last worker's `hello`: its report, when, and which process said it.
+#[derive(Debug, Clone)]
+pub struct LastHello {
+    pub report: WorkerReport,
+    pub at: Instant,
+    pub pid: u32,
+}
+
+impl LastHello {
+    pub fn age(&self) -> Duration {
+        self.at.elapsed()
+    }
 }
 
 /// A libtorch pack a worker loaded.
@@ -44,7 +87,7 @@ pub struct LoadedPack {
 /// Shared by the factory, its spawner and the admin overview.
 #[derive(Debug)]
 pub struct WorkerState {
-    report: Mutex<Option<(WorkerReport, Instant)>>,
+    report: Mutex<Option<LastHello>>,
     running: watch::Sender<Option<u32>>,
     last_exit: Mutex<Option<ExitInfo>>,
     /// A spawn holds it shared from before its process starts until it counts as
@@ -70,12 +113,15 @@ impl WorkerState {
         WorkerState::default()
     }
 
-    /// The last report and how old it is (None: no worker said hello yet).
-    pub fn report(&self) -> Option<(WorkerReport, Duration)> {
-        self.report
-            .lock()
-            .as_ref()
-            .map(|(r, at)| (r.clone(), at.elapsed()))
+    /// The last worker's report (None: no worker said hello yet, or the packs it
+    /// spoke of were removed since).
+    pub fn report(&self) -> Option<LastHello> {
+        self.report.lock().clone()
+    }
+
+    /// Forget the last report: the packs it spoke of are gone.
+    pub fn clear_report(&self) {
+        *self.report.lock() = None;
     }
 
     /// The pid of the worker process running now: from its spawn until the OS says it
@@ -155,11 +201,15 @@ impl WorkerState {
         *self.last_exit.lock()
     }
 
-    /// A worker said hello with this report (a report that does not parse is kept as
-    /// the default, so its age still says a worker started).
-    pub(crate) fn hello(&self, report: &Value) {
+    /// Worker `pid` said hello with this report (a report that does not parse is kept
+    /// as the default, so its age still says a worker started).
+    pub(crate) fn hello(&self, pid: u32, report: &Value) {
         let report = serde_json::from_value(report.clone()).unwrap_or_default();
-        *self.report.lock() = Some((report, Instant::now()));
+        *self.report.lock() = Some(LastHello {
+            report,
+            at: Instant::now(),
+            pid,
+        });
     }
 
     /// The host saw a worker end.
@@ -216,10 +266,13 @@ mod tests {
             load_seconds: 1.5,
             ..WorkerReport::default()
         };
-        s.hello(&serde_json::to_value(&report).unwrap());
-        assert_eq!(s.report().unwrap().0, report);
-        s.hello(&serde_json::json!("not a report"));
-        assert_eq!(s.report().unwrap().0, WorkerReport::default());
+        s.hello(9, &serde_json::to_value(&report).unwrap());
+        let last = s.report().unwrap();
+        assert_eq!((last.report, last.pid), (report, 9));
+        s.hello(10, &serde_json::json!("not a report"));
+        assert_eq!(s.report().unwrap().report, WorkerReport::default());
+        s.clear_report();
+        assert!(s.report().is_none());
     }
 
     #[test]

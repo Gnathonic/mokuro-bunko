@@ -82,20 +82,17 @@ type Opened = (Arc<dyn PagePipeline>, MachineInfo, serde_json::Value);
 
 /// The pipeline the worker serves, what it runs and its report.
 fn open(ctx: &Ctx, args: &OcrWorkerArgs, started: Instant) -> Result<Opened, String> {
-    #[cfg(feature = "testing")]
-    if let Some(json) = &args.fake {
-        let pipeline: Arc<dyn PagePipeline> = Arc::new(fake::pipeline(json)?);
-        let machine = pipeline.describe();
-        let report = WorkerReport {
-            load_seconds: started.elapsed().as_secs_f64(),
-            ..WorkerReport::default()
-        };
-        return Ok((pipeline, machine, to_value(&report)));
-    }
     let mut config = crate::cfgfile::load_effective_quiet(&ctx.config_path)
         .map_err(|e| format!("could not read {}: {e}", ctx.config_path.display()))?;
     if let Some(b) = &args.ocr {
         config.ocr.backend = b.clone();
+    }
+    #[cfg(feature = "testing")]
+    if let Some(json) = &args.fake {
+        let pipeline: Arc<dyn PagePipeline> = Arc::new(fake::pipeline(json)?);
+        let machine = pipeline.describe();
+        let report = fake::report(&config, started);
+        return Ok((pipeline, machine, to_value(&report)));
     }
     let engines = crate::local_ocr::engine_config(&config);
     let pipeline = Arc::new(bunko_engines::EnginePipeline::new(engines));
@@ -108,8 +105,9 @@ fn to_value(report: &WorkerReport) -> serde_json::Value {
     serde_json::to_value(report).unwrap_or_default()
 }
 
-/// What the admin overview shows of this machine's OCR, as of this start: the packs
-/// open now, the Vulkan runtimes, the models the enabled generations need.
+/// What the admin overview shows of this machine's OCR that only an open backend knows,
+/// as of this start: the packs open now (and those installed), what the recognizers run
+/// on, the Vulkan runtimes. The server plans the models itself from that.
 fn worker_report(
     config: &bunko_core::Config,
     pipeline: &bunko_engines::EnginePipeline,
@@ -122,14 +120,6 @@ fn worker_report(
         library: Some(config.clone()),
         reason: String::new(),
     };
-    let gpu_providers = bunko_ocr::runtime::ep_compiled().len() > 1;
-    let plan = crate::cmd::models::plan(
-        &target,
-        &crate::cmd::models::wanted_rows(&target, None),
-        true,
-        gpu_providers,
-    );
-    let store = target.engine_config(bunko_engines::Backend::Auto).store();
     WorkerReport {
         torch_pack: bunko_engines::torch::backend_if_open().map(|b| LoadedPack {
             dir: b.pack.dir.clone(),
@@ -138,8 +128,10 @@ fn worker_report(
         }),
         vulkan_pack: bunko_engines::vulkan::backend_if_open().map(|b| b.pack.dir.clone()),
         vulkan: serde_json::to_value(pipeline.vulkan_report()).unwrap_or_default(),
-        models: plan.overview_json(store.can_download()),
-        gpu_providers,
+        packages: Some(crate::cmd::models::ReportedPackages::of(pipeline)),
+        backend: target.backend_preference(),
+        installed: crate::local_ocr::state::installed_packs(&target.backends_dirs()),
+        gpu_providers: bunko_ocr::runtime::ep_compiled().len() > 1,
         load_seconds: started.elapsed().as_secs_f64(),
     }
 }
@@ -275,6 +267,7 @@ fn protocol_output() -> std::io::Result<std::fs::File> {
 mod fake {
     //! `--fake`: `bunko-processor`'s FakePipeline, as `processor-fake` runs it.
 
+    use crate::local_ocr::state::{LoadedPack, WorkerReport};
     use bunko_processor::{FakeConfig, FakePipeline};
     use std::path::PathBuf;
     use std::time::Duration;
@@ -289,6 +282,60 @@ mod fake {
         engines: Vec<String>,
         page_text: Option<String>,
         engine_revision: Option<u32>,
+    }
+
+    /// A report as a worker with the backend open makes it: the first libtorch pack
+    /// installed counts as open (the fake opens nothing), and the recognizers run on a
+    /// made-up CPU.
+    pub fn report(config: &bunko_core::Config, started: std::time::Instant) -> WorkerReport {
+        use crate::cmd::models::{NeedFacts, ReportedNeed, ReportedPackages};
+        let target = crate::ocr_target::OcrTarget {
+            role: crate::ocr_target::Role::Library,
+            storage: config.storage.base_path.clone(),
+            processor_config: None,
+            library: Some(config.clone()),
+            reason: String::new(),
+        };
+        let dirs = target.backends_dirs();
+        let torch_pack = dirs
+            .iter()
+            .flat_map(|d| bunko_update::backend::installed(d))
+            .find(|(_, m)| m.variant != "vulkan")
+            .map(|(dir, m)| LoadedPack {
+                dir,
+                variant: m.variant,
+                bunko_version: m.bunko_version,
+            });
+        let mut needs = Vec::new();
+        for engine in [bunko_engines::models::HAYAI, bunko_engines::models::PADDLE] {
+            for mode in bunko_core::engines::PRECISION_MODES {
+                needs.push(ReportedNeed {
+                    engine: engine.to_string(),
+                    mode: mode.to_string(),
+                    need: Ok(NeedFacts {
+                        device: "cpu".into(),
+                        label: "Fake CPU".into(),
+                        precision: "fp32".into(),
+                        targets: Vec::new(),
+                        fallback: None,
+                        vulkan_runtimes: None,
+                    }),
+                });
+            }
+        }
+        WorkerReport {
+            torch_pack,
+            vulkan_pack: None,
+            vulkan: serde_json::Value::Null,
+            packages: Some(ReportedPackages {
+                backend_error: None,
+                needs,
+            }),
+            backend: target.backend_preference(),
+            installed: crate::local_ocr::state::installed_packs(&dirs),
+            gpu_providers: false,
+            load_seconds: started.elapsed().as_secs_f64(),
+        }
     }
 
     pub fn pipeline(json: &str) -> Result<FakePipeline, String> {

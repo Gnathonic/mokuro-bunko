@@ -5109,10 +5109,11 @@ function renderMachine(m) {
         ? '<tr><td>Total</td><td></td><td></td><td>' + formatBytes(t.disk || 0) +
             '</td><td>' + escapeHtml(mm.total_text || '') + '</td></tr>'
         : '';
-    // The engines, models and GPU runtimes are what this server's OCR worker found
-    // when it last started (`as_of`: seconds ago; null before its first start).
+    // The models are planned as of now; the compiled packages' devices and the GPU
+    // runtimes are what this server's OCR worker found when it last started (`as_of`:
+    // seconds ago; null before its first start, or once its packs were removed).
     const asOf = typeof m.as_of === 'number'
-        ? 'As this server\'s OCR worker found them when it last started (' +
+        ? 'Compiled packages and GPU runtimes as this server\'s OCR worker found them when it last started (' +
             agoShort(Date.now() / 1000 - m.as_of) + ').'
         : '';
     document.getElementById('machine-models-dir').textContent = [mm.downloads === false
