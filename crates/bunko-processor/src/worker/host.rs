@@ -34,7 +34,8 @@
 //!   and no benchmark open for [`IDLE_EXIT`] the child is told to `leave`. A session cancelled that says no `exit` within [`CANCEL_WAIT`]
 //!   has a wedged runner: the child is killed (time the host spends waiting to pass an
 //!   event on does not count, and the frames already read are taken in, and the input
-//!   given what it has room for, before any wedge is decided). That wait starts at the session's `ready`
+//!   given what it has room for, before any wedge is decided; an exit or a broken input
+//!   that has already come then makes it a crash, not a kill). That wait starts at the session's `ready`
 //!   if its models were still loading (a runner sees its cancel only once they are
 //!   loaded); one that says neither within [`LOAD_CANCEL_WAIT`] is wedged too.
 //! * **Leaving**: ops wait; once the child is gone, a waiting `open_session` or `bench`
@@ -1309,9 +1310,11 @@ impl Host {
         self.check_idle();
     }
 
-    /// Before a wedge decision in Up: hand the child's input what it has room for, and
-    /// take in the frames already read from it (at most a read-ahead's worth: what had
-    /// come when the timer fired). False: the child is no longer Up.
+    /// Before a wedge decision in Up: hand the child's input what it has room for, take
+    /// in the frames already read from it (at most a read-ahead's worth: what had come
+    /// when the timer fired), then an exit or a broken input that has already come (an
+    /// end that came with the deadline is the child's own, not the host's kill). False:
+    /// the child is no longer Up.
     async fn catch_up(&mut self) -> bool {
         for _ in 0..READ_AHEAD {
             let Phase::Up { child, .. } = &mut self.phase else {
@@ -1325,6 +1328,26 @@ impl Host {
                 Err(mpsc::error::TryRecvError::Disconnected) => Wake::OutputEnded,
             };
             Box::pin(self.on_wake(wake)).await;
+        }
+        if let Phase::Up { child, .. } = &mut self.phase {
+            use oneshot::error::TryRecvError;
+            let exited = match child.exited {
+                Some(_) => None,
+                None => match child.exit.try_recv() {
+                    Ok(exit) => Some(Wake::Exited(exit)),
+                    // As `exit_opt` reads a sender gone without a word.
+                    Err(TryRecvError::Closed) => Some(Wake::Exited(ExitInfo::default())),
+                    Err(TryRecvError::Empty) => None,
+                },
+            };
+            let ended = exited.or_else(|| match child.write_failed.as_mut()?.try_recv() {
+                Ok(e) => Some(Wake::WriteFailed(Some(e))),
+                Err(TryRecvError::Closed) => Some(Wake::WriteFailed(None)),
+                Err(TryRecvError::Empty) => None,
+            });
+            if let Some(wake) = ended {
+                Box::pin(self.on_wake(wake)).await;
+            }
         }
         if let Phase::Up { child, .. } = &mut self.phase {
             child.flush();
@@ -1889,14 +1912,13 @@ mod tests {
         }
     }
 
-    /// The test's ends of a child over in-memory pipes.
+    /// The test's ends of a child over in-memory pipes (its process ends when killed,
+    /// with signal 9).
     struct Pipes {
         /// Its input, as the child reads it.
         input: DuplexStream,
         /// Its output, as the child writes it.
         _output: DuplexStream,
-        /// Its process ends when this says how.
-        _exit: oneshot::Sender<ExitInfo>,
     }
 
     async fn child_over_pipes() -> (Child, Pipes) {
@@ -1908,7 +1930,9 @@ mod tests {
             stdout: Box::new(host_out),
             pid: Some(7),
             exit: Box::pin(async move { exit_rx.await.unwrap_or_default() }),
-            kill: Box::new(|| {}),
+            kill: Box::new(move || {
+                let _ = exit.send(ExitInfo::signal(9));
+            }),
             last_words: Box::new(|| None),
         };
         let spawn: Arc<dyn Spawn> = Arc::new(Once(parking_lot::Mutex::new(Some(spawned))));
@@ -1916,9 +1940,100 @@ mod tests {
         let pipes = Pipes {
             input,
             _output: output,
-            _exit: exit,
         };
         (child, pipes)
+    }
+
+    /// A host Up with `child`, its sessions `s1` and `s2` ready, `s1` cancelled and its
+    /// wait over now: the timer that fires next decides a wedge.
+    fn host_at_a_wedge_deadline(
+        child: Child,
+    ) -> (
+        Host,
+        mpsc::Receiver<Event>,
+        Arc<parking_lot::Mutex<Vec<WorkerEnd>>>,
+    ) {
+        let (events_tx, events) = mpsc::channel(64);
+        let (_, ops) = mpsc::channel(1);
+        let ends: Arc<parking_lot::Mutex<Vec<WorkerEnd>>> = Arc::default();
+        // Never created: the scratch cleanup after the end finds nothing to remove.
+        let mut options = HostOptions::new(PathBuf::from("no-such-results-dir"));
+        let seen = ends.clone();
+        options.on_exit = Some(Arc::new(move |e: &WorkerEnd| seen.lock().push(e.clone())));
+        let sessions: HashSet<String> = ["s1".to_string(), "s2".to_string()].into();
+        let host = Host {
+            spawn: Arc::new(Once(parking_lot::Mutex::new(None))),
+            options,
+            events: events_tx,
+            ops,
+            changed: watch::channel(0).0,
+            first: None,
+            registered: None,
+            told_pause: None,
+            said: None,
+            open_sids: sessions.clone(),
+            open_bids: HashSet::new(),
+            ready: sessions,
+            done: HashSet::new(),
+            wedged_by: [("s1".to_string(), Instant::now())].into(),
+            last_exit: None,
+            lingering: None,
+            phase: Phase::Up {
+                child,
+                idle_since: None,
+            },
+            ended: false,
+        };
+        (host, events, ends)
+    }
+
+    fn all_said(events: &mut mpsc::Receiver<Event>) -> Vec<Event> {
+        std::iter::from_fn(|| events.try_recv().ok()).collect()
+    }
+
+    fn is_fatal(e: &Event, sid: &str, says: &str) -> bool {
+        matches!(e, Event::Fatal { sid: s, error } if s == sid && error.contains(says))
+    }
+
+    /// The child's end has already come (its exit, or its input broke) when a wedge's
+    /// deadline fires with it: that end is the child's own, a crash in which every
+    /// ready session answers, never the host's kill for the cancel (which would end
+    /// `s2` blame-free). The order is set by hand: the end is in its channel before
+    /// the timer is handled.
+    #[tokio::test(start_paused = true)]
+    async fn an_end_that_came_with_a_wedge_deadline_is_a_crash() {
+        // Its exit came.
+        let (mut child, _pipes) = child_over_pipes().await;
+        let (exited, exit) = oneshot::channel();
+        exited.send(ExitInfo::signal(11)).unwrap();
+        child.exit = exit;
+        let (mut host, mut events, ends) = host_at_a_wedge_deadline(child);
+        host.on_timer().await;
+        let said = all_said(&mut events);
+        let crash = "this server's OCR worker stopped unexpectedly (signal 11)";
+        assert!(is_fatal(&said[0], "s1", crash), "{said:?}");
+        assert!(is_fatal(&said[2], "s2", crash), "{said:?}");
+        let ends = ends.lock().clone();
+        assert_eq!(ends.len(), 1, "{ends:?}");
+        assert_eq!(
+            (&ends[0].by, ends[0].status),
+            (&EndedBy::Itself, ExitInfo::signal(11))
+        );
+
+        // Its input broke.
+        let (mut child, _pipes) = child_over_pipes().await;
+        let (failed, write_failed) = oneshot::channel();
+        failed.send("the pipe broke".to_string()).unwrap();
+        child.write_failed = Some(write_failed);
+        let (mut host, mut events, ends) = host_at_a_wedge_deadline(child);
+        host.on_timer().await;
+        let said = all_said(&mut events);
+        let crash = "its input could not be written (the pipe broke)";
+        assert!(is_fatal(&said[0], "s1", crash), "{said:?}");
+        assert!(is_fatal(&said[2], "s2", crash), "{said:?}");
+        let ends = ends.lock().clone();
+        assert_eq!(ends.len(), 1, "{ends:?}");
+        assert_eq!(ends[0].by, EndedBy::Itself);
     }
 
     /// A child that fell behind (its writer's queue full and almost the cap waiting
