@@ -90,11 +90,12 @@ pub async fn series_put(deps: &LibraryDeps, req: Request, ctx: RequestCtx) -> Re
     // the root, or a `series.json` listed in two spellings), however the path spells it.
     if let Some(rel) = bunko_library::paths::library_relative(&path) {
         let library = deps.runtime.library_path().to_path_buf();
-        let frozen =
-            tokio::task::spawn_blocking(move || bunko_library::fsutil::frozen(&library, &rel))
-                .await
-                .ok()
-                .flatten();
+        let frozen = tokio::task::spawn_blocking(move || {
+            bunko_core::mem::released(move || bunko_library::fsutil::frozen(&library, &rel))
+        })
+        .await
+        .ok()
+        .flatten();
         if let Some(frozen) = frozen {
             return text(409, &frozen.describe());
         }
@@ -129,17 +130,19 @@ pub async fn series_put(deps: &LibraryDeps, req: Request, ctx: RequestCtx) -> Re
     let audit_path = path.clone();
     let audit_user = username.clone();
     let audited = tokio::task::spawn_blocking(move || {
-        db.log_audit_event(
-            &NewAuditEvent::new(if accepted {
-                "metadata_update"
-            } else {
-                "metadata_rejected"
-            })
-            .actor(Some(&audit_user))
-            .target_type("library")
-            .target_path(&audit_path)
-            .details(AuditDetails::new().with("accepted", accepted)),
-        )
+        bunko_core::mem::released(move || {
+            db.log_audit_event(
+                &NewAuditEvent::new(if accepted {
+                    "metadata_update"
+                } else {
+                    "metadata_rejected"
+                })
+                .actor(Some(&audit_user))
+                .target_type("library")
+                .target_path(&audit_path)
+                .details(AuditDetails::new().with("accepted", accepted)),
+            )
+        })
     })
     .await;
     match audited {

@@ -158,7 +158,7 @@ pub(crate) async fn query<T: Send + 'static>(
     what: &str,
     f: impl FnOnce() -> bunko_db::Result<T> + Send + 'static,
 ) -> Result<T, Response> {
-    match tokio::task::spawn_blocking(f).await {
+    match tokio::task::spawn_blocking(move || bunko_core::mem::released(f)).await {
         Ok(Ok(v)) => Ok(v),
         Ok(Err(e)) => Err(internal(what, e)),
         Err(e) => Err(internal("worker failed", e)),

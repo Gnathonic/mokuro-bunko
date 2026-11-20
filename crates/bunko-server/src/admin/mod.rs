@@ -185,7 +185,7 @@ pub(crate) fn internal(what: &str, e: impl std::fmt::Display) -> Response {
 pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, Response> {
-    tokio::task::spawn_blocking(f)
+    tokio::task::spawn_blocking(move || bunko_core::mem::released(f))
         .await
         .map_err(|e| internal("worker failed", e))
 }

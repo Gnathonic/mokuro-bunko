@@ -156,10 +156,12 @@ async fn viewer(ocr: &OcrControl, headers: &HeaderMap, client_ip: &str) -> Viewe
     if let Some(token) = auth.strip_prefix("Bearer ") {
         let token = token.trim().to_string();
         let backend = core.backend.clone();
-        let user = tokio::task::spawn_blocking(move || backend.resolve_token(&token))
-            .await
-            .ok()
-            .flatten();
+        let user = tokio::task::spawn_blocking(move || {
+            bunko_core::mem::released(move || backend.resolve_token(&token))
+        })
+        .await
+        .ok()
+        .flatten();
         return match user {
             Some(u) => Viewer {
                 role: Some(u.role.as_str().to_string()),
@@ -221,10 +223,12 @@ async fn viewer(ocr: &OcrControl, headers: &HeaderMap, client_ip: &str) -> Viewe
         };
     }
     let backend = core.backend.clone();
-    let user = tokio::task::spawn_blocking(move || backend.check_password(&creds.0, &creds.1))
-        .await
-        .ok()
-        .flatten();
+    let user = tokio::task::spawn_blocking(move || {
+        bunko_core::mem::released(move || backend.check_password(&creds.0, &creds.1))
+    })
+    .await
+    .ok()
+    .flatten();
     match user {
         Some(u) => {
             core.dav_limiter.record_success(&key);

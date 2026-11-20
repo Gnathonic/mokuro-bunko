@@ -9,6 +9,7 @@ pub mod engines;
 pub mod fold_groups;
 pub mod generations;
 pub mod ignorable_table;
+pub mod mem;
 pub mod names;
 pub mod reader_tree;
 pub mod roles;
