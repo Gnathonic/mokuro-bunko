@@ -345,11 +345,11 @@ async fn a_pause_while_down_is_said_and_the_next_worker_is_told() {
         event(&mut link).await,
         Event::Availability(Availability::default())
     );
-    // Paused again: the next child is told before any op.
-    pause.send_replace(Some(state.clone()));
-    event(&mut link).await;
+    // Paused while the next child starts: it is told before any op.
     link.ops.send(open("s1")).await.unwrap();
     let mut child = next_child(&mut children).await;
+    pause.send_replace(Some(state.clone()));
+    no_event(&mut link, Duration::from_secs(1)).await;
     child.hello().await;
     child.expect(ToWorker::Pause(Some(state.clone()))).await;
     child.expect(ToWorker::Op(open("s1"))).await;
@@ -357,6 +357,54 @@ async fn a_pause_while_down_is_said_and_the_next_worker_is_told() {
     pause.send_replace(None);
     child.expect(ToWorker::Pause(None)).await;
     no_event(&mut link, Duration::from_secs(1)).await;
+}
+
+/// While paused and with no child, work the child's hub would refuse is refused here
+/// as the hub would, without starting a child (a GPU runtime's load) just to refuse it;
+/// and a change of the pause while a child leaves is said at once, not once it is gone.
+#[tokio::test(start_paused = true)]
+async fn while_paused_no_worker_starts_just_to_refuse_and_a_leaving_one_does_not_delay_the_pause() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (pause, watched) = watch::channel::<Option<PauseState>>(None);
+    let (mut options, _) = options(dir.path());
+    options.pause = Some(watched);
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    // Leaving (told to, and slow to go): the pause is said now.
+    child.expect(ToWorker::Leave { wait_ms: 10_000 }).await;
+    let state = paused(PauseMode::AfterVolume);
+    pause.send_replace(Some(state.clone()));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), link.events.recv())
+            .await
+            .expect("said while the worker leaves"),
+        Some(Event::Availability(state.availability()))
+    );
+    child.exit(0);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    // Down and paused: refused here, as the hub refuses them, and no worker starts.
+    link.ops.send(open("s1")).await.unwrap();
+    assert_eq!(event(&mut link).await, exit("s1", None));
+    link.ops.send(bench("b1")).await.unwrap();
+    assert!(is_fatal(
+        &event(&mut link).await,
+        "b1",
+        "paused by its owner"
+    ));
+    assert_eq!(event(&mut link).await, exit("b1", None));
+    no_event(&mut link, Duration::from_secs(10)).await;
+    assert_eq!(spawner.spawned(), 1);
+    // Resumed: work starts a worker again.
+    pause.send_replace(None);
+    assert_eq!(
+        event(&mut link).await,
+        Event::Availability(Availability::default())
+    );
+    link.ops.send(open("s2")).await.unwrap();
+    let mut child = next_child(&mut children).await;
+    child.hello().await;
+    child.expect(ToWorker::Pause(None)).await;
+    child.expect(ToWorker::Op(open("s2"))).await;
 }
 
 #[tokio::test(start_paused = true)]

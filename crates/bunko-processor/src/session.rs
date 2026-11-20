@@ -82,7 +82,7 @@ pub fn availability_for(
 }
 
 /// What a pause says in a `fatal` to a benchmark it refuses.
-const PAUSED: &str = "this processor is paused by its owner";
+pub(crate) const PAUSED: &str = "this processor is paused by its owner";
 
 /// What a hub obeys and reports into: the owner's pause (GUI.md §3) and the activity
 /// the local status is built from. Taken from a control API ([`HubControl::from_control`])

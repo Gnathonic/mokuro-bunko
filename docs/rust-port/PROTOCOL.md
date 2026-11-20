@@ -176,8 +176,10 @@ and it is always there while OCR on this machine is on:
   on this machine is on.
 - **Wake.** With no worker running, an `open_session` or `bench` starts one (at least
   2 s after the last one ended) and waits for its `hello` with the op; other ops name
-  nothing open and are dropped. A change of the pause is announced (`availability`) by
-  the server's side meanwhile, as the worker's hub would. Up to 256 ops wait for a
+  nothing open and are dropped. While paused, an `open_session` or `bench` is refused
+  there as the worker's hub would refuse it (`exit`, after a benchmark's `fatal`), and no
+  worker starts for it. A change of the pause is announced (`availability`) by the
+  server's side meanwhile, and while a worker leaves, as the worker's hub would. Up to 256 ops wait for a
   worker that is starting or leaving.
 - - **Start failure.** A worker that cannot be spawned, says `failed`, ends, is refused,
   says an `event` before its `hello`, or says no `hello` within 120 s did not start: every

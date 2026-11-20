@@ -13,9 +13,11 @@
 //!   [`RESPAWN_GAP`] after the last one ended, and never while a killed one has not
 //!   exited: such a one that is still there [`EXIT_WAIT`] after its kill fails the
 //!   starts that wait for it) and waits for it with the op; any other op
-//!   names nothing open and is dropped. A change of the pause is said here
-//!   (`availability`), as the child's hub would, so the scheduler's view of it stays
-//!   current while no child runs.
+//!   names nothing open and is dropped. While paused, an `open_session` or `bench` is
+//!   refused here as the child's hub would refuse it (`exit`; a benchmark's `fatal`
+//!   first), and no child starts. A change of the pause is said here (`availability`),
+//!   as the child's hub would, so the scheduler's view of it stays current while no
+//!   child runs; so it is while one leaves.
 //! * **Starting**: ops wait (at most [`BUFFER_MAX`]). On `hello` the child is told the
 //!   pause, then the ops that waited. A child that says `failed`, ends, or says nothing
 //!   within [`HELLO_WAIT`] is a start failure: each waiting `open_session` and `bench`
@@ -817,6 +819,12 @@ impl Host {
                     tracing::debug!("this server's OCR worker is not running; dropped {op:?}");
                     return;
                 }
+                // Paused: refused here as the child's hub would refuse it, rather than
+                // start a child (a GPU runtime's load) only for that.
+                if self.pause_now().is_some() {
+                    self.refuse_paused(op).await;
+                    return;
+                }
                 let now = Instant::now();
                 let spawn_at = self
                     .last_exit
@@ -962,6 +970,34 @@ impl Host {
         }
     }
 
+    /// An `open_session` or `bench` while paused with no child: what the hub says.
+    async fn refuse_paused(&mut self, op: Op) {
+        match op {
+            Op::OpenSession { sid, .. } => {
+                tracing::info!("session {sid}: paused, not opening it");
+                self.say(Event::Exit {
+                    sid,
+                    returncode: None,
+                })
+                .await;
+            }
+            Op::Bench(b) => {
+                tracing::info!("benchmark {}: paused, not running it", b.bid);
+                self.say(Event::Fatal {
+                    sid: b.bid.clone(),
+                    error: crate::session::PAUSED.to_string(),
+                })
+                .await;
+                self.say(Event::Exit {
+                    sid: b.bid,
+                    returncode: None,
+                })
+                .await;
+            }
+            _ => {}
+        }
+    }
+
     // --- the pause -----------------------------------------------------------------------
 
     async fn on_pause(&mut self) {
@@ -976,10 +1012,11 @@ impl Host {
                 tracing::error!("{why}: killing this server's OCR worker");
                 self.on_child_end(Some(why), Ending::Killed(None)).await;
             }
-        } else if matches!(self.phase, Phase::Down) {
+        } else if matches!(self.phase, Phase::Down | Phase::Leaving { .. }) {
+            // A leaving child is told nothing more: the change is said here at once.
             self.announce().await;
         }
-        // Starting or Leaving: told at the hello, or said at the next Down.
+        // Starting: told at the hello.
     }
 
     /// Say the pause in force, unless it was the last thing said of it (as the hub's
