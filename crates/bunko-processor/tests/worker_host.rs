@@ -1632,6 +1632,9 @@ async fn the_activity_matches_the_in_process_hubs() {
     assert_eq!(view(&hosted).len(), 1);
     assert_eq!(in_process.sessions(), hosted.sessions());
     hold.store(false, Ordering::SeqCst);
+    // A close abandons what the session has not started yet: v2 is under way first.
+    until_named(&mut local.events, "volume_started:v2", 10).await;
+    until_named(&mut link.events, "volume_started:v2", 10).await;
     for op in [Op::CloseSession { sid: "s1".into() }] {
         local.ops.send(op.clone()).await.unwrap();
         link.ops.send(op).await.unwrap();

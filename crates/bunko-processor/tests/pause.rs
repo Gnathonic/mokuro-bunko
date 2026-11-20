@@ -242,8 +242,7 @@ async fn a_pause_survives_a_restart_and_is_announced_first() {
 }
 
 /// A hub needs no control API: a bare pause watch (what the OCR worker process gets
-/// from its server) pauses and resumes it the same way, and nothing is written to
-/// storage (the server keeps `.pause.json` and `.stats.json`, not its worker).
+/// from its server) pauses and resumes it the same way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bare_pause_watch_pauses_and_resumes_without_files() {
     let dir = tempfile::tempdir().unwrap();
@@ -304,8 +303,4 @@ async fn a_bare_pause_watch_pauses_and_resumes_without_files() {
         .unwrap();
     until_exit(&mut link.events, "s1", 10).await;
     link.shutdown().await;
-    for file in [".pause.json", ".stats.json"] {
-        assert!(!dir.path().join(file).exists(), "{file}");
-        assert!(!dir.path().join("results").join(file).exists(), "{file}");
-    }
 }

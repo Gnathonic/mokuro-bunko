@@ -567,9 +567,10 @@ async fn overlapping_volumes_finish_in_arrival_order_and_partition_time() {
     send(&link, open("s1")).await;
     send(&link, volume_op("s1", "v1", &long)).await;
     send(&link, volume_op("s1", "v2", &short)).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // A close abandons what the session has not started yet: both are under way first.
+    let mut events = until_named(&mut link.events, "volume_started:v2", 10).await;
     send(&link, Op::CloseSession { sid: "s1".into() }).await;
-    let events = until_exit(&mut link.events, "s1", 10).await;
+    events.extend(until_exit(&mut link.events, "s1", 10).await);
     let elapsed = began.elapsed().as_secs_f64();
     let done: Vec<(String, f64)> = events
         .iter()
