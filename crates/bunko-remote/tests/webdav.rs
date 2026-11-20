@@ -138,7 +138,7 @@ async fn handle(State(app): State<App>, req: Request<Body>) -> Response<Body> {
     }
     if PathCase::may_rewrite(&parts) {
         let dav = app.dav.clone();
-        parts = tokio::task::spawn_blocking(move || {
+        parts = bunko_core::mem::spawn_blocking(move || {
             dav.path_case().rewrite_request(&mut parts);
             parts
         })

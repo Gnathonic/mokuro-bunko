@@ -1292,7 +1292,7 @@ impl Connector {
             match hook {
                 Some(f) => {
                     let o = old.clone();
-                    tokio::task::spawn_blocking(move || f(&o))
+                    bunko_core::mem::spawn_blocking(move || f(&o))
                         .await
                         .map_err(|e| e.to_string())??;
                 }
@@ -1312,7 +1312,7 @@ impl Connector {
         }
         let apply = self.0.apply.clone();
         let choice = held.choice.clone();
-        tokio::task::spawn_blocking(move || apply(&choice))
+        bunko_core::mem::spawn_blocking(move || apply(&choice))
             .await
             .map_err(|e| e.to_string())??;
         tracing::info!(
@@ -1353,7 +1353,7 @@ impl Connector {
         };
         if let Auth::Folder { path, asker } = &auth {
             let (p, a) = (path.clone(), *asker);
-            let pre = tokio::task::spawn_blocking(move || super::folder::precheck(&p, a))
+            let pre = bunko_core::mem::spawn_blocking(move || super::folder::precheck(&p, a))
                 .await
                 .map_err(|e| e.to_string())?;
             if let Some(why) = pre {
@@ -1933,7 +1933,7 @@ impl Connector {
         let asker = origin.asker();
         let roots = lib.folder_roots.clone();
         // Off the async workers: resolving a path waits on its disk (a share gone away).
-        let path = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+        let path = bunko_core::mem::spawn_blocking(move || -> Result<PathBuf, String> {
             let path = super::folder::check_path(Path::new(typed.trim()), &base, &roots, asker)?;
             match super::folder::precheck(&path, asker) {
                 Some(why) => Err(why),

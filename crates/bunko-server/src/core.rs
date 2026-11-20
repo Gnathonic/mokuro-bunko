@@ -182,15 +182,13 @@ where
             Some(ctx) => ctx,
             None => {
                 let p = parts.clone();
-                tokio::task::spawn_blocking(move || {
-                    bunko_core::mem::released(move || RequestCtx::resolve(&core, &p))
-                })
-                .await
-                .unwrap_or_else(|_| RequestCtx {
-                    peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                    client_ip: String::new(),
-                    identity: Identity::default(),
-                })
+                bunko_core::mem::spawn_blocking(move || RequestCtx::resolve(&core, &p))
+                    .await
+                    .unwrap_or_else(|_| RequestCtx {
+                        peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        client_ip: String::new(),
+                        identity: Identity::default(),
+                    })
             }
         };
         // The request accounting's slot (outside every authenticating layer): the

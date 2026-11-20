@@ -11,7 +11,7 @@ use std::time::Duration;
 fn blocking<T>(f: impl FnOnce() -> T) -> T {
     match tokio::runtime::Handle::try_current() {
         Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(f)
+            bunko_core::mem::block_in_place(f)
         }
         _ => f(),
     }

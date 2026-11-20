@@ -34,4 +34,7 @@ disallowed-methods = [
   { path = "tokio::fs::File::open", reason = "use bunko_store::afs::File" },
   { path = "tokio::fs::File::create", reason = "use bunko_store::afs::OpenOptions" },
   { path = "tokio::fs::OpenOptions::open", reason = "use bunko_store::afs::OpenOptions" },
+  { path = "tokio::task::spawn_blocking", reason = "use bunko_core::mem::spawn_blocking: it ends with the release of the thread's heap (ARCHITECTURE.md §4)" },
+  { path = "tokio::task::block_in_place", reason = "use bunko_core::mem::block_in_place (ARCHITECTURE.md §4)" },
+  { path = "tokio::runtime::Handle::spawn_blocking", reason = "use bunko_core::mem::spawn_blocking (ARCHITECTURE.md §4)" },
 ]

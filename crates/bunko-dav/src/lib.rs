@@ -11,8 +11,8 @@
 //! audit, OCR queue) go out through [`DavHooks`], after each write commits.
 //!
 //! Unlike the other library crates this one is async (tokio): it streams request and
-//! response bodies. Filesystem work runs in `spawn_blocking`, inside
-//! [`bunko_core::mem::released`] (the thread gives its unused heap back afterwards).
+//! response bodies. Filesystem work runs on the blocking pool through
+//! [`bunko_core::mem::spawn_blocking`] (the thread gives its unused heap back afterwards).
 
 mod analytics;
 mod cache;

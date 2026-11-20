@@ -129,7 +129,7 @@ async fn the_admin_retry_endpoint_answers_with_what_it_cleared() {
     let path = ["ocr", "failures", "retry"];
     let ocr = e.ocr.clone();
     let cfg2 = cfg.clone();
-    let r = tokio::task::spawn_blocking(move || {
+    let r = bunko_core::mem::spawn_blocking(move || {
         ocr.other(
             &cfg2,
             &http::Method::POST,
@@ -144,7 +144,7 @@ async fn the_admin_retry_endpoint_answers_with_what_it_cleared() {
     assert_eq!(status, 200);
     assert_eq!(body, serde_json::json!({"success": true, "cleared": 0}));
     let ocr = e.ocr.clone();
-    let r = tokio::task::spawn_blocking(move || {
+    let r = bunko_core::mem::spawn_blocking(move || {
         ocr.other(&cfg, &http::Method::GET, &path, "", &serde_json::json!({}))
     })
     .await
@@ -1620,7 +1620,7 @@ impl InstallEnv {
         use bunko_server::admin::OcrAdmin;
         let ocr = self.ocr.clone();
         let config = self.core.config.read().clone();
-        tokio::task::spawn_blocking(move || ocr.generations_payload(&config))
+        bunko_core::mem::spawn_blocking(move || ocr.generations_payload(&config))
             .await
             .unwrap()
     }
@@ -1885,7 +1885,7 @@ async fn put_follow_up_names_the_manifest_and_when_to_look_again() {
     let _ops = fake_processor(&e.ocr, "tower").await;
     let ocr = e.ocr.clone();
     let c2 = cbz.clone();
-    let follow = tokio::task::spawn_blocking(move || {
+    let follow = bunko_core::mem::spawn_blocking(move || {
         DavHooks::archive_arrived(&ocr, &c2);
         DavHooks::put_follow_up(&ocr, &c2, "My Series", "Vol 2")
     })
@@ -1909,14 +1909,14 @@ async fn put_follow_up_names_the_manifest_and_when_to_look_again() {
     ocr_common::write_cbz(&lib.join("My Series/Vol 3.cbz"), 3);
     let ocr = e.ocr.clone();
     let c3 = lib.join("My Series/Vol 3.cbz");
-    let none = tokio::task::spawn_blocking(move || {
+    let none = bunko_core::mem::spawn_blocking(move || {
         DavHooks::archive_arrived(&ocr, &c3);
         DavHooks::put_follow_up(&ocr, &c3, "My Series", "Vol 3")
     })
     .await
     .unwrap();
     assert!(none.is_none());
-    let health = tokio::task::spawn_blocking({
+    let health = bunko_core::mem::spawn_blocking({
         let o = e.ocr.clone();
         move || o.health()
     })
@@ -2085,7 +2085,7 @@ async fn the_admin_panel_reads_the_scheduler() {
     let _ops = fake_processor(&e.ocr, "tower").await;
     let ocr = e.ocr.clone();
     let config = e.core.config.read().clone();
-    let (procs, payload, stats, census, outcome) = tokio::task::spawn_blocking(move || {
+    let (procs, payload, stats, census, outcome) = bunko_core::mem::spawn_blocking(move || {
         let procs = ocr.processors(&config);
         let stats = ocr.generation_stats(&config);
         let payload = ocr.generations_payload(&config);
@@ -2153,7 +2153,7 @@ async fn generations_stats_count_series_volumes_and_a_retired_primarys_files() {
     std::fs::write(lib.join("S/V2.hayai.mokuro"), b"{}").unwrap();
     let ocr = e.ocr.clone();
     let config = e.core.config.read().clone();
-    let (stats, payload) = tokio::task::spawn_blocking(move || {
+    let (stats, payload) = bunko_core::mem::spawn_blocking(move || {
         let stats = ocr.generation_stats(&config);
         let payload = ocr.generations_payload(&config);
         (stats, payload)
@@ -2292,7 +2292,7 @@ async fn a_benchmark_during_the_install_says_the_ocr_is_still_being_set_up() {
         .to_string();
     let bench = |e: &InstallEnv| {
         let (ocr, config, key) = (e.ocr.clone(), e.core.config.read().clone(), key.clone());
-        tokio::task::spawn_blocking(move || {
+        bunko_core::mem::spawn_blocking(move || {
             ocr.bench(
                 &config,
                 &key,
@@ -2457,7 +2457,7 @@ async fn the_ocr_runtime_says_whether_the_backend_is_installed_and_which() {
     let e = install_env(installing(), true);
     let runtime = |e: &InstallEnv| {
         let (ocr, config) = (e.ocr.clone(), e.core.config.read().clone());
-        tokio::task::spawn_blocking(move || ocr.runtime_status(&config))
+        bunko_core::mem::spawn_blocking(move || ocr.runtime_status(&config))
     };
     let r = runtime(&e).await.unwrap();
     assert_eq!(r["installed"], false, "{r}");
@@ -2748,7 +2748,7 @@ impl LocalRun {
         self.core.config.write().ocr.local_processing = on;
         let config = self.core.config.read().clone();
         let ocr = self.ocr.clone();
-        tokio::task::spawn_blocking(move || ocr.apply_config(&config))
+        bunko_core::mem::spawn_blocking(move || ocr.apply_config(&config))
             .await
             .unwrap()
     }
@@ -2972,9 +2972,11 @@ async fn turning_off_to_remove_the_backend_waits_until_this_servers_ocr_stopped(
     assert_eq!(run.ended(), 0, "still winding down");
 
     let ocr = run.ocr.clone();
-    tokio::task::spawn_blocking(move || ocr.wait_local_stopped("its OCR backend is being removed"))
-        .await
-        .unwrap();
+    bunko_core::mem::spawn_blocking(move || {
+        ocr.wait_local_stopped("its OCR backend is being removed")
+    })
+    .await
+    .unwrap();
 
     assert_eq!(run.ended(), 1, "returned before this server's OCR ended");
     assert!(run.scratch().is_empty(), "{:?}", run.scratch());
@@ -3025,7 +3027,7 @@ async fn apply_local(core: &Core, ocr: &OcrControl, on: bool) -> Value {
     core.config.write().ocr.local_processing = on;
     let config = core.config.read().clone();
     let ocr = ocr.clone();
-    tokio::task::spawn_blocking(move || ocr.apply_config(&config))
+    bunko_core::mem::spawn_blocking(move || ocr.apply_config(&config))
         .await
         .unwrap()
 }

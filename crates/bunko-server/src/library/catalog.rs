@@ -73,9 +73,7 @@ pub async fn catalog_middleware(
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-    tokio::task::spawn_blocking(move || bunko_core::mem::released(f))
-        .await
-        .ok()
+    bunko_core::mem::spawn_blocking(f).await.ok()
 }
 
 fn internal_error() -> Response {

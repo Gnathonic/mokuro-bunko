@@ -484,10 +484,7 @@ async fn serve_series(
     }
     let lookup = {
         let (core, requested) = (core.clone(), requested.to_string());
-        tokio::task::spawn_blocking(move || {
-            bunko_core::mem::released(move || series_folder(&core, &requested))
-        })
-        .await
+        bunko_core::mem::spawn_blocking(move || series_folder(&core, &requested)).await
     };
     let Ok(Some(folder)) = lookup else {
         return not_found();

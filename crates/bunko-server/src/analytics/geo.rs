@@ -664,7 +664,7 @@ async fn load_stored(shared: &Arc<Shared>, a: &Analytics) {
     }
     let path = db_path(a.core());
     let adb = a.db().clone();
-    let loaded = tokio::task::spawn_blocking(move || -> Result<Option<Opened>, String> {
+    let loaded = bunko_core::mem::spawn_blocking(move || -> Result<Option<Opened>, String> {
         if !bunko_store::fs::is_file(&path) {
             return Ok(None);
         }
@@ -818,7 +818,7 @@ async fn download(
     };
     let path = db_path(a.core());
     let adb = a.db().clone();
-    let (reader, info) = tokio::task::spawn_blocking(move || -> Result<Opened, String> {
+    let (reader, info) = bunko_core::mem::spawn_blocking(move || -> Result<Opened, String> {
         let raw = decompress(body)?;
         // Verified before anything is written: a bad download keeps the old file.
         let check = Reader::from_source(&raw[..])

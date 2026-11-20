@@ -1309,7 +1309,7 @@ mod full {
             let m = Arc::new(m);
             let asked = m.clone();
             let answer =
-                tokio::task::spawn_blocking(move || asked.ocr_changed(&config, true, false))
+                bunko_core::mem::spawn_blocking(move || asked.ocr_changed(&config, true, false))
                     .await
                     .unwrap();
             assert_eq!(

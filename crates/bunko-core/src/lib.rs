@@ -1,7 +1,9 @@
 //! Shared foundations of mokuro-bunko: configuration, the storage layout, user
 //! roles and the OCR engine/generation registry.
 //!
-//! Nothing here touches the network or a database; every other crate builds on it.
+//! Nothing here touches the network or a database; every other crate builds on it. The
+//! optional `tokio` feature adds [`mem::spawn_blocking`], the way the server's crates hand
+//! work to tokio's blocking pool.
 
 pub mod casefold_table;
 pub mod config;

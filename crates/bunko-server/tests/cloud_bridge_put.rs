@@ -204,7 +204,7 @@ impl Server {
             .0;
         let storage = services.storage.clone().expect("a cloud library");
         let steady =
-            tokio::task::spawn_blocking(move || storage.wait_steady(Duration::from_secs(20)))
+            bunko_core::mem::spawn_blocking(move || storage.wait_steady(Duration::from_secs(20)))
                 .await
                 .unwrap();
         assert!(steady, "the first sync finishes");
@@ -318,9 +318,10 @@ impl Server {
 
     async fn idle(&self) {
         let s = self.store();
-        let idle = tokio::task::spawn_blocking(move || s.wait_outbox_idle(Duration::from_secs(30)))
-            .await
-            .unwrap();
+        let idle =
+            bunko_core::mem::spawn_blocking(move || s.wait_outbox_idle(Duration::from_secs(30)))
+                .await
+                .unwrap();
         assert!(idle, "the outbox drains: {:?}", self.store().outbox());
     }
 

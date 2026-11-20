@@ -462,7 +462,7 @@ async fn background_passes(env: &Env) {
     // The upgrade: its census, its paced swaps, a direct swap, the kept-layer sweep.
     let up2 = up.clone();
     let lib2 = library.clone();
-    tokio::task::spawn_blocking(move || {
+    bunko_core::mem::spawn_blocking(move || {
         for rel in ["S/V.cbz", "T/Vol.cbz", "Kingdom/a.cbz"] {
             let _ = up2.judge(&lib2.join(rel), rel);
         }

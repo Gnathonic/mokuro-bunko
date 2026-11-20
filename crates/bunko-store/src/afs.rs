@@ -17,7 +17,7 @@ fn local(p: &Path) -> bool {
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
-    tokio::task::spawn_blocking(move || crate::interactive(f))
+    bunko_core::mem::spawn_blocking(move || crate::interactive(f))
         .await
         .map_err(io::Error::other)?
 }
@@ -46,9 +46,11 @@ pub async fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<
     if local(from) && local(to) {
         // A case-only rename takes two steps (`fs::local_rename`); a plain one is a
         // single `rename(2)` there too.
-        return tokio::task::spawn_blocking(move || crate::fs::local_rename(&from_buf, &to_buf))
-            .await
-            .map_err(io::Error::other)?;
+        return bunko_core::mem::spawn_blocking(move || {
+            crate::fs::local_rename(&from_buf, &to_buf)
+        })
+        .await
+        .map_err(io::Error::other)?;
     }
     blocking(move || crate::fs::rename(&from_buf, &to_buf)).await
 }

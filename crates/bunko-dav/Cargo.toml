@@ -7,7 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-bunko-core.workspace = true
+bunko-core = { workspace = true, features = ["tokio"] }
 bunko-store = { workspace = true, features = ["tokio"] }
 axum.workspace = true
 http.workspace = true

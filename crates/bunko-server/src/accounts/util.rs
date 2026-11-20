@@ -50,12 +50,10 @@ pub fn options_response(allow: &'static str) -> Response {
 pub async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, Response> {
-    tokio::task::spawn_blocking(move || bunko_core::mem::released(f))
-        .await
-        .map_err(|e| {
-            error!("account task failed: {e}");
-            internal_error()
-        })
+    bunko_core::mem::spawn_blocking(f).await.map_err(|e| {
+        error!("account task failed: {e}");
+        internal_error()
+    })
 }
 
 /// A database call's failure, logged; the caller answers 500.

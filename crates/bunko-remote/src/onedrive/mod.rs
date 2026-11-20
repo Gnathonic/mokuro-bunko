@@ -360,7 +360,7 @@ impl LocalHash {
             return Ok(v.clone());
         }
         let p = self.path.clone();
-        let v = tokio::task::spawn_blocking(move || quickxor::file_quickxor(&p))
+        let v = bunko_core::mem::spawn_blocking(move || quickxor::file_quickxor(&p))
             .await
             .map_err(|e| BErr::Fatal(format!("onedrive: hash task: {e}")))?
             .map_err(io_err)?;

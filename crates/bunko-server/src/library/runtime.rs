@@ -436,7 +436,7 @@ impl LibraryRuntime {
         let watcher = self.watcher.lock().take();
         if let Some(watcher) = watcher {
             // Dropping joins the backend thread.
-            let _ = tokio::task::spawn_blocking(move || drop(watcher)).await;
+            let _ = bunko_core::mem::spawn_blocking(move || drop(watcher)).await;
         }
         let fetcher = self.community.lock().take();
         if let Some(fetcher) = fetcher {
@@ -455,11 +455,11 @@ impl LibraryRuntime {
             }
         }
         let service = self.service.clone();
-        let _ = tokio::task::spawn_blocking(move || service.stop()).await;
+        let _ = bunko_core::mem::spawn_blocking(move || service.stop()).await;
         self.worker.stop();
         let thread = self.worker.thread.lock().take();
         if let Some(thread) = thread {
-            let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+            let _ = bunko_core::mem::spawn_blocking(move || thread.join()).await;
         }
         self.hooks_live.store(false, Ordering::SeqCst);
     }
@@ -813,7 +813,7 @@ impl LibraryRuntime {
         let service = self.service.clone();
         let title = series_title.to_owned();
         let actor = actor.map(str::to_owned);
-        match tokio::task::spawn_blocking(move || {
+        match bunko_core::mem::spawn_blocking(move || {
             service.apply_series_update(&title, &body, actor.as_deref())
         })
         .await

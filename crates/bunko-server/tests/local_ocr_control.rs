@@ -70,7 +70,7 @@ async fn apply_local(core: &Core, ocr: &OcrControl, on: bool) -> Value {
     core.config.write().ocr.local_processing = on;
     let config = core.config.read().clone();
     let ocr = ocr.clone();
-    tokio::task::spawn_blocking(move || ocr.apply_config(&config))
+    bunko_core::mem::spawn_blocking(move || ocr.apply_config(&config))
         .await
         .unwrap()
 }
@@ -455,7 +455,7 @@ async fn turning_off_as_a_start_begins_still_calls_that_start_off() {
     core.config.write().ocr.local_processing = false;
     let config = core.config.read().clone();
     let ocr2 = ocr.clone();
-    tokio::task::spawn_blocking(move || ocr2.apply_config(&config))
+    bunko_core::mem::spawn_blocking(move || ocr2.apply_config(&config))
         .await
         .unwrap();
     let stop = CancellationToken::new();
@@ -709,7 +709,7 @@ async fn the_local_processor_runs_with_the_settings_the_scheduler_applied() {
     core.config.write().ocr.concurrency = 3;
     let config = core.config.read().clone();
     let ocr2 = ocr.clone();
-    tokio::task::spawn_blocking(move || ocr2.apply_config(&config))
+    bunko_core::mem::spawn_blocking(move || ocr2.apply_config(&config))
         .await
         .unwrap();
     assert_eq!(factory.seen.lock().last(), Some(&(backend, 3)));

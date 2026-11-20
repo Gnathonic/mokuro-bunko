@@ -9,6 +9,12 @@
 //! registered with [`set_thread_release`] when the work ends.
 //!
 //! Without a registered release (tests, tools, another allocator) nothing happens.
+//!
+//! The server's crates (`bunko-dav`, `bunko-server`, `bunko-store`, `bunko-remote`,
+//! `mokuro-bunko`) hand work to the blocking pool only through [`spawn_blocking`] and
+//! [`block_in_place`] (feature `tokio`): their `clippy.toml` forbids tokio's own, so no
+//! new request path can miss the release. Background work goes through it as well; there
+//! the release only shortens how long a thread keeps what it freed.
 
 use std::sync::OnceLock;
 
@@ -39,6 +45,27 @@ pub fn released<T>(f: impl FnOnce() -> T) -> T {
     }
     let _release = Release;
     f()
+}
+
+/// `tokio::task::spawn_blocking(f)`, with `f` run inside [`released`]. Must be called
+/// from within a tokio runtime, as tokio's own.
+#[cfg(feature = "tokio")]
+pub fn spawn_blocking<F, T>(f: F) -> tokio::task::JoinHandle<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(move || released(f))
+}
+
+/// `tokio::task::block_in_place(f)`, with `f` run inside [`released`] (on this worker
+/// thread, which `block_in_place` turns into a blocking one for the call).
+#[cfg(feature = "tokio")]
+pub fn block_in_place<F, T>(f: F) -> T
+where
+    F: FnOnce() -> T,
+{
+    tokio::task::block_in_place(move || released(f))
 }
 
 #[cfg(test)]

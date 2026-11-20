@@ -961,7 +961,7 @@ impl WebDavBackend {
             return;
         }
         let path = self.state_dir.join(SNAPSHOT_FILE);
-        let loaded = tokio::task::spawn_blocking(move || {
+        let loaded = bunko_core::mem::spawn_blocking(move || {
             let data = std::fs::read(&path).ok()?;
             serde_json::from_slice::<SnapFile>(&data).ok()
         })
@@ -974,7 +974,7 @@ impl WebDavBackend {
     async fn save_snap(&self, snap: &SnapFile) -> Result<(), BErr> {
         let dir = self.state_dir.clone();
         let data = serde_json::to_vec(snap).map_err(|e| BErr::Fatal(e.to_string()))?;
-        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        bunko_core::mem::spawn_blocking(move || -> std::io::Result<()> {
             std::fs::create_dir_all(&dir)?;
             let tmp = dir.join(format!("{SNAPSHOT_FILE}.tmp"));
             std::fs::write(&tmp, &data)?;

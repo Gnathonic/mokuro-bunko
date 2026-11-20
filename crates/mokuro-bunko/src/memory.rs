@@ -213,11 +213,9 @@ mod tests {
             let tasks: Vec<_> = (0..n)
                 .map(|_| {
                     let barrier = barrier.clone();
-                    tokio::task::spawn_blocking(move || {
-                        bunko_core::mem::released(|| {
-                            barrier.wait();
-                            work()
-                        })
+                    bunko_core::mem::spawn_blocking(move || {
+                        barrier.wait();
+                        work()
                     })
                 })
                 .collect();
@@ -264,7 +262,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut left = usize::MAX;
         while Instant::now() < deadline {
-            rt.block_on(async { tokio::task::spawn_blocking(|| ()).await })
+            rt.block_on(async { bunko_core::mem::spawn_blocking(|| ()).await })
                 .unwrap();
             std::thread::sleep(Duration::from_millis(125));
             left = pool_threads();

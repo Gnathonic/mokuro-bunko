@@ -52,7 +52,7 @@ impl Env {
 
     /// The `problems[]` of the admin storage status (which blocks on a cloud store).
     fn problems(&self) -> Vec<Value> {
-        tokio::task::block_in_place(|| {
+        bunko_core::mem::block_in_place(|| {
             self.services.storage_control.status_json()["problems"]
                 .as_array()
                 .cloned()
@@ -124,7 +124,7 @@ async fn services(backend: LibraryBackend, fake: Option<Arc<FakeBackend>>) -> En
     }
     if let Some(storage) = services.storage.clone() {
         let steady =
-            tokio::task::spawn_blocking(move || storage.wait_steady(Duration::from_secs(20)))
+            bunko_core::mem::spawn_blocking(move || storage.wait_steady(Duration::from_secs(20)))
                 .await
                 .unwrap();
         assert!(steady, "the first sync finishes");
@@ -204,7 +204,7 @@ async fn a_local_library_gives_each_correction_to_its_last_writer() {
 
     // A second sweep finds nothing more to give.
     let overlays = e.services.dav.overlays();
-    let again = tokio::task::spawn_blocking({
+    let again = bunko_core::mem::spawn_blocking({
         let db = e.services.db.clone();
         move || adopt_unowned_corrections(&db, &overlays, true)
     })

@@ -1002,7 +1002,7 @@ fn content_methods_inside_an_async_task_fail_clearly() {
     let got = rt.block_on(async {
         assert!(fs::metadata(&b).unwrap().is_file());
         let b = b.clone();
-        tokio::task::spawn_blocking(move || fs::read(&b))
+        bunko_core::mem::spawn_blocking(move || fs::read(&b))
             .await
             .unwrap()
     });

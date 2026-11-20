@@ -74,7 +74,7 @@ pub fn watch_problems(
         let mut again = again;
         loop {
             let run = check.clone();
-            if let Ok(problems) = tokio::task::spawn_blocking(move || run()).await {
+            if let Ok(problems) = bunko_core::mem::spawn_blocking(move || run()).await {
                 control.set_problems(problems);
             }
             tokio::select! {
@@ -134,7 +134,7 @@ pub fn watch_queue(
             });
             let st = storage.clone();
             let storage_block =
-                tokio::task::spawn_blocking(move || bunko_server::admin::storage_block(&st))
+                bunko_core::mem::spawn_blocking(move || bunko_server::admin::storage_block(&st))
                     .await
                     .ok();
             control.set_library(bunko_control::LibraryView {

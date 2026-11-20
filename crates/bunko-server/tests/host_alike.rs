@@ -209,7 +209,7 @@ async fn an_upload_landing_while_the_install_waits_is_kept() {
             upload: env.lib("S").join(upload),
             landed: AtomicBool::new(false),
         });
-        let outcome = tokio::task::block_in_place(|| env.collect("S/V.cbz", locks));
+        let outcome = bunko_core::mem::block_in_place(|| env.collect("S/V.cbz", locks));
         assert_eq!(outcome, Outcome::Superseded(SUPERSEDED.into()), "{upload}");
         assert_eq!(names(&env.lib("S")), ["V.cbz", upload], "{upload}");
         let (code, body) = env
@@ -248,7 +248,7 @@ async fn a_folder_spelled_like_a_sidecar_takes_its_name() {
         .await;
     assert_eq!(code, 201);
     let locks: PathLocks = Arc::new(bunko_library::service::NoPathLocks);
-    let outcome = tokio::task::block_in_place(|| env.collect("S/V.cbz", locks));
+    let outcome = bunko_core::mem::block_in_place(|| env.collect("S/V.cbz", locks));
     assert_eq!(outcome, Outcome::Superseded(SHADOWED.into()));
     assert_eq!(names(&env.lib("S")), ["V.cbz", "v.MOKURO"]);
     let (code, _) = env

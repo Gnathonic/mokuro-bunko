@@ -48,7 +48,7 @@ coreml = ["ocr", "bunko-engines/coreml"]
 testing = ["bunko-server/testing", "dep:bunko-processor"]
 
 [dependencies]
-bunko-core.workspace = true
+bunko-core = { workspace = true, features = ["tokio"] }
 bunko-db.workspace = true
 bunko-server.workspace = true
 bunko-update.workspace = true
