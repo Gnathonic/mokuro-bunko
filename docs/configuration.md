@@ -956,7 +956,8 @@ the channel starts an update:
    it loads that one instead and downloads no pack. Nothing installed has changed
    yet.
 3. The switch, once this server's OCR worker has exited (it does a minute after
-   its last volume; the switch waits for it up to 90 s, then goes ahead): the
+   its last volume, and none starts during the switch; still running after 90 s,
+   nothing is switched and the update is tried again later): the
    running program is copied aside (`.mokuro-bunko-previous`;
    on Windows the other program of the pair beside its own), the installed pack
    moves to `backends/.prev-<name>`, the staged pack takes its place, the

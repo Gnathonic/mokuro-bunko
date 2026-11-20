@@ -444,11 +444,15 @@ card and the queue page's detailed level show each machine's speeds; see
   starting it again.
 - **Automatic update "waiting" for a long time.** It installs only when no OCR
   volume is in flight anywhere (on this server and on remote processors) and no
-  upload is running; new OCR work is held meanwhile. Then it waits up to 90 s
-  more for this server's OCR worker to exit (it does a minute after its last
-  volume) before it switches the backend pack. The admin panel's Updates
-  card and the server log say what it waits for. Turning `update.auto` off
-  releases the hold.
+  upload is running; new OCR work and benchmarks are held meanwhile. Then it
+  waits up to 90 s more for this server's OCR worker to exit (it does a minute
+  after its last volume) before it switches the backend pack; no worker starts
+  during the switch. A worker still running after that keeps the pack: nothing
+  is switched and the update is tried again later ("this server's OCR worker was
+  still running after 90 s"). The admin panel's Updates card and the server log
+  say what it waits for. Turning `update.auto` off releases the hold. **Update
+  now** holds new OCR work the same way while it downloads and switches, and
+  lets it go again when it fails.
 - **"The update to X was rolled back: <reason>".** "its OCR backend failed to
   load on this machine": X's backend did not load after the switch, so the
   previous release and its pack came back. "after installing it, this machine

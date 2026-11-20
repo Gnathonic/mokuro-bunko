@@ -5,7 +5,8 @@
 //!   re-checked on the spot when `update.check` is on; `refresh=1` always checks (the
 //!   page's "Check now"). With checks off and no refresh, nothing is fetched.
 //! * `POST /_admin/api/update/apply` → only when the status says `can_apply`: download,
-//!   verify and install through [`UpdateSource::apply`], answer
+//!   verify and install through [`UpdateSource::apply`] (with the binary's installer,
+//!   new OCR work held meanwhile, as [`UpdateService::try_auto`] holds it), answer
 //!   `{ok, success, version, restarting}`, then call the restart hook.
 //!
 //! * `POST /_admin/api/update/settings` → `{auto, check}`: turn automatic updates
@@ -59,8 +60,9 @@ pub fn check_period() -> (Duration, Duration) {
 
 /// What the automatic update needs to know about the rest of the server.
 pub trait Quiet: Send + Sync + 'static {
-    /// Stop (`true`) or allow again (`false`) new OCR claims on every machine.
-    fn drain(&self, on: bool);
+    /// Stop (`true`) or allow again (`false`) new OCR claims and benchmarks on every
+    /// machine; in force once this returns.
+    fn drain(&self, on: bool) -> BoxFuture<'_, ()>;
     /// What a restart would break right now (OCR claims in flight, uploads), or None.
     fn busy(&self) -> BoxFuture<'_, Option<String>>;
 }
@@ -342,16 +344,22 @@ impl UpdateService {
         let from = status.current.clone();
         // With the binary's installer (the release as one unit: binary, backend pack,
         // models), the same way the automatic update does; else the plain updater.
-        let installer = self.inner.auto.lock().as_ref().map(|d| d.installer.clone());
-        let version = match (installer, status.latest.clone()) {
-            (Some(i), Some(latest)) => {
-                let v = i
-                    .install(latest)
-                    .await
-                    .map_err(|e| (500, format!("The update failed: {e}")))?;
-                if let Some(deps) = self.inner.auto.lock().as_ref() {
-                    Blocked::clear(&deps.storage);
-                }
+        let deps = self.inner.auto.lock().clone();
+        let version = match (deps, status.latest.clone()) {
+            (Some(deps), Some(latest)) => {
+                // New OCR work (benchmarks too) is held first, as the automatic update
+                // holds it: the switch waits for this server's OCR worker to be gone, and
+                // nothing may wake one meanwhile. A failure lets the work go again; an
+                // install that worked keeps it held for the restart that follows.
+                deps.quiet.drain(true).await;
+                let v = match deps.installer.install(latest).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        deps.quiet.drain(false).await;
+                        return Err((500, format!("The update failed: {e}")));
+                    }
+                };
+                Blocked::clear(&deps.storage);
                 v
             }
             _ => self
@@ -533,11 +541,11 @@ impl UpdateService {
             ),
             Vec::new(),
         );
-        deps.quiet.drain(true);
+        deps.quiet.drain(true).await;
         let mut said = String::new();
         loop {
             if stop.is_cancelled() || !self.auto_enabled() {
-                deps.quiet.drain(false);
+                deps.quiet.drain(false).await;
                 info!("Automatic update to {latest}: called off");
                 self.set_state("available", Some(latest), None, Vec::new());
                 return false;
@@ -593,7 +601,7 @@ impl UpdateService {
                 true
             }
             Err(f) => {
-                deps.quiet.drain(false);
+                deps.quiet.drain(false).await;
                 self.install_failed(latest, &f);
                 false
             }
@@ -926,8 +934,9 @@ mod tests {
     }
 
     impl Quiet for FakeQuiet {
-        fn drain(&self, on: bool) {
+        fn drain(&self, on: bool) -> BoxFuture<'_, ()> {
             self.log.push(format!("drain {on}"));
+            Box::pin(async {})
         }
         fn busy(&self) -> BoxFuture<'_, Option<String>> {
             let left = self.busy.load(Ordering::SeqCst);
@@ -1030,6 +1039,31 @@ mod tests {
             "{states:?}"
         );
         assert!(svc.is_applying(), "no second attempt while restarting");
+    }
+
+    /// "Update now" in the panel holds new OCR work (and benchmarks) before it installs,
+    /// as the automatic update does: the switch must not find an OCR worker woken under
+    /// it. A failed install lets the work go again; one that worked keeps it held for
+    /// the restart that follows.
+    #[tokio::test(start_paused = true)]
+    async fn a_manual_update_holds_new_work_and_lets_it_go_when_it_fails() {
+        let (svc, log, _d) = service(false, self_managed(), true, 0);
+        let (status, message) = svc.apply().await.unwrap_err();
+        assert_eq!(status, 500);
+        assert!(message.contains("the download failed"), "{message}");
+        assert_eq!(log.get(), ["drain true", "install 99.0.0", "drain false"]);
+        assert!(!svc.is_applying());
+
+        let (svc, log, _d) = service(false, self_managed(), false, 0);
+        assert_eq!(
+            svc.apply().await.unwrap(),
+            (bunko_core::VERSION.to_string(), "99.0.0".to_string())
+        );
+        assert_eq!(
+            log.get(),
+            ["drain true", "install 99.0.0"],
+            "held until the restart"
+        );
     }
 
     #[tokio::test(start_paused = true)]

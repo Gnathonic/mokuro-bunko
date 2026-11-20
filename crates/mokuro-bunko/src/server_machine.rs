@@ -743,9 +743,10 @@ mod full {
         if let Some(why) = remove_refused(m) {
             return Err(why);
         }
-        if !m.worker.wait_gone_blocking(wait) {
+        // None starts until the packs are gone (the guard is held to the end).
+        let Some(_no_worker) = m.worker.lock_out_when_gone_blocking(wait) else {
             return Err("This server's OCR is still stopping: try again in a moment".into());
-        }
+        };
         let config = m.config();
         let t = target(m, &config);
         let root = t.backends_dir();

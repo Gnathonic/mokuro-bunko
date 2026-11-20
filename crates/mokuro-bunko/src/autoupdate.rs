@@ -35,10 +35,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// How long an update waits for this server's OCR worker to be gone before the switch.
-/// While the update waits nothing new is claimed, so the worker leaves when idle (a
-/// minute after its last volume). Windows cannot move a pack whose libraries a process
-/// has loaded; elsewhere the worker would read files of a pack moved away.
-#[cfg(feature = "ocr")]
+/// While the update waits nothing new is claimed and no benchmark starts (the manual
+/// "Update now" holds new work as the automatic update does), so the worker leaves when
+/// idle (a minute after its last volume). Still running after that, the switch does not
+/// happen: Windows cannot move a pack whose libraries a process has loaded, and
+/// elsewhere the worker would read files of a pack moved away.
 pub const WORKER_GONE_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
 
 /// Exit code of `update prefetch` when only the owner can fix what failed.
@@ -171,16 +172,18 @@ impl Installer {
         };
         let to = staged.version.clone();
         #[cfg(feature = "ocr")]
-        if let Some(worker) = i.worker.get() {
-            worker_gone(worker, WORKER_GONE_WAIT).await;
-        }
-        let switched = tokio::task::spawn_blocking({
-            let storage = i.storage.clone();
-            move || switch(staged, prefetch.pack.as_ref(), &storage)
-        })
-        .await
-        .map_err(|e| InstallFailure::retry(format!("the switch stopped: {e}")))?;
-        switched?;
+        let worker = i.worker.get().map(|w| w.as_ref());
+        #[cfg(not(feature = "ocr"))]
+        let worker: Option<&()> = None;
+        let storage = i.storage.clone();
+        switch_once_gone(
+            worker,
+            WORKER_GONE_WAIT,
+            staged,
+            move |staged| switch(staged, prefetch.pack.as_ref(), &storage),
+            bunko_update::Staged::discard,
+        )
+        .await?;
         Ok(to)
     }
 
@@ -299,26 +302,66 @@ pub fn update_failure(e: bunko_update::UpdateError) -> InstallFailure {
     }
 }
 
-/// Wait (at most `wait`) for this server's OCR worker to be gone; true when it is. Still
-/// running after that, the switch goes ahead anyway: where the system refuses to move a
-/// pack in use, the switch fails with nothing changed and is retried.
-#[cfg(feature = "ocr")]
-async fn worker_gone(
-    worker: &crate::local_ocr::state::WorkerState,
+/// Run `switch` (on a blocking thread) once this server's OCR worker is gone, none
+/// starting until it is done (`worker`: none for a processor, which has no worker).
+/// Still running after `wait`, the worker has the pack open: nothing is switched, the
+/// staged release is discarded, and the attempt fails to be tried again later (the
+/// automatic update's backoff; "Update now" says why).
+async fn switch_once_gone<W: WorkerGone, S: Send + 'static>(
+    worker: Option<&W>,
     wait: std::time::Duration,
-) -> bool {
-    let Some(pid) = worker.running() else {
-        return true;
+    staged: S,
+    switch: impl FnOnce(S) -> Result<(), InstallFailure> + Send + 'static,
+    discard: impl FnOnce(S),
+) -> Result<(), InstallFailure> {
+    let _no_worker = match worker {
+        Some(w) => match w.lock_out(wait).await {
+            Some(locked) => Some(locked),
+            None => {
+                discard(staged);
+                tracing::warn!(
+                    "Update: this server's OCR worker still runs after {} s; nothing was switched",
+                    wait.as_secs()
+                );
+                return Err(InstallFailure::retry(format!(
+                    "this server's OCR worker was still running after {} s (it has the OCR backend open); nothing was changed",
+                    wait.as_secs()
+                )));
+            }
+        },
+        None => None,
     };
-    tracing::info!("Update: waiting for this server's OCR worker (pid {pid}) to stop");
-    if worker.wait_gone(wait).await {
-        return true;
+    tokio::task::spawn_blocking(move || switch(staged))
+        .await
+        .map_err(|e| InstallFailure::retry(format!("the switch stopped: {e}")))?
+}
+
+/// What the switch waits for ([`switch_once_gone`]): this server's OCR worker gone, and
+/// none started until the guard goes.
+trait WorkerGone: Sync {
+    type Locked: Send;
+    fn lock_out(&self, wait: std::time::Duration) -> BoxFuture<'_, Option<Self::Locked>>;
+}
+
+/// The lite build has no OCR worker.
+impl WorkerGone for () {
+    type Locked = ();
+    fn lock_out(&self, _wait: std::time::Duration) -> BoxFuture<'_, Option<()>> {
+        Box::pin(async { Some(()) })
     }
-    tracing::warn!(
-        "Update: this server's OCR worker still runs after {} s; switching anyway",
-        wait.as_secs()
-    );
-    false
+}
+
+#[cfg(feature = "ocr")]
+impl WorkerGone for crate::local_ocr::state::WorkerState {
+    type Locked = tokio::sync::OwnedRwLockWriteGuard<()>;
+    fn lock_out(&self, wait: std::time::Duration) -> BoxFuture<'_, Option<Self::Locked>> {
+        Box::pin(async move {
+            if let Some(pid) = self.running() {
+                tracing::info!("Update: waiting for this server's OCR worker (pid {pid}) to stop");
+            }
+            self.lock_out_when_gone(wait).await
+        })
+    }
 }
 
 /// Switch the binary and the pack together (see the module docs). On an error nothing
@@ -718,7 +761,8 @@ pub fn probe_child(who: &Who) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// The switch waits for the worker to leave, and not past the bound.
+    /// The switch waits for the worker to leave, and not past the bound. While it
+    /// switches no worker starts (a spawn waits for it to end).
     #[cfg(feature = "ocr")]
     #[tokio::test]
     async fn the_switch_waits_for_the_ocr_worker_to_be_gone() {
@@ -726,21 +770,87 @@ mod tests {
         use std::time::{Duration, Instant};
         let worker = Arc::new(WorkerState::new());
         let wait = Duration::from_secs(10);
-        assert!(worker_gone(&worker, wait).await, "none runs");
+        let switched = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran = |switched: &Arc<std::sync::atomic::AtomicBool>| {
+            let switched = switched.clone();
+            let worker = worker.clone();
+            move |n: u32| {
+                // A worker asked to start now waits for the switch to end.
+                let permit = worker.spawn_permit();
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let blocked = rt
+                    .block_on(tokio::time::timeout(Duration::from_millis(100), permit))
+                    .is_err();
+                assert!(blocked, "a worker could start under the switch");
+                assert_eq!(n, 7);
+                switched.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        };
+        let none = |_: u32| panic!("nothing to discard");
+        switch_once_gone(Some(worker.as_ref()), wait, 7, ran(&switched), none)
+            .await
+            .unwrap();
+        assert!(
+            switched.load(std::sync::atomic::Ordering::SeqCst),
+            "none runs"
+        );
+        // A spawn may start again once the switch is done.
+        drop(worker.spawn_permit().await);
+
         worker.spawned(41);
         let leaving = worker.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(200)).await;
             leaving.exited(41);
         });
+        let switched = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let t = Instant::now();
-        assert!(worker_gone(&worker, wait).await);
+        switch_once_gone(Some(worker.as_ref()), wait, 7, ran(&switched), none)
+            .await
+            .unwrap();
         assert!(t.elapsed() >= Duration::from_millis(200), "it waited");
         assert!(t.elapsed() < wait, "not the whole bound");
+        assert!(switched.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// A worker still running at the bound (a busy queue) is never switched under: the
+    /// attempt fails with nothing changed (the staged release discarded) and says why.
+    #[cfg(feature = "ocr")]
+    #[tokio::test]
+    async fn a_worker_still_running_at_the_bound_fails_the_switch_and_changes_nothing() {
+        use crate::local_ocr::state::WorkerState;
+        use std::time::{Duration, Instant};
+        let worker = Arc::new(WorkerState::new());
         worker.spawned(42);
+        let discarded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let d = discarded.clone();
         let t = Instant::now();
-        assert!(!worker_gone(&worker, Duration::from_millis(300)).await);
+        let e = switch_once_gone(
+            Some(worker.as_ref()),
+            Duration::from_millis(300),
+            7,
+            |_: u32| -> Result<(), InstallFailure> { panic!("switched under a running worker") },
+            move |n: u32| {
+                assert_eq!(n, 7);
+                d.store(true, std::sync::atomic::Ordering::SeqCst);
+            },
+        )
+        .await
+        .unwrap_err();
         assert!(t.elapsed() >= Duration::from_millis(300), "bounded");
+        assert!(discarded.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!e.needs_owner, "tried again later");
+        assert!(
+            e.message
+                .contains("this server's OCR worker was still running after 0 s"),
+            "{}",
+            e.message
+        );
+        assert!(e.message.contains("nothing was changed"), "{}", e.message);
     }
 
     #[test]

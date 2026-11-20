@@ -2022,6 +2022,58 @@ async fn bench_sample_is_served_with_ranges_to_its_processor_only() {
     e.ocr.stop().await;
 }
 
+/// The next benchmark op a processor is sent within `wait`.
+async fn next_bench(
+    ops: &mut tokio::sync::mpsc::UnboundedReceiver<Op>,
+    wait: Duration,
+) -> Option<bunko_proto::BenchOp> {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        match tokio::time::timeout_at(deadline, ops.recv()).await {
+            Ok(Some(Op::Bench(b))) => return Some(b),
+            Ok(Some(_)) => continue,
+            Ok(None) | Err(_) => return None,
+        }
+    }
+}
+
+/// While an update holds new OCR work (its switch must not find an OCR worker woken
+/// under it), a benchmark asked for waits in the queue and is handed to its machine
+/// only once the hold ends.
+#[tokio::test]
+async fn a_benchmark_waits_while_an_update_holds_new_work() {
+    let e = env(|_| {});
+    ocr_common::write_cbz(&e.core.layout.library().join("S/V1.cbz"), 12);
+    let mut ops = fake_processor(&e.ocr, "bench").await;
+    e.ocr.set_update_drain(true).await;
+    let req = bunko_server::ocr::BenchRequest {
+        key: "g-1".into(),
+        processor: "bench".into(),
+        pages: Some(json!(8)),
+        ..Default::default()
+    };
+    let queued = e
+        .ocr
+        .ask(move |s| s.bench_enqueue(req))
+        .await
+        .unwrap()
+        .expect("queued");
+    assert_eq!(queued["state"], "queued", "{queued}");
+    assert!(
+        next_bench(&mut ops, Duration::from_millis(1500))
+            .await
+            .is_none(),
+        "a benchmark was sent while the update held new work"
+    );
+    e.ocr.set_update_drain(false).await;
+    let bench = next_bench(&mut ops, Duration::from_secs(10))
+        .await
+        .expect("the benchmark is sent once the hold ends");
+    assert_eq!(bench.pages, 8);
+    e.stop.cancel();
+    e.ocr.stop().await;
+}
+
 #[tokio::test]
 async fn the_admin_panel_reads_the_scheduler() {
     use bunko_server::admin::OcrAdmin;

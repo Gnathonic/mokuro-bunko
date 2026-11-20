@@ -559,8 +559,11 @@
     after the next start; a pack is "in use" only while a worker runs. The machine
     overview's JSON gains `as_of` (seconds since that start, null before it) and
     `worker_running`; Remove's answer loses `deferred` and the packs lose `removing`.
-  - An automatic update waits up to 90 s for the worker to exit before it switches
-    the backend pack.
+  - An update (automatic, or **Update now**) holds new OCR work and benchmarks, then
+    waits up to 90 s for the worker to exit before it switches the backend pack; no
+    worker starts during the switch. A worker still running after that keeps the
+    pack: nothing is switched, and the update fails with that reason (the automatic
+    one tries again later).
   - The worker's log lines are in the server log with their own level and target, as
     when the OCR ran in the server, and the server logs when a worker starts
     (`This server's OCR worker started (pid N, X s)`), stops when idle (`This

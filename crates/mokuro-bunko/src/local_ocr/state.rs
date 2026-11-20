@@ -4,13 +4,14 @@
 //! backend in the server.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bunko_processor::worker::ExitInfo;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::watch;
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, RwLockWriteGuard, watch};
 
 /// A worker's account of itself, sent in its `hello` (`report`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -46,6 +47,10 @@ pub struct WorkerState {
     report: Mutex<Option<(WorkerReport, Instant)>>,
     running: watch::Sender<Option<u32>>,
     last_exit: Mutex<Option<ExitInfo>>,
+    /// A spawn holds it shared from before its process starts until it counts as
+    /// running; a switch of the OCR backend (an update, a removal) holds it whole, so no
+    /// worker starts between "none runs" and the switch ([`Self::lock_out_when_gone`]).
+    spawns: Arc<RwLock<()>>,
 }
 
 impl Default for WorkerState {
@@ -54,6 +59,7 @@ impl Default for WorkerState {
             report: Mutex::new(None),
             running: watch::channel(None).0,
             last_exit: Mutex::new(None),
+            spawns: Arc::new(RwLock::new(())),
         }
     }
 }
@@ -102,6 +108,44 @@ impl WorkerState {
                 return false;
             }
             std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// What a spawn holds while it starts its process ([`Self::spawned`] counts it
+    /// running before the permit goes): it waits while a backend switch holds the lock.
+    pub async fn spawn_permit(&self) -> OwnedRwLockReadGuard<()> {
+        self.spawns.clone().read_owned().await
+    }
+
+    /// Wait (at most `wait`) until no worker runs, then keep any from starting until
+    /// the guard returned is dropped: what a switch of the OCR backend (the update's,
+    /// the removal's) holds while it moves the packs. None: one still runs after `wait`.
+    pub async fn lock_out_when_gone(&self, wait: Duration) -> Option<OwnedRwLockWriteGuard<()>> {
+        let end = tokio::time::Instant::now() + wait;
+        loop {
+            let left = end.saturating_duration_since(tokio::time::Instant::now());
+            if !self.wait_gone(left).await {
+                return None;
+            }
+            // A spawn under way holds a permit: this waits for it, then sees its worker.
+            let locked = self.spawns.clone().write_owned().await;
+            if self.running().is_none() {
+                return Some(locked);
+            }
+        }
+    }
+
+    /// [`Self::lock_out_when_gone`] from a thread that may block (not a runtime's).
+    pub fn lock_out_when_gone_blocking(&self, wait: Duration) -> Option<RwLockWriteGuard<'_, ()>> {
+        let end = Instant::now() + wait;
+        loop {
+            if !self.wait_gone_blocking(end.saturating_duration_since(Instant::now())) {
+                return None;
+            }
+            let locked = self.spawns.blocking_write();
+            if self.running().is_none() {
+                return Some(locked);
+            }
         }
     }
 
@@ -190,6 +234,72 @@ mod tests {
             s2.exited(3);
         });
         assert!(s.wait_gone_blocking(Duration::from_secs(5)));
+        t.join().unwrap();
+    }
+
+    /// A lock-out waits for the worker to be gone and keeps any other from starting
+    /// until it is let go; past its bound it gives up.
+    #[tokio::test]
+    async fn a_lock_out_waits_for_the_worker_and_holds_off_spawns() {
+        let s = std::sync::Arc::new(WorkerState::new());
+        s.spawned(3);
+        assert!(
+            s.lock_out_when_gone(Duration::from_millis(50))
+                .await
+                .is_none()
+        );
+        let s2 = s.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            s2.exited(3);
+        });
+        let out = s
+            .lock_out_when_gone(Duration::from_secs(5))
+            .await
+            .expect("gone");
+        let permit = s.spawn_permit();
+        tokio::pin!(permit);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut permit)
+                .await
+                .is_err(),
+            "a spawn waits while locked out"
+        );
+        drop(out);
+        let held = permit.await;
+        // A spawn under way (it holds a permit) is waited for by the next lock-out.
+        let s3 = s.clone();
+        let out = tokio::spawn(async move {
+            s3.lock_out_when_gone(Duration::from_secs(5))
+                .await
+                .is_some()
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        s.spawned(4);
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!out.is_finished(), "the worker that started is waited for");
+        s.exited(4);
+        assert!(out.await.unwrap());
+    }
+
+    #[test]
+    fn a_blocking_lock_out_waits_for_the_worker() {
+        let s = std::sync::Arc::new(WorkerState::new());
+        s.spawned(5);
+        assert!(
+            s.lock_out_when_gone_blocking(Duration::from_millis(30))
+                .is_none()
+        );
+        let s2 = s.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            s2.exited(5);
+        });
+        assert!(
+            s.lock_out_when_gone_blocking(Duration::from_secs(5))
+                .is_some()
+        );
         t.join().unwrap();
     }
 

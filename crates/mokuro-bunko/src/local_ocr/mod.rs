@@ -89,9 +89,10 @@ mod full {
 
     use bunko_processor::HubControl;
     use bunko_processor::worker::wire::Hello;
-    use bunko_processor::worker::{self, HostOptions};
+    use bunko_processor::worker::{self, HostOptions, Spawn, Spawned};
     use bunko_proto::{Catalog, HostInfo};
     use bunko_server::ocr::{LocalChannels, LocalProcessorFactory, LocalStart};
+    use futures_util::future::BoxFuture;
     use parking_lot::Mutex;
     use tokio_util::sync::CancellationToken;
 
@@ -112,10 +113,13 @@ mod full {
         }
 
         fn start(&self, results_dir: &Path, cancel: CancellationToken) -> LocalStart {
-            let spawner = Arc::new(ProcessSpawner::new(
-                WorkerCommand::this_exe(self.args(results_dir)),
-                self.worker.state.clone(),
-            ));
+            let spawner = Arc::new(Gated {
+                inner: ProcessSpawner::new(
+                    WorkerCommand::this_exe(self.args(results_dir)),
+                    self.worker.state.clone(),
+                ),
+                state: self.worker.state.clone(),
+            });
             let options = self.host_options(results_dir);
             // In a task of its own: called off, it kills a worker still starting even
             // once the server has stopped waiting for this future.
@@ -195,6 +199,27 @@ mod full {
             let state = self.worker.state.clone();
             options.on_exit = Some(Arc::new(move |exit| state.ended(exit)));
             options
+        }
+    }
+
+    /// A spawner whose workers wait while a switch of the OCR backend (an update, a
+    /// removal) holds [`super::state::WorkerState::lock_out_when_gone`]: none starts
+    /// between "no worker runs" and the switch.
+    struct Gated {
+        inner: ProcessSpawner,
+        state: Arc<super::state::WorkerState>,
+    }
+
+    impl Spawn for Gated {
+        fn spawn(&self) -> BoxFuture<'static, std::io::Result<Spawned>> {
+            let permit = self.state.clone();
+            let spawn = self.inner.spawn();
+            Box::pin(async move {
+                // Held until the process counts as running (the spawn says so before it
+                // hands the pipes over).
+                let _permit = permit.spawn_permit().await;
+                spawn.await
+            })
         }
     }
 

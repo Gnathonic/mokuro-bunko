@@ -479,8 +479,9 @@ copies in the install, `layout::Plan` above, the release's backend pack for the 
 manifests name): the new binary is staged next to the running one and runs its own
 hidden `update prefetch` (stages + load-checks its pack in `backends/.staging-<variant>`,
 fetches its models) before anything is switched; then, once the library server's OCR
-worker (which has the pack open) is gone or 90 s have passed, the binary and the pack
-switch together, the old ones kept (`.mokuro-bunko-previous`, `backends/.prev-<name>`) until the
+worker (which has the pack open) is gone, the binary and the pack switch together, no
+worker starting meanwhile (a worker still running after 90 s fails the attempt with
+nothing switched; it is tried again later), the old ones kept (`.mokuro-bunko-previous`, `backends/.prev-<name>`) until the
 new release's pack has loaded after the restart (`install-ocr --probe` in a child), and
 rolled back together when it does not. Opt-in automatic updates (`update.auto`,
 `processor.auto_update`) do the same unattended at a quiet moment
