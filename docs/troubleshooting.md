@@ -339,11 +339,14 @@ ends, and only that session, if it was reading, is counted as a crash.
 
 - **`This server's OCR worker stopped while idle (...)`**: it crashed with
   nothing to do; no volume is affected.
-- **`This server's OCR worker did not start: <why>`**: it never got as far as
-  saying what it can run (it crashed while it opened the backend, the
+- **`This server's OCR worker did not start: <why> (<how it ended>)`**: it never
+  got as far as saying what it can run (it crashed while it opened the backend, the
   configuration could not be read, or `it is version X and this server Y
   (restart the server)` after the executable was replaced under a running
-  server). No volume is blamed: the volumes that waited go back to the queue
+  server). `<why>` is what it said, or else its last warning or error; `<how it
+  ended>` is its `exit status` or the `signal` that ended it (`signal 9` is often
+  the out-of-memory killer, `signal 11` a crash in a native library). No volume
+  is blamed: the volumes that waited go back to the queue
   and their generation waits before it tries again. If the first worker fails
   to start when this server's OCR starts (with the server, or when OCR on this
   machine is turned on or restarted), the log says `could not start this

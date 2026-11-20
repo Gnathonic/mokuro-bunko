@@ -12,11 +12,13 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, BufReader};
 /// The longest line passed on (longer ones are cut).
 pub const MAX_LINE: usize = 64 * 1024;
 
-/// The last line the worker logged (what a start failure says when the worker said
-/// nothing itself).
+/// The last warning or error the worker logged, or the last line it wrote that is not
+/// a log line (a panic's message, a native library's): what a start failure says when
+/// the worker said nothing itself. Its routine lines (the startup line above all) never
+/// are, and nor is the note that ends a Rust panic.
 pub type LastWords = Arc<Mutex<Option<String>>>;
 
-/// Read `stderr` to its end, logging each line and keeping the last one.
+/// Read `stderr` to its end, logging each line and keeping the last words.
 pub async fn pump<R: AsyncRead + Unpin>(stderr: R, last: LastWords) {
     let mut reader = BufReader::new(stderr);
     loop {
@@ -33,13 +35,15 @@ pub async fn pump<R: AsyncRead + Unpin>(stderr: R, last: LastWords) {
         if text.trim().is_empty() {
             continue;
         }
-        let said = relay(text);
-        *last.lock() = Some(said.to_string());
+        if let Some(said) = relay(text) {
+            *last.lock() = Some(said.to_string());
+        }
     }
 }
 
-/// Log one line of the worker's; answers its message.
-fn relay(line: &str) -> &str {
+/// Log one line of the worker's; answers its message if it may say why the worker
+/// ended (see [`LastWords`]).
+fn relay(line: &str) -> Option<&str> {
     match parse(line) {
         Some(Line {
             level,
@@ -53,11 +57,11 @@ fn relay(line: &str) -> &str {
                     .args(format_args!("{message}"))
                     .build(),
             );
-            message
+            (level <= log::Level::Warn).then_some(message)
         }
         None => {
             tracing::warn!("OCR worker: {line}");
-            line
+            (!line.starts_with("note: run with `RUST_BACKTRACE")).then_some(line)
         }
     }
 }
@@ -189,5 +193,34 @@ mod tests {
         let last = LastWords::default();
         pump(&b" INFO a::b: one\nnot a log line\n"[..], last.clone()).await;
         assert_eq!(last.lock().as_deref(), Some("not a log line"));
+    }
+
+    /// What a start failure says is the worker's last warning, error or unparsed line:
+    /// never its routine startup line, nor the note a Rust panic ends with.
+    #[tokio::test]
+    async fn the_last_words_are_a_warning_an_error_or_a_stray_line() {
+        let said = |text: &'static str| async move {
+            let last = LastWords::default();
+            pump(text.as_bytes(), last.clone()).await;
+            last.lock().clone()
+        };
+        assert_eq!(
+            said(" WARN bunko_engines: the GPU runtime is too old\n INFO mokuro_bunko::cmd::ocr_worker: OCR worker 0.8.0 (pid 7) for /srv/storage/.processing\n").await.as_deref(),
+            Some("the GPU runtime is too old")
+        );
+        assert_eq!(
+            said(" INFO mokuro_bunko::cmd::ocr_worker: OCR worker 0.8.0 (pid 7) for /srv/storage/.processing\n").await,
+            None
+        );
+        assert_eq!(
+            said("thread 'main' panicked at src/a.rs:1:1:\nthe pack is broken\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n").await.as_deref(),
+            Some("the pack is broken")
+        );
+        assert_eq!(
+            said("ERROR a::b: could not load\n DEBUG a::b: detail\n")
+                .await
+                .as_deref(),
+            Some("could not load")
+        );
     }
 }

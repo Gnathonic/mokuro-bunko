@@ -513,6 +513,50 @@ impl host::Spawn for ExitsBeforeItsOutput {
     }
 }
 
+/// A process that dies before its hello (as a segfault or an OOM kill while it loads a
+/// GPU runtime ends it), having logged `last_words` on its standard error.
+struct DiesBeforeItsHello(ExitInfo, Option<&'static str>);
+
+impl host::Spawn for DiesBeforeItsHello {
+    fn spawn(&self) -> futures_util::future::BoxFuture<'static, std::io::Result<host::Spawned>> {
+        let (exit, words) = (self.0, self.1);
+        Box::pin(async move {
+            Ok(host::Spawned {
+                stdin: Box::new(tokio::io::sink()),
+                stdout: Box::new(tokio::io::empty()),
+                pid: Some(7),
+                exit: Box::pin(async move { exit }),
+                kill: Box::new(|| {}),
+                last_words: Box::new(move || words.map(str::to_string)),
+            })
+        })
+    }
+}
+
+/// Why a worker did not start says how it ended, whatever else it says.
+#[tokio::test(start_paused = true)]
+async fn a_start_failure_says_how_the_worker_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let (options, _) = options(dir.path());
+    let start = |exit, words| {
+        host::start(
+            Arc::new(DiesBeforeItsHello(exit, words)),
+            options.clone(),
+            CancellationToken::new(),
+        )
+    };
+    let error = start(ExitInfo::signal(11), Some("the GPU runtime is too old"))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        error.contains("the GPU runtime is too old") && error.contains("signal 11"),
+        "{error}"
+    );
+    let error = start(ExitInfo::code(3), None).await.err().unwrap();
+    assert!(error.contains("exit status 3"), "{error}");
+}
+
 /// Regression: a worker that said `failed` and exited at once, its exit seen before its
 /// output was read, failed its start as "it ended before it was ready": what it said
 /// was read while it was reaped, and dropped.

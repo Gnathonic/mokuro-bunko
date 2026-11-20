@@ -160,8 +160,8 @@ pub struct Spawned {
     pub exit: BoxFuture<'static, ExitInfo>,
     /// Kill it now (it may already be gone). Called at most once.
     pub kill: Box<dyn FnOnce() + Send>,
-    /// The last line it wrote to its standard error, if any: what a start failure says
-    /// when the child said nothing itself.
+    /// The last warning or error it wrote to its standard error, if any (never a
+    /// routine line): what a start failure says when the child said nothing itself.
     pub last_words: Box<dyn Fn() -> Option<String> + Send + Sync>,
 }
 
@@ -1235,12 +1235,12 @@ impl Host {
                 let said = self
                     .reap(&mut child, Instant::now() + REAP_WAIT, false)
                     .await;
-                let error = why
-                    .or(said)
-                    .or_else(|| (child.last_words)())
-                    .unwrap_or_else(|| {
-                        format!("it ended ({}) before it was ready", child.status())
-                    });
+                // How it ended is always said: a crash's signal is often the reason.
+                let status = child.status();
+                let error = match why.or(said).or_else(|| (child.last_words)()) {
+                    Some(reason) => format!("{reason} ({status})"),
+                    None => format!("it ended ({status}) before it was ready"),
+                };
                 self.start_failed(Some(child), buffer, error).await;
             }
             Phase::Up { mut child, .. } => {
