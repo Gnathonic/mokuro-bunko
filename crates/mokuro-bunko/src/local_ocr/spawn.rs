@@ -218,15 +218,29 @@ fn wait_thread(
     let _ = exit.send(exit_info(status));
 }
 
-fn wait(child: &mut Child, kill: &Receiver<()>, mut killed: bool) -> Option<ExitStatus> {
+fn wait(child: &mut Child, kill: &Receiver<()>, killed: bool) -> Option<ExitStatus> {
+    wait_with(child, kill, killed, kill_all)
+}
+
+/// [`wait`], ending the child with `end` (a test's stands in for [`kill_all`]).
+fn wait_with(
+    child: &mut Child,
+    kill: &Receiver<()>,
+    mut killed: bool,
+    end: impl Fn(&mut Child),
+) -> Option<ExitStatus> {
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Some(status),
             Ok(None) => {}
+            // Something else reaped it (ECHILD): its pid, and the group it led, may
+            // be another process's by now, so nothing is signalled. Its end is unknown.
             Err(e) => {
-                tracing::warn!("could not wait for the OCR worker: {e}");
-                kill_all(child);
-                return child.wait().ok();
+                tracing::warn!(
+                    "could not wait for the OCR worker (pid {}): {e}; it was not signalled",
+                    child.id()
+                );
+                return None;
             }
         }
         if killed {
@@ -236,7 +250,7 @@ fn wait(child: &mut Child, kill: &Receiver<()>, mut killed: bool) -> Option<Exit
         match kill.recv_timeout(POLL) {
             Err(RecvTimeoutError::Timeout) => {}
             Ok(()) | Err(RecvTimeoutError::Disconnected) => {
-                kill_all(child);
+                end(child);
                 killed = true;
             }
         }
@@ -255,8 +269,9 @@ fn kill_all(child: &mut Child) {
         // a spawned child's pid is neither.
         if pid > 1 {
             // SAFETY: kill(2) on the group the child leads. It is not reaped yet (only
-            // this thread reaps it, and it has not seen it exit), so its pid, which is
-            // the group's id, is still its own.
+            // this thread reaps it, and it has not seen it exit; once a wait fails, as
+            // when something else reaped it, nothing here signals it), so its pid, which
+            // is the group's id, is still its own.
             unsafe {
                 libc::kill(-pid, libc::SIGKILL);
             }
@@ -361,6 +376,33 @@ mod tests {
                 ExitInfo::code(3)
             );
         }
+    }
+
+    /// A worker something else reaped (here the test itself, with `waitpid`): its pid
+    /// may be another process's now, so nothing is signalled, and its end is unknown.
+    /// Only the test's own child is reaped; the stand-in kill only counts.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_reaped_elsewhere_is_never_signalled() {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        let mut status = 0;
+        // SAFETY: waitpid(2) on the child this test just spawned.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        let (_tx, kill) = std::sync::mpsc::channel();
+        let ends = std::sync::atomic::AtomicUsize::new(0);
+        let exit = wait_with(&mut child, &kill, false, |_| {
+            ends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert_eq!(exit, None);
+        assert_eq!(
+            ends.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a reaped worker's pid was signalled"
+        );
     }
 
     /// A real process through the spawner: its output, its end, a kill.
