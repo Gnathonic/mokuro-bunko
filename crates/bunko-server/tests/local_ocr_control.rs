@@ -226,6 +226,117 @@ async fn a_later_worker_with_other_engines_registers_this_machine_again_once_its
     ocr.stop().await;
 }
 
+/// A benchmark sized for a test (the default one searches for up to 15 minutes).
+fn quick_bench() -> BenchConfig {
+    BenchConfig {
+        budget: Duration::from_secs(60),
+        progress_interval: Duration::from_millis(20),
+        sample_interval: Duration::from_millis(10),
+        rules: bunko_sched::bench::WindowRules {
+            min_window_seconds: 0.3,
+            short_window_seconds: 0.15,
+            ..Default::default()
+        },
+        workers_budget: Some(3),
+        ..BenchConfig::default()
+    }
+}
+
+/// As above, but the second worker is woken by a benchmark of this server, held
+/// mid-run: the new registration (which lets go of this machine) waits for the
+/// benchmark too, which ends on the worker that ran it, and nothing fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_later_worker_with_other_engines_registers_this_machine_again_once_its_benchmark_is_done()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let results = dir.path().join("storage/.processing");
+    let hold = Arc::new(AtomicBool::new(false));
+    let held = hold.clone();
+    let spawner = InProcessSpawner::new(move |n| {
+        let engines = if n == 0 {
+            vec!["hayai-nova".to_string(), "paddle-manga".to_string()]
+        } else {
+            vec!["hayai-nova".to_string()]
+        };
+        let fake = FakePipeline::new(FakeConfig {
+            engines,
+            page_delay: Duration::from_millis(5),
+            overlap: 1,
+            hold: (n == 1).then(|| held.clone()),
+            ..Default::default()
+        });
+        Ok(in_process::serving(
+            Arc::new(fake),
+            results.clone(),
+            quick_bench(),
+        ))
+    });
+    let factory = Arc::new(HostLocal {
+        spawner: spawner.clone(),
+        starts: AtomicUsize::new(0),
+    });
+    let (core, ocr) = local_ocr(dir.path(), factory.clone());
+    // A volume to take the benchmark's sample from, read by the first worker.
+    let lib = core.layout.library();
+    ocr_common::write_cbz(&lib.join("A/V1.cbz"), 6);
+    let stop = CancellationToken::new();
+    ocr.start(stop.clone());
+    eventually("V1 read by the first worker, which then leaves", 30, || {
+        let done =
+            lib.join("A/V1.mokuro").is_file() && spawner.child(0).is_some_and(|c| !c.running());
+        async move { done }
+    })
+    .await;
+
+    hold.store(true, Ordering::SeqCst);
+    let req = bunko_server::ocr::BenchRequest {
+        key: "g-1".into(),
+        processor: "local".into(),
+        pages: Some(serde_json::json!(4)),
+        ..Default::default()
+    };
+    ocr.ask(move |s| s.bench_enqueue(req))
+        .await
+        .unwrap()
+        .expect("queued");
+    eventually("this machine held for its new registration", 20, || {
+        let ocr = ocr.clone();
+        async move { ocr.ask(|s| s.held("local")).await == Some(true) }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        factory.starts.load(Ordering::SeqCst),
+        1,
+        "not while the benchmark runs"
+    );
+    let now = ocr.ask(|s| s.bench_get("g-1", "local")).await.unwrap();
+    assert_eq!(now["state"], "running", "{now}");
+
+    hold.store(false, Ordering::SeqCst);
+    let until = Instant::now() + Duration::from_secs(60);
+    let done = loop {
+        let now = ocr.ask(|s| s.bench_get("g-1", "local")).await.unwrap();
+        if now["state"] != "running" && now["state"] != "queued" {
+            break now;
+        }
+        assert!(Instant::now() < until, "the benchmark did not end: {now}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(done["state"], "done", "{done}");
+    eventually("registered again with what the worker runs now", 30, || {
+        let ocr = ocr.clone();
+        async move {
+            registered(&ocr).await == Some(vec!["hayai-nova".to_string()])
+                && ocr.ask(|s| s.held("local")).await == Some(false)
+        }
+    })
+    .await;
+    assert_eq!(factory.starts.load(Ordering::SeqCst), 2);
+    stop.cancel();
+    ocr.stop().await;
+}
+
 // --- starts and stops that race ----------------------------------------------------------------
 
 /// This server's OCR in-process over the fake engine, as a start that worked hands it.

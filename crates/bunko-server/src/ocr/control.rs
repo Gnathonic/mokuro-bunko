@@ -907,10 +907,11 @@ impl OcrControl {
     }
 
     /// Register this server's OCR again ([`Self::restart_local`]: its new first worker
-    /// says what it runs now) once the scheduler holds no claim of it. New local claims
-    /// are held meanwhile, so no session opens against engines or devices the worker no
-    /// longer has; the sessions running finish first. Turned off or restarted meanwhile,
-    /// nothing more is done.
+    /// says what it runs now) once the scheduler holds no claim of it and no benchmark
+    /// of it is sent or being built (the restart lets go of the machine, which would
+    /// fail them). New local claims are held meanwhile, so no session opens against
+    /// engines or devices the worker no longer has; the sessions and the benchmark
+    /// running finish first. Turned off or restarted meanwhile, nothing more is done.
     async fn register_local_again(&self, generation: u64) {
         tracing::info!(
             "This server's OCR worker says it runs other engines or devices than this machine registered with: registering it again once its volumes in flight are done"
@@ -921,7 +922,13 @@ impl OcrControl {
                 break;
             }
             let busy = self
-                .ask(|s| s.claims.values().any(|c| c.pid == types::LOCAL))
+                .ask(|s| {
+                    s.claims.values().any(|c| c.pid == types::LOCAL)
+                        || s.bench
+                            .lines
+                            .get(types::LOCAL)
+                            .is_some_and(|l| l.iter().any(|r| r.sent || r.building))
+                })
                 .await;
             match busy {
                 Some(true) => tokio::time::sleep(LOCAL_CLAIMS_POLL).await,

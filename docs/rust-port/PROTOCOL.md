@@ -174,7 +174,8 @@ and it is always there while OCR on this machine is on:
   machine can run: machine `local` registers with its `hello`'s catalog and host and
   stays registered while no worker runs. A later worker that offers other engines,
   devices or host is logged as a warning and bumps `HostLink.changed`; the server then
-  holds new local claims and, once none of its claims is in flight (at once when idle),
+  holds new local claims and, once none of its claims is in flight and no benchmark of
+  it is sent or being built (at once when idle),
   registers the machine anew (`restart_local`), so no session opens against engines or
   devices the worker no longer has. A first worker
   that does not start is retried after 30 s, 2 min, 10 min, then every 30 min while OCR
