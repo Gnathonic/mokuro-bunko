@@ -269,9 +269,11 @@ the volume's next job. A settings change
 stops only the sessions whose recipe changed, and their volumes go back
 unrecorded. When a session dies, the oldest unfinished volume is recorded as
 a failure and the rest go back untouched. On this server a crash of its OCR
-worker is such a death for every session it ran, and the server goes on: the
-next volume starts a new worker. A worker that never got as far as starting
-blames no volume; that row only waits before it is tried again. When a
+worker is such a death for every session it ran that was ready, and the server
+goes on: the next volume starts a new worker. A worker that never got as far as
+starting blames no volume; that row only waits before it is tried again. The
+same goes for a session whose models were still loading when the worker died,
+and for one that was not the reason the server killed its worker. When a
 session ends, the processor (this server's worker or a remote one) hands the
 C heap's free pages back to the system (on Linux, whose full build uses
 glibc). (`ocr.sessions` is accepted for old configs and ignored.)

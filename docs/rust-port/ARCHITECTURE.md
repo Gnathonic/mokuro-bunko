@@ -215,8 +215,10 @@ JSON-over-stdio, and remote processors used an HTTP API. 0.7 has one path:
   benchmark, returning its memory and GPU memory. Turning OCR on this machine off,
   removing the backend or stopping the server ends it, and it never outlives the server
   (Linux `PR_SET_PDEATHSIG`, a Windows job object, and everywhere a watch on its parent
-  and the end of its input). A worker that crashes is a runner that died: the volume it
-  was reading is blamed and the server goes on.
+  and the end of its input). A worker that crashes is a runner that died for each of
+  its ready sessions: the volume it was reading is blamed and the server goes on (a
+  session still loading its models, or not the one the server killed the worker for,
+  is blamed for nothing).
 - The binary plugs the full build into the server through hooks of `bunko-server`:
   `ocr::LocalProcessorFactory` (local OCR: the worker host over `ocr-worker` processes,
   which run `bunko_engines::EnginePipeline`),

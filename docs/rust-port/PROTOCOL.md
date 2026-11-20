@@ -178,17 +178,30 @@ and it is always there while OCR on this machine is on:
 - **Idle exit.** With no session and no benchmark open for 60 s the worker is told to
   `leave`; its memory, GPU memory included, goes with it. Two workers never run at
   once: ops that arrive while one leaves wait for it to be gone, then start the next.
-- **Crash.** A worker that ends, is killed or breaks the protocol (a line over the cap,
-  a second `hello`) while it runs is a runner that died. The events it
-  said before are passed on first; then every open session gets `fatal` + `exit` (the
-  worker's exit code, or minus its signal, as the returncode) and every open benchmark
-  `fatal` + `exit{1}`, after the scratch they leave is removed (every claim directory
-  but those whose `volume_done` was passed on). The scheduler handles that as a local
-  runner crash: the oldest delivered claim gets a failure record, the others go back
-  unrecorded, and a session that finished nothing is a strike (two in a row stop the row
-  on this server for the scan). The server goes on; the next volume starts a new
-  worker. A session cancelled that says no `exit` within 60 s has a wedged runner: the
-  worker is killed, as a crash.
+- **Crash.** A worker that ends while it runs, or that the server kills (it breaks the
+  protocol: a line over the cap, a second `hello`; a cancelled session does not end),
+  takes its sessions down. The events it said before are passed on first, and the
+  scratch the open sessions and benchmarks leave is removed (every claim directory but
+  those whose `volume_done` was passed on). Then each open session ends by who answers
+  for it:
+  - A session that was `ready` when the worker ended by itself (a crash, an OOM kill),
+    or the one the server killed it for, is a runner that died: `fatal` + `exit` (the
+    worker's exit code, or minus its signal, as the returncode; never 0). The scheduler
+    handles it as a local runner crash: the oldest delivered claim gets a failure
+    record, the others go back unrecorded, and a session that finished nothing is a
+    strike (two in a row stop the row on this server for the scan).
+  - Any other session gets `spawn_failed` + `exit{1}`: one that was not `ready` had
+    read no volume (its models were loading), and one beside the session the kill was
+    for did nothing wrong. Its claims go back unrecorded and it is no strike; one that
+    was not `ready` also backs its row's start off, as a worker that did not start
+    does (so a worker that dies at every load is tried less and less often).
+
+  Every open benchmark gets `fatal` + `exit{1}`. The server goes on; the next volume
+  starts a new worker. A cancelled session that says no `exit` within 60 s has a wedged
+  runner, and the worker is killed for it. A runner sees its cancel only once its
+  models are loaded (and loads take turns), so for a session cancelled while they load
+  the 60 s start at its `ready`; one that says neither `ready` nor `exit` within 10 min
+  (the scheduler's own wedge time) is wedged too.
 - **Retire.** Turning OCR on this machine off, a restart of this server's OCR (another
   backend, an install's end) and the server's stop drop the op channel: the worker is
   told to `leave` (10 s), killed 2 s after that, and nothing is synthesized, since the

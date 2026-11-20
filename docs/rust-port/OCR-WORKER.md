@@ -92,10 +92,14 @@ in §9.8 and §11.3 lives in one place.
   loads no OCR backend, model or GPU runtime. Local lanes number `ocr.concurrency`. The
   machine key is `local`; its profile is `processors/@local.json`. `local` stays
   registered while no worker runs, with what the first worker said.
-- A worker that crashes ends its sessions as a local runner crash (`fatal` + `exit`):
-  the oldest delivered claim is blamed and a session that finished nothing is a strike.
-  A worker that never said `hello` ends what waited for it with `spawn_failed` + `exit`:
-  the row's start backs off, no volume is blamed and no strike counted. A first start
+- A worker that crashes ends its ready sessions as a local runner crash (`fatal` +
+  `exit`): the oldest delivered claim is blamed and a session that finished nothing is
+  a strike. A worker that never said `hello` ends what waited for it with `spawn_failed`
+  + `exit`: the row's start backs off, no volume is blamed and no strike counted. So
+  does a session whose models were still loading when its worker died, and a session
+  beside the one the server killed its worker for (`session.rs` `end_session`: a local
+  session that said `spawn_failed` is never blamed; only one that was not ready backs
+  off). A first start
   that fails is retried (`control.rs` `LOCAL_RETRY_STEPS`: 30 s, 2 min, 10 min, then
   every 30 min) while local processing is on.
 - Ended sessions are remembered (to answer a late `volume_done` or result upload 409

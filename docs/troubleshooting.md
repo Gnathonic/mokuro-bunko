@@ -316,7 +316,7 @@ as `bunko-ocr` in `ps` and `top`) and which exits a minute after the last one. I
 server log says
 
 ```text
-This server's OCR worker stopped unexpectedly (exit status 1); its 1 session(s) end as a crash
+This server's OCR worker stopped unexpectedly (exit status 1): 1 session(s) end as a crash, 0 go back to the queue
 ```
 
 (or `signal 9`, `signal 11`, ...), usually after the worker's own last lines,
@@ -329,6 +329,13 @@ held go back to the queue. Two sessions in a row that end so without finishing a
 volume stop that generation on this server until the next scan. The next volume
 starts a new worker. A volume that crashes it every time points at the pack, the
 driver or the GPU: run `mokuro-bunko doctor`, and see the sections above.
+
+A session whose models were still loading when the worker died had read no
+volume: its volumes go back to the queue unrecorded and its generation waits
+before it tries again (longer each time it happens again). The same holds when
+the server killed the worker itself (`This server's OCR worker was killed (<why>)`):
+it does so when the worker breaks the protocol or a cancelled session never
+ends, and only that session, if it was reading, is counted as a crash.
 
 - **`This server's OCR worker stopped while idle (...)`**: it crashed with
   nothing to do; no volume is affected.

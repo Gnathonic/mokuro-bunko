@@ -610,6 +610,40 @@ async fn retiring_tells_the_worker_to_leave_and_kills_one_that_does_not() {
     assert!(!spawner.child(1).unwrap().killed_by_host());
 }
 
+fn ready(sid: &str) -> Event {
+    Event::Ready {
+        sid: sid.into(),
+        startup_seconds: 1.0,
+        weights: Default::default(),
+        stage_workers: Default::default(),
+        queue_capacity: Default::default(),
+        stage_device: Default::default(),
+        pipeline: String::new(),
+        precision: None,
+    }
+}
+
+fn volume_started(sid: &str, claim: &str) -> Event {
+    Event::VolumeStarted {
+        sid: sid.into(),
+        id: claim.into(),
+        pages: 5,
+    }
+}
+
+/// Open `sid` in `child`, which says it is ready and has started `claim`.
+async fn ready_and_reading(link: &mut HostLink, child: &mut Script, sid: &str, claim: &str) {
+    let volume = volume_op(sid, claim, Path::new("/library/a.cbz"));
+    for op in [open(sid), volume] {
+        link.ops.send(op.clone()).await.unwrap();
+        child.expect(ToWorker::Op(op)).await;
+    }
+    for said in [ready(sid), volume_started(sid, claim)] {
+        child.say(said.clone()).await;
+        assert_eq!(event(link).await, said);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_cancelled_session_that_never_exits_gets_its_worker_killed() {
     let dir = tempfile::tempdir().unwrap();
@@ -625,20 +659,137 @@ async fn a_cancelled_session_that_never_exits_gets_its_worker_killed() {
     child.say(exit("s0", None)).await;
     assert_eq!(event(&mut link).await, exit("s0", None));
 
-    link.ops.send(open("s1")).await.unwrap();
-    child.expect(ToWorker::Op(open("s1"))).await;
+    // s1 is ready and reading when it is cancelled; s2 is ready too.
+    ready_and_reading(&mut link, &mut child, "s1", "v1").await;
+    ready_and_reading(&mut link, &mut child, "s2", "v2").await;
     let t = Instant::now();
     link.ops.send(cancel("s1")).await.unwrap();
     child.expect(ToWorker::Op(cancel("s1"))).await;
-    // Its runner is wedged: nothing comes back.
+    // Its runner is wedged: nothing comes back. s1 is what the kill is for (the
+    // scheduler already let go of it); s2 had nothing to do with it and is given back.
     let said = event(&mut link).await;
     assert!(t.elapsed() >= Duration::from_secs(60), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(61), "{:?}", t.elapsed());
     assert!(
-        is_fatal(&said, "s1", "stopped unexpectedly (signal 9)"),
+        is_fatal(&said, "s1", "s1 did not end within 60 s of its cancel"),
         "{said:?}"
     );
     assert_eq!(event(&mut link).await, exit("s1", Some(-9)));
+    let said = event(&mut link).await;
+    assert!(
+        is_spawn_failed(&said, "s2", "not because of this session"),
+        "{said:?}"
+    );
+    assert_eq!(event(&mut link).await, exit("s2", Some(1)));
     assert!(spawner.child(0).unwrap().killed_by_host());
+}
+
+/// A session cancelled while its models load cannot say `exit` before the load ends
+/// (the runner looks at the cancel once the pipeline is open, and loads wait for each
+/// other), so its cancel's wait starts at its `ready`: a slow load is no wedge, and the
+/// session beside it, mid-volume, finishes.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_while_the_models_load_does_not_kill_the_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (options, _) = options(dir.path());
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    ready_and_reading(&mut link, &mut child, "s2", "v2").await;
+    for op in [open("s1"), cancel("s1")] {
+        link.ops.send(op.clone()).await.unwrap();
+        child.expect(ToWorker::Op(op)).await;
+    }
+    // Five minutes of loading: far past the cancel's wait, and nothing happens.
+    no_event(&mut link, Duration::from_secs(300)).await;
+    assert!(!spawner.child(0).unwrap().killed_by_host());
+    // The load ends; the session sees its cancel and ends.
+    child.say(ready("s1")).await;
+    assert_eq!(event(&mut link).await, ready("s1"));
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    child.say(exit("s1", None)).await;
+    assert_eq!(event(&mut link).await, exit("s1", None));
+    // s2 was never disturbed.
+    let done = Event::VolumeDone {
+        sid: "s2".into(),
+        id: "v2".into(),
+        pages: 5,
+        failed_pages: 0,
+        seconds: 1.0,
+        stats: serde_json::Value::Null,
+        cpu_pressure: None,
+        other_cpu: None,
+        sidecar_sha256: None,
+    };
+    for said in [done, exit("s2", Some(0))] {
+        child.say(said.clone()).await;
+        assert_eq!(event(&mut link).await, said);
+    }
+    no_event(&mut link, Duration::from_secs(30)).await;
+    assert!(!spawner.child(0).unwrap().killed_by_host());
+    assert!(spawner.child(0).unwrap().running());
+}
+
+/// A cancelled session whose models never finish loading has its worker killed after
+/// the longer wait a load gets ([`host::LOAD_CANCEL_WAIT`]). Nobody is blamed: the
+/// session that would not end never read a volume, and the one beside it did nothing.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_whose_load_never_ends_kills_the_worker_and_blames_no_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (options, _) = options(dir.path());
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    ready_and_reading(&mut link, &mut child, "s2", "v2").await;
+    let t = Instant::now();
+    for op in [open("s1"), cancel("s1")] {
+        link.ops.send(op.clone()).await.unwrap();
+        child.expect(ToWorker::Op(op)).await;
+    }
+    let said = event(&mut link).await;
+    assert!(t.elapsed() >= host::LOAD_CANCEL_WAIT, "{:?}", t.elapsed());
+    assert!(
+        is_spawn_failed(&said, "s1", "before this session was ready"),
+        "{said:?}"
+    );
+    assert_eq!(event(&mut link).await, exit("s1", Some(1)));
+    let said = event(&mut link).await;
+    assert!(
+        is_spawn_failed(&said, "s2", "not because of this session"),
+        "{said:?}"
+    );
+    assert_eq!(event(&mut link).await, exit("s2", Some(1)));
+    assert!(spawner.child(0).unwrap().killed_by_host());
+}
+
+/// The host kills a worker that breaks the protocol: no session caused that, so none
+/// is blamed (each is given back), whether it was ready or not.
+#[tokio::test(start_paused = true)]
+async fn a_worker_killed_for_breaking_the_protocol_blames_no_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (options, exits) = options(dir.path());
+    let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
+    ready_and_reading(&mut link, &mut child, "s1", "v1").await;
+    link.ops.send(open("s2")).await.unwrap();
+    child.expect(ToWorker::Op(open("s2"))).await;
+    child.hello().await;
+    let said = event(&mut link).await;
+    assert!(
+        is_spawn_failed(&said, "s1", "it said hello twice"),
+        "{said:?}"
+    );
+    assert!(
+        is_spawn_failed(&said, "s1", "not because of this session"),
+        "{said:?}"
+    );
+    assert_eq!(event(&mut link).await, exit("s1", Some(1)));
+    let said = event(&mut link).await;
+    assert!(
+        is_spawn_failed(&said, "s2", "before this session was ready"),
+        "{said:?}"
+    );
+    assert_eq!(event(&mut link).await, exit("s2", Some(1)));
+    assert!(spawner.child(0).unwrap().killed_by_host());
+    assert_eq!(*exits.lock(), [ExitInfo::signal(9)]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -648,9 +799,14 @@ async fn a_crash_passes_on_what_was_said_then_ends_what_was_open() {
     let (spawner, mut children, _) = scripted();
     let (options, exits) = options(dir.path());
     let (mut link, mut child) = start_up(&spawner, &mut children, options).await;
-    for op in [open("s1"), open("s2"), bench("b1")] {
+    for op in [open("s1"), open("s2"), open("s3"), bench("b1")] {
         link.ops.send(op.clone()).await.unwrap();
         child.expect(ToWorker::Op(op)).await;
+    }
+    // s1 and s2 are ready; s3's models still load when the worker dies.
+    for sid in ["s1", "s2"] {
+        child.say(ready(sid)).await;
+        assert_eq!(event(&mut link).await, ready(sid));
     }
     // What the child left on disk: v1 is done (the server's now), the rest is scratch.
     for (path, file) in [
@@ -700,11 +856,23 @@ async fn a_crash_passes_on_what_was_said_then_ends_what_was_open() {
     for page in pages {
         assert_eq!(event(&mut link).await, page);
     }
+    // A ready session's crash is a runner's that died; one that was not ready read
+    // nothing yet, so its end is the worker's, not its volume's.
     let error = "this server's OCR worker stopped unexpectedly (signal 9)";
     assert!(is_fatal(&event(&mut link).await, "s1", error));
     assert_eq!(event(&mut link).await, exit("s1", Some(-9)));
     assert!(is_fatal(&event(&mut link).await, "s2", error));
     assert_eq!(event(&mut link).await, exit("s2", Some(-9)));
+    let said = event(&mut link).await;
+    assert!(
+        is_spawn_failed(
+            &said,
+            "s3",
+            &format!("{error} before this session was ready")
+        ),
+        "{said:?}"
+    );
+    assert_eq!(event(&mut link).await, exit("s3", Some(1)));
     assert!(is_fatal(&event(&mut link).await, "b1", error));
     assert_eq!(event(&mut link).await, exit("b1", Some(1)));
     assert!(

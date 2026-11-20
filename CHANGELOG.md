@@ -537,10 +537,13 @@
     runner did in 0.5.2 (a failure record, and a strike for a session that finished
     nothing), and the server keeps running; the next volume starts a new worker.
     Before, a crash of the backend took the whole server down. The log says `This
-    server's OCR worker stopped unexpectedly (<exit status or signal>); its N
-    session(s) end as a crash`. A worker that fails before it is ready blames no
-    volume and counts no strike: the volumes go back to the queue and their
-    generation waits before it tries again. When this server's OCR cannot start at
+    server's OCR worker stopped unexpectedly (<exit status or signal>): N
+    session(s) end as a crash, M go back to the queue`. A worker that fails before
+    it is ready, or before a session's models are loaded, blames that session's
+    volumes for nothing and counts no strike: they go back to the queue and their
+    generation waits before it tries again. A worker the server kills (it broke the
+    protocol, or a cancelled session never ended) blames only that session. A
+    session cancelled while its models load is given until it is ready to end. When this server's OCR cannot start at
     all, it is tried again after 30 s, 2 min, 10 min, then every 30 min while OCR on
     this machine is on.
   - Choosing another OCR backend, or an install of one finishing, restarts only this

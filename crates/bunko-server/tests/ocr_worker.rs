@@ -24,7 +24,9 @@ use bunko_core::Config;
 use bunko_db::{Database, DbOptions};
 use bunko_processor::worker::host::{ExitInfo, HostOptions, Spawn};
 use bunko_processor::worker::in_process::{self, ChildIo, ChildMain, InProcessSpawner};
-use bunko_processor::worker::wire::{FromWorker, MAX_FRAME_BYTES, read_frame, write_frame};
+use bunko_processor::worker::wire::{
+    FromWorker, Hello, MAX_FRAME_BYTES, WORKER_PROTOCOL, read_frame, write_frame,
+};
 use bunko_processor::{
     BenchConfig, FakeConfig, FakePipeline, MachineInfo, PagePipeline, PageProgress, PipelineReport,
     ReadyInfo, RunError, VolumeMeta, VolumeOutcome, VolumeRunner,
@@ -54,6 +56,11 @@ struct Engine {
     waiting: Arc<Mutex<HashSet<String>>>,
     /// While set, a session's models do not load (`open` fails with this).
     fail_open: Arc<Mutex<Option<String>>>,
+    /// While set, a session's models load forever (`open` waits): a worker that is up
+    /// with a session that is certainly not ready yet.
+    load_held: Arc<AtomicBool>,
+    /// How many opens began.
+    opening: Arc<AtomicUsize>,
 }
 
 impl Engine {
@@ -68,6 +75,8 @@ impl Engine {
             held: Arc::default(),
             waiting: Arc::default(),
             fail_open: Arc::default(),
+            load_held: Arc::default(),
+            opening: Arc::default(),
         }
     }
 }
@@ -78,6 +87,10 @@ impl PagePipeline for Engine {
     }
 
     fn open(&self, spec: &RowSpec) -> Result<Box<dyn VolumeRunner>, String> {
+        self.opening.fetch_add(1, Ordering::SeqCst);
+        while self.load_held.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         if let Some(error) = self.fail_open.lock().clone() {
             return Err(error);
         }
@@ -396,6 +409,8 @@ struct Setup {
     poll_interval: u32,
     /// Sessions' models do not load (`open` fails with this) from the start.
     fail_open: Option<&'static str>,
+    /// Sessions' models load forever from the start (until `load_held` is cleared).
+    load_held: bool,
 }
 
 impl Default for Setup {
@@ -410,6 +425,7 @@ impl Default for Setup {
             held: &[],
             poll_interval: Config::default().ocr.poll_interval,
             fail_open: None,
+            load_held: false,
         }
     }
 }
@@ -478,6 +494,7 @@ impl Env {
             .lock()
             .extend(setup.held.iter().map(|s| s.to_string()));
         *engine.fail_open.lock() = setup.fail_open.map(str::to_string);
+        engine.load_held.store(setup.load_held, Ordering::SeqCst);
         let workers = Arc::new(Workers {
             engine,
             results: Mutex::new(layout.base.join(".processing")),
@@ -941,6 +958,149 @@ async fn a_session_that_fails_to_open_in_a_running_worker_blames_its_volume() {
     );
     assert_eq!(env.spawner.spawned(), 1);
     assert_eq!(env.running(), 1, "the worker stays up");
+    env.stop().await;
+}
+
+/// The worker dies (an OOM kill, a driver's segfault) while its session's models load:
+/// the runner had read nothing, so no volume is to blame. The row backs off, the volume
+/// goes back to the queue unrecorded, and the session is no strike. A worker that dies
+/// so at every start keeps the row backing off, longer each time, so it never loops at
+/// full speed; once the models load, the volume is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_that_dies_before_its_session_is_ready_blames_no_volume() {
+    let env = Env::start(Setup {
+        volumes: &["A/V1.cbz"],
+        load_held: true,
+        // The backoff after n start failures: 1 s x 4^(n-1).
+        poll_interval: 1,
+        ..Default::default()
+    });
+    let opening = env.workers.engine.opening.clone();
+    eventually("the first load began", 10, || {
+        opening.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let before = env.local().await;
+    assert!(
+        before.sessions.len() == 1 && !before.sessions[0].2,
+        "one session, not ready: {before:#?}"
+    );
+    let sid = before.sessions[0].0.clone();
+    env.spawner.child(0).unwrap().crash();
+
+    let after = env
+        .until_local("the first crash settled", 10, |l| !l.backoffs.is_empty())
+        .await;
+    let backoff = &after.backoffs[0];
+    assert_eq!(backoff["failures"], 1, "{backoff}");
+    let error = backoff["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("stopped unexpectedly") && error.contains("before this session was ready"),
+        "{error}"
+    );
+    assert!(after.failures.is_empty(), "no failure record: {after:#?}");
+    assert_eq!(after.strikes, 0, "no strike: {after:#?}");
+    assert!(
+        after.claims.iter().all(|c| c.1.as_deref() != Some(&sid)),
+        "{after:#?}"
+    );
+    assert!(after.machine, "this server's OCR stays registered");
+    let first_until = backoff["until"].as_f64().unwrap();
+
+    // The next start dies the same way: a second failure, and a longer wait.
+    eventually("the second load began", 15, || {
+        opening.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    assert_eq!(env.spawner.spawned(), 2);
+    env.spawner.last().unwrap().crash();
+    let again = env
+        .until_local("the second crash settled", 10, |l| {
+            l.backoffs.first().is_some_and(|b| b["failures"] == 2)
+        })
+        .await;
+    let second_until = again.backoffs[0]["until"].as_f64().unwrap();
+    assert!(
+        second_until - first_until >= 3.9,
+        "the second wait (4 s) began after the first (1 s) ended: {first_until} {second_until}"
+    );
+    assert!(again.failures.is_empty(), "{again:#?}");
+    assert_eq!(again.strikes, 0, "{again:#?}");
+    assert!(!again.stopped, "{again:#?}");
+
+    // The models load now: the next worker reads the volume.
+    env.workers.engine.load_held.store(false, Ordering::SeqCst);
+    env.until_installed(&["A/V1.mokuro"]).await;
+    let end = env
+        .until_local("nothing claimed", 10, |l| l.claims.is_empty())
+        .await;
+    assert!(end.failures.is_empty(), "{end:#?}");
+    assert_eq!(end.strikes, 0, "{end:#?}");
+    assert_eq!(env.spawner.spawned(), 3);
+    assert_eq!(
+        env.factory.starts.load(Ordering::SeqCst),
+        1,
+        "no LocalUp again"
+    );
+    env.stop().await;
+}
+
+/// The host kills a worker that breaks the protocol (here: a second `hello`) while a
+/// ready session reads a volume. The session had nothing to do with that: its volume
+/// goes back to the queue unrecorded, it is no strike and its row does not back off
+/// (its runner had started), and the next worker reads the volume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_the_host_kills_blames_no_session_that_did_not_cause_it() {
+    let env = Env::start(Setup {
+        volumes: &["A/V1.cbz"],
+        held: &["V1"],
+        kinds: vec![(0, Kind::Injecting)],
+        ..Default::default()
+    });
+    env.until_held("V1").await;
+    let before = env
+        .until_local("ready, reading V1", 10, |l| {
+            l.sessions.len() == 1 && l.sessions[0].2
+        })
+        .await;
+    let sid = before.sessions[0].0.clone();
+    let machine = env.workers.engine.describe();
+    let again = FromWorker::Hello(Box::new(Hello {
+        protocol: WORKER_PROTOCOL,
+        version: bunko_processor::worker::VERSION.into(),
+        pid: 1,
+        catalog: machine.catalog,
+        host: machine.host,
+        report: Value::Null,
+    }));
+    let inject = env.workers.inject.lock().clone().unwrap();
+    inject.send(again).unwrap();
+
+    let after = env
+        .until_local("the kill settled", 10, |l| {
+            !l.sessions.iter().any(|s| s.0 == sid)
+        })
+        .await;
+    assert!(env.spawner.child(0).unwrap().killed_by_host());
+    assert!(after.failures.is_empty(), "no failure record: {after:#?}");
+    assert_eq!(after.strikes, 0, "no strike: {after:#?}");
+    assert!(
+        after.backoffs.is_empty(),
+        "no backoff: {:?}",
+        after.backoffs
+    );
+    assert!(
+        after.claims.iter().all(|c| c.1.as_deref() != Some(&sid)),
+        "{after:#?}"
+    );
+    env.release("V1");
+    env.until_installed(&["A/V1.mokuro"]).await;
+    let end = env
+        .until_local("nothing claimed", 10, |l| l.claims.is_empty())
+        .await;
+    assert!(end.failures.is_empty(), "{end:#?}");
+    assert_eq!(end.strikes, 0, "{end:#?}");
+    assert_eq!(env.spawner.spawned(), 2);
     env.stop().await;
 }
 

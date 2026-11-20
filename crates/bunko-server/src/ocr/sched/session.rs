@@ -44,7 +44,9 @@ pub struct Session {
     pub draining: Option<String>,
     pub fatal_error: Option<String>,
     /// The processor said `spawn_failed`: its runner was never started, so nothing the
-    /// session held was ever read.
+    /// session held was ever read. This server's OCR worker host also says it for a
+    /// session its worker took down that is not to blame: one whose models were still
+    /// loading, or one beside the session the host killed the worker for.
     pub spawn_failed: bool,
     pub next_claim_at: f64,
 }
@@ -1086,11 +1088,14 @@ impl Scheduler {
         let paused = self.machine_paused(&s.pid);
         let cancelled = s.jobs.values().any(|j| self.cancelled.contains(&j.job));
         let ready = s.ready_at.is_some();
-        // This server's runner that was never started (its OCR worker did not come up)
-        // never saw the volumes: the start backs off, and that is all. A processor's
-        // runner that never became ready already blames no volume (below) but is a
-        // strike on that machine, as in 0.5.2.
-        let never_started_here = s.local && s.spawn_failed && !ready;
+        // This server's runner that was never started (its OCR worker did not come up),
+        // or that its worker took down for no doing of its own (models still loading, or
+        // the worker killed for another session or for breaking the protocol): its
+        // volumes go back unrecorded and it is no strike; a runner that was not ready
+        // also backs its row's start off (below). A processor's runner that never
+        // became ready already blames no volume (below) but is a strike on that
+        // machine, as in 0.5.2.
+        let not_its_doing = s.local && s.spawn_failed;
         if !ready
             && !killed
             && fatal_error.is_some()
@@ -1114,7 +1119,7 @@ impl Scheduler {
                 && !processor_left
                 && !paused
                 && !killed
-                && !never_started_here
+                && !not_its_doing
             {
                 self.strike(&s.row, &s.machine, error);
             }
@@ -1128,7 +1133,7 @@ impl Scheduler {
         });
         let blame_oldest = !self.stopping && !processor_left && !paused;
         let environment =
-            (!s.local && !ready) || never_started_here || precision_refused(fatal_error.as_deref());
+            (!s.local && !ready) || not_its_doing || precision_refused(fatal_error.as_deref());
         let oldest = s
             .order
             .first()
@@ -1145,7 +1150,7 @@ impl Scheduler {
                 self.release(&entry.job, &error, true);
             }
         }
-        if !blame_oldest || cancelled || killed || never_started_here {
+        if !blame_oldest || cancelled || killed || not_its_doing {
             return;
         }
         if s.completed == 0 {

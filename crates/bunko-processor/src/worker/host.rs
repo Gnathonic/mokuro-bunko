@@ -22,15 +22,26 @@
 //! * **Up**: ops and events pass through (the activity is fed both, as the in-process
 //!   hub feeds it). With no session and no benchmark open for [`IDLE_EXIT`] the child is
 //!   told to `leave`. A session cancelled that says no `exit` within [`CANCEL_WAIT`]
-//!   has a wedged runner: the child is killed.
+//!   has a wedged runner: the child is killed. That wait starts at the session's `ready`
+//!   if its models were still loading (a runner sees its cancel only once they are
+//!   loaded); one that says neither within [`LOAD_CANCEL_WAIT`] is wedged too.
 //! * **Leaving**: ops wait; once the child is gone, a waiting `open_session` or `bench`
 //!   starts the next (never two children at once).
 //! * **Crash** (the child ends, is killed, or breaks the protocol while Up): the events
-//!   it said before are passed on first, then every open session gets `fatal` + `exit`
-//!   (its exit status as the returncode) and every open benchmark `fatal` + `exit{1}`,
-//!   after the scratch they leave is removed (every claim directory but those whose
-//!   `volume_done` was passed on: the server owns those). The scheduler treats that as
-//!   it treats a runner that died. The next demand starts a new child.
+//!   it said before are passed on first, then, after the scratch the open sessions and
+//!   benchmarks leave is removed (every claim directory but those whose `volume_done`
+//!   was passed on: the server owns those), each open session ends by who answers for
+//!   it:
+//!   - a session that was ready when the child ended by itself (a crash, an OOM kill), or
+//!     the one the host killed it for (a cancel it never answered), gets `fatal` +
+//!     `exit` (the exit status as the returncode, never 0): the scheduler treats it as a
+//!     runner that died (its oldest volume blamed, a strike);
+//!   - every other session gets `spawn_failed` + `exit{1}`: one that was not ready had
+//!     read no volume, and one the host's kill was not about did nothing wrong. This
+//!     server's scheduler blames no volume for it and counts no strike, and backs the
+//!     row off if the session was not ready (as for a child that never started).
+//!
+//!   Every open benchmark gets `fatal` + `exit{1}`. The next demand starts a new child.
 //! * **Retiring** (the op sender dropped): the child is told to `leave`, given
 //!   `leave_wait` plus [`KILL_GRACE`], then killed. Nothing is synthesized: the
 //!   scheduler already let go of the machine.
@@ -61,8 +72,17 @@ pub const HELLO_WAIT: Duration = Duration::from_secs(120);
 pub const LEAVE_WAIT: Duration = Duration::from_secs(10);
 /// How long past its leave's wait a child has to exit before it is killed.
 pub const KILL_GRACE: Duration = Duration::from_secs(2);
-/// How long a cancelled session may take to say its `exit`.
+/// How long a cancelled session may take to say its `exit`, from its cancel or (one
+/// whose models were still loading) from its `ready`.
 pub const CANCEL_WAIT: Duration = Duration::from_secs(60);
+/// How long a session cancelled while its models load may take to say `ready` or
+/// `exit` before its worker counts as wedged. A runner sees its cancel only once its
+/// models are loaded, and loads take turns, so a cancelled session may wait for others'
+/// loads before its own ends. The scheduler gives a session that says nothing this long
+/// ([`bunko_proto::SESSION_WEDGE_SECONDS`], a load included) before it calls it wedged,
+/// so the worker is never killed for a load the scheduler would still wait for; and a
+/// kill at this bound blames no session (none that was loading had read a volume).
+pub const LOAD_CANCEL_WAIT: Duration = Duration::from_secs(bunko_proto::SESSION_WEDGE_SECONDS);
 /// The least time between one child's end and the next spawn.
 pub const RESPAWN_GAP: Duration = Duration::from_secs(2);
 /// The most ops that wait for a child to start (or to finish leaving).
@@ -155,6 +175,7 @@ pub struct HostOptions {
     pub hello_wait: Duration,
     pub leave_wait: Duration,
     pub cancel_wait: Duration,
+    pub load_cancel_wait: Duration,
     pub respawn_gap: Duration,
     pub on_hello: Option<OnHello>,
     pub on_exit: Option<OnExit>,
@@ -171,6 +192,7 @@ impl HostOptions {
             hello_wait: HELLO_WAIT,
             leave_wait: LEAVE_WAIT,
             cancel_wait: CANCEL_WAIT,
+            load_cancel_wait: LOAD_CANCEL_WAIT,
             respawn_gap: RESPAWN_GAP,
             on_hello: None,
             on_exit: None,
@@ -216,8 +238,9 @@ pub async fn start(
         said: None,
         open_sids: HashSet::new(),
         open_bids: HashSet::new(),
+        ready: HashSet::new(),
         done: HashSet::new(),
-        cancelled_at: HashMap::new(),
+        wedged_by: HashMap::new(),
         last_exit: None,
         phase: Phase::Starting {
             child: None,
@@ -396,6 +419,14 @@ enum Wake {
     Timer,
 }
 
+/// How a child's end came about.
+enum Ending {
+    /// It ended (or its output did) by itself.
+    ByItself,
+    /// The host kills it, for the session or benchmark named, if any.
+    Killed(Option<String>),
+}
+
 struct Host {
     spawn: Arc<dyn Spawn>,
     options: HostOptions,
@@ -411,10 +442,13 @@ struct Host {
     said: Option<Availability>,
     open_sids: HashSet<String>,
     open_bids: HashSet<String>,
+    /// Open sessions that said `ready` and benchmarks that said `bench_ready`.
+    ready: HashSet<String>,
     /// Claims whose `volume_done` was passed on: the server owns their directories.
     done: HashSet<(String, String)>,
-    /// Cancelled sessions and benchmarks not yet ended, and since when.
-    cancelled_at: HashMap<String, Instant>,
+    /// Cancelled sessions and benchmarks not yet ended, and when their runner counts
+    /// as wedged.
+    wedged_by: HashMap<String, Instant>,
     last_exit: Option<Instant>,
     phase: Phase,
     ended: bool,
@@ -509,11 +543,7 @@ impl Host {
             Phase::Starting { hello_by, .. } => *hello_by,
             Phase::Up { idle_since, .. } => {
                 let idle = idle_since.map(|t| t + self.options.idle_exit);
-                let wedged = self
-                    .cancelled_at
-                    .values()
-                    .min()
-                    .map(|t| *t + self.options.cancel_wait);
+                let wedged = self.wedged_by.values().min().copied();
                 idle.into_iter().chain(wedged).min()
             }
             Phase::Leaving { kill_at, .. } => Some(*kill_at),
@@ -527,18 +557,18 @@ impl Host {
             Wake::Pause => self.on_pause().await,
             Wake::PauseGone => self.options.pause = None,
             Wake::Frame(frame) => self.on_frame(frame).await,
-            Wake::Violation(why) => self.on_child_end(Some(why), true).await,
+            Wake::Violation(why) => self.on_child_end(Some(why), Ending::Killed(None)).await,
             Wake::OutputEnded => {
                 if let Some(child) = self.child_mut() {
                     child.output_ended = true;
                 }
-                self.on_child_end(None, false).await;
+                self.on_child_end(None, Ending::ByItself).await;
             }
             Wake::Exited(exit) => {
                 if let Some(child) = self.child_mut() {
                     child.exited = Some((exit, Instant::now()));
                 }
-                self.on_child_end(None, false).await;
+                self.on_child_end(None, Ending::ByItself).await;
             }
             Wake::Timer => self.on_timer().await,
         }
@@ -637,7 +667,13 @@ impl Host {
             Op::Cancel { sid, bid, .. } => {
                 for id in [sid, bid].into_iter().flatten() {
                     if self.open_sids.contains(id) || self.open_bids.contains(id) {
-                        self.cancelled_at.entry(id.clone()).or_insert(now);
+                        // Still loading: its wait starts at its ready (`say`).
+                        let wait = if self.ready.contains(id) {
+                            self.options.cancel_wait
+                        } else {
+                            self.options.load_cancel_wait
+                        };
+                        self.wedged_by.entry(id.clone()).or_insert(now + wait);
                     }
                 }
             }
@@ -697,15 +733,21 @@ impl Host {
                 }
             }
             ("starting", FromWorker::Event(_)) => {
-                self.on_child_end(Some("it spoke before its hello".into()), true)
-                    .await;
+                let why = Some("it spoke before its hello".into());
+                self.on_child_end(why, Ending::Killed(None)).await;
             }
             ("up" | "leaving", FromWorker::Event(event)) => {
                 self.say(event).await;
             }
-            ("up", _) => {
-                self.on_child_end(Some("it said hello twice".into()), true)
-                    .await;
+            ("up", FromWorker::Hello(_)) => {
+                let why = Some("it said hello twice".into());
+                self.on_child_end(why, Ending::Killed(None)).await;
+            }
+            ("up", FromWorker::Failed { error }) => {
+                let why = Some(format!(
+                    "it said it could not start after its hello ({error})"
+                ));
+                self.on_child_end(why, Ending::Killed(None)).await;
             }
             _ => {}
         }
@@ -781,8 +823,18 @@ impl Host {
             Event::Exit { sid, .. } => {
                 self.open_sids.remove(sid);
                 self.open_bids.remove(sid);
-                self.cancelled_at.remove(sid);
+                self.ready.remove(sid);
+                self.wedged_by.remove(sid);
                 self.done.retain(|(s, _)| s != sid);
+            }
+            Event::Ready { sid: id, .. } | Event::BenchReady { bid: id, .. } => {
+                if self.open_sids.contains(id) || self.open_bids.contains(id) {
+                    self.ready.insert(id.clone());
+                }
+                // Cancelled while its models loaded: it can answer the cancel now.
+                if let Some(by) = self.wedged_by.get_mut(id) {
+                    *by = (*by).min(Instant::now() + self.options.cancel_wait);
+                }
             }
             Event::VolumeDone { sid, id, .. } => {
                 self.done.insert((sid.clone(), id.clone()));
@@ -839,18 +891,27 @@ impl Host {
                 }
             }
             Phase::Up { idle_since, child } => {
-                let wedged = self
-                    .cancelled_at
+                let mut wedged: Vec<&String> = self
+                    .wedged_by
                     .iter()
-                    .find(|(_, t)| **t + self.options.cancel_wait <= now)
-                    .map(|(id, _)| id.clone());
-                if let Some(id) = wedged {
-                    tracing::error!(
-                        "{id} did not end within {} s of its cancel: killing this server's OCR worker",
-                        self.options.cancel_wait.as_secs()
-                    );
-                    self.on_child_end(Some(format!("{id} would not end")), true)
-                        .await;
+                    .filter(|(_, by)| **by <= now)
+                    .map(|(id, _)| id)
+                    .collect();
+                wedged.sort();
+                if let Some(id) = wedged.first().map(|id| (*id).clone()) {
+                    let why = if self.ready.contains(&id) {
+                        format!(
+                            "{id} did not end within {} s of its cancel",
+                            self.options.cancel_wait.as_secs()
+                        )
+                    } else {
+                        format!(
+                            "{id} was cancelled while its models loaded and said nothing for {} s",
+                            self.options.load_cancel_wait.as_secs()
+                        )
+                    };
+                    tracing::error!("{why}: killing this server's OCR worker");
+                    self.on_child_end(Some(why), Ending::Killed(Some(id))).await;
                     return;
                 }
                 if idle_since.is_some_and(|t| t + self.options.idle_exit <= now) {
@@ -871,8 +932,8 @@ impl Host {
             }
             Phase::Leaving { kill_at, .. } if *kill_at <= now => {
                 tracing::warn!("this server's OCR worker did not leave in time: killing it");
-                self.on_child_end(Some("it did not leave in time".into()), true)
-                    .await;
+                let why = Some("it did not leave in time".into());
+                self.on_child_end(why, Ending::Killed(None)).await;
             }
             _ => {}
         }
@@ -905,9 +966,10 @@ impl Host {
         }
     }
 
-    /// The child ended, was found broken (`why`; `kill`: it may still run), or is to be
-    /// killed: what that means depends on the phase.
-    async fn on_child_end(&mut self, why: Option<String>, kill: bool) {
+    /// The child ended, or the host ends it (`why`): what that means depends on the
+    /// phase.
+    async fn on_child_end(&mut self, why: Option<String>, ending: Ending) {
+        let kill = matches!(ending, Ending::Killed(_));
         if kill && let Some(child) = self.child_mut() {
             child.kill();
         }
@@ -932,7 +994,12 @@ impl Host {
             Phase::Up { mut child, .. } => {
                 self.reap(&mut child, Instant::now() + REAP_WAIT, true)
                     .await;
-                self.crashed(child, why).await;
+                // One that is still there once its end was seen is killed too.
+                let culprit = match ending {
+                    Ending::Killed(culprit) => Some(culprit),
+                    Ending::ByItself => child.killed_at.is_some().then_some(None),
+                };
+                self.crashed(child, why, culprit).await;
             }
             Phase::Leaving {
                 mut child, buffer, ..
@@ -1060,25 +1127,46 @@ impl Host {
         }
     }
 
-    /// The child in Up is gone: its sessions and benchmarks end as a crash.
-    async fn crashed(&mut self, child: Child, why: Option<String>) {
+    /// The child in Up is gone: its sessions and benchmarks end with it. `killed`: the
+    /// host killed it, for the session named (if any); else it ended by itself.
+    async fn crashed(&mut self, child: Child, why: Option<String>, killed: Option<Option<String>>) {
         self.child_gone(&child);
         let status = child.status();
         let mut sids: Vec<String> = self.open_sids.drain().collect();
         let mut bids: Vec<String> = self.open_bids.drain().collect();
         sids.sort();
         bids.sort();
-        let why = why.map(|w| format!(": {w}")).unwrap_or_default();
+        let ready = std::mem::take(&mut self.ready);
+        let how = match (&killed, why) {
+            (Some(_), Some(why)) => format!("was killed ({why})"),
+            (Some(_), None) => format!("was killed ({status})"),
+            (None, Some(why)) => format!("stopped unexpectedly ({status}): {why}"),
+            (None, None) => format!("stopped unexpectedly ({status})"),
+        };
+        // Who answers for it: a ready session when it ended by itself (what its runner
+        // read may have brought it down), or the one it was killed for.
+        let blamed = |sid: &String| {
+            ready.contains(sid)
+                && match &killed {
+                    None => true,
+                    Some(culprit) => culprit.as_ref() == Some(sid),
+                }
+        };
         if sids.is_empty() && bids.is_empty() {
-            tracing::warn!("This server's OCR worker stopped while idle ({status}){why}");
+            tracing::warn!("This server's OCR worker {how} while idle");
         } else {
+            let crashes = sids.iter().filter(|s| blamed(s)).count();
+            let benches = match bids.len() {
+                0 => String::new(),
+                n => format!(", {n} benchmark(s) fail"),
+            };
             tracing::error!(
-                "This server's OCR worker stopped unexpectedly ({status}){why}; its {} session(s) end as a crash",
-                sids.len() + bids.len()
+                "This server's OCR worker {how}: {crashes} session(s) end as a crash, {} go back to the queue{benches}",
+                sids.len() - crashes
             );
         }
         let done = std::mem::take(&mut self.done);
-        self.cancelled_at.clear();
+        self.wedged_by.clear();
         let results = self.options.results_dir.clone();
         let scratch = (sids.clone(), bids.clone());
         let _ = tokio::task::spawn_blocking(move || {
@@ -1086,16 +1174,34 @@ impl Host {
         })
         .await;
         self.down().await;
-        let error = format!("this server's OCR worker stopped unexpectedly ({status})");
+        let error = format!("this server's OCR worker {how}");
         for sid in sids {
-            self.say(Event::Fatal {
+            if blamed(&sid) {
+                self.say(Event::Fatal {
+                    sid: sid.clone(),
+                    error: error.clone(),
+                })
+                .await;
+                self.say(Event::Exit {
+                    sid,
+                    returncode: Some(status.returncode()),
+                })
+                .await;
+                continue;
+            }
+            let error = if ready.contains(&sid) {
+                format!("{error}, not because of this session")
+            } else {
+                format!("{error} before this session was ready")
+            };
+            self.say(Event::SpawnFailed {
                 sid: sid.clone(),
-                error: error.clone(),
+                error,
             })
             .await;
             self.say(Event::Exit {
                 sid,
-                returncode: Some(status.returncode()),
+                returncode: Some(1),
             })
             .await;
         }
