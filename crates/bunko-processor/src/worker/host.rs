@@ -1607,7 +1607,9 @@ fn clean_scratch(
     bids: &[String],
     done: &HashSet<(String, String)>,
 ) {
-    for sid in sids {
+    // Ids come from the scheduler; one that is not an id (empty, `.`, `..`, a path)
+    // must never name a directory to remove.
+    for sid in sids.iter().filter(|id| valid_id(id)) {
         let dir = results.join(sid);
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
@@ -1625,7 +1627,38 @@ fn clean_scratch(
         }
         let _ = std::fs::remove_dir(&dir);
     }
-    for bid in bids {
+    for bid in bids.iter().filter(|id| valid_id(id)) {
         let _ = std::fs::remove_dir_all(results.join(bid));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ids come from the scheduler; one that is not an id (empty, `.`, `..`, a path)
+    /// never names a directory to remove, least of all the results directory itself.
+    #[test]
+    fn the_scratch_cleanup_removes_only_what_ids_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let results = dir.path().join("results");
+        std::fs::create_dir_all(results.join("s1/v1")).unwrap();
+        std::fs::create_dir_all(results.join("kept/v1")).unwrap();
+        std::fs::write(results.join("top-level"), b"x").unwrap();
+        // Never an absolute path here: with a broken guard, what an id names is removed.
+        let odd: Vec<String> = ["", ".", "..", "kept/v1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        for id in &odd {
+            assert!(!valid_id(id), "{id:?} passes as an id");
+        }
+        clean_scratch(&results, &odd, &odd, &HashSet::new());
+        assert!(results.join("top-level").exists());
+        assert!(results.join("kept/v1").is_dir());
+        assert!(dir.path().exists());
+        clean_scratch(&results, &["s1".to_string()], &[], &HashSet::new());
+        assert!(!results.join("s1").exists());
+        assert!(results.join("kept/v1").is_dir());
     }
 }
