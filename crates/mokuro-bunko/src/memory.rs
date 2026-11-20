@@ -10,16 +10,21 @@
 //! 0.5 GiB under load and 0.3 GiB at a trickle on a 10k-volume library. These settings
 //! close that (with the request runtime's 2 s keep-alive, [`request_runtime`]):
 //!
-//! - [`release_blocking_thread`]: request work on the blocking pool ends with
-//!   `mi_collect(true)` on its own thread (through [`bunko_core::mem::released`]), which
-//!   frees the thread's empty and retired pages and purges what the heaps have returned.
-//!   At most once per [`RELEASE_EVERY`] per thread: under load a thread runs a task
-//!   every few hundred microseconds, and a release after every task cost about a tenth
-//!   of the throughput.
+//! - [`release_blocking_thread`]: work on the blocking pool ends with `mi_collect(true)`
+//!   on its own thread (through [`bunko_core::mem::spawn_blocking`]), which frees the
+//!   thread's empty and retired pages and purges what the heaps have returned. At most
+//!   once per [`RELEASE_EVERY`] per thread. Under load it costs CPU: pages it returns are
+//!   faulted back in by the next request (7-8% more CPU per request than without it,
+//!   measured). A longer limit did not make that cheaper (1 s: the same CPU, twice the
+//!   memory under load), nor did skipping the release while many tasks run (less CPU,
+//!   200-280 MiB under load). The metadata thread, which outlives every pass, releases
+//!   after each piece of work the same way. The runtimes' few async worker threads do
+//!   not: a release when they park cost throughput for 3 MiB.
 //! - [`purge_periodically`]: what an exiting or releasing thread returned is purged on
 //!   the next allocation anywhere; an idle server makes none, so the background runtime
 //!   purges every [`PURGE_EVERY`].
-//! - SQLite allocates through mimalloc too ([`sqlite_on_mimalloc`]). With the C
+//! - SQLite allocates through mimalloc too ([`sqlite_on_mimalloc`]), its page cache in a
+//!   region of its own ([`sqlite_page_cache_region`]). With the C
 //!   library's `malloc` its 8-10 MiB of caches in use held 25-28 MiB of the static musl
 //!   build's memory at a trickle and idle (musl keeps the groups it frees; `malloc_trim`
 //!   and `mallopt` do nothing there), and glibc, whose arenas spread over the blocking
@@ -81,8 +86,11 @@ pub fn collect_now() {
 pub fn configure_server() {
     disable_thp();
     limit_c_arenas();
+    // Before SQLite starts (its first connection): it refuses both afterwards.
     if !sqlite_on_mimalloc() {
         tracing::warn!("SQLite keeps the C library's allocator: it had started already");
+    } else if !sqlite_page_cache_region() {
+        tracing::warn!("SQLite's page cache has no region of its own");
     }
     bunko_core::mem::set_thread_release(release_blocking_thread);
 }
@@ -102,6 +110,49 @@ pub fn sqlite_on_mimalloc() -> bool {
     };
     rc == ffi::SQLITE_OK
 }
+
+/// Give SQLite's page cache one region of its own (`SQLITE_CONFIG_PAGECACHE`), the size of
+/// the database's page-cache budget (`bunko_db::DbOptions::cache_size_kib`, 8 MiB), set
+/// aside once and touched only as pages fill it. Cached pages otherwise came from the
+/// heap of whichever blocking thread read them and stayed for as long as they were
+/// cached: a few MiB of cached pages pinned parts of many threads' heaps (16 MiB more at a
+/// trickle and idle). Pages that do not fit (a larger page size, the cloud stores' own
+/// databases once it is full) come from SQLite's allocator as before. `false` when SQLite
+/// had started.
+pub fn sqlite_page_cache_region() -> bool {
+    let mut header: c_int = 0;
+    // SAFETY: SQLITE_CONFIG_PCACHE_HDRSZ writes one int through the pointer, which
+    // points at a local; SQLite answers it at any time.
+    let rc =
+        unsafe { ffi::sqlite3_config(ffi::SQLITE_CONFIG_PCACHE_HDRSZ, &mut header as *mut c_int) };
+    if rc != ffi::SQLITE_OK {
+        return false;
+    }
+    let slot = SQLITE_PAGE_SIZE + usize::try_from(header).unwrap_or(0);
+    let budget = bunko_db::DbOptions::default().cache_size_kib as usize * 1024;
+    let slots = (budget / slot).max(1);
+    let (Ok(slot_size), Ok(count)) = (c_int::try_from(slot), c_int::try_from(slots)) else {
+        return false;
+    };
+    // Zeroed and never freed: SQLite uses it for as long as the process runs. Fresh
+    // zeroed memory from the allocator is not resident until written.
+    let region: &'static mut [u8] = Box::leak(vec![0u8; slot * slots].into_boxed_slice());
+    // SAFETY: SQLITE_CONFIG_PAGECACHE takes an 8-byte-aligned buffer (the allocator
+    // aligns this one to at least 16) of `count` slots of `slot_size` bytes that stays
+    // valid while SQLite runs (leaked). SQLite refuses the call once it has started.
+    let rc = unsafe {
+        ffi::sqlite3_config(
+            ffi::SQLITE_CONFIG_PAGECACHE,
+            region.as_mut_ptr() as *mut c_void,
+            slot_size,
+            count,
+        )
+    };
+    rc == ffi::SQLITE_OK
+}
+
+/// The page size of the server's databases (SQLite's default).
+const SQLITE_PAGE_SIZE: usize = 4096;
 
 /// The allocator SQLite uses after [`sqlite_on_mimalloc`].
 struct MemMethods(ffi::sqlite3_mem_methods);

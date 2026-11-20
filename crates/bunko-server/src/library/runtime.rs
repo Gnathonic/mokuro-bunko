@@ -874,7 +874,10 @@ impl LibraryRuntime {
 fn metadata_loop(me: Weak<LibraryRuntime>, worker: Arc<MetadataWorker>) {
     while let Some(work) = worker.next_work() {
         let Some(rt) = me.upgrade() else { return };
-        rt.run_work(work);
+        // This thread lives as long as the library and waits between passes: what a
+        // pass freed (a large sidecar's parse) goes back with its heap
+        // (bunko_core::mem, ARCHITECTURE.md §4).
+        bunko_core::mem::released(|| rt.run_work(work));
     }
 }
 

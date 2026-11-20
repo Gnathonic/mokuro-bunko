@@ -105,7 +105,7 @@ fn blocking_request_work_gives_its_memory_back() {
 }
 
 #[test]
-fn sqlite_allocates_through_mimalloc() {
+fn sqlite_allocates_through_mimalloc_and_caches_pages_in_its_region() {
     let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
     // Before this process's first connection, as in `serve`.
     memory::configure_server();
@@ -116,6 +116,20 @@ fn sqlite_allocates_through_mimalloc() {
         .query_row("SELECT length(x) FROM t", [], |r| r.get(0))
         .unwrap();
     assert_eq!(len, 200_000);
+    // Its cached pages sit in the region set aside for them, not on the heap.
+    let (mut used, mut highwater) = (0i64, 0i64);
+    // SAFETY: sqlite3_status64 writes two integers through pointers to locals.
+    let rc = unsafe {
+        rusqlite::ffi::sqlite3_status64(
+            rusqlite::ffi::SQLITE_STATUS_PAGECACHE_USED,
+            &mut used,
+            &mut highwater,
+            0,
+        )
+    };
+    assert_eq!(rc, rusqlite::ffi::SQLITE_OK);
+    assert!(used > 0, "no page in SQLite's page-cache region");
+    drop(conn);
     unsafe extern "C" {
         fn mi_is_in_heap_region(p: *const std::ffi::c_void) -> bool;
     }
