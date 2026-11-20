@@ -10,7 +10,9 @@
 //! ```
 //!
 //! * **Down**: no child. An `open_session` or `bench` spawns one (at least
-//!   [`RESPAWN_GAP`] after the last one ended) and waits for it with the op; any other op
+//!   [`RESPAWN_GAP`] after the last one ended, and never while a killed one has not
+//!   exited: such a one that is still there [`EXIT_WAIT`] after its kill fails the
+//!   starts that wait for it) and waits for it with the op; any other op
 //!   names nothing open and is dropped. A change of the pause is said here
 //!   (`availability`), as the child's hub would, so the scheduler's view of it stays
 //!   current while no child runs.
@@ -92,6 +94,9 @@ pub const INPUT_WAIT: Duration = Duration::from_secs(60);
 /// The most bytes of frames that wait for a child's input beyond its pipe and the
 /// writer's queue (`TO_CHILD` frames): a child that far behind is wedged.
 pub const PENDING_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// How long after its kill a child that has not exited holds the next spawn back
+/// before the starts that wait for it fail.
+pub const EXIT_WAIT: Duration = Duration::from_secs(30);
 /// The least time between one child's end and the next spawn.
 pub const RESPAWN_GAP: Duration = Duration::from_secs(2);
 /// The most ops that wait for a child to start (or to finish leaving).
@@ -259,6 +264,7 @@ pub async fn start(
         done: HashSet::new(),
         wedged_by: HashMap::new(),
         last_exit: None,
+        lingering: None,
         phase: Phase::Starting {
             child: None,
             buffer: Vec::new(),
@@ -543,11 +549,20 @@ enum Wake {
     Violation(String),
     OutputEnded,
     Exited(ExitInfo),
+    /// The killed child that lingered has exited.
+    LingeringExited(ExitInfo),
     /// The writer of the child's input has room for what waits.
     Room,
     /// Writing the child's input failed (None: the writer just ended).
     WriteFailed(Option<String>),
     Timer,
+}
+
+struct Lingering {
+    exit: oneshot::Receiver<ExitInfo>,
+    pid: Option<u32>,
+    /// When the starts that wait for it fail.
+    give_up_at: Instant,
 }
 
 /// How a child's end came about.
@@ -581,6 +596,9 @@ struct Host {
     /// as wedged.
     wedged_by: HashMap<String, Instant>,
     last_exit: Option<Instant>,
+    /// A killed child that had not exited when the host stopped waiting for it: no
+    /// other is spawned until it has (two on one GPU could run out of its memory).
+    lingering: Option<Lingering>,
     phase: Phase,
     ended: bool,
 }
@@ -627,6 +645,7 @@ impl Host {
             ops,
             options,
             phase,
+            lingering,
             ..
         } = self;
         let child = match phase {
@@ -667,6 +686,7 @@ impl Host {
                 None => Wake::OutputEnded,
             },
             exit = exit_opt(exit) => Wake::Exited(exit),
+            exit = exit_opt(lingering.as_mut().map(|l| &mut l.exit)) => Wake::LingeringExited(exit),
             op = ops.recv() => match op {
                 Some(op) => Wake::Op(op),
                 None => Wake::OpsClosed,
@@ -686,7 +706,11 @@ impl Host {
                 child: None,
                 spawn_at,
                 ..
-            } => Some(*spawn_at),
+            } => Some(match &self.lingering {
+                // Its exit is a wake of its own.
+                Some(l) => l.give_up_at,
+                None => *spawn_at,
+            }),
             Phase::Starting { hello_by, .. } => *hello_by,
             Phase::Up { idle_since, child } => {
                 let idle = idle_since.map(|t| t + self.options.idle_exit);
@@ -717,6 +741,24 @@ impl Host {
                     child.exited = Some((exit, Instant::now()));
                 }
                 self.on_child_end(None, Ending::ByItself).await;
+            }
+            Wake::LingeringExited(exit) => {
+                let now = Instant::now();
+                if let Some(l) = self.lingering.take() {
+                    tracing::info!(
+                        "the last OCR worker of this server ({}) has exited ({exit}) since it was killed",
+                        l.pid.map(|p| format!("pid {p}")).unwrap_or_default()
+                    );
+                }
+                self.last_exit = Some(now);
+                if let Phase::Starting {
+                    child: None,
+                    spawn_at,
+                    ..
+                } = &mut self.phase
+                {
+                    *spawn_at = (*spawn_at).max(now + self.options.respawn_gap);
+                }
             }
             Wake::Room => {
                 if let Some(child) = self.child_mut() {
@@ -785,7 +827,7 @@ impl Host {
                     spawn_at,
                     hello_by: None,
                 };
-                if spawn_at <= now {
+                if spawn_at <= now && self.lingering.is_none() {
                     self.spawn_child().await;
                 }
             }
@@ -1111,7 +1153,23 @@ impl Host {
                 child: None,
                 spawn_at,
                 ..
-            } if *spawn_at <= now => self.spawn_child().await,
+            } => match &self.lingering {
+                Some(l) if l.give_up_at <= now => {
+                    let error = format!(
+                        "the last one ({}) has not exited {} s after it was killed",
+                        l.pid.map(|p| format!("pid {p}")).unwrap_or_default(),
+                        EXIT_WAIT.as_secs()
+                    );
+                    if let Phase::Starting { buffer, .. } =
+                        std::mem::replace(&mut self.phase, Phase::Down)
+                    {
+                        self.start_failed(None, buffer, error).await;
+                    }
+                }
+                Some(_) => {}
+                None if *spawn_at <= now => self.spawn_child().await,
+                None => {}
+            },
             Phase::Starting {
                 hello_by: Some(at), ..
             } if *at <= now => {
@@ -1318,7 +1376,19 @@ impl Host {
                     } else if child.killed_at.is_none() {
                         child.kill();
                     } else {
-                        tracing::warn!("this server's OCR worker did not end after it was killed");
+                        // Gone as far as its sessions go; the next child waits for its exit.
+                        tracing::warn!(
+                            "this server's OCR worker ({}) did not end within {} s of its kill: no other starts until it has",
+                            child.pid_text(),
+                            REAP_WAIT.as_secs()
+                        );
+                        let killed_at = child.killed_at.unwrap_or_else(Instant::now);
+                        let exit = std::mem::replace(&mut child.exit, oneshot::channel().1);
+                        self.lingering = Some(Lingering {
+                            exit,
+                            pid: child.pid,
+                            give_up_at: killed_at + EXIT_WAIT,
+                        });
                         child.exited = Some((ExitInfo::default(), Instant::now()));
                         child.output_ended = true;
                     }

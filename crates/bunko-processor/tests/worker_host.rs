@@ -1205,6 +1205,166 @@ async fn a_worker_whose_input_cannot_be_written_is_ended_with_the_reason() {
     assert_eq!(*exits.lock(), [ExitInfo::signal(9)]);
 }
 
+/// A child that a kill does not end at once (as a process stuck in the kernel, a GPU
+/// driver's teardown, does not): it ends when the test says.
+struct Stubborn {
+    /// The test's ends of each child spawned, in order.
+    children: mpsc::UnboundedSender<Stub>,
+    spawned: std::sync::atomic::AtomicUsize,
+}
+
+struct Stub {
+    script: Script,
+    die: Option<oneshot::Sender<ExitInfo>>,
+    killed: Arc<AtomicBool>,
+}
+
+impl Stub {
+    fn die(&mut self) {
+        if let Some(die) = self.die.take() {
+            let _ = die.send(ExitInfo::signal(9));
+        }
+    }
+}
+
+impl host::Spawn for Stubborn {
+    fn spawn(&self) -> futures_util::future::BoxFuture<'static, std::io::Result<host::Spawned>> {
+        let pid = 100 + self.spawned.fetch_add(1, Ordering::SeqCst) as u32;
+        let (host_in, child_in) = tokio::io::duplex(64 * 1024);
+        let (child_out, host_out) = tokio::io::duplex(64 * 1024);
+        let (die, exit) = oneshot::channel();
+        let killed = Arc::new(AtomicBool::new(false));
+        let _ = self.children.send(Stub {
+            script: Script {
+                from_host: BufReader::new(child_in),
+                to_host: child_out,
+                quit: None,
+            },
+            die: Some(die),
+            killed: killed.clone(),
+        });
+        Box::pin(async move {
+            Ok(host::Spawned {
+                stdin: Box::new(host_in),
+                stdout: Box::new(host_out),
+                pid: Some(pid),
+                exit: Box::pin(async move { exit.await.unwrap_or_default() }),
+                kill: Box::new(move || killed.store(true, Ordering::SeqCst)),
+                last_words: Box::new(|| None),
+            })
+        })
+    }
+}
+
+fn stubborn() -> (Arc<Stubborn>, mpsc::UnboundedReceiver<Stub>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let spawner = Arc::new(Stubborn {
+        children: tx,
+        spawned: Default::default(),
+    });
+    (spawner, rx)
+}
+
+async fn next_stub(children: &mut mpsc::UnboundedReceiver<Stub>) -> Stub {
+    tokio::time::timeout(NEVER, children.recv())
+        .await
+        .expect("no child started")
+        .unwrap()
+}
+
+/// Start a host over `spawner` whose first child says hello and is killed for a second
+/// one, but does not end: returned with the host, its session `s1` given back.
+async fn killed_but_running(
+    spawner: &Arc<Stubborn>,
+    children: &mut mpsc::UnboundedReceiver<Stub>,
+    dir: &Path,
+) -> (HostLink, Stub) {
+    let (options, _) = options(dir);
+    let starting = tokio::spawn(host::start(
+        spawner.clone(),
+        options,
+        CancellationToken::new(),
+    ));
+    let mut first = next_stub(children).await;
+    first.script.hello().await;
+    let mut link = starting.await.unwrap().unwrap();
+    link.ops.send(open("s1")).await.unwrap();
+    first.script.hello().await;
+    assert!(is_spawn_failed(
+        &event(&mut link).await,
+        "s1",
+        "hello twice"
+    ));
+    assert_eq!(event(&mut link).await, exit("s1", Some(1)));
+    assert!(first.killed.load(Ordering::SeqCst));
+    (link, first)
+}
+
+/// After a kill the next worker starts only once the killed one has really exited (two
+/// on one GPU could run out of its memory, and the new one's volume would be blamed),
+/// and then at least the respawn gap after that exit.
+#[tokio::test(start_paused = true)]
+async fn the_next_worker_waits_for_a_killed_one_to_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children) = stubborn();
+    let (mut link, mut first) = killed_but_running(&spawner, &mut children, dir.path()).await;
+    link.ops.send(open("s2")).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert_eq!(spawner.spawned.load(Ordering::SeqCst), 1, "none beside it");
+    let exited = Instant::now();
+    first.die();
+    let mut second = next_stub(&mut children).await;
+    assert!(
+        exited.elapsed() >= host::RESPAWN_GAP,
+        "{:?}",
+        exited.elapsed()
+    );
+    second.script.hello().await;
+    second.script.expect(ToWorker::Pause(None)).await;
+    second.script.expect(ToWorker::Op(open("s2"))).await;
+}
+
+/// A killed worker that does not exit within [`host::EXIT_WAIT`] of its kill fails the
+/// starts that wait for it (their rows back off) and every one after it, at once,
+/// until it is gone: never a second worker beside it.
+#[tokio::test(start_paused = true)]
+async fn a_killed_worker_that_never_exits_fails_the_next_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children) = stubborn();
+    let killed_at = Instant::now();
+    let (mut link, mut first) = killed_but_running(&spawner, &mut children, dir.path()).await;
+    link.ops.send(open("s2")).await.unwrap();
+    let said = event(&mut link).await;
+    assert!(
+        killed_at.elapsed() >= host::EXIT_WAIT,
+        "{:?}",
+        killed_at.elapsed()
+    );
+    assert!(
+        is_spawn_failed(&said, "s2", "the last one (pid 100) has not exited"),
+        "{said:?}"
+    );
+    assert_eq!(event(&mut link).await, exit("s2", Some(1)));
+    let t = Instant::now();
+    link.ops.send(open("s3")).await.unwrap();
+    assert!(is_spawn_failed(
+        &event(&mut link).await,
+        "s3",
+        "has not exited"
+    ));
+    assert_eq!(event(&mut link).await, exit("s3", Some(1)));
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    assert_eq!(spawner.spawned.load(Ordering::SeqCst), 1);
+    // Once it is gone, the next demand starts a worker.
+    first.die();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    link.ops.send(open("s4")).await.unwrap();
+    let mut second = next_stub(&mut children).await;
+    second.script.hello().await;
+    second.script.expect(ToWorker::Pause(None)).await;
+    second.script.expect(ToWorker::Op(open("s4"))).await;
+}
+
 // --- real time: the fake engine in the child -------------------------------------------------
 
 fn serving(fake: &FakePipeline, results: &Path) -> Arc<InProcessSpawner> {

@@ -183,7 +183,11 @@ and it is always there while OCR on this machine is on:
   strike, and the claims go back to the queue unrecorded.
 - **Idle exit.** With no session and no benchmark open for 60 s the worker is told to
   `leave`; its memory, GPU memory included, goes with it. Two workers never run at
-  once: ops that arrive while one leaves wait for it to be gone, then start the next.
+  once: ops that arrive while one leaves wait for it to be gone, then start the next. A
+  worker that was killed and has not exited 2 s later (stuck in a GPU driver's
+  teardown) is let go of for its sessions, but the next starts only once it has
+  exited; still there 30 s after its kill, it fails the starts that wait for it (their
+  rows back off) rather than put a second worker on the GPU beside it.
 - **Crash.** A worker that ends while it runs, or that the server kills (it breaks the
   protocol: a line over the cap, a second `hello`; it is wedged: its input is not read,
   or a cancelled session does not end),
