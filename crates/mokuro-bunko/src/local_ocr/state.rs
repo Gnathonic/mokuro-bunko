@@ -197,8 +197,7 @@ impl WorkerState {
         }
     }
 
-    /// How the last worker ended (None: none ended yet).
-    #[allow(dead_code)] // Kept for the log and tests; nothing reads it yet.
+    /// How the last worker ended (None: none ended yet; the admin overview says it).
     pub fn last_exit(&self) -> Option<ExitInfo> {
         *self.last_exit.lock()
     }

@@ -43,9 +43,9 @@ pub use super::types::{DavLocks, FileFacts, Job};
 pub struct LocalChannels {
     /// Ops in (bunko-processor's `LocalLink.ops`).
     pub ops: mpsc::Sender<Op>,
-    /// Events out, at most [`LOCAL_EVENTS`] waiting: a processor faster than the
-    /// scheduler waits instead of queueing in the server's memory (bunko-processor's
-    /// `LocalLink.events`, as it comes).
+    /// Events out, bounded: a processor faster than the scheduler waits instead of
+    /// queueing in the server's memory (bunko-processor's `LocalLink.events` or
+    /// `HostLink.events`, as it comes).
     pub events: mpsc::Receiver<Event>,
     pub catalog: Catalog,
     pub host: HostInfo,
@@ -97,10 +97,6 @@ fn wait_text(wait: Duration) -> String {
         format!("{secs} s")
     }
 }
-
-/// How many events of this server's processor may wait for the scheduler
-/// ([`LocalChannels::events`]).
-pub const LOCAL_EVENTS: usize = 16;
 
 /// A start of this server's local processor under way ([`LocalProcessorFactory::start`]).
 pub type LocalStart = BoxFuture<'static, Result<LocalChannels, String>>;

@@ -5116,8 +5116,14 @@ function renderMachine(m) {
         ? 'Compiled packages and GPU runtimes as this server\'s OCR worker found them when it last started (' +
             agoShort(Date.now() / 1000 - m.as_of) + ').'
         : '';
+    // A worker that did not end cleanly (`worker_last_exit`: {code, signal} or null).
+    const ended = m.worker_last_exit || null;
+    const crashed = ended && (ended.signal != null || (ended.code != null && ended.code !== 0))
+        ? 'The last OCR worker stopped unexpectedly (' +
+            (ended.signal != null ? 'signal ' + ended.signal : 'exit code ' + ended.code) + ').'
+        : '';
     document.getElementById('machine-models-dir').textContent = [mm.downloads === false
-        ? 'Downloads are off here (MOKURO_MODELS_DOWNLOAD).' : '', asOf].filter(Boolean).join(' ');
+        ? 'Downloads are off here (MOKURO_MODELS_DOWNLOAD).' : '', asOf, crashed].filter(Boolean).join(' ');
     const inUse = loadedPack || (m.packs || []).find((p) => p.in_use) || (m.packs || [])[0];
     document.getElementById('machine-models-backend').textContent = inUse
         ? 'Not counted here: the OCR backend (libtorch and its GPU libraries, ' + formatBytes(inUse.size) +

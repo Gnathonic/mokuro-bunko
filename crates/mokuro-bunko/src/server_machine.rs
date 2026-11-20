@@ -617,6 +617,15 @@ mod full {
             ),
             ("worker_running".into(), json!(running)),
             (
+                // How the last worker ended (null: none did yet).
+                "worker_last_exit".into(),
+                json!(
+                    m.worker
+                        .last_exit()
+                        .map(|e| json!({"code": e.code, "signal": e.signal}))
+                ),
+            ),
+            (
                 "install".into(),
                 serde_json::to_value(m.installer.as_ref().and_then(|i| i.view()))
                     .unwrap_or(Value::Null),
@@ -963,6 +972,24 @@ mod full {
             assert_eq!(starting["worker_running"], true);
             assert!(starting["backend"]["loaded"].is_null(), "{starting:#}");
             assert_eq!(in_use(&starting), [false, false]);
+        }
+
+        /// The overview says how the last worker ended (null before one did).
+        #[test]
+        fn the_overview_says_how_the_last_worker_ended() {
+            let dir = tempfile::tempdir().unwrap();
+            let (m, worker, _) = server(dir.path());
+            assert!(overview_of(&m)["worker_last_exit"].is_null());
+            worker.ended(bunko_processor::worker::ExitInfo::code(0));
+            assert_eq!(
+                overview_of(&m)["worker_last_exit"],
+                json!({"code": 0, "signal": null})
+            );
+            worker.ended(bunko_processor::worker::ExitInfo::signal(9));
+            assert_eq!(
+                overview_of(&m)["worker_last_exit"],
+                json!({"code": null, "signal": 9})
+            );
         }
 
         /// The models are planned on each request from the configuration and the files
