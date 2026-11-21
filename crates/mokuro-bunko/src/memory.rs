@@ -10,16 +10,18 @@
 //! 0.5 GiB under load and 0.3 GiB at a trickle on a 10k-volume library. These settings
 //! close that (with the request runtime's 2 s keep-alive, [`request_runtime`]):
 //!
-//! - [`release_blocking_thread`]: work on the blocking pool ends with `mi_collect(true)`
-//!   on its own thread (through [`bunko_core::mem::spawn_blocking`]), which frees the
-//!   thread's empty and retired pages and purges what the heaps have returned. At most
-//!   once per [`RELEASE_EVERY`] per thread. Under load it costs CPU: pages it returns are
-//!   faulted back in by the next request (about 8% more CPU per request than without it,
-//!   measured). A longer limit did not make that cheaper (1 s: the same CPU, twice the
-//!   memory under load), nor did skipping the release while many tasks run (less CPU,
-//!   up to 280 MiB under load). The metadata thread, which outlives every pass, releases
-//!   after each piece of work the same way. The runtimes' few async worker threads do
-//!   not: a release when they park cost throughput for 3 MiB.
+//! - [`release_blocking_thread`]: work on the blocking pool (through
+//!   [`bunko_core::mem::spawn_blocking`]) ends with a collect of its own thread's heap,
+//!   forced after work that allocated [`RELEASE_AFTER`] or more, non-forced after
+//!   smaller work, each at most once per [`RELEASE_EVERY`] per thread (see there for
+//!   why). A forced collect after every piece of work made the next requests fault back
+//!   in what it returned: 2.5 page faults per request on status polls and small queries
+//!   against 0.03 without a release, about 4% more CPU. A longer limit did not make it
+//!   cheaper (1 s: the same CPU, twice the memory under load), nor did a non-forced
+//!   collect whenever other work was running (up to 375 MiB under load). The metadata
+//!   thread, which outlives every pass, releases after each piece of work the same way.
+//!   The runtimes' few async worker threads do not: a release when they park cost
+//!   throughput for 3 MiB.
 //! - [`purge_periodically`]: what an exiting or releasing thread returned is purged on
 //!   the next allocation anywhere; an idle server makes none, so the background runtime
 //!   purges every [`PURGE_EVERY`].
@@ -35,12 +37,20 @@
 //!   `always`, every 2 MiB region a heap touches is backed by a whole huge page, which
 //!   doubled the server's resident memory for no measurable gain.
 
+use mimalloc::MiMalloc;
 use rusqlite::ffi;
+use std::alloc::{GlobalAlloc, Layout};
+use std::cell::Cell;
 use std::ffi::{c_int, c_void};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The shortest time between two releases on one blocking thread.
 pub const RELEASE_EVERY: Duration = Duration::from_millis(50);
+
+/// What a piece of work on a blocking thread must have allocated for the forced release
+/// after it ([`release_blocking_thread`]).
+pub const RELEASE_AFTER: usize = 2 << 20;
 
 /// How often the background runtime purges memory the heaps have given back.
 pub const PURGE_EVERY: Duration = Duration::from_secs(5);
@@ -86,6 +96,7 @@ pub fn collect_now() {
 pub fn configure_server() {
     disable_thp();
     limit_c_arenas();
+    // Before SQLite starts (its first connection): it refuses both afterwards.
     // Before SQLite starts (its first connection): it refuses both afterwards.
     if !sqlite_on_mimalloc() {
         tracing::warn!("SQLite keeps the C library's allocator: it had started already");
@@ -177,6 +188,7 @@ static SQLITE_ON_MIMALLOC: MemMethods = MemMethods(ffi::sqlite3_mem_methods {
 // is told is at least what it asked for, capped to its `int`.
 
 unsafe extern "C" fn sqlite_malloc(n: c_int) -> *mut c_void {
+    count(usize::try_from(n).unwrap_or(0));
     // SAFETY: mi_malloc takes any size and returns null when out of memory, as SQLite
     // expects of xMalloc.
     unsafe { mi_malloc(usize::try_from(n).unwrap_or(0)) }
@@ -188,6 +200,7 @@ unsafe extern "C" fn sqlite_free(p: *mut c_void) {
 }
 
 unsafe extern "C" fn sqlite_realloc(p: *mut c_void, n: c_int) -> *mut c_void {
+    count(usize::try_from(n).unwrap_or(0));
     // SAFETY: `p` came from sqlite_malloc or sqlite_realloc; on failure mi_realloc
     // returns null and leaves `p` valid, as SQLite expects of xRealloc.
     unsafe { mi_realloc(p, usize::try_from(n).unwrap_or(0)) }
@@ -211,24 +224,108 @@ unsafe extern "C" fn sqlite_init(_: *mut c_void) -> c_int {
 
 unsafe extern "C" fn sqlite_shutdown(_: *mut c_void) {}
 
-/// The release `bunko_core::mem::released` runs after request work on a blocking
-/// thread: [`collect_now`], unless this thread did so less than [`RELEASE_EVERY`] ago.
+/// The release `bunko_core::mem::released` runs after each piece of work on a blocking
+/// thread. What that work allocated (counted by [`Allocator`]) decides:
+///
+/// - at least [`RELEASE_AFTER`] (a folder listing, the catalog's library page, a parsed
+///   sidecar): [`collect_now`], at most once per [`RELEASE_EVERY`] on this thread. The
+///   thread's pages and what the arenas hold go back to the system;
+/// - less (a status poll, a token check, a small query): `mi_collect(false)`, also at
+///   most once per [`RELEASE_EVERY`]: the thread's empty pages go back to the shared
+///   arena, where the next request on any thread reuses them, and to the system with
+///   the next purge ([`purge_periodically`]). The forced collect after such work
+///   returned every arena's freed pages to the system, which the next requests faulted
+///   back in: 2.5 page faults per request on a mix of status polls and small queries,
+///   against 0.03 without a release.
 pub fn release_blocking_thread() {
     thread_local! {
-        static LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+        static LAST_FORCED: Cell<Option<Instant>> = const { Cell::new(None) };
+        static LAST_OWN: Cell<Option<Instant>> = const { Cell::new(None) };
+        static ALLOCATED_AT_END: Cell<usize> = const { Cell::new(0) };
     }
+    let allocated = allocated_by_this_thread();
+    let by_this_work = allocated.wrapping_sub(ALLOCATED_AT_END.replace(allocated));
+    if by_this_work >= RELEASE_AFTER {
+        if due(&LAST_FORCED, RELEASE_EVERY) {
+            collect_now();
+            RELEASES.fetch_add(1, Ordering::Relaxed);
+        }
+    } else if due(&LAST_OWN, RELEASE_EVERY) {
+        // SAFETY: as in `collect_now`.
+        unsafe { mi_collect(false) }
+    }
+}
+
+/// Whether `every` has passed since `last` (and if so, `last` is now).
+fn due(last: &'static std::thread::LocalKey<Cell<Option<Instant>>>, every: Duration) -> bool {
     let now = Instant::now();
-    let due = LAST.with(|last| {
-        let due = last
-            .get()
-            .is_none_or(|at| now.duration_since(at) >= RELEASE_EVERY);
+    last.with(|last| {
+        let due = last.get().is_none_or(|at| now.duration_since(at) >= every);
         if due {
             last.set(Some(now));
         }
         due
-    });
-    if due {
-        collect_now();
+    })
+}
+
+/// How many forced releases [`release_blocking_thread`] has run in this process.
+#[allow(dead_code)] // read by tests/memory_settings.rs
+pub fn releases() -> u64 {
+    RELEASES.load(Ordering::Relaxed)
+}
+
+static RELEASES: AtomicU64 = AtomicU64::new(0);
+
+/// The server's global allocator (`main.rs`): mimalloc, adding the size of each allocation
+/// on a thread to that thread's count (one thread-local add), so that
+/// [`release_blocking_thread`] can tell work that built large transient memory from work
+/// that did not. Status polls, token checks and small queries allocate a few KiB; a
+/// release after them gave nothing back and cost the page faults of what it returned.
+pub struct Allocator;
+
+thread_local! {
+    // const and without Drop: no lazy initialisation, so an allocation may touch it.
+    static ALLOCATED: Cell<usize> = const { Cell::new(0) };
+}
+
+#[inline]
+fn count(bytes: usize) {
+    let _ = ALLOCATED.try_with(|a| a.set(a.get().wrapping_add(bytes)));
+}
+
+/// Bytes this thread has allocated so far (wrapping).
+pub fn allocated_by_this_thread() -> usize {
+    ALLOCATED.try_with(Cell::get).unwrap_or(0)
+}
+
+// SAFETY: every method forwards to mimalloc's GlobalAlloc with the same arguments and
+// returns what it returns; the count touches only a thread-local integer.
+unsafe impl GlobalAlloc for Allocator {
+    #[inline]
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count(layout.size());
+        // SAFETY: the caller's contract for `alloc` is mimalloc's.
+        unsafe { MiMalloc.alloc(layout) }
+    }
+
+    #[inline]
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        count(layout.size());
+        // SAFETY: as in `alloc`.
+        unsafe { MiMalloc.alloc_zeroed(layout) }
+    }
+
+    #[inline]
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` came from this allocator, that is from mimalloc.
+        unsafe { MiMalloc.dealloc(ptr, layout) }
+    }
+
+    #[inline]
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        count(new_size.saturating_sub(layout.size()));
+        // SAFETY: as in `dealloc`; the caller's contract for `realloc` is mimalloc's.
+        unsafe { MiMalloc.realloc(ptr, layout, new_size) }
     }
 }
 

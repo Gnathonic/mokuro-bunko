@@ -7,7 +7,7 @@
 #![cfg(target_os = "linux")]
 
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: memory::Allocator = memory::Allocator;
 
 #[path = "../src/memory.rs"]
 #[allow(dead_code)] // the server's other uses of the module are not exercised here
@@ -40,9 +40,10 @@ fn pool_threads() -> usize {
         .count()
 }
 
-/// What one request's blocking work allocates: a folder listing's worth of small strings,
-/// buffers of the sizes a catalog page or a read buffer grows through, all touched, then
-/// freed; plus a result that leaves the thread and is freed on a worker.
+/// What one heavy request's blocking work allocates (the root listing, the catalog page:
+/// 2-8 MiB): a folder listing's worth of small strings, buffers of the sizes a page grows
+/// through, all touched, then freed; plus a result that leaves the thread and is freed on
+/// a worker.
 fn request_like_work() -> Vec<u8> {
     let mut keep = 0u64;
     let names: Vec<String> = (0..4000)
@@ -50,7 +51,7 @@ fn request_like_work() -> Vec<u8> {
         .collect();
     keep += names.iter().map(|n| n.len() as u64).sum::<u64>();
     drop(names);
-    for kib in [96usize, 160, 224, 320, 448] {
+    for kib in [96usize, 160, 224, 320, 448, 640, 1024] {
         let v = vec![1u8; kib * 1024];
         keep += u64::from(v[kib * 512]);
     }
@@ -89,19 +90,55 @@ fn blocking_request_work_gives_its_memory_back() {
     let before = rss_anon();
     on_threads(&rt, 48, request_like_work);
     std::thread::sleep(memory::RELEASE_EVERY * 2);
-    // A release is rate-limited per thread: the next piece of work on each thread gives
-    // back what the previous one left, as a trickle of requests would.
+    // The next piece of work on each thread, however small, hands back what the previous
+    // one left (its result, freed on another thread after the release), as a trickle
+    // would.
     on_threads(&rt, 48, Vec::new);
     memory::collect_now();
     let kept = rss_anon() - before;
     eprintln!("48 idle blocking threads hold {} KiB", kept / 1024);
-    // Without the release, 48 threads that kept their pages held 51-54 MiB here
+    // Without the release, 48 threads that kept their pages held 69-77 MiB here
     // (transparent huge pages off, as in the server).
     assert!(
         kept < 12 * MIB,
         "48 idle blocking threads still hold {} MiB after request-like work",
         kept / MIB
     );
+}
+
+#[test]
+fn cheap_work_on_the_pool_runs_no_release_and_large_work_does() {
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    memory::configure_server();
+    // One blocking thread, so every task lands on the same heap.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let run = |work: fn() -> usize| {
+        rt.block_on(async { bunko_core::mem::spawn_blocking(work).await })
+            .unwrap();
+        std::thread::sleep(memory::RELEASE_EVERY * 2);
+    };
+    // A status poll's worth: a few small strings and a short list.
+    fn cheap() -> usize {
+        let v: Vec<String> = (0..50).map(|i| format!("volume {i}")).collect();
+        v.iter().map(String::len).sum()
+    }
+    fn large() -> usize {
+        let v = vec![1u8; 4 * memory::RELEASE_AFTER];
+        v[v.len() / 2] as usize
+    }
+    run(large); // the thread's first allocations
+    let before = memory::releases();
+    for _ in 0..20 {
+        run(cheap);
+    }
+    assert_eq!(memory::releases(), before, "cheap work ran a release");
+    run(large);
+    assert_eq!(memory::releases(), before + 1, "large work ran no release");
 }
 
 #[test]

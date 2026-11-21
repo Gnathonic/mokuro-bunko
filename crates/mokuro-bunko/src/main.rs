@@ -29,11 +29,11 @@ mod server_machine;
 
 use clap::{CommandFactory, Parser};
 use cli::{Cli, Command};
-use mimalloc::MiMalloc;
 use out::Fail;
 
+/// mimalloc, counting what each thread allocates (memory.rs).
 #[global_allocator]
-static GLOBAL: MiMalloc = MiMalloc;
+static GLOBAL: memory::Allocator = memory::Allocator;
 
 /// `full` (local OCR linked in) or `lite` (server only).
 /// The release flavor this binary updates to (the `artifacts[target][flavor]` key).
