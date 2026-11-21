@@ -172,20 +172,25 @@ freshly started server; with the library measured below the static musl build id
   - the server's crates (`bunko-dav`, `bunko-server`, `bunko-store`, `bunko-remote`,
     `mokuro-bunko`) hand their own work to tokio's blocking pool only through
     `bunko_core::mem::spawn_blocking` or `block_in_place`, which end it with a release of
-    that thread's heap. What the work allocated decides (the global allocator counts it
-    per thread): from 2 MiB up (the root listing, the catalog's library page, a parsed
-    sidecar), and after any work on a thread that had waited 500 ms since its previous
-    work (a trickle), `mi_collect(true)`, which also returns what every arena holds to
-    the system; otherwise (status polls, token checks, a series page under load)
-    `mi_collect(false)`, which hands the thread's empty pages to the shared arena for
-    the next request on any thread. Each at most every 50 ms per thread. A forced collect after small work made
+    that thread's heap. What the work allocated from its start decides (the global
+    allocator counts it per thread): from 2 MiB up (the root listing, the catalog's
+    library page, a parsed sidecar), after work that started 500 ms or more after the
+    thread's previous work ended (a trickle), and once the thread has allocated 32 MiB
+    since its last forced one (a burst of series pages and listings, each under 2 MiB:
+    without this bound it held 210-250 MiB), `mi_collect(true)`, which also returns
+    what every arena holds to the system; otherwise (status polls, token checks, a
+    series page under load) `mi_collect(false)`, which hands the thread's empty pages
+    to the shared arena for the next request on any thread. Each at most every 50 ms per
+    thread. `block_in_place` runs the same release on the async worker thread it
+    borrows, measured from the closure's start. A forced collect after small work made
     the next requests fault the returned pages back in. Their `clippy.toml` forbids
     tokio's own (`spawn_blocking` of `tokio::task`, `Handle`, `Runtime` and `JoinSet`,
     `block_in_place`). The metadata thread releases the same way after each piece of work.
-    Not covered: the runtimes' few async worker threads, and the hops tokio makes on its
-    own: `tokio::fs` (48 call sites; reads of at most 64 KiB on the reader paths, 4 KiB
-    for covers, tokio's cap is 2 MiB) and the DNS lookups of outgoing HTTP requests. They
-    leave little, and a pool thread that does only those exits 2 s after its last;
+    Not covered: the runtimes' few async worker threads (outside `block_in_place`), and
+    the hops tokio makes on its own: `tokio::fs` (48 call sites; reads of at most 64 KiB
+    on the reader paths, 4 KiB for covers, tokio's cap is 2 MiB) and the DNS lookups of
+    outgoing HTTP requests. They leave little, and a pool thread that does only those
+    exits 2 s after its last;
   - the request runtime's idle blocking threads exit after 2 s: the pool wakes its
     longest-idle thread first, so with tokio's 10 s a trickle of requests kept all 64
     alive;
@@ -229,6 +234,10 @@ freshly started server; with the library measured below the static musl build id
   One run each for "now" (glibc with other work on the machine, load average 19 at the
   start of the load; static musl on a quiet machine). Without the page-cache region the
   same release read 63 and 57 MiB at the trickle and idle on glibc, 61 and 53 on musl.
+  These runs predate the 32 MiB bound. A burst of series listings and pages alone (128
+  clients, then 40 requests a second; the machine loaded by other work, so indicative)
+  peaked at 397 MiB before, 235 without the bound and 152-162 with it; on a quiet
+  machine, at full speed, it is still to be measured.
 
   Cost, measured on a machine shared with other work, so with counters that do not
   depend on its load: page faults per request (`minflt` of the process, exited threads

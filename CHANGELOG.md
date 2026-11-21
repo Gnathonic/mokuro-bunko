@@ -809,7 +809,8 @@
   0.55-0.65 GiB of anonymous memory during a burst of 128 clients and 0.39-0.45 GiB at
   ten requests a second, against a budget of 64 MiB. A thread now hands its unused
   memory back when its work on the pool ends (all of it to the system after work that
-  built a large page, to the allocator's shared pool after small work), idle threads of
+  built a large page, after a pause or after many small pieces; to the allocator's
+  shared pool after small work), idle threads of
   the pool exit after 2 s instead of 10 s, freed memory is returned to the system every
   few seconds even when nothing else runs, SQLite allocates through the server's
   allocator with its page cache in one 8 MiB region, and transparent huge pages are off
