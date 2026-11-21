@@ -2753,6 +2753,30 @@ impl LocalRun {
             .unwrap()
     }
 
+    /// Turned off: at once no machine, lane, session or claim of this server is left but
+    /// a claim whose finished result is being installed, which completes by itself
+    /// (`local_off`); then none at all.
+    async fn assert_local_off(&self) {
+        let unsettled = self
+            .ocr
+            .ask(|s| {
+                (
+                    s.machines.contains_key("local"),
+                    s.lanes.iter().any(|l| l.pid == "local"),
+                    s.sessions.values().any(|x| x.local),
+                    s.claims.values().any(|c| c.pid == "local" && !c.settling),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(unsettled, (false, false, false, false));
+        eventually("its results being installed are in place", 20, || {
+            let st = self.local_state();
+            async move { st.await == (false, false, false, false) }
+        })
+        .await;
+    }
+
     /// Whether this server is a machine, has a lane, a session, a claim.
     async fn local_state(&self) -> (bool, bool, bool, bool) {
         self.ocr
@@ -2804,8 +2828,9 @@ async fn turning_this_servers_ocr_off_mid_queue_stops_it_at_once() {
 
     run.set_local(false).await;
 
-    // At once: no machine, lane, session or claim of this server is left.
-    assert_eq!(run.local_state().await, (false, false, false, false));
+    // At once: no machine, lane, session or claim of this server is left (but a result
+    // being installed, which completes).
+    run.assert_local_off().await;
     // What it held went to the processor that is connected.
     assert_eq!(
         next_volumes(&mut remote, 2).await,
@@ -2874,7 +2899,7 @@ async fn turning_this_servers_ocr_off_mid_queue_stops_it_at_once() {
 
     // Off again: it stops again.
     run.set_local(false).await;
-    assert_eq!(run.local_state().await, (false, false, false, false));
+    run.assert_local_off().await;
     eventually("the second processor ends", 20, || {
         let n = run.ended();
         async move { n == 2 }
