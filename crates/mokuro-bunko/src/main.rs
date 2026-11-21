@@ -84,13 +84,16 @@ fn main() {
     } else {
         Cli::parse_from(args)
     };
-    // `serve` turns transparent huge pages off for itself (memory.rs), and the setting
-    // survives fork and exec. Every other command of this binary may be a child `serve`
-    // started (its OCR worker, `install-ocr --probe`, `update prefetch`, a processor of
-    // the no-arguments start) and turns them back on before anything else; a self-update
-    // re-runs `serve`, which turns them off again.
-    if !matches!(cli.command, Some(Command::Serve(_))) {
-        memory::restore_transparent_huge_pages();
+    // `serve` turns transparent huge pages off for itself (memory.rs), a setting that
+    // survives fork and exec, and marks its children so. Every other command of this
+    // binary that carries the mark (the server's OCR worker, `install-ocr --probe`,
+    // `update prefetch`) turns them back on before anything else; a parent's own choice
+    // passes through. A self-update re-runs `serve`, which turns them off again. Still
+    // one thread here, as setting the environment needs.
+    if matches!(cli.command, Some(Command::Serve(_))) {
+        memory::mark_children_for_thp();
+    } else {
+        memory::restore_thp_if_serve_turned_it_off();
     }
     if cli.version {
         println!("mokuro-bunko, version {}", bunko_core::VERSION);

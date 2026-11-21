@@ -291,9 +291,34 @@ pub fn disable_thp() {
     }
 }
 
-/// Undo [`disable_thp`] for this process (Linux; nothing elsewhere). `main` calls it for
-/// every command but `serve`: such a process may be a child the server started (its OCR
-/// worker, `install-ocr --probe`, `update prefetch`), which inherited the setting.
+/// In `serve`'s environment, inherited by every process it starts: `serve` turned
+/// transparent huge pages off, not whoever started it.
+pub const THP_OFF_BY_SERVE: &str = "MOKURO_THP_OFF_BY_SERVE";
+
+/// For `serve`, from `main` while the process has one thread: mark the children it will
+/// start ([`THP_OFF_BY_SERVE`]), unless huge pages were off already (its parent's choice,
+/// which its children then keep too).
+pub fn mark_children_for_thp() {
+    if cfg!(target_os = "linux") && !thp_disabled() {
+        // SAFETY: called from `main` before any other thread exists, so nothing reads
+        // or writes the environment at the same time.
+        unsafe { std::env::set_var(THP_OFF_BY_SERVE, "1") };
+    }
+}
+
+/// For every other command, from `main` while the process has one thread: a child of
+/// `serve` ([`THP_OFF_BY_SERVE`]) turns huge pages back on and drops the mark, so that
+/// what it starts in turn is not taken for `serve`'s.
+pub fn restore_thp_if_serve_turned_it_off() {
+    if std::env::var_os(THP_OFF_BY_SERVE).is_some() {
+        restore_transparent_huge_pages();
+        // SAFETY: as in `mark_children_for_thp`.
+        unsafe { std::env::remove_var(THP_OFF_BY_SERVE) };
+    }
+}
+
+/// Undo [`disable_thp`] for this process (Linux; nothing elsewhere): for a process
+/// `serve` started ([`restore_thp_if_serve_turned_it_off`]).
 pub fn restore_transparent_huge_pages() {
     #[cfg(target_os = "linux")]
     if thp_disabled() {
@@ -303,7 +328,6 @@ pub fn restore_transparent_huge_pages() {
 }
 
 /// Whether transparent huge pages are off for this process (Linux; `false` elsewhere).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn thp_disabled() -> bool {
     #[cfg(target_os = "linux")]
     {
