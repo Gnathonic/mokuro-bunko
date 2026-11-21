@@ -48,6 +48,10 @@ use std::time::{Duration, Instant};
 /// The shortest time between two releases on one blocking thread.
 pub const RELEASE_EVERY: Duration = Duration::from_millis(50);
 
+/// How long a blocking thread must have waited since its previous work for the forced
+/// release after the next, however small ([`release_blocking_thread`]).
+pub const QUIET_BEFORE: Duration = Duration::from_millis(500);
+
 /// What a piece of work on a blocking thread must have allocated for the forced release
 /// after it ([`release_blocking_thread`]).
 pub const RELEASE_AFTER: usize = 2 << 20;
@@ -232,27 +236,38 @@ unsafe extern "C" fn sqlite_init(_: *mut c_void) -> c_int {
 unsafe extern "C" fn sqlite_shutdown(_: *mut c_void) {}
 
 /// The release `bunko_core::mem::released` runs after each piece of work on a blocking
-/// thread. What that work allocated (counted by [`Allocator`]) decides:
+/// thread:
 ///
-/// - at least [`RELEASE_AFTER`] (a folder listing, the catalog's library page, a parsed
-///   sidecar): [`collect_now`], at most once per [`RELEASE_EVERY`] on this thread. The
-///   thread's pages and what the arenas hold go back to the system;
-/// - less (a status poll, a token check, a small query): `mi_collect(false)`, also at
-///   most once per [`RELEASE_EVERY`]: the thread's empty pages go back to the shared
-///   arena, where the next request on any thread reuses them, and to the system with
-///   the next purge ([`purge_periodically`]). The forced collect after such work
-///   returned every arena's freed pages to the system, which the next requests faulted
-///   back in: 2.5 page faults per request on a mix of status polls and small queries,
-///   against 0.03 without a release.
+/// - [`collect_now`] after work that allocated at least [`RELEASE_AFTER`] (counted by
+///   [`Allocator`]: a folder listing, the catalog's library page, a parsed sidecar), and
+///   after any work on a thread that had waited at least [`QUIET_BEFORE`] since its
+///   previous work (a trickle: the thread will most likely wait again). The thread's
+///   pages and what the arenas hold go back to the system. At most once per
+///   [`RELEASE_EVERY`] on this thread;
+/// - otherwise (small work on a busy thread: a status poll, a token check, a small
+///   query under load) `mi_collect(false)`, also at most once per [`RELEASE_EVERY`]:
+///   the thread's empty pages go back to the shared arena, where the next request on
+///   any thread reuses them, and to the system with the next purge
+///   ([`purge_periodically`]). The forced collect after such work returned every
+///   arena's freed pages to the system, which the next requests faulted back in: 2.5
+///   page faults per request on a mix of status polls and small queries, against 0.03
+///   without a release. A non-forced collect frees a retired page only after 16 of
+///   them, so a thread that serves only a trickle of small requests after a burst
+///   needs the forced one.
 pub fn release_blocking_thread() {
     thread_local! {
         static LAST_FORCED: Cell<Option<Instant>> = const { Cell::new(None) };
         static LAST_OWN: Cell<Option<Instant>> = const { Cell::new(None) };
+        static LAST_END: Cell<Option<Instant>> = const { Cell::new(None) };
         static ALLOCATED_AT_END: Cell<usize> = const { Cell::new(0) };
     }
     let allocated = allocated_by_this_thread();
     let by_this_work = allocated.wrapping_sub(ALLOCATED_AT_END.replace(allocated));
-    if by_this_work >= RELEASE_AFTER {
+    let now = Instant::now();
+    let waited = LAST_END
+        .replace(Some(now))
+        .is_none_or(|end| now.duration_since(end) >= QUIET_BEFORE);
+    if by_this_work >= RELEASE_AFTER || waited {
         if due(&LAST_FORCED, RELEASE_EVERY) {
             collect_now();
             RELEASES.fetch_add(1, Ordering::Relaxed);

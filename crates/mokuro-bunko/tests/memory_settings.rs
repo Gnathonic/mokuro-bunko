@@ -139,6 +139,15 @@ fn cheap_work_on_the_pool_runs_no_release_and_large_work_does() {
     assert_eq!(memory::releases(), before, "cheap work ran a release");
     run(large);
     assert_eq!(memory::releases(), before + 1, "large work ran no release");
+    // A thread that waited before its work (a trickle) gives everything back after even
+    // a small piece: it will most likely wait again.
+    std::thread::sleep(memory::QUIET_BEFORE * 2);
+    run(cheap);
+    assert_eq!(
+        memory::releases(),
+        before + 2,
+        "small work after a wait ran no release"
+    );
 }
 
 #[test]
