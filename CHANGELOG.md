@@ -815,7 +815,7 @@
   allocator with its page cache in one 8 MiB region, and transparent huge pages are off
   for the server process (the processes it starts, this server's OCR worker included,
   turn them back on). On the same library and load the server's anonymous memory now
-  peaks at about 120-150 MiB during the burst and sits at about 40 MiB at the trickle
+  peaks at about 150-160 MiB during the burst and sits at 39-45 MiB at the trickle
   and idle afterwards, on glibc and in the static musl build of the lite image alike
   (the mapped program adds up to 28 MiB of resident memory). Status polls and small
   queries cost no measurable extra; on the full mix of a burst the server uses about

@@ -174,10 +174,11 @@ freshly started server; with the library measured below the static musl build id
     `bunko_core::mem::spawn_blocking` or `block_in_place`, which end it with a release of
     that thread's heap. What the work allocated decides (the global allocator counts it
     per thread): from 2 MiB up (the root listing, the catalog's library page, a parsed
-    sidecar) `mi_collect(true)`, which also returns what every arena holds to the
-    system; below (status polls, token checks, a series page) `mi_collect(false)`, which
-    hands the thread's empty pages to the shared arena for the next request on any
-    thread. Each at most every 50 ms per thread. A forced collect after small work made
+    sidecar), and after any work on a thread that had waited 500 ms since its previous
+    work (a trickle), `mi_collect(true)`, which also returns what every arena holds to
+    the system; otherwise (status polls, token checks, a series page under load)
+    `mi_collect(false)`, which hands the thread's empty pages to the shared arena for
+    the next request on any thread. Each at most every 50 ms per thread. A forced collect after small work made
     the next requests fault the returned pages back in. Their `clippy.toml` forbids
     tokio's own (`spawn_blocking` of `tokio::task`, `Handle`, `Runtime` and `JoinSet`,
     `block_in_place`). The metadata thread releases the same way after each piece of work.
@@ -218,18 +219,16 @@ freshly started server; with the library measured below the static musl build id
 
   | | glibc before | glibc first fix | glibc now | static musl before | static musl now |
   |---|---|---|---|---|---|
-  | idle after the first pass | 51 / 78 | 25 / 51 | 25 / 51 | 52-54 / 75-77 | 27 / 34 |
-  | under load | 585 / 614 | 117 / 145 | 124 / 153 | 624-647 / 649-672 | 103 / 122 |
-  | peak from the load on | 648 / 682 | 167 / 197 | 148 / 182 | 677-680 / 705-713 | 119 / 140 |
-  | right after the load | 544 / 573 | 105 / 132 | 119 / 148 | 627-655 / 652-680 | 81 / 99 |
-  | trickle (blocking threads alive) | 397 / 426 (68) | 41 / 68 (14) | 43 / 62 (14) | 443-462 / 468-487 (68) | 37 / 54 (9) |
-  | idle after it | 111 / 140 | 38 / 66 | 39 / 51 | 121-128 / 146-154 | 33 / 50 |
+  | idle after the first pass | 51 / 78 | 25 / 51 | 34 / 61 | 52-54 / 75-77 | 24 / 46 |
+  | under load | 585 / 614 | 117 / 145 | 131 / 160 | 624-647 / 649-672 | 113 / 138 |
+  | peak from the load on | 648 / 682 | 167 / 197 | 160 / 190 | 677-680 / 705-713 | 146 / 174 |
+  | right after the load | 544 / 573 | 105 / 132 | 131 / 160 | 627-655 / 652-680 | 93 / 118 |
+  | trickle (blocking threads alive) | 397 / 426 (68) | 41 / 68 (14) | 45 / 74 (14) | 443-462 / 468-487 (68) | 43 / 68 (14) |
+  | idle after it | 111 / 140 | 38 / 66 | 42 / 71 | 121-128 / 146-154 | 39 / 64 |
 
-  "glibc now" is an experiment build with exactly these settings (the build itself ran
-  only under heavy load from other work on the machine). "static musl now" ran under
-  such load (5.4 MiB of it swapped out, so trickle and idle are up to 42 and 38); a run
-  of the same build without the page-cache region, on a quieter machine, read 61 and 53
-  at the trickle and idle.
+  One run each for "now" (glibc with other work on the machine, load average 19 at the
+  start of the load; static musl on a quiet machine). Without the page-cache region the
+  same release read 63 and 57 MiB at the trickle and idle on glibc, 61 and 53 on musl.
 
   Cost, measured on a machine shared with other work, so with counters that do not
   depend on its load: page faults per request (`minflt` of the process, exited threads
@@ -239,16 +238,16 @@ freshly started server; with the library measured below the static musl build id
   separate cleanly; instructions and CPU move with the machine's load by more than the
   effect (one build read 0.62 and 1.53 M instructions per request in two rounds):
   - status polls and small queries only (volume data, queue and OCR status, series
-    pages; 128 clients, 6 rounds): 0.05 page faults per request against 0.03,
-    instructions 0.96x, CPU 0.91x: no cost measurable. The first fix took 2.7 faults per
-    request here (91x);
+    pages; 128 clients): 0.05-0.13 page faults per request against 0.03, instructions
+    0.96x, CPU 0.84-0.91x (6 and 3 rounds): no cost measurable. The first fix took 2.7
+    faults per request here (91x);
   - the full mix (3 rounds): 112 page faults per request against 1.9, instructions
     1.04x, CPU 1.14x (1.00-1.15), requests a second 0.87x. The forced release after the
     root listing and the catalog page, whose pages the next ones fault back in, is what
     keeps the burst under the peak budget: with a non-forced collect there the server
     held 351 MiB under load. The first fix took 153 faults per request, CPU 1.20x.
 
-  Not addressed: the cold first metadata pass peaks at 284-296 MiB (VmHWM; 304-318
+  Not addressed: the cold first metadata pass peaks at 284-291 MiB (VmHWM; 304-318
   before), above the 256 MiB peak budget: a sidecar (28 MB here) is read whole and parsed
   into a full JSON tree. The catalog's library page is still built on a blocking thread
   and freed from another once sent, so up to one page per thread still alive waits for
