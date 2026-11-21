@@ -123,13 +123,19 @@ pub fn sqlite_on_mimalloc() -> bool {
 }
 
 /// Give SQLite's page cache one region of its own (`SQLITE_CONFIG_PAGECACHE`), the size of
-/// the database's page-cache budget (`bunko_db::DbOptions::cache_size_kib`, 8 MiB), set
-/// aside once and touched only as pages fill it. Cached pages otherwise came from the
-/// heap of whichever blocking thread read them and stayed for as long as they were
-/// cached: a few MiB of cached pages pinned parts of many threads' heaps (10-16 MiB more at
-/// a trickle and idle). Pages that do not fit (a larger page size, the cloud stores' own
-/// databases once it is full) come from SQLite's allocator as before. `false` when SQLite
-/// had started.
+/// the main database's page-cache budget (`bunko_db::DbOptions::cache_size_kib`, 8 MiB).
+/// Cached pages otherwise came from the heap of whichever blocking thread read them and
+/// stayed for as long as they were cached, holding parts of many threads' pages: 20 MiB
+/// more at a trickle and idle after a 5 min burst.
+///
+/// The whole region is resident from the first connection on: SQLite links its slots
+/// into a free list then, writing into every one. With a region, SQLite treats the page
+/// caches of all databases in the process (the main one, analytics, a cloud library's
+/// index) as one group: once fewer than 10 slots are free, a cache reuses its own least
+/// recently used pages instead of growing, so together they cache at most what the
+/// region holds (measured: no difference on catalog and listing requests with analytics
+/// on). Pages that do not fit a slot (a database with a larger page size) come from
+/// SQLite's allocator. `false` when SQLite had started.
 pub fn sqlite_page_cache_region() -> bool {
     let mut header: c_int = 0;
     // SAFETY: SQLITE_CONFIG_PCACHE_HDRSZ writes one int through the pointer, which
@@ -139,18 +145,19 @@ pub fn sqlite_page_cache_region() -> bool {
     if rc != ffi::SQLITE_OK {
         return false;
     }
-    let slot = SQLITE_PAGE_SIZE + usize::try_from(header).unwrap_or(0);
+    // Slots of whole u64s, so that every slot starts 8-byte aligned.
+    let slot_words = (SQLITE_PAGE_SIZE + usize::try_from(header).unwrap_or(0)).div_ceil(8);
     let budget = bunko_db::DbOptions::default().cache_size_kib as usize * 1024;
-    let slots = (budget / slot).max(1);
-    let (Ok(slot_size), Ok(count)) = (c_int::try_from(slot), c_int::try_from(slots)) else {
+    let slots = (budget / (slot_words * 8)).max(1);
+    let (Ok(slot_size), Ok(count)) = (c_int::try_from(slot_words * 8), c_int::try_from(slots))
+    else {
         return false;
     };
-    // Zeroed and never freed: SQLite uses it for as long as the process runs. Fresh
-    // zeroed memory from the allocator is not resident until written.
-    let region: &'static mut [u8] = Box::leak(vec![0u8; slot * slots].into_boxed_slice());
-    // SAFETY: SQLITE_CONFIG_PAGECACHE takes an 8-byte-aligned buffer (the allocator
-    // aligns this one to at least 16) of `count` slots of `slot_size` bytes that stays
-    // valid while SQLite runs (leaked). SQLite refuses the call once it has started.
+    // Never freed: SQLite uses it for as long as the process runs.
+    let region: &'static mut [u64] = Box::leak(vec![0u64; slot_words * slots].into_boxed_slice());
+    // SAFETY: SQLITE_CONFIG_PAGECACHE takes an 8-byte-aligned buffer (a `[u64]` is) of
+    // `count` slots of `slot_size` bytes (a multiple of 8) that stays valid while SQLite
+    // runs (leaked). SQLite refuses the call once it has started.
     let rc = unsafe {
         ffi::sqlite3_config(
             ffi::SQLITE_CONFIG_PAGECACHE,
