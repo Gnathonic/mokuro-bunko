@@ -52,6 +52,11 @@ pub const RELEASE_EVERY: Duration = Duration::from_millis(50);
 /// release after the next, however small ([`release_blocking_thread`]).
 pub const QUIET_BEFORE: Duration = Duration::from_millis(500);
 
+/// What a blocking thread may allocate in pieces of work too small for a forced release
+/// (each under [`RELEASE_AFTER`], none after a wait) before the next one is forced
+/// anyway ([`release_blocking_thread`]).
+pub const RELEASE_AFTER_TOTAL: usize = 32 << 20;
+
 /// What a piece of work on a blocking thread must have allocated for the forced release
 /// after it ([`release_blocking_thread`]).
 pub const RELEASE_AFTER: usize = 2 << 20;
@@ -245,7 +250,10 @@ unsafe extern "C" fn sqlite_shutdown(_: *mut c_void) {}
 ///   (counted by [`Allocator`]: a folder listing, the catalog's library page, a parsed
 ///   sidecar), and after any work that started at least [`QUIET_BEFORE`] after the
 ///   thread's previous work ended (a trickle: the thread will most likely wait again;
-///   [`begin_blocking_work`] takes both measures as the work starts). The thread's
+///   [`begin_blocking_work`] takes both measures as the work starts), and once the
+///   thread has allocated [`RELEASE_AFTER_TOTAL`] since its last forced one (many series
+///   pages and listings under load, each too small: without it a burst of them held
+///   210-250 MiB). The thread's
 ///   pages and what the arenas hold go back to the system. At most once per
 ///   [`RELEASE_EVERY`] on this thread;
 /// - otherwise (small work on a busy thread: a status poll, a token check, a small
@@ -262,11 +270,15 @@ pub fn release_blocking_thread() {
     thread_local! {
         static LAST_FORCED: Cell<Option<Instant>> = const { Cell::new(None) };
         static LAST_OWN: Cell<Option<Instant>> = const { Cell::new(None) };
+        static ALLOCATED_AT_FORCED: Cell<usize> = const { Cell::new(0) };
     }
-    let by_this_work = allocated_by_this_thread().wrapping_sub(WORK_STARTED_AT.get());
+    let allocated = allocated_by_this_thread();
+    let by_this_work = allocated.wrapping_sub(WORK_STARTED_AT.get());
+    let since_forced = allocated.wrapping_sub(ALLOCATED_AT_FORCED.get());
     LAST_END.set(Some(Instant::now()));
-    if by_this_work >= RELEASE_AFTER || WAITED.get() {
+    if by_this_work >= RELEASE_AFTER || WAITED.get() || since_forced >= RELEASE_AFTER_TOTAL {
         if due(&LAST_FORCED, RELEASE_EVERY) {
+            ALLOCATED_AT_FORCED.set(allocated);
             collect_now();
             RELEASES.fetch_add(1, Ordering::Relaxed);
         }

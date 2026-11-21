@@ -151,6 +151,36 @@ fn cheap_work_on_the_pool_runs_no_release_and_large_work_does() {
 }
 
 #[test]
+fn many_small_pieces_of_work_end_in_a_release() {
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    memory::configure_server();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    // A series page's worth each: well under RELEASE_AFTER, on a thread that never waits.
+    fn medium() -> usize {
+        let v = vec![1u8; 256 * 1024];
+        v[v.len() / 2] as usize
+    }
+    rt.block_on(async {
+        bunko_core::mem::spawn_blocking(medium).await.unwrap();
+        std::thread::sleep(memory::RELEASE_EVERY * 2);
+        let before = memory::releases();
+        let pieces = 2 * memory::RELEASE_AFTER_TOTAL / (256 * 1024);
+        for _ in 0..pieces {
+            bunko_core::mem::spawn_blocking(medium).await.unwrap();
+        }
+        assert!(
+            memory::releases() > before,
+            "{pieces} pieces of 256 KiB ran no release"
+        );
+    });
+}
+
+#[test]
 fn a_release_measures_only_its_own_work() {
     let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
     memory::configure_server();

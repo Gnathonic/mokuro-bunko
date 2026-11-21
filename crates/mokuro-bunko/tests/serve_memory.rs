@@ -1,8 +1,10 @@
 //! The lite server's memory budget (ARCHITECTURE.md §4) end to end: a real `serve`
-//! process over a synthetic library of 1,100 one-volume series, 64 clients at once for
-//! 20 s, then 10 requests a second for 30 s. Its anonymous resident memory (RssAnon,
-//! sampled every 200 ms from the start of the load) must stay at most 256 MiB, and be at
-//! most 64 MiB at the end of the trickle.
+//! process over a synthetic library of 1,100 one-volume series and 20 series of 50
+//! volumes, 64 clients at once for 20 s on a mix of everything, then 64 clients for 30 s
+//! on series pages and listings only (work under the release's 2 MiB that a busy thread
+//! only collects without forcing), then 10 requests a second for 30 s. Its anonymous
+//! resident memory (RssAnon, sampled every 200 ms from the start of the load) must stay
+//! at most 256 MiB, and be at most 64 MiB at the end of the trickle.
 //!
 //! What it does not cover: the first metadata pass (sampling starts after it, and these
 //! sidecars are small: the cold pass over large sidecars peaks above 256 MiB, ARCHITECTURE
@@ -28,16 +30,37 @@ use std::time::{Duration, Instant};
 
 const MIB: i64 = 1 << 20;
 const SERIES: usize = 1100;
+/// Series of many volumes, and how many each (the medium burst reads them).
+const LONG_SERIES: usize = 20;
+const LONG_VOLUMES: usize = 50;
 
-/// A made-up library: `SERIES` folders of one volume each (a stored zip of a few tiny
-/// pages, a small sidecar), plus a few large volumes in one folder.
+/// A made-up library: `SERIES` folders of one volume each and `LONG_SERIES` folders of
+/// `LONG_VOLUMES` (each volume a stored zip of a few tiny pages and a small sidecar).
 fn make_library(library: &Path) {
-    let page = vec![0xffu8; 2048];
     for s in 0..SERIES {
-        let series = format!("Sample Series {s:04}");
-        let dir = library.join(&series);
+        write_volume(library, &format!("Sample Series {s:04}"), 1, s, s);
+    }
+    for s in 0..LONG_SERIES {
+        for v in 1..=LONG_VOLUMES {
+            let series = SERIES + s;
+            write_volume(
+                library,
+                &format!("Long Series {s:02}"),
+                v,
+                series,
+                series * 100 + v,
+            );
+        }
+    }
+}
+
+/// Volume `v` of `series`; `title` and `volume` make its uuids.
+fn write_volume(library: &Path, series: &str, v: usize, title: usize, volume: usize) {
+    let page = vec![0xffu8; 2048];
+    {
+        let dir = library.join(series);
         std::fs::create_dir_all(&dir).unwrap();
-        let stem = format!("{series} v01");
+        let stem = format!("{series} v{v:02}");
         let mut zip =
             zip::ZipWriter::new(std::fs::File::create(dir.join(format!("{stem}.cbz"))).unwrap());
         let stored = zip::write::SimpleFileOptions::default()
@@ -56,10 +79,65 @@ fn make_library(library: &Path) {
             })
             .collect();
         let sidecar = format!(
-            r#"{{"version":"0.2.2","title":"{series}","title_uuid":"00000000-0000-4000-8000-{s:012}","volume":"{stem}","volume_uuid":"00000000-0000-4000-9000-{s:012}","pages":[{}]}}"#,
+            r#"{{"version":"0.2.2","title":"{series}","title_uuid":"00000000-0000-4000-8000-{title:012}","volume":"{stem}","volume_uuid":"00000000-0000-4000-9000-{volume:012}","pages":[{}]}}"#,
             pages.join(",")
         );
         std::fs::write(dir.join(format!("{stem}.mokuro")), sidecar).unwrap();
+    }
+}
+
+/// One request of the medium burst: a long series' listing, catalog page, Depth 0
+/// answer or `series.json`.
+fn medium(port: u16, n: u64) -> u16 {
+    let series = format!("Long%20Series%20{:02}", (n / 4) % LONG_SERIES as u64);
+    match n % 4 {
+        0 => request(
+            port,
+            "PROPFIND",
+            &format!("/mokuro-reader/{series}/"),
+            "Depth: 1\r\n",
+        ),
+        1 => request(
+            port,
+            "GET",
+            &format!("/catalog/api/series?name={series}"),
+            "",
+        ),
+        2 => request(
+            port,
+            "PROPFIND",
+            &format!("/mokuro-reader/{series}/"),
+            "Depth: 0\r\n",
+        ),
+        _ => request(
+            port,
+            "GET",
+            &format!("/mokuro-reader/{series}/series.json"),
+            "",
+        ),
+    }
+}
+
+/// `clients` clients sending `mix` requests for `secs` seconds; failures counted.
+fn burst(port: u16, clients: u64, secs: u64, mix: fn(u16, u64) -> u16, failures: &Arc<AtomicU64>) {
+    let until = Instant::now() + Duration::from_secs(secs);
+    let threads: Vec<_> = (0..clients)
+        .map(|c| {
+            let failures = failures.clone();
+            std::thread::spawn(move || {
+                let mut n = c * 1_000_003;
+                while Instant::now() < until {
+                    let code = mix(port, n);
+                    if !(200..300).contains(&code) && failures.fetch_add(1, Ordering::Relaxed) < 5 {
+                        eprintln!("request {n} answered {code}");
+                    }
+                    n += 1;
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
     }
 }
 
@@ -196,28 +274,14 @@ fn a_loaded_then_trickled_server_stays_within_its_memory_budget() {
         })
     };
 
-    // 64 clients for 20 s.
+    // 64 clients for 20 s, then 64 clients on series pages and listings for 30 s.
     let failures = Arc::new(AtomicU64::new(0));
-    let until = Instant::now() + Duration::from_secs(20);
-    let clients: Vec<_> = (0..64u64)
-        .map(|c| {
-            let failures = failures.clone();
-            std::thread::spawn(move || {
-                let mut n = c * 1_000_003;
-                while Instant::now() < until {
-                    let code = one(port, n);
-                    if !(200..300).contains(&code) && failures.fetch_add(1, Ordering::Relaxed) < 5 {
-                        eprintln!("request kind {} answered {code}", n % 6);
-                    }
-                    n += 1;
-                }
-            })
-        })
-        .collect();
-    for c in clients {
-        c.join().unwrap();
-    }
+    burst(port, 64, 20, one, &failures);
     let after_load = rss_anon(pid);
+    let peak_load = peak.swap(0, Ordering::Relaxed);
+    burst(port, 64, 30, medium, &failures);
+    let after_medium = rss_anon(pid);
+    let peak_medium = peak.load(Ordering::Relaxed);
 
     // Then 10 requests a second for 30 s.
     let start = Instant::now();
@@ -232,11 +296,14 @@ fn a_loaded_then_trickled_server_stays_within_its_memory_budget() {
     let trickle = rss_anon(pid);
     stop.store(true, Ordering::Relaxed);
     sampler.join().unwrap();
-    let peak = peak.load(Ordering::Relaxed);
+    let peak = peak.load(Ordering::Relaxed).max(peak_load);
     eprintln!(
-        "RssAnon: peak {} MiB, right after load {} MiB, trickle {} MiB; failed requests {}",
+        "RssAnon: peak {} MiB (full mix {}, medium burst {}), right after load {} MiB, after the medium burst {} MiB, trickle {} MiB; failed requests {}",
         peak / MIB,
+        peak_load / MIB,
+        peak_medium / MIB,
         after_load / MIB,
+        after_medium / MIB,
         trickle / MIB,
         failures.load(Ordering::Relaxed)
     );
