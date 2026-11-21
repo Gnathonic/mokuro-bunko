@@ -2,4 +2,7 @@ disallowed-methods = [
   { path = "tokio::task::spawn_blocking", reason = "use bunko_core::mem::spawn_blocking: it ends with the release of the thread's heap (ARCHITECTURE.md §4)" },
   { path = "tokio::task::block_in_place", reason = "use bunko_core::mem::block_in_place (ARCHITECTURE.md §4)" },
   { path = "tokio::runtime::Handle::spawn_blocking", reason = "use bunko_core::mem::spawn_blocking (ARCHITECTURE.md §4)" },
+  { path = "tokio::runtime::Runtime::spawn_blocking", reason = "use bunko_core::mem::spawn_blocking (ARCHITECTURE.md §4)" },
+  { path = "tokio::task::JoinSet::spawn_blocking", reason = "use bunko_core::mem::spawn_blocking (ARCHITECTURE.md §4)" },
+  { path = "tokio::task::JoinSet::spawn_blocking_on", reason = "use bunko_core::mem::spawn_blocking (ARCHITECTURE.md §4)" },
 ]
