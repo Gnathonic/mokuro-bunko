@@ -20,8 +20,8 @@
 //!   cheaper (1 s: the same CPU, twice the memory under load), nor did a non-forced
 //!   collect whenever other work was running (up to 375 MiB under load). The metadata
 //!   thread, which outlives every pass, releases after each piece of work the same way.
-//!   The runtimes' few async worker threads do not: a release when they park cost
-//!   throughput for 3 MiB.
+//!   The runtimes' few async worker threads do not (but inside `block_in_place`, measured
+//!   from the closure's start): a release when they park cost throughput for 3 MiB.
 //! - [`purge_periodically`]: what an exiting or releasing thread returned is purged on
 //!   the next allocation anywhere; an idle server makes none, so the background runtime
 //!   purges every [`PURGE_EVERY`].
@@ -101,12 +101,12 @@ pub fn configure_server() {
     disable_thp();
     limit_c_arenas();
     // Before SQLite starts (its first connection): it refuses both afterwards.
-    // Before SQLite starts (its first connection): it refuses both afterwards.
     if !sqlite_on_mimalloc() {
         tracing::warn!("SQLite keeps the C library's allocator: it had started already");
     } else if !sqlite_page_cache_region() {
         tracing::warn!("SQLite's page cache has no region of its own");
     }
+    bunko_core::mem::set_work_start(begin_blocking_work);
     bunko_core::mem::set_thread_release(release_blocking_thread);
 }
 
@@ -211,7 +211,10 @@ unsafe extern "C" fn sqlite_free(p: *mut c_void) {
 }
 
 unsafe extern "C" fn sqlite_realloc(p: *mut c_void, n: c_int) -> *mut c_void {
-    count(usize::try_from(n).unwrap_or(0));
+    // What it adds, as Rust's realloc counts. SAFETY: `p` came from sqlite_malloc or
+    // sqlite_realloc and is still allocated (SQLite never resizes a null pointer).
+    let old = unsafe { mi_usable_size(p) };
+    count(usize::try_from(n).unwrap_or(0).saturating_sub(old));
     // SAFETY: `p` came from sqlite_malloc or sqlite_realloc; on failure mi_realloc
     // returns null and leaves `p` valid, as SQLite expects of xRealloc.
     unsafe { mi_realloc(p, usize::try_from(n).unwrap_or(0)) }
@@ -238,10 +241,11 @@ unsafe extern "C" fn sqlite_shutdown(_: *mut c_void) {}
 /// The release `bunko_core::mem::released` runs after each piece of work on a blocking
 /// thread:
 ///
-/// - [`collect_now`] after work that allocated at least [`RELEASE_AFTER`] (counted by
-///   [`Allocator`]: a folder listing, the catalog's library page, a parsed sidecar), and
-///   after any work on a thread that had waited at least [`QUIET_BEFORE`] since its
-///   previous work (a trickle: the thread will most likely wait again). The thread's
+/// - [`collect_now`] after work that allocated at least [`RELEASE_AFTER`] from its start
+///   (counted by [`Allocator`]: a folder listing, the catalog's library page, a parsed
+///   sidecar), and after any work that started at least [`QUIET_BEFORE`] after the
+///   thread's previous work ended (a trickle: the thread will most likely wait again;
+///   [`begin_blocking_work`] takes both measures as the work starts). The thread's
 ///   pages and what the arenas hold go back to the system. At most once per
 ///   [`RELEASE_EVERY`] on this thread;
 /// - otherwise (small work on a busy thread: a status poll, a token check, a small
@@ -258,16 +262,10 @@ pub fn release_blocking_thread() {
     thread_local! {
         static LAST_FORCED: Cell<Option<Instant>> = const { Cell::new(None) };
         static LAST_OWN: Cell<Option<Instant>> = const { Cell::new(None) };
-        static LAST_END: Cell<Option<Instant>> = const { Cell::new(None) };
-        static ALLOCATED_AT_END: Cell<usize> = const { Cell::new(0) };
     }
-    let allocated = allocated_by_this_thread();
-    let by_this_work = allocated.wrapping_sub(ALLOCATED_AT_END.replace(allocated));
-    let now = Instant::now();
-    let waited = LAST_END
-        .replace(Some(now))
-        .is_none_or(|end| now.duration_since(end) >= QUIET_BEFORE);
-    if by_this_work >= RELEASE_AFTER || waited {
+    let by_this_work = allocated_by_this_thread().wrapping_sub(WORK_STARTED_AT.get());
+    LAST_END.set(Some(Instant::now()));
+    if by_this_work >= RELEASE_AFTER || WAITED.get() {
         if due(&LAST_FORCED, RELEASE_EVERY) {
             collect_now();
             RELEASES.fetch_add(1, Ordering::Relaxed);
@@ -276,6 +274,27 @@ pub fn release_blocking_thread() {
         // SAFETY: as in `collect_now`.
         unsafe { mi_collect(false) }
     }
+}
+
+/// What `bunko_core::mem::released` runs as a piece of work starts: the thread's count
+/// and whether it waited at least [`QUIET_BEFORE`] since its previous work ended, so
+/// that [`release_blocking_thread`] judges this work alone (on a worker thread that
+/// `block_in_place` lends, not what it allocated for async work before; not its own
+/// running time). Work nested in other work starts the count again.
+pub fn begin_blocking_work() {
+    let now = Instant::now();
+    WAITED.set(
+        LAST_END
+            .get()
+            .is_none_or(|end| now.duration_since(end) >= QUIET_BEFORE),
+    );
+    WORK_STARTED_AT.set(allocated_by_this_thread());
+}
+
+thread_local! {
+    static LAST_END: Cell<Option<Instant>> = const { Cell::new(None) };
+    static WAITED: Cell<bool> = const { Cell::new(true) };
+    static WORK_STARTED_AT: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Whether `every` has passed since `last` (and if so, `last` is now).
@@ -307,6 +326,7 @@ pub struct Allocator;
 
 thread_local! {
     // const and without Drop: no lazy initialisation, so an allocation may touch it.
+    // This relies on native thread-local storage, which every shipped target has.
     static ALLOCATED: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -456,5 +476,26 @@ pub fn thp_disabled() -> bool {
     #[cfg(not(target_os = "linux"))]
     {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_realloc_counts_only_the_growth() {
+        // SAFETY: the hooks pair as SQLite pairs them: one malloc, one realloc of what it
+        // returned, one free of what that returned.
+        unsafe {
+            let p = sqlite_malloc(1000);
+            assert!(!p.is_null());
+            let old = mi_usable_size(p);
+            let before = allocated_by_this_thread();
+            let q = sqlite_realloc(p, 5000);
+            let counted = allocated_by_this_thread().wrapping_sub(before);
+            sqlite_free(q);
+            assert_eq!(counted, 5000 - old, "a realloc counts what it adds");
+        }
     }
 }

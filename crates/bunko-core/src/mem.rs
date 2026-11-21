@@ -19,11 +19,18 @@
 use std::sync::OnceLock;
 
 static RELEASE: OnceLock<fn()> = OnceLock::new();
+static START: OnceLock<fn()> = OnceLock::new();
 
 /// Register what [`release_thread_cache`] does (once, by the binary that owns the global
 /// allocator). Later calls are ignored.
 pub fn set_thread_release(release: fn()) {
     let _ = RELEASE.set(release);
+}
+
+/// Register what runs as a piece of work inside [`released`] starts (once, by the binary
+/// that registers the release: it measures the work from there). Later calls are ignored.
+pub fn set_work_start(start: fn()) {
+    let _ = START.set(start);
 }
 
 /// Give back what this thread's allocator cache holds and no longer uses (nothing
@@ -34,7 +41,8 @@ pub fn release_thread_cache() {
     }
 }
 
-/// Run `f`, then [`release_thread_cache`], also when `f` panics. Wrap the closures of
+/// Run `f` between the registered start ([`set_work_start`]) and
+/// [`release_thread_cache`], the release also when `f` panics. Wrap the closures of
 /// request work handed to `spawn_blocking` in it.
 pub fn released<T>(f: impl FnOnce() -> T) -> T {
     struct Release;
@@ -42,6 +50,9 @@ pub fn released<T>(f: impl FnOnce() -> T) -> T {
         fn drop(&mut self) {
             release_thread_cache();
         }
+    }
+    if let Some(start) = START.get() {
+        start();
     }
     let _release = Release;
     f()

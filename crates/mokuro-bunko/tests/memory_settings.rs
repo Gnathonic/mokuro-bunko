@@ -151,6 +151,53 @@ fn cheap_work_on_the_pool_runs_no_release_and_large_work_does() {
 }
 
 #[test]
+fn a_release_measures_only_its_own_work() {
+    let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    memory::configure_server();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    fn cheap() -> usize {
+        let v: Vec<String> = (0..50).map(|i| format!("volume {i}")).collect();
+        v.iter().map(String::len).sum()
+    }
+    // Long small work right after other work: it ran, it did not wait.
+    fn slow() -> usize {
+        std::thread::sleep(memory::QUIET_BEFORE + memory::QUIET_BEFORE / 2);
+        cheap()
+    }
+    rt.block_on(async {
+        bunko_core::mem::spawn_blocking(cheap).await.unwrap();
+        let before = memory::releases();
+        bunko_core::mem::spawn_blocking(slow).await.unwrap();
+        assert_eq!(memory::releases(), before, "long work counted as a wait");
+    });
+    // block_in_place borrows an async worker thread: what that thread allocated for
+    // async work before is not the closure's.
+    rt.block_on(async {
+        tokio::spawn(async {
+            bunko_core::mem::block_in_place(cheap);
+            // Past the rate limit, well short of a wait.
+            std::thread::sleep(memory::RELEASE_EVERY * 2);
+            let big = vec![1u8; 4 * memory::RELEASE_AFTER];
+            drop(std::hint::black_box(big));
+            let before = memory::releases();
+            bunko_core::mem::block_in_place(cheap);
+            assert_eq!(
+                memory::releases(),
+                before,
+                "the async work's allocations counted as the closure's"
+            );
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[test]
 fn sqlite_allocates_through_mimalloc_and_caches_pages_in_its_region() {
     let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
     // Before this process's first connection, as in `serve`.
