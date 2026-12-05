@@ -414,3 +414,7 @@ mod tests {
         assert_eq!(strip("\u{1f} a b\u{85}"), "a b");
     }
 }
+
+#[cfg(test)]
+#[path = "pyfmt_diff.rs"]
+mod diff;
