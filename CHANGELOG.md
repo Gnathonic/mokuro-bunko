@@ -787,6 +787,17 @@
 - **Dependency updates**: zip 9, rcgen 0.14, windows 0.62, windows-sys 0.61.
 
 ### Fixed
+- **A volume deleted or renamed in a cloud or local-folder library no longer comes
+  back for a moment.** When the library's change check had read the folder just
+  before Bunko deleted, renamed or rewrote a file, and what it read was taken in just
+  after, the file reappeared as it was until the next check (seconds on a local
+  folder, up to the poll interval on a cloud store): a deleted volume was listed again
+  and its pages answered, a renamed one showed under its old name (or under both), a
+  rewritten file showed its previous version. On Google Drive, OneDrive and MEGA what
+  the server keeps about a renamed volume (its upload and OCR records, its identity)
+  followed it back to the old name and stayed there. Bunko now looks at such a file
+  once more before it believes the older view; that costs one extra request, and only
+  when the two meet.
 - **Turning OCR on this machine off returns its memory and GPU memory.** Its models
   were freed, but the backend and the GPU runtime it had loaded, and the memory and GPU
   memory they held, stayed in the server until a restart. They are now loaded by this
