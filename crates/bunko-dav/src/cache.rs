@@ -126,9 +126,11 @@ impl SyncDeflate {
     const ROOM: usize = 32 * 1024;
 
     fn new(level: Compression) -> Self {
+        let mut out = Vec::with_capacity(64 * 1024);
+        out.extend_from_slice(&GZIP_HEADER);
         Self {
             raw: flate2::Compress::new(level, false),
-            out: Vec::with_capacity(64 * 1024),
+            out,
         }
     }
 
@@ -189,10 +191,7 @@ fn compress(level: Compression, body: impl FnOnce(&mut dyn FnMut(&str))) -> Opti
     if failed {
         return None;
     }
-    let deflated = enc.finish_sync().ok()?;
-    let mut gz = Vec::with_capacity(GZIP_HEADER.len() + deflated.len());
-    gz.extend_from_slice(&GZIP_HEADER);
-    gz.extend_from_slice(&deflated);
+    let gz = enc.finish_sync().ok()?;
     Some(Entry {
         gz_prefix: Bytes::from(gz),
         crc,
@@ -201,6 +200,94 @@ fn compress(level: Compression, body: impl FnOnce(&mut dyn FnMut(&str))) -> Opti
         generated: Instant::now(),
         last_used: 0,
     })
+}
+
+/// Largest identity `Depth: 1` response kept uncompressed before spilling into
+/// [`SyncDeflate`] + `inflate_stream`. Covers a ~2,000-series root listing (~460 KiB for
+/// 1,100 series) without paying deflate + inflate on an identity client, while capping a
+/// 30k-member folder to its compressed size.
+const LIVE_RAW_CAP: usize = 1024 * 1024;
+
+enum LiveBody {
+    Raw(Vec<u8>),
+    Compressed(Entry),
+}
+
+/// Build an identity `Depth: 1` listing directly into a buffer up to [`LIVE_RAW_CAP`],
+/// spilling transparently into [`SyncDeflate`] if it grows larger. Blocking.
+fn collect_live_identity(body: impl FnOnce(&mut dyn FnMut(&str))) -> Option<LiveBody> {
+    enum State {
+        Raw(String),
+        Spilled {
+            enc: SyncDeflate,
+            crc: crc32fast::Hasher,
+            raw_len: u64,
+            failed: bool,
+        },
+    }
+    let mut initial = String::with_capacity(64 * 1024);
+    initial.push_str(MULTISTATUS_OPEN);
+    let mut state = State::Raw(initial);
+    let mut feed = |chunk: &str| match &mut state {
+        State::Raw(raw) => {
+            if raw.len() + chunk.len() + MULTISTATUS_CLOSE.len() <= LIVE_RAW_CAP {
+                raw.push_str(chunk);
+            } else {
+                let prev = std::mem::take(raw);
+                let mut crc = crc32fast::Hasher::new();
+                let mut enc = SyncDeflate::new(Compression::fast());
+                crc.update(prev.as_bytes());
+                crc.update(chunk.as_bytes());
+                let raw_len = (prev.len() + chunk.len()) as u64;
+                let failed =
+                    enc.write(prev.as_bytes()).is_err() || enc.write(chunk.as_bytes()).is_err();
+                state = State::Spilled {
+                    enc,
+                    crc,
+                    raw_len,
+                    failed,
+                };
+            }
+        }
+        State::Spilled {
+            enc,
+            crc,
+            raw_len,
+            failed,
+        } => {
+            crc.update(chunk.as_bytes());
+            *raw_len += chunk.len() as u64;
+            if !*failed && enc.write(chunk.as_bytes()).is_err() {
+                *failed = true;
+            }
+        }
+    };
+    body(&mut feed);
+    match state {
+        State::Raw(mut raw) => {
+            raw.push_str(MULTISTATUS_CLOSE);
+            Some(LiveBody::Raw(raw.into_bytes()))
+        }
+        State::Spilled {
+            enc,
+            crc,
+            raw_len,
+            failed,
+        } => {
+            if failed {
+                return None;
+            }
+            let gz = enc.finish_sync().ok()?;
+            Some(LiveBody::Compressed(Entry {
+                gz_prefix: Bytes::from(gz),
+                crc,
+                raw_len,
+                owner_tail: Arc::from(""),
+                generated: Instant::now(),
+                last_used: 0,
+            }))
+        }
+    }
 }
 
 /// A cache answer, before per-user injection.
@@ -249,19 +336,48 @@ impl PropfindCache {
     }
 
     /// Run `body` (which writes the `<D:response>` elements of a listing) on a blocking
-    /// thread, one of the bounded generation slots, and answer the result like a cache
-    /// hit: compressed while generated, so a huge `Depth: 1` folder costs its compressed
-    /// size per request, not its XML size.
-    pub(crate) async fn live(
+    /// thread, one of the bounded generation slots, and answer the 207 response.
+    ///
+    /// Gzip clients always compress while generating; identity clients keep small/medium
+    /// listings (up to [`LIVE_RAW_CAP`]) uncompressed to avoid deflating and immediately
+    /// inflating them, spilling to compressed streaming for huge folders.
+    pub(crate) async fn live_response(
         &self,
+        gzip: bool,
         body: impl FnOnce(&mut dyn FnMut(&str)) + Send + 'static,
-    ) -> Option<Hit> {
+    ) -> Option<Response<Body>> {
         let _slot = self.slots.clone().acquire_owned().await.ok()?;
-        let entry = bunko_core::mem::spawn_blocking(move || compress(Compression::fast(), body))
-            .await
-            .ok()
-            .flatten()?;
-        Some(Hit { entry })
+        let built = bunko_core::mem::spawn_blocking(move || {
+            if gzip {
+                compress(Compression::fast(), body).map(LiveBody::Compressed)
+            } else {
+                collect_live_identity(body)
+            }
+        })
+        .await
+        .ok()
+        .flatten()?;
+        Some(match built {
+            LiveBody::Compressed(entry) => respond(Hit { entry }, "", gzip),
+            LiveBody::Raw(raw) => {
+                let total = raw.len() as u64;
+                let mut resp = Response::new(Body::from(raw));
+                *resp.status_mut() = StatusCode::MULTI_STATUS;
+                resp.headers_mut().insert(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("application/xml; charset=utf-8"),
+                );
+                resp.headers_mut()
+                    .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+                resp.headers_mut()
+                    .insert(CONTENT_LENGTH, HeaderValue::from(total));
+                resp.extensions_mut().insert(crate::ListingInfo {
+                    raw_len: total,
+                    gzip: false,
+                });
+                resp
+            }
+        })
     }
 
     fn insert(&self, key: &str, mut entry: Entry, epoch: u64) {
@@ -671,5 +787,39 @@ mod tests {
             wrong.len(),
             &wrong[..wrong.len().min(6)]
         );
+    }
+
+    #[tokio::test]
+    async fn live_identity_matches_compressed_below_and_above_raw_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = Roots {
+            library: dir.path().to_path_buf(),
+            users: dir.path().to_path_buf(),
+            history: Default::default(),
+        };
+        let cache = PropfindCache::new(CacheConfig::default(), roots);
+        for size in [1_000usize, 200_000, LIVE_RAW_CAP + 4096] {
+            let payload = noise(size);
+            let want = format!("{MULTISTATUS_OPEN}{payload}{MULTISTATUS_CLOSE}");
+            let p_for_live = payload.clone();
+            let resp = cache
+                .live_response(false, move |feed| {
+                    for chunk in p_for_live.as_bytes().chunks(64 * 1024) {
+                        feed(std::str::from_utf8(chunk).unwrap());
+                    }
+                })
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::MULTI_STATUS);
+            assert_eq!(
+                resp.headers().get(CONTENT_TYPE).unwrap(),
+                "application/xml; charset=utf-8"
+            );
+            assert_eq!(resp.headers().get(VARY).unwrap(), "Accept-Encoding");
+            assert!(resp.headers().get(CONTENT_ENCODING).is_none());
+            let (len, got) = body_of(resp).await;
+            assert_eq!(len, Some(want.len() as u64), "size={size}");
+            assert_eq!(got, want.as_bytes(), "size={size}");
+        }
     }
 }

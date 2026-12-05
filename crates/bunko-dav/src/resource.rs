@@ -88,30 +88,66 @@ fn split_time(t: Option<SystemTime>) -> (i64, u32) {
     }
 }
 
+const HTTP_WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const HTTP_MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Append RFC 1123 GMT (`Thu, 01 Oct 2026 18:10:08 GMT`) of a unix second directly to `out`.
+pub fn push_http_date(out: &mut String, secs: i64) {
+    use std::fmt::Write as _;
+    let clamped = secs.max(0);
+    match time::OffsetDateTime::from_unix_timestamp(clamped) {
+        Ok(t) => {
+            let wd = HTTP_WEEKDAYS[t.weekday().number_days_from_monday() as usize];
+            let mon = HTTP_MONTHS[(u8::from(t.month()) - 1) as usize];
+            let _ = write!(
+                out,
+                "{wd}, {:02} {mon} {:04} {:02}:{:02}:{:02} GMT",
+                t.day(),
+                t.year(),
+                t.hour(),
+                t.minute(),
+                t.second()
+            );
+        }
+        Err(_) => out.push_str("Thu, 01 Jan 1970 00:00:00 GMT"),
+    }
+}
+
 /// RFC 1123 GMT (`Thu, 01 Oct 2026 18:10:08 GMT`) of a unix second.
 pub fn http_date(secs: i64) -> String {
-    let t = if secs >= 0 {
-        UNIX_EPOCH + std::time::Duration::from_secs(secs as u64)
-    } else {
-        UNIX_EPOCH
-    };
-    httpdate::fmt_http_date(t)
+    let mut out = String::with_capacity(29);
+    push_http_date(&mut out, secs);
+    out
+}
+
+/// Append `%Y-%m-%dT%H:%M:%SZ` UTC directly to `out`.
+pub fn push_rfc3339(out: &mut String, secs: i64) {
+    use std::fmt::Write as _;
+    match time::OffsetDateTime::from_unix_timestamp(secs) {
+        Ok(t) => {
+            let _ = write!(
+                out,
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+                t.year(),
+                u8::from(t.month()),
+                t.day(),
+                t.hour(),
+                t.minute(),
+                t.second()
+            );
+        }
+        Err(_) => out.push_str("1970-01-01T00:00:00Z"),
+    }
 }
 
 /// `%Y-%m-%dT%H:%M:%SZ` UTC (WsgiDAV `get_rfc3339_time`).
+#[cfg(test)]
 pub fn rfc3339(secs: i64) -> String {
-    match time::OffsetDateTime::from_unix_timestamp(secs) {
-        Ok(t) => format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-            t.year(),
-            u8::from(t.month()),
-            t.day(),
-            t.hour(),
-            t.minute(),
-            t.second()
-        ),
-        Err(_) => "1970-01-01T00:00:00Z".to_string(),
-    }
+    let mut out = String::with_capacity(20);
+    push_rfc3339(&mut out, secs);
+    out
 }
 
 pub fn now_secs() -> i64 {
@@ -123,21 +159,27 @@ pub fn now_secs() -> i64 {
 
 /// Content type of a file by name (0.5.2 `get_content_type`).
 pub fn content_type(name: &str) -> &'static str {
-    let lower = name.to_lowercase();
-    if lower.ends_with(".json.gz") || lower.ends_with(".mokuro.gz") {
-        return "application/gzip";
-    }
-    match paths::py_suffix(&lower) {
-        ".cbz" => "application/vnd.comicbook+zip",
-        ".cbr" => "application/vnd.comicbook-rar",
-        ".zip" => "application/zip",
-        ".gz" => "application/gzip",
-        ".json" => "application/json",
-        ".jpg" | ".jpeg" => "image/jpeg",
-        ".png" => "image/png",
-        ".gif" => "image/gif",
-        ".webp" => "image/webp",
-        _ => "application/octet-stream",
+    let suffix = paths::py_suffix(name);
+    if suffix.eq_ignore_ascii_case(".cbz") {
+        "application/vnd.comicbook+zip"
+    } else if suffix.eq_ignore_ascii_case(".cbr") {
+        "application/vnd.comicbook-rar"
+    } else if suffix.eq_ignore_ascii_case(".zip") {
+        "application/zip"
+    } else if suffix.eq_ignore_ascii_case(".gz") {
+        "application/gzip"
+    } else if suffix.eq_ignore_ascii_case(".json") {
+        "application/json"
+    } else if suffix.eq_ignore_ascii_case(".jpg") || suffix.eq_ignore_ascii_case(".jpeg") {
+        "image/jpeg"
+    } else if suffix.eq_ignore_ascii_case(".png") {
+        "image/png"
+    } else if suffix.eq_ignore_ascii_case(".gif") {
+        "image/gif"
+    } else if suffix.eq_ignore_ascii_case(".webp") {
+        "image/webp"
+    } else {
+        "application/octet-stream"
     }
 }
 
@@ -681,36 +723,44 @@ impl Roots {
         mut hidden: Option<&mut Vec<Resource>>,
     ) -> Vec<Resource> {
         let listed = self.list_dir(dir, vpath, reader_root, FileKind::Library);
-        // Files only: a folder named like an archive defines no stem (rule 2), as
-        // `personal::names_in` reads it for GET and auth.
-        let names: Vec<String> = listed
-            .iter()
-            .filter(|r| !r.is_collection())
-            .map(|r| paths::uri_name(r.path()).to_string())
-            .collect();
-        let stems = personal::stems_of(&names);
-        let owner = caller.is_some_and(|c| c.owns_cloud_root);
-        let mut out = Vec::with_capacity(listed.len());
-        for res in listed {
-            let name = paths::uri_name(res.path());
-            if res.is_collection() || personal::personal_name(name).is_none() {
-                out.push(res);
-                continue;
-            }
-            match sidecar_names::classify(name, &stems) {
-                SidecarClass::Primary { .. } => out.push(res),
-                SidecarClass::Layer { .. } => {
-                    let res = res.with_kind(FileKind::Personal);
-                    if owner {
-                        out.push(res);
-                    } else if let Some(h) = hidden.as_deref_mut() {
-                        h.push(res);
-                    }
+        let any_personal = listed.iter().any(|r| {
+            !r.is_collection() && personal::personal_name(paths::uri_name(r.path())).is_some()
+        });
+        let mut out = if !any_personal {
+            listed
+        } else {
+            // Files only: a folder named like an archive defines no stem (rule 2), as
+            // `personal::names_in` reads it for GET and auth.
+            let names: Vec<String> = listed
+                .iter()
+                .filter(|r| !r.is_collection())
+                .map(|r| paths::uri_name(r.path()).to_string())
+                .collect();
+            let stems = personal::stems_of(&names);
+            let owner = caller.is_some_and(|c| c.owns_cloud_root);
+            let mut out = Vec::with_capacity(listed.len());
+            for res in listed {
+                let name = paths::uri_name(res.path());
+                if res.is_collection() || personal::personal_name(name).is_none() {
+                    out.push(res);
+                    continue;
                 }
-                // Beside no archive: nobody's to see.
-                SidecarClass::Orphan => {}
+                match sidecar_names::classify(name, &stems) {
+                    SidecarClass::Primary { .. } => out.push(res),
+                    SidecarClass::Layer { .. } => {
+                        let res = res.with_kind(FileKind::Personal);
+                        if owner {
+                            out.push(res);
+                        } else if let Some(h) = hidden.as_deref_mut() {
+                            h.push(res);
+                        }
+                    }
+                    // Beside no archive: nobody's to see.
+                    SidecarClass::Orphan => {}
+                }
             }
-        }
+            out
+        };
         if let Some(caller) = caller.filter(|c| !c.owns_cloud_root)
             && let Some(folder_rel) = self.library_rel(dir)
         {
@@ -853,29 +903,43 @@ impl Roots {
         let Ok(entries) = fs::read_dir(dir) else {
             return Vec::new();
         };
-        let entries: Vec<_> = entries.flatten().collect();
-        // Another spelling of a listed name (only a case-sensitive disk or a remote
-        // store holds one) is shadowed, and so are the files rule v1 gives to a
-        // shadowed archive: no request reaches them, so they are not listed.
-        let names: Vec<(String, bool)> = entries
-            .iter()
-            .filter_map(|e| {
-                let name = e.file_name().to_str()?.to_string();
-                Some((name, e.file_type().is_ok_and(|t| t.is_dir())))
-            })
-            .filter(|(n, _)| !(reader_root && reader_tree::is_per_user_root_name(n)))
-            .collect();
-        let shadowed = crate::path_case::hidden(dir, &names);
-        let mut out: Vec<Resource> = Vec::new();
-        for entry in entries {
-            let name = entry.file_name().to_string_lossy().into_owned();
+        let mut raw: Vec<(String, bool, bool, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let os_name = entry.file_name();
+            let (name, utf8) = match os_name.into_string() {
+                Ok(s) => (s, true),
+                Err(os) => (os.to_string_lossy().into_owned(), false),
+            };
             // The per-user names at the library root (in any spelling) are never the
             // library's: a stray copy, or the cloud-root owner's own files, which no one
             // else may see.
             if reader_root && reader_tree::is_per_user_root_name(&name) {
                 continue;
             }
-            if shadowed.contains(&name) {
+            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            raw.push((name, utf8, is_dir, entry.path()));
+        }
+        // Another spelling of a listed name (only a case-sensitive disk or a remote
+        // store holds one) is shadowed, and so are the files rule v1 gives to a
+        // shadowed archive: no request reaches them, so they are not listed.
+        let shadowed = if bunko_core::names::has_fold_collision(
+            raw.iter()
+                .filter(|(_, utf8, _, _)| *utf8)
+                .map(|(n, _, _, _)| n.as_str()),
+        ) {
+            let names: Vec<(String, bool)> = raw
+                .iter()
+                .filter(|(_, utf8, _, _)| *utf8)
+                .map(|(n, _, d, _)| (n.clone(), *d))
+                .collect();
+            crate::path_case::hidden(dir, &names)
+        } else {
+            std::collections::HashSet::new()
+        };
+        let base_trimmed = vpath.trim_end_matches('/');
+        let mut out: Vec<Resource> = Vec::with_capacity(raw.len());
+        for (name, _, is_dir, phys) in raw {
+            if !shadowed.is_empty() && shadowed.contains(&name) {
                 continue;
             }
             if paths::is_staging_name(&name) {
@@ -885,18 +949,21 @@ impl Roots {
             // listed: Bunko serves it from memory to a GET, and no client walks it.
             if kind == FileKind::Library
                 && !reader_root
+                && !is_dir
                 && bunko_core::names::is_fixed_name(&name, bunko_core::names::SERIES_QUEUE_FILE)
-                && !entry.file_type().is_ok_and(|t| t.is_dir())
             {
                 continue;
             }
-            let phys = entry.path();
             // Follow symlinks for the stat, as 0.5.2's DirEntry did; a dangling link is
             // skipped (0.5.2 listed it with no properties).
             let Ok(meta) = fs::metadata(&phys) else {
                 continue;
             };
-            let child = paths::join_uri(vpath, &name);
+            let trimmed_name = name.trim_start_matches('/');
+            let mut child = String::with_capacity(base_trimmed.len() + 1 + trimmed_name.len());
+            child.push_str(base_trimmed);
+            child.push('/');
+            child.push_str(trimmed_name);
             out.push(Self::resource(child, phys, Stat::from_meta(&meta), kind));
         }
         out.sort_by(|a, b| a.path().cmp(b.path()));
@@ -970,6 +1037,22 @@ mod tests {
         assert_eq!(s.folder_etag(), "1790878208.881310");
         assert_eq!(http_date(1790878208), "Thu, 01 Oct 2026 18:10:08 GMT");
         assert_eq!(rfc3339(1790878208), "2026-10-01T18:10:08Z");
+        for secs in [
+            -100,
+            0,
+            86_400,
+            951_782_400,   // 2000-02-29
+            1_709_164_800, // 2024-02-29
+            1_790_878_208,
+            4_102_444_799, // 2099-12-31 23:59:59
+        ] {
+            let expected = httpdate::fmt_http_date(if secs >= 0 {
+                UNIX_EPOCH + std::time::Duration::from_secs(secs as u64)
+            } else {
+                UNIX_EPOCH
+            });
+            assert_eq!(http_date(secs), expected, "secs={secs}");
+        }
     }
 
     #[test]
