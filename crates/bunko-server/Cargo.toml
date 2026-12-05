@@ -12,7 +12,7 @@ default = []
 testing = ["bunko-remote/testing"]
 
 [dependencies]
-bunko-core.workspace = true
+bunko-core = { workspace = true, features = ["tokio"] }
 # storage module: a library in a cloud folder (RemoteStore and the provider drivers).
 bunko-remote.workspace = true
 bunko-proto.workspace = true

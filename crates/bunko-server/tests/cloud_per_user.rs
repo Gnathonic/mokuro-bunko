@@ -104,7 +104,7 @@ async fn env_tuned(
         .0;
     if let Some(storage) = services.storage.clone() {
         let steady =
-            tokio::task::spawn_blocking(move || storage.wait_steady(Duration::from_secs(20)))
+            bunko_core::mem::spawn_blocking(move || storage.wait_steady(Duration::from_secs(20)))
                 .await
                 .unwrap();
         assert!(steady, "the first sync finishes");

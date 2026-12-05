@@ -47,9 +47,7 @@ impl Machine for Fake {
     }
     fn remove(&self) -> Result<Value, String> {
         self.steps.lock().push("remove".into());
-        Ok(
-            json!({"removed": ["torch-rocm7.1-2.13.0"], "deferred": [], "failed": [], "freed": 5, "message": ""}),
-        )
+        Ok(json!({"removed": ["torch-rocm7.1-2.13.0"], "failed": [], "freed": 5, "message": ""}))
     }
     fn start_job(&self, kind: &str, _engine: Option<&str>) -> Result<Value, String> {
         Ok(json!({"id": 1, "kind": kind, "state": "running", "output": [], "next": 0}))

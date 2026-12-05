@@ -955,7 +955,10 @@ the channel starts an update:
    and fetches its model files with it. When the installed pack is one it opens,
    it loads that one instead and downloads no pack. Nothing installed has changed
    yet.
-3. The switch: the running program is copied aside (`.mokuro-bunko-previous`;
+3. The switch, once this server's OCR worker has exited (it does a minute after
+   its last volume, and none starts during the switch; still running after 90 s,
+   nothing is switched and the update is tried again later): the
+   running program is copied aside (`.mokuro-bunko-previous`;
    on Windows the other program of the pair beside its own), the installed pack
    moves to `backends/.prev-<name>`, the staged pack takes its place, the
    program is replaced, and `<storage>/.update.json` records it. The server
@@ -1111,6 +1114,25 @@ A GPU that cannot be used (only the CPU pack installed, an old driver, a hidden
 device) leaves the CPU. `mokuro-bunko doctor` shows which pack is in use and
 which this machine would want, and whether the models and compiled packages
 are on disk; the server log lists the devices the pack found when it loaded.
+
+OCR on this machine runs in a process of its own, this server's OCR worker
+(`mokuro-bunko ocr-worker`, which the server starts; `bunko-ocr` in `ps` on
+Linux), never in the server process: the server itself loads no OCR backend,
+model or GPU runtime. The worker starts with the server's OCR and whenever
+there is a volume or a benchmark to run, and exits a minute after the last
+one, returning its memory, GPU memory included; turning OCR on this machine
+off, removing the backend or stopping the server ends it, and it never
+outlives the server. Its log lines are in the server log. Each worker runs
+with the OCR settings the server runs with when it starts the worker
+(`ocr.backend` or `serve --ocr`, `ocr.concurrency`, `ocr.vulkan_backends`,
+with the `MOKURO_*` overrides): what the server read at its start and what
+the admin panel applied since; it does not read the config file itself, so a
+hand edit of the file takes effect at the next server start, for the worker
+and the server alike. Choosing another backend in the
+admin panel's **This server** applies without restarting the server: it
+installs what is missing, then restarts only this server's OCR. The first
+volume after a quiet minute waits for the worker to start and open the
+backend.
 
 #### `ocr.generations`: the OCR recipes, in the order they run
 

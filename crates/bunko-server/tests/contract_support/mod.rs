@@ -527,7 +527,7 @@ impl Server {
         add_users(&services, seed);
         let storage = services.storage.clone().expect("a cloud library");
         let steady =
-            tokio::task::spawn_blocking(move || storage.wait_steady(Duration::from_secs(20)))
+            bunko_core::mem::spawn_blocking(move || storage.wait_steady(Duration::from_secs(20)))
                 .await
                 .unwrap();
         assert!(steady, "the first sync finishes");

@@ -216,7 +216,7 @@ impl Host {
     /// is written while analytics are disabled (the reading still feeds [`Host::now`]).
     pub async fn sample_now(&self, a: &Analytics) -> anyhow::Result<()> {
         let a = a.clone();
-        tokio::task::spawn_blocking(move || {
+        bunko_core::mem::spawn_blocking(move || {
             let host = a.host();
             let reading = read();
             let peaks = host.gauges.take_peaks();

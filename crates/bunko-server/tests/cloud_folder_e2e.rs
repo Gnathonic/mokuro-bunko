@@ -82,22 +82,29 @@ fn leased(c: &mut bunko_remote::RemoteStoreConfig) {
 struct FakeLocal(bunko_processor::FakePipeline);
 
 impl bunko_server::ocr::LocalProcessorFactory for FakeLocal {
-    fn start(&self, results_dir: &Path) -> Result<bunko_server::ocr::LocalChannels, String> {
-        use bunko_processor::PagePipeline;
-        let info = self.0.describe();
-        let mut link = bunko_processor::LocalProcessor::spawn(
-            Arc::new(self.0.clone()),
-            bunko_processor::LocalConfig {
-                results_dir: results_dir.to_path_buf(),
-            },
-        );
-        let finished = link.take_finished();
-        Ok(bunko_server::ocr::LocalChannels {
-            ops: link.ops,
-            events: link.events,
-            catalog: info.catalog,
-            host: info.host,
-            finished,
+    fn start(
+        &self,
+        results_dir: &Path,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> bunko_server::ocr::LocalStart {
+        let fake = self.0.clone();
+        let results_dir = results_dir.to_path_buf();
+        Box::pin(async move {
+            use bunko_processor::PagePipeline;
+            let info = fake.describe();
+            let mut link = bunko_processor::LocalProcessor::spawn(
+                Arc::new(fake),
+                bunko_processor::LocalConfig { results_dir },
+            );
+            let finished = link.take_finished();
+            Ok(bunko_server::ocr::LocalChannels {
+                ops: link.ops,
+                events: link.events,
+                catalog: info.catalog,
+                host: info.host,
+                finished,
+                changed: None,
+            })
         })
     }
 }
@@ -212,7 +219,7 @@ fn assert_no_temp_files(dir: &Path) {
 
 async fn idle(store: &Arc<RemoteStore<FolderBackend>>) {
     let s = store.clone();
-    let idle = tokio::task::spawn_blocking(move || s.wait_outbox_idle(Duration::from_secs(30)))
+    let idle = bunko_core::mem::spawn_blocking(move || s.wait_outbox_idle(Duration::from_secs(30)))
         .await
         .unwrap();
     assert!(idle, "the outbox drains: {:?}", store.outbox());
@@ -306,7 +313,7 @@ async fn the_lease_marker_is_fresh_and_held_in_the_folder() {
     let store = server.store();
     let handle = server.services.storage.clone().unwrap();
     // The status asks the store's quota: a blocking call, never from an async task.
-    let held = tokio::task::spawn_blocking(move || {
+    let held = bunko_core::mem::spawn_blocking(move || {
         let until = Instant::now() + Duration::from_secs(60);
         while handle.status_json()["lease"]["state"] != "held" {
             if Instant::now() > until {

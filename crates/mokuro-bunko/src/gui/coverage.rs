@@ -191,9 +191,12 @@ mod tests {
                 }
             }
             // The full build has every command: a row it does not know is stale (but
-            // only the testing build has the rig's `processor-fake`).
+            // only the testing build has the rig's `processor-fake` and the OCR
+            // worker's `--fake`).
             #[cfg(feature = "ocr")]
-            if !keys.contains(k) && (cfg!(feature = "testing") || !k.starts_with("processor-fake"))
+            if !keys.contains(k)
+                && (cfg!(feature = "testing")
+                    || !(k.starts_with("processor-fake") || k == "ocr-worker --fake"))
             {
                 problems.push(format!("stale row (no such command or flag): `{k}`"));
             }

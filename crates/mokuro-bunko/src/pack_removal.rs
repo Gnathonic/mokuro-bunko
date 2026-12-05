@@ -6,24 +6,19 @@
 //!   is deleted. A pack is therefore installed whole or not at all: a deletion that
 //!   fails partway leaves only that trash, which the next start removes
 //!   ([`at_start`]). A rename that fails leaves the pack as it was.
-//! * A pack loaded in this process cannot be deleted where the system locks the files
-//!   of loaded libraries (Windows: its DLLs). It is recorded in
-//!   `<backends>/.remove-at-start.json` instead and removed at the next start, before
-//!   any pack is loaded ([`at_start`]). Turned on again meanwhile, OCR on this machine
-//!   keeps the pack: its OCR starting again calls the removal off ([`call_off`]), and so
-//!   does a start that finds OCR on this machine on.
-//! * Elsewhere (Linux, macOS) a loaded pack is deleted at once: the libraries mapped in
-//!   memory stay readable. The process must not use that pack again, though (it reads
-//!   files of it later, such as GPU kernel libraries): its next start of OCR restarts
-//!   the server instead ([`loaded_pack_removed`]).
+//! * The server never loads a pack itself: its OCR runs in its worker process, and the
+//!   removal runs once that is gone (`server_machine`). So every pack goes at once, on
+//!   every system.
+//! * An older 0.8 server, which loaded the packs itself, put off the removal of a pack
+//!   it had loaded (Windows) to its next start, in `<backends>/.remove-at-start.json`.
+//!   [`at_start`] still honours such a record.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{info, warn};
 
-/// The packs to remove at the next start (a pack loaded when it was removed).
+/// The packs an older 0.8 server left to remove at the next start.
 pub const PENDING_FILE: &str = ".remove-at-start.json";
 /// What a pack is renamed to before it is deleted.
 const TRASH_PREFIX: &str = ".removing-";
@@ -39,18 +34,11 @@ struct Pending {
 pub struct Removal {
     /// Packs no longer installed.
     pub removed: Vec<String>,
-    /// Packs loaded in this process, removed when the server next starts.
-    pub deferred: Vec<String>,
     /// Packs left in place (name, why): they are as they were.
     pub failed: Vec<(String, String)>,
     /// Bytes the removed packs took.
     pub freed: u64,
-    /// A pack this process had loaded was deleted in place.
-    pub removed_loaded: bool,
 }
-
-/// Where the system keeps loaded libraries' files from being deleted (Windows).
-pub const LOADED_LOCKED: bool = cfg!(windows);
 
 /// A pack directory name this module may act on (`torch-*`, `vulkan-*`, nothing else).
 fn pack_name(name: &str) -> bool {
@@ -60,13 +48,8 @@ fn pack_name(name: &str) -> bool {
         && name != ".."
 }
 
-fn same_dir(a: &Path, b: &Path) -> bool {
-    let c = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    c(a) == c(b)
-}
-
-/// The packs recorded for removal at the next start.
-pub fn pending(root: &Path) -> Vec<String> {
+/// The packs a legacy record names.
+fn pending(root: &Path) -> Vec<String> {
     std::fs::read_to_string(root.join(PENDING_FILE))
         .ok()
         .and_then(|t| serde_json::from_str::<Pending>(&t).ok())
@@ -119,17 +102,9 @@ fn remove_dir(root: &Path, dir: &Path, name: &str) -> std::io::Result<()> {
 }
 
 /// Remove every pack installed under `root` (the packs [`bunko_update::backend::installed`]
-/// lists). `loaded`: the pack directories this process has loaded; with
-/// `defer_loaded`, those are recorded for removal at the next start instead (see the
-/// module docs). `size` measures a pack before it goes.
-pub fn remove_installed(
-    root: &Path,
-    loaded: &[PathBuf],
-    defer_loaded: bool,
-    size: impl Fn(&Path) -> u64,
-) -> Removal {
+/// lists). `size` measures a pack before it goes.
+pub fn remove_installed(root: &Path, size: impl Fn(&Path) -> u64) -> Removal {
     let mut out = Removal::default();
-    let mut deferred = pending(root);
     for (dir, man) in bunko_update::backend::installed(root) {
         let name = dir
             .file_name()
@@ -138,21 +113,11 @@ pub fn remove_installed(
         if !pack_name(&name) {
             continue;
         }
-        let is_loaded = loaded.iter().any(|l| same_dir(l, &dir));
-        if is_loaded && defer_loaded {
-            if !deferred.contains(&name) {
-                deferred.push(name.clone());
-            }
-            out.deferred.push(name);
-            continue;
-        }
         let bytes = size(&dir);
         match remove_dir(root, &dir, &name) {
             Ok(()) => {
                 info!("Removed the OCR backend pack {}", dir.display());
                 out.freed += bytes;
-                out.removed_loaded |= is_loaded;
-                deferred.retain(|n| *n != name);
                 out.removed.push(name);
             }
             Err(e) => {
@@ -164,39 +129,24 @@ pub fn remove_installed(
             }
         }
     }
-    if let Err(e) = write_pending(root, &deferred) {
-        // Without the record the pack would stay: say it is not removed.
-        warn!(
-            "could not record the OCR backend packs to remove at the next start ({}: {e})",
-            root.join(PENDING_FILE).display()
-        );
-        for name in std::mem::take(&mut out.deferred) {
-            out.failed.push((
-                name,
-                format!("it is in use and could not be recorded for removal: {e}"),
-            ));
-        }
-    } else if !out.deferred.is_empty() {
-        info!(
-            "OCR backend pack(s) {} in use by this server: removed when it next starts",
-            out.deferred.join(", ")
-        );
-    }
     out
 }
 
-/// At the start of the server, before any pack is loaded: delete what an earlier
-/// removal left (trash), and the packs recorded for removal at this start, unless OCR
-/// on this machine was turned on again since (`local_on`: the removal is called off
-/// and the packs stay). Returns the packs removed.
+/// At the start of the server: delete what an earlier removal left (trash), and the
+/// packs a legacy record (an older 0.8's, see the module docs) names, unless OCR on this
+/// machine was turned on again since (`local_on`: that removal is called off and the
+/// packs stay, as that release did). Returns the packs removed.
 pub fn at_start(root: &Path, local_on: bool) -> Vec<String> {
     let mut removed = Vec::new();
     let wanted = pending(root);
     if !wanted.is_empty() {
+        let mut left = Vec::new();
         if local_on {
-            call_off(root);
+            info!(
+                "OCR on this machine is on: the OCR backend pack(s) {} recorded for removal stay",
+                wanted.join(", ")
+            );
         } else {
-            let mut left = Vec::new();
             for name in wanted {
                 let dir = root.join(&name);
                 if !dir.exists() {
@@ -219,12 +169,12 @@ pub fn at_start(root: &Path, local_on: bool) -> Vec<String> {
                     }
                 }
             }
-            if let Err(e) = write_pending(root, &left) {
-                warn!(
-                    "could not update {}: {e}",
-                    root.join(PENDING_FILE).display()
-                );
-            }
+        }
+        if let Err(e) = write_pending(root, &left) {
+            warn!(
+                "could not update {}: {e}",
+                root.join(PENDING_FILE).display()
+            );
         }
     }
     for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
@@ -237,63 +187,6 @@ pub fn at_start(root: &Path, local_on: bool) -> Vec<String> {
         }
     }
     removed
-}
-
-/// OCR on this machine is on again (its OCR starts in this process, or the server
-/// starts with it on): the packs recorded for removal at the next start stay, and the
-/// record goes. Turned off again before that start, OCR on this machine keeps them
-/// still: only a new Remove removes them. Returns the packs the removal was called off
-/// for.
-pub fn call_off(root: &Path) -> Vec<String> {
-    let wanted = pending(root);
-    if wanted.is_empty() {
-        return wanted;
-    }
-    match write_pending(root, &[]) {
-        Ok(()) => info!(
-            "OCR on this machine is on again: the OCR backend pack(s) {} recorded for removal stay",
-            wanted.join(", ")
-        ),
-        Err(e) => warn!(
-            "OCR on this machine is on again, but {} could not be updated ({e}): the OCR backend pack(s) {} go at the next start with OCR on this machine off",
-            root.join(PENDING_FILE).display(),
-            wanted.join(", ")
-        ),
-    }
-    wanted
-}
-
-static LOADED_REMOVED: AtomicBool = AtomicBool::new(false);
-type Restart = Arc<dyn Fn() + Send + Sync>;
-static RESTART: OnceLock<Restart> = OnceLock::new();
-
-/// A pack this process had loaded was deleted (not on Windows: see the module docs).
-pub fn note_loaded_removed() {
-    LOADED_REMOVED.store(true, Ordering::SeqCst);
-}
-
-/// This process must not start OCR on the pack it has loaded: it was removed.
-pub fn loaded_pack_removed() -> bool {
-    LOADED_REMOVED.load(Ordering::SeqCst)
-}
-
-/// How the server restarts (the machine's hooks), for [`restart_for_removed_pack`].
-pub fn set_restart(restart: Restart) {
-    let _ = RESTART.set(restart);
-}
-
-/// OCR is to start again after its loaded pack was removed: restart the server in a
-/// moment, so that it loads the pack installed now. False when no restart is wired.
-pub fn restart_for_removed_pack() -> bool {
-    let Some(restart) = RESTART.get().cloned() else {
-        return false;
-    };
-    info!("Restarting the server: the OCR backend it had loaded was removed");
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        restart();
-    });
-    true
 }
 
 #[cfg(test)]
@@ -351,95 +244,51 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// Packs not loaded go at once and leave nothing behind.
+    /// Every pack goes at once and leaves nothing behind.
     #[test]
-    fn packs_not_loaded_go_at_once() {
+    fn packs_go_at_once() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         pack(root, "torch-rocm7.1-2.13.0", "rocm7.1");
         pack(root, "vulkan-0.8.0", "vulkan");
-        let r = remove_installed(root, &[], true, |_| 7);
+        let r = remove_installed(root, |_| 7);
         assert_eq!(r.removed.len(), 2, "{r:?}");
-        assert!(r.deferred.is_empty() && r.failed.is_empty(), "{r:?}");
+        assert!(r.failed.is_empty(), "{r:?}");
         assert_eq!(r.freed, 14);
         assert!(installed(root).is_empty());
         assert!(names(root).is_empty(), "{:?}", names(root));
     }
 
-    /// Regression (Windows): Remove deleted every pack with remove_dir_all, and a pack
-    /// whose DLLs this server had loaded failed partway, leaving it half deleted. A
-    /// loaded pack (where loaded files cannot be deleted) is recorded instead, stays
-    /// whole, and goes at the next start before anything loads it; the others go now.
+    /// A record an older 0.8 left (a pack it had loaded when it was removed): the next
+    /// start with OCR on this machine still off removes that pack, record included; the
+    /// other packs stay.
     #[test]
-    fn a_loaded_pack_is_removed_at_the_next_start_where_it_is_locked() {
+    fn a_legacy_record_is_honoured_at_the_next_start() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let torch = pack(root, "torch-rocm7.1-2.13.0", "rocm7.1");
+        pack(root, "torch-rocm7.1-2.13.0", "rocm7.1");
         pack(root, "vulkan-0.8.0", "vulkan");
-        let r = remove_installed(root, std::slice::from_ref(&torch), true, |_| 1);
-        assert_eq!(r.removed, ["vulkan-0.8.0"]);
-        assert_eq!(r.deferred, ["torch-rocm7.1-2.13.0"]);
-        assert!(!r.removed_loaded);
-        // Whole and still installed until the next start.
-        assert_eq!(installed(root), ["torch-rocm7.1-2.13.0"]);
-        assert!(torch.join("lib/libtorch.so").is_file());
-        assert_eq!(pending(root), ["torch-rocm7.1-2.13.0"]);
-        // Removed again before the restart: recorded once.
-        let again = remove_installed(root, std::slice::from_ref(&torch), true, |_| 1);
-        assert_eq!(again.deferred, ["torch-rocm7.1-2.13.0"]);
-        assert_eq!(pending(root), ["torch-rocm7.1-2.13.0"]);
-
-        // The next start, OCR on this machine still off: it goes, record included.
+        write_pending(root, &["torch-rocm7.1-2.13.0".into()]).unwrap();
         assert_eq!(at_start(root, false), ["torch-rocm7.1-2.13.0"]);
-        assert!(names(root).is_empty(), "{:?}", names(root));
+        assert_eq!(installed(root), ["vulkan-0.8.0"]);
+        assert_eq!(names(root), ["vulkan-0.8.0"], "no record, no trash");
     }
 
-    /// Turned on again before the restart, OCR on this machine keeps the pack.
+    /// Turned on again before that start, OCR on this machine keeps the pack (as that
+    /// release did), and the record goes.
     #[test]
-    fn a_removal_at_start_is_called_off_when_ocr_is_on_again() {
+    fn a_legacy_record_is_called_off_when_ocr_is_on() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let torch = pack(root, "torch-cu130-2.13.0", "cu130");
-        remove_installed(root, std::slice::from_ref(&torch), true, |_| 1);
+        write_pending(root, &["torch-cu130-2.13.0".into()]).unwrap();
         assert_eq!(at_start(root, true), Vec::<String>::new());
         assert_eq!(installed(root), ["torch-cu130-2.13.0"]);
+        assert!(torch.join("lib/libtorch.so").is_file());
         assert!(pending(root).is_empty());
-    }
-
-    /// Regression (Windows): a removal recorded for the next start was called off only
-    /// when that start found OCR on this machine on. Turned on again (its OCR running on
-    /// the pack once more) and then off before the restart, OCR on this machine lost the
-    /// pack at that start, though the owner had taken the Remove back, and the panel
-    /// meanwhile said "removed when the server next starts" of a pack in use. OCR
-    /// starting again calls the removal off for good.
-    #[test]
-    fn ocr_started_again_calls_a_removal_at_start_off() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let torch = pack(root, "torch-cu130-2.13.0", "cu130");
-        let r = remove_installed(root, std::slice::from_ref(&torch), true, |_| 1);
-        assert_eq!(r.deferred, ["torch-cu130-2.13.0"]);
-        // Turned on again: this server's OCR starts on the pack.
-        assert_eq!(call_off(root), ["torch-cu130-2.13.0"]);
-        assert!(pending(root).is_empty(), "the panel no longer says it goes");
-        assert!(call_off(root).is_empty());
         // Turned off again, then the server restarts: the pack stays.
         assert!(at_start(root, false).is_empty());
         assert_eq!(installed(root), ["torch-cu130-2.13.0"]);
-        assert!(torch.join("lib/libtorch.so").is_file());
-    }
-
-    /// Where loaded files can be deleted (Linux, macOS), a loaded pack goes at once and
-    /// the process knows it may not use it again.
-    #[test]
-    fn a_loaded_pack_goes_at_once_where_it_can() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let torch = pack(root, "torch-cpu-2.13.0", "cpu");
-        let r = remove_installed(root, std::slice::from_ref(&torch), false, |_| 1);
-        assert_eq!(r.removed, ["torch-cpu-2.13.0"]);
-        assert!(r.removed_loaded);
-        assert!(names(root).is_empty());
     }
 
     /// A pack that cannot be taken out of place (here: a folder that refuses changes)
@@ -455,7 +304,7 @@ pub(crate) mod tests {
         let torch = pack(root, "torch-cpu-2.13.0", "cpu");
         std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o555)).unwrap();
         let writable = std::fs::write(root.join("probe"), b"").is_ok();
-        let r = remove_installed(root, &[], true, |_| 1);
+        let r = remove_installed(root, |_| 1);
         std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755)).unwrap();
         if writable {
             return; // Running as root: permissions refuse nothing.

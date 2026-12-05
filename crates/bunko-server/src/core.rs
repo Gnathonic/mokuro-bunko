@@ -182,7 +182,7 @@ where
             Some(ctx) => ctx,
             None => {
                 let p = parts.clone();
-                tokio::task::spawn_blocking(move || RequestCtx::resolve(&core, &p))
+                bunko_core::mem::spawn_blocking(move || RequestCtx::resolve(&core, &p))
                     .await
                     .unwrap_or_else(|_| RequestCtx {
                         peer: IpAddr::V4(Ipv4Addr::LOCALHOST),

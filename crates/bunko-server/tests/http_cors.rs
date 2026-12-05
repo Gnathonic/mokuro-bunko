@@ -396,9 +396,10 @@ async fn a_503_from_another_origin_exposes_its_retry_after() {
         )
         .unwrap();
     let storage = services.storage.clone().expect("a cloud library");
-    let steady = tokio::task::spawn_blocking(move || storage.wait_steady(Duration::from_secs(20)))
-        .await
-        .unwrap();
+    let steady =
+        bunko_core::mem::spawn_blocking(move || storage.wait_steady(Duration::from_secs(20)))
+            .await
+            .unwrap();
     assert!(steady, "the first sync finishes");
     let env = Env {
         _dir: dir,

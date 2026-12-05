@@ -91,7 +91,7 @@ pub async fn series_put(deps: &LibraryDeps, req: Request, ctx: RequestCtx) -> Re
     if let Some(rel) = bunko_library::paths::library_relative(&path) {
         let library = deps.runtime.library_path().to_path_buf();
         let frozen =
-            tokio::task::spawn_blocking(move || bunko_library::fsutil::frozen(&library, &rel))
+            bunko_core::mem::spawn_blocking(move || bunko_library::fsutil::frozen(&library, &rel))
                 .await
                 .ok()
                 .flatten();
@@ -128,7 +128,7 @@ pub async fn series_put(deps: &LibraryDeps, req: Request, ctx: RequestCtx) -> Re
     let db = deps.db.clone();
     let audit_path = path.clone();
     let audit_user = username.clone();
-    let audited = tokio::task::spawn_blocking(move || {
+    let audited = bunko_core::mem::spawn_blocking(move || {
         db.log_audit_event(
             &NewAuditEvent::new(if accepted {
                 "metadata_update"

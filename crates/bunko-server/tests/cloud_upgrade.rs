@@ -85,7 +85,7 @@ struct Cloud {
 
 /// `f` on a blocking thread (the store blocks on its own runtime).
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    tokio::task::spawn_blocking(f).await.unwrap()
+    bunko_core::mem::spawn_blocking(f).await.unwrap()
 }
 
 /// The lease runs, and its first claim waits an hour before it may hold the lease.

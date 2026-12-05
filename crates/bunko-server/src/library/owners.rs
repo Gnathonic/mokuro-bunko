@@ -439,7 +439,7 @@ pub async fn adopt_series_folder_owners_until_done(
 ) {
     loop {
         let (d, lib) = (db.clone(), library.clone());
-        let done = tokio::task::spawn_blocking(move || {
+        let done = bunko_core::mem::spawn_blocking(move || {
             adopt_series_folder_owners(&d, &lib);
             d.series_folder_adoption_pending()
                 .is_ok_and(|pending| !pending)
