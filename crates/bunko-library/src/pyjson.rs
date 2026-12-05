@@ -294,7 +294,7 @@ impl Default for ParseOptions {
 }
 
 /// Nesting beyond this is refused (Python raises `RecursionError` near 1000).
-const MAX_DEPTH: usize = 512;
+pub(crate) const MAX_DEPTH: usize = 512;
 
 /// `text` without one leading UTF-8 BOM. [`parse`] stays as strict as `json.loads`;
 /// whatever reads a file another program wrote (a sidecar, a `series.json` PUT) strips
@@ -591,7 +591,7 @@ impl Parser<'_> {
 }
 
 /// A JSON integer literal as Python's `int` holds it.
-fn int_from_literal(literal: &str) -> JsonNum {
+pub(crate) fn int_from_literal(literal: &str) -> JsonNum {
     if let Ok(value) = literal.parse::<i64>() {
         return JsonNum::Int(value);
     }

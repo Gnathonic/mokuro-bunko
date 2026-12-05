@@ -6,11 +6,10 @@
 //! resident memory (RssAnon, sampled every 200 ms from the start of the load) must stay
 //! at most 256 MiB, and be at most 64 MiB at the end of the trickle.
 //!
-//! What it does not cover: the first metadata pass (sampling starts after it, and these
-//! sidecars are small: the cold pass over large sidecars peaks above 256 MiB, ARCHITECTURE
-//! §4), file-backed memory (VmRSS adds the mapped binary), an idle server after the
-//! trickle, throughput, and the static musl build (it runs the `mokuro-bunko` cargo
-//! built for the host).
+//! What it does not cover: file-backed memory (VmRSS adds the mapped binary), an idle
+//! server after the trickle, throughput, and the static musl build (it runs the
+//! `mokuro-bunko` cargo built for the host). The second test covers the cold first
+//! metadata pass over realistically large (~32 MiB) sidecars.
 //!
 //! Resident memory depends on the machine (THP, core count, page cache), so this is
 //! opt-in: `cargo test -p mokuro-bunko --test serve_memory -- --ignored`. Linux only
@@ -322,4 +321,188 @@ fn a_loaded_then_trickled_server_stays_within_its_memory_budget() {
         "RssAnon under a trickle {} MiB > 64 MiB",
         trickle / MIB
     );
+}
+
+/// Dimensions of a dense sidecar written by [`write_dense_volume`].
+#[derive(Clone, Copy)]
+struct DenseShape {
+    pages: usize,
+    blocks: usize,
+    lines: usize,
+}
+
+/// Write a volume with a realistic dense `.mokuro` sidecar (`shape.pages` pages,
+/// `shape.blocks` per page, `shape.lines` per block with `lines_coords` polygons):
+/// 350 x 100 x 10 is ~32 MiB of JSON whose parsed tree held ~340 MiB before streaming
+/// compile.
+fn write_dense_volume(
+    library: &Path,
+    series: &str,
+    v: usize,
+    title: usize,
+    volume: usize,
+    shape: DenseShape,
+) {
+    let dir = library.join(series);
+    std::fs::create_dir_all(&dir).unwrap();
+    let stem = format!("{series} v{v:02}");
+    let mut zip =
+        zip::ZipWriter::new(std::fs::File::create(dir.join(format!("{stem}.cbz"))).unwrap());
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let page_bytes = [0xffu8; 64];
+    for p in 0..shape.pages {
+        zip.start_file(format!("p{p:03}.jpg"), stored).unwrap();
+        zip.write_all(&page_bytes).unwrap();
+    }
+    zip.finish().unwrap();
+
+    let line_coord = "[[100,200],[130,200],[130,450],[100,450]]";
+    let coords = std::iter::repeat_n(line_coord, shape.lines)
+        .collect::<Vec<_>>()
+        .join(",");
+    let line_text = "\"吾輩は猫である名前はまだ無い\"";
+    let line_list = std::iter::repeat_n(line_text, shape.lines)
+        .collect::<Vec<_>>()
+        .join(",");
+    let one_block = format!(
+        r#"{{"box":[95,195,250,460],"vertical":true,"font_size":22.5,"lines_coords":[{coords}],"lines":[{line_list}]}}"#
+    );
+    let block_list = std::iter::repeat_n(one_block.as_str(), shape.blocks)
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let mut out =
+        std::io::BufWriter::new(std::fs::File::create(dir.join(format!("{stem}.mokuro"))).unwrap());
+    write!(
+        out,
+        r#"{{"version":"0.2.2","title":"{series}","title_uuid":"00000000-0000-4000-8000-{title:012}","volume":"{stem}","volume_uuid":"00000000-0000-4000-9000-{volume:012}","pages":["#
+    )
+    .unwrap();
+    for p in 0..shape.pages {
+        if p > 0 {
+            out.write_all(b",").unwrap();
+        }
+        write!(
+            out,
+            r#"{{"version":"0.2.2","img_width":1600,"img_height":2400,"img_path":"p{p:03}.jpg","blocks":[{block_list}]}}"#
+        )
+        .unwrap();
+    }
+    out.write_all(b"]}").unwrap();
+    out.flush().unwrap();
+}
+
+#[test]
+#[ignore = "resident memory of a real server during a cold pass over large sidecars; run with --ignored on Linux"]
+fn cold_first_metadata_pass_stays_within_its_memory_budget() {
+    let env = common::Env::new();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    env.write_config(&format!(
+        "server:\n  host: 127.0.0.1\n  port: {port}\nregistration:\n  allow_anonymous_browse: true\n  allow_anonymous_download: true\ncatalog:\n  enabled: true\nupdate:\n  check: false\n  auto: false\n"
+    ));
+    let library = env.storage().join("library");
+    for s in 0..20 {
+        write_volume(&library, &format!("Sample Series {s:02}"), 1, s, s);
+    }
+    // Three ~32 MiB dense sidecars across two series: before streaming compile, a single
+    // one of these peaked at > 340 MiB RssAnon during the first metadata pass.
+    let shape = DenseShape {
+        pages: 350,
+        blocks: 100,
+        lines: 10,
+    };
+    write_dense_volume(&library, "Large Series 01", 1, 1001, 1001, shape);
+    write_dense_volume(&library, "Large Series 01", 2, 1001, 1002, shape);
+    write_dense_volume(&library, "Large Series 02", 1, 1002, 1003, shape);
+
+    env.cmd()
+        .args([
+            "admin",
+            "add-user",
+            "admin0",
+            "--role",
+            "admin",
+            "--password",
+            "pw-admin0-123",
+        ])
+        .assert()
+        .success();
+
+    let mut child = env
+        .std_cmd()
+        .arg("serve")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let stdout = child.stdout.take().unwrap();
+    let _server = Server(child);
+
+    let peak = Arc::new(AtomicI64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let sampler = {
+        let (peak, stop) = (peak.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                peak.fetch_max(rss_anon(pid), Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        })
+    };
+
+    let (fired_tx, fired) = mpsc::channel();
+    let (done_tx, done) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if line.contains("full pass fired") {
+                let _ = fired_tx.send(Instant::now());
+            } else if line.contains("full pass done") {
+                let _ = done_tx.send(Instant::now());
+            }
+        }
+    });
+
+    let started = fired
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the first metadata pass starts");
+    let finished = done
+        .recv_timeout(Duration::from_secs(180))
+        .expect("the first metadata pass finishes");
+    let after_pass = rss_anon(pid);
+    stop.store(true, Ordering::Relaxed);
+    sampler.join().unwrap();
+
+    let peak = peak.load(Ordering::Relaxed);
+    eprintln!(
+        "cold pass: peak RssAnon {} MiB, after pass {} MiB, elapsed {:.2} s",
+        peak / MIB,
+        after_pass / MIB,
+        finished.duration_since(started).as_secs_f64()
+    );
+    assert!(
+        peak <= 256 * MIB,
+        "cold pass peak RssAnon {} MiB > 256 MiB",
+        peak / MIB
+    );
+    assert!(
+        after_pass <= 64 * MIB,
+        "after-pass RssAnon {} MiB > 64 MiB",
+        after_pass / MIB
+    );
+
+    let series_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(library.join("Large Series 01/series.json")).unwrap(),
+    )
+    .unwrap();
+    let volumes = series_json["volumes"].as_array().unwrap();
+    assert_eq!(volumes.len(), 2);
+    assert_eq!(volumes[0]["page_count"], 350);
+    assert_eq!(volumes[0]["matched_page_count"], 350);
+    assert_eq!(volumes[0]["character_count"], 350 * 100 * 10 * 14);
 }
