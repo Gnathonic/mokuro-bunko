@@ -510,6 +510,9 @@ async fn placement_run(gpu_ms: u64, cpu_ms: u64, spec: RowSpec) -> (Seen, u64) {
         gpu_formats: Some(vec!["fp32".into()]),
         page_delay: Duration::from_millis(gpu_ms),
         cpu_page_delay: Some(Duration::from_millis(cpu_ms)),
+        // A wider engine stage is slower, never a hair faster: the width search's
+        // trials cannot beat the placement's winner by a slow runner's timing noise.
+        useful_width: 1,
         ..Default::default()
     };
     let (seen, fake) = run(config, spec, false).await;
@@ -672,6 +675,8 @@ async fn detect_run(gpu_ms: u64, engine_cpu_ms: u64, detect_cpu_ms: u64, pin_eng
         page_delay: Duration::from_millis(gpu_ms),
         cpu_page_delay: Some(Duration::from_millis(engine_cpu_ms)),
         detect_cpu_page_delay: Some(Duration::from_millis(detect_cpu_ms)),
+        // As in `placement_run`: a wider engine stage never wins by timing noise.
+        useful_width: 1,
         ..Default::default()
     };
     let mut row = spec("nar-small", "auto-accuracy", &[]);
