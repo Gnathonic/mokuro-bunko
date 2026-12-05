@@ -823,3 +823,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "cache_diff.rs"]
+mod diff;

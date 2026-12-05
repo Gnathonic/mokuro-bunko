@@ -607,3 +607,7 @@ mod tests {
         assert_eq!(library_relative("/inbox/x"), None);
     }
 }
+
+#[cfg(test)]
+#[path = "path_case_diff.rs"]
+pub(crate) mod diff;

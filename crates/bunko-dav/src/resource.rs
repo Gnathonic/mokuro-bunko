@@ -1188,3 +1188,7 @@ mod tests {
         assert_eq!(content_type(".nocover"), "application/octet-stream");
     }
 }
+
+#[cfg(test)]
+#[path = "resource_diff.rs"]
+mod diff;

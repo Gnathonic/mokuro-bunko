@@ -719,3 +719,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "propfind_diff.rs"]
+mod diff;
