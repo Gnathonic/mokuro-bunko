@@ -370,30 +370,31 @@ fn backend_missing(e: impl std::fmt::Display) -> String {
 
 impl ReportedPackages {
     /// What `pipeline` (opened in this process: the OCR worker's) plans for every
-    /// recognizer at every precision mode.
+    /// recognizer at every precision mode. Without the libtorch backend only the
+    /// text-box engines are planned: they read on the CPU without it.
     pub fn of(pipeline: &bunko_engines::EnginePipeline) -> ReportedPackages {
         let backend_error = pipeline.torch().err().map(backend_missing);
         let mut needs = Vec::new();
-        if backend_error.is_none() {
-            for &engine in models::ENGINES {
-                if engine == models::PPOCR {
-                    continue;
-                }
-                for &mode in bunko_core::engines::PRECISION_MODES {
-                    let need = pipeline.need_for(engine, mode).map(|n| NeedFacts {
-                        vulkan_runtimes: pipeline.vulkan_runtimes_for(&n),
-                        device: n.device,
-                        label: n.label,
-                        precision: n.precision.as_str().to_string(),
-                        targets: n.targets,
-                        fallback: n.fallback,
-                    });
-                    needs.push(ReportedNeed {
-                        engine: engine.to_string(),
-                        mode: mode.to_string(),
-                        need,
-                    });
-                }
+        for &engine in models::ENGINES {
+            if engine == models::PPOCR
+                || (backend_error.is_some() && !models::textbox_engine(engine))
+            {
+                continue;
+            }
+            for &mode in bunko_core::engines::PRECISION_MODES {
+                let need = pipeline.need_for(engine, mode).map(|n| NeedFacts {
+                    vulkan_runtimes: pipeline.vulkan_runtimes_for(&n),
+                    device: n.device,
+                    label: n.label,
+                    precision: n.precision.as_str().to_string(),
+                    targets: n.targets,
+                    fallback: n.fallback,
+                });
+                needs.push(ReportedNeed {
+                    engine: engine.to_string(),
+                    mode: mode.to_string(),
+                    need,
+                });
             }
         }
         ReportedPackages {
@@ -1276,5 +1277,108 @@ mod tests {
             )]
         );
         assert!(wanted_detectors(&target, Some(models::PADDLE)).is_empty());
+    }
+
+    /// The server plans a text-box row on its CPU route from what a worker whose
+    /// libtorch backend did not open reported (the text-box engines read without it),
+    /// as `models list` does with the backend missing; the other recognizers' compiled
+    /// packages say why not. Before any report, the text-box packages are not known.
+    #[cfg(feature = "nc-models")]
+    #[test]
+    fn a_reported_text_box_row_is_planned_without_the_backend() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = bunko_core::Config::default();
+        let mut row = bunko_core::generations::default_generation("g-1");
+        row.engine = models::NAR.to_string();
+        config.ocr.generations = vec![row];
+        let target = OcrTarget {
+            role: Role::Library,
+            storage: tmp.path().to_path_buf(),
+            processor_config: None,
+            library: Some(config),
+            reason: String::new(),
+        };
+        let rows = wanted_rows(&target, None);
+        assert!(rows.iter().any(|(e, _)| e == models::NAR), "{rows:?}");
+        let reported = ReportedPackages {
+            backend_error: Some(backend_missing("no pack found")),
+            needs: bunko_core::engines::PRECISION_MODES
+                .iter()
+                .map(|mode| ReportedNeed {
+                    engine: models::NAR.to_string(),
+                    mode: mode.to_string(),
+                    need: Ok(NeedFacts {
+                        device: "cpu".into(),
+                        label: "CPU".into(),
+                        precision: "fp32".into(),
+                        targets: Vec::new(),
+                        fallback: Some("no pack found".into()),
+                        vulkan_runtimes: None,
+                    }),
+                })
+                .collect(),
+        };
+        let p = plan_reported(&target, &rows, &reported, false);
+        let nar = p.engines.iter().find(|e| e.engine == models::NAR).unwrap();
+        assert!(nar.used);
+        assert_eq!(nar.package_error, None, "{nar:?}");
+        assert!(
+            nar.packages
+                .iter()
+                .any(|k| k.device == "cpu" && k.target.as_deref() == Some("onnx")),
+            "{nar:?}"
+        );
+        for id in models::textbox_ids(models::NAR) {
+            assert!(nar.files.iter().any(|f| f.id == id), "{id}: {nar:?}");
+        }
+        let hayai = p
+            .engines
+            .iter()
+            .find(|e| e.engine == models::HAYAI)
+            .unwrap();
+        assert!(
+            hayai
+                .package_error
+                .as_deref()
+                .is_some_and(|e| e.contains("not installed here")),
+            "{hayai:?}"
+        );
+
+        let p = plan_unopened(&target, &rows, false);
+        let nar = p.engines.iter().find(|e| e.engine == models::NAR).unwrap();
+        assert!(
+            nar.package_error
+                .as_deref()
+                .is_some_and(|e| e.contains(UNKNOWN_PACKAGES)),
+            "{nar:?}"
+        );
+    }
+
+    /// A worker whose libtorch backend does not open still reports the text-box
+    /// engines (their CPU route), and nothing for the recognizers that need it.
+    #[cfg(feature = "nc-models")]
+    #[test]
+    fn a_worker_without_the_backend_reports_the_text_box_engines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pipeline = bunko_engines::EnginePipeline::new(bunko_engines::EngineConfig::new(
+            tmp.path().join("models"),
+            Backend::Cpu,
+        ));
+        let r = ReportedPackages::of(&pipeline);
+        // A pack in reach (MOKURO_TORCH_PACK) opens the backend: nothing to check.
+        if r.backend_error.is_none() {
+            return;
+        }
+        let engines: std::collections::BTreeSet<&str> =
+            r.needs.iter().map(|n| n.engine.as_str()).collect();
+        assert!(engines.contains(models::NAR), "{r:?}");
+        assert!(engines.contains(models::CHARSPOT), "{r:?}");
+        assert!(!engines.contains(models::HAYAI), "{r:?}");
+        assert!(!engines.contains(models::PADDLE), "{r:?}");
+        for n in &r.needs {
+            if let Ok(f) = &n.need {
+                assert_eq!(f.device, "cpu", "{n:?}");
+            }
+        }
     }
 }
