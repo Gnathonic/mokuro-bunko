@@ -540,9 +540,12 @@ ocr:
   local_processing: false
 ```
 
-(or `MOKURO_OCR_LOCAL_PROCESSING=false`, or `ocr.backend: skip`). Restart the
-library after changing it. The queue then holds (the queue page and the admin
-panel say "No processor connected") until a processor logs in.
+(or `MOKURO_OCR_LOCAL_PROCESSING=false`, or `ocr.backend: skip`). A file edit
+or the environment variable applies at the next start; turning OCR on this
+machine off in the admin panel's **This server** applies at once, and ends this
+server's OCR worker, returning its memory and GPU memory. The queue then holds
+(the queue page and the admin panel say "No processor connected") until a
+processor logs in.
 
 The generations to run are configured on the library, as usual; processors
 run whatever the library sends them.

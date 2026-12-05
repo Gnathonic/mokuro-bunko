@@ -1201,7 +1201,7 @@ mod folder_library {
             .unwrap();
         assert!(handle.connected(), "{:?}", handle.problem());
         let h = handle.clone();
-        let held = tokio::task::spawn_blocking(move || {
+        let held = bunko_core::mem::spawn_blocking(move || {
             let until = Instant::now() + Duration::from_secs(60);
             while h.status_json()["lease"]["state"] != "held" || !h.adopted() {
                 if Instant::now() > until {

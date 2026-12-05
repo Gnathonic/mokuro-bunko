@@ -491,7 +491,7 @@ async fn blocking<T: Send + 'static>(
     limit: Duration,
     f: impl FnOnce() -> Result<T, BErr> + Send + 'static,
 ) -> Result<T, BErr> {
-    match tokio::time::timeout(limit, tokio::task::spawn_blocking(f)).await {
+    match tokio::time::timeout(limit, bunko_core::mem::spawn_blocking(f)).await {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => Err(BErr::Transient(format!(
             "a library folder task failed: {e}"
@@ -1647,7 +1647,7 @@ impl FolderBackend {
             }
         }
         let memo_dir = state_dir.clone();
-        let memo = tokio::task::spawn_blocking(move || memo::Memo::open(&memo_dir))
+        let memo = bunko_core::mem::spawn_blocking(move || memo::Memo::open(&memo_dir))
             .await
             .map_err(|e| BErr::Fatal(e.to_string()))?;
         let inner = Arc::new(Inner {
@@ -2127,7 +2127,7 @@ impl Backend for FolderBackend {
             let want = left.min(READ_CHUNK as u64) as usize;
             let r = tokio::time::timeout(
                 CHUNK_LIMIT,
-                tokio::task::spawn_blocking(move || {
+                bunko_core::mem::spawn_blocking(move || {
                     let mut buf = vec![0u8; want];
                     let mut n = 0;
                     while n < want {

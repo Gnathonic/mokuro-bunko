@@ -849,17 +849,17 @@ impl Scheduler {
         })
     }
 
-    /// Hold (or release) every machine for an automatic update: no new claims; the
-    /// claims in flight finish and upload.
+    /// Hold (or release) every machine for an update: no new claims and no new
+    /// benchmarks; the claims in flight finish and upload.
     pub fn set_update_drain(&mut self, on: bool) {
         if self.update_drain == on {
             return;
         }
         self.update_drain = on;
         self.log(if on {
-            "OCR holds new work: an automatic update installs once the volumes in flight finish"
+            "OCR holds new work: an update installs once the volumes in flight finish"
         } else {
-            "OCR takes new work again (the automatic update is not happening now)"
+            "OCR takes new work again (the update is not happening now)"
         });
         self.bump();
         self.bump_page();
@@ -868,6 +868,7 @@ impl Scheduler {
                 lane.idle_at = None;
             }
             self.maybe_start_scan();
+            self.bench_after_update_drain();
         }
     }
 

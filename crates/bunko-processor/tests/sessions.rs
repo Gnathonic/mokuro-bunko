@@ -456,6 +456,63 @@ async fn models_that_will_not_load_are_fatal_and_blame_nothing() {
     link.shutdown().await;
 }
 
+/// Every way a session ends tells the engine once, after its models are gone and
+/// before its `exit` (the engine hands the freed C heap back to the OS then).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_session_end_tells_the_pipeline_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let results = dir.path().join("results");
+    let a = write_volume(dir.path(), "a.cbz", 2);
+
+    // Closed after its volume.
+    let (mut link, fake) = start(FakeConfig::default(), &results);
+    send(&link, open("s1")).await;
+    send(&link, volume_op("s1", "v1", &a)).await;
+    send(&link, Op::CloseSession { sid: "s1".into() }).await;
+    let events = until_exit(&mut link.events, "s1", 10).await;
+    assert_eq!(names(&events).last().map(String::as_str), Some("exit"));
+    assert_eq!(fake.sessions_ended(), 1, "by its exit");
+    quiet_for(&mut link.events, 200).await;
+    assert_eq!(fake.sessions_ended(), 1, "only once");
+    link.shutdown().await;
+
+    // Models that would not load.
+    let (mut link, fake) = start(
+        FakeConfig {
+            fail_open: Some("no such model".into()),
+            ..Default::default()
+        },
+        &results,
+    );
+    send(&link, open("s2")).await;
+    let events = until_exit(&mut link.events, "s2", 10).await;
+    assert_eq!(names(&events), ["fatal", "exit"], "{events:#?}");
+    assert_eq!(fake.sessions_ended(), 1);
+    link.shutdown().await;
+
+    // Cancelled while its models load.
+    let (mut link, fake) = start(
+        FakeConfig {
+            load_delay: Duration::from_millis(300),
+            ..Default::default()
+        },
+        &results,
+    );
+    send(&link, open("s3")).await;
+    send(
+        &link,
+        Op::Cancel {
+            sid: Some("s3".into()),
+            claim: None,
+            bid: None,
+        },
+    )
+    .await;
+    until_exit(&mut link.events, "s3", 10).await;
+    assert_eq!(fake.sessions_ended(), 1);
+    link.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn duplicates_and_a_third_outstanding_claim_are_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -510,9 +567,10 @@ async fn overlapping_volumes_finish_in_arrival_order_and_partition_time() {
     send(&link, open("s1")).await;
     send(&link, volume_op("s1", "v1", &long)).await;
     send(&link, volume_op("s1", "v2", &short)).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // A close abandons what the session has not started yet: both are under way first.
+    let mut events = until_named(&mut link.events, "volume_started:v2", 10).await;
     send(&link, Op::CloseSession { sid: "s1".into() }).await;
-    let events = until_exit(&mut link.events, "s1", 10).await;
+    events.extend(until_exit(&mut link.events, "s1", 10).await);
     let elapsed = began.elapsed().as_secs_f64();
     let done: Vec<(String, f64)> = events
         .iter()

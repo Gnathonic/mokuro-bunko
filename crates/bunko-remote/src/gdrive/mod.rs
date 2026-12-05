@@ -632,7 +632,7 @@ impl Inner {
             return Ok(false);
         };
         let path = path.to_path_buf();
-        let local = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
+        let local = bunko_core::mem::spawn_blocking(move || -> std::io::Result<String> {
             use md5::Digest;
             let mut h = md5::Md5::new();
             std::io::copy(&mut File::open(path)?, &mut h)?;

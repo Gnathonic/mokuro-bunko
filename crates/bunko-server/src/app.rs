@@ -178,7 +178,7 @@ pub async fn path_case_middleware(
     if !bunko_dav::PathCase::may_rewrite(&parts) {
         return next.run(Request::from_parts(parts, body)).await;
     }
-    let rewritten = tokio::task::spawn_blocking(move || {
+    let rewritten = bunko_core::mem::spawn_blocking(move || {
         let mut parts = parts;
         path_case.rewrite_request(&mut parts);
         parts
@@ -197,9 +197,8 @@ struct ServerQuiet {
 }
 
 impl crate::admin::Quiet for ServerQuiet {
-    fn drain(&self, on: bool) {
-        let ocr = self.ocr.clone();
-        tokio::spawn(async move { ocr.set_update_drain(on).await });
+    fn drain(&self, on: bool) -> futures_util::future::BoxFuture<'_, ()> {
+        Box::pin(self.ocr.set_update_drain(on))
     }
 
     fn busy(&self) -> futures_util::future::BoxFuture<'_, Option<String>> {
@@ -900,7 +899,7 @@ pub fn start_library_services(
             // an older server marked `.nocover` get their cover.
             let (lib, db) = (library_dir.clone(), services.db.clone());
             let corrections = CorrectionSweeper::of(services);
-            let first = tokio::task::spawn_blocking(move || {
+            let first = bunko_core::mem::spawn_blocking(move || {
                 crate::library::adopt_series_folder_owners(&db, &lib);
                 crate::thumbs::remove_corrupt_sidecars(&lib, Some(&db));
                 crate::thumbs::clear_jxl_nocovers(&lib);
@@ -937,7 +936,8 @@ pub fn start_library_services(
         let started = std::time::Instant::now();
         let steady = loop {
             let h = storage.clone();
-            let wait = tokio::task::spawn_blocking(move || h.wait_steady(CLOUD_STEADY_LOG_EVERY));
+            let wait =
+                bunko_core::mem::spawn_blocking(move || h.wait_steady(CLOUD_STEADY_LOG_EVERY));
             let steady = tokio::select! {
                 _ = stop.cancelled() => return,
                 r = wait => r.unwrap_or(false),
@@ -989,7 +989,7 @@ pub fn start_library_services(
                 if !steady {
                     loop {
                         let h = h.clone();
-                        let wait = tokio::task::spawn_blocking(move || {
+                        let wait = bunko_core::mem::spawn_blocking(move || {
                             h.wait_steady(CLOUD_STEADY_LOG_EVERY)
                         });
                         tokio::select! {
@@ -1017,12 +1017,12 @@ pub fn start_library_services(
             .as_deref()
             .is_some_and(|u| !u.is_empty());
         if !owned {
-            tokio::task::spawn_blocking(move || corrections.run(false));
+            bunko_core::mem::spawn_blocking(move || corrections.run(false));
         }
         {
             // doctor cannot see the cloud folder: the reserved-name finding is logged here.
             let (lib, folder) = (library_dir.clone(), storage.folder.clone());
-            tokio::task::spawn_blocking(move || {
+            bunko_core::mem::spawn_blocking(move || {
                 for r in crate::storage::doctor::reserved_series_rows(&lib, Some(&folder)) {
                     tracing::warn!("[STORAGE] {}. {}", r.detail, r.hint.unwrap_or_default());
                 }

@@ -401,7 +401,8 @@ impl Analytics {
     /// day; tests). A failure keeps the order there was.
     pub async fn refresh_popular(&self) {
         let a = self.clone();
-        let done = tokio::task::spawn_blocking(move || a.0.popular.refresh(&a.0.db, now_s())).await;
+        let done =
+            bunko_core::mem::spawn_blocking(move || a.0.popular.refresh(&a.0.db, now_s())).await;
         match done {
             Ok(Ok(())) => {}
             Ok(Err(e)) => tracing::warn!("[ANALYTICS] popular series not refreshed: {e}"),
@@ -444,7 +445,7 @@ impl Analytics {
         // New downloads can change the catalog's "Popular" order.
         let downloads = !window.downloads.is_empty();
         let a = self.clone();
-        tokio::task::spawn_blocking(move || {
+        bunko_core::mem::spawn_blocking(move || {
             let now = now_s();
             flush::write_window(&a, window, now)?;
             if downloads && let Err(e) = a.0.popular.refresh(&a.0.db, now) {
@@ -469,7 +470,7 @@ impl Analytics {
             .layout
             .database()
             .with_file_name(bunko_db::analytics::FILE_NAME);
-        Ok(tokio::task::spawn_blocking(move || {
+        Ok(bunko_core::mem::spawn_blocking(move || {
             remove_old_moved_aside(&path, now_s, retention.ip_days);
             let stats = db.maintain(now_s, &retention)?;
             // The prune may have been the biggest write of the day: cut the WAL.

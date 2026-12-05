@@ -1012,10 +1012,11 @@ async fn markers(c: &mut Contract, seed: &Seed) {
     // A marker is `released` only by a disconnect (§7 step 2); a shutdown writes
     // nothing (§9.2 step 5).
     let s = store.clone();
-    let released = tokio::task::spawn_blocking(move || s.release_lease(Duration::from_secs(10)))
-        .await
-        .unwrap()
-        .unwrap();
+    let released =
+        bunko_core::mem::spawn_blocking(move || s.release_lease(Duration::from_secs(10)))
+            .await
+            .unwrap()
+            .unwrap();
     assert!(released);
     let marker = cloud_json(&server, ".mokuro-bunko.json").unwrap();
     assert_eq!(marker["state"], "released", "{marker}");

@@ -286,7 +286,7 @@ async fn dav_writes_schedule_the_series_without_the_watcher() {
     // The batch that wrote it may still be publishing the catalog.
     let runtime = env.runtime.clone();
     assert!(
-        tokio::task::spawn_blocking(move || runtime.wait_idle(Duration::from_secs(5)))
+        bunko_core::mem::spawn_blocking(move || runtime.wait_idle(Duration::from_secs(5)))
             .await
             .unwrap()
     );
@@ -327,7 +327,7 @@ async fn a_burst_of_series_changes_is_compiled_in_a_few_batches() {
     assert!(all, "every changed series is recompiled");
     let runtime = env.runtime.clone();
     assert!(
-        tokio::task::spawn_blocking(move || runtime.wait_idle(Duration::from_secs(10)))
+        bunko_core::mem::spawn_blocking(move || runtime.wait_idle(Duration::from_secs(10)))
             .await
             .unwrap()
     );
@@ -522,7 +522,7 @@ async fn case_variants_list_one_catalog_row() {
     assert_eq!(rows(&env), one);
 
     let service = env.runtime.service().clone();
-    tokio::task::spawn_blocking(move || service.recompile_series("kingdom").unwrap())
+    bunko_core::mem::spawn_blocking(move || service.recompile_series("kingdom").unwrap())
         .await
         .unwrap();
     assert_eq!(rows(&env), one);
@@ -592,7 +592,7 @@ async fn deleting_the_last_volume_retires_the_series_file() {
     );
     let runtime = env.runtime.clone();
     assert!(
-        tokio::task::spawn_blocking(move || runtime.wait_idle(Duration::from_secs(5)))
+        bunko_core::mem::spawn_blocking(move || runtime.wait_idle(Duration::from_secs(5)))
             .await
             .unwrap()
     );

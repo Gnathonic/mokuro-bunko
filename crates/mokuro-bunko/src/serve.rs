@@ -29,12 +29,9 @@ pub fn run(args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Res
             .min(4),
         n => n as usize,
     };
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(threads)
-        .max_blocking_threads(64)
-        .thread_name("bunko")
-        .enable_all()
-        .build()?;
+    // Before the runtimes start their threads (crate::memory).
+    crate::memory::configure_server();
+    let runtime = crate::memory::request_runtime(threads)?;
     // Background work (metadata passes, cache refreshes, thumbnails, OCR control, update
     // checks) runs on a runtime of its own, so no burst of it can make a request wait
     // (bunko_server::rt).
@@ -48,9 +45,11 @@ pub fn run(args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Res
     ));
     if let Some(rt) = &background.0 {
         bunko_server::rt::set_background(rt.handle().clone());
+        rt.spawn(crate::memory::purge_periodically());
     }
-    // Before anything loads an OCR backend pack (the update probe below, OCR): finish
-    // a removal asked for while a pack was loaded (crate::pack_removal).
+    // Before anything loads an OCR backend pack (the update probe below, OCR): delete
+    // what a removal left, and honour an older 0.8's removal put off to this start
+    // (crate::pack_removal).
     #[cfg(feature = "ocr")]
     {
         let mut library = config.clone();
@@ -90,14 +89,21 @@ pub fn run(args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Res
             bunko_update::resolve_channel(&config.update.channel, bunko_core::VERSION)
         );
     }
+    // This server's OCR worker, as the admin overview, the removal and an update's
+    // switch see it.
+    #[cfg(feature = "ocr")]
+    let worker = std::sync::Arc::new(crate::local_ocr::state::WorkerState::new());
+    let release_installer = crate::autoupdate::Installer::new(
+        &config.update.manifest_url,
+        &config.update.channel,
+        &config.update.public_key,
+        who,
+        &config.storage.base_path,
+    );
+    #[cfg(feature = "ocr")]
+    release_installer.wait_for_worker(worker.clone());
     let installer: std::sync::Arc<dyn bunko_update::auto::ReleaseInstaller> =
-        std::sync::Arc::new(crate::autoupdate::Installer::new(
-            &config.update.manifest_url,
-            &config.update.channel,
-            &config.update.public_key,
-            who,
-            &config.storage.base_path,
-        ));
+        std::sync::Arc::new(release_installer);
     runtime
         .block_on(async move {
             info!("mokuro-bunko {} ({flavor})", bunko_core::VERSION);
@@ -140,6 +146,8 @@ pub fn run(args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Res
                 args.ocr.clone(),
                 #[cfg(feature = "ocr")]
                 Some(ocr_installer.clone()),
+                #[cfg(feature = "ocr")]
+                worker.clone(),
             ));
             let opts = ServeOptions {
                 verbose: args.verbose,
@@ -149,7 +157,12 @@ pub fn run(args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Res
                     &config,
                     control.clone(),
                     Some(ocr_installer.clone()),
-                    Some((config_path.clone(), args.ocr.clone())),
+                    crate::local_ocr::WorkerSetup {
+                        config_path: config_path.clone(),
+                        cli_backend: args.ocr.clone(),
+                        verbose: args.verbose,
+                        state: worker,
+                    },
                 ),
                 #[cfg(not(feature = "ocr"))]
                 local: crate::local_ocr::factory(&config, control.clone()),

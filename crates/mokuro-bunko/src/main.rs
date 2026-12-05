@@ -12,6 +12,7 @@ mod hwdetect;
 mod local_ocr;
 mod logging;
 mod machine;
+mod memory;
 mod no_args;
 #[cfg(feature = "ocr")]
 mod ocr_install;
@@ -28,11 +29,11 @@ mod server_machine;
 
 use clap::{CommandFactory, Parser};
 use cli::{Cli, Command};
-use mimalloc::MiMalloc;
 use out::Fail;
 
+/// mimalloc, counting what each thread allocates (memory.rs).
 #[global_allocator]
-static GLOBAL: MiMalloc = MiMalloc;
+static GLOBAL: memory::Allocator = memory::Allocator;
 
 /// `full` (local OCR linked in) or `lite` (server only).
 /// The release flavor this binary updates to (the `artifacts[target][flavor]` key).
@@ -83,6 +84,17 @@ fn main() {
     } else {
         Cli::parse_from(args)
     };
+    // `serve` turns transparent huge pages off for itself (memory.rs), a setting that
+    // survives fork and exec, and marks its children so. Every other command of this
+    // binary that carries the mark (the server's OCR worker, `install-ocr --probe`,
+    // `update prefetch`) turns them back on before anything else; a parent's own choice
+    // passes through. A self-update re-runs `serve`, which turns them off again. Still
+    // one thread here, as setting the environment needs.
+    if matches!(cli.command, Some(Command::Serve(_))) {
+        memory::mark_children_for_thp();
+    } else {
+        memory::restore_thp_if_serve_turned_it_off();
+    }
     if cli.version {
         println!("mokuro-bunko, version {}", bunko_core::VERSION);
         println!("flavor: {FLAVOR}, target: {}", bunko_update::TARGET);
@@ -142,6 +154,8 @@ fn run(cli: Cli) -> out::CmdResult {
         Command::Tray(args) => cmd::tray::run(&ctx, args),
         #[cfg(feature = "testing")]
         Command::ProcessorFake(args) => cmd::processor_fake::run(&ctx, args),
+        #[cfg(feature = "ocr")]
+        Command::OcrWorker(args) => cmd::ocr_worker::run(&ctx, args),
     }
 }
 

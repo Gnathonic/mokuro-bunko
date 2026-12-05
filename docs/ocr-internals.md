@@ -13,7 +13,7 @@ what they do. The design documents it summarises are in
 | Part | Where it runs | What it does |
 |---|---|---|
 | Scheduler | the server process (all builds) | One actor that owns every piece of OCR state: it keeps an index of what is owed, claims `(volume, generation)` jobs for each lane, collects sidecars, records failures. Its state is mutated one message at a time, with no locks around scheduling. |
-| Processor | the server process (full build, "local") or another machine (`mokuro-bunko processor serve`) | Receives open-session and volume operations, runs the OCR pipeline, answers with events and the finished sidecar. The local processor is the same code as a remote one, wired over in-process channels, and the scheduler treats it as a machine named `local`. |
+| Processor | this server's OCR worker (full build, "local": a process of its own, `mokuro-bunko ocr-worker`, that the server starts) or another machine (`mokuro-bunko processor serve`) | Receives open-session and volume operations, runs the OCR pipeline, answers with events and the finished sidecar. The local processor is the same code as a remote one, wired to the server over the worker's standard input and output, and the scheduler treats it as a machine named `local`. The worker starts with the server's OCR and whenever there is a volume or a benchmark to run, and exits a minute after the last one, returning its memory, GPU memory included; the server process itself never loads an OCR backend, a model or a GPU runtime. |
 | Engines | inside a processor (full build only) | `hayai-nova` and `paddle-manga` on libtorch (the backend pack `install-ocr` installs), `nar-small` and `charspot-small` on libtorch on a card that has a package for them and on ONNX Runtime on the CPU elsewhere, the `animetext-blocks` detector likewise (its `detect` stage follows the engine's card), `ppocr-manga` and the line detectors on ONNX Runtime on the CPU, plus the layout step that turns reads into the sidecar. |
 
 The lite build has no engines: `ocr.local_processing` is forced off, the
@@ -280,8 +280,15 @@ most sessions run one volume: the lane then opens a session for the row of
 the volume's next job. A settings change
 stops only the sessions whose recipe changed, and their volumes go back
 unrecorded. When a session dies, the oldest unfinished volume is recorded as
-a failure and the rest go back untouched. (`ocr.sessions` is accepted for old
-configs and ignored.)
+a failure and the rest go back untouched. On this server a crash of its OCR
+worker is such a death for every session it ran that was ready, and the server
+goes on: the next volume starts a new worker. A worker that never got as far as
+starting blames no volume; that row only waits before it is tried again. The
+same goes for a session whose models were still loading when the worker died,
+and for one that was not the reason the server killed its worker. When a
+session ends, the processor (this server's worker or a remote one) hands the
+C heap's free pages back to the system (on Linux, whose full build uses
+glibc). (`ocr.sessions` is accepted for old configs and ignored.)
 
 ## Precision modes
 

@@ -1081,7 +1081,7 @@ impl SeriesQueueSink {
                     };
                     let (bytes, _) = encode(&file, &self.instance_id);
                     let c = core.clone();
-                    let r = tokio::task::block_in_place(|| c.stage_series_queue(&dir, &bytes));
+                    let r = bunko_core::mem::block_in_place(|| c.stage_series_queue(&dir, &bytes));
                     let mut st = self.st.lock();
                     st.rev = st.rev.max(rev);
                     let _ = self.db.meta_set(META_REV, &st.rev.to_string());

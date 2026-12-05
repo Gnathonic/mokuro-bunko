@@ -194,7 +194,7 @@ pub(crate) fn log_server_error(req: &Req, status: u16, cause: &str) {
 pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> DavResult<T> {
-    tokio::task::spawn_blocking(move || bunko_store::interactive(f))
+    bunko_core::mem::spawn_blocking(move || bunko_store::interactive(f))
         .await
         .map_err(|_| DavError::new(crate::SERVER_ERROR, "internal error"))
 }

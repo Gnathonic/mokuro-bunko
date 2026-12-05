@@ -1500,7 +1500,7 @@ impl<B: Backend> Core<B> {
         };
         let digest = {
             let p = staged.clone();
-            tokio::task::spawn_blocking(move || digest_file(&p))
+            bunko_core::mem::spawn_blocking(move || digest_file(&p))
                 .await
                 .map_err(io::Error::other)
                 .and_then(|r| r)

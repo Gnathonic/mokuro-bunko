@@ -451,6 +451,13 @@ pub struct Scheduler {
 /// How many lately finished volumes the scheduler keeps ([`Scheduler::recent_finished`]).
 pub const RECENT_FINISHED_MAX: usize = 4096;
 
+/// How long an ended session is remembered for its late events
+/// ([`Scheduler::ended_sessions`]), in seconds. A processor's late `volume_done` or
+/// result upload comes within seconds of the end; an hour is plenty.
+pub const ENDED_SESSIONS_KEEP: f64 = 3600.0;
+/// At most this many ended sessions are remembered, the newest kept.
+pub const ENDED_SESSIONS_MAX: usize = 4096;
+
 impl Scheduler {
     pub fn new(deps: SchedDeps, settings: Settings) -> Scheduler {
         let storage = deps.layout.base.clone();
@@ -719,6 +726,7 @@ impl Scheduler {
             return;
         }
         self.check_sessions();
+        self.prune_ended_sessions();
         self.check_storage_hold();
         self.check_upgrade_hold();
         self.note_ocr_activity();
@@ -733,6 +741,26 @@ impl Scheduler {
             if lane.waiting_for_faster {
                 lane.idle_at = None;
             }
+        }
+    }
+
+    /// Forget ended sessions older than [`ENDED_SESSIONS_KEEP`], then the oldest past
+    /// [`ENDED_SESSIONS_MAX`]: each end inserts one, and nothing else ever removed them.
+    fn prune_ended_sessions(&mut self) {
+        let cutoff = self.now() - ENDED_SESSIONS_KEEP;
+        self.ended_sessions.retain(|_, at| *at >= cutoff);
+        let over = self.ended_sessions.len().saturating_sub(ENDED_SESSIONS_MAX);
+        if over == 0 {
+            return;
+        }
+        let mut ages: Vec<(f64, String)> = self
+            .ended_sessions
+            .iter()
+            .map(|(sid, at)| (*at, sid.clone()))
+            .collect();
+        ages.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, sid) in ages.into_iter().take(over) {
+            self.ended_sessions.remove(&sid);
         }
     }
 

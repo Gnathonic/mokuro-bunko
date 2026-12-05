@@ -107,7 +107,7 @@ fn processor_of(ocr: &OcrControl, ctx: &RequestCtx) -> Result<String, Response> 
 async fn stamp_of_account(ocr: &OcrControl, username: &str) -> Option<String> {
     let db = ocr.db()?.clone();
     let u = username.to_string();
-    tokio::task::spawn_blocking(move || db.processor_account_stamp(&u).ok().flatten())
+    bunko_core::mem::spawn_blocking(move || db.processor_account_stamp(&u).ok().flatten())
         .await
         .ok()
         .flatten()

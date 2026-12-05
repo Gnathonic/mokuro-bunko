@@ -139,7 +139,7 @@ fn serve(ctx: &Ctx, config: &Path, verbose: bool) -> CmdResult {
             let installer = ocr_installer.clone();
             options.on_engines = Some(Arc::new(move || {
                 let installer = installer.clone();
-                tokio::task::spawn_blocking(move || {
+                bunko_core::mem::spawn_blocking(move || {
                     installer.start_if_needed();
                 });
             }));

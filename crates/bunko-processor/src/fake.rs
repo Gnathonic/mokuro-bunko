@@ -90,6 +90,7 @@ pub struct FakePipeline {
 struct Inner {
     config: FakeConfig,
     opened: AtomicU64,
+    ended: AtomicU64,
     ran: Mutex<Vec<String>>,
 }
 
@@ -106,6 +107,7 @@ impl FakePipeline {
             inner: Arc::new(Inner {
                 config,
                 opened: AtomicU64::new(0),
+                ended: AtomicU64::new(0),
                 ran: Mutex::new(Vec::new()),
             }),
         }
@@ -118,6 +120,11 @@ impl FakePipeline {
     /// How many sessions were opened.
     pub fn opened(&self) -> u64 {
         self.inner.opened.load(Ordering::SeqCst)
+    }
+
+    /// How many times [`PagePipeline::session_ended`] was called.
+    pub fn sessions_ended(&self) -> u64 {
+        self.inner.ended.load(Ordering::SeqCst)
     }
 
     /// Every claim `run_volume` was called for, in call order.
@@ -297,6 +304,10 @@ impl PagePipeline for FakePipeline {
             precision,
             width,
         }))
+    }
+
+    fn session_ended(&self) {
+        self.inner.ended.fetch_add(1, Ordering::SeqCst);
     }
 }
 

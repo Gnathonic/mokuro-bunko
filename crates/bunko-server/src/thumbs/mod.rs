@@ -1160,7 +1160,7 @@ impl Thumbnails {
         tokio::spawn(async move {
             loop {
                 let (m, lib, s) = (me.clone(), library.clone(), stop.clone());
-                let scan = tokio::task::spawn_blocking(move || m.scan_once(&lib, &s));
+                let scan = bunko_core::mem::spawn_blocking(move || m.scan_once(&lib, &s));
                 if let Err(e) = scan.await {
                     warn!("Thumbnail scan error: {e}");
                 }
@@ -1251,7 +1251,7 @@ impl Thumbnails {
                     }
                 }
                 let (m, lib, s, n) = (me.clone(), library.clone(), stop.clone(), nocover.clone());
-                let scan = tokio::task::spawn_blocking(move || {
+                let scan = bunko_core::mem::spawn_blocking(move || {
                     // JPEG XL volumes an older build recorded as having no cover get
                     // one (each record once its archive is in the index), in this
                     // pass whatever it was woken for.

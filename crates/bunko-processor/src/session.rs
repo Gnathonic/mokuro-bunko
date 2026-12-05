@@ -39,7 +39,7 @@ use bunko_proto::{
 };
 use parking_lot::Mutex;
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::bench::{BenchAbort, BenchConfig, BenchRun};
@@ -82,7 +82,30 @@ pub fn availability_for(
 }
 
 /// What a pause says in a `fatal` to a benchmark it refuses.
-const PAUSED: &str = "this processor is paused by its owner";
+pub(crate) const PAUSED: &str = "this processor is paused by its owner";
+
+/// What a hub obeys and reports into: the owner's pause (GUI.md §3) and the activity
+/// the local status is built from. Taken from a control API ([`HubControl::from_control`])
+/// or handed over bare: the OCR worker process gets its pause from the server over its
+/// pipe and keeps no activity (the server taps the same ops and events), so it opens no
+/// control API and writes nothing under storage.
+#[derive(Clone, Default)]
+pub struct HubControl {
+    /// The pause in force, and every change of it.
+    pub pause: Option<watch::Receiver<Option<PauseState>>>,
+    /// Fed every op the hub accepts and every event it says.
+    pub activity: Option<Arc<Activity>>,
+}
+
+impl HubControl {
+    /// The pause and activity of a control API (none without one).
+    pub fn from_control(control: Option<&Control>) -> HubControl {
+        HubControl {
+            pause: control.and_then(|c| c.pause_ctl()).map(|p| p.subscribe()),
+            activity: control.and_then(|c| c.activity().cloned()),
+        }
+    }
+}
 
 /// The event channel to the library, with the control API's activity tap: every event
 /// that actually goes out is also what the local status is built from.
@@ -93,11 +116,8 @@ pub(crate) struct Outbox {
 }
 
 impl Outbox {
-    pub(crate) fn new(tx: mpsc::UnboundedSender<Event>, control: Option<&Control>) -> Outbox {
-        Outbox {
-            tx,
-            activity: control.and_then(|c| c.activity().cloned()),
-        }
+    pub(crate) fn new(tx: mpsc::UnboundedSender<Event>, activity: Option<Arc<Activity>>) -> Outbox {
+        Outbox { tx, activity }
     }
 
     fn send(&self, event: Event) {
@@ -382,7 +402,7 @@ pub(crate) struct Hub {
     sessions: Sessions,
     benches: Mutex<HashMap<String, BenchHandle>>,
     bench_config: BenchConfig,
-    control: Option<Control>,
+    control: HubControl,
     /// The pause in force (GUI.md §3), as this hub last applied it. Held while the
     /// pause is applied, so an op handled meanwhile sees it complete.
     paused: Mutex<Option<PauseMode>>,
@@ -400,22 +420,22 @@ pub(crate) struct Hub {
 }
 
 impl Hub {
-    /// With a `control`, the hub reports into its activity and obeys its pause: a
-    /// pause in force is announced (`availability`) before anything else is said.
-    /// Must be called inside a tokio runtime.
+    /// The hub reports into `control`'s activity and obeys its pause: a pause in force
+    /// is announced (`availability`) before anything else is said. Must be called
+    /// inside a tokio runtime.
     pub(crate) fn new(
         pipeline: Arc<dyn PagePipeline>,
         link: Link,
         tx: mpsc::UnboundedSender<Event>,
         leaving: Arc<AtomicBool>,
         bench_config: BenchConfig,
-        control: Option<Control>,
+        control: HubControl,
         install: Option<InstallWatch>,
     ) -> Arc<Hub> {
         let hub = Arc::new(Hub {
             pipeline,
             link: Arc::new(link),
-            tx: Outbox::new(tx, control.as_ref()),
+            tx: Outbox::new(tx, control.activity.clone()),
             leaving,
             sessions: Arc::default(),
             benches: Mutex::new(HashMap::new()),
@@ -508,12 +528,11 @@ impl Hub {
         });
     }
 
-    /// Apply the control's pause now and on every change, until the hub leaves.
+    /// Apply the owner's pause now and on every change, until the hub leaves.
     fn watch_pause(self: &Arc<Self>) {
-        let Some(ctl) = self.control.as_ref().and_then(|c| c.pause_ctl()) else {
+        let Some(mut rx) = self.control.pause.clone() else {
             return;
         };
-        let mut rx = ctl.subscribe();
         let initial = rx.borrow_and_update().clone();
         if let Some(state) = &initial {
             self.apply_pause(Some(state));
@@ -531,15 +550,23 @@ impl Hub {
                 if hub.leaving.load(Ordering::SeqCst) {
                     return;
                 }
-                if hub.draining.load(Ordering::SeqCst)
-                    && state.as_ref().map(|s| s.mode) != Some(PauseMode::Now)
-                {
-                    // The update's drain stays; the owner's pause applies after it.
-                    continue;
-                }
-                hub.apply_pause(state.as_ref());
+                hub.owner_paused(state.as_ref());
             }
         });
+    }
+
+    /// The owner's pause changed (to `state`; None: lifted). Applied now, in order with
+    /// the ops handled before and after it: how the OCR worker applies the pause frames
+    /// its server sends between ops.
+    pub(crate) fn owner_paused(&self, state: Option<&PauseState>) {
+        if self.leaving.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.draining.load(Ordering::SeqCst) && state.map(|s| s.mode) != Some(PauseMode::Now) {
+            // The update's drain stays; the owner's pause applies after it.
+            return;
+        }
+        self.apply_pause(state);
     }
 
     /// A pause began, changed or ended (GUI.md §3):
@@ -622,9 +649,9 @@ impl Hub {
         }
         let owner = self
             .control
+            .pause
             .as_ref()
-            .and_then(|c| c.pause_ctl())
-            .and_then(|p| p.current());
+            .and_then(|rx| rx.borrow().clone());
         match owner {
             Some(state) => self.apply_pause(Some(&state)),
             None => self.apply_pause(None),
@@ -729,7 +756,7 @@ impl Hub {
             }
         }
         let _paused = paused;
-        if let Some(a) = self.control.as_ref().and_then(|c| c.activity()) {
+        if let Some(a) = &self.control.activity {
             a.op(&op);
         }
         match op {
@@ -1015,7 +1042,7 @@ impl Hub {
         self.leaving.store(true, Ordering::SeqCst);
         self.watcher.cancel();
         // The library takes back whatever this link held: nothing is in flight here.
-        if let Some(a) = self.control.as_ref().and_then(|c| c.activity()) {
+        if let Some(a) = &self.control.activity {
             a.clear();
         }
         let sessions: Vec<Arc<Session>> = self.sessions.lock().values().cloned().collect();
@@ -1520,6 +1547,7 @@ impl RunnerCtx {
                 session.stopping.cancel();
                 session.close_intake();
                 while jobs.try_recv().is_ok() {}
+                session_ended(pipeline.as_ref());
                 let _ = reports.send(Msg::Fatal(error));
                 let _ = reports.send(Msg::Exit(Some(1)));
                 return;
@@ -1528,6 +1556,8 @@ impl RunnerCtx {
         if session.abandon.is_cancelled() {
             session.close_intake();
             while jobs.try_recv().is_ok() {}
+            drop(runner);
+            session_ended(pipeline.as_ref());
             let _ = reports.send(Msg::Exit(None));
             return;
         }
@@ -1579,6 +1609,7 @@ impl RunnerCtx {
         // the process exits -- finds them freed, not freed under the exit.
         drop(shared);
         drop(runner);
+        session_ended(pipeline.as_ref());
         if let Some(error) = fatal {
             let _ = reports.send(Msg::Fatal(error));
             let _ = reports.send(Msg::Exit(Some(1)));
@@ -1588,6 +1619,14 @@ impl RunnerCtx {
             tracing::info!("session {}: closed", session.sid);
             let _ = reports.send(Msg::Exit(Some(0)));
         }
+    }
+}
+
+/// Tell the engine a session's models are gone (a panic in it costs nothing: the
+/// session still says its `exit`).
+fn session_ended(pipeline: &dyn PagePipeline) {
+    if std::panic::catch_unwind(AssertUnwindSafe(|| pipeline.session_ended())).is_err() {
+        tracing::warn!("the OCR engine panicked tidying up after a session");
     }
 }
 

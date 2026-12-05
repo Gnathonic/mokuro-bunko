@@ -50,7 +50,7 @@ pub fn options_response(allow: &'static str) -> Response {
 pub async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, Response> {
-    tokio::task::spawn_blocking(f).await.map_err(|e| {
+    bunko_core::mem::spawn_blocking(f).await.map_err(|e| {
         error!("account task failed: {e}");
         internal_error()
     })

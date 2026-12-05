@@ -257,7 +257,7 @@ impl PropfindCache {
         body: impl FnOnce(&mut dyn FnMut(&str)) + Send + 'static,
     ) -> Option<Hit> {
         let _slot = self.slots.clone().acquire_owned().await.ok()?;
-        let entry = tokio::task::spawn_blocking(move || compress(Compression::fast(), body))
+        let entry = bunko_core::mem::spawn_blocking(move || compress(Compression::fast(), body))
             .await
             .ok()
             .flatten()?;
@@ -317,7 +317,7 @@ impl PropfindCache {
         let epoch = self.state.lock().epoch;
         let roots = self.roots.clone();
         let k = key.to_string();
-        let entry = tokio::task::spawn_blocking(move || Self::generate(&roots, &k))
+        let entry = bunko_core::mem::spawn_blocking(move || Self::generate(&roots, &k))
             .await
             .ok()
             .flatten();
@@ -361,7 +361,7 @@ impl PropfindCache {
             let roots = this.roots.clone();
             let k = key.clone();
             if let Ok(Some(entry)) =
-                tokio::task::spawn_blocking(move || Self::generate(&roots, &k)).await
+                bunko_core::mem::spawn_blocking(move || Self::generate(&roots, &k)).await
             {
                 this.insert(&key, entry, epoch);
             }
