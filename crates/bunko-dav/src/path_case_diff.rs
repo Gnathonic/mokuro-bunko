@@ -64,16 +64,14 @@ fn old_spelled_otherwise(parent: &Path, name: &str, top: bool) -> bool {
     any && old_reachable_in(parent, &entries, name).as_deref() != Some(name)
 }
 
-fn create(dir: &Path, entries: &[(String, bool)]) {
+/// Creates the entries; how many the host refused as already there (see
+/// [`diff_gen::make_entry`]).
+fn create(dir: &Path, entries: &[(String, bool)]) -> usize {
     std::fs::create_dir_all(dir).unwrap();
-    for (name, is_dir) in entries {
-        let p = dir.join(name);
-        if *is_dir {
-            std::fs::create_dir(&p).unwrap();
-        } else {
-            std::fs::write(&p, b"x").unwrap();
-        }
-    }
+    entries
+        .iter()
+        .filter(|(name, is_dir)| !diff_gen::make_entry(dir, name, *is_dir))
+        .count()
 }
 
 fn read_order(dir: &Path) -> Vec<String> {
@@ -105,14 +103,19 @@ fn queries(rng: &mut Rng, entries: &[(String, bool)]) -> Vec<String> {
 #[test]
 fn lookups_match_the_old_code_in_every_listing_order() {
     const COPIES: usize = 3;
-    let folders = 1500 * diff_gen::scale();
+    let folders = diff_gen::cases(1500);
     let tmp = tempfile::tempdir().unwrap();
+    let host = diff_gen::Host::probe(tmp.path());
+    let (mut dropped, mut refused) = (0usize, 0usize);
     let mut rng = Rng::new(0xD15C_0A5E);
     let (mut lookups, mut reordered, mut grouped, mut found, mut fast, mut hidden_only) =
         (0, 0, 0, 0, 0, 0);
     let mut disagreements: Vec<String> = Vec::new();
     for folder in 0..folders {
-        let entries = diff_gen::listing(&mut rng);
+        let generated = diff_gen::listing(&mut rng);
+        // Only the names this file system can hold as separate entries.
+        let entries = host.expressible(&generated);
+        dropped += generated.len() - entries.len();
         if entries.is_empty() {
             continue;
         }
@@ -122,7 +125,7 @@ fn lookups_match_the_old_code_in_every_listing_order() {
             let mut shuffled = entries.clone();
             rng.shuffle(&mut shuffled);
             let dir = tmp.path().join(format!("f{folder}-{copy}"));
-            create(&dir, &shuffled);
+            refused += create(&dir, &shuffled);
             orders.insert(read_order(&dir));
             copies.push(dir);
         }
@@ -192,6 +195,10 @@ fn lookups_match_the_old_code_in_every_listing_order() {
     eprintln!(
         "path_case: {folders} folders x {COPIES} orders, {reordered} folders listed in more than one order, \
          {grouped} (folder, top) listings with a fold group, {lookups} lookups ({found} found, {fast} with one variant, {hidden_only} reaching only hidden entries)"
+    );
+    eprintln!(
+        "path_case host: {}; {dropped} generated entries dropped as colliding here, {refused} refused by the file system",
+        host.describe()
     );
     assert!(disagreements.is_empty(), "{disagreements:#?}");
     // Where creation order sets the listing order (tmpfs), most folders must have been
@@ -315,12 +322,21 @@ fn ambiguous_rows_answer_the_same_in_every_order() {
         (&[("ab", false), ("AB", false)], "ab", true, Some("AB")),
     ];
     let tmp = tempfile::tempdir().unwrap();
+    let host = diff_gen::Host::probe(tmp.path());
     let mut n = 0usize;
+    let mut skipped = 0usize;
     // Rows whose entries were seen in more than one listing order (see the note in
     // `lookups_match_the_old_code_in_every_listing_order`: only where creation order
     // sets the listing order).
     let mut varied = 0;
     for (row, (entries, query, top, expected)) in rows.iter().enumerate() {
+        // A row is about names that differ only by case or spelling: where this file
+        // system would make one entry of them, the row cannot be written down.
+        let owned: Vec<(String, bool)> = entries.iter().map(|(n, d)| (n.to_string(), *d)).collect();
+        if host.expressible(&owned).len() != owned.len() {
+            skipped += 1;
+            continue;
+        }
         let mut order: Vec<usize> = (0..entries.len()).collect();
         let mut orders_seen = HashSet::new();
         // Every permutation (Heap's algorithm is overkill for <= 3 entries: rotate and
@@ -342,7 +358,7 @@ fn ambiguous_rows_answer_the_same_in_every_order() {
                 .iter()
                 .map(|&i| (entries[i].0.to_string(), entries[i].1))
                 .collect();
-            create(&dir, &ordered);
+            let _ = create(&dir, &ordered);
             orders_seen.insert(read_order(&dir));
             let want = expected.map(str::to_string);
             assert_eq!(
@@ -360,8 +376,20 @@ fn ambiguous_rows_answer_the_same_in_every_order() {
             varied += 1;
         }
     }
+    if skipped > 0 {
+        eprintln!(
+            "path_case rows: {skipped} of {} skipped, this file system folds case or spelling ({})",
+            rows.len(),
+            host.describe()
+        );
+    }
     eprintln!(
         "path_case rows: {varied} of {} listed in more than one order",
+        rows.len()
+    );
+    eprintln!(
+        "path_case rows: {} of {} ran",
+        rows.len() - skipped,
         rows.len()
     );
 }

@@ -38,6 +38,137 @@ pub(crate) fn scale() -> usize {
         .unwrap_or(1)
 }
 
+/// A default case count: `release` in a release build, a tenth of it in a debug build
+/// (where these loops run ten to fifty times slower), times `BUNKO_DIFF_CASES` either way.
+pub(crate) fn cases(release: usize) -> usize {
+    let base = if cfg!(debug_assertions) {
+        (release / 10).max(1)
+    } else {
+        release
+    };
+    base * scale()
+}
+
+/// What the file system under a test's temp dir can keep apart, found by trying.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Host {
+    /// `CaseProbe` and `caseprobe` are one entry.
+    pub(crate) folds_case: bool,
+    /// The precomposed and the decomposed spelling of one text are one entry.
+    pub(crate) folds_normalization: bool,
+}
+
+impl Host {
+    /// Probes `dir` (a scratch folder of the test). `BUNKO_DIFF_FOLDING_FS=1` makes the
+    /// answer "folds both" without touching the disk, to rehearse a case-insensitive host
+    /// (macOS, Windows) on one that is not; the entries dropped are then dropped for real.
+    pub(crate) fn probe(dir: &std::path::Path) -> Host {
+        if std::env::var_os("BUNKO_DIFF_FOLDING_FS").is_some_and(|v| v == "1") {
+            return Host {
+                folds_case: true,
+                folds_normalization: true,
+            };
+        }
+        // Fixtures are written with std::fs on purpose.
+        #[allow(clippy::disallowed_methods)]
+        let kept_apart = |a: &str, b: &str| {
+            let probe = dir.join("host-probe");
+            std::fs::create_dir_all(&probe).unwrap();
+            std::fs::write(probe.join(a), b"x").unwrap();
+            let apart = std::fs::write(probe.join(b), b"y").is_ok()
+                && std::fs::read_dir(&probe).unwrap().count() == 2;
+            std::fs::remove_dir_all(&probe).unwrap();
+            apart
+        };
+        Host {
+            folds_case: !kept_apart("CaseProbe", "caseprobe"),
+            folds_normalization: !kept_apart("\u{E9}", "e\u{301}"),
+        }
+    }
+
+    /// The name this host files `name` under: two names with one key are one entry here.
+    fn key(&self, name: &str) -> String {
+        use unicode_normalization::UnicodeNormalization;
+        let name: String = if self.folds_normalization {
+            name.nfc().collect()
+        } else {
+            name.to_string()
+        };
+        if self.folds_case {
+            name.to_lowercase()
+        } else {
+            name
+        }
+    }
+
+    /// `entries` without every entry whose name an earlier one already took on this host
+    /// (all of them where the host keeps every name apart).
+    pub(crate) fn expressible(&self, entries: &[(String, bool)]) -> Vec<(String, bool)> {
+        let mut seen = std::collections::HashSet::new();
+        let kept: Vec<(String, bool)> = entries
+            .iter()
+            .filter(|(n, _)| seen.insert(self.key(n)))
+            .cloned()
+            .collect();
+        // No two kept names may be one entry on this host.
+        let keys: std::collections::HashSet<String> =
+            kept.iter().map(|(n, _)| self.key(n)).collect();
+        assert_eq!(keys.len(), kept.len(), "colliding names kept: {kept:?}");
+        kept
+    }
+
+    /// One line for the log: what this host folds.
+    pub(crate) fn describe(&self) -> String {
+        format!(
+            "host folds case: {}, folds normalization: {}",
+            self.folds_case, self.folds_normalization
+        )
+    }
+}
+
+/// Creates `name` (a folder or a one-byte file) in `dir`. False when the host already has
+/// an entry it files under that name, a fold [`Host`] did not foresee (the dropped name
+/// cannot change an old-against-new answer: both read the listing off the disk).
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn make_entry(dir: &std::path::Path, name: &str, is_dir: bool) -> bool {
+    let p = dir.join(name);
+    let made = if is_dir {
+        std::fs::create_dir(&p)
+    } else {
+        std::fs::write(&p, b"x")
+    };
+    match made {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(e) => panic!("creating {p:?}: {e}"),
+    }
+}
+
+/// `Vol <not text>.<ext>` as a file name: raw bytes where the OS allows them (Unix;
+/// macOS refuses to create such a file, so callers tolerate a failure), a lone surrogate
+/// on Windows.
+pub(crate) fn non_utf8_name(ext: &str) -> std::ffi::OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let mut raw = b"Vol \xff.".to_vec();
+        raw.extend_from_slice(ext.as_bytes());
+        std::ffi::OsString::from_vec(raw)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        let mut wide: Vec<u16> = "Vol ".encode_utf16().collect();
+        wide.push(0xD800);
+        wide.extend(format!(".{ext}").encode_utf16());
+        std::ffi::OsString::from_wide(&wide)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::ffi::OsString::from(format!("Vol .{ext}"))
+    }
+}
+
 /// Characters one spelling of a name may swap for another the filename fold joins.
 const SWAPS: &[&[&str]] = &[
     &["k", "K", "\u{212A}"],

@@ -7,8 +7,6 @@
 // Fixtures are written with std::fs on purpose.
 #![allow(clippy::disallowed_methods)]
 
-use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use super::*;
@@ -223,7 +221,7 @@ fn gen_resource(rng: &mut Rng) -> Resource {
         // The physical name is usually the virtual one, sometimes not (per-user trees),
         // not UTF-8, or not there at all.
         0 => PathBuf::from("/lib").join(gen_name(rng)),
-        1 => PathBuf::from("/lib").join(OsStr::from_bytes(b"Vol \xff.CBZ")),
+        1 => PathBuf::from("/lib").join(diff_gen::non_utf8_name("CBZ")),
         2 => PathBuf::from("/"),
         _ => PathBuf::from("/lib").join(&last),
     };
@@ -299,7 +297,7 @@ fn gen_mode(rng: &mut Rng) -> Mode {
 
 #[test]
 fn direct_writer_is_byte_identical_to_the_old_writer() {
-    let cases = 300_000 * diff_gen::scale();
+    let cases = diff_gen::cases(300_000);
     let mut rng = Rng::new(0x9_20F_F1D);
     let locks = LockManager::default();
     let dead = DeadProps::default();
@@ -400,7 +398,7 @@ fn direct_writer_is_byte_identical_to_the_old_writer() {
 #[test]
 fn escaping_matches_the_old_char_loop() {
     let mut rng = Rng::new(0xE5C);
-    for case in 0..200_000 * diff_gen::scale() {
+    for case in 0..diff_gen::cases(200_000) {
         let s = gen_name(&mut rng);
         assert_eq!(
             xml::escape_text(&s),

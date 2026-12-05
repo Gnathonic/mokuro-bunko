@@ -29,7 +29,7 @@ fn http_date_matches_httpdate_wherever_httpdate_answers() {
         day += 86_400;
     }
     let mut rng = Rng::new(0xDA7E);
-    for _ in 0..2_000_000 * diff_gen::scale() {
+    for _ in 0..diff_gen::cases(2_000_000) {
         let secs = (rng.next() % (MAX_HTTPDATE as u64 + 1)) as i64;
         assert_eq!(http_date(secs), old_http_date(secs), "secs={secs}");
         let neg = -((rng.next() >> 1) as i64);
@@ -85,7 +85,7 @@ fn content_type_matches_the_old_lowercasing() {
     ];
     let mut rng = Rng::new(0xC7);
     let mut checked = 0usize;
-    for _ in 0..300_000 * diff_gen::scale() {
+    for _ in 0..diff_gen::cases(300_000) {
         let stem = *rng.pick(&stems);
         let suffix = *rng.pick(&suffixes);
         // Random case per letter, sometimes a Unicode letter that lowercases to ASCII
@@ -224,8 +224,9 @@ impl Roots {
 
 #[test]
 fn listings_match_the_old_code() {
-    use std::os::unix::ffi::OsStrExt;
     let tmp = tempfile::tempdir().unwrap();
+    let host = diff_gen::Host::probe(tmp.path());
+    let (mut dropped, mut refused) = (0usize, 0usize);
     let library = tmp.path().join("library");
     let users = tmp.path().join("users");
     std::fs::create_dir_all(&library).unwrap();
@@ -237,7 +238,7 @@ fn listings_match_the_old_code() {
         history: Default::default(),
     };
     let mut rng = Rng::new(0x115_7D1);
-    let folders = 600 * diff_gen::scale();
+    let folders = diff_gen::cases(600).max(150);
     let (mut compared, mut members, mut personal_seen, mut any_personal) =
         (0usize, 0usize, 0usize, 0usize);
     let callers = [
@@ -252,29 +253,29 @@ fn listings_match_the_old_code() {
         }),
     ];
     for folder in 0..folders {
-        let mut entries = diff_gen::listing(&mut rng);
+        let generated = diff_gen::listing(&mut rng);
+        // Only the names this file system can hold as separate entries.
+        let mut entries = host.expressible(&generated);
+        dropped += generated.len() - entries.len();
         rng.shuffle(&mut entries);
         let dir = library.join(format!("S{folder}"));
         std::fs::create_dir(&dir).unwrap();
         for (name, is_dir) in &entries {
-            let p = dir.join(name);
-            if *is_dir {
-                std::fs::create_dir(&p).unwrap();
-            } else {
-                std::fs::write(&p, b"x").unwrap();
-            }
+            refused += usize::from(!diff_gen::make_entry(&dir, name, *is_dir));
         }
         // Names the listings must drop or keep whatever the fast paths do: staging
         // files, a dangling link, a name that is not UTF-8.
         if rng.below(3) == 0 {
             std::fs::write(dir.join(".Vol 1.cbz.upload-abc.tmp"), b"x").unwrap();
         }
+        // (Dangling links need a Unix; Windows makes them only for privileged users.)
         if rng.below(4) == 0 {
+            #[cfg(unix)]
             std::os::unix::fs::symlink(dir.join("gone"), dir.join("dangling.cbz")).unwrap();
         }
         if rng.below(4) == 0 {
-            let raw = std::ffi::OsStr::from_bytes(b"Vol \xff.cbz");
-            std::fs::write(dir.join(raw), b"x").unwrap();
+            // macOS refuses a name that is not UTF-8: the folder then just has none.
+            let _ = std::fs::write(dir.join(diff_gen::non_utf8_name("cbz")), b"x");
         }
         any_personal += usize::from(
             entries
@@ -320,6 +321,10 @@ fn listings_match_the_old_code() {
     }
     eprintln!(
         "listings: {folders} folders ({any_personal} with a personal layer name), {compared} list_dir/library_dir comparisons, {members} members, {personal_seen} hidden personal layers"
+    );
+    eprintln!(
+        "listings host: {}; {dropped} generated entries dropped as colliding here, {refused} refused by the file system",
+        host.describe()
     );
     assert!(
         any_personal > 0 && personal_seen > 0,
