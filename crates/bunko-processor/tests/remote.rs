@@ -598,9 +598,18 @@ async fn a_dropped_socket_ends_everything_silently_and_registers_again() {
 /// a time; with a large queue it once took longer than the 30 s the processor waited.
 /// The processor then gave up, registered again and so queued yet another registration
 /// behind the first. A reply that comes after a minute still registers it.
+///
+/// The clock is paused, and tokio moves a paused clock forward whenever the runtime has
+/// nothing to run, which includes every wait for a real socket. Left to itself the clock
+/// could jump past the client's own timeouts while the request or the reply is still on
+/// its way. A task that never goes idle keeps it still, and the minute passes only when
+/// the test advances it, once the library has the request.
 #[tokio::test(start_paused = true)]
 async fn a_registration_the_library_answers_after_a_minute_still_registers() {
-    async fn slow_register() -> Response {
+    let arrived = Arc::new(Notify::new());
+    let held = arrived.clone();
+    let slow_register = move || async move {
+        held.notify_one();
         tokio::time::sleep(Duration::from_secs(60)).await;
         axum::Json(json!({
             "protocol": 3, "processor_id": "p1", "socket": "/_processor/p1/socket",
@@ -608,7 +617,7 @@ async fn a_registration_the_library_answers_after_a_minute_still_registers() {
             "version": env!("CARGO_PKG_VERSION"),
         }))
         .into_response()
-    }
+    };
     let app = Router::new()
         .route(
             "/login/api/token",
@@ -638,7 +647,16 @@ async fn a_registration_the_library_answers_after_a_minute_still_registers() {
         availability: None,
     };
     let started = tokio::time::Instant::now();
-    let reply = client.register(&request).await.expect("registered");
+    let idle_never = tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    });
+    let registering = tokio::spawn(async move { client.register(&request).await });
+    arrived.notified().await;
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let reply = registering.await.unwrap().expect("registered");
+    idle_never.abort();
     assert_eq!(reply.processor_id, "p1");
     assert!(started.elapsed() >= Duration::from_secs(60));
 }

@@ -1381,6 +1381,43 @@
   edited OCR from a server counts every WebDAV server as one provider, so a second
   WebDAV server (another Bunko included) is taken for the first.
 
+## [0.7.12] - 2026-11-10
+
+On Windows, a console window no longer flashes up every few seconds while the app runs.
+
+### Fixed
+- **No more console windows flashing on Windows**
+  ([#79](https://github.com/Gnathonic/mokuro-bunko/issues/79)). With an NVIDIA card, the
+  app (`mokuro-bunko.exe`) ran `nvidia-smi` every few seconds to show GPU load. The app,
+  and the server and processor it starts, have no console of their own, so Windows
+  opened a console window for each run, and it flashed up on screen. `nvidia-smi` now
+  runs without a window. So do the other console programs they start: the hardware
+  check's `nvidia-smi`, `whoami` and `icacls` when a processor is paired, the
+  `cloudflared` a server starts (its window stayed for as long as the tunnel was up), and
+  the new version while an update fetches its files.
+- **A processor registers again after an install failure that cleared quickly.** If an
+  OCR backend install failed and the failure cleared before the processor looked, the
+  processor never registered with the library again until it restarted.
+- **Uploads with a stale Unicode name field are accepted.** Some zip tools store a
+  second, UTF-8 copy of each member's name (the Info-ZIP Unicode Path field). When that
+  copy no longer matched the name, upload verification refused the whole archive as "not
+  a readable zip", although the library reads it. A copy that does not match is now
+  ignored, as the library's own reader does.
+
+### Changed
+- **Archives made on macOS keep their real member names.** Archive Utility writes UTF-8
+  names without marking them as UTF-8. Damage reports from upload and processor
+  verification now show those names as written instead of as mojibake, and a new cover
+  for such an archive is the first image by its real names (covers already made are
+  kept).
+- **A member that inflates past its declared size is damaged.** Processor verification
+  passed such a member when its checksum matched; it now reports it as damaged, as the
+  upload check already did.
+- **An upload whose zip directory has a malformed extra field is refused as damaged.**
+  An extra field that runs past its directory entry used to be ignored at upload. The
+  library's own archive reader already refused nearly every such archive.
+- **Dependency updates**: zip 9, rcgen 0.14, windows 0.62, windows-sys 0.61.
+
 ## [0.7.11] - 2026-11-07
 
 A crafted WebDAV request, OCR file or archive can no longer stop the server, and
