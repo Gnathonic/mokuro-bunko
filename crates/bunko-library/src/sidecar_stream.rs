@@ -58,10 +58,14 @@ pub fn compile_sidecar(path: &Path) -> Option<CompiledSidecar> {
 
 /// [`compile_sidecar`] with an explicit byte cap (tests).
 pub fn compile_sidecar_capped(path: &Path, cap: u64) -> Option<CompiledSidecar> {
-    let file = fs::File::open(path).ok()?;
+    let mut file = fs::File::open(path).ok()?;
     if file.metadata().ok()?.len() > cap {
         return None;
     }
+    // Declare the whole-file read so a remote store spools it in one request (or reads
+    // ahead immediately when the spool is full) instead of sixteen 256 KiB probes.
+    // No-op on local files.
+    file.will_read(0, u64::MAX);
     let gz = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -577,10 +581,17 @@ impl<R: Read> Scanner<R> {
         }
     }
 
-    fn skip_digits(&mut self) -> Result<(), ()> {
+    fn scan_digits(&mut self, mut out: Option<&mut String>) -> Result<(), ()> {
         loop {
+            let start = self.pos;
             while self.pos < self.len && self.buf[self.pos].is_ascii_digit() {
                 self.pos += 1;
+            }
+            if let Some(lit) = out.as_deref_mut()
+                && self.pos > start
+            {
+                let digits = std::str::from_utf8(&self.buf[start..self.pos]).map_err(|_| ())?;
+                lit.push_str(digits);
             }
             if self.pos < self.len || !self.refill()? {
                 return Ok(());
@@ -588,39 +599,73 @@ impl<R: Read> Scanner<R> {
         }
     }
 
-    fn skip_number_or_neg_inf(&mut self) -> Result<(), ()> {
+    /// Scan a JSON number or `-Infinity`, optionally collecting its text into `out`
+    /// (`"-inf"` for `-Infinity` so `f64::from_str` parses it directly). Returns `true`
+    /// for a float / `-Infinity` and `false` for an integer.
+    fn scan_number_or_neg_inf(&mut self, mut out: Option<&mut String>) -> Result<bool, ()> {
         if self.peek_byte()? == Some(b'-') {
             self.bump();
             if self.peek_byte()? == Some(b'I') {
-                return self.expect_bytes(b"Infinity");
+                self.expect_bytes(b"Infinity")?;
+                if let Some(lit) = out.as_deref_mut() {
+                    lit.push_str("-inf");
+                }
+                return Ok(true);
+            }
+            if let Some(lit) = out.as_deref_mut() {
+                lit.push('-');
             }
         }
         match self.peek_byte()? {
-            Some(b'0') => self.bump(),
-            Some(b'1'..=b'9') => {
+            Some(b'0') => {
                 self.bump();
-                self.skip_digits()?;
+                if let Some(lit) = out.as_deref_mut() {
+                    lit.push('0');
+                }
+            }
+            Some(b @ b'1'..=b'9') => {
+                self.bump();
+                if let Some(lit) = out.as_deref_mut() {
+                    lit.push(b as char);
+                }
+                self.scan_digits(out.as_deref_mut())?;
             }
             _ => return Err(()),
         }
+        let mut is_float = false;
         if self.peek_byte()? == Some(b'.') {
             self.bump();
+            if let Some(lit) = out.as_deref_mut() {
+                lit.push('.');
+            }
             if !matches!(self.peek_byte()?, Some(b'0'..=b'9')) {
                 return Err(());
             }
-            self.skip_digits()?;
+            self.scan_digits(out.as_deref_mut())?;
+            is_float = true;
         }
-        if matches!(self.peek_byte()?, Some(b'e' | b'E')) {
+        if let Some(e @ (b'e' | b'E')) = self.peek_byte()? {
             self.bump();
-            if matches!(self.peek_byte()?, Some(b'+' | b'-')) {
+            if let Some(lit) = out.as_deref_mut() {
+                lit.push(e as char);
+            }
+            if let Some(sign @ (b'+' | b'-')) = self.peek_byte()? {
                 self.bump();
+                if let Some(lit) = out.as_deref_mut() {
+                    lit.push(sign as char);
+                }
             }
             if !matches!(self.peek_byte()?, Some(b'0'..=b'9')) {
                 return Err(());
             }
-            self.skip_digits()?;
+            self.scan_digits(out)?;
+            is_float = true;
         }
-        Ok(())
+        Ok(is_float)
+    }
+
+    fn skip_number_or_neg_inf(&mut self) -> Result<(), ()> {
+        self.scan_number_or_neg_inf(None).map(|_| ())
     }
 
     fn parse_num_value(&mut self) -> Result<JsonNum, ()> {
@@ -637,7 +682,7 @@ impl<R: Read> Scanner<R> {
         }
         let mut lit = std::mem::take(&mut self.scratch);
         lit.clear();
-        let res = self.read_number_literal(&mut lit);
+        let res = self.scan_number_or_neg_inf(Some(&mut lit));
         let parsed = res.and_then(|is_float| {
             if is_float {
                 lit.parse::<f64>().map(JsonNum::Float).map_err(|_| ())
@@ -647,69 +692,6 @@ impl<R: Read> Scanner<R> {
         });
         self.scratch = lit;
         parsed
-    }
-
-    /// Read a numeric literal (or `-Infinity`, returning `Ok(true)` with `"-Infinity"` in
-    /// `lit`, which `f64::from_str` does not accept, so handle `-Infinity` directly).
-    fn read_number_literal(&mut self, lit: &mut String) -> Result<bool, ()> {
-        if self.peek_byte()? == Some(b'-') {
-            self.bump();
-            if self.peek_byte()? == Some(b'I') {
-                self.expect_bytes(b"Infinity")?;
-                lit.push_str("-inf");
-                return Ok(true);
-            }
-            lit.push('-');
-        }
-        match self.peek_byte()? {
-            Some(b'0') => {
-                self.bump();
-                lit.push('0');
-            }
-            Some(b @ b'1'..=b'9') => {
-                self.bump();
-                lit.push(b as char);
-                while let Some(d @ b'0'..=b'9') = self.peek_byte()? {
-                    self.bump();
-                    lit.push(d as char);
-                }
-            }
-            _ => return Err(()),
-        }
-        let mut is_float = false;
-        if self.peek_byte()? == Some(b'.') {
-            self.bump();
-            lit.push('.');
-            let Some(d @ b'0'..=b'9') = self.peek_byte()? else {
-                return Err(());
-            };
-            self.bump();
-            lit.push(d as char);
-            while let Some(d @ b'0'..=b'9') = self.peek_byte()? {
-                self.bump();
-                lit.push(d as char);
-            }
-            is_float = true;
-        }
-        if let Some(e @ (b'e' | b'E')) = self.peek_byte()? {
-            self.bump();
-            lit.push(e as char);
-            if let Some(sign @ (b'+' | b'-')) = self.peek_byte()? {
-                self.bump();
-                lit.push(sign as char);
-            }
-            let Some(d @ b'0'..=b'9') = self.peek_byte()? else {
-                return Err(());
-            };
-            self.bump();
-            lit.push(d as char);
-            while let Some(d @ b'0'..=b'9') = self.peek_byte()? {
-                self.bump();
-                lit.push(d as char);
-            }
-            is_float = true;
-        }
-        Ok(is_float)
     }
 
     fn expect_object_key_and_colon(&mut self) -> Result<(), ()> {

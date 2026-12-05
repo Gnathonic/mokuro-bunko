@@ -1184,3 +1184,74 @@ fn a_hostile_zip_tail_costs_one_bounded_read() {
         assert!(last.unwrap() + 1 - first <= 256 << 10, "{name}");
     }
 }
+
+/// Streaming a large (> 4 MiB) sidecar on a remote store declares the whole-file read
+/// upfront (`will_read(0, u64::MAX)`), so a pinned provider serves it in one spool
+/// download (streaming to disk, never buffering the whole file in RAM) rather than
+/// sixteen 256 KiB ranged reads before reading ahead.
+#[test]
+fn streaming_sidecar_compile_is_one_provider_read_on_a_remote_store() {
+    // Build a > 6 MiB dense sidecar (well past SMALL_MAX = 4 MiB and SEQ_BYTES = 4 MiB).
+    let block = r#"{"box":[10,20,30,40],"vertical":true,"font_size":20.0,"lines_coords":[[[10,20],[30,20],[30,40],[10,40]]],"lines":["あいうえお"]}"#;
+    let blocks = std::iter::repeat_n(block, 80).collect::<Vec<_>>().join(",");
+    let pages = (0..600)
+        .map(|i| {
+            format!(
+                r#"{{"version":"0.2.2","img_width":1600,"img_height":2400,"img_path":"p{i:03}.jpg","blocks":[{blocks}]}}"#
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let sidecar =
+        format!(r#"{{"version":"0.2.2","volume_uuid":"remote-vol-1","pages":[{pages}]}}"#)
+            .into_bytes();
+    let size = sidecar.len() as u64;
+    assert!(size > 6 << 20, "sidecar {size} bytes must exceed 6 MiB");
+
+    let t = start(
+        FakeBackend::drive_like(),
+        &[("S/v.mokuro", &sidecar)],
+        |_| {},
+    );
+    let p = t.abs("S/v.mokuro");
+    t.fake().reset_calls();
+    let compiled = bunko_library::sidecar::compile_sidecar(&p).expect("sidecar compiles");
+    let pages = compiled.pages.expect("pages array");
+    assert_eq!(pages.count, 600);
+    assert_eq!(pages.char_count, 600 * 80 * 5);
+    assert_eq!(compiled.volume_uuid.as_deref(), Some("remote-vol-1"));
+
+    let log = t.fake().read_log();
+    assert_eq!(log.len(), 1, "one provider read: {log:?}");
+    assert_eq!(log[0].range, None, "the whole file: {log:?}");
+    let bytes_read: u64 = log
+        .iter()
+        .map(|r| match r.range {
+            None => size,
+            Some((first, Some(last))) => last + 1 - first,
+            Some((first, None)) => size - first,
+        })
+        .sum();
+    assert_eq!(bytes_read, size);
+    assert_eq!(t.store.cache_stats().spools, 1);
+
+    // Without room in the spool budget, it still reads ahead in doubling ranged fetches
+    // from the first read rather than 16 one-block reads.
+    let t_full = start(
+        FakeBackend::drive_like(),
+        &[("S/v.mokuro", &sidecar)],
+        |cfg| {
+            cfg.spool_bytes = 1 << 20;
+        },
+    );
+    let p_full = t_full.abs("S/v.mokuro");
+    t_full.fake().reset_calls();
+    let compiled_full = bunko_library::sidecar::compile_sidecar(&p_full).expect("sidecar compiles");
+    assert_eq!(compiled_full.sha256, compiled.sha256);
+    let log_full = t_full.fake().read_log();
+    assert!(
+        log_full.len() <= 6,
+        "doubling read-ahead from the first read, not 16+ single blocks: {log_full:?}"
+    );
+    assert_eq!(t_full.store.cache_stats().spools, 0);
+}
