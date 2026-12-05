@@ -1401,3 +1401,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "compiler_stream_differential.rs"]
+mod stream_differential;
