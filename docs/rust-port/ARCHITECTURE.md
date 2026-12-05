@@ -243,18 +243,39 @@ freshly started server; with the library measured below the static musl build id
   depend on its load: page faults per request (`minflt` of the process, exited threads
   included), user-space instructions per request (a perf counter inherited by every
   thread over the load) and CPU per request (utime + stime of the process), each the
-  median of interleaved rounds as a ratio to "before" in the same round. Page faults
-  separate cleanly; instructions and CPU move with the machine's load by more than the
-  effect (one build read 0.62 and 1.53 M instructions per request in two rounds):
-  - status polls and small queries only (volume data, queue and OCR status, series
-    pages; 128 clients): 0.05-0.13 page faults per request against 0.03, instructions
-    0.96x, CPU 0.84-0.91x (6 and 3 rounds): no cost measurable. The first fix took 2.7
-    faults per request here (91x);
-  - the full mix (3 rounds): 112 page faults per request against 1.9, instructions
-    1.04x, CPU 1.14x (1.00-1.15), requests a second 0.87x. The forced release after the
-    root listing and the catalog page, whose pages the next ones fault back in, is what
-    keeps the burst under the peak budget: with a non-forced collect there the server
-    held 351 MiB under load. The first fix took 153 faults per request, CPU 1.20x.
+  median of interleaved rounds against "before" (`a85b77a6`, pre-memory-budget):
+  - Before the allocation fixes below, the forced release after the root listing and the
+    catalog page (plus the per-request folder-fold tables on every WebDAV path lookup)
+    fired constantly under the full mix, taking 183 page faults per request against 0.38,
+    1.24x CPU per request and 0.90x requests a second (previously measured on a busier
+    machine as 112 faults against 1.9, 1.04x instructions, 1.14x CPU and 0.87x req/s).
+  - Cutting the transient allocations on those hot paths — direct XML writing in
+    `propfind::walk` without per-property `String`s, serving identity `Depth: 1` listings
+    up to 1 MiB without a deflate/inflate round trip, writing `/catalog/api/library`
+    directly into one pre-sized buffer instead of a `Vec<serde_json::Value>` of `Map`s,
+    and skipping `FoldGroups` / full root listings when a folder has no fold collision —
+    keeps the big requests below the 2 MiB forced-release threshold during a burst while
+    leaving the release policy intact. Measured on 12,880 volumes in 1,100 series (1,080
+    series of 11 volumes + 20 of 50; lite glibc release build, 32 cores, 64 clients, load
+    average 3.8–16.9 across the runs):
+    - full 6-request mix (5 interleaved rounds, 2,400 requests each): 4.92 M instructions
+      per request against 16.45 M before and 16.54 M on the parent memory-budget build
+      (0.30x of before), 1.34 ms CPU per request against 2.62 ms before and 3.24 ms on
+      parent (0.51x of before, 0.41x of parent), 13.94 page faults per request against
+      0.38 before and 183.49 on parent, 3,889 req/s (spread 2,117–3,980, noisy) against
+      3,256 before (1,883–3,332) and 2,915 on parent (1,963–2,999);
+    - full mix with `Accept-Encoding: gzip` (3 interleaved rounds, 2,400 requests each):
+      6.66 M instructions per request against 17.80 M before (0.37x), 1.52 ms CPU per
+      request against 3.25 ms before (0.47x), 14.74 page faults against 189.54 on parent;
+    - small queries (OCR status, config, series page, `series.json`; 5 interleaved
+      rounds, 3,000 requests each): 0.63 M instructions per request against 2.26 M before
+      (0.28x), 0.45 ms CPU against 0.64 ms before (0.71x), 0.57 page faults against 0.06
+      before and 8.14 on parent;
+    - memory on the same 12,880-volume library (64 clients for 30 s full mix, 30 s
+      long-series medium burst, 40 s trickle at 10 req/s, 30 s idle; load average 3.8):
+      peak RssAnon 155.7 MiB (VmHWM 183.9) against 663.9 MiB before and 156.8 MiB on
+      parent; trickle 40.8 MiB against 391.0 before and 47.7 on parent; idle 36.5 MiB
+      against 86.4 before and 37.7 on parent.
 
   Not addressed: the cold first metadata pass peaks at 284-291 MiB (VmHWM; 304-318
   before), above the 256 MiB peak budget: a sidecar (28 MB here) is read whole and parsed
