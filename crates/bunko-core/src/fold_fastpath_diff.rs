@@ -58,7 +58,15 @@ pub(crate) const CLASSES: &[&[&str]] = &[
     &["\u{3C3}", "\u{3C2}", "\u{3A3}"],
     &["\u{E5}", "\u{212B}", "\u{C5}", "a\u{30A}"],
     &["\u{3C9}", "\u{3A9}", "\u{2126}"],
-    &["", "\u{200B}", "\u{AD}", "\u{FE0F}", "\u{200D}", "\u{2060}", "\u{E0041}"],
+    &[
+        "",
+        "\u{200B}",
+        "\u{AD}",
+        "\u{FE0F}",
+        "\u{200D}",
+        "\u{2060}",
+        "\u{E0041}",
+    ],
     &["a", "A"],
     &["v", "V"],
     &["o", "O"],
@@ -154,7 +162,9 @@ pub(crate) fn name_pair(rng: &mut Rng) -> (String, String) {
         _ => {
             // ASCII only, either side of 256 bytes, differing in case or by one byte.
             let target = 254 + rng.below(5);
-            let base: String = (0..target).map(|_| *rng.pick(&['x', 'X', '.', ' '])).collect();
+            let base: String = (0..target)
+                .map(|_| *rng.pick(&['x', 'X', '.', ' ']))
+                .collect();
             let mut other = base.to_ascii_uppercase();
             if rng.below(3) == 0 {
                 other.push('x');
@@ -187,14 +197,21 @@ fn fold_key_eq_and_hash_agree_with_fold_name() {
             if a.is_ascii() != b.is_ascii() && a.len().max(b.len()) >= 250 {
                 long_equal_mixed += 1;
             }
-            assert_eq!(hash_of(&ka), hash_of(&kb), "case {case}: hash {a:?} vs {b:?}");
+            assert_eq!(
+                hash_of(&ka),
+                hash_of(&kb),
+                "case {case}: hash {a:?} vs {b:?}"
+            );
         }
     }
     eprintln!(
         "fold_key: {cases} pairs, {equal} fold-equal, {long_equal_mixed} of them ASCII vs non-ASCII at >= 250 bytes"
     );
     assert!(equal > cases / 4, "generator too weak: {equal} equal pairs");
-    assert!(long_equal_mixed > 100, "boundary cases too rare: {long_equal_mixed}");
+    assert!(
+        long_equal_mixed > 100,
+        "boundary cases too rare: {long_equal_mixed}"
+    );
 }
 
 #[test]
@@ -310,7 +327,12 @@ fn per_user_root_names_agree_with_the_old_lookup() {
     for case in 0..cases {
         let name = match rng.below(3) {
             0 | 1 => {
-                let base = *rng.pick(&PER_USER_FILES.iter().chain(PER_USER_DIRS.iter()).collect::<Vec<_>>());
+                let base = *rng.pick(
+                    &PER_USER_FILES
+                        .iter()
+                        .chain(PER_USER_DIRS.iter())
+                        .collect::<Vec<_>>(),
+                );
                 respell(&mut rng, base)
             }
             _ => name_pair(&mut rng).0,
