@@ -11,6 +11,10 @@ use bunko_core::sidecar_names::{self, SidecarClass};
 use crate::paths::{self, READER_ROOT, Target};
 use crate::personal::{self, PersonalFile};
 
+/// Largest unix second representable as a 4-digit-year HTTP date
+/// (`Fri, 31 Dec 9999 23:59:59 GMT`).
+pub const MAX_HTTP_DATE_SECS: i64 = 253_402_300_799;
+
 /// A stat snapshot: everything the properties and validators need.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Stat {
@@ -37,9 +41,13 @@ impl Stat {
         }
     }
 
-    /// Python's float `st_mtime` (`sec + nsec * 1e-9`).
+    /// Python's float `st_mtime` (`sec + nsec * 1e-9`), clamped at [`MAX_HTTP_DATE_SECS`]
+    /// so far-future mtimes (and `9999-12-31 23:59:59` plus a fraction that rounds into
+    /// year 10000) produce the same clamped instant for ETag and
+    /// `getlastmodified` / `Last-Modified`.
     pub fn mtime_f64(&self) -> f64 {
-        self.mtime_secs as f64 + self.mtime_nanos as f64 * 1e-9
+        let raw = self.mtime_secs as f64 + self.mtime_nanos as f64 * 1e-9;
+        raw.min(MAX_HTTP_DATE_SECS as f64)
     }
 
     /// `int(st_mtime)`, the second WsgiDAV compares HTTP dates against.
@@ -72,15 +80,21 @@ pub fn strong_file_etag(meta: &Meta) -> String {
 fn split_time(t: Option<SystemTime>) -> (i64, u32) {
     match t {
         Some(t) => match t.duration_since(UNIX_EPOCH) {
-            Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+            Ok(d) => (
+                i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+                d.subsec_nanos(),
+            ),
             Err(e) => {
                 // Before 1970: Python's float is still sec + frac.
                 let d = e.duration();
-                let secs = -(d.as_secs() as i64);
+                let secs = i64::try_from(d.as_secs())
+                    .ok()
+                    .and_then(i64::checked_neg)
+                    .unwrap_or(i64::MIN);
                 if d.subsec_nanos() == 0 {
                     (secs, 0)
                 } else {
-                    (secs - 1, 1_000_000_000 - d.subsec_nanos())
+                    (secs.saturating_sub(1), 1_000_000_000 - d.subsec_nanos())
                 }
             }
         },
@@ -94,9 +108,12 @@ const HTTP_MONTHS: [&str; 12] = [
 ];
 
 /// Append RFC 1123 GMT (`Thu, 01 Oct 2026 18:10:08 GMT`) of a unix second directly to `out`.
+///
+/// Timestamps before the Unix epoch clamp to `Thu, 01 Jan 1970 00:00:00 GMT` and timestamps
+/// past year 9999 clamp to `Fri, 31 Dec 9999 23:59:59 GMT` ([`MAX_HTTP_DATE_SECS`]).
 pub fn push_http_date(out: &mut String, secs: i64) {
     use std::fmt::Write as _;
-    let clamped = secs.max(0);
+    let clamped = secs.clamp(0, MAX_HTTP_DATE_SECS);
     match time::OffsetDateTime::from_unix_timestamp(clamped) {
         Ok(t) => {
             let wd = HTTP_WEEKDAYS[t.weekday().number_days_from_monday() as usize];
@@ -111,7 +128,7 @@ pub fn push_http_date(out: &mut String, secs: i64) {
                 t.second()
             );
         }
-        Err(_) => out.push_str("Thu, 01 Jan 1970 00:00:00 GMT"),
+        Err(_) => out.push_str("Fri, 31 Dec 9999 23:59:59 GMT"),
     }
 }
 
@@ -1052,6 +1069,106 @@ mod tests {
                 UNIX_EPOCH
             });
             assert_eq!(http_date(secs), expected, "secs={secs}");
+        }
+    }
+
+    #[test]
+    fn far_future_mtimes_clamp_consistently_across_etag_and_http_date() {
+        let max_date = "Fri, 31 Dec 9999 23:59:59 GMT";
+        let max_etag_prefix = format!("{:.6}", MAX_HTTP_DATE_SECS as f64);
+        assert_eq!(max_etag_prefix, "253402300799.000000");
+
+        // 9999-12-31 23:59:58.9 stays below the clamp.
+        let before = Stat {
+            size: 42,
+            mtime_secs: MAX_HTTP_DATE_SECS - 1,
+            mtime_nanos: 900_000_000,
+            ctime_secs: MAX_HTTP_DATE_SECS - 1,
+            is_dir: false,
+        };
+        assert_eq!(before.mtime_int(), MAX_HTTP_DATE_SECS - 1);
+        assert_eq!(before.last_modified_http(), "Fri, 31 Dec 9999 23:59:58 GMT");
+        assert!(before.mtime_f64() < MAX_HTTP_DATE_SECS as f64);
+        assert_eq!(
+            before.folder_etag(),
+            format!("{:.6}", (MAX_HTTP_DATE_SECS - 1) as f64 + 0.9)
+        );
+        assert_eq!(
+            before.file_etag(),
+            format!("{:.6}-42", (MAX_HTTP_DATE_SECS - 1) as f64 + 0.9)
+        );
+
+        // 9999-12-31 23:59:59.0, 23:59:59.9, 23:59:59.999999999, year 10000, and extremes
+        // all clamp to the exact same instant across mtime_int, http_date, ETag and
+        // PROPFIND XML.
+        let clamped_cases = [
+            (MAX_HTTP_DATE_SECS, 0, 0u64),
+            (MAX_HTTP_DATE_SECS, 900_000_000, 123u64),
+            (MAX_HTTP_DATE_SECS, 999_999_999, u64::MAX),
+            (MAX_HTTP_DATE_SECS + 1, 0, 1u64),
+            (MAX_HTTP_DATE_SECS + 1, 500_000_000, 99u64),
+            (i64::MAX, 0, u64::MAX),
+            (i64::MAX, 999_999_999, 7u64),
+        ];
+        let ctx = crate::propfind::PropCtx {
+            caller: None,
+            locks: None,
+            dead: None,
+            hidden_personal: None,
+        };
+        for (secs, nanos, size) in clamped_cases {
+            let stat = Stat {
+                size,
+                mtime_secs: secs,
+                mtime_nanos: nanos,
+                ctime_secs: 0,
+                is_dir: false,
+            };
+            assert_eq!(stat.mtime_int(), MAX_HTTP_DATE_SECS, "({secs}, {nanos})");
+            assert_eq!(stat.last_modified_http(), max_date, "({secs}, {nanos})");
+            assert_eq!(stat.folder_etag(), max_etag_prefix, "({secs}, {nanos})");
+            assert_eq!(
+                stat.file_etag(),
+                format!("{max_etag_prefix}-{size}"),
+                "({secs}, {nanos})"
+            );
+            let res = Resource::File {
+                path: "/mokuro-reader/S/v.cbz".into(),
+                phys: PathBuf::from("/lib/S/v.cbz"),
+                stat,
+                kind: FileKind::Library,
+            };
+            assert_eq!(res.last_modified(), MAX_HTTP_DATE_SECS);
+            assert_eq!(res.etag().as_deref(), Some(stat.file_etag().as_str()));
+            let mut xml = String::new();
+            crate::propfind::write_response(&mut xml, &res, &crate::propfind::Mode::AllProp, &ctx);
+            assert!(
+                xml.contains(&format!(
+                    "<D:getlastmodified>{max_date}</D:getlastmodified>"
+                )),
+                "({secs}, {nanos}): {xml}"
+            );
+            assert!(
+                xml.contains(&format!("<D:getetag>{max_etag_prefix}-{size}</D:getetag>")),
+                "({secs}, {nanos}): {xml}"
+            );
+        }
+
+        // http_date extremes: negative clamps to epoch, past-9999 clamps to max_date.
+        assert_eq!(http_date(i64::MIN), "Thu, 01 Jan 1970 00:00:00 GMT");
+        assert_eq!(http_date(-1), "Thu, 01 Jan 1970 00:00:00 GMT");
+        assert_eq!(http_date(MAX_HTTP_DATE_SECS), max_date);
+        assert_eq!(http_date(MAX_HTTP_DATE_SECS + 1), max_date);
+        assert_eq!(http_date(i64::MAX), max_date);
+
+        // split_time with extreme SystemTimes stays monotonic (never wraps negative).
+        if let Some(far) = UNIX_EPOCH.checked_add(std::time::Duration::from_secs(i64::MAX as u64)) {
+            let (s, _) = split_time(Some(far));
+            assert_eq!(s, i64::MAX);
+        }
+        if let Some(far_past) = UNIX_EPOCH.checked_sub(std::time::Duration::from_secs(100)) {
+            let (s, n) = split_time(Some(far_past));
+            assert_eq!((s, n), (-100, 0));
         }
     }
 

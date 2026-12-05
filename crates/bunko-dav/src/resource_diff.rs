@@ -44,8 +44,8 @@ fn http_date_matches_httpdate_wherever_httpdate_answers() {
 }
 
 /// Past the year 9999 (a file's mtime can be set there) the old code panicked inside
-/// `httpdate`; the new one answers the epoch. Recorded, not a failure: the old answer
-/// was no answer.
+/// `httpdate`; the new one clamps to the largest representable HTTP date
+/// (`Fri, 31 Dec 9999 23:59:59 GMT`).
 #[test]
 fn http_date_past_year_9999() {
     for secs in [MAX_HTTPDATE + 1, 300_000_000_000, i64::MAX / 2, i64::MAX] {
@@ -56,7 +56,7 @@ fn http_date_past_year_9999() {
             old.as_ref().map_err(|_| "panic")
         );
         assert!(old.is_err());
-        assert_eq!(new, "Thu, 01 Jan 1970 00:00:00 GMT");
+        assert_eq!(new, "Fri, 31 Dec 9999 23:59:59 GMT");
     }
 }
 
