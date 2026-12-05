@@ -808,8 +808,11 @@ impl Installer {
     }
 
     fn finish(&self, outcome: Outcome, epoch: u64) {
-        // The libtorch backend may be looked for again in this process.
-        bunko_engines::torch::forget_failure();
+        // A processor runs its OCR in this process: the libtorch backend may be looked
+        // for again in it. (The server opens none; its OCR worker looks at each start.)
+        if matches!(self.0.who, Who::Processor { .. }) {
+            bunko_engines::torch::forget_failure();
+        }
         let done = matches!(outcome, Outcome::Done { .. });
         match outcome {
             Outcome::Done { variant, pack } => {

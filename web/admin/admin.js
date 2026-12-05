@@ -5043,22 +5043,22 @@ function renderMachine(m) {
     document.getElementById('machine-hw').textContent = (g || 'No GPU found') +
         (hw.container ? ' (in a container: only the GPUs passed in count)' : '');
 
-    // Backend: what is in use, what is installed, what is missing.
+    // Backend: what is in use, what is installed, what is missing. A pack is in use
+    // while this server's OCR worker runs (it starts when there is OCR to do).
     const b = m.backend || {};
     const parts = [];
     // "rocm7.1 for 0.7.0-beta.4": a pack belongs to one release.
     const packSize = (p) => formatBytes(p.size) + ' on disk' + (p.external_size
-        ? ', of which ' + formatBytes(p.external_size) + " came from NVIDIA's CUDA wheels" : '') +
-        (p.removing ? ', removed when the server next starts' : '');
-    const loadedPack = b.loaded && (m.packs || []).find((p) => p.in_use);
+        ? ', of which ' + formatBytes(p.external_size) + " came from NVIDIA's CUDA wheels" : '');
+    const loadedPack = b.loaded && (m.packs || []).find((p) => p.in_use && p.variant === b.loaded.variant);
     if (b.loaded) {
         parts.push('In use: ' + b.loaded.variant + ' for ' + b.loaded.version +
             (loadedPack ? ' (' + packSize(loadedPack) + ')' : ''));
     }
     (m.packs || []).forEach((p) => {
-        if (b.loaded && p.in_use) return;
+        if (p === loadedPack) return;
         parts.push(p.variant + ' for ' + p.version + ' (' + packSize(p) +
-            (p.complete ? '' : ', incomplete') + ')');
+            (p.complete ? '' : ', incomplete') + (p.in_use ? ', in use' : '') + ')');
     });
     if (b.need && b.need.state === 'install') parts.push('Missing: the ' + b.need.variant + ' pack');
     if (b.need && b.need.state === 'off') parts.push('OCR here is off');
@@ -5089,9 +5089,8 @@ function renderMachine(m) {
     document.getElementById('machine-install-btn').textContent =
         m.install && m.install.state === 'failed' ? 'Retry' : 'Install';
     document.getElementById('machine-reinstall-btn').hidden = running || !(m.packs || []).some((p) => p.removable);
-    // A pack already set to go at the next start offers no second Remove.
     document.getElementById('machine-remove-btn').hidden = running ||
-        !(m.packs || []).some((p) => p.removable && !p.removing);
+        !(m.packs || []).some((p) => p.removable);
     if (running) startMachineInstallPolling();
 
     // Engines and models: what each engine needs on this machine (the models-v1 files
@@ -5110,9 +5109,26 @@ function renderMachine(m) {
         ? '<tr><td>Total</td><td></td><td></td><td>' + formatBytes(t.disk || 0) +
             '</td><td>' + escapeHtml(mm.total_text || '') + '</td></tr>'
         : '';
-    document.getElementById('machine-models-dir').textContent = mm.downloads === false
-        ? 'Downloads are off here (MOKURO_MODELS_DOWNLOAD).' : '';
-    const inUse = (m.packs || []).find((p) => p.in_use) || (m.packs || [])[0];
+    // The models are planned as of now; the compiled packages' devices and the GPU
+    // runtimes are what this server's OCR worker found when it last started (`as_of`:
+    // seconds ago; null before its first start, or once its packs were removed).
+    const asOf = typeof m.as_of === 'number'
+        ? 'Compiled packages and GPU runtimes as this server\'s OCR worker found them when it last started (' +
+            agoShort(Date.now() / 1000 - m.as_of) + ').'
+        : '';
+    // How the last worker ended (`worker_last_exit`: {code, signal, ended, reason} or
+    // null): nothing is said of one that left as told; one that ended by itself
+    // crashed; one this server killed says why.
+    const ended = m.worker_last_exit || null;
+    const status = ended && (ended.signal != null ? 'signal ' + ended.signal
+        : ended.code != null ? 'exit code ' + ended.code : 'exit status unknown');
+    const crashed = !ended || ended.ended === 'left' ? ''
+        : ended.ended === 'killed'
+            ? 'This server stopped its last OCR worker (' + (ended.reason || status) + ').'
+            : 'The last OCR worker stopped unexpectedly (' + status + ').';
+    document.getElementById('machine-models-dir').textContent = [mm.downloads === false
+        ? 'Downloads are off here (MOKURO_MODELS_DOWNLOAD).' : '', asOf, crashed].filter(Boolean).join(' ');
+    const inUse = loadedPack || (m.packs || []).find((p) => p.in_use) || (m.packs || [])[0];
     document.getElementById('machine-models-backend').textContent = inUse
         ? 'Not counted here: the OCR backend (libtorch and its GPU libraries, ' + formatBytes(inUse.size) +
             ') is on the OCR backend card.'
@@ -5218,7 +5234,7 @@ async function saveMachineOcr(backendToo) {
     try {
         const r = await apiPut('/machine/ocr', body);
         const res = r.result || {};
-        machineRestarting = !!res.restarting || /restarts/.test(res.message || '');
+        machineRestarting = !!res.restarting;
         showToast(res.message || res.reason || 'Saved', 'success');
         if (res.restarting) { waitForRestart(); return; }
         loadMachine();

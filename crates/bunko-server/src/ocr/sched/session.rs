@@ -43,6 +43,11 @@ pub struct Session {
     pub closing_since: f64,
     pub draining: Option<String>,
     pub fatal_error: Option<String>,
+    /// The processor said `spawn_failed`: its runner was never started, so nothing the
+    /// session held was ever read. This server's OCR worker host also says it for a
+    /// session its worker took down that is not to blame: one whose models were still
+    /// loading, or one beside the session the host killed the worker for.
+    pub spawn_failed: bool,
     pub next_claim_at: f64,
 }
 
@@ -110,6 +115,7 @@ impl Scheduler {
             closing_since: 0.0,
             draining: None,
             fatal_error: None,
+            spawn_failed: false,
             next_claim_at: 0.0,
         };
         let sent = self.machines.get(&claimed.pid).is_some_and(|m| {
@@ -721,9 +727,15 @@ impl Scheduler {
                 }
                 self.end_session(&sid, returncode, false);
             }
-            Event::Fatal { error, .. } | Event::SpawnFailed { error, .. } => {
+            Event::Fatal { error, .. } => {
                 if let Some(s) = self.sessions.get_mut(&sid) {
                     s.fatal_error = Some(error);
+                }
+            }
+            Event::SpawnFailed { error, .. } => {
+                if let Some(s) = self.sessions.get_mut(&sid) {
+                    s.fatal_error = Some(error);
+                    s.spawn_failed = true;
                 }
             }
             Event::Ready {
@@ -1076,6 +1088,15 @@ impl Scheduler {
         let paused = self.machine_paused(&s.pid);
         let cancelled = s.jobs.values().any(|j| self.cancelled.contains(&j.job));
         let ready = s.ready_at.is_some();
+        // This server's runner that was never started (its OCR worker did not come up),
+        // or that its worker took down for no doing of its own (models still loading, or
+        // the worker killed for another session or for breaking the protocol): its
+        // volumes go back unrecorded and it is no strike; a runner that was not ready
+        // also backs its row's start off (below), and a ready one's volumes wait for
+        // the next scan (below). A processor's runner that never
+        // became ready already blames no volume (below) but is a strike on that
+        // machine, as in 0.5.2.
+        let not_its_doing = s.local && s.spawn_failed;
         if !ready
             && !killed
             && fatal_error.is_some()
@@ -1099,6 +1120,7 @@ impl Scheduler {
                 && !processor_left
                 && !paused
                 && !killed
+                && !not_its_doing
             {
                 self.strike(&s.row, &s.machine, error);
             }
@@ -1111,12 +1133,18 @@ impl Scheduler {
             )
         });
         let blame_oldest = !self.stopping && !processor_left && !paused;
-        let environment = (!s.local && !ready) || precision_refused(fatal_error.as_deref());
+        let environment =
+            (!s.local && !ready) || not_its_doing || precision_refused(fatal_error.as_deref());
         let oldest = s
             .order
             .first()
             .filter(|c| blame_oldest && !environment && s.jobs.get(*c).is_some_and(|j| j.delivered))
             .cloned();
+        // A ready runner this server's worker took down for no doing of its own (the
+        // worker was killed for another session, a protocol break or a wedge) is not
+        // blamed, but what it read may be what brought the worker down: its volumes
+        // wait for the next scan, so none can bring worker after worker down at once.
+        let retry_this_scan = !(not_its_doing && ready);
         for claim in &s.order {
             let Some(entry) = s.jobs.get(claim) else {
                 continue;
@@ -1125,10 +1153,10 @@ impl Scheduler {
             if Some(claim) == oldest.as_ref() {
                 self.finish(&entry.job, false, Some(error.clone()), None);
             } else {
-                self.release(&entry.job, &error, true);
+                self.release(&entry.job, &error, retry_this_scan);
             }
         }
-        if !blame_oldest || cancelled || killed {
+        if !blame_oldest || cancelled || killed || not_its_doing {
             return;
         }
         if s.completed == 0 {

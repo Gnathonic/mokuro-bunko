@@ -197,9 +197,8 @@ struct ServerQuiet {
 }
 
 impl crate::admin::Quiet for ServerQuiet {
-    fn drain(&self, on: bool) {
-        let ocr = self.ocr.clone();
-        tokio::spawn(async move { ocr.set_update_drain(on).await });
+    fn drain(&self, on: bool) -> futures_util::future::BoxFuture<'_, ()> {
+        Box::pin(self.ocr.set_update_drain(on))
     }
 
     fn busy(&self) -> futures_util::future::BoxFuture<'_, Option<String>> {

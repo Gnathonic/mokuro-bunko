@@ -57,9 +57,11 @@ use bunko_ocr::runtime::{ExecutionTarget, RuntimeOptions};
 use bunko_processor::{MachineInfo, PagePipeline, ReadyInfo, VolumeRunner};
 use bunko_proto::Device;
 use bunko_proto::{Catalog, RowSpec};
+/// The precision an engine runs at (an [`EngineNeed`]'s).
+pub use bunko_vlm::Precision;
+use bunko_vlm::Recognizer;
 #[cfg(feature = "onnx-vlm")]
 use bunko_vlm::{EngineKey, OrtSessionFactory, RecognizerCache, SessionOptions};
-use bunko_vlm::{Precision, Recognizer};
 use parking_lot::Mutex;
 use tracing::{info, warn};
 
@@ -205,6 +207,72 @@ pub struct PackagePlan {
     /// Manifest ids of the recognizer's host files read with that package (tokenizer,
     /// tables, paddle-manga's embedding table for a package without it).
     pub host_ids: Vec<&'static str>,
+}
+
+/// [`EnginePipeline::package_plan`] for a `need` already known (what an OCR worker
+/// reported of its devices), from the model store's files alone: no backend opens.
+/// `vulkan_runtimes`: the runtimes that run it, best first, when its device is a Vulkan
+/// GPU ([`EnginePipeline::vulkan_runtimes_for`]).
+#[cfg(feature = "torch")]
+pub fn plan_package(
+    store: &ModelStore,
+    need: EngineNeed,
+    vulkan_runtimes: Option<&[String]>,
+) -> PackagePlan {
+    if let Some(rts) = vulkan_runtimes {
+        let rt = rts.first();
+        let names: Vec<&str> = rts.iter().map(String::as_str).collect();
+        let host_ids = models::vulkan_host_ids(need.engine, &names);
+        return PackagePlan {
+            target: rt.map(|r| format!("vulkan/{r}")),
+            package_ids: rt
+                .map(|r| store.vulkan_ids(need.engine, r))
+                .unwrap_or_default(),
+            package: rt.and_then(|r| store.locate_vulkan(need.engine, r)),
+            host_ids,
+            need,
+        };
+    }
+    let precision = need.precision.as_str();
+    let present = store.torch_package_present(need.engine, precision, &need.targets);
+    let target = present.as_ref().map(|p| p.target.clone()).or_else(|| {
+        need.targets
+            .iter()
+            .find(|t| store.torch_package_ids(need.engine, precision, t).is_some())
+            .cloned()
+    });
+    let package_ids = target
+        .as_deref()
+        .and_then(|t| store.torch_package_ids(need.engine, precision, t))
+        .unwrap_or_default();
+    let package = present.map(|p| p.dir);
+    let mut host_ids: Vec<&'static str> = models::torch_host_ids(need.engine, need.precision);
+    if need.engine == models::PADDLE {
+        // As `torch_host_files`: the embedding table is loaded only for a package whose
+        // shared decoder weights do not carry it (the release's packages all do; an
+        // older or hand-made package may not).
+        let blob = match &package {
+            Some(d) => d
+                .parent()
+                .is_some_and(|p| p.join("weights-decoder.safetensors").is_file()),
+            None => {
+                target.is_none()
+                    || package_ids
+                        .iter()
+                        .any(|id| id.ends_with("/weights-decoder.safetensors"))
+            }
+        };
+        if !blob {
+            host_ids.push(models::paddle_embed_id(need.precision));
+        }
+    }
+    PackagePlan {
+        need,
+        target,
+        package_ids,
+        package,
+        host_ids,
+    }
 }
 
 /// What [`EnginePipeline::prefetch`] put in place for an engine.
@@ -1051,82 +1119,28 @@ impl EnginePipeline {
     #[cfg(feature = "torch")]
     pub fn package_plan(&self, engine: &str, mode: &str) -> Result<PackagePlan, String> {
         let need = self.need_for(engine, mode)?;
-        if self.is_vulkan_device(&need.device) {
-            let pl = runtime::place(Some(&need.device), &self.devices()).0;
-            let rt = self
-                .vulkan_pairing(&pl)
-                .and_then(|p| self.vulkan_runtimes(need.engine, &p).into_iter().next())
-                .map(|c| c.runtime);
-            let rts: Vec<String> = self
-                .vulkan_pairing(&pl)
+        let vulkan = self.vulkan_runtimes_for(&need);
+        Ok(plan_package(&self.store, need, vulkan.as_deref()))
+    }
+
+    /// The Vulkan runtimes (best first) that run `need` when its device is a Vulkan GPU;
+    /// None when it is not one.
+    #[cfg(feature = "torch")]
+    pub fn vulkan_runtimes_for(&self, need: &EngineNeed) -> Option<Vec<String>> {
+        if !self.is_vulkan_device(&need.device) {
+            return None;
+        }
+        let pl = runtime::place(Some(&need.device), &self.devices()).0;
+        Some(
+            self.vulkan_pairing(&pl)
                 .map(|p| {
                     self.vulkan_runtimes(need.engine, &p)
                         .into_iter()
                         .map(|c| c.runtime)
                         .collect()
                 })
-                .unwrap_or_default();
-            let names: Vec<&str> = rts.iter().map(String::as_str).collect();
-            let host_ids = models::vulkan_host_ids(need.engine, &names);
-            return Ok(PackagePlan {
-                target: rt.as_ref().map(|r| format!("vulkan/{r}")),
-                package_ids: rt
-                    .as_deref()
-                    .map(|r| self.store.vulkan_ids(need.engine, r))
-                    .unwrap_or_default(),
-                package: rt
-                    .as_deref()
-                    .and_then(|r| self.store.locate_vulkan(need.engine, r)),
-                host_ids,
-                need,
-            });
-        }
-        let precision = need.precision.as_str();
-        let present = self
-            .store
-            .torch_package_present(need.engine, precision, &need.targets);
-        let target = present.as_ref().map(|p| p.target.clone()).or_else(|| {
-            need.targets
-                .iter()
-                .find(|t| {
-                    self.store
-                        .torch_package_ids(need.engine, precision, t)
-                        .is_some()
-                })
-                .cloned()
-        });
-        let package_ids = target
-            .as_deref()
-            .and_then(|t| self.store.torch_package_ids(need.engine, precision, t))
-            .unwrap_or_default();
-        let package = present.map(|p| p.dir);
-        let mut host_ids: Vec<&'static str> = models::torch_host_ids(need.engine, need.precision);
-        if need.engine == models::PADDLE {
-            // As `torch_host_files`: the embedding table is loaded only for a package
-            // whose shared decoder weights do not carry it (the release's packages all
-            // do; an older or hand-made package may not).
-            let blob = match &package {
-                Some(d) => d
-                    .parent()
-                    .is_some_and(|p| p.join("weights-decoder.safetensors").is_file()),
-                None => {
-                    target.is_none()
-                        || package_ids
-                            .iter()
-                            .any(|id| id.ends_with("/weights-decoder.safetensors"))
-                }
-            };
-            if !blob {
-                host_ids.push(models::paddle_embed_id(need.precision));
-            }
-        }
-        Ok(PackagePlan {
-            need,
-            target,
-            package_ids,
-            package,
-            host_ids,
-        })
+                .unwrap_or_default(),
+        )
     }
 
     pub fn store(&self) -> &ModelStore {
@@ -1802,6 +1816,12 @@ impl PagePipeline for EnginePipeline {
     fn open(&self, spec: &RowSpec) -> Result<Box<dyn VolumeRunner>, String> {
         self.open_session(spec)
             .map(|r| Box::new(r) as Box<dyn VolumeRunner>)
+    }
+
+    /// The session's models and stage threads are gone: their freed buffers sit in the
+    /// C heap's arenas until trimmed, hundreds of MB after a GPU or CPU session.
+    fn session_ended(&self) {
+        runtime::trim_heap();
     }
 }
 

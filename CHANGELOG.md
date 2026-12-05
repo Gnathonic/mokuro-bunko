@@ -524,6 +524,72 @@
   are test builds, never offered as an update.
 
 ### Changed
+- **OCR on this machine runs in a process of its own.** The server process no longer
+  loads an OCR backend, a model or a GPU runtime: its OCR runs in a worker,
+  `mokuro-bunko ocr-worker`, which the server starts with its OCR and whenever there
+  is a volume or a benchmark to run (on Linux it shows as `bunko-ocr`). The worker
+  exits a minute after its last volume or benchmark and returns its memory, GPU memory
+  included. Turning OCR on this machine off, removing the backend or stopping the
+  server ends it, and it never outlives the server, also when the server is killed.
+  The first volume after a quiet minute waits for the worker to start and open the
+  backend.
+  - A worker that crashes counts against the volume it was reading, as a crashed
+    runner did in 0.5.2 (a failure record, and a strike for a session that finished
+    nothing), however long its process takes to exit (the server kills one still
+    exiting 2 s after it crashed, and that is still the crash), and the server keeps
+    running; the next volume starts a new worker.
+    Before, a crash of the backend took the whole server down. The log says `This
+    server's OCR worker stopped unexpectedly (<exit status or signal>): N
+    session(s) end as a crash, M session(s) end blame-free` (OCR sessions, not
+    volumes). A worker that fails before
+    it is ready, or before a session's models are loaded, blames that session's
+    volumes for nothing and counts no strike: they go back to the queue and their
+    generation waits before it tries again. A worker the server kills for a
+    cancelled session that never ended blames only that session, and one it kills
+    for anything else (it broke the protocol, stopped reading its input or did not
+    leave in time) blames none. What the sessions such a kill took down without
+    blame were reading waits for the next scan. A session cancelled while its models load is given
+    until it is ready to end. A worker killed and still exiting keeps the next one
+    back, also across a restart of this server's OCR, so two never share the GPU.
+    When this server's OCR cannot start at all, it is tried again after 30 s,
+    2 min, 10 min, then every 30 min while OCR on this machine is on.
+  - Choosing another OCR backend, or an install of one finishing, restarts only this
+    server's OCR, never the server.
+  - Each worker runs with the OCR settings the server runs with when it starts the
+    worker (the backend, `serve --ocr` winning, `ocr.concurrency`,
+    `ocr.vulkan_backends`), never the config file's, so its jobs always match the
+    scheduler's lanes and a setting applied in the admin panel takes effect at the
+    next worker start. A backend pack
+    installed by hand with `install-ocr` while the server runs is used the next time
+    the worker starts (to use it at once, turn OCR on this machine off and on in
+    **This server**). A worker that offers other engines or devices than this machine
+    registered with (models pruned, a pack added, a GPU no longer found) gets it
+    registered again once its volumes in flight and a benchmark it runs are done, new
+    volumes held meanwhile.
+  - The admin panel's **This server** plans the engines and models on each request
+    from the configuration and the files as they are, so a model download or a
+    generation change shows at once. What the compiled packages run on and the Vulkan
+    runtimes are as the worker found them when it last started, and it says so;
+    before its first start, or once the packs it saw were removed or replaced, the
+    compiled packages are not known. A pack is "in use" only while the worker that
+    opened it runs. The machine overview's JSON gains `as_of` (seconds since that
+    start, null when there is no such report), `worker_running` and
+    `worker_last_exit` (how the last worker ended, and whether it left as told,
+    crashed, or was killed by the server and why; the page says the last two);
+    Remove's answer
+    loses `deferred` and the packs lose `removing`.
+  - An update (automatic, or **Update now**) holds new OCR work and benchmarks, then
+    waits up to 90 s for the worker to exit before it switches the backend pack; no
+    worker starts during the switch. A worker still running after that keeps the
+    pack: nothing is switched, and the update fails with that reason (the automatic
+    one tries again later). An **Update now** that fails, or whose request is cut off
+    (the tab closed, a proxy's timeout), lets the held work go again and can be asked
+    for again; one cut off after its install worked is still audited and still
+    restarts the server into the new release.
+  - The worker's log lines are in the server log with their own level and target, as
+    when the OCR ran in the server, and the server logs when a worker starts
+    (`This server's OCR worker started (pid N, X s)`), stops when idle (`This
+    server's OCR worker stopped: idle for 60 s`) and stops unexpectedly.
 - **nar-small and charspot-small use the whole CPU on big hosts.** These engines read
   one text block at a time, too little work for one reader with many threads, so they
   kept only about 6 cores busy however big the host. Now many one-thread readers share
@@ -721,6 +787,19 @@
 - **Dependency updates**: zip 9, rcgen 0.14, windows 0.62, windows-sys 0.61.
 
 ### Fixed
+- **Turning OCR on this machine off returns its memory and GPU memory.** Its models
+  were freed, but the backend and the GPU runtime it had loaded, and the memory and GPU
+  memory they held, stayed in the server until a restart. They are now loaded by this
+  server's OCR worker, which exits when OCR on this machine is turned off, and a minute
+  after its last volume.
+- **Processors give memory back after each session.** The buffers a session freed when
+  it ended stayed in the C allocator's arenas until the next volume. Every processor,
+  this server's OCR worker and a remote `processor serve` alike, now hands them back
+  to the system when a session ends (on Linux).
+- **The scheduler no longer keeps every ended session.** It remembered each session
+  that ended, to answer a late result for it, and never forgot one, so a server that
+  ran OCR for a long time held one more entry for every session. It now forgets them
+  after an hour, and keeps at most 4096.
 - **The OCR walk no longer downloads every sidecar again after a start or a settings
   change.** With generation upgrades on, every walk asks of each volume whether its main
   `.mokuro` is outdated and whether each generation layer is Bunko's own output at an
@@ -789,12 +868,12 @@
   take ~Ns") and showing as a machine. It now stops in the same step: the volumes it was
   reading are cancelled and go back to the queue unrecorded, where a connected processor
   (or this server, turned on again) takes them; nothing it was running is installed (a
-  finished result already being moved into place still is); its OCR engine shuts down
-  and frees its memory; and what its sessions left in `.processing` is removed. It is no
-  machine of the queue page, the admin panel or the placement any more, and nothing
-  starts it again while it is off (an OCR backend install that ends included). Turned on
-  again, it starts without a restart. A restart for another OCR backend sweeps the old
-  sessions' leftovers the same way. A cloud archive fetched for this server's OCR after
+  finished result already being moved into place still is); its OCR worker exits,
+  returning its memory and GPU memory; and what its sessions left in `.processing` is
+  removed. It is no machine of the queue page, the admin panel or the placement any
+  more, and nothing starts it again while it is off (an OCR backend install that ends
+  included). Turned on again, it starts without a restart. A restart for another OCR
+  backend sweeps the old sessions' leftovers the same way. A cloud archive fetched for this server's OCR after
   its claim went back no longer returns another processor's claim of that volume to the
   queue (that processor's result was then thrown away as late). A benchmark of this
   server cut short by turning it off now says "OCR on this machine was turned off"
@@ -813,11 +892,12 @@
   shows the toggle off. Remove is refused while an install or the optional Vulkan
   pack's fetch runs, before anything changes. A pack is never left half deleted: it is
   renamed out of the packs first and deleted after, and what a deletion could not
-  finish goes at the next start. On Windows a pack this server has loaded cannot be
-  deleted while it runs: it is removed when the server next starts, before anything
-  loads it (unless OCR on this machine was turned on again meanwhile). On Linux and
-  macOS a loaded pack goes at once, and OCR started again later restarts the server
-  rather than run on what is left of it.
+  finish goes at the next start. Every pack goes at once, on every system: the server
+  has none open, since this server's OCR runs in a worker process of its own, and
+  Remove waits for that worker to exit. One that has not exited 10 s later refuses the
+  removal ("This server's OCR is still stopping: try again in a moment") before
+  anything changes. A removal an earlier 0.8 build put off to the next start
+  (`backends/.remove-at-start.json`) still happens at the next start.
 - **A processor that drops off leaves no uploaded result behind.** A processor that
   disconnected (or whose account was disabled or deleted) after uploading a result but
   before saying the volume was done left that result in `.processing` for good: the

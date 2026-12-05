@@ -969,6 +969,12 @@ impl Scheduler {
             }
             return;
         };
+        // An update is waiting for a quiet moment: a benchmark waits with the rest of the
+        // new OCR work (it would wake this server's OCR worker under the update's switch)
+        // and starts when the hold ends ([`Scheduler::bench_after_update_drain`]).
+        if self.update_drain && !run.sent && !run.building {
+            return;
+        }
         // Held before anything else: a line back from parking may have its head's sample
         // still being packed.
         if !self.bench.holding.contains_key(machine) {
@@ -1059,8 +1065,23 @@ impl Scheduler {
         self.bench_send(machine, bid, pages, volumes);
     }
 
+    /// The update's hold of new work ended: the benchmarks it kept waiting start.
+    pub(super) fn bench_after_update_drain(&mut self) {
+        let machines: Vec<String> = self.bench.lines.keys().cloned().collect();
+        for machine in machines {
+            self.bench_advance(&machine);
+        }
+    }
+
     /// Hand the line's head, its sample packed, to its machine.
     fn bench_send(&mut self, machine: &str, bid: &str, pages: i64, volumes: i64) {
+        if self.update_drain {
+            // Packed while an update began to hold new work: sent when the hold ends.
+            if let Some(head) = self.head_mut(machine) {
+                head.built = Some((pages, volumes));
+            }
+            return;
+        }
         let Some(target) = self
             .machine_by_name(machine)
             .map(|m| (m.pid.clone(), m.local))

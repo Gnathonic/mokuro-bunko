@@ -4,7 +4,8 @@
 //! weights), an engine not in use says what enabling it would download (manifest
 //! sizes), and the total is the folder's size with every file counted once. `models
 //! list` prints the same plan. Runs `serve` over a fake GPU backend pack (an sm_80
-//! card; skipped, with a note, when there is no `rustc`).
+//! card; skipped, with a note, when there is no `rustc`); the plan with the backend open
+//! is the one this server's OCR worker made at its start.
 #![cfg(all(feature = "ocr", target_os = "linux"))]
 
 mod common;
@@ -161,15 +162,28 @@ async fn engines_and_models_count_the_compiled_packages_and_add_up_to_the_folder
         );
         tokio::time::sleep(Duration::from_millis(300)).await;
     };
-    let machine: Value = client
-        .get(format!("{base}/_admin/api/machine"))
-        .bearer_auth(&token)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    // The compiled packages are planned by this server's OCR worker, which opens the
+    // backend: the overview has them once the worker has said hello (`as_of`).
+    let machine: Value = loop {
+        let v: Value = client
+            .get(format!("{base}/_admin/api/machine"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if v["as_of"].is_number() {
+            break v;
+        }
+        assert!(
+            Instant::now() < end,
+            "the OCR worker did not start:\n{}",
+            show()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
     let m = &machine["models"];
     let engine = |name: &str| -> &Value {
         m["engines"]

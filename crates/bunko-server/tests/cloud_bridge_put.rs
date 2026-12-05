@@ -109,22 +109,26 @@ impl bunko_server::ocr::LocalProcessorFactory for FakeLocal {
     fn start(
         &self,
         results_dir: &std::path::Path,
-    ) -> Result<bunko_server::ocr::LocalChannels, String> {
-        use bunko_processor::PagePipeline;
-        let info = self.0.describe();
-        let mut link = bunko_processor::LocalProcessor::spawn(
-            Arc::new(self.0.clone()),
-            bunko_processor::LocalConfig {
-                results_dir: results_dir.to_path_buf(),
-            },
-        );
-        let finished = link.take_finished();
-        Ok(bunko_server::ocr::LocalChannels {
-            ops: link.ops,
-            events: link.events,
-            catalog: info.catalog,
-            host: info.host,
-            finished,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> bunko_server::ocr::LocalStart {
+        let fake = self.0.clone();
+        let results_dir = results_dir.to_path_buf();
+        Box::pin(async move {
+            use bunko_processor::PagePipeline;
+            let info = fake.describe();
+            let mut link = bunko_processor::LocalProcessor::spawn(
+                Arc::new(fake),
+                bunko_processor::LocalConfig { results_dir },
+            );
+            let finished = link.take_finished();
+            Ok(bunko_server::ocr::LocalChannels {
+                ops: link.ops,
+                events: link.events,
+                catalog: info.catalog,
+                host: info.host,
+                finished,
+                changed: None,
+            })
         })
     }
 }
