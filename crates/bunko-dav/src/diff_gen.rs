@@ -127,21 +127,22 @@ impl Host {
 }
 
 /// Creates `name` (a folder or a one-byte file) in `dir`. False when the host already has
-/// an entry it files under that name, a fold [`Host`] did not foresee (the dropped name
-/// cannot change an old-against-new answer: both read the listing off the disk).
+/// an entry it files under that name, or cannot hold the name at all: a fold [`Host`]
+/// did not foresee (a case-folding file system may also file "Straße" and "STRASSE" as
+/// one), or a name it rejects. The dropped name cannot change an old-against-new answer:
+/// both read the listing off the disk. Callers count the refusals for the log.
 #[allow(clippy::disallowed_methods)]
 pub(crate) fn make_entry(dir: &std::path::Path, name: &str, is_dir: bool) -> bool {
     let p = dir.join(name);
+    if std::fs::symlink_metadata(&p).is_ok() {
+        return false;
+    }
     let made = if is_dir {
         std::fs::create_dir(&p)
     } else {
         std::fs::write(&p, b"x")
     };
-    match made {
-        Ok(()) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
-        Err(e) => panic!("creating {p:?}: {e}"),
-    }
+    made.is_ok()
 }
 
 /// `Vol <not text>.<ext>` as a file name: raw bytes where the OS allows them (Unix;

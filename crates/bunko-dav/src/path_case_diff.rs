@@ -121,13 +121,21 @@ fn lookups_match_the_old_code_in_every_listing_order() {
         }
         let mut copies = Vec::new();
         let mut orders = HashSet::new();
+        let mut refused_here = 0usize;
         for copy in 0..COPIES {
             let mut shuffled = entries.clone();
             rng.shuffle(&mut shuffled);
             let dir = tmp.path().join(format!("f{folder}-{copy}"));
-            refused += create(&dir, &shuffled);
+            refused_here += create(&dir, &shuffled);
             orders.insert(read_order(&dir));
             copies.push(dir);
+        }
+        if refused_here > 0 {
+            // The host filed two of the names as one. Which of them it kept follows
+            // the order they were created in, so the copies are not the same folder
+            // and cannot be compared with each other.
+            refused += refused_here;
+            continue;
         }
         reordered += usize::from(orders.len() > 1);
         let qs = queries(&mut rng, &entries);
@@ -351,6 +359,7 @@ fn ambiguous_rows_answer_the_same_in_every_order() {
             }
             perms.push(swapped);
         }
+        let mut refused_row = false;
         for perm in perms {
             let dir = tmp.path().join(format!("row{row}-{n}"));
             n += 1;
@@ -358,7 +367,12 @@ fn ambiguous_rows_answer_the_same_in_every_order() {
                 .iter()
                 .map(|&i| (entries[i].0.to_string(), entries[i].1))
                 .collect();
-            let _ = create(&dir, &ordered);
+            if create(&dir, &ordered) > 0 {
+                // The host made one entry of two the probe took for distinct: the row
+                // cannot be written down here either.
+                refused_row = true;
+                break;
+            }
             orders_seen.insert(read_order(&dir));
             let want = expected.map(str::to_string);
             assert_eq!(
@@ -371,6 +385,10 @@ fn ambiguous_rows_answer_the_same_in_every_order() {
                 want,
                 "new, row {row} {ordered:?}"
             );
+        }
+        if refused_row {
+            skipped += 1;
+            continue;
         }
         if entries.len() > 1 && orders_seen.len() > 1 {
             varied += 1;
