@@ -476,7 +476,27 @@ fn root_listing_and_lookup_allocate_less() {
         out
     });
     assert_eq!(new_xml, old_xml);
-    let lookup = |f: &dyn Fn() -> Option<String>| measure(f);
+    // The split: listing the folder, and writing the responses.
+    let (members, old_list_n, _) =
+        measure(|| roots.old_list_dir(&library, vpath, true, FileKind::Library));
+    let (_, new_list_n, _) =
+        measure(|| roots.list_dir_for_measure(&library, vpath, true, FileKind::Library));
+    let (_, old_write_n, _) = measure(|| {
+        let mut out = String::with_capacity(old_xml.len());
+        for res in &members {
+            old_write_response(&mut out, res, &Mode::AllProp, &ctx);
+        }
+    });
+    let (_, new_write_n, _) = measure(|| {
+        let mut out = String::with_capacity(old_xml.len());
+        for res in &members {
+            write_response_with(&mut out, res, &Mode::AllProp, &ctx, &mut scratch);
+        }
+    });
+    eprintln!(
+        "  of which listing the folder: old {old_list_n}, new {new_list_n}; writing the responses: old {old_write_n}, new {new_write_n}"
+    );
+    let lookup =|f: &dyn Fn() -> Option<String>| measure(f);
     let (old_hit, old_ln, old_lb) = lookup(&|| {
         crate::path_case::diff::old_on_disk_name_for_measure(&library, "series title 0500", true)
     });
