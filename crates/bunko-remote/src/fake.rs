@@ -35,6 +35,61 @@ pub type ListHook = std::sync::Arc<dyn Fn(usize) + Send + Sync>;
 /// injection), outside the fake's lock: a test can act as the reader at that moment.
 pub type CallHook = std::sync::Arc<dyn Fn(FakeOp) + Send + Sync>;
 
+/// A change page held between being cut and being answered
+/// ([`FakeBackend::hold_page_with`]): a provider whose answer is slow, so the page
+/// describes the tree as it was before whatever happens meanwhile. Dropping it
+/// releases the page.
+pub struct PageHold {
+    inner: std::sync::Arc<HoldInner>,
+}
+
+struct HoldInner {
+    pid: Pid,
+    cut: Mutex<bool>,
+    cut_cv: parking_lot::Condvar,
+    released: std::sync::atomic::AtomicBool,
+    release: Notify,
+}
+
+impl PageHold {
+    /// Wait (blocking) until a page with the pid has been cut; false on timeout.
+    pub fn wait_cut(&self, timeout: Duration) -> bool {
+        let mut cut = self.inner.cut.lock();
+        if !*cut {
+            let _ = self.inner.cut_cv.wait_for(&mut cut, timeout);
+        }
+        *cut
+    }
+
+    /// Let the held page be answered.
+    pub fn release(&self) {
+        self.inner
+            .released
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.inner.release.notify_waiters();
+    }
+}
+
+impl Drop for PageHold {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+impl HoldInner {
+    async fn wait_released(&self) {
+        loop {
+            let notified = self.release.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.released.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 /// A backend call, for [`FakeBackend::fail_next`] and [`FakeBackend::calls`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FakeOp {
@@ -158,6 +213,7 @@ pub struct FakeBackend {
     list_hook: Mutex<Option<ListHook>>,
     call_hook: Mutex<Option<CallHook>>,
     after_hook: Mutex<Option<CallHook>>,
+    page_holds: Mutex<Vec<std::sync::Arc<HoldInner>>>,
     clock0: Instant,
 }
 
@@ -352,6 +408,7 @@ impl FakeBackend {
             list_hook: Mutex::new(None),
             call_hook: Mutex::new(None),
             after_hook: Mutex::new(None),
+            page_holds: Mutex::new(Vec::new()),
             clock0: Instant::now(),
         }
     }
@@ -447,6 +504,21 @@ impl FakeBackend {
     /// slow answer, so a test can let the feed poll in between. `None` removes it.
     pub fn set_after_hook(&self, hook: Option<CallHook>) {
         *self.after_hook.lock() = hook;
+    }
+
+    /// The next change page that holds an item for `pid` is cut as usual (the log as
+    /// it is then), then waits to be answered until the [`PageHold`] is released or
+    /// dropped. Pages without such an item pass.
+    pub fn hold_page_with(&self, pid: &str) -> PageHold {
+        let inner = std::sync::Arc::new(HoldInner {
+            pid: pid.to_string(),
+            cut: Mutex::new(false),
+            cut_cv: parking_lot::Condvar::new(),
+            released: std::sync::atomic::AtomicBool::new(false),
+            release: Notify::new(),
+        });
+        self.page_holds.lock().push(inner.clone());
+        PageHold { inner }
     }
 
     /// The names of successful uploads (new files and new versions), in order.
@@ -1450,26 +1522,40 @@ impl Backend for FakeBackend {
 
     async fn changes(&self, c: &Cursor) -> Result<ChangePage, BErr> {
         self.enter(FakeOp::Changes).await?;
-        let mut st = self.state.lock();
-        let at: usize = match c.0.parse() {
-            Ok(at) if st.valid_cursor(at) => at,
-            _ => return Ok(ChangePage::CursorLost),
+        let (items, next, more) = {
+            let mut st = self.state.lock();
+            let at: usize = match c.0.parse() {
+                Ok(at) if st.valid_cursor(at) => at,
+                _ => return Ok(ChangePage::CursorLost),
+            };
+            let end = (at + st.page_size).min(st.log.len());
+            let mut items: Vec<ChangeItem> = st.log[at..end].to_vec();
+            if st.reorder {
+                items.reverse();
+            }
+            if st.duplicate {
+                items = items.into_iter().flat_map(|i| [i.clone(), i]).collect();
+            }
+            st.issued(end);
+            st.change_pages += 1;
+            (items, Cursor(end.to_string()), end < st.log.len())
         };
-        let end = (at + st.page_size).min(st.log.len());
-        let mut items: Vec<ChangeItem> = st.log[at..end].to_vec();
-        if st.reorder {
-            items.reverse();
+        let hold = {
+            let mut holds = self.page_holds.lock();
+            let at = holds.iter().position(|h| {
+                items.iter().any(|i| match i {
+                    ChangeItem::Upsert(n) => n.pid == h.pid,
+                    ChangeItem::Removed { pid } => *pid == h.pid,
+                })
+            });
+            at.map(|i| holds.remove(i))
+        };
+        if let Some(h) = hold {
+            *h.cut.lock() = true;
+            h.cut_cv.notify_all();
+            h.wait_released().await;
         }
-        if st.duplicate {
-            items = items.into_iter().flat_map(|i| [i.clone(), i]).collect();
-        }
-        st.issued(end);
-        st.change_pages += 1;
-        Ok(ChangePage::Page {
-            items,
-            next: Cursor(end.to_string()),
-            more: end < st.log.len(),
-        })
+        Ok(ChangePage::Page { items, next, more })
     }
 
     async fn wait_change(&self, c: &Cursor, max: Duration) -> Result<(), BErr> {
