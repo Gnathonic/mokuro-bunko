@@ -820,14 +820,15 @@
   and idle afterwards, on glibc and in the static musl build of the lite image alike
   (the mapped program adds up to 28 MiB of resident memory). Cutting the transient
   allocations on WebDAV listings, path-case lookups and the catalog's library page
-  (direct XML and JSON writing, skipping deflate/inflate on small-to-medium identity
-  `Depth: 1` listings, and streaming root-folder lookups without building full fold
-  tables when no case-variant collision exists) keeps those requests below the forced
-  release threshold under load: on a 12,880-volume library the full mix uses roughly
-  0.30x the instructions and 0.51x the CPU per request of the pre-budget server (13.9
-  page faults per request down from 183.5 on the initial memory-budget build), while
-  keeping peak (~156 MiB), trickle (~41 MiB) and idle (~37 MiB) anonymous memory
-  unchanged or lower. The first metadata pass over
+  (direct XML and JSON writing, writing the gzip header in place, and streaming
+  root-folder lookups without building full fold tables when no case-variant collision
+  exists) keeps those requests below the forced release threshold under load: on a
+  12,880-volume library with `Accept-Encoding: gzip` on every request (as the reader
+  sends), the full mix uses roughly 0.38x the instructions and 0.55x the CPU per
+  request of the pre-budget server (13.3 page faults per request down from 181.6 on
+  the initial memory-budget build; 0.32x instructions and 0.52x CPU on identity
+  requests), while keeping peak (~162 MiB), trickle (~40 MiB) and idle (~37 MiB)
+  anonymous memory well within budget. The first metadata pass over
   a library with very large sidecars still peaks near 300 MiB.
 - **The OCR walk no longer downloads every sidecar again after a start or a settings
   change.** With generation upgrades on, every walk asks of each volume whether its main
