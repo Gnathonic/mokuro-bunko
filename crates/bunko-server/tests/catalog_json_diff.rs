@@ -251,6 +251,7 @@ async fn catalog_library_json_matches_the_value_tree() {
         mut fallback_series,
         mut gzip_rounds,
     ) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut refused_names = 0usize;
     for round in 0..rounds {
         let env = Env::new(|_| {});
         let count = rng.below(25);
@@ -262,8 +263,19 @@ async fn catalog_library_json_matches_the_value_tree() {
             for i in 0..count.min(8) {
                 let name = format!("S{i} {}", text(&mut rng, 6).replace(['/', '\0'], "_"));
                 let name = name.trim_end().to_string();
-                let dir = env.series_dir(&name);
-                if rng.below(2) == 0 {
+                // A file system may refuse the name (control characters and
+                // noncharacters are "Illegal byte sequence" on APFS, reserved on NTFS):
+                // that series is left out, and both sides list what is there.
+                let dir = env.library.join(&name);
+                let made = std::fs::create_dir_all(&dir).is_ok();
+                // The draws below stay the same either way, so every host generates
+                // the same rounds.
+                let with_volume = rng.below(2) == 0;
+                if !made {
+                    refused_names += 1;
+                    continue;
+                }
+                if with_volume {
                     write_cbz(&dir.join("Vol 1.cbz"), 1);
                 }
                 keys.push(normalize_volume_title_key(&name));
@@ -348,7 +360,7 @@ async fn catalog_library_json_matches_the_value_tree() {
     eprintln!(
         "catalog: {rounds} catalogs ({fallback_rounds} from the index fallback, {fallback_series} series there), {series_total} series, \
          {bytes} bytes identical; {titled} with titles, {tagged} with a tag, {with_community} with community details, {nulls} nulls, \
-         {gzip_rounds} catalogs also checked gzip-encoded"
+         {gzip_rounds} catalogs also checked gzip-encoded; {refused_names} folder names this file system refused"
     );
     assert!(
         titled > 0 && tagged > 0 && with_community > 0 && fallback_series > 0 && gzip_rounds > 0
