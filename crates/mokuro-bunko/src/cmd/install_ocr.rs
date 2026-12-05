@@ -1937,6 +1937,9 @@ pub(crate) mod tests {
     #[test]
     fn need_installs_over_an_older_release_pack() {
         let hw = nvidia();
+        // The GPU pack this build's target gives the machine: cu130 on x86-64 Linux and
+        // Windows, the CPU pack on macOS, which has no CUDA pack.
+        let gpu = crate::hwdetect::choose(&hw, bunko_update::TARGET).variant;
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.yaml");
         std::fs::write(
@@ -1952,17 +1955,17 @@ pub(crate) mod tests {
             reason: String::new(),
         };
         let backends = target().backends_dir();
-        fake_pack_of(&backends, "cu130", "0.7.12");
+        fake_pack_of(&backends, gpu, "0.7.12");
         match need(&target(), &hw) {
-            Need::Install { variant, .. } => assert_eq!(variant, "cu130"),
+            Need::Install { variant, .. } => assert_eq!(variant, gpu),
             other => panic!("a 0.7.12 pack must not count as installed: {other:?}"),
         }
-        assert!(already_fits(std::slice::from_ref(&backends), "cu130").is_none());
+        assert!(already_fits(std::slice::from_ref(&backends), gpu).is_none());
         assert!(
             already_fits(std::slice::from_ref(&backends), "cpu").is_none(),
             "nor serve the CPU"
         );
-        fake_pack(&backends, "cu130");
+        fake_pack(&backends, gpu);
         assert!(!matches!(need(&target(), &hw), Need::Install { .. }));
         // The Vulkan pack goes through the same floor.
         if crate::hwdetect::vulkan_wanted("auto", &hw, bunko_update::TARGET).is_some() {
@@ -2077,6 +2080,9 @@ pub(crate) mod tests {
                 reason: String::new(),
             }
         };
+        // Whether this build's target has a CUDA pack for the NVIDIA host (not macOS).
+        #[cfg(feature = "nc-models")]
+        let cuda = crate::hwdetect::choose(&nvidia(), bunko_update::TARGET).variant == "cu130";
         let rows = |engine: &str| library(&[&format!("engine: {engine}")]);
         #[cfg(feature = "nc-models")]
         {
@@ -2089,10 +2095,14 @@ pub(crate) mod tests {
             assert!(matches!(n, Need::Satisfied(_)), "{n:?}");
             // With an NVIDIA GPU, the pack is installed before OCR starts.
             let n = need(&rows("nar-small"), &nvidia());
-            assert!(
-                matches!(&n, Need::Install { variant, .. } if variant == "cu130"),
-                "{n:?}"
-            );
+            if cuda {
+                assert!(
+                    matches!(&n, Need::Install { variant, .. } if variant == "cu130"),
+                    "{n:?}"
+                );
+            } else {
+                assert!(matches!(n, Need::Satisfied(_)), "{n:?}");
+            }
         }
         #[cfg(all(feature = "nc-models", feature = "gpl-models"))]
         {
@@ -2108,10 +2118,14 @@ pub(crate) mod tests {
             assert!(needs_backend(&at(), "rocm7.1"));
             assert!(!needs_backend(&at(), "cpu"));
             let n = need(&at(), &nvidia());
-            assert!(
-                matches!(&n, Need::Install { variant, .. } if variant == "cu130"),
-                "{n:?}"
-            );
+            if cuda {
+                assert!(
+                    matches!(&n, Need::Install { variant, .. } if variant == "cu130"),
+                    "{n:?}"
+                );
+            } else {
+                assert!(matches!(n, Need::Satisfied(_)), "{n:?}");
+            }
             let n = need(&at(), &crate::hwdetect::Hardware::default());
             assert!(matches!(n, Need::Satisfied(_)), "{n:?}");
         }
