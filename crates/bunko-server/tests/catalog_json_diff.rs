@@ -301,8 +301,7 @@ async fn catalog_library_json_matches_the_value_tree() {
                 };
                 let tag = match rng.below(4) {
                     0 => None,
-                    1 => Some(*["", "  ", "\t\u{3000}", "HD"].get(rng.below(4)).unwrap())
-                        .map(str::to_string),
+                    1 => Some(["", "  ", "\t\u{3000}", "HD"][rng.below(4)].to_string()),
                     _ => Some(text(&mut rng, 6)),
                 };
                 env.db
