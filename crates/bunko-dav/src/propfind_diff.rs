@@ -496,7 +496,7 @@ fn root_listing_and_lookup_allocate_less() {
     eprintln!(
         "  of which listing the folder: old {old_list_n}, new {new_list_n}; writing the responses: old {old_write_n}, new {new_write_n}"
     );
-    let lookup =|f: &dyn Fn() -> Option<String>| measure(f);
+    let lookup = |f: &dyn Fn() -> Option<String>| measure(f);
     let (old_hit, old_ln, old_lb) = lookup(&|| {
         crate::path_case::diff::old_on_disk_name_for_measure(&library, "series title 0500", true)
     });
