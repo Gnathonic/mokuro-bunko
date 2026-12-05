@@ -13,7 +13,9 @@ path = "src/main.rs"
 
 [features]
 # `lite`: no default features — server only, OCR by remote processors, no tray.
-default = ["ocr", "tray"]
+# The defaults are the release build: local OCR, the tray, and the models of both
+# restricted licence classes.
+default = ["ocr", "tray", "gpl-models", "nc-models"]
 # The desktop tray (`mokuro-bunko tray`; bunko-tray): a StatusNotifierItem over D-Bus on
 # Linux (no GUI toolkit linked), tray-icon/tao on Windows and macOS. Part of the full
 # build; the static lite build (Linux arm64 server, the lite Docker image) has none.
@@ -22,16 +24,31 @@ tray = ["dep:bunko-tray"]
 # recognizers on libtorch through a backend pack loaded at run time (`torch`; the binary
 # never links libtorch, `install-ocr` fetches the pack). JPEG pages decode with
 # libjpeg-turbo, as 0.5.2's Pillow did (bit-identical pages). This is the `full` flavor.
-ocr = ["dep:bunko-engines", "dep:bunko-ocr", "dep:bunko-processor", "dep:bunko-proto", "bunko-ocr/libjpeg", "bunko-engines/libjpeg", "bunko-engines/torch"]
+ocr = ["dep:bunko-engines", "dep:bunko-ocr", "dep:bunko-processor", "dep:bunko-proto", "dep:log", "bunko-ocr/libjpeg", "bunko-engines/libjpeg", "bunko-engines/torch"]
+# Models whose weights are not under a permissive licence (each implies `ocr`). They are
+# opt-in in the admin panel and downloaded only when a row uses them; a build without
+# the feature neither offers, downloads nor runs them (`xtask dist --permissive-models`,
+# or `--no-default-features --features ocr,tray`). The code that runs them is this
+# project's own (MPL-2.0).
+# GPL-3.0 weights: the comic-text-detector line detector (`ctd-lines`).
+gpl-models = ["ocr", "bunko-engines/gpl-models"]
+# Non-commercial weights (CC BY-NC-SA 4.0).
+nc-models = ["ocr", "bunko-engines/nc-models"]
 # ONNX Runtime GPU execution providers (each implies `ocr`): deferred in 0.7. They keep
 # compiling (CI checks them) but no release ships them; see PACKAGING.md §1.
 cuda = ["ocr", "bunko-engines/cuda"]
 webgpu = ["ocr", "bunko-engines/webgpu"]
 directml = ["ocr", "bunko-engines/directml"]
 coreml = ["ocr", "bunko-engines/coreml"]
+# Test hooks for the interop rig: the `MOKURO_TEST_CLOUD_*` settings that point the
+# cloud drivers at cloudsim (bunko-server's storage::test_cloud). A build without it
+# refuses to start while one is set.
+# Also the hidden `processor-fake` subcommand: a remote processor with no models
+# (bunko-processor's FakePipeline), which the rig can hold mid-volume.
+testing = ["bunko-server/testing", "dep:bunko-processor"]
 
 [dependencies]
-bunko-core.workspace = true
+bunko-core = { workspace = true, features = ["tokio"] }
 bunko-db.workspace = true
 bunko-server.workspace = true
 bunko-update.workspace = true
@@ -45,13 +62,16 @@ reqwest.workspace = true
 time.workspace = true
 anyhow.workspace = true
 clap.workspace = true
-tokio.workspace = true
+# `io-std`: the OCR worker reads its frames from standard input.
+tokio = { workspace = true, features = ["io-std"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tracing-appender.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true
 mimalloc = { version = "0.1", default-features = false }
+# `serve` points SQLite's allocator at mimalloc (memory.rs).
+rusqlite.workspace = true
 # `ssl status`: certificate subject/validity/SANs (same version bunko-server uses).
 x509-parser = "0.16"
 # Hidden password prompts on a terminal.
@@ -69,15 +89,22 @@ rand.workspace = true
 parking_lot.workspace = true
 # `serve` / `processor serve` control API pollers (the servers' stop tokens).
 tokio-util.workspace = true
+# The OCR worker's log lines, logged by the server with their own level and target
+# (the tracing subscriber takes `log` records in).
+log = { version = "0.4", optional = true }
 
 [target.'cfg(unix)'.dependencies]
-# `gui`: stopping the user's running tray so it re-reads tray.json.
+# `gui`: stopping the user's running tray so it re-reads tray.json. The OCR worker: its
+# parent-death signal, its watchdog, its frames' descriptor.
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+# The OCR worker: the C runtime's standard output pointed at standard error.
+libc = "0.2"
 # `gui` on a double-click: is this console ours alone (started from Explorer)? Whether a
 # process it started is still running (gui::spawn::pid_alive).
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_ProcessStatus"] }
+# The OCR worker: a job object that ends it with the server, its frames' handle.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_ProcessStatus"] }
 # hwdetect: the AMD and Intel GPUs only the Vulkan pack drives (DXGI's adapter list; the
 # same `windows` release the tray's window library already builds).
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dxgi"] }
@@ -87,6 +114,10 @@ mslnk = "0.1"
 
 [dev-dependencies]
 tempfile.workspace = true
+# server_machine's tests run a real OcrControl (it takes the DAV write locks).
+bunko-dav.workspace = true
+# processor-fake's test volume
+zip.workspace = true
 tower = { workspace = true, features = ["util"] }
 assert_cmd = "2"
 predicates = "3"

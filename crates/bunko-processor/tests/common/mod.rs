@@ -50,7 +50,7 @@ pub fn row(engine: &str) -> RowSpec {
 }
 
 /// The next event, or panic after `secs`.
-pub async fn next_event(events: &mut mpsc::UnboundedReceiver<Event>, secs: u64) -> Event {
+pub async fn next_event(events: &mut mpsc::Receiver<Event>, secs: u64) -> Event {
     match tokio::time::timeout(Duration::from_secs(secs), events.recv()).await {
         Ok(Some(e)) => e,
         Ok(None) => panic!("the event channel closed"),
@@ -58,12 +58,31 @@ pub async fn next_event(events: &mut mpsc::UnboundedReceiver<Event>, secs: u64) 
     }
 }
 
+/// Every event up to and including the first one named `what` (see [`names`]), or
+/// panic after `secs`.
+pub async fn until_named(events: &mut mpsc::Receiver<Event>, what: &str, secs: u64) -> Vec<Event> {
+    let mut out = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let event = match tokio::time::timeout(left, events.recv()).await {
+            Ok(Some(e)) => e,
+            Ok(None) => panic!("the event channel closed; so far: {out:#?}"),
+            Err(_) => panic!("no {what} within {secs}s; so far: {out:#?}"),
+        };
+        let hit = names(std::slice::from_ref(&event))
+            .first()
+            .map(String::as_str)
+            == Some(what);
+        out.push(event);
+        if hit {
+            return out;
+        }
+    }
+}
+
 /// Every event up to and including the session's `exit`.
-pub async fn until_exit(
-    events: &mut mpsc::UnboundedReceiver<Event>,
-    sid: &str,
-    secs: u64,
-) -> Vec<Event> {
+pub async fn until_exit(events: &mut mpsc::Receiver<Event>, sid: &str, secs: u64) -> Vec<Event> {
     let mut out = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
     loop {
@@ -82,7 +101,7 @@ pub async fn until_exit(
 }
 
 /// Nothing more arrives for `millis`.
-pub async fn quiet_for(events: &mut mpsc::UnboundedReceiver<Event>, millis: u64) {
+pub async fn quiet_for(events: &mut mpsc::Receiver<Event>, millis: u64) {
     if let Ok(Some(e)) = tokio::time::timeout(Duration::from_millis(millis), events.recv()).await {
         panic!("unexpected event {e:?}");
     }

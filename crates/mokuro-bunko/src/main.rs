@@ -12,6 +12,7 @@ mod hwdetect;
 mod local_ocr;
 mod logging;
 mod machine;
+mod memory;
 mod no_args;
 #[cfg(feature = "ocr")]
 mod ocr_install;
@@ -20,17 +21,19 @@ mod ocr_probe;
 #[cfg(feature = "ocr")]
 mod ocr_target;
 mod out;
+#[cfg(feature = "ocr")]
+mod pack_removal;
 mod prompt;
 mod serve;
 mod server_machine;
 
 use clap::{CommandFactory, Parser};
 use cli::{Cli, Command};
-use mimalloc::MiMalloc;
 use out::Fail;
 
+/// mimalloc, counting what each thread allocates (memory.rs).
 #[global_allocator]
-static GLOBAL: MiMalloc = MiMalloc;
+static GLOBAL: memory::Allocator = memory::Allocator;
 
 /// `full` (local OCR linked in) or `lite` (server only).
 /// The release flavor this binary updates to (the `artifacts[target][flavor]` key).
@@ -81,6 +84,17 @@ fn main() {
     } else {
         Cli::parse_from(args)
     };
+    // `serve` turns transparent huge pages off for itself (memory.rs), a setting that
+    // survives fork and exec, and marks its children so. Every other command of this
+    // binary that carries the mark (the server's OCR worker, `install-ocr --probe`,
+    // `update prefetch`) turns them back on before anything else; a parent's own choice
+    // passes through. A self-update re-runs `serve`, which turns them off again. Still
+    // one thread here, as setting the environment needs.
+    if matches!(cli.command, Some(Command::Serve(_))) {
+        memory::mark_children_for_thp();
+    } else {
+        memory::restore_thp_if_serve_turned_it_off();
+    }
     if cli.version {
         println!("mokuro-bunko, version {}", bunko_core::VERSION);
         println!("flavor: {FLAVOR}, target: {}", bunko_update::TARGET);
@@ -127,6 +141,7 @@ fn run(cli: Cli) -> out::CmdResult {
         Command::Ssl(c) => cmd::ssl::run(&ctx, c),
         Command::Tunnel(c) => cmd::tunnel::run(&ctx, c),
         Command::Dyndns(c) => cmd::dyndns::run(&ctx, c),
+        Command::Library(c) => cmd::library::run(&ctx, c),
         Command::Update(c) => cmd::update::run(&ctx, c),
         #[cfg(feature = "ocr")]
         Command::Models(c) => cmd::models::run(&ctx, c),
@@ -137,6 +152,10 @@ fn run(cli: Cli) -> out::CmdResult {
         Command::Gui(args) => cmd::gui::run(&ctx, args),
         #[cfg(feature = "tray")]
         Command::Tray(args) => cmd::tray::run(&ctx, args),
+        #[cfg(feature = "testing")]
+        Command::ProcessorFake(args) => cmd::processor_fake::run(&ctx, args),
+        #[cfg(feature = "ocr")]
+        Command::OcrWorker(args) => cmd::ocr_worker::run(&ctx, args),
     }
 }
 

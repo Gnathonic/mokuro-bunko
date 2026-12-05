@@ -6,7 +6,7 @@
 //!    for a supported AMD GPU on Linux, else `cpu`; in a container only GPUs passed in
 //!    count); `--variant` overrides (`--variant auto`: the hardware alone).
 //! 2. Find it in the signed `release.json` of **this** version (`backends[target]`;
-//!    a pack belongs to exactly one release: this binary opens no other release's),
+//!    this binary opens the packs of `abi::OLDEST_PACK_RELEASE` up to its own release),
 //!    download the archive (resuming), check its sha256, unpack it into
 //!    `<storage>/backends/.staging-*`, check every file against `pack.json`.
 //! 3. Fetch the libraries `pack.json` lists as external (NVIDIA's CUDA wheels on PyPI,
@@ -19,7 +19,7 @@
 //! ([`crate::ocr_target`]). A processor also uses a pack found in the library's storage.
 //!
 //! `--if-needed` (the Docker image's entrypoint runs it on every start): nothing when
-//! local OCR is off, `MOKURO_OCR_AUTO_INSTALL=false`, or a pack of this release that
+//! local OCR is off, `MOKURO_OCR_AUTO_INSTALL=false`, or a pack this release opens that
 //! serves the choice is there (for `cpu`, a GPU pack also serves); otherwise the steps
 //! above, then the packs the new one replaces are removed.
 //!
@@ -61,6 +61,10 @@ mod full {
     /// [`EVENT_PREFIX`] + one JSON object, besides the usual text.
     pub const EVENTS_ENV: &str = "MOKURO_INSTALL_EVENTS";
     pub const EVENT_PREFIX: &str = "@@ocr-install ";
+    /// `MOKURO_INSTALL_NO_EXTRAS=1` (set by the background installer for the libtorch
+    /// pack): no Vulkan pack beside it. The background installer fetches that pack on
+    /// its own, so a machine never waits for it and its failure is remembered.
+    pub const NO_EXTRAS_ENV: &str = "MOKURO_INSTALL_NO_EXTRAS";
     /// The lock two installs into one backends directory take (a background install of
     /// the server, of a processor on the same storage, a `install-ocr` by hand).
     pub const LOCK_FILE: &str = ".install.lock";
@@ -102,8 +106,22 @@ mod full {
         Off(String),
         /// A fitting pack is installed, or nothing enabled needs one.
         Satisfied(String),
-        /// The pack of this variant is missing.
+        /// The pack of this variant is missing: local OCR has no backend.
         Install { variant: String, reason: String },
+        /// The pack in use fits (`have`), and an optional pack beside it is missing:
+        /// the Vulkan pack, whose runtimes are only more benchmark candidates. OCR runs
+        /// without it, so nothing that waits for a backend waits for it.
+        Extra {
+            variant: String,
+            reason: String,
+            have: String,
+            /// The optional pack is this machine's only GPU route: the libtorch choice
+            /// is the CPU (`ocr.backend: vulkan`, AMD or Intel on Windows, an AMD GPU
+            /// with no ROCm build, an NVIDIA driver too old for CUDA). Its first fetch
+            /// is waited for, as an install is, so the machine is not benchmarked on
+            /// the CPU meanwhile; after a failure it runs on the CPU.
+            route: bool,
+        },
     }
 
     /// The library's enabled generations need the libtorch backend (hayai-nova,
@@ -218,9 +236,11 @@ mod full {
             Some(m) => {
                 match hwdetect::vulkan_wanted(&ocr.backend_preference(), hw, bunko_update::TARGET) {
                     Some(why) if already_fits(&ocr.backends_dirs(), VULKAN).is_none() => {
-                        Need::Install {
+                        Need::Extra {
                             variant: VULKAN.to_string(),
                             reason: why,
+                            have: m,
+                            route: choice.variant == "cpu",
                         }
                     }
                     _ => Need::Satisfied(m),
@@ -345,6 +365,7 @@ mod full {
         // serves without it.
         if matches!(requested.as_deref(), None | Some("auto"))
             && variant != VULKAN
+            && !std::env::var(NO_EXTRAS_ENV).is_ok_and(|v| v == "1")
             && let Some(why) = hwdetect::vulkan_wanted(&ocr.backend_preference(), &hw, target)
         {
             install_vulkan_extra(&ocr, &args, &root, &search, &why);
@@ -402,6 +423,7 @@ mod full {
                     event(serde_json::json!({
                         "stage": "failed", "message": f.message,
                         "needs_owner": f.needs_owner, "action": f.action,
+                        "lasting": f.lasting,
                     }));
                     Fail::msg(f.to_string())
                 })?;
@@ -434,16 +456,20 @@ mod full {
         // updates").
         // A variant picked by hand (not what `ocr.backend` would pick here) is kept
         // by later `--if-needed` runs while the hardware stays the same.
-        let chosen = requested
-            .as_deref()
-            .filter(|r| *r != "auto" && *r != wanted.variant)
-            .map(str::to_string);
-        HardwareRecord {
-            auto_variant: auto.variant.to_string(),
-            reason: auto.reason.clone(),
-            chosen,
+        // The record is the libtorch pack's: the Vulkan pack beside it (installed on its
+        // own by the background installer) must not replace a variant picked by hand.
+        if variant != VULKAN {
+            let chosen = requested
+                .as_deref()
+                .filter(|r| *r != "auto" && *r != wanted.variant)
+                .map(str::to_string);
+            HardwareRecord {
+                auto_variant: auto.variant.to_string(),
+                reason: auto.reason.clone(),
+                chosen,
+            }
+            .write(&root);
         }
-        .write(&root);
         event(serde_json::json!({"stage": "installed", "variant": variant,
             "pack": pack_dir.file_name().map(|n| n.to_string_lossy().into_owned())}));
         if let Some((_, m)) = find_installed(&search, &variant) {
@@ -612,7 +638,7 @@ mod full {
         })
     }
 
-    /// `install-ocr --if-needed`: a pack of this release that serves `variant` is
+    /// `install-ocr --if-needed`: a pack this release opens that serves `variant` is
     /// installed (the message to print), or None. For `cpu` an installed GPU pack
     /// counts too: it runs on the CPU as well, and keeping it costs no download when
     /// the container next starts with its GPU again.
@@ -700,8 +726,12 @@ mod full {
                 if m.variant != variant || m.target != bunko_update::TARGET {
                     continue;
                 }
-                // A pack belongs to one release: another release's does not count.
-                if !bunko_engines::torch::abi::same_release(&m.bunko_version, bunko_core::VERSION) {
+                // Only a pack of a release this build opens counts: an update from one of
+                // those keeps its pack (the same files this release would download).
+                if !bunko_engines::torch::abi::release_opens_pack(
+                    &m.bunko_version,
+                    bunko_core::VERSION,
+                ) {
                     continue;
                 }
                 if pack_complete(&dir, &m) {
@@ -710,6 +740,18 @@ mod full {
             }
         }
         None
+    }
+
+    /// The installed pack in `dir`, when an update to `version` keeps it: a complete pack
+    /// for this target of a release `version` opens (`abi::release_opens_pack`). A
+    /// development pack (no release) is never kept: an update brings the release's own.
+    pub fn pack_this_release_keeps(dir: &Path, version: &str) -> Option<PackManifest> {
+        let m = PackManifest::parse(&std::fs::read(dir.join(pack::PACK_JSON)).ok()?).ok()?;
+        (!m.bunko_version.trim().is_empty()
+            && m.target == bunko_update::TARGET
+            && bunko_engines::torch::abi::release_opens_pack(&m.bunko_version, version)
+            && pack_complete(dir, &m))
+        .then_some(m)
     }
 
     /// Every file of the pack (archive and external) is there with its size.
@@ -900,6 +942,9 @@ mod full {
         pub message: String,
         pub needs_owner: bool,
         pub action: Option<String>,
+        /// The release has nothing to download yet (it is not published): asking again
+        /// within minutes finds the same.
+        pub lasting: bool,
     }
 
     impl PackFailure {
@@ -908,6 +953,7 @@ mod full {
                 message: message.to_string(),
                 needs_owner: false,
                 action: None,
+                lasting: false,
             }
         }
 
@@ -916,6 +962,7 @@ mod full {
                 message: message.into(),
                 needs_owner: true,
                 action: Some(action.into()),
+                lasting: false,
             }
         }
     }
@@ -947,6 +994,12 @@ mod full {
                     format!("{loc}: {e}"),
                     "The release manifest is not signed by the release key: do not install it. If you use a mirror or a fork, check update.manifest_url (and update.public_key) in the config file.",
                 ));
+            }
+            Err(e @ bunko_update::UpdateError::NotPublished(_)) => {
+                return Err(PackFailure {
+                    lasting: true,
+                    ..PackFailure::retry(format!("{loc}: {e}"))
+                });
             }
             Err(e) => return Err(PackFailure::retry(format!("{loc}: {e}"))),
         };
@@ -1049,6 +1102,9 @@ mod full {
                 .and_then(|b| PackManifest::parse(&b).ok())
                 .map(|m| m.variant)
         });
+        let kept = current
+            .as_deref()
+            .and_then(|d| pack_this_release_keeps(d, version));
         let Some(variant) = variant else {
             // No OCR backend here: only the models that need none.
             println!("No OCR backend pack installed here: fetching the models only");
@@ -1067,6 +1123,44 @@ mod full {
                 "Note: this machine now fits the {} pack ({}); the update keeps the installed {variant} pack",
                 want.variant, want.reason
             );
+        }
+        // The installed pack is one this release opens: the pack it would download (the
+        // releases from abi::OLDEST_PACK_RELEASE up to it build the same one). Keep it:
+        // check it loads in this release and fetch the models with it; nothing to switch.
+        if let Some(m) = kept {
+            let dir = current.as_deref().unwrap_or(Path::new(""));
+            println!(
+                "Keeping the installed {variant} backend pack ({}, mokuro-bunko {}): release {version} opens it",
+                dir.display(),
+                m.bunko_version
+            );
+            // SAFETY: no other thread runs yet in this short-lived child.
+            unsafe { std::env::set_var(bunko_engines::torch::PACK_ENV, dir) };
+            let pipeline =
+                bunko_engines::EnginePipeline::new(ocr.engine_config(bunko_engines::Backend::Auto));
+            match probe_pipeline(&pipeline) {
+                Ok(lines) => lines.iter().for_each(|l| println!("{l}")),
+                Err(e) => {
+                    return fail(PackFailure::owner(
+                        format!(
+                            "its OCR backend (the installed {variant} pack of {}) does not load in release {version}: {e}",
+                            m.bunko_version
+                        ),
+                        format!(
+                            "This machine stays on its current release. Check 'mokuro-bunko doctor'; release {version} may not support this GPU/driver."
+                        ),
+                    ));
+                }
+            }
+            if let Err(e) = super::super::models::download(ocr, None) {
+                return fail(PackFailure::retry(format!(
+                    "its models could not be fetched: {e}"
+                )));
+            }
+            return PrefetchResult {
+                ok: true,
+                ..Default::default()
+            };
         }
         let (_, key) = role_update_settings(ocr);
         let source = ReleaseSource {
@@ -1425,7 +1519,7 @@ mod full {
         }
         println!("Unpacking and verifying...");
         let staging2 = staging.clone();
-        let manifest = tokio::task::spawn_blocking(move || {
+        let manifest = bunko_core::mem::spawn_blocking(move || {
             pack::unpack_archive_progress(
                 &parts,
                 whole.as_ref().map(|(s, n)| (s.as_str(), *n)),
@@ -1446,12 +1540,13 @@ mod full {
                 "Use the pack archive of this machine's variant and platform.",
             ));
         }
-        if !bunko_engines::torch::abi::same_release(&manifest.bunko_version, version) {
+        if !bunko_engines::torch::abi::release_opens_pack(&manifest.bunko_version, version) {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(PackFailure::owner(
                 format!(
-                    "the archive holds the backend pack of mokuro-bunko {}, not {version}: each release runs only its own pack",
-                    manifest.bunko_version
+                    "the archive holds the backend pack of mokuro-bunko {}; release {version} opens the packs of {} to {version}",
+                    manifest.bunko_version,
+                    bunko_engines::torch::abi::OLDEST_PACK_RELEASE
                 ),
                 format!("Use the pack archive of release {version}."),
             ));
@@ -1475,10 +1570,11 @@ mod full {
         let mut fetch = Vec::new();
         for ext in &manifest.external {
             let (e2, st, inst) = (ext.clone(), staging.clone(), installed.clone());
-            let reused = tokio::task::spawn_blocking(move || pack::reuse_external(&inst, &e2, &st))
-                .await
-                .map_err(PackFailure::retry)?
-                .unwrap_or(false);
+            let reused =
+                bunko_core::mem::spawn_blocking(move || pack::reuse_external(&inst, &e2, &st))
+                    .await
+                    .map_err(PackFailure::retry)?
+                    .unwrap_or(false);
             if reused {
                 println!(
                     "  {} {}: taken from the installed pack",
@@ -1528,7 +1624,7 @@ mod full {
             .await
             .map_err(PackFailure::retry)?;
             let (e2, st) = (ext.clone(), staging.clone());
-            tokio::task::spawn_blocking(move || pack::unpack_external(&dest, &e2, &st))
+            bunko_core::mem::spawn_blocking(move || pack::unpack_external(&dest, &e2, &st))
                 .await
                 .map_err(PackFailure::retry)?
                 .map_err(PackFailure::retry)?;
@@ -1538,7 +1634,7 @@ mod full {
 }
 
 #[cfg(all(test, feature = "ocr"))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::Path;
 
@@ -1571,7 +1667,7 @@ mod tests {
     }
 
     #[test]
-    fn another_releases_pack_does_not_count_as_installed() {
+    fn only_a_pack_this_release_opens_counts_as_installed() {
         let dir = tempfile::tempdir().unwrap();
         let pack = dir.path().join("torch-cpu-2.13.0");
         std::fs::create_dir_all(&pack).unwrap();
@@ -1587,9 +1683,17 @@ mod tests {
         write("0.0.1");
         assert!(
             find_installed(&roots, "cpu").is_none(),
-            "another release's pack"
+            "the pack of a release older than OLDEST_PACK_RELEASE"
+        );
+        write("999.0.0");
+        assert!(
+            find_installed(&roots, "cpu").is_none(),
+            "a newer release's pack"
         );
         write(bunko_core::VERSION);
+        assert!(find_installed(&roots, "cpu").is_some());
+        // An update from a release that builds the same pack keeps it.
+        write(bunko_engines::torch::abi::OLDEST_PACK_RELEASE);
         assert!(find_installed(&roots, "cpu").is_some());
         write("");
         assert!(
@@ -1649,6 +1753,52 @@ mod tests {
     }
 
     #[test]
+    fn an_update_keeps_a_pack_its_release_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("torch-cu130-2.13.0");
+        std::fs::create_dir_all(pack.join("lib")).unwrap();
+        std::fs::write(pack.join("lib/libtorch.so"), b"1234").unwrap();
+        let write = |version: &str, target: &str, size: u64| {
+            let m = serde_json::json!({
+                "format": 1, "name": "torch-cu130-2.13.0", "variant": "cu130", "torch": "2.13.0",
+                "target": target, "os": "linux", "arch": "x86_64", "abi": 1, "library": "",
+                "bunko_version": version,
+                "files": [{"path": "lib/libtorch.so", "size": size, "sha256": "00"}]
+            });
+            std::fs::write(pack.join("pack.json"), m.to_string()).unwrap();
+        };
+        let oldest = bunko_engines::torch::abi::OLDEST_PACK_RELEASE;
+        let t = bunko_update::TARGET;
+        // A real target that is not this build's (macOS CI builds aarch64-apple-darwin).
+        let other = if t == "aarch64-apple-darwin" {
+            "x86_64-unknown-linux-gnu"
+        } else {
+            "aarch64-apple-darwin"
+        };
+        write(oldest, t, 4);
+        let kept = pack_this_release_keeps(&pack, bunko_core::VERSION).unwrap();
+        assert_eq!(kept.bunko_version, oldest);
+        // Not kept: an older or newer release's, another target's, an incomplete one, or a
+        // development pack (an update brings the release's own).
+        for (version, target, size) in [
+            ("0.0.1", t, 4),
+            ("999.0.0", t, 4),
+            (oldest, other, 4),
+            (oldest, t, 5),
+            ("", t, 4),
+        ] {
+            write(version, target, size);
+            assert!(
+                pack_this_release_keeps(&pack, bunko_core::VERSION).is_none(),
+                "{version} {target} {size}"
+            );
+        }
+        // An unreadable pack.json neither.
+        std::fs::write(pack.join("pack.json"), "{").unwrap();
+        assert!(pack_this_release_keeps(&pack, bunko_core::VERSION).is_none());
+    }
+
+    #[test]
     fn if_needed_keeps_a_fitting_pack() {
         let dir = tempfile::tempdir().unwrap();
         let roots = vec![dir.path().to_path_buf()];
@@ -1666,7 +1816,7 @@ mod tests {
         // Nothing installed: install.
         assert!(already_fits(&roots, "cpu").is_none());
         assert!(already_fits(&roots, "rocm7.1").is_none());
-        // Another release's pack does not count.
+        // The pack of a release this one does not open does not count.
         add("rocm7.1", "0.0.1");
         assert!(already_fits(&roots, "rocm7.1").is_none());
         assert!(already_fits(&roots, "cpu").is_none());
@@ -1689,6 +1839,97 @@ mod tests {
         add("cpu", bunko_core::VERSION);
         assert!(already_fits(&roots, "cpu").is_some());
         assert!(already_fits(&roots, "rocm7.1").is_none());
+    }
+
+    /// A pack of this release for `variant` (no files: complete) in `root`.
+    pub(crate) fn fake_pack(root: &Path, variant: &str) {
+        let name = if variant == VULKAN {
+            "vulkan-test".to_string()
+        } else {
+            format!("torch-{variant}-test")
+        };
+        let pack = root.join(&name);
+        std::fs::create_dir_all(&pack).unwrap();
+        let m = serde_json::json!({
+            "format": 1, "name": name, "variant": variant, "torch": "2.13.0",
+            "target": bunko_update::TARGET, "os": "linux", "arch": "x86_64", "abi": 1,
+            "library": "", "bunko_version": bunko_core::VERSION, "files": []
+        });
+        std::fs::write(pack.join("pack.json"), m.to_string()).unwrap();
+    }
+
+    /// An NVIDIA machine whose driver takes the cu130 pack.
+    pub(crate) fn nvidia() -> crate::hwdetect::Hardware {
+        crate::hwdetect::Hardware {
+            nvidia_driver: Some("595.58.03".into()),
+            nvidia_gpus: vec!["NVIDIA GeForce RTX 4090".into()],
+            ..Default::default()
+        }
+    }
+
+    /// The Vulkan pack only adds benchmark candidates beside the libtorch pack: a
+    /// machine whose libtorch pack is in place lacks no backend without it, so nothing
+    /// that waits for a backend may wait for it.
+    #[test]
+    fn a_missing_vulkan_pack_is_no_missing_backend() {
+        let hw = nvidia();
+        if crate::hwdetect::vulkan_wanted("auto", &hw, bunko_update::TARGET).is_none() {
+            return; // No Vulkan pack on this platform.
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.yaml");
+        std::fs::write(
+            &config,
+            format!("storage:\n  base_path: {}\n", dir.path().display()),
+        )
+        .unwrap();
+        let target = || crate::ocr_target::OcrTarget {
+            role: crate::ocr_target::Role::Library,
+            storage: dir.path().to_path_buf(),
+            processor_config: None,
+            library: Some(crate::cfgfile::load_effective_quiet(&config).unwrap()),
+            reason: String::new(),
+        };
+        let backends = target().backends_dir();
+        // No pack: the libtorch one is what is missing.
+        match need(&target(), &hw) {
+            Need::Install { variant, .. } => assert_eq!(variant, "cu130"),
+            other => panic!("{other:?}"),
+        }
+        // The cu130 pack in place, the Vulkan pack missing: no backend is missing.
+        fake_pack(&backends, "cu130");
+        let n = need(&target(), &hw);
+        assert!(
+            !matches!(n, Need::Install { .. }),
+            "the optional Vulkan pack counts as a missing backend: {n:?}"
+        );
+        assert!(
+            matches!(&n, Need::Extra { variant, have, route: false, .. } if variant == VULKAN && have.contains("torch-cu130-test")),
+            "{n:?}"
+        );
+        // Pinned to Vulkan, the libtorch choice is the CPU floor: the Vulkan pack is
+        // the machine's GPU route, and its first fetch is waited for.
+        std::fs::write(
+            &config,
+            format!(
+                "storage:\n  base_path: {}\nocr:\n  backend: vulkan\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        let n = need(&target(), &hw);
+        assert!(
+            matches!(&n, Need::Extra { variant, route: true, .. } if variant == VULKAN),
+            "{n:?}"
+        );
+        std::fs::write(
+            &config,
+            format!("storage:\n  base_path: {}\n", dir.path().display()),
+        )
+        .unwrap();
+        // Both in place: nothing at all.
+        fake_pack(&backends, VULKAN);
+        assert!(matches!(need(&target(), &hw), Need::Satisfied(_)));
     }
 
     #[test]

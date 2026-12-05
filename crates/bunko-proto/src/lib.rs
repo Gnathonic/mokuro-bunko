@@ -143,6 +143,18 @@ pub struct Catalog {
     pub detectors: Vec<String>,
     #[serde(default)]
     pub devices: Vec<Device>,
+    /// Engine -> the output revision this processor's build of it writes
+    /// (`ocr_engine.revision`; 0.8 addition). An engine not listed, as from every older
+    /// processor, counts as revision 1 ([`Catalog::engine_revision`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub engine_revisions: BTreeMap<String, u32>,
+}
+
+impl Catalog {
+    /// The revision this processor announces for `engine` (1 when it announces none).
+    pub fn engine_revision(&self, engine: &str) -> u32 {
+        self.engine_revisions.get(engine).copied().unwrap_or(1)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -449,9 +461,24 @@ pub struct VolumeOp {
     /// Library's `st_size` at claim time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
-    /// Library's strong ETag at claim time (for `If-Range`).
+    /// Library's strong ETag at claim time: for `If-Range`, and to match a copy kept
+    /// for this archive ([`VolumeOp::keep_archive`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
+    /// More jobs of this archive follow on this processor (the library takes work by
+    /// volume): keep the copy after this claim ends, for a later claim of the same
+    /// archive, size and `etag`. Older processors ignore it and download each claim.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_archive: bool,
+    /// The archives (`archive` paths) whose copies this processor should go on keeping
+    /// (the volumes the library runs on it by volume; empty by generation). A copy kept
+    /// of any other archive is dropped on receipt. This library sends it on every remote
+    /// volume op; None (an older library) says nothing. The library may wait hours for
+    /// a volume's next job (a storage hold, a benchmark), and only it knows when the
+    /// copy is no longer wanted: a processor drops a kept copy on its own only once it
+    /// has waited 6 hours with no job of it. Older processors ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_archives: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -711,6 +738,8 @@ mod tests {
             volume_uuid: Some("u".into()),
             size: Some(3),
             etag: None,
+            keep_archive: false,
+            kept_archives: None,
         });
         let text = serde_json::to_string(&op).unwrap();
         assert!(text.starts_with(r#"{"op":"volume","sid":"s1""#), "{text}");
@@ -718,6 +747,23 @@ mod tests {
         assert_eq!(back, op);
         let hb: Op = serde_json::from_str(r#"{"op":"heartbeat"}"#).unwrap();
         assert_eq!(hb, Op::Heartbeat);
+    }
+
+    /// An older library sends no `keep_archive`, and a `false` one is not written, so
+    /// an older processor reads exactly what it read before.
+    #[test]
+    fn volume_op_keep_archive_defaults_false_and_is_omitted() {
+        let text = r#"{"op":"volume","sid":"s","claim":"v1","archive":"/a.cbz","sidecar_name":"a.mokuro","title":"A","volume_title":"a"}"#;
+        let Op::Volume(mut op) = serde_json::from_str::<Op>(text).unwrap() else {
+            panic!("not a volume op");
+        };
+        assert!(!op.keep_archive);
+        assert!(!serde_json::to_string(&op).unwrap().contains("keep_archive"));
+        op.keep_archive = true;
+        op.etag = Some("\"1.0-3\"".into());
+        let sent = serde_json::to_string(&op).unwrap();
+        assert!(sent.contains(r#""keep_archive":true"#), "{sent}");
+        assert_eq!(serde_json::from_str::<VolumeOp>(&sent).unwrap(), op);
     }
 
     #[test]
@@ -868,5 +914,27 @@ mod tests {
             "{text}"
         );
         assert_eq!(serde_json::from_str::<RegisterReply>(&text).unwrap(), reply);
+    }
+    /// A processor older than engine revisions announces none: each engine it lists
+    /// counts as revision 1. A newer one's map round-trips; an empty map is not sent.
+    #[test]
+    fn catalog_engine_revisions() {
+        let old: Catalog =
+            serde_json::from_str(r#"{"engines":["hayai-nova"],"detectors":[]}"#).unwrap();
+        assert!(old.engine_revisions.is_empty());
+        assert_eq!(old.engine_revision("hayai-nova"), 1);
+        let new: Catalog = serde_json::from_str(
+            r#"{"engines":["hayai-nova","ppocr-manga"],"engine_revisions":{"hayai-nova":0,"ppocr-manga":2}}"#,
+        )
+        .unwrap();
+        assert_eq!(new.engine_revision("hayai-nova"), 0);
+        assert_eq!(new.engine_revision("ppocr-manga"), 2);
+        let text = serde_json::to_string(&new).unwrap();
+        assert!(text.contains(r#""engine_revisions":{"hayai-nova":0,"ppocr-manga":2}"#));
+        assert!(
+            !serde_json::to_string(&old)
+                .unwrap()
+                .contains("engine_revisions")
+        );
     }
 }

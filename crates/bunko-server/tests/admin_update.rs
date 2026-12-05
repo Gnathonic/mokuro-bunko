@@ -21,6 +21,8 @@ struct Fake {
     apply_result: Mutex<Result<String, String>>,
     checks: AtomicUsize,
     applies: AtomicUsize,
+    /// Told when an apply has worked.
+    installed: tokio::sync::Notify,
 }
 
 impl Fake {
@@ -32,6 +34,7 @@ impl Fake {
             apply_result: Mutex::new(Ok(latest.to_string())),
             checks: AtomicUsize::new(0),
             applies: AtomicUsize::new(0),
+            installed: tokio::sync::Notify::new(),
         })
     }
 }
@@ -58,7 +61,12 @@ impl UpdateSource for Fake {
     fn apply(&self) -> BoxFuture<'_, Result<String, String>> {
         self.applies.fetch_add(1, Ordering::SeqCst);
         let r = self.apply_result.lock().clone();
-        Box::pin(async move { r })
+        Box::pin(async move {
+            if r.is_ok() {
+                self.installed.notify_one();
+            }
+            r
+        })
     }
 }
 
@@ -169,6 +177,43 @@ async fn apply_installs_audits_and_restarts() {
         (r.status.as_u16(), r.json()),
         (409, json!({"error": "An update is already being applied"}))
     );
+}
+
+/// The client goes away right after the install worked (the tab closed, a proxy's
+/// timeout: the handler's future is dropped): the new release is on disk, so the update
+/// is still audited and the server still restarts into it.
+#[tokio::test]
+async fn an_apply_whose_request_is_dropped_after_the_install_still_audits_and_restarts() {
+    let fake = Fake::new(self_managed(), "9.9.9", true);
+    let h = harness(fake.clone(), true);
+    let admin = h.admin();
+    let mut call = Box::pin(h.call("POST", "/_admin/api/update/apply", Some(&admin), None));
+    tokio::select! {
+        biased;
+        r = &mut call => panic!("answered before it could be dropped: {}", r.status),
+        _ = fake.installed.notified() => {}
+    }
+    drop(call);
+    for _ in 0..100 {
+        if h.restarts.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        h.restarts.load(Ordering::SeqCst),
+        1,
+        "the restart was asked for"
+    );
+    let audit = h.audit();
+    assert_eq!(audit.len(), 1, "{audit:?}");
+    assert_eq!(audit[0].action, "admin_update_server");
+    // Held for that restart: a second apply is refused.
+    let r = h
+        .call("POST", "/_admin/api/update/apply", Some(&admin), None)
+        .await;
+    assert_eq!(r.status, 409);
+    assert_eq!(fake.applies.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

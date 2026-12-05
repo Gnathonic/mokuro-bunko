@@ -8,6 +8,12 @@ use serde_json::{Map, Value, json};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
+mod analytics;
+pub use analytics::{
+    ANALYTICS_FIELDS, AnalyticsConfig, AnalyticsRetention, CrawlConfig, DEFAULT_GEO_URL, GeoConfig,
+    LibraryScanConfig,
+};
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("{0}")]
@@ -34,6 +40,57 @@ fn invalid(msg: impl Into<String>) -> ConfigError {
 }
 
 pub const REGISTRATION_MODES: &[&str] = &["disabled", "self", "invite", "approval"];
+/// Is `authority` (`host[:port]` of a URL) a loopback host: `localhost`, an address in
+/// 127.0.0.0/8, or `::1`? A WebDAV server there is reached without leaving this
+/// machine, so plain `http://` exposes no password on a network and needs no
+/// `allow_http`. Anything with userinfo, or any other host, is not.
+pub fn is_loopback_authority(authority: &str) -> bool {
+    if authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((h, tail))
+                if tail.is_empty()
+                    || tail
+                        .strip_prefix(':')
+                        .is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit())) =>
+            {
+                h
+            }
+            _ => return false,
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) => h,
+            Some(_) => return false,
+            None => authority,
+        }
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+        return v4.is_loopback();
+    }
+    host.parse::<std::net::Ipv6Addr>()
+        .is_ok_and(|v6| v6 == std::net::Ipv6Addr::LOCALHOST)
+}
+
+/// Is `url` a plain `http://` URL whose host is loopback ([`is_loopback_authority`])?
+pub fn is_loopback_http_url(url: &str) -> bool {
+    let url = url.trim();
+    let Some(scheme_end) = url.find("://") else {
+        return false;
+    };
+    if !url[..scheme_end].eq_ignore_ascii_case("http") {
+        return false;
+    }
+    let rest = &url[scheme_end + 3..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    is_loopback_authority(&rest[..end])
+}
+
 pub const DEFAULT_ROLES: &[&str] = &["registered", "uploader", "inviter", "editor"];
 pub const QUEUE_DISPLAY_LEVELS: &[&str] = &["minimal", "normal", "detailed"];
 /// `ocr.backend`: which devices local OCR may use and so which backend pack
@@ -58,6 +115,9 @@ pub struct ServerConfig {
     pub threads: u32,
     /// New in 0.7: byte budget for in-memory caches, in MiB.
     pub cache_mb: u32,
+    /// New in 0.8: serve readers (the catalog and the reader WebDAV). Off, only admin,
+    /// setup, login, `/_processor/*` and processors' archive GETs are served.
+    pub serve_readers: bool,
 }
 
 impl Default for ServerConfig {
@@ -68,6 +128,7 @@ impl Default for ServerConfig {
             trusted_proxies: vec![],
             threads: 0,
             cache_mb: 32,
+            serve_readers: true,
         }
     }
 }
@@ -75,12 +136,15 @@ impl Default for ServerConfig {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StorageConfig {
     pub base_path: PathBuf,
+    /// New in 0.8: where the library lives (`storage.library`).
+    pub library: LibraryConfig,
 }
 
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
             base_path: storage::default_storage_path(),
+            library: LibraryConfig::default(),
         }
     }
 }
@@ -88,6 +152,7 @@ impl Default for StorageConfig {
 impl StorageConfig {
     pub fn layout(&self) -> StorageLayout {
         StorageLayout::new(self.base_path.clone())
+            .with_cloud_library(self.library.backend.is_cloud())
     }
     pub fn library_path(&self) -> PathBuf {
         self.layout().library()
@@ -245,8 +310,12 @@ impl Default for DatabaseConfig {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpgradeConfig {
-    /// Replace older primary OCR with the current primary recipe (0.6 design, §3): the
-    /// new file replaces the old primary file; edited files are skipped.
+    /// Replace older primary OCR with the current primary recipe (generation-upgrade.md
+    /// §3): the new file replaces the volume's main `.mokuro` outright, with no copy
+    /// kept (on a remote store the replaced file goes to the provider's trash). A file
+    /// a reader marked EDITED (an `edited` block) is never replaced: its new OCR goes
+    /// beside it as `<Vol>.<primary generation name>.mokuro`
+    /// (docs/design/sidecar-provenance.md).
     pub enabled: bool,
     /// Recipe families to replace: engine ids or `mokuro-legacy`.
     pub replace: Vec<String>,
@@ -261,6 +330,50 @@ impl Default for UpgradeConfig {
     }
 }
 
+/// `ocr.queue_order`: how the OCR queue takes work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueOrder {
+    /// Each generation runs across the library in the order of `ocr.generations`, with
+    /// one archive download per job.
+    Generation,
+    /// One machine runs every job of a volume back to back from one download of its
+    /// archive; volumes come in the order their first job would by generation.
+    Volume,
+}
+
+impl QueueOrder {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            QueueOrder::Generation => "generation",
+            QueueOrder::Volume => "volume",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<QueueOrder> {
+        match s.trim() {
+            "generation" => Some(QueueOrder::Generation),
+            "volume" => Some(QueueOrder::Volume),
+            _ => None,
+        }
+    }
+}
+
+/// `ocr.queue_order` as written: unset, empty or `auto` is None (the library backend
+/// decides, [`Config::queue_order`]).
+pub fn parse_queue_order(value: Option<&str>) -> Result<Option<QueueOrder>, ConfigError> {
+    let Some(v) = value
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && *v != "auto")
+    else {
+        return Ok(None);
+    };
+    QueueOrder::parse(v).map(Some).ok_or_else(|| {
+        invalid(format!(
+            "Invalid ocr.queue_order: {v} (expected generation, volume or auto)"
+        ))
+    })
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct OcrConfig {
     pub backend: String,
@@ -273,6 +386,9 @@ pub struct OcrConfig {
     pub upgrade: UpgradeConfig,
     /// The Vulkan pack's runtimes in order of preference (docs/rust-port/VULKAN.md).
     pub vulkan_backends: Vec<String>,
+    /// `ocr.queue_order` as configured; None: by volume on a MEGA library, else by
+    /// generation ([`Config::queue_order`]).
+    pub queue_order: Option<QueueOrder>,
 }
 
 impl Default for OcrConfig {
@@ -287,6 +403,7 @@ impl Default for OcrConfig {
             generations: generations::default_generations(),
             upgrade: UpgradeConfig::default(),
             vulkan_backends: VULKAN_RUNTIMES.iter().map(|s| s.to_string()).collect(),
+            queue_order: None,
         }
     }
 }
@@ -346,6 +463,584 @@ impl Default for UpdateConfig {
     }
 }
 
+/// `storage.library.backend`: where the library lives (0.8 remote storage, §1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LibraryBackend {
+    /// `<base>/library` on this machine.
+    #[default]
+    Local,
+    GDrive,
+    OneDrive,
+    Mega,
+    WebDav,
+    /// A folder chosen by path (`storage.library.path`), kept like a cloud folder: the
+    /// folder Mokuro Reader's Local Folder uses.
+    Folder,
+}
+
+impl LibraryBackend {
+    pub const ALL: [LibraryBackend; 6] = [
+        LibraryBackend::Local,
+        LibraryBackend::GDrive,
+        LibraryBackend::OneDrive,
+        LibraryBackend::Mega,
+        LibraryBackend::WebDav,
+        LibraryBackend::Folder,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LibraryBackend::Local => "local",
+            LibraryBackend::GDrive => "gdrive",
+            LibraryBackend::OneDrive => "onedrive",
+            LibraryBackend::Mega => "mega",
+            LibraryBackend::WebDav => "webdav",
+            LibraryBackend::Folder => "folder",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<LibraryBackend> {
+        let s = s.trim();
+        Self::ALL.into_iter().find(|b| b.as_str() == s)
+    }
+
+    /// Every backend but `local` keeps the library in a cloud folder (`folder` counts:
+    /// Bunko keeps it exactly as it keeps a cloud folder).
+    pub fn is_cloud(self) -> bool {
+        self != LibraryBackend::Local
+    }
+}
+
+/// `storage.library.google_project`: which Mokuro Reader's Google project Bunko signs
+/// in with, so it sees that reader's Drive files (D25).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GoogleProject {
+    /// reader.mokuro.app.
+    #[default]
+    Release,
+    /// The beta reader.
+    Beta,
+    /// `storage.library.oauth.google` overrides; set automatically when they are present.
+    Custom,
+}
+
+impl GoogleProject {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GoogleProject::Release => "release",
+            GoogleProject::Beta => "beta",
+            GoogleProject::Custom => "custom",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<GoogleProject> {
+        match s.trim() {
+            "release" => Some(GoogleProject::Release),
+            "beta" => Some(GoogleProject::Beta),
+            "custom" => Some(GoogleProject::Custom),
+            _ => None,
+        }
+    }
+}
+
+/// `storage.library.webdav`. The password is never kept here: it lives in the
+/// credentials file or comes from `MOKURO_WEBDAV_PASSWORD_FILE`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WebDavLibraryConfig {
+    pub url: Option<String>,
+    pub username: Option<String>,
+    /// Allow an `http://` URL (refused otherwise).
+    pub allow_http: bool,
+}
+
+/// `storage.library.poll`: change-feed intervals; `None` = the provider's default.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PollConfig {
+    pub active_s: Option<u32>,
+    pub idle_s: Option<u32>,
+}
+
+/// `storage.library.oauth.google`: clients replacing both embedded Google clients
+/// (local development, forks). Each sign-in flow needs its own id and secret.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GoogleOAuthOverrides {
+    /// The Desktop client (loopback flow).
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    /// The "TVs and Limited Input" client (device flow).
+    pub device_client_id: Option<String>,
+    pub device_client_secret: Option<String>,
+}
+
+impl GoogleOAuthOverrides {
+    pub fn any(&self) -> bool {
+        self.client_id.is_some()
+            || self.client_secret.is_some()
+            || self.device_client_id.is_some()
+            || self.device_client_secret.is_some()
+    }
+    pub fn loopback(&self) -> bool {
+        self.client_id.is_some() && self.client_secret.is_some()
+    }
+    pub fn device(&self) -> bool {
+        self.device_client_id.is_some() && self.device_client_secret.is_some()
+    }
+}
+
+/// `storage.library.oauth.microsoft`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MicrosoftOAuthOverrides {
+    pub client_id: Option<String>,
+}
+
+/// `storage.library.oauth`: overrides of the clients embedded in every build.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OAuthOverrides {
+    pub google: GoogleOAuthOverrides,
+    pub microsoft: MicrosoftOAuthOverrides,
+}
+
+/// `storage.library` (0.8 remote storage, spec §11).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LibraryConfig {
+    pub backend: LibraryBackend,
+    /// The library folder in the cloud account.
+    pub folder: String,
+    pub webdav: WebDavLibraryConfig,
+    /// `backend: folder`: the library folder, as written (`~` is expanded where it is
+    /// used). Kept, and ignored, while another backend is set.
+    pub path: Option<PathBuf>,
+    /// The folders a browser on another computer (the setup wizard, the admin panel)
+    /// may connect a folder library in: at or under one of these only. Empty (the
+    /// default): none. Set in `config.yaml` or `MOKURO_LIBRARY_FOLDER_ROOTS` only;
+    /// no HTTP call changes it. The CLI, the desktop app and a browser on the server
+    /// itself are not held to it.
+    pub folder_roots: Vec<PathBuf>,
+    pub cache_mb: u32,
+    pub spool_gb: u32,
+    pub outbox_hold_mb: u32,
+    pub outbox_max_gb: u32,
+    pub quiet_s: u32,
+    pub poll: PollConfig,
+    pub drive_background_units_per_min: u32,
+    pub status_files: bool,
+    /// Merge same-named folders on Google Drive and MEGA, as Mokuro Reader does.
+    pub dedup: bool,
+    /// Bridge mode: the Bunko user whose progress files are the cloud root's.
+    pub progress_user: Option<String>,
+    pub google_project: GoogleProject,
+    pub oauth: OAuthOverrides,
+}
+
+impl Default for LibraryConfig {
+    fn default() -> Self {
+        Self {
+            backend: LibraryBackend::Local,
+            folder: "mokuro-reader".into(),
+            webdav: WebDavLibraryConfig::default(),
+            path: None,
+            folder_roots: Vec::new(),
+            cache_mb: 1024,
+            spool_gb: 4,
+            outbox_hold_mb: 2048,
+            outbox_max_gb: 8,
+            quiet_s: 120,
+            poll: PollConfig::default(),
+            drive_background_units_per_min: 20000,
+            status_files: true,
+            dedup: true,
+            progress_user: None,
+            google_project: GoogleProject::Release,
+            oauth: OAuthOverrides::default(),
+        }
+    }
+}
+
+/// The `storage.library` variables, beside the dotted keys they set.
+const LIBRARY_ENV: &[(&str, &str)] = &[
+    ("MOKURO_LIBRARY_BACKEND", "storage.library.backend"),
+    ("MOKURO_LIBRARY_FOLDER", "storage.library.folder"),
+    ("MOKURO_LIBRARY_PATH", "storage.library.path"),
+    (
+        "MOKURO_LIBRARY_FOLDER_ROOTS",
+        "storage.library.folder_roots",
+    ),
+    ("MOKURO_WEBDAV_URL", "storage.library.webdav.url"),
+    ("MOKURO_WEBDAV_USERNAME", "storage.library.webdav.username"),
+    (
+        "MOKURO_WEBDAV_ALLOW_HTTP",
+        "storage.library.webdav.allow_http",
+    ),
+    ("MOKURO_GOOGLE_PROJECT", "storage.library.google_project"),
+];
+
+const WEBDAV_PASSWORD_REFUSED: &str = "storage.library.webdav.password: passwords are never kept in config.yaml; \
+     use MOKURO_WEBDAV_PASSWORD_FILE or `mokuro-bunko library connect webdav`";
+
+impl LibraryConfig {
+    /// Which Google sign-in flows have a client: `(loopback, device)`. Both, with the
+    /// embedded clients; with overrides (`custom`), those whose id and secret are set.
+    pub fn google_flows(&self) -> (bool, bool) {
+        match self.google_project {
+            GoogleProject::Custom => (self.oauth.google.loopback(), self.oauth.google.device()),
+            _ => (true, true),
+        }
+    }
+
+    fn from_map(m: Map<String, Value>) -> Result<(LibraryConfig, Map<String, Value>), ConfigError> {
+        const SEC: &str = "storage.library";
+        let mut l = LibraryConfig::default();
+        let d = LibraryConfig::default();
+        if let Some(raw) = m.get("backend").filter(|v| !v.is_null()) {
+            l.backend = parse_backend(&value_text(raw))?;
+        }
+        l.folder = get_str(&m, "folder", &d.folder);
+        let webdav = section(&m, "webdav")?;
+        if webdav.contains_key("password") {
+            return Err(invalid(WEBDAV_PASSWORD_REFUSED));
+        }
+        l.webdav.url = get_opt_str(&webdav, "url");
+        l.webdav.username = get_opt_str(&webdav, "username");
+        l.webdav.allow_http = get_bool(&webdav, "storage.library.webdav", "allow_http", false)?;
+        l.path = get_opt_str(&m, "path").map(PathBuf::from);
+        l.folder_roots = match m.get("folder_roots") {
+            // One path as a string is one root (a path may hold a comma).
+            Some(Value::String(s)) => split_roots(s),
+            _ => get_list(&m, SEC, "folder_roots", &[])?
+                .into_iter()
+                .filter(|r| !r.trim().is_empty())
+                .map(PathBuf::from)
+                .collect(),
+        };
+        l.cache_mb = get_positive(&m, SEC, "cache_mb", d.cache_mb)?;
+        l.spool_gb = get_positive(&m, SEC, "spool_gb", d.spool_gb)?;
+        l.outbox_hold_mb = get_positive(&m, SEC, "outbox_hold_mb", d.outbox_hold_mb)?;
+        l.outbox_max_gb = get_positive(&m, SEC, "outbox_max_gb", d.outbox_max_gb)?;
+        l.quiet_s = get_positive(&m, SEC, "quiet_s", d.quiet_s)?;
+        let poll = section(&m, "poll")?;
+        l.poll.active_s = get_opt_positive(&poll, "storage.library.poll", "active_s")?;
+        l.poll.idle_s = get_opt_positive(&poll, "storage.library.poll", "idle_s")?;
+        l.drive_background_units_per_min = get_positive(
+            &m,
+            SEC,
+            "drive_background_units_per_min",
+            d.drive_background_units_per_min,
+        )?;
+        l.status_files = get_bool(&m, SEC, "status_files", true)?;
+        l.dedup = get_bool(&m, SEC, "dedup", true)?;
+        l.progress_user = get_opt_str(&m, "progress_user");
+        if let Some(raw) = m.get("google_project").filter(|v| !v.is_null()) {
+            l.google_project = parse_google_project(&value_text(raw))?;
+        }
+        let oauth = section(&m, "oauth")?;
+        let google = section(&oauth, "google")?;
+        l.oauth.google = GoogleOAuthOverrides {
+            client_id: get_opt_str(&google, "client_id"),
+            client_secret: get_opt_str(&google, "client_secret"),
+            device_client_id: get_opt_str(&google, "device_client_id"),
+            device_client_secret: get_opt_str(&google, "device_client_secret"),
+        };
+        let microsoft = section(&oauth, "microsoft")?;
+        l.oauth.microsoft.client_id = get_opt_str(&microsoft, "client_id");
+        l.validate()?;
+
+        // Whatever is left, at every level, is preserved.
+        let mut extra = leftovers(
+            m,
+            &[
+                "backend",
+                "folder",
+                "webdav",
+                "path",
+                "folder_roots",
+                "cache_mb",
+                "spool_gb",
+                "outbox_hold_mb",
+                "outbox_max_gb",
+                "quiet_s",
+                "poll",
+                "drive_background_units_per_min",
+                "status_files",
+                "dedup",
+                "progress_user",
+                "google_project",
+                "oauth",
+            ],
+        );
+        let nest = |into: &mut Map<String, Value>, name: &str, rest: Map<String, Value>| {
+            if !rest.is_empty() {
+                into.insert(name.to_string(), Value::Object(rest));
+            }
+        };
+        nest(
+            &mut extra,
+            "webdav",
+            leftovers(webdav, &["url", "username", "allow_http"]),
+        );
+        nest(&mut extra, "poll", leftovers(poll, &["active_s", "idle_s"]));
+        let mut oauth_extra = leftovers(oauth, &["google", "microsoft"]);
+        nest(
+            &mut oauth_extra,
+            "google",
+            leftovers(
+                google,
+                &[
+                    "client_id",
+                    "client_secret",
+                    "device_client_id",
+                    "device_client_secret",
+                ],
+            ),
+        );
+        nest(
+            &mut oauth_extra,
+            "microsoft",
+            leftovers(microsoft, &["client_id"]),
+        );
+        nest(&mut extra, "oauth", oauth_extra);
+        Ok((l, extra))
+    }
+
+    /// The checks across keys, run after the file and after the environment; also sets
+    /// `google_project: custom` when Google overrides are present.
+    fn validate(&mut self) -> Result<(), ConfigError> {
+        if self.folder.trim().trim_matches('/').is_empty() {
+            return Err(invalid("storage.library.folder: name the library folder"));
+        }
+        if let Some(url) = &self.webdav.url {
+            let lower = url.trim().to_ascii_lowercase();
+            if lower.starts_with("http://") {
+                if !self.webdav.allow_http && !is_loopback_http_url(url) {
+                    return Err(invalid(format!(
+                        "storage.library.webdav.url: {url} is plain http://; use https://, or set \
+                         storage.library.webdav.allow_http: true (MOKURO_WEBDAV_ALLOW_HTTP) to send the \
+                         password unencrypted (a server on this machine, localhost or 127.0.0.1, \
+                         needs neither)"
+                    )));
+                }
+            } else if !lower.starts_with("https://") {
+                return Err(invalid(format!(
+                    "storage.library.webdav.url: {url} is not an http:// or https:// URL"
+                )));
+            }
+        }
+        if let Some(path) = &self.path {
+            let full = storage::expand_user(path);
+            if !full.is_absolute() {
+                return Err(invalid(format!(
+                    "storage.library.path: {} is not a full path",
+                    path.display()
+                )));
+            }
+        }
+        for root in &self.folder_roots {
+            if !storage::expand_user(root).is_absolute() {
+                return Err(invalid(format!(
+                    "storage.library.folder_roots: {} is not a full path",
+                    root.display()
+                )));
+            }
+        }
+        if self.backend == LibraryBackend::Folder && self.path.is_none() {
+            return Err(invalid(
+                "storage.library.backend: folder needs storage.library.path (MOKURO_LIBRARY_PATH)",
+            ));
+        }
+        if self.backend == LibraryBackend::WebDav && self.webdav.url.is_none() {
+            return Err(invalid(
+                "storage.library.backend: webdav needs storage.library.webdav.url (MOKURO_WEBDAV_URL)",
+            ));
+        }
+        if u64::from(self.outbox_hold_mb) > u64::from(self.outbox_max_gb) * 1024 {
+            return Err(invalid(format!(
+                "storage.library.outbox_hold_mb ({} MB) must not exceed storage.library.outbox_max_gb ({} GB)",
+                self.outbox_hold_mb, self.outbox_max_gb
+            )));
+        }
+        let g = &self.oauth.google;
+        for (id, id_key, secret, secret_key) in [
+            (&g.client_id, "client_id", &g.client_secret, "client_secret"),
+            (
+                &g.device_client_id,
+                "device_client_id",
+                &g.device_client_secret,
+                "device_client_secret",
+            ),
+        ] {
+            match (id.is_some(), secret.is_some()) {
+                (true, false) => {
+                    return Err(invalid(format!(
+                        "storage.library.oauth.google.{id_key} is set without its {secret_key}"
+                    )));
+                }
+                (false, true) => {
+                    return Err(invalid(format!(
+                        "storage.library.oauth.google.{secret_key} is set without its {id_key}"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        if g.any() {
+            self.google_project = GoogleProject::Custom;
+        } else if self.google_project == GoogleProject::Custom {
+            return Err(invalid(
+                "storage.library.google_project: custom needs storage.library.oauth.google overrides \
+                 (client_id + client_secret, device_client_id + device_client_secret, or both); \
+                 use release or beta for the embedded clients",
+            ));
+        }
+        Ok(())
+    }
+
+    fn to_value(&self) -> Value {
+        json!({
+            "backend": self.backend.as_str(),
+            "folder": self.folder,
+            "webdav": {
+                "url": self.webdav.url,
+                "username": self.webdav.username,
+                "allow_http": self.webdav.allow_http,
+            },
+            "path": self.path.as_ref().map(|p| p.to_string_lossy()),
+            "folder_roots": self
+                .folder_roots
+                .iter()
+                .map(|p| p.to_string_lossy())
+                .collect::<Vec<_>>(),
+            "cache_mb": self.cache_mb,
+            "spool_gb": self.spool_gb,
+            "outbox_hold_mb": self.outbox_hold_mb,
+            "outbox_max_gb": self.outbox_max_gb,
+            "quiet_s": self.quiet_s,
+            "poll": {"active_s": self.poll.active_s, "idle_s": self.poll.idle_s},
+            "drive_background_units_per_min": self.drive_background_units_per_min,
+            "status_files": self.status_files,
+            "dedup": self.dedup,
+            "progress_user": self.progress_user,
+            "google_project": self.google_project.as_str(),
+            "oauth": {
+                "google": {
+                    "client_id": self.oauth.google.client_id,
+                    "client_secret": self.oauth.google.client_secret,
+                    "device_client_id": self.oauth.google.device_client_id,
+                    "device_client_secret": self.oauth.google.device_client_secret,
+                },
+                "microsoft": {"client_id": self.oauth.microsoft.client_id},
+            },
+        })
+    }
+
+    /// One `storage.library.<field>` from its string form (`null` or empty clears an
+    /// optional value). Checks the value alone; [`Self::validate`] checks the whole.
+    fn set_field(&mut self, field: &str, value: &str) -> Result<(), ConfigError> {
+        let key = format!("storage.library.{field}");
+        let opt = || {
+            let v = value.trim();
+            (!v.is_empty() && v != "null").then(|| v.to_string())
+        };
+        let b =
+            || parse_bool(value).ok_or_else(|| invalid(format!("Invalid boolean value: {value}")));
+        let pos = || {
+            positive(
+                &key,
+                value.trim().parse::<i64>().map_err(|_| {
+                    invalid(format!("{key}: expected a whole number, got '{value}'"))
+                })?,
+            )
+        };
+        let opt_pos = || match opt() {
+            None => Ok(None),
+            Some(_) => pos().map(Some),
+        };
+        match field {
+            "backend" => self.backend = parse_backend(value)?,
+            "folder" => self.folder = value.to_string(),
+            "webdav.url" => self.webdav.url = opt(),
+            "webdav.username" => self.webdav.username = opt(),
+            "webdav.allow_http" => self.webdav.allow_http = b()?,
+            "webdav.password" => return Err(invalid(WEBDAV_PASSWORD_REFUSED)),
+            "path" => self.path = opt().map(PathBuf::from),
+            "folder_roots" => self.folder_roots = split_roots(value),
+            "cache_mb" => self.cache_mb = pos()?,
+            "spool_gb" => self.spool_gb = pos()?,
+            "outbox_hold_mb" => self.outbox_hold_mb = pos()?,
+            "outbox_max_gb" => self.outbox_max_gb = pos()?,
+            "quiet_s" => self.quiet_s = pos()?,
+            "poll.active_s" => self.poll.active_s = opt_pos()?,
+            "poll.idle_s" => self.poll.idle_s = opt_pos()?,
+            "drive_background_units_per_min" => self.drive_background_units_per_min = pos()?,
+            "status_files" => self.status_files = b()?,
+            "dedup" => self.dedup = b()?,
+            "progress_user" => self.progress_user = opt(),
+            "google_project" => self.google_project = parse_google_project(value)?,
+            "oauth.google.client_id" => self.oauth.google.client_id = opt(),
+            "oauth.google.client_secret" => self.oauth.google.client_secret = opt(),
+            "oauth.google.device_client_id" => self.oauth.google.device_client_id = opt(),
+            "oauth.google.device_client_secret" => self.oauth.google.device_client_secret = opt(),
+            "oauth.microsoft.client_id" => self.oauth.microsoft.client_id = opt(),
+            _ => {
+                return Err(ConfigError::UnknownKey(format!(
+                    "Unknown field '{field}' in section 'storage.library'"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Every field [`Self::set_field`] takes, for `config set storage.library.<field>`.
+    pub const KEYS: &'static [&'static str] = &[
+        "backend",
+        "folder",
+        "webdav.url",
+        "webdav.username",
+        "webdav.allow_http",
+        "path",
+        "folder_roots",
+        "cache_mb",
+        "spool_gb",
+        "outbox_hold_mb",
+        "outbox_max_gb",
+        "quiet_s",
+        "poll.active_s",
+        "poll.idle_s",
+        "drive_background_units_per_min",
+        "status_files",
+        "dedup",
+        "progress_user",
+        "google_project",
+        "oauth.google.client_id",
+        "oauth.google.client_secret",
+        "oauth.google.device_client_id",
+        "oauth.google.device_client_secret",
+        "oauth.microsoft.client_id",
+    ];
+}
+
+fn value_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn parse_backend(s: &str) -> Result<LibraryBackend, ConfigError> {
+    LibraryBackend::parse(s).ok_or_else(|| {
+        invalid(format!(
+            "storage.library.backend: unknown backend '{s}' (expected one of: {})",
+            LibraryBackend::ALL.map(LibraryBackend::as_str).join(", ")
+        ))
+    })
+}
+
+fn parse_google_project(s: &str) -> Result<GoogleProject, ConfigError> {
+    GoogleProject::parse(s).ok_or_else(|| {
+        invalid(format!(
+            "storage.library.google_project: '{s}' is not one of release, beta, custom"
+        ))
+    })
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Config {
     pub server: ServerConfig,
@@ -360,6 +1055,8 @@ pub struct Config {
     pub ocr: OcrConfig,
     pub dyndns: DynDnsConfig,
     pub update: UpdateConfig,
+    /// New in 0.8: server-side usage analytics (`analytics.sqlite`).
+    pub analytics: AnalyticsConfig,
     /// Notes about migrated settings (removed engines/detectors), for logs and admin UI.
     pub warnings: Vec<String>,
     /// Sections/keys this version does not know, preserved verbatim on save.
@@ -442,6 +1139,48 @@ fn get_str(m: &Map<String, Value>, key: &str, default: &str) -> String {
     }
 }
 
+/// An optional string: missing, `null` or empty is `None`.
+fn get_opt_str(m: &Map<String, Value>, key: &str) -> Option<String> {
+    match m.get(key) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(v) => Some(value_text(v)),
+    }
+}
+
+fn positive(key: &str, v: i64) -> Result<u32, ConfigError> {
+    if v < 1 || v > i64::from(u32::MAX) {
+        return Err(invalid(format!(
+            "{key}: must be a whole number above 0, got {v}"
+        )));
+    }
+    Ok(v as u32)
+}
+
+fn get_positive(
+    m: &Map<String, Value>,
+    sec: &str,
+    key: &str,
+    default: u32,
+) -> Result<u32, ConfigError> {
+    positive(
+        &format!("{sec}.{key}"),
+        get_int(m, sec, key, i64::from(default))?,
+    )
+}
+
+/// An optional count above 0: missing or `null` is `None`.
+fn get_opt_positive(
+    m: &Map<String, Value>,
+    sec: &str,
+    key: &str,
+) -> Result<Option<u32>, ConfigError> {
+    match m.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => get_positive(m, sec, key, 1).map(Some),
+    }
+}
+
 fn get_list(
     m: &Map<String, Value>,
     sec: &str,
@@ -462,6 +1201,19 @@ fn get_list(
             "{sec}.{key}: expected a list, got {other}"
         ))),
     }
+}
+
+/// `storage.library.folder_roots` from one string (`MOKURO_LIBRARY_FOLDER_ROOTS`,
+/// `config set`): the paths split as `PATH` is, on `:` (`;` on Windows), since a path
+/// may hold a comma; `null` or empty is none.
+fn split_roots(s: &str) -> Vec<PathBuf> {
+    let s = s.trim();
+    if s.is_empty() || s == "null" {
+        return Vec::new();
+    }
+    std::env::split_paths(s)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect()
 }
 
 fn split_list(s: &str) -> Vec<String> {
@@ -555,9 +1307,17 @@ impl Config {
         validate_trusted_proxies(&c.server.trusted_proxies)?;
         c.server.threads = get_int(&s, "server", "threads", 0)?.clamp(0, 256) as u32;
         c.server.cache_mb = get_int(&s, "server", "cache_mb", 32)?.clamp(1, 65536) as u32;
+        c.server.serve_readers = get_bool(&s, "server", "serve_readers", true)?;
         let server_extra = leftovers(
             s,
-            &["host", "port", "trusted_proxies", "threads", "cache_mb"],
+            &[
+                "host",
+                "port",
+                "trusted_proxies",
+                "threads",
+                "cache_mb",
+                "serve_readers",
+            ],
         );
 
         let s = section(data, "storage")?;
@@ -568,7 +1328,12 @@ impl Config {
             };
             c.storage.base_path = storage::expand_user(Path::new(&raw));
         }
-        let storage_extra = leftovers(s, &["base_path"]);
+        let (library, library_extra) = LibraryConfig::from_map(section(&s, "library")?)?;
+        c.storage.library = library;
+        let mut storage_extra = leftovers(s, &["base_path", "library"]);
+        if !library_extra.is_empty() {
+            storage_extra.insert("library".into(), Value::Object(library_extra));
+        }
 
         let mut s = section(data, "registration")?;
         if !s.contains_key("allow_anonymous_browse") && !s.contains_key("allow_anonymous_download")
@@ -715,6 +1480,7 @@ impl Config {
             "vulkan_backends",
             &OcrConfig::default().vulkan_backends,
         )?;
+        c.ocr.queue_order = parse_queue_order(get_opt_str(&s, "queue_order").as_deref())?;
         c.ocr.validate()?;
         let ocr_extra = leftovers(
             s,
@@ -728,6 +1494,7 @@ impl Config {
                 "generations",
                 "upgrade",
                 "vulkan_backends",
+                "queue_order",
             ],
         );
 
@@ -762,6 +1529,9 @@ impl Config {
             &["check", "channel", "manifest_url", "auto", "public_key"],
         );
 
+        let (analytics, analytics_extra) = AnalyticsConfig::from_map(section(data, "analytics")?)?;
+        c.analytics = analytics;
+
         // Preserve whatever we did not understand.
         let known_sections = [
             ("server", server_extra),
@@ -776,6 +1546,7 @@ impl Config {
             ("ocr", ocr_extra),
             ("dyndns", dyndns_extra),
             ("update", update_extra),
+            ("analytics", analytics_extra),
         ];
         for (name, extra) in known_sections {
             if !extra.is_empty() {
@@ -798,6 +1569,7 @@ impl Config {
                         | "ocr"
                         | "dyndns"
                         | "update"
+                        | "analytics"
                 )
             {
                 c.extra.insert(k.clone(), v.clone());
@@ -815,12 +1587,8 @@ impl Config {
     pub fn to_value(&self) -> Value {
         let merge = |name: &str, base: Value| -> Value {
             let mut base = base;
-            if let (Value::Object(b), Some(Value::Object(extra))) =
-                (&mut base, self.extra.get(name))
-            {
-                for (k, v) in extra {
-                    b.entry(k.clone()).or_insert_with(|| v.clone());
-                }
+            if let Some(extra) = self.extra.get(name) {
+                merge_missing(&mut base, extra);
             }
             base
         };
@@ -842,13 +1610,16 @@ impl Config {
         if self.server.cache_mb != 32 {
             out["server"]["cache_mb"] = json!(self.server.cache_mb);
         }
-        out.insert(
-            "storage".into(),
-            merge(
-                "storage",
-                json!({"base_path": self.storage.base_path.to_string_lossy()}),
-            ),
-        );
+        if !self.server.serve_readers {
+            out["server"]["serve_readers"] = json!(false);
+        }
+        // The library block is written once it differs from the default (a local
+        // library's file stays as 0.7 wrote it); unknown keys inside it merge in below.
+        let mut storage = json!({"base_path": self.storage.base_path.to_string_lossy()});
+        if self.storage.library != LibraryConfig::default() {
+            storage["library"] = self.storage.library.to_value();
+        }
+        out.insert("storage".into(), merge("storage", storage));
         out.insert(
             "registration".into(),
             merge(
@@ -938,6 +1709,9 @@ impl Config {
         if self.ocr.vulkan_backends != OcrConfig::default().vulkan_backends {
             ocr["vulkan_backends"] = json!(self.ocr.vulkan_backends);
         }
+        if let Some(order) = self.ocr.queue_order {
+            ocr["queue_order"] = json!(order.as_str());
+        }
         if self.ocr.upgrade != UpgradeConfig::default() {
             ocr["upgrade"] =
                 json!({"enabled": self.ocr.upgrade.enabled, "replace": self.ocr.upgrade.replace});
@@ -957,6 +1731,14 @@ impl Config {
                 }),
             ),
         );
+        // Written once it differs from the default, so a file that never set it stays as
+        // it was (the admin settings answer shows the section either way).
+        if self.analytics != AnalyticsConfig::default() || self.extra.contains_key("analytics") {
+            out.insert(
+                "analytics".into(),
+                merge("analytics", self.analytics.to_value()),
+            );
+        }
         if self.update != UpdateConfig::default() || self.extra.contains_key("update") {
             out.insert(
                 "update".into(),
@@ -985,6 +1767,17 @@ impl Config {
     /// Set a value by dotted key (`server.port`) from its string form, as `config set`
     /// and `MOKURO_*` environment variables do.
     pub fn set_by_dotted_key(&mut self, key: &str, value: &str) -> Result<(), ConfigError> {
+        if let Some(field) = key.strip_prefix("storage.library.") {
+            self.storage.library.set_field(field, value)?;
+            return self.storage.library.validate();
+        }
+        if let Some(field) = key.strip_prefix("analytics.") {
+            let mut next = self.analytics.clone();
+            next.set_field(field, value)?;
+            next.validate()?;
+            self.analytics = next;
+            return Ok(());
+        }
         let parts: Vec<&str> = key.split('.').collect();
         if parts.len() != 2 {
             return Err(ConfigError::UnknownKey(format!(
@@ -1015,6 +1808,7 @@ impl Config {
             }
             "server.threads" => self.server.threads = i()?.clamp(0, 256) as u32,
             "server.cache_mb" => self.server.cache_mb = i()?.clamp(1, 65536) as u32,
+            "server.serve_readers" => self.server.serve_readers = b()?,
             "storage.base_path" => self.storage.base_path = storage::expand_user(Path::new(value)),
             "registration.mode" => {
                 if !REGISTRATION_MODES.contains(&value) {
@@ -1096,6 +1890,7 @@ impl Config {
                 validate_vulkan_backends(&list)?;
                 self.ocr.vulkan_backends = list;
             }
+            "ocr.queue_order" => self.ocr.queue_order = parse_queue_order(Some(value))?,
             "ocr.generations" => {
                 let parsed = generations::parse_generation_list(&Value::String(value.to_string()))?;
                 self.apply_parsed_generations(parsed);
@@ -1130,6 +1925,7 @@ impl Config {
                     "ocr",
                     "dyndns",
                     "update",
+                    "analytics",
                 ]
                 .contains(&parts[0]);
                 return Err(ConfigError::UnknownKey(if section_ok {
@@ -1142,13 +1938,16 @@ impl Config {
         Ok(())
     }
 
-    /// Every dotted key `set_by_dotted_key` accepts (also the `MOKURO_*` env names).
+    /// The dotted keys `set_by_dotted_key` accepts, which are also the `MOKURO_*` env
+    /// names; `storage.library.<field>` ([`LibraryConfig::KEYS`]) is accepted as well,
+    /// with its own variables (`MOKURO_LIBRARY_BACKEND`, ...).
     pub const KEYS: &'static [&'static str] = &[
         "server.port",
         "server.host",
         "server.trusted_proxies",
         "server.threads",
         "server.cache_mb",
+        "server.serve_readers",
         "storage.base_path",
         "registration.mode",
         "registration.default_role",
@@ -1177,6 +1976,7 @@ impl Config {
         "ocr.local_processing",
         "ocr.autobench",
         "ocr.vulkan_backends",
+        "ocr.queue_order",
         "ocr.generations",
         "dyndns.enabled",
         "dyndns.provider",
@@ -1189,6 +1989,19 @@ impl Config {
         "update.manifest_url",
         "update.auto",
         // Not `update.public_key`: a key is trusted only from the config file itself.
+        "analytics.enabled",
+        "analytics.flush_seconds",
+        "analytics.retention.ip_days",
+        "analytics.retention.hourly_days",
+        "analytics.retention.host_minute_days",
+        "analytics.retention.crawl_days",
+        "analytics.crawl.window_hours",
+        "analytics.crawl.min_series",
+        "analytics.crawl.min_coverage",
+        "analytics.library_scan.interval_hours",
+        "analytics.library_scan.page_formats",
+        "analytics.geo.enabled",
+        "analytics.geo.url",
     ];
 
     /// Apply `MOKURO_<SECTION>_<KEY>` variables plus the `MOKURO_HOST`/`PORT`/`STORAGE` aliases.
@@ -1227,19 +2040,66 @@ impl Config {
             ("MOKURO_HOST", "server.host"),
             ("MOKURO_PORT", "server.port"),
             ("MOKURO_STORAGE", "storage.base_path"),
+            ("MOKURO_SERVE_READERS", "server.serve_readers"),
         ] {
             if let Some(v) = env(name) {
                 self.set_by_dotted_key(key, &v)
                     .map_err(|e| invalid(format!("{name}: {e}")))?;
             }
         }
+        // Each library variable is checked alone, then the block as a whole, so the
+        // backend and its URL may arrive in any order.
+        let mut named = Vec::new();
+        for (name, key) in LIBRARY_ENV {
+            if let Some(v) = env(name) {
+                let field = key.strip_prefix("storage.library.").unwrap_or(key);
+                self.storage
+                    .library
+                    .set_field(field, &v)
+                    .map_err(|e| invalid(format!("{name}: {e}")))?;
+                named.push(*name);
+            }
+        }
+        if !named.is_empty() {
+            self.storage
+                .library
+                .validate()
+                .map_err(|e| invalid(format!("{}: {e}", named.join(", "))))?;
+        }
         Ok(())
+    }
+
+    /// Where the library lives (`storage.library.backend`).
+    pub fn library_backend(&self) -> LibraryBackend {
+        self.storage.library.backend
+    }
+
+    /// The library is in a cloud folder, not `<base>/library`.
+    pub fn is_cloud_library(&self) -> bool {
+        self.library_backend().is_cloud()
+    }
+
+    /// [`LibraryConfig::google_flows`]: `(loopback, device)`.
+    pub fn google_flows(&self) -> (bool, bool) {
+        self.storage.library.google_flows()
     }
 
     /// The server only reads the library over WebDAV when this holds; mirrors
     /// `processes_locally` in 0.5.2 plus the lite build's lack of an OCR runtime.
     pub fn processes_locally(&self, ocr_available: bool) -> bool {
         ocr_available && self.ocr.backend != "skip" && self.ocr.local_processing
+    }
+
+    /// How the OCR queue takes work: `ocr.queue_order` when set, else by volume on a
+    /// MEGA library (its transfer quota counts every download, and by volume each
+    /// archive is downloaded once), else by generation.
+    pub fn queue_order(&self) -> QueueOrder {
+        self.ocr
+            .queue_order
+            .unwrap_or(match self.library_backend() {
+                LibraryBackend::Mega => QueueOrder::Volume,
+                _ => QueueOrder::Generation,
+            })
     }
 }
 
@@ -1342,6 +2202,20 @@ pub fn validate_trusted_proxies(list: &[String]) -> Result<(), ConfigError> {
         }
     }
     Ok(())
+}
+
+/// Add the keys of `extra` that `base` lacks, at every level of nested mappings.
+fn merge_missing(base: &mut Value, extra: &Value) {
+    if let (Value::Object(b), Value::Object(extra)) = (base, extra) {
+        for (k, v) in extra {
+            match b.get_mut(k) {
+                Some(existing) => merge_missing(existing, v),
+                None => {
+                    b.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
 }
 
 fn sort_value(v: &Value) -> Value {
@@ -1501,5 +2375,580 @@ mod tests {
             .unwrap();
         assert_eq!(paddle.detector.as_deref(), Some("ppocr-manga"));
         assert!(c.to_yaml().contains("engine: mokuro"));
+    }
+
+    #[test]
+    fn queue_order_follows_the_library_backend_unless_set() {
+        let mut c = Config::default();
+        assert_eq!(c.queue_order(), QueueOrder::Generation);
+        c.storage.library.backend = LibraryBackend::Mega;
+        assert_eq!(c.queue_order(), QueueOrder::Volume);
+        c.ocr.queue_order = Some(QueueOrder::Generation);
+        assert_eq!(
+            c.queue_order(),
+            QueueOrder::Generation,
+            "set beats the default"
+        );
+        c.storage.library.backend = LibraryBackend::Local;
+        c.ocr.queue_order = Some(QueueOrder::Volume);
+        assert_eq!(c.queue_order(), QueueOrder::Volume);
+        for other in [
+            LibraryBackend::GDrive,
+            LibraryBackend::OneDrive,
+            LibraryBackend::WebDav,
+        ] {
+            let mut c = Config::default();
+            c.storage.library.backend = other;
+            assert_eq!(c.queue_order(), QueueOrder::Generation, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn queue_order_is_saved_only_when_set() {
+        let c = Config::from_value(&yaml("ocr: {queue_order: volume}")).unwrap();
+        assert_eq!(c.ocr.queue_order, Some(QueueOrder::Volume));
+        assert_eq!(c.to_value()["ocr"]["queue_order"], "volume");
+        let again = Config::from_value(&c.to_value()).unwrap();
+        assert_eq!(again.ocr.queue_order, Some(QueueOrder::Volume));
+        for unset in [
+            "ocr: {queue_order: auto}",
+            "ocr: {queue_order: ''}",
+            "ocr: {}",
+        ] {
+            let c = Config::from_value(&yaml(unset)).unwrap();
+            assert_eq!(c.ocr.queue_order, None, "{unset}");
+            assert!(c.to_value()["ocr"].get("queue_order").is_none(), "{unset}");
+        }
+    }
+
+    #[test]
+    fn queue_order_rejects_an_unknown_value() {
+        let e = Config::from_value(&yaml("ocr: {queue_order: series}")).unwrap_err();
+        assert!(e.to_string().contains("ocr.queue_order"), "{e}");
+        assert!(
+            Config::default()
+                .set_by_dotted_key("ocr.queue_order", "fastest")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn queue_order_dotted_key_and_env() {
+        let mut c = Config::default();
+        c.set_by_dotted_key("ocr.queue_order", "volume").unwrap();
+        assert_eq!(c.ocr.queue_order, Some(QueueOrder::Volume));
+        c.set_by_dotted_key("ocr.queue_order", "auto").unwrap();
+        assert_eq!(c.ocr.queue_order, None);
+        c.apply_env_overrides(|k| (k == "MOKURO_OCR_QUEUE_ORDER").then(|| "generation".into()))
+            .unwrap();
+        assert_eq!(c.ocr.queue_order, Some(QueueOrder::Generation));
+    }
+
+    #[test]
+    fn library_defaults_are_local() {
+        let c = Config::from_value(&Value::Null).unwrap();
+        let l = &c.storage.library;
+        assert_eq!(c.library_backend(), LibraryBackend::Local);
+        assert!(!c.is_cloud_library());
+        assert_eq!(l.folder, "mokuro-reader");
+        assert_eq!(l.webdav, WebDavLibraryConfig::default());
+        assert!(!l.webdav.allow_http);
+        assert_eq!(
+            (
+                l.cache_mb,
+                l.spool_gb,
+                l.outbox_hold_mb,
+                l.outbox_max_gb,
+                l.quiet_s
+            ),
+            (1024, 4, 2048, 8, 120)
+        );
+        assert_eq!(l.poll, PollConfig::default());
+        assert_eq!(l.drive_background_units_per_min, 20000);
+        assert!(l.status_files);
+        assert!(l.dedup);
+        assert_eq!(l.progress_user, None);
+        assert_eq!(l.google_project, GoogleProject::Release);
+        assert_eq!(c.google_flows(), (true, true));
+        assert!(c.server.serve_readers);
+        // A default config saves no library block and no serve_readers: files written
+        // by 0.7 and 0.8 stay the same for a local library.
+        let v = c.to_value();
+        assert!(v["storage"].get("library").is_none());
+        assert!(v["server"].get("serve_readers").is_none());
+    }
+
+    #[test]
+    fn library_block_parses_and_roundtrips() {
+        let c = Config::from_value(&yaml(
+            "storage:\n  library:\n    backend: webdav\n    folder: manga\n    webdav: {url: 'https://dav.example/remote.php/dav', username: alice}\n    cache_mb: 512\n    spool_gb: 6\n    outbox_hold_mb: 1024\n    outbox_max_gb: 4\n    quiet_s: 60\n    poll: {active_s: 15, idle_s: null}\n    drive_background_units_per_min: 5000\n    status_files: false\n    dedup: false\n    progress_user: alice\n    future_knob: 1\n    webdav_future: {x: 2}\nserver: {serve_readers: false}\n",
+        ))
+        .unwrap();
+        assert_eq!(c.library_backend(), LibraryBackend::WebDav);
+        assert!(c.is_cloud_library());
+        assert!(!c.server.serve_readers);
+        let l = &c.storage.library;
+        assert_eq!(l.folder, "manga");
+        assert_eq!(
+            l.webdav.url.as_deref(),
+            Some("https://dav.example/remote.php/dav")
+        );
+        assert_eq!(l.webdav.username.as_deref(), Some("alice"));
+        assert_eq!(l.poll.active_s, Some(15));
+        assert_eq!(l.poll.idle_s, None);
+        assert_eq!((l.cache_mb, l.spool_gb, l.quiet_s), (512, 6, 60));
+        assert!(!l.status_files);
+        assert!(!l.dedup);
+        assert_eq!(l.progress_user.as_deref(), Some("alice"));
+        let v = c.to_value();
+        assert_eq!(v["storage"]["library"]["backend"], "webdav");
+        assert_eq!(v["storage"]["library"]["future_knob"], 1);
+        assert_eq!(v["storage"]["library"]["webdav_future"]["x"], 2);
+        assert_eq!(v["server"]["serve_readers"], false);
+        let again = Config::from_value(&v).unwrap();
+        assert_eq!(again.storage, c.storage);
+        assert_eq!(again.server, c.server);
+        assert_eq!(again.extra, c.extra);
+    }
+
+    #[test]
+    fn library_unknown_nested_keys_are_preserved() {
+        let c = Config::from_value(&yaml(
+            "storage:\n  library:\n    webdav: {url: 'https://h/d', future: 3}\n    poll: {future: 4}\n    oauth: {google: {future: 5}, future_provider: {a: 6}}\n",
+        ))
+        .unwrap();
+        let v = c.to_value();
+        let lib = &v["storage"]["library"];
+        assert_eq!(lib["webdav"]["future"], 3);
+        assert_eq!(lib["webdav"]["url"], "https://h/d");
+        assert_eq!(lib["poll"]["future"], 4);
+        assert_eq!(lib["oauth"]["google"]["future"], 5);
+        assert_eq!(lib["oauth"]["future_provider"]["a"], 6);
+        assert_eq!(Config::from_value(&v).unwrap().to_value(), v);
+    }
+
+    #[test]
+    fn library_validation() {
+        let bad = |y: &str| {
+            Config::from_value(&yaml(y))
+                .err()
+                .unwrap_or_else(|| panic!("accepted: {y}"))
+                .to_string()
+        };
+        assert!(bad("storage: {library: {backend: ftp}}").contains("backend"));
+        assert!(bad("storage: {library: {backend: webdav}}").contains("webdav.url"));
+        assert!(
+            bad("storage: {library: {backend: webdav, webdav: {url: 'http://nas/dav'}}}")
+                .contains("allow_http")
+        );
+        assert!(bad("storage: {library: {webdav: {url: 'ftp://nas/dav'}}}").contains("http"));
+        assert!(
+            bad("storage: {library: {webdav: {url: 'https://h/d', password: hunter2}}}")
+                .contains("MOKURO_WEBDAV_PASSWORD_FILE")
+        );
+        for key in [
+            "cache_mb",
+            "spool_gb",
+            "outbox_hold_mb",
+            "outbox_max_gb",
+            "quiet_s",
+            "drive_background_units_per_min",
+        ] {
+            assert!(bad(&format!("storage: {{library: {{{key}: 0}}}}")).contains(key));
+            assert!(bad(&format!("storage: {{library: {{{key}: -5}}}}")).contains(key));
+        }
+        assert!(bad("storage: {library: {poll: {active_s: 0}}}").contains("poll.active_s"));
+        assert!(
+            bad("storage: {library: {outbox_hold_mb: 9000, outbox_max_gb: 8}}")
+                .contains("outbox_hold_mb")
+        );
+        assert!(bad("storage: {library: {folder: ''}}").contains("folder"));
+        assert!(bad("storage: {library: {google_project: alpha}}").contains("google_project"));
+        // `custom` names the override clients, so it needs them.
+        assert!(bad("storage: {library: {google_project: custom}}").contains("oauth.google"));
+        // An override client is an id with its secret.
+        assert!(
+            bad("storage: {library: {oauth: {google: {client_id: a}}}}").contains("client_secret")
+        );
+        assert!(
+            bad("storage: {library: {oauth: {google: {device_client_secret: s}}}}")
+                .contains("device_client_id")
+        );
+        let ok = Config::from_value(&yaml(
+            "storage: {library: {backend: webdav, webdav: {url: 'http://nas/dav', allow_http: true}}}",
+        ))
+        .unwrap();
+        assert!(ok.storage.library.webdav.allow_http);
+        // A loopback host needs no allow_http; every other host still does.
+        for url in [
+            "http://127.0.0.1:8080/dav",
+            "http://127.3.4.5/dav",
+            "http://localhost:8080/",
+            "HTTP://LocalHost/dav",
+            "http://[::1]:8080/dav",
+        ] {
+            let ok = Config::from_value(&yaml(&format!(
+                "storage: {{library: {{backend: webdav, webdav: {{url: '{url}'}}}}}}"
+            )));
+            assert!(ok.is_ok(), "{url}: {:?}", ok.err());
+        }
+        for url in [
+            "http://192.168.1.2/dav",
+            "http://localhost.example.com/dav",
+            "http://127.0.0.1.example.com/dav",
+            "http://128.0.0.1/dav",
+            "http://[::2]/dav",
+            "http://user@127.0.0.1/dav",
+            "http://10.0.0.1:80/dav",
+        ] {
+            assert!(
+                bad(&format!(
+                    "storage: {{library: {{backend: webdav, webdav: {{url: '{url}'}}}}}}"
+                ))
+                .contains("allow_http"),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_authorities() {
+        for a in [
+            "localhost",
+            "LOCALHOST:1",
+            "127.0.0.1",
+            "127.255.0.9:80",
+            "[::1]",
+            "[::1]:8080",
+        ] {
+            assert!(is_loopback_authority(a), "{a}");
+        }
+        for a in [
+            "",
+            "nas",
+            "localhost.evil",
+            "127.0.0.1.evil",
+            "127.1",
+            "[::2]",
+            "::1",
+            "[::1]x",
+            "u:p@localhost",
+            "localhost:x",
+            "0.0.0.0",
+        ] {
+            assert!(!is_loopback_authority(a), "{a}");
+        }
+        assert!(is_loopback_http_url("http://localhost"));
+        assert!(!is_loopback_http_url("https://localhost"));
+        assert!(!is_loopback_http_url("http://nas/?x=localhost"));
+    }
+
+    #[test]
+    fn google_overrides_set_custom_and_flows() {
+        let c = Config::from_value(&yaml(
+            "storage: {library: {backend: gdrive, google_project: beta, oauth: {google: {device_client_id: d, device_client_secret: ds}}}}",
+        ))
+        .unwrap();
+        assert_eq!(c.storage.library.google_project, GoogleProject::Custom);
+        // Device only: the loopback flow has no client.
+        assert_eq!(c.google_flows(), (false, true));
+        let c = Config::from_value(&yaml(
+            "storage: {library: {oauth: {google: {client_id: a, client_secret: b}}}}",
+        ))
+        .unwrap();
+        assert_eq!(c.google_flows(), (true, false));
+        let c = Config::from_value(&yaml(
+            "storage: {library: {oauth: {google: {client_id: a, client_secret: b, device_client_id: d, device_client_secret: ds}, microsoft: {client_id: m}}}}",
+        ))
+        .unwrap();
+        assert_eq!(c.google_flows(), (true, true));
+        assert_eq!(
+            c.storage.library.oauth.microsoft.client_id.as_deref(),
+            Some("m")
+        );
+        // Saved as custom, and it loads again.
+        let v = c.to_value();
+        assert_eq!(v["storage"]["library"]["google_project"], "custom");
+        assert_eq!(Config::from_value(&v).unwrap().storage, c.storage);
+        // Microsoft overrides alone leave the Google pairing alone.
+        let c = Config::from_value(&yaml(
+            "storage: {library: {oauth: {microsoft: {client_id: m}}}}",
+        ))
+        .unwrap();
+        assert_eq!(c.storage.library.google_project, GoogleProject::Release);
+        let beta = Config::from_value(&yaml("storage: {library: {google_project: beta}}")).unwrap();
+        assert_eq!(beta.storage.library.google_project, GoogleProject::Beta);
+        assert_eq!(beta.google_flows(), (true, true));
+    }
+
+    #[test]
+    fn library_env_overrides() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        let mut c = Config::default();
+        // The backend comes before its URL in the loop; the pair is checked as a whole.
+        c.apply_env_overrides(env(&[
+            ("MOKURO_LIBRARY_BACKEND", "webdav"),
+            ("MOKURO_LIBRARY_FOLDER", "manga"),
+            ("MOKURO_WEBDAV_URL", "http://nas:8080/dav"),
+            ("MOKURO_WEBDAV_USERNAME", "bunko"),
+            ("MOKURO_WEBDAV_ALLOW_HTTP", "true"),
+            ("MOKURO_SERVE_READERS", "false"),
+            ("MOKURO_GOOGLE_PROJECT", "beta"),
+        ]))
+        .unwrap();
+        assert_eq!(c.library_backend(), LibraryBackend::WebDav);
+        assert_eq!(c.storage.library.folder, "manga");
+        assert_eq!(
+            c.storage.library.webdav.url.as_deref(),
+            Some("http://nas:8080/dav")
+        );
+        assert_eq!(c.storage.library.webdav.username.as_deref(), Some("bunko"));
+        assert!(c.storage.library.webdav.allow_http);
+        assert!(!c.server.serve_readers);
+        assert_eq!(c.storage.library.google_project, GoogleProject::Beta);
+        assert!(c.storage.layout().cloud_library());
+        // The long form of the serve_readers variable works too.
+        let mut c = Config::default();
+        c.apply_env_overrides(env(&[("MOKURO_SERVER_SERVE_READERS", "0")]))
+            .unwrap();
+        assert!(!c.server.serve_readers);
+        let mut c = Config::default();
+        let e = c
+            .apply_env_overrides(env(&[("MOKURO_LIBRARY_BACKEND", "webdav")]))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("webdav.url"), "{e}");
+        let mut c = Config::default();
+        let e = c
+            .apply_env_overrides(env(&[("MOKURO_LIBRARY_BACKEND", "dropbox")]))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("MOKURO_LIBRARY_BACKEND"), "{e}");
+        let mut c = Config::default();
+        let e = c
+            .apply_env_overrides(env(&[("MOKURO_GOOGLE_PROJECT", "custom")]))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("oauth.google"), "{e}");
+    }
+
+    #[test]
+    fn library_dotted_keys() {
+        let mut c = Config::default();
+        c.set_by_dotted_key("storage.library.webdav.url", "https://h/dav")
+            .unwrap();
+        c.set_by_dotted_key("storage.library.backend", "webdav")
+            .unwrap();
+        c.set_by_dotted_key("storage.library.poll.idle_s", "600")
+            .unwrap();
+        c.set_by_dotted_key("storage.library.progress_user", "alice")
+            .unwrap();
+        c.set_by_dotted_key("server.serve_readers", "no").unwrap();
+        assert!(c.is_cloud_library());
+        assert_eq!(c.storage.library.poll.idle_s, Some(600));
+        assert_eq!(c.storage.library.progress_user.as_deref(), Some("alice"));
+        assert!(!c.server.serve_readers);
+        c.set_by_dotted_key("storage.library.poll.idle_s", "null")
+            .unwrap();
+        assert_eq!(c.storage.library.poll.idle_s, None);
+        assert!(
+            c.set_by_dotted_key("storage.library.cache_mb", "0")
+                .is_err()
+        );
+        // Without its URL a WebDAV library is refused.
+        let mut c = Config::default();
+        assert!(
+            c.set_by_dotted_key("storage.library.backend", "webdav")
+                .is_err()
+        );
+        assert!(matches!(
+            Config::default().set_by_dotted_key("storage.library.nope", "1"),
+            Err(ConfigError::UnknownKey(_))
+        ));
+        assert!(matches!(
+            Config::default().set_by_dotted_key("storage.library.webdav.password", "x"),
+            Err(ConfigError::Invalid(_))
+        ));
+    }
+
+    /// `backend: folder` with `storage.library.path`: parsed, kept as written, set by
+    /// dotted key and by `MOKURO_LIBRARY_PATH`, and refused without a full path.
+    #[test]
+    fn library_folder_backend() {
+        let full = if cfg!(windows) {
+            r"D:\Manga"
+        } else {
+            "/srv/manga"
+        };
+        let c = Config::from_value(&yaml(&format!(
+            "storage:\n  library:\n    backend: folder\n    path: '{full}'\n"
+        )))
+        .unwrap();
+        assert_eq!(c.library_backend(), LibraryBackend::Folder);
+        assert!(c.is_cloud_library());
+        assert_eq!(c.storage.library.path.as_deref(), Some(Path::new(full)));
+        assert_eq!(c.storage.library.folder, "mokuro-reader");
+        let v = c.to_value();
+        assert_eq!(v["storage"]["library"]["backend"], "folder");
+        assert_eq!(v["storage"]["library"]["path"], full);
+        let again = Config::from_value(&v).unwrap();
+        assert_eq!(again.storage, c.storage);
+        assert_eq!(
+            LibraryBackend::parse("folder"),
+            Some(LibraryBackend::Folder)
+        );
+
+        // `~` is a full path; it stays as written in the file.
+        let c = Config::from_value(&yaml(
+            "storage: {library: {backend: folder, path: '~/Manga'}}",
+        ))
+        .unwrap();
+        assert_eq!(
+            c.storage.library.path.as_deref(),
+            Some(Path::new("~/Manga"))
+        );
+
+        // A path kept while another backend is set is ignored, not refused.
+        let c = Config::from_value(&yaml(&format!(
+            "storage: {{library: {{backend: local, path: '{full}'}}}}"
+        )))
+        .unwrap();
+        assert_eq!(c.library_backend(), LibraryBackend::Local);
+        assert!(c.storage.library.path.is_some());
+
+        // The two refusals.
+        let bad = |y: &str| {
+            Config::from_value(&yaml(y))
+                .err()
+                .unwrap_or_else(|| panic!("accepted: {y}"))
+                .to_string()
+        };
+        let e = bad("storage: {library: {backend: folder}}");
+        assert!(
+            e.contains("folder needs storage.library.path (MOKURO_LIBRARY_PATH)"),
+            "{e}"
+        );
+        let e = bad("storage: {library: {backend: folder, path: manga}}");
+        assert!(
+            e.contains("storage.library.path: manga is not a full path"),
+            "{e}"
+        );
+
+        // Dotted keys: the path first, then the backend; `null` clears the path.
+        let mut c = Config::default();
+        assert!(
+            c.set_by_dotted_key("storage.library.backend", "folder")
+                .is_err()
+        );
+        c.set_by_dotted_key("storage.library.path", full).unwrap();
+        c.set_by_dotted_key("storage.library.backend", "folder")
+            .unwrap();
+        assert_eq!(c.library_backend(), LibraryBackend::Folder);
+        assert!(
+            c.set_by_dotted_key("storage.library.path", "relative/dir")
+                .is_err()
+        );
+        assert!(LibraryConfig::KEYS.contains(&"path"));
+        let mut c = Config::default();
+        c.set_by_dotted_key("storage.library.path", full).unwrap();
+        c.set_by_dotted_key("storage.library.path", "null").unwrap();
+        assert_eq!(c.storage.library.path, None);
+
+        // The environment pins it; the backend may come before its path.
+        let env = |k: &str| match k {
+            "MOKURO_LIBRARY_BACKEND" => Some("folder".to_string()),
+            "MOKURO_LIBRARY_PATH" => Some(full.to_string()),
+            _ => None,
+        };
+        let mut c = Config::default();
+        c.apply_env_overrides(env).unwrap();
+        assert_eq!(c.library_backend(), LibraryBackend::Folder);
+        assert_eq!(c.storage.library.path.as_deref(), Some(Path::new(full)));
+        let mut c = Config::default();
+        let e = c
+            .apply_env_overrides(|k: &str| {
+                (k == "MOKURO_LIBRARY_BACKEND").then(|| "folder".to_string())
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("MOKURO_LIBRARY_PATH"), "{e}");
+        let mut c = Config::default();
+        let e = c
+            .apply_env_overrides(|k: &str| {
+                (k == "MOKURO_LIBRARY_PATH").then(|| "relative".to_string())
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("MOKURO_LIBRARY_PATH") && e.contains("full path"),
+            "{e}"
+        );
+    }
+
+    /// `storage.library.folder_roots`: none by default; a list (or one path) in the
+    /// file, split as `PATH` from `MOKURO_LIBRARY_FOLDER_ROOTS` and `config set`; every
+    /// root a full path; written back as a list.
+    #[test]
+    fn library_folder_roots() {
+        let (a, b, sep) = if cfg!(windows) {
+            (r"D:\Manga", r"E:\Comics, Manga", ";")
+        } else {
+            ("/library", "/srv/comics, manga", ":")
+        };
+        assert!(Config::default().storage.library.folder_roots.is_empty());
+        let c = Config::from_value(&yaml(&format!(
+            "storage:\n  library:\n    folder_roots: ['{a}', '{b}']\n"
+        )))
+        .unwrap();
+        assert_eq!(
+            c.storage.library.folder_roots,
+            vec![PathBuf::from(a), PathBuf::from(b)]
+        );
+        let v = c.to_value();
+        assert_eq!(v["storage"]["library"]["folder_roots"], json!([a, b]));
+        assert_eq!(Config::from_value(&v).unwrap().storage, c.storage);
+        // One path as a string: one root, its comma kept.
+        let c = Config::from_value(&yaml(&format!(
+            "storage: {{library: {{folder_roots: '{b}'}}}}"
+        )))
+        .unwrap();
+        assert_eq!(c.storage.library.folder_roots, vec![PathBuf::from(b)]);
+        let e = Config::from_value(&yaml("storage: {library: {folder_roots: [manga]}}"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("storage.library.folder_roots: manga is not a full path"),
+            "{e}"
+        );
+        // The environment and `config set`: split as PATH is.
+        let joined = format!("{a}{sep}{b}");
+        let mut c = Config::default();
+        c.apply_env_overrides(|k: &str| {
+            (k == "MOKURO_LIBRARY_FOLDER_ROOTS").then(|| joined.clone())
+        })
+        .unwrap();
+        assert_eq!(
+            c.storage.library.folder_roots,
+            vec![PathBuf::from(a), PathBuf::from(b)]
+        );
+        let mut c = Config::default();
+        c.set_by_dotted_key("storage.library.folder_roots", a)
+            .unwrap();
+        assert_eq!(c.storage.library.folder_roots, vec![PathBuf::from(a)]);
+        assert!(
+            c.set_by_dotted_key("storage.library.folder_roots", "relative")
+                .is_err()
+        );
+        c.set_by_dotted_key("storage.library.folder_roots", "")
+            .unwrap();
+        assert!(c.storage.library.folder_roots.is_empty());
+        assert!(LibraryConfig::KEYS.contains(&"folder_roots"));
     }
 }

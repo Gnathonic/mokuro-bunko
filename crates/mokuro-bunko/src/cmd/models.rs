@@ -13,7 +13,7 @@ use crate::ocr_target::{self, OcrTarget, Role};
 use crate::out::{CmdResult, Fail};
 use bunko_engines::{Backend, models};
 use bunko_ocr::models::ModelStore;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub fn run(ctx: &Ctx, cmd: ModelsCmd) -> CmdResult {
@@ -43,7 +43,9 @@ fn list(target: &OcrTarget) -> CmdResult {
     if let Some(dir) = &store.options().override_dir {
         println!("Override directory (MOKURO_MODELS_DIR): {}", dir.display());
     }
-    let plan = plan(target, &wanted_rows(target, None), true);
+    bunko_engines::runtime::init();
+    let gpu = bunko_ocr::runtime::ep_compiled().len() > 1;
+    let plan = plan(target, &wanted_rows(target, None), true, gpu);
     for line in plan.table_lines() {
         println!("{line}");
     }
@@ -317,24 +319,198 @@ pub struct ModelsPlan {
     pub shared: Vec<SharedFile>,
 }
 
+impl ModelsPlan {
+    /// The admin overview's `models` (and what the OCR worker reports of them):
+    /// `{dir, engines, total, total_text, shared, downloads}`.
+    pub fn overview_json(&self, downloads: bool) -> serde_json::Value {
+        serde_json::json!({
+            "dir": self.dir, "engines": self.engines, "total": self.total,
+            "total_text": self.total_text(), "shared": self.shared, "downloads": downloads,
+        })
+    }
+}
+
+/// What an OCR worker found of the compiled packages with its backend open, for the
+/// server to plan them without opening one ([`plan_reported`]): whether the backend
+/// opened, and what each recognizer's rows run on (device, precision, package targets)
+/// for every precision mode. Which packages are on disk is not in it: the server looks
+/// at the files itself, so a download shows at once.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReportedPackages {
+    /// Why the libtorch backend did not open (as the planning says it); None: it did.
+    pub backend_error: Option<String>,
+    pub needs: Vec<ReportedNeed>,
+}
+
+/// What a row of `engine` at precision `mode` runs on, or why it runs nowhere here.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReportedNeed {
+    pub engine: String,
+    pub mode: String,
+    pub need: Result<NeedFacts, String>,
+}
+
+/// An `EngineNeed` as it travels: `precision` in words, the Vulkan runtimes that run it
+/// when its device is a Vulkan GPU.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NeedFacts {
+    pub device: String,
+    pub label: String,
+    pub precision: String,
+    pub targets: Vec<String>,
+    pub fallback: Option<String>,
+    pub vulkan_runtimes: Option<Vec<String>>,
+}
+
+/// The message for a libtorch backend that does not open.
+fn backend_missing(e: impl std::fmt::Display) -> String {
+    format!("the OCR backend is not installed here ({e}): run 'mokuro-bunko install-ocr'")
+}
+
+impl ReportedPackages {
+    /// What `pipeline` (opened in this process: the OCR worker's) plans for every
+    /// recognizer at every precision mode.
+    pub fn of(pipeline: &bunko_engines::EnginePipeline) -> ReportedPackages {
+        let backend_error = pipeline.torch().err().map(backend_missing);
+        let mut needs = Vec::new();
+        if backend_error.is_none() {
+            for &engine in models::ENGINES {
+                if engine == models::PPOCR {
+                    continue;
+                }
+                for &mode in bunko_core::engines::PRECISION_MODES {
+                    let need = pipeline.need_for(engine, mode).map(|n| NeedFacts {
+                        vulkan_runtimes: pipeline.vulkan_runtimes_for(&n),
+                        device: n.device,
+                        label: n.label,
+                        precision: n.precision.as_str().to_string(),
+                        targets: n.targets,
+                        fallback: n.fallback,
+                    });
+                    needs.push(ReportedNeed {
+                        engine: engine.to_string(),
+                        mode: mode.to_string(),
+                        need,
+                    });
+                }
+            }
+        }
+        ReportedPackages {
+            backend_error,
+            needs,
+        }
+    }
+
+    /// The package `engine` at `mode` runs here, its files looked up in `store` now.
+    fn package_plan(
+        &self,
+        store: &ModelStore,
+        engine: &str,
+        mode: &str,
+    ) -> Result<bunko_engines::PackagePlan, String> {
+        let reported = self
+            .needs
+            .iter()
+            .find(|n| n.engine == engine && n.mode == mode)
+            .ok_or_else(|| UNKNOWN_PACKAGES.to_string())?;
+        let facts = reported.need.clone()?;
+        let engine = models::ENGINES
+            .iter()
+            .copied()
+            .find(|e| *e == engine)
+            .ok_or_else(|| format!("{engine} has no recognizer"))?;
+        let precision = facts
+            .precision
+            .parse::<bunko_engines::Precision>()
+            .map_err(|e| e.to_string())?;
+        let need = bunko_engines::EngineNeed {
+            engine,
+            device: facts.device,
+            label: facts.label,
+            precision,
+            targets: facts.targets,
+            fallback: facts.fallback,
+        };
+        Ok(bunko_engines::plan_package(
+            store,
+            need,
+            facts.vulkan_runtimes.as_deref(),
+        ))
+    }
+}
+
+/// The compiled packages before an OCR worker has said what its backend runs.
+const UNKNOWN_PACKAGES: &str = "not known until the OCR backend has loaded";
+
+/// Where [`plan_on`] takes the compiled packages from.
+enum Packages<'a> {
+    /// The libtorch backend, open in this process (the CLI's commands, the worker).
+    Open(&'a bunko_engines::EnginePipeline),
+    /// What an OCR worker reported of its backend (the server).
+    Reported(&'a ReportedPackages),
+    /// Nothing: not known.
+    Unknown,
+}
+
 /// Plan `rows` (as [`wanted_rows`]) on this machine. `open_backend`: the compiled
-/// packages are planned on the libtorch backend (opened if needed); false plans them
-/// only when this process already has it open (the server's admin page does not load
-/// libtorch on its own), else says why not.
-pub fn plan(target: &OcrTarget, rows: &[(String, String)], open_backend: bool) -> ModelsPlan {
+/// packages are planned on the libtorch backend, which this process opens (false: as
+/// [`plan_unopened`]). `gpu`: ONNX Runtime runs a GPU execution provider here (the
+/// commands pass `ep_compiled().len() > 1`).
+pub fn plan(
+    target: &OcrTarget,
+    rows: &[(String, String)],
+    open_backend: bool,
+    gpu: bool,
+) -> ModelsPlan {
+    let pipeline = open_backend.then(|| {
+        bunko_engines::EnginePipeline::new(
+            target.engine_config(Backend::parse(&target.backend_preference())),
+        )
+    });
+    match &pipeline {
+        Some(p) => plan_on(target, rows, Packages::Open(p), gpu),
+        None => plan_on(target, rows, Packages::Unknown, gpu),
+    }
+}
+
+/// [`plan`] without the OCR backend, which it never opens (the server, which loads no
+/// OCR runtime, before its OCR worker has said what its backend runs): the compiled
+/// packages are "not known until the OCR backend has loaded".
+pub fn plan_unopened(target: &OcrTarget, rows: &[(String, String)], gpu: bool) -> ModelsPlan {
+    plan_on(target, rows, Packages::Unknown, gpu)
+}
+
+/// [`plan`] in the server, which opens no OCR backend: the files planned now (the
+/// current configuration's rows, what is on disk now), the compiled packages from what
+/// this server's OCR worker reported of its backend ([`ReportedPackages`]).
+pub fn plan_reported(
+    target: &OcrTarget,
+    rows: &[(String, String)],
+    reported: &ReportedPackages,
+    gpu: bool,
+) -> ModelsPlan {
+    plan_on(target, rows, Packages::Reported(reported), gpu)
+}
+
+fn plan_on(
+    target: &OcrTarget,
+    rows: &[(String, String)],
+    source: Packages<'_>,
+    gpu: bool,
+) -> ModelsPlan {
     let config = target.engine_config(Backend::parse(&target.backend_preference()));
     let store = config.store();
-    let pipeline = (open_backend || bunko_engines::torch::backend_if_open().is_some())
-        .then(|| bunko_engines::EnginePipeline::new(config.clone()));
-    let backend = match &pipeline {
-        Some(p) => p.torch().map(|_| ()).map_err(|e| {
-            format!("the OCR backend is not installed here ({e}): run 'mokuro-bunko install-ocr'")
-        }),
-        None => Err("not known until the OCR backend has loaded".to_string()),
+    let backend = match &source {
+        Packages::Open(p) => p.torch().map(|_| ()).map_err(backend_missing),
+        Packages::Reported(r) => match &r.backend_error {
+            Some(e) => Err(e.clone()),
+            None => Ok(()),
+        },
+        Packages::Unknown => Err(UNKNOWN_PACKAGES.to_string()),
     };
-    let gpu = bunko_ocr::runtime::ep_compiled().len() > 1;
     let mut engines = Vec::new();
-    for engine in models::ENGINES {
+    for &engine in models::ENGINES {
         let used = if engine == models::PPOCR {
             !rows.is_empty()
         } else {
@@ -365,10 +541,15 @@ pub fn plan(target: &OcrTarget, rows: &[(String, String)], open_backend: bool) -
                 modes.push("auto-accuracy");
             }
             modes.dedup();
-            match (&pipeline, &backend) {
-                (Some(p), Ok(())) => {
+            match &backend {
+                Ok(()) => {
                     for mode in modes {
-                        match p.package_plan(engine, mode) {
+                        let planned = match &source {
+                            Packages::Open(p) => p.package_plan(engine, mode),
+                            Packages::Reported(r) => r.package_plan(&store, engine, mode),
+                            Packages::Unknown => Err(UNKNOWN_PACKAGES.to_string()),
+                        };
+                        match planned {
                             Ok(pp) => {
                                 for id in pp.package_ids.iter().map(String::as_str) {
                                     add(id);
@@ -406,8 +587,7 @@ pub fn plan(target: &OcrTarget, rows: &[(String, String)], open_backend: bool) -
                         }
                     }
                 }
-                (_, Err(e)) => package_error = Some(format!("compiled packages: {e}")),
-                (None, Ok(())) => {}
+                Err(e) => package_error = Some(format!("compiled packages: {e}")),
             }
         }
         let files = ids
@@ -635,7 +815,7 @@ pub fn wanted_rows(target: &OcrTarget, engine: Option<&str>) -> Vec<(String, Str
 /// generation runs is neither fetched nor missed.
 pub fn planned_ids(rows: &[(String, String)], gpu: bool) -> Vec<&'static str> {
     let mut ids: Vec<&'static str> = Vec::new();
-    for e in models::ENGINES {
+    for &e in models::ENGINES {
         let wanted = e == models::PPOCR || rows.iter().any(|(r, _)| r == e);
         if !wanted {
             continue;
@@ -680,7 +860,7 @@ pub fn download(target: &OcrTarget, engine: Option<&str>) -> CmdResult {
     let gpu = bunko_ocr::runtime::ep_compiled().len() > 1;
     let ids = planned_ids(&rows, gpu);
     // The same plan as `models list` and the admin panel: host files and packages.
-    let total = plan(target, &rows, true).total.to_download;
+    let total = plan(target, &rows, true, gpu).total.to_download;
     println!(
         "Fetching {} into {} ({} to download)",
         engine.unwrap_or("the enabled generations"),
@@ -931,7 +1111,7 @@ mod tests {
             std::fs::write(p.with_extension("verified"), "ok").unwrap();
             want += f.size;
         }
-        let p = plan(&target, &wanted_rows(&target, None), false);
+        let p = plan_unopened(&target, &wanted_rows(&target, None), false);
         assert_eq!(p.total.in_use, want);
         assert_eq!(p.total.other, 3 * 2);
         assert_eq!(p.total.disk, want + 6);
