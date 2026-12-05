@@ -1,7 +1,7 @@
-//! Differential test: [`PropfindCache::live_response`] against the a8150c0f live path
-//! (`compress(Compression::fast(), body)` answered by `respond(hit, "", gzip)`), for
-//! identity and gzip requests, with listings below, at and above [`LIVE_RAW_CAP`] and
-//! fed in chunks that cross it at every alignment the generator reaches.
+//! Differential test: [`PropfindCache::live`] + [`respond`] (with the in-place gzip
+//! header in [`SyncDeflate`]) against the a8150c0f `compress` + `respond` path, for both
+//! identity and gzip requests, asserting identical status, headers (including header
+//! order), `ListingInfo` and body bytes across sizes and chunkings.
 
 use std::io::Read;
 
@@ -9,6 +9,67 @@ use http_body_util::BodyExt;
 
 use super::*;
 use crate::diff_gen::{self, Rng};
+
+/// `compress` at a8150c0f (deflate into a separate `Vec`, then copy after `GZIP_HEADER`).
+fn old_compress(level: Compression, body: impl FnOnce(&mut dyn FnMut(&str))) -> Option<Entry> {
+    let mut crc = crc32fast::Hasher::new();
+    let mut raw_len = 0u64;
+    let mut raw = flate2::Compress::new(level, false);
+    let mut deflated = Vec::with_capacity(64 * 1024);
+    let mut failed = false;
+    let mut feed = |chunk: &str| {
+        crc.update(chunk.as_bytes());
+        raw_len += chunk.len() as u64;
+        if failed {
+            return;
+        }
+        let mut input = chunk.as_bytes();
+        while !input.is_empty() {
+            deflated.reserve(32 * 1024);
+            let (before_in, before_out) = (raw.total_in(), deflated.len());
+            if raw
+                .compress_vec(input, &mut deflated, flate2::FlushCompress::None)
+                .is_err()
+            {
+                failed = true;
+                return;
+            }
+            let taken = (raw.total_in() - before_in) as usize;
+            if taken == 0 && deflated.len() == before_out {
+                failed = true;
+                return;
+            }
+            input = &input[taken..];
+        }
+    };
+    feed(MULTISTATUS_OPEN);
+    body(&mut feed);
+    if failed {
+        return None;
+    }
+    let mut roomy = 0;
+    while roomy < 2 {
+        deflated.reserve(32 * 1024);
+        raw.compress_vec(&[], &mut deflated, flate2::FlushCompress::Sync)
+            .ok()?;
+        roomy = if deflated.len() < deflated.capacity() {
+            roomy + 1
+        } else {
+            0
+        };
+    }
+    let mut gz = Vec::with_capacity(GZIP_HEADER.len() + deflated.len());
+    gz.extend_from_slice(&GZIP_HEADER);
+    gz.extend_from_slice(&deflated);
+    Some(Entry {
+        gz_prefix: Bytes::from(gz),
+        crc,
+        raw_len,
+        owner_tail: Arc::from(""),
+        generated: Instant::now(),
+        last_used: 0,
+    })
+}
 
 struct Seen {
     status: StatusCode,
@@ -63,7 +124,7 @@ fn payload(rng: &mut Rng, len: usize) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn live_response_matches_the_old_live_path() {
+async fn live_matches_the_old_live_path() {
     let dir = tempfile::tempdir().unwrap();
     let roots = Roots {
         library: dir.path().to_path_buf(),
@@ -71,36 +132,20 @@ async fn live_response_matches_the_old_live_path() {
         history: Default::default(),
     };
     let cache = PropfindCache::new(CacheConfig::default(), roots);
-    let frame = MULTISTATUS_OPEN.len() + MULTISTATUS_CLOSE.len();
     let mut rng = Rng::new(0xCAC4E);
-    let mut sizes: Vec<usize> = vec![0, 1, 1000, 200_000];
-    // Totals (with the multistatus frame) of cap - 1, cap, cap + 1 and around.
-    for total in [
-        LIVE_RAW_CAP - 1,
-        LIVE_RAW_CAP,
-        LIVE_RAW_CAP + 1,
-        LIVE_RAW_CAP + 2,
-    ] {
-        sizes.push(total - frame);
-    }
+    let mut sizes: Vec<usize> = vec![0, 1, 1000, 64 * 1024, 200_000, 1024 * 1024];
     for _ in 0..6 * diff_gen::scale() {
-        sizes.push(LIVE_RAW_CAP - frame - 70_000 + rng.below(140_000));
+        sizes.push(rng.below(1_200_000));
     }
-    sizes.push(3 * LIVE_RAW_CAP);
-    let (mut cases, mut raw, mut spilled, mut order_differs) = (0usize, 0usize, 0usize, 0usize);
+    sizes.push(3 * 1024 * 1024);
+    let mut cases = 0usize;
     for &size in &sizes {
         let body = payload(&mut rng, size);
-        // Chunkings: walk's 64 KiB buffers, one piece, random pieces, and a split right
-        // at the cap.
+        // Chunkings: walk's 64 KiB buffers, one piece, random pieces.
         let mut chunkings: Vec<Vec<usize>> = vec![vec![64 * 1024], vec![usize::MAX]];
         for _ in 0..3 {
             chunkings.push((0..8).map(|_| 1 + rng.below(150_000)).collect());
         }
-        let at_cap = LIVE_RAW_CAP
-            .saturating_sub(MULTISTATUS_OPEN.len() + MULTISTATUS_CLOSE.len())
-            .max(1);
-        chunkings.push(vec![at_cap, 1]);
-        chunkings.push(vec![at_cap - 1, 2]);
         for chunking in chunkings {
             let pieces: Vec<String> = {
                 let mut out = Vec::new();
@@ -116,7 +161,7 @@ async fn live_response_matches_the_old_live_path() {
             };
             for gzip in [false, true] {
                 let p_old = pieces.clone();
-                let entry = compress(Compression::fast(), move |feed| {
+                let entry = old_compress(Compression::fast(), move |feed| {
                     for p in &p_old {
                         feed(p);
                     }
@@ -124,56 +169,29 @@ async fn live_response_matches_the_old_live_path() {
                 .unwrap();
                 let old = seen(respond(Hit { entry }, "", gzip)).await;
                 let p_new = pieces.clone();
-                let new = seen(
-                    cache
-                        .live_response(gzip, move |feed| {
-                            for p in &p_new {
-                                feed(p);
-                            }
-                        })
-                        .await
-                        .unwrap(),
-                )
-                .await;
+                let hit = cache
+                    .live(move |feed| {
+                        for p in &p_new {
+                            feed(p);
+                        }
+                    })
+                    .await
+                    .unwrap();
+                let new = seen(respond(hit, "", gzip)).await;
                 let label = format!("size={size} gzip={gzip} chunking={chunking:?}");
                 assert_eq!(new.status, old.status, "{label}");
                 assert_eq!(new.info, old.info, "{label}");
-                let mut old_sorted = old.headers.clone();
-                let mut new_sorted = new.headers.clone();
-                old_sorted.sort();
-                new_sorted.sort();
-                assert_eq!(new_sorted, old_sorted, "{label}");
+                assert_eq!(new.headers, old.headers, "{label} (headers and order)");
+                assert_eq!(new.body, old.body, "{label}");
                 if gzip {
-                    // The gzip path is the old one: the same bytes.
-                    assert_eq!(new.body, old.body, "{label}");
-                    assert_eq!(new.headers, old.headers, "{label} (header order)");
                     assert_eq!(gunzip(&new.body), gunzip(&old.body), "{label}");
                 } else {
-                    assert_eq!(new.body, old.body, "{label}");
                     let want = format!("{MULTISTATUS_OPEN}{body}{MULTISTATUS_CLOSE}");
                     assert_eq!(new.body, want.as_bytes(), "{label}");
-                    if want.len() <= LIVE_RAW_CAP {
-                        raw += 1;
-                    } else {
-                        spilled += 1;
-                    }
-                    if new.headers != old.headers {
-                        if order_differs == 0 {
-                            eprintln!(
-                                "header order differs ({label}): old {:?} new {:?}",
-                                old.headers.iter().map(|h| &h.0).collect::<Vec<_>>(),
-                                new.headers.iter().map(|h| &h.0).collect::<Vec<_>>()
-                            );
-                        }
-                        order_differs += 1;
-                    }
                 }
                 cases += 1;
             }
         }
     }
-    eprintln!(
-        "live_response: {cases} responses identical ({raw} identity raw, {spilled} identity spilled; \
-         header order differs in {order_differs})"
-    );
+    eprintln!("live: {cases} responses identical (body, status, ListingInfo and header order)");
 }
