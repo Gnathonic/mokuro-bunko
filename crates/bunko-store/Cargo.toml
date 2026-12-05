@@ -8,10 +8,12 @@ rust-version.workspace = true
 
 [features]
 default = []
-tokio = ["dep:tokio", "dep:bytes", "dep:futures-util"]
+tokio = ["dep:tokio", "dep:bytes", "dep:futures-util", "dep:bunko-core"]
 watch = ["dep:notify"]
 
 [dependencies]
+# `bunko_core::mem::spawn_blocking` (afs.rs).
+bunko-core = { workspace = true, optional = true, features = ["tokio"] }
 parking_lot.workspace = true
 tracing.workspace = true
 tokio = { workspace = true, optional = true }

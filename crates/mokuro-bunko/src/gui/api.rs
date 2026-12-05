@@ -235,7 +235,7 @@ fn lite() -> Response {
 
 /// Blocking work off the async workers.
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-    tokio::task::spawn_blocking(f).await.ok()
+    bunko_core::mem::spawn_blocking(f).await.ok()
 }
 
 fn library_url(state: &AppState) -> Option<(String, bunko_core::Config)> {

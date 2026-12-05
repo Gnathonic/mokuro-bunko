@@ -1519,7 +1519,7 @@ mod full {
         }
         println!("Unpacking and verifying...");
         let staging2 = staging.clone();
-        let manifest = tokio::task::spawn_blocking(move || {
+        let manifest = bunko_core::mem::spawn_blocking(move || {
             pack::unpack_archive_progress(
                 &parts,
                 whole.as_ref().map(|(s, n)| (s.as_str(), *n)),
@@ -1570,10 +1570,11 @@ mod full {
         let mut fetch = Vec::new();
         for ext in &manifest.external {
             let (e2, st, inst) = (ext.clone(), staging.clone(), installed.clone());
-            let reused = tokio::task::spawn_blocking(move || pack::reuse_external(&inst, &e2, &st))
-                .await
-                .map_err(PackFailure::retry)?
-                .unwrap_or(false);
+            let reused =
+                bunko_core::mem::spawn_blocking(move || pack::reuse_external(&inst, &e2, &st))
+                    .await
+                    .map_err(PackFailure::retry)?
+                    .unwrap_or(false);
             if reused {
                 println!(
                     "  {} {}: taken from the installed pack",
@@ -1623,7 +1624,7 @@ mod full {
             .await
             .map_err(PackFailure::retry)?;
             let (e2, st) = (ext.clone(), staging.clone());
-            tokio::task::spawn_blocking(move || pack::unpack_external(&dest, &e2, &st))
+            bunko_core::mem::spawn_blocking(move || pack::unpack_external(&dest, &e2, &st))
                 .await
                 .map_err(PackFailure::retry)?
                 .map_err(PackFailure::retry)?;

@@ -670,7 +670,7 @@ impl Env {
         self.core.config.write().ocr.local_processing = on;
         let config = self.core.config.read().clone();
         let ocr = self.ocr.clone();
-        tokio::task::spawn_blocking(move || ocr.apply_config(&config))
+        bunko_core::mem::spawn_blocking(move || ocr.apply_config(&config))
             .await
             .unwrap()
     }

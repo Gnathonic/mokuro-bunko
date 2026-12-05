@@ -800,6 +800,28 @@
   that ended, to answer a late result for it, and never forgot one, so a server that
   ran OCR for a long time held one more entry for every session. It now forgets them
   after an hour, and keeps at most 4096.
+- **The server gives memory back after a busy spell, and a few readers no longer keep
+  it high.** Each thread of the server's request pool kept the memory its last
+  requests had used (folder listings, the catalog's library page, file read buffers)
+  for as long as the thread lived, a light steady trickle of requests (a few open
+  reader tabs) kept all 64 of them alive, and SQLite's memory sat in the C library's
+  heap beside it. On a synthetic library of 12,800 volumes the lite server held
+  0.55-0.65 GiB of anonymous memory during a burst of 128 clients and 0.39-0.45 GiB at
+  ten requests a second, against a budget of 64 MiB. A thread now hands its unused
+  memory back when its work on the pool ends (all of it to the system after work that
+  built a large page, after a pause or after many small pieces; to the allocator's
+  shared pool after small work), idle threads of
+  the pool exit after 2 s instead of 10 s, freed memory is returned to the system every
+  few seconds even when nothing else runs, SQLite allocates through the server's
+  allocator with its page cache in one 8 MiB region, and transparent huge pages are off
+  for the server process (the processes it starts, this server's OCR worker included,
+  turn them back on). On the same library and load the server's anonymous memory now
+  peaks at about 150-160 MiB during the burst and sits at 39-45 MiB at the trickle
+  and idle afterwards, on glibc and in the static musl build of the lite image alike
+  (the mapped program adds up to 28 MiB of resident memory). Status polls and small
+  queries cost no measurable extra; on the full mix of a burst the server uses about
+  4% more instructions and up to 14% more CPU per request. The first metadata pass over
+  a library with very large sidecars still peaks near 300 MiB.
 - **The OCR walk no longer downloads every sidecar again after a start or a settings
   change.** With generation upgrades on, every walk asks of each volume whether its main
   `.mokuro` is outdated and whether each generation layer is Bunko's own output at an

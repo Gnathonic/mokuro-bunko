@@ -148,8 +148,12 @@ free of ONNX Runtime.
 
 ## 4. Memory budget (lite build, 1 GB host)
 
-Target steady-state RSS ≤ 64 MB with a 10k-volume library; peak ≤ 256 MB (measured: about
-16 MiB idle in the lite Docker image).
+Target, counted as the server's anonymous resident memory (RssAnon in `/proc/<pid>/status`:
+its heaps and stacks): ≤ 64 MiB steady with a 10k-volume library, ≤ 256 MiB at peak.
+VmRSS adds the resident pages of the executable and its libraries (up to 28 MiB more
+here), which the kernel can drop and read again. The lite Docker image's "about 16 MiB idle" is a
+freshly started server; with the library measured below the static musl build idles at
+24-28 MiB RssAnon after its first pass.
 
 - Responses stream from disk, never buffered; uploads stream to a temp file beside the
   destination, are checked, then renamed (atomic, as 0.5.2 batch 5).
@@ -158,7 +162,106 @@ Target steady-state RSS ≤ 64 MB with a 10k-volume library; peak ≤ 256 MB (me
   still kept, with a warning in the log.
 - SQLite's page cache is 8 MiB split across all connections; `mmap` stays off.
 - mimalloc is the global allocator (returns memory to the OS better than glibc malloc
-  under fragmentation; musl's allocator is too slow for the static Linux build).
+  under fragmentation; musl's allocator is too slow for the static Linux build). It keeps
+  what a thread frees in that thread's heap, and the request runtime's blocking pool has
+  up to 64 threads, so the budget relies on these settings of `serve` (`mokuro-bunko`
+  `memory.rs`). They are process-wide (transparent huge pages, the C heap's arenas,
+  SQLite's allocator), which is sound for the full build only because OCR on the
+  server's machine runs in a process of its own (`mokuro-bunko ocr-worker`, §6): `serve`
+  never runs ONNX Runtime or libtorch.
+  - the server's crates (`bunko-dav`, `bunko-server`, `bunko-store`, `bunko-remote`,
+    `mokuro-bunko`) hand their own work to tokio's blocking pool only through
+    `bunko_core::mem::spawn_blocking` or `block_in_place`, which end it with a release of
+    that thread's heap. What the work allocated from its start decides (the global
+    allocator counts it per thread): from 2 MiB up (the root listing, the catalog's
+    library page, a parsed sidecar), after work that started 500 ms or more after the
+    thread's previous work ended (a trickle), and once the thread has allocated 32 MiB
+    since its last forced one (a burst of series pages and listings, each under 2 MiB:
+    without this bound it held 210-250 MiB), `mi_collect(true)`, which also returns
+    what every arena holds to the system; otherwise (status polls, token checks, a
+    series page under load) `mi_collect(false)`, which hands the thread's empty pages
+    to the shared arena for the next request on any thread. Each at most every 50 ms per
+    thread. `block_in_place` runs the same release on the async worker thread it
+    borrows, measured from the closure's start. A forced collect after small work made
+    the next requests fault the returned pages back in. Their `clippy.toml` forbids
+    tokio's own (`spawn_blocking` of `tokio::task`, `Handle`, `Runtime` and `JoinSet`,
+    `block_in_place`). The metadata thread releases the same way after each piece of work.
+    Not covered: the runtimes' few async worker threads (outside `block_in_place`), and
+    the hops tokio makes on its own: `tokio::fs` (48 call sites; reads of at most 64 KiB
+    on the reader paths, 4 KiB for covers, tokio's cap is 2 MiB) and the DNS lookups of
+    outgoing HTTP requests. They leave little, and a pool thread that does only those
+    exits 2 s after its last;
+  - the request runtime's idle blocking threads exit after 2 s: the pool wakes its
+    longest-idle thread first, so with tokio's 10 s a trickle of requests kept all 64
+    alive;
+  - SQLite allocates through mimalloc (`SQLITE_CONFIG_MALLOC`). On the C library's
+    `malloc` its 8-10 MiB in use held 25-28 MiB on static musl (where `malloc_trim` and
+    `mallopt` do nothing) and 10-21 MiB in glibc's arenas. Its page cache comes from one
+    region of 8 MiB (`SQLITE_CONFIG_PAGECACHE`), resident from the first connection on
+    (SQLite links every slot into a free list then): spread over the blocking threads'
+    pages instead, cached pages left about 20 MiB more at a trickle and idle. With a
+    region SQLite caps the page caches of all databases together (the main one,
+    analytics, a cloud library's index) at its size: once fewer than 10 slots are free a
+    cache reuses its own oldest pages (no difference measured on catalog and listing
+    requests with analytics on). Pages that do not fit a slot come from mimalloc;
+  - the background runtime purges freed memory every 5 s (an idle server allocates
+    nothing that would trigger it), and on glibc trims what is left on the C heap
+    (libwebp for cover thumbnails, zstd), in at most two arenas;
+  - transparent huge pages are off for `serve` (`PR_SET_THP_DISABLE`). The setting
+    survives fork and exec, so `serve` marks the processes it starts
+    (`MOKURO_THP_OFF_BY_SERVE`, unless huge pages were off already when it started) and
+    every other command of the binary that carries the mark turns them back on first
+    (`main.rs`): the OCR worker, `install-ocr --probe` and `update prefetch` run with
+    them; a parent's own THP-off passes through; a self-update re-runs `serve`. The other
+    programs `serve` starts (`nvidia-smi`, `ldconfig`, the tunnel) keep them off.
+
+  Measured on a synthetic library of 12,800 volumes in 1,100 series (sidecars up to
+  28 MB), lite build, 32 cores: 128 clients for 5 min, then 10 requests a second for
+  5 min, then 5.5 min idle. RssAnon / VmRSS in MiB; peaks are the highest RssAnon sampled
+  each second / the kernel's high-water mark (VmHWM, reset before the load). "Before" is
+  the server without these settings, "first fix" the forced release after every piece of
+  work:
+
+  | | glibc before | glibc first fix | glibc now | static musl before | static musl now |
+  |---|---|---|---|---|---|
+  | idle after the first pass | 51 / 78 | 25 / 51 | 34 / 61 | 52-54 / 75-77 | 24 / 46 |
+  | under load | 585 / 614 | 117 / 145 | 131 / 160 | 624-647 / 649-672 | 113 / 138 |
+  | peak from the load on | 648 / 682 | 167 / 197 | 160 / 190 | 677-680 / 705-713 | 146 / 174 |
+  | right after the load | 544 / 573 | 105 / 132 | 131 / 160 | 627-655 / 652-680 | 93 / 118 |
+  | trickle (blocking threads alive) | 397 / 426 (68) | 41 / 68 (14) | 45 / 74 (14) | 443-462 / 468-487 (68) | 43 / 68 (14) |
+  | idle after it | 111 / 140 | 38 / 66 | 42 / 71 | 121-128 / 146-154 | 39 / 64 |
+
+  One run each for "now" (glibc with other work on the machine, load average 19 at the
+  start of the load; static musl on a quiet machine). Without the page-cache region the
+  same release read 63 and 57 MiB at the trickle and idle on glibc, 61 and 53 on musl.
+  These runs predate the 32 MiB bound. A burst of series listings and pages alone (128
+  clients, then 40 requests a second; the machine loaded by other work, so indicative)
+  peaked at 397 MiB before, 235 without the bound and 152-162 with it; on a quiet
+  machine, at full speed, it is still to be measured.
+
+  Cost, measured on a machine shared with other work, so with counters that do not
+  depend on its load: page faults per request (`minflt` of the process, exited threads
+  included), user-space instructions per request (a perf counter inherited by every
+  thread over the load) and CPU per request (utime + stime of the process), each the
+  median of interleaved rounds as a ratio to "before" in the same round. Page faults
+  separate cleanly; instructions and CPU move with the machine's load by more than the
+  effect (one build read 0.62 and 1.53 M instructions per request in two rounds):
+  - status polls and small queries only (volume data, queue and OCR status, series
+    pages; 128 clients): 0.05-0.13 page faults per request against 0.03, instructions
+    0.96x, CPU 0.84-0.91x (6 and 3 rounds): no cost measurable. The first fix took 2.7
+    faults per request here (91x);
+  - the full mix (3 rounds): 112 page faults per request against 1.9, instructions
+    1.04x, CPU 1.14x (1.00-1.15), requests a second 0.87x. The forced release after the
+    root listing and the catalog page, whose pages the next ones fault back in, is what
+    keeps the burst under the peak budget: with a non-forced collect there the server
+    held 351 MiB under load. The first fix took 153 faults per request, CPU 1.20x.
+
+  Not addressed: the cold first metadata pass peaks at 284-291 MiB (VmHWM; 304-318
+  before), above the 256 MiB peak budget: a sidecar (28 MB here) is read whole and parsed
+  into a full JSON tree. The catalog's library page is still built on a blocking thread
+  and freed from another once sent, so up to one page per thread still alive waits for
+  that thread's next collect (2-5 MiB at most here: dropping the page on the blocking
+  thread instead saved no more).
 - The only image decoding on the server is cover thumbnails: one at a time, the decode
   capped, so a hostile "cover" cannot take a small host's memory.
 - The same budget applies to a full build's server process: it loads no OCR backend,

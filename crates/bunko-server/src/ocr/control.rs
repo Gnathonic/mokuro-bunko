@@ -450,7 +450,7 @@ impl OcrControl {
         *self.0.runtime.lock() = tokio::runtime::Handle::try_current().ok();
         // Layers an earlier 0.7 beta's upgrade kept of the replaced file: gone.
         let up = self.0.upgrade.clone();
-        tokio::task::spawn_blocking(move || up.sweep_kept_from_audit());
+        bunko_core::mem::spawn_blocking(move || up.sweep_kept_from_audit());
         let installer = self.installer();
         if local_processing && let Some(factory) = self.0.local.clone() {
             if installer.as_ref().is_some_and(|i| i.running()) {
@@ -962,7 +962,7 @@ impl OcrControl {
         self.send(Msg::Stop);
         let handle = self.0.thread.lock().take();
         if let Some(h) = handle {
-            let _ = tokio::task::spawn_blocking(move || h.join()).await;
+            let _ = bunko_core::mem::spawn_blocking(move || h.join()).await;
         }
         // Bounded: that wind-down waits for the processor at most LOCAL_STOP_WAIT itself,
         // and with the scheduler gone it gets no answer to wait for.

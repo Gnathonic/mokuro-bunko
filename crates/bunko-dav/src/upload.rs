@@ -489,7 +489,7 @@ impl Staging {
         let is_cbz = paths::py_suffix(&paths::file_name(&self.dest)).eq_ignore_ascii_case(".cbz");
         if is_cbz {
             let temp = self.temp.clone();
-            let result = tokio::task::spawn_blocking(move || verify_staged(&temp))
+            let result = bunko_core::mem::spawn_blocking(move || verify_staged(&temp))
                 .await
                 .map_err(|_| {
                     Rejection::new(
@@ -503,10 +503,10 @@ impl Staging {
         }
         if let Some(f) = self.before_publish.take() {
             let temp = self.temp.clone();
-            let _ = tokio::task::spawn_blocking(move || f(&temp)).await;
+            let _ = bunko_core::mem::spawn_blocking(move || f(&temp)).await;
         }
         if let Some(recheck) = self.recheck.take() {
-            let answer = tokio::task::spawn_blocking(move || bunko_store::interactive(recheck))
+            let answer = bunko_core::mem::spawn_blocking(move || bunko_store::interactive(recheck))
                 .await
                 .map_err(|_| {
                     Rejection::new(
@@ -535,16 +535,17 @@ impl Staging {
         let _held = match self.name_check.take() {
             Some((locks, key, check)) => {
                 let held = locks.lock(key).await;
-                let refused = tokio::task::spawn_blocking(move || bunko_store::interactive(check))
-                    .await
-                    .map_err(|_| {
-                        Rejection::new(
-                            500,
-                            "server-error",
-                            "The server failed checking the upload: name check panicked.",
-                            true,
-                        )
-                    })?;
+                let refused =
+                    bunko_core::mem::spawn_blocking(move || bunko_store::interactive(check))
+                        .await
+                        .map_err(|_| {
+                            Rejection::new(
+                                500,
+                                "server-error",
+                                "The server failed checking the upload: name check panicked.",
+                                true,
+                            )
+                        })?;
                 if let Some(rejection) = refused {
                     return Err(rejection);
                 }
@@ -554,7 +555,7 @@ impl Staging {
         };
         if self.keep_identical {
             let (temp, dest) = (self.temp.clone(), self.dest.clone());
-            let same = tokio::task::spawn_blocking(move || same_bytes(&temp, &dest))
+            let same = bunko_core::mem::spawn_blocking(move || same_bytes(&temp, &dest))
                 .await
                 .unwrap_or(false);
             if same {
@@ -575,7 +576,7 @@ impl Staging {
             },
             Durability::Sync,
         );
-        tokio::task::spawn_blocking(move || fs::publish(&temp, &dest, &intent))
+        bunko_core::mem::spawn_blocking(move || fs::publish(&temp, &dest, &intent))
             .await
             .unwrap_or_else(|e| Err(io::Error::other(e)))
             .map_err(|e| Rejection::from_io(&e, "moving the upload into place"))?;

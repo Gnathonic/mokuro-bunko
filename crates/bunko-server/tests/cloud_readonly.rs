@@ -154,7 +154,7 @@ impl Env {
         let storage = services.storage.clone().expect("a cloud library");
         assert!(storage.connected(), "{:?}", storage.problem());
         let steady =
-            tokio::task::spawn_blocking(move || storage.wait_steady(Duration::from_secs(20)))
+            bunko_core::mem::spawn_blocking(move || storage.wait_steady(Duration::from_secs(20)))
                 .await
                 .unwrap();
         assert!(steady, "the first sync finishes");
@@ -846,7 +846,7 @@ async fn a_cloud_arrival_is_busy_until_it_is_judged() {
             None
         }
     }
-    let c = tokio::task::spawn_blocking(cloud_sched).await.unwrap();
+    let c = bunko_core::mem::spawn_blocking(cloud_sched).await.unwrap();
     let db_dir = tempfile::tempdir().unwrap();
     let db = Arc::new(
         bunko_db::Database::open_with(
@@ -888,7 +888,7 @@ async fn a_cloud_arrival_is_busy_until_it_is_judged() {
     .await;
 
     let vol3 = c.layout.library().join("Series/Vol 3.cbz");
-    let c = tokio::task::spawn_blocking(move || {
+    let c = bunko_core::mem::spawn_blocking(move || {
         let fake = c.remote.backend();
         fake.reader_put(&format!("{ROOT}/Series/Vol 3.cbz"), &cbz(2, 100));
         c.remote.feed().poll_now();
@@ -919,7 +919,9 @@ async fn a_cloud_arrival_is_busy_until_it_is_judged() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     stop.cancel();
-    tokio::task::spawn_blocking(move || drop(c)).await.unwrap();
+    bunko_core::mem::spawn_blocking(move || drop(c))
+        .await
+        .unwrap();
 }
 
 /// Spec §3.5 / §9.1: while the store needs a new sign-in the queue holds with

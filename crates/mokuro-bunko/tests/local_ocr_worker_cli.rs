@@ -326,6 +326,23 @@ fn parent_of(pid: u32) -> Option<u32> {
     stat_field(&stat, 1)?.parse().ok()
 }
 
+/// Whether this kernel has transparent huge pages at all.
+#[cfg(target_os = "linux")]
+fn thp_supported() -> bool {
+    std::path::Path::new("/sys/kernel/mm/transparent_hugepage/enabled").exists()
+}
+
+/// Whether transparent huge pages may back a process's memory (`THP_enabled` in its
+/// status; None on a kernel that does not show it, before 5.0).
+#[cfg(target_os = "linux")]
+fn thp_enabled(pid: u32) -> Option<bool> {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("THP_enabled:"))
+        .map(|v| v.trim() == "1")
+}
+
 /// The server's OCR threads: the session runners, their volumes and stats, a
 /// benchmark's (the scheduler's own `ocr-scheduler` and `ocr-helper` are no OCR).
 #[cfg(target_os = "linux")]
@@ -475,6 +492,17 @@ fn a_held_volume_runs_in_a_worker_child_not_in_the_server() {
         assert!(threads.is_empty(), "OCR threads in the server: {threads:?}");
         let maps = backend_maps(s.pid());
         assert!(maps.is_empty(), "the server maps an OCR backend: {maps:?}");
+        // The server turns transparent huge pages off for itself (memory.rs), a setting
+        // its children inherit across exec; the worker turns them back on. (A kernel
+        // without THP shows both off.)
+        if let (true, Some(server)) = (thp_supported(), thp_enabled(s.pid())) {
+            assert!(!server, "the server's transparent huge pages are off");
+            assert_eq!(
+                thp_enabled(worker),
+                Some(true),
+                "the worker's transparent huge pages are back on"
+            );
+        }
     }
     // The worker's own lines reach the server's log.
     assert!(
@@ -758,4 +786,60 @@ fn a_graceful_stop_ends_the_worker_and_the_server_cleanly() {
     }
     // It was told to leave, not killed for its silence.
     assert!(!s.log().contains("stopped unexpectedly"), "{}", s.log());
+}
+
+/// Only a mark from `serve` turns huge pages back on: a worker started with them off by
+/// some other parent (a wrapper, a service unit) keeps them off.
+#[cfg(target_os = "linux")]
+#[test]
+fn huge_pages_come_back_only_in_a_child_of_serve() {
+    use std::os::unix::process::CommandExt;
+    if !thp_supported() {
+        return;
+    }
+    for marked in [false, true] {
+        let env = Env::new();
+        let mut cmd = env.std_cmd();
+        cmd.args(["ocr-worker", "--fake", "{}", "--results"])
+            .arg(env.root().join("results"))
+            .env_remove("MOKURO_THP_OFF_BY_SERVE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if marked {
+            cmd.env("MOKURO_THP_OFF_BY_SERVE", "1");
+        }
+        // SAFETY: prctl is async-signal-safe and touches no memory of ours; nothing else
+        // runs between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
+                Ok(())
+            });
+        }
+        let worker = Running(cmd.spawn().unwrap());
+        let pid = worker.0.id();
+        // Past `main` once its runtime has started threads.
+        let end = Instant::now() + Duration::from_secs(30);
+        while threads_of(pid) < 2 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(threads_of(pid) >= 2, "the worker {pid} started");
+        assert_eq!(
+            thp_enabled(pid),
+            Some(marked),
+            "huge pages {} with the mark {marked}",
+            if marked { "back on" } else { "still off" }
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn threads_of(pid: u32) -> usize {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .unwrap_or_default()
+        .lines()
+        .find_map(|l| l.strip_prefix("Threads:"))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
 }

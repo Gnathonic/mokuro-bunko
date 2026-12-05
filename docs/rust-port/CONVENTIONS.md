@@ -33,7 +33,10 @@ the reference is 0.5.3 (`4016476`, at `../ref-0.5.3`).
   a comment).
 - Logging via `tracing` (`info!`, `warn!`...). Never `println!` outside the CLI.
 - Blocking work (SQLite, fs walks, zip, image decode) is sync code; async callers wrap it
-  in `tokio::task::spawn_blocking`. Library crates other than `bunko-server`,
+  in `tokio::task::spawn_blocking`; in the server's crates (`bunko-dav`, `bunko-server`,
+  `bunko-store`, `bunko-remote`, `mokuro-bunko`) that is `bunko_core::mem::spawn_blocking`,
+  which releases the thread's heap afterwards (ARCHITECTURE.md §4; their `clippy.toml`
+  forbids tokio's own). Library crates other than `bunko-server`,
   `bunko-processor` and `bunko-update` should be sync (no tokio dependency) unless the
   crate doc says otherwise.
 - Time: store and compare the formats 0.5.2 writes, and check each column. Most columns

@@ -570,7 +570,7 @@ where
     Fut: std::future::Future<Output = Result<bool, Fail>>,
 {
     loop {
-        let line = tokio::task::spawn_blocking(|| {
+        let line = bunko_core::mem::spawn_blocking(|| {
             crate::prompt::text_opts("Paste the address here", None, false)
         })
         .await

@@ -331,7 +331,7 @@ async fn switch_once_gone<W: WorkerGone, S: Send + 'static>(
         },
         None => None,
     };
-    tokio::task::spawn_blocking(move || switch(staged))
+    bunko_core::mem::spawn_blocking(move || switch(staged))
         .await
         .map_err(|e| InstallFailure::retry(format!("the switch stopped: {e}")))?
 }

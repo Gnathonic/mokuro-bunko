@@ -896,7 +896,7 @@ impl Installer {
         // start it before a processor registers again, and a server never does.
         if done {
             let me = self.clone();
-            tokio::task::spawn_blocking(move || me.start_extra_if_wanted());
+            bunko_core::mem::spawn_blocking(move || me.start_extra_if_wanted());
         }
     }
 
@@ -1009,7 +1009,7 @@ impl Installer {
             let outcome = me.run_child(now(), Some(&variant)).await;
             let me2 = me.clone();
             let ended =
-                tokio::task::spawn_blocking(move || me2.finish_extra(&variant, outcome, holds))
+                bunko_core::mem::spawn_blocking(move || me2.finish_extra(&variant, outcome, holds))
                     .await;
             if ended.is_err() {
                 me.0.extra_running.store(false, Ordering::SeqCst);
@@ -1173,7 +1173,7 @@ impl Installer {
                 }
                 *t = None;
             }
-            let _ = tokio::task::spawn_blocking(move || me.start_if_needed()).await;
+            let _ = bunko_core::mem::spawn_blocking(move || me.start_if_needed()).await;
         });
     }
 
@@ -2417,7 +2417,7 @@ exit 0"#,
         assert_eq!(inst.start_manual(), Ok(false));
         assert_eq!(inst.start_retry(), Ok(false));
         let me = inst.clone();
-        tokio::task::spawn_blocking(move || me.start_extra_if_wanted())
+        bunko_core::mem::spawn_blocking(move || me.start_extra_if_wanted())
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;

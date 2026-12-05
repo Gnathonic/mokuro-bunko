@@ -44,7 +44,7 @@ oauth = [
 [dependencies]
 # Sidecar names rule v1 (`merge.rs`, the queue file's `done[]`) and the configuration
 # OAuth reads.
-bunko-core.workspace = true
+bunko-core = { workspace = true, features = ["tokio"] }
 bunko-store.workspace = true
 # The queue file v2's format, work clock, dirty test and budget (the store sink,
 # `series_queue.rs`).

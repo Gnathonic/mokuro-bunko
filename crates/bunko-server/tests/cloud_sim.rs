@@ -254,7 +254,7 @@ async fn run(p: Provider) {
     let storage = services.storage.clone().expect("a cloud library");
     assert!(storage.connected(), "{p:?}: {:?}", storage.problem());
     let st = storage.clone();
-    let steady = tokio::task::spawn_blocking(move || st.wait_steady(Duration::from_secs(30)))
+    let steady = bunko_core::mem::spawn_blocking(move || st.wait_steady(Duration::from_secs(30)))
         .await
         .unwrap();
     assert!(steady, "{p:?}: the first sync finishes");

@@ -655,7 +655,7 @@ async fn a_put_during_an_upgrade_is_refused_as_locked_or_makes_the_swap_skip() {
     };
     let up = env.up().clone();
     let cbz = env.lib("A/V1.cbz");
-    tokio::task::spawn_blocking(move || up.direct_replace(&cbz, &layer))
+    bunko_core::mem::spawn_blocking(move || up.direct_replace(&cbz, &layer))
         .await
         .unwrap()
         .unwrap();

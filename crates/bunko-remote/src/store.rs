@@ -99,7 +99,7 @@ pub fn on_events_thread() -> bool {
 
 /// The message for a content method called from inside an async task.
 const IN_ASYNC_TASK: &str = "called from inside an async task: RemoteStore content methods block on \
-     the network; call them from a std thread or tokio::task::spawn_blocking";
+     the network; call them from a std thread or bunko_core::mem::spawn_blocking";
 
 /// Settings of one RemoteStore.
 #[derive(Debug, Clone)]
@@ -338,7 +338,7 @@ impl Events {
         // On a store runtime thread, hand the worker back while waiting; anywhere
         // else (a std thread, possibly inside `block_on`) just wait.
         if on_store_runtime() {
-            tokio::task::block_in_place(|| rx.recv().ok())
+            bunko_core::mem::block_in_place(|| rx.recv().ok())
         } else {
             rx.recv().ok()
         }
@@ -934,7 +934,7 @@ impl<B: Backend> RemoteStore<B> {
                 loop {
                     tokio::time::sleep(Duration::from_secs(30)).await;
                     let Some(g) = g.upgrade() else { return };
-                    tokio::task::block_in_place(|| g.flush_log());
+                    bunko_core::mem::block_in_place(|| g.flush_log());
                 }
             });
         }

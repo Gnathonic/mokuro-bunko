@@ -29,12 +29,9 @@ pub fn run(args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Res
             .min(4),
         n => n as usize,
     };
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(threads)
-        .max_blocking_threads(64)
-        .thread_name("bunko")
-        .enable_all()
-        .build()?;
+    // Before the runtimes start their threads (crate::memory).
+    crate::memory::configure_server();
+    let runtime = crate::memory::request_runtime(threads)?;
     // Background work (metadata passes, cache refreshes, thumbnails, OCR control, update
     // checks) runs on a runtime of its own, so no burst of it can make a request wait
     // (bunko_server::rt).
@@ -48,6 +45,7 @@ pub fn run(args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Res
     ));
     if let Some(rt) = &background.0 {
         bunko_server::rt::set_background(rt.handle().clone());
+        rt.spawn(crate::memory::purge_periodically());
     }
     // Before anything loads an OCR backend pack (the update probe below, OCR): delete
     // what a removal left, and honour an older 0.8's removal put off to this start

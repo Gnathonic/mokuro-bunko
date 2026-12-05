@@ -219,7 +219,7 @@ fn assert_no_temp_files(dir: &Path) {
 
 async fn idle(store: &Arc<RemoteStore<FolderBackend>>) {
     let s = store.clone();
-    let idle = tokio::task::spawn_blocking(move || s.wait_outbox_idle(Duration::from_secs(30)))
+    let idle = bunko_core::mem::spawn_blocking(move || s.wait_outbox_idle(Duration::from_secs(30)))
         .await
         .unwrap();
     assert!(idle, "the outbox drains: {:?}", store.outbox());
@@ -313,7 +313,7 @@ async fn the_lease_marker_is_fresh_and_held_in_the_folder() {
     let store = server.store();
     let handle = server.services.storage.clone().unwrap();
     // The status asks the store's quota: a blocking call, never from an async task.
-    let held = tokio::task::spawn_blocking(move || {
+    let held = bunko_core::mem::spawn_blocking(move || {
         let until = Instant::now() + Duration::from_secs(60);
         while handle.status_json()["lease"]["state"] != "held" {
             if Instant::now() > until {
