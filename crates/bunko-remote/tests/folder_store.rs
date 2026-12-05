@@ -431,3 +431,64 @@ fn a_crash_after_the_rename_adopts_the_file_at_reopen() {
         assert_eq!(fs::read(t.abs(&rel)).unwrap(), bytes, "{name}");
     }
 }
+
+/// Bunko deletes a volume while a walk of the folder that still saw it is on its way:
+/// once that walk's page applies, the volume stays gone. It used to be listed again
+/// until the next walk (seen in CI: the catalog answered 200 for its manifest right
+/// after a successful DELETE).
+#[test]
+fn an_own_delete_stays_deleted_when_a_walk_from_before_it_applies() {
+    use bunko_remote::ChangeItem;
+    use std::sync::mpsc;
+    let t = T::new(&[("S/v.cbz", b"zip"), ("S/keep.cbz", b"keep")]);
+    // Each page that mentions v.cbz is reported, and waits for its own go-ahead.
+    let (seen_tx, seen) = mpsc::channel::<usize>();
+    let go = Arc::new((parking_lot::Mutex::new(0usize), parking_lot::Condvar::new()));
+    let (seen_tx, g2) = (parking_lot::Mutex::new(seen_tx), go.clone());
+    let pages = std::sync::atomic::AtomicUsize::new(0);
+    t.s()
+        .feed()
+        .set_page_hook(Some(Arc::new(move |items: &[ChangeItem]| {
+            let mentions = items.iter().any(|i| match i {
+                ChangeItem::Upsert(n) => n.pid == "S/v.cbz",
+                ChangeItem::Removed { pid } => pid == "S/v.cbz",
+            });
+            if !mentions {
+                return;
+            }
+            let n = pages.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let _ = seen_tx.lock().send(n);
+            let mut allowed = g2.0.lock();
+            while *allowed < n {
+                if g2.1.wait_for(&mut allowed, WAIT).timed_out() {
+                    return;
+                }
+            }
+        })));
+    let allow = |n: usize| {
+        *go.0.lock() = n;
+        go.1.notify_all();
+    };
+    // The volume's modification time moves (in one step: a rewrite would show the
+    // walk an empty file, a write in progress): the walk that follows sees it.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(t.disk("S/v.cbz"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+        .unwrap();
+    assert_eq!(seen.recv_timeout(WAIT).unwrap(), 1, "a walk saw the touch");
+    fs::remove_file(t.abs("S/v.cbz")).unwrap();
+    allow(1);
+    // The walk after it (which sees the delete) is held: the one before has applied.
+    assert_eq!(
+        seen.recv_timeout(WAIT).unwrap(),
+        2,
+        "the walk after the delete"
+    );
+    assert!(!fs::exists(t.abs("S/v.cbz")), "the deleted volume is back");
+    allow(usize::MAX);
+    t.s().feed().set_page_hook(None);
+    assert!(!fs::exists(t.abs("S/v.cbz")));
+    assert!(fs::exists(t.abs("S/keep.cbz")));
+}
