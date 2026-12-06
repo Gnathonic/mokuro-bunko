@@ -116,6 +116,12 @@ test('a Bunko that released the library hands them back at once', async ({ reade
     const series = 'Rig Released';
     await connect(reader, rig);
     await bunkoSeenAlive(reader);
+    // The reader has just read a heartbeat. A release written in that heartbeat's
+    // second has the same Last-Modified, which is all the version a reader up to the
+    // pinned one has on a server that hides ETag from the page (rclone): it reads the
+    // released marker as unchanged until the marker ages out. Let the second pass.
+    // This wait goes once interop/reader.ref pins a reader that tells the two apart.
+    await new Promise((resolve) => setTimeout(resolve, 1100));
 
     const answer = await bunko(rig).disconnectStorage();
     expect(answer.report).toMatchObject({ released: true });
