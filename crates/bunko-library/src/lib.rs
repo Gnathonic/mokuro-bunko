@@ -30,6 +30,7 @@ pub mod pyunicode;
 pub mod schema;
 pub mod service;
 pub mod sidecar;
+mod sidecar_stream;
 pub mod store;
 pub mod update;
 
