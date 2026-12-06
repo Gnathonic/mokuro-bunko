@@ -924,8 +924,17 @@
   request of the pre-budget server (13.3 page faults per request down from 181.6 on
   the initial memory-budget build; 0.32x instructions and 0.52x CPU on identity
   requests), while keeping peak (~162 MiB), trickle (~40 MiB) and idle (~37 MiB)
-  anonymous memory well within budget. The first metadata pass over
-  a library with very large sidecars still peaks near 300 MiB.
+  anonymous memory well within budget.
+- **The first metadata pass over a cold library no longer spikes past the memory budget.**
+  Compiling a volume's metadata used to read its `.mokuro` / `.mokuro.gz` sidecar whole
+  into memory and parse it into a full JSON tree before taking the few fields and counts
+  `series.json` needs: a single dense 28-64 MiB sidecar held 310-680 MiB of anonymous
+  memory. The metadata compiler now streams each sidecar through a 64 KiB buffer,
+  hashing its exact bytes and extracting the needed fields and character counts in one
+  pass without building the JSON tree. On a cold library with 32-64 MiB sidecars (plain
+  and gzipped), peak anonymous memory during the first pass drops from 652-677 MiB to
+  17 MiB (well inside the 256 MiB peak budget) and the pass runs roughly 3x faster, with
+  byte-identical `series.json`, `catalog.json` and cache rows.
 - **The OCR walk no longer downloads every sidecar again after a start or a settings
   change.** With generation upgrades on, every walk asks of each volume whether its main
   `.mokuro` is outdated and whether each generation layer is Bunko's own output at an
