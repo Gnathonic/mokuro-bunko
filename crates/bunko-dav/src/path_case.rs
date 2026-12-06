@@ -40,6 +40,7 @@
 use std::path::{Path, PathBuf};
 
 use bunko_core::fold_groups::{FoldGroups, Frozen};
+use bunko_core::names::{FoldKey, has_fold_collision};
 use bunko_core::reader_tree;
 use bunko_store::fs;
 use http::{Uri, request::Parts};
@@ -92,6 +93,9 @@ fn groups_in(parent: &Path, entries: &[(String, bool)]) -> FoldGroups {
 /// ([`FoldGroups::hidden`]). No listing shows them, no request reads, writes or deletes
 /// them, and no new name is made beside them.
 fn hidden_in(parent: &Path, entries: &[(String, bool)]) -> std::collections::HashSet<String> {
+    if !has_fold_collision(entries.iter().map(|(n, _)| n.as_str())) {
+        return std::collections::HashSet::new();
+    }
     groups_in(parent, entries).hidden().clone()
 }
 
@@ -130,24 +134,70 @@ pub(crate) fn on_disk_name(parent: &Path, name: &str, top: bool) -> Option<Strin
     if top && reader_tree::is_per_user_root_name(name) {
         return None;
     }
+    if top {
+        // The library root often holds thousands of series folders. Stream `read_dir`
+        // directly so a normal lookup (one matching directory, or no match) allocates no
+        // Vec of every folder name and no FoldGroups table.
+        let target = FoldKey::new(name);
+        let mut variants: Vec<(String, bool)> = Vec::new();
+        let mut saw_cbz = false;
+        for entry in fs::read_dir(parent).ok()?.flatten() {
+            let Ok(entry_name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if reader_tree::is_per_user_root_name(&entry_name) {
+                continue;
+            }
+            if entry_name == name || FoldKey::new(&entry_name) == target {
+                let dir = entry.file_type().is_ok_and(|t| t.is_dir());
+                if !dir && bunko_core::sidecar_names::cbz_stem(&entry_name).is_some() {
+                    saw_cbz = true;
+                }
+                variants.push((entry_name, dir));
+            } else if !saw_cbz
+                && bunko_core::sidecar_names::cbz_stem(&entry_name).is_some()
+                && !entry.file_type().is_ok_and(|t| t.is_dir())
+            {
+                saw_cbz = true;
+            }
+        }
+        if variants.is_empty() {
+            return None;
+        }
+        if variants.len() == 1 && (variants[0].1 || !saw_cbz) {
+            return variants.into_iter().next().map(|(n, _)| n);
+        }
+        let entries = listing(parent, top)?;
+        return reachable_in(parent, &entries, name);
+    }
     let entries = listing(parent, top)?;
     reachable_in(parent, &entries, name)
 }
 
 /// [`on_disk_name`] over `entries`, `parent`'s [`listing`].
 fn reachable_in(parent: &Path, entries: &[(String, bool)], name: &str) -> Option<String> {
-    let target = fold_name(name);
-    let variants: Vec<&str> = entries
-        .iter()
-        .map(|(n, _)| n.as_str())
-        .filter(|n| *n == name || fold_name(n) == target)
-        .collect();
+    let target = FoldKey::new(name);
+    let mut variants: Vec<(&str, bool)> = Vec::new();
+    for (n, dir) in entries {
+        if n == name || FoldKey::new(n) == target {
+            variants.push((n.as_str(), *dir));
+        }
+    }
     if variants.is_empty() {
         return None;
+    }
+    if variants.len() == 1
+        && (variants[0].1
+            || !entries
+                .iter()
+                .any(|(n, dir)| !*dir && bunko_core::sidecar_names::cbz_stem(n).is_some()))
+    {
+        return Some(variants[0].0.to_string());
     }
     let hidden = hidden_in(parent, entries);
     variants
         .into_iter()
+        .map(|(n, _)| n)
         .filter(|n| !hidden.contains(*n))
         .min()
         .map(str::to_string)
@@ -166,10 +216,10 @@ pub(crate) fn spelled_otherwise(parent: &Path, name: &str, top: bool) -> bool {
     let Some(entries) = listing(parent, top) else {
         return false;
     };
-    let target = fold_name(name);
+    let target = FoldKey::new(name);
     let any = entries
         .iter()
-        .any(|(n, _)| n == name || fold_name(n) == target);
+        .any(|(n, _)| n == name || FoldKey::new(n) == target);
     any && reachable_in(parent, &entries, name).as_deref() != Some(name)
 }
 
@@ -557,3 +607,7 @@ mod tests {
         assert_eq!(library_relative("/inbox/x"), None);
     }
 }
+
+#[cfg(test)]
+#[path = "path_case_diff.rs"]
+pub(crate) mod diff;

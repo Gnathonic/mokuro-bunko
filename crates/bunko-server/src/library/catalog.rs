@@ -7,6 +7,7 @@
 //! router. The volume manifest is the exception: it is always served, gated like a
 //! `GET` of the volume's `.cbz` ([`router`]).
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use axum::Router;
@@ -146,40 +147,44 @@ async fn handle_api(
 // /catalog/api/library
 // ---------------------------------------------------------------------------
 
+struct DisplayExtra {
+    titles: Map<String, Value>,
+    tag: Option<String>,
+}
+
 /// `_display_facts_by_series_key`: `titles` (non-empty object) and `tag` (non-blank)
 /// per series key.
-fn display_facts(deps: &LibraryDeps) -> std::collections::HashMap<String, Map<String, Value>> {
-    let rows = match deps.db.list_series_facts() {
+fn display_facts(deps: &LibraryDeps) -> std::collections::HashMap<String, DisplayExtra> {
+    let rows = match deps.db.list_series_display_facts() {
         Ok(rows) => rows,
         Err(error) => {
             tracing::warn!(%error, "catalog: series facts unavailable");
             return Default::default();
         }
     };
-    let mut out = std::collections::HashMap::new();
+    let mut out = std::collections::HashMap::with_capacity(rows.len());
     for row in rows {
-        let mut entry = Map::new();
-        if !row.titles.is_empty() {
-            entry.insert("titles".into(), Value::Object(row.titles));
-        }
-        if let Some(tag) = row.tag.filter(|t| !bunko_db::pyfmt::strip(t).is_empty()) {
-            entry.insert("tag".into(), Value::String(tag));
-        }
-        if !entry.is_empty() {
-            out.insert(row.series_key, entry);
+        let tag = row.tag.filter(|t| !bunko_db::pyfmt::strip(t).is_empty());
+        if !row.titles.is_empty() || tag.is_some() {
+            out.insert(
+                row.series_key,
+                DisplayExtra {
+                    titles: row.titles,
+                    tag,
+                },
+            );
         }
     }
     out
 }
 
-fn community_by_key(deps: &LibraryDeps) -> std::collections::HashMap<String, Value> {
+fn community_by_key(
+    deps: &LibraryDeps,
+) -> std::collections::HashMap<String, bunko_db::CommunityDetails> {
     match deps.db.list_community_details() {
         Ok(rows) => rows
             .into_iter()
-            .map(|row| {
-                let score = row.score.map_or(Value::Null, Value::from);
-                (row.series_key, json!({"score": score, "tags": row.tags, "genres": row.genres, "source": row.source}))
-            })
+            .map(|row| (row.series_key.clone(), row))
             .collect(),
         Err(_) => Default::default(),
     }
@@ -196,83 +201,164 @@ fn popular_ranks(deps: &LibraryDeps, names: &[&str]) -> Option<Vec<Option<u32>>>
     Some(crate::analytics::popular::ranks(&popular.counts(), names))
 }
 
-/// Add `popular_rank` to the series that have one.
-fn add_ranks(series: &mut [Value], ranks: Option<Vec<Option<u32>>>) {
-    let Some(ranks) = ranks else { return };
-    for (info, rank) in series.iter_mut().zip(ranks) {
-        if let (Value::Object(info), Some(rank)) = (info, rank) {
-            info.insert("popular_rank".into(), Value::from(rank));
-        }
+fn write_json_opt_str(out: &mut String, value: Option<&str>) {
+    match value {
+        Some(s) => bunko_db::pyfmt::write_str(out, s, true),
+        None => out.push_str("null"),
     }
+}
+
+fn write_json_f64(out: &mut String, value: f64) {
+    if value.is_finite() {
+        bunko_db::pyfmt::write_float(out, value);
+    } else {
+        out.push_str("null");
+    }
+}
+
+fn write_json_map(out: &mut String, map: &Map<String, Value>) {
+    let style = bunko_db::pyfmt::JsonStyle::DEFAULT_ASCII;
+    out.push('{');
+    for (i, (key, item)) in map.iter().enumerate() {
+        if i > 0 {
+            out.push_str(style.item_separator);
+        }
+        bunko_db::pyfmt::write_str(out, key, style.ensure_ascii);
+        out.push_str(style.key_separator);
+        bunko_db::pyfmt::write_value(out, item, style);
+    }
+    out.push('}');
+}
+
+fn write_json_array(out: &mut String, items: &[Value]) {
+    let style = bunko_db::pyfmt::JsonStyle::DEFAULT_ASCII;
+    out.push('[');
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(style.item_separator);
+        }
+        bunko_db::pyfmt::write_value(out, item, style);
+    }
+    out.push(']');
+}
+
+fn write_display_extra(out: &mut String, extra: &DisplayExtra) {
+    if !extra.titles.is_empty() {
+        out.push_str(", \"titles\": ");
+        write_json_map(out, &extra.titles);
+    }
+    if let Some(tag) = &extra.tag {
+        out.push_str(", \"tag\": ");
+        bunko_db::pyfmt::write_str(out, tag, true);
+    }
+}
+
+fn write_community(out: &mut String, details: &bunko_db::CommunityDetails) {
+    out.push_str(", \"community\": {\"score\": ");
+    match details.score {
+        Some(score) => write_json_f64(out, score),
+        None => out.push_str("null"),
+    }
+    out.push_str(", \"tags\": ");
+    write_json_array(out, &details.tags);
+    out.push_str(", \"genres\": ");
+    write_json_array(out, &details.genres);
+    out.push_str(", \"source\": ");
+    bunko_db::pyfmt::write_str(out, &details.source, true);
+    out.push('}');
 }
 
 /// `_list_library`: the root view's one slim payload (Python `json.dumps` text), with
 /// each series' `popular_rank` (1 = the most downloaded over the last 30 days) when
 /// analytics has one for it.
+///
+/// Written directly into one pre-sized buffer rather than through a `Vec<serde_json::Value>`
+/// of `Map`s: for a 1,100-series library that cuts per-request transient allocations from
+/// several MiB down to the rows and the output string itself, byte-identical to
+/// `pyfmt::dumps(..., JsonStyle::DEFAULT_ASCII)`.
 fn list_library(deps: &LibraryDeps) -> String {
     let facts = display_facts(deps);
     let rows = deps.db.list_catalog_series().unwrap_or_else(|error| {
         tracing::warn!(%error, "catalog: catalog_folders unavailable; listing from the index");
         Vec::new()
     });
-    let mut series: Vec<Value> = Vec::new();
     if !rows.is_empty() {
         let community = community_by_key(deps);
         let ranks = {
             let names: Vec<&str> = rows.iter().map(|r| r.folder_name.as_str()).collect();
             popular_ranks(deps, &names)
         };
-        for row in rows {
-            let mut info = Map::new();
-            info.insert("name".into(), Value::String(row.folder_name.clone()));
-            info.insert("path".into(), Value::String(row.folder_name));
-            info.insert(
-                "cover".into(),
-                row.cover_path.map_or(Value::Null, Value::String),
-            );
-            info.insert("volume_count".into(), Value::from(row.volume_count));
-            info.insert(
-                "latest_volume_modified".into(),
-                Value::from(row.latest_volume_modified),
-            );
-            info.insert("total_pages".into(), Value::from(row.total_pages));
-            info.insert("total_chars".into(), Value::from(row.total_chars));
-            info.insert("missing_pages".into(), Value::from(row.missing_pages));
-            info.insert("damaged_volumes".into(), Value::from(row.damaged_volumes));
-            if let Some(extra) = facts.get(&row.series_key) {
-                info.extend(extra.clone());
-            }
-            if let Some(details) = community.get(&row.series_key) {
-                info.insert("community".into(), details.clone());
-            }
-            series.push(Value::Object(info));
-        }
-        add_ranks(&mut series, ranks);
+        format_catalog_rows(&rows, &facts, &community, ranks.as_deref())
     } else {
         // First boot, before the startup pass filled the table: never blank.
         let snapshot = deps.runtime.index().get_snapshot();
         let names: Vec<&str> = snapshot.series.iter().map(|e| e.name.as_str()).collect();
         let ranks = popular_ranks(deps, &names);
-        for entry in &snapshot.series {
-            let mut info = Map::new();
-            info.insert("name".into(), Value::String(entry.name.clone()));
-            info.insert("path".into(), Value::String(entry.name.clone()));
-            info.insert(
-                "cover".into(),
-                entry.cover.clone().map_or(Value::Null, Value::String),
-            );
-            info.insert("volume_count".into(), Value::from(entry.volumes.len()));
-            if let Some(extra) = facts.get(&normalize_volume_title_key(&entry.name)) {
-                info.extend(extra.clone());
+        let mut out = String::with_capacity(snapshot.series.len() * 128 + 32);
+        out.push_str("{\"series\": [");
+        for (i, entry) in snapshot.series.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
             }
-            series.push(Value::Object(info));
+            out.push_str("{\"name\": ");
+            bunko_db::pyfmt::write_str(&mut out, &entry.name, true);
+            out.push_str(", \"path\": ");
+            bunko_db::pyfmt::write_str(&mut out, &entry.name, true);
+            out.push_str(", \"cover\": ");
+            write_json_opt_str(&mut out, entry.cover.as_deref());
+            let _ = write!(out, ", \"volume_count\": {}", entry.volumes.len());
+            if let Some(extra) = facts.get(&normalize_volume_title_key(&entry.name)) {
+                write_display_extra(&mut out, extra);
+            }
+            if let Some(rank) = ranks.as_ref().and_then(|r| r.get(i).copied().flatten()) {
+                let _ = write!(out, ", \"popular_rank\": {rank}");
+            }
+            out.push('}');
         }
-        add_ranks(&mut series, ranks);
+        out.push_str("]}");
+        out
     }
-    bunko_db::pyfmt::dumps(
-        &json!({ "series": series }),
-        bunko_db::pyfmt::JsonStyle::DEFAULT_ASCII,
-    )
+}
+
+fn format_catalog_rows(
+    rows: &[bunko_db::CatalogSeries],
+    facts: &std::collections::HashMap<String, DisplayExtra>,
+    community: &std::collections::HashMap<String, bunko_db::CommunityDetails>,
+    ranks: Option<&[Option<u32>]>,
+) -> String {
+    let mut out = String::with_capacity(rows.len() * 256 + 32);
+    out.push_str("{\"series\": [");
+    for (i, row) in rows.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str("{\"name\": ");
+        bunko_db::pyfmt::write_str(&mut out, &row.folder_name, true);
+        out.push_str(", \"path\": ");
+        bunko_db::pyfmt::write_str(&mut out, &row.folder_name, true);
+        out.push_str(", \"cover\": ");
+        write_json_opt_str(&mut out, row.cover_path.as_deref());
+        let _ = write!(out, ", \"volume_count\": {}", row.volume_count);
+        out.push_str(", \"latest_volume_modified\": ");
+        write_json_f64(&mut out, row.latest_volume_modified);
+        let _ = write!(
+            out,
+            ", \"total_pages\": {}, \"total_chars\": {}, \"missing_pages\": {}, \"damaged_volumes\": {}",
+            row.total_pages, row.total_chars, row.missing_pages, row.damaged_volumes
+        );
+        if let Some(extra) = facts.get(&row.series_key) {
+            write_display_extra(&mut out, extra);
+        }
+        if let Some(details) = community.get(&row.series_key) {
+            write_community(&mut out, details);
+        }
+        if let Some(rank) = ranks.and_then(|r| r.get(i).copied().flatten()) {
+            let _ = write!(out, ", \"popular_rank\": {rank}");
+        }
+        out.push('}');
+    }
+    out.push_str("]}");
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -774,4 +860,119 @@ fn build_manifest(deps: &LibraryDeps, series: &str, volume: &str, headers: &Head
         Some(headers),
         &[("cache-control", "no-store")],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_catalog_library_json_is_byte_identical_to_serde_value_tree() {
+        let rows = vec![
+            bunko_db::CatalogSeries {
+                series_key: "alpha".into(),
+                folder_name: "Alpha \"Series\" \\1".into(),
+                cover_path: Some("Alpha/v01.webp".into()),
+                volume_count: 12,
+                latest_volume_modified: 1_790_878_208.5,
+                total_pages: 2400,
+                total_chars: 180_000,
+                missing_pages: 0,
+                damaged_volumes: 0,
+            },
+            bunko_db::CatalogSeries {
+                series_key: "jp".into(),
+                folder_name: "日本語シリーズ".into(),
+                cover_path: None,
+                volume_count: 1,
+                latest_volume_modified: 0.0,
+                total_pages: 100,
+                total_chars: 5000,
+                missing_pages: 2,
+                damaged_volumes: 1,
+            },
+        ];
+        let mut facts = std::collections::HashMap::new();
+        let mut titles = Map::new();
+        titles.insert("en".into(), Value::String("Japanese Series".into()));
+        titles.insert("ja".into(), Value::String("日本語".into()));
+        facts.insert(
+            "jp".to_string(),
+            DisplayExtra {
+                titles: titles.clone(),
+                tag: Some("manga".into()),
+            },
+        );
+        let mut community = std::collections::HashMap::new();
+        community.insert(
+            "alpha".to_string(),
+            bunko_db::CommunityDetails {
+                series_key: "alpha".into(),
+                score: Some(8.75),
+                tags: vec![Value::String("Action".into())],
+                genres: vec![Value::String("Adventure".into())],
+                source: "anilist".into(),
+                fetched_at: "2026-01-01".into(),
+            },
+        );
+        community.insert(
+            "jp".to_string(),
+            bunko_db::CommunityDetails {
+                series_key: "jp".into(),
+                score: None,
+                tags: vec![],
+                genres: vec![Value::String("Slice of Life".into())],
+                source: "mal".into(),
+                fetched_at: "2026-01-01".into(),
+            },
+        );
+        let ranks = vec![Some(1u32), None];
+
+        let got = format_catalog_rows(&rows, &facts, &community, Some(&ranks));
+
+        // Reference: the original Value/Map builder + pyfmt::dumps(DEFAULT_ASCII).
+        let mut series: Vec<Value> = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            let mut info = Map::new();
+            info.insert("name".into(), Value::String(row.folder_name.clone()));
+            info.insert("path".into(), Value::String(row.folder_name.clone()));
+            info.insert(
+                "cover".into(),
+                row.cover_path.clone().map_or(Value::Null, Value::String),
+            );
+            info.insert("volume_count".into(), Value::from(row.volume_count));
+            info.insert(
+                "latest_volume_modified".into(),
+                Value::from(row.latest_volume_modified),
+            );
+            info.insert("total_pages".into(), Value::from(row.total_pages));
+            info.insert("total_chars".into(), Value::from(row.total_chars));
+            info.insert("missing_pages".into(), Value::from(row.missing_pages));
+            info.insert("damaged_volumes".into(), Value::from(row.damaged_volumes));
+            if let Some(extra) = facts.get(&row.series_key) {
+                if !extra.titles.is_empty() {
+                    info.insert("titles".into(), Value::Object(extra.titles.clone()));
+                }
+                if let Some(tag) = &extra.tag {
+                    info.insert("tag".into(), Value::String(tag.clone()));
+                }
+            }
+            if let Some(d) = community.get(&row.series_key) {
+                let score = d.score.map_or(Value::Null, Value::from);
+                info.insert(
+                    "community".into(),
+                    json!({"score": score, "tags": d.tags, "genres": d.genres, "source": d.source}),
+                );
+            }
+            if let Some(rank) = ranks[i] {
+                info.insert("popular_rank".into(), Value::from(rank));
+            }
+            series.push(Value::Object(info));
+        }
+        let want = bunko_db::pyfmt::dumps(
+            &json!({ "series": series }),
+            bunko_db::pyfmt::JsonStyle::DEFAULT_ASCII,
+        );
+        assert_eq!(got, want);
+    }
 }

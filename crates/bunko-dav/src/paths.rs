@@ -158,11 +158,19 @@ const HREF_ESCAPE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'~');
 
-pub fn href(path: &str, collection: bool) -> String {
-    let mut p = utf8_percent_encode(path, HREF_ESCAPE).to_string();
-    if collection && !p.ends_with('/') {
-        p.push('/');
+pub fn push_href(out: &mut String, path: &str, collection: bool) {
+    let start = out.len();
+    for chunk in utf8_percent_encode(path, HREF_ESCAPE) {
+        out.push_str(chunk);
     }
+    if collection && !out[start..].ends_with('/') {
+        out.push('/');
+    }
+}
+
+pub fn href(path: &str, collection: bool) -> String {
+    let mut p = String::with_capacity(path.len() + usize::from(collection));
+    push_href(&mut p, path, collection);
     p
 }
 

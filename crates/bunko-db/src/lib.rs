@@ -58,7 +58,7 @@ pub use invites::{
 };
 pub use ocr::OcrSidecar;
 pub use schema::SCHEMA_VERSION;
-pub use series::{CatalogSeries, CommunityDetails, SeriesFacts};
+pub use series::{CatalogSeries, CommunityDetails, SeriesDisplayFacts, SeriesFacts};
 pub use sidecar_facts::{SidecarFacts, SidecarFactsKey};
 pub use tokens::{TOKEN_TOUCH_SECONDS, TokenKind, token_hash};
 pub use uploads::{fold_series_title_key, layer_sidecar_volume_path, normalize_volume_key};
