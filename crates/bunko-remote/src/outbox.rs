@@ -1743,14 +1743,14 @@ impl<B: Backend> Core<B> {
             path: self.abs(&rel),
             is_dir: false,
         });
+        if is_series_queue_op(op) {
+            self.series_queue_outcome(op.id, true);
+        }
         // Last: whoever waits for the op to stop being live sees all of the above.
         op.state = OpState::Committed;
         op.result_pid = Some(node.pid.clone());
         op.result_cver = Some(node.cver.clone());
         let _ = self.save_op(op);
-        if is_series_queue_op(op) {
-            self.series_queue_outcome(op.id, true);
-        }
         self.fail_at("COMMITTED")?;
         Ok(Step::Done(Published {
             version: Some(Version::new(node.cver)),
