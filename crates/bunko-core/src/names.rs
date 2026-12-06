@@ -15,6 +15,9 @@
 //! the contract with Mokuro Reader) folds stems its own way
 //! ([`crate::sidecar_names::stem_fold`]) and is not changed by it.
 
+use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
+
 use unicode_normalization::UnicodeNormalization;
 
 use crate::casefold_table::CASEFOLD;
@@ -87,7 +90,91 @@ pub fn fold_name(name: &str) -> String {
 /// `SERIES.JSON` and `series\u{200B}.json`, which every host makes one file, are
 /// `series.json` everywhere it is checked.
 pub fn is_fixed_name(name: &str, fixed: &str) -> bool {
+    if name.is_ascii() && fixed.is_ascii() {
+        return name.eq_ignore_ascii_case(fixed);
+    }
     fold_name(name) == fold_name(fixed)
+}
+
+/// Stack-allocated buffer size for [`FoldKey::Ascii`] hashing.
+const FOLD_KEY_STACK: usize = 256;
+
+/// A filename folded under [`fold_name`] for equality and hashing, without allocating for
+/// ASCII names up to [`FOLD_KEY_STACK`] bytes.
+///
+/// Two `FoldKey`s are equal and hash identically if and only if [`fold_name`] gives the
+/// same string for both, including across ASCII and non-ASCII spellings (`"STRASSE"` and
+/// `"Straße"`, `"s.cbz"` and `"ſ.cbz"`, `"Vol1"` and `"Vol\u{200B}1"`).
+#[derive(Debug, Clone)]
+pub enum FoldKey<'a> {
+    /// An ASCII slice of at most [`FOLD_KEY_STACK`] bytes, compared and hashed as its
+    /// ASCII lowercase.
+    Ascii(&'a str),
+    /// A folded string from [`fold_name`].
+    Owned(String),
+}
+
+impl<'a> FoldKey<'a> {
+    pub fn new(name: &'a str) -> Self {
+        if name.is_ascii() && name.len() <= FOLD_KEY_STACK {
+            Self::Ascii(name)
+        } else {
+            Self::Owned(fold_name(name))
+        }
+    }
+}
+
+impl PartialEq for FoldKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Ascii(a), Self::Ascii(b)) => a.eq_ignore_ascii_case(b),
+            (Self::Ascii(a), Self::Owned(b)) | (Self::Owned(b), Self::Ascii(a)) => {
+                a.len() == b.len()
+                    && a.as_bytes()
+                        .iter()
+                        .zip(b.as_bytes())
+                        .all(|(&x, &y)| x.to_ascii_lowercase() == y)
+            }
+            (Self::Owned(a), Self::Owned(b)) => a == b,
+        }
+    }
+}
+
+impl Eq for FoldKey<'_> {}
+
+impl Hash for FoldKey<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Ascii(s) => {
+                let mut buf = [0u8; FOLD_KEY_STACK];
+                for (dst, &b) in buf.iter_mut().zip(s.as_bytes()) {
+                    *dst = b.to_ascii_lowercase();
+                }
+                state.write_usize(s.len());
+                state.write(&buf[..s.len()]);
+            }
+            Self::Owned(s) => {
+                state.write_usize(s.len());
+                state.write(s.as_bytes());
+            }
+        }
+    }
+}
+
+/// Do any two names in `names` fold alike under [`fold_name`]?
+///
+/// When `false`, [`crate::fold_groups::FoldGroups::new`] over the same names has no
+/// groups and hides nothing, so callers that only need the hidden set can skip building
+/// the full group tables.
+pub fn has_fold_collision<'a>(names: impl IntoIterator<Item = &'a str>) -> bool {
+    let iter = names.into_iter();
+    let mut seen = HashSet::with_capacity(iter.size_hint().0);
+    for name in iter {
+        if !seen.insert(FoldKey::new(name)) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -200,5 +287,44 @@ mod tests {
             let once = fold_name(name);
             assert_eq!(fold_name(&once), once, "{name:?}");
         }
+    }
+
+    #[test]
+    fn fold_key_matches_fold_name_and_hash_across_ascii_and_unicode() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let hash_of = |k: &super::FoldKey<'_>| {
+            let mut h = DefaultHasher::new();
+            k.hash(&mut h);
+            h.finish()
+        };
+
+        let pairs = [
+            ("Kingdom", "KINGDOM"),
+            ("Straße", "STRASSE"),
+            ("Straße", "strasse"),
+            ("ſ.cbz", "S.CBZ"),
+            ("ı", "I"),
+            ("\u{212A}", "k"),
+            ("Vol\u{200B}1.cbz", "VOL1.CBZ"),
+            ("Pok\u{e9}mon", "POKE\u{301}MON"),
+            ("ΟΔΟΣ", "οδοσ"),
+            (&"A".repeat(300), &"a".repeat(300)),
+        ];
+        for (a, b) in pairs {
+            let ka = super::FoldKey::new(a);
+            let kb = super::FoldKey::new(b);
+            assert_eq!(ka, kb, "{a:?} vs {b:?}");
+            assert_eq!(kb, ka, "{b:?} vs {a:?}");
+            assert_eq!(hash_of(&ka), hash_of(&kb), "hash {a:?} vs {b:?}");
+            assert!(super::has_fold_collision([a, b]), "{a:?} vs {b:?}");
+        }
+        assert!(!super::has_fold_collision([
+            "Series 0001",
+            "Series 0002",
+            "Straße",
+            "Pokemon"
+        ]));
     }
 }

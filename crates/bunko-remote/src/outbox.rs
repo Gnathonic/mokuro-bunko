@@ -1703,6 +1703,7 @@ impl<B: Backend> Core<B> {
 
     /// COMMITTED (§5.7 step 6): ledger, index, caches, event.
     pub(crate) fn commit_put(&self, op: &mut Op, node: RNode, parent: &str) -> Result<Step, Crash> {
+        self.feed.own_write(&node.pid, false);
         let name = nfc(&node.name_raw);
         let sha = op.sha256.map(hex::encode);
         let _ = self.state.ledger_put(&LedgerRow {
@@ -1825,6 +1826,7 @@ impl<B: Backend> Core<B> {
     }
 
     fn commit_mkdir(&self, op: &mut Op, node: RNode, own: bool) -> Result<Step, Crash> {
+        self.feed.own_write(&node.pid, false);
         let _ = self.state.ledger_put(&LedgerRow {
             pid: node.pid.clone(),
             cver: node.cver.clone(),
@@ -1916,6 +1918,10 @@ impl<B: Backend> Core<B> {
         old_pid: &str,
         node: RNode,
     ) -> Result<Step, Crash> {
+        self.feed.own_write(old_pid, node.is_dir);
+        if node.pid != old_pid {
+            self.feed.own_write(&node.pid, node.is_dir);
+        }
         let name = nfc(&node.name_raw);
         let rebased = self.caps.path_ids && node.pid != old_pid;
         if rebased {
@@ -2051,6 +2057,7 @@ impl<B: Backend> Core<B> {
         node: Option<RNode>,
     ) -> Result<Step, Crash> {
         let is_dir = node.as_ref().is_some_and(|n| n.is_dir);
+        self.feed.own_write(pid, is_dir);
         if self.state.ledger_rows(pid).is_empty() {
             if let Some(n) = &node {
                 let _ = self.state.ledger_put(&LedgerRow {

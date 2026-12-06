@@ -1,6 +1,7 @@
 //! PROPFIND: property values and the multistatus writer (spec §8.2, §8.3.2).
 
 use std::cell::RefCell;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use parking_lot::Mutex;
@@ -9,7 +10,11 @@ use std::collections::HashMap;
 use bunko_core::reader_tree::Caller;
 
 use crate::locks::LockManager;
-use crate::resource::{FileKind, Resource, Roots, content_type, http_date, now_secs, rfc3339};
+use crate::resource::{
+    FileKind, Resource, Roots, content_type, now_secs, push_http_date, push_rfc3339,
+};
+#[cfg(test)]
+use crate::resource::{http_date, rfc3339};
 use crate::xml::{self, DAV_NS, Element};
 
 /// What a PROPFIND asks for.
@@ -154,10 +159,29 @@ impl PropCtx<'_> {
     }
 }
 
+/// Reusable scratch buffers for [`write_response_with`], avoiding per-resource allocations
+/// during multi-entry PROPFIND walks.
+#[derive(Default)]
+struct ResponseScratch {
+    ok: String,
+    missing: String,
+}
+
 /// One `<D:response>` for `res`.
 pub fn write_response(out: &mut String, res: &Resource, mode: &Mode, ctx: &PropCtx<'_>) {
+    let mut scratch = ResponseScratch::default();
+    write_response_with(out, res, mode, ctx, &mut scratch);
+}
+
+fn write_response_with(
+    out: &mut String,
+    res: &Resource,
+    mode: &Mode,
+    ctx: &PropCtx<'_>,
+    scratch: &mut ResponseScratch,
+) {
     out.push_str("<D:response><D:href>");
-    out.push_str(&xml::escape_text(&res.href()));
+    crate::paths::push_href(out, res.path(), res.is_collection());
     out.push_str("</D:href>");
     let names: &[&str] = if res.is_collection() {
         &FOLDER_PROPS
@@ -166,47 +190,70 @@ pub fn write_response(out: &mut String, res: &Resource, mode: &Mode, ctx: &PropC
     };
     match mode {
         Mode::AllProp => {
-            let mut ok = String::new();
-            let mut missing = String::new();
-            for name in names {
-                match live_value(res, name) {
-                    Some(v) => push_prop(&mut ok, Some(DAV_NS), name, Some(v.as_str())),
-                    None => push_prop(&mut missing, Some(DAV_NS), name, None),
+            if !matches!(res, Resource::Virtual { .. }) {
+                // Every property in FOLDER_PROPS / FILE_PROPS is present on physical
+                // folders and files, so stream directly into `out` with no scratch copy.
+                out.push_str("<D:propstat><D:prop>");
+                for name in names {
+                    let present = write_live_prop(out, res, name);
+                    debug_assert!(present);
                 }
+                out.push_str("</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>");
+            } else {
+                scratch.ok.clear();
+                scratch.missing.clear();
+                for name in names {
+                    if !write_live_prop(&mut scratch.ok, res, name) {
+                        push_prop(&mut scratch.missing, Some(DAV_NS), name, None);
+                    }
+                }
+                push_propstat(out, &scratch.ok, "200 OK");
+                push_propstat(out, &scratch.missing, "404 Not Found");
             }
-            push_propstat(out, &ok, "200 OK");
-            push_propstat(out, &missing, "404 Not Found");
         }
         Mode::PropName => {
-            let mut ok = String::new();
+            out.push_str("<D:propstat><D:prop>");
             for name in names {
-                push_prop(&mut ok, Some(DAV_NS), name, None);
+                xml::push_prop_open_tag(out, Some(DAV_NS), name, true);
             }
-            push_propstat(out, &ok, "200 OK");
+            out.push_str("</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>");
         }
         Mode::Named(list) => {
-            let mut ok = String::new();
-            let mut missing = String::new();
+            scratch.ok.clear();
+            scratch.missing.clear();
             for el in list {
                 let ns = el.ns.as_deref();
-                let value = if ns == Some(DAV_NS) {
+                if ns == Some(DAV_NS) {
                     match el.local.as_str() {
-                        "lockdiscovery" => ctx.locks.map(|l| lockdiscovery(res, l, ctx.username())),
-                        "supportedlock" => Some(SUPPORTED_LOCK.to_string()),
-                        name => live_value(res, name),
+                        "lockdiscovery" => match ctx.locks {
+                            Some(l) => {
+                                let v = lockdiscovery(res, l, ctx.username());
+                                push_prop(&mut scratch.ok, ns, &el.local, Some(v.as_str()));
+                            }
+                            None => push_prop(&mut scratch.missing, ns, &el.local, None),
+                        },
+                        "supportedlock" => {
+                            push_prop(&mut scratch.ok, ns, &el.local, Some(SUPPORTED_LOCK));
+                        }
+                        name => {
+                            if !write_live_prop(&mut scratch.ok, res, name) {
+                                push_prop(&mut scratch.missing, ns, name, None);
+                            }
+                        }
                     }
                 } else {
-                    ctx.dead
+                    let value = ctx
+                        .dead
                         .and_then(|d| d.get(&resource_key(res, ctx.username()), ns, &el.local))
-                        .map(|e| dead_inner(&e))
-                };
-                match value {
-                    Some(v) => push_prop(&mut ok, ns, &el.local, Some(v.as_str())),
-                    None => push_prop(&mut missing, ns, &el.local, None),
+                        .map(|e| dead_inner(&e));
+                    match value {
+                        Some(v) => push_prop(&mut scratch.ok, ns, &el.local, Some(v.as_str())),
+                        None => push_prop(&mut scratch.missing, ns, &el.local, None),
+                    }
                 }
             }
-            push_propstat(out, &ok, "200 OK");
-            push_propstat(out, &missing, "404 Not Found");
+            push_propstat(out, &scratch.ok, "200 OK");
+            push_propstat(out, &scratch.missing, "404 Not Found");
         }
     }
     out.push_str("</D:response>");
@@ -214,13 +261,114 @@ pub fn write_response(out: &mut String, res: &Resource, mode: &Mode, ctx: &PropC
 
 fn push_prop(out: &mut String, ns: Option<&str>, local: &str, value: Option<&str>) {
     match value {
-        Some("") => out.push_str(&xml::prop_open_tag(ns, local, true)),
+        Some("") | None => xml::push_prop_open_tag(out, ns, local, true),
         Some(v) => {
-            out.push_str(&xml::prop_open_tag(ns, local, false));
+            xml::push_prop_open_tag(out, ns, local, false);
             out.push_str(v);
-            out.push_str(&xml::prop_close_tag(ns, local));
+            xml::push_prop_close_tag(out, ns, local);
         }
-        None => out.push_str(&xml::prop_open_tag(ns, local, true)),
+    }
+}
+
+/// Write a `DAV:` live property element (`<D:name>...</D:name>` or `<D:name />`) directly
+/// into `out`. Returns `false` (leaving `out` unchanged) when `res` has no such property.
+fn write_live_prop(out: &mut String, res: &Resource, name: &str) -> bool {
+    match name {
+        "resourcetype" => {
+            if res.is_collection() {
+                out.push_str("<D:resourcetype><D:collection /></D:resourcetype>");
+            } else {
+                out.push_str("<D:resourcetype />");
+            }
+            true
+        }
+        "creationdate" => {
+            out.push_str("<D:creationdate>");
+            push_rfc3339(
+                out,
+                res.stat().map(|s| s.ctime_secs).unwrap_or_else(now_secs),
+            );
+            out.push_str("</D:creationdate>");
+            true
+        }
+        "getcontentlength" => match res {
+            Resource::File { stat, .. } => {
+                let _ = write!(
+                    out,
+                    "<D:getcontentlength>{}</D:getcontentlength>",
+                    stat.size
+                );
+                true
+            }
+            _ => false,
+        },
+        "getcontenttype" => match res {
+            Resource::File { phys, .. } => {
+                let ct = match phys.file_name().and_then(|n| n.to_str()) {
+                    Some(n) => content_type(n),
+                    None => content_type(&crate::paths::file_name(phys)),
+                };
+                out.push_str("<D:getcontenttype>");
+                out.push_str(ct);
+                out.push_str("</D:getcontenttype>");
+                true
+            }
+            _ => false,
+        },
+        "getlastmodified" => {
+            out.push_str("<D:getlastmodified>");
+            push_http_date(out, res.last_modified());
+            out.push_str("</D:getlastmodified>");
+            true
+        }
+        "displayname" => {
+            let borrowed: Option<&str> = match res {
+                Resource::Virtual { path } => {
+                    let trimmed = path.trim_matches('/');
+                    if trimmed.is_empty() {
+                        Some("mokuro-bunko")
+                    } else {
+                        Some(crate::paths::uri_name(path))
+                    }
+                }
+                Resource::Folder { phys, .. } | Resource::File { phys, .. } => {
+                    phys.file_name().and_then(|n| n.to_str())
+                }
+            };
+            let owned;
+            let dn = match borrowed {
+                Some(s) => s,
+                None => {
+                    owned = res.display_name();
+                    owned.as_str()
+                }
+            };
+            if dn.is_empty() {
+                out.push_str("<D:displayname />");
+            } else {
+                out.push_str("<D:displayname>");
+                xml::push_escaped_text(out, dn);
+                out.push_str("</D:displayname>");
+            }
+            true
+        }
+        "getetag" => match res {
+            Resource::Folder { stat, .. } => {
+                let _ = write!(out, "<D:getetag>{:.6}</D:getetag>", stat.mtime_f64());
+                true
+            }
+            Resource::File { stat, .. } => {
+                let _ = write!(
+                    out,
+                    "<D:getetag>{:.6}-{}</D:getetag>",
+                    stat.mtime_f64(),
+                    stat.size
+                );
+                true
+            }
+            Resource::Virtual { .. } => false,
+        },
+        _ => false,
     }
 }
 
@@ -245,6 +393,7 @@ fn dead_inner(el: &Element) -> String {
 }
 
 /// The inner XML of a `DAV:` live property, or `None` when the resource has none.
+#[cfg(test)]
 pub fn live_value(res: &Resource, name: &str) -> Option<String> {
     let stat = res.stat();
     match name {
@@ -305,13 +454,24 @@ pub fn walk(
     sink: &mut dyn FnMut(&str),
 ) {
     let mut buf = String::with_capacity(64 * 1024);
+    let mut scratch = ResponseScratch::default();
     let mut ancestors: Vec<PathBuf> = Vec::new();
     match res.phys() {
         Some(p) => ancestors.extend(bunko_store::fs::canonicalize(p).ok()),
         // The virtual roots list the library itself.
         None => ancestors.push(roots.library.clone()),
     }
-    walk_inner(roots, res, depth, mode, ctx, sink, &mut buf, &mut ancestors);
+    walk_inner(
+        roots,
+        res,
+        depth,
+        mode,
+        ctx,
+        sink,
+        &mut buf,
+        &mut scratch,
+        &mut ancestors,
+    );
     if !buf.is_empty() {
         sink(&buf);
     }
@@ -326,9 +486,10 @@ fn walk_inner(
     ctx: &PropCtx<'_>,
     sink: &mut dyn FnMut(&str),
     buf: &mut String,
+    scratch: &mut ResponseScratch,
     ancestors: &mut Vec<PathBuf>,
 ) {
-    write_response(buf, res, mode, ctx);
+    write_response_with(buf, res, mode, ctx, scratch);
     if buf.len() >= 64 * 1024 {
         sink(buf);
         buf.clear();
@@ -343,7 +504,7 @@ fn walk_inner(
             let members = roots.members_hiding(res, ctx.caller, Some(&mut hidden));
             let mut tail = tail.borrow_mut();
             for res in &hidden {
-                write_response(&mut tail, res, mode, ctx);
+                write_response_with(&mut tail, res, mode, ctx, scratch);
             }
             members
         }
@@ -351,7 +512,7 @@ fn walk_inner(
     };
     for child in members {
         if !child.is_collection() || child_depth == Some(0) {
-            write_response(buf, &child, mode, ctx);
+            write_response_with(buf, &child, mode, ctx, scratch);
             if buf.len() >= 64 * 1024 {
                 sink(buf);
                 buf.clear();
@@ -362,13 +523,203 @@ fn walk_inner(
             Resource::Folder { .. } => match roots.walkable(&child, ancestors, ctx.caller) {
                 Some(canon) => {
                     ancestors.push(canon);
-                    walk_inner(roots, &child, child_depth, mode, ctx, sink, buf, ancestors);
+                    walk_inner(
+                        roots,
+                        &child,
+                        child_depth,
+                        mode,
+                        ctx,
+                        sink,
+                        buf,
+                        scratch,
+                        ancestors,
+                    );
                     ancestors.pop();
                 }
                 // Listed, not descended (symlink out of the library, or a loop).
-                None => write_response(buf, &child, mode, ctx),
+                None => write_response_with(buf, &child, mode, ctx, scratch),
             },
-            _ => walk_inner(roots, &child, child_depth, mode, ctx, sink, buf, ancestors),
+            _ => walk_inner(
+                roots,
+                &child,
+                child_depth,
+                mode,
+                ctx,
+                sink,
+                buf,
+                scratch,
+                ancestors,
+            ),
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resource::Stat;
+
+    /// Reference serializer using the pre-optimization `live_value` + `prop_open_tag` path,
+    /// pinned to verify byte-identical XML output across resource kinds and modes.
+    fn reference_write_response(res: &Resource, mode: &Mode, ctx: &PropCtx<'_>) -> String {
+        let mut out = String::new();
+        out.push_str("<D:response><D:href>");
+        out.push_str(&xml::escape_text(&res.href()));
+        out.push_str("</D:href>");
+        let names: &[&str] = if res.is_collection() {
+            &FOLDER_PROPS
+        } else {
+            &FILE_PROPS
+        };
+        let push =
+            |buf: &mut String, ns: Option<&str>, local: &str, value: Option<&str>| match value {
+                Some("") | None => buf.push_str(&xml::prop_open_tag(ns, local, true)),
+                Some(v) => {
+                    buf.push_str(&xml::prop_open_tag(ns, local, false));
+                    buf.push_str(v);
+                    buf.push_str(&xml::prop_close_tag(ns, local));
+                }
+            };
+        match mode {
+            Mode::AllProp => {
+                let mut ok = String::new();
+                let mut missing = String::new();
+                for name in names {
+                    match live_value(res, name) {
+                        Some(v) => push(&mut ok, Some(DAV_NS), name, Some(v.as_str())),
+                        None => push(&mut missing, Some(DAV_NS), name, None),
+                    }
+                }
+                push_propstat(&mut out, &ok, "200 OK");
+                push_propstat(&mut out, &missing, "404 Not Found");
+            }
+            Mode::PropName => {
+                let mut ok = String::new();
+                for name in names {
+                    push(&mut ok, Some(DAV_NS), name, None);
+                }
+                push_propstat(&mut out, &ok, "200 OK");
+            }
+            Mode::Named(list) => {
+                let mut ok = String::new();
+                let mut missing = String::new();
+                for el in list {
+                    let ns = el.ns.as_deref();
+                    let value = if ns == Some(DAV_NS) {
+                        match el.local.as_str() {
+                            "lockdiscovery" => {
+                                ctx.locks.map(|l| lockdiscovery(res, l, ctx.username()))
+                            }
+                            "supportedlock" => Some(SUPPORTED_LOCK.to_string()),
+                            name => live_value(res, name),
+                        }
+                    } else {
+                        ctx.dead
+                            .and_then(|d| d.get(&resource_key(res, ctx.username()), ns, &el.local))
+                            .map(|e| dead_inner(&e))
+                    };
+                    match value {
+                        Some(v) => push(&mut ok, ns, &el.local, Some(v.as_str())),
+                        None => push(&mut missing, ns, &el.local, None),
+                    }
+                }
+                push_propstat(&mut out, &ok, "200 OK");
+                push_propstat(&mut out, &missing, "404 Not Found");
+            }
+        }
+        out.push_str("</D:response>");
+        out
+    }
+
+    #[test]
+    fn direct_propfind_response_is_byte_identical_to_reference() {
+        let folder_stat = Stat {
+            size: 4096,
+            mtime_secs: 1_790_878_208,
+            mtime_nanos: 881_310_000,
+            ctime_secs: 1_790_878_000,
+            is_dir: true,
+        };
+        let file_stat = Stat {
+            size: 123_456,
+            mtime_secs: 1_790_878_208,
+            mtime_nanos: 500_000_000,
+            ctime_secs: 1_790_878_100,
+            is_dir: false,
+        };
+        let resources = [
+            Resource::Folder {
+                path: "/mokuro-reader/A & B <日本語>".into(),
+                phys: PathBuf::from("/lib/A & B <日本語>"),
+                stat: folder_stat,
+                kind: FileKind::Library,
+            },
+            Resource::File {
+                path: "/mokuro-reader/A & B/Vol #1 & <2>.CBZ".into(),
+                phys: PathBuf::from("/lib/A & B/Vol #1 & <2>.CBZ"),
+                stat: file_stat,
+                kind: FileKind::Library,
+            },
+            Resource::File {
+                path: "/mokuro-reader/S/Vol.mokuro.gz".into(),
+                phys: PathBuf::from("/lib/S/Vol.mokuro.gz"),
+                stat: file_stat,
+                kind: FileKind::Library,
+            },
+        ];
+        let locks = LockManager::default();
+        let dead = DeadProps::default();
+        let ctx = PropCtx {
+            caller: None,
+            locks: Some(&locks),
+            dead: Some(&dead),
+            hidden_personal: None,
+        };
+        let named = Mode::Named(vec![
+            Element {
+                ns: Some(DAV_NS.into()),
+                local: "displayname".into(),
+                children: vec![],
+                text: String::new(),
+            },
+            Element {
+                ns: Some(DAV_NS.into()),
+                local: "getcontentlength".into(),
+                children: vec![],
+                text: String::new(),
+            },
+            Element {
+                ns: Some(DAV_NS.into()),
+                local: "getetag".into(),
+                children: vec![],
+                text: String::new(),
+            },
+            Element {
+                ns: Some(DAV_NS.into()),
+                local: "supportedlock".into(),
+                children: vec![],
+                text: String::new(),
+            },
+            Element {
+                ns: Some("urn:custom".into()),
+                local: "missing".into(),
+                children: vec![],
+                text: String::new(),
+            },
+        ]);
+        let modes = [Mode::AllProp, Mode::PropName, named];
+        let mut scratch = ResponseScratch::default();
+        for res in &resources {
+            for mode in &modes {
+                let mut got = String::new();
+                write_response_with(&mut got, res, mode, &ctx, &mut scratch);
+                let want = reference_write_response(res, mode, &ctx);
+                assert_eq!(got, want, "mismatch for {} in {mode:?}", res.path());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "propfind_diff.rs"]
+mod diff;

@@ -7,6 +7,8 @@ import {
     copiesBelow,
     filesBelow,
     mergeProblems,
+    nestedChanges,
+    nestedState,
     perUserBelow,
     replacedBelow,
     writesOutside,
@@ -193,5 +195,36 @@ test("a root's per-user files, every copy, are what S1 waits on to hold still", 
         'history/dev/2026-11.json month mm',
         'volume-data.json vd-1 aa',
         'volume-data.json vd-2 aa',
+    ]);
+});
+
+test("the nested root: a Bunko's own series files are no change, anything else is", () => {
+    const seed = { nested: 'N' };
+    const before = [
+        folder('B', '', 'mokuro-reader'),
+        folder('N', 'B', 'mokuro-reader'),
+        folder('S', 'N', 'S1 Nested'),
+        file('vol', 'S', 'Vol 1.cbz', '2026-10-30T12:00:00.000Z', { sha256: 'aa' }),
+    ];
+    const state = nestedState(before, seed);
+    const written = [
+        ...before,
+        file('sj', 'S', 'series.json', '2026-10-30T12:00:30.000Z', { sha256: 'ss' }),
+        file('cover', 'S', 'Vol 1.webp', '2026-10-30T12:00:30.000Z', { sha256: 'cc' }),
+        // Regression (S1 on Drive): the series queue file, written once OCR is owed.
+        file('queue', 'S', '.mokuro-series-queue.json', '2026-10-30T12:00:31.000Z', { sha256: 'qq' }),
+    ];
+    assert.deepEqual(nestedChanges(written, seed, state), []);
+    // A file of the series rewritten, and a file that is nobody's to add, both show.
+    const touched = [
+        ...written.map((r) => (r.id === 'vol' ? { ...r, sha256: 'bb' } : r)),
+        file('stray', 'S', 'Vol 2.cbz', '2026-10-30T12:00:32.000Z', { sha256: 'dd' }),
+        // The v1 root queue file is never stored: one here is a change.
+        file('v1', 'N', '.mokuro-queue.json', '2026-10-30T12:00:32.000Z', { sha256: 'ee' }),
+    ];
+    assert.deepEqual(nestedChanges(touched, seed, state), [
+        'changed S1 Nested/Vol 1.cbz',
+        'added S1 Nested/Vol 2.cbz',
+        'added .mokuro-queue.json',
     ]);
 });

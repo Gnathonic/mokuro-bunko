@@ -787,6 +787,17 @@
 - **Dependency updates**: zip 9, rcgen 0.14, windows 0.62, windows-sys 0.61.
 
 ### Fixed
+- **A volume deleted or renamed in a cloud or local-folder library no longer comes
+  back for a moment.** When the library's change check had read the folder just
+  before Bunko deleted, renamed or rewrote a file, and what it read was taken in just
+  after, the file reappeared as it was until the next check (seconds on a local
+  folder, up to the poll interval on a cloud store): a deleted volume was listed again
+  and its pages answered, a renamed one showed under its old name (or under both), a
+  rewritten file showed its previous version. On Google Drive, OneDrive and MEGA what
+  the server keeps about a renamed volume (its upload and OCR records, its identity)
+  followed it back to the old name and stayed there. Bunko now looks at such a file
+  once more before it believes the older view; that costs one extra request, and only
+  when the two meet.
 - **Turning OCR on this machine off returns its memory and GPU memory.** Its models
   were freed, but the backend and the GPU runtime it had loaded, and the memory and GPU
   memory they held, stayed in the server until a restart. They are now loaded by this
@@ -818,9 +829,17 @@
   turn them back on). On the same library and load the server's anonymous memory now
   peaks at about 150-160 MiB during the burst and sits at 39-45 MiB at the trickle
   and idle afterwards, on glibc and in the static musl build of the lite image alike
-  (the mapped program adds up to 28 MiB of resident memory). Status polls and small
-  queries cost no measurable extra; on the full mix of a burst the server uses about
-  4% more instructions and up to 14% more CPU per request.
+  (the mapped program adds up to 28 MiB of resident memory). Cutting the transient
+  allocations on WebDAV listings, path-case lookups and the catalog's library page
+  (direct XML and JSON writing, writing the gzip header in place, and streaming
+  root-folder lookups without building full fold tables when no case-variant collision
+  exists) keeps those requests below the forced release threshold under load: on a
+  12,880-volume library with `Accept-Encoding: gzip` on every request (as the reader
+  sends), the full mix uses roughly 0.38x the instructions and 0.55x the CPU per
+  request of the pre-budget server (13.3 page faults per request down from 181.6 on
+  the initial memory-budget build; 0.32x instructions and 0.52x CPU on identity
+  requests), while keeping peak (~162 MiB), trickle (~40 MiB) and idle (~37 MiB)
+  anonymous memory well within budget.
 - **The first metadata pass over a cold library no longer spikes past the memory budget.**
   Compiling a volume's metadata used to read its `.mokuro` / `.mokuro.gz` sidecar whole
   into memory and parse it into a full JSON tree before taking the few fields and counts
@@ -1381,6 +1400,43 @@
 - **Mokuro Reader tells WebDAV servers apart only by type.** Its protection for
   edited OCR from a server counts every WebDAV server as one provider, so a second
   WebDAV server (another Bunko included) is taken for the first.
+
+## [0.7.12] - 2026-11-10
+
+On Windows, a console window no longer flashes up every few seconds while the app runs.
+
+### Fixed
+- **No more console windows flashing on Windows**
+  ([#79](https://github.com/Gnathonic/mokuro-bunko/issues/79)). With an NVIDIA card, the
+  app (`mokuro-bunko.exe`) ran `nvidia-smi` every few seconds to show GPU load. The app,
+  and the server and processor it starts, have no console of their own, so Windows
+  opened a console window for each run, and it flashed up on screen. `nvidia-smi` now
+  runs without a window. So do the other console programs they start: the hardware
+  check's `nvidia-smi`, `whoami` and `icacls` when a processor is paired, the
+  `cloudflared` a server starts (its window stayed for as long as the tunnel was up), and
+  the new version while an update fetches its files.
+- **A processor registers again after an install failure that cleared quickly.** If an
+  OCR backend install failed and the failure cleared before the processor looked, the
+  processor never registered with the library again until it restarted.
+- **Uploads with a stale Unicode name field are accepted.** Some zip tools store a
+  second, UTF-8 copy of each member's name (the Info-ZIP Unicode Path field). When that
+  copy no longer matched the name, upload verification refused the whole archive as "not
+  a readable zip", although the library reads it. A copy that does not match is now
+  ignored, as the library's own reader does.
+
+### Changed
+- **Archives made on macOS keep their real member names.** Archive Utility writes UTF-8
+  names without marking them as UTF-8. Damage reports from upload and processor
+  verification now show those names as written instead of as mojibake, and a new cover
+  for such an archive is the first image by its real names (covers already made are
+  kept).
+- **A member that inflates past its declared size is damaged.** Processor verification
+  passed such a member when its checksum matched; it now reports it as damaged, as the
+  upload check already did.
+- **An upload whose zip directory has a malformed extra field is refused as damaged.**
+  An extra field that runs past its directory entry used to be ignored at upload. The
+  library's own archive reader already refused nearly every such archive.
+- **Dependency updates**: zip 9, rcgen 0.14, windows 0.62, windows-sys 0.61.
 
 ## [0.7.11] - 2026-11-07
 
