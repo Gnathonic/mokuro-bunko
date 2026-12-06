@@ -243,18 +243,51 @@ freshly started server; with the library measured below the static musl build id
   depend on its load: page faults per request (`minflt` of the process, exited threads
   included), user-space instructions per request (a perf counter inherited by every
   thread over the load) and CPU per request (utime + stime of the process), each the
-  median of interleaved rounds as a ratio to "before" in the same round. Page faults
-  separate cleanly; instructions and CPU move with the machine's load by more than the
-  effect (one build read 0.62 and 1.53 M instructions per request in two rounds):
-  - status polls and small queries only (volume data, queue and OCR status, series
-    pages; 128 clients): 0.05-0.13 page faults per request against 0.03, instructions
-    0.96x, CPU 0.84-0.91x (6 and 3 rounds): no cost measurable. The first fix took 2.7
-    faults per request here (91x);
-  - the full mix (3 rounds): 112 page faults per request against 1.9, instructions
-    1.04x, CPU 1.14x (1.00-1.15), requests a second 0.87x. The forced release after the
-    root listing and the catalog page, whose pages the next ones fault back in, is what
-    keeps the burst under the peak budget: with a non-forced collect there the server
-    held 351 MiB under load. The first fix took 153 faults per request, CPU 1.20x.
+  median of interleaved rounds against "before" (`a85b77a6`, pre-memory-budget). The
+  primary mix sends `Accept-Encoding: gzip` on every request, as Mokuro Reader does in a
+  browser; the identity mix (no `Accept-Encoding`) is kept alongside it:
+  - Before the allocation fixes below, the forced release after the root listing and the
+    catalog page (plus the per-request folder-fold tables on every WebDAV path lookup)
+    fired constantly under the gzip full mix, taking 181.6 page faults per request
+    against 0.26 before, 1.22x CPU per request and 0.89x requests a second (and 184.6
+    faults, 1.25x CPU, 0.87x req/s on the identity mix; previously measured on a busier
+    machine as 112 faults against 1.9, 1.04x instructions, 1.14x CPU and 0.87x req/s).
+  - Cutting the transient allocations on those hot paths — direct XML writing in
+    `propfind::walk` without per-property `String`s, writing the gzip header in place
+    inside `SyncDeflate`, writing `/catalog/api/library` directly into one pre-sized
+    buffer instead of a `Vec<serde_json::Value>` of `Map`s, and skipping `FoldGroups` /
+    full root listings when a folder has no fold collision — keeps those requests below
+    the 2 MiB forced-release threshold during a burst while leaving the release policy
+    and the compressed `Depth: 1` streaming path intact. Measured on 12,880 volumes in
+    1,100 series (1,080 series of 11 volumes + 20 of 50; lite glibc release build, 32
+    cores, 64 clients, load average 5.0–26.1 across the runs):
+    - **gzip full 6-request mix (primary, `Accept-Encoding: gzip` on every request; 5
+      interleaved rounds, 2,400 requests each)**: 6.62 M instructions per request
+      against 17.61 M before and 17.71 M on the parent memory-budget build (0.38x of
+      before), 1.43 ms CPU per request against 2.62 ms before and 3.19 ms on parent
+      (0.55x of before, 0.45x of parent), 13.29 page faults per request against 0.26
+      before and 181.62 on parent, 4,035 req/s (spread 1,928–4,057, noisy) against
+      3,461 before (2,435–3,476) and 3,067 on parent (1,715–3,122);
+    - **gzip small queries (OCR status, config, series page, `series.json`, all with
+      `Accept-Encoding: gzip`; 5 interleaved rounds, 3,000 requests each)**: 0.63 M
+      instructions per request against 2.26 M before (0.28x), 0.46 ms CPU against
+      0.63 ms before (0.73x), 0.56 page faults against 0.08 before and 7.29 on parent,
+      11,138 req/s (spread 4,243–11,438, noisy) against 10,402 before;
+    - **identity full 6-request mix (secondary, no `Accept-Encoding`; 3 interleaved
+      rounds, 2,400 requests each)**: 5.27 M instructions per request against 16.26 M
+      before and 16.36 M on parent (0.32x of before), 1.33 ms CPU per request against
+      2.56 ms before and 3.19 ms on parent (0.52x of before, 0.42x of parent), 13.19
+      page faults against 0.26 before and 184.59 on parent, 4,005 req/s (spread
+      3,993–4,014) against 3,348 before (3,095–3,447) and 2,924 on parent (2,762–3,041);
+    - **memory on the same 12,880-volume library (gzip mix, 64 clients for 30 s full
+      mix, 30 s long-series medium burst, 40 s trickle at 10 req/s, 30 s idle; load
+      average 14.4–26.1)**: peak RssAnon 161.8 MiB (VmHWM 193.6) against 510.9 MiB
+      before and 148.9 MiB on parent; right after the full burst 115.3 MiB against
+      501.4 before and 87.8 on parent (the ~28 MiB difference is reusable mimalloc pages
+      kept in the shared arenas between 32 MiB forced-release cycles now that listings
+      and catalog pages stay below the 2 MiB threshold); after the medium burst 98.8 MiB
+      against 121.7 on parent; trickle 40.2 MiB against 349.0 before and 48.1 on parent;
+      idle 36.5 MiB against 79.5 before and 38.5 on parent.
 
   Not addressed: the cold first metadata pass peaks at 284-291 MiB (VmHWM; 304-318
   before), above the 256 MiB peak budget: a sidecar (28 MB here) is read whole and parsed

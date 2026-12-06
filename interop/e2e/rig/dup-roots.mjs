@@ -266,12 +266,16 @@ export function nestedState(rows, seed) {
     return Object.fromEntries([...filesBelow(rows, seed.nested)].map(([p, r]) => [p, `${r.id}:${r.sha256}`]));
 }
 
-/** What a Bunko compiles beside a series wherever the series lives: its index and covers. */
-const COMPILED = /\/(series\.json|[^/]+\.webp)$/;
+/**
+ * What a Bunko writes beside a series wherever the series lives: its index, its covers
+ * and, once it owes the series OCR, the series' queue file (queue file v2). Which of
+ * them are there when S1 looks depends on how far the first walk has come.
+ */
+const COMPILED = /\/(series\.json|\.mokuro-series-queue\.json|[^/]+\.webp)$/;
 
 /**
  * The nested root left as it was (`before`, nestedState's): every file in it the same
- * node with the same bytes, and nothing new but what a Bunko compiles for the series
+ * node with the same bytes, and nothing new but what a Bunko writes for the series
  * that lives there. Answers what differs.
  */
 export function nestedChanges(rows, seed, before) {

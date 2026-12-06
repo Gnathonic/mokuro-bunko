@@ -155,21 +155,59 @@ fn attach(stack: &mut [Element], root: &mut Option<Element>, el: Element) -> Res
     }
 }
 
+pub fn push_escaped_text(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let rep = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
+        }
+        out.push_str(rep);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
+}
+
 pub fn escape_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            c => out.push(c),
-        }
-    }
+    push_escaped_text(&mut out, s);
     out
 }
 
+pub fn push_escaped_attr(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let rep = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
+        }
+        out.push_str(rep);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
+}
+
 pub fn escape_attr(s: &str) -> String {
-    escape_text(s).replace('"', "&quot;")
+    let mut out = String::with_capacity(s.len());
+    push_escaped_attr(&mut out, s);
+    out
 }
 
 /// The opening of every multistatus document, byte for byte as WsgiDAV 4.3.5 sends it.
@@ -178,23 +216,64 @@ pub const MULTISTATUS_OPEN: &str =
     "<?xml version=\"1.0\" encoding=\"utf-8\" ?>\n<D:multistatus xmlns:D=\"DAV:\">";
 pub const MULTISTATUS_CLOSE: &str = "</D:multistatus>";
 
-/// One property as it appears inside `<D:prop>`: either a `DAV:` element written with the
-/// `D:` prefix, or a foreign one with its own namespace declaration.
-pub fn prop_open_tag(ns: Option<&str>, local: &str, empty: bool) -> String {
+/// Append one opening (or self-closing) property tag directly to `out`.
+pub fn push_prop_open_tag(out: &mut String, ns: Option<&str>, local: &str, empty: bool) {
     let end = if empty { " />" } else { ">" };
     match ns {
-        Some(DAV_NS) => format!("<D:{local}{end}"),
-        Some(ns) => format!("<ns0:{local} xmlns:ns0=\"{}\"{end}", escape_attr(ns)),
-        None => format!("<{local}{end}"),
+        Some(DAV_NS) => {
+            out.push_str("<D:");
+            out.push_str(local);
+            out.push_str(end);
+        }
+        Some(ns) => {
+            out.push_str("<ns0:");
+            out.push_str(local);
+            out.push_str(" xmlns:ns0=\"");
+            push_escaped_attr(out, ns);
+            out.push('"');
+            out.push_str(end);
+        }
+        None => {
+            out.push('<');
+            out.push_str(local);
+            out.push_str(end);
+        }
     }
 }
 
-pub fn prop_close_tag(ns: Option<&str>, local: &str) -> String {
+pub fn push_prop_close_tag(out: &mut String, ns: Option<&str>, local: &str) {
     match ns {
-        Some(DAV_NS) => format!("</D:{local}>"),
-        Some(_) => format!("</ns0:{local}>"),
-        None => format!("</{local}>"),
+        Some(DAV_NS) => {
+            out.push_str("</D:");
+            out.push_str(local);
+            out.push('>');
+        }
+        Some(_) => {
+            out.push_str("</ns0:");
+            out.push_str(local);
+            out.push('>');
+        }
+        None => {
+            out.push_str("</");
+            out.push_str(local);
+            out.push('>');
+        }
     }
+}
+
+/// One property as it appears inside `<D:prop>`: either a `DAV:` element written with the
+/// `D:` prefix, or a foreign one with its own namespace declaration.
+pub fn prop_open_tag(ns: Option<&str>, local: &str, empty: bool) -> String {
+    let mut out = String::with_capacity(local.len() + 8);
+    push_prop_open_tag(&mut out, ns, local, empty);
+    out
+}
+
+#[cfg(test)]
+pub fn prop_close_tag(ns: Option<&str>, local: &str) -> String {
+    let mut out = String::with_capacity(local.len() + 6);
+    push_prop_close_tag(&mut out, ns, local);
+    out
 }
 
 #[cfg(test)]

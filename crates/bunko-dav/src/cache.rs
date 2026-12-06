@@ -126,9 +126,11 @@ impl SyncDeflate {
     const ROOM: usize = 32 * 1024;
 
     fn new(level: Compression) -> Self {
+        let mut out = Vec::with_capacity(64 * 1024);
+        out.extend_from_slice(&GZIP_HEADER);
         Self {
             raw: flate2::Compress::new(level, false),
-            out: Vec::with_capacity(64 * 1024),
+            out,
         }
     }
 
@@ -189,10 +191,7 @@ fn compress(level: Compression, body: impl FnOnce(&mut dyn FnMut(&str))) -> Opti
     if failed {
         return None;
     }
-    let deflated = enc.finish_sync().ok()?;
-    let mut gz = Vec::with_capacity(GZIP_HEADER.len() + deflated.len());
-    gz.extend_from_slice(&GZIP_HEADER);
-    gz.extend_from_slice(&deflated);
+    let gz = enc.finish_sync().ok()?;
     Some(Entry {
         gz_prefix: Bytes::from(gz),
         crc,
@@ -673,3 +672,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "cache_diff.rs"]
+mod diff;

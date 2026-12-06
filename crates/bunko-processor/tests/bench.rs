@@ -21,8 +21,11 @@ fn quick() -> BenchConfig {
         progress_interval: Duration::from_millis(20),
         sample_interval: Duration::from_millis(10),
         rules: WindowRules {
-            min_window_seconds: 0.3,
-            short_window_seconds: 0.15,
+            // A trial's window is this long at least: a late timer or a pause at its end
+            // moves its rate by that much over this many seconds, so the longer the
+            // steadier.
+            min_window_seconds: 0.6,
+            short_window_seconds: 0.3,
             ..WindowRules::default()
         },
         workers_budget: Some(3),
@@ -123,23 +126,24 @@ fn f(v: &Value) -> f64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_width_search_widens_what_the_verdict_names_while_it_pays() {
     let config = FakeConfig {
-        page_delay: Duration::from_millis(4),
+        page_delay: Duration::from_millis(12),
         useful_width: 2,
         ..Default::default()
     };
-    // The fake's rate at an engine width (`FakeRunner::page_delay`): the 4 ms page
+    // The fake's rate at an engine width (`FakeRunner::page_delay`): the 12 ms page
     // divided by the width up to the useful 2, a quarter slower per worker past it.
     let rate_at = |width: u64| {
         let over = width.saturating_sub(2) as f64;
-        width.clamp(1, 2) as f64 / 0.004 / ((4.0 + over) / 4.0)
+        width.clamp(1, 2) as f64 / 0.012 / ((4.0 + over) / 4.0)
     };
-    // The search decides on measured rates. A host that freezes this process for
-    // ~0.1 s at the end of a trial's 0.3 s window (a paused CI VM; the fake makes up
-    // lost time with the pages after it, but nothing comes after a window's last page)
-    // measures that width slower than it is, and the search then rightly decides
-    // otherwise. A run is judged only when every trial measured its width's rate within
-    // 10%, near enough that no decision can turn (width 3's 400 p/s stays short of
-    // 1.03 x width 2's 500), and is repeated otherwise.
+    // The search decides on measured rates: width 2 (167 p/s) must read >= 1.03 x
+    // width 1 (83), and width 3 (133) must not read that against width 2. A host that
+    // freezes this process for ~0.1 s at the end of a trial's 0.6 s window (a paused CI
+    // VM; the fake makes up lost time with the pages after it, but nothing comes after
+    // a window's last page) measures that width slower than it is, and the search then
+    // rightly decides otherwise. A run is judged only when every trial measured its
+    // width's rate within 10%, near enough that no decision can turn, and is repeated
+    // otherwise.
     let mut disturbed = Vec::new();
     let (seen, fake) = loop {
         // The row's own width is NOT what is measured: the search starts from the
@@ -176,7 +180,7 @@ async fn the_width_search_widens_what_the_verdict_names_while_it_pays() {
     assert_eq!(ready["max_trials"], 8);
     assert_eq!(ready["stage_keys"], json!(["engine"]));
     assert_eq!(ready["stage_device"], json!({"engine": "cpu"}));
-    assert_eq!(ready["min_window_seconds"], 0.3);
+    assert_eq!(ready["min_window_seconds"], 0.6);
     assert!(f(&ready["startup_seconds"]) >= f(&ready["model_load_seconds"]));
     let notes: Vec<(&str, bool)> = seen
         .trials
@@ -228,7 +232,7 @@ async fn the_width_search_widens_what_the_verdict_names_while_it_pays() {
     assert_eq!(first["stages"][0]["busy_pct"], 100);
     assert_eq!(first["queues"][0]["name"], "engine->out");
     assert!(
-        first["window_seconds"].as_f64().unwrap() >= 0.3,
+        first["window_seconds"].as_f64().unwrap() >= 0.6,
         "the sample is re-fed until the window is long enough: {first:?}"
     );
     assert!(first["passes"].as_u64().unwrap() >= 1);
@@ -274,11 +278,13 @@ async fn the_width_search_widens_what_the_verdict_names_while_it_pays() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_engines_ceiling_bounds_the_search() {
     let config = FakeConfig {
-        page_delay: Duration::from_millis(4),
+        page_delay: Duration::from_millis(20),
         useful_width: 4,
         width_ceiling: Some(2),
         ..Default::default()
     };
+    // Width 2 is twice as fast as width 1 (100 p/s against 50) and must read >= 1.03 x
+    // it: it takes a trial measured at under 0.52 x its rate to turn that.
     let (seen, _) = run(config, spec("fake", "auto-accuracy", &[]), false).await;
     let notes: Vec<&str> = seen
         .trials
@@ -298,12 +304,18 @@ async fn a_speed_row_tries_each_candidate_and_keeps_the_fastest() {
         engines: vec!["hayai-nova".into()],
         gpu_formats: Some(vec!["fp32".into(), "fp16".into(), "bf16".into()]),
         precision_page_delay: BTreeMap::from([
-            ("bf16".to_string(), Duration::from_millis(4)),
-            ("fp16".to_string(), Duration::from_millis(7)),
-            ("fp32".to_string(), Duration::from_millis(12)),
+            ("bf16".to_string(), Duration::from_millis(10)),
+            ("fp16".to_string(), Duration::from_millis(30)),
+            ("fp32".to_string(), Duration::from_millis(60)),
         ]),
+        // A second worker costs a quarter more per page, so the width search's one
+        // trial after the phase is clearly slower, never a near tie.
+        useful_width: 1,
         ..Default::default()
     };
+    // bf16 stays first unless fp16 or fp32 reads 5% faster than it: 3x and 6x slower
+    // here, so a trial would have to be measured at a third of its rate (or bf16 at
+    // three times its own) to turn the pick.
     let (seen, _) = run(config, spec("hayai-nova", "auto-speed", &[]), false).await;
     assert_eq!(seen.fatal, None);
     let ready = seen.ready.unwrap();
@@ -353,8 +365,9 @@ async fn a_candidate_that_will_not_load_is_reported_at_zero() {
         gpu_formats: Some(vec!["fp32".into(), "fp16".into(), "bf16".into()]),
         missing_formats: vec!["fp16".into()],
         precision_page_delay: BTreeMap::from([
-            ("bf16".to_string(), Duration::from_millis(4)),
-            ("fp32".to_string(), Duration::from_millis(8)),
+            // bf16 is picked unless fp32 reads 5% faster: it is 4x slower.
+            ("bf16".to_string(), Duration::from_millis(10)),
+            ("fp32".to_string(), Duration::from_millis(40)),
         ]),
         ..Default::default()
     };
@@ -413,8 +426,10 @@ async fn precision_only_keeps_the_pools_and_tunes_nothing() {
         engines: vec!["paddle-manga".into()],
         gpu_formats: Some(vec!["fp32".into(), "fp16".into(), "bf16".into()]),
         precision_page_delay: BTreeMap::from([
-            ("bf16".to_string(), Duration::from_millis(8)),
-            ("fp32".to_string(), Duration::from_millis(3)),
+            // At the row's two workers 20 ms and 5 ms a page: fp32 (the later candidate)
+            // is picked only when it reads 5% faster than bf16, and it is 4x faster.
+            ("bf16".to_string(), Duration::from_millis(40)),
+            ("fp32".to_string(), Duration::from_millis(10)),
         ]),
         useful_width: 4,
         ..Default::default()

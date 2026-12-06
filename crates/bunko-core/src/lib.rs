@@ -8,6 +8,8 @@
 pub mod casefold_table;
 pub mod config;
 pub mod engines;
+#[cfg(test)]
+mod fold_fastpath_diff;
 pub mod fold_groups;
 pub mod generations;
 pub mod ignorable_table;
