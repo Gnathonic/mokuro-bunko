@@ -2778,6 +2778,7 @@ impl<B: Backend> RemoteStore<B> {
                     } else {
                         let _ = self.core.state.ledger_trash(old_pid);
                     }
+                    self.core.feed.own_write(old_pid, false);
                     let idx = self.core.index.lock();
                     let r = idx.begin().and_then(|tx| {
                         idx.remove(&tx, old_pid)?;

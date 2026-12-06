@@ -2029,3 +2029,232 @@ fn staged_bytes_that_cannot_be_read_are_kept() {
     );
     assert_eq!(t.fake.calls(FakeOp::Upload), 0);
 }
+
+// ---- A change page cut before an own write and applied after it ------------------
+
+/// A stable-id provider, then two path-id ones (the folder driver, WebDAV).
+type Profile = (&'static str, fn() -> FakeBackend);
+
+fn stale_page_profiles() -> [Profile; 3] {
+    [
+        ("drive_like", FakeBackend::drive_like),
+        ("folder_like", FakeBackend::folder_like),
+        ("webdav_cas", FakeBackend::webdav_cas),
+    ]
+}
+
+/// Runs `test` on each of [`stale_page_profiles`], then fails naming every profile it
+/// failed on (each failure's message is printed as it happens).
+fn each_stale_page_profile(test: impl Fn(&'static str, fn() -> FakeBackend)) {
+    let failed: Vec<&str> = stale_page_profiles()
+        .into_iter()
+        .filter(|(name, mk)| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(name, *mk))).is_err()
+        })
+        .map(|(name, _)| name)
+        .collect();
+    assert!(failed.is_empty(), "failed on {failed:?}");
+}
+
+/// The feed cuts a page before `write` and applies it after: the reader touches `rel`
+/// (a new modification time, so the page carries the node as it is before the write),
+/// the page is cut and held, `write` runs (Bunko's own write, committed when it
+/// returns), then the page is answered. Returns once that page is applied: the poll
+/// after it, which carries the write's own change, is cut and held, so the index shows
+/// what the earlier page left. Dropping the hold lets the feed go on.
+fn page_cut_before(t: &T, rel: &str, write: impl FnOnce()) -> bunko_remote::fake::PageHold {
+    let n = t.fake.node_at(&format!("{FOLDER}/{rel}")).unwrap();
+    let held = t.fake.hold_page_with(&n.pid);
+    t.fake
+        .set_times(&n.pid, n.created_ms, n.base_mtime_ms + 5_000);
+    t.s().feed().poll_now();
+    assert!(held.wait_cut(WAIT), "a page with {rel} is cut");
+    write();
+    let next = t.fake.hold_page_with(&n.pid);
+    t.s().feed().poll_now();
+    held.release();
+    assert!(next.wait_cut(WAIT), "the page after it is cut");
+    next
+}
+
+/// Bunko deletes a volume while a page cut before the delete is on its way: the page
+/// must not list it again. It did, until the next poll (the folder driver in CI: the
+/// catalog answered 200 for a manifest right after a successful DELETE).
+#[test]
+fn an_own_delete_stays_deleted_when_a_page_cut_before_it_applies() {
+    each_stale_page_profile(|name, mk| {
+        let t = T::new(mk(), &[("S/v.cbz", b"zip"), ("S/keep.cbz", b"k")]);
+        t.wait_steady();
+        t.events();
+        let next = page_cut_before(&t, "S/v.cbz", || fs::remove_file(t.abs("S/v.cbz")).unwrap());
+        assert!(
+            !fs::exists(t.abs("S/v.cbz")),
+            "{name}: the deleted volume is back"
+        );
+        let ev = t.events();
+        assert!(
+            !ev.contains(&added(t.abs("S/v.cbz"))),
+            "{name}: announced again: {ev:?}"
+        );
+        assert!(removed_at(&ev, &t.abs("S/v.cbz")), "{name}: {ev:?}");
+        drop(next);
+        t.sync_feed();
+        assert!(!fs::exists(t.abs("S/v.cbz")), "{name}");
+        assert!(fs::exists(t.abs("S/keep.cbz")), "{name}");
+        assert!(t.hooks.removed.lock().is_empty(), "{name}: own delete");
+    });
+}
+
+/// Bunko renames a volume while a page cut before the rename is on its way: the new
+/// name stays, the old one does not come back (and, by id, no move hook runs back to it).
+#[test]
+fn an_own_rename_stays_when_a_page_cut_before_it_applies() {
+    each_stale_page_profile(|name, mk| {
+        let t = T::new(mk(), &[("S/v.cbz", b"zip")]);
+        t.wait_steady();
+        let next = page_cut_before(&t, "S/v.cbz", || {
+            fs::rename(t.abs("S/v.cbz"), t.abs("S/w.cbz")).unwrap()
+        });
+        assert!(fs::exists(t.abs("S/w.cbz")), "{name}: the new name is gone");
+        assert!(
+            !fs::exists(t.abs("S/v.cbz")),
+            "{name}: the old name is back"
+        );
+        drop(next);
+        t.sync_feed();
+        assert!(!fs::exists(t.abs("S/v.cbz")), "{name}");
+        assert_eq!(fs::read(t.abs("S/w.cbz")).unwrap(), b"zip", "{name}");
+        assert!(
+            t.hooks.moved.lock().is_empty(),
+            "{name}: {:?}",
+            t.hooks.moved.lock()
+        );
+    });
+}
+
+/// Bunko writes a new version while a page cut before the write is on its way: the
+/// index keeps the new version.
+#[test]
+fn an_own_overwrite_stays_when_a_page_cut_before_it_applies() {
+    each_stale_page_profile(|name, mk| {
+        let t = T::new(mk(), &[("S/v.mokuro", b"old")]);
+        t.wait_steady();
+        let p = t.abs("S/v.mokuro");
+        let next = page_cut_before(&t, "S/v.mokuro", || fs::write(&p, b"new").unwrap());
+        let now = t.fake.node_at(&format!("{FOLDER}/S/v.mokuro")).unwrap();
+        assert_eq!(
+            version(&fs::metadata(&p).unwrap()),
+            now.cver,
+            "{name}: the index went back to the old version"
+        );
+        assert_eq!(fs::read(&p).unwrap(), b"new", "{name}");
+        drop(next);
+        t.sync_feed();
+        assert_eq!(version(&fs::metadata(&p).unwrap()), now.cver, "{name}");
+        assert_eq!(fs::read(&p).unwrap(), b"new", "{name}");
+    });
+}
+
+/// What the reader changes after Bunko's own write, while the page cut before it is on
+/// its way, is never lost: the index shows it once the poll after that page is in, at
+/// the latest. A file edited after Bunko renamed it, and a file the reader put back
+/// after Bunko deleted it.
+#[test]
+fn a_foreign_change_after_an_own_write_is_still_applied() {
+    each_stale_page_profile(|name, mk| {
+        let t = T::new(mk(), &[("S/v.cbz", b"zip"), ("S/x.cbz", b"x")]);
+        t.wait_steady();
+        let fake = t.fake.clone();
+        let next = page_cut_before(&t, "S/v.cbz", || {
+            fs::rename(t.abs("S/v.cbz"), t.abs("S/w.cbz")).unwrap();
+            fake.reader_put(&format!("{FOLDER}/S/w.cbz"), b"theirs");
+        });
+        drop(next);
+        let next = page_cut_before(&t, "S/x.cbz", || {
+            fs::remove_file(t.abs("S/x.cbz")).unwrap();
+            fake.reader_put(&format!("{FOLDER}/S/x.cbz"), b"back");
+        });
+        drop(next);
+        t.sync_feed();
+        for (rel, bytes) in [("S/w.cbz", &b"theirs"[..]), ("S/x.cbz", b"back")] {
+            let p = t.abs(rel);
+            let now = t.fake.node_at(&format!("{FOLDER}/{rel}")).unwrap();
+            assert_eq!(
+                version(&fs::metadata(&p).unwrap()),
+                now.cver,
+                "{name} {rel}"
+            );
+            assert_eq!(fs::read(&p).unwrap(), bytes, "{name} {rel}");
+        }
+        assert!(!fs::exists(t.abs("S/v.cbz")), "{name}");
+    });
+}
+
+/// A foreign change with no own write of that node applies as it always did, with no
+/// extra provider call, own writes of other nodes during the poll notwithstanding.
+#[test]
+fn a_foreign_change_applies_without_a_stat() {
+    each_stale_page_profile(|name, mk| {
+        let t = T::new(mk(), &[("S/v.cbz", b"zip"), ("S/a.json", b"a")]);
+        t.wait_steady();
+        let pid = t.fake.node_at(&format!("{FOLDER}/S/v.cbz")).unwrap().pid;
+        let stats = t.fake.calls(FakeOp::Stat);
+        let held = t.fake.hold_page_with(&pid);
+        t.fake
+            .reader_rename(&format!("{FOLDER}/S/v.cbz"), &format!("{FOLDER}/S/w.cbz"));
+        t.s().feed().poll_now();
+        assert!(held.wait_cut(WAIT), "{name}");
+        // Bunko's own writes of other nodes meanwhile.
+        fs::write(t.abs("S/a.json"), b"b").unwrap();
+        fs::write(t.abs("S/new.json"), b"n").unwrap();
+        drop(held);
+        t.sync_feed();
+        assert!(fs::exists(t.abs("S/w.cbz")), "{name}");
+        assert!(!fs::exists(t.abs("S/v.cbz")), "{name}");
+        assert_eq!(fs::read(t.abs("S/a.json")).unwrap(), b"b", "{name}");
+        assert_eq!(
+            *t.hooks.moved.lock(),
+            vec![(t.abs("S/v.cbz"), t.abs("S/w.cbz"))],
+            "{name}"
+        );
+        assert_eq!(t.fake.calls(FakeOp::Stat), stats, "{name}: no stat");
+    });
+}
+
+/// The echo of Bunko's own write, in a page cut after its provider call and applied
+/// after its commit, agrees with the index: it applies with no extra provider call.
+#[test]
+fn an_echo_cut_before_its_commit_applies_without_a_stat() {
+    each_stale_page_profile(|name, mk| {
+        let t = T::new(mk(), &[("S/v.cbz", b"zip")]);
+        t.wait_steady();
+        let pid = t.fake.node_at(&format!("{FOLDER}/S/v.cbz")).unwrap().pid;
+        let (fake, store) = (Arc::downgrade(&t.fake), Arc::downgrade(t.s()));
+        let cut = Arc::new(AtomicBool::new(false));
+        let c2 = cut.clone();
+        t.fake.set_after_hook(Some(Arc::new(move |op| {
+            if op != FakeOp::Update {
+                return;
+            }
+            let (Some(fake), Some(store)) = (fake.upgrade(), store.upgrade()) else {
+                return;
+            };
+            // The provider renamed it; Bunko has not committed yet.
+            let held = fake.hold_page_with(&pid);
+            store.feed().poll_now();
+            c2.store(held.wait_cut(WAIT), Ordering::SeqCst);
+        })));
+        let stats = t.fake.calls(FakeOp::Stat);
+        fs::rename(t.abs("S/v.cbz"), t.abs("S/w.cbz")).unwrap();
+        t.fake.set_after_hook(None);
+        assert!(
+            cut.load(Ordering::SeqCst),
+            "{name}: a page was cut in between"
+        );
+        t.sync_feed();
+        assert!(fs::exists(t.abs("S/w.cbz")), "{name}");
+        assert!(!fs::exists(t.abs("S/v.cbz")), "{name}");
+        assert_eq!(t.fake.calls(FakeOp::Stat), stats, "{name}: no stat");
+        assert!(t.hooks.moved.lock().is_empty(), "{name}");
+    });
+}

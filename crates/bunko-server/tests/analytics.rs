@@ -40,6 +40,23 @@ fn basic(user: &str) -> String {
     )
 }
 
+/// The tables are keyed by the wall clock's hour and UTC day, and a test's rows are
+/// read back as if all its requests had one key. Starting within `HOUR_MARGIN_S` of
+/// the next hour (every UTC midnight is one) waits for it to pass, so the whole test
+/// runs inside one hour and one day. The slowest test takes a few seconds under load.
+fn start_inside_one_hour() {
+    const HOUR_MARGIN_S: u64 = 15;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let into_hour = std::time::Duration::from_secs(now.as_secs() % 3600)
+        + std::time::Duration::from_nanos(u64::from(now.subsec_nanos()));
+    let hour = std::time::Duration::from_secs(3600);
+    if into_hour + std::time::Duration::from_secs(HOUR_MARGIN_S) >= hour {
+        std::thread::sleep(hour - into_hour + std::time::Duration::from_millis(200));
+    }
+}
+
 fn volume_bytes() -> Vec<u8> {
     (0..SIZE).map(|i| (i % 251) as u8).collect()
 }
@@ -55,6 +72,7 @@ impl Env {
 
     /// `prepare` runs on the storage folder before the server opens it.
     fn prepared(edit: impl FnOnce(&mut Config), prepare: impl FnOnce(&std::path::Path)) -> Env {
+        start_inside_one_hour();
         let dir = tempfile::tempdir().unwrap();
         let storage = dir.path().join("storage");
         std::fs::create_dir_all(storage.join("library/series")).unwrap();

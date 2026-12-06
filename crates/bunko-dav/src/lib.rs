@@ -17,6 +17,8 @@
 mod analytics;
 mod cache;
 mod conditional;
+#[cfg(test)]
+mod diff_gen;
 mod hooks;
 mod locks;
 mod methods;

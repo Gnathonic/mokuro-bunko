@@ -799,6 +799,17 @@
 - **Dependency updates**: zip 9, rcgen 0.14, windows 0.62, windows-sys 0.61.
 
 ### Fixed
+- **A volume deleted or renamed in a cloud or local-folder library no longer comes
+  back for a moment.** When the library's change check had read the folder just
+  before Bunko deleted, renamed or rewrote a file, and what it read was taken in just
+  after, the file reappeared as it was until the next check (seconds on a local
+  folder, up to the poll interval on a cloud store): a deleted volume was listed again
+  and its pages answered, a renamed one showed under its old name (or under both), a
+  rewritten file showed its previous version. On Google Drive, OneDrive and MEGA what
+  the server keeps about a renamed volume (its upload and OCR records, its identity)
+  followed it back to the old name and stayed there. Bunko now looks at such a file
+  once more before it believes the older view; that costs one extra request, and only
+  when the two meet.
 - **Turning OCR on this machine off returns its memory and GPU memory.** Its models
   were freed, but the backend and the GPU runtime it had loaded, and the memory and GPU
   memory they held, stayed in the server until a restart. They are now loaded by this
@@ -830,9 +841,17 @@
   turn them back on). On the same library and load the server's anonymous memory now
   peaks at about 150-160 MiB during the burst and sits at 39-45 MiB at the trickle
   and idle afterwards, on glibc and in the static musl build of the lite image alike
-  (the mapped program adds up to 28 MiB of resident memory). Status polls and small
-  queries cost no measurable extra; on the full mix of a burst the server uses about
-  4% more instructions and up to 14% more CPU per request. The first metadata pass over
+  (the mapped program adds up to 28 MiB of resident memory). Cutting the transient
+  allocations on WebDAV listings, path-case lookups and the catalog's library page
+  (direct XML and JSON writing, writing the gzip header in place, and streaming
+  root-folder lookups without building full fold tables when no case-variant collision
+  exists) keeps those requests below the forced release threshold under load: on a
+  12,880-volume library with `Accept-Encoding: gzip` on every request (as the reader
+  sends), the full mix uses roughly 0.38x the instructions and 0.55x the CPU per
+  request of the pre-budget server (13.3 page faults per request down from 181.6 on
+  the initial memory-budget build; 0.32x instructions and 0.52x CPU on identity
+  requests), while keeping peak (~162 MiB), trickle (~40 MiB) and idle (~37 MiB)
+  anonymous memory well within budget. The first metadata pass over
   a library with very large sidecars still peaks near 300 MiB.
 - **The OCR walk no longer downloads every sidecar again after a start or a settings
   change.** With generation upgrades on, every walk asks of each volume whether its main

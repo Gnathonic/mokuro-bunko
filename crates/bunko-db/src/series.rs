@@ -44,6 +44,15 @@ pub struct SeriesFacts {
     pub updated_at: String,
 }
 
+/// The display-only subset of [`SeriesFacts`] read by `/catalog/api/library`: avoids
+/// decoding `external_ids`, `synonyms` and `volume_offsets` on every catalog load.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SeriesDisplayFacts {
+    pub series_key: String,
+    pub titles: Map<String, Value>,
+    pub tag: Option<String>,
+}
+
 /// One series folder's render-ready catalog entry (`catalog_folders`; filesystem-derived,
 /// rebuilt every pass). Case-variant folders (`Kingdom/`, `kingdom/`) share a `series_key`
 /// but each keeps its own row (0.5.3).
@@ -192,6 +201,23 @@ impl Database {
             Ok(conn
                 .prepare_cached(&format!("SELECT {FACTS_COLUMNS} FROM series_facts"))?
                 .query_map([], facts_from_row)?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Only the display fields (`series_key`, `titles`, `tag`) of every stored series, for
+    /// `/catalog/api/library`.
+    pub fn list_series_display_facts(&self) -> Result<Vec<SeriesDisplayFacts>> {
+        self.read(|conn| {
+            Ok(conn
+                .prepare_cached("SELECT series_key, titles, tag FROM series_facts")?
+                .query_map([], |r| {
+                    Ok(SeriesDisplayFacts {
+                        series_key: text(r, 0)?,
+                        titles: load_json_object(opt_text(r, 1)?.as_deref()),
+                        tag: opt_text(r, 2)?,
+                    })
+                })?
                 .collect::<rusqlite::Result<_>>()?)
         })
     }
