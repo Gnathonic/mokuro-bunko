@@ -55,10 +55,38 @@
 //! a lost one is covered by the `Rescan` every start emits.
 //!
 //! **Own writes in flight**: a STEADY page applies under the exclusive side of the
-//! commit window ([`Feed::with_commit_gate`]), which Bunko's own writes hold shared
-//! from their provider call through COMMITTED; a page that already shows such a
-//! write waits for its ledger row, so its echo runs no hooks however the poll was
-//! timed (MEGA's push wakes the feed the moment the provider changes).
+//! commit window ([`Feed::with_commit_gate`]), which Bunko's own moves and trashes
+//! hold shared from their provider call through COMMITTED; a page that already shows
+//! such a write waits for its ledger row, so its echo runs no hooks however the poll
+//! was timed (MEGA's push wakes the feed the moment the provider changes).
+//!
+//! **Own writes after a page was cut**: the window does nothing for a page the
+//! provider cut *before* an own write and that applies after its commit (a slow
+//! answer, a folder walk that read the file first, a page waiting for the window):
+//! its items show the node as it was, and applied as they are they would put back a
+//! deleted file, an old name or an old version until the next poll (and, by id, run a
+//! move hook back to the old name that the echo never undoes). The rule: *a page
+//! item about a node that one of Bunko's own writes committed after the item was read
+//! applies only if it shows what the index holds; otherwise the node is read again
+//! and the answer applies in its place, checked the same way.* A page is stamped when
+//! its fetch begins; every COMMITTED rewrite (put, folder, move, trash, the case
+//! merge's) notes its pids first (`FeedHandle::own_write`), the old and the new one
+//! of a path-id move, a moved or removed folder for what was below it (its children
+//! by parent; with path ids, every pid under it). The check runs under the index lock
+//! and the window's exclusive side, as the rewrites do theirs, so a write it misses
+//! lands after the page. A re-read ([`Backend::stat`], one call per item) is stamped
+//! when it begins and is newer than the write, so whatever changed after the write
+//! (a foreign edit, a file put back) is in its answer or in a later page: nothing is
+//! dropped. Another round is needed only if yet another own write of that node
+//! commits during the re-read; after `RESTAT_ROUNDS` (3) the answers in hand apply.
+//! The common case costs nothing: a page with no node written meanwhile, or one that
+//! shows the write's own echo, applies as it is. Only the page on its way is
+//! remembered (a fetch that begins forgets the last one's), at most
+//! `OWN_WRITES_MAX` pids, past which every node counts as written. Not covered: a
+//! FULL_SYNC listing (the first steady page, from the cursor taken before it,
+//! corrects it), and on a provider that replays states in order across the pages of
+//! one run (the fake), an earlier page of the run, which the next page of the same
+//! run, fetched at once, corrects.
 //!
 //! Lock order: the commit window, then the index. [`FeedState`] methods run with the
 //! index locked and must not lock it themselves; [`CloudHooks`], the foreign-JSON
@@ -181,6 +209,12 @@ impl FeedState for NoFeedState {}
 /// version, or a `series.json` in a series folder without facts (task 8 persists it
 /// as a submission).
 pub type ForeignJsonFn = Arc<dyn Fn(&RelPath, &str, &str) + Send + Sync>;
+
+/// Test-only: called on the engine task with every STEADY page's items as the
+/// provider answered them, before the page waits for the commit window (feature
+/// `testing`). It may block, to hold the page there.
+#[cfg(feature = "testing")]
+pub type PageHook = Arc<dyn Fn(&[ChangeItem]) + Send + Sync>;
 
 /// Engine settings.
 #[derive(Debug, Clone)]
@@ -537,6 +571,102 @@ fn stash_save(idx: &Index, stash: &BTreeSet<Pid>) -> rusqlite::Result<()> {
     idx.meta_set("suspect_stash", &v)
 }
 
+// ---- own writes while a page is on its way --------------------------------------
+
+/// Own writes one page remembers; past this every node counts as written.
+const OWN_WRITES_MAX: usize = 65_536;
+/// Rounds of re-reads for one page: each further round needs yet another own write of
+/// a node the page holds, committed while the round's re-reads ran.
+const RESTAT_ROUNDS: u32 = 3;
+
+/// The own writes (COMMITTED ledger and index rewrites) that landed while a STEADY page
+/// was being fetched and applied, so the page is not trusted over them (module docs,
+/// "Own writes after a page was cut"). Only the page on its way is remembered: a fetch
+/// that begins forgets the last one's.
+#[derive(Default)]
+struct OwnWrites {
+    inner: Mutex<OwnInner>,
+}
+
+#[derive(Default)]
+struct OwnInner {
+    /// Counts every own write; a fetch or a re-read is stamped with it as it begins.
+    seq: u64,
+    /// A page is on its way: writes are remembered.
+    open: bool,
+    /// pid → (the `seq` of its last own write, the write moved or removed a folder).
+    by_pid: HashMap<Pid, (u64, bool)>,
+    /// The map was full at this `seq`: every node counts as written since.
+    all_since: Option<u64>,
+}
+
+impl OwnWrites {
+    /// A page's fetch begins: forget what came before, remember from now on. Returns
+    /// the stamp of what the page will say.
+    fn open(&self) -> u64 {
+        let mut g = self.inner.lock();
+        g.by_pid.clear();
+        g.all_since = None;
+        g.open = true;
+        g.seq
+    }
+
+    /// The page is applied (or given up).
+    fn close(&self) {
+        let mut g = self.inner.lock();
+        g.by_pid.clear();
+        g.all_since = None;
+        g.open = false;
+    }
+
+    /// The stamp of a read that begins now.
+    fn stamp(&self) -> u64 {
+        self.inner.lock().seq
+    }
+
+    /// Bunko's own write of `pid` commits now (called before its index rewrite);
+    /// `subtree`: a folder moved or removed, so what was below it counts too.
+    fn note(&self, pid: &str, subtree: bool) {
+        let mut g = self.inner.lock();
+        g.seq += 1;
+        if !g.open {
+            return;
+        }
+        let s = g.seq;
+        if g.by_pid.len() >= OWN_WRITES_MAX && !g.by_pid.contains_key(pid) {
+            g.all_since.get_or_insert(s);
+            return;
+        }
+        let e = g.by_pid.entry(pid.to_string()).or_insert((s, subtree));
+        e.0 = s;
+        e.1 |= subtree;
+    }
+
+    /// An own write committed after `stamp` to `pid`, to the folder `parent` (moved
+    /// or removed), or, with path ids, to a moved or removed folder above `pid`.
+    fn written_after(&self, stamp: u64, pid: &str, parent: Option<&str>, path_ids: bool) -> bool {
+        let g = self.inner.lock();
+        if g.all_since.is_some_and(|s| s > stamp) {
+            return true;
+        }
+        let after = |p: &str, folder: bool| {
+            g.by_pid
+                .get(p)
+                .is_some_and(|&(s, sub)| s > stamp && (sub || !folder))
+        };
+        after(pid, false)
+            || parent.is_some_and(|p| after(p, true))
+            || (path_ids && pid.match_indices('/').any(|(i, _)| after(&pid[..i], true)))
+    }
+}
+
+fn pid_of(i: &ChangeItem) -> Pid {
+    match i {
+        ChangeItem::Upsert(n) => n.pid.clone(),
+        ChangeItem::Removed { pid } => pid.clone(),
+    }
+}
+
 /// One removal planned for the end of a batch.
 struct Del {
     pid: Pid,
@@ -571,9 +701,39 @@ struct Core<B: Backend> {
     /// The commit window ([`Feed::with_commit_gate`]): a STEADY page applies under
     /// its exclusive side.
     commit_gate: Arc<RwLock<()>>,
+    /// Own writes since the page on its way began.
+    own: Arc<OwnWrites>,
+    #[cfg(feature = "testing")]
+    page_hook: Arc<Mutex<Option<PageHook>>>,
 }
 
 impl<B: Backend> Core<B> {
+    /// `it` (read at `stamp`) may predate one of Bunko's own writes: such a write of
+    /// its node committed after `stamp`, and it does not show what the index holds
+    /// now (the write's own echo does).
+    fn untrusted(&self, idx: &Index, it: &ChangeItem, stamp: u64) -> bool {
+        let (pid, parent) = match it {
+            ChangeItem::Upsert(n) => (&n.pid, n.parent.as_deref()),
+            ChangeItem::Removed { pid } => (pid, None),
+        };
+        if !self
+            .own
+            .written_after(stamp, pid, parent, self.caps.path_ids)
+        {
+            return false;
+        }
+        let held = idx.node(pid);
+        match it {
+            ChangeItem::Upsert(n) if !n.trashed => !held.is_some_and(|h| {
+                h.is_dir == n.is_dir
+                    && h.parent == n.parent
+                    && h.cver == n.cver
+                    && nfc(&h.name_raw) == nfc(&n.name_raw)
+            }),
+            _ => held.is_some(),
+        }
+    }
+
     fn abs(&self, rel: &RelPath) -> PathBuf {
         let mut p = self.cfg.root.clone();
         for s in rel.segments() {
@@ -1140,6 +1300,9 @@ impl<B: Backend> Feed<B> {
                 signals: Arc::new(Signals::new(cfg.active_for)),
                 cfg,
                 commit_gate: Arc::new(RwLock::new(())),
+                own: Arc::default(),
+                #[cfg(feature = "testing")]
+                page_hook: Arc::default(),
             },
         }
     }
@@ -1196,6 +1359,9 @@ impl<B: Backend> Feed<B> {
             signals: self.core.signals.clone(),
             push: self.core.caps.push,
             poll: (self.core.cfg.poll_active, self.core.cfg.poll_idle),
+            own: self.core.own.clone(),
+            #[cfg(feature = "testing")]
+            page_hook: self.core.page_hook.clone(),
             join: None,
         };
         let engine = Engine {
@@ -1246,6 +1412,9 @@ pub struct FeedHandle {
     push: bool,
     /// `(active, idle)` poll intervals.
     poll: (Duration, Duration),
+    own: Arc<OwnWrites>,
+    #[cfg(feature = "testing")]
+    page_hook: Arc<Mutex<Option<PageHook>>>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -1322,6 +1491,19 @@ impl FeedHandle {
             active: on,
             because: self.signals.current(now),
         }
+    }
+
+    /// Bunko's own write of `pid` commits now: call it before the COMMITTED rewrite of
+    /// the index (`subtree`: a folder is moved or removed). A page on its way that
+    /// was cut before it is then not trusted over it (module docs).
+    pub(crate) fn own_write(&self, pid: &str, subtree: bool) {
+        self.own.note(pid, subtree);
+    }
+
+    /// Test-only: see [`PageHook`]; `None` removes it.
+    #[cfg(feature = "testing")]
+    pub fn set_page_hook(&self, hook: Option<PageHook>) {
+        *self.page_hook.lock() = hook;
     }
 
     /// Poll now instead of at the next interval.
@@ -1982,9 +2164,18 @@ impl<B: Backend> Engine<B> {
                 self.phase = Phase::FullSync;
                 return Ok(());
             };
+            let stamp = self.core.own.open();
             let page = self.core.backend.changes(&cur).await?;
+            #[cfg(feature = "testing")]
+            if let ChangePage::Page { items, .. } = &page {
+                let hook = self.core.page_hook.lock().clone();
+                if let Some(h) = hook {
+                    h(items);
+                }
+            }
             match page {
                 ChangePage::CursorLost => {
+                    self.core.own.close();
                     tracing::info!("feed: change cursor lost; full resync");
                     self.phase = Phase::FullSync;
                     return Ok(());
@@ -1993,8 +2184,20 @@ impl<B: Backend> Engine<B> {
                     let items = self.expand_new_dirs(items).await?;
                     // An own write in flight may already be in this page: its
                     // commit first (the commit window), so its echo is exact.
-                    let gate = self.core.commit_gate.clone().write_owned().await;
-                    self.apply_batch(items, next, gate)?;
+                    let mut gate = Some(self.core.commit_gate.clone().write_owned().await);
+                    let mut items: Vec<(ChangeItem, u64)> =
+                        items.into_iter().map(|i| (i, stamp)).collect();
+                    let mut rounds = 0;
+                    loop {
+                        let check = rounds < RESTAT_ROUNDS;
+                        let stale = self.apply_batch(&items, &next, &mut gate, check)?;
+                        if stale.is_empty() {
+                            break;
+                        }
+                        rounds += 1;
+                        self.restat(&mut items, &stale).await?;
+                    }
+                    self.core.own.close();
                     self.ok();
                     self.publish_state();
                     if self.phase != Phase::Steady {
@@ -2086,22 +2289,37 @@ impl<B: Backend> Engine<B> {
         Ok(items)
     }
 
+    /// Read the nodes at `which` again, each answer in place of its page item and
+    /// stamped with when its read began (module docs, "Own writes after a page was
+    /// cut").
+    async fn restat(&self, items: &mut [(ChangeItem, u64)], which: &[usize]) -> Result<(), Fail> {
+        for &i in which {
+            let pid = pid_of(&items[i].0);
+            let stamp = self.core.own.stamp();
+            let now = match self.core.backend.stat(&pid).await {
+                Ok(Some(n)) => ChangeItem::Upsert(n),
+                Ok(None) | Err(BErr::NotFound) => ChangeItem::Removed { pid },
+                Err(e) => return Err(e.into()),
+            };
+            items[i] = (now, stamp);
+        }
+        Ok(())
+    }
+
     /// Apply one change page and its cursor in one transaction, under the commit
     /// window's exclusive side (`gate`, released before events and hooks go out).
+    /// Each item comes with the stamp of when it was read. With `check`, a page that
+    /// holds items it cannot trust over an own write ([`Core::untrusted`]) applies
+    /// nothing and returns their positions, to be read again.
     fn apply_batch(
         &mut self,
-        items: Vec<ChangeItem>,
-        next: Cursor,
-        gate: OwnedRwLockWriteGuard<()>,
-    ) -> Result<(), Fail> {
-        let pid_of = |i: &ChangeItem| -> Pid {
-            match i {
-                ChangeItem::Upsert(n) => n.pid.clone(),
-                ChangeItem::Removed { pid } => pid.clone(),
-            }
-        };
+        items: &[(ChangeItem, u64)],
+        next: &Cursor,
+        gate: &mut Option<OwnedRwLockWriteGuard<()>>,
+        check: bool,
+    ) -> Result<Vec<usize>, Fail> {
         let mut last: HashMap<Pid, usize> = HashMap::new();
-        for (i, it) in items.iter().enumerate() {
+        for (i, (it, _)) in items.iter().enumerate() {
             last.insert(pid_of(it), i);
         }
         let now = Instant::now();
@@ -2129,12 +2347,27 @@ impl<B: Backend> Engine<B> {
             let roots: HashSet<Pid> = idx.roots().into_iter().collect();
             let nested: HashSet<Pid> = idx.nested_roots().into_iter().collect();
             let generation = idx.generation();
+            if check {
+                // Under the index lock, as an own write's index rewrite is: one that
+                // is not noted yet lands after this page.
+                let stale: Vec<usize> = items
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, (it, stamp))| {
+                        last.get(&pid_of(it)) == Some(i) && core.untrusted(&idx, it, *stamp)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                if !stale.is_empty() {
+                    return Ok(stale);
+                }
+            }
             let tx = idx.begin()?;
             let mut deletes: Vec<Pid> = Vec::new();
             // Root members removed (or trashed) in this page, judged once the page's
             // moves are in.
             let mut root_removed: Vec<Pid> = Vec::new();
-            for (i, it) in items.iter().enumerate() {
+            for (i, (it, _)) in items.iter().enumerate() {
                 let pid = pid_of(it);
                 if last.get(&pid) != Some(&i) {
                     continue; // a later item for this pid wins
@@ -2212,8 +2445,8 @@ impl<B: Backend> Engine<B> {
             tx.commit()?;
             (stashed, if hold { 0 } else { count })
         };
-        drop(gate);
-        self.cursor = Some(next);
+        drop(gate.take());
+        self.cursor = Some(next.clone());
         if foreign {
             let now = self.core.clock.now_ms();
             self.core.signals.note(Activity::Reader, now);
@@ -2238,7 +2471,7 @@ impl<B: Backend> Engine<B> {
         if root_changed || root_found {
             self.phase = Phase::Locate;
         }
-        Ok(())
+        Ok(Vec::new())
     }
 
     /// The admin confirmed: apply the stashed removals (under the commit window's
