@@ -150,13 +150,14 @@ print(f"  cd {shlex.quote(str(stage))} && gh release create --prerelease --repo 
 print(f"\nthen: {shlex.quote(me)} --verify-upload {shlex.quote(str(stage))}")
 EOF
 else
-  gh release view detector-torch-v1 --repo "$repo" --json isPrerelease,assets |
-    "$py" - "$stage" <<'EOF'
-import hashlib, json, sys
+  # the heredoc is the program's stdin, so the release JSON travels in the environment
+  release_json=$(gh release view detector-torch-v1 --repo "$repo" --json isPrerelease,assets)
+  RELEASE_JSON=$release_json "$py" - "$stage" <<'EOF'
+import hashlib, json, os, sys
 from pathlib import Path
 
 stage = Path(sys.argv[1])
-rel = json.load(sys.stdin)
+rel = json.loads(os.environ["RELEASE_JSON"])
 m = json.loads((stage / "detector-torch-v1.json").read_text())
 
 def sha256(p):
