@@ -449,14 +449,16 @@ fn a_file_that_landed_just_before_a_stop_is_not_written_again() {
     let mut t = T::new(
         FakeBackend::drive_like(),
         &[("Alpha/Alpha 1.cbz", b"zip"), ("Alpha/Alpha 2.cbz", b"zip")],
-        |c| c.retry_base = Duration::from_millis(500),
+        // The retry lands about 2 s after the failure: long after the test has seen the
+        // failure and held the sink's look, long before that look gives up (5 s).
+        |c| c.retry_base = Duration::from_secs(2),
     );
     t.src
         .set(|s| put_series(s, "Alpha", vec![("Alpha 1", queued(None))]));
     t.connect();
     wait_until("Alpha's file", || t.file("Alpha").is_some());
     t.idle();
-    // The next write's first try fails: it waits a second for the next …
+    // The next write's first try fails: it waits about two seconds for the next …
     t.fake.fail_next(
         FakeOp::Upload,
         BErr::Transient("a dropped connection".into()),

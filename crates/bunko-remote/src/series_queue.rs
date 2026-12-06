@@ -478,13 +478,15 @@ impl SeriesQueueSink {
     ///
     /// A commit of a staged write is saved at once, before the op stops being live: a
     /// store stopped before the sink's next look would otherwise forget the file
-    /// landed and write it again at its next start. Anything else waits for that look
-    /// (a write superseded at staging ends before its successor is staged).
+    /// landed and write it again at its next start. Anything else waits for that look:
+    /// a failure is judged there against whatever is staged by then (an older write
+    /// still in flight can fail after its successor was staged), and a commit that
+    /// arrives before its write is recorded as staged is matched there. Either way the
+    /// sink looks again soon.
     pub(crate) fn outcome(&self, op: u64, ok: bool) {
-        if ok && self.landed_now(op) {
-            return;
+        if !(ok && self.landed_now(op)) {
+            self.outcomes.lock().push((op, ok));
         }
-        self.outcomes.lock().push((op, ok));
         self.wake.notify_one();
     }
 

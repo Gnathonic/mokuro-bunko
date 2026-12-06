@@ -914,6 +914,12 @@
   reported as a `lost-write` conflict that names its path. A write whose bytes changed
   after staging, or are there but cannot be read (permissions, an I/O error), still
   fails and keeps its bytes for a retry or the export.
+- **A series queue file that had just landed is not written again after a restart.**
+  The store recorded that a series file's upload had landed only at the sink's next
+  look, so a server stopped in between (milliseconds as a rule, seconds when a look was
+  slow) started again believing the previous version was the last one written, and
+  uploaded the file once more under a new revision. A landed write is now recorded
+  before its operation counts as finished.
 - **The series queue files wait quietly for the OCR queue.** Until the scheduler's
   first walk of the library was over (an hour on a large cloud library), the store's
   series-file sink asked it for the queue about a hundred times a second. It now asks
