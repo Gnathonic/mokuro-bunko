@@ -508,7 +508,9 @@ A handle is shared by any number of threads (device work is serialised inside).
   `paddle-manga/embed-fp32` (bf16/fp32, cast on load; bit-identical to the model's table) or
   `embed-fp16`. hayai-nova reads `hayai-nova/{pos-table,token-embeddings,tokenizer}` from the
   existing manifest. `bunko.special` / `bunko.prompt` are checked against the code's
-  constants. hayai-nova packages: patch budget 512 only (static axis).
+  constants. hayai-nova packages: a static axis of 512 patches; a patch budget from 1 to
+  512 resizes each crop for it and masks the rest of the axis (packs before 0.8.0 refuse
+  any budget but 512, and the host asks for a pack update).
 * Layout **(changed: B's target names)**:
   `<storage>/models/torch/<engine>/<precision>/{weights-*.safetensors, <target>/{vision,prefill,step}.pt2}`,
   targets `<os>-cuda-sm_NN` (a device tries its own arch, then every older one: PTX),
@@ -688,8 +690,7 @@ shootout's 0.64 / 0.95; re-measure on a quiet host.
 
 The tests below need model files, sample archives, a backend pack, the 0.5.2 reference or
 the network and are `#[ignore]`d, so a plain `cargo test` never runs them. (Other
-data-dependent tests skip themselves when their data is missing: bunko-db `golden_rust_to_py`,
-bunko-ocr `pages_golden`, bunko-vlm `golden`'s detokenizer cases and `parity`.) On a machine
+data-dependent tests skip themselves when their data is missing: bunko-ocr `pages_golden`, bunko-vlm `golden`'s detokenizer cases and `parity`.) On a machine
 with the data
 (release builds; each file's doc comment lists its variables):
 

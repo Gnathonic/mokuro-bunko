@@ -97,16 +97,26 @@ mokuro-bunko install-ocr
 
 It prints the pack it chose and why (`OCR backend: cu130 (NVIDIA GeForce RTX
 4090 (driver 595.58.03))`), downloads it, checks it against the signed
-release manifest and fetches the models. Then restart the server: the pack
-is opened once per process. `install-ocr --list` shows what it detects
-without installing anything.
+release manifest and fetches the models. A server that is running uses the
+new pack the next time its OCR worker starts (the worker exits a minute after
+its last volume, and the next volume starts a new one). When that worker offers
+other engines or devices (hayai-nova and paddle-manga, where there was no pack
+before), the server registers this machine again with them as soon as the
+volumes in flight on it are done, holding new ones meanwhile; the log says
+`this server's OCR worker offers other engines or devices than when its OCR
+started` and then `This server's OCR worker says it runs other engines or
+devices than this machine registered with: registering it again once its
+volumes in flight are done`. To use the new pack at once, turn OCR on this
+machine off and on in the admin panel's **This server**. `install-ocr --list`
+shows what it detects without installing anything.
 
 - **"release X has no <variant> backend pack for <target>"**: there are packs
   for Linux x86_64 (`cpu`, `cu130`, `rocm7.1`), Windows x86_64 (`cpu`,
   `cu130`) and macOS on Apple silicon (`cpu`) only.
 - **"... is release X, not Y"** or **"the archive holds the backend pack of
-  mokuro-bunko X, not Y"**: the pack must come from the release of the
-  running version. A source build of an unreleased version needs its own pack
+  mokuro-bunko X; release Y opens the packs of A to Y"**: the pack must come from
+  the running version's release, or an earlier one that builds the same pack (0.7.4
+  and later, for 0.8). A source build of an unreleased version needs its own pack
   (`cargo run -p xtask -- torch-pack --variant <variant>` writes it to
   `dist/`; then `install-ocr --from dist`).
 - **A host without internet**: download the pack archive
@@ -301,6 +311,57 @@ Other load errors:
 - **`built for a newer system: needs GLIBC_2.xx`**: the full build and the
   Linux packs need glibc 2.28 or newer (Debian 11+, Ubuntu 20.04+, RHEL 8+).
 
+## "This server's OCR worker stopped unexpectedly"
+
+OCR on this machine runs in a process of its own, which the server starts with
+its OCR and whenever there is a volume or a benchmark to run (on Linux it shows
+as `bunko-ocr` in `ps` and `top`) and which exits a minute after the last one. If it crashes, the
+server log says
+
+```text
+This server's OCR worker stopped unexpectedly (exit status 1): 1 session(s) end as a crash, 0 session(s) end blame-free
+```
+
+(the numbers count OCR sessions, not volumes; `signal 9`, `signal 11`, ... in
+place of the exit status for a signal; `; still exiting 2 s on, it was killed to be
+reaped` when its process took longer to go, as a GPU driver's teardown can),
+usually after the worker's own last lines,
+which the server log shows with their own level and target (a panic or a native
+library's message shows as a warning starting `OCR worker:`). The server keeps
+running. The crash counts against the volume the worker was reading: it is
+listed under **Failed** on the Queue page with `this server's OCR worker stopped
+unexpectedly (...)` and retried with the usual backoff, and the other volumes it
+held go back to the queue. Two sessions in a row that end so without finishing a
+volume stop that generation on this server until the next scan. The next volume
+starts a new worker. A volume that crashes it every time points at the pack, the
+driver or the GPU: run `mokuro-bunko doctor`, and see the sections above.
+
+A session whose models were still loading when the worker died had read no
+volume: its volumes go back to the queue unrecorded and its generation waits
+before it tries again (longer each time it happens again). The same holds when
+the server killed the worker itself (`This server's OCR worker was killed (<why>)`):
+it does so when the worker breaks the protocol, stops reading its input, does
+not leave in time or a cancelled session never ends, and only that last session,
+if it was reading, is counted as a crash. The volumes the other sessions were
+reading are not retried before the next scan (the next library walk, or an
+upload).
+
+- **`This server's OCR worker stopped while idle (...)`**: it crashed with
+  nothing to do; no volume is affected.
+- **`This server's OCR worker did not start: <why> (<how it ended>)`**: it never
+  got as far as saying what it can run (it crashed while it opened the backend, the
+  configuration could not be read, or `it is version X and this server Y
+  (restart the server)` after the executable was replaced under a running
+  server). `<why>` is what it said, or else its last warning or error; `<how it
+  ended>` is its `exit status` or the `signal` that ended it (`signal 9` is often
+  the out-of-memory killer, `signal 11` a crash in a native library). No volume
+  is blamed: the volumes that waited go back to the queue
+  and their generation waits before it tries again. If the first worker fails
+  to start when this server's OCR starts (with the server, or when OCR on this
+  machine is turned on or restarted), the log says `could not start this
+  server's OCR: <why>; trying again in 30 s while OCR on this machine is on`,
+  and it is retried after 30 s, 2 min, 10 min, then every 30 min.
+
 ## A processor connects but never does any work
 
 Almost always a proxy between the processor and the library that does not
@@ -392,9 +453,15 @@ card and the queue page's detailed level show each machine's speeds; see
   starting it again.
 - **Automatic update "waiting" for a long time.** It installs only when no OCR
   volume is in flight anywhere (on this server and on remote processors) and no
-  upload is running; new OCR work is held meanwhile. The admin panel's Updates
-  card and the server log say what it waits for. Turning `update.auto` off
-  releases the hold.
+  upload is running; new OCR work and benchmarks are held meanwhile. Then it
+  waits up to 90 s more for this server's OCR worker to exit (it does a minute
+  after its last volume) before it switches the backend pack; no worker starts
+  during the switch. A worker still running after that keeps the pack: nothing
+  is switched and the update is tried again later ("this server's OCR worker was
+  still running after 90 s"). The admin panel's Updates card and the server log
+  say what it waits for. Turning `update.auto` off releases the hold. **Update
+  now** holds new OCR work the same way while it downloads and switches, and
+  lets it go again when it fails.
 - **"The update to X was rolled back: <reason>".** "its OCR backend failed to
   load on this machine": X's backend did not load after the switch, so the
   previous release and its pack came back. "after installing it, this machine

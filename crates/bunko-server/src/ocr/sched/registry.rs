@@ -2,7 +2,7 @@
 //! in-process processor, kept by the scheduler so a registration, a drop and the claims
 //! it returns are one step. Each connected machine contributes lanes.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use bunko_proto::{
     Catalog, HostInfo, MAX_ENTRIES_PER_ACCOUNT, MAX_IDENTITY_BYTES, MAX_PROCESSOR_NAME,
@@ -312,6 +312,16 @@ pub fn lenient_catalog(value: &Value) -> Catalog {
         engines: strings("engines"),
         detectors: strings("detectors"),
         devices,
+        // A malformed entry is dropped: that engine then counts as revision 1.
+        engine_revisions: value
+            .get("engine_revisions")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(e, r)| Some((e.clone(), u32::try_from(r.as_u64()?).ok()?)))
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -405,11 +415,23 @@ impl Scheduler {
                 format!("host and catalog take more than {MAX_IDENTITY_BYTES} bytes"),
             );
         }
-        let held_by_another = self
-            .machines
-            .values()
-            .any(|m| !m.local && m.name == name && m.username.as_deref() != Some(&input.username));
-        if held_by_another || !self.profiles.claim(&name, &input.username) {
+        // A name stays with the account that registered it while that account is a
+        // processor (active, processor role); deleted, disabled or demoted, it frees
+        // the name, so a machine can be paired again under a new account.
+        let holds = |account: &str| match &self.deps.db {
+            Some(db) => db
+                .processor_account_stamp(account)
+                .map_or(true, |stamp| stamp.is_some()),
+            None => true,
+        };
+        let held_by_another = self.machines.values().any(|m| {
+            !m.local
+                && m.name == name
+                && m.username
+                    .as_deref()
+                    .is_none_or(|u| u != input.username && holds(u))
+        });
+        if held_by_another || !self.profiles.claim(&name, &input.username, holds) {
             return refuse(
                 409,
                 format!(
@@ -427,7 +449,14 @@ impl Scheduler {
         let now = self.now();
         let mut doomed: Vec<(String, &'static str)> = Vec::new();
         for m in self.machines.values() {
-            if m.local || m.username.as_deref() != Some(&input.username) {
+            if m.local {
+                continue;
+            }
+            if m.username.as_deref() != Some(&input.username) {
+                // The same name under an account that no longer holds it (above).
+                if m.name == name {
+                    doomed.push((m.pid.clone(), "its account is no longer a processor"));
+                }
                 continue;
             }
             if m.name == name {
@@ -481,8 +510,20 @@ impl Scheduler {
             .set_identity(&name, &host_value, &catalog_value);
         self.machines.insert(pid.clone(), machine);
         let pause = self.machines.get(&pid).and_then(|m| m.pause.clone());
+        // Said once here; the queue plan shows the same refusal per row.
+        let stale: Vec<String> = self
+            .machines
+            .get(&pid)
+            .map(|m| {
+                m.catalog
+                    .engines
+                    .iter()
+                    .filter_map(|e| super::claim::engine_revision_refusal(&m.catalog, e))
+                    .collect()
+            })
+            .unwrap_or_default();
         self.log(format!(
-            "Processor {name} registered ({pid}){}{}",
+            "Processor {name} registered ({pid}){}{}{}",
             match &pause {
                 Some(a) if a.is_installing() => {
                     "; it is still installing its OCR backend (no work until that is done)"
@@ -500,7 +541,11 @@ impl Scheduler {
                     v.processor_version, v.library_version
                 ),
                 None => String::new(),
-            }
+            },
+            stale
+                .iter()
+                .map(|why| format!("; {why} (none of its work is offered)"))
+                .collect::<String>()
         ));
         RegisterOutcome::Ok(RegisterReply {
             protocol: PROTOCOL_VERSION,
@@ -573,6 +618,7 @@ impl Scheduler {
         self.rebuild_lanes();
         self.bump();
         self.bump_page();
+        self.bench_machine_back(pid);
         let slots = self.lanes.iter().filter(|l| l.pid == pid).count();
         if self.scan_active {
             self.log(format!(
@@ -586,7 +632,16 @@ impl Scheduler {
     }
 
     /// The in-process processor is up: machine `local` with `ocr.concurrency` lanes.
+    /// With local processing off (turned off while it was starting) it is not taken:
+    /// dropping its link ends it.
     pub fn local_up(&mut self, ops: mpsc::UnboundedSender<Op>, catalog: Catalog, host: HostInfo) {
+        if !self.settings.local_processing {
+            self.log(
+                "This server's OCR came up after local processing was turned off: stopped again",
+            );
+            drop(ops);
+            return;
+        }
         let now = self.now();
         let catalog_value = serde_json::to_value(&catalog).unwrap_or(json!({}));
         let host_value = serde_json::to_value(&host).unwrap_or(json!({}));
@@ -744,15 +799,45 @@ impl Scheduler {
             .filter(|(_, s)| s.pid == pid)
             .map(|(k, _)| k.clone())
             .collect();
-        for sid in sids {
-            self.sessions.remove(&sid);
-            self.ended_sessions.insert(sid, now);
+        for sid in &sids {
+            self.sessions.remove(sid);
+            if machine.local {
+                // Its runner may still write there while it winds down.
+                self.local_scratch.insert(sid.clone());
+            }
+            self.ended_sessions.insert(sid.clone(), now);
         }
         self.results
             .retain(|(sid, _), _| self.sessions.contains_key(sid));
+        if !machine.local {
+            // Results it uploaded whose `volume_done` never came: nobody collects them
+            // now (its claims went back above; one being installed keeps its file).
+            for sid in &sids {
+                self.sweep_session_scratch(sid);
+            }
+        }
         self.breakers.remove(pid);
+        // Its volumes (and their spooled archives) go to whoever takes them next.
+        for holders in self.volume_owners.values_mut() {
+            holders.retain(|o| o.pid != pid);
+        }
+        self.volume_owners.retain(|_, holders| !holders.is_empty());
         self.lanes.retain(|l| l.pid != pid);
-        self.bench_machine_left(&machine.name);
+        // A processor that drops off usually comes back: its autobench runs wait for it.
+        let identity = (!machine.local && !self.stopping)
+            .then(|| (machine.host_value.clone(), machine.catalog_value.clone()));
+        // What a benchmark it ran says it ended of: this server's OCR has no link to
+        // lose, so "local disconnected" said nothing.
+        let why = if !machine.local {
+            format!("{} disconnected", machine.name)
+        } else if !self.settings.local_processing {
+            "OCR on this machine was turned off".to_string()
+        } else if self.stopping {
+            "the server stopped".to_string()
+        } else {
+            format!("this server's OCR stopped ({reason})")
+        };
+        self.bench_machine_left(&machine.name, identity, &why);
         self.rebuild_lanes();
         self.bump();
         self.bump_page();
@@ -767,6 +852,59 @@ impl Scheduler {
         }
         // Dropping `machine` drops its link: the socket task sees the end and closes.
         drop(machine);
+    }
+
+    /// This server's own OCR was turned off: it stops now ([`Self::drop_processor`]).
+    /// What it runs that is not being installed goes back to the queue unrecorded (a
+    /// finished result being moved into place completes), its sessions, lanes, the
+    /// volumes it holds by volume (and their spooled archives) and its benchmarks go,
+    /// and its link is dropped: the in-process processor abandons its sessions and
+    /// frees their models (the control waits for that, then sweeps its scratch). Its
+    /// strikes and start backoffs go too: turned on again, it starts clean.
+    pub fn local_off(&mut self, why: &str) {
+        self.drop_processor(LOCAL, why);
+        self.stopped.retain(|(_, m)| m != LOCAL);
+        self.strikes.retain(|(_, m), _| m != LOCAL);
+        self.start_backoff.retain(|(_, m), _| m != LOCAL);
+    }
+
+    /// What dropped sessions of this server's OCR left in `.processing`, removed once
+    /// its processor has wound down and nothing writes there any more: a volume's
+    /// workspace, a result it finished as it was stopped. A claim of such a session
+    /// still being installed keeps its directory (the install removes it).
+    pub fn sweep_local_scratch(&mut self) {
+        for sid in std::mem::take(&mut self.local_scratch) {
+            self.sweep_session_scratch(&sid);
+        }
+    }
+
+    /// Remove what an ended session left in `.processing/<sid>`, except the directory of
+    /// a claim of it still being installed (the install reads it, then removes it).
+    // unmounted: the `.processing` spool, beside the library.
+    #[allow(clippy::disallowed_methods)]
+    fn sweep_session_scratch(&self, sid: &str) {
+        if !bunko_proto::valid_id(sid) {
+            return;
+        }
+        let installing: HashSet<&str> = self
+            .claims
+            .values()
+            .filter(|c| c.sid.as_deref() == Some(sid))
+            .filter_map(|c| c.claim.as_deref())
+            .collect();
+        let dir = self.storage().join(".processing").join(sid);
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if installing.contains(entry.file_name().to_string_lossy().as_ref()) {
+                continue;
+            }
+            let _ = if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                std::fs::remove_dir_all(entry.path())
+            } else {
+                std::fs::remove_file(entry.path())
+            };
+        }
+        // Only once empty: a result being installed is still there.
+        let _ = std::fs::remove_dir(&dir);
     }
 
     /// Every registration (local first, then by lowercase name), as the admin reads them.

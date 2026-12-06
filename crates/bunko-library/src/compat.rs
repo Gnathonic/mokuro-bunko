@@ -29,7 +29,7 @@ const COUNTED_RANGES: &[(u32, u32)] = &[
 /// Merge stamps more than this far in the future are clamped to "now".
 pub const FUTURE_TOLERANCE_SECONDS: f64 = 5.0 * 60.0;
 
-fn is_counted(c: char) -> bool {
+pub(crate) fn is_counted(c: char) -> bool {
     let cp = c as u32;
     let index = COUNTED_RANGES.partition_point(|&(start, _)| start <= cp);
     index > 0 && cp <= COUNTED_RANGES[index - 1].1

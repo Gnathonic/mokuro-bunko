@@ -37,10 +37,20 @@ pub trait PagePipeline: Send + Sync {
     fn describe(&self) -> MachineInfo;
 
     /// Load the models for one generation row and return the loaded session.
-    /// An `Err` becomes `fatal{error}` then `exit{returncode: 1}`; nothing is blamed
-    /// for it on the library (a session that never became ready is an environment
-    /// failure).
+    /// An `Err` becomes `fatal{error}` then `exit{returncode: 1}`, a session that never
+    /// became ready: the library backs the row's start off on this machine and counts
+    /// the session as a strike. On a processor no volume is blamed for it (an
+    /// environment failure); on the server's own OCR the volume it was opened for gets
+    /// a failure record, as 0.5.2 did. (A server's OCR worker that never came up says
+    /// `spawn_failed` instead, which only backs the start off.)
     fn open(&self, spec: &RowSpec) -> Result<Box<dyn VolumeRunner>, String>;
+
+    /// A session ended (closed, cancelled, failed, or its models never loaded): its
+    /// runner and models are dropped by now. Called once per `open`, on the session's
+    /// runner thread, before its `exit` is said. An engine whose freed memory stays in
+    /// the C heap's arenas gives it back to the OS here, so a processor between sessions
+    /// holds only what it still uses.
+    fn session_ended(&self) {}
 }
 
 /// One loaded session: the models of one row on this machine.

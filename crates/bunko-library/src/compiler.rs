@@ -7,15 +7,20 @@
 //! regeneration that changes nothing is a stat walk; a miss parses the
 //! sidecar and reads only the archive's central directory.
 
-use std::fs;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use bunko_core::sidecar_names::Folder;
+use bunko_store::Meta;
+
 use crate::archive;
+#[cfg(test)]
+use crate::compat::count_page_chars;
 use crate::compat::{
-    count_matched_pages, count_page_chars, deterministic_uuid, natural_sort_key,
-    normalize_volume_title_key,
+    count_matched_pages, deterministic_uuid, natural_sort_key, normalize_volume_title_key,
 };
 use crate::fsutil::{self, py_mtime, py_mtime_int, size_of};
+use crate::paths::SERIES_FILE_NAME;
 use crate::pyjson::{self, DumpOptions, JsonNum, JsonObject, JsonValue};
 use crate::pyunicode;
 use crate::schema::{VolumeEntry, missing_page_count};
@@ -41,9 +46,11 @@ fn is_cbz_name(name: &str) -> bool {
 /// `iter_series_folders`: top-level, non-hidden directories (symlinks
 /// followed) directly holding at least one `.cbz` file, sorted by name. A
 /// missing/unreadable library is empty. The per-user `history/` (0.8, a cloud
-/// root's reading history) is never a series, whatever it holds.
+/// root's reading history), in any spelling, is never a series, whatever it holds,
+/// nor is a folder another spelling of a listed folder shadows
+/// ([`fsutil::case_losers`]).
 pub fn iter_series_folders(library_path: &Path) -> Vec<SeriesFolder> {
-    let Ok(mut entries) = fsutil::list_dir(library_path) else {
+    let Ok(mut entries) = fsutil::list_dir_reachable(library_path) else {
         return Vec::new();
     };
     entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -69,9 +76,48 @@ fn has_archive(folder: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Top-level, non-hidden directories that hold a `series.json` but no `.cbz`
+/// any more, as `(folder title, series.json path)`, sorted by name. A folder
+/// whose listing fails is skipped: an unreadable folder is not an empty one.
+/// The per-user `history/` is never a series, so never one of these either.
+pub fn iter_orphan_series_files(library_path: &Path) -> Vec<(String, PathBuf)> {
+    orphan_series_files_where(library_path, |_| true)
+}
+
+/// [`iter_orphan_series_files`] over the folders whose series key passes
+/// `wanted`; the others are never listed.
+pub fn orphan_series_files_where(
+    library_path: &Path,
+    wanted: impl Fn(&str) -> bool,
+) -> Vec<(String, PathBuf)> {
+    let Ok(mut entries) = fsutil::list_dir_reachable(library_path) else {
+        return Vec::new();
+    };
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+        .into_iter()
+        .filter(|(name, path)| {
+            !name.starts_with('.')
+                && !bunko_core::reader_tree::is_per_user_root_name(name)
+                && wanted(&normalize_volume_title_key(name))
+                && fsutil::is_dir(path)
+        })
+        .filter_map(|(title, path)| {
+            let children = fsutil::list_dir_reachable(&path).ok()?;
+            let archive = children
+                .iter()
+                .any(|(name, child)| is_cbz_name(name) && fsutil::is_file(child));
+            let series_file = children.into_iter().find(|(name, child)| {
+                bunko_core::sidecar_names::fold(name) == SERIES_FILE_NAME && fsutil::is_file(child)
+            })?;
+            (!archive).then_some((title, series_file.1))
+        })
+        .collect()
+}
+
 /// The `.cbz` file names directly in `folder`, sorted.
 pub fn archive_names(folder: &Path) -> Vec<String> {
-    let Ok(entries) = fsutil::list_dir(folder) else {
+    let Ok(entries) = fsutil::list_dir_reachable(folder) else {
         return Vec::new();
     };
     let mut names: Vec<String> = entries
@@ -84,7 +130,7 @@ pub fn archive_names(folder: &Path) -> Vec<String> {
 }
 
 /// `_stat_key`: `"<sidecar name>:<st_size>:<repr(st_mtime)>"`, `""` for none.
-pub fn sidecar_stat_key(sidecar: Option<&Path>, meta: Option<&fs::Metadata>) -> String {
+pub fn sidecar_stat_key(sidecar: Option<&Path>, meta: Option<&Meta>) -> String {
     match (sidecar, meta) {
         (Some(path), Some(meta)) => {
             let name = path
@@ -102,6 +148,7 @@ pub fn sidecar_stat_key(sidecar: Option<&Path>, meta: Option<&fs::Metadata>) -> 
 }
 
 /// `_page_paths`: each page's `img_path`, or `None` when no page names one.
+#[cfg(test)]
 fn page_paths(pages: Option<&JsonValue>) -> Option<Vec<Option<String>>> {
     let JsonValue::Array(pages) = pages? else {
         return None;
@@ -124,11 +171,103 @@ fn page_paths(pages: Option<&JsonValue>) -> Option<Vec<Option<String>>> {
 
 /// `_compile_volume`: one compiled entry, and whether it is safe to cache
 /// (not when the archive could not be opened this time).
+///
+/// Streams the sidecar ([`sidecar::compile_sidecar`]) so a dense volume never
+/// materialises its page/block JSON tree in memory.
 pub fn compile_volume(
     series_title: &str,
     cbz_path: &Path,
     sidecar: Option<&Path>,
-    sidecar_meta: Option<&fs::Metadata>,
+    sidecar_meta: Option<&Meta>,
+) -> (VolumeEntry, bool) {
+    let volume_title = cbz_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(py_stem)
+        .unwrap_or_default()
+        .to_owned();
+    let compiled = sidecar.and_then(sidecar::compile_sidecar);
+    let archive_size = fsutil::stat(cbz_path).map_or(0, |meta| size_of(&meta));
+    let archive_size = (archive_size != 0).then_some(JsonNum::Int(archive_size));
+    let mokuro_size = sidecar_meta.map(|meta| JsonValue::from(size_of(meta)));
+    let mokuro_modified = sidecar_meta.map(|meta| JsonValue::from(py_mtime_int(meta)));
+
+    let image_names = archive::reader_image_names(cbz_path);
+    let cacheable = image_names.is_some();
+    let archive_pages = image_names.as_ref().map_or(0, Vec::len) as i64;
+
+    let Some(compiled) = compiled else {
+        return (
+            VolumeEntry {
+                volume_uuid: deterministic_uuid(&format!("{series_title}/{volume_title}")),
+                volume_title,
+                page_count: archive_pages,
+                matched_page_count: cacheable.then_some(archive_pages),
+                character_count: JsonNum::Int(0),
+                mokuro_version: String::new(),
+                spine_width: None,
+                archive_size,
+                mokuro_size,
+                mokuro_modified,
+                mokuro_sha256: None,
+                cover_size: None,
+                cover_modified: None,
+            },
+            cacheable,
+        );
+    };
+
+    let volume_uuid = compiled
+        .volume_uuid
+        .unwrap_or_else(|| deterministic_uuid(&format!("{series_title}/{volume_title}")));
+    let mokuro_version = compiled.mokuro_version;
+    let page_chars = compiled.pages.as_ref().map_or(0, |p| p.char_count);
+    let character_count = compiled
+        .chars
+        .unwrap_or_else(|| JsonNum::Int(i64::try_from(page_chars).unwrap_or(i64::MAX)));
+    let (page_count, matched_page_count) = match compiled.pages {
+        None => (archive_pages, None),
+        Some(sidecar::CompiledPages {
+            count, paths: None, ..
+        }) => (count as i64, None),
+        Some(sidecar::CompiledPages {
+            paths: Some(paths), ..
+        }) => {
+            let matched = image_names
+                .as_ref()
+                .map(|names| i64::try_from(count_matched_pages(&paths, names)).unwrap_or(i64::MAX));
+            (paths.len() as i64, matched)
+        }
+    };
+    let spine_width = compiled.spine_width;
+    (
+        VolumeEntry {
+            volume_uuid,
+            volume_title,
+            page_count,
+            matched_page_count,
+            character_count,
+            mokuro_version,
+            spine_width,
+            archive_size,
+            mokuro_size,
+            mokuro_modified,
+            mokuro_sha256: Some(compiled.sha256),
+            cover_size: None,
+            cover_modified: None,
+        },
+        cacheable,
+    )
+}
+
+/// Reference tree-based `compile_volume` (via [`sidecar::load_sidecar`]), kept for tests
+/// to prove equivalence with the streaming path.
+#[cfg(test)]
+fn compile_volume_from_tree(
+    series_title: &str,
+    cbz_path: &Path,
+    sidecar: Option<&Path>,
+    sidecar_meta: Option<&Meta>,
 ) -> (VolumeEntry, bool) {
     let volume_title = cbz_path
         .file_name()
@@ -354,12 +493,16 @@ struct VolumeStats {
     cbz_size: i64,
     cbz_mtime: f64,
     sidecar: Option<PathBuf>,
-    sidecar_meta: Option<fs::Metadata>,
+    sidecar_meta: Option<Meta>,
     sidecar_key: String,
 }
 
-fn volume_stats(cbz_path: &Path) -> Option<VolumeStats> {
-    let sidecar = sidecar::primary_sidecar(cbz_path);
+/// `folder`: the archive's folder, listed once by a pass over the whole series.
+fn volume_stats(cbz_path: &Path, folder: Option<&Folder>) -> Option<VolumeStats> {
+    let sidecar = match folder {
+        Some(folder) => sidecar::primary_sidecar_in(cbz_path, folder),
+        None => sidecar::primary_sidecar(cbz_path),
+    };
     let sidecar_meta = sidecar.as_deref().and_then(fsutil::stat);
     let sidecar_key = sidecar_stat_key(sidecar.as_deref(), sidecar_meta.as_ref());
     let cbz_meta = fsutil::stat(cbz_path)?;
@@ -390,15 +533,35 @@ fn cached_object(
         return Ok(None);
     }
     let object = pyjson::load_json_object(Some(&row.entry_json));
-    Ok((!object.is_empty()).then_some(object))
+    if object.is_empty() || compiled_before_bom_tolerance(&object, stats) {
+        return Ok(None);
+    }
+    Ok(Some(object))
 }
 
+/// The row recorded a BOM sidecar as unreadable (no version, no hash), as every
+/// compile before sidecar names rule v1 did: compiled again once, so the sidecar's
+/// pages count without its stamp having to change.
+fn compiled_before_bom_tolerance(object: &JsonObject, stats: &VolumeStats) -> bool {
+    let unread = matches!(object.get("mokuro_version"), Some(JsonValue::Str(v)) if v.is_empty())
+        && matches!(object.get("mokuro_sha256"), None | Some(JsonValue::Null));
+    unread
+        && stats
+            .sidecar
+            .as_deref()
+            .is_some_and(sidecar::starts_with_bom)
+}
+
+/// Cache a compiled entry. `frozen`: the volume is in a case-variant group
+/// ([`bunko_core::fold_groups`]); its entry is cached (a read), but its recorded
+/// identity (`volume_identities`) is not re-keyed from it until the group is merged.
 fn put_entry(
     store: &dyn MetadataStore,
     key: &str,
     series_key: &str,
     entry: &VolumeEntry,
     stats: &VolumeStats,
+    frozen: bool,
 ) -> StoreResult<()> {
     let object = entry_to_object(entry);
     let text = pyjson::dumps(
@@ -413,8 +576,94 @@ fn put_entry(
         cbz_size: stats.cbz_size,
         cbz_mtime: stats.cbz_mtime,
         sidecar_key: &stats.sidecar_key,
-        identity: identity_from_entry(&object),
+        identity: if frozen {
+            None
+        } else {
+            identity_from_entry(&object)
+        },
     })
+}
+
+/// Is the archive `cbz_path` (in a series folder directly under the library root) in a
+/// case-variant group, or below one ([`fsutil::frozen`])? From the listings.
+fn frozen_volume(cbz_path: &Path) -> bool {
+    cbz_path
+        .parent()
+        .and_then(Path::parent)
+        .is_some_and(|root| fsutil::frozen_path(root, cbz_path).is_some())
+}
+
+/// The sidecar's SHA-256 as the provider lists it, when that is the hash
+/// [`sidecar::load_sidecar`] computes: a plain `.mokuro` (a `.mokuro.gz` is
+/// hashed after gunzip, the listing hashes the stored bytes).
+fn listed_sidecar_sha256(stats: &VolumeStats) -> Option<String> {
+    let name = stats.sidecar.as_deref()?.file_name()?.to_str()?;
+    if !name.ends_with(".mokuro") {
+        return None;
+    }
+    let sha = stats.sidecar_meta.as_ref()?.content_sha256()?;
+    (sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| sha.to_ascii_lowercase())
+}
+
+/// The folder's compiled `series.json` volumes by title (read once per compile;
+/// empty when missing or unreadable).
+fn load_published(series_dir: &Path) -> HashMap<String, JsonObject> {
+    let mut by_title = HashMap::new();
+    let Ok(text) = bunko_store::fs::read_to_string(fsutil::spelled(
+        series_dir,
+        crate::paths::SERIES_FILE_NAME,
+    )) else {
+        return by_title;
+    };
+    let Ok(JsonValue::Object(raw)) = pyjson::parse(&text) else {
+        return by_title;
+    };
+    let Some(JsonValue::Array(volumes)) = raw.get("volumes") else {
+        return by_title;
+    };
+    for volume in volumes {
+        if let Some(object) = volume.as_object()
+            && let Some(JsonValue::Str(title)) = object.get("volume_title")
+        {
+            by_title
+                .entry(title.clone())
+                .or_insert_with(|| object.clone());
+        }
+    }
+    by_title
+}
+
+/// A volume's entry taken from the folder's `series.json` instead of compiled,
+/// when the provider's listing proves the volume is the one that entry was compiled
+/// from: the `.mokuro`'s listed SHA-256 is its `mokuro_sha256` and the archive is
+/// its `archive_size` bytes. On a cloud library this saves reading the archive's
+/// directory and the whole sidecar (two downloads a volume). Local files list no
+/// hash, so they always compile.
+fn published_entry(
+    published: &mut Option<HashMap<String, JsonObject>>,
+    series_dir: &Path,
+    volume_title: &str,
+    stats: &VolumeStats,
+) -> Option<VolumeEntry> {
+    let listed = listed_sidecar_sha256(stats)?;
+    let raw = published
+        .get_or_insert_with(|| load_published(series_dir))
+        .get(volume_title)?;
+    let sha = raw.get("mokuro_sha256").and_then(JsonValue::as_str)?;
+    if !sha.eq_ignore_ascii_case(&listed) || py_int(raw.get("archive_size")?)? != stats.cbz_size {
+        return None;
+    }
+    // The page match against the archive was determined when it was compiled.
+    raw.get("matched_page_count")?;
+    let mut entry = entry_from_object(raw)?;
+    let sidecar_meta = stats.sidecar_meta.as_ref()?;
+    entry.volume_title = volume_title.to_owned();
+    entry.archive_size = Some(JsonNum::Int(stats.cbz_size));
+    entry.mokuro_size = Some(JsonValue::from(size_of(sidecar_meta)));
+    entry.mokuro_modified = Some(JsonValue::from(py_mtime_int(sidecar_meta)));
+    entry.mokuro_sha256 = Some(listed);
+    Some(entry)
 }
 
 /// `compile_series_volumes`: every volume of one series, in natural title
@@ -427,10 +676,21 @@ pub fn compile_series_volumes(
 ) -> StoreResult<Vec<VolumeEntry>> {
     let series_key = normalize_volume_title_key(&series.title);
     let mut entries: Vec<VolumeEntry> = Vec::new();
+    let mut published: Option<HashMap<String, JsonObject>> = None;
+    let listing = sidecar::Listed::of(&series.path).unwrap_or_default();
+    let listed: Vec<&str> = listing.files.iter().map(String::as_str).collect();
+    let folder = Folder::new(&listed);
+    // The freeze: the series folder a member of a group at the root, or the volume of
+    // one in the folder.
+    let series_frozen = series.path.parent().is_some_and(|root| {
+        fsutil::listed_groups(root, true).is_some_and(|(_, groups)| groups.is_frozen(&series.title))
+    });
+    let groups = fsutil::fold_groups(&series.path, listing.entries());
     for name in archive_names(&series.path) {
         let cbz_path = series.path.join(&name);
+        let frozen = series_frozen || groups.is_frozen(&name);
         let volume_title = py_stem(&name).to_owned();
-        let Some(stats) = volume_stats(&cbz_path) else {
+        let Some(stats) = volume_stats(&cbz_path, Some(&folder)) else {
             continue;
         };
         let key = volume_key_for(&series.title, &volume_title);
@@ -446,8 +706,16 @@ pub fn compile_series_volumes(
                 && let Some(digest) = sidecar::sidecar_sha256(sidecar)
             {
                 found.mokuro_sha256 = Some(digest);
-                put_entry(store, &key, &series_key, found, &stats)?;
+                put_entry(store, &key, &series_key, found, &stats, frozen)?;
             }
+        }
+        if entry.is_none()
+            && let Some(store) = store
+            && let Some(found) =
+                published_entry(&mut published, &series.path, &volume_title, &stats)
+        {
+            put_entry(store, &key, &series_key, &found, &stats, frozen)?;
+            entry = Some(found);
         }
         let mut entry = match entry {
             Some(entry) => entry,
@@ -461,13 +729,16 @@ pub fn compile_series_volumes(
                 if let Some(store) = store
                     && cacheable
                 {
-                    put_entry(store, &key, &series_key, &entry, &stats)?;
+                    put_entry(store, &key, &series_key, &entry, &stats, frozen)?;
                 }
                 entry
             }
         };
         // The cover stat is never cached: thumbnails appear on their own schedule.
-        let cover = fsutil::stat(&sidecar::cover_path(&cbz_path));
+        // Only a cover the folder lists for the volume (never a built name a host
+        // might open in another spelling).
+        let cover = sidecar::listed_file_in(&cbz_path, ".webp", &listing)
+            .and_then(|path| fsutil::stat(&path));
         entry.cover_size = cover.as_ref().map(size_of);
         entry.cover_modified = cover.as_ref().map(py_mtime_int);
         entries.push(entry);
@@ -503,7 +774,7 @@ fn cached_entry(
     let Some(volume_title) = cbz_path.file_name().and_then(|n| n.to_str()).map(py_stem) else {
         return Ok(None);
     };
-    let Some(stats) = volume_stats(cbz_path) else {
+    let Some(stats) = volume_stats(cbz_path, None) else {
         return Ok(None);
     };
     Ok(
@@ -569,9 +840,27 @@ pub fn missing_pages_now(
     let Some(series_title) = parts[0].as_os_str().to_str() else {
         return Ok(0);
     };
-    let Some(stats) = volume_stats(cbz_path) else {
+    let Some(stats) = volume_stats(cbz_path, None) else {
         return Ok(0);
     };
+    let volume_title = cbz_path.file_name().and_then(|n| n.to_str()).map(py_stem);
+    if let (Some(dir), Some(title)) = (cbz_path.parent(), volume_title)
+        && let Some(entry) = published_entry(&mut None, dir, title, &stats)
+    {
+        let key = volume_key_for(series_title, title);
+        put_entry(
+            store,
+            &key,
+            &normalize_volume_title_key(series_title),
+            &entry,
+            &stats,
+            frozen_volume(cbz_path),
+        )?;
+        return Ok(missing_page_count(
+            entry.page_count,
+            entry.matched_page_count,
+        ));
+    }
     let sidecar_meta = fsutil::stat(&sidecar);
     let (entry, cacheable) = compile_volume(
         series_title,
@@ -587,6 +876,7 @@ pub fn missing_pages_now(
             &normalize_volume_title_key(series_title),
             &entry,
             &stats,
+            frozen_volume(cbz_path),
         )?;
     }
     Ok(missing_page_count(
@@ -598,33 +888,520 @@ pub fn missing_pages_now(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
-    /// `history/` at the library root is each account's reading history now
-    /// (`/mokuro-reader/history`), never a series, even with an archive in it;
-    /// `History/` is a series.
+    /// A BOM sidecar the reader accepted counts like any other: its pages and
+    /// characters reach `series.json`, and it is not taken for unreadable.
+    #[test]
+    fn a_bom_sidecar_contributes_its_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let sidecar = dir.path().join("V.mokuro");
+        let raw = "\u{feff}{\"version\":\"0.2.1\",\"pages\":[{\"blocks\":[{\"lines\":[\"あいう\"]}]},{\"blocks\":[]}]}";
+        bunko_store::fs::write(&sidecar, raw).unwrap();
+        let (entry, _) = compile_volume("S", &dir.path().join("V.cbz"), Some(&sidecar), None);
+        assert_eq!(entry.page_count, 2);
+        assert!(entry.character_count.py_eq(&JsonNum::Int(3)));
+        assert_eq!(entry.mokuro_version, "0.2.1");
+        assert_eq!(
+            entry.mokuro_sha256,
+            Some(hex::encode(Sha256::digest(raw.as_bytes())))
+        );
+    }
+    /// `history/` at the library root, in any spelling, is the cloud-root owner's
+    /// reading history (0.8), never a series, even with an archive in it.
     #[test]
     fn the_reading_history_folder_is_not_a_series() {
-        let dir = tempfile::tempdir().unwrap();
-        let titles = |dir: &Path| -> Vec<String> {
-            iter_series_folders(dir)
+        for history in ["history", "History"] {
+            let dir = tempfile::tempdir().unwrap();
+            for folder in [history, "S"] {
+                let path = dir.path().join(folder);
+                bunko_store::fs::create_dir(&path).unwrap();
+                bunko_store::fs::write(path.join("V.cbz"), "x").unwrap();
+            }
+            let titles: Vec<String> = iter_series_folders(dir.path())
                 .into_iter()
                 .map(|f| f.title)
-                .collect()
-        };
-        for folder in ["history", "S"] {
+                .collect();
+            assert_eq!(titles, ["S"], "{history}");
+        }
+    }
+
+    /// Nor is a `series.json` in that `history/` (any spelling) an orphan to retire:
+    /// the tree is its owner's, whatever it holds.
+    #[test]
+    fn the_reading_history_folder_has_no_orphan_series_file() {
+        for history in ["history", "History"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(history);
+            bunko_store::fs::create_dir(&path).unwrap();
+            bunko_store::fs::write(path.join(SERIES_FILE_NAME), "{}").unwrap();
+            let titles: Vec<String> = iter_orphan_series_files(dir.path())
+                .into_iter()
+                .map(|(title, _)| title)
+                .collect();
+            assert!(titles.is_empty(), "{history}: {titles:?}");
+        }
+    }
+
+    /// A series' OCR queue file (queue file v2) is no volume and no series file: a
+    /// folder holding only it is no series, and with `series.json` beside it, no more
+    /// than that, the folder is empty (its `series.json` an orphan to retire).
+    #[test]
+    fn a_series_queue_file_counts_for_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        for folder in ["Only Queue", "Queue And Series"] {
             let path = dir.path().join(folder);
-            std::fs::create_dir(&path).unwrap();
-            std::fs::write(path.join("V.cbz"), "x").unwrap();
+            bunko_store::fs::create_dir(&path).unwrap();
+            bunko_store::fs::write(path.join(bunko_core::names::SERIES_QUEUE_FILE), "{}").unwrap();
         }
-        assert_eq!(titles(dir.path()), ["S"]);
-        // A series `History/` beside `history/` needs a case-sensitive filesystem (not
-        // the default on Windows or macOS, where both are one folder).
-        if dir.path().join("HISTORY").exists() {
-            return;
+        bunko_store::fs::write(
+            dir.path().join("Queue And Series").join(SERIES_FILE_NAME),
+            "{}",
+        )
+        .unwrap();
+        assert!(iter_series_folders(dir.path()).is_empty());
+        let orphans: Vec<String> = iter_orphan_series_files(dir.path())
+            .into_iter()
+            .map(|(title, _)| title)
+            .collect();
+        assert_eq!(orphans, ["Queue And Series"]);
+        assert!(archive_names(&dir.path().join("Queue And Series")).is_empty());
+    }
+
+    /// A folder another listed spelling shadows is no series (a case-sensitive disk can
+    /// hold `Kingdom/` and `kingdom/`; the byte-smallest is the one reached). Written
+    /// winner first, so every host lists the one folder.
+    #[test]
+    fn a_shadowed_spelling_is_no_series() {
+        let dir = tempfile::tempdir().unwrap();
+        bunko_store::fs::create_dir(dir.path().join("Kingdom")).unwrap();
+        bunko_store::fs::write(dir.path().join("Kingdom/V1.cbz"), "x").unwrap();
+        let _ = bunko_store::fs::create_dir(dir.path().join("kingdom"));
+        bunko_store::fs::write(dir.path().join("kingdom/V2.cbz"), "x").unwrap();
+        let titles: Vec<String> = iter_series_folders(dir.path())
+            .into_iter()
+            .map(|f| f.title)
+            .collect();
+        assert_eq!(titles, ["Kingdom"]);
+    }
+
+    /// A series pass lists its folder once and still finds a primary spelled
+    /// another way (`V2.MOKURO` on a case-sensitive disk).
+    #[test]
+    fn a_series_pass_finds_a_primary_in_any_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let series = dir.path().join("S");
+        bunko_store::fs::create_dir(&series).unwrap();
+        let sidecar = "{\"version\":\"0.2.1\",\"pages\":[{\"blocks\":[{\"lines\":[\"あ\"]}]}]}";
+        for (name, text) in [
+            ("V1.cbz", "x"),
+            ("V1.mokuro", sidecar),
+            ("V2.cbz", "x"),
+            ("V2.MOKURO", sidecar),
+            ("V3.cbz", "x"),
+        ] {
+            bunko_store::fs::write(series.join(name), text).unwrap();
         }
-        let series = dir.path().join("History");
-        std::fs::create_dir(&series).unwrap();
-        std::fs::write(series.join("V.cbz"), "x").unwrap();
-        assert_eq!(titles(dir.path()), ["History", "S"]);
+        let folder = SeriesFolder {
+            title: "S".into(),
+            path: series,
+        };
+        let versions: Vec<_> = compile_series_volumes(&folder, None, false)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.volume_title, e.mokuro_version))
+            .collect();
+        assert_eq!(
+            versions,
+            [
+                ("V1".to_owned(), "0.2.1".to_owned()),
+                ("V2".to_owned(), "0.2.1".to_owned()),
+                ("V3".to_owned(), String::new()),
+            ]
+        );
+    }
+
+    fn stored_zip(entries: &[&str]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for name in entries {
+            let offset = out.len() as u32;
+            let n = name.len() as u16;
+            out.extend(b"PK\x03\x04");
+            for v in [20u16, 0, 0, 0, 0] {
+                out.extend(v.to_le_bytes());
+            }
+            for v in [0u32, 0, 0] {
+                out.extend(v.to_le_bytes());
+            }
+            out.extend(n.to_le_bytes());
+            out.extend(0u16.to_le_bytes());
+            out.extend(name.as_bytes());
+
+            central.extend(b"PK\x01\x02");
+            central.extend([20u8, 3, 20, 0]);
+            for v in [0u16, 0, 0, 0] {
+                central.extend(v.to_le_bytes());
+            }
+            for v in [0u32, 0, 0] {
+                central.extend(v.to_le_bytes());
+            }
+            for v in [n, 0, 0, 0, 0] {
+                central.extend(v.to_le_bytes());
+            }
+            central.extend(0u32.to_le_bytes());
+            central.extend(offset.to_le_bytes());
+            central.extend(name.as_bytes());
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        out.extend(central);
+        out.extend(b"PK\x05\x06");
+        let count = entries.len() as u16;
+        for v in [0u16, 0, count, count] {
+            out.extend(v.to_le_bytes());
+        }
+        out.extend(cd_size.to_le_bytes());
+        out.extend(cd_offset.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out
+    }
+
+    fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(raw).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn assert_num_eq(label: &str, field: &str, a: &JsonNum, b: &JsonNum) {
+        match (a, b) {
+            (JsonNum::Int(x), JsonNum::Int(y)) => assert_eq!(x, y, "{label}.{field}"),
+            (JsonNum::BigInt(x), JsonNum::BigInt(y)) => assert_eq!(x, y, "{label}.{field}"),
+            (JsonNum::Float(x), JsonNum::Float(y)) => {
+                assert_eq!(x.to_bits(), y.to_bits(), "{label}.{field}");
+            }
+            _ => panic!("{label}.{field}: mismatched JsonNum variants: {a:?} vs {b:?}"),
+        }
+    }
+
+    fn assert_entries_identical(label: &str, streamed: &VolumeEntry, tree: &VolumeEntry) {
+        assert_eq!(
+            streamed.volume_uuid, tree.volume_uuid,
+            "{label}.volume_uuid"
+        );
+        assert_eq!(
+            streamed.volume_title, tree.volume_title,
+            "{label}.volume_title"
+        );
+        assert_eq!(streamed.page_count, tree.page_count, "{label}.page_count");
+        assert_eq!(
+            streamed.matched_page_count, tree.matched_page_count,
+            "{label}.matched_page_count"
+        );
+        assert_num_eq(
+            label,
+            "character_count",
+            &streamed.character_count,
+            &tree.character_count,
+        );
+        assert_eq!(
+            streamed.mokuro_version, tree.mokuro_version,
+            "{label}.mokuro_version"
+        );
+        match (&streamed.spine_width, &tree.spine_width) {
+            (None, None) => {}
+            (Some(a), Some(b)) => assert_num_eq(label, "spine_width", a, b),
+            (a, b) => panic!("{label}.spine_width: {a:?} vs {b:?}"),
+        }
+        assert_eq!(
+            streamed.mokuro_sha256, tree.mokuro_sha256,
+            "{label}.mokuro_sha256"
+        );
+        assert_eq!(entry_json(streamed), entry_json(tree), "{label}.entry_json");
+        let dump = |e: &VolumeEntry| {
+            crate::schema::dump_series_file(
+                "S",
+                &crate::schema::SeriesFacts::default(),
+                &crate::schema::SeriesIndexData::default(),
+                std::slice::from_ref(e),
+            )
+            .ok()
+        };
+        assert_eq!(dump(streamed), dump(tree), "{label}.dump_series_file");
+    }
+
+    /// Streaming `compile_volume` and `sidecar_sha256` produce identical results to the
+    /// tree-based `load_sidecar` path across valid, large, sealed, duplicate-key,
+    /// constant, surrogate, malformed, invalid-UTF-8 and gzip edge cases.
+    #[test]
+    fn streaming_compile_matches_tree_compile_across_all_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let cbz = dir.path().join("Vol 01.cbz");
+        bunko_store::fs::write(&cbz, stored_zip(&["p000.jpg", "p001.jpg", "p002.jpg"])).unwrap();
+        let bad_cbz = dir.path().join("Broken.cbz");
+        bunko_store::fs::write(&bad_cbz, b"not a zip").unwrap();
+
+        // Build a large sidecar (> 200 KiB, crossing multiple 64 KiB read buffers).
+        let big_block = format!(
+            r#"{{"box":[1,2,3,4],"vertical":true,"font_size":20.5,"lines_coords":[[[10,20],[30,20],[30,40],[10,40]]],"lines":["{}"]}}"#,
+            "日本語のテスト".repeat(10)
+        );
+        let big_pages: Vec<String> = (0..250)
+            .map(|i| {
+                format!(
+                    r#"{{"img_path":"p{i:03}.jpg","img_width":1600,"img_height":2400,"blocks":[{},{},{}]}}"#,
+                    big_block, big_block, big_block
+                )
+            })
+            .collect();
+        let large_json = format!(
+            r#"{{"version":"0.2.2","volume_uuid":"large-uuid","spine_width":14.5,"seal":{{"v":1,"alg":"hmac-sha256","sig":"deadbeef"}},"unknown_nested":{{"a":[1,2,NaN,Infinity,-Infinity,null,true,false]}},"pages":[{}]}}"#,
+            big_pages.join(",")
+        );
+        assert!(large_json.len() > 200 * 1024);
+
+        // Nesting at exact MAX_DEPTH (512) and MAX_DEPTH + 1 (513).
+        let depth_512 = format!(
+            "{{\"pages\":[],\"x\":{}{}}}",
+            "[".repeat(511),
+            "]".repeat(511)
+        );
+        let depth_513 = format!(
+            "{{\"pages\":[],\"x\":{}{}}}",
+            "[".repeat(512),
+            "]".repeat(512)
+        );
+
+        let mut cases: Vec<(&str, &str, Vec<u8>)> = vec![
+            (
+                "small_plain",
+                "s.mokuro",
+                r#"{"version":"0.2.2","volume_uuid":"u-1","spine_width":12,"pages":[{"img_path":"p000.jpg","blocks":[{"lines":["あいう","abc漢字"]}]},{"img_path":"p001.jpg","blocks":[]}]}"#
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                "small_gz",
+                "s.mokuro.gz",
+                gzip_bytes(
+                    r#"{"version":"0.2.2","volume_uuid":"u-gz","pages":[{"img_path":"p000.jpg","blocks":[{"lines":["カタカナ"]}]}]}"#
+                        .as_bytes(),
+                ),
+            ),
+            ("large_plain", "large.mokuro", large_json.as_bytes().to_vec()),
+            ("large_gz", "large.mokuro.gz", gzip_bytes(large_json.as_bytes())),
+            (
+                "with_seal_and_unknown_fields",
+                "sealed.mokuro",
+                r#"{"version":"0.2.2","volume_uuid":"u-seal","ocr_engine":{"id":"hayai-nova","revision":2},"seal":{"v":1,"sha256":"0000"},"extra":[1,{"k":"v"},true,false,null],"pages":[{"img_path":"p000.jpg","unknown":99,"blocks":[{"box":[0,0,1,1],"lines":["一二三"]}]}]}"#
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                "without_seal_explicit_chars",
+                "chars.mokuro",
+                r#"{"version":"0.2.1","chars":4242,"pages":[{"img_path":"p000.jpg","blocks":[{"lines":["あ"]}]}]}"#
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                "chars_bigint_and_spine_bigint",
+                "bigint.mokuro",
+                br#"{"chars":123456789012345678901234567890,"spine_width":999999999999999999999999999999,"pages":[]}"#.to_vec(),
+            ),
+            (
+                "chars_float_and_nonpositive_fallback",
+                "chars_fb.mokuro",
+                r#"{"chars":12.0,"spine_width":0,"pages":[{"blocks":[{"lines":["あああ"]}]}]}"#
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                "chars_negative_and_bool",
+                "chars_neg.mokuro",
+                r#"{"chars":-5,"spine_width":-1.5,"pages":[{"blocks":[{"lines":["い"]}]}]}"#
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                "constants_nan_inf",
+                "const.mokuro",
+                r#"{"chars":NaN,"spine_width":Infinity,"neg":-Infinity,"pages":[{"img_path":"p000.jpg","blocks":[{"lines":["う"]}]}]}"#
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                "spine_nan_and_neg_inf",
+                "spine_nan.mokuro",
+                br#"{"spine_width":NaN,"other":-Infinity,"pages":[]}"#.to_vec(),
+            ),
+            (
+                "whitespace_uuid_and_padded_uuid",
+                "uuid_ws.mokuro",
+                "{\"volume_uuid\":\"  \u{3000} \",\"pages\":[]}".as_bytes().to_vec(),
+            ),
+            (
+                "padded_nonempty_uuid",
+                "uuid_pad.mokuro",
+                br#"{"volume_uuid":" keep-spaces ","pages":[]}"#.to_vec(),
+            ),
+            (
+                "lazy_img_path_only_on_later_page",
+                "lazy_path.mokuro",
+                r#"{"pages":[null,123,{"img_path":""},{"img_path":42},{"img_path":"p001.jpg","blocks":[{"lines":["漢"]}]}]}"#
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                "pages_absent_and_non_array",
+                "no_pages.mokuro",
+                br#"{"version":"0.2.2"}"#.to_vec(),
+            ),
+            (
+                "pages_null",
+                "null_pages.mokuro",
+                br#"{"version":"0.2.2","pages":null}"#.to_vec(),
+            ),
+            (
+                "pages_no_img_paths",
+                "no_img.mokuro",
+                r#"{"pages":[{},{"blocks":[{"lines":["あ",123,null,"い"]}]}]}"#
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                "duplicate_keys_every_level_overwrite_to_valid",
+                "dup1.mokuro",
+                r#"{"volume_uuid":null,"volume_uuid":"win","version":1,"version":"0.3","chars":-1,"chars":77,"spine_width":0,"spine_width":8.5,"pages":"bad","pages":[{"img_path":"","img_path":"p000.jpg","blocks":"bad","blocks":[{"lines":"bad","lines":["あ","い"]}]}]}"#
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                "duplicate_keys_every_level_overwrite_to_invalid",
+                "dup2.mokuro",
+                r#"{"volume_uuid":"lose","volume_uuid":"   ","version":"0.3","version":null,"chars":77,"chars":0,"spine_width":8.5,"spine_width":null,"pages":[{"img_path":"p000.jpg","img_path":null,"blocks":[{"lines":["あああ"],"lines":["い"]}],"blocks":[{"lines":["うう"]}]}]}"#
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                "duplicate_pages_replaced_by_non_array",
+                "dup_pages.mokuro",
+                r#"{"pages":[{"img_path":"p000.jpg","blocks":[{"lines":["あ"]}]}],"pages":42}"#
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                "unicode_escapes_and_surrogates",
+                "surr.mokuro",
+                br#"{"version":"v\u0031","volume_uuid":"id-\ud83d\ude00-\ud800","pages":[{"img_path":"p000.jpg","blocks":[{"lines":["\u3042\u65e5","\ud840\udc00","\ud83d\ude00","\ud800\u3042","\ud800\ud840\udc00","\ud800\n","\ud800\u3044","\udc00","\ud800"]}]}]}"#.to_vec(),
+            ),
+            (
+                "bom_and_trailing_whitespace",
+                "bom.mokuro",
+                "\u{feff}{\"version\":\"0.2.2\",\"pages\":[]}  \r\n\t".as_bytes().to_vec(),
+            ),
+            (
+                "bom_gz",
+                "bom.mokuro.gz",
+                gzip_bytes("\u{feff}{\"version\":\"0.2.2\",\"pages\":[{\"img_path\":\"p000.jpg\"}]}".as_bytes()),
+            ),
+            (
+                "double_bom_invalid",
+                "bom2.mokuro",
+                "\u{feff}\u{feff}{}".as_bytes().to_vec(),
+            ),
+            ("empty_object", "empty_obj.mokuro", b"{}".to_vec()),
+            ("empty_file", "empty.mokuro", b"".to_vec()),
+            ("whitespace_only", "ws.mokuro", b"   \n\t ".to_vec()),
+            ("root_array", "arr.mokuro", b"[1,2,3]".to_vec()),
+            ("root_string", "str.mokuro", b"\"hello\"".to_vec()),
+            ("root_null", "null.mokuro", b"null".to_vec()),
+            ("trailing_garbage", "extra.mokuro", b"{} extra".to_vec()),
+            ("truncated_object", "trunc.mokuro", b"{\"version\":\"0.2".to_vec()),
+            ("trailing_comma_arr", "tc_arr.mokuro", b"{\"pages\":[1,]}".to_vec()),
+            ("trailing_comma_obj", "tc_obj.mokuro", b"{\"a\":1,}".to_vec()),
+            ("bad_escape", "bad_esc.mokuro", br#"{"a":"\x"}"#.to_vec()),
+            ("bad_unicode_escape", "bad_u.mokuro", br#"{"a":"\u123g"}"#.to_vec()),
+            ("raw_control_char", "ctrl.mokuro", b"{\"a\":\"line1\nline2\"}".to_vec()),
+            ("bad_number_dot", "bad_num1.mokuro", b"{\"a\":1.}".to_vec()),
+            ("bad_number_exp", "bad_num2.mokuro", b"{\"a\":1e}".to_vec()),
+            ("bad_number_leading_zero", "bad_num3.mokuro", b"{\"a\":01}".to_vec()),
+            ("non_string_key", "bad_key.mokuro", b"{1:2}".to_vec()),
+            ("invalid_utf8_in_ignored", "bad_utf8_1.mokuro", b"{\"x\":\"\xff\"}".to_vec()),
+            ("invalid_utf8_in_trailing", "bad_utf8_2.mokuro", b"{} \xff".to_vec()),
+            ("depth_512_ok", "d512.mokuro", depth_512.into_bytes()),
+            ("depth_513_err", "d513.mokuro", depth_513.into_bytes()),
+            (
+                "gz_multi_member_with_zero_padding",
+                "multi.mokuro.gz",
+                {
+                    let mut d = gzip_bytes(br#"{"version":"0.2.2","#);
+                    d.extend([0, 0]);
+                    d.extend(gzip_bytes(
+                        r#""pages":[{"img_path":"p000.jpg","blocks":[{"lines":["あ"]}]}]}"#
+                            .as_bytes(),
+                    ));
+                    d.extend([0, 0, 0]);
+                    d
+                },
+            ),
+            (
+                "gz_trailing_junk_err",
+                "gz_junk.mokuro.gz",
+                {
+                    let mut d = gzip_bytes(b"{}");
+                    d.extend([0, 7]);
+                    d
+                },
+            ),
+            ("gz_not_gzip_err", "gz_plain.mokuro.gz", b"{}".to_vec()),
+            (
+                "gz_truncated_err",
+                "gz_trunc.mokuro.gz",
+                gzip_bytes(br#"{"pages":[]}"#)[..10].to_vec(),
+            ),
+        ];
+
+        for (idx, (label, filename, bytes)) in cases.drain(..).enumerate() {
+            let sidecar_path = dir.path().join(format!("{idx}_{filename}"));
+            bunko_store::fs::write(&sidecar_path, &bytes).unwrap();
+            let meta = fsutil::stat(&sidecar_path);
+            let (streamed, streamed_cache) =
+                compile_volume("S", &cbz, Some(&sidecar_path), meta.as_ref());
+            let (tree, tree_cache) =
+                compile_volume_from_tree("S", &cbz, Some(&sidecar_path), meta.as_ref());
+            assert_eq!(streamed_cache, tree_cache, "{label}.cacheable");
+            assert_entries_identical(label, &streamed, &tree);
+
+            // `sidecar_sha256` also matches `load_sidecar().sha256`.
+            assert_eq!(
+                sidecar::sidecar_sha256(&sidecar_path),
+                sidecar::load_sidecar(&sidecar_path).sha256,
+                "{label}.sidecar_sha256"
+            );
+
+            // Unreadable archive (`cacheable == false`) also matches.
+            let (s_bad, s_bad_c) =
+                compile_volume("S", &bad_cbz, Some(&sidecar_path), meta.as_ref());
+            let (t_bad, t_bad_c) =
+                compile_volume_from_tree("S", &bad_cbz, Some(&sidecar_path), meta.as_ref());
+            assert_eq!(s_bad_c, t_bad_c, "{label}.bad_cbz.cacheable");
+            assert_entries_identical(&format!("{label}.bad_cbz"), &s_bad, &t_bad);
+        }
+
+        // None sidecar and missing sidecar file.
+        let missing = dir.path().join("does_not_exist.mokuro");
+        for (label, sc) in [("none", None), ("missing", Some(missing.as_path()))] {
+            let (s, sc_ok) = compile_volume("S", &cbz, sc, None);
+            let (t, tc_ok) = compile_volume_from_tree("S", &cbz, sc, None);
+            assert_eq!(sc_ok, tc_ok, "{label}.cacheable");
+            assert_entries_identical(label, &s, &t);
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "compiler_stream_differential.rs"]
+mod stream_differential;

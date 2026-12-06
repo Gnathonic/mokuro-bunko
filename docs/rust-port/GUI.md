@@ -56,10 +56,25 @@ volume" and "now" (plus timed pauses); tray on Windows, macOS and Linux.
     preference (`ocr.backend`; locked when `MOKURO_OCR_BACKEND` or `serve --ocr` sets
     it), install / reinstall / remove with live progress (the background installer),
     engines and models (download, verify, details), `doctor`, the server log. A backend
-    switch installs what is missing; when another backend is already loaded in the
-    process the server restarts to use it. Installs come only from the signed release
-    or the `ocr-offline` folder next to the program; no page names a folder. One
-    install at a time; 3 s between starts of an action (429).
+    switch installs what is missing, and it, or the end of that install, restarts only
+    this server's OCR, never the server: each OCR worker gets the backend from the
+    server when it starts. The server opens no backend for the page: it plans the
+    engines and models on each request from the configuration and the files as they
+    are (a download or a
+    generation change shows at once); what only an open backend knows, the device and
+    precision each recognizer's compiled package is for and the Vulkan runtimes, is as
+    the worker found it when it last started (`as_of`, seconds ago; null before its
+    first start, or once the packs it saw were removed or replaced, when the compiled
+    packages are not known), and a pack is `in_use` only while the worker that opened it
+    runs, also once the backend preference changed under it (then only the compiled
+    packages are not taken from it) (`worker_running`; a worker still starting shows none in use; `worker_last_exit`
+    is how the last one ended, `{code, signal, ended, reason}`, `ended` being `left` (as
+    told), `by_itself` (a crash) or `killed` (by this server, for `reason`); the page
+    says when it crashed or was killed, and why). Remove takes effect at once on
+    every system, and is refused ("This server's OCR is still stopping: try again in a
+    moment") while the worker has not exited. Installs come only from the signed release
+    or the `ocr-offline` folder next to the program; no page names a folder. One install
+    at a time; 3 s between starts of an action (429).
 - **Local control API** (in the existing binary): every long-running instance — `serve`
   (library server, incl. its local OCR), `processor serve`, and `gui` — listens on
   `127.0.0.1:<ephemeral>` and writes `<storage>/.control.json`
@@ -227,7 +242,9 @@ automatic installs off.)
   bench with a fatal "paused by its owner" (the server also refuses to queue a bench on a
   paused machine: 409). A session that ends because of the pause is not blamed (no strike,
   no start-failure backoff).
-- Library server with local OCR: the same pause applies to its in-process processor.
+- Library server with local OCR: the same pause applies to its OCR worker (told at
+  each start and at every change; while no worker runs, the server announces it for
+  the worker).
 
 ## 4. Setup and settings: where each thing lives
 

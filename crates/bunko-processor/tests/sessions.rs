@@ -36,6 +36,8 @@ fn volume_op(sid: &str, claim: &str, archive: &Path) -> Op {
         volume_uuid: Some("vu".into()),
         size: None,
         etag: None,
+        keep_archive: false,
+        kept_archives: None,
     })
 }
 
@@ -144,6 +146,53 @@ async fn volumes_run_in_order_and_close_exits_cleanly() {
     }
     assert_eq!(fake.ran(), ["v1", "v2"]);
     quiet_for(&mut link.events, 200).await;
+    link.shutdown().await;
+}
+
+/// A session stopped on purpose (cancelled, or the processor leaving: OCR on this
+/// machine turned off, the server stopping) whose runner reports the cut-short volume
+/// as a pipeline failure is still a stop: it ends with the quiet exit of an abandoned
+/// session, not as a failed session (`exit 1`, logged ERROR "the pipeline failed").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_reported_as_a_pipeline_failure_is_still_a_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let results = dir.path().join("results");
+    let a = write_volume(dir.path(), "a.cbz", 20);
+    let (mut link, _fake) = start(
+        FakeConfig {
+            page_delay: Duration::from_millis(30),
+            fatal_on_cancel: true,
+            ..Default::default()
+        },
+        &results,
+    );
+    send(&link, open("s1")).await;
+    send(&link, volume_op("s1", "v1", &a)).await;
+    loop {
+        if let Event::Page { .. } = next_event(&mut link.events, 5).await {
+            break;
+        }
+    }
+    send(
+        &link,
+        Op::Cancel {
+            sid: Some("s1".into()),
+            claim: Some("v1".into()),
+            bid: None,
+        },
+    )
+    .await;
+    let events = until_exit(&mut link.events, "s1", 5).await;
+    assert!(
+        matches!(
+            events.last(),
+            Some(Event::Exit {
+                returncode: None,
+                ..
+            })
+        ),
+        "{events:#?}"
+    );
     link.shutdown().await;
 }
 
@@ -407,6 +456,63 @@ async fn models_that_will_not_load_are_fatal_and_blame_nothing() {
     link.shutdown().await;
 }
 
+/// Every way a session ends tells the engine once, after its models are gone and
+/// before its `exit` (the engine hands the freed C heap back to the OS then).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_session_end_tells_the_pipeline_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let results = dir.path().join("results");
+    let a = write_volume(dir.path(), "a.cbz", 2);
+
+    // Closed after its volume.
+    let (mut link, fake) = start(FakeConfig::default(), &results);
+    send(&link, open("s1")).await;
+    send(&link, volume_op("s1", "v1", &a)).await;
+    send(&link, Op::CloseSession { sid: "s1".into() }).await;
+    let events = until_exit(&mut link.events, "s1", 10).await;
+    assert_eq!(names(&events).last().map(String::as_str), Some("exit"));
+    assert_eq!(fake.sessions_ended(), 1, "by its exit");
+    quiet_for(&mut link.events, 200).await;
+    assert_eq!(fake.sessions_ended(), 1, "only once");
+    link.shutdown().await;
+
+    // Models that would not load.
+    let (mut link, fake) = start(
+        FakeConfig {
+            fail_open: Some("no such model".into()),
+            ..Default::default()
+        },
+        &results,
+    );
+    send(&link, open("s2")).await;
+    let events = until_exit(&mut link.events, "s2", 10).await;
+    assert_eq!(names(&events), ["fatal", "exit"], "{events:#?}");
+    assert_eq!(fake.sessions_ended(), 1);
+    link.shutdown().await;
+
+    // Cancelled while its models load.
+    let (mut link, fake) = start(
+        FakeConfig {
+            load_delay: Duration::from_millis(300),
+            ..Default::default()
+        },
+        &results,
+    );
+    send(&link, open("s3")).await;
+    send(
+        &link,
+        Op::Cancel {
+            sid: Some("s3".into()),
+            claim: None,
+            bid: None,
+        },
+    )
+    .await;
+    until_exit(&mut link.events, "s3", 10).await;
+    assert_eq!(fake.sessions_ended(), 1);
+    link.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn duplicates_and_a_third_outstanding_claim_are_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -461,9 +567,10 @@ async fn overlapping_volumes_finish_in_arrival_order_and_partition_time() {
     send(&link, open("s1")).await;
     send(&link, volume_op("s1", "v1", &long)).await;
     send(&link, volume_op("s1", "v2", &short)).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // A close abandons what the session has not started yet: both are under way first.
+    let mut events = until_named(&mut link.events, "volume_started:v2", 10).await;
     send(&link, Op::CloseSession { sid: "s1".into() }).await;
-    let events = until_exit(&mut link.events, "s1", 10).await;
+    events.extend(until_exit(&mut link.events, "s1", 10).await);
     let elapsed = began.elapsed().as_secs_f64();
     let done: Vec<(String, f64)> = events
         .iter()
@@ -608,5 +715,125 @@ async fn a_bench_runs_beside_sessions_and_a_repeated_bid_is_ignored() {
     assert_eq!(exits, ["bench-1", "s1"]);
     assert_eq!(done, 1, "one benchmark for one bid");
     quiet_for(&mut link.events, 300).await;
+    link.shutdown().await;
+}
+
+/// `hold_file` (the interop rig's "rename during OCR"): each claimed volume starts, then
+/// waits until the file exists, and completes once it does; `engine_revision` is the
+/// revision its sidecar's `ocr_engine` block carries, right after the id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hold_file_holds_each_volume_until_it_appears() {
+    let dir = tempfile::tempdir().unwrap();
+    let results = dir.path().join("results");
+    let go = dir.path().join("go");
+    let a = write_volume(dir.path(), "a.cbz", 2);
+    let (mut link, _fake) = start(
+        FakeConfig {
+            hold_file: Some(go.clone()),
+            engine_revision: Some(3),
+            ..Default::default()
+        },
+        &results,
+    );
+    send(&link, open("s1")).await;
+    send(&link, volume_op("s1", "v1", &a)).await;
+    loop {
+        if let Event::VolumeStarted { id, .. } = next_event(&mut link.events, 10).await {
+            assert_eq!(id, "v1");
+            break;
+        }
+    }
+    // Held, however long: no page and no result while the file is missing.
+    let held_until = tokio::time::Instant::now() + Duration::from_millis(500);
+    while let Ok(Some(e)) = tokio::time::timeout_at(held_until, link.events.recv()).await {
+        assert!(
+            !matches!(
+                e,
+                Event::Page { .. } | Event::VolumeDone { .. } | Event::VolumeFailed { .. }
+            ),
+            "the volume ran while held: {e:?}"
+        );
+    }
+    std::fs::write(&go, b"").unwrap();
+    send(&link, Op::CloseSession { sid: "s1".into() }).await;
+    let events = until_exit(&mut link.events, "s1", 10).await;
+    assert!(
+        names(&events).contains(&"volume_done:v1".to_string()),
+        "{events:#?}"
+    );
+    let sidecar: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(results.join("s1").join("v1").join(bunko_proto::RESULT_FILE)).unwrap(),
+    )
+    .unwrap();
+    let block = sidecar["ocr_engine"].as_object().unwrap();
+    let keys: Vec<&str> = block.keys().map(String::as_str).collect();
+    assert_eq!(keys[..2], ["id", "revision"], "{block:?}");
+    assert_eq!(block["revision"], 3);
+    link.shutdown().await;
+}
+
+/// `page_text` (the interop rig's edited volumes): every page carries one text block
+/// reading it, so a reader has a block to correct; without it, pages are blank.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn page_text_gives_every_page_one_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let results = dir.path().join("results");
+    let a = write_volume(dir.path(), "a.cbz", 2);
+    let (mut link, _fake) = start(
+        FakeConfig {
+            page_text: Some("偽の文字".into()),
+            ..Default::default()
+        },
+        &results,
+    );
+    send(&link, open("s1")).await;
+    send(&link, volume_op("s1", "v1", &a)).await;
+    loop {
+        if let Event::VolumeDone { id, .. } = next_event(&mut link.events, 10).await {
+            assert_eq!(id, "v1");
+            break;
+        }
+    }
+    send(&link, Op::CloseSession { sid: "s1".into() }).await;
+    until_exit(&mut link.events, "s1", 10).await;
+    let sidecar: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(results.join("s1").join("v1").join(bunko_proto::RESULT_FILE)).unwrap(),
+    )
+    .unwrap();
+    let pages = sidecar["pages"].as_array().unwrap();
+    assert_eq!(pages.len(), 2);
+    for page in pages {
+        let blocks = page["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1, "{page}");
+        assert_eq!(blocks[0]["lines"], serde_json::json!(["偽の文字"]));
+        assert_eq!(blocks[0]["lines_coords"].as_array().unwrap().len(), 1);
+    }
+    link.shutdown().await;
+}
+
+/// Without `engine_revision` the block carries this build's revision of its engine: a
+/// processor always says which revision made its output (provenance, B4.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_fake_names_this_builds_revision_unless_given_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let results = dir.path().join("results");
+    let a = write_volume(dir.path(), "a.cbz", 1);
+    let (mut link, _fake) = start(FakeConfig::default(), &results);
+    send(&link, open("s1")).await;
+    send(&link, volume_op("s1", "v1", &a)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    send(&link, Op::CloseSession { sid: "s1".into() }).await;
+    until_exit(&mut link.events, "s1", 10).await;
+    let sidecar: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(results.join("s1").join("v1").join(bunko_proto::RESULT_FILE)).unwrap(),
+    )
+    .unwrap();
+    let block = &sidecar["ocr_engine"];
+    let engine = block["id"].as_str().unwrap();
+    assert_eq!(
+        block["revision"],
+        bunko_layout::sidecar::engine_revision(engine),
+        "{sidecar}"
+    );
     link.shutdown().await;
 }

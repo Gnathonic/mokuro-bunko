@@ -326,7 +326,7 @@ impl CommunityFetcher {
                 .unwrap_or_default(),
         };
         let db = self.db.clone();
-        match tokio::task::spawn_blocking(move || db.upsert_community_details(&row)).await {
+        match bunko_core::mem::spawn_blocking(move || db.upsert_community_details(&row)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::warn!(%error, "[COMMUNITY] storing details failed"),
             Err(error) => tracing::warn!(%error, "[COMMUNITY] storing details failed"),
@@ -339,7 +339,7 @@ impl CommunityFetcher {
     pub async fn run_once(self: &Arc<Self>, only: Option<HashSet<String>>, force: bool) -> usize {
         let this = Arc::clone(self);
         let candidates =
-            tokio::task::spawn_blocking(move || this.candidates(only.as_ref(), force)).await;
+            bunko_core::mem::spawn_blocking(move || this.candidates(only.as_ref(), force)).await;
         let (anilist, mal_only) = match candidates {
             Ok(Ok(c)) => c,
             Ok(Err(error)) => {

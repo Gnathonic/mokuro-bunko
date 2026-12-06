@@ -9,8 +9,9 @@ use bunko_sched::breaker::{
 use bunko_sched::failures::{NewFailure, failure_log_line, record_failure};
 use serde_json::{Map, Value};
 
-use super::{Msg, Scheduler};
+use super::{JUDGE_PATIENCE_SECONDS, Msg, Scheduler};
 use crate::ocr::collect::{CollectRequest, Outcome};
+use crate::ocr::owed::OwedVolume;
 use crate::ocr::types::{Job, LOCAL, Stamp, rel_of, stamp_of};
 
 /// The time `read_own_copy` may take.
@@ -32,7 +33,7 @@ pub struct ReturnContext {
 pub fn read_own_copy(path: &Path) -> Option<String> {
     use std::io::Read;
     let started = std::time::Instant::now();
-    let mut f = match std::fs::File::open(path) {
+    let mut f = match bunko_store::fs::File::open(path) {
         Ok(f) => f,
         Err(e) => return Some(format!("{e} at byte 0")),
     };
@@ -243,6 +244,8 @@ impl Scheduler {
             if let Some((path, _)) = uploaded
                 && let Some(dir) = path.parent()
             {
+                // unmounted: an uploaded result's `.processing` spool directory.
+                #[allow(clippy::disallowed_methods)]
                 let _ = std::fs::remove_dir_all(dir);
             }
             return;
@@ -334,6 +337,10 @@ impl Scheduler {
             Outcome::Failed(error) => self.finish(&done.job, false, Some(error), None),
             Outcome::Discarded => self.release(&done.job, super::DISCARDED, true),
             Outcome::Busy(reason) => self.release(&done.job, &reason, true),
+            // The file at the destination stays; the next walk finds the row done.
+            Outcome::Superseded(reason) => self.release(&done.job, &reason, true),
+            // Not this scan: a store that refused once would refuse a retry at once.
+            Outcome::Held(reason) => self.release(&done.job, &reason, false),
         }
     }
 
@@ -362,6 +369,8 @@ impl Scheduler {
                     .insert((sid.to_string(), claim.to_string()), (path, sha256));
             }
             Some(expected) => {
+                // unmounted: the result's `.processing` spool directory.
+                #[allow(clippy::disallowed_methods)]
                 let _ = std::fs::remove_dir_all(&dir);
                 let reason = format!(
                     "its sidecar arrived as {}, not {}",
@@ -381,6 +390,8 @@ impl Scheduler {
             }
             None => {
                 // A cancelled or ended claim may still be answered: nothing to do.
+                // unmounted: the result's `.processing` spool directory.
+                #[allow(clippy::disallowed_methods)]
                 let _ = std::fs::remove_dir_all(&dir);
             }
         }
@@ -422,14 +433,27 @@ impl Scheduler {
 
     // --- returned claims and the download breaker -------------------------------------------
 
-    /// `_download_delivered`: the processor has the verified archive.
+    /// `_download_delivered`: the processor has the verified archive. `sent`: the
+    /// archive's stamp when the op was sent.
     pub fn download_delivered(
         &mut self,
         pid: &str,
         job: &Job,
         detail: &std::collections::BTreeMap<String, Value>,
+        sent: Option<Stamp>,
     ) {
-        let stamp = stamp_of(&job.path(&self.library()));
+        // A copy kept from the volume's earlier job was not downloaded: it is the
+        // archive as it was when the op was sent (its ETag matched the op's), so the
+        // claim is of that version. When the archive was replaced since (outside WebDAV:
+        // no arrival cancelled the claim), the result is discarded when it comes back
+        // and the job goes back to the queue. No cancel is sent: a processor takes a
+        // cancel naming a claim for one of its whole session, and the session's other
+        // volumes would be blamed for its end.
+        let reused = detail.get("reused").and_then(Value::as_bool) == Some(true);
+        let stamp = match sent {
+            Some(sent) if reused => Some(sent),
+            _ => stamp_of(&job.path(&self.library())),
+        };
         if let Some(c) = self.claims.get_mut(job) {
             c.stamp = stamp;
         }
@@ -440,14 +464,22 @@ impl Scheduler {
             .entry(pid.to_string())
             .or_insert_with(|| DownloadBreaker::new(label.clone()))
             .note_delivered();
+        // A copy the processor kept from the volume's earlier job says nothing about
+        // the transfer.
         if let Some(m) = self.machines.get_mut(pid) {
-            m.transfer.note_ready(detail);
+            if !reused {
+                m.transfer.note_ready(detail);
+            }
             m.transfer.held_until = None;
             m.transfer.held_error.clear();
         }
         if reopened {
             self.log(format!("{label} fetched an archive again; no longer held"));
             self.bump();
+        }
+        if reused {
+            self.log(format!("{label} reused its copy of {}", job.rel));
+            return;
         }
         let requests = detail
             .get("requests")
@@ -502,7 +534,7 @@ impl Scheduler {
             return;
         }
         let path = job.path(&self.library());
-        let meta = match std::fs::metadata(&path) {
+        let meta = match bunko_store::fs::metadata(&path) {
             Ok(m) => Some(m),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.release(&job, &format!("{label}: the archive is gone"), false);
@@ -651,14 +683,46 @@ impl Scheduler {
     /// `archive_arrived(cbz)`: a `.cbz` is now in place (PUT / MOVE / COPY).
     pub fn archive_arrived(&mut self, path: &Path) {
         let library = self.library();
-        let Some(rel) = rel_of(&library, path) else {
+        // An archive in the per-user tree (the history rule allows the name) is no volume.
+        let Some(rel) = crate::ocr::types::arrival_rel(&library, path) else {
             return;
         };
-        if !bunko_library::sidecar::is_cbz_name(&rel) {
-            return;
-        }
         self.cancel_stale_jobs(|r| r == rel);
         let probe = self.upgrade_probe();
+        if self.remote_library() {
+            // Spec §8: judging the arrival reads sidecar bytes and the zip directory,
+            // which on a remote store may mean the network. A helper does it; the actor
+            // goes on, and takes the answer only if the archive is still that version.
+            // Until it is in, the volume is unknown, not "nothing owed".
+            let now = self.mono();
+            self.judging
+                .retain(|_, (n, since)| *n > 0 && now - *since < JUDGE_PATIENCE_SECONDS);
+            let entry = self.judging.entry(rel.clone()).or_insert((0, now));
+            *entry = (entry.0 + 1, now);
+            let (rows, facts, path) = (
+                self.settings.rows.clone(),
+                self.deps.facts.clone(),
+                path.to_path_buf(),
+            );
+            self.run_background(Box::new(move || {
+                let stamp = stamp_of(&path);
+                let entry = crate::ocr::owed::compute(
+                    &library,
+                    &path,
+                    &rows,
+                    facts.as_ref(),
+                    probe
+                        .as_deref()
+                        .map(|p| p as &dyn crate::ocr::owed::UpgradeProbe),
+                )
+                .map(|mut v| {
+                    v.pages = crate::ocr::owed::pages_of(&path, facts.as_ref());
+                    v
+                });
+                Msg::ArrivalJudged { rel, stamp, entry }
+            }));
+            return;
+        }
         let entry = crate::ocr::owed::compute(
             &library,
             path,
@@ -667,10 +731,44 @@ impl Scheduler {
             probe
                 .as_deref()
                 .map(|p| p as &dyn crate::ocr::owed::UpgradeProbe),
-        );
+        )
+        .map(|mut v| {
+            v.pages = crate::ocr::owed::pages_of(path, self.deps.facts.as_ref());
+            v
+        });
+        self.take_arrival(rel.clone(), entry);
+        self.settled_arrivals.push(rel);
+    }
+
+    /// A remote arrival's judgement (see [`archive_arrived`](Self::archive_arrived)):
+    /// dropped when the archive changed again meanwhile (its own arrival follows).
+    pub fn arrival_judged(&mut self, rel: String, stamp: Option<Stamp>, entry: Option<OwedVolume>) {
+        if let Some((n, _)) = self.judging.get_mut(&rel) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.judging.remove(&rel);
+            }
+        }
+        self.settled_arrivals.push(rel.clone());
+        if stamp != stamp_of(&self.library().join(&rel)) {
+            return;
+        }
+        self.take_arrival(rel, entry);
+    }
+
+    /// A remote arrival of `rel` is still being judged ([`Self::archive_arrived`]): the
+    /// scheduler does not know yet what it owes. Given up after
+    /// [`JUDGE_PATIENCE_SECONDS`] (a judgement that never came back).
+    pub fn arrival_judging(&self, rel: &str) -> bool {
+        let now = self.mono();
+        self.judging
+            .get(rel)
+            .is_some_and(|(n, since)| *n > 0 && now - *since < JUDGE_PATIENCE_SECONDS)
+    }
+
+    fn take_arrival(&mut self, rel: String, entry: Option<OwedVolume>) {
         match entry {
-            Some(mut v) => {
-                v.pages = crate::ocr::owed::pages_of(path, self.deps.facts.as_ref());
+            Some(v) => {
                 self.owed.volumes.insert(rel, v);
             }
             None => {
