@@ -250,8 +250,8 @@ ships only once every one of the 7,929 crops reads the same text with its boxes 
 half a pixel of the authors' ONNX model on the CPU. A block with more than 1,024
 characters, more than the tail graph takes, is read on the CPU.
 
-The packages are published once as the pre-release `textbox-torch-v1` with a `NOTICE.md`
-and the author's Apache-2.0 `LICENSE`; the compiled-in manifest
+The 40 packages were published on 2026-12-05 as the pre-release `textbox-torch-v1` with a
+`NOTICE.md` and the author's Apache-2.0 `LICENSE`; the compiled-in manifest
 (`crates/bunko-ocr/src/textbox_torch_models.json`) lists them, and a sidecar read on
 the GPU names `textbox-torch-v1` as its export set where one read on the CPU names
 `textbox-graphs-v1`. Neither changes the engine revision: at fp32 the ids are the same,
@@ -296,7 +296,8 @@ the Rust runtime exists), and the others through their verified neighbours
 ([TORCH-BACKEND.md](TORCH-BACKEND.md#verified-targets-of-the-detector-packages-detector-torch-v1)).
 
 The package is compiled Ultralytics code, so it is **AGPL-3.0**, and it goes only in its
-own pre-release `detector-torch-v1` (never in `textbox-torch-v1`), with a `NOTICE.md`
+own pre-release `detector-torch-v1` (never in `textbox-torch-v1`), published on 2026-12-05
+(10 packages), with a `NOTICE.md`
 (the ultralytics version, `tools/torch_export/torch_export/detector.py` and the exporter
 commit every package records as `bunko.exporter_commit`, the `A2C2f` patch, the weights'
 source and sha256) and the AGPL-3.0 text as `LICENSE`. `publish_detector.sh` refuses a

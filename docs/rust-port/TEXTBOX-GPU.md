@@ -89,8 +89,9 @@ Lead calls after the builder check (2026-11-13; the owner reviews them):
   GPU is idle. Code work goes on meanwhile; only publishing waits for them. The lead puts the
   measured figures into `textbox_gpu_seconds` and `DETECT_GPU_SECONDS`.
 - **L4 Publishing order.** Everything is staged and tested through
-  `MOKURO_TORCH_MODELS_MIRROR`. The owner publishes `textbox-torch-v1` once, after plans 01-03
-  pass their gates, and `detector-torch-v1` once, after plan 04 (O1). No release is added to
+  `MOKURO_TORCH_MODELS_MIRROR`. The owner published `textbox-torch-v1` once, after plans 01-03
+  passed their gates, and `detector-torch-v1` once, after plan 04 (O1); both went out on
+  2026-12-05. No release is added to
   later. `textbox-graphs-v1` goes out first (§17).
 - **L5, L6, L7: lapsed under O3.** They were the background fetch for a GPU host with no
   pack, the refresh switch, and hayai budgets riding the refresh. With packs tied to
