@@ -270,8 +270,10 @@ you in and opens the admin panel's **This server** tab, where the OCR backend's
 background install shows its progress; a new server installs nothing before
 that. If setup turned on HTTPS, the server restarts instead and you sign in at
 the https:// address. From the machine
-itself that just works. From another machine
-(a server in Docker, on a NAS, or reached over SSH) the page first asks for a
+itself that just works, at `http://localhost:<port>/setup` (or `127.0.0.1`,
+`[::1]`). From another machine
+(a server in Docker, on a NAS, or reached over SSH), through a reverse proxy, or
+at another name for this machine, the page first asks for a
 one-time **setup code**: while no admin exists the server makes a new code at
 every start and prints it in its log:
 

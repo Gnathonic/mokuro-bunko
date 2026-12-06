@@ -799,6 +799,15 @@
 - **Dependency updates**: zip 9, rcgen 0.14, windows 0.62, windows-sys 0.61.
 
 ### Fixed
+- **First-run setup skips the setup code only for a request addressed to this
+  machine.** Until an admin exists, `/setup` needed no code for any connection from
+  this machine's loopback address, whatever host the request named. It now also wants
+  the request to name this machine (`localhost`, `127.0.0.1` or `[::1]`, any port) and
+  to carry no proxy forwarding headers; any other request is asked for the setup code
+  from the server log, as one from another computer is. The admin without a password
+  (a server listening on this computer only) follows the same rule. The desktop app
+  and `http://localhost:<port>/setup` are unchanged; a reverse proxy on the same
+  machine, or another name for it, now needs the code.
 - **A volume deleted or renamed in a cloud or local-folder library no longer comes
   back for a moment.** When the library's change check had read the folder just
   before Bunko deleted, renamed or rewrote a file, and what it read was taken in just
