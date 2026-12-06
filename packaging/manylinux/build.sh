@@ -24,9 +24,14 @@ TARGET=x86_64-unknown-linux-gnu
 if ! command -v nasm >/dev/null 2>&1; then
 	dnf -y -q install nasm || yum -y -q install nasm
 fi
+# The same Rust as every workflow, not `stable`: see the note in .github/workflows/ci.yml
+# (Cargo 1.100 and ort-sys 2.0.0-rc.13; here it stops the Vulkan pack, whose ONNX
+# Runtime brings a shared libwebgpu_dawn.so that the build script copies).
+RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.99.1}"
 if ! command -v cargo >/dev/null 2>&1; then
 	if [ ! -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo" ]; then
-		curl -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal
+		curl -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal \
+			--default-toolchain "$RUST_TOOLCHAIN"
 	fi
 	PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 	export PATH

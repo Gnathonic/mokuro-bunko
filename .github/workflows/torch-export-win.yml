@@ -204,6 +204,13 @@ jobs:
           # C++20 (`module` as a name). clang-cl (MSVC ABI) accepts both, as in the
           # cross-built packs; this wrapper drops torch-sys's MSBuild-style /p: argument,
           # which clang-cl would take for a file, and turns C++ exceptions on (/EHsc).
+          # The runner's MSVC STL names the oldest Clang it accepts (14.52: Clang 22,
+          # error STL1000) and the image's LLVM can lag behind it: as in release-build.yml.
+          $major = [int]((clang-cl --version | Select-Object -First 1) -replace '^.*version (\d+)\..*$', '$1')
+          if ($major -lt 22) {
+            choco upgrade llvm -y --no-progress
+            if ($LASTEXITCODE) { throw "LLVM upgrade failed" }
+          }
           $w = "$env:RUNNER_TEMP\clwrap"; New-Item -ItemType Directory -Force $w | Out-Null
           @'
           fn main() {
