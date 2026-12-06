@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex};
 use bunko_engines::plan::{self, Road};
 use bunko_engines::torch::abi::{BT_ABI_VERSION, PACK_JSON, library_file_name};
 use bunko_engines::{Backend, EngineConfig, EnginePipeline};
+use bunko_ocr::models::{Manifest, UNPACKED_STAMP, torch_manifest_id};
 use bunko_processor::PagePipeline;
 use bunko_proto::{PoolsSpec, RowSpec};
 
@@ -167,11 +168,25 @@ fn a_detector_that_falls_back_to_the_cpu_sizes_the_text_box_pool_from_the_final_
     // AnimeText's package for the card is here, so the pick puts detect on gpu:0; the
     // pack cannot load it, so the detector reads on the CPU after all.
     let models = tmp.path().join("models");
-    std::fs::create_dir_all(models.join(format!(
-        "torch/animetext-blocks/fp32/{}-cuda-sm_80/detector.pt2",
-        std::env::consts::OS
-    )))
-    .unwrap();
+    let target = format!("{}-cuda-sm_80", std::env::consts::OS);
+    let id = torch_manifest_id("animetext-blocks", "fp32", &target, "detector.pt2");
+    match Manifest::builtin().get(&id) {
+        // The release has a package for the card: the store takes it as installed only
+        // as an unpacked directory stamped with the manifest's sha256, so lay one down
+        // the way the store itself does (its contents are for the pack, which loads
+        // nothing here).
+        Some(row) => {
+            let dir = models.join(row.unpack_to.as_deref().expect("a package entry"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(UNPACKED_STAMP),
+                format!("{}\nlayout 2\n", row.sha256),
+            )
+            .unwrap();
+        }
+        // No row: any `detector.pt2` on disk is the package.
+        None => std::fs::create_dir_all(models.join(&id)).unwrap(),
+    }
     let mut config = EngineConfig::new(models, Backend::Auto);
     config.jobs = jobs;
     let p = EnginePipeline::new(config);
