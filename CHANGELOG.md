@@ -799,6 +799,12 @@
 - **Dependency updates**: zip 9, rcgen 0.14, windows 0.62, windows-sys 0.61.
 
 ### Fixed
+- **Provider errors no longer include the address of the request.** A transport error of
+  the OneDrive, Google Drive and WebDAV backends (and of the MEGA download stream) carried
+  the request's URL into log lines and the admin UI, and an upload session's address or a
+  download redirect works for a while without a sign-in. The error now names the operation
+  instead ("upload session", "download"), and the upload-resume state of both cloud
+  backends prints its session address as `<redacted>` in debug output.
 - **A volume deleted or renamed in a cloud or local-folder library no longer comes
   back for a moment.** When the library's change check had read the folder just
   before Bunko deleted, renamed or rewrote a file, and what it read was taken in just

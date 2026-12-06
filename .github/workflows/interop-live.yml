@@ -123,8 +123,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p previous
-          for id in $(gh run list --workflow interop-live.yml --status completed --limit 20 \
-                        --json databaseId --jq '.[].databaseId'); do
+          # Only runs of trusted refs: a pull request's run executes its own copy of this
+          # workflow and can upload an artifact under any name. Scheduled runs and manual
+          # runs on the default or the 0.8 trunk branch qualify.
+          trusted='.[] | select(.event == "schedule" or .event == "workflow_dispatch")
+                       | select(.headBranch == "${{ github.event.repository.default_branch }}"
+                                or .headBranch == "0.8/remote-storage") | .databaseId'
+          for id in $(gh run list --workflow interop-live.yml --status completed --limit 50 \
+                        --json databaseId,event,headBranch --jq "$trusted"); do
             if gh run download "$id" --name "$ARTIFACT" --dir previous 2>/dev/null; then
               echo "previous result from run $id"
               break
