@@ -1094,6 +1094,17 @@
 - **Dependency updates**: zip 9, rcgen 0.14, windows 0.62, windows-sys 0.61.
 
 ### Fixed
+- **The desktop app**: on Windows a simple setup no longer sets off the Firewall's
+  "allow public and private networks" question (it opens no network port); the tray's
+  Quit (and on Windows a close request, a logoff) stops the setup app too; a portable
+  copy sets itself up even when another install on the PC is set up; "Open admin
+  panel" and "Open library" before the setup is done open the setup; the Windows
+  programs carry the name "Mokuro Bunko".
+- **The tray's log keeps what Bunko's window reports** (addresses cut to scheme, host
+  and port), and says why a page opened in the browser or no setup opened. Its menu
+  reads "Library: setup not finished" until the setup is done, not "Idle".
+- **Bunko's window on macOS 14 and later keeps its cookies and storage per copy** of
+  Bunko (named from its data folder), not in one store every copy of the app shares.
 - **A restarted Bunko writes nothing to a cloud library before its claim.** The
   lease state the previous run left let writes through for up to half the lease
   time after a restart, even when another Bunko had taken the library over

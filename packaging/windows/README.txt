@@ -7,13 +7,20 @@ installer: unzip the folder anywhere and run it.
 GETTING STARTED
 ---------------
 1. Double-click mokuro-bunko.exe: an icon appears by the clock (Windows 11
-   may put it under the ^ arrow), and the first time the setup wizard opens in
-   your browser. The tray icon has the status, pause/resume, the dashboard,
-   settings and "Start at login".
-   Or double-click run.bat for the server in a console window instead.
-2. Your browser opens http://127.0.0.1:8080 once the server is up.
-   Create your admin account there.
-3. Quit in the tray menu (or close the console window) stops the server.
+   may put it under the ^ arrow), and the first time the setup opens in
+   Bunko's own window (in your browser where that window cannot open).
+2. Choose Library, then what it is for:
+   - "Add OCR to my Mokuro Reader library": Bunko reads the volumes where
+     Mokuro Reader keeps them (Google Drive, OneDrive, MEGA, a WebDAV server
+     or a folder) and saves their text there. No account to make, and
+     nothing is reachable from other computers.
+   - "Host a library for readers": readers connect to this PC with their
+     own accounts, so the wizard has you make an admin account.
+   A library set up the first way can host readers later: Open admin panel
+   in the tray menu, then "Let readers connect" on the Library tab.
+3. The tray icon has the status, pause/resume, the admin panel, the library
+   and "Start at login". Quit in its menu stops Bunko.
+Or double-click run.bat for the server in a console window instead.
 
 The "full" build runs OCR on this PC. Install the OCR backend once with the
 setup wizard, or with
@@ -25,18 +32,20 @@ is OCR'd.
 
 ADDING MANGA
 ------------
-Drop .cbz files (or use any WebDAV client / the web UI) into:
+Add volumes (.cbz) to your library as you do for Mokuro Reader. A library
+Bunko keeps itself is in
     data\library\<Series Name>\<Volume>.cbz
-New volumes are detected automatically and OCR'd in the background.
-Progress: http://127.0.0.1:8080/queue
+New volumes are detected automatically and OCR'd in the background; the
+admin panel shows the OCR queue.
 
 Read your library with Mokuro Reader: https://reader.mokuro.app
-(point it at http://127.0.0.1:8080)
+(a hosted library: point it at the address the admin panel shows)
 
 FOLDER LAYOUT
 -------------
     mokuro-bunko.exe      the app (tray icon): status, settings; runs the server
     mokuro-bunko-cli.exe  the same program for a terminal: mokuro-bunko-cli --help
+    mokuro-bunko-window.exe  Bunko's own window for its setup and admin pages
     run.bat               start the server in a console window
     doctor.bat            diagnose problems (run this if something doesn't work)
     PORTABLE.txt      keeps everything in data\ (see the file)
@@ -60,7 +69,9 @@ TROUBLESHOOTING
 ---------------
 - Run doctor.bat.
 - Server log:          data\logs\server.log
-- Volumes failing OCR are listed with their error on the Queue page.
+- Tray log:            data\logs\mokuro-bunko-tray.<date>.log
+- Volumes failing OCR are listed with their error in the admin panel's OCR
+  queue.
 
 Project: https://github.com/Gnathonic/mokuro-bunko
 Licence: MPL-2.0 (LICENSE.txt). Third-party components and their licences:
