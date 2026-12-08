@@ -2248,6 +2248,66 @@ fn an_echo_cut_before_its_commit_applies_without_a_stat() {
     });
 }
 
+/// A MEGA-style replace is COMMITTED for a moment before its SUPERSEDE_OLD step. Its
+/// echo arriving then does not end the op mid-run (which lost the SUPERSEDE_OLD row,
+/// so a stop at that step left the replaced node for good, and otherwise left the op
+/// COMMITTED with its echo used up): the op runs to its end, then the echo confirms it.
+#[test]
+fn an_echo_does_not_end_a_replace_mid_run() {
+    let t = T::new(
+        FakeBackend::mega_like().replace_keeps_old(),
+        &[("S/", b""), ("S/a.json", b"old")],
+    );
+    t.wait_steady();
+    let old = t.fake.node_at(&format!("{FOLDER}/S/a.json")).unwrap().pid;
+    let (fake, store) = (Arc::downgrade(&t.fake), Arc::downgrade(t.s()));
+    let ended_mid_run = Arc::new(AtomicBool::new(false));
+    let e2 = ended_mid_run.clone();
+    t.s().set_failpoint(Some(Arc::new(move |at: &str| {
+        if at != "COMMITTED" {
+            return false;
+        }
+        let (Some(fake), Some(store)) = (fake.upgrade(), store.upgrade()) else {
+            return false;
+        };
+        // The new node's echo is in: a feed poll that started after the upload has
+        // been applied (a poll starts only after the one before it ended).
+        for _ in 0..2 {
+            let n = fake.calls(FakeOp::Changes);
+            store.feed().poll_now();
+            wait_until("a feed poll", || fake.calls(FakeOp::Changes) > n);
+        }
+        // The worker looks for echoes at least every 200 ms: give it a few rounds.
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(1) {
+            if store.outbox().is_empty() {
+                e2.store(true, Ordering::SeqCst);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    })));
+    let w = WriteIntent::new(
+        Mode::Replace { base: None },
+        Origin::Dav { user: None },
+        Durability::Sync,
+    );
+    fs::publish(t.local("new", b"new"), t.abs("S/a.json"), &w).unwrap();
+    t.s().set_failpoint(None);
+    assert!(
+        !ended_mid_run.load(Ordering::SeqCst),
+        "the echo ended the op between COMMITTED and SUPERSEDE_OLD"
+    );
+    assert!(
+        t.fake.trashed_log().contains(&old) || t.fake.deleted_log().contains(&old),
+        "the replaced node is gone"
+    );
+    wait_until("the echo confirms the finished op", || {
+        t.s().outbox().is_empty()
+    });
+}
+
 /// A replace interrupted at SUPERSEDE_OLD (MEGA: the replaced node is still there)
 /// finishes only while this Bunko holds the library: in standby, after another Bunko
 /// took it, the leftover op leaves that node alone.

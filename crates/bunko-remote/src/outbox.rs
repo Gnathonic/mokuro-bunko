@@ -2121,7 +2121,26 @@ impl<B: Backend> Core<B> {
     // ---- the worker -----------------------------------------------------------------
 
     /// COMMITTED ops whose echo the feed delivered: CONFIRMED, bytes deleted.
-    fn confirm_echoes(&self) {
+    ///
+    /// Under the op lock (`exec`), which every run of an op holds: an op can be
+    /// COMMITTED in the middle of its run (a MEGA-style replace commits, then removes
+    /// the version it replaced at SUPERSEDE_OLD). Confirmed then, its row went while
+    /// that step still had to run, or right after the step had written it: a stop at
+    /// SUPERSEDE_OLD then left the replaced node for good, and a run that went on
+    /// wrote the op back as COMMITTED with its echo used up.
+    async fn confirm_echoes(&self) {
+        if !self
+            .ops
+            .lock()
+            .values()
+            .any(|o| o.state == OpState::Committed)
+        {
+            return;
+        }
+        let _g = self.exec.lock().await;
+        if self.crashed.load(Ordering::Acquire) {
+            return;
+        }
         let committed: Vec<Op> = self
             .ops
             .lock()
@@ -2129,9 +2148,6 @@ impl<B: Backend> Core<B> {
             .filter(|o| o.state == OpState::Committed)
             .cloned()
             .collect();
-        if committed.is_empty() {
-            return;
-        }
         let mut echoed = self.echoed.lock();
         for mut op in committed {
             if let (Some(p), Some(c)) = (&op.result_pid, &op.result_cver)
@@ -2205,7 +2221,7 @@ impl<B: Backend> Core<B> {
             if self.crashed.load(Ordering::Acquire) {
                 return;
             }
-            self.confirm_echoes();
+            self.confirm_echoes().await;
             let Ok(next) = self.next_ready() else {
                 return;
             };
