@@ -200,6 +200,24 @@ impl Machine for ServerMachine {
         Value::Null
     }
 
+    fn autostart(&self, set: Option<bool>) -> Result<Option<bool>, String> {
+        #[cfg(feature = "tray")]
+        {
+            // The tray's own login item: the same entry its menu's "Start at login"
+            // makes, for this program.
+            let env = bunko_tray::paths::ProcessEnv;
+            if let Some(on) = set {
+                bunko_tray::autostart::set(&env, &self.exe, on).map_err(|e| e.to_string())?;
+            }
+            Ok(Some(bunko_tray::autostart::is_enabled(&env)))
+        }
+        #[cfg(not(feature = "tray"))]
+        {
+            let _ = set;
+            Ok(None)
+        }
+    }
+
     fn remove_refused(&self) -> Option<String> {
         #[cfg(feature = "ocr")]
         {
@@ -355,6 +373,25 @@ fn engine_known(e: &str) -> bool {
     {
         let _ = e;
         false
+    }
+}
+
+/// A card as a person names it: `NVIDIA GeForce RTX 3070` as it is (the name already
+/// starts with its vendor), `AMD card (gfx1201)` for a name that does not.
+#[cfg_attr(not(feature = "ocr"), allow(dead_code))]
+fn card_name(vendor: &str, name: &str) -> String {
+    let name = name.trim();
+    let starts = name
+        .get(..vendor.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(vendor))
+        && name[vendor.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+    if starts {
+        name.to_string()
+    } else {
+        format!("{vendor} card ({name})")
     }
 }
 
@@ -714,7 +751,7 @@ mod full {
     /// What this computer reads with, in plain words.
     fn uses_text(hw: &hwdetect::Hardware, variant: &str, vulkan: bool) -> String {
         let named = |kind: &str, names: &[String]| match names.first() {
-            Some(n) => format!("your {kind} card ({n})"),
+            Some(n) => format!("your {}", super::card_name(kind, n)),
             None => format!("your {kind} card"),
         };
         match variant {
@@ -783,12 +820,27 @@ mod full {
         // The models already on disk (a model whose files are all there downloads
         // nothing).
         let store = t.engine_config(bunko_engines::Backend::Auto).store();
+        // The files this machine reads a model with: an engine's download plan (its own
+        // files only), a detector's files.
+        let gpu = bunko_ocr::runtime::ep_compiled().len() > 1;
         let present: Vec<&str> = bunko_core::engines::FOOTPRINTS
             .iter()
             .map(|f| f.id)
             .filter(|id| {
-                let files = store.manifest().engine_files(id);
-                !files.is_empty() && files.iter().all(|f| store.locate(&f.id).is_some())
+                let ids: Vec<&str> = if bunko_engines::models::ENGINES.contains(id) {
+                    bunko_engines::models::download_plan(Some(id), gpu)
+                        .into_iter()
+                        .filter(|f| {
+                            store
+                                .manifest()
+                                .get(f)
+                                .is_some_and(|m| m.engine.is_empty() || m.engine == *id)
+                        })
+                        .collect()
+                } else {
+                    bunko_engines::models::detector_ids(id)
+                };
+                !ids.is_empty() && ids.iter().all(|f| store.locate(f).is_some())
             })
             .collect();
         let (auto, _) = install_ocr::auto_install_setting(|n| std::env::var(n).ok());
@@ -830,6 +882,14 @@ mod full {
         if let Some(h) = m.hooks() {
             h.ocr.apply_config(config);
         }
+        // Asked for: until it succeeds, a restart (the end of setup) finishes it.
+        let backends = target(m, config).backends_dir();
+        InstallRequest {
+            asked: true,
+            ..InstallRequest::read(&backends).unwrap_or_default()
+        }
+        .write(&backends)
+        .map_err(|e| format!("{}: {e}", backends.display()))?;
         if installer.running() {
             return Ok(json!({"installing": true, "message": ""}));
         }
@@ -853,12 +913,20 @@ mod full {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        // This server's OCR scheduler answers (the queue's status does then): not while
+        // the server is still starting, after a restart.
+        let ocr_up = m.hooks().is_some_and(|h| {
+            h.ocr
+                .ask_blocking(std::time::Duration::from_millis(500), |_| ())
+                .is_some()
+        });
         json!({
             "install": installer.view(),
             "running": running,
             "ready": ready,
             "local": local,
             "auto_install": auto,
+            "ocr_up": ocr_up,
             "now": now,
         })
     }
@@ -1642,6 +1710,29 @@ mod full {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vendor_the_card_name_carries_is_not_said_twice() {
+        assert_eq!(
+            card_name("NVIDIA", "NVIDIA GeForce RTX 3070"),
+            "NVIDIA GeForce RTX 3070"
+        );
+        assert_eq!(
+            card_name("NVIDIA", "nvidia GeForce GTX 1080"),
+            "nvidia GeForce GTX 1080"
+        );
+        assert_eq!(
+            card_name("NVIDIA", "GeForce RTX 3070"),
+            "NVIDIA card (GeForce RTX 3070)"
+        );
+        assert_eq!(card_name("AMD", "gfx1201"), "AMD card (gfx1201)");
+        assert_eq!(
+            card_name("AMD", "AMD Radeon RX 9070 XT"),
+            "AMD Radeon RX 9070 XT"
+        );
+        // A vendor that is only the start of a word is no vendor prefix.
+        assert_eq!(card_name("AMD", "AMDX 1"), "AMD card (AMDX 1)");
+    }
 
     #[test]
     fn jobs_are_a_fixed_list() {

@@ -80,6 +80,13 @@ pub trait Machine: Send + Sync {
         Value::Null
     }
 
+    /// "Start Bunko when I sign in": the desktop tray's own login item (the entry its
+    /// menu's "Start at login" makes and reads). `set`: turn it on or off first.
+    /// `Ok(None)`: this build has no tray, so there is nothing to start at login.
+    fn autostart(&self, _set: Option<bool>) -> Result<Option<bool>, String> {
+        Ok(None)
+    }
+
     /// Why the installed packs cannot be removed now (an install runs), or None. Asked
     /// before anything changes: removing them turns OCR on this machine off first.
     fn remove_refused(&self) -> Option<String> {

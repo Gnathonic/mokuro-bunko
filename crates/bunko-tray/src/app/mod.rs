@@ -1229,7 +1229,11 @@ impl App {
 
     /// Returns true to exit.
     fn on_menu(&mut self, ui: &mut dyn Ui, id: &str) -> bool {
-        tracing::info!("menu: {id}");
+        // A close request from the system (a signal, WM_CLOSE) comes in as a menu id but
+        // is no menu choice: where it came from is logged already.
+        if id != id::QUIT_ON_SIGNAL {
+            tracing::info!("menu: {id}");
+        }
         let now = chrono::Local::now();
         match id {
             id::PAUSE_AFTER => self.pause_all(Some(PauseRequest {

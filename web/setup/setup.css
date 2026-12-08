@@ -347,3 +347,10 @@ details summary.form-label { display: list-item; }
     background: linear-gradient(to bottom, transparent, var(--bg-secondary) 30%);
     z-index: 1;
 }
+
+/* The simple setup's Done: the state first, then at most two quiet lines. */
+.done-line strong { color: var(--text-primary); font-weight: 600; }
+.done-autostart { display: flex; justify-content: center; gap: 0.5rem; align-items: center; margin-top: 1rem; font-size: 0.9rem; color: var(--text-secondary); cursor: pointer; }
+.done-autostart input { accent-color: var(--accent-primary); }
+.done-later { list-style: none; margin: 1rem 0 0; padding: 0; text-align: center; color: var(--text-muted); font-size: 0.8125rem; }
+.done-later li + li { margin-top: 0.25rem; }

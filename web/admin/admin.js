@@ -5165,9 +5165,11 @@ function stopMachinePolling() {
 
 function machineGpus(hw) {
     const g = [];
-    if (hw.nvidia_gpus && hw.nvidia_gpus.length) g.push('NVIDIA ' + hw.nvidia_gpus.join(', '));
+    // A name that starts with its vendor ("NVIDIA GeForce …") is not prefixed again.
+    const withVendor = (v, names) => names.map((n) => (String(n).toLowerCase().startsWith(v.toLowerCase() + ' ') ? n : v + ' ' + n)).join(', ');
+    if (hw.nvidia_gpus && hw.nvidia_gpus.length) g.push(withVendor('NVIDIA', hw.nvidia_gpus));
     else if (hw.nvidia_driver) g.push('NVIDIA (driver ' + hw.nvidia_driver + ')');
-    if (hw.amd_gfx && hw.amd_gfx.length) g.push('AMD ' + hw.amd_gfx.join(', '));
+    if (hw.amd_gfx && hw.amd_gfx.length) g.push(withVendor('AMD', hw.amd_gfx));
     if (hw.vulkan_gpus && hw.vulkan_gpus.length) g.push(hw.vulkan_gpus.join(', '));
     return g.join('; ');
 }

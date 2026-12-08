@@ -60,6 +60,42 @@ pub const SETUP_CODE_HEADER: &str = "x-setup-code";
 pub const SESSION_COOKIE: &str = "mokuro_setup_session";
 /// 0.7 betas kept a token here; removed at startup.
 pub const LEGACY_TOKEN_FILE: &str = ".setup-token";
+/// What the setup is for (`simple` or `host`), as the desktop app's first screen or the
+/// wizard's own first step chose it, kept in the storage folder while setup is owed:
+/// every way into the unfinished wizard resumes past that question. Removed when setup
+/// completes.
+pub const PURPOSE_FILE: &str = ".setup-purpose";
+
+/// The purpose kept in `base` ([`PURPOSE_FILE`]), if it is one.
+// unmounted: a file in the storage dir, beside the library.
+#[allow(clippy::disallowed_methods)]
+pub fn stored_purpose(base: &std::path::Path) -> Option<&'static str> {
+    match std::fs::read_to_string(base.join(PURPOSE_FILE))
+        .ok()?
+        .trim()
+    {
+        "simple" => Some("simple"),
+        "host" => Some("host"),
+        _ => None,
+    }
+}
+
+/// Keep (`Some`) or forget (`None`) what the setup is for.
+// unmounted: a file in the storage dir, beside the library.
+#[allow(clippy::disallowed_methods)]
+pub fn store_purpose(base: &std::path::Path, purpose: Option<&str>) -> std::io::Result<()> {
+    let path = base.join(PURPOSE_FILE);
+    match purpose {
+        Some(p) => {
+            std::fs::create_dir_all(base)?;
+            std::fs::write(path, p)
+        }
+        None => match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    }
+}
 
 /// Code attempts a client address may make at once; one more every [`REFILL`]
 /// (5 a minute). Self-healing: an address that waits gets its tries back.
@@ -629,6 +665,7 @@ pub fn routes() -> Router<AccountsDeps> {
         .merge(ocr::routes())
         .route("/setup/api/status", get(status))
         .route("/setup/api/options", get(options))
+        .route("/setup/api/purpose", post(purpose_set))
         .route("/setup/api/complete", post(complete))
         .route("/setup/code", post(code))
         .route("/setup", get(index))
@@ -729,8 +766,47 @@ async fn options(State(d): State<AccountsDeps>, client: Client, parts: Parts) ->
             },
             // The storage step (0.8): where the library lives now.
             "library": library,
+            // What this setup is for, as chosen before (the desktop app's first screen,
+            // or the wizard's first step): the wizard resumes past that question.
+            "purpose": stored_purpose(&d.core.config.read().storage.base_path),
         }),
     )
+}
+
+/// `POST /setup/api/purpose {purpose: "simple" | "host" | null}`: keep what this setup
+/// is for (the wizard's own first step), or forget it ("Change what this Bunko is
+/// for"). Only while setup is needed, behind the setup gate, JSON only.
+async fn purpose_set(
+    State(d): State<AccountsDeps>,
+    client: Client,
+    parts: Parts,
+    body: Body,
+) -> Response {
+    match needs_setup(&d).await {
+        Err(resp) => return resp,
+        Ok(false) => return json_error(410, "Setup already completed"),
+        Ok(true) => {}
+    }
+    match gate_of(&d, &client, &parts) {
+        Gate::Allowed => {}
+        g => return refusal(g),
+    }
+    let body = match storage::json_body(&parts, body).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let purpose = match body.get("purpose") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(p)) if p == "simple" || p == "host" => Some(p.clone()),
+        Some(_) => return json_error(400, "purpose: simple, host or null"),
+    };
+    let base = d.core.config.read().storage.base_path.clone();
+    let p2 = purpose.clone();
+    match blocking(move || store_purpose(&base, p2.as_deref())).await {
+        Ok(Ok(())) => json_response(200, json!({"purpose": purpose})),
+        Ok(Err(e)) => json_error(500, &format!("could not keep the purpose: {e}")),
+        Err(r) => r,
+    }
 }
 
 /// The value of a `MOKURO_*` variable that sets a key at every start (None: unset).
@@ -1171,8 +1247,10 @@ async fn complete(
         }
     }
     // The admin exists (or the desktop app's owner is the admin): the code and the
-    // sessions end now.
+    // sessions end now, and what the setup was for is no longer needed.
     d.setup.mark_complete();
+    let base = d.core.config.read().storage.base_path.clone();
+    let _ = blocking(move || store_purpose(&base, None)).await;
     // Readers from the desktop app's window: the network port opens, and the admin
     // page is the network port's from now on.
     let web_admin = open_port.then(|| {

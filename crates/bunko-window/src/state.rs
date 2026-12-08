@@ -80,6 +80,44 @@ impl WindowState {
     }
 }
 
+/// What is kept free around the window on its monitor, in logical pixels: its frame
+/// and title bar, and a task bar or dock (tao gives a monitor's whole size, not the
+/// part windows may use).
+pub const SCREEN_MARGIN: (f64, f64) = (24.0, 80.0);
+
+impl WindowState {
+    /// The state made to fit `area` (the monitor it opens on, physical pixels, at
+    /// `scale`): the size no larger than the monitor less [`SCREEN_MARGIN`] (never
+    /// below [`MIN_SIZE`]), and a position that keeps the whole window on it.
+    pub fn fitted(&self, area: Rect, scale: f64) -> WindowState {
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        let (mx, my, mw, mh) = area;
+        let room_w = (f64::from(mw) / scale - SCREEN_MARGIN.0).max(MIN_SIZE.0);
+        let room_h = (f64::from(mh) / scale - SCREEN_MARGIN.1).max(MIN_SIZE.1);
+        let width = self.width.min(room_w);
+        let height = self.height.min(room_h);
+        // The outer window in physical pixels, its frame counted in the margin.
+        let outer_w = ((width + SCREEN_MARGIN.0 / 2.0) * scale).round() as i64;
+        let outer_h = ((height + SCREEN_MARGIN.1 / 2.0) * scale).round() as i64;
+        let clamp = |v: i32, start: i32, len: u32, size: i64| -> i32 {
+            let lo = i64::from(start);
+            let hi = (lo + i64::from(len) - size).max(lo);
+            i64::from(v).clamp(lo, hi) as i32
+        };
+        WindowState {
+            width,
+            height,
+            x: self.x.map(|x| clamp(x, mx, mw, outer_w)),
+            y: self.y.map(|y| clamp(y, my, mh, outer_h)),
+            maximized: self.maximized,
+        }
+    }
+}
+
 /// Read `window.json`; anything missing or unreadable is the default.
 pub fn load(path: &Path) -> WindowState {
     std::fs::read(path)
@@ -342,5 +380,47 @@ mod tests {
         assert_eq!(id, data_store_id(&a), "the same once the folder exists");
         assert_eq!(id[6] >> 4, 8, "UUID version 8");
         assert_eq!(id[8] >> 6, 0b10, "RFC variant");
+    }
+
+    /// A 1024x768 screen: the default 1180x760 window is made to fit, with room for the
+    /// frame and a task bar; a big screen keeps it; a remembered position that would put
+    /// part of the window off the monitor is moved onto it.
+    #[test]
+    fn the_window_fits_the_monitor_it_opens_on() {
+        let d = WindowState::default();
+        let small = d.fitted((0, 0, 1024, 768), 1.0);
+        assert_eq!((small.width, small.height), (1000.0, 688.0));
+        let big = d.fitted((0, 0, 1920, 1080), 1.0);
+        assert_eq!((big.width, big.height), (1180.0, 760.0));
+        // Scaled 1.5: 1920x1080 physical is 1280x720 logical.
+        let scaled = d.fitted((0, 0, 1920, 1080), 1.5);
+        assert_eq!((scaled.width, scaled.height), (1180.0, 640.0));
+        // Never below the smallest size, even on a tiny screen.
+        let tiny = d.fitted((0, 0, 600, 400), 1.0);
+        assert_eq!((tiny.width, tiny.height), MIN_SIZE);
+        // A position past the right and bottom edges comes back on; one on a second
+        // monitor at negative coordinates stays there.
+        let s = WindowState {
+            x: Some(900),
+            y: Some(700),
+            ..d.clone()
+        };
+        let f = s.fitted((0, 0, 1024, 768), 1.0);
+        // 1000 + 12 of frame wide, 688 + 40 high: what is left of 1024x768.
+        assert_eq!((f.x, f.y), (Some(12), Some(40)));
+        let s = WindowState {
+            x: Some(-1900),
+            y: Some(50),
+            ..d.clone()
+        };
+        let f = s.fitted((-1920, 0, 1920, 1080), 1.0);
+        assert_eq!((f.x, f.y), (Some(-1900), Some(50)));
+        let s = WindowState {
+            x: Some(-100),
+            y: Some(-5),
+            ..d
+        };
+        let f = s.fitted((0, 0, 1920, 1080), 1.0);
+        assert_eq!((f.x, f.y), (Some(0), Some(0)));
     }
 }

@@ -67,6 +67,11 @@ pub struct InstallRequest {
     pub from: Option<PathBuf>,
     pub no_models: bool,
     pub force: bool,
+    /// The owner asked for this install (the setup wizard's Install): until it
+    /// succeeds, every start of the server finishes it, whatever
+    /// `MOKURO_OCR_AUTO_INSTALL` says (setup may end, and the server restart, while it
+    /// runs).
+    pub asked: bool,
 }
 
 impl InstallRequest {
@@ -367,6 +372,16 @@ impl Installer {
         if let Some(n) = note {
             info!("{n}");
         }
+        // An install the owner asked for and that has not succeeded yet goes on.
+        let asked = self
+            .target()
+            .ok()
+            .and_then(|t| InstallRequest::read(&t.backends_dir()))
+            .is_some_and(|r| r.asked);
+        if asked && !auto {
+            info!("OCR backend: finishing the install asked for in the setup");
+        }
+        let auto = auto || asked;
         match self.decide() {
             Ok(Decision::Install {
                 models_only: true, ..
@@ -2250,6 +2265,7 @@ mod tests {
             from: Some(PathBuf::from("/media/ocr")),
             no_models: true,
             force: false,
+            asked: true,
         };
         assert_eq!(
             r.args(),

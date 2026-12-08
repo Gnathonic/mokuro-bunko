@@ -296,6 +296,18 @@ async fn install_jobs_and_logs() {
     assert_eq!(r.status, 200);
     assert_eq!(r.json()["running"], true);
     assert_eq!(r.json()["install"]["parts"][0]["id"], "model:hayai-nova");
+    // Start at login is the desktop app's: never from a page on the network port.
+    for method in ["GET", "PUT"] {
+        let r = h
+            .call(
+                method,
+                "/_admin/api/machine/autostart",
+                Some(&admin),
+                (method == "PUT").then(|| json!({"on": true})),
+            )
+            .await;
+        assert_eq!(r.status, 404, "{method}");
+    }
     let r = h
         .call(
             "POST",

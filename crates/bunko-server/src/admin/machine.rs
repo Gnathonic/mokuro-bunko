@@ -185,6 +185,44 @@ pub(super) async fn install_status(s: &AdminState) -> Response {
         .unwrap_or_else(|r| r)
 }
 
+/// `GET` / `PUT {on}` `/api/machine/autostart`: the desktop tray's "Start at login",
+/// from the desktop app's own pages only (the setup's Done page): a page on the
+/// network port, a terminal server's or a browser elsewhere is answered 404, as the
+/// login item is the desktop user's. `{available, on}`.
+pub(super) async fn autostart(s: &AdminState, req: &ApiRequest) -> Response {
+    if !req.ctx.identity.in_app {
+        return error(404, "Start at login is set in the desktop app");
+    }
+    let m = match machine(s) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let set = if req.method == http::Method::PUT {
+        match req.json() {
+            Ok(d) => match d.get("on").and_then(Value::as_bool) {
+                Some(b) => Some(b),
+                None => return error(400, "on: true or false"),
+            },
+            Err(r) => return r,
+        }
+    } else {
+        None
+    };
+    if let Some(on) = set {
+        tracing::info!(
+            "the desktop app: start at login {}",
+            if on { "on" } else { "off" }
+        );
+    }
+    blocking(move || match m.autostart(set) {
+        Ok(Some(on)) => ok(json!({"available": true, "on": on})),
+        Ok(None) => ok(json!({"available": false, "on": false})),
+        Err(e) => error(409, e),
+    })
+    .await
+    .unwrap_or_else(|r| r)
+}
+
 /// `POST /api/machine/remove`: this machine runs no OCR any more, then its installed
 /// packs go. OCR on this machine is turned off first, saved and applied as its toggle
 /// does (`ocr.local_processing: false`: what it was reading goes back to the queue, its

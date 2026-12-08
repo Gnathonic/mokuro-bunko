@@ -144,9 +144,75 @@
         if (def) def.checked = true;
     }
 
+    // The simple setup reads OCR here unless told otherwise: known as soon as the
+    // purpose is (the steps and their dots count the install step from then on).
+    function purposeChosen() {
+        if (purpose === 'simple' && !lite() && !ocrTouched && !$('ocr-elsewhere').disabled) {
+            $('ocr-on').checked = true;
+            $('ocr-elsewhere').checked = false;
+        }
+    }
+
     function purposeNext() {
         purpose = checked('purpose') || 'host';
+        purposeChosen();
+        // Kept by the server while setup is owed: any way back in resumes past this.
+        if (purpose === 'simple' || purpose === 'host') {
+            postJSON('setup/api/purpose', { purpose }).catch(() => { /* asked again then */ });
+        }
         next();
+    }
+
+    // An unfinished setup resumes where it stands (the server knows): past a library
+    // connected in it, and at the install while one runs, or ended, for it. Back still
+    // leads to the earlier steps.
+    async function resumeAt() {
+        const first = path()[0];
+        const conf = (storage && storage.configured) || {};
+        if (!storage || !conf.backend || conf.backend === 'local') return first;
+        where = conf.backend;
+        const radio = document.querySelector('input[name="where"][value="' + where + '"]');
+        if (radio) radio.checked = true;
+        setupConnect();
+        if (where !== 'folder') {
+            // A cloud library: its Check, once the sign-in went through.
+            let s = null;
+            try { s = await getJSON('setup/api/storage/connect'); } catch (_) { /* connect again */ }
+            if (!s || s.state !== 'connected') return 'step-connect';
+            check = s.check;
+            renderCheck(s);
+            return 'step-check';
+        }
+        if (!lite()) {
+            let st = null;
+            try { st = await getJSON('setup/api/ocr/install'); } catch (_) { /* none */ }
+            if (st && (st.running || st.install)) {
+                // An install for this setup: OCR is on this computer.
+                $('ocr-on').checked = true;
+                $('ocr-elsewhere').checked = false;
+                try {
+                    ocrStep = await getJSON('setup/api/ocr?backend=' + encodeURIComponent($('ocr-backend').value || 'auto'));
+                    ocrStepFor = $('ocr-backend').value || 'auto';
+                } catch (_) { /* the step loads it again */ }
+                const preset = (ocrStep && ocrStep.current) || 'default';
+                chosen = { preset, backend: $('ocr-backend').value || 'auto', label: labelOf(preset) };
+                adoptInstall(st);
+                return 'step-install';
+            }
+        }
+        const p = path();
+        return p[p.indexOf('step-connect') + 1] || first;
+    }
+
+    // "Change what this Bunko is for": the purpose is forgotten and asked again.
+    async function changePurpose(ev) {
+        ev.preventDefault();
+        try { await postJSON('setup/api/purpose', { purpose: null }); } catch (_) { /* asked anyway */ }
+        asked = false;
+        const back = document.querySelector('#step-where [data-prev]');
+        if (back) back.hidden = false;
+        $('where-change').hidden = true;
+        show('step-welcome');
     }
 
     // ---- where does the library live ---------------------------------------------
@@ -762,9 +828,11 @@
 
     function gpus(hw) {
         const g = [];
-        if (hw.nvidia_gpus && hw.nvidia_gpus.length) g.push('NVIDIA ' + hw.nvidia_gpus.join(', '));
+        // A name that starts with its vendor ("NVIDIA GeForce …") is not prefixed again.
+        const withVendor = (v, names) => names.map((n) => (String(n).toLowerCase().startsWith(v.toLowerCase() + ' ') ? n : v + ' ' + n)).join(', ');
+        if (hw.nvidia_gpus && hw.nvidia_gpus.length) g.push(withVendor('NVIDIA', hw.nvidia_gpus));
         else if (hw.nvidia_driver) g.push('NVIDIA (driver ' + hw.nvidia_driver + ')');
-        if (hw.amd_gfx && hw.amd_gfx.length) g.push('AMD ' + hw.amd_gfx.join(', '));
+        if (hw.amd_gfx && hw.amd_gfx.length) g.push(withVendor('AMD', hw.amd_gfx));
         if (hw.vulkan_gpus && hw.vulkan_gpus.length) g.push(hw.vulkan_gpus.join(', '));
         return g.join('; ');
     }
@@ -871,13 +939,14 @@
         const pack = m.pack || {};
         const keep = selectedPreset() || (d.presets.some((p) => p.id === d.current && p.offered) ? d.current : d.default);
         const cards = d.presets.map((p) => {
-            const models = (p.downloads || []).filter((x) => !x.present);
+            // What is already here is named so, and only what remains counts.
             const parts = [];
-            if (!pack.in_place) parts.push('backend pack ' + P().sizeText(pack.bytes) + ' (once)');
-            models.forEach((x) => parts.push(x.model + ' ' + P().sizeText(x.bytes)));
-            const foot = '<span class="preset-card__download">' + (parts.length
+            parts.push(pack.in_place ? 'backend pack already here' : 'backend pack ' + P().sizeText(pack.bytes) + ' (once)');
+            (p.downloads || []).forEach((x) => parts.push(x.model + (x.present ? ' already here' : ' ' + P().sizeText(x.bytes))));
+            const remains = p.total_bytes > 0;
+            const foot = '<span class="preset-card__download">' + (remains
                 ? '<strong>' + P().esc('Downloads about ' + P().sizeText(p.total_bytes)) + '</strong>: ' + P().esc(parts.join(' · '))
-                : 'Nothing to download: it is all on this computer.') + '</span>';
+                : '<strong>Nothing to download</strong>: ' + P().esc(parts.join(' · '))) + '</span>';
             return P().cardHtml(p, { name: 'setup-preset', checked: p.id === keep && p.offered, foot });
         });
         $('ocr-presets').innerHTML = cards.join('');
@@ -1325,9 +1394,11 @@
             : passwordless || options.admin_preset ? null : await signIn(username, password);
         const notes = (data.notes || []).slice();
         if (simple) {
-            notes.push(...simpleNotes(data));
+            // The state leads (followFirstSync); two quiet lines say what is for later.
+            showLater(simpleLater(data));
             // Nothing there is needed: the button is there for later.
             $('done-admin').classList.replace('btn--primary', 'btn--secondary');
+            if (data.in_app) offerAutostart();
         } else if (passwordless) {
             notes.push('The admin account has no password: sign in from this computer by leaving the password empty. Set one in Account before you share this server.');
         } else if (options.admin_preset) {
@@ -1381,28 +1452,63 @@
         window.location.href = '_admin#server';
     }
 
-    // The simple setup's Done: what was set up, how to open the admin page, and how
-    // readers connect later (a switch in the admin panel's Library tab).
-    function simpleNotes(data) {
-        const name = where === 'folder' ? $('folder-path').value.trim() : NAMES[where];
-        const notes = [];
-        if (data.in_app) {
-            notes.push('Bunko adds OCR to the library in ' + name + '. Its admin page is in the Mokuro Bunko app: '
-                + 'Open admin panel in the menu of its tray icon. Nothing is reachable from outside this computer.');
-            notes.push('To let readers connect to Bunko later, switch on "Let readers connect" in the admin panel\'s Library tab: '
-                + 'it makes an admin account with a password then.');
-            return notes;
-        }
-        if (data.passwordless) {
-            notes.push('Bunko adds OCR to the library in ' + name + ' and listens on this computer only. '
-                + 'Its admin page opens here without a password: ' + new URL('_admin', document.baseURI).href + '.');
-        } else {
-            notes.push('Bunko adds OCR to the library in ' + name + '. Sign in to its admin page as admin'
-                + (options.admin_preset ? ', with the password given when this Bunko was made.' : ', with the password you chose.'));
-        }
-        notes.push('To let readers connect to Bunko later, switch on "Let readers connect" in the admin panel\'s Library tab'
-            + (data.passwordless ? ': it asks for a password then.' : '.'));
-        return notes;
+    // The simple setup's Done, after the state: where the admin page is, and that
+    // readers can be let in later. Two short lines.
+    function simpleLater(data) {
+        const admin = data.in_app
+            ? 'Settings: Open admin panel in the Bunko tray icon\'s menu.'
+            : data.passwordless
+                ? 'Settings: ' + new URL('_admin', document.baseURI).href + ' (on this computer, no password).'
+                : 'Settings: the admin page, as admin' + (options.admin_preset ? ' (the password given when this Bunko was made).' : ' (the password you chose).');
+        return [admin, 'Readers can be let in later: Let readers connect, in the Library tab.'];
+    }
+
+    function showLater(lines) {
+        const ul = $('done-later');
+        ul.replaceChildren(...lines.map((t) => {
+            const li = document.createElement('li');
+            li.textContent = t;
+            return li;
+        }));
+        ul.hidden = !lines.length;
+    }
+
+    // A long path, shortened in the middle (the whole of it in the title).
+    function shortPath(p, max) {
+        const n = max || 48;
+        if (p.length <= n) return p;
+        const head = Math.ceil((n - 1) * 0.4);
+        return p.slice(0, head) + '\u2026' + p.slice(p.length - (n - 1 - head));
+    }
+
+    // The library, named once: a folder by its (shortened) path, a cloud by its name.
+    function libraryName() {
+        return where === 'folder' ? $('folder-path').value.trim() : NAMES[where];
+    }
+
+    // "Start Bunko when I sign in" (the desktop app's own window only): the tray's login
+    // item, through the admin API (the server sets it). Ticked by default, so it is
+    // turned on as the page shows it; a change applies at once.
+    async function offerAutostart() {
+        let a = null;
+        try { a = await getJSON('_admin/api/machine/autostart', ''); } catch (_) { return; }
+        if (!a || !a.available) return;
+        const box = $('done-autostart-on');
+        const apply = async (on) => {
+            try {
+                const r = await fetch('_admin/api/machine/autostart', {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ on }),
+                });
+                const d = await r.json().catch(() => ({}));
+                if (r.ok) box.checked = !!d.on;
+            } catch (_) { /* the next change tries again */ }
+        };
+        box.checked = true;
+        $('done-autostart').hidden = false;
+        box.addEventListener('change', () => apply(box.checked));
+        if (!a.on) apply(true);
     }
 
     function showPairing(p, token) {
@@ -1449,6 +1555,9 @@
                     line.textContent = 'OCR is ready on this computer.';
                     bar.hidden = true;
                     $('done-auto').hidden = false;
+                    // Followed until this server's OCR answers too (the queue then).
+                    if (s.ocr_up) return;
+                    setTimeout(tick, 2000);
                     return;
                 }
                 if (s.running) {
@@ -1493,7 +1602,18 @@
             $('done-text').textContent = 'Set up. Sign in to the admin panel to follow the first sync.';
             return;
         }
-        $('done-text').textContent = 'Set up. Bunko now reads the library in ' + name + '.';
+        if (purpose === 'simple') {
+            // The state, short: the library named once, then the live lines.
+            const full = libraryName();
+            const text = $('done-text');
+            text.replaceChildren(document.createTextNode('Bunko looks after the library in '));
+            const strong = document.createElement('strong');
+            strong.textContent = where === 'folder' ? shortPath(full) : full;
+            if (where === 'folder') strong.title = full;
+            text.append(strong, document.createTextNode('.'));
+        } else {
+            $('done-text').textContent = 'Set up. Bunko now reads the library in ' + name + '.';
+        }
         followInstall(token);
         let synced = false;
         let firstJob = null;
@@ -1513,7 +1633,7 @@
                 } else if (h.state === 'online') {
                     synced = true;
                     $('done-sync-bar').hidden = true;
-                    $('done-sync').textContent = 'In sync with ' + name + '.';
+                    $('done-sync').textContent = where === 'folder' ? 'Library connected.' : 'In sync with ' + name + '.';
                 } else if ((st.problems || []).length) {
                     const p = st.problems[0];
                     $('done-sync').textContent = p.text + (p.hint ? ' ' + p.hint : '');
@@ -1521,7 +1641,11 @@
                     $('done-sync').textContent = 'Connecting to ' + name + '…';
                 }
             }
-            if (synced) {
+            // The queue answers once this server's OCR has started (after the restart):
+            // until then the page says it is starting, and asks nothing that would fail.
+            const ocrUp = !ocrHere() || lite() || (doneInstall && doneInstall.ocr_up !== false && doneInstall.ocr_up != null);
+            if (synced && !ocrUp) $('done-ocr').textContent = 'Starting…';
+            if (synced && ocrUp) {
                 let q = null;
                 try { q = await getJSON('queue/api/status', token); } catch (_) { /* OCR starting */ }
                 // An OCR result the store still owes the cloud (the setup is accepted
@@ -1618,21 +1742,27 @@
         setupPinned(options.pinned || {});
         setupWhere();
         setupPurpose();
-        const given = new URLSearchParams(window.location.search).get('purpose');
+        // Chosen before: in the address (the first screen's hand-over), else kept by the
+        // server while setup is owed (the tray's "Open admin panel", a reload).
+        const given = new URLSearchParams(window.location.search).get('purpose') || options.purpose;
         if (given === 'host' || (given === 'simple' && simpleOffered())) {
             asked = true;
             purpose = given;
+            purposeChosen();
             const radio = document.querySelector('input[name="purpose"][value="' + given + '"]');
             if (radio) radio.checked = true;
-            // Nothing to go Back to: the purpose was the app's first screen.
+            // Nothing to go Back to: the purpose was chosen before. One plain way to
+            // change it.
             const back = document.querySelector('#step-where [data-prev]');
             if (back) back.hidden = true;
-            show(path()[0]);
+            $('where-change').hidden = false;
+            show(await resumeAt());
         } else {
             show('step-welcome');
         }
 
         $('start-btn').addEventListener('click', purposeNext);
+        $('where-change').addEventListener('click', changePurpose);
         document.querySelectorAll('[data-prev]').forEach((b) => b.addEventListener('click', prev));
         document.querySelectorAll('[data-next]').forEach((b) => b.addEventListener('click', next));
         $('where-next').addEventListener('click', whereNext);

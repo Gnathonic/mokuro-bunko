@@ -81,6 +81,28 @@ pub fn run(start: Url) -> i32 {
         })
         .collect();
     let saved = state::load(&paths.state).sanitized(&monitors);
+    // Fit the monitor it opens on: the one its remembered position is on, else the
+    // primary one (a 1024x768 screen has no room for the default size).
+    let on = event_loop
+        .available_monitors()
+        .find(|m| {
+            let (p, s) = (m.position(), m.size());
+            saved.x.zip(saved.y).is_some_and(|(x, y)| {
+                x >= p.x
+                    && y >= p.y
+                    && i64::from(x) < i64::from(p.x) + i64::from(s.width)
+                    && i64::from(y) < i64::from(p.y) + i64::from(s.height)
+            })
+        })
+        .or_else(|| event_loop.primary_monitor())
+        .or_else(|| event_loop.available_monitors().next());
+    let saved = match on {
+        Some(m) => {
+            let (p, s) = (m.position(), m.size());
+            saved.fitted((p.x, p.y, s.width, s.height), m.scale_factor())
+        }
+        None => saved,
+    };
 
     let mut wb = WindowBuilder::new()
         .with_title(TITLE)

@@ -856,14 +856,27 @@ impl<B: Backend> Lease<B> {
     /// time; None without a [`MarkerBlock`].
     async fn marker_block(&self, heartbeat: bool, was: Option<Value>) -> Option<Value> {
         let b = self.block.clone()?;
-        match tokio::time::timeout(BLOCK_WAIT, b.prepare(heartbeat)).await {
-            Ok(v) => v,
-            Err(_) => {
-                tracing::warn!(
-                    "lease: the queue block did not come in time; the marker keeps its last"
-                );
-                was
+        // A Quit shuts the fence, then waits for the lease task to write "released";
+        // the task reads its commands between heartbeats. A heartbeat waiting here for a
+        // slow block (the queue's snapshot may take its whole SNAPSHOT_WAIT, as long as
+        // a Quit waits) would hold the release up: the fence shut ends the wait at once.
+        let closed = self.closed.clone();
+        let shut = async move {
+            while !closed.load(AtomicOrdering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
+        };
+        tokio::select! {
+            r = tokio::time::timeout(BLOCK_WAIT, b.prepare(heartbeat)) => match r {
+                Ok(v) => v,
+                Err(_) => {
+                    tracing::warn!(
+                        "lease: the queue block did not come in time; the marker keeps its last"
+                    );
+                    was
+                }
+            },
+            _ = shut => was,
         }
     }
 

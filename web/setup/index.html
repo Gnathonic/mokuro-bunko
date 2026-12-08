@@ -50,6 +50,7 @@
                     <button type="button" class="btn btn--secondary" data-prev>Back</button>
                     <button type="button" class="btn btn--primary" id="where-next">Next</button>
                 </div>
+                <p class="setup-center mt-2"><a href="#" class="form-hint" id="where-change" hidden>Change what this Bunko is for</a></p>
             </div>
 
             <!-- This computer reads OCR for another Bunko (full build) -->
@@ -378,6 +379,8 @@
                     <p class="done-line" id="done-ocr"></p>
                     <p class="done-line done-line--quiet" id="done-auto" hidden>New volumes are read by themselves as they arrive: nothing else to do.</p>
                 </div>
+                <label class="done-autostart" id="done-autostart" hidden><input type="checkbox" id="done-autostart-on" checked> <span>Start Bunko when I sign in</span></label>
+                <ul class="done-later" id="done-later" hidden></ul>
                 <div class="done-pairing" id="done-pairing" hidden>
                     <p class="form-label">Pair the processor</p>
                     <p class="form-hint">On the processor machine open Mokuro Bunko and choose <strong>Processor</strong>, or run:</p>

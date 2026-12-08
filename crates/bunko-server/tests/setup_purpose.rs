@@ -1,0 +1,73 @@
+//! What the setup is for (`simple` or `host`) is kept by the server while setup is
+//! owed: the desktop app's first screen stores it with the server it starts, the
+//! wizard's own first step stores it, and every way into the unfinished wizard reads
+//! it (`/setup/api/options` `purpose`), so the wizard resumes past that question.
+//! "Change what this Bunko is for" forgets it; finishing setup removes it.
+
+mod accounts_support;
+
+use accounts_support::*;
+use bunko_core::Role;
+use bunko_server::accounts::{PURPOSE_FILE, store_purpose, stored_purpose};
+use serde_json::json;
+
+#[tokio::test]
+async fn a_stored_purpose_is_offered_until_setup_ends() {
+    for purpose in ["simple", "host"] {
+        let env = Env::new();
+        let base = env.deps.core.config.read().storage.base_path.clone();
+        // Nothing stored: the wizard asks.
+        let r = env.send(empty(req("GET", "/setup/api/options"))).await;
+        assert_eq!(r.json()["purpose"], serde_json::Value::Null);
+        // The first screen stored it with the server it started.
+        store_purpose(&base, Some(purpose)).unwrap();
+        let r = env.send(empty(req("GET", "/setup/api/options"))).await;
+        assert_eq!(r.status, 200);
+        assert_eq!(r.json()["purpose"], purpose, "{purpose}");
+        // Finishing setup removes it.
+        let r = env
+            .send(json_body(
+                req("POST", "/setup/api/complete"),
+                json!({"purpose": "host", "admin": {"username": "admin", "password": "password123"}}),
+            ))
+            .await;
+        assert_eq!(r.status, 201, "{}", r.text());
+        assert_eq!(stored_purpose(&base), None);
+        assert!(!base.join(PURPOSE_FILE).exists());
+    }
+}
+
+#[tokio::test]
+async fn the_wizard_keeps_and_forgets_the_purpose() {
+    let env = Env::new();
+    let base = env.deps.core.config.read().storage.base_path.clone();
+    let set = |v: serde_json::Value| {
+        env.send(json_body(
+            req("POST", "/setup/api/purpose"),
+            json!({"purpose": v}),
+        ))
+    };
+    let r = set(json!("simple")).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(stored_purpose(&base), Some("simple"));
+    let r = env.send(empty(req("GET", "/setup/api/options"))).await;
+    assert_eq!(r.json()["purpose"], "simple");
+    // "Change what this Bunko is for".
+    let r = set(serde_json::Value::Null).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(stored_purpose(&base), None);
+    // A processor is no purpose of a library server; anything else is refused.
+    assert_eq!(set(json!("processor")).await.status, 400);
+    // From another computer without the code: refused, nothing stored.
+    let r = env
+        .send(json_body(
+            from_peer("POST", "/setup/api/purpose", "203.0.113.10"),
+            json!({"purpose": "host"}),
+        ))
+        .await;
+    assert_eq!(r.status, 403);
+    assert_eq!(stored_purpose(&base), None);
+    // Set up: gone.
+    env.user("admin", "password123", Role::Admin);
+    assert_eq!(set(json!("host")).await.status, 410);
+}

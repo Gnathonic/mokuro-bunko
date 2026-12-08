@@ -28,9 +28,9 @@ mod util;
 pub use account::format_reading_time;
 pub use home::{HealthSource, LibraryCounts, is_browser_request, root_middleware, root_response};
 pub use setup::{
-    ATTEMPTS_PER_IP, LEGACY_TOKEN_FILE, REMOTE_NEEDS_CODE, ROTATE_AFTER, SESSION_COOKIE,
-    SETUP_CODE_HEADER, SetupEnv, SetupFlag, normalize_code, remove_legacy_token,
-    take_admin_password_env,
+    ATTEMPTS_PER_IP, LEGACY_TOKEN_FILE, PURPOSE_FILE, REMOTE_NEEDS_CODE, ROTATE_AFTER,
+    SESSION_COOKIE, SETUP_CODE_HEADER, SetupEnv, SetupFlag, normalize_code, remove_legacy_token,
+    store_purpose, stored_purpose, take_admin_password_env,
 };
 
 use crate::core::Core;

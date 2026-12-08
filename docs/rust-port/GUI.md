@@ -666,10 +666,11 @@ and exits 3); `--features webview` makes the real one (`xtask dist --window`).
 - The web view's data (cookies of the control channel, local storage) is this copy's
   own. Windows and Linux keep it in `<data>/mokuro-bunko/webview` (the portable zip:
   `data\webview`): WebView2's user data folder (never beside the program), WebKitGTK's
-  data folder. macOS has no data folder for a WKWebView: on macOS 14 and later the
-  window uses a data store named by a UUID made from that folder's path
-  (`bunko_window::state::data_store_id`), so another copy (another data folder, a
-  test copy) has its own; on older macOS every copy shares the app's default store
+  data folder. macOS has no data folder for a WKWebView: on macOS 14 and later each
+  copy of Bunko gets its own store, named by a UUID made from that folder's path
+  (`bunko_window::state::data_store_id`), which WebKit keeps under
+  `~/Library/WebKit/<bundle id>/WebsiteDataStore/<id>`, not in Bunko's data folder;
+  on older macOS every copy shares the app's one default store
   (`~/Library/WebKit/<bundle id>`, `~/Library/Caches/<bundle id>`).
 
 **Per platform:**

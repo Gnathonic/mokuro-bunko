@@ -263,6 +263,56 @@ fn serves_at_once_while_the_backend_installs_and_a_failure_is_a_problem() {
     assert!(http(port, "GET", "/api/health", None).is_some_and(|(c, _)| c == 200));
 }
 
+/// An install the setup asked for (its Install, then "Finish now, keep installing")
+/// is finished at the next start even with `MOKURO_OCR_AUTO_INSTALL=false`: the
+/// server restarts at the end of setup, and the owner asked for this one.
+#[test]
+fn an_install_the_setup_asked_for_goes_on_after_a_restart() {
+    let env = common::Env::new();
+    let port = free_port();
+    env.write_config(&format!(
+        "server:\n  host: 127.0.0.1\n  port: {port}\nupdate:\n  check: false\nocr:\n  local_processing: true\n  autobench: false\n  generations:\n    - {{name: hayai, engine: hayai-nova, primary: true, enabled: true}}\n"
+    ));
+    add_admin(&env);
+    let backends = env.storage().join("backends");
+    std::fs::create_dir_all(&backends).unwrap();
+    std::fs::write(backends.join(".install-request.json"), r#"{"asked": true}"#).unwrap();
+    let release = slow_release();
+    let log = env.root().join("serve.log");
+    let out = std::fs::File::create(&log).unwrap();
+    let child = env
+        .std_cmd()
+        .arg("serve")
+        .env("MOKURO_OCR_AUTO_INSTALL", "false")
+        .env(
+            "MOKURO_BACKEND_MANIFEST",
+            format!("http://127.0.0.1:{}/release.json", release.port),
+        )
+        .env("MOKURO_MODELS_DOWNLOAD", "0")
+        .stdout(out.try_clone().unwrap())
+        .stderr(out)
+        .spawn()
+        .unwrap();
+    let _server = Killed(child);
+    let show = || std::fs::read_to_string(&log).unwrap_or_default();
+    wait(60, "the asked-for install to reach the release", || {
+        (release.hits.load(Ordering::SeqCst) > 0).then_some(())
+    });
+    assert!(
+        show().contains("finishing the install asked for in the setup"),
+        "{}",
+        show()
+    );
+    let control = wait(30, ".control.json", || {
+        bunko_control::read_control_file(&env.storage())
+    });
+    let (code, body) = http(control.port, "GET", "/control/status", Some(&control.token)).unwrap();
+    assert_eq!(code, 200, "{body}");
+    let s: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(s["install"]["state"], "running", "{s}");
+    release.release.store(true, Ordering::SeqCst);
+}
+
 /// The doctor's "no backend pack" problem (`Run 'mokuro-bunko install-ocr --processor'`),
 /// which the background install speaks for while it runs or after it failed.
 fn doctor_backend_problem(status: &serde_json::Value) -> Option<String> {

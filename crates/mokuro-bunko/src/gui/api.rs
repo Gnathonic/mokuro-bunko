@@ -604,6 +604,8 @@ async fn ocr_request(State(state): S, Json(b): Json<OcrRequestBody>) -> Response
                 .map(|f| PathBuf::from(f.trim())),
             no_models: b.no_models,
             force: b.force,
+            // Asked for on this page: a restart before it ends finishes it.
+            asked: true,
         };
         if let Some(v) = &req.variant
             && !["cpu", "cu130", "rocm7.1", "vulkan"].contains(&v.as_str())
@@ -770,6 +772,21 @@ async fn server_new(State(state): S, Json(b): Json<ServerNew>) -> Response {
                 "could not write the config",
             );
         }
+    }
+    // What the setup is for, kept with the server's pending setup: every way into the
+    // unfinished wizard (the tray's "Open admin panel" included) resumes past it.
+    let path = state.config_path.clone();
+    let kept = blocking(move || {
+        let base = crate::cfgfile::load_effective_quiet(&path)
+            .map_err(|e| e.to_string())?
+            .storage
+            .base_path;
+        bunko_server::accounts::store_purpose(&base, Some(purpose.as_str()))
+            .map_err(|e| format!("{}: {e}", base.display()))
+    })
+    .await;
+    if let Some(Err(e)) = kept {
+        tracing::warn!("the setup's purpose was not kept: {e}");
     }
     let resp = start_server(&state).await;
     if !resp.0 {

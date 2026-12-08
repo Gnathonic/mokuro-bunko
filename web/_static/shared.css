@@ -290,6 +290,24 @@ body {
     margin-bottom: 1rem;
 }
 
+/* A group of options under one question: no browser frame, the legend a plain label. */
+fieldset.form-group {
+    border: 0;
+    padding: 0;
+    margin-inline: 0;
+    min-width: 0;
+}
+
+fieldset.form-group > legend {
+    padding: 0;
+    float: left;
+    width: 100%;
+}
+
+fieldset.form-group > legend + * {
+    clear: both;
+}
+
 .form-label {
     display: block;
     font-size: 0.875rem;

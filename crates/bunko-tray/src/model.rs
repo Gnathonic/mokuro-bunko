@@ -294,6 +294,18 @@ fn state_text(s: &Status, now: DateTime<Local>) -> String {
             // An instance from before the `installing` state reads the same.
             _ => match s.install.as_ref().and_then(|i| i.line()) {
                 Some(installing) => installing,
+                // An install that ended in this run: said once in plain words, until a
+                // first volume is read.
+                None if s.install.as_ref().is_some_and(|i| i.state == "done")
+                    && s.stats
+                        .as_ref()
+                        .and_then(|st| st.today.as_ref())
+                        .and_then(|c| c.volumes)
+                        .unwrap_or(0.0)
+                        == 0.0 =>
+                {
+                    format!("OCR ready{}", queue.unwrap_or_default())
+                }
                 None => format!("Idle{}", queue.unwrap_or_default()),
             },
         },
@@ -756,6 +768,31 @@ mod tests {
     /// The background OCR install: the state reads as its progress (a server and a
     /// processor alike), under another state it is a line of its own; its failure (a
     /// fail problem) asks for attention.
+    #[test]
+    fn an_install_that_ended_says_ocr_ready_until_a_volume_is_read() {
+        let m = model(&[inst(
+            status(
+                r#"{"role":"server","state":"idle","install":{"state":"running","stage":"check"}}"#,
+            ),
+            true,
+        )]);
+        assert_eq!(m.status_lines, ["Library: Checking the OCR engines…"]);
+        let m = model(&[inst(
+            status(
+                r#"{"role":"server","state":"idle","install":{"state":"done","stage":"done"},"stats":{"today":{"volumes":0}}}"#,
+            ),
+            true,
+        )]);
+        assert_eq!(m.status_lines, ["Library: OCR ready"]);
+        let m = model(&[inst(
+            status(
+                r#"{"role":"server","state":"idle","install":{"state":"done"},"stats":{"today":{"volumes":1}}}"#,
+            ),
+            true,
+        )]);
+        assert_eq!(m.status_lines, ["Library: Idle"]);
+    }
+
     #[test]
     fn ocr_install_progress_and_failure() {
         for role in ["server", "processor"] {
