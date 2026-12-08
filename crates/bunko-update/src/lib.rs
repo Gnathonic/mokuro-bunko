@@ -7,7 +7,8 @@
 //!
 //! How an update is applied depends on how bunko was installed ([`InstallKind`]):
 //! * self-managed binary (tarball/zip/portable): download, verify, swap the executable
-//!   in place (`self-replace`) and restart;
+//!   in place (`self-replace`), with the other files [`layout`] names (the Windows
+//!   pair, the macOS bundle, Bunko's window), and restart;
 //! * Docker: only report the image tag to pull;
 //! * a system package or app store: only report.
 
@@ -90,8 +91,9 @@ pub struct Staged {
 impl Staged {
     /// Put the new release in place of the running one: the executable, the other
     /// copy of it in this install (Windows: the `mokuro-bunko.exe` /
-    /// `mokuro-bunko-cli.exe` pair) and the macOS app bundle ([`layout::Plan`]), which
-    /// is sealed again once the staging folder is gone.
+    /// `mokuro-bunko-cli.exe` pair), Bunko's window as the download has it, and the
+    /// macOS app bundle ([`layout::Plan`]), which is sealed again once the staging
+    /// folder is gone.
     pub fn commit(self) -> Result<String, UpdateError> {
         let plan = current_exe().map(|exe| layout::Plan::for_exe(&exe));
         let r = match &plan {
@@ -706,53 +708,72 @@ pub fn current_exe() -> std::io::Result<PathBuf> {
 /// Where [`backup_running`] keeps the executable an automatic update replaces, until the
 /// new release has proven itself (its backend pack loads).
 pub fn previous_exe_path() -> std::io::Result<PathBuf> {
-    let exe = current_exe()?;
-    let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
-    Ok(dir.join(format!(
-        ".mokuro-bunko-previous{}",
-        std::env::consts::EXE_SUFFIX
-    )))
+    Ok(previous_path_of(&current_exe()?))
 }
 
-/// The other copies of the program in this install ([`layout::Plan`]) and where their
-/// backups go.
-fn companion_backups() -> Vec<(PathBuf, PathBuf)> {
-    let Ok(exe) = current_exe() else {
-        return Vec::new();
-    };
-    layout::Plan::for_exe(&exe)
-        .programs()
+fn previous_path_of(exe: &Path) -> PathBuf {
+    let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+    dir.join(format!(
+        ".mokuro-bunko-previous{}",
+        std::env::consts::EXE_SUFFIX
+    ))
+}
+
+/// `.<name>.previous` beside `p`: where the backup of an install's file goes.
+fn backup_of(p: &Path) -> PathBuf {
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    p.with_file_name(format!(".{name}.previous"))
+}
+
+/// The other copies of the program in the install of `exe` ([`layout::Plan`]) and
+/// where their backups go.
+fn companion_backups(plan: &layout::Plan) -> Vec<(PathBuf, PathBuf)> {
+    plan.programs()
         .into_iter()
         .skip(1)
         .map(|p| {
-            let name = p
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let backup = p.with_file_name(format!(".{name}.previous"));
+            let backup = backup_of(&p);
             (p, backup)
         })
         .collect()
 }
 
 /// Copy the running executable aside ([`previous_exe_path`]) before an update replaces
-/// it, and the other copies in this install beside theirs.
+/// it, the other copies in this install beside theirs, and Bunko's window beside it
+/// when there is one.
 pub fn backup_running() -> std::io::Result<PathBuf> {
-    let exe = current_exe()?;
-    let prev = previous_exe_path()?;
+    backup_install(&current_exe()?)
+}
+
+/// [`backup_running`] for the install whose program is `exe`.
+pub fn backup_install(exe: &Path) -> std::io::Result<PathBuf> {
+    let prev = previous_path_of(exe);
     let _ = std::fs::remove_file(&prev);
-    std::fs::copy(&exe, &prev)?;
-    for (installed, backup) in companion_backups() {
+    std::fs::copy(exe, &prev)?;
+    let plan = layout::Plan::for_exe(exe);
+    for (installed, backup) in companion_backups(&plan) {
         let _ = std::fs::remove_file(&backup);
         if let Err(e) = std::fs::copy(&installed, &backup) {
             tracing::warn!("update: no copy of {} kept: {e}", installed.display());
         }
     }
+    // The window: a backup only when there is one now (none: a rollback removes the
+    // one the update installs). Never an older backup left over.
+    let backup = backup_of(&plan.window);
+    let _ = std::fs::remove_file(&backup);
+    if plan.window.is_file()
+        && let Err(e) = std::fs::copy(&plan.window, &backup)
+    {
+        tracing::warn!("update: no copy of {} kept: {e}", plan.window.display());
+    }
     Ok(prev)
 }
 
 /// Put the backed-up executable (and copies) back in place of the running one (a
-/// rollback). A macOS app bundle is sealed again.
+/// rollback), and Bunko's window as it was. A macOS app bundle is sealed again.
 pub fn restore_previous() -> std::io::Result<()> {
     let prev = previous_exe_path()?;
     if !prev.is_file() {
@@ -763,33 +784,54 @@ pub fn restore_previous() -> std::io::Result<()> {
     }
     self_replace::self_replace(&prev)?;
     let _ = std::fs::remove_file(&prev);
-    for (installed, backup) in companion_backups() {
+    if let Ok(exe) = current_exe() {
+        let plan = layout::Plan::for_exe(&exe);
+        restore_companions(&plan);
+        plan.seal();
+    }
+    Ok(())
+}
+
+/// The rollback of everything but the running program: its other copies, and Bunko's
+/// window: the kept one back in place, or, with none kept (the previous release had
+/// none here, or its copy could not be made), the update's taken away, so no window of
+/// the release rolled back from stays beside the program.
+fn restore_companions(plan: &layout::Plan) {
+    for (installed, backup) in companion_backups(plan) {
         if backup.is_file()
             && let Err(e) = layout::replace_file(&backup, &installed)
         {
             tracing::warn!("rollback: {} not restored: {e}", installed.display());
         }
     }
-    if let Ok(exe) = current_exe() {
-        layout::Plan::for_exe(&exe).seal();
+    let backup = backup_of(&plan.window);
+    let r = if backup.is_file() {
+        layout::replace_file(&backup, &plan.window)
+    } else {
+        layout::retire_file(&plan.window)
+    };
+    if let Err(e) = r {
+        tracing::warn!("rollback: {} not restored: {e}", plan.window.display());
+        let _ = layout::retire_file(&plan.window);
     }
-    Ok(())
 }
 
 /// The new release proved itself: the backups are not needed any more.
 pub fn drop_previous() {
-    if let Ok(p) = previous_exe_path() {
-        let _ = std::fs::remove_file(p);
+    if let Ok(exe) = current_exe() {
+        drop_backups(&layout::Plan::for_exe(&exe));
     }
-    for (_, backup) in companion_backups() {
+}
+
+fn drop_backups(plan: &layout::Plan) {
+    let _ = std::fs::remove_file(previous_path_of(&plan.exe));
+    for (_, backup) in companion_backups(plan) {
         let _ = std::fs::remove_file(backup);
     }
+    let _ = std::fs::remove_file(backup_of(&plan.window));
     // A macOS bundle sealed with the backups in it: seal it without them.
-    if let Ok(exe) = current_exe() {
-        let plan = layout::Plan::for_exe(&exe);
-        if !plan.bundles.is_empty() {
-            plan.seal();
-        }
+    if !plan.bundles.is_empty() {
+        plan.seal();
     }
 }
 
@@ -993,6 +1035,68 @@ mod tests {
             prerelease_lookup("https://mirror.example/release.json", "prerelease"),
             None
         );
+    }
+
+    /// An install in a test's own folder: the program and, when given, its window.
+    fn install(dir: &Path, window: Option<&str>) -> layout::Plan {
+        std::fs::create_dir_all(dir).unwrap();
+        let exe = dir.join("mokuro-bunko");
+        std::fs::write(&exe, b"prog-1").unwrap();
+        let mut plan = layout::Plan::for_exe(&exe);
+        plan.window = dir.join("mokuro-bunko-window");
+        if let Some(w) = window {
+            std::fs::write(&plan.window, w).unwrap();
+        }
+        plan
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// A rollback puts the window back as it was before the update: the kept copy, or
+    /// none when the install had none (an update from 0.7, or from a server build).
+    #[test]
+    fn a_rollback_restores_the_window_as_it_was() {
+        let d = tempfile::tempdir().unwrap();
+        // It had one: the update replaced it, the rollback brings the old one back.
+        let dir = d.path().join("a");
+        let plan = install(&dir, Some("window-1"));
+        backup_install(&plan.exe).unwrap();
+        std::fs::write(&plan.window, b"window-2").unwrap();
+        restore_companions(&plan);
+        assert_eq!(std::fs::read(&plan.window).unwrap(), b"window-1");
+        // It had none: the update's goes. A backup left from an older update is never
+        // taken for the install's.
+        let dir = d.path().join("b");
+        let plan = install(&dir, None);
+        std::fs::write(dir.join(".mokuro-bunko-window.previous"), b"window-0").unwrap();
+        backup_install(&plan.exe).unwrap();
+        std::fs::write(&plan.window, b"window-2").unwrap();
+        restore_companions(&plan);
+        assert!(!plan.window.exists());
+        let prev = format!(".mokuro-bunko-previous{}", std::env::consts::EXE_SUFFIX);
+        assert_eq!(names(&dir), [prev.as_str(), "mokuro-bunko"]);
+        // The update proved itself: the kept copies go.
+        let dir = d.path().join("c");
+        let plan = install(&dir, Some("window-1"));
+        backup_install(&plan.exe).unwrap();
+        assert_eq!(
+            names(&dir),
+            [
+                prev.as_str(),
+                ".mokuro-bunko-window.previous",
+                "mokuro-bunko",
+                "mokuro-bunko-window"
+            ]
+        );
+        drop_backups(&plan);
+        assert_eq!(names(&dir), ["mokuro-bunko", "mokuro-bunko-window"]);
     }
 
     #[test]
