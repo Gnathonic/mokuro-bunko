@@ -255,6 +255,20 @@
   program beside it when there is one (its address on the program's standard input),
   and opens it in the browser when there is none or it cannot show the page. A server set up elsewhere (Docker, a NAS, `serve` from a
   terminal) or hosting readers keeps its web pages.
+- **Bunko's own window.** The desktop downloads have `mokuro-bunko-window` beside the
+  program (inside `Mokuro Bunko.app` on macOS): the tray shows the app's pages (the
+  setup wizard, the admin panel, a processor's pages) in one window titled Mokuro
+  Bunko instead of a browser tab. The window is reused (the next page from the tray
+  goes to it and brings it to the front), keeps its size and position
+  (`window.json` beside `tray.json`), and closes when the tray quits. Only the app's own
+  pages load in it: a link to any other site, a cloud sign-in page included, opens in
+  the system browser, and the setup wizard waits for that sign-in as before. It uses
+  the system's web view: WebView2 on Windows, WebKit on macOS, WebKitGTK 4.1 on Linux
+  (`libwebkit2gtk-4.1-0` on Debian and Ubuntu, `webkit2gtk4.1` on Fedora; the Linux
+  build needs glibc 2.35, Ubuntu 22.04 or Debian 12 and newer). Where it cannot open
+  (no WebView2 runtime, no WebKitGTK 4.1, no display) the page opens in the browser
+  as before. The server, lite and Docker builds do not have it. On macOS the window
+  has a Dock icon and a menu bar (Edit: copy and paste) while it is open.
 - **A restart keeps the control listener's port and token**: `serve` leaves
   `<storage>/.control-resume.json` (0600) as it restarts (an update, a setup or library
   change) and the next start takes it, so a page the app has open stays signed in.

@@ -18,6 +18,11 @@
 use std::fmt;
 
 pub const BIN: &str = "mokuro-bunko";
+/// Bunko's window: the package, its program, and the features of a release build of it
+/// (docs/rust-port/GUI.md §8).
+pub const WINDOW_PKG: &str = "bunko-window";
+pub const WINDOW_BIN: &str = "mokuro-bunko-window";
+pub const WINDOW_FEATURES: &[&str] = &["webview"];
 /// Windows: the app (GUI subsystem, no console window) and the console build.
 pub const WINDOWS_GUI_EXE: &str = bunko_update::layout::WINDOWS_GUI_EXE;
 pub const WINDOWS_CLI_EXE: &str = bunko_update::layout::WINDOWS_CLI_EXE;
@@ -146,6 +151,15 @@ impl Build {
 
     pub fn is_windows(&self) -> bool {
         self.target.contains("windows")
+    }
+
+    /// Bunko's window's file name for this target.
+    pub fn window_exe_name(&self) -> String {
+        if self.is_windows() {
+            format!("{WINDOW_BIN}.exe")
+        } else {
+            WINDOW_BIN.to_string()
+        }
     }
 
     pub fn exe_name(&self) -> String {

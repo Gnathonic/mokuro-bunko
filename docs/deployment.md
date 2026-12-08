@@ -281,6 +281,15 @@ on the network port again, remove `in_app: true` from the `admin` section and
 restart Bunko. A server set up outside the desktop app (Docker, a NAS, `mokuro-bunko
 serve` from a terminal) is as below.
 
+**The app's window.** The desktop downloads show these pages in a window of their own
+(`mokuro-bunko-window`, beside the program). It needs the system's web view: on
+Windows the Microsoft Edge WebView2 runtime (part of Windows 11 and of an up-to-date
+Windows 10), on macOS nothing extra, on Linux WebKitGTK 4.1 (`libwebkit2gtk-4.1-0` on
+Debian 12, Ubuntu 22.04 and newer; `webkit2gtk4.1` on Fedora) and glibc 2.35 or newer.
+Without it the pages open in your browser instead, signed in the same way, and
+nothing else changes. Links to other sites, the cloud sign-in pages included, always
+open in the browser.
+
 The first browser visit to a new server opens its setup page (`/setup`). Its
 first step asks what this Bunko is for (a build without OCR on this machine,
 such as the lite image, skips the question and hosts a library):

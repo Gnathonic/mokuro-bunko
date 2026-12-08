@@ -78,6 +78,9 @@ struct LicensesArgs {
     /// Without the restricted-licence models (as `dist --permissive-models`).
     #[arg(long)]
     permissive_models: bool,
+    /// With Bunko's window, `mokuro-bunko-window` (as `dist --window`).
+    #[arg(long)]
+    window: bool,
 }
 
 fn main() -> Result<()> {
@@ -106,7 +109,7 @@ fn licenses_cmd(a: &LicensesArgs) -> Result<()> {
     build.no_tray = a.no_tray;
     build.permissive_models = a.permissive_models;
     let version = util::workspace_version(&root)?;
-    let report = licenses::collect(&root, &build, &version, &[])?;
+    let report = licenses::collect(&root, &build, &version, &[], a.window)?;
     let mut counts = std::collections::BTreeMap::<&str, usize>::new();
     for c in &report.components {
         *counts.entry(c.license.as_str()).or_default() += 1;

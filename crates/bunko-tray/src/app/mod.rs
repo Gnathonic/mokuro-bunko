@@ -133,6 +133,8 @@ pub struct App {
     storage_notices: crate::model::StorageNotices,
     /// Following an update of this program's own executable (`selfupdate`).
     follow: Follow,
+    /// Bunko's own window, while one is open (`crate::window`).
+    window: Arc<crate::window::Window>,
 }
 
 /// A `--version` answer: the replaced file that was asked, and the version it told.
@@ -287,6 +289,7 @@ impl App {
             notified: Notified::default(),
             storage_notices: crate::model::StorageNotices::default(),
             follow,
+            window: Arc::default(),
         };
         (app, lock)
     }
@@ -808,7 +811,7 @@ impl App {
                     live.control.role,
                     live.control.pid
                 );
-                open_signed_in(&self.exe, live.control, next.to_string(), &self.monitor);
+                self.open_signed_in(live.control, next.to_string());
             }
             None => self.spawn_gui(next),
         }
@@ -828,7 +831,7 @@ impl App {
             .into_iter()
             .find(|l| l.control.role == "server" && l.status.is_some());
         let Some(live) = live else { return };
-        open_signed_in(&self.exe, live.control, link.to_string(), &self.monitor);
+        self.open_signed_in(live.control, link.to_string());
     }
 
     /// The processor's own status page (on its control host, signed in).
@@ -839,12 +842,11 @@ impl App {
             .into_iter()
             .find(|l| l.control.role == "processor" && l.status.is_some());
         let Some(live) = live else { return };
-        open_signed_in(
-            &self.exe,
-            live.control,
-            "/app/dashboard".to_string(),
-            &self.monitor,
-        );
+        self.open_signed_in(live.control, "/app/dashboard".to_string());
+    }
+
+    fn open_signed_in(&self, control: crate::status::ControlFile, next: String) {
+        open_signed_in(&self.exe, &self.window, control, next, &self.monitor);
     }
 
     fn pause_all(&self, req: Option<PauseRequest>) {
@@ -899,6 +901,7 @@ impl App {
 
     fn quit(&mut self, ui: &mut dyn Ui) {
         ui.hide();
+        self.window.close();
         if let Some(sup) = &self.supervisor {
             let monitor = self.monitor.clone();
             sup.stop_all(
@@ -969,16 +972,19 @@ impl App {
 
 /// A page of an instance's control host (`next`, `/app/...`), signed in with a fresh
 /// single-use code (asked for off the UI thread): in Bunko's own window when its helper
-/// is beside the program (`crate::window`), else in the browser. A helper that cannot
-/// show it (it exits at once) leaves the page to the browser, with a new code.
+/// is beside the program (`crate::window`; the window open already takes it), else in
+/// the browser. A helper that cannot show it (it exits at once) leaves the page to the
+/// browser, with a new code.
 fn open_signed_in(
     exe: &Path,
+    window: &Arc<crate::window::Window>,
     control: crate::status::ControlFile,
     next: String,
     monitor: &Arc<Monitor>,
 ) {
     let helper = crate::window::helper_beside(exe);
     let monitor = monitor.clone();
+    let window = window.clone();
     std::thread::spawn(move || {
         let url = match Client::new(&control).sign_in_url(&next) {
             Ok(url) => url,
@@ -989,27 +995,32 @@ fn open_signed_in(
             }
         };
         if let Some(helper) = helper {
-            #[allow(unused_mut)]
-            let mut cmd = std::process::Command::new(&helper);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-            }
+            let cmd = || {
+                #[allow(unused_mut)]
+                let mut cmd = std::process::Command::new(&helper);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                }
+                cmd
+            };
             let (m, c, n) = (monitor.clone(), control.clone(), next.clone());
-            let started =
-                launch::spawn_watched_input(cmd, Some(url.clone()), launch::EARLY, move |e| {
-                    tracing::warn!(
-                        "Bunko's window could not show the page ({}): opening it in the browser",
-                        e.reason()
-                    );
-                    match Client::new(&c).sign_in_url(&n) {
-                        Ok(url) => open_url(&url, &m),
-                        Err(e) => m.set_notice(format!("could not open the page: {e}")),
-                    }
-                });
-            match started {
-                Ok(_) => return,
+            let shown = window.show(&url, cmd, move |e| {
+                tracing::warn!(
+                    "Bunko's window could not show the page ({}): opening it in the browser",
+                    e.reason()
+                );
+                match Client::new(&c).sign_in_url(&n) {
+                    Ok(url) => open_url(&url, &m),
+                    Err(e) => m.set_notice(format!("could not open the page: {e}")),
+                }
+            });
+            match shown {
+                Ok(how) => {
+                    tracing::info!("{next} in Bunko's window: {how:?}");
+                    return;
+                }
                 Err(e) => tracing::warn!(
                     "Bunko's window did not start ({e}): opening the page in the browser"
                 ),
