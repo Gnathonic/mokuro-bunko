@@ -1,0 +1,56 @@
+[package]
+name = "bunko-window"
+description = "mokuro-bunko-window: Bunko's own window, the desktop app's pages in an embedded web view (docs/rust-port/GUI.md §8)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# A separate program, never linked into `mokuro-bunko`: on Linux the web view is
+# WebKitGTK, and a GTK library in the main binary would stop it from starting where
+# there is no GTK (servers, Docker). The tray starts this helper when it sits beside
+# the program (bunko_tray::window) and falls back to the browser when it cannot.
+#
+# Without the `webview` feature (the default, what `cargo build/test --workspace` and
+# every CI job build) the program has no web view: it checks its input and exits with
+# "no web view" (3), so the tray uses the browser. Release builds turn it on:
+#   cargo build --release -p bunko-window --features webview
+# (Linux: needs the WebKitGTK 4.1 and GTK 3 development files, e.g.
+# libwebkit2gtk-4.1-dev on Debian and Ubuntu.)
+
+[features]
+default = []
+webview = ["dep:wry", "dep:tao", "dep:png", "dep:open", "dep:gtk", "dep:muda"]
+
+[[bin]]
+name = "mokuro-bunko-window"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+# Parsing the page addresses the window may show (already in the build through ureq).
+url = "2"
+# The web view (wry 0.57 is the release that goes with the tray's tao 0.37 and gtk 0.18;
+# wry 0.58 needs tao 0.38 and gtk 0.19). MIT OR Apache-2.0.
+wry = { version = "0.57", default-features = false, features = ["os-webview"], optional = true }
+tao = { version = "0.37", default-features = false, features = ["rwh_06"], optional = true }
+# The window icon, decoded from the app's PNG.
+png = { version = "0.18", optional = true }
+# Links to other sites go to the system browser, as the tray's do.
+open = { version = "5", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# gtk::init before tao's, so that a missing display is an exit code, not a panic.
+gtk = { version = "0.18", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The app menu: on macOS the copy and paste keys of a web view go through the Edit menu.
+muda = { version = "0.19", default-features = false, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+# The state file sits beside the tray's own (paths::tests checks the two agree).
+bunko-tray = { path = "../bunko-tray" }
