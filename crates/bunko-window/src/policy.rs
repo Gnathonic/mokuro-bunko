@@ -8,6 +8,7 @@
 //! Everything else (`file:`, `data:`, `javascript:`, ...) is refused.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use url::{Host, Url};
 
 /// The longest address accepted on standard input (a sign-in address is ~120 bytes).
@@ -199,12 +200,141 @@ pub fn for_log(url: &str) -> String {
     }
 }
 
-/// A message from the pages' script (the window's `window.open` stand-in, shim.js):
-/// `{"open": "<absolute address>"}`. Anything else is ignored.
-pub fn ipc_open(body: &str) -> Option<String> {
+/// A message from the pages' script (shim.js).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ipc {
+    /// `{"open": "<absolute address>"}`: the window's `window.open` stand-in.
+    Open(String),
+    /// `{"pick_folder": {"start": "<the field's text>"}}`: the system's folder dialog,
+    /// opened at [`dialog_start`] of that text. The answer is only a path the page
+    /// puts in its field ([`folder_answer`]); the server checks it as any typed path.
+    PickFolder(String),
+}
+
+/// The message in `body`, when it is one. Anything else is ignored.
+pub fn ipc(body: &str) -> Option<Ipc> {
+    if body.len() > 2 * MAX_LEN {
+        return None;
+    }
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    let s = v.get("open")?.as_str()?;
-    (s.len() <= MAX_LEN).then(|| s.to_string())
+    let obj = v.as_object()?;
+    if obj.len() != 1 {
+        return None;
+    }
+    if let Some(open) = obj.get("open") {
+        let s = open.as_str()?;
+        return (s.len() <= MAX_LEN).then(|| Ipc::Open(s.to_string()));
+    }
+    let pick = obj.get("pick_folder")?.as_object()?;
+    let start = match pick.get("start") {
+        None | Some(serde_json::Value::Null) => "",
+        Some(v) => v.as_str()?,
+    };
+    (start.len() <= MAX_LEN).then(|| Ipc::PickFolder(start.to_string()))
+}
+
+/// `{"open": ...}` of [`ipc`].
+pub fn ipc_open(body: &str) -> Option<String> {
+    match ipc(body)? {
+        Ipc::Open(url) => Some(url),
+        Ipc::PickFolder(_) => None,
+    }
+}
+
+/// The message a page sent, when the window takes it from that page: `page` is the
+/// address the web view names for it. A new tab from a page the window shows
+/// ([`decide`]); the folder dialog only from a page of the home origin itself (never
+/// `about:blank` or another site's page).
+pub fn ipc_request(home: &Origin, page: &str, body: &str) -> Option<Ipc> {
+    if decide(home, page) != Nav::Show {
+        return None;
+    }
+    let msg = ipc(body)?;
+    if let Ipc::PickFolder(_) = msg {
+        let url = Url::parse(page.trim()).ok()?;
+        if !home.is(&url) {
+            return None;
+        }
+    }
+    Some(msg)
+}
+
+/// Where the folder dialog opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DialogStart {
+    /// The folder it shows.
+    pub folder: PathBuf,
+    /// `folder` is the one the field names: the dialog selects it (in its parent)
+    /// where it can.
+    pub select: bool,
+}
+
+/// Where the folder dialog opens for the field's text `typed`: the folder it names,
+/// else the nearest folder above it that exists, else `home`. The text is only a
+/// starting point: never a network share or device path (Windows would connect to
+/// that computer to show it), never a relative path, and nothing at all of a text
+/// too long or with a NUL. `is_dir` is the disk's answer (a parameter for the tests).
+pub fn dialog_start(typed: &str, home: &Path, is_dir: &dyn Fn(&Path) -> bool) -> DialogStart {
+    let at_home = DialogStart {
+        folder: home.to_path_buf(),
+        select: false,
+    };
+    let t = typed.trim();
+    let t = t
+        .strip_prefix('"')
+        .and_then(|r| r.strip_suffix('"'))
+        .unwrap_or(t)
+        .trim();
+    if t.is_empty() || t.len() > MAX_LEN || t.contains('\0') {
+        return at_home;
+    }
+    let mut c = t.chars();
+    let sep = |c: Option<char>| matches!(c, Some('\\' | '/'));
+    if (sep(c.next()) && sep(c.next())) || t.starts_with(r"\??\") {
+        return at_home;
+    }
+    let path = if t == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = t.strip_prefix("~/").or_else(|| t.strip_prefix("~\\")) {
+        home.join(rest)
+    } else {
+        PathBuf::from(t)
+    };
+    if !path.is_absolute() {
+        return at_home;
+    }
+    for (i, dir) in path.ancestors().enumerate() {
+        if is_dir(dir) {
+            return DialogStart {
+                folder: dir.to_path_buf(),
+                select: i == 0 && dir != home && dir.parent().is_some(),
+            };
+        }
+    }
+    at_home
+}
+
+/// The script that gives the page the dialog's answer: the event `bunko-folder` with
+/// `{path}` (`null`: cancelled), or `{error}` when the folder's name is not text the
+/// page can hold.
+pub fn folder_answer(picked: Option<&Path>) -> String {
+    let detail = match picked {
+        None => serde_json::json!({"path": null}),
+        Some(p) => match p.to_str() {
+            Some(s) => serde_json::json!({"path": s}),
+            None => serde_json::json!({
+                "path": null,
+                "error": "The name of that folder cannot be used here: type its path instead.",
+            }),
+        },
+    };
+    // JSON is a JavaScript expression; the two line separators JSON leaves as they are
+    // are escaped too.
+    let detail = detail
+        .to_string()
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    format!("window.dispatchEvent(new CustomEvent('bunko-folder', {{detail: {detail}}}));")
 }
 
 #[cfg(test)]
@@ -410,6 +540,154 @@ mod tests {
         );
         assert_eq!(for_log("mailto:someone@example.com"), "mailto:");
         assert_eq!(for_log("::"), "(not an address)");
+    }
+
+    /// The folder dialog: asked for by a page of the home origin only; a malformed
+    /// message is ignored.
+    #[test]
+    fn only_the_home_origins_pages_open_the_folder_dialog() {
+        let home = Origin::of(&ok("http://127.0.0.1:4000/app/"));
+        let page = "http://127.0.0.1:4000/app/library/setup";
+        let ask = r#"{"pick_folder":{"start":"/srv/manga"}}"#;
+        assert_eq!(
+            ipc_request(&home, page, ask),
+            Some(Ipc::PickFolder("/srv/manga".into()))
+        );
+        assert_eq!(
+            ipc_request(&home, page, r#"{"pick_folder":{}}"#),
+            Some(Ipc::PickFolder(String::new()))
+        );
+        assert_eq!(
+            ipc_request(&home, page, r#"{"pick_folder":{"start":null}}"#),
+            Some(Ipc::PickFolder(String::new()))
+        );
+        for other in [
+            "about:blank",
+            "http://127.0.0.1:8090/setup",
+            "http://127.0.0.1:4100/app/library/setup",
+            "http://localhost:4000/app/library/setup",
+            "https://login.example.com/",
+            "file:///app/library/setup",
+            "not a page",
+        ] {
+            assert_eq!(ipc_request(&home, other, ask), None, "{other}");
+        }
+        // A new tab keeps its rule (about:blank may ask, another site may not).
+        let open = r#"{"open":"https://login.example.com/a"}"#;
+        assert!(ipc_request(&home, "about:blank", open).is_some());
+        assert!(ipc_request(&home, page, open).is_some());
+        assert_eq!(ipc_request(&home, "http://127.0.0.1:8090/", open), None);
+        for bad in [
+            "",
+            "pick_folder",
+            "[]",
+            "null",
+            r#"{"pick_folder":"/srv"}"#,
+            r#"{"pick_folder":{"start":7}}"#,
+            r#"{"pick_folder":{"start":["/srv"]}}"#,
+            r#"{"pick_folder":{"start":"/a"},"open":"https://example.com/"}"#,
+            r#"{"pick_folders":{"start":"/srv"}}"#,
+            r#"{"Pick_Folder":{"start":"/srv"}}"#,
+        ] {
+            assert_eq!(ipc_request(&home, page, bad), None, "{bad}");
+        }
+        let long = format!(r#"{{"pick_folder":{{"start":"/{}"}}}}"#, "x".repeat(5000));
+        assert_eq!(ipc_request(&home, page, &long), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_dialog_starts_at_the_named_folder_or_above_it() {
+        let home = Path::new("/home/me");
+        let dirs = [
+            "/",
+            "/home",
+            "/home/me",
+            "/srv",
+            "/srv/manga",
+            "/srv/My Manga",
+        ];
+        let is_dir = |p: &Path| dirs.iter().any(|d| Path::new(d) == p);
+        let at = |t: &str| dialog_start(t, home, &is_dir);
+        let start = |f: &str, select: bool| DialogStart {
+            folder: PathBuf::from(f),
+            select,
+        };
+        assert_eq!(at("/srv/manga"), start("/srv/manga", true));
+        assert_eq!(at("  \"/srv/My Manga\"  "), start("/srv/My Manga", true));
+        assert_eq!(at("/srv/manga/"), start("/srv/manga", true));
+        // A folder not made yet: the nearest one above it.
+        assert_eq!(at("/srv/manga/new/deeper"), start("/srv/manga", false));
+        assert_eq!(at("/gone/away"), start("/", false));
+        // The home folder, and nothing to go on.
+        for t in ["", "  ", "~", "manga", "Manga/Series", "C:", "\u{0}/srv"] {
+            assert_eq!(at(t), start("/home/me", false), "{t:?}");
+        }
+        assert_eq!(at("~/gone"), start("/home/me", false));
+        // Never a network share or a device path, whatever the disk says.
+        let any = |_: &Path| true;
+        for t in [
+            "//files.example.com/manga",
+            r"\\files.example.com\manga",
+            r"\\?\UNC\files.example.com\manga",
+            r"\\.\pipe\x",
+            r"\??\C:\Manga",
+        ] {
+            assert_eq!(dialog_start(t, home, &any), start("/home/me", false), "{t}");
+        }
+        assert_eq!(
+            dialog_start(&format!("/{}", "x".repeat(5000)), home, &any),
+            start("/home/me", false)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_dialog_starts_at_a_drive_folder_or_above_it() {
+        let home = Path::new(r"C:\Users\me");
+        let dirs = [r"C:\", r"C:\Users", r"C:\Users\me", r"D:\", r"D:\Manga"];
+        let is_dir = |p: &Path| dirs.iter().any(|d| Path::new(d) == p);
+        let at = |t: &str| dialog_start(t, home, &is_dir);
+        assert_eq!(at(r"D:\Manga").folder, PathBuf::from(r"D:\Manga"));
+        assert!(at(r"D:\Manga").select);
+        assert_eq!(at("D:/Manga/New").folder, PathBuf::from(r"D:\Manga"));
+        assert_eq!(at("D:Manga").folder, PathBuf::from(r"C:\Users\me"));
+        let any = |_: &Path| true;
+        for t in [
+            r"\\files.example.com\manga",
+            r"\\?\D:\Manga",
+            "//files.example.com/m",
+        ] {
+            assert_eq!(
+                dialog_start(t, home, &any).folder,
+                PathBuf::from(r"C:\Users\me"),
+                "{t}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_answer_is_one_event_with_the_path() {
+        assert_eq!(
+            folder_answer(Some(Path::new("/srv/My \"Manga\"</script>"))),
+            r#"window.dispatchEvent(new CustomEvent('bunko-folder', {detail: {"path":"/srv/My \"Manga\"</script>"}}));"#
+        );
+        assert_eq!(
+            folder_answer(None),
+            r#"window.dispatchEvent(new CustomEvent('bunko-folder', {detail: {"path":null}}));"#
+        );
+        let odd = folder_answer(Some(Path::new("/srv/a\u{2028}b")));
+        assert!(odd.contains(r"a\u2028b"), "{odd}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = std::ffi::OsStr::from_bytes(b"/srv/\xff");
+            let a = folder_answer(Some(Path::new(raw)));
+            assert!(
+                a.contains(r#""path":null"#) && a.contains("type its path"),
+                "{a}"
+            );
+        }
     }
 
     #[test]

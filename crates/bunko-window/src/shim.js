@@ -54,6 +54,27 @@
   document.addEventListener('click', link);
   document.addEventListener('auxclick', link);
 
+  // The system's folder dialog, for the library folder field: the window opens it at
+  // the folder the field names and answers with the chosen folder's path (`null`:
+  // cancelled). The page then checks that path with the server, as a typed one.
+  var picking = null;
+  window.addEventListener('bunko-folder', function (e) {
+    var done = picking;
+    picking = null;
+    if (done) done(e.detail || { path: null });
+  });
+  Object.defineProperty(window, 'bunkoApp', {
+    value: Object.freeze({
+      pickFolder: function (start) {
+        if (picking) return Promise.reject(new Error('The folder dialog is open already.'));
+        return new Promise(function (resolve) {
+          picking = resolve;
+          window.ipc.postMessage(JSON.stringify({ pick_folder: { start: String(start || '') } }));
+        });
+      },
+    }),
+  });
+
   // The context menu only where it helps: in a text field (cut, copy, paste) and on
   // selected text (copy). Not "reload", "back" or "open link in new window".
   document.addEventListener('contextmenu', function (e) {

@@ -22,7 +22,7 @@ publish = false
 
 [features]
 default = []
-webview = ["dep:wry", "dep:tao", "dep:png", "dep:open", "dep:gtk", "dep:muda"]
+webview = ["dep:wry", "dep:tao", "dep:png", "dep:open", "dep:gtk", "dep:muda", "dep:rfd"]
 
 [[bin]]
 name = "mokuro-bunko-window"
@@ -49,6 +49,14 @@ gtk = { version = "0.18", optional = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 # The app menu: on macOS the copy and paste keys of a web view go through the Edit menu.
 muda = { version = "0.19", default-features = false, optional = true }
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+# The system's folder dialog for the library folder field (Windows' IFileOpenDialog,
+# macOS' NSOpenPanel). MIT. rfd 0.17 is the release on objc2 0.6 and windows-sys 0.61,
+# as the rest of the tree. Not on Linux: there the window opens GTK's own dialog
+# (`gtk::FileChooserNative`, the portal where one is set up), because rfd's GTK 3 backend
+# runs GTK on a thread of its own, which cannot share GTK with the window's main loop.
+rfd = { version = "0.17", default-features = false, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
