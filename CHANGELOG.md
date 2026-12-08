@@ -872,6 +872,31 @@
 - **Dependency updates**: zip 9, rcgen 0.14, windows 0.62, windows-sys 0.61.
 
 ### Fixed
+- **The setup wizard's Connect button works after Back.** Going Back from a Connect
+  step while a sign-in or a folder Check was still running left Connect (and "Use
+  this folder") greyed out for every library chosen afterwards, Google Drive, OneDrive
+  and MEGA included, until the page was reloaded. The server's browser sign-in also
+  kept waiting for five minutes, and finishing it in its tab still connected that
+  library. Back now stops the sign-in and closes the tab it opened, and the step's
+  button is enabled whenever the step is shown.
+- **Choosing a folder in the setup wizard's Browse… list checks it.** The list's "Use
+  this folder" only copied the path into the field, and a second "Use this folder"
+  under the field had to be pressed; it now goes on to the Check. The Check names a
+  folder library once (it showed the path twice).
+- **"This computer" in the setup wizard replaces a library connected earlier in the
+  same visit.** After a folder or cloud library had been connected, Back and "This
+  computer" kept the connected library: the page went by what the server had said
+  when it opened.
+- **The setup wizard's folder step fits where the browser is.** A browser on the
+  server's own computer reads "The folder's full path on this computer. Browse… lets
+  you pick it."; any other browser reads that the path is the one on the computer
+  Bunko runs on, with the Docker mount example. Before, everyone read "The full path
+  as this server sees it" and the Docker example.
+- **The setup wizard's MEGA step says what it asks for:** "The email and password of
+  your MEGA account." (it read "Your MEGA account, once."). A browser sign-in whose
+  tab a pop-up blocker stopped now says to open the sign-in page, not "in the tab
+  that opened"; and the tab is no longer closed when the server's first answer is
+  that the sign-in is still starting.
 - **First-run setup skips the setup code only for a request addressed to this
   machine.** Until an admin exists, `/setup` needed no code for any connection from
   this machine's loopback address, whatever host the request named. It now also wants
