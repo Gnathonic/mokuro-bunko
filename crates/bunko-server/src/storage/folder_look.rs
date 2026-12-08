@@ -96,10 +96,63 @@ pub struct Asking<'a> {
     pub ocr_only: bool,
 }
 
+/// At most one look runs per client: a later look by the same client replaces the one
+/// still waiting ([`OneLook::turn`]), so a person typing a long path never piles up
+/// walks of the folders on the way.
+#[derive(Debug, Default)]
+pub struct OneLook {
+    slots: parking_lot::Mutex<HashMap<String, std::sync::Arc<Slot>>>,
+}
+
+#[derive(Debug, Default)]
+struct Slot {
+    latest: std::sync::atomic::AtomicU64,
+    running: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+impl OneLook {
+    /// Wait for this client's turn. `None`: a later look of the same client came
+    /// meanwhile and takes the turn instead (this one is not run). Hold the guard while
+    /// looking.
+    pub async fn turn(&self, client: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        use std::sync::atomic::Ordering;
+        let (slot, mine) = {
+            let mut slots = self.slots.lock();
+            if slots.len() > 256 {
+                // Forget idle clients.
+                slots.retain(|_, s| s.running.try_lock().is_err());
+            }
+            let slot = slots.entry(client.to_string()).or_default().clone();
+            let mine = slot.latest.fetch_add(1, Ordering::SeqCst) + 1;
+            (slot, mine)
+        };
+        let guard = slot.running.clone().lock_owned().await;
+        (slot.latest.load(Ordering::SeqCst) == mine).then_some(guard)
+    }
+}
+
 /// The text a person typed or pasted, as a path: spaces around it, one pair of quotes
 /// around it (Windows' "Copy as path"), and a `file://` address (a file manager's copy)
 /// taken off. Nothing else changes.
 pub fn typed_path(text: &str) -> String {
+    typed_path_on(text, cfg!(windows))
+}
+
+/// `X:` at the start of `s`, then a slash, a backslash or nothing: a Windows drive path.
+fn drive_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b.len() == 2 || b[2] == b'/' || b[2] == b'\\')
+}
+
+/// [`typed_path`] as read on Windows (`windows`) or elsewhere: what a `file://` address
+/// names on that system. Windows writes a local file as `file:///C:/Users/x/My%20Manga`
+/// (`C:\Users\x\My Manga`); a drive letter right after `file://` (`file://C:\…`, a
+/// hand-made spelling) is a local path too, not a host; any other host
+/// (`file://server/share/…`) is a network share, which the Check refuses.
+fn typed_path_on(text: &str, windows: bool) -> String {
     let t = text.trim();
     let t = ['"', '\'']
         .iter()
@@ -116,23 +169,34 @@ pub fn typed_path(text: &str) -> String {
     else {
         return t.to_string();
     };
-    // `file:///path`, `file://localhost/path`, `file://server/share/path`.
-    let (host, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, ""),
+    let decode = |s: &str| {
+        percent_encoding::percent_decode_str(s)
+            .decode_utf8_lossy()
+            .into_owned()
     };
-    let path = percent_encoding::percent_decode_str(path)
-        .decode_utf8_lossy()
-        .into_owned();
-    let path = if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
-        path
+    let path = if drive_path(rest) {
+        decode(rest)
     } else {
-        format!("//{host}{path}")
+        // `file:///path`, `file://localhost/path`, `file://server/share/path`.
+        let (host, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, ""),
+        };
+        let path = decode(path);
+        let path = if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+            path
+        } else {
+            format!("//{host}{path}")
+        };
+        // `file:///D:/Manga`: a drive path after the third slash.
+        match path.strip_prefix('/') {
+            Some(p) if drive_path(p) => p.to_string(),
+            _ => path,
+        }
     };
-    // `file:///D:/Manga`: Windows' drive path.
-    let b = path.as_bytes();
-    if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
-        return path[1..].to_string();
+    if windows && drive_path(&path) {
+        // Windows' own separator, as Explorer shows the folder.
+        return path.replace('/', "\\");
     }
     path
 }
@@ -179,7 +243,14 @@ fn look_at(typed: &str, asking: &Asking<'_>, write: bool) -> Look {
             ..Look::default()
         };
     }
-    let scan = scan(&path, Instant::now() + MAX_TIME);
+    // A caller elsewhere: links out of the folders it may name are not followed.
+    let follow = (asking.asker == Asker::Elsewhere).then_some(asking.roots);
+    let scan = scan(&path, Instant::now() + MAX_TIME, follow);
+    // The write probe only where the answer depends on it: a library Bunko would save
+    // beside, or an empty folder it would start one in. A folder of other files, or one
+    // whose library is further down, is not used as it is.
+    let needs_write = scan.volumes > 0 || (scan.inside.is_none() && scan.entries == 0);
+    let write = write && needs_write;
     let writable = !write || write_test(&path);
     let mut out = Look {
         path: shown,
@@ -297,46 +368,80 @@ fn is_volume(name: &str) -> bool {
         .any(|ext| n.ends_with(ext))
 }
 
-/// The names in `dir` (dot entries left out), each with whether it is a folder (a link
-/// to a folder counts). `None`: unreadable.
-// unmounted: the folder being chosen is a plain path on this computer.
-fn entries(dir: &Path) -> Option<Vec<(String, bool)>> {
-    let rd = bunko_store::fs::read_dir(dir).ok()?;
-    let mut out = Vec::new();
-    for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
-            continue;
+/// The bounded walk: every entry read counts against [`MAX_ENTRIES`] and the deadline
+/// as it is read, so one huge folder stops the walk in the middle of its listing.
+struct Walk<'a> {
+    seen: usize,
+    until: Instant,
+    partial: bool,
+    /// For a caller on another computer, the folders it may name: a link
+    /// whose target lies outside them is not followed (its target is not looked at).
+    /// `None`: a caller on this computer, every link followed.
+    roots: Option<&'a [PathBuf]>,
+}
+
+impl Walk<'_> {
+    /// The names in `dir` (dot entries left out), each with whether it is a folder (a
+    /// link to a folder counts, where it may be followed). `None`: unreadable. Stops
+    /// reading at the walk's limits ([`Walk::partial`]).
+    // unmounted: the folder being chosen is a plain path on this computer.
+    fn entries(&mut self, dir: &Path) -> Option<Vec<(String, bool)>> {
+        if self.partial {
+            return Some(Vec::new());
         }
-        let is_dir = match e.file_type() {
-            Ok(t) if t.is_dir() => true,
-            Ok(t) if t.is_symlink() => bunko_store::fs::is_dir(e.path()),
-            _ => false,
-        };
-        out.push((name, is_dir));
+        let rd = bunko_store::fs::read_dir(dir).ok()?;
+        let mut out = Vec::new();
+        for e in rd.flatten() {
+            self.seen += 1;
+            if self.seen > MAX_ENTRIES || Instant::now() > self.until {
+                self.partial = true;
+                break;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let is_dir = match e.file_type() {
+                Ok(t) if t.is_dir() => true,
+                Ok(t) if t.is_symlink() => {
+                    if !self.may_follow(&e.path()) {
+                        // Not followed: neither a folder nor a volume of this library.
+                        continue;
+                    }
+                    bunko_store::fs::is_dir(e.path())
+                }
+                _ => false,
+            };
+            out.push((name, is_dir));
+        }
+        Some(out)
     }
-    Some(out)
+
+    /// A link may be followed: always for a caller on this computer; for one elsewhere
+    /// only when its target resolves inside a root it may name.
+    // unmounted: the folder being chosen is a plain path on this computer.
+    fn may_follow(&self, link: &Path) -> bool {
+        match self.roots {
+            None => true,
+            Some(roots) => super::folder::under_roots(link, roots),
+        }
+    }
 }
 
 /// Walk `root` three levels down at most (`root/a/b/<file>`), within [`MAX_ENTRIES`]
-/// and `until`.
-fn scan(root: &Path, until: Instant) -> Scan {
+/// and `until`. `roots`: see [`Walk::roots`].
+fn scan(root: &Path, until: Instant, roots: Option<&[PathBuf]>) -> Scan {
     let mut s = Scan::default();
-    let mut seen = 0usize;
-    let mut over = |n: usize, s: &mut Scan| {
-        seen += n;
-        if seen > MAX_ENTRIES || Instant::now() > until {
-            s.partial = true;
-        }
-        s.partial
+    let mut walk = Walk {
+        seen: 0,
+        until,
+        partial: false,
+        roots,
     };
-    let Some(top) = entries(root) else {
+    let Some(top) = walk.entries(root) else {
         return s;
     };
     s.entries = top.len();
-    if over(top.len(), &mut s) {
-        return s;
-    }
     if top.iter().any(|(n, d)| !d && is_volume(n)) {
         s.volumes += top.iter().filter(|(n, d)| !d && is_volume(n)).count() as u64;
         s.series += 1;
@@ -345,11 +450,13 @@ fn scan(root: &Path, until: Instant) -> Scan {
     // library inside).
     let mut nested: HashMap<String, (u64, u64)> = HashMap::new();
     for (name, _) in top.iter().filter(|(_, d)| *d) {
-        let dir = root.join(name);
-        let Some(inner) = entries(&dir) else { continue };
-        if over(inner.len(), &mut s) {
+        if walk.partial {
             break;
         }
+        let dir = root.join(name);
+        let Some(inner) = walk.entries(&dir) else {
+            continue;
+        };
         let vols = inner.iter().filter(|(n, d)| !d && is_volume(n)).count() as u64;
         if vols > 0 {
             s.volumes += vols;
@@ -360,12 +467,12 @@ fn scan(root: &Path, until: Instant) -> Scan {
             continue;
         }
         for (sub, _) in inner.iter().filter(|(_, d)| *d) {
-            let Some(leaf) = entries(&dir.join(sub)) else {
-                continue;
-            };
-            if over(leaf.len(), &mut s) {
+            if walk.partial {
                 break;
             }
+            let Some(leaf) = walk.entries(&dir.join(sub)) else {
+                continue;
+            };
             let v = leaf.iter().filter(|(n, d)| !d && is_volume(n)).count() as u64;
             if v > 0 {
                 let e = nested.entry(name.clone()).or_default();
@@ -373,10 +480,8 @@ fn scan(root: &Path, until: Instant) -> Scan {
                 e.1 += 1;
             }
         }
-        if s.partial {
-            break;
-        }
     }
+    s.partial = walk.partial;
     if s.volumes == 0
         && let Some((name, (v, series))) = nested
             .into_iter()
@@ -444,10 +549,11 @@ pub fn suggestion(home: &Path, asking: &Asking<'_>) -> Option<Look> {
     }
     let mut tried: HashSet<PathBuf> = HashSet::new();
     for rel in SUGGESTED {
-        let p = home.join(rel);
-        if !bunko_store::fs::is_dir(&p) {
+        // The folder as it is named on disk (a disk that ignores case opens any
+        // spelling; the answer names the one that is there).
+        let Some(p) = on_disk(home, rel) else {
             continue;
-        }
+        };
         // One folder under two spellings (a disk that ignores case) is looked at once.
         let key = bunko_store::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
         if !tried.insert(key) {
@@ -460,6 +566,29 @@ pub fn suggestion(home: &Path, asking: &Asking<'_>) -> Option<Look> {
         }
     }
     None
+}
+
+/// `home/rel` (`/`-separated), each part as it is named in its parent's listing: the
+/// exact name when there is one, else the first that matches it ignoring case. `None`:
+/// a part is not a folder there.
+// unmounted: the home folder of this computer.
+fn on_disk(home: &Path, rel: &str) -> Option<PathBuf> {
+    let mut at = home.to_path_buf();
+    for part in rel.split('/') {
+        let names: Vec<String> = bunko_store::fs::read_dir(&at)
+            .ok()?
+            .flatten()
+            .filter(|e| bunko_store::fs::is_dir(e.path()))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        let name = names.iter().find(|n| *n == part).or_else(|| {
+            names
+                .iter()
+                .find(|n| n.to_lowercase() == part.to_lowercase())
+        })?;
+        at.push(name);
+    }
+    Some(at)
 }
 
 #[cfg(test)]
@@ -538,7 +667,18 @@ mod tests {
         assert_eq!(l.path, lib.display().to_string());
         assert!(l.inside.is_none() && l.lease.is_none() && !l.partial);
         // No probe folder is left behind.
-        let left: Vec<String> = entries(&lib).unwrap().into_iter().map(|e| e.0).collect();
+        let mut walk = Walk {
+            seen: 0,
+            until: Instant::now() + MAX_TIME,
+            partial: false,
+            roots: None,
+        };
+        let left: Vec<String> = walk
+            .entries(&lib)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.0)
+            .collect();
         assert_eq!(left.len(), 7, "{left:?}");
         assert!(
             bunko_store::fs::read_dir(&lib)
@@ -556,15 +696,28 @@ mod tests {
         let lib = t.root.join("My Manga");
         reader_library(&lib);
         let plain = lib.display().to_string();
-        for typed in [
+        // The folder's address as this system's file manager or browser writes it:
+        // `file:///C:/Users/x/My%20Manga` on Windows, `file:///home/x/My%20Manga` here.
+        let url_path = plain.replace('\\', "/").replace(' ', "%20");
+        let url_path = if url_path.starts_with('/') {
+            url_path
+        } else {
+            format!("/{url_path}")
+        };
+        let mut spellings = vec![
             plain.clone(),
             format!("{plain}/"),
             format!("  {plain}  \n"),
             format!("\"{plain}\""),
             format!("'{plain}/'"),
-            format!("file://{}", plain.replace(' ', "%20")),
-            format!("file://localhost{}", plain.replace(' ', "%20")),
-        ] {
+            format!("file://{url_path}"),
+            format!("file://localhost{url_path}"),
+        ];
+        if cfg!(windows) {
+            // The hand-made `file://C:\…`.
+            spellings.push(format!("file://{}", plain.replace(' ', "%20")));
+        }
+        for typed in spellings {
             let l = t.look(&typed);
             assert_eq!(l.verdict, "library", "{typed:?}: {l:?}");
             assert_eq!(l.path, plain, "{typed:?}");
@@ -598,6 +751,37 @@ mod tests {
         );
         assert_eq!(typed_path("manga"), "manga");
         assert_eq!(typed_path(""), "");
+    }
+
+    /// File addresses read as Windows reads them, on every system (the Linux CI covers
+    /// the Windows spellings).
+    #[test]
+    fn file_addresses_as_windows_writes_them() {
+        let win = |t: &str| typed_path_on(t, true);
+        assert_eq!(win("file:///C:/Users/x/My%20Manga"), r"C:\Users\x\My Manga");
+        assert_eq!(
+            win("file:///c:/Users/x/My%20Manga/"),
+            r"c:\Users\x\My Manga\"
+        );
+        assert_eq!(win("file://localhost/C:/Manga"), r"C:\Manga");
+        assert_eq!(win("FILE:///D:/Manga"), r"D:\Manga");
+        // A drive letter right after `file://` is a local path, not a host.
+        assert_eq!(win(r"file://C:\Users\x\My%20Manga"), r"C:\Users\x\My Manga");
+        assert_eq!(win("file://C:/Manga"), r"C:\Manga");
+        assert_eq!(win("file://C:"), "C:");
+        // A host is a network share (the Check refuses it), never a drive.
+        assert_eq!(win("file://server/share/m"), "//server/share/m");
+        assert_eq!(win("file://CC:/x"), "//CC:/x");
+        // Not an address: as typed.
+        assert_eq!(win(r"C:\Manga"), r"C:\Manga");
+        assert_eq!(win("\"C:\\My Manga\""), r"C:\My Manga");
+        // Elsewhere the separators are left alone.
+        assert_eq!(typed_path_on("file:///D:/Manga", false), "D:/Manga");
+        assert_eq!(typed_path_on(r"file://C:\x", false), r"C:\x");
+        assert_eq!(
+            typed_path_on("file:///srv/my%20manga", true),
+            "/srv/my manga"
+        );
     }
 
     #[test]
@@ -828,8 +1012,117 @@ mod tests {
         let t = trial();
         let lib = t.root.join("Manga");
         reader_library(&lib);
-        let late = scan(&lib, Instant::now() - Duration::from_secs(1));
+        let late = scan(&lib, Instant::now() - Duration::from_secs(1), None);
         assert!(late.partial);
+        // It stops inside a listing: a folder of more entries than the walk takes is
+        // not read to its end first.
+        let big = t.root.join("Big");
+        bunko_store::fs::create_dir_all(&big).unwrap();
+        for i in 0..(MAX_ENTRIES + 50) {
+            bunko_store::fs::write(big.join(format!("{i}.txt")), b"").unwrap();
+        }
+        let s = scan(&big, Instant::now() + MAX_TIME, None);
+        assert!(s.partial);
+        assert!(s.entries <= MAX_ENTRIES, "{}", s.entries);
+    }
+
+    /// The write probe runs only where the answer depends on it: a library, an empty
+    /// folder; never in a folder of other files or one whose library is further down.
+    #[test]
+    fn the_write_probe_runs_only_where_it_decides_something() {
+        let t = trial();
+        let files = t.root.join("Photos");
+        touch(&files.join("a.jpg"));
+        let l = t.look(&files.to_string_lossy());
+        assert_eq!((l.verdict, l.writable), ("files", None), "{l:?}");
+        let parent = t.root.join("Sync");
+        reader_library(&parent.join("mokuro-reader"));
+        let l = t.look(&parent.to_string_lossy());
+        assert_eq!((l.verdict, l.writable), ("inside", None), "{l:?}");
+        let empty = t.root.join("Empty");
+        bunko_store::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(t.look(&empty.to_string_lossy()).writable, Some(true));
+        assert_eq!(
+            t.look(&parent.join("mokuro-reader").to_string_lossy())
+                .writable,
+            Some(true)
+        );
+    }
+
+    /// For a caller on another computer, a link inside an allowed folder that leads
+    /// out of the allowed folders is not followed: what lies behind it is not counted
+    /// (nor named). A caller on this computer follows it.
+    #[cfg(unix)]
+    #[test]
+    fn a_caller_elsewhere_is_not_led_out_of_the_roots_by_a_link() {
+        let t = trial();
+        let allowed = t.root.join("Shared");
+        bunko_store::fs::create_dir_all(&allowed).unwrap();
+        let outside = t.root.join("Private");
+        reader_library(&outside);
+        let lib = allowed.join("Lib");
+        bunko_store::fs::create_dir_all(&lib).unwrap();
+        // A series folder and a volume that are links out of the root.
+        std::os::unix::fs::symlink(outside.join("Series A"), lib.join("Series A")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("Series B").join("Vol 1.cbz"),
+            lib.join("Loose.cbz"),
+        )
+        .unwrap();
+        // And a link that stays inside.
+        reader_library(&allowed.join("Other"));
+        std::os::unix::fs::symlink(allowed.join("Other").join("Series B"), lib.join("Series B"))
+            .unwrap();
+        let roots = [allowed.clone()];
+        let elsewhere = Asking {
+            roots: &roots,
+            ..t.asking(Asker::Elsewhere)
+        };
+        let l = look(&lib.to_string_lossy(), &elsewhere);
+        // Only the inside link's 2 volumes.
+        assert_eq!((l.verdict, l.volumes, l.series), ("library", 2, 1), "{l:?}");
+        let here = Asking {
+            roots: &roots,
+            ..t.asking(Asker::BrowserHere)
+        };
+        let l = look(&lib.to_string_lossy(), &here);
+        assert_eq!((l.volumes, l.series), (6, 3), "{l:?}");
+    }
+
+    /// The fixed names are looked up in the listing: a folder whose name differs only
+    /// in case is named as it is on disk (on any file system).
+    #[test]
+    fn a_suggested_folder_is_named_as_on_disk() {
+        let t = trial();
+        let home = t.root.join("home");
+        reader_library(&home.join("DOCUMENTS").join("MOKURO-READER"));
+        let here = t.asking(Asker::BrowserHere);
+        let s = suggestion(&home, &here).expect("found ignoring case");
+        assert_eq!(
+            Path::new(&s.path),
+            home.join("DOCUMENTS").join("MOKURO-READER")
+        );
+        assert_eq!(on_disk(&home, "Documents/Nothing"), None);
+    }
+
+    /// One look at a time per client: a look still waiting when a later one of the same
+    /// client arrives is dropped; other clients do not wait for it.
+    #[tokio::test]
+    async fn a_later_look_replaces_the_waiting_one() {
+        let looks = OneLook::default();
+        let running = looks.turn("a").await.expect("the first runs");
+        let second = looks.turn("a");
+        let third = looks.turn("a");
+        tokio::pin!(second);
+        tokio::pin!(third);
+        // Both wait behind the running one.
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert!(futures_util::poll!(&mut third).is_pending());
+        // Another client is not held up.
+        assert!(looks.turn("b").await.is_some());
+        drop(running);
+        assert!(second.await.is_none(), "replaced by the third");
+        assert!(third.await.is_some());
     }
 
     /// The suggestion: only the fixed folders under the home folder, only a library,
@@ -850,9 +1143,10 @@ mod tests {
         assert_eq!(s.verdict, "library");
         // Looked at, never written to.
         assert_eq!(s.writable, None);
+        // Named as on disk, whatever spelling of the fixed list found it first.
         assert_eq!(
-            s.path,
-            home.join("Documents/mokuro-reader").display().to_string()
+            Path::new(&s.path),
+            home.join("Documents").join("mokuro-reader")
         );
         let mut elsewhere = t.asking(Asker::Elsewhere);
         let roots = [t.root.clone()];

@@ -2124,6 +2124,15 @@ impl Config {
                     .map_err(|e| invalid(format!("{name}: {e}")))?;
             }
         }
+        // `MOKURO_UPDATE_CHECK=false` stops automatic updates too (they check by
+        // themselves) unless `MOKURO_UPDATE_AUTO` says otherwise: what the environment
+        // says about a deployment wins over the file's default.
+        if env("MOKURO_UPDATE_CHECK").is_some()
+            && env("MOKURO_UPDATE_AUTO").is_none()
+            && !self.update.check
+        {
+            self.update.auto = false;
+        }
         for (name, key) in [
             ("MOKURO_HOST", "server.host"),
             ("MOKURO_PORT", "server.port"),
@@ -2395,6 +2404,39 @@ mod tests {
         assert_eq!(UpdateConfig::default().channel, "auto");
         let pinned = Config::from_value(&yaml("update: {channel: stable}")).unwrap();
         assert_eq!(pinned.update.channel, "stable");
+    }
+
+    /// `MOKURO_UPDATE_CHECK=false` stops automatic updates as the file's `check:
+    /// false` does, unless `MOKURO_UPDATE_AUTO` sets them.
+    #[test]
+    fn the_environment_turning_checks_off_turns_automatic_updates_off() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        let mut c = Config::from_value(&Value::Null).unwrap();
+        c.apply_env_overrides(env(&[("MOKURO_UPDATE_CHECK", "false")]))
+            .unwrap();
+        assert!(!c.update.check);
+        assert!(!c.update.auto);
+        let mut c = Config::from_value(&Value::Null).unwrap();
+        c.apply_env_overrides(env(&[
+            ("MOKURO_UPDATE_CHECK", "false"),
+            ("MOKURO_UPDATE_AUTO", "true"),
+        ]))
+        .unwrap();
+        assert!(c.update.auto);
+        let mut c = Config::from_value(&Value::Null).unwrap();
+        c.apply_env_overrides(env(&[("MOKURO_UPDATE_CHECK", "true")]))
+            .unwrap();
+        assert!(c.update.auto);
+        let mut c = Config::from_value(&Value::Null).unwrap();
+        c.apply_env_overrides(env(&[])).unwrap();
+        assert!(c.update.auto);
     }
 
     #[test]

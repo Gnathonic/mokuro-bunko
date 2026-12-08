@@ -191,6 +191,11 @@ impl Machine for ServerMachine {
         }
     }
 
+    fn setup_done(&self) {
+        #[cfg(feature = "ocr")]
+        full::setup_done(self);
+    }
+
     fn install_status(&self) -> Value {
         #[cfg(feature = "ocr")]
         {
@@ -200,7 +205,10 @@ impl Machine for ServerMachine {
         Value::Null
     }
 
-    fn autostart(&self, set: Option<bool>) -> Result<Option<bool>, String> {
+    fn autostart(
+        &self,
+        set: Option<bool>,
+    ) -> Result<Option<bunko_server::machine::Autostart>, String> {
         #[cfg(feature = "tray")]
         {
             // The tray's own login item: the same entry its menu's "Start at login"
@@ -209,7 +217,11 @@ impl Machine for ServerMachine {
             if let Some(on) = set {
                 bunko_tray::autostart::set(&env, &self.exe, on).map_err(|e| e.to_string())?;
             }
-            Ok(Some(bunko_tray::autostart::is_enabled(&env)))
+            let whose = bunko_tray::autostart::entry_is_for(&env, &self.exe);
+            Ok(Some(bunko_server::machine::Autostart {
+                on: whose.is_some(),
+                ours: whose == Some(true),
+            }))
         }
         #[cfg(not(feature = "tray"))]
         {
@@ -782,6 +794,17 @@ mod full {
         c
     }
 
+    /// The setup's answer when OCR was turned on with automatic installs off, as the
+    /// installer's start went (`started`: an install runs, the one the setup asked for).
+    pub(super) fn auto_off_answer(started: bool, tab: &str) -> Value {
+        if started {
+            return json!({"installing": true, "restarting": false,
+                "message": "Installing in the background."});
+        }
+        json!({"installing": false, "restarting": false,
+            "message": format!("Automatic OCR installs are off here: install the backend in the admin panel ({tab}).")})
+    }
+
     pub(super) fn setup_ocr(m: &ServerMachine, backend: &str) -> Value {
         let config = with_backend(&m.config(), backend);
         let t = target(m, &config);
@@ -792,8 +815,21 @@ mod full {
         let vulkan =
             hwdetect::vulkan_wanted(&t.backend_preference(), &hw, bunko_update::TARGET).is_some();
         let in_place = install_ocr::already_fits(&t.backends_dirs(), variant).is_some();
+        // The install folder (`ocr.install_from`) is the source when it is set, also when
+        // it lacks this variant's archive: the install takes nothing else then (it
+        // fails, naming the file), and this step says so before Install.
+        let folder = install_ocr::install_from_setting(&t);
+        let mut missing = None;
         let (bytes, about, source, from) = match install_ocr::install_from_pack(&t, variant) {
             Some((dir, size)) => (Some(size), false, "folder", Some(dir)),
+            None if folder.is_some() => {
+                missing = Some(install_ocr::pack_file_name(
+                    bunko_update::TARGET,
+                    variant,
+                    bunko_core::VERSION,
+                ));
+                (None, false, "folder", folder)
+            }
             None => match install_ocr::bundled_offline_dir() {
                 Some(dir) => {
                     let parts = install_ocr::local_parts(
@@ -860,6 +896,8 @@ mod full {
                 "in_place": in_place,
                 "source": source,
                 "from": from,
+                // The archive the install folder lacks (the install would fail).
+                "missing": missing.filter(|_| !in_place),
             },
             "memory": {
                 "ram_mb": bunko_core::engines::system_memory_mb(),
@@ -882,14 +920,17 @@ mod full {
         if let Some(h) = m.hooks() {
             h.ocr.apply_config(config);
         }
-        // Asked for: until it succeeds, a restart (the end of setup) finishes it.
+        // Asked for: until it succeeds, a restart (the end of setup) finishes it; and
+        // the wizard resumes into it.
         let backends = target(m, config).backends_dir();
         InstallRequest {
             asked: true,
+            asked_failures: 0,
             ..InstallRequest::read(&backends).unwrap_or_default()
         }
         .write(&backends)
         .map_err(|e| format!("{}: {e}", backends.display()))?;
+        let _ = std::fs::write(backends.join(crate::ocr_install::SETUP_INSTALL_FILE), "");
         if installer.running() {
             return Ok(json!({"installing": true, "message": ""}));
         }
@@ -898,6 +939,16 @@ mod full {
             "installing": running,
             "message": if running { "" } else { "Nothing to install: OCR here has what it needs." },
         }))
+    }
+
+    /// Setup ended: the wizard's install is no longer something to resume into. What
+    /// it asked of the install stays only while that install has not succeeded (a
+    /// success removes the request, `asked` with it); one that keeps failing stops
+    /// running by itself after `ASKED_STARTS` failures.
+    pub(super) fn setup_done(m: &ServerMachine) {
+        let config = m.config();
+        let backends = target(m, &config).backends_dir();
+        let _ = std::fs::remove_file(backends.join(crate::ocr_install::SETUP_INSTALL_FILE));
     }
 
     pub(super) fn install_status(m: &ServerMachine) -> Value {
@@ -920,10 +971,16 @@ mod full {
                 .ask_blocking(std::time::Duration::from_millis(500), |_| ())
                 .is_some()
         });
+        // The setup wizard asked for this install (what it resumes into).
+        let asked = target(m, &config)
+            .backends_dir()
+            .join(crate::ocr_install::SETUP_INSTALL_FILE)
+            .is_file();
         json!({
             "install": installer.view(),
             "running": running,
             "ready": ready,
+            "asked": asked,
             "local": local,
             "auto_install": auto,
             "ocr_up": ocr_up,
@@ -966,10 +1023,9 @@ mod full {
                     }
                     return json!({"installing": false, "restarting": false, "message": ""});
                 }
-                // Automatic installs are off: say what is missing (an Install button).
-                installer.start_if_needed();
-                return json!({"installing": false, "restarting": false,
-                    "message": format!("Automatic OCR installs are off here: install the backend in the admin panel ({}).", machine_tab(config))});
+                // Automatic installs are off: an install the setup asked for goes on
+                // all the same; otherwise say what is missing (an Install button).
+                return auto_off_answer(installer.start_if_needed(), machine_tab(config));
             }
             // The scheduler takes OCR on or off (turning it on starts the install).
             if let Some(h) = &hooks {
@@ -1670,6 +1726,106 @@ mod full {
             let v = overview_of(&m);
             assert_eq!(engine(&v, "paddle-manga")["used"], true, "{v:#}");
             assert_eq!(engine(&v, "hayai-nova")["used"], false, "{v:#}");
+        }
+
+        /// With automatic installs off, an install that started anyway (the one the
+        /// setup asked for) is said to run, never "installs are off".
+        #[test]
+        fn the_setup_says_an_install_it_started_runs() {
+            let v = auto_off_answer(true, "Machine");
+            assert_eq!(v["installing"], true);
+            assert!(!v["message"].as_str().unwrap().contains("off here"));
+            let v = auto_off_answer(false, "Machine");
+            assert_eq!(v["installing"], false);
+            assert!(
+                v["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Automatic OCR installs are off here")
+            );
+        }
+
+        /// An install folder without this computer's pack archive is the source all
+        /// the same (nothing falls back to the release), and the step names the file
+        /// it looked for.
+        #[test]
+        fn an_install_folder_without_the_pack_is_named_before_install() {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path().join("packs");
+            std::fs::create_dir_all(&folder).unwrap();
+            let storage = dir.path().join("storage");
+            let config = dir.path().join("config.yaml");
+            std::fs::write(
+                &config,
+                format!(
+                    "storage:\n  base_path: {:?}\nocr:\n  local_processing: true\n  backend: cpu\n  autobench: false\n  install_from: {:?}\n",
+                    storage.display().to_string(),
+                    folder.display().to_string()
+                ),
+            )
+            .unwrap();
+            let m = ServerMachine::new(config, storage, None, None, Default::default());
+            let v = setup_ocr(&m, "cpu");
+            let pack = &v["pack"];
+            assert_eq!(pack["source"], "folder", "{v:#}");
+            assert_eq!(pack["from"], json!(folder), "{v:#}");
+            assert_eq!(pack["bytes"], Value::Null);
+            assert_eq!(
+                pack["missing"],
+                json!(install_ocr::pack_file_name(
+                    bunko_update::TARGET,
+                    "cpu",
+                    bunko_core::VERSION
+                )),
+                "{v:#}"
+            );
+        }
+
+        /// The install the setup asked for is the wizard's to resume into (`asked`)
+        /// until setup ends; an asked-for install that has not succeeded stays asked
+        /// for (its retries are capped by `ASKED_STARTS`).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_setups_install_is_its_own_until_setup_ends() {
+            let dir = tempfile::tempdir().unwrap();
+            let (_, worker, root) = server(dir.path());
+            let config_path = dir.path().join("config.yaml");
+            let installer = crate::ocr_install::Installer::with_exe(
+                crate::ocr_install::Who::Library {
+                    config_path: config_path.clone(),
+                    backend: None,
+                },
+                dir.path().join("no-such-program"),
+            )
+            .with_probe(|_| crate::ocr_install::Lack {
+                need: install_ocr::Need::Install {
+                    variant: "cpu".into(),
+                    reason: "no pack".into(),
+                },
+                models: false,
+                variant: "cpu".into(),
+            });
+            let m = ServerMachine::new(
+                config_path,
+                dir.path().join("storage"),
+                None,
+                Some(installer),
+                worker,
+            );
+            // Nothing asked: an install of this server is no step of the setup.
+            assert_eq!(install_status(&m)["asked"], false);
+            std::fs::create_dir_all(&root).unwrap();
+            InstallRequest {
+                asked: true,
+                asked_failures: 1,
+                ..InstallRequest::default()
+            }
+            .write(&root)
+            .unwrap();
+            std::fs::write(root.join(crate::ocr_install::SETUP_INSTALL_FILE), "").unwrap();
+            assert_eq!(install_status(&m)["asked"], true);
+            setup_done(&m);
+            assert_eq!(install_status(&m)["asked"], false);
+            assert!(InstallRequest::read(&root).is_some_and(|r| r.asked));
         }
 
         /// Remove takes every pack of this server's storage out and says what it did;

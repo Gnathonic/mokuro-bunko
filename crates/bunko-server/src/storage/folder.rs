@@ -153,6 +153,13 @@ fn written(root: &Path) -> PathBuf {
 
 /// `p` is `root` or inside it. Exact on hosts whose paths keep case (a folder that
 /// differs from a root only in case is another folder there); without case on Windows.
+/// `p`, with every link on the way followed, lies at or under one of `roots` (the
+/// rule [`check_path`] applies for [`Asker::Elsewhere`]).
+pub(super) fn under_roots(p: &Path, roots: &[PathBuf]) -> bool {
+    let resolved = resolve(p);
+    roots.iter().any(|r| inside_root(&resolved, &resolve(r)))
+}
+
 fn inside_root(p: &Path, root: &Path) -> bool {
     if cfg!(windows) {
         fold(p).starts_with(fold(root))

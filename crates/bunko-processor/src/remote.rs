@@ -8,7 +8,8 @@
 //! library sees the socket close without the sessions' `exit`s, which is a processor
 //! going away — every claim goes back unrecorded and nothing is blamed.
 //!
-//! Automatic update (`processor.auto_update`, opt-in; PROTOCOL.md "Version mismatch"):
+//! Automatic update (`processor.auto_update`, on unless the config says off; PROTOCOL.md
+//! "Version mismatch"):
 //! when the registration reply's `version_mismatch` says the library is newer, the hub
 //! drains (after-volume: the running volumes finish and upload, the rest go back), the
 //! [`ServeOptions::installer`] installs exactly the library's release, and `serve`

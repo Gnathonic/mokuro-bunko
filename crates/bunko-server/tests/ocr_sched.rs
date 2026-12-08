@@ -1189,6 +1189,11 @@ fn autobench_runs_first_then_the_row_runs_untuned_when_it_fails() {
     );
     let op = bench_op(&ops).expect("autobench sent");
     assert!(!op.precision_only);
+    // Volumes wait for it: its search is bounded.
+    assert_eq!(
+        op.budget_seconds,
+        Some(bunko_sched::bench::BENCH_FIRST_RUN_BUDGET_SECONDS)
+    );
     assert!(h.s.bench_get("g-1", "box")["autobench"] == true);
     h.event(
         &p,

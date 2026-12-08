@@ -259,6 +259,13 @@ fn detect_candidates(detector: &str, asked: Option<&str>, placed: &str) -> Vec<S
 /// Whether the CPU trial of [`engine_candidates`] (or [`detect_candidates`]) wins: the GPU keeps a tie within
 /// [`policy::PRECISION_TIE`] (5%), as the more accurate format does in
 /// `pick_precision`.
+/// A narrowing step measured at `rate` against the `peak` so far: `Some(new peak)`
+/// when it holds (within [`BENCH_HOLD`] of the peak; a faster one raises it), `None`
+/// when it costs more than that.
+fn narrowing_holds(rate: f64, peak: f64) -> Option<f64> {
+    (rate >= peak * (1.0 - BENCH_HOLD)).then_some(rate.max(peak))
+}
+
 fn cpu_beats_gpu(gpu_pps: f64, cpu_pps: f64) -> bool {
     gpu_pps < cpu_pps * (1.0 - policy::PRECISION_TIE)
 }
@@ -465,6 +472,10 @@ pub struct BenchRun<'a> {
     /// The detect stage's device likewise (the detect placement phase).
     detect_device: Option<String>,
     volumes: AtomicUsize,
+    /// How many times the last trial fed the sample in its last feed: where the next
+    /// trial starts (the rate changes little from one setting to the next, and a feed
+    /// stops by itself once its window is full).
+    carried: AtomicUsize,
 }
 
 impl<'a> BenchRun<'a> {
@@ -506,6 +517,18 @@ impl<'a> BenchRun<'a> {
             engine_device: None,
             detect_device: None,
             volumes: AtomicUsize::new(0),
+            carried: AtomicUsize::new(1),
+        }
+    }
+
+    /// The search's budget: the processor's own, or less when the library bounds it
+    /// (a benchmark volumes wait for).
+    fn budget(&self) -> Duration {
+        match self.op.budget_seconds {
+            Some(s) if s.is_finite() && s > 0.0 => {
+                self.config.budget.min(Duration::from_secs_f64(s))
+            }
+            _ => self.config.budget,
         }
     }
 
@@ -635,6 +658,7 @@ impl<'a> BenchRun<'a> {
         fill: usize,
         pass_index: usize,
         widths: &[u32],
+        stop_at: Option<f64>,
     ) -> Result<(f64, Vec<f64>), BenchAbort> {
         let Some(loaded) = self.current.as_ref() else {
             return Err(BenchAbort::Fatal("no pipeline is loaded".into()));
@@ -654,6 +678,13 @@ impl<'a> BenchRun<'a> {
             let mut list = mine.lock();
             let now = Instant::now();
             list.push(now.duration_since(self.origin).as_secs_f64());
+            // The window is full: the rest of the feed is not needed.
+            if let (Some(want), Some(first), Some(last)) = (stop_at, list.get(fill), list.last())
+                && last - first >= want
+                && !run_cancel.is_cancelled()
+            {
+                run_cancel.cancel();
+            }
             if trial == 0 {
                 return;
             }
@@ -786,11 +817,13 @@ impl<'a> BenchRun<'a> {
         let mut per_feed: Vec<Vec<f64>> = Vec::new();
         let mut repeats: Vec<usize> = Vec::new();
         let mut seconds = 0.0;
-        let mut repeat = 1usize;
+        // Where the last trial's feeds ended: the rate moves little between settings.
+        let mut repeat = self.carried.load(Ordering::SeqCst).max(1);
         let mut feeds = 0usize;
         while feeds < self.config.max_passes.max(1) {
             feeds += 1;
             let so_far: Vec<f64> = per_feed.iter().flatten().copied().collect();
+            // Only the first feed's head is fill (bench_window below).
             let (elapsed, mine) = self.feed(
                 &self.sample,
                 self.pages,
@@ -800,6 +833,7 @@ impl<'a> BenchRun<'a> {
                 fill,
                 feeds,
                 widths,
+                Some(rules.min_window_seconds),
             )?;
             seconds += elapsed;
             let window = bench_window(&mine, fill, repeat, rules.short_window_seconds);
@@ -807,8 +841,13 @@ impl<'a> BenchRun<'a> {
             per_feed.push(mine);
             repeats.push(repeat);
             if window.window_seconds >= rules.min_window_seconds {
+                // Sized with its margin: a next trial a little faster still fills its
+                // window in one feed (the feed stops once it is full).
+                self.carried.store(grown.max(repeat), Ordering::SeqCst);
                 break;
             }
+            // Short: the next trial starts at least where this one would go next.
+            self.carried.store(grown.max(repeat), Ordering::SeqCst);
             if Instant::now() >= self.deadline {
                 tracing::info!(
                     "benchmark {}: out of time after {feeds} feed(s); the window is {:.1}s",
@@ -1048,9 +1087,13 @@ impl<'a> BenchRun<'a> {
             break;
         }
 
-        // 2. NARROW what is not being used, while throughput HOLDS (against the peak).
-        let peak = self.trials[best].pages_per_second();
-        let peak_trial = best;
+        // 2. NARROW what is not being used, while throughput HOLDS (against the peak:
+        // the fastest trial measured so far, so that a narrowing that measured faster
+        // raises the bar, and the steps after it are held to that, not to the slower
+        // start; otherwise one stage can be narrowed step by step back below its
+        // fastest setting, each step "holding" against the old number).
+        let mut peak = self.trials[best].pages_per_second();
+        let mut peak_trial = best;
         let mut order: Vec<usize> = (0..widths.len()).collect();
         // `sorted(range(n), key=-widths[i])`: stable, widest first.
         order.sort_by_key(|i| std::cmp::Reverse(widths[*i]));
@@ -1070,13 +1113,17 @@ impl<'a> BenchRun<'a> {
                     self.emit_trial(t, false);
                     break;
                 }
-                if self.trials[t].pages_per_second() < peak * (1.0 - BENCH_HOLD) {
+                let Some(raised) = narrowing_holds(self.trials[t].pages_per_second(), peak) else {
                     self.emit_trial(t, false);
                     break;
-                }
+                };
                 self.emit_trial(t, true);
                 widths = candidate;
                 best = t;
+                if raised > peak {
+                    peak = raised;
+                    peak_trial = t;
+                }
             }
         }
         Ok((baseline, best, widths))
@@ -1455,7 +1502,14 @@ impl<'a> BenchRun<'a> {
 
     fn run_inner(&mut self) -> Result<(), BenchAbort> {
         self.origin = Instant::now();
-        self.deadline = self.origin + self.config.budget;
+        self.deadline = self.origin + self.budget();
+        if self.op.budget_seconds.is_some() {
+            tracing::info!(
+                "benchmark {}: bounded to {:.0}s (volumes wait for it): no trial starts after that, and the best measured so far is used",
+                self.op.bid,
+                self.budget().as_secs_f64()
+            );
+        }
         let names = sample_pages(&self.sample).map_err(BenchAbort::Fatal)?;
         if names.is_empty() {
             return Err(BenchAbort::Fatal(format!(
@@ -1502,7 +1556,7 @@ impl<'a> BenchRun<'a> {
 
         // A short discarded pass: the first trial does not pay for the first page.
         let (_, warm_emissions) =
-            match self.feed(&warm, warm_pages.len(), 1, 0, &[], 0, 1, &derived) {
+            match self.feed(&warm, warm_pages.len(), 1, 0, &[], 0, 1, &derived, None) {
                 Ok(done) => done,
                 Err(BenchAbort::Fatal(e)) => {
                     return Err(BenchAbort::Fatal(format!("the warm-up pass failed: {e}")));
@@ -1931,6 +1985,29 @@ mod tests {
             ),
             3
         );
+    }
+
+    /// Narrowing is held to the fastest trial so far: the GPU run's detect stage went
+    /// 16.3 (start), 18.6, 19.8, 18.7, 16.7 pages/s; held to the start each step
+    /// "held" and the search ended on the slowest but one. Held to the peak, it stops
+    /// at 19.8.
+    #[test]
+    fn narrowing_is_held_to_the_fastest_so_far() {
+        let mut peak = 16.299;
+        let mut kept = Vec::new();
+        for rate in [18.564, 19.765, 18.691, 16.732] {
+            match narrowing_holds(rate, peak) {
+                Some(p) => {
+                    peak = p;
+                    kept.push(rate);
+                }
+                None => break,
+            }
+        }
+        assert_eq!(kept, [18.564, 19.765]);
+        assert_eq!(peak, 19.765);
+        // Within 1% of the peak holds (a narrower stage that costs nothing).
+        assert_eq!(narrowing_holds(19.6, 19.765), Some(19.765));
     }
 
     #[test]

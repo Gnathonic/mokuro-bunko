@@ -1148,7 +1148,7 @@ impl Scheduler {
         };
         let Some(row) = self
             .head_mut(machine)
-            .map(|r| (r.row.clone(), r.precision_only))
+            .map(|r| (r.row.clone(), r.precision_only, r.autobench))
         else {
             return;
         };
@@ -1168,6 +1168,11 @@ impl Scheduler {
             sample,
             pages: pages as u32,
             precision_only: row.1,
+            // A benchmark the library asked for by itself holds the volumes that wait
+            // for its result: it is bounded, and the best measured by then is used.
+            budget_seconds: row
+                .2
+                .then_some(bunko_sched::bench::BENCH_FIRST_RUN_BUDGET_SECONDS),
         });
         let sent = self.machines.get(&target.0).is_some_and(|m| m.send(op));
         let mono = self.mono();

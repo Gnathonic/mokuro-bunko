@@ -238,13 +238,14 @@ async fn choose(
     parts: Parts,
     body: Body,
 ) -> Response {
-    // One choice at a time: two must not both apply a preset and start installs.
-    static CHOOSING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _one_at_a_time = CHOOSING.lock().await;
     let machine = match allowed(&d, &client, &parts).await {
         Ok(m) => m,
         Err(r) => return r,
     };
+    // One choice at a time, among callers the gate let in: two must not both apply a
+    // preset and start installs.
+    static CHOOSING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one_at_a_time = CHOOSING.lock().await;
     let body = match super::storage::json_body(&parts, body).await {
         Ok(b) => b,
         Err(r) => return r,

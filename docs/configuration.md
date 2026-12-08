@@ -941,7 +941,7 @@ update:
 |--------|------|---------|-------------|
 | `check` | boolean | `true` | Look for new releases in the background (first check a minute after start, then every 12 hours) and show the result in the admin panel's **Updates** card (Status tab). With `false` and `auto` off (or an install that cannot update itself), nothing is fetched in the background; **Check now**, the desktop app's Settings page and `mokuro-bunko update check` still fetch. |
 | `channel` | string | `auto` | Which releases count as updates. `auto` follows the installed build: a pre-release (such as `0.7.0-beta.1`) is on `prerelease`, so it sees the next beta or release candidate as well as the next stable release, and a stable release is on `stable`, so it only sees stable releases. `stable` or `prerelease` pins the channel whatever is installed. On `prerelease` with the GitHub URL, the newest published release that carries a `release.json` is looked up through GitHub's releases API (unauthenticated: 60 requests an hour per address), since `releases/latest` never points at a pre-release. A processor following its library (`processor.auto_update`) installs exactly the library's version and ignores the channel. |
-| `auto` | boolean | `true` | On by default: install a newer release on the channel by itself, at a quiet moment, then restart. Set `auto: false` (or untick the Updates card's box) to update by hand. A file that sets `check: false` and does not mention `auto` keeps `auto` off too. See [Automatic updates](#automatic-updates). Also settable in the admin panel's **Updates** card. An install that cannot update itself (Docker, a package manager) ignores it, and the card says how to update it instead. |
+| `auto` | boolean | `true` | On by default: install a newer release on the channel by itself, at a quiet moment, then restart. Set `auto: false` (or untick the Updates card's box) to update by hand. A file that sets `check: false` and does not mention `auto` keeps `auto` off too, and so does `MOKURO_UPDATE_CHECK=false` without `MOKURO_UPDATE_AUTO`. See [Automatic updates](#automatic-updates). Also settable in the admin panel's **Updates** card. An install that cannot update itself (Docker, a package manager) ignores it, and the card says how to update it instead. |
 | `manifest_url` | string | the GitHub `releases/latest` `release.json` | Where the release manifest comes from. Change it for a mirror or a fork (a fork also needs its own signing key: compiled in, or `public_key`). |
 | `public_key` | string | empty (the compiled-in key) | The ed25519 public key (base64) release manifests are checked against, for a fork or a test release. Read **only from the config file**: no `MOKURO_UPDATE_*` variable, `config set`, admin API or app page can set it, and every start (server, CLI, processor) logs `UPDATES ARE TRUSTED FROM A NON-DEFAULT SIGNING KEY …`. Anyone who can write the config file can already replace the program, so this adds no new way in; an attacker who only controls the environment of a release build cannot use it. |
 
@@ -1808,6 +1808,14 @@ earlier automatic benchmark saved (`@local.json`) keep precedence over the
 table until the row's recipe changes. In every case a balanced/speed row still
 gets its precision-only benchmark. A machine whose automatic benchmark fails
 runs the row untuned (and on its first supported format) rather than never.
+
+An automatic benchmark holds that machine's volumes until it ends, so it is
+bounded: no trial starts more than 120 seconds after it began, and the best
+setting measured by then is used (the trial running at that moment finishes,
+about 20 seconds more). A benchmark asked for by hand keeps the full budget
+(900 seconds). Each trial measures a window of at least 20 seconds; the sample
+is fed as one run sized from the rate measured so far (with a margin), the
+next trial starts at that size, and a run stops as soon as its window is full.
 
 #### Concurrency
 

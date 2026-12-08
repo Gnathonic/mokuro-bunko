@@ -38,6 +38,54 @@ pub fn is_enabled(env: &dyn Env) -> bool {
     entry_path(env).is_some_and(|p| p.exists())
 }
 
+/// Whose the login item is: `None` when there is none, `Some(true)` when it starts
+/// the program `exe` (as [`launch_command`] names it), `Some(false)` when it starts
+/// another program (another copy of Bunko).
+pub fn entry_is_for(env: &dyn Env, exe: &Path) -> Option<bool> {
+    let bytes = std::fs::read(entry_path(env)?).ok()?;
+    Some(entry_names(&bytes, &launch_command(exe).0))
+}
+
+/// The login item `entry` (a `.desktop` file, a launchd plist or a Windows shortcut)
+/// starts the program `prog`.
+pub fn entry_names(entry: &[u8], prog: &Path) -> bool {
+    let prog_text = prog.to_string_lossy();
+    let text = String::from_utf8_lossy(entry);
+    // A .desktop entry: Exec's first word.
+    let exec = desktop_exec_quote(&prog_text);
+    if text.lines().any(|l| {
+        l.strip_prefix("Exec=")
+            .is_some_and(|v| v == exec || v.starts_with(&format!("{exec} ")))
+    }) {
+        return true;
+    }
+    // A launchd plist: the program is the first of ProgramArguments.
+    if text.contains(&format!("<string>{}</string>", xml(&prog_text))) {
+        return true;
+    }
+    // A shortcut (its header starts 4C 00 00 00) keeps its target's path, in ANSI or
+    // UTF-16 (any case on Windows).
+    if !entry.starts_with(&[0x4c, 0, 0, 0]) {
+        return false;
+    }
+    let lower = prog_text.to_lowercase();
+    let ansi = String::from_utf8_lossy(entry).to_lowercase();
+    if ansi.contains(&lower) {
+        return true;
+    }
+    // UTF-16 at either byte alignment.
+    let utf16 = |bytes: &[u8]| {
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        String::from_utf16_lossy(&units).to_lowercase()
+    };
+    utf16(entry).contains(&lower) || utf16(entry.get(1..).unwrap_or_default()).contains(&lower)
+}
+
 /// What a login item runs to start the tray of the program `exe`: `(program, args)`.
 /// Linux and macOS: `<exe> tray`. Windows: the app `mokuro-bunko.exe` with no arguments
 /// (no console window): `exe` itself, or the one next to the console build
@@ -244,5 +292,32 @@ mod tests {
         assert!(p.contains("R&amp;D"));
         assert!(p.contains(LAUNCHD_LABEL));
         assert!(p.contains("<string>tray</string>"), "{p}");
+    }
+
+    /// A login item is this program's only when it starts this program.
+    #[test]
+    fn whose_login_item_it_is() {
+        let mine = Path::new("/opt/bunko/mokuro-bunko");
+        let other = Path::new("/home/a/old copy/mokuro-bunko");
+        let entry = desktop_entry(mine, true);
+        assert!(entry_names(entry.as_bytes(), mine));
+        assert!(!entry_names(entry.as_bytes(), other));
+        let entry = desktop_entry(other, true);
+        assert!(entry_names(entry.as_bytes(), other));
+        assert!(!entry_names(entry.as_bytes(), Path::new("/home/a/old")));
+        let plist = launchd_plist(mine);
+        assert!(entry_names(plist.as_bytes(), mine));
+        assert!(!entry_names(plist.as_bytes(), other));
+        // A shortcut's target in UTF-16.
+        let target = r"C:\Users\a\AppData\Local\mokuro-bunko\app\mokuro-bunko.exe";
+        let mut lnk = vec![0x4c, 0, 0, 0, 1];
+        lnk.extend(
+            target
+                .to_uppercase()
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        );
+        assert!(entry_names(&lnk, Path::new(target)));
+        assert!(!entry_names(&lnk, Path::new(r"D:\Bunko\mokuro-bunko.exe")));
     }
 }

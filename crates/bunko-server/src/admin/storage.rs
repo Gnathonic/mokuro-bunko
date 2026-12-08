@@ -64,6 +64,15 @@ pub(super) async fn folder(s: &AdminState, req: &ApiRequest) -> Response {
     let path = super::query_one(&q, "path");
     let c = control(s);
     let origin = origin(req);
+    // One look at a time per client: a later one replaces one still waiting.
+    let _turn = if path.is_some() {
+        match c.looks.turn(&req.ctx.client_ip).await {
+            Some(t) => Some(t),
+            None => return ok(json!({"superseded": true})),
+        }
+    } else {
+        None
+    };
     // The admin panel hosts or keeps a library: a read-only one is allowed (warned).
     match blocking(move || c.folder_field(path.as_deref(), origin, false)).await {
         Ok(v) => ok(v),

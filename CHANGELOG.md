@@ -1190,6 +1190,41 @@
 - **Dependency updates**: zip 9, rcgen 0.14, windows 0.62, windows-sys 0.61.
 
 ### Fixed
+- **A first-run benchmark no longer holds the first volume for minutes.** A fast card
+  with a small library fed its 3-page sample 64 times, found the window short, and
+  grew the run by one (x65, x66, … about 13 s each), every trial starting over; and
+  narrowing a stage was held to the rate before narrowing, so a stage was narrowed
+  step by step back below its fastest setting. A trial's run is now sized from the
+  measured rate with a margin, carried over to the next trial and stopped once its
+  window is full; narrowing is held to the fastest trial so far; and an automatic
+  benchmark starts no trial after 120 s, using the best measured by then. Measured on
+  a Radeon RX 9070 XT with the 3-page sample: 10 min 31 s before, 1 min 44 s after.
+- **The setup's install step keeps its parts** when the optional Vulkan pack is fetched
+  after the backend's install: the pack is one more row, marked optional, and the
+  status no longer drops to one row "already on this computer".
+- **"Start Bunko when I sign in" leaves another copy's login item alone.** The Done page
+  shows the box ticked for this program's item, unticked with a word for another
+  copy's (nothing is written until it is ticked), and ticks and writes it when there
+  is none.
+- **`MOKURO_UPDATE_CHECK=false` turns automatic updates off again** (unless
+  `MOKURO_UPDATE_AUTO` says otherwise), as the file's `check: false` does.
+- **An unfinished wizard resumes into the install step only for the install it asked
+  for**, and the hosting setup resumes at its first owed step; `complete` refuses a
+  hosting setup that never said whether readers connect, or who may join.
+- **An asked-for OCR install that keeps failing stops after 3 failures** at the starts
+  that follow, saying so with a Retry (a Retry starts the count again); the wizard's
+  button after a failure says what it does ("Finish, and try the install again
+  later"), and the setup reports an install it started as running.
+- **An install folder without this computer's pack is said before Install**
+  (`ocr.install_from`): the OCR step names the folder and the file it looked for.
+- **The library folder field's look:** a huge folder stops being read at the walk's
+  limit, the write probe runs only where the answer needs it (a library or an empty
+  folder), a client has one look running at a time (a later one replaces one still
+  waiting), and for a browser on another computer links out of
+  `storage.library.folder_roots` are not followed.
+- **Windows file addresses in the folder field:** `file:///C:/Users/x/My%20Manga` and
+  `file://C:\…` are read as the local folder `C:\Users\x\My Manga`, and the suggested
+  Mokuro Reader folder is named as it is on disk on a file system that ignores case.
 - **A Quit could leave a cloud library's marker "active"** when it came while the lease
   was writing a heartbeat that waited for the OCR queue's snapshot (up to 5 s, as long
   as a Quit waits for the "released" write): such a heartbeat now stops waiting when

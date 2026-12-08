@@ -52,6 +52,8 @@ pub struct StorageControl {
     busy: Mutex<()>,
     /// Physical correction files nobody owns, from the startup sweep (D27).
     unowned_corrections: AtomicUsize,
+    /// The folder field's looks: one at a time per client.
+    pub looks: super::folder_look::OneLook,
 }
 
 impl std::fmt::Debug for StorageControl {
@@ -93,6 +95,7 @@ impl StorageControl {
             restart_pending: AtomicBool::new(false),
             busy: Mutex::new(()),
             unowned_corrections: AtomicUsize::new(0),
+            looks: Default::default(),
         });
         // "Use this account's library instead": the old store's Disconnect, drained.
         let weak = Arc::downgrade(&control);

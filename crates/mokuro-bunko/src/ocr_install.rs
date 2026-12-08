@@ -70,9 +70,19 @@ pub struct InstallRequest {
     /// The owner asked for this install (the setup wizard's Install): until it
     /// succeeds, every start of the server finishes it, whatever
     /// `MOKURO_OCR_AUTO_INSTALL` says (setup may end, and the server restart, while it
-    /// runs).
+    /// runs), at most [`ASKED_STARTS`] times.
     pub asked: bool,
+    /// Asked-for installs that failed so far: past [`ASKED_STARTS`] a start no longer
+    /// runs it by itself (the failure stays shown, with its Retry).
+    pub asked_failures: u32,
 }
+
+/// How many starts finish an asked-for install that keeps failing.
+pub const ASKED_STARTS: u32 = 3;
+
+/// `<backends>/.setup-install`: the setup wizard asked for the install that runs (or
+/// ran) for this setup. What the wizard resumes into; removed when setup ends.
+pub const SETUP_INSTALL_FILE: &str = ".setup-install";
 
 impl InstallRequest {
     pub const FILE: &'static str = ".install-request.json";
@@ -225,6 +235,9 @@ struct Inner {
     extra_failed: Mutex<Option<ExtraAttempt>>,
     /// When the pending automatic fetch of the optional pack is due (Unix seconds).
     extra_timer: Mutex<Option<u64>>,
+    /// The parts of the last install of the backend, as it ended: what a page that
+    /// followed it keeps showing while an optional pack is fetched after it.
+    last_parts: Mutex<Vec<InstallPart>>,
 }
 
 /// What [`Installer`] reads to decide: the pack check, and whether model files are
@@ -282,6 +295,7 @@ impl Installer {
             extra_running: AtomicBool::new(false),
             extra_failed: Mutex::new(None),
             extra_timer: Mutex::new(None),
+            last_parts: Mutex::new(Vec::new()),
         }))
     }
 
@@ -372,12 +386,21 @@ impl Installer {
         if let Some(n) = note {
             info!("{n}");
         }
-        // An install the owner asked for and that has not succeeded yet goes on.
-        let asked = self
+        // An install the owner asked for and that has not succeeded yet goes on (a few
+        // times: one that keeps failing waits for its Retry).
+        let request = self
             .target()
             .ok()
             .and_then(|t| InstallRequest::read(&t.backends_dir()))
-            .is_some_and(|r| r.asked);
+            .filter(|r| r.asked);
+        let asked = request
+            .as_ref()
+            .is_some_and(|r| r.asked_failures < ASKED_STARTS);
+        // One that failed that often stopped: the failure stands, with its Retry.
+        let stopped = request
+            .as_ref()
+            .filter(|_| !asked)
+            .map(|r| r.asked_failures);
         if asked && !auto {
             info!("OCR backend: finishing the install asked for in the setup");
         }
@@ -412,6 +435,26 @@ impl Installer {
                 info!(
                     "OCR models are missing; automatic installs are off (MOKURO_OCR_AUTO_INSTALL=false): they download when an engine first needs them"
                 );
+                false
+            }
+            Ok(Decision::Install { variant, .. }) if stopped.is_some() => {
+                let text = format!(
+                    "The OCR install asked for in the setup failed {} times, so Bunko stopped trying it by itself; Retry tries again",
+                    stopped.unwrap_or_default()
+                );
+                warn!("{text}");
+                self.publish(Some(OcrInstall {
+                    state: OcrInstall::FAILED.into(),
+                    stage: "failed".into(),
+                    variant: Some(variant),
+                    message: Some(text),
+                    needs_owner: true,
+                    action: Some(
+                        "Retry from the dashboard or the admin panel (OCR), or run 'mokuro-bunko install-ocr'.".into(),
+                    ),
+                    since: Some(now()),
+                    ..OcrInstall::default()
+                }));
                 false
             }
             Ok(Decision::Install { variant, .. }) => {
@@ -483,6 +526,16 @@ impl Installer {
 
     fn start_asked(&self, owner: bool) -> Result<bool, String> {
         *self.0.retries.lock() = 0;
+        // The owner's Retry: an asked-for install that had stopped goes on at the next
+        // starts again.
+        if owner
+            && let Ok(t) = self.target()
+            && let Some(mut req) =
+                InstallRequest::read(&t.backends_dir()).filter(|r| r.asked_failures > 0)
+        {
+            req.asked_failures = 0;
+            let _ = req.write(&t.backends_dir());
+        }
         if self.0.running.load(Ordering::SeqCst) {
             return Ok(true);
         }
@@ -567,6 +620,12 @@ impl Installer {
             percent: Some(100),
             variant: Some(a.variant.clone()),
             since: Some(now()),
+            parts: with_optional(
+                &self.0.last_parts.lock(),
+                &a.variant,
+                InstallPart::DONE,
+                None,
+            ),
             ..OcrInstall::default()
         }));
         if let Some(c) = self.0.control.lock().as_ref() {
@@ -857,6 +916,7 @@ impl Installer {
                 parts,
             } => {
                 *self.0.retries.lock() = 0;
+                *self.0.last_parts.lock() = parts.clone();
                 info!(
                     "OCR install: done{}; local OCR picks it up now",
                     pack.as_deref()
@@ -881,6 +941,15 @@ impl Installer {
                 parts,
                 ..
             } => {
+                // An asked-for install that failed: counted, so a start runs it again
+                // only a few times.
+                if let Ok(t) = self.target() {
+                    let backends = t.backends_dir();
+                    if let Some(mut req) = InstallRequest::read(&backends).filter(|r| r.asked) {
+                        req.asked_failures += 1;
+                        let _ = req.write(&backends);
+                    }
+                }
                 let retry = {
                     let mut r = self.0.retries.lock();
                     let wait = (!needs_owner)
@@ -1038,6 +1107,12 @@ impl Installer {
                 stage: "checking".into(),
                 variant: Some(variant.clone()),
                 since: Some(now()),
+                parts: with_optional(
+                    &self.0.last_parts.lock(),
+                    &variant,
+                    InstallPart::RUNNING,
+                    None,
+                ),
                 ..OcrInstall::default()
             }));
         } else {
@@ -1115,6 +1190,12 @@ impl Installer {
                         variant: Some(variant.to_string()),
                         pack,
                         since: Some(now()),
+                        parts: with_optional(
+                            &self.0.last_parts.lock(),
+                            variant,
+                            InstallPart::DONE,
+                            None,
+                        ),
                         ..OcrInstall::default()
                     }));
                     if holds {
@@ -1169,8 +1250,17 @@ impl Installer {
         if holds {
             // The machine waited for it: it goes on without it (the warning stands),
             // as after an install that ended. A processor registers again on the CPU,
-            // and that registration waits for the next automatic fetch.
-            self.publish(None);
+            // and that registration waits for the next automatic fetch. A page that
+            // followed the backend's install keeps its parts, this one marked failed.
+            let last = self.0.last_parts.lock().clone();
+            self.publish((!last.is_empty()).then(|| OcrInstall {
+                state: OcrInstall::DONE.into(),
+                stage: "done".into(),
+                percent: Some(100),
+                since: Some(now()),
+                parts: with_optional(&last, variant, InstallPart::FAILED, Some(message.clone())),
+                ..OcrInstall::default()
+            }));
             self.0.running.store(false, Ordering::SeqCst);
             self.0.finished.send_modify(|n| *n += 1);
         }
@@ -1249,6 +1339,38 @@ impl Installer {
         }
         self.0.view.send_replace(view);
     }
+}
+
+/// `parts` (the backend's install, as it ended) with the optional pack `variant` as one
+/// more row in `state`: a page that followed the install keeps what it showed.
+fn with_optional(
+    parts: &[InstallPart],
+    variant: &str,
+    state: &str,
+    message: Option<String>,
+) -> Vec<InstallPart> {
+    let mut out: Vec<InstallPart> = parts
+        .iter()
+        .filter(|p| !p.id.starts_with("optional:"))
+        .cloned()
+        .collect();
+    if out.is_empty() {
+        return out;
+    }
+    let at = unix_now();
+    out.push(InstallPart {
+        id: format!("optional:{variant}"),
+        label: format!("{} (optional)", pack_label(variant)),
+        state: state.to_string(),
+        message: message.or_else(|| {
+            (state == InstallPart::RUNNING)
+                .then(|| "more runtimes for the card; OCR does not wait for it".to_string())
+        }),
+        started: Some(at),
+        ended: (state != InstallPart::RUNNING).then_some(at),
+        ..InstallPart::default()
+    });
+    out
 }
 
 /// The installer has something to say about the backend (installing, failed, missing):
@@ -2194,6 +2316,38 @@ mod tests {
         assert_eq!((p.done_bytes, p.percent), (Some(530), Some(100)));
     }
 
+    /// An optional pack fetched after the backend's install keeps that install's parts
+    /// (the wizard shows them) and adds one row of its own; with no install before it,
+    /// there is nothing to keep.
+    #[test]
+    fn an_optional_pack_keeps_the_installs_parts() {
+        let done = |id: &str| InstallPart {
+            id: id.into(),
+            label: id.into(),
+            state: InstallPart::DONE.into(),
+            total_bytes: Some(10),
+            ..InstallPart::default()
+        };
+        let parts = vec![done("pack"), done("model:hayai-nova"), done("check")];
+        let running = with_optional(&parts, "vulkan", InstallPart::RUNNING, None);
+        assert_eq!(running.len(), 4);
+        assert_eq!(&running[..3], &parts[..]);
+        assert_eq!(running[3].id, "optional:vulkan");
+        assert_eq!(running[3].label, "Vulkan backend pack (optional)");
+        assert_eq!(running[3].state, "running");
+        // Its end replaces its own row, never the install's.
+        let ended = with_optional(
+            &running,
+            "vulkan",
+            InstallPart::FAILED,
+            Some("no pack".into()),
+        );
+        assert_eq!(ended.len(), 4);
+        assert_eq!(ended[3].state, "failed");
+        assert_eq!(ended[3].message.as_deref(), Some("no pack"));
+        assert!(with_optional(&[], "vulkan", InstallPart::DONE, None).is_empty());
+    }
+
     /// A failure marks the part it happened in, with the reason; what never started
     /// stays waiting. A model file that fails marks its model.
     #[test]
@@ -2266,6 +2420,7 @@ mod tests {
             no_models: true,
             force: false,
             asked: true,
+            asked_failures: 0,
         };
         assert_eq!(
             r.args(),

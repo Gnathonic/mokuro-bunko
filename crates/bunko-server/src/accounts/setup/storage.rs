@@ -44,6 +44,15 @@ async fn folder(
     };
     let origin = origin(&client, &parts);
     let ocr_only = q.purpose.as_deref() == Some("simple");
+    // One look at a time per client: a later one replaces one still waiting.
+    let _turn = if q.path.is_some() {
+        match c.looks.turn(&client.ip).await {
+            Some(t) => Some(t),
+            None => return json_response(200, serde_json::json!({"superseded": true})),
+        }
+    } else {
+        None
+    };
     match blocking(move || c.folder_field(q.path.as_deref(), origin, ocr_only)).await {
         Ok(v) => json_response(200, v),
         Err(r) => r,

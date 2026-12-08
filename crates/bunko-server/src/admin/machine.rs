@@ -215,8 +215,11 @@ pub(super) async fn autostart(s: &AdminState, req: &ApiRequest) -> Response {
         );
     }
     blocking(move || match m.autostart(set) {
-        Ok(Some(on)) => ok(json!({"available": true, "on": on})),
-        Ok(None) => ok(json!({"available": false, "on": false})),
+        // `on`: this program starts at sign-in; `other`: another copy of Bunko does.
+        Ok(Some(a)) => {
+            ok(json!({"available": true, "on": a.on && a.ours, "other": a.on && !a.ours}))
+        }
+        Ok(None) => ok(json!({"available": false, "on": false, "other": false})),
         Err(e) => error(409, e),
     })
     .await

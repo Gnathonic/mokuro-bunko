@@ -26,6 +26,16 @@ pub struct MachineHooks {
     pub ocr: OcrControl,
 }
 
+/// The login item, as [`Machine::autostart`] finds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Autostart {
+    /// A login item exists.
+    pub on: bool,
+    /// It starts this program (false: another copy of Bunko, `other` names it when
+    /// known).
+    pub ours: bool,
+}
+
 /// What the setup's processor step answers on a build that runs no processor.
 pub const NO_PROCESSOR: &str = "This build cannot read OCR for another library (lite build)";
 
@@ -80,10 +90,15 @@ pub trait Machine: Send + Sync {
         Value::Null
     }
 
+    /// Setup completed: what it asked for of the OCR install stops being the setup's
+    /// (see the binary's machine).
+    fn setup_done(&self) {}
+
     /// "Start Bunko when I sign in": the desktop tray's own login item (the entry its
-    /// menu's "Start at login" makes and reads). `set`: turn it on or off first.
-    /// `Ok(None)`: this build has no tray, so there is nothing to start at login.
-    fn autostart(&self, _set: Option<bool>) -> Result<Option<bool>, String> {
+    /// menu's "Start at login" makes and reads). `set`: turn it on (for this program)
+    /// or off first. `Ok(None)`: this build has no tray, so there is nothing to start
+    /// at login.
+    fn autostart(&self, _set: Option<bool>) -> Result<Option<Autostart>, String> {
         Ok(None)
     }
 

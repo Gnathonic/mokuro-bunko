@@ -31,7 +31,8 @@ async fn a_stored_purpose_is_offered_until_setup_ends() {
         let r = env
             .send(json_body(
                 req("POST", "/setup/api/complete"),
-                json!({"purpose": "host", "admin": {"username": "admin", "password": "password123"}}),
+                json!({"purpose": "host", "admin": {"username": "admin", "password": "password123"},
+                       "library": {"serve_readers": false}}),
             ))
             .await;
         assert_eq!(r.status, 201, "{}", r.text());
@@ -73,4 +74,50 @@ async fn the_wizard_keeps_and_forgets_the_purpose() {
     // Set up: gone.
     env.user("admin", "password123", Role::Admin);
     assert_eq!(set(json!("host")).await.status, 410);
+}
+
+/// The hosting wizard's answers are the server's to require: a completion that never
+/// said whether readers connect, or who may join when they do (a resumed page that
+/// skipped those steps), is refused and nothing is set up.
+#[tokio::test]
+async fn hosting_needs_the_readers_and_join_answers() {
+    let env = Env::new();
+    let complete =
+        |body: serde_json::Value| env.send(json_body(req("POST", "/setup/api/complete"), body));
+    let admin = json!({"username": "owner", "password": "password123"});
+    let r = complete(json!({"purpose": "host", "admin": admin})).await;
+    assert_eq!(r.status, 400);
+    assert!(
+        r.json()["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("library.serve_readers"),
+        "{}",
+        r.text()
+    );
+    let r = complete(json!({"purpose": "host", "admin": admin,
+                            "library": {"serve_readers": true}}))
+    .await;
+    assert_eq!(r.status, 400);
+    assert!(
+        r.json()["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("registration.mode"),
+        "{}",
+        r.text()
+    );
+    let r = complete(json!({"purpose": "host", "admin": admin,
+                            "library": {"serve_readers": true},
+                            "registration": {"mode": "sometimes"}}))
+    .await;
+    assert_eq!(r.status, 400);
+    // Still owed: nothing was made.
+    let r = env.send(empty(req("GET", "/setup/api/options"))).await;
+    assert_eq!(r.status, 200);
+    let r = complete(json!({"purpose": "host", "admin": admin,
+                            "library": {"serve_readers": true},
+                            "registration": {"mode": "invite"}}))
+    .await;
+    assert_eq!(r.status, 201, "{}", r.text());
 }

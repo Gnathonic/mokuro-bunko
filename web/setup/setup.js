@@ -93,6 +93,7 @@
         if (first && at > 0) first.focus();
         if (id === 'step-where') enterWhere();
         if (id === 'step-readers') enterReaders();
+        if (id === 'step-registration') registrationSeen = true;
         if (id === 'step-admin') enterAdmin();
         if (id === 'step-ocr') enterOcr();
         if (id === 'step-install') enterInstall();
@@ -186,8 +187,10 @@
         if (!lite()) {
             let st = null;
             try { st = await getJSON('setup/api/ocr/install'); } catch (_) { /* none */ }
-            if (st && (st.running || st.install)) {
-                // An install for this setup: OCR is on this computer.
+            // The install this setup asked for (not any install of this server: an
+            // optional pack, or one the admin pages started, is no step of the setup).
+            if (st && st.asked) {
+                // OCR is on this computer.
                 $('ocr-on').checked = true;
                 $('ocr-elsewhere').checked = false;
                 try {
@@ -197,7 +200,11 @@
                 const preset = (ocrStep && ocrStep.current) || 'default';
                 chosen = { preset, backend: $('ocr-backend').value || 'auto', label: labelOf(preset) };
                 adoptInstall(st);
-                return 'step-install';
+                // The simple setup asks nothing else after the library (the admin
+                // password aside): it goes on at the install. Hosting still owes its
+                // own steps (readers, who may join, the admin): it goes on after the
+                // library, and the install step comes again in its turn.
+                if (purpose === 'simple' && !simplePassword()) return 'step-install';
             }
         }
         const p = path();
@@ -783,6 +790,7 @@
     // ---- readers -----------------------------------------------------------------------
 
     let readersSet = false;
+    let registrationSeen = false;
     function enterReaders() {
         const name = NAMES[where];
         $('readers-no-text').textContent = where === 'folder'
@@ -941,7 +949,9 @@
         const cards = d.presets.map((p) => {
             // What is already here is named so, and only what remains counts.
             const parts = [];
-            parts.push(pack.in_place ? 'backend pack already here' : 'backend pack ' + P().sizeText(pack.bytes) + ' (once)');
+            parts.push(pack.in_place ? 'backend pack already here'
+                : pack.missing ? 'backend pack: not in the install folder'
+                : 'backend pack ' + P().sizeText(pack.bytes) + ' (once)');
             (p.downloads || []).forEach((x) => parts.push(x.model + (x.present ? ' already here' : ' ' + P().sizeText(x.bytes))));
             const remains = p.total_bytes > 0;
             const foot = '<span class="preset-card__download">' + (remains
@@ -958,8 +968,16 @@
         $('ocr-presets-note').textContent = d.layers_pinned
             ? d.layers_pinned + ' sets the layers here: Bunko installs what they need.'
             : 'Each layer writes its own OCR file. Your own list of layers can be set up later, under OCR in the admin panel.';
-        if (pack.source === 'folder' && !pack.in_place) {
+        if (pack.source === 'folder' && !pack.in_place && !pack.missing) {
             $('ocr-presets-note').textContent += ' The backend pack comes from ' + pack.from + ' (ocr.install_from).';
+        }
+        // The install folder lacks this computer's pack: said before Install (the
+        // install takes the pack from that folder only, so it would fail).
+        const miss = $('ocr-pack-missing');
+        miss.hidden = !pack.missing;
+        if (pack.missing) {
+            miss.textContent = 'The install folder ' + pack.from + ' (ocr.install_from) has no ' + pack.missing
+                + ', the backend pack this computer needs. Put that file there, or clear ocr.install_from to download it, then reload this page.';
         }
     }
 
@@ -1221,8 +1239,14 @@
         $('install-finish').disabled = !ready;
         $('install-finish').hidden = !ready;
         $('install-background').hidden = ready;
-        $('install-background').textContent = failed ? 'Finish without OCR for now' : 'Finish now, keep installing';
-        $('install-background-note').hidden = ready || failed;
+        // A failure: OCR stays chosen, and Bunko tries the install again (in a few
+        // minutes, and at its next starts, a few times at most); the tray and the
+        // admin page say how it went and keep a Retry.
+        $('install-background').textContent = failed ? 'Finish, and try the install again later' : 'Finish now, keep installing';
+        $('install-background-note').textContent = failed
+            ? 'Bunko tries the install again in a few minutes and when it next starts; the tray icon and the admin page say how it went, with a Retry.'
+            : 'Bunko keeps installing after setup: the last page and the tray icon say when OCR is ready.';
+        $('install-background-note').hidden = ready;
     }
 
     function setupPinned(p) {
@@ -1346,12 +1370,16 @@
         const username = options.admin_preset ? 'admin' : $('admin-username').value.trim();
         const password = options.admin_preset || (simple && !simplePassword()) ? '' : $('admin-password').value;
         const readers = !simple && checked('readers') === 'yes';
+        // Only the answers this page was given: a step it never showed (a reload that
+        // resumed past it) sends none, and the server asks for it.
         const payload = {
             purpose: simple ? 'simple' : 'host',
             admin: { username, password },
-            registration: { mode: readers ? (checked('reg-mode') || 'self') : 'disabled' },
-            library: { serve_readers: readers, link_progress: readers && isCloud() && $('readers-link').checked },
+            library: { link_progress: readers && isCloud() && $('readers-link').checked },
         };
+        if (simple || checked('readers')) payload.library.serve_readers = readers;
+        if (!readers) payload.registration = { mode: 'disabled' };
+        else if (registrationSeen) payload.registration = { mode: checked('reg-mode') || 'self' };
         if (readers) payload.remote = remote();
         if (options.ocr) payload.ocr = { on: $('ocr-on').checked, backend: $('ocr-backend').value };
         if (lite()) payload.processor = { create: $('proc-create').checked };
@@ -1487,8 +1515,9 @@
     }
 
     // "Start Bunko when I sign in" (the desktop app's own window only): the tray's login
-    // item, through the admin API (the server sets it). Ticked by default, so it is
-    // turned on as the page shows it; a change applies at once.
+    // item, through the admin API (the server sets it). This program's item: ticked.
+    // Another copy's: unticked with a word, nothing written until it is ticked. None:
+    // ticked and written as the page shows it (the default). A change applies at once.
     async function offerAutostart() {
         let a = null;
         try { a = await getJSON('_admin/api/machine/autostart', ''); } catch (_) { return; }
@@ -1505,10 +1534,14 @@
                 if (r.ok) box.checked = !!d.on;
             } catch (_) { /* the next change tries again */ }
         };
-        box.checked = true;
+        box.checked = !a.other;
+        $('done-autostart-other').hidden = !a.other;
         $('done-autostart').hidden = false;
-        box.addEventListener('change', () => apply(box.checked));
-        if (!a.on) apply(true);
+        box.addEventListener('change', () => {
+            $('done-autostart-other').hidden = true;
+            apply(box.checked);
+        });
+        if (!a.on && !a.other) apply(true);
     }
 
     function showPairing(p, token) {

@@ -706,6 +706,11 @@ async fn options(State(d): State<AccountsDeps>, client: Client, parts: Parts) ->
     } else {
         simple_access(&d, &client, &parts.headers)
     };
+    // What this setup is for, read off the async workers (a file in the storage folder).
+    let base = d.core.config.read().storage.base_path.clone();
+    let stored = blocking(move || stored_purpose(&base))
+        .await
+        .unwrap_or(None);
     let machine = d.machine.clone();
     let ocr = match machine {
         Some(m) => blocking(move || m.setup_options())
@@ -768,7 +773,7 @@ async fn options(State(d): State<AccountsDeps>, client: Client, parts: Parts) ->
             "library": library,
             // What this setup is for, as chosen before (the desktop app's first screen,
             // or the wizard's first step): the wizard resumes past that question.
-            "purpose": stored_purpose(&d.core.config.read().storage.base_path),
+            "purpose": stored,
         }),
     )
 }
@@ -1056,6 +1061,15 @@ async fn complete(
     {
         return json_error(400, &msg);
     }
+    // The hosting wizard (it names its purpose) answers its questions: whether readers
+    // connect and who may join when they do. A request that skipped them is refused:
+    // the page is not the guard. A request naming no purpose (a script) keeps the old
+    // defaults.
+    if data.get("purpose").and_then(Value::as_str) == Some("host")
+        && let Err(msg) = host_answers(&data, &plan)
+    {
+        return json_error(400, &msg);
+    }
     // The simple setup in the desktop app's own window (`admin.in_app`, InApp): no admin
     // account at all (the app's owner is its admin), nothing moves, and the network
     // port stays closed. Hosting from there makes an admin with a password.
@@ -1251,6 +1265,9 @@ async fn complete(
     d.setup.mark_complete();
     let base = d.core.config.read().storage.base_path.clone();
     let _ = blocking(move || store_purpose(&base, None)).await;
+    if let Some(m) = d.machine.clone() {
+        let _ = blocking(move || m.setup_done()).await;
+    }
     // Readers from the desktop app's window: the network port opens, and the admin
     // page is the network port's from now on.
     let web_admin = open_port.then(|| {
@@ -1346,6 +1363,32 @@ async fn complete(
 }
 
 const VALID_MODES: [&str; 4] = ["disabled", "self", "invite", "approval"];
+
+/// The hosting wizard's own answers (see [`complete`]): `library.serve_readers` and,
+/// when readers connect, a registration mode, unless the environment pins them (the
+/// admin account is checked as for any request).
+fn host_answers(data: &serde_json::Map<String, Value>, plan: &SetupPlan) -> Result<(), String> {
+    let readers = match plan.readers {
+        Some((r, _)) => r,
+        None if env_pin("MOKURO_SERVE_READERS").is_some() => true,
+        None => {
+            return Err(
+                "library.serve_readers: say whether readers connect to this Bunko (the Readers step)"
+                    .into(),
+            );
+        }
+    };
+    if readers && env_pin("MOKURO_REGISTRATION_MODE").is_none() {
+        let mode = data
+            .get("registration")
+            .and_then(|r| r.get("mode"))
+            .and_then(Value::as_str);
+        if !mode.is_some_and(|m| VALID_MODES.contains(&m)) {
+            return Err("registration.mode: say who may join (the Who may join step)".into());
+        }
+    }
+    Ok(())
+}
 
 /// The setup's answers beyond the admin account and the registration mode, checked
 /// before anything is written.

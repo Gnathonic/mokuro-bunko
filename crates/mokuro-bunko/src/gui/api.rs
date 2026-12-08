@@ -606,6 +606,7 @@ async fn ocr_request(State(state): S, Json(b): Json<OcrRequestBody>) -> Response
             force: b.force,
             // Asked for on this page: a restart before it ends finishes it.
             asked: true,
+            asked_failures: 0,
         };
         if let Some(v) = &req.variant
             && !["cpu", "cu130", "rocm7.1", "vulkan"].contains(&v.as_str())

@@ -142,7 +142,8 @@
             } catch (e) {
                 look = { verdict: 'error', tone: 'bad', title: 'Bunko could not look at this folder.', detail: e.message, usable: true };
             }
-            if (mine !== seq) return;
+            // A look the server dropped for a later one of this page (one at a time).
+            if (mine !== seq || look.superseded) return;
             if (look.verdict !== 'error') cache.set(text, look);
             showVerdict(look);
             tell(look);
@@ -392,6 +393,7 @@
                 let look = cache.get(d.path);
                 if (!look) {
                     try { look = await opts.look(d.path); } catch (_) { look = null; }
+                    if (look && look.superseded) look = null;
                     if (look) cache.set(d.path, look);
                 }
                 if (mine !== lookSeq || !look) return;

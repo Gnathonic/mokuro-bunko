@@ -573,6 +573,11 @@ pub struct BenchOp {
     pub pages: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub precision_only: bool,
+    /// The search's time budget in seconds, when the library bounds it below the
+    /// processor's own (a benchmark that volumes wait for). Past it no trial starts and
+    /// the best measured so far is the result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_seconds: Option<f64>,
 }
 
 // --- events: processor → library ---------------------------------------------------------

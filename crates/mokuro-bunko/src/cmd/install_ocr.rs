@@ -1431,6 +1431,15 @@ mod full {
     /// Pack archive files for `variant` in a local directory: the whole archive or its
     /// numbered parts, preferring this version's:
     /// `mokuro-bunko-backend-<ver>-<platform>-<variant>.tar.zst`.
+    /// The file name of release `version`'s pack archive of `variant` for `target`
+    /// (what an install folder must hold, whole or in `.001`… parts).
+    pub fn pack_file_name(target: &str, variant: &str, version: &str) -> String {
+        format!(
+            "mokuro-bunko-backend-{version}-{}-{variant}.tar.zst",
+            pack_platform(target)
+        )
+    }
+
     pub fn local_parts(dir: &Path, target: &str, variant: &str, version: &str) -> Vec<PathBuf> {
         let platform = pack_platform(target);
         let new_ours = format!("mokuro-bunko-backend-{version}-{platform}-{variant}.tar.zst");
@@ -1568,8 +1577,8 @@ mod full {
                 if files.is_empty() {
                     return Err(PackFailure::owner(
                         format!(
-                            "no mokuro-bunko-backend-{version}-{}-{variant}.tar.zst in {}",
-                            pack_platform(target),
+                            "no {} in {}",
+                            pack_file_name(target, variant, version),
                             dir.display()
                         ),
                         "Put the pack archive of this release in that folder, or install without --from.",
