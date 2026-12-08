@@ -138,10 +138,11 @@ async function loadStorage() {
     const ob = st.outbox;
     stEl('storage-outbox').hidden = !ob;
     if (ob) {
-        // Folded away without readers, unless something in it needs attention:
-        // a conflict, or an upload held or failed.
-        stFoldAttention('storage-outbox-fold', 'so-badge',
-            (st.conflicts || []).length > 0 || (ob.held || 0) > 0 || (ob.failed || 0) > 0);
+        // Folded away without readers, unless something in it needs attention
+        // (the server's `attention`: a conflict, a failed upload, or one held for
+        // another reason than the library's first claim, which every upload waits for).
+        stFoldAttention('storage-outbox-fold', 'so-badge', typeof ob.attention === 'boolean' ? ob.attention
+            : (st.conflicts || []).length > 0 || (ob.held || 0) > 0 || (ob.failed || 0) > 0);
         stText('so-owed', ob.owed + (ob.uploading ? ' (' + ob.uploading + ' uploading now)' : ''));
         stText('so-oldest', ob.oldest ? ob.oldest.path + ' (' + ob.oldest.state.toLowerCase() + ', ' + ob.oldest.attempts + ' tries)' : '');
         stText('so-error', ob.last_error);

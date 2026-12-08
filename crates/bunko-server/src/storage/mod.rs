@@ -485,10 +485,17 @@ impl StoreHandle {
                 &s.instance_id(),
             )
         });
-        // Why the held uploads wait, when it is the library as a whole that holds them.
+        // Why the held uploads wait, when it is the library as a whole that holds them,
+        // and whether the Uploads card needs the admin (`attention`).
         let outbox = match (outbox, &self.store, &submissions) {
             (Some(mut ob), Some(s), Some(sub)) => {
                 let held = ob["held"].as_u64().unwrap_or(0) > 0;
+                ob["attention"] = json!(outbox_needs_attention(
+                    conflicts.len(),
+                    ob["held"].as_u64().unwrap_or(0),
+                    ob["failed"].as_u64().unwrap_or(0),
+                    held_while_starting(self.adopted(), s.lease_event()),
+                ));
                 let why = held_because(
                     self.adopted(),
                     (
@@ -645,6 +652,20 @@ fn held_because(
         }
         Some(LeaseEvent::Acquired | LeaseEvent::HeartbeatFailed { .. }) => None,
     }
+}
+
+/// Uploads held while this Bunko first reads the library and claims it: they wait as
+/// they should (every upload does until then), nothing the admin has to do.
+fn held_while_starting(adopted: bool, lease: Option<bunko_remote::status::LeaseEvent>) -> bool {
+    use bunko_remote::status::LeaseEvent;
+    !adopted || matches!(lease, None | Some(LeaseEvent::Claiming))
+}
+
+/// Whether the Library tab's "Uploads, caches and conflicts" card needs the admin: a
+/// conflict, a failed upload, or a held one that is not only waiting for the library's
+/// first claim (`starting`, [`held_while_starting`]).
+fn outbox_needs_attention(conflicts: usize, held: u64, failed: u64, starting: bool) -> bool {
+    conflicts > 0 || failed > 0 || (held > 0 && !starting)
 }
 
 /// The lease as the Storage panel shows it (holder, epoch, last seen).
@@ -1413,6 +1434,28 @@ mod tests {
             .contains("claiming the library (about 6 min left)")
         );
         assert_eq!(why(true, Some(LeaseEvent::Acquired), None), None);
+    }
+
+    /// A fresh library's uploads wait while Bunko reads and claims it: no "Needs
+    /// attention" then. A failed upload, a conflict, or an upload still held once the
+    /// library is Bunko's (or another Bunko's) does.
+    #[test]
+    fn held_uploads_need_attention_only_after_the_first_claim() {
+        use bunko_remote::status::LeaseEvent;
+        let starting = |adopted, lease| super::held_while_starting(adopted, lease);
+        assert!(starting(false, None));
+        assert!(starting(true, None));
+        assert!(starting(true, Some(LeaseEvent::Claiming)));
+        assert!(!starting(true, Some(LeaseEvent::Acquired)));
+        assert!(!starting(true, Some(LeaseEvent::Released)));
+        let needs = super::outbox_needs_attention;
+        // Claiming, uploads held: normal.
+        assert!(!needs(0, 3, 0, true));
+        assert!(!needs(0, 0, 0, false));
+        // Held after the claim, failed, or a conflict: the admin looks.
+        assert!(needs(0, 3, 0, false));
+        assert!(needs(0, 0, 1, true));
+        assert!(needs(1, 0, 0, true));
     }
 
     #[test]
