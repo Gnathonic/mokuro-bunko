@@ -742,6 +742,25 @@
   are test builds, never offered as an update.
 
 ### Changed
+- **A cloud library is Bunko's as soon as it starts looking after it.** Bunko no
+  longer waits about 10 minutes before its first claim on a cloud library (or the
+  first after a long stop): it writes its marker and holds the library at once, so
+  uploads, moves and OCR results go through from the start. Only another Bunko's
+  marker that is still live keeps it out. The Storage page then asks: **Another Bunko
+  is using this library**, "laptop" last checked in 3 min ago, with **Use this
+  computer instead** and **Leave it to laptop**; it says when the other one looks
+  like an earlier install on this computer, or this Bunko's own earlier run restored
+  from a backup. "Leave it" is remembered; this Bunko still takes the library by
+  itself once the other one quits or stops checking in. A Bunko whose library was
+  taken over says so and never takes it back by itself. A Bunko started on this
+  computer for the same library under another store folder (another Google pairing,
+  another folder path) is not "another Bunko". The tray says "{name} is using it", and
+  a server without a screen logs one line saying how to take over.
+- **Quit hands a cloud library over.** The tray's Quit writes `released` into the
+  library's marker (waiting at most 5 s), so another Bunko takes the library at once
+  instead of after its marker runs out. A restart for an update, and a stop by a
+  signal (`docker stop`, Ctrl+C), still write nothing. Before `released` is written,
+  Bunko stops starting writes and lets the one in flight finish, also on Disconnect.
 - **An admin without a password signs in only while the server is closed to
   others**: the socket it is bound to is a loopback address (not only `server.host`,
   which a setup may change for the next start), readers are not served, registration
@@ -1072,6 +1091,11 @@
 - **Dependency updates**: zip 9, rcgen 0.14, windows 0.62, windows-sys 0.61.
 
 ### Fixed
+- **A restarted Bunko writes nothing to a cloud library before its claim.** The
+  lease state the previous run left let writes through for up to half the lease
+  time after a restart, even when another Bunko had taken the library over
+  meanwhile; and on MEGA, a replace a crash had interrupted removed the old file
+  while another Bunko held the library. Both now wait until this Bunko holds it.
 - **A disconnected cloud library's folder is removed even when the first try fails.**
   The start after a Disconnect removes the store's folder; when something in it could
   not be removed (a file still open), the mark that asks for the removal could already
