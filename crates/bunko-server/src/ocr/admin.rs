@@ -18,8 +18,10 @@ type JudgedRow = (Map<String, Value>, HashMap<String, Value>);
 use super::profiles::{LOCAL_PROFILE, Profiles, profile_key};
 use super::sched::{BenchRequest as SchedBench, Scheduler};
 use crate::admin::ocr::{
-    BenchRequest, OcrAdmin, OcrError, catalog, default_devices, generation_entry, stage_rows,
+    BenchRequest, MachineRates, OcrAdmin, OcrError, catalog, default_devices, generation_entry,
+    stage_rows,
 };
+use bunko_core::engines::{LicenseClass, MachineMemory};
 
 const WAIT: Duration = Duration::from_secs(10);
 pub const GEN_STATS_TTL_SECONDS: u64 = 60;
@@ -629,6 +631,139 @@ impl OcrAdmin for OcrControl {
 
     fn queue_changed(&self) {
         let _ = ask(self, |s| s.bump_page_pub());
+    }
+
+    /// The permissive class, this server's own build's classes while it does OCR, and
+    /// the class of every model a machine of the library (connected or remembered)
+    /// offers in its catalog.
+    fn license_classes(&self, config: &Config) -> Vec<LicenseClass> {
+        let mut out = vec![LicenseClass::Permissive];
+        if config.processes_locally(self.has_local()) {
+            out.extend(self.local_license_classes());
+        }
+        let offered: Vec<String> = ask(self, |s| {
+            let mut ids: Vec<String> = Vec::new();
+            for m in s.machines.values() {
+                ids.extend(m.catalog.engines.iter().cloned());
+                ids.extend(m.catalog.detectors.iter().cloned());
+            }
+            for name in s.profiles.names() {
+                if let Some(c) = s.profiles.load(&name).get("catalog") {
+                    for k in ["engines", "detectors"] {
+                        if let Some(list) = c.get(k).and_then(Value::as_array) {
+                            ids.extend(list.iter().filter_map(Value::as_str).map(str::to_string));
+                        }
+                    }
+                }
+            }
+            ids
+        })
+        .unwrap_or_default();
+        for id in offered {
+            let class = bunko_core::engines::engine(&id)
+                .map(|e| e.class)
+                .or_else(|| bunko_core::engines::detector(&id).map(|d| d.class));
+            if let Some(c) = class {
+                out.push(c);
+            }
+        }
+        let mut seen = Vec::new();
+        out.retain(|c| {
+            let new = !seen.contains(c);
+            seen.push(*c);
+            new
+        });
+        out
+    }
+
+    /// From the Processors card's speed list: per machine and row, its benchmark (pages
+    /// a minute, made pages a second), else its recent volumes' real rate.
+    fn layer_rates(&self, _config: &Config) -> Vec<MachineRates> {
+        let speed = ask(self, |s| s.admin_speed(None)).unwrap_or_default();
+        speed
+            .iter()
+            .map(|entry| {
+                let rates = entry
+                    .get("layers")
+                    .and_then(Value::as_array)
+                    .map(|layers| {
+                        layers
+                            .iter()
+                            .filter_map(|l| {
+                                let id = l.get("generation_id")?.as_str()?.to_string();
+                                let per_minute =
+                                    |k: &str| l.get(k).and_then(Value::as_f64).filter(|v| *v > 0.0);
+                                let ppm = per_minute("bench_pages_per_minute")
+                                    .or_else(|| per_minute("pages_per_minute"))?;
+                                Some((id, ppm / 60.0))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                MachineRates {
+                    machine: entry
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    local: entry.get("local") == Some(&json!(true)),
+                    rates,
+                }
+            })
+            .collect()
+    }
+
+    /// This server (while it does OCR) and every connected processor: the memory each
+    /// reported, and whether it has a card that runs models. This server's memory is
+    /// read here when its own OCR has not reported yet.
+    fn machine_memory(&self, config: &Config) -> Vec<(String, MachineMemory)> {
+        let local = config.processes_locally(self.has_local());
+        let mut out = ask(self, move |s| {
+            s.machines
+                .values()
+                .filter(|m| m.connected() && (!m.local || local))
+                .map(|m| {
+                    let has_card = m
+                        .catalog
+                        .devices
+                        .iter()
+                        .any(|d| d.id.starts_with("gpu:") && !d.formats.is_empty());
+                    let who = if m.local {
+                        "this computer".to_string()
+                    } else {
+                        m.name.clone()
+                    };
+                    let ram_mb = m.host.memory_mb.or_else(|| {
+                        m.local
+                            .then(bunko_core::engines::system_memory_mb)
+                            .flatten()
+                    });
+                    (
+                        who,
+                        MachineMemory {
+                            ram_mb,
+                            card_mb: m.host.gpu_memory_mb,
+                            has_card,
+                        },
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+        if local && !out.iter().any(|(who, _)| who == "this computer") {
+            out.insert(
+                0,
+                (
+                    "this computer".to_string(),
+                    MachineMemory {
+                        ram_mb: bunko_core::engines::system_memory_mb(),
+                        card_mb: None,
+                        has_card: false,
+                    },
+                ),
+            );
+        }
+        out
     }
 
     /// `/api/ocr/upgrade` (GET census), `/api/ocr/upgrade/<volume>` (POST: upgrade that

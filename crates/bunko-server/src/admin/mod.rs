@@ -17,6 +17,7 @@ mod accounts;
 mod audit;
 mod machine;
 pub mod ocr;
+mod presets;
 mod settings;
 mod status;
 mod storage;
@@ -141,6 +142,7 @@ pub fn router(deps: AdminDeps) -> Router {
         config_lock: parking_lot::Mutex::new(()),
         machine_actions: parking_lot::Mutex::new(std::collections::HashMap::new()),
     }));
+    presets::spawn_resort(&state);
     Router::new()
         .route("/_admin", any(entry))
         .route("/_admin/", any(entry))
@@ -382,6 +384,7 @@ async fn dispatch(s: &AdminState, api_path: &str, req: ApiRequest) -> Response {
         ["ocr", "generations"] if get => ocr::http::list(s).await,
         ["ocr", "generations"] if put => ocr::http::replace(s, &req).await,
         ["ocr", "generations", "derive"] if post => ocr::http::derive(s, &req).await,
+        ["ocr", "generations", "preset"] if post => presets::apply(s, &req).await,
         ["ocr", "devices", "refresh"] if post => ocr::http::refresh_devices(s).await,
         ["ocr", "generations", middle @ .., "pools"] if put && !middle.is_empty() => {
             ocr::http::pools(s, &req, &decode_segment(&middle.join("/"))).await
