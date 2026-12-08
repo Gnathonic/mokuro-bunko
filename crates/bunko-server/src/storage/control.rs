@@ -237,7 +237,9 @@ impl StorageControl {
     /// computer: the folder browser answers it), the operator's `roots` (only to a
     /// caller elsewhere, the folders it may name), and a `suggestion` (this computer
     /// only, [`super::folder_look::suggestion`]).
-    pub fn folder_field(&self, path: Option<&str>, origin: RequestOrigin) -> Value {
+    /// `ocr_only`: the setup that only adds OCR (purpose `simple`), where a folder
+    /// Bunko cannot write is refused.
+    pub fn folder_field(&self, path: Option<&str>, origin: RequestOrigin, ocr_only: bool) -> Value {
         use super::folder_look::{Asking, look, suggestion};
         let config = (self.read)();
         let lib = &config.storage.library;
@@ -252,6 +254,7 @@ impl StorageControl {
             roots: &lib.folder_roots,
             asker,
             cloud_dir: &self.cloud_dir,
+            ocr_only,
         };
         if let Some(p) = path.filter(|p| !p.trim().is_empty()) {
             return json!(look(p, &asking));

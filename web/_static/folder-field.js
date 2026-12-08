@@ -161,8 +161,12 @@
             timer = setTimeout(lookNow, DEBOUNCE_MS);
         }
 
+        // The whole path on hover: the field shows only part of a long one.
+        function showTitle() { input.title = input.value.trim(); }
+
         function setPath(p, focusAfter) {
             input.value = p;
+            showTitle();
             // The end of the path (the folder's own name) in view.
             input.scrollLeft = input.scrollWidth;
             lookNow();
@@ -404,7 +408,7 @@
             load(start);
         }
 
-        input.addEventListener('input', lookSoon);
+        input.addEventListener('input', () => { showTitle(); lookSoon(); });
         input.addEventListener('keydown', (ev) => {
             if (ev.key === 'Enter') {
                 ev.preventDefault();
@@ -423,6 +427,7 @@
             lookNow();
         }
 
+        showTitle();
         showContext();
         refresh();
         return {

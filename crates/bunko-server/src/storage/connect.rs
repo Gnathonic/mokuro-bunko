@@ -155,6 +155,11 @@ pub struct ConnectRequest {
     pub mega: Option<MegaForm>,
     /// The admin chose "use this account's library instead" (§7).
     pub use_this_account: bool,
+    /// `simple`: the setup wizard's "Add OCR to my Mokuro Reader library", whose only
+    /// job is to save OCR text in the library: a folder Bunko cannot write is refused
+    /// ([`super::folder_look::SIMPLE_UNWRITABLE`]). Anything else: hosting, where a
+    /// read-only library is fine (the Check warns).
+    pub purpose: Option<String>,
 }
 
 impl fmt::Debug for ConnectRequest {
@@ -177,6 +182,7 @@ impl fmt::Debug for ConnectRequest {
                 &self.mega.as_ref().map(|m| (&m.email, "<redacted>")),
             )
             .field("use_this_account", &self.use_this_account)
+            .field("purpose", &self.purpose)
             .finish()
     }
 }
@@ -272,6 +278,8 @@ pub struct CheckReport {
     pub lease: Option<String>,
     /// The folder was created by this Check.
     pub created: bool,
+    /// A folder library Bunko cannot write to (its probe could create nothing there).
+    pub unwritable: bool,
     /// The line the wizard shows.
     pub summary: String,
 }
@@ -436,6 +444,7 @@ pub fn folder_report(
     };
     let mut warnings = Vec::new();
     if report.found && probe.reachable && !probe.writable {
+        report.unwritable = true;
         warnings.push(
             "Bunko cannot write to this folder, so OCR results, covers and series info cannot be saved there.",
         );
@@ -1968,6 +1977,7 @@ impl Connector {
         req: ConnectRequest,
         origin: RequestOrigin,
     ) -> Result<Option<Held>, String> {
+        let ocr_only = req.purpose.as_deref() == Some("simple");
         // Quotes, a `file://` address: the field's own normalisation.
         let typed = super::folder_look::typed_path(&req.path.unwrap_or_default());
         let base = self
@@ -1995,6 +2005,9 @@ impl Connector {
         let (_, check) = self
             .inspect(session, LibraryBackend::Folder, &auth, folder)
             .await?;
+        if ocr_only && check.unwritable {
+            return Err(super::folder_look::SIMPLE_UNWRITABLE.into());
+        }
         let id = bunko_remote::folder::account_id(&path);
         let account = AccountInfo {
             id: id.clone(),
