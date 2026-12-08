@@ -94,6 +94,13 @@ function hostsReaders() {
     return !panelMode || panelMode.serve_readers !== false;
 }
 
+// What the panel calls the machine Bunko runs on: "this server" while it hosts
+// readers, "this computer" without them (the This computer tab's name).
+function thisMachine(capital) {
+    const name = hostsReaders() ? 'this server' : 'this computer';
+    return capital ? name.charAt(0).toUpperCase() + name.slice(1) : name;
+}
+
 async function loadPanelMode() {
     try {
         const st = await apiGet('/status');
@@ -137,7 +144,11 @@ function applyPanelMode() {
     // The backend line repeats This computer's; the Users count is readers'.
     document.getElementById('ocr-env-field').hidden = !hosting;
     document.getElementById('status-users-card').hidden = !hosting;
-    document.getElementById('processors-add').hidden = hosting;
+    // How to add a processor: in the desktop app there is no network port until
+    // readers connect; a web or CLI server says what to run.
+    const inApp = !!(panelMode && panelMode.in_app);
+    document.getElementById('processors-add').hidden = hosting || inApp;
+    document.getElementById('processors-add-app').hidden = hosting || !inApp;
     // Without readers, what is rarely needed folds away (closed when the mode is
     // entered; storage.js opens a Library card that needs attention). With
     // readers every fold is open and its summary hidden: the page is as it was.
@@ -714,13 +725,16 @@ function renderProcessors(data) {
     const remote = rows.filter((p) => !p.local).length;
     const last = data.last_disconnect;
     if (remote === 0 && !data.local_processing) {
-        hint.textContent = 'This server does no OCR of its own; the queue holds until a processor logs in.';
+        hint.textContent = thisMachine(true) + ' does no OCR of its own; the queue holds until a processor logs in.';
     } else if (remote === 0) {
-        hint.textContent = 'This server does its own OCR. Run `mokuro-bunko processor serve` on another ' +
-            'machine, logged in with an account whose role is Processor, to add one.';
+        // Without readers the Processors note below says how to add a machine.
+        hint.textContent = hostsReaders()
+            ? 'This server does its own OCR. Run `mokuro-bunko processor serve` on another ' +
+              'machine, logged in with an account whose role is Processor, to add one.'
+            : 'This computer does its own OCR.';
     } else {
         hint.textContent = remote + ' processor' + (remote === 1 ? '' : 's') + ' connected' +
-            (data.local_processing ? ', beside this server\'s own hardware.' : '.');
+            (data.local_processing ? ', beside ' + thisMachine() + '\'s own hardware.' : '.');
     }
     renderLocalInstall(data.local_install);
     const held = data.processing_hold;
@@ -791,7 +805,7 @@ function renderLocalInstall(install) {
     const stuck = install.state === 'failed' || install.state === 'missing';
     box.hidden = false;
     box.classList.toggle('gen-banner--info', !stuck);
-    box.innerHTML = '<strong>This server:</strong> ' + escapeHtml(installSummary(install)) +
+    box.innerHTML = '<strong>' + thisMachine(true) + ':</strong> ' + escapeHtml(installSummary(install)) +
         (install.action && stuck ? '<div class="form-hint">' + escapeHtml(install.action) + '</div>' : '') +
         (stuck ? ' <button type="button" class="btn btn--small" id="processors-install-retry">' +
             (install.state === 'missing' ? 'Install' : 'Retry') + '</button>' : '');
@@ -939,6 +953,8 @@ function processorHardware(host) {
 function processorRowHtml(p, machine) {
     const local = p ? !!p.local : !!machine.local;
     const name = p ? p.name : (local ? 'this server' : machine.name);
+    // The row of the machine Bunko runs on reads as the panel names it.
+    const shown = local ? thisMachine() : name;
     const online = p ? true : !!machine.connected;
     // The GPU is in the hardware column, so the name is the bare name
     // rather than the "tower (RTX 4090)" label. What a connected processor
@@ -952,7 +968,7 @@ function processorRowHtml(p, machine) {
     return (
         '<tr data-processor="' + escapeHtml(name) + '"' + (online ? '' : ' class="processors-row--offline"') + '>' +
         '<td class="processors-machine">' +
-        '<span class="processors-machine__name">' + escapeHtml(name) + '</span>' +
+        '<span class="processors-machine__name">' + escapeHtml(shown) + '</span>' +
         (online ? '' : ' <span class="processors-machine__offline">offline</span>') +
         (installing ? ' <span class="processors-machine__installing">installing</span>' : '') +
         (p && p.pause && p.pause.paused && p.pause.reason !== 'installing' ? ' <span class="processors-machine__paused">paused</span>' : '') +
@@ -1653,7 +1669,7 @@ function genAllMachines() {
 }
 
 function genMachineLabel(name) {
-    if (name === 'local') return 'this server';
+    if (name === 'local') return thisMachine();
     const found = genProcessors.find((p) => p.name === name);
     return found ? (found.label || found.name) : name;
 }
@@ -2406,7 +2422,7 @@ function genMachineRowHtml(row, index) {
 function genMachineFieldHtml(row, index) {
     if (!genHasMachineChoice(row)) return '';
     const chosen = genMachine(row);
-    const options = [{ name: GEN_ALL, label: 'All machines' }, { name: 'local', label: 'this server' }].concat(
+    const options = [{ name: GEN_ALL, label: 'All machines' }, { name: 'local', label: thisMachine() }].concat(
         genProcessors.map((p) => ({ name: p.name, label: p.label || p.name }))
     );
     const id = 'gen-machine-' + index;
