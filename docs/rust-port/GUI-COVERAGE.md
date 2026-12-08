@@ -51,7 +51,7 @@ front (`--config`).
 | `serve --host` | CLI-only because where the server listens is fixed before it serves (`server.host`, `MOKURO_HOST`); the chooser keeps the default (the home network) |
 | `serve --port` | CLI-only because where the server listens is fixed before it serves (`server.port`, `MOKURO_PORT`); the chooser picks a free port from 8080 |
 | `serve --ocr` | [This server](/_admin#server) → OCR → Run it on (`ocr.backend`: auto, CPU, or the GPU found) |
-| `serve --generations` | [Settings](/_admin#settings) → OCR → Generations |
+| `serve --generations` | [Settings](/_admin#settings) → OCR → OCR setup: a preset (`ocr.preset`, each layer with its measured rate and Benchmark & tune), or Custom, the generations edited by hand (Add generation offers the presets' layers as templates) |
 | `setup` | The server's own [setup](/setup): where the library lives (this computer, a local folder, Google Drive, OneDrive, MEGA, a WebDAV server), Connect and Check, whether readers connect, admin account, who may join and remote access (tunnel, Dynamic DNS, HTTPS) when they do, OCR on this machine (lite build: connect a processor). From another computer it asks for the one-time code in the server log |
 | `setup --skip-if-exists` | CLI-only because it exists for container entrypoints and scripts; [setup](/setup) only runs while no admin exists |
 | `doctor` | [This server](/_admin#server) → Diagnostics → Run checks |
@@ -101,7 +101,7 @@ front (`--config`).
 |---|---|
 | `config` | [Settings](/_admin#settings) and [This server](/_admin#server) change the keys a page needs |
 | `config show` | CLI-only because it prints the whole file with `MOKURO_*` applied, for the terminal; the pages show each setting where it is changed |
-| `config set` | CLI-only because it reaches every key, including the ones fixed before the server starts; [Settings](/_admin#settings) changes the common ones live |
+| `config set` | CLI-only because it reaches every key, including the ones fixed before the server starts; [Settings](/_admin#settings) changes the common ones live (`ocr.preset`: Settings → OCR → OCR setup) |
 | `config set <KEY>` | CLI-only because `config set` is |
 | `config set <VALUE>` | CLI-only because `config set` is |
 | `config path` | [This server](/_admin#server) → Log names the storage folder; CLI-only for the config file's path, which a page cannot open |

@@ -265,7 +265,9 @@
   library step). The simple setup asks where Mokuro Reader keeps the library (a
   folder, Google Drive, OneDrive, MEGA or a WebDAV server; not "This computer"),
   connects and checks it, then asks about OCR on this machine. It serves no readers
-  and lets nobody register. Finished on the server's own computer it asks for no
+  and lets nobody register. In the desktop app it makes no admin account (see the
+  entry above). On a server set up from its own web pages (`serve` from a terminal,
+  Docker, a NAS), finished on the server's own computer it asks for no
   admin password: the server listens on this computer only from then on (`server.host`
   becomes `127.0.0.1`, or `::1` for a browser at `http://[::1]:…`; the server restarts
   at the end of setup), the account `admin` has no password, and the admin page opens
@@ -337,15 +339,17 @@
   minutes), then the trial, its pages and the rate so far. Cancel works in every
   phase.
 - **Turning readers on asks a passwordless admin for a password first.** On a server
-  set up to listen on this computer only, without an admin password, **Let readers
-  connect** (admin panel, Library) opens a short form: the password and its
+  run outside the desktop app and set up to listen on this computer only, without an
+  admin password, **Let readers connect** (admin panel, Library) opens a short form: the password and its
   confirmation (8 to 128 characters). `PUT /_admin/api/storage/readers` sets it and
   turns readers on in one request (`admin_password`), and refuses with 409
   `password_required` while the admin has none; the page then signs in again with the
   new password, since a new password ends the account's sessions. On a server whose
   `server.host` is a loopback address the form also says that readers on other devices
   need `server.host: 0.0.0.0` (or `MOKURO_HOST`) and a restart: the switch does not
-  change where the server listens.
+  change where the server listens. In the desktop app, where there is no admin
+  account, the same form makes the account `admin` and opens the network port (see
+  above).
 - **Keep the library in a folder you choose** (`storage.library.backend: folder`,
   `storage.library.path`, `MOKURO_LIBRARY_PATH`): the same folder Mokuro Reader's
   Local Folder uses, on this computer, a second disk or a mounted share. Bunko treats
@@ -354,7 +358,7 @@
   This computer (Bunko's own `library` folder); switching between them, or to another
   folder, leaves the old library where it is. Bunko's removals go to a hidden
   `.mokuro-bunko-trash` folder inside the library, kept 30 days. The setup wizard and
-  the admin panel's Storage tab offer **Local folder**, with **Browse…** for a browser
+  the admin panel's Library tab offer **Local folder**, with **Browse…** for a browser
   on the server's own machine (`/setup/api/fs`, `/_admin/api/fs`, which refuse any
   other caller, a request a proxy forwarded or a page naming another host included);
   elsewhere the path is typed. A browser on another computer may connect a folder
@@ -648,7 +652,7 @@
   is kept beside it: the younger folder's goes to the provider's trash, and the older
   folder's is written over in place (a provider that keeps old versions keeps it).
   Two different archives (or OCR files Bunko cannot choose between)
-  stay where they are, listed under the Storage tab's conflicts with **Keep this copy**
+  stay where they are, listed under the Library tab's conflicts with **Keep this copy**
   / **Keep that copy**; the tab also lists the **Recent merges**. Upload owners, OCR
   records and volume ids follow every moved volume. A folder Mokuro Reader keeps
   recreating is left alone after the fourth merge in a day.
@@ -656,7 +660,7 @@
   came early in 0.7.8 (see there). 0.8 carries them to cloud libraries (next entry) and
   reserves the per-user names in any spelling (see Breaking).
 - **Per-account files on a cloud library's folder.** The account named as the readers'
-  progress account (Storage tab) now really shares its files with a reader that reads
+  progress account (Library tab) now really shares its files with a reader that reads
   the cloud folder directly: its volume-data, profiles, goals, positions and reading
   history are the cloud folder's own, as the 0.8 design intended; every other account
   keeps its own files on this server. A change of that account in the admin panel
@@ -755,10 +759,14 @@
   order with the library scan, and the queue page's switches fold under a line each;
   in Library, Uploads, caches and conflicts and Lease fold too, and open with a "Needs
   attention" badge by themselves when there is a conflict, a held or failed upload, or
-  a lease in standby, lost or failing. With readers they are open as before. The two
+  a lease in standby, lost or failing. Uploads held while Bunko first reads and claims
+  the library are expected and raise no badge (the outbox's `attention`). With readers they are open as before. The two
   buttons that both said "Save queue settings" are "Save queue order and scan" and
   "Save queue page settings"; the Status tab is titled Status; the OCR section says
-  "this computer" without readers.
+  "this computer" without readers (the Processors line, the install banner and the
+  machine table too). In the desktop app, where Bunko has no network port until
+  readers connect, Processors says that another machine can connect once readers do
+  (Library → Let readers connect) instead of the command-line steps.
 - **The admin panel of a Bunko that does not host readers has four tabs: Library, OCR,
   This computer and Status.** With `server.serve_readers` off, Users, Invites, Audit,
   Analytics, Connectivity and the Settings sections for access, CORS and the catalog are
@@ -899,7 +907,7 @@
   still moves them along under the same name); OCR generations can no longer take any
   of these names (see Breaking). A library on this disk
   that already holds `<Volume>.edit.mokuro` files gives each, at start, to the account
-  the audit log shows wrote it last; the Storage tab counts the ones with no such
+  the audit log shows wrote it last; the Library tab counts the ones with no such
   account ("N correction files have no owner"), which nobody sees. In a cloud library
   they are the readers' progress account's, and are counted while none is chosen.
   Layer names are matched exactly as
@@ -923,7 +931,7 @@
   puts the other in the provider's trash (an edited `.mokuro` too; a `series.json` is
   merged into the series first),
   `volume-data.json`, `goals.json` and `positions.json` keep both copies, and each
-  emptied folder goes to the trash (never a permanent delete). The Storage tab lists
+  emptied folder goes to the trash (never a permanent delete). The Library tab lists
   them under **Recent merges**; `storage.library.dedup: false` turns this off. Its
   `.mokuro-bunko.json` says `"dedup": true`, so a reader can leave the merging to
   Bunko. When the reader merges them instead, or both do at once, Bunko no longer stops
@@ -1041,6 +1049,19 @@
 - **Dependency updates**: zip 9, rcgen 0.14, windows 0.62, windows-sys 0.61.
 
 ### Fixed
+- **A disconnected cloud library's folder is removed even when the first try fails.**
+  The start after a Disconnect removes the store's folder; when something in it could
+  not be removed (a file still open), the mark that asks for the removal could already
+  be gone, and the rest of the folder stayed for good. The mark now goes last, so the
+  next start tries again.
+- **The setup wizard tells a browser on another computer by its address, as the server
+  does.** A browser that reached Bunko through this computer's loopback under another
+  name (a mapped name, a proxy on the same machine) was offered Browse… and read "The
+  folder's full path on this computer", while the server treats it as another computer
+  and refuses both. `GET /setup/api/options` says `this_computer`, and the wizard's
+  folder step and its cloud sign-in go by it.
+- **The setup wizard in the desktop app waits for the restart on its own pages** (it
+  asked for `api/health`, which the app's pages do not have).
 - **The setup wizard's Connect button works after Back.** Going Back from a Connect
   step while a sign-in or a folder Check was still running left Connect (and "Use
   this folder") greyed out for every library chosen afterwards, Google Drive, OneDrive
@@ -1599,7 +1620,7 @@
   sure no other Bunko manages the library before it writes. Uploads and other changes
   through Bunko in that time are refused with 503 and a `Retry-After` of the time left,
   and the message says this Bunko is still claiming the library and roughly how long is
-  left, instead of "another Bunko manages this library". The admin Storage tab and
+  left, instead of "another Bunko manages this library". The admin Library tab and
   status show the same.
 - **OCR upgrades no longer fail while Bunko is still claiming a cloud library.** OCR
   runs during the claim, and a new OCR file waits in the upload queue until it ends,
@@ -1731,6 +1752,12 @@ On Windows, a console window no longer flashes up every few seconds while the ap
   verification now show those names as written instead of as mojibake, and a new cover
   for such an archive is the first image by its real names (covers already made are
   kept).
+- **A member that inflates past its declared size is damaged.** Processor verification
+  passed such a member when its checksum matched; it now reports it as damaged, as the
+  upload check already did.
+- **An upload whose zip directory has a malformed extra field is refused as damaged.**
+  An extra field that runs past its directory entry used to be ignored at upload. The
+  library's own archive reader already refused nearly every such archive.
 - **Dependency updates**: zip 9, rcgen 0.14, windows 0.62, windows-sys 0.61.
 
 ## [0.7.11] - 2026-11-07
