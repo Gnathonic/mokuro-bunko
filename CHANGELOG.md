@@ -313,6 +313,20 @@
   measurement and the first volume read, and says that new volumes are read by
   themselves. With `MOKURO_OCR_AUTO_INSTALL=false` the wizard's install still runs: it
   is asked for. A lite build keeps "Connect a processor".
+- **An unfinished setup picks up where it stands.** What the setup is for (chosen on
+  the desktop app's first screen, or on the wizard's first step) is kept by the server
+  until setup ends (`<storage>/.setup-purpose`), so the tray's "Open admin panel", a
+  reload or a new window never asks it again; a small "Change what this Bunko is for"
+  link asks it again on purpose. The wizard opens at the first step still owed: past a
+  library already connected, and at the OCR install while it runs (or once it ended).
+  An install the wizard started and setup finished during goes on after the server's
+  restart whatever `MOKURO_OCR_AUTO_INSTALL` says: it was asked for.
+- **"Start Bunko when I sign in"** on the simple setup's last page in the desktop app,
+  ticked: it sets the tray's own "Start at login" entry (through the server; never from
+  a page on the network port). The last page leads with what Bunko is doing now (the
+  library, OCR ready or installing, what it read or what waits) and says in two short
+  lines where the settings are and that readers can be let in later. After an install
+  the tray reads "OCR ready" until a first volume is read.
 - **`ocr.install_from` / `MOKURO_OCR_INSTALL_FROM`**: a folder every install without
   `--from` takes the backend pack from (the setup's, `install-ocr --if-needed`, the
   server's and a processor's background install), exactly as `install-ocr --from` does:
@@ -1176,6 +1190,18 @@
 - **Dependency updates**: zip 9, rcgen 0.14, windows 0.62, windows-sys 0.61.
 
 ### Fixed
+- **A Quit could leave a cloud library's marker "active"** when it came while the lease
+  was writing a heartbeat that waited for the OCR queue's snapshot (up to 5 s, as long
+  as a Quit waits for the "released" write): such a heartbeat now stops waiting when
+  the Quit shuts the fence.
+- **A card named "NVIDIA GeForce …" read "NVIDIA NVIDIA GeForce …"** in the setup, This
+  computer and the desktop app's pages: a vendor the name starts with is not repeated.
+- **Bunko's window could be larger than the screen** (a 1024x768 screen): its size and a
+  remembered position are fitted to the monitor it opens on, with room for the frame
+  and a task bar.
+- **A close request from the system was logged as "menu: quit_on_signal"**; only where
+  it came from is logged now. Option groups (the pairing page's certificate question)
+  no longer show the browser's own fieldset frame.
 - **The setup's OCR hint named the admin panel's "This server" tab** where a Bunko
   that serves no readers calls it "This computer"; the hints now name the tab the panel
   shows. The setup and This computer also accept the Vulkan backend they offer
