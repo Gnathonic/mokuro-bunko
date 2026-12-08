@@ -414,6 +414,8 @@
         choose.addEventListener('click', chooseFolder);
 
         async function refresh() {
+            // Back on the step: the folders may have changed meanwhile.
+            cache.clear();
             try {
                 ctx = Object.assign({ browse: false, roots: [], suggestion: null }, await opts.context());
             } catch (_) { /* an older server: type the path */ }
