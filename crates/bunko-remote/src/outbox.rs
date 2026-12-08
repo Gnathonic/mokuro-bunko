@@ -1771,7 +1771,11 @@ impl<B: Backend> Core<B> {
     }
 
     /// SUPERSEDE_OLD (MEGA-style replaces): the previous node goes away — trashed
-    /// for an upgrade swap or a version Bunko did not write, else deleted.
+    /// for an upgrade swap or a version Bunko did not write, else deleted. A failure
+    /// that may pass (a dropped connection, a throttle) keeps the op at SUPERSEDE_OLD:
+    /// the worker tries again after a back-off, while the fence is open. A node that
+    /// is gone already, or a removal the provider refuses for good, ends the op (the
+    /// node then stays, a duplicate the index hides).
     async fn supersede(&self, op: &mut Op, old: &RNode) {
         op.state = OpState::SupersedeOld;
         op.superseded_pid = Some(old.pid.clone());
@@ -1781,12 +1785,34 @@ impl<B: Backend> Core<B> {
         }
         // An upgrade swap always trashes (D4); otherwise only a proven own version
         // is deleted permanently (D16, decided by `discard_node`).
-        if self
+        match self
             .discard_node(&old.pid, op.origin != Origin::Upgrade, None)
             .await
-            .is_ok()
         {
-            let _ = self.state.ledger_trash(&old.pid);
+            Ok(_) => {
+                let _ = self.state.ledger_trash(&old.pid);
+            }
+            Err(e) => match classify(&e) {
+                Class::Gone => {}
+                Class::Retry(after) => {
+                    tracing::info!(
+                        op = op.id,
+                        dest = %op.dest,
+                        pid = %old.pid,
+                        "the replaced version was not removed yet: {e}; trying again"
+                    );
+                    self.retry(op, format!("removing the replaced version: {e}"), after);
+                    return;
+                }
+                Class::Conflict | Class::Permanent => {
+                    tracing::warn!(
+                        op = op.id,
+                        dest = %op.dest,
+                        pid = %old.pid,
+                        "the replaced version stays: {e}"
+                    );
+                }
+            },
         }
         op.state = OpState::Committed;
         let _ = self.save_op(op);
@@ -2180,7 +2206,7 @@ impl<B: Backend> Core<B> {
                 // Finishing a replace removes the version it replaced: only while this
                 // Bunko holds the library (a crash leftover waits in standby).
                 if o.state == OpState::SupersedeOld {
-                    if gate {
+                    if gate && o.next_at <= now {
                         pick = pick.or(Some(o.id));
                     }
                     continue;
@@ -2354,6 +2380,10 @@ impl<B: Backend> Core<B> {
                 | OpState::Superseded => self.drop_op(&op, false),
                 OpState::SupersedeOld | OpState::Conflict | OpState::Failed => {
                     keep.extend(op.staged.clone());
+                    if op.state == OpState::SupersedeOld {
+                        // A restart tries a failed removal again at once.
+                        op.next_at = 0;
+                    }
                     self.ops.lock().insert(op.id, op);
                 }
             }

@@ -2308,6 +2308,61 @@ fn an_echo_does_not_end_a_replace_mid_run() {
     });
 }
 
+/// A MEGA-style replace whose SUPERSEDE_OLD step could not remove the replaced node
+/// (the provider failed for a moment) keeps the op at SUPERSEDE_OLD and tries again,
+/// as it would after a restart; the old node does not stay beside the new one.
+#[test]
+fn a_supersede_the_provider_failed_is_tried_again() {
+    let t = T::new(
+        FakeBackend::mega_like().replace_keeps_old(),
+        &[("S/", b""), ("S/a.json", b"old")],
+    );
+    t.wait_steady();
+    let old = t.fake.node_at(&format!("{FOLDER}/S/a.json")).unwrap().pid;
+    t.fake.fail_next(
+        FakeOp::Trash,
+        bunko_remote::BErr::Transient("connection reset".into()),
+    );
+    let w = WriteIntent::new(
+        Mode::Replace { base: None },
+        Origin::Dav { user: None },
+        Durability::Sync,
+    );
+    fs::publish(t.local("new", b"new"), t.abs("S/a.json"), &w).unwrap();
+    wait_until("the replaced node removed on a later try", || {
+        t.fake.trashed_log().contains(&old) || t.fake.deleted_log().contains(&old)
+    });
+    assert_eq!(t.fake.calls(FakeOp::Trash), 2, "one failed try, one more");
+    assert_eq!(fs::read(t.abs("S/a.json")).unwrap(), b"new");
+    wait_until("the op confirmed", || t.s().outbox().is_empty());
+}
+
+/// A removal the provider refuses for good (not a passing failure) is not tried
+/// forever: the op ends, and the replaced node stays (a duplicate the index hides).
+#[test]
+fn a_supersede_the_provider_refused_ends() {
+    let t = T::new(
+        FakeBackend::mega_like().replace_keeps_old(),
+        &[("S/", b""), ("S/a.json", b"old")],
+    );
+    t.wait_steady();
+    let old = t.fake.node_at(&format!("{FOLDER}/S/a.json")).unwrap().pid;
+    t.fake.fail_next(
+        FakeOp::Trash,
+        bunko_remote::BErr::Fatal("access denied".into()),
+    );
+    let w = WriteIntent::new(
+        Mode::Replace { base: None },
+        Origin::Dav { user: None },
+        Durability::Sync,
+    );
+    fs::publish(t.local("new", b"new"), t.abs("S/a.json"), &w).unwrap();
+    wait_until("the op ends", || t.s().outbox().is_empty());
+    assert_eq!(t.fake.calls(FakeOp::Trash), 1, "not tried again");
+    assert!(t.fake.content(&old).is_some(), "the replaced node stays");
+    assert_eq!(fs::read(t.abs("S/a.json")).unwrap(), b"new");
+}
+
 /// A replace interrupted at SUPERSEDE_OLD (MEGA: the replaced node is still there)
 /// finishes only while this Bunko holds the library: in standby, after another Bunko
 /// took it, the leftover op leaves that node alone.
