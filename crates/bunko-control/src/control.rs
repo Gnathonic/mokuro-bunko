@@ -128,6 +128,9 @@ struct Inner {
     urls: Mutex<Urls>,
     load: Mutex<Option<Arc<dyn LoadProbe>>>,
     stop: Mutex<Option<CancellationToken>>,
+    /// Set by a stop that is a Quit (`POST /control/stop` `{"release": true}`), before
+    /// `stop` is cancelled: the instance hands its library over on the way out.
+    release: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
 }
 
 /// The handle every part of an instance shares (cheap to clone).
@@ -190,6 +193,7 @@ impl Control {
             install_trigger: Mutex::new(None),
             load: Mutex::new(None),
             stop: Mutex::new(None),
+            release: Mutex::new(None),
         }))
     }
 
@@ -381,6 +385,12 @@ impl Control {
         *self.0.stop.lock() = Some(stop);
     }
 
+    /// What a Quit sets before it cancels `stop` ([`Control::stop`] with `release`):
+    /// the server then writes `released` into a cloud library's marker on the way out.
+    pub fn set_release_on_quit(&self, flag: Arc<std::sync::atomic::AtomicBool>) {
+        *self.0.release.lock() = Some(flag);
+    }
+
     // --- what the API does ------------------------------------------------------------
 
     pub fn status(&self) -> Status {
@@ -487,13 +497,21 @@ impl Control {
     }
 
     /// `POST /control/stop`: only an instance the tray started stops this way.
-    pub fn stop(&self) -> Result<(), ControlError> {
+    /// `release`: the tray's Quit (not a restart for an update): the instance hands
+    /// its library over to another Bunko on the way out.
+    pub fn stop(&self, release: bool) -> Result<(), ControlError> {
         if !self.0.config.managed {
             return Err(ControlError::NotManaged);
         }
         match self.0.stop.lock().as_ref() {
             Some(t) => {
-                tracing::info!("Stopping: asked by the tray (POST /control/stop)");
+                if release && let Some(flag) = self.0.release.lock().as_ref() {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                tracing::info!(
+                    "Stopping: asked by the tray (POST /control/stop{})",
+                    if release { ", Quit" } else { "" }
+                );
                 t.cancel();
                 Ok(())
             }

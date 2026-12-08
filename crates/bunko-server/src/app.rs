@@ -107,6 +107,11 @@ pub struct Services {
     pub stop: CancellationToken,
     /// Set by the admin "Update and restart" action: the binary re-execs after shutdown.
     pub restart_requested: Arc<std::sync::atomic::AtomicBool>,
+    /// Set by an explicit Quit (the tray's menu, `POST /control/stop` with
+    /// `release`) before `stop` is cancelled: a cloud library's marker says
+    /// `released` on the way out, so another Bunko takes the library at once. Never
+    /// set by a restart or a signal.
+    pub release_on_quit: Arc<std::sync::atomic::AtomicBool>,
     /// Requests that write (uploads, moves, deletes, processor results) being served
     /// now: an automatic update restarts only when there are none.
     pub writes: WritesInFlight,
@@ -400,6 +405,7 @@ impl Services {
             analytics,
             stop: CancellationToken::new(),
             restart_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            release_on_quit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             writes: WritesInFlight::default(),
             setup,
             _library_mount: library_mount,
@@ -913,12 +919,44 @@ pub async fn serve_router_with(
     services.analytics.stop().await;
     let _ = thumbs.await;
     services.ocr.stop().await;
+    release_on_quit(services).await;
     services.library.stop().await;
     services.dyndns.stop();
     services.dav.shutdown();
     services.updates.stop().await;
     services.tunnel.stop().await;
     Ok(())
+}
+
+/// How long a Quit waits for the `released` marker write before it goes anyway (the
+/// marker then runs out after its ttl).
+pub const RELEASE_ON_QUIT_WAIT: Duration = Duration::from_secs(5);
+
+/// An explicit Quit ([`Services::release_on_quit`], never a restart): write
+/// `released` into a cloud library's marker, so another Bunko takes it at once. At
+/// most [`RELEASE_ON_QUIT_WAIT`].
+async fn release_on_quit(services: &Services) {
+    use std::sync::atomic::Ordering;
+    if !services.release_on_quit.load(Ordering::SeqCst)
+        || services.restart_requested.load(Ordering::SeqCst)
+    {
+        return;
+    }
+    let control = services.storage_control.clone();
+    let done =
+        bunko_core::mem::spawn_blocking(move || control.release_on_quit(RELEASE_ON_QUIT_WAIT))
+            .await;
+    match done {
+        Ok(Ok(true)) => {
+            info!("Quit: the cloud library is handed over (its marker says \"released\")")
+        }
+        Ok(Ok(false)) => {}
+        Ok(Err(e)) => tracing::warn!(
+            "Quit: could not write \"released\" into the library's marker ({e}); another \
+             Bunko takes the library once the marker runs out"
+        ),
+        Err(e) => tracing::warn!("Quit: releasing the library: {e}"),
+    }
 }
 
 /// How long the library services wait for a cloud store's first sync before they start
@@ -1211,9 +1249,15 @@ pub fn assemble_all(services: &Services, opts: &ServeOptions) -> Assembled {
     };
     if let Some(m) = &opts.machine {
         let stop = services.stop.clone();
+        let release = services.release_on_quit.clone();
         m.attach(crate::machine::MachineHooks {
             restart: restart.clone(),
-            stop: Arc::new(move || stop.cancel()),
+            // A stop for good (the setup made this machine a processor): a cloud
+            // library is handed over, as on Quit.
+            stop: Arc::new(move || {
+                release.store(true, std::sync::atomic::Ordering::SeqCst);
+                stop.cancel();
+            }),
             ocr: ocr.clone(),
         });
     }

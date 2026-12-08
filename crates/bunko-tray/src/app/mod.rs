@@ -66,6 +66,10 @@ pub mod id {
     pub const SETUP: &str = "setup";
     pub const AUTOSTART: &str = "autostart";
     pub const QUIT: &str = "quit";
+    /// SIGINT or SIGTERM to the tray (a logout, a shutdown, a terminal's Ctrl+C):
+    /// quit as the menu's Quit does, but a library server keeps its cloud library
+    /// (no `released` marker), as with any other signal.
+    pub const QUIT_ON_SIGNAL: &str = "quit_on_signal";
 }
 
 /// The menu's first (greyed) line: "Mokuro Bunko 0.7.0-beta.4".
@@ -619,7 +623,8 @@ impl App {
                 ),
             }
         }
-        self.quit(ui);
+        // A restart: the library servers keep their cloud libraries.
+        self.quit(ui, false);
         self.follow.restart_now = true;
     }
 
@@ -899,14 +904,17 @@ impl App {
         self.autostart_shown = None;
     }
 
-    fn quit(&mut self, ui: &mut dyn Ui) {
+    /// Stop the instances this tray runs and go. `release`: the menu's Quit, so a
+    /// library server hands its cloud library over to another Bunko on the way out
+    /// (not on a restart into an update, nor on a signal).
+    fn quit(&mut self, ui: &mut dyn Ui, release: bool) {
         ui.hide();
         self.window.close();
         if let Some(sup) = &self.supervisor {
             let monitor = self.monitor.clone();
             sup.stop_all(
                 |pid| match monitor.client_for_pid(pid) {
-                    Some(c) => c.stop().is_ok(),
+                    Some(c) => c.stop(release).is_ok(),
                     None => false,
                 },
                 Duration::from_secs(30),
@@ -961,7 +969,11 @@ impl App {
             id::SETUP => self.open_page("/app/"),
             id::AUTOSTART => self.toggle_autostart(),
             id::QUIT => {
-                self.quit(ui);
+                self.quit(ui, true);
+                return true;
+            }
+            id::QUIT_ON_SIGNAL => {
+                self.quit(ui, false);
                 return true;
             }
             other => tracing::debug!("menu event {other}"),

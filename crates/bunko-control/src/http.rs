@@ -230,8 +230,14 @@ async fn resume(State(st): State<AppState>) -> Response {
     }
 }
 
-async fn stop(State(st): State<AppState>) -> Response {
-    match st.control.stop() {
+/// `POST /control/stop`, with `{"release": true}` from the tray's Quit (a restart for
+/// an update sends none): an empty or other body stops without releasing.
+async fn stop(State(st): State<AppState>, body: axum::body::Bytes) -> Response {
+    let release = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v.get("release").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false);
+    match st.control.stop(release) {
         Ok(()) => (
             StatusCode::ACCEPTED,
             axum::Json(serde_json::json!({"stopping": true})),

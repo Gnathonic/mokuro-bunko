@@ -310,6 +310,8 @@ impl ControlSetup {
         let stop = services.stop.clone();
         let storage_control = services.storage_control.clone();
         control.set_stop(stop.clone());
+        // The tray's Quit (not a restart for an update) hands a cloud library over.
+        control.set_release_on_quit(services.release_on_quit.clone());
         if !services.core.app_interface() {
             control.set_library_url(&self.library_url);
         }

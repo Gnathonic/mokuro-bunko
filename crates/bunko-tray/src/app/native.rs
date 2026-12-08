@@ -283,6 +283,6 @@ fn quit_on_signals(send: super::Sender) {
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
         tracing::info!("signal: quitting");
-        send(UserEvent::Menu(id::QUIT.to_string()));
+        send(UserEvent::Menu(id::QUIT_ON_SIGNAL.to_string()));
     });
 }
