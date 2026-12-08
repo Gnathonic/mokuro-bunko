@@ -48,9 +48,11 @@ as root) and can set up a systemd unit:
 curl -fsSL https://raw.githubusercontent.com/Gnathonic/mokuro-bunko/v@VERSION@/scripts/install.sh | sh -s -- --version @VERSION@ --systemd
 ```
 
-A self-installed binary updates itself from the admin panel: it downloads the
+A self-installed binary updates itself, by default: it downloads the
 release, checks the ed25519 signature of `release.json` and the archive's
-sha256, swaps the executable and restarts.
+sha256, swaps the executable and restarts, at a quiet moment (nothing
+running). To update only when you click in the admin panel, set
+`update.auto: false` in the config (a processor: `processor.auto_update: false`).
 
 Project: https://github.com/Gnathonic/mokuro-bunko · Licence: MPL-2.0 (`LICENSE`) ·
 Third-party licences: `THIRD-PARTY-LICENSES.md`.

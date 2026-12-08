@@ -754,6 +754,22 @@
   are test builds, never offered as an update.
 
 ### Changed
+- **Automatic updates are on by default.** `update.auto` (the library server) and
+  `processor.auto_update` (a processor) were off unless set; they now read as on for a
+  config that does not mention them, so an install upgraded from 0.7 that never set
+  the option updates itself from now on: when a newer release is out and nothing is
+  running (the running volume or upload finishes first), it installs the release and
+  restarts, and it never downgrades. A config that sets either key keeps what it
+  says, and so does one that sets `update.check: false` and says nothing about
+  `update.auto` (it stays off). Only an install that can replace itself acts on it (a
+  tarball, `install.sh` as a user, the Windows zip, the macOS app); a Docker image or a
+  package-managed install ignores it and is updated by pulling the image or through the
+  package manager. To keep it off: untick **Install updates automatically** in the
+  admin panel's Updates card, or set `update.auto: false` (`mokuro-bunko config set
+  update.auto false`); on a processor, `processor.auto_update: false` in
+  `processor.yaml`, its Settings → Updates page, or `processor setup
+  --no-auto-update`. The processor's pairing page starts with the box ticked, and
+  `processor setup` asks with Yes as the default (`--auto-update` is still accepted).
 - **A cloud library is Bunko's as soon as it starts looking after it.** Bunko no
   longer waits about 10 minutes before its first claim on a cloud library (or the
   first after a long stop): it writes its marker and holds the library at once, so

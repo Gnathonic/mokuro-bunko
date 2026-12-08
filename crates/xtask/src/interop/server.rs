@@ -211,7 +211,7 @@ fn config_yaml(dir: &Path, port: u16, o: &ServerOptions) -> String {
     y.push_str(&format!(
         "catalog:\n  enabled: true\n  enrich_community: false\n\
          ocr:\n  local_processing: false\n  autobench: false\n  sessions: {}\n{}\
-         update:\n  check: false\n\
+         update:\n  check: false\n  auto: false\n\
          registration:\n  mode: disabled\n",
         o.ocr_remote,
         if o.ocr_remote {

@@ -571,6 +571,7 @@ mod tests {
         c.storage.base_path = dir.path().join("storage");
         c.server.port = 0;
         c.update.check = false;
+        c.update.auto = false;
         c.ocr.local_processing = false;
         c.ocr.autobench = false;
         c.catalog.enrich_community = false;

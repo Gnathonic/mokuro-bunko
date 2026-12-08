@@ -934,9 +934,9 @@ update:
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `check` | boolean | `true` | Look for new releases in the background (first check a minute after start, then every 12 hours) and show the result in the admin panel's **Updates** card (Status tab). With `false` and `auto` off, nothing is fetched in the background; **Check now**, the desktop app's Settings page and `mokuro-bunko update check` still fetch. |
+| `check` | boolean | `true` | Look for new releases in the background (first check a minute after start, then every 12 hours) and show the result in the admin panel's **Updates** card (Status tab). With `false` and `auto` off (or an install that cannot update itself), nothing is fetched in the background; **Check now**, the desktop app's Settings page and `mokuro-bunko update check` still fetch. |
 | `channel` | string | `auto` | Which releases count as updates. `auto` follows the installed build: a pre-release (such as `0.7.0-beta.1`) is on `prerelease`, so it sees the next beta or release candidate as well as the next stable release, and a stable release is on `stable`, so it only sees stable releases. `stable` or `prerelease` pins the channel whatever is installed. On `prerelease` with the GitHub URL, the newest published release that carries a `release.json` is looked up through GitHub's releases API (unauthenticated: 60 requests an hour per address), since `releases/latest` never points at a pre-release. A processor following its library (`processor.auto_update`) installs exactly the library's version and ignores the channel. |
-| `auto` | boolean | `false` | Install a newer release on the channel by itself, at a quiet moment, then restart. See [Automatic updates](#automatic-updates). Also settable in the admin panel's **Updates** card. An install that cannot update itself (Docker, a package manager) ignores it, and the card says how to update it instead. |
+| `auto` | boolean | `true` | On by default: install a newer release on the channel by itself, at a quiet moment, then restart. Set `auto: false` (or untick the Updates card's box) to update by hand. A file that sets `check: false` and does not mention `auto` keeps `auto` off too. See [Automatic updates](#automatic-updates). Also settable in the admin panel's **Updates** card. An install that cannot update itself (Docker, a package manager) ignores it, and the card says how to update it instead. |
 | `manifest_url` | string | the GitHub `releases/latest` `release.json` | Where the release manifest comes from. Change it for a mirror or a fork (a fork also needs its own signing key: compiled in, or `public_key`). |
 | `public_key` | string | empty (the compiled-in key) | The ed25519 public key (base64) release manifests are checked against, for a fork or a test release. Read **only from the config file**: no `MOKURO_UPDATE_*` variable, `config set`, admin API or app page can set it, and every start (server, CLI, processor) logs `UPDATES ARE TRUSTED FROM A NON-DEFAULT SIGNING KEY …`. Anyone who can write the config file can already replace the program, so this adds no new way in; an attacker who only controls the environment of a release build cannot use it. |
 
@@ -961,10 +961,21 @@ its models together.
 
 #### Automatic updates
 
-Opt-in: `update.auto: true` on the library server (also the admin panel's
-Updates card), `processor.auto_update: true` in a processor's `processor.yaml`
-(`processor setup --auto-update`, the processor's pairing page, or its Settings
-→ Updates page).
+On by default, for the library server and for a processor. A config that does not
+mention the option (a 0.7 file, or one written by an earlier 0.8 build) updates
+itself. Turn it off with `update.auto: false` on the library server (also the
+admin panel's Updates card, or `mokuro-bunko config set update.auto false`) and
+`processor.auto_update: false` in a processor's `processor.yaml`
+(`processor setup --no-auto-update`, the processor's pairing page, or its Settings
+→ Updates page). A file that sets `update.check: false` and says nothing about
+`update.auto` keeps it off too, so turning the background check off stays quiet.
+
+It acts only where the install can replace itself (the table above: a tarball,
+`install.sh` as a user, the Windows zip, the macOS app). A Docker image and a
+package-managed install ignore it: nothing is downloaded or installed, no check
+runs for it, and they are updated by pulling the image or through the package
+manager. It never downgrades, and it waits for the running volume (or upload) to
+finish first.
 
 **A release is one unit.** An OCR backend pack is built by one mokuro-bunko
 release (its `pack.json` says `bunko_version`; a pack built outside a release,
@@ -1054,7 +1065,7 @@ running volumes, with reason `update`: they finish and upload, unstarted claims
 go back at once), installs exactly the library's release the same way (from
 `<manifest_url base>/v<library version>/release.json`), restarts and reconnects.
 A library that is older is only reported (a `fail` problem: a processor never
-downgrades); with `auto_update` off a newer library is reported as a warning.
+downgrades); with `auto_update` off (or an install that cannot update itself) a newer library is reported as a warning.
 Its progress reaches the library (`update_status`) and shows in the admin
 panel's processor list.
 
@@ -1871,7 +1882,7 @@ while that runs.
 | `processor.max_sessions` | `1` | How many OCR pipelines this machine runs at once: one per card is the rule, like `ocr.concurrency`. |
 | `processor.storage` | `$XDG_DATA_HOME/mokuro-bunko-processor` (`~/.local/share/...`) on Linux and macOS, `%LOCALAPPDATA%\mokuro-bunko-processor` on Windows | Logs, working directories, archives too big for memory, the status file, the downloaded OCR models (`<storage>/models`, several GB), the backend pack (`<storage>/backends`) and update state. One per processor; a second processor on the same storage refuses to start. |
 | `processor.archive_memory_mb` | `2048` | RAM for the archives being read and the one on deck, shared by every session (in-memory files on Linux), and, when the library takes work [by volume](#queue-order-by-generation-or-by-volume), the copy of a volume's archive kept for its next job; an archive that does not fit goes to `storage`. `0` keeps every archive on disk. Other platforms always use `storage`. |
-| `processor.auto_update` | `false` | Follow the library: when it reports a newer version, finish the running volume, install exactly the library's release and restart (never a downgrade). See [Automatic updates](#automatic-updates). |
+| `processor.auto_update` | `true` | On by default. Follow the library: when it reports a newer version, finish the running volume, install exactly the library's release and restart (never a downgrade). Set `false` to update the machine yourself. Docker and package-managed installs never update themselves. See [Automatic updates](#automatic-updates). |
 | `update.manifest_url`, `update.public_key` | GitHub latest, empty | A mirror or fork's latest `release.json`, and its signing key (from this file only; logged loudly). Used by `auto_update` and by the processor's OCR backend pack downloads. |
 
 A 0.5 `ocr:` section in the file (`ocr.backend` chose a torch build) is

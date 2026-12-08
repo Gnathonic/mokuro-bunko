@@ -83,7 +83,7 @@ pub fn run(args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Res
     if started.proven {
         crate::autoupdate::prune_models(&config.storage.base_path);
     }
-    if config.update.auto {
+    if config.update.auto && bunko_update::InstallKind::detect().can_apply() {
         info!(
             "Automatic updates are on (update.auto): a newer release on the {} channel installs itself when nothing is running",
             bunko_update::resolve_channel(&config.update.channel, bunko_core::VERSION)
