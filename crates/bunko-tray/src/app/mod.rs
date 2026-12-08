@@ -141,6 +141,63 @@ pub struct App {
     window: Arc<crate::window::Window>,
     /// The setup app started for the window, until it answers ([`SetupStart`]).
     setup: Arc<Mutex<Option<SetupStart>>>,
+    /// Quit ran (a close request after it, or the loop's end, does nothing more).
+    quit_done: bool,
+    /// Every setup app this tray started, while it runs: Quit stops them too.
+    helpers: Helpers,
+}
+
+/// The setup apps (`mokuro-bunko gui`) a tray started. They end by themselves (a
+/// handover, or 10 minutes without a page), but not before then when the tray quits:
+/// Quit stops them ([`Helpers::stop_all`]).
+#[derive(Clone, Default)]
+struct Helpers(Arc<Mutex<Vec<launch::Running>>>);
+
+impl Helpers {
+    fn add(&self, helper: launch::Running) {
+        let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|h| !h.has_exited());
+        all.push(helper);
+    }
+
+    /// The pids of the ones still running: what Quit stops.
+    #[cfg(test)]
+    fn running(&self) -> Vec<u32> {
+        let all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        all.iter()
+            .filter(|h| !h.has_exited())
+            .map(|h| h.pid)
+            .collect()
+    }
+
+    /// Stop each one still running: `ask` asks it through its control channel (true
+    /// when it took the request), else it is terminated; one that has not exited after
+    /// `grace` is killed.
+    fn stop_all(&self, ask: impl Fn(u32) -> bool, grace: Duration) {
+        let all: Vec<launch::Running> =
+            std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        let all: Vec<launch::Running> = all.into_iter().filter(|h| !h.has_exited()).collect();
+        for h in &all {
+            if ask(h.pid) {
+                tracing::info!("asked the setup app (pid {}) to stop", h.pid);
+            } else {
+                tracing::info!("stopping the setup app (pid {})", h.pid);
+                h.terminate();
+            }
+        }
+        let until = Instant::now() + grace;
+        for h in &all {
+            if h.wait_exit(until.saturating_duration_since(Instant::now())) {
+                tracing::info!("the setup app (pid {}) stopped", h.pid);
+            } else {
+                tracing::warn!(
+                    "the setup app (pid {}) did not stop in time; killing it",
+                    h.pid
+                );
+                h.kill();
+            }
+        }
+    }
 }
 
 /// `mokuro-bunko gui` started without a browser, for Bunko's window: its page opens
@@ -195,11 +252,41 @@ fn setup_progress(start: &SetupStart, lives: &[Live], now: Instant) -> SetupProg
     }
 }
 
+/// The file that says this copy of Bunko is set up already (the tray then opens no
+/// first-run pages), or None. A portable copy (`PORTABLE.txt`) looks only at its own
+/// `data\` and at the variables the user set: another install's config on the same
+/// machine (`%LOCALAPPDATA%\mokuro-bunko`) is not its own, and its instances would not
+/// use it.
+fn setup_found(env: &dyn Env, layout: &Layout, tray_config: &Path) -> Option<PathBuf> {
+    let mut candidates = vec![tray_config.to_path_buf()];
+    candidates.extend(env.path("MOKURO_CONFIG"));
+    candidates.extend(env.path("MOKURO_PROCESSOR_CONFIG"));
+    match &layout.portable_data {
+        Some(data) => candidates.push(data.join("config.yaml")),
+        None => {
+            candidates.push(paths::server_default_config(env));
+            candidates.extend(discover::processor_configs(env, None));
+        }
+    }
+    candidates.into_iter().find(|p| p.exists())
+}
+
+/// Whether the first run opens the setup pages: `None` yes; else why not, for the log
+/// (`found` [`setup_found`], `running` the instances the monitor sees).
+fn first_run_decision(found: Option<&Path>, running: &[String]) -> Option<String> {
+    match (found, running) {
+        (None, []) => None,
+        (Some(p), _) => Some(format!("{} says this Bunko is set up", p.display())),
+        (None, r) => Some(format!("already running here: {}", r.join(", "))),
+    }
+}
+
 /// Whether Bunko's window can show pages: its helper is beside `exe` and of this
 /// release (the test [`open_signed_in`] makes before it starts one; asks the helper
 /// `--version` the first time, so not on the UI thread).
 fn window_usable(exe: &Path, window: &crate::window::Window) -> bool {
     let Some(helper) = crate::window::helper_beside(exe) else {
+        tracing::info!("{}: the setup app opens the browser", no_helper(exe));
         return false;
     };
     match window.helper_is_ours(&helper, env!("CARGO_PKG_VERSION")) {
@@ -211,18 +298,30 @@ fn window_usable(exe: &Path, window: &crate::window::Window) -> bool {
     }
 }
 
+/// Why there is no Bunko's window, for the log line before the browser opens.
+fn no_helper(exe: &Path) -> String {
+    let dir = exe.parent().unwrap_or(Path::new("."));
+    format!(
+        "Bunko's window ({}) is not in {}",
+        crate::window::HELPER,
+        dir.display()
+    )
+}
+
 /// Start `cli gui ...` ([`gui_args`]), watched: a failure soon after the start is
-/// reported as "Couldn't open the setup app". Returns its pid.
+/// reported as "Couldn't open the setup app".
 fn spawn_setup_app(
     cli: &Path,
     env: &[(String, OsString)],
     next: &str,
     in_window: bool,
     on_early_exit: impl FnOnce(launch::EarlyExit) + Send + 'static,
-) -> std::io::Result<u32> {
+) -> std::io::Result<launch::Running> {
     let mut cmd = std::process::Command::new(cli);
     cmd.args(gui_args(next, in_window))
-        .envs(env.iter().map(|(k, v)| (k, v)));
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        // Its own: `POST /control/stop` stops it on Quit.
+        .env(bunko_control::types::MANAGED_ENV, "1");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -385,6 +484,8 @@ impl App {
             follow,
             window: Arc::default(),
             setup: Arc::default(),
+            quit_done: false,
+            helpers: Helpers::default(),
         };
         (app, lock)
     }
@@ -834,28 +935,26 @@ impl App {
         }
     }
 
-    /// Nothing configured and nothing running: open the setup wizard once.
+    /// Nothing configured and nothing running: open the setup wizard once. When it does
+    /// not, the log says why in one line.
     fn maybe_first_run(&mut self) {
         if self.first_run_checked || !self.monitor.discovered() {
             return;
         }
         self.first_run_checked = true;
-        let env = ProcessEnv;
-        let configured = self.tray_config.is_some()
-            || self.tray_config_path.exists()
-            || env.path("MOKURO_CONFIG").is_some_and(|p| p.exists())
-            || paths::server_default_config(&env).exists()
-            || self
-                .layout
-                .portable_data
-                .as_ref()
-                .is_some_and(|d| d.join("config.yaml").exists())
-            || discover::processor_configs(&env, None)
-                .iter()
-                .any(|p| p.exists());
-        if !configured && self.monitor.instances().is_empty() {
-            tracing::info!("nothing is set up on this machine yet: starting the setup wizard");
-            self.spawn_gui("/app/");
+        let found = setup_found(&ProcessEnv, &self.layout, &self.tray_config_path);
+        let running: Vec<String> = self
+            .monitor
+            .instances()
+            .iter()
+            .map(|l| format!("{} (pid {})", l.control.role, l.control.pid))
+            .collect();
+        match first_run_decision(found.as_deref(), &running) {
+            None => {
+                tracing::info!("nothing is set up here yet: starting the setup wizard");
+                self.spawn_gui("/app/");
+            }
+            Some(why) => tracing::info!("no first-run setup: {why}"),
         }
     }
 
@@ -883,12 +982,13 @@ impl App {
             return;
         }
         let start = {
-            let (env, monitor, window, setup, send) = (
+            let (env, monitor, window, setup, send, helpers) = (
                 self.child_env.clone(),
                 self.monitor.clone(),
                 self.window.clone(),
                 self.setup.clone(),
                 self.send.clone(),
+                self.helpers.clone(),
             );
             let (exe, next) = (self.exe.clone(), next.to_string());
             move || {
@@ -900,7 +1000,12 @@ impl App {
                         report_failure(&monitor, "Couldn't open the setup app", &e);
                     }
                 };
-                match spawn_setup_app(&cli, &env, &next, in_window, failed) {
+                let started = spawn_setup_app(&cli, &env, &next, in_window, failed).map(|r| {
+                    let pid = r.pid;
+                    helpers.add(r);
+                    pid
+                });
+                match started {
                     Ok(pid) if in_window => {
                         tracing::info!(
                             "started `mokuro-bunko gui --no-browser` (pid {pid}): {next} opens in Bunko's window once it answers"
@@ -1077,8 +1182,24 @@ impl App {
     /// library server hands its cloud library over to another Bunko on the way out
     /// (not on a restart into an update, nor on a signal).
     fn quit(&mut self, ui: &mut dyn Ui, release: bool) {
+        if self.quit_done {
+            return;
+        }
+        self.quit_done = true;
         ui.hide();
         self.window.close();
+        // The setup apps it started (they have nothing to hand over).
+        {
+            let monitor = self.monitor.clone();
+            self.helpers.stop_all(
+                |pid| {
+                    monitor
+                        .client_for_pid(pid)
+                        .is_some_and(|c| c.stop(false).is_ok())
+                },
+                Duration::from_secs(5),
+            );
+        }
         if let Some(sup) = &self.supervisor {
             let monitor = self.monitor.clone();
             sup.stop_all(
@@ -1091,6 +1212,16 @@ impl App {
         }
         self.monitor.stop();
         tracing::info!("quit");
+    }
+
+    /// The system ends the tray without a Quit (the session ends): stop as on a
+    /// signal ([`id::QUIT_ON_SIGNAL`]). Nothing after a Quit. (Linux: signals only.)
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub fn quit_by_system(&mut self, ui: &mut dyn Ui) {
+        if !self.quit_done {
+            tracing::info!("the session ends: quitting");
+            self.quit(ui, false);
+        }
     }
 
     /// Returns true to exit.
@@ -1164,6 +1295,7 @@ fn open_signed_in(
     monitor: &Arc<Monitor>,
 ) {
     let helper = crate::window::helper_beside(exe);
+    let exe = exe.to_path_buf();
     let monitor = monitor.clone();
     let window = window.clone();
     std::thread::spawn(move || {
@@ -1211,6 +1343,8 @@ fn open_signed_in(
                     "Bunko's window did not start ({e}): opening the page in the browser"
                 ),
             }
+        } else {
+            tracing::info!("{}: opening the page in the browser", no_helper(&exe));
         }
         open_url(&url, &monitor);
     });
@@ -1271,6 +1405,116 @@ fn open_url(url: &str, monitor: &Arc<Monitor>) {
 mod tests {
     use super::*;
     use crate::status::ControlFile;
+
+    /// A portable copy looks only at its own `data\` (and the variables the user set):
+    /// another install's config on the machine does not keep its first-run pages shut.
+    #[test]
+    fn a_portable_copy_ignores_another_installs_config() {
+        use crate::paths::test_env::FakeEnv;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("local");
+        let env = FakeEnv::default()
+            .with("HOME", dir.path().join("home"))
+            .with("XDG_CONFIG_HOME", &base)
+            .with("XDG_DATA_HOME", &base)
+            .with("LOCALAPPDATA", &base)
+            .with("APPDATA", dir.path().join("roaming"));
+        // Another install's config, at the default place.
+        let other = paths::server_default_config(&env);
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, "server: {}\n").unwrap();
+        let installed = Layout::detect(&dir.path().join("installed"));
+        let found = setup_found(&env, &installed, &installed.tray_config(&env));
+        assert_eq!(found.as_deref(), Some(other.as_path()));
+
+        let copy = dir.path().join("portable");
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(copy.join("PORTABLE.txt"), "").unwrap();
+        let portable = Layout::detect(&copy);
+        let tray_json = portable.tray_config(&env);
+        // The default processor.yaml is another install's too.
+        std::fs::write(paths::processor_default_config(&env), "processor: {}\n").unwrap();
+        assert_eq!(setup_found(&env, &portable, &tray_json), None);
+        assert_eq!(first_run_decision(None, &[]), None);
+        // Its own data\config.yaml, or tray.json, says it is set up.
+        let data = copy.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("config.yaml"), "server: {}\n").unwrap();
+        assert_eq!(
+            setup_found(&env, &portable, &tray_json),
+            Some(data.join("config.yaml"))
+        );
+        std::fs::remove_file(data.join("config.yaml")).unwrap();
+        std::fs::write(&tray_json, "{}").unwrap();
+        assert_eq!(
+            setup_found(&env, &portable, &tray_json),
+            Some(tray_json.clone())
+        );
+        std::fs::remove_file(&tray_json).unwrap();
+        // A config the user named in MOKURO_CONFIG counts anywhere.
+        let named = env.with("MOKURO_CONFIG", &other);
+        assert_eq!(
+            setup_found(&named, &portable, &tray_json).as_deref(),
+            Some(other.as_path())
+        );
+    }
+
+    /// When the first-run pages do not open, the log line says which file or which
+    /// running instance kept them shut.
+    #[test]
+    fn the_first_run_says_why_it_opens_nothing() {
+        assert_eq!(first_run_decision(None, &[]), None);
+        let why = first_run_decision(Some(Path::new("/x/config.yaml")), &[]).unwrap();
+        assert!(why.contains("/x/config.yaml"), "{why}");
+        let why = first_run_decision(None, &["server (pid 7)".into()]).unwrap();
+        assert_eq!(why, "already running here: server (pid 7)");
+    }
+
+    /// Quit stops the setup apps the tray started: through their control channel when
+    /// they take the request, else terminated; one that does not go is killed.
+    #[cfg(unix)]
+    #[test]
+    fn quit_stops_the_setup_apps_the_tray_started() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("mokuro-bunko");
+        // A setup app that runs until stopped (and ignores SIGTERM in `stubborn`).
+        std::fs::write(
+            &cli,
+            "#!/bin/sh\n[ -n \"$STUBBORN\" ] && trap '' TERM\nwhile :; do sleep 0.1; done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let helpers = Helpers::default();
+        let start = |env: &[(String, OsString)]| {
+            let r = spawn_setup_app(&cli, env, "/app/", true, |_| {}).unwrap();
+            let pid = r.pid;
+            helpers.add(r);
+            pid
+        };
+        let polite = start(&[]);
+        let stubborn = start(&[("STUBBORN".into(), "1".into())]);
+        assert_eq!(helpers.running(), [polite, stubborn]);
+        // Nothing answers on a control channel here: each is terminated, and the one
+        // that ignores that is killed after the grace.
+        let asked = Mutex::new(Vec::new());
+        let t0 = Instant::now();
+        helpers.stop_all(
+            |pid| {
+                asked.lock().unwrap().push(pid);
+                false
+            },
+            Duration::from_secs(2),
+        );
+        assert_eq!(*asked.lock().unwrap(), [polite, stubborn]);
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        assert!(helpers.running().is_empty());
+        for pid in [polite, stubborn] {
+            assert_eq!(crate::discover::pid_alive(pid), Some(false), "pid {pid}");
+        }
+        // A second Quit finds nothing to stop.
+        helpers.stop_all(|_| panic!("nothing runs"), Duration::from_secs(1));
+    }
 
     #[test]
     fn the_setup_app_opens_no_browser_when_the_window_shows_its_page() {
