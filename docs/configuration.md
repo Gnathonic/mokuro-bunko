@@ -36,12 +36,23 @@ server:
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `host` | string | `"0.0.0.0"` | Network interface to bind to. Use `127.0.0.1` for local-only access. |
+| `host` | string | `"0.0.0.0"` | Network interface to bind to. Use `127.0.0.1` for local-only access. The setup's **Add OCR to my Mokuro Reader library**, finished on the server's own computer, sets `127.0.0.1` (or `::1` for a browser at `http://[::1]:…`) unless `MOKURO_HOST`, `MOKURO_SERVER_HOST` or `serve --host` sets it (see [Deployment](deployment.md#first-start)). |
 | `port` | integer | `8080` | TCP port for the server. |
 | `trusted_proxies` | list | `[]` | Networks or addresses of reverse proxies whose `X-Real-IP` / `X-Forwarded-For` are believed. Only a loopback peer (such as the Docker image's own nginx) is trusted without an entry. Add one for a proxy on another host or container, or on the host in front of a published Docker port (the server then sees the Docker gateway address); otherwise every client is counted as the proxy and login rate limits are shared. With `MOKURO_NGINX_ACCEL=1` the bundled nginx already takes the client from `X-Forwarded-For` of private-range proxies. Set as `MOKURO_SERVER_TRUSTED_PROXIES=172.16.0.0/12,10.0.0.5`. |
 | `threads` | integer | `0` | Worker threads of the runtime that serves requests, 0-256. `0` means the smaller of the CPU count and 4. Background work (metadata compiles, cache refreshes, thumbnails, OCR control) runs on a separate runtime of two threads and never takes these. Each connected processor costs a socket, not a thread, so this rarely needs raising. Replaces 0.5's `MOKURO_THREADS`. At startup. |
 | `cache_mb` | integer | `32` | Byte budget, in MiB (1-65536), of the in-memory caches: half for WebDAV `Depth: infinity` listings, a quarter for the library index (a soft cap). Raise it for a very large library on a machine with spare RAM, lower it on a tiny host. At startup. |
 | `serve_readers` | boolean | `true` | New in 0.8. `false`: readers do not connect to this server. `/catalog` (page, API and manifest) answers 404, and WebDAV is not served, except that processors can still `GET` archives under `/mokuro-reader/`; everyone else gets 403 there (401 when not signed in). Admin, setup, login, the queue page and `/_processor/*` stay. Use it for a cloud library that readers open directly (see [Library location](#library-location)). Set as `MOKURO_SERVE_READERS`. |
+
+**An admin without a password.** A server that listens on this computer only
+(`host` a loopback address, and the socket bound to one) and serves no readers may
+have an admin account with no password: the setup's **Add OCR to my Mokuro Reader
+library** makes one (`admin`) when finished on the server's own computer, and the
+full setup may (an empty password, offered on such a server). No password matches
+that account, Basic auth included; it signs in with an empty password only from
+this computer, with a request naming this computer as its host (`localhost`,
+`127.0.0.1`, `[::1]`), that no proxy forwarded, and the login page does that by
+itself when a page sends it there. Once it sets a password in Account it is an
+ordinary account.
 
 ### Storage
 
@@ -1932,6 +1943,7 @@ Other variables:
 | `MOKURO_LIBRARY_FOLDER_ROOTS` | — | `storage.library.folder_roots`: the folders a browser on another computer may connect a library folder in, separated as in `PATH` (`:`, `;` on Windows) (see [Which folders](#which-folders)). |
 | `MOKURO_WEBDAV_URL`, `MOKURO_WEBDAV_USERNAME`, `MOKURO_WEBDAV_ALLOW_HTTP` | — | `storage.library.webdav.url`, `username`, `allow_http`. |
 | `MOKURO_WEBDAV_PASSWORD_FILE` | — | A file holding the WebDAV library's password (never set in `config.yaml`). |
+| `MOKURO_ADMIN_PASSWORD_FILE` | — | A file whose first line is the first admin's password: the setup page asks for none, and finishing it creates the account `admin` with it (see [Deployment](deployment.md#first-start)). Read when the setup finishes; never logged. |
 | `MOKURO_GOOGLE_PROJECT` | `release` | `storage.library.google_project`: `release` or `beta`. |
 | `MOKURO_LOG` | `info` (`debug` with `-v`) | The log filter (`tracing` syntax), for example `debug` or `info,bunko_server=debug`. |
 | `MOKURO_NGINX_ACCEL` | unset | On the full Docker image, `1` (or `true`/`yes`) starts the bundled nginx in front, which serves library downloads via `X-Accel-Redirect`; the server moves to `127.0.0.1:MOKURO_BACKEND_PORT`. Without nginx (a lite image, or a container not started as root) it is dropped with a warning. Outside Docker, set `1` only when your own nginx serves the `/internal-library/` location. |

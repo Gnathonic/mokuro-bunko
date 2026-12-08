@@ -266,10 +266,29 @@ or run `mokuro-bunko install-ocr`.
 
 ## First start
 
-The first browser visit to a new server opens its setup page (`/setup`): the
-admin account, who may join, remote access (a Cloudflare tunnel, Dynamic DNS,
-HTTPS, other web apps) and, in a full build, OCR on this machine. Finishing signs
-you in and opens the admin panel's **This server** tab, where the OCR backend's
+The first browser visit to a new server opens its setup page (`/setup`). Its
+first step asks what this Bunko is for (a build without OCR on this machine,
+such as the lite image, skips the question and hosts a library):
+
+- **Add OCR to my Mokuro Reader library**: where Mokuro Reader keeps the library
+  (a folder, Google Drive, OneDrive, MEGA or a WebDAV server), its sign-in, and
+  OCR on this machine. Readers do not connect to this Bunko
+  (`server.serve_readers: false`) and nobody registers. From a browser on the
+  server's own computer it asks for no admin password: the server listens on this
+  computer only from then on (`server.host: 127.0.0.1`, applied by a restart at
+  the end of setup), and its admin page opens there without a sign-in. From
+  another computer (Docker, a NAS), or when `MOKURO_HOST`, `MOKURO_SERVER_HOST` or
+  `serve --host` sets a listen address other computers reach, it asks for one
+  admin password instead (the account is `admin`) and the server keeps listening
+  where it did. Readers can be let in later from the admin panel's Library tab.
+- **Host a library for readers**: where the library lives, the admin account, who
+  may join, remote access (a Cloudflare tunnel, Dynamic DNS, HTTPS, other web
+  apps) and, in a full build, OCR on this machine.
+- **Use this computer as a processor** (a build with OCR): pairs this machine
+  with a library elsewhere (see [Remote OCR processors](#remote-ocr-processors)).
+
+Finishing signs you in and opens the admin panel (a cloud library or a folder:
+its first sync and first OCR show on the last page), where the OCR backend's
 background install shows its progress; a new server installs nothing before
 that. If setup turned on HTTPS, the server restarts instead and you sign in at
 the https:// address. From the machine
@@ -291,7 +310,14 @@ guesses never locks setup). `mokuro-bunko setup` is a console wizard instead: it
 writes a fresh config file (storage, port, SSL, registration, access method,
 CORS; no OCR step) and can create the admin; it asks before overwriting an
 existing config file. `mokuro-bunko admin add-user NAME --role admin` adds an
-admin directly, also to an existing server.
+admin directly, also to an existing server (which then needs no setup page).
+
+A container can be given its admin password when it is made:
+`MOKURO_ADMIN_PASSWORD_FILE` names a file (a Docker secret, for example) whose
+first line is the password. The setup page then asks for no admin password, in
+either kind of setup: finishing it creates the account `admin` with that
+password, read at that moment and never logged or shown. The page itself still
+needs the setup code from another computer.
 
 ## Deployment Scenarios
 

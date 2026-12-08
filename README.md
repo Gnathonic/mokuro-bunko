@@ -56,7 +56,7 @@ The full build runs OCR on most GPUs: the OCR recognizers run on **libtorch**, w
 
 Run `mokuro-bunko`. On a desktop it starts the app: a tray icon, and the first time a chooser in your browser (a library server here, or a processor for a library elsewhere). Headless (a server, SSH) it runs what is set up, or the terminal setup when nothing is. `mokuro-bunko --help` lists the commands. On Windows, use `mokuro-bunko-cli` in a terminal.
 
-The first browser visit to a new server (`http://localhost:8080`) walks you through creating the admin account; `mokuro-bunko setup` does the same in the console. From a browser on another machine (Docker, a NAS) the setup page asks for the one-time **setup code** the server prints in its log at startup (`First run: create the admin account at http://…/setup (setup code: XXXXX-XXXXX)`).
+The first browser visit to a new server (`http://localhost:8080`) opens its setup page, which first asks what this Bunko is for. **Add OCR to my Mokuro Reader library** is the short one: Bunko works on the library where Mokuro Reader keeps it (Google Drive, OneDrive, MEGA, a WebDAV server or a folder), readers keep reading from there, and on the server's own computer it needs no account (Bunko then listens on this computer only). **Host a library for readers** walks you through the admin account, who may join and remote access; `mokuro-bunko setup` does that in the console. From a browser on another machine (Docker, a NAS) the setup page asks for the one-time **setup code** the server prints in its log at startup (`First run: create the admin account at http://…/setup (setup code: XXXXX-XXXXX)`).
 
 ### Linux
 
@@ -146,7 +146,7 @@ See [Building from source](#building-from-source).
 
 ## Desktop app
 
-A library server is set up and run from its own web pages, the same on a desktop, from another computer and in Docker: the first-run page `/setup` (admin account, who may join, remote access, OCR on this machine) and the admin panel, whose **This server** tab covers the OCR backend, models, diagnostics and the log.
+A library server is set up and run from its own web pages, the same on a desktop, from another computer and in Docker: the first-run page `/setup` (OCR for a Mokuro Reader library, or a hosted library with its admin account, who may join and remote access; OCR on this machine) and the admin panel, whose **This server** tab covers the OCR backend, models, diagnostics and the log.
 
 On a desktop, `mokuro-bunko` starts the tray (or `mokuro-bunko tray`). With nothing set up it opens a chooser in your browser: **Library server** (the tray starts the server and opens its `/setup`) or **Processor** (pair this machine with a library elsewhere; its status and settings pages stay on this machine, `127.0.0.1` with a one-time sign-in link). The tray shows what runs, pauses OCR (after this volume, now, for an hour, until morning), opens the admin panel, the processor and the library, and has **Start at login**. On Linux it is a StatusNotifierItem: it shows in panels that host StatusNotifierItem/AppIndicator icons (KDE Plasma, Xfce, LXQt, Cinnamon, MATE, Budgie; GNOME needs the AppIndicator extension), not in trays that only support legacy XEmbed (i3bar, stalonetray); it needs no GTK or AppIndicator library.
 

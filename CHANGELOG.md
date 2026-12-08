@@ -234,6 +234,33 @@
   engines that run on ONNX Runtime on the CPU.
 
 ### Added
+- **A simple setup: OCR for a Mokuro Reader library.** The setup page's first step asks
+  what this Bunko is for: **Add OCR to my Mokuro Reader library** (the default in a
+  build with OCR on this machine), **Host a library for readers** (the full setup, as
+  before) or **Use this computer as a processor** (before, a hidden choice of the
+  library step). The simple setup asks where Mokuro Reader keeps the library (a
+  folder, Google Drive, OneDrive, MEGA or a WebDAV server; not "This computer"),
+  connects and checks it, then asks about OCR on this machine. It serves no readers
+  and lets nobody register. Finished on the server's own computer it asks for no
+  admin password: the server listens on this computer only from then on (`server.host`
+  becomes `127.0.0.1`, or `::1` for a browser at `http://[::1]:…`; the server restarts
+  at the end of setup), the account `admin` has no password, and the admin page opens
+  on this computer without a sign-in. From another computer, or when `MOKURO_HOST`,
+  `MOKURO_SERVER_HOST` or `serve --host` sets the listen address to one other
+  computers reach, it asks for one admin password instead (the account `admin`) and
+  says why; the listen address stays. The setup request names its purpose
+  (`purpose: "simple"` or `"host"`), and the server checks the simple one (OCR on this
+  machine, no readers, no remote access) and makes the admin without a password only
+  for a request from this computer, naming it, unproxied, with readers off and the
+  listener moving to this computer.
+- **`MOKURO_ADMIN_PASSWORD_FILE`**: a file whose first line is the first admin's
+  password, for a container. The setup page then asks for no admin password, and
+  finishing it creates the account `admin` with that password (read then, never logged
+  or shown). A file that cannot be read or holds a password shorter than 8 characters
+  stops the setup with its name in the message.
+- **The login page signs in the admin without a password by itself**, on the server's
+  own computer, when a page sends it there (`?next=`): `GET /login/api/local` names that
+  account only to a request that could sign in as it.
 - **Keep the library in a folder you choose** (`storage.library.backend: folder`,
   `storage.library.path`, `MOKURO_LIBRARY_PATH`): the same folder Mokuro Reader's
   Local Folder uses, on this computer, a second disk or a mounted share. Bunko treats
@@ -603,6 +630,10 @@
   are test builds, never offered as an update.
 
 ### Changed
+- **An admin without a password signs in only once the server listens on this
+  computer only**: the socket the server is bound to counts, not only `server.host`,
+  which a setup may change for the next start. `MOKURO_SERVE_READERS` set to true also
+  rules out that account in the full setup (it serves readers whatever the answer).
 - **`nar-small` reads with the `r16` model** of `muscgab/manga-ocr-nar-small` (commit
   `8cc14c1`) instead of the model of the repository's first release: +1.0 Composite on
   JMangaBench_Read through the pipeline (95.84 against 94.84; +0.7 on
