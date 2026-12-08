@@ -857,8 +857,53 @@ pub fn mark_disconnected(cloud_dir: &Path, id: &str) -> std::io::Result<()> {
     bunko_store::fs::write(dir.join(DISCONNECTED_MARK), b"disconnected\n")
 }
 
-/// The instance ids of this machine's stores (their markers are "ours").
-pub(crate) fn our_instances(cloud_dir: &Path) -> HashSet<String> {
+/// This computer's other store folders, as the lease may count them ours
+/// ([`bunko_remote::status::OtherStore`]): each with its install id and the boot ids
+/// its runs recorded, and only when its lease state was written in that very folder
+/// (`lease_home`, as the store records it), so a store folder copied in from another
+/// computer's data folder does not count. `this` (the store being opened) is left out.
+pub(crate) fn other_stores(cloud_dir: &Path, this: &Path) -> Vec<bunko_remote::status::OtherStore> {
+    let mut out = Vec::new();
+    let Ok(rd) = bunko_store::fs::read_dir(cloud_dir) else {
+        return out;
+    };
+    let canon = |p: &Path| bunko_store::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let this = canon(this);
+    for e in rd.flatten() {
+        let dir = e.path();
+        let state = dir.join("state.sqlite");
+        if canon(&dir) == this || !bunko_store::fs::is_file(&state) {
+            continue;
+        }
+        let Ok(db) = bunko_remote::state::StateDb::open(&state) else {
+            continue;
+        };
+        let (Some(id), Some(home), Some(boots)) = (
+            db.meta_get("instance_id"),
+            db.meta_get("lease_home"),
+            db.meta_get("lease_boot_id"),
+        ) else {
+            continue;
+        };
+        let here = canon(&dir).to_string_lossy().into_owned();
+        if home != here && home.to_lowercase() != here.to_lowercase() {
+            continue;
+        }
+        out.push(bunko_remote::status::OtherStore {
+            instance_id: id,
+            boot_ids: boots
+                .split(',')
+                .filter(|b| !b.is_empty())
+                .map(str::to_string)
+                .collect(),
+        });
+    }
+    out
+}
+
+/// The instance ids of this machine's stores (their markers are "ours" to the connect
+/// Check's warning).
+fn our_instances(cloud_dir: &Path) -> HashSet<String> {
     let mut out = HashSet::new();
     let Ok(rd) = bunko_store::fs::read_dir(cloud_dir) else {
         return out;

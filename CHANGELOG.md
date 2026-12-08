@@ -748,14 +748,16 @@
   uploads, moves and OCR results go through from the start. Only another Bunko's
   marker that is still live keeps it out. The Storage page then asks: **Another Bunko
   is using this library**, "laptop" last checked in 3 min ago, with **Use this
-  computer instead** and **Leave it to laptop**; it says when the other one looks
-  like an earlier install on this computer, or this Bunko's own earlier run restored
-  from a backup. "Leave it" is remembered; this Bunko still takes the library by
-  itself once the other one quits or stops checking in. A Bunko whose library was
-  taken over says so and never takes it back by itself. A Bunko started on this
-  computer for the same library under another store folder (another Google pairing,
-  another folder path) is not "another Bunko". The tray says "{name} is using it", and
-  a server without a screen logs one line saying how to take over.
+  computer instead** and **Leave it to laptop**; when the other one may be an earlier
+  install on this computer, or this Bunko's own earlier run restored from a backup,
+  it says when to choose this computer. "Leave it" is remembered; this Bunko still
+  takes the library by itself once the other one quits or stops checking in. A Bunko
+  whose library was taken over says so and never takes it back by itself. A marker
+  this computer's other store folder for the same library wrote (another Google
+  pairing, another folder path), from a run that folder recorded and under this
+  computer's name, is not "another Bunko"; a copy of the data folder on another
+  computer is. The tray says "{name} is using it", and a server without a screen logs
+  one line saying how to take over.
 - **Quit hands a cloud library over.** The tray's Quit writes `released` into the
   library's marker (waiting at most 5 s), so another Bunko takes the library at once
   instead of after its marker runs out. A restart for an update, and a stop by a

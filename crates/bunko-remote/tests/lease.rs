@@ -9,8 +9,8 @@ use bunko_remote::backend::{Backend, OpCtx, Pid, RNode, UploadSource, UploadTarg
 use bunko_remote::fake::{EPOCH_MS, FakeBackend, FakeOp};
 use bunko_remote::status::{
     Heartbeat, Lease, LeaseConfig, LeaseEvent, LeaseRecordState, LeaseState, LeaseStore,
-    MARKER_NAME, MEGA_TTL, Marker, MarkerState, MemoryLeaseStore, SqliteLeaseStore, WallClock,
-    format_iso_ms, parse_iso_ms,
+    MARKER_NAME, MEGA_TTL, Marker, MarkerState, MemoryLeaseStore, OtherStore, SqliteLeaseStore,
+    WallClock, format_iso_ms, parse_iso_ms,
 };
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -227,28 +227,161 @@ async fn claim_over_released_or_expired_foreign_marker_is_immediate() {
     }
 }
 
-/// A fresh marker of another store folder of this computer (another pairing or folder
-/// path of the same library) is not another Bunko: claimed at once, one epoch up.
+/// This computer's other store folder for the same library (another pairing or folder
+/// path), as its own state records it.
+fn other_store() -> OtherStore {
+    OtherStore {
+        instance_id: "cccc".into(),
+        boot_ids: vec!["cccc-boot".into()],
+    }
+}
+
+/// A fresh marker another store folder of this computer wrote (its id, a boot id it
+/// recorded, this computer's name) is not another Bunko: claimed at once, one epoch up.
 #[tokio::test(start_paused = true)]
 async fn marker_from_another_store_on_this_computer_counts_as_ours() {
     let env = Env::new(FakeBackend::drive_like()).await;
-    env.inject(&foreign("cccc", 3, env.fake.now_ms())).await;
+    let mut m = foreign("cccc", 3, env.fake.now_ms());
+    m.instance_name = "host-aaaa".into();
+    env.inject(&m).await;
     let mut c = cfg("aaaa", "a-boot");
-    c.also_ours = vec!["cccc".into()];
+    c.also_ours = vec![other_store()];
     let mut a = env.lease_mem(c, 0);
     assert_eq!(a.claim().await.unwrap(), LeaseState::Holder);
     let fresh = env.fresh().await;
     assert_eq!(fresh.len(), 1, "{fresh:?}");
     assert_eq!((fresh[0].instance_id.as_str(), fresh[0].epoch), ("aaaa", 4));
     assert_eq!(a.fence().replaced(), None);
-    // Without it, the same marker is another Bunko's: standby.
+    // Without the other store folder, the same marker is another Bunko's: standby.
     let env = Env::new(FakeBackend::drive_like()).await;
-    env.inject(&foreign("cccc", 3, env.fake.now_ms())).await;
+    env.inject(&m).await;
     let mut a = env.lease_mem(cfg("aaaa", "a-boot"), 0);
     assert!(matches!(
         a.claim().await.unwrap(),
         LeaseState::Standby { .. }
     ));
+}
+
+/// A copy of the data folder on another computer has the original's store folder (its
+/// id and recorded boot ids) beside its own new one, but the original's live marker
+/// carries the original computer's name: the copy stands by (and asks) instead of
+/// taking the library. A boot id the store folder never recorded proves nothing either.
+#[tokio::test(start_paused = true)]
+async fn a_copied_data_folder_on_another_computer_asks_instead_of_taking() {
+    for (name, boot) in [
+        ("host-original", "cccc-boot"),
+        ("host-aaaa", "unknown-boot"),
+    ] {
+        let env = Env::new(FakeBackend::drive_like()).await;
+        let mut m = foreign("cccc", 3, env.fake.now_ms());
+        m.instance_name = name.into();
+        m.boot_id = boot.into();
+        env.inject(&m).await;
+        let mut c = cfg("aaaa", "a-boot");
+        c.also_ours = vec![other_store()];
+        let mut a = env.lease_mem(c, 0);
+        match a.claim().await.unwrap() {
+            LeaseState::Standby { holder } => assert_eq!(holder.instance_id, "cccc"),
+            s => panic!("{name}/{boot}: {s:?}"),
+        }
+        let fresh = env.fresh().await;
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].instance_id, "cccc", "{name}/{boot}: untouched");
+    }
+}
+
+/// A run killed after its claim's marker landed: the next run knows the marker by the
+/// boot id its record holds (no `last_boot_id`) and resumes it in place, same epoch.
+#[tokio::test(start_paused = true)]
+async fn a_run_killed_after_its_marker_landed_resumes_in_place() {
+    let env = Env::new(FakeBackend::drive_like()).await;
+    let store: Arc<dyn LeaseStore> = Arc::new(MemoryLeaseStore::new());
+    let mut a = env.lease(cfg("aaaa", "boot-1"), 0, store.clone());
+    assert_eq!(a.claim().await.unwrap(), LeaseState::Holder);
+    let first = env.markers().await;
+    drop(a);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let mut a2 = env.lease(cfg("aaaa", "boot-2"), 0, store.clone());
+    let t = Instant::now();
+    assert_eq!(a2.claim().await.unwrap(), LeaseState::Holder);
+    assert!(t.elapsed() < Duration::from_secs(1));
+    let after = env.markers().await;
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].0.pid, first[0].0.pid, "rewritten in place");
+    assert_eq!(after[0].1.epoch, first[0].1.epoch, "the same epoch");
+    assert_eq!(after[0].1.boot_id, "boot-2");
+}
+
+/// A release whose write fails still ends the heartbeats: the fence is shut for good,
+/// so the marker runs out rather than being kept fresh by a Bunko that no longer
+/// writes. The same when the fence was shut and the release never came (a timeout).
+#[tokio::test(start_paused = true)]
+async fn a_failed_release_stops_the_heartbeats() {
+    use bunko_remote::backend::BErr;
+    for failed_write in [true, false] {
+        let env = Env::new(FakeBackend::onedrive_like()).await;
+        let h = env.lease_mem(cfg("aaaa", "a-boot"), 0).spawn();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(h.event(), LeaseEvent::Acquired);
+        if failed_write {
+            env.fake
+                .fail_next(FakeOp::Upload, BErr::Fatal("refused".into()));
+            assert!(h.release().await.is_err());
+        } else {
+            h.fence().shut();
+        }
+        let uploads = env.fake.calls(FakeOp::Upload);
+        tokio::time::sleep(Duration::from_secs(3 * 300 + 10)).await;
+        assert_eq!(
+            h.event(),
+            LeaseEvent::Released,
+            "failed write: {failed_write}"
+        );
+        assert!(!h.fence().ok());
+        assert_eq!(
+            env.fake.calls(FakeOp::Upload),
+            uploads,
+            "no heartbeat since"
+        );
+        assert!(env.fresh().await.is_empty(), "the marker ran out");
+        h.shutdown().await;
+    }
+}
+
+/// A feed check in standby never runs a claim before a throttle's back-off ends.
+#[tokio::test(start_paused = true)]
+async fn a_feed_check_waits_out_a_throttle() {
+    let env = Env::new(FakeBackend::drive_like()).await;
+    env.inject(&foreign("bbbb", 3, env.fake.now_ms())).await;
+    env.fake.throttle_for(Duration::from_secs(200));
+    let h = env.lease_mem(cfg("aaaa", "a-boot"), 0).spawn();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        matches!(h.event(), LeaseEvent::HeartbeatFailed { .. }),
+        "{:?}",
+        h.event()
+    );
+    assert!(
+        h.fence()
+            .retry_in()
+            .is_some_and(|d| d > Duration::from_secs(150))
+    );
+    let listed = env.fake.calls(FakeOp::FindNamed);
+    h.check_now();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        env.fake.calls(FakeOp::FindNamed),
+        listed,
+        "no listing before the back-off ends"
+    );
+    tokio::time::sleep(Duration::from_secs(200)).await;
+    assert!(
+        matches!(h.event(), LeaseEvent::Standby { .. }),
+        "{:?}",
+        h.event()
+    );
+    assert_eq!(h.fence().retry_in(), None);
+    h.shutdown().await;
 }
 
 /// Release shuts the fence before the `released` marker is written: no write of this
@@ -604,8 +737,10 @@ async fn background_tasks_keep_one_holder_and_hand_over() {
     hb.shutdown().await;
 }
 
+/// A run stopped while its claim's marker write was on its way (it never landed): the
+/// next run claims afresh at once, above the epoch the stopped run recorded.
 #[tokio::test(start_paused = true)]
-async fn a_run_stopped_mid_claim_resumes_on_restart() {
+async fn a_run_stopped_before_its_claim_landed_claims_above_its_recorded_epoch() {
     let env = Env::new(FakeBackend::drive_like()).await;
     let store: Arc<dyn LeaseStore> = Arc::new(MemoryLeaseStore::new());
     let mut a = env.lease(cfg("aaaa", "boot-1"), 0, store.clone());

@@ -201,10 +201,12 @@ pub(super) async fn leave_lease(s: &AdminState, req: &ApiRequest) -> Response {
         Ok(b) => b.clone(),
         Err(r) => return r,
     };
+    // The id comes from another writer's marker (cleaned at parse): anything else is
+    // not stored, nor logged.
     let Some(id) = body["instance_id"]
         .as_str()
+        .filter(|i| !i.is_empty() && i.chars().count() <= 128 && !i.chars().any(char::is_control))
         .map(str::to_string)
-        .filter(|i| !i.is_empty())
     else {
         return error(400, "instance_id: the other Bunko's id");
     };

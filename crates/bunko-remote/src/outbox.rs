@@ -780,13 +780,28 @@ impl<B: Backend> Core<B> {
             LeaseRecordState::Released => {
                 unavailable("storage-lease: this Bunko released the library")
             }
-            LeaseRecordState::None | LeaseRecordState::Holder => unavailable_for(
-                format!(
-                    "{claiming}: this Bunko is claiming the library; changes through Bunko \
-                     wait a moment"
+            // The claim failed (an outage, a throttle, a folder it cannot write):
+            // retry when the lease tries again.
+            LeaseRecordState::None | LeaseRecordState::Holder => match fence.retry_in() {
+                Some(d) => {
+                    let after = d.max(Duration::from_secs(1));
+                    unavailable_for(
+                        format!(
+                            "{claiming}: this Bunko could not claim the library yet; it \
+                             tries again in about {}",
+                            crate::status::about(after)
+                        ),
+                        after,
+                    )
+                }
+                None => unavailable_for(
+                    format!(
+                        "{claiming}: this Bunko is claiming the library; changes through \
+                         Bunko wait a moment"
+                    ),
+                    CLAIM_SOON,
                 ),
-                CLAIM_SOON,
-            ),
+            },
         }
     }
 
@@ -2220,6 +2235,11 @@ impl<B: Backend> Core<B> {
             };
             let running = Running(&self.running);
             if op.state == OpState::SupersedeOld {
+                // The fence may have shut while this waited for the governor and the
+                // op lock (a release, a lost lease): the old node stays for now.
+                if !self.gate_open() {
+                    continue;
+                }
                 // Interrupted at SUPERSEDE_OLD: finish it.
                 if let (Some(old), Some(cver)) = (op.superseded_pid.clone(), op.result_cver.clone())
                 {

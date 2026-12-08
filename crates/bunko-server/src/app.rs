@@ -913,13 +913,16 @@ pub async fn serve_router_with(
         // Stopped before the network port ever opened.
         None => stop.cancelled().await,
     }
+    // A Quit hands a cloud library over first, before the slow stops below (the tray
+    // kills a process that takes too long): the fence shuts, so OCR results that land
+    // while OCR stops wait in the outbox for the next run.
+    release_on_quit(services).await;
     // Ordered shutdown (0.5.2 shutdown_app order, plus the new services). Analytics
     // first: every response has recorded by now, and its last window is written
     // before the library and the databases go.
     services.analytics.stop().await;
     let _ = thumbs.await;
     services.ocr.stop().await;
-    release_on_quit(services).await;
     services.library.stop().await;
     services.dyndns.stop();
     services.dav.shutdown();

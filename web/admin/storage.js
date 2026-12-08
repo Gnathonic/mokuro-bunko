@@ -97,14 +97,17 @@ function renderLeaseAsk(lease) {
         use.textContent = 'Use this computer instead';
     }
     leave.textContent = 'Leave it to ' + name;
+    // `earlier-install` rests on a name and `own-copy` on a copied id: either can be
+    // another Bunko that is running, so the page says when to choose this computer and
+    // marks neither answer as the likelier one. Another computer's Bunko is most
+    // likely right to keep the library.
     const mine = lease.kind === 'earlier-install' || lease.kind === 'own-copy';
+    const choose = ', choose \u201c' + use.textContent + '\u201d.';
     hint.hidden = !mine;
     hint.textContent = lease.kind === 'earlier-install'
-        ? 'This looks like an earlier install on this computer.'
-        : lease.kind === 'own-copy' ? "This looks like this Bunko's own earlier run, perhaps restored from a backup." : '';
-    // The likelier answer first: this computer for its own earlier install, else the
-    // Bunko that is using the library.
-    use.className = 'btn btn--sm ' + (mine ? 'btn--primary' : 'btn--secondary');
+        ? 'If that was this computer before a reinstall' + choose
+        : lease.kind === 'own-copy' ? "If this Bunko's data was restored from a backup" + choose : '';
+    use.className = 'btn btn--sm btn--secondary';
     leave.className = 'btn btn--sm ' + (mine ? 'btn--secondary' : 'btn--primary');
     const actions = stEl('sl-ask-actions');
     if (mine) actions.replaceChildren(use, leave);
