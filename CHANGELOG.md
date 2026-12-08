@@ -808,6 +808,12 @@
   (a server listening on this computer only) follows the same rule. The desktop app
   and `http://localhost:<port>/setup` are unchanged; a reverse proxy on the same
   machine, or another name for it, now needs the code.
+- **Provider errors no longer include the address of the request.** A transport error of
+  the OneDrive, Google Drive and WebDAV backends (and of the MEGA download stream) carried
+  the request's URL into log lines and the admin UI, and an upload session's address or a
+  download redirect works for a while without a sign-in. The error now names the operation
+  instead ("upload session", "download"), and the upload-resume state of both cloud
+  backends prints its session address as `<redacted>` in debug output.
 - **A volume deleted or renamed in a cloud or local-folder library no longer comes
   back for a moment.** When the library's change check had read the folder just
   before Bunko deleted, renamed or rewrote a file, and what it read was taken in just
@@ -923,6 +929,12 @@
   reported as a `lost-write` conflict that names its path. A write whose bytes changed
   after staging, or are there but cannot be read (permissions, an I/O error), still
   fails and keeps its bytes for a retry or the export.
+- **A series queue file that had just landed is not written again after a restart.**
+  The store recorded that a series file's upload had landed only at the sink's next
+  look, so a server stopped in between (milliseconds as a rule, seconds when a look was
+  slow) started again believing the previous version was the last one written, and
+  uploaded the file once more under a new revision. A landed write is now recorded
+  before its operation counts as finished.
 - **The series queue files wait quietly for the OCR queue.** Until the scheduler's
   first walk of the library was over (an hour on a large cloud library), the store's
   series-file sink asked it for the queue about a hundred times a second. It now asks

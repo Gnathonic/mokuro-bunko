@@ -1795,8 +1795,20 @@ mod tests {
             (t.elapsed(), rows)
         };
         time(5);
-        let (few, rows5) = time(5);
-        let (many, rows) = time(500);
+        // One run on a busy machine can stall for any reason, so each side is timed
+        // five times, alternating, and the fastest run of each is compared: the
+        // minimum is the figure a busy machine disturbs least. A query per principal
+        // would make 500 cost about 100 times the 5, far over the bound.
+        let (mut few, mut many) = (std::time::Duration::MAX, std::time::Duration::MAX);
+        let (mut rows5, mut rows) = (Vec::new(), Vec::new());
+        for _ in 0..5 {
+            let (t, r) = time(5);
+            few = few.min(t);
+            rows5 = r;
+            let (t, r) = time(500);
+            many = many.min(t);
+            rows = r;
+        }
         assert_eq!(rows.len(), 500);
         assert_eq!(rows5[..], rows[..5]);
         let top = &rows[0];

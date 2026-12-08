@@ -162,7 +162,7 @@ async fn step(mut st: ReadState) -> Option<(std::io::Result<Bytes>, ReadState)> 
         match st.body.next().await {
             Some(Err(e)) => {
                 st.done = true;
-                return Some((Err(std::io::Error::other(e)), st));
+                return Some((Err(std::io::Error::other(e.without_url())), st));
             }
             Some(Ok(chunk)) => {
                 if chunk.is_empty() {

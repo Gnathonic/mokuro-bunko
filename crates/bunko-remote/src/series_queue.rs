@@ -475,9 +475,46 @@ impl SeriesQueueSink {
     }
 
     /// A series op ended: committed (`ok`), or not.
+    ///
+    /// A commit of a staged write is saved at once, before the op stops being live: a
+    /// store stopped before the sink's next look would otherwise forget the file
+    /// landed and write it again at its next start. Anything else waits for that look:
+    /// a failure is judged there against whatever is staged by then (an older write
+    /// still in flight can fail after its successor was staged), and a commit that
+    /// arrives before its write is recorded as staged is matched there. Either way the
+    /// sink looks again soon.
     pub(crate) fn outcome(&self, op: u64, ok: bool) {
-        self.outcomes.lock().push((op, ok));
+        if !(ok && self.landed_now(op)) {
+            self.outcomes.lock().push((op, ok));
+        }
         self.wake.notify_one();
+    }
+
+    /// The staged write `op` committed: what it holds is saved as landed. `false`
+    /// when no staged write is that op.
+    fn landed_now(&self, op: u64) -> bool {
+        let mut st = self.st.lock();
+        let Some(key) = st
+            .staged
+            .iter()
+            .find(|(_, s)| s.op == op)
+            .map(|(k, _)| k.clone())
+        else {
+            return false;
+        };
+        if let Some(s) = st.staged.remove(&key) {
+            self.save_landed(&mut st, key, s.file);
+        }
+        true
+    }
+
+    /// Persist `file` as what landed for series `key`.
+    fn save_landed(&self, st: &mut State, key: String, file: Published) {
+        let (_, sha) = encode(&file, &self.instance_id);
+        if let Err(e) = self.db.series_queue_put(&row_of(&key, &file, sha)) {
+            tracing::warn!(series = %file.folder, "series queue: not saved: {e}");
+        }
+        st.landed.insert(key, Landed { file });
     }
 
     /// The provider pushed back on a series op.
@@ -613,11 +650,7 @@ impl SeriesQueueSink {
                 continue;
             };
             if ok {
-                let (_, sha) = encode(&s.file, &self.instance_id);
-                if let Err(e) = self.db.series_queue_put(&row_of(&key, &s.file, sha)) {
-                    tracing::warn!(series = %s.file.folder, "series queue: not saved: {e}");
-                }
-                st.landed.insert(key, Landed { file: s.file });
+                self.save_landed(&mut st, key, s.file);
             } else {
                 st.backlog
                     .mark(Task::Write(key.clone()), s.priority, now, None);
