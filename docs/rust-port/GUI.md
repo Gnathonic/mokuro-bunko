@@ -526,7 +526,8 @@ is exact (scheme, host, port).
 
 **Fallback route (built):** the tray and the app's pages open these pages in the system
 browser with a single-use sign-in code, as every `/app/` page. **Bunko's own window
-(not built yet):** see the status below.
+(not built yet):** see the status below; every platform is on the fallback route until
+the helper exists.
 
 Status of the window (2026-12-07 spike):
 - The web view crate matching the tray's `tao` is `wry` (WebKitGTK on Linux, WebView2
@@ -535,7 +536,9 @@ Status of the window (2026-12-07 spike):
   crates) are in the build's offline crate cache, so nothing was added; adding them
   is a separate, reviewed step (all are MIT or MIT/Apache-2.0, which the dist licence
   check classifies as permissive).
-- Linux: the release binary is built in manylinux_2_28 (AlmaLinux 8), whose WebKitGTK
+- Linux: the development machine of the spike has WebKitGTK 2.54 (`webkit2gtk-4.1`) and
+  GTK 3.24, and Xvfb for a private display to test a window on; nothing was run, as
+  there is no helper to run. The release binary is built in manylinux_2_28 (AlmaLinux 8), whose WebKitGTK
   is the 4.0 API (libsoup 2); current `wry` needs `webkit2gtk-4.1` (libsoup 3). And
   linking WebKitGTK into `mokuro-bunko` would stop it from starting where GTK is
   missing (headless, Docker), which the tray's D-Bus design avoids. Plan: a separate
@@ -554,6 +557,13 @@ Status of the window (2026-12-07 spike):
   browser (Google refuses sign-ins in embedded views). The wizard opens an empty tab
   first and sets its address once the server names the sign-in page (pop-up blockers):
   the window must hand that address on, not the empty page.
+- The tray's side is built (`bunko_tray::window`): with `mokuro-bunko-window` beside
+  the program, a page of the app is handed to it, its signed-in address on the
+  helper's standard input (one line; never on a command line, which other local users
+  can read); the helper exits 0 once it shows the page (or handed it to its window
+  that is open already) and with an error at once when it cannot (no web view runtime,
+  no display). Missing, or after such an exit, the page opens in the system browser
+  with a fresh sign-in code.
 - Packaging when it exists: `xtask dist` puts the helper beside the program (the
   Windows zip, the macOS bundle's `Contents/MacOS`, the Linux archive where it can be
   built), its crates go through the same licence listing and check; a distribution

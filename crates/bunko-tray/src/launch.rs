@@ -71,16 +71,39 @@ pub const EARLY: Duration = Duration::from_secs(10);
 /// background, and call `on_early_exit` if it exits unsuccessfully within `window`.
 /// Returns the child's pid.
 pub fn spawn_watched(
-    mut cmd: Command,
+    cmd: Command,
     window: Duration,
     on_early_exit: impl FnOnce(EarlyExit) + Send + 'static,
 ) -> std::io::Result<u32> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+    spawn_watched_input(cmd, None, window, on_early_exit)
+}
+
+/// [`spawn_watched`], with `input` written to the child's stdin (then closed): what a
+/// helper must not get on its command line, which other local users can read (a
+/// sign-in link).
+pub fn spawn_watched_input(
+    mut cmd: Command,
+    input: Option<String>,
+    window: Duration,
+    on_early_exit: impl FnOnce(EarlyExit) + Send + 'static,
+) -> std::io::Result<u32> {
+    cmd.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
     let started = Instant::now();
     let mut child = cmd.spawn()?;
     let pid = child.id();
+    if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = stdin.write_all(text.as_bytes());
+            let _ = stdin.write_all(b"\n");
+        });
+    }
     let lines: Arc<Mutex<Vec<String>>> = Arc::default();
     let reader = child.stderr.take().map(|err| {
         let lines = lines.clone();

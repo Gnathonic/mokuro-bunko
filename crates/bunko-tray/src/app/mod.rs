@@ -808,17 +808,7 @@ impl App {
                     live.control.role,
                     live.control.pid
                 );
-                let monitor = self.monitor.clone();
-                let next = next.to_string();
-                std::thread::spawn(
-                    move || match Client::new(&live.control).sign_in_url(&next) {
-                        Ok(url) => open_url(&url, &monitor),
-                        Err(e) => {
-                            tracing::error!("sign-in code from {}: {e}", live.control.role);
-                            monitor.set_notice(format!("could not open the page: {e}"));
-                        }
-                    },
-                );
+                open_signed_in(&self.exe, live.control, next.to_string(), &self.monitor);
             }
             None => self.spawn_gui(next),
         }
@@ -838,17 +828,7 @@ impl App {
             .into_iter()
             .find(|l| l.control.role == "server" && l.status.is_some());
         let Some(live) = live else { return };
-        let monitor = self.monitor.clone();
-        let next = link.to_string();
-        std::thread::spawn(
-            move || match Client::new(&live.control).sign_in_url(&next) {
-                Ok(url) => open_url(&url, &monitor),
-                Err(e) => {
-                    tracing::error!("sign-in code from the library server: {e}");
-                    monitor.set_notice(format!("could not open the page: {e}"));
-                }
-            },
-        );
+        open_signed_in(&self.exe, live.control, link.to_string(), &self.monitor);
     }
 
     /// The processor's own status page (on its control host, signed in).
@@ -859,16 +839,12 @@ impl App {
             .into_iter()
             .find(|l| l.control.role == "processor" && l.status.is_some());
         let Some(live) = live else { return };
-        let monitor = self.monitor.clone();
-        std::thread::spawn(move || {
-            match Client::new(&live.control).sign_in_url("/app/dashboard") {
-                Ok(url) => open_url(&url, &monitor),
-                Err(e) => {
-                    tracing::error!("sign-in code from the processor: {e}");
-                    monitor.set_notice(format!("could not open the page: {e}"));
-                }
-            }
-        });
+        open_signed_in(
+            &self.exe,
+            live.control,
+            "/app/dashboard".to_string(),
+            &self.monitor,
+        );
     }
 
     fn pause_all(&self, req: Option<PauseRequest>) {
@@ -989,6 +965,58 @@ impl App {
         }
         false
     }
+}
+
+/// A page of an instance's control host (`next`, `/app/...`), signed in with a fresh
+/// single-use code (asked for off the UI thread): in Bunko's own window when its helper
+/// is beside the program (`crate::window`), else in the browser. A helper that cannot
+/// show it (it exits at once) leaves the page to the browser, with a new code.
+fn open_signed_in(
+    exe: &Path,
+    control: crate::status::ControlFile,
+    next: String,
+    monitor: &Arc<Monitor>,
+) {
+    let helper = crate::window::helper_beside(exe);
+    let monitor = monitor.clone();
+    std::thread::spawn(move || {
+        let url = match Client::new(&control).sign_in_url(&next) {
+            Ok(url) => url,
+            Err(e) => {
+                tracing::error!("sign-in code from the {}: {e}", control.role);
+                monitor.set_notice(format!("could not open the page: {e}"));
+                return;
+            }
+        };
+        if let Some(helper) = helper {
+            #[allow(unused_mut)]
+            let mut cmd = std::process::Command::new(&helper);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            }
+            let (m, c, n) = (monitor.clone(), control.clone(), next.clone());
+            let started =
+                launch::spawn_watched_input(cmd, Some(url.clone()), launch::EARLY, move |e| {
+                    tracing::warn!(
+                        "Bunko's window could not show the page ({}): opening it in the browser",
+                        e.reason()
+                    );
+                    match Client::new(&c).sign_in_url(&n) {
+                        Ok(url) => open_url(&url, &m),
+                        Err(e) => m.set_notice(format!("could not open the page: {e}")),
+                    }
+                });
+            match started {
+                Ok(_) => return,
+                Err(e) => tracing::warn!(
+                    "Bunko's window did not start ({e}): opening the page in the browser"
+                ),
+            }
+        }
+        open_url(&url, &monitor);
+    });
 }
 
 /// A helper that failed right after a menu click: logged, shown as the menu notice,

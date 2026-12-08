@@ -251,7 +251,9 @@
   readers connect. The tray's **Open admin panel**, **Open library** and **Sign in
   again…** open these pages signed in; the control status names them (`urls.admin`).
   For now they open in the system browser; a window of the app's own is planned
-  (docs/rust-port/GUI.md §8). A server set up elsewhere (Docker, a NAS, `serve` from a
+  (docs/rust-port/GUI.md §8): the tray hands such a page to a `mokuro-bunko-window`
+  program beside it when there is one (its address on the program's standard input),
+  and opens it in the browser when there is none or it cannot show the page. A server set up elsewhere (Docker, a NAS, `serve` from a
   terminal) or hosting readers keeps its web pages.
 - **A restart keeps the control listener's port and token**: `serve` leaves
   `<storage>/.control-resume.json` (0600) as it restarts (an update, a setup or library
