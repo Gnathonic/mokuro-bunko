@@ -1043,6 +1043,7 @@ ocr:
   local_processing: true
   autobench: true
   # queue_order: volume   # unset: volume on a MEGA library, generation otherwise
+  # preset: default       # written only when it is not what the list implies
   upgrade:
     enabled: false
     replace: [mokuro-legacy, mokuro]
@@ -1065,6 +1066,7 @@ run on this machine.
 | `local_processing` | boolean | `true` | Whether the machine serving the library runs OCR at all. A file edit applies at the next start; the admin panel's Machine card applies it at once (refused when `MOKURO_OCR_LOCAL_PROCESSING` sets it). | `false` on a small always-on server that leaves OCR to [remote processors](#remote-ocr-processors). |
 | `autobench` | boolean | `true` | Benchmark a generation on a machine the first time it is seen there, and apply the widths found, before offering it volumes. At startup. | `false` if you prefer to run the derived settings and benchmark by hand. |
 | `queue_order` | string | unset | How the queue takes work: `generation` or `volume` (see [Queue order](#queue-order-by-generation-or-by-volume)). Unset (or `auto`): `volume` on a MEGA library, `generation` otherwise. Live (Admin → OCR). | `volume` to download each archive once (any cloud library with a transfer quota); `generation` for the first generation across the whole library soonest. |
+| `preset` | string | `default` | The [preset](#presets-ready-made-sets-of-layers) the generations list was made from: `default`, `default-then-accurate`, `everything`, `open-licences`, or `custom` for a list edited by hand. `config set ocr.preset <name>` (and `MOKURO_OCR_PRESET`) applies that preset to the list. A config without the key is `default` when its list is exactly the default row, else `custom`; one whose list no longer holds its preset's layers loads as `custom`, with a warning. | To switch presets without the admin panel. |
 | `upgrade.enabled` | boolean | `false` | Replace old primary OCR with the current primary generation's (see [Replacing old OCR](#replacing-old-ocr)). | After moving from 0.5.x, when you want the whole library on the new engine. |
 | `upgrade.replace` | list | `[mokuro-legacy, mokuro]` | Which existing primary sidecars may be replaced: an engine id, or `mokuro-legacy` for files written by mokuro itself. | To also re-run when you change the primary's recipe, list the primary's own engine. |
 | `generations` | list | one `hayai-nova` row | The OCR recipes every volume gets a sidecar from, in the order the queue runs them. | To add OCR layers, change engines, or reorder. See below. |
@@ -1141,6 +1143,90 @@ admin panel's **This server** applies without restarting the server: it
 installs what is missing, then restarts only this server's OCR. The first
 volume after a quiet minute waits for the worker to start and open the
 backend.
+
+#### Presets: ready-made sets of layers
+
+The admin panel's OCR section (the OCR tab without readers, Settings → OCR with
+them) starts with a row of presets. A preset is a set of layers, each one
+generation: an engine and the detector it reads with. Every preset's primary is
+`hayai-nova` on `ppocr-manga` at patch budget 512, today's default row.
+
+| Preset (`ocr.preset`) | Layers | For |
+|---|---|---|
+| **Default** (`default`) | hayai-nova | Good text on a card or a CPU, Apache-licensed. What a new install runs. |
+| **Default, then accurate** (`default-then-accurate`) | hayai-nova, nar-small | A second OCR file per volume from the most accurate reader of ordinary manga text. |
+| **Everything** (`everything`) | hayai-nova, ppocr-manga, charspot-small, nar-small, paddle-manga | Every engine, each its own file per volume, to compare in the reader. |
+| **Open licences only** (`open-licences`) | hayai-nova, ppocr-manga, paddle-manga | Apache-licensed models only. |
+| **Custom** (`custom`) | whatever the list holds | The generations editor, by hand. |
+
+`nar-small` and `charspot-small` read with the `animetext-blocks` block detector in
+presets and in the Add-generation recipes (nar-small reads 96.73 on JMangaBench_Read
+with it, 95.84 with `ppocr-manga`; charspot-small builds real lines from its blocks).
+A card names the licence of each layer that is not Apache-2.0 (`CC-BY-NC-SA-4.0`,
+`GPL-3.0`). A preset whose models no machine of the library runs (a build without
+`gpl-models` or `nc-models`, and no processor that has them) is shown but cannot be
+picked.
+
+**Applying a preset** shows first what it does: the layers added, kept, turned on
+again and turned off, and the downloads the new ones need. Then:
+
+- a row that already reads as one of the preset's layers (same engine, detector and,
+  for hayai-nova, patch budget) keeps its id and its name, whatever its name is. Names
+  are file names, so switching between presets never reads a layer again;
+- a row that is no layer of the preset is **turned off, not removed**: its files stay,
+  and a later preset that has it turns it on again under the same name;
+- a new layer gets the engine's name (`<Volume>.nar-small.mokuro`), or `-2` after it
+  when a turned-off row has that name;
+- when the primary is not hayai-nova, the preview says what changing it means and
+  Apply needs a tick to confirm it: new volumes get their `<Volume>.mokuro` from
+  hayai-nova, the volumes already read keep theirs until
+  [Upgrade old OCR](#replacing-old-ocr) replaces them, and an old primary that stays in
+  the preset as a layer writes `<Volume>.<name>.mokuro` from then on, so it reads every
+  volume again.
+
+**Order by measured speed.** A preset's layers run fastest first. Each layer's speed is
+its benchmark on each machine (Benchmark & tune, or the automatic benchmark before a
+machine's first volume), else the rate its recent volumes really ran at, added up over
+the machines that measured it: the library's combined rate. Measured layers run
+fastest first; a layer not measured yet runs after them, in the starting order
+hayai-nova, ppocr-manga, charspot-small, nar-small, paddle-manga. The primary stays
+first whatever is measured, so every volume gets its main file before any extra layer.
+The server checks the order every 20 s while a preset is active and saves a new one
+when results change. Only the order changes: no name, no primary, nothing read again.
+A slow layer, such as paddle-manga at about 40 s a page on a CPU, simply runs last.
+
+**Rates and memory.** Each layer's rate is shown in pages a minute with roughly how
+many volumes a day that is (a volume counted as 200 pages, read around the clock):
+`1.5 pages/min · about 11 volumes a day`, and whose rate it is (`on this computer`,
+`on <processor>`, or `combined over 2 machines`). Before a result it says `not measured
+yet`. The only hardware warning is memory, when a machine reports less than an engine
+needs: `paddle-manga needs about 6 GB of memory; this computer has 4 GB`. The figures
+(about 2 GB for hayai-nova on a CPU and 0.9 GB of card memory in bf16; 6 GB for
+paddle-manga on a CPU, 2.2 GB of card memory in bf16 and 4.1 GB in fp32; 1 GB for
+ppocr-manga) are compared with the machine's memory, or its card's when it has one. A
+warning never stops a preset from being applied.
+
+**Custom.** While a preset is active the generations editor is folded away under the
+presets, with a short list of the layers in queue order: each one's state, rate and its
+Benchmark & tune. Saving an edit in the editor (a row added, removed, renamed, moved,
+turned on or off, made primary, or given another recipe or precision) makes the list
+`custom`, and its order stays as you set it; a pools change does not. Choosing Custom
+keeps the list as it is.
+
+**Add generation** in the editor offers ready recipes: **Balanced** (hayai-nova on
+`ppocr-manga`), **Highest accuracy** (nar-small on `animetext-blocks`), **Fast on
+CPU** (charspot-small on `animetext-blocks`), **Lightest** (ppocr-manga alone; reads
+novels too), **Display text and sound effects** (paddle-manga on `ppocr-manga`), and an
+empty row.
+
+```bash
+mokuro-bunko config set ocr.preset everything
+```
+
+applies a preset from the command line (refused when it would change the primary:
+choose it in the admin panel, which asks first). The admin API is
+`POST /_admin/api/ocr/generations/preset {"preset": "<name>", "dry_run": true}` for the
+preview and `{"preset": "<name>", "confirm_primary": true}` to apply.
 
 #### `ocr.generations`: the OCR recipes, in the order they run
 
@@ -1621,7 +1707,17 @@ the result.
   or at the 15-minute budget. A trial measured over less than 10 seconds is
   shown but flagged and never decides a width (a short format trial still
   picks the format).
-- It reports pages per second, what a 200-page volume would take, how long
+- While it runs, the row (and a preset's layer list) says where it is and for how
+  long, so a slow one never looks stuck: queued, picking sample pages, getting the
+  model ready (the machine downloads it if it has not got it, loads it and reads a few
+  warm-up pages; the first run on a graphics card can spend several minutes choosing
+  its kernels, and on an old CPU a single page can take a minute or more), then the
+  trial, its pages and the rate so far, with how long since it last reported. Cancel
+  works in every phase. The bench endpoint carries `phase` (`queued`, `sampling`,
+  `loading`, `measuring`, then `done`, `failed` or `cancelled`), `phase_seconds`,
+  `elapsed_seconds`, `quiet_seconds` and `progress.rate_text`.
+- It reports pages a minute (every rate the panel shows is in pages a minute, slow or
+  fast, with about how many volumes a day that is), what a 200-page volume would take, how long
   the volumes still owing this generation a sidecar would take at that rate,
   and, where the machine can measure them, how busy the GPU and CPU were
   during each trial, the process's peak memory and how far the card's VRAM
