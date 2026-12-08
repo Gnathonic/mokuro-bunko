@@ -1,6 +1,6 @@
 //! `GET /api/status` and the tunnel / DynDNS wrappers (spec db-auth-admin §18.7, §18.9).
 
-use super::{AdminState, blocking, error, internal, ok};
+use super::{AdminState, ApiRequest, blocking, error, internal, ok};
 use axum::response::Response;
 use bunko_db::UserStatus;
 use serde_json::{Map, Value, json};
@@ -28,21 +28,29 @@ pub fn storage_block(storage: &crate::storage::StorageControl) -> Value {
     storage.status_json()
 }
 
-pub(super) async fn status(s: &AdminState) -> Response {
+pub(super) async fn status(s: &AdminState, req: &ApiRequest) -> Response {
     let uptime = s.core().started_at.elapsed().as_secs_f64();
-    let (host, port, base) = {
+    let (host, port, base, serve_readers) = {
         let c = s.core().config.read();
         (
             c.server.host.clone(),
             c.server.port,
             c.storage.base_path.clone(),
+            c.server.serve_readers,
         )
     };
+    let local_only = crate::accounts::local::local_only(s.core());
+    let actor = req.actor();
     // A cloud library's root is its store's synthetic mount point (0.8).
     let library = s.core().layout.library();
     let storage = s.storage_control.clone();
     let db = s.db();
     let result = blocking(move || -> Result<Value, bunko_db::DbError> {
+        // The signed-in admin has no password (a local-only server's, `accounts::local`).
+        let passwordless = match &actor {
+            Some(name) => db.passwordless_user(name)?.is_some(),
+            None => false,
+        };
         let users = db.list_users(None)?;
         let user_count = users
             .iter()
@@ -78,6 +86,14 @@ pub(super) async fn status(s: &AdminState) -> Response {
             "version": bunko_core::VERSION,
             // 0.8: where the library lives (spec §11, the Storage panel).
             "library": {"storage": storage_block(&storage)},
+            // What the panel shows: without readers, the tabs of an install that
+            // hosts none. Turning readers on asks a passwordless admin for a password,
+            // and says readers elsewhere need the server on the network.
+            "panel": {
+                "serve_readers": serve_readers,
+                "local_only": local_only,
+                "has_password": !passwordless,
+            },
         }))
     })
     .await;

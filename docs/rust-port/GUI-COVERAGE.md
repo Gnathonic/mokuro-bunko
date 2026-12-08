@@ -6,7 +6,10 @@ thing is done without a terminal:
 - **the library server's own pages**, the same locally, remotely and in Docker: the
   first-run [setup](/setup) and the admin panel (`/_admin`, admins only), whose
   [This server](/_admin#server) tab covers the machine the server runs on (OCR backend,
-  engines and models, diagnostics, the log);
+  engines and models, diagnostics, the log). A server that does not host readers shows
+  four tabs only (Library, OCR, This computer, Status): there `#settings` opens the OCR
+  tab, and the hosting tabs (Users, Invites, Audit, Analytics, Connectivity) come back
+  with **Let readers connect** in Library; until then a link to one opens Library;
 - **the local processor pages** (`/app/...`, desktop only, on the loopback control
   port): the first-launch chooser, the processor's pairing, settings and status;
 - **the tray** (`Tray → "…"`, desktop only);

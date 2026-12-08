@@ -2339,3 +2339,37 @@ details[open] > .bench-res__summary::before {
 .fs-picker__item:hover, .fs-picker__item:focus-visible { background: var(--bg-hover); }
 .fs-picker__empty { padding: 0.35rem 0.5rem; font-size: 0.875rem; color: var(--text-muted); }
 .fs-picker__actions { display: flex; justify-content: flex-end; gap: 0.5rem; margin-top: 0.5rem; }
+
+/* Until /status says whether this Bunko hosts readers, no tab shows: the panel
+   never flashes the nine tabs of a hosting install on one that hosts none. */
+.admin-container[data-mode="pending"] .tabs,
+.admin-container[data-mode="pending"] .admin-main {
+    visibility: hidden;
+}
+
+/* `hidden` hides, whatever display a class gives (.field is a grid, .card a block):
+   the OCR and Queue sections move between these tabs with the panel's mode. */
+#settings-tab [hidden], #ocr-tab [hidden], #status-tab [hidden] { display: none !important; }
+
+/* The OCR tab holds the Settings tab's OCR (and Queue) sections without the rail. */
+#ocr-tab > .settings-section {
+    max-width: 56rem;
+}
+
+#ocr-tab .ocr-preset-mount:empty + .settings-section {
+    border-top: 0;
+    padding-top: 0.25rem;
+}
+
+.ocr-preset-mount:empty {
+    display: none;
+}
+
+.readers-enable {
+    border-top: 1px solid var(--border-subtle);
+    padding-top: 0.75rem;
+}
+
+.readers-enable .form-input {
+    max-width: 24rem;
+}

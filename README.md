@@ -146,7 +146,7 @@ See [Building from source](#building-from-source).
 
 ## Desktop app
 
-A library server is set up and run from its own web pages, the same on a desktop, from another computer and in Docker: the first-run page `/setup` (OCR for a Mokuro Reader library, or a hosted library with its admin account, who may join and remote access; OCR on this machine) and the admin panel, whose **This server** tab covers the OCR backend, models, diagnostics and the log.
+A library server is set up and run from its own web pages, the same on a desktop, from another computer and in Docker: the first-run page `/setup` (OCR for a Mokuro Reader library, or a hosted library with its admin account, who may join and remote access; OCR on this machine) and the admin panel, whose **This server** tab covers the OCR backend, models, diagnostics and the log. A Bunko that does not host readers (`server.serve_readers: false`) has four tabs only: **Library** (where the library lives, sign-in, sync, uploads waiting, and **Let readers connect**), **OCR** (the generations, queue order, failed volumes, upgrades, processors and the library scan; with readers it is Settings → OCR), **This computer** (the This server tab) and **Status**. Switching **Let readers connect** on brings back Users, Invites, Audit, Settings, Analytics and Connectivity; an admin set up without a password sets one first.
 
 On a desktop, `mokuro-bunko` starts the tray (or `mokuro-bunko tray`). With nothing set up it opens a chooser in your browser: **Library server** (the tray starts the server and opens its `/setup`) or **Processor** (pair this machine with a library elsewhere; its status and settings pages stay on this machine, `127.0.0.1` with a one-time sign-in link). The tray shows what runs, pauses OCR (after this volume, now, for an hour, until morning), opens the admin panel, the processor and the library, and has **Start at login**. On Linux it is a StatusNotifierItem: it shows in panels that host StatusNotifierItem/AppIndicator icons (KDE Plasma, Xfce, LXQt, Cinnamon, MATE, Budgie; GNOME needs the AppIndicator extension), not in trays that only support legacy XEmbed (i3bar, stalonetray); it needs no GTK or AppIndicator library.
 
@@ -180,7 +180,7 @@ Most keys can also be set from the environment (`MOKURO_<SECTION>_<KEY>`, e.g. `
 
 New in 0.8. The library can be the `mokuro-reader` folder of a cloud account instead of a folder on Bunko's disk: **Google Drive**, **OneDrive**, **MEGA** or any **WebDAV** server. Bunko finds the volumes Mokuro Reader put there, runs OCR, and writes the OCR files, covers and the reader's metadata back next to them. Mokuro Reader keeps connecting to the cloud storage as it does today, so Bunko needs no address on the internet and does not have to run while you read. It can still serve readers itself, from the cloud library as from a local one.
 
-Choose the storage in the setup wizard or in the admin panel's Storage tab, or from a terminal:
+Choose the storage in the setup wizard or in the admin panel's Library tab, or from a terminal:
 
 ```
 mokuro-bunko library connect gdrive|onedrive|mega|webdav
@@ -211,7 +211,7 @@ mokuro-bunko library connect folder --path /srv/manga [--create]
 mokuro-bunko library disconnect     # leaves every file in the folder where it is
 ```
 
-- The setup wizard and the admin panel's Storage tab take the path. **Browse…** lists folders only in a browser on the server's own machine; anywhere else, type the path as the server sees it.
+- The setup wizard and the admin panel's Library tab take the path. **Browse…** lists folders only in a browser on the server's own machine; anywhere else, type the path as the server sees it.
 - From a browser on another computer, only a folder at or under `storage.library.folder_roots` (set in `config.yaml` or `MOKURO_LIBRARY_FOLDER_ROOTS`, none by default) can be chosen. System folders, Bunko's own folders and a folder holding them are refused for everyone ([Which folders](docs/configuration.md#which-folders)).
 - Switching to another folder (or back to This computer) is a different library: the old folder stays as it is.
 - Bunko's removals go to a hidden `.mokuro-bunko-trash` folder inside the library, kept 30 days, which the reader does not list.
@@ -226,7 +226,7 @@ mokuro-bunko library disconnect     # leaves every file in the folder where it i
     - PGID=1000
     - MOKURO_LIBRARY_BACKEND=folder
     - MOKURO_LIBRARY_PATH=/library
-    - MOKURO_LIBRARY_FOLDER_ROOTS=/library   # lets the wizard and Storage tab choose it
+    - MOKURO_LIBRARY_FOLDER_ROOTS=/library   # lets the wizard and Library tab choose it
   ```
 
   On Docker Desktop (Mac, Windows), changes made outside the container can take up to `storage.library.poll.idle_s` (5 minutes) to show.

@@ -337,8 +337,14 @@ async fn status_and_absent_services() {
             "volume_count",
             "stats",
             "version",
-            "library"
+            "library",
+            "panel"
         ]
+    );
+    // Which panel to show (an admin with a password; readers served by default).
+    assert_eq!(
+        s["panel"],
+        json!({"serve_readers": true, "local_only": false, "has_password": true})
     );
     assert_eq!(s["user_count"], 1);
     // Every immediate directory (0.5.2 counted its `thumbnails/` too; no such folder

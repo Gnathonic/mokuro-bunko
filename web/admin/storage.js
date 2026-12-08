@@ -129,8 +129,9 @@ async function loadStorage() {
     stEl('st-disconnect').hidden = !cloud;
     stEl('st-pairing-change').hidden = !(st.backend === 'gdrive' && st.pairing && !st.pairing.startsWith('custom'));
     stEl('st-change').textContent = cloud ? 'Use another library…' : 'Keep the library in a folder or the cloud…';
-    // Readers.
+    // Readers. The panel's tabs follow the server (a change made elsewhere too).
     stEl('sr-serve').checked = !!st.serve_readers;
+    if (typeof hostsReaders === 'function' && hostsReaders() !== !!st.serve_readers) setPanelMode(!!st.serve_readers);
     stEl('sr-progress-row').hidden = !(cloud && st.serve_readers);
     if (cloud && st.serve_readers) await loadStorageUsers(st.progress_user);
     // Outbox, caches, conflicts.
@@ -229,11 +230,103 @@ async function saveStorageReaders() {
     const user = stEl('sr-progress').value || null;
     try {
         await apiPut('/storage/readers', { serve_readers: serve, progress_user: serve ? user : null });
-        showToast(serve ? 'Readers connect to this Bunko.' : 'Readers keep reading from the cloud; this Bunko serves none.', 'success');
+        const cloud = storageState && storageState.backend !== 'local';
+        showToast(serve ? 'Readers connect to this Bunko.'
+            : cloud ? 'Readers keep reading from the cloud; this Bunko serves none.' : 'Readers no longer connect to this Bunko.', 'success');
+        setPanelMode(serve);
         loadStorage();
     } catch (err) {
+        if (serve && err.payload && err.payload.password_required) {
+            // The admin has no password after all: ask for one.
+            panelMode = Object.assign({}, panelMode || {}, { has_password: false });
+            stEl('sr-serve').checked = true;
+            storageReadersSwitch();
+            return;
+        }
         showToast(err.message, 'error');
     }
+}
+
+// "Let readers connect": off is immediate. On asks first when it needs to: an admin
+// with no password (a server set up to listen on this computer only) sets one in
+// the same request, and a server that listens on this computer only says that
+// readers elsewhere cannot reach it yet (the switch does not open it to the
+// network). Until the form is sent, the switch stays off.
+function storageReadersSwitch() {
+    if (!stEl('sr-serve').checked) {
+        storageReadersCancel();
+        saveStorageReaders();
+        return;
+    }
+    const mode = panelMode || {};
+    const needPassword = mode.has_password === false;
+    const local = !!mode.local_only;
+    if (!needPassword && !local) {
+        saveStorageReaders();
+        return;
+    }
+    stEl('sr-serve').checked = false;
+    stEl('sr-local').hidden = !local;
+    stEl('sr-password').hidden = !needPassword;
+    stReadersError('');
+    stEl('sr-enable').hidden = false;
+    (needPassword ? stEl('sr-password-new') : stEl('sr-enable-btn')).focus();
+}
+
+function storageReadersCancel() {
+    stEl('sr-enable').hidden = true;
+    stEl('sr-password-new').value = '';
+    stEl('sr-password-again').value = '';
+    stReadersError('');
+}
+
+function stReadersError(msg) {
+    const el = stEl('sr-enable-error');
+    el.textContent = msg || '';
+    el.hidden = !msg;
+}
+
+async function storageReadersEnable() {
+    const needPassword = !stEl('sr-password').hidden;
+    const body = { serve_readers: true, progress_user: stEl('sr-progress').value || null };
+    const password = stEl('sr-password-new').value;
+    if (needPassword) {
+        if (password.length < 8) { stReadersError('The password needs at least 8 characters.'); return; }
+        if (password !== stEl('sr-password-again').value) { stReadersError('The two passwords are not the same.'); return; }
+        body.admin_password = password;
+    }
+    stReadersError('');
+    const btn = stEl('sr-enable-btn');
+    btn.disabled = true;
+    // A new password ends this tab's session: nothing polls with it meanwhile.
+    stopStoragePolling();
+    let r;
+    try {
+        r = await apiPut('/storage/readers', body);
+    } catch (err) {
+        if (err.payload && err.payload.password_required) stEl('sr-password').hidden = false;
+        stReadersError(err.message);
+        btn.disabled = false;
+        startStoragePolling();
+        return;
+    }
+    if (r.password_set) {
+        // Sign in again with the password just set (the old session ended with it).
+        const user = JSON.parse(sessionStorage.getItem('mokuro_user') || '{}');
+        try {
+            await window.mokuroAuth.signIn(user.username, password);
+        } catch (_) {
+            window.mokuroAuth.clear();
+            window.location.href = 'login?next=' + encodeURIComponent('_admin#storage');
+            return;
+        }
+    }
+    btn.disabled = false;
+    storageReadersCancel();
+    setPanelMode(true, r.password_set ? { has_password: true } : null);
+    showToast(r.password_set ? 'Password set. Readers connect to this Bunko.' : 'Readers connect to this Bunko.', 'success');
+    loadStorage();
+    startStoragePolling();
 }
 
 // ---- Connect ------------------------------------------------------------------------

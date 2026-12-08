@@ -13,6 +13,7 @@ use crate::storage::StorageControl;
 use crate::storage::connect::{ConnectRequest, RequestOrigin};
 use crate::storage::disconnect::DisconnectMode;
 use axum::response::Response;
+use bunko_db::validate_password;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -223,9 +224,16 @@ pub(super) async fn resolve_conflict(s: &AdminState, req: &ApiRequest, id: &str)
     }
 }
 
-/// `PUT /api/storage/readers` `{serve_readers: bool, progress_user?: string|null}`:
-/// whether readers connect to this Bunko, and (bridge) whose progress files are the
-/// cloud root's. Read per request: no restart.
+/// `PUT /api/storage/readers` `{serve_readers: bool, progress_user?: string|null,
+/// admin_password?: string}`: whether readers connect to this Bunko, and (bridge) whose
+/// progress files are the cloud root's. Read per request: no restart.
+///
+/// An admin with no password (the passwordless admin of a server that listens on this
+/// computer only, `accounts::local`) cannot turn readers on: it sends `admin_password`,
+/// which becomes its password (the password rules apply) before readers are served, in
+/// this one request. Without one the answer is 409 `{password_required: true}` and
+/// nothing changes. Setting the password signs the account's sessions out, as every
+/// password change does (`password_set: true`): the page signs in again with it.
 pub(super) async fn readers(s: &AdminState, req: &ApiRequest) -> Response {
     let body = match req.json() {
         Ok(b) => b.clone(),
@@ -233,6 +241,12 @@ pub(super) async fn readers(s: &AdminState, req: &ApiRequest) -> Response {
     };
     let Some(serve) = body.get("serve_readers").and_then(Value::as_bool) else {
         return error(400, "serve_readers (true or false) is required");
+    };
+    let admin_password = match body.get("admin_password") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(p)) if p.is_empty() => None,
+        Some(Value::String(p)) => Some(p.clone()),
+        Some(_) => return error(400, "admin_password: a string"),
     };
     let progress_user = match body.get("progress_user") {
         None | Some(Value::Null) => None,
@@ -249,6 +263,41 @@ pub(super) async fn readers(s: &AdminState, req: &ApiRequest) -> Response {
             Err(r) => return r,
         }
     }
+    let mut password_set = false;
+    if serve && let Some(actor) = req.actor() {
+        let (db, name) = (s.db(), actor.clone());
+        let passwordless = match blocking(move || db.passwordless_user(&name)).await {
+            Ok(Ok(found)) => found.is_some(),
+            Ok(Err(e)) => return super::internal("password check", e),
+            Err(r) => return r,
+        };
+        if passwordless {
+            let Some(password) = admin_password else {
+                return super::json_response(
+                    409,
+                    &json!({
+                        "error": format!(
+                            "{actor} has no password: set one before readers connect"
+                        ),
+                        "password_required": true,
+                    }),
+                );
+            };
+            if let Some(msg) = validate_password(&password) {
+                return error(400, msg);
+            }
+            let (db, name) = (s.db(), actor.clone());
+            match blocking(move || db.update_user_password(&name, &password)).await {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => return error(409, format!("no account {actor:?}")),
+                Ok(Err(bunko_db::DbError::Invalid(msg))) => return error(400, msg),
+                Ok(Err(e)) => return super::internal("setting the password", e),
+                Err(r) => return r,
+            }
+            tracing::info!("admin: {actor} set a password to let readers connect");
+            password_set = true;
+        }
+    }
     let _lock = s.config_lock.lock();
     {
         let mut c = s.core().config.write();
@@ -258,5 +307,9 @@ pub(super) async fn readers(s: &AdminState, req: &ApiRequest) -> Response {
     if let Err(e) = s.core().save_config() {
         return super::internal("saving the config", e);
     }
-    ok(json!({"serve_readers": serve, "progress_user": progress_user}))
+    ok(json!({
+        "serve_readers": serve,
+        "progress_user": progress_user,
+        "password_set": password_set,
+    }))
 }

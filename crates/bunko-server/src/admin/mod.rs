@@ -391,7 +391,7 @@ async fn dispatch(s: &AdminState, api_path: &str, req: ApiRequest) -> Response {
         }
         ["ocr", ..] => ocr::http::other(s, &req, &seg).await,
 
-        ["status"] if get => status::status(s).await,
+        ["status"] if get => status::status(s, &req).await,
         ["processors"] if get => ocr::http::processors(s).await,
 
         ["tunnel", "status"] if get => status::tunnel_status(s),

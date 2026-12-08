@@ -41,7 +41,7 @@ server:
 | `trusted_proxies` | list | `[]` | Networks or addresses of reverse proxies whose `X-Real-IP` / `X-Forwarded-For` are believed. Only a loopback peer (such as the Docker image's own nginx) is trusted without an entry. Add one for a proxy on another host or container, or on the host in front of a published Docker port (the server then sees the Docker gateway address); otherwise every client is counted as the proxy and login rate limits are shared. With `MOKURO_NGINX_ACCEL=1` the bundled nginx already takes the client from `X-Forwarded-For` of private-range proxies. Set as `MOKURO_SERVER_TRUSTED_PROXIES=172.16.0.0/12,10.0.0.5`. |
 | `threads` | integer | `0` | Worker threads of the runtime that serves requests, 0-256. `0` means the smaller of the CPU count and 4. Background work (metadata compiles, cache refreshes, thumbnails, OCR control) runs on a separate runtime of two threads and never takes these. Each connected processor costs a socket, not a thread, so this rarely needs raising. Replaces 0.5's `MOKURO_THREADS`. At startup. |
 | `cache_mb` | integer | `32` | Byte budget, in MiB (1-65536), of the in-memory caches: half for WebDAV `Depth: infinity` listings, a quarter for the library index (a soft cap). Raise it for a very large library on a machine with spare RAM, lower it on a tiny host. At startup. |
-| `serve_readers` | boolean | `true` | New in 0.8. `false`: readers do not connect to this server. `/catalog` (page, API and manifest) answers 404, and WebDAV is not served, except that processors can still `GET` archives under `/mokuro-reader/`; everyone else gets 403 there (401 when not signed in). Admin, setup, login, the queue page and `/_processor/*` stay. Use it for a cloud library that readers open directly (see [Library location](#library-location)). Set as `MOKURO_SERVE_READERS`. |
+| `serve_readers` | boolean | `true` | New in 0.8. `false`: readers do not connect to this server. `/catalog` (page, API and manifest) answers 404, and WebDAV is not served, except that processors can still `GET` archives under `/mokuro-reader/`; everyone else gets 403 there (401 when not signed in). Admin, setup, login, the queue page and `/_processor/*` stay. Use it for a cloud library that readers open directly (see [Library location](#library-location)). Set as `MOKURO_SERVE_READERS`, or with **Let readers connect** in the admin panel's Library tab. Off, the admin panel shows only Library, OCR, This computer and Status. Turning it on there asks an admin who has no password (a server set up to listen on this computer only) for one first, and sets it in the same step; on a server whose `host` is a loopback address it also says that readers on other devices need `host: 0.0.0.0` and a restart (the switch does not change `host`). |
 
 **An admin without a password.** A server closed to everyone but this computer may
 have an admin account with no password: the setup's **Add OCR to my Mokuro Reader
@@ -153,7 +153,7 @@ storage:
 | `backend` | string | `local` | `local`, `folder` (a folder you choose), `gdrive` (Google Drive), `onedrive`, `mega` or `webdav`. `MOKURO_LIBRARY_BACKEND`. |
 | `folder` | string | `mokuro-reader` | The library folder in the cloud account (the one Mokuro Reader uses). `MOKURO_LIBRARY_FOLDER`. With `backend: folder` it is only the name the library's top folder is known by, whatever it is called on disk: leave it as it is. |
 | `path` | string | — | Required for `folder`: the library folder, a full path as the server sees it (`/srv/manga`, `D:\Manga`, `\\files.example.com\manga`; `~` is expanded). It may not be Bunko's `base_path`, hold it, or lie inside it, except in `base_path/library/` (so a library on this computer can become a folder library in place); nor Bunko's settings folder or one holding it; nor a system folder (see [Which folders](#which-folders)). Ignored by the other backends. `MOKURO_LIBRARY_PATH`. |
-| `folder_roots` | list | `[]` | The folders a browser on another computer (the setup wizard, the admin panel's Storage tab) may connect a library folder in: at or under one of these only, and none when empty. Only `config.yaml` and `MOKURO_LIBRARY_FOLDER_ROOTS` (paths separated as in `PATH`: `:`, `;` on Windows) set it; no page or API call changes it. The CLI, the desktop app and a browser on the server itself are not held to it. Each a full path. In Docker, the library mount (`/library`). |
+| `folder_roots` | list | `[]` | The folders a browser on another computer (the setup wizard, the admin panel's Library tab) may connect a library folder in: at or under one of these only, and none when empty. Only `config.yaml` and `MOKURO_LIBRARY_FOLDER_ROOTS` (paths separated as in `PATH`: `:`, `;` on Windows) set it; no page or API call changes it. The CLI, the desktop app and a browser on the server itself are not held to it. Each a full path. In Docker, the library mount (`/library`). |
 | `webdav.url` | string | — | The WebDAV server's folder URL; required for `webdav`. `http://` is refused unless `webdav.allow_http` is `true`, except for a server on this machine (`localhost`, `127.0.0.0/8`, `[::1]`). `MOKURO_WEBDAV_URL`. |
 | `webdav.username` | string | — | `MOKURO_WEBDAV_USERNAME`. |
 | `webdav.allow_http` | boolean | `false` | Allow a plain `http://` URL (the password then travels unencrypted). Not needed for a loopback host (`localhost`, `127.0.0.0/8`, `[::1]`). `MOKURO_WEBDAV_ALLOW_HTTP`. |
@@ -166,7 +166,7 @@ storage:
 | `drive_background_units_per_min` | integer | `20000` | Google Drive API quota units per minute for background work. |
 | `status_files` | boolean | `true` | Write each series' OCR queue file (`<Series>/.mokuro-series-queue.json`) into the cloud folder, and the queue's hold and work clock into the lease marker, for readers that read the cloud directly. Off: neither is written; Bunko's WebDAV still serves the queue files. |
 | `dedup` | boolean | `true` | Google Drive and MEGA: merge folders that have the same name in the same place (two `mokuro-reader` folders, two copies of a series folder) the way Mokuro Reader does, and tell readers so they leave it to Bunko. On Google Drive a copy that looks empty to Bunko can still hold files added through the Drive website (Bunko, like Mokuro Reader, sees only the files made through Mokuro Reader's Google project); the merge moves that copy to Drive's trash with them, for 30 days, as Mokuro Reader's merge does. After a merge `volume-data.json`, `goals.json` and `positions.json` can stay as two copies until a reader reading the cloud folder directly writes them again; of two copies of any other file (folders and Bunko's own status files excepted, which are kept as both) the strictly newer stays and the other goes to the trash (on a tie, or when a time is unknown, the copy in the folder that is kept stays). |
-| `progress_user` | string | — | When readers are served too: the Bunko user who owns the cloud folder's per-account files: the progress files, the reading history and the OCR corrections (`<Vol>.edit.mokuro`) Mokuro Reader keeps there. A reader that reads the cloud folder directly shares them with that account. With nobody chosen they belong to no one and nobody sees the corrections (the Storage tab counts them). Choosing another account moves no file: it gets the cloud folder's corrections as they are, the previous account's corrections kept on this server (`users/<u>/edits`) are not brought into the cloud folder, and correction files without an owner are looked for only when Bunko starts. |
+| `progress_user` | string | — | When readers are served too: the Bunko user who owns the cloud folder's per-account files: the progress files, the reading history and the OCR corrections (`<Vol>.edit.mokuro`) Mokuro Reader keeps there. A reader that reads the cloud folder directly shares them with that account. With nobody chosen they belong to no one and nobody sees the corrections (the Library tab counts them). Choosing another account moves no file: it gets the cloud folder's corrections as they are, the previous account's corrections kept on this server (`users/<u>/edits`) are not brought into the cloud folder, and correction files without an owner are looked for only when Bunko starts. |
 | `google_project` | string | `release` | Which Mokuro Reader's Google project Bunko signs in with, so it sees that reader's Drive files: `release` (reader.mokuro.app) or `beta`. `MOKURO_GOOGLE_PROJECT`. Becomes `custom` by itself when `oauth.google` is set; `custom` without it is refused. |
 | `oauth.google.*` | string | — | Your own Google OAuth clients, replacing both built-in ones: `client_id` + `client_secret` (Desktop client, browser sign-in on this machine) and `device_client_id` + `device_client_secret` ("TVs and Limited Input" client, sign-in with a code). Either pair may be left out; that sign-in flow is then unavailable. An id without its secret (or the reverse) is refused. |
 | `oauth.microsoft.client_id` | string | — | Your own Microsoft app registration for OneDrive: a public client with the "Mobile and desktop" redirect `http://localhost` (any port is used at sign-in). |
@@ -180,7 +180,7 @@ All the numbers must be above 0. Passwords and tokens are never kept in
 
 #### Signing in to Google Drive or OneDrive
 
-The setup wizard, the admin panel's Storage tab and
+The setup wizard, the admin panel's Library tab and
 `mokuro-bunko library connect gdrive|onedrive` pick the sign-in by where you are:
 
 - **A browser on the server's computer** (the wizard opened on `localhost`, or
@@ -191,7 +191,7 @@ The setup wizard, the admin panel's Storage tab and
   - OneDrive shows the Microsoft sign-in address to open on any device. After
     you sign in, that browser ends on a page that does not load, at
     `http://localhost:<port>/bunko?code=…`. Copy that page's whole address and paste
-    it back into the wizard, the Storage tab or the terminal (within 10 minutes).
+    it back into the wizard, the Library tab or the terminal (within 10 minutes).
     Bunko checks that the address belongs to this sign-in and redeems its code;
     the address is not logged or kept. A personal Microsoft account cannot sign in
     with a code, so the code is offered for work or school accounts only ("Use a
@@ -222,7 +222,7 @@ storage:
 
 `mokuro-bunko library connect folder --path /srv/manga` does the same and checks the
 folder first (`--create` makes it when it is missing; only the last folder of the
-path is made). In the setup wizard and the Storage tab, **Browse…** lists the
+path is made). In the setup wizard and the Library tab, **Browse…** lists the
 server's folders only in a browser on the server's own machine; from anywhere else,
 type the path.
 
@@ -272,7 +272,7 @@ folders may be chosen depends on who chooses:
 - **Names**: the library's paths are case-insensitive and case-preserving on every
   host, as on Windows. On Windows, Bunko cannot write a name Windows refuses
   (`<>:"|?*`, a trailing dot or space, `CON`, `NUL`…): that write shows as failed in
-  the Storage tab, and is not retried. A folder made case-insensitive on its own (`chattr +F`) inside a
+  the Library tab, and is not retried. A folder made case-insensitive on its own (`chattr +F`) inside a
   case-sensitive disk is not noticed.
 - **Links**: symbolic links (and junctions on Windows) inside the library are not
   listed and never followed. Nothing Bunko reads, writes, moves, trashes or deletes
@@ -286,7 +286,7 @@ folders may be chosen depends on who chooses:
   [deployment](deployment.md)). Bunko never changes the folder's owner: run it as
   that owner (`PUID`/`PGID`). A browser on the Docker host is not on the server's
   machine (it reaches the container through Docker's network), so to choose the
-  folder in the setup wizard or the Storage tab, set `MOKURO_LIBRARY_FOLDER_ROOTS`
+  folder in the setup wizard or the Library tab, set `MOKURO_LIBRARY_FOLDER_ROOTS`
   to the mount (`/library`).
 - **Windows service**: a service does not see mapped drive letters; use the share's
   UNC path (`\\files.example.com\manga`).

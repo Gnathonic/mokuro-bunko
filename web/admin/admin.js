@@ -44,7 +44,7 @@ function trimToInvitesOnly() {
 }
 
 // Initialize
-document.addEventListener('DOMContentLoaded', () => {
+document.addEventListener('DOMContentLoaded', async () => {
     if (!window.mokuroAuth.token()) {
         window.location.href = 'login?next=' + encodeURIComponent('_admin' + window.location.hash);
         return;
@@ -56,19 +56,122 @@ document.addEventListener('DOMContentLoaded', () => {
     initTabs();
     initModals();
     initForms();
-    if (!isInviter) {
-        loadUsers();
-        loadVersion();
+    if (isInviter) {
+        loadInvites();
+        revealPanel();
+        return;
     }
-    loadInvites();
+    // One request decides the tabs before any shows (and fills the footer).
+    await loadPanelMode();
+    applyPanelMode();
     // A refresh on the Audit tab comes back to it, filters and all; the desktop
-    // app links straight to a tab (#settings, #connectivity, ...).
-    const hashTab = (window.location.hash || '').slice(1).split('?')[0];
-    if (!isInviter && /^[a-z]+$/.test(hashTab)) {
-        const tab = document.querySelector(".tab[data-tab='" + hashTab + "']");
-        if (tab) tab.click();
-    }
+    // app links straight to a tab (#storage, #server, #settings, ...).
+    openTab(tabForHash((window.location.hash || '').slice(1).split('?')[0]));
+    revealPanel();
 });
+
+// ============================================
+// Panel mode: does this Bunko host readers?
+//
+// Hosting (server.serve_readers on), the panel has every tab. Not hosting,
+// accounts, invites, the catalog and remote access do nothing, and it has four:
+// Library (the Storage tab), OCR (the Settings tab's OCR and Queue sections,
+// moved), This computer (the This server tab) and Status. "Let readers connect"
+// in Library switches between the two without a reload (setPanelMode).
+// ============================================
+
+const HOSTING_TABS = ['users', 'invites', 'audit', 'settings', 'storage', 'status', 'analytics', 'connectivity', 'server'];
+const OWN_TABS = ['storage', 'ocr', 'server', 'status'];
+// Other names a link may use for a tab.
+const TAB_ALIASES = { library: 'storage' };
+
+// `/status` → `panel`: {serve_readers, local_only, has_password}; null when the
+// server did not say (an older one), which shows every tab, as before.
+let panelMode = null;
+let hostingDataLoaded = false;
+
+function hostsReaders() {
+    return !panelMode || panelMode.serve_readers !== false;
+}
+
+async function loadPanelMode() {
+    try {
+        const st = await apiGet('/status');
+        panelMode = st.panel || null;
+        showVersion(st);
+    } catch (_) {
+        panelMode = null;
+    }
+}
+
+// Readers were switched on or off in Library: the tabs follow at once.
+function setPanelMode(serveReaders, changes) {
+    panelMode = Object.assign({}, panelMode || {}, changes || {}, { serve_readers: !!serveReaders });
+    applyPanelMode();
+    const active = document.querySelector('.tab.active');
+    if (!active || active.hidden) openTab(tabForHash(''));
+}
+
+function applyPanelMode() {
+    const hosting = hostsReaders();
+    const shown = hosting ? HOSTING_TABS : OWN_TABS;
+    const container = document.querySelector('.admin-container');
+    if (container.dataset.mode !== 'pending') container.dataset.mode = hosting ? 'hosting' : 'own';
+    const nav = document.querySelector('.tabs');
+    document.querySelectorAll('.tab').forEach((t) => { t.hidden = !shown.includes(t.dataset.tab); });
+    shown.forEach((id) => {
+        const t = nav.querySelector(".tab[data-tab='" + id + "']");
+        if (t) nav.appendChild(t);
+    });
+    document.querySelectorAll('[data-label-own]').forEach((el) => {
+        el.textContent = hosting ? el.dataset.labelHosting : el.dataset.labelOwn;
+    });
+    // The OCR and Queue sections live in the Settings tab (in their old place,
+    // last) when hosting, and make up the OCR tab otherwise.
+    const ocr = document.getElementById('settings-ocr');
+    const queue = document.getElementById('settings-queue');
+    const home = hosting ? document.querySelector('#settings-tab .settings-body') : document.getElementById('ocr-tab');
+    if (hosting) home.append(queue, ocr);
+    else home.append(ocr, queue);
+    // Not hosting: what only readers or a hosted server need stays out of sight.
+    // The backend line repeats This computer's; the Users count is readers'.
+    document.getElementById('ocr-env-field').hidden = !hosting;
+    document.getElementById('status-users-card').hidden = !hosting;
+    document.getElementById('processors-add').hidden = hosting;
+    if (hosting && !hostingDataLoaded) {
+        hostingDataLoaded = true;
+        loadUsers();
+        loadInvites();
+    }
+}
+
+function revealPanel() {
+    const container = document.querySelector('.admin-container');
+    container.dataset.mode = getSessionRole() === 'inviter' ? 'hosting' : (hostsReaders() ? 'hosting' : 'own');
+}
+
+// The tab a link's hash names, in this mode: `#settings` is the OCR tab without
+// readers and `#ocr` the Settings tab with them; a tab this mode hides, or none,
+// is the first tab (Users hosting, Library otherwise).
+function tabForHash(name) {
+    const hosting = hostsReaders();
+    let id = TAB_ALIASES[name] || name;
+    if (hosting && id === 'ocr') id = 'settings';
+    if (!hosting && id === 'settings') id = 'ocr';
+    const shown = hosting ? HOSTING_TABS : OWN_TABS;
+    return shown.includes(id) ? id : shown[0];
+}
+
+function openTab(id) {
+    const tab = document.querySelector(".tab[data-tab='" + id + "']");
+    if (!tab) return;
+    tab.click();
+    // `#ocr` on a hosting panel: the Settings tab, at its OCR section.
+    if (id === 'settings' && /^#ocr\b/.test(window.location.hash || '')) {
+        const ocr = document.getElementById('settings-ocr');
+        if (ocr) ocr.scrollIntoView({ block: 'start' });
+    }
+}
 
 // Tab switching
 function initTabs() {
@@ -85,9 +188,9 @@ function initTabs() {
             document.getElementById(`${tabId}-tab`).classList.add('active');
 
             // Lazy-load tab data
-            if (tabId === 'settings') {
+            if (tabId === 'settings' || tabId === 'ocr') {
                 loadSettings();
-                initSettingsRail();
+                if (tabId === 'settings') initSettingsRail();
                 startProcessorPolling();
             } else {
                 stopProcessorPolling();
@@ -5333,13 +5436,11 @@ async function loadMachineLog() {
     }
 }
 
-// The running version, at the foot of the panel.
-async function loadVersion() {
-    try {
-        const st = await apiGet('/status');
-        if (!st.version) return;
-        const el = document.getElementById('admin-version');
-        el.textContent = 'Mokuro Bunko ' + st.version;
-        el.hidden = false;
-    } catch (_) { /* no footer */ }
+// The running version, at the foot of the panel (from the `/status` that
+// loadPanelMode reads).
+function showVersion(st) {
+    if (!st || !st.version) return;
+    const el = document.getElementById('admin-version');
+    el.textContent = 'Mokuro Bunko ' + st.version;
+    el.hidden = false;
 }

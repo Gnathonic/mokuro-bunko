@@ -98,7 +98,8 @@
     const isAuthed = !!(auth && user);
 
     const showHome = config.home_enabled !== false;
-    const showCatalog = !!config.catalog_enabled;
+    // Without readers the catalog is not served (it answers 404).
+    const showCatalog = !!config.catalog_enabled && config.serve_readers !== false;
     const showQueue = !!config.queue_show_in_nav && (!!config.queue_public_access || isAuthed);
 
     const parts = [];
