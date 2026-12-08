@@ -14,6 +14,8 @@
     let check = null; // the last Check
     let current = 'step-welcome';
     let polling = null;
+    let attempting = false; // a Connect this page started that the server still runs
+    let signInTab = null; // the tab a browser sign-in opens in
 
     const NAMES = {
         local: 'this computer', gdrive: 'Google Drive', onedrive: 'OneDrive',
@@ -106,8 +108,11 @@
             $('folder-pinned').textContent = 'Set by MOKURO_LIBRARY_PATH.';
             $('folder-pinned').hidden = false;
         }
-        // Browse… lists this computer's folders: only for a browser on this computer.
+        // Browse… lists this computer's folders: only for a browser on this computer,
+        // which needs no word on Docker or on which computer the path is on.
         $('folder-browse').hidden = !options.local || !!pinnedPath;
+        $('folder-hint-here').hidden = !options.local || !!pinnedPath;
+        $('folder-hint-server').hidden = !!options.local || !!pinnedPath;
         if (!storage) {
             // This server cannot change where its library lives (an older one).
             document.querySelectorAll('input[name="where"]').forEach((r) => { r.disabled = r.value !== 'local'; });
@@ -122,6 +127,10 @@
             return;
         }
         if (where === 'local') {
+            // A Connect since the page loaded may have chosen another library.
+            try {
+                storage = await getJSON('setup/api/storage');
+            } catch (_) { /* the last one known */ }
             if (storage && storage.configured && storage.configured.backend !== 'local') {
                 try {
                     await postJSON('setup/api/storage/local', {});
@@ -226,6 +235,7 @@
     // ---- Connect ---------------------------------------------------------------------
 
     function setupConnect() {
+        leaveConnect();
         const name = NAMES[where];
         const conf = (storage && storage.configured) || {};
         $('connect-title').textContent = where === 'folder' ? 'Choose the library folder' : 'Connect ' + name;
@@ -237,7 +247,7 @@
                 : where === 'onedrive'
                     ? 'One sign-in: open the Microsoft page on any device, then paste here the address it ends on.'
                     : 'One sign-in: you get a code to enter on any device, a phone included.')
-            : where === 'mega' ? 'Your MEGA account, once.' : 'The server\'s address, your user and an app password.';
+            : where === 'mega' ? 'The email and password of your MEGA account.' : 'The server\'s address, your user and an app password.';
         const custom = where === 'gdrive' && conf.custom_pairing;
         $('connect-reader').hidden = where !== 'gdrive' || custom;
         $('connect-custom').hidden = !custom;
@@ -313,11 +323,11 @@
         showError($('connect-error'), err);
         if (err) return;
         stopPolling();
+        closeSignInTab();
         // The loopback sign-in's tab, opened while this click still counts (pop-up
         // blockers); it gets the sign-in page once the server says which flow runs.
-        let tab = null;
         if (OAUTH.includes(where) && options.local && flow !== 'device' && flow !== 'paste') {
-            tab = window.open('', '_blank');
+            signInTab = window.open('', '_blank');
         }
         $('connect-btn').disabled = true;
         $('connect-paste-url').value = '';
@@ -325,15 +335,16 @@
         try {
             await postJSON('setup/api/storage/connect', connectBody(flow));
         } catch (e) {
-            if (tab) tab.close();
+            closeSignInTab();
             $('connect-btn').disabled = false;
             showError($('connect-error'), e.message);
             return;
         }
+        attempting = true;
         // Sent once: the passwords are not kept in the page.
         $('mega-password').value = '';
         $('mega-totp').value = '';
-        pollConnect(tab);
+        pollConnect();
     }
 
     function stopPolling() {
@@ -341,7 +352,30 @@
         polling = null;
     }
 
-    function pollConnect(tab) {
+    function closeSignInTab() {
+        if (signInTab) {
+            try { signInTab.close(); } catch (_) { /* gone already */ }
+        }
+        signInTab = null;
+    }
+
+    // Leaving the Connect step (Back), or entering it for another choice: the page
+    // stops following the sign-in, the server stops it (its browser sign-in would
+    // otherwise wait minutes, and could still connect that library), and the step's
+    // button works again.
+    function leaveConnect() {
+        stopPolling();
+        closeSignInTab();
+        if (attempting) {
+            attempting = false;
+            postJSON('setup/api/storage/connect/cancel', {}).catch(() => { /* ended already */ });
+        }
+        $('connect-btn').disabled = false;
+        $('connect-paste').hidden = true;
+        $('connect-live').hidden = true;
+    }
+
+    function pollConnect() {
         let opened = false;
         const tick = async () => {
             let s;
@@ -352,15 +386,17 @@
                 $('connect-btn').disabled = false;
                 return;
             }
-            if (s.state === 'browser' && tab && !opened && s.auth_url) {
-                try { tab.location.href = s.auth_url; opened = true; } catch (_) { /* the link below */ }
+            if (s.state === 'browser' && signInTab && !opened && s.auth_url) {
+                try { signInTab.location.href = s.auth_url; opened = true; } catch (_) { /* the link below */ }
             }
-            if (s.state !== 'browser' && tab && !opened) { tab.close(); tab = null; }
-            renderConnect(s);
+            // Another flow than the browser's (still starting: wait for it).
+            if (!['starting', 'browser'].includes(s.state) && !opened) closeSignInTab();
+            renderConnect(s, opened);
             // Outside the live area, so a tick does not wipe what is being pasted.
             $('connect-paste').hidden = s.state !== 'paste';
             if (s.state === 'connected') {
                 check = s.check;
+                attempting = false;
                 stopPolling();
                 $('connect-btn').disabled = false;
                 renderCheck(s);
@@ -368,6 +404,8 @@
                 return;
             }
             if (['failed', 'stopped', 'cancelled', 'account-mismatch', 'idle'].includes(s.state)) {
+                // An account question still holds the sign-in (Back cancels it).
+                attempting = s.state === 'account-mismatch';
                 $('connect-btn').disabled = false;
                 if (s.state !== 'account-mismatch') return;
                 return;
@@ -383,7 +421,9 @@
         return Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0');
     }
 
-    function renderConnect(s) {
+    // tabOpen: the sign-in page went to the tab this page opened (a pop-up blocker
+    // may have stopped that tab).
+    function renderConnect(s, tabOpen) {
         const live = $('connect-live');
         const name = NAMES[s.provider] || NAMES[where];
         live.hidden = false;
@@ -402,7 +442,9 @@
                 break;
             }
             case 'browser': {
-                p('Sign in to ' + name + ' in the tab that opened, then come back here.');
+                p(tabOpen
+                    ? 'Sign in to ' + name + ' in the tab that opened, then come back here.'
+                    : 'Open the sign-in page, sign in to ' + name + ', then come back here.');
                 const a = document.createElement('a');
                 a.href = s.auth_url; a.target = '_blank'; a.rel = 'noopener';
                 a.textContent = 'Open the sign-in page';
@@ -435,7 +477,7 @@
                 use.onclick = async () => {
                     try {
                         await postJSON('setup/api/storage/connect/account', { use_this_account: true });
-                        pollConnect(null);
+                        pollConnect();
                     } catch (e) { showError($('connect-error'), e.message); }
                 };
                 const no = document.createElement('button');
@@ -488,6 +530,8 @@
 
     function renderCheck(s) {
         const c = s.check || {};
+        // A folder: its summary names it ("Found /path: …").
+        $('check-account').hidden = s.provider === 'folder' && !!c.summary;
         $('check-account').textContent = s.provider === 'folder'
             ? 'Folder: ' + (c.folder || s.account || '?')
             : 'Signed in to ' + (NAMES[s.provider] || '') + ' as ' + (s.account || '?') + '.';
@@ -604,10 +648,12 @@
             list.replaceChildren(...items);
         }
         close.onclick = () => { box.hidden = true; };
+        // The folder shown is the choice: it goes in the field and is checked at once.
         use.onclick = () => {
-            if (current) input.value = current.path;
+            if (!current) return;
+            input.value = current.path;
             box.hidden = true;
-            input.focus();
+            connect(null);
         };
         load(input.value.trim(), true);
     }
@@ -1003,7 +1049,7 @@
         $('connect-btn').addEventListener('click', () => connect(null));
         $('connect-paste-btn').addEventListener('click', pasteAddress);
         $('connect-paste-url').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); pasteAddress(); } });
-        $('connect-back').addEventListener('click', () => { stopPolling(); $('connect-paste').hidden = true; show('step-where'); });
+        $('connect-back').addEventListener('click', () => { leaveConnect(); show('step-where'); });
         $('connect-code-link').addEventListener('click', (ev) => { ev.preventDefault(); connect('device'); });
         $('folder-browse').addEventListener('click', folderPicker);
         $('folder-path').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); connect(null); } });
