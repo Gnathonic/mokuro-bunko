@@ -84,20 +84,6 @@ pub async fn healthy(url: &str) -> bool {
         .is_ok_and(|r| r.status().is_success())
 }
 
-/// Wait up to `timeout` for the server to answer.
-pub async fn wait_healthy(url: &str, timeout: Duration) -> bool {
-    let end = tokio::time::Instant::now() + timeout;
-    loop {
-        if healthy(url).await {
-            return true;
-        }
-        if tokio::time::Instant::now() >= end {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(400)).await;
-    }
-}
-
 /// Whether a process with this pid is alive (best effort; true when it cannot tell).
 /// On Windows an exited process whose handle is still held can be opened: its exit
 /// code decides.

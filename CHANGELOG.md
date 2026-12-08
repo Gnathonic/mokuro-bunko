@@ -234,6 +234,28 @@
   engines that run on ONNX Runtime on the CPU.
 
 ### Added
+- **The desktop app shows its library server's setup and admin pages itself.** A
+  library server the desktop app makes (the chooser's Library server) has
+  `admin: {in_app: true}` in its config. Its setup wizard and admin panel are served on
+  the app's private control channel (`/app/library/` on the 127.0.0.1 control listener,
+  signed in by the app with a single-use code, as its other pages), and the network
+  port serves none of them. While it serves no readers, or no admin account with a
+  password exists, it opens no network port at all. Whoever holds the control token
+  (readable only by the user that runs Bunko) is its admin there, with no account. **Add
+  OCR to my Mokuro Reader library** in the app makes no admin account, moves no listen
+  address and needs no restart for a library on this disk. **Host a library for
+  readers**, or **Let readers connect** later, asks for the admin password (the account
+  `admin` when none exists), opens the network port in the same step (or refuses, and
+  changes nothing, when the port is in use) and the admin page moves to the web, where
+  that account signs in. Registration, Dynamic DNS and a tunnel are refused there until
+  readers connect. The tray's **Open admin panel**, **Open library** and **Sign in
+  again…** open these pages signed in; the control status names them (`urls.admin`).
+  For now they open in the system browser; a window of the app's own is planned
+  (docs/rust-port/GUI.md §8). A server set up elsewhere (Docker, a NAS, `serve` from a
+  terminal) or hosting readers keeps its web pages.
+- **A restart keeps the control listener's port and token**: `serve` leaves
+  `<storage>/.control-resume.json` (0600) as it restarts (an update, a setup or library
+  change) and the next start takes it, so a page the app has open stays signed in.
 - **A simple setup: OCR for a Mokuro Reader library.** The setup page's first step asks
   what this Bunko is for: **Add OCR to my Mokuro Reader library** (the default in a
   build with OCR on this machine), **Host a library for readers** (the full setup, as
@@ -654,6 +676,19 @@
   `processor` without a password is refused). The setup makes such an account only
   under the same rule, so `MOKURO_SERVE_READERS` set to true, or
   `MOKURO_REGISTRATION_MODE` other than `disabled`, makes the setup ask for a password.
+- **A token of an admin without a password works only while Bunko is closed to
+  others, checked on every request**: readers, registration, Dynamic DNS, a tunnel or
+  another listen address turned on while Bunko runs refuse it at once (before, only
+  the next start revoked it). The admin panel refuses that admin what would open Bunko
+  (registration, Dynamic DNS, a tunnel, readers: 409 `password_required`, "set a
+  password first"), and when an admin with a password does it, that account's
+  sign-ins end at that moment.
+- **"This computer" takes this server's exact own origin**: the passwordless sign-in,
+  the setup without a code and the folder browser compare an `Origin` with the
+  request's scheme, host and port exactly (a default port written or not alike; a
+  `Host` without a port is the default port, not any port), with or without
+  `Sec-Fetch-Site`. Another port of the same name, such as a dev server on
+  `localhost:5173`, or the other scheme, is another origin.
 - **"This computer" means a request with no page of another origin behind it.** The
   passwordless sign-in, the setup without a code and the folder browser refuse a
   request whose `Origin` is not this server's own or whose `Sec-Fetch-Site` is not

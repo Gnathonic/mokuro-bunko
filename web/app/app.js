@@ -80,7 +80,11 @@
       const i = await info();
       const role = { gui: 'setup', server: 'library server', processor: 'processor' }[i.role] || i.role;
       document.getElementById('app-role').textContent = role + ' · ' + i.version;
-      if (i.library_url && i.config_exists) {
+      if (i.in_app && i.config_exists) {
+        // The library server's pages are the desktop app's (`admin.in_app`).
+        document.getElementById('app-library-link').innerHTML =
+          '<a href="' + esc(i.app_admin) + '" class="btn btn--ghost btn--sm">Admin panel</a>';
+      } else if (i.library_url && i.config_exists) {
         document.getElementById('app-library-link').innerHTML =
           '<a href="' + esc(i.library_url) + '/_admin" target="_blank" rel="noopener" class="btn btn--ghost btn--sm">Admin panel &#8599;</a>';
       }
@@ -328,6 +332,7 @@
   // The library's admin panel, at a tab (`#settings`, `#connectivity`, ...).
   async function adminLink(tab) {
     const i = await info();
+    if (i.in_app) return i.app_admin;
     if (!i.library_url) return null;
     return i.library_url + (i.admin_path || '/_admin') + (tab ? '#' + tab : '');
   }

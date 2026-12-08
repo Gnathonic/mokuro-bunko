@@ -266,6 +266,21 @@ or run `mokuro-bunko install-ocr`.
 
 ## First start
 
+**In the desktop app.** A library server the desktop app makes (the chooser's
+**Library server**) writes `admin: {in_app: true}` into its `config.yaml`. Its setup
+and admin pages are then the app's: the app opens them through its private control
+channel (the tray's **Open admin panel**, or `mokuro-bunko gui`), signed in by the
+app, and the server opens no network port. **Add OCR to my Mokuro Reader library**
+then makes no account at all: whoever can use the app on this computer, as the user
+that runs Bunko, is its admin. **Host a library for readers** makes the admin account
+with a password, opens the network port and moves the admin page to the web, as on
+any other server. Switching **Let readers connect** on later does the same: it asks
+for the admin password (the account is `admin`), opens the network port, and the
+admin page is `http://localhost:<port>/_admin` from then on. To serve the web pages
+on the network port again, remove `in_app: true` from the `admin` section and
+restart Bunko. A server set up outside the desktop app (Docker, a NAS, `mokuro-bunko
+serve` from a terminal) is as below.
+
 The first browser visit to a new server opens its setup page (`/setup`). Its
 first step asks what this Bunko is for (a build without OCR on this machine,
 such as the lite image, skips the question and hosts a library):

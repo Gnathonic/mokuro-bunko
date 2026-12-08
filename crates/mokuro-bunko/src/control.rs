@@ -36,8 +36,11 @@ pub async fn start(
     config_path: PathBuf,
     processor_config: Option<PathBuf>,
     storage: Option<std::sync::Arc<bunko_server::storage::StorageControl>>,
+    library_pages: Option<axum::Router>,
 ) -> Option<ControlServer> {
-    let listener = match ControlListener::bind().await {
+    // A restart (an update, a setup or library change) keeps the address and token of
+    // the listener it replaces: a page the desktop app has open stays signed in.
+    let listener = match ControlListener::bind_resuming(control.storage(), control.role()).await {
         Ok(l) => l,
         Err(e) => {
             tracing::warn!("Control API not started: binding 127.0.0.1 failed: {e}");
@@ -51,6 +54,7 @@ pub async fn start(
         config_path,
         processor_config,
         storage,
+        library_pages,
     );
     match listener.serve(control.clone(), Some(app)) {
         Ok(server) => Some(server),
@@ -97,10 +101,13 @@ pub fn watch_problems(
 
 /// The server's library queue for the status (`library.queue_pending`) and its
 /// storage (`library.storage`, what `library status` prints), every few seconds until
-/// `stop`.
+/// `stop`; and where its pages are: its web address `url`, or, while its setup and admin
+/// pages are the desktop app's (`Core::app_interface`: no network port), no web address
+/// and `urls.admin` on this listener.
 pub fn watch_queue(
     control: Control,
     url: String,
+    core: bunko_server::core::Core,
     ocr: bunko_server::ocr::OcrControl,
     storage: std::sync::Arc<bunko_server::storage::StorageControl>,
     stop: CancellationToken,
@@ -137,8 +144,14 @@ pub fn watch_queue(
                 bunko_core::mem::spawn_blocking(move || bunko_server::admin::storage_block(&st))
                     .await
                     .ok();
+            let in_app = core.app_interface();
+            if in_app {
+                control.set_pages(None, Some(APP_PAGES));
+            } else {
+                control.set_pages(Some(&url), None);
+            }
             control.set_library(bunko_control::LibraryView {
-                url: Some(url.clone()),
+                url: (!in_app).then(|| url.clone()),
                 connected: true,
                 queue_pending: pending,
                 error: None,
@@ -152,6 +165,9 @@ pub fn watch_queue(
         }
     });
 }
+
+/// Where the desktop app's pages of a library server are on its control listener.
+pub const APP_PAGES: &str = "/app/library/";
 
 /// The library's own address (`server.host` 0.0.0.0 / :: shown as localhost; an IPv6
 /// address such as the simple setup's `::1` in brackets).

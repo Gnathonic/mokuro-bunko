@@ -252,6 +252,11 @@ async function saveStorageReaders() {
 // the same request, and a server that listens on this computer only says that
 // readers elsewhere cannot reach it yet (the switch does not open it to the
 // network). Until the form is sent, the switch stays off.
+//
+// In the desktop app (panel.in_app) there is no admin account yet, and Bunko has no
+// network port: letting readers connect makes the account `admin` with the password
+// asked here (unless an admin with a password exists), opens the port, and the admin
+// page moves to the web, where that account signs in.
 function storageReadersSwitch() {
     if (!stEl('sr-serve').checked) {
         storageReadersCancel();
@@ -260,13 +265,19 @@ function storageReadersSwitch() {
     }
     const mode = panelMode || {};
     const needPassword = mode.has_password === false;
-    const local = !!mode.local_only;
-    if (!needPassword && !local) {
+    const inApp = !!mode.in_app;
+    const local = !inApp && !!mode.local_only;
+    if (!needPassword && !local && !inApp) {
         saveStorageReaders();
         return;
     }
     stEl('sr-serve').checked = false;
-    stEl('sr-local').hidden = !local;
+    if (inApp) {
+        stEl('sr-local').textContent = 'Bunko then opens its network port for readers, and its admin page moves from this window to the web, where you sign in as the admin.';
+        const hint = stEl('sr-password').querySelector('.form-hint');
+        if (hint) hint.textContent = 'Readers sign in with accounts, and so does the admin page on the web: the admin account "admin" is made now, with this password.';
+    }
+    stEl('sr-local').hidden = !local && !inApp;
     stEl('sr-password').hidden = !needPassword;
     stReadersError('');
     stEl('sr-enable').hidden = false;
@@ -310,6 +321,11 @@ async function storageReadersEnable() {
         startStoragePolling();
         return;
     }
+    if (r.web_admin) {
+        // The desktop app's window: the admin page is on the web from now on.
+        storageMovedToWeb(r.web_admin, r.admin_created);
+        return;
+    }
     if (r.password_set) {
         // Sign in again with the password just set (the old session ended with it).
         const user = JSON.parse(sessionStorage.getItem('mokuro_user') || '{}');
@@ -327,6 +343,28 @@ async function storageReadersEnable() {
     showToast(r.password_set ? 'Password set. Readers connect to this Bunko.' : 'Readers connect to this Bunko.', 'success');
     loadStorage();
     startStoragePolling();
+}
+
+// Readers connect, and the admin page left the desktop app for the web: say where
+// (the link opens in the browser), in place of the panel.
+function storageMovedToWeb(url, admin) {
+    const main = document.querySelector('.admin-main') || document.body;
+    const box = document.createElement('div');
+    box.className = 'card';
+    const h = document.createElement('h2');
+    h.textContent = 'Readers connect to this Bunko';
+    const p = document.createElement('p');
+    p.textContent = 'Its admin page is on the web now. Sign in there as '
+        + (admin || 'the admin') + ', with the password you set: ';
+    const a = document.createElement('a');
+    a.href = url;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    a.textContent = url;
+    p.appendChild(a);
+    box.append(h, p);
+    main.replaceChildren(box);
+    document.querySelectorAll('.tabs').forEach((t) => { t.style.display = 'none'; });
 }
 
 // ---- Connect ------------------------------------------------------------------------

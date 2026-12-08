@@ -40,6 +40,7 @@ use std::sync::Arc;
 pub use machine::CHOOSABLE_BACKENDS;
 pub use ocr::{NoOcr, OcrAdmin};
 pub use status::storage_block;
+pub use storage::web_address;
 pub use update::{AutoDeps, Quiet, UpdateService, UpdateSource};
 
 /// Max JSON body (0.5.2 `MAX_JSON_BODY_BYTES`).
@@ -314,14 +315,7 @@ async fn entry(State(state): State<AdminState>, req: Request) -> Response {
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let this_machine = crate::accounts::local::request_on_this_machine(
-        parts
-            .extensions
-            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-            .map(|c| c.0.ip()),
-        &ctx.client_ip,
-        &parts.headers,
-    );
+    let this_machine = crate::accounts::local::request_on_this_machine(&parts, &ctx.client_ip);
     let body = if method == Method::POST || method == Method::PUT {
         read_body(&parts.headers, body).await
     } else {
@@ -395,11 +389,17 @@ async fn dispatch(s: &AdminState, api_path: &str, req: ApiRequest) -> Response {
         ["processors"] if get => ocr::http::processors(s).await,
 
         ["tunnel", "status"] if get => status::tunnel_status(s),
-        ["tunnel", "start"] if post => status::tunnel_start(s),
+        ["tunnel", "start"] if post => match opening(s, &req, "A Cloudflare tunnel").await {
+            Ok(()) => status::tunnel_start(s),
+            Err(r) => r,
+        },
         ["tunnel", "stop"] if post => status::tunnel_stop(s).await,
 
         ["dyndns", "status"] if get => status::dyndns_status(s),
-        ["dyndns", "start"] if post => status::dyndns_start(s),
+        ["dyndns", "start"] if post => match opening(s, &req, "Dynamic DNS").await {
+            Ok(()) => status::dyndns_start(s),
+            Err(r) => r,
+        },
         ["dyndns", "stop"] if post => status::dyndns_stop(s),
         ["dyndns", "test"] if post => status::dyndns_test(s).await,
 
@@ -463,6 +463,50 @@ fn text(status: u16, body: &'static str) -> Response {
     resp.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
     resp
+}
+
+/// A change that lets others reach Bunko (`what`: readers, registration, a tunnel,
+/// Dynamic DNS). Refused (409 `password_required`) while the acting admin has no
+/// password: a passwordless admin sets one first, and the desktop app's owner, who has
+/// no account, lets readers connect first (that makes the admin account, with a
+/// password). Otherwise the sign-ins of every other admin without a password end now
+/// (they would stop working at the next request anyway: `accounts::local`).
+pub(crate) async fn opening(s: &AdminState, req: &ApiRequest, what: &str) -> Result<(), Response> {
+    let refuse =
+        |msg: String| json_response(409, &json!({"error": msg, "password_required": true}));
+    if req.ctx.identity.in_app {
+        return Err(refuse(format!(
+            "{what} lets others reach Bunko: first let readers connect (Library), which makes the admin account with a password"
+        )));
+    }
+    let actor = req.actor();
+    let db = s.db();
+    let passwordless = blocking(move || crate::accounts::local::passwordless_admins(&db))
+        .await?
+        .map_err(|e| internal("password check", e))?;
+    if let Some(actor) = actor
+        && passwordless.contains(&actor)
+    {
+        return Err(refuse(format!(
+            "Set a password first: {what} lets others reach Bunko, and {actor} has none"
+        )));
+    }
+    if !passwordless.is_empty() {
+        let db = s.db();
+        let revoked = blocking(move || {
+            passwordless
+                .iter()
+                .map(|u| db.revoke_user_auth_tokens(u).unwrap_or(0))
+                .sum::<usize>()
+        })
+        .await?;
+        if revoked > 0 {
+            tracing::warn!(
+                "{revoked} sign-in(s) of an admin without a password were revoked: {what} lets others reach Bunko"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Persist the live config after an admin edit, then re-apply the parts other modules

@@ -21,6 +21,8 @@ fn passwordless() -> (Harness, String) {
         configure: Some(Box::new(|c| {
             c.server.host = "127.0.0.1".into();
             c.server.serve_readers = false;
+            // Closed to others: the passwordless admin's token works only so.
+            c.registration.mode = "disabled".into();
         })),
         ..Options::default()
     });
@@ -113,7 +115,7 @@ async fn the_password_and_readers_come_in_one_request() {
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(
         r.json()["panel"],
-        json!({"serve_readers": true, "local_only": true, "has_password": true})
+        json!({"serve_readers": true, "local_only": true, "has_password": true, "in_app": false})
     );
 }
 
@@ -153,7 +155,7 @@ async fn an_admin_with_a_password_turns_readers_on_as_before() {
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(
         r.json()["panel"],
-        json!({"serve_readers": true, "local_only": false, "has_password": true})
+        json!({"serve_readers": true, "local_only": false, "has_password": true, "in_app": false})
     );
 }
 
@@ -166,6 +168,6 @@ async fn status_tells_the_panel_its_mode() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(
         r.json()["panel"],
-        json!({"serve_readers": false, "local_only": true, "has_password": false})
+        json!({"serve_readers": false, "local_only": true, "has_password": false, "in_app": false})
     );
 }

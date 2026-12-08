@@ -40,15 +40,18 @@ pub(super) async fn status(s: &AdminState, req: &ApiRequest) -> Response {
         )
     };
     let local_only = crate::accounts::local::local_only(s.core());
-    let actor = req.actor();
+    let in_app = req.ctx.identity.in_app;
+    let actor = req.actor().filter(|_| !in_app);
     // A cloud library's root is its store's synthetic mount point (0.8).
     let library = s.core().layout.library();
     let storage = s.storage_control.clone();
     let db = s.db();
     let result = blocking(move || -> Result<Value, bunko_db::DbError> {
-        // The signed-in admin has no password (a local-only server's, `accounts::local`).
+        // The signed-in admin has no password (a local-only server's, `accounts::local`);
+        // the desktop app's owner has no account: readers then need an admin with one.
         let passwordless = match &actor {
             Some(name) => db.passwordless_user(name)?.is_some(),
+            None if in_app => !crate::accounts::local::admin_with_password(&db)?,
             None => false,
         };
         let users = db.list_users(None)?;
@@ -93,6 +96,9 @@ pub(super) async fn status(s: &AdminState, req: &ApiRequest) -> Response {
                 "serve_readers": serve_readers,
                 "local_only": local_only,
                 "has_password": !passwordless,
+                // Shown in the desktop app (admin.in_app): no account is signed in, and
+                // turning readers on opens the network port (with an admin account).
+                "in_app": in_app,
             },
         }))
     })

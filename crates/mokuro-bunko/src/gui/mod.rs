@@ -67,6 +67,9 @@ pub struct AppState {
     /// The library server's storage (`serve` only): `library connect` / `disconnect`
     /// through this listener (`/app/api/library/...`).
     pub storage: Option<Arc<bunko_server::storage::StorageControl>>,
+    /// The library server's own setup and admin pages for the desktop app (`serve`
+    /// only, `bunko_server::app::app_pages`), at `/app/library/`.
+    pub library_pages: Option<Router>,
 }
 
 impl AppState {
@@ -93,6 +96,7 @@ impl AppState {
             last_seen: AtomicU64::new(now_secs()),
             handoff: tokio::sync::watch::channel(false).0,
             storage: None,
+            library_pages: None,
         }
     }
 
@@ -120,6 +124,7 @@ pub fn app(
     config_path: PathBuf,
     processor_config: Option<PathBuf>,
     storage: Option<Arc<bunko_server::storage::StorageControl>>,
+    library_pages: Option<Router>,
 ) -> Router {
     let mut state = AppState::new(
         role,
@@ -129,17 +134,25 @@ pub fn app(
         processor_config,
     );
     state.storage = storage;
+    state.library_pages = library_pages;
     router(Arc::new(state))
 }
 
+/// Where the library server's own pages are mounted for the desktop app.
+pub const LIBRARY_PAGES: &str = "/app/library";
+
 /// `/app/login`, the shared assets (`/_static/...`, public as on the library server),
-/// the pages and `/app/api/...`, all else behind [`guard`].
+/// the pages and `/app/api/...`, all else behind [`guard`]; on `serve`, the library
+/// server's setup and admin pages under [`LIBRARY_PAGES`] (behind the guard too).
 pub fn router(state: Arc<AppState>) -> Router {
     let guarded = Router::new()
         .merge(api::routes())
         .route("/app", get(|| async { Redirect::to("/app/") }))
         .route("/app/", get(page))
         .route("/app/{*path}", get(page))
+        .route(LIBRARY_PAGES, axum::routing::any(library_page))
+        .route("/app/library/", axum::routing::any(library_page))
+        .route("/app/library/{*rest}", axum::routing::any(library_page))
         .layer(middleware::from_fn_with_state(state.clone(), guard));
     Router::new()
         .route("/app/login", get(login))
@@ -153,9 +166,18 @@ pub fn router(state: Arc<AppState>) -> Router {
 
 async fn guard(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     if let Some((status, why)) = check_request(req.method(), req.headers(), &state.token) {
-        if req.uri().path().starts_with("/app/api/") {
+        let path = req.uri().path();
+        let api = path.starts_with("/app/api/")
+            || (path.starts_with("/app/library/") && path.split('/').any(|s| s == "api"));
+        if api {
             return (status, axum::Json(serde_json::json!({"error": why}))).into_response();
         }
+        // A page whose sign-in ended (the instance started anew): how to get back.
+        let why = if status == StatusCode::UNAUTHORIZED {
+            "This page needs a new sign-in: open it again from the tray icon (Open admin panel), or run <code>mokuro-bunko gui</code>"
+        } else {
+            why
+        };
         return (
             status,
             [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
@@ -194,6 +216,50 @@ async fn login(
         state.touch();
     }
     resp
+}
+
+/// `/app/library/...`: the library server's own pages ([`AppState::library_pages`]),
+/// with the prefix taken off, marked as the desktop app's
+/// ([`bunko_server::accounts::local::InApp`]: the guard has checked the control token;
+/// nothing else inserts that mark). 404 on an instance that has none (`gui`,
+/// `processor serve`).
+async fn library_page(State(state): State<Arc<AppState>>, mut req: Request) -> Response {
+    let Some(pages) = state.library_pages.clone() else {
+        return bunko_server::http::static_files::not_found_text();
+    };
+    let path = req.uri().path().to_string();
+    let rest = path.strip_prefix(LIBRARY_PAGES).unwrap_or("");
+    if rest.is_empty() {
+        return Redirect::to("/app/library/").into_response();
+    }
+    let rest = match req.uri().query() {
+        Some(q) => format!("{rest}?{q}"),
+        None => rest.to_string(),
+    };
+    match rest.parse::<axum::http::Uri>() {
+        Ok(uri) => *req.uri_mut() = uri,
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    }
+    // A request of its own to the pages' router: this route's path parameters must
+    // not reach its handlers; the connection's address and the mark do.
+    let (mut parts, body) = req.into_parts();
+    let peer = parts
+        .extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .cloned();
+    parts.extensions = axum::http::Extensions::new();
+    if let Some(peer) = peer {
+        parts.extensions.insert(peer);
+    }
+    parts
+        .extensions
+        .insert(bunko_server::accounts::local::InApp);
+    let req = Request::from_parts(parts, body);
+    use tower::ServiceExt;
+    match pages.oneshot(req).await {
+        Ok(r) => r,
+        Err(never) => match never {},
+    }
 }
 
 /// The embedded file for an `/app/...` path: `/app/` is `index.html`, a page path
@@ -314,6 +380,134 @@ mod tests {
                 .unwrap()
                 .ends_with("isn't writable by you (its permissions do not allow writing)"),
             "{check}"
+        );
+    }
+
+    /// The library server's own pages (`/app/library/...`): behind the same guard,
+    /// handed on with the prefix taken off and the desktop app's mark
+    /// (`bunko_server::accounts::local::InApp`), which nothing without the token gets.
+    #[tokio::test]
+    async fn the_library_pages_are_behind_the_token_and_marked() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let echo = |req: Request| async move {
+            format!(
+                "{} {}",
+                req.uri(),
+                bunko_server::accounts::local::in_app(req.extensions())
+            )
+        };
+        // A handler of its own path parameter (none of the mount's may reach it).
+        let file = |axum::extract::Path(file): axum::extract::Path<String>| async move {
+            format!("file {file}")
+        };
+        let inner = Router::new()
+            .route("/", axum::routing::any(echo))
+            .route("/setup/{*file}", axum::routing::get(file))
+            .route("/{*rest}", axum::routing::any(echo));
+        let mut state = AppState::new(
+            Role::Server,
+            "secret-token".into(),
+            LoginCodes::default(),
+            dir.path().join("config.yaml"),
+            Some(dir.path().join("processor.yaml")),
+        );
+        state.library_pages = Some(inner);
+        let app = router(Arc::new(state));
+        let send = |method: &str, uri: &str, headers: &[(&str, &str)]| {
+            let mut b = Request::builder().method(method).uri(uri);
+            for (k, v) in headers {
+                b = b.header(*k, *v);
+            }
+            let req = b.body(Body::empty()).unwrap();
+            let app = app.clone();
+            async move {
+                let r = app.oneshot(req).await.unwrap();
+                let status = r.status();
+                let ct = r
+                    .headers()
+                    .get("content-type")
+                    .map(|v| v.to_str().unwrap().to_string())
+                    .unwrap_or_default();
+                let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+                (status, ct, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+        let host = ("host", "127.0.0.1:4567");
+        let token = ("authorization", "Bearer secret-token");
+        let cookie = ("cookie", "bunko_control_4567=secret-token");
+
+        // No token: refused, an API as JSON, a page with the way back.
+        let (s, ct, _) = send("GET", "/app/library/_admin/api/status", &[host]).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        assert!(ct.starts_with("application/json"), "{ct}");
+        let (s, ct, body) = send("GET", "/app/library/_admin", &[host]).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        assert!(ct.starts_with("text/html"), "{ct}");
+        assert!(body.contains("open it again from the tray"), "{body}");
+        let (s, _, _) = send(
+            "GET",
+            "/app/library/setup",
+            &[host, ("authorization", "Bearer no")],
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        // Not this machine's name (DNS rebinding), even with the token.
+        let (s, _, _) = send(
+            "GET",
+            "/app/library/_admin",
+            &[("host", "evil.example:4567"), token],
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        // A cookie-signed change from another origin.
+        let (s, _, _) = send(
+            "POST",
+            "/app/library/_admin/api/storage/local",
+            &[host, cookie, ("origin", "http://127.0.0.1:5173")],
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+
+        // With the token: the prefix comes off, the query stays, the mark is on.
+        let (s, _, body) = send("GET", "/app/library/_admin/api/status?a=1", &[host, token]).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(body, "/_admin/api/status?a=1 true");
+        let (s, _, body) = send("GET", "/app/library/", &[host, cookie]).await;
+        assert_eq!((s, body.as_str()), (StatusCode::OK, "/ true"));
+        let (s, _, body) = send("GET", "/app/library/setup/setup.js", &[host, cookie]).await;
+        assert_eq!((s, body.as_str()), (StatusCode::OK, "file setup.js"));
+        let (s, _, body) = send(
+            "POST",
+            "/app/library/_admin/api/storage/local",
+            &[host, cookie, ("origin", "http://127.0.0.1:4567")],
+        )
+        .await;
+        assert_eq!(
+            (s, body.as_str()),
+            (StatusCode::OK, "/_admin/api/storage/local true")
+        );
+        // `/app/library` itself: on to its folder, so relative links resolve under it.
+        let (s, _, _) = send("GET", "/app/library", &[host, token]).await;
+        assert_eq!(s, StatusCode::SEE_OTHER);
+
+        // An instance without the library's pages (`gui`, `processor serve`): none.
+        let none = router(Arc::new(AppState::new(
+            Role::Gui,
+            "secret-token".into(),
+            LoginCodes::default(),
+            dir.path().join("config.yaml"),
+            Some(dir.path().join("processor.yaml")),
+        )));
+        let req = Request::builder()
+            .uri("/app/library/_admin")
+            .header("host", "127.0.0.1:4567")
+            .header("authorization", "Bearer secret-token")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            none.oneshot(req).await.unwrap().status(),
+            StatusCode::NOT_FOUND
         );
     }
 

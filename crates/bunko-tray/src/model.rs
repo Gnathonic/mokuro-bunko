@@ -55,7 +55,10 @@ pub struct MenuModel {
     pub can_resume: bool,
     /// A processor here answers: "Open processor" (its local status page).
     pub processor_up: bool,
-    /// The library server here: its admin panel (`<url>/_admin`).
+    /// The library server here: its admin panel (`<url>/_admin`). Each link here is a
+    /// web address, or (a library server whose pages are the desktop app's, 0.8) a path
+    /// on the server's control host (`/app/library/...`, [`is_app_page`]), opened
+    /// signed in like "Open processor".
     pub admin_url: Option<String>,
     /// Nothing runs and the tray runs nothing: "Set up…" (the chooser).
     pub show_setup: bool,
@@ -64,6 +67,12 @@ pub struct MenuModel {
     /// Storage panel (0.8).
     pub sign_in_url: Option<String>,
     pub quit_text: String,
+}
+
+/// A menu link that is a page of the library server's control host (`/app/...`), not
+/// a web address ([`MenuModel::admin_url`]).
+pub fn is_app_page(link: &str) -> bool {
+    link.starts_with("/app/")
 }
 
 /// How long ago a unix time was: "just now", "1 min ago", "3 h ago".
@@ -434,10 +443,20 @@ pub fn build(inp: &Inputs) -> MenuModel {
                 if inst.role == "processor" {
                     processor_up = true;
                 }
-                if inst.role == "server" && admin_url.is_none() {
-                    admin_url = s
+                // The desktop app's pages of a library server (`urls.admin`), else its own.
+                let app_admin = (inst.role == "server")
+                    .then(|| s.urls.admin.clone())
+                    .flatten()
+                    .filter(|p| is_app_page(p))
+                    .map(|p| format!("{}/", p.trim_end_matches('/')));
+                let admin_at = |tab: &str| match &app_admin {
+                    Some(p) => Some(format!("{p}_admin{tab}")),
+                    None => s
                         .library_url()
-                        .map(|u| format!("{}/_admin", u.trim_end_matches('/')));
+                        .map(|u| format!("{}/_admin{tab}", u.trim_end_matches('/'))),
+                };
+                if inst.role == "server" && admin_url.is_none() {
+                    admin_url = admin_at("");
                 }
                 let text = updating_line(s).unwrap_or_else(|| {
                     if s.state == "disconnected" && inst.role == "processor" && library_restarting {
@@ -508,20 +527,16 @@ pub fn build(inp: &Inputs) -> MenuModel {
                         attention = true;
                     }
                     if st.needs_sign_in() && sign_in_url.is_none() {
-                        sign_in_url = s
-                            .library_url()
-                            .map(|u| format!("{}/_admin#storage", u.trim_end_matches('/')));
+                        sign_in_url = admin_at("#storage");
                     }
                 }
                 if library_url.is_none() {
                     let no_readers = storage.is_some_and(|st| st.serve_readers == Some(false));
-                    library_url = s.library_url().map(|u| {
-                        if no_readers {
-                            format!("{}/_admin#storage", u.trim_end_matches('/'))
-                        } else {
-                            u.to_string()
-                        }
-                    });
+                    library_url = if no_readers || app_admin.is_some() {
+                        admin_at("#storage")
+                    } else {
+                        s.library_url().map(str::to_string)
+                    };
                 }
                 stats_lines.extend(stats_for(s, multi.then_some(label)));
             }
@@ -1063,6 +1078,37 @@ mod tests {
         assert_eq!(group(999), "999");
         assert_eq!(group(1000), "1,000");
         assert_eq!(group(1234567), "1,234,567");
+    }
+
+    /// A library server whose pages are the desktop app's (`urls.admin`, no web
+    /// address): every link is a page of its control host, the admin panel's tabs.
+    #[test]
+    fn the_desktop_apps_pages_open_on_the_control_host() {
+        let s = status(
+            r#"{"role":"server","state":"idle","library":{"connected":true,"storage":{"backend":"gdrive","connected":true,"serve_readers":false,"health":{"state":"needs-reauth"},"problems":[{"severity":"fail","text":"Sign in to Google Drive again","kind":"storage-auth"}]}},"urls":{"admin":"/app/library/"}}"#,
+        );
+        let m = model(&[inst(s, true)]);
+        assert_eq!(m.admin_url.as_deref(), Some("/app/library/_admin"));
+        assert_eq!(
+            m.library_url.as_deref(),
+            Some("/app/library/_admin#storage")
+        );
+        assert_eq!(
+            m.sign_in_url.as_deref(),
+            Some("/app/library/_admin#storage")
+        );
+        assert!(is_app_page(m.admin_url.as_deref().unwrap()));
+        // Hosting readers: the web pages, as before.
+        let s = status(
+            r#"{"role":"server","state":"idle","urls":{"library":"http://localhost:8080"}}"#,
+        );
+        let m = model(&[inst(s, true)]);
+        assert_eq!(m.admin_url.as_deref(), Some("http://localhost:8080/_admin"));
+        assert_eq!(m.library_url.as_deref(), Some("http://localhost:8080"));
+        assert!(!is_app_page(m.admin_url.as_deref().unwrap()));
+        // A processor's `urls.admin` (none sends one) names no admin panel.
+        let s = status(r#"{"role":"processor","state":"idle","urls":{"admin":"/app/library/"}}"#);
+        assert!(model(&[inst(s, true)]).admin_url.is_none());
     }
 
     fn cloud(storage: &str) -> Status {

@@ -434,7 +434,7 @@ impl SetupFlag {
         self.0.code.lock().is_some()
     }
 
-    fn mark_complete(&self) {
+    pub(crate) fn mark_complete(&self) {
         self.0.complete.store(true, Ordering::Release);
         *self.0.code.lock() = None;
         self.0.sessions.lock().clear();
@@ -661,7 +661,12 @@ async fn options(State(d): State<AccountsDeps>, client: Client, parts: Parts) ->
         Gate::Allowed => {}
         g => return refusal(g),
     }
-    let simple = simple_access(&d, &client, &parts.headers);
+    // The desktop app's own window (`admin.in_app`): its owner needs no account.
+    let simple = if client.in_app {
+        Ok(())
+    } else {
+        simple_access(&d, &client, &parts.headers)
+    };
     let machine = d.machine.clone();
     let ocr = match machine {
         Some(m) => blocking(move || m.setup_options())
@@ -702,8 +707,13 @@ async fn options(State(d): State<AccountsDeps>, client: Client, parts: Parts) ->
                 "password_reason": simple.err(),
             },
             // The admin password was given at the container's creation: the wizard
-            // asks for none.
-            "admin_preset": d.setup_env.admin_preset().is_some(),
+            // asks for none (nor in the desktop app's simple setup, which makes no
+            // account).
+            "admin_preset": d.setup_env.admin_preset().is_some() && !client.in_app,
+            // Shown in the desktop app's own window (`admin.in_app`): the simple setup
+            // makes no admin account (its pages stay the app's), and hosting readers
+            // opens the network port with an admin account that has a password.
+            "in_app": client.in_app,
             "pinned": {
                 "registration": env_pin("MOKURO_REGISTRATION_MODE").map(|_| registration),
                 "ssl": env_pin("MOKURO_SSL_ENABLED").map(|_| ssl),
@@ -964,8 +974,22 @@ async fn complete(
     {
         return json_error(400, &msg);
     }
+    // The simple setup in the desktop app's own window (`admin.in_app`, InApp): no admin
+    // account at all (the app's owner is its admin), nothing moves, and the network
+    // port stays closed. Hosting from there makes an admin with a password.
+    let app_simple = client.in_app && purpose == Purpose::Simple;
+    if app_simple
+        && env_pin("MOKURO_SERVE_READERS").is_some()
+        && d.core.config.read().server.serve_readers
+    {
+        return json_error(
+            400,
+            "MOKURO_SERVE_READERS serves readers here, so this Bunko needs an admin account: host a library instead",
+        );
+    }
     // An admin password given when the container was made: the account `admin` gets it.
     let preset = match d.setup_env.admin_password() {
+        _ if app_simple => None,
         None => None,
         Some(Ok(p)) => Some(p),
         Some(Err(msg)) => return json_error(400, &msg),
@@ -981,7 +1005,7 @@ async fn complete(
                 .to_string(),
         ),
     };
-    if let Some(msg) = validate_username(&username) {
+    if !app_simple && let Some(msg) = validate_username(&username) {
         return json_error(400, msg);
     }
     // Readers as the next start will have them (MOKURO_SERVE_READERS beats the answer).
@@ -995,6 +1019,7 @@ async fn complete(
     // The simple setup from this computer: the server listens on this computer only
     // from its restart (None: it already does, or it stays as it is).
     let listen = (purpose == Purpose::Simple
+        && !client.in_app
         && simple_access(&d, &client, &parts.headers).is_ok()
         && !super::local::loopback_host(&d.core.config.read().server.host))
     .then(|| super::local::loopback_for(&parts.headers));
@@ -1027,11 +1052,16 @@ async fn complete(
     // for) and closed to others, may have an admin with no password, made by a request
     // from this computer that names it ([`here`]): it signs in the same way only, and
     // only once the listener is on this computer (`super::local`).
+    // Never through the desktop app's window: it makes no account without a password.
     let passwordless = password.is_empty()
+        && !client.in_app
         && closed_after
         && here(&client, &parts.headers)
         && (listen.is_some() || super::local::local_only(&d.core));
-    if !passwordless && let Some(msg) = validate_password(&password) {
+    if !passwordless
+        && !app_simple
+        && let Some(msg) = validate_password(&password)
+    {
         return json_error(400, msg);
     }
     let admin_name = username.clone();
@@ -1039,6 +1069,25 @@ async fn complete(
     // that could not be saved would leave an admin without a password whose sign-in
     // waits for a restart onto it that never comes. Undone if the admin cannot be made.
     let before = d.core.config.read().clone();
+    // Hosting readers from the desktop app's window: the network port opens with the
+    // admin (bound first, so that a port another program holds changes nothing).
+    let open_port = client.in_app && readers && d.core.app_interface();
+    let listener = if open_port {
+        match d.core.bind_network().await {
+            Ok(l) => l,
+            Err(e) => {
+                let port = before.server.port;
+                return json_error(
+                    409,
+                    &format!(
+                        "Bunko could not open its network port {port} for readers ({e}): free the port, or set another server.port in its config.yaml and restart Bunko"
+                    ),
+                );
+            }
+        }
+    } else {
+        None
+    };
     let applied = {
         let mut c = d.core.config.write();
         if let Some(mode) = mode {
@@ -1046,6 +1095,9 @@ async fn complete(
         }
         if let Some(host) = listen {
             c.server.host = host.to_string();
+        }
+        if app_simple {
+            c.admin.in_app = true;
         }
         if let Some((serve, link)) = plan.readers {
             if env_pin("MOKURO_SERVE_READERS").is_none() {
@@ -1072,7 +1124,7 @@ async fn complete(
         }
     };
     if let Err(e) = save(d.core.clone()).await {
-        if listen.is_some() {
+        if listen.is_some() || app_simple {
             *d.core.config.write() = before;
             warn!("setup: could not save the config: {e}");
             return json_error(
@@ -1088,7 +1140,9 @@ async fn complete(
     }
     let db = d.db.clone();
     let made = blocking(move || {
-        if passwordless {
+        if app_simple {
+            Ok(0)
+        } else if passwordless {
             db.create_user_without_password(&username, Role::Admin, UserStatus::Active, "")
         } else {
             db.create_user(&username, &password, Role::Admin, UserStatus::Active, "")
@@ -1110,8 +1164,17 @@ async fn complete(
             return resp;
         }
     }
-    // The admin exists: the code and the sessions end now.
+    // The admin exists (or the desktop app's owner is the admin): the code and the
+    // sessions end now.
     d.setup.mark_complete();
+    // Readers from the desktop app's window: the network port opens, and the admin
+    // page is the network port's from now on.
+    let web_admin = open_port.then(|| {
+        d.core.open_network(listener);
+        let c = d.core.config.read();
+        info!("setup: readers connect; the admin page is the network port's");
+        format!("{}{}", crate::admin::web_address(&c), c.admin.path)
+    });
     // Lite build (no OCR here): an account for the first processor to pair with.
     let mut processor = Value::Null;
     if plan.processor {
@@ -1181,8 +1244,12 @@ async fn complete(
                 Purpose::Simple => "simple",
                 Purpose::Host => "host",
             },
-            "admin": admin_name,
+            "admin": (!app_simple).then_some(admin_name),
             "passwordless": passwordless,
+            // The desktop app's window: its pages stay the app's (`web_admin` null), or
+            // moved to the network port with readers (where the admin signs in).
+            "in_app": client.in_app,
+            "web_admin": web_admin,
             // The address the server listens on from its restart (null: unchanged).
             "listen": listen,
             "ocr": ocr,
@@ -1601,6 +1668,8 @@ mod tests {
             peer: "203.0.113.5".parse().unwrap(),
             ip: ip.into(),
             peer_known: true,
+            https: false,
+            in_app: false,
         };
         assert_eq!(limit_key(&c("203.0.113.5")), "203.0.113.5");
         // Not an address (a trusted proxy's odd header): the peer.

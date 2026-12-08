@@ -1,5 +1,6 @@
 // Home: the chooser. Library server: the tray runs a server and the browser moves to
-// its own setup page (then its admin panel). Processor: the local pairing page.
+// its own setup page (then its admin panel): on its control listener, signed in, as
+// the desktop app makes it (`admin.in_app`). Processor: the local pairing page.
 (function () {
   'use strict';
   const { esc, get, post, info, showError, setBusy, wirePickers } = window.App;
@@ -47,7 +48,10 @@
 
       const r = await get('/app/api/instances');
       const items = [];
-      if (r.library && r.library.up) {
+      if (r.library && r.library.up && r.library.admin) {
+        // Its pages are the desktop app's (no web address).
+        items.push('<li>Library server: <a href="' + esc(r.library.admin) + '">admin panel</a></li>');
+      } else if (r.library && r.library.up) {
         items.push('<li>Library server: <a href="' + esc(r.library.url) + '/_admin" target="_blank" rel="noopener">admin panel</a>' +
           ' · <a href="' + esc(r.library.url) + '" target="_blank" rel="noopener">' + esc(r.library.url) + '</a></li>');
       }

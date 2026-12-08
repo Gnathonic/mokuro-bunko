@@ -244,6 +244,12 @@ pub struct SslConfig {
 pub struct AdminConfig {
     pub enabled: bool,
     pub path: String,
+    /// New in 0.8: the desktop app shows this server's setup and admin pages in its own
+    /// window, through its private control channel, and the network port serves none of
+    /// them; while readers are not served (or no admin account exists yet) the server
+    /// opens no network port at all. Written by the desktop app when it makes a library
+    /// server; no environment variable sets it (a container has no desktop app).
+    pub in_app: bool,
 }
 
 impl Default for AdminConfig {
@@ -251,6 +257,7 @@ impl Default for AdminConfig {
         Self {
             enabled: true,
             path: "/_admin".into(),
+            in_app: false,
         }
     }
 }
@@ -1407,7 +1414,8 @@ impl Config {
         let s = section(data, "admin")?;
         c.admin.enabled = get_bool(&s, "admin", "enabled", true)?;
         c.admin.path = get_str(&s, "path", "/_admin");
-        let admin_extra = leftovers(s, &["enabled", "path"]);
+        c.admin.in_app = get_bool(&s, "admin", "in_app", false)?;
+        let admin_extra = leftovers(s, &["enabled", "path", "in_app"]);
 
         let s = section(data, "catalog")?;
         c.catalog.enabled = get_bool(&s, "catalog", "enabled", false)?;
@@ -1663,6 +1671,9 @@ impl Config {
                 json!({"enabled": self.admin.enabled, "path": self.admin.path}),
             ),
         );
+        if self.admin.in_app {
+            out["admin"]["in_app"] = json!(true);
+        }
         out.insert(
             "catalog".into(),
             merge(
@@ -2679,6 +2690,24 @@ mod tests {
         let beta = Config::from_value(&yaml("storage: {library: {google_project: beta}}")).unwrap();
         assert_eq!(beta.storage.library.google_project, GoogleProject::Beta);
         assert_eq!(beta.google_flows(), (true, true));
+    }
+
+    /// `admin.in_app`: off by default and then not written; on, it round-trips; no
+    /// environment variable sets it (a container has no desktop app).
+    #[test]
+    fn admin_in_app() {
+        let c = Config::default();
+        assert!(!c.admin.in_app);
+        assert!(c.to_value()["admin"].get("in_app").is_none());
+        let c = Config::from_value(&yaml("admin: {in_app: true}")).unwrap();
+        assert!(c.admin.in_app);
+        let v = c.to_value();
+        assert_eq!(v["admin"]["in_app"], true);
+        assert!(Config::from_value(&v).unwrap().admin.in_app);
+        let mut c = Config::default();
+        c.apply_env_overrides(|k| (k == "MOKURO_ADMIN_IN_APP").then(|| "true".to_string()))
+            .unwrap();
+        assert!(!c.admin.in_app);
     }
 
     #[test]

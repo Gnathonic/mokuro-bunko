@@ -243,6 +243,65 @@ fn library_url(state: &AppState) -> Option<(String, bunko_core::Config)> {
     Some((spawn::local_server_url(&c), c))
 }
 
+/// Where a page of this listener opens the library server's own admin pages when they
+/// are the desktop app's (`admin.in_app`): here on `serve`'s own listener, else through
+/// the running server's control listener, signed in ([`instance_dashboard`]).
+fn app_admin_link(state: &AppState) -> &'static str {
+    if state.library_pages.is_some() {
+        crate::control::APP_PAGES
+    } else {
+        "/app/api/instances/server/dashboard?page=library"
+    }
+}
+
+/// The library server of `config` runs: its control listener answers (its pages are
+/// the desktop app's, `admin.in_app`: it has no network port), else its web address.
+async fn server_up(state: &AppState, url: &str, config: &bunko_core::Config) -> bool {
+    if !config.admin.in_app {
+        return spawn::healthy(url).await;
+    }
+    let storage = role_storage(state, Role::Server);
+    let Some(f) = blocking(move || bunko_control::read_control_file(&storage))
+        .await
+        .flatten()
+        .filter(|f| f.role == Role::Server)
+    else {
+        return false;
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .no_proxy()
+        .build()
+    else {
+        return false;
+    };
+    client
+        .get(format!("http://127.0.0.1:{}/control/status", f.port))
+        .bearer_auth(&f.token)
+        .send()
+        .await
+        .is_ok_and(|r| r.status().is_success())
+}
+
+/// [`server_up`], waiting up to `timeout`.
+async fn wait_server_up(
+    state: &AppState,
+    url: &str,
+    config: &bunko_core::Config,
+    timeout: Duration,
+) -> bool {
+    let end = tokio::time::Instant::now() + timeout;
+    loop {
+        if server_up(state, url, config).await {
+            return true;
+        }
+        if tokio::time::Instant::now() >= end {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+}
+
 async fn info(State(state): S) -> Response {
     let st = state.clone();
     let v = blocking(move || {
@@ -266,8 +325,12 @@ async fn info(State(state): S) -> Response {
             // writable alternative and the one-line fix for the pages to offer.
             "server_storage_check": paths::storage_check(&paths::server_storage(&st.config_path)),
             "processor_storage_check": paths::storage_check(&paths::processor_storage(&st.processor_config)),
-            "library_url": lib.as_ref().map(|l| l.0.clone()),
+            // A library server whose pages are the desktop app's (`admin.in_app`): no
+            // web address; its admin pages open at `app_admin`.
+            "library_url": lib.as_ref().filter(|l| !l.1.admin.in_app).map(|l| l.0.clone()),
             "admin_path": lib.as_ref().map(|l| l.1.admin.path.clone()),
+            "in_app": lib.as_ref().is_some_and(|l| l.1.admin.in_app),
+            "app_admin": app_admin_link(&st),
         })
     })
     .await
@@ -312,17 +375,35 @@ async fn instances(State(state): S) -> Response {
     // Only a library this machine is set up as (something else may answer on the
     // default port).
     let library = match library_url(&state).filter(|_| state.config_path.is_file()) {
+        Some((url, c)) if c.admin.in_app => json!({
+            "url": null,
+            "up": server_up(&state, &url, &c).await,
+            "admin": app_admin_link(&state),
+        }),
         Some((url, _)) => json!({"url": url, "up": spawn::healthy(&url).await}),
         None => Value::Null,
     };
     ok(json!({"instances": found, "library": library}))
 }
 
-/// `GET /app/api/instances/{server|processor}/dashboard`: sign the browser in to the
-/// instance running on that storage. A single-use code is asked of it with its bearer
-/// token (from its `.control.json`), and the browser is sent to its
-/// `/app/login?c=<code>` on `http://127.0.0.1:<port>`.
-async fn instance_dashboard(State(state): S, UrlPath(slot): UrlPath<String>) -> Response {
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DashboardQuery {
+    /// `library`: the library server's own setup and admin pages (`admin.in_app`), not
+    /// its dashboard.
+    page: Option<String>,
+}
+
+/// `GET /app/api/instances/{server|processor}/dashboard[?page=library]`: sign the
+/// browser in to the instance running on that storage. A single-use code is asked of it
+/// with its bearer token (from its `.control.json`), and the browser is sent to its
+/// `/app/login?c=<code>` on `http://127.0.0.1:<port>`, then to its dashboard (or, with
+/// `page=library`, a library server's own pages there).
+async fn instance_dashboard(
+    State(state): S,
+    UrlPath(slot): UrlPath<String>,
+    Query(q): Query<DashboardQuery>,
+) -> Response {
     let role = match slot.as_str() {
         "server" => Role::Server,
         "processor" => Role::Processor,
@@ -335,9 +416,13 @@ async fn instance_dashboard(State(state): S, UrlPath(slot): UrlPath<String>) -> 
     else {
         return fail(StatusCode::NOT_FOUND, "that instance is not running");
     };
+    let next = match (role, q.page.as_deref()) {
+        (Role::Server, Some("library")) => crate::control::APP_PAGES,
+        _ => "/app/dashboard",
+    };
     match login_code(f.port, &f.token).await {
         Some(code) => axum::response::Redirect::to(&format!(
-            "http://127.0.0.1:{}/app/login?c={code}&next=/app/dashboard",
+            "http://127.0.0.1:{}/app/login?c={code}&next={next}",
             f.port
         ))
         .into_response(),
@@ -581,11 +666,17 @@ async fn server_new(State(state): S, Json(b): Json<ServerNew>) -> Response {
     }
     let mut v = resp.1;
     let url = v["url"].as_str().unwrap_or_default().to_string();
-    let next = match setup_needed(&url).await {
-        Some(false) => "/_admin",
-        _ => "/setup",
-    };
-    v["open"] = json!(format!("{}{next}", url.trim_end_matches('/')));
+    if v["in_app"].as_bool() == Some(true) {
+        // Its pages are the desktop app's: the server's control listener, signed in
+        // (its `/app/library/` leads to the setup, or to the admin panel once set up).
+        v["open"] = json!(app_admin_link(&state));
+    } else {
+        let next = match setup_needed(&url).await {
+            Some(false) => "/_admin",
+            _ => "/setup",
+        };
+        v["open"] = json!(format!("{}{next}", url.trim_end_matches('/')));
+    }
     if state.role == Role::Gui {
         let st = state.clone();
         tokio::spawn(async move {
@@ -615,6 +706,9 @@ fn write_first_config(path: &Path, storage: &str) -> Result<(), String> {
     config.server.port = (8080..8100)
         .find(|p| std::net::TcpListener::bind(("0.0.0.0", *p)).is_ok())
         .ok_or("no free port between 8080 and 8099")?;
+    // The desktop app made it: its setup and admin pages are the app's, and it opens
+    // its network port only to serve readers (with an admin account).
+    config.admin.in_app = true;
     crate::cfgfile::save(&config, path).map_err(|e| e.to_string())?;
     tracing::info!(
         "wrote {} (library folder {}, port {})",
@@ -658,21 +752,22 @@ async fn start_server(state: &Arc<AppState>) -> (bool, Value) {
             json!({"up": false, "error": format!("{} does not load", state.config_path.display())}),
         );
     };
-    if spawn::healthy(&url).await {
+    let in_app = config.admin.in_app;
+    if server_up(state, &url, &config).await {
         return (
             true,
-            json!({"url": url, "already_running": true, "up": true}),
+            json!({"url": url, "in_app": in_app, "already_running": true, "up": true}),
         );
     }
     let log = spawn::stdout_log(&config.storage.base_path, "serve-console.log");
     // A running tray takes it over (tray.json); it starts it within seconds.
     let tray = hand_to_tray(state, Role::Server).await;
     if let Some(note) = &tray
-        && spawn::wait_healthy(&url, Duration::from_secs(40)).await
+        && wait_server_up(state, &url, &config, Duration::from_secs(40)).await
     {
         return (
             true,
-            json!({"url": url, "up": true, "by_tray": true, "note": note}),
+            json!({"url": url, "in_app": in_app, "up": true, "by_tray": true, "note": note}),
         );
     }
     let args = vec![
@@ -695,7 +790,7 @@ async fn start_server(state: &Arc<AppState>) -> (bool, Value) {
             );
         }
     };
-    let up = spawn::wait_healthy(&url, Duration::from_secs(45)).await;
+    let up = wait_server_up(state, &url, &config, Duration::from_secs(45)).await;
     let tail = if up {
         String::new()
     } else {
@@ -703,13 +798,16 @@ async fn start_server(state: &Arc<AppState>) -> (bool, Value) {
     };
     (
         up,
-        json!({"url": url, "pid": pid, "up": up, "log": log, "output": tail}),
+        json!({"url": url, "in_app": in_app, "pid": pid, "up": up, "log": log, "output": tail}),
     )
 }
 
 async fn server_health(State(state): S) -> Response {
     match library_url(&state) {
-        Some((url, _)) => ok(json!({"url": url, "up": spawn::healthy(&url).await})),
+        Some((url, c)) => ok(json!({
+            "url": (!c.admin.in_app).then_some(&url),
+            "up": server_up(&state, &url, &c).await,
+        })),
         None => ok(json!({"url": null, "up": false})),
     }
 }

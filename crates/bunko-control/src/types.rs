@@ -216,6 +216,12 @@ pub struct Urls {
     /// The library's web address, if known.
     pub library: Option<String>,
     pub logs_dir: Option<String>,
+    /// 0.8: a library server whose setup and admin pages are the desktop app's
+    /// (`admin.in_app`): their path on this control listener (`/app/library/`), opened
+    /// signed in like `dashboard`. None: they are the library's own web pages
+    /// (`<library>/_admin`), where an admin signs in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin: Option<String>,
 }
 
 /// `status.state`.

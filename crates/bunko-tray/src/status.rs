@@ -250,6 +250,9 @@ pub struct Urls {
     pub dashboard: Option<String>,
     pub library: Option<String>,
     pub logs_dir: Option<String>,
+    /// 0.8: the library server's admin pages are the desktop app's, at this path on its
+    /// control host (opened signed in); absent: they are `<library>/_admin`.
+    pub admin: Option<String>,
 }
 
 impl Status {

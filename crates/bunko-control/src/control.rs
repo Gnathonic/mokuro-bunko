@@ -173,6 +173,7 @@ impl Control {
                 dashboard: "/app/dashboard".into(),
                 library: None,
                 logs_dir: Some(config.storage.join("logs").display().to_string()),
+                admin: None,
             }),
             config,
             changes,
@@ -354,6 +355,20 @@ impl Control {
             l.library.url = Some(url.to_string());
         }
         drop(l);
+        self.0.changes.bump();
+    }
+
+    /// Where a library server's pages are now: its web address (`urls.library`; None
+    /// while it has no network port) and the desktop app's admin pages on this listener
+    /// (`urls.admin`; None: they are the web address's). A change is an event.
+    pub fn set_pages(&self, library: Option<&str>, admin: Option<&str>) {
+        let mut u = self.0.urls.lock();
+        if u.library.as_deref() == library && u.admin.as_deref() == admin {
+            return;
+        }
+        u.library = library.map(str::to_string);
+        u.admin = admin.map(str::to_string);
+        drop(u);
         self.0.changes.bump();
     }
 

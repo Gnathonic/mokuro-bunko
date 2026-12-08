@@ -58,12 +58,24 @@ web token (7 days) only, while all of this holds:
 - it carries none of the headers a proxy, CDN or tunnel adds (`Forwarded`,
   `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`,
   `CF-Connecting-IP`, `True-Client-IP`, `Via`);
-- no page of another origin sent it: an `Origin`, if any, is this server's own, and a
-  `Sec-Fetch-Site`, if any, is `same-origin` or `none`.
+- no page of another origin sent it: an `Origin`, if any, is exactly this server's
+  own (the same scheme, host and port; a default port may be written or left out,
+  and a `Host` without a port means the default port, not any port), also when the
+  browser sends no `Sec-Fetch-Site`; and a `Sec-Fetch-Site`, if any, is
+  `same-origin` or `none`.
 
-The login page signs that account in by itself when a page sends it there. A start
-that finds the server open to others revokes that account's tokens. Once it sets a
-password in Account it is an ordinary account.
+The login page signs that account in by itself when a page sends it there. Its
+tokens work only while the first condition holds, checked on every request: once
+Bunko is open to others (readers, registration, Dynamic DNS, a tunnel, another listen
+address) they are refused, also before any restart. The admin panel does not let that
+account open Bunko (readers, registration, Dynamic DNS, a tunnel): it asks for a
+password first ("Let readers connect" sets it in the same step). When an admin with a
+password opens Bunko, the passwordless account's sign-ins end at that moment. A start
+that finds the server open to others revokes that account's tokens too. Once it sets
+a password in Account it is an ordinary account.
+
+A server the desktop app made (`admin.in_app`) has no such account: its pages are
+the app's (see [`admin.in_app`](#admin-panel)).
 
 What that means: every program on this computer that can open a connection to Bunko
 is treated as its owner, including other users of the computer, browser extensions
@@ -523,6 +535,7 @@ admin:
 |--------|------|---------|-------------|
 | `enabled` | boolean | `true` | Enable the admin web panel. |
 | `path` | string | `"/_admin"` | Kept for older files; leave it as is. The panel is always served at `/_admin` (only the desktop app's admin link reads this value). |
+| `in_app` | boolean | `false` | New in 0.8. The desktop app made this server: its setup wizard and admin panel are shown by the app, through its private control channel (`/app/library/` on the control listener, signed in by the app), and the network port serves none of them. While readers are not served (`server.serve_readers: false`), or while no admin account with a password exists, the server opens no network port at all. Whoever holds the control token (in `<storage>/.control.json`, readable only by the user that runs Bunko) is its admin there, with no account. **Let readers connect** makes the account `admin` with the password it asks for (when no admin with a password exists), opens the network port (`server.host`, `server.port`) and moves the admin page to it, where that account signs in. The desktop app's chooser writes it for a new library server; no environment variable sets it. Remove it (and restart) to serve the setup and admin pages on the network port again. |
 
 Access the admin panel at `http://your-server:8080/_admin/` (requires admin credentials).
 

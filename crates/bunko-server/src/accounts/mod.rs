@@ -110,6 +110,13 @@ impl FromRef<AccountsDeps> for Core {
     }
 }
 
+/// The setup wizard's routes alone: what the desktop app's pages serve of this module
+/// (`crate::app::app_pages`). Its owner signs in through the control channel, so no
+/// login, account or registration route.
+pub fn app_router(deps: AccountsDeps) -> Router {
+    setup::routes().with_state(deps)
+}
+
 /// Every route of this module except `GET /` (see the module docs).
 pub fn router(deps: AccountsDeps) -> Router {
     Router::new()

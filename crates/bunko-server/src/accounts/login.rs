@@ -571,8 +571,9 @@ async fn me(State(d): State<AccountsDeps>, client: Client, headers: HeaderMap) -
     let library = d.core.layout.library();
     match auth_header(&headers) {
         AuthHeader::Bearer(token) => {
+            let (core, h) = (d.core.clone(), headers.clone());
             let result = blocking(move || -> bunko_db::Result<Option<Value>> {
-                match db.resolve_auth_token(&token)? {
+                match super::local::token_user(&core, &db, &token, &h)? {
                     Some(user) => Ok(Some(identity_body(&db, &library, &user))),
                     None => Ok(None),
                 }

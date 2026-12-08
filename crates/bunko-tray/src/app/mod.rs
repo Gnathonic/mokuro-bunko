@@ -824,6 +824,33 @@ impl App {
         }
     }
 
+    /// A menu link: a web address in the browser, or a page of the library server's
+    /// control host (its pages are the desktop app's, `model::is_app_page`), signed in
+    /// with a fresh single-use code.
+    fn open_link(&self, link: &str) {
+        if !model::is_app_page(link) {
+            open_url(link, &self.monitor);
+            return;
+        }
+        let live = self
+            .monitor
+            .instances()
+            .into_iter()
+            .find(|l| l.control.role == "server" && l.status.is_some());
+        let Some(live) = live else { return };
+        let monitor = self.monitor.clone();
+        let next = link.to_string();
+        std::thread::spawn(
+            move || match Client::new(&live.control).sign_in_url(&next) {
+                Ok(url) => open_url(&url, &monitor),
+                Err(e) => {
+                    tracing::error!("sign-in code from the library server: {e}");
+                    monitor.set_notice(format!("could not open the page: {e}"));
+                }
+            },
+        );
+    }
+
     /// The processor's own status page (on its control host, signed in).
     fn open_processor(&self) {
         let live = self
@@ -938,18 +965,18 @@ impl App {
             id::RESUME => self.pause_all(None),
             id::ADMIN => {
                 if let Some(url) = self.model.as_ref().and_then(|m| m.admin_url.clone()) {
-                    open_url(&url, &self.monitor);
+                    self.open_link(&url);
                 }
             }
             id::PROCESSOR => self.open_processor(),
             id::LIBRARY => {
                 if let Some(url) = self.model.as_ref().and_then(|m| m.library_url.clone()) {
-                    open_url(&url, &self.monitor);
+                    self.open_link(&url);
                 }
             }
             id::SIGN_IN => {
                 if let Some(url) = self.model.as_ref().and_then(|m| m.sign_in_url.clone()) {
-                    open_url(&url, &self.monitor);
+                    self.open_link(&url);
                 }
             }
             id::SETUP => self.open_page("/app/"),

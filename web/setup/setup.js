@@ -12,6 +12,9 @@
 // Done follows the first sync of a cloud library and the OCR of its first volume; a
 // library on this disk opens the admin panel, where the OCR backend install shows its
 // progress.
+// In the desktop app's own window (options.in_app) its owner is signed in by the app:
+// the simple setup makes no admin account and its pages stay in the app; hosting
+// readers makes the admin account with a password and moves the admin page to the web.
 (function () {
     'use strict';
     const $ = (id) => document.getElementById(id);
@@ -971,7 +974,9 @@
         // listens on this computer only (after its restart); a password given at the
         // container's creation is not known here (the login page then).
         const passwordless = !!data.passwordless;
-        const token = passwordless || options.admin_preset ? null : await signIn(username, password);
+        // In the desktop app the app signs this page in (no token: '' sends none).
+        const token = data.in_app ? ''
+            : passwordless || options.admin_preset ? null : await signIn(username, password);
         const notes = (data.notes || []).slice();
         if (simple) {
             notes.push(...simpleNotes(data));
@@ -988,6 +993,15 @@
             return li;
         }));
         show('step-done');
+        if (data.web_admin) {
+            // Readers connect: the admin page left the desktop app for the web.
+            $('done-admin').href = data.web_admin;
+            $('done-admin').target = '_blank';
+            $('done-admin').rel = 'noopener';
+            $('done-text').textContent = 'Readers connect to this Bunko. Its admin page is on the web now: sign in there as '
+                + (data.admin || username) + ', with the password you chose (' + data.web_admin + ').';
+            return;
+        }
         const pairing = data.processor && data.processor.username ? data.processor : null;
         if (pairing) showPairing(pairing, token);
         if (data.restarting && data.https) {
@@ -1022,6 +1036,13 @@
     function simpleNotes(data) {
         const name = where === 'folder' ? $('folder-path').value.trim() : NAMES[where];
         const notes = [];
+        if (data.in_app) {
+            notes.push('Bunko adds OCR to the library in ' + name + '. Its admin page is in the Mokuro Bunko app: '
+                + 'Open admin panel in the menu of its tray icon. Nothing is reachable from outside this computer.');
+            notes.push('To let readers connect to Bunko later, switch on "Let readers connect" in the admin panel\'s Library tab: '
+                + 'it makes an admin account with a password then.');
+            return notes;
+        }
         if (data.passwordless) {
             notes.push('Bunko adds OCR to the library in ' + name + ' and listens on this computer only. '
                 + 'Its admin page opens here without a password: ' + new URL('_admin', document.baseURI).href + '.');
@@ -1062,7 +1083,7 @@
     function followFirstSync(token) {
         $('done-progress').hidden = false;
         const name = NAMES[where];
-        if (!token) {
+        if (!token && !options.in_app) {
             $('done-text').textContent = 'Set up. Sign in to the admin panel to follow the first sync.';
             return;
         }

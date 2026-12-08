@@ -89,10 +89,15 @@ volume" and "now" (plus timed pauses); tray on Windows, macOS and Linux.
   every server and processor storage the machine might use (the list is in §5), and trusts a
   `.control.json` only when (on Unix) it is a regular file owned by the user with no
   group/other permission bits.
+- **The library server's pages in the app** (0.8, `admin.in_app`; §8): a library
+  server the chooser makes has its `/setup` wizard and admin panel served on its
+  control listener at `/app/library/` (the same handlers and files, prefix stripped,
+  behind the control token) and opens no network port until it hosts readers.
 - **The local pages** (`/app/...`, `crates/mokuro-bunko/src/gui/`), mounted on every
   control listener: the first-launch **chooser** (`/app/`: **Library server** — pick the
-  folder; a config is written with port 8080 or the next free one, the tray runs `serve`
-  and the browser goes to its `/setup`, or to its admin panel when it is set up already;
+  folder; a config is written with port 8080 or the next free one and `admin.in_app`, the
+  tray runs `serve` and the browser goes to its pages on its control listener (§8),
+  signed in;
   **Processor** — the pairing page), the processor's **pairing** (`/app/setup/processor`:
   the library and a tested login, this machine's name, sessions, working folder and
   automatic updates, the OCR choices; saving writes processor.yaml, keeps the OCR choices
@@ -207,6 +212,14 @@ automatic installs off.)
   `bunko_control_<port>` as `/app/login` sets it); the `Host` header must be a loopback
   name (DNS-rebinding guard) and a cookie-authenticated POST must carry our own `Origin`
   (CSRF). Wrong/missing token: 401; foreign Host/Origin: 403.
+- `urls.admin` (0.8): a library server whose pages are the app's (§8) names their path
+  on its control listener (`/app/library/`); then `urls.library` and `library.url` are
+  null (it has no web address yet). Absent: the admin panel is `<library>/_admin`.
+- A restart of `serve` (an update, a setup or library change) keeps its listener's port
+  and token: it writes `<storage>/.control-resume.json` (0600: role, port, token, time)
+  as it stops, and the next start takes it (once, within 2 minutes, same role, owned by
+  this user) and listens on that port with that token, so a page signed in by its cookie
+  stays signed in. Taken but stale or of another role: removed and ignored.
 - `.control.json` also carries `url` (`http://127.0.0.1:<port>`) and `managed`. Readers
   build addresses from `port` (always `http://127.0.0.1:<port>`), never from `url`, and
   ignore a file that is a symlink, not owned by the user, or group/other-accessible (Unix).
@@ -344,7 +357,10 @@ Menu (state-dependent), as built in `bunko-tray`'s `model.rs` and `app/{sni,nati
 - **Statistics ▸** today (volumes, pages), total, current rate, GPU busy, CPU, backend.
 - **Pause after this volume**, **Pause now**, **Pause for 1 hour**, **Pause until tomorrow
   08:00**, **Resume** (only the applicable ones enabled).
-- **Open admin panel** (`<library>/_admin`; the login page brings the admin back to it),
+- **Open admin panel** (`<library>/_admin`; the login page brings the admin back to it;
+  a server whose pages are the app's, §8: `/app/library/_admin` on its control host,
+  signed in with a single-use code, as **Open processor**; so are **Open library** and
+  **Sign in again…** then, at its Library tab),
   **Open processor** (shown while a processor answers: its status page, signed in),
   **Open library** (the server's URL), **Set up…** (only while nothing runs and the tray
   runs nothing: the chooser).
@@ -391,7 +407,8 @@ instance when a service-managed one is running.
 - Menu as above; a `fail` problem puts the first one on its own line ("✖ …") and turns the
   icon to attention. Pause items follow `can_pause`; the timed pauses send `mode: "now"` with
   `until`. Open admin panel and Open library open the server's own URLs (the admin signs
-  in there). Open processor opens the processor's `/app/dashboard` and Set up… the chooser
+  in there); for a server whose pages are the app's (`urls.admin`, §8) they and Sign in
+  again… open those pages through its control host, signed in. Open processor opens the processor's `/app/dashboard` and Set up… the chooser
   `/app/`, each through an instance's control host (`POST /control/login-code`, then
   `/app/login?c=<code>&next=…`), else `mokuro-bunko gui --open <page>`.
 - One tray per user and data folder: `.tray.lock` sits in the tray's log folder, so a
@@ -449,6 +466,99 @@ As built: PACKAGING.md §1 "Desktop tray" (the tray is the `tray` feature of the
 since 0.7.0-beta.3: the archive layout per target, the Windows app + cli pair, the `.app`
 bundle, xtask `--no-tray` for the lite and Docker builds, licences, install scripts, and
 what `mokuro-bunko update` replaces besides the program).
+
+## 8. The library server's pages in the desktop app (0.8, `admin.in_app`)
+
+**Owner decision (2026-12-07):** a desktop install that does not host readers serves no
+admin web page: its setup wizard and admin panel are internal, shown by the app through
+its private control channel. Preferred in a window of Bunko's own (an embedded web
+view); where that hits a real snag, the same pages in the user's browser through the
+same channel. Docker, a NAS, a server run from a terminal and any install that hosts
+readers keep the web admin with a password.
+
+**Which servers.** `admin.in_app: true` in the server's config, which the chooser writes
+when it makes a library server. At each start the server decides
+(`accounts::local::app_interface`): the pages are the app's, and the network port stays
+closed, while readers are not served or no active admin account with a password exists.
+Otherwise it hosts as any server does. Without `admin.in_app` nothing changes.
+
+**The channel.** `bunko_server::app::app_pages` is the wizard (`/setup...`), the admin
+panel (`/_admin...`), the queue's status (`/queue/api/status`) and `/_static/`, the same
+handlers and files as on the network port. The binary mounts it on `serve`'s control
+listener at `/app/library/` (`gui::library_page`): behind the control guard (loopback
+`Host`, the token as bearer or cookie, a cookie-signed change from the listener's own
+origin), the prefix stripped (the pages' relative URLs and `<base href>` work as under a
+sub-path proxy), and every request marked `accounts::local::InApp`, a request extension
+that nothing on the network port sets. The trust rule (one doc comment on `InApp`):
+whoever holds the control token, in the 0600 `.control.json` of the user that runs
+Bunko, is the owner. A marked request is an admin with no account (`RequestCtx::in_app`,
+acting as `(desktop app)` in logs and the audit trail) for the admin API, and "this
+computer" for the setup gate (no code), Browse… and the cloud sign-in's loopback flow.
+Pages get `<meta name="mokuro-in-app">`; `/_static/nav.js` then sends no
+`Authorization` and shows no site links. `/app/library/` leads to the wizard while setup
+is owed, else to the admin panel. While the pages are not the app's (a hosting server)
+every path there answers 410 with the web address of the admin page.
+
+**The network port** is not bound in this mode (`app::serve_router_with` waits on
+`Core::network`); the main router also answers 404 to everything while the mode holds.
+Nothing else needs it: the OCR worker talks over pipes, the cloud sign-in's loopback
+redirect has its own listener (bunko-remote), the tray and the chooser use the control
+listener (`/control/status` instead of `/api/health`), and a second machine as a
+processor belongs to hosting.
+
+**Setup in the app.** **Add OCR to my Mokuro Reader library** makes no admin account,
+moves no listen address and restarts only for a cloud library (the control listener
+keeps its port and token across it, §2): readers off, registration disabled,
+`admin.in_app` set. **Host a library for readers** asks for the admin password (no
+account without one is made through the app); with readers, the network port opens
+(bound before the account is made: a port in use changes nothing) and the page says the
+admin page is now `<web address>/_admin`. **Let readers connect** (Library tab) in the
+app: when no admin with a password exists it asks for one (the account `admin`), makes
+it, turns readers on and opens the port the same way (`web_admin` in the answer; the
+app's pages then show where the admin page went). What else would open Bunko
+(registration, Dynamic DNS, a tunnel) is refused to the app's owner until then.
+
+**The passwordless admin** stays only for a server run from a terminal on a machine
+with a browser (`serve` on loopback, `accounts::local`): its tokens are honoured per
+request only while Bunko is closed to others, opening paths refuse it ("set a password
+first") and, done by an admin with a password, sign it out at once; its own-origin check
+is exact (scheme, host, port).
+
+**Fallback route (built):** the tray and the app's pages open these pages in the system
+browser with a single-use sign-in code, as every `/app/` page. **Bunko's own window
+(not built yet):** see the status below.
+
+Status of the window (2026-12-07 spike):
+- The web view crate matching the tray's `tao` is `wry` (WebKitGTK on Linux, WebView2
+  on Windows, WKWebView on macOS). Neither it nor its platform crates (`webkit2gtk`,
+  `javascriptcore-rs`, `soup3`, `webview2-com`, `objc2-web-kit` and their `-sys`
+  crates) are in the build's offline crate cache, so nothing was added; adding them
+  is a separate, reviewed step (all are MIT or MIT/Apache-2.0, which the dist licence
+  check classifies as permissive).
+- Linux: the release binary is built in manylinux_2_28 (AlmaLinux 8), whose WebKitGTK
+  is the 4.0 API (libsoup 2); current `wry` needs `webkit2gtk-4.1` (libsoup 3). And
+  linking WebKitGTK into `mokuro-bunko` would stop it from starting where GTK is
+  missing (headless, Docker), which the tray's D-Bus design avoids. Plan: a separate
+  `mokuro-bunko-window` helper, built where WebKitGTK 4.1 exists (a distribution
+  package, or a newer build image), shipped beside the program when built; the tray
+  starts it with the signed-in URL on its standard input and falls back to the browser
+  when it is missing or exits at once. The manylinux release ships without it.
+- Windows: WebView2 is present on Windows 11 and most Windows 10; where it is missing
+  the helper exits at once and the browser is used. macOS: WKWebView is always there;
+  the tray is an accessory app (LSUIElement), so the window needs the app activated
+  while it is shown; the tray's `tao` event loop could own it, or the helper.
+- In the window: one window, reused (the tray entries focus it), titled "Mokuro
+  Bunko", its size remembered, closing it does not quit Bunko, no devtools in release,
+  only the control listener's origin loads in it; a link to another origin (a Google or
+  Microsoft sign-in, the web admin page) and every new-window request go to the system
+  browser (Google refuses sign-ins in embedded views). The wizard opens an empty tab
+  first and sets its address once the server names the sign-in page (pop-up blockers):
+  the window must hand that address on, not the empty page.
+- Packaging when it exists: `xtask dist` puts the helper beside the program (the
+  Windows zip, the macOS bundle's `Contents/MacOS`, the Linux archive where it can be
+  built), its crates go through the same licence listing and check; a distribution
+  package for Linux can build it against the system's WebKitGTK 4.1 and install it
+  beside `mokuro-bunko`.
 
 ## 7. Streams and gates (how it was first built, 2026-10-04)
 

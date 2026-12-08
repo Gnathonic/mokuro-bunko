@@ -36,6 +36,13 @@ pub struct Identity {
     /// files are the cloud root's own. Decided per request from the live config, after
     /// authentication; never true for anonymous.
     pub owns_cloud_root: bool,
+    /// Signed in by a bearer token whose account has no password: honoured only while
+    /// Bunko is closed to others (`crate::accounts::local::closed_to_others`), which
+    /// [`crate::core::RequestCtx`] checks per request.
+    pub passwordless: bool,
+    /// The desktop app's owner, through its private control channel
+    /// ([`crate::accounts::local::InApp`]): an admin with no account.
+    pub in_app: bool,
 }
 
 impl Identity {
@@ -70,6 +77,10 @@ pub struct OwnerUnknown;
 pub trait AuthBackend: Send + Sync {
     /// Live user for a bearer token (disabled/deleted/expired → None).
     fn resolve_token(&self, token: &str) -> Option<AuthUser>;
+    /// [`resolve_token`](Self::resolve_token), and whether the account has no password.
+    fn resolve_token_detail(&self, token: &str) -> Option<(AuthUser, bool)> {
+        self.resolve_token(token).map(|u| (u, false))
+    }
     /// Password check for an active user.
     fn check_password(&self, username: &str, password: &str) -> Option<AuthUser>;
     /// A recently verified `(username, password)` pair, answered without bcrypt or the
@@ -176,9 +187,10 @@ pub fn authenticate(
         return Identity::default();
     };
     if let Some(token) = value.strip_prefix("Bearer ") {
-        return match backend.resolve_token(token.trim()) {
-            Some(user) => Identity {
+        return match backend.resolve_token_detail(token.trim()) {
+            Some((user, passwordless)) => Identity {
                 user: Some(user),
+                passwordless,
                 ..Default::default()
             },
             None => Identity {

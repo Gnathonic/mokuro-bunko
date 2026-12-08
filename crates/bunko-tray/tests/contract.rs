@@ -71,6 +71,7 @@ fn full_status() -> bc::Status {
             dashboard: "/app/dashboard".into(),
             library: Some("https://lib.example".into()),
             logs_dir: Some("/var/log/x".into()),
+            admin: Some("/app/library/".into()),
         },
         managed: true,
         can_pause: true,
@@ -148,6 +149,7 @@ fn status_round_trips_into_the_tray_types() {
     assert_eq!(u.auto, Some(true));
     assert_eq!(u.since.as_deref(), Some("2026-10-05T10:00:00Z"));
     assert_eq!(s.urls.dashboard.as_deref(), Some("/app/dashboard"));
+    assert_eq!(s.urls.admin.as_deref(), Some("/app/library/"));
     assert!(s.managed);
     assert!(s.can_pause());
 

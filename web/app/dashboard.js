@@ -161,8 +161,13 @@
     link.hidden = !libUrl;
     if (libUrl) link.href = libUrl;
     const admin = $('admin-link');
-    admin.hidden = !(libUrl && s.role === 'server');
-    if (!admin.hidden) admin.href = libUrl.replace(/\/$/, '') + '/_admin';
+    // The desktop app's pages of this server (`urls.admin`, here), else its web page.
+    const appAdmin = s.role === 'server' && s.urls && s.urls.admin;
+    admin.hidden = !(appAdmin || (libUrl && s.role === 'server'));
+    if (appAdmin) {
+      admin.href = appAdmin;
+      admin.removeAttribute('target');
+    } else if (!admin.hidden) admin.href = libUrl.replace(/\/$/, '') + '/_admin';
   }
 
   async function poll() {
