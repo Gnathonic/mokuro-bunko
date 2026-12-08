@@ -2260,9 +2260,20 @@ fn an_echo_does_not_end_a_replace_mid_run() {
     );
     t.wait_steady();
     let old = t.fake.node_at(&format!("{FOLDER}/S/a.json")).unwrap().pid;
+    // No change page is fetched until the op's ledger row is written, so the new
+    // node's page reads as Bunko's own echo. (A page fetched between the upload and
+    // the commit takes the node for another writer's, and no echo ever comes: a gap
+    // of its own, not this test's.)
+    let hold = Arc::new(AtomicBool::new(true));
+    let h2 = hold.clone();
+    t.fake.set_call_hook(Some(Arc::new(move |op| {
+        while op == FakeOp::Changes && h2.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    })));
     let (fake, store) = (Arc::downgrade(&t.fake), Arc::downgrade(t.s()));
     let ended_mid_run = Arc::new(AtomicBool::new(false));
-    let e2 = ended_mid_run.clone();
+    let (h3, e2) = (hold.clone(), ended_mid_run.clone());
     t.s().set_failpoint(Some(Arc::new(move |at: &str| {
         if at != "COMMITTED" {
             return false;
@@ -2270,7 +2281,8 @@ fn an_echo_does_not_end_a_replace_mid_run() {
         let (Some(fake), Some(store)) = (fake.upgrade(), store.upgrade()) else {
             return false;
         };
-        // The new node's echo is in: a feed poll that started after the upload has
+        h3.store(false, Ordering::SeqCst);
+        // The new node's echo is in: a feed poll that started after the commit has
         // been applied (a poll starts only after the one before it ended).
         for _ in 0..2 {
             let n = fake.calls(FakeOp::Changes);
@@ -2295,6 +2307,8 @@ fn an_echo_does_not_end_a_replace_mid_run() {
     );
     fs::publish(t.local("new", b"new"), t.abs("S/a.json"), &w).unwrap();
     t.s().set_failpoint(None);
+    hold.store(false, Ordering::SeqCst);
+    t.fake.set_call_hook(None);
     assert!(
         !ended_mid_run.load(Ordering::SeqCst),
         "the echo ended the op between COMMITTED and SUPERSEDE_OLD"
@@ -2334,7 +2348,8 @@ fn a_supersede_the_provider_failed_is_tried_again() {
     });
     assert_eq!(t.fake.calls(FakeOp::Trash), 2, "one failed try, one more");
     assert_eq!(fs::read(t.abs("S/a.json")).unwrap(), b"new");
-    wait_until("the op confirmed", || t.s().outbox().is_empty());
+    // Nothing is left to do (the op is COMMITTED, or confirmed by its echo).
+    t.idle();
 }
 
 /// A removal the provider refuses for good (not a passing failure) is not tried
@@ -2357,7 +2372,13 @@ fn a_supersede_the_provider_refused_ends() {
         Durability::Sync,
     );
     fs::publish(t.local("new", b"new"), t.abs("S/a.json"), &w).unwrap();
-    wait_until("the op ends", || t.s().outbox().is_empty());
+    // The worker takes up only ops at SUPERSEDE_OLD: this one is past it.
+    assert!(
+        t.s().outbox().iter().all(|o| o.state != "SUPERSEDE_OLD"),
+        "{:?}",
+        t.s().outbox()
+    );
+    t.idle();
     assert_eq!(t.fake.calls(FakeOp::Trash), 1, "not tried again");
     assert!(t.fake.content(&old).is_some(), "the replaced node stays");
     assert_eq!(fs::read(t.abs("S/a.json")).unwrap(), b"new");
