@@ -56,9 +56,59 @@ function stHealth(st) {
         case 'needs-reauth': return st.connected ? 'Needs sign-in' : 'Not connected';
         case 'blocked': return 'Paused: ' + (h.reason || 'quota');
         case 'suspect': return 'Holding removals (many files disappeared at once)';
-        case 'lease-held': return 'Standby: ' + (h.by || 'another Bunko') + ' manages this library';
+        case 'lease-held': return (h.by || 'Another Bunko') + ' is using this library';
         default: return h.state || '-';
     }
+}
+
+// How long ago an ISO time was, as "5 min", "2 h", "3 days" ("less than a minute").
+function stSince(iso) {
+    const t = Date.parse(iso || '');
+    if (!Number.isFinite(t)) return 'a while';
+    const s = Math.max(0, Math.round((Date.now() - t) / 1000));
+    if (s < 60) return 'less than a minute';
+    if (s < 3600) return Math.round(s / 60) + ' min';
+    if (s < 86400) return Math.round(s / 3600) + ' h';
+    return Math.round(s / 86400) + ' days';
+}
+
+// The other Bunko the lease question is about (its instance id), for "Leave it to".
+let storageLeaseOther = null;
+
+// Another Bunko holds the library (`standby`), or took it from this one (`lost`): ask
+// which one should look after it, worded by who the other one seems to be (`kind`).
+function renderLeaseAsk(lease) {
+    const h = lease.holder || {};
+    const ask = (lease.state === 'standby' || lease.state === 'lost') && lease.ask !== false;
+    stEl('sl-ask').hidden = !ask;
+    storageLeaseOther = ask ? h.instance_id : null;
+    if (!ask) return;
+    const name = h.name || 'another Bunko';
+    const use = stEl('sl-use');
+    const leave = stEl('sl-leave');
+    const hint = stEl('sl-ask-hint');
+    if (lease.state === 'lost') {
+        stText('sl-ask-title', 'Another Bunko took over this library');
+        stText('sl-ask-text', '"' + name + '" took over this library ' + stSince(h.claimed_at) + ' ago. This Bunko has stopped writing to it.');
+        use.textContent = 'Take it back';
+    } else {
+        stText('sl-ask-title', 'Another Bunko is using this library');
+        stText('sl-ask-text', '"' + name + '" last checked in ' + stSince(h.last_seen) + ' ago. Only one Bunko can look after a library at a time.');
+        use.textContent = 'Use this computer instead';
+    }
+    leave.textContent = 'Leave it to ' + name;
+    const mine = lease.kind === 'earlier-install' || lease.kind === 'own-copy';
+    hint.hidden = !mine;
+    hint.textContent = lease.kind === 'earlier-install'
+        ? 'This looks like an earlier install on this computer.'
+        : lease.kind === 'own-copy' ? "This looks like this Bunko's own earlier run, perhaps restored from a backup." : '';
+    // The likelier answer first: this computer for its own earlier install, else the
+    // Bunko that is using the library.
+    use.className = 'btn btn--sm ' + (mine ? 'btn--primary' : 'btn--secondary');
+    leave.className = 'btn btn--sm ' + (mine ? 'btn--secondary' : 'btn--primary');
+    const actions = stEl('sl-ask-actions');
+    if (mine) actions.replaceChildren(use, leave);
+    else actions.replaceChildren(leave, use);
 }
 
 // How often the feed asks the provider for changes, and why (0.8 §5.3).
@@ -199,14 +249,14 @@ async function loadStorage() {
     const lease = st.lease;
     stEl('storage-lease').hidden = !lease;
     if (lease) {
-        stFoldAttention('storage-lease-fold', 'sl-badge',
-            ['standby', 'lost', 'heartbeat-failed'].includes(lease.state) || !!lease.can_take_over);
+        const asking = ['standby', 'lost'].includes(lease.state) && lease.ask !== false;
+        stFoldAttention('storage-lease-fold', 'sl-badge', asking || lease.state === 'heartbeat-failed');
         stText('sl-state', {
             'not-started': 'Starts after the first sync',
-            claiming: lease.detail ? lease.detail + ' (uploads wait until then)' : 'Claiming: uploads wait until no other Bunko answers (the first claim takes a few minutes)',
+            claiming: 'Claiming: uploads wait a moment',
             held: 'Held by this Bunko',
-            standby: 'Standby: another Bunko manages this library',
-            lost: 'Lost to another Bunko',
+            standby: 'Another Bunko is using this library: this one writes nothing to it',
+            lost: 'Taken over by another Bunko: this one writes nothing to it',
             'heartbeat-failed': 'Heartbeat failed, retrying' + (lease.error ? ': ' + lease.error : ''),
             released: 'Released',
         }[lease.state] || lease.state);
@@ -214,7 +264,16 @@ async function loadStorage() {
         stText('sl-holder', h.ours ? 'this Bunko' : (h.name || h.instance_id || ''));
         stText('sl-epoch', h.epoch);
         stText('sl-seen', h.last_seen);
-        stEl('sl-takeover').hidden = !lease.can_take_over;
+        renderLeaseAsk(lease);
+        // Left to the other Bunko: no question, but it can still be taken over here.
+        stEl('sl-takeover').hidden = !lease.can_take_over || asking;
+        const from = lease.state === 'held' ? lease.took_over_from : null;
+        stEl('sl-notice').hidden = !from;
+        if (from) {
+            const when = Date.parse(from.last_seen || '');
+            stText('sl-notice', 'Took over from "' + (from.name || from.instance_id) + '", last seen '
+                + (Number.isFinite(when) ? new Date(when).toLocaleString() : 'a while ago') + '.');
+        }
     }
     renderStorageConnect(st.connect || {}, st);
 }
@@ -746,11 +805,25 @@ async function storageKeepCopy(k, choice) {
     loadStorage();
 }
 
-async function storageTakeOver() {
-    if (!confirm('Take the library over from the other Bunko? Only do this when that one is gone for good: two Bunkos on one folder fight over it.')) return;
+// `asked`: the answer to the lease question, which is the confirmation itself.
+async function storageTakeOver(asked) {
+    if (!asked && !confirm('Take the library over from the other Bunko? It stops writing to the library when it next checks in.')) return;
     try {
         await apiPost('/storage/lease/take-over', {});
-        showToast('This Bunko manages the library now.', 'success');
+        showToast('This Bunko looks after the library now.', 'success');
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+    loadStorage();
+}
+
+// "Leave it to {name}": the question is not asked again while that Bunko holds the
+// library; this one takes it by itself once that one quits or stops checking in.
+async function storageLeaveLease() {
+    if (!storageLeaseOther) return;
+    try {
+        await apiPost('/storage/lease/leave', { instance_id: storageLeaseOther });
+        showToast('This Bunko leaves the library to the other one.', 'success');
     } catch (err) {
         showToast(err.message, 'error');
     }

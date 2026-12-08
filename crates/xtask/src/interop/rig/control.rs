@@ -8,8 +8,8 @@
 //!   HTTP (its lease is the spec's to wait on, through the Storage panel). `stale`
 //!   stays down until the lease marker it last wrote is past its ttl, so the new
 //!   process claims the library afresh (§9.2 step 1) instead of resuming its own
-//!   marker; `tune` sets `MOKURO_TEST_CLOUD_TUNE` keys for the new process (a longer
-//!   `lease_settle_ms` holds the claim open), over the suite's own.
+//!   marker; `tune` sets `MOKURO_TEST_CLOUD_TUNE` keys for the new process, over the
+//!   suite's own.
 //! - `POST /bunko/stop`: stop the suite's Bunko server (SIGINT: it writes no `released`,
 //!   so its marker simply stops moving) and leave it down; answers `stopped_at_ms`, the
 //!   Unix time it was down. `POST /bunko/start` starts it again on the suite's own tune,
@@ -185,22 +185,6 @@ pub fn tune_value(tune: &str, key: &str) -> Option<u64> {
         .and_then(|(_, v)| v.parse().ok())
 }
 
-/// A claimant writes no heartbeat while its claim settles, so a settle wait as long as
-/// the ttl finds its own marker stale and claims again, forever.
-fn check_settle(tune: &str) -> Result<()> {
-    if let (Some(settle_ms), Some(ttl_s)) = (
-        tune_value(tune, "lease_settle_ms"),
-        tune_value(tune, "lease_ttl_s"),
-    ) && settle_ms >= ttl_s * 1000
-    {
-        bail!(
-            "lease_settle_ms={settle_ms} is not under the lease ttl ({ttl_s} s): the claim \
-             would never settle"
-        );
-    }
-    Ok(())
-}
-
 /// What the handler does to the suite's server (the rig's [`Server`]).
 pub trait BunkoProcess: Send {
     fn stop(&mut self);
@@ -293,7 +277,6 @@ fn restart(server: &Mutex<impl BunkoProcess>, tune: &str, body: &Value) -> Resul
         bail!("stale needs the server's lease ttl ({TUNE_VAR} lease_ttl_s), and it has none");
     }
     let next = merge_tune(tune, &over)?;
-    check_settle(&next)?;
     s.stop();
     let stopped = Instant::now();
     if let Some(ttl) = ttl.filter(|_| stale) {
@@ -313,33 +296,25 @@ mod tests {
 
     #[test]
     fn a_tune_key_is_replaced_in_place_and_a_new_one_appended() {
-        let over = json!({"lease_settle_ms": 15000, "extra": "x"});
+        let over = json!({"retry_base_ms": 15000, "extra": "x"});
         assert_eq!(
             merge_tune(
-                "lease_ttl_s=12,lease_settle_ms=1000,retry_base_ms=200",
+                "lease_ttl_s=12,retry_base_ms=1000,queue_floor_ms=200",
                 over.as_object().unwrap()
             )
             .unwrap(),
-            "lease_ttl_s=12,lease_settle_ms=15000,retry_base_ms=200,extra=x"
+            "lease_ttl_s=12,retry_base_ms=15000,queue_floor_ms=200,extra=x"
         );
         assert_eq!(
             merge_tune("", over.as_object().unwrap()).unwrap(),
-            "lease_settle_ms=15000,extra=x"
+            "retry_base_ms=15000,extra=x"
         );
         assert!(merge_tune("a=1", json!({"a": [1]}).as_object().unwrap()).is_err());
         assert_eq!(
-            tune_value("lease_ttl_s=12,lease_settle_ms=1000", "lease_ttl_s"),
+            tune_value("lease_ttl_s=12,retry_base_ms=1000", "lease_ttl_s"),
             Some(12)
         );
-        assert_eq!(tune_value("lease_settle_ms=1000", "lease_ttl_s"), None);
-    }
-
-    #[test]
-    fn a_settle_wait_must_be_under_the_ttl() {
-        assert!(check_settle("lease_ttl_s=12,lease_settle_ms=6000").is_ok());
-        assert!(check_settle("lease_settle_ms=60000").is_ok());
-        let e = check_settle("lease_ttl_s=12,lease_settle_ms=12000").unwrap_err();
-        assert!(e.to_string().contains("never settle"), "{e}");
+        assert_eq!(tune_value("retry_base_ms=1000", "lease_ttl_s"), None);
     }
 
     /// The server as the handler drives it: what it was told, in order.

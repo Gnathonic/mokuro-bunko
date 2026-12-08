@@ -283,7 +283,7 @@ pub fn run(setup: Setup) -> anyhow::Result<()> {
                 _ = int.recv() => {}
             }
             tracing::info!("signal: quitting");
-            send(UserEvent::Menu(id::QUIT.to_string()));
+            send(UserEvent::Menu(id::QUIT_ON_SIGNAL.to_string()));
         });
     }
     let (mut app, lock) = App::start(setup, send.clone());

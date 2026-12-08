@@ -38,9 +38,7 @@ fn clock(skew_ms: i64) -> Arc<Skewed> {
 }
 
 fn cfg(id: &str, boot: &str) -> LeaseConfig {
-    let mut c = LeaseConfig::new(id, boot, format!("host-{id}"), "0.8.0");
-    c.feed_interval = Duration::from_secs(30);
-    c
+    LeaseConfig::new(id, boot, format!("host-{id}"), "0.8.0")
 }
 
 struct Env {
@@ -172,52 +170,145 @@ fn profiles() -> Vec<Profile> {
     ]
 }
 
+/// No marker at all (a first claim): the lease is held as soon as the marker is
+/// written, on every provider, and the marker file is recorded as this install's.
 #[tokio::test(start_paused = true)]
-async fn simultaneous_claims_leave_exactly_one_holder() {
+async fn first_claim_holds_without_waiting_on_every_profile() {
     for (name, make) in profiles() {
         let env = Env::new(make()).await;
-        // Every call yields, so both listings see an empty set.
-        env.fake.set_latency(Duration::from_millis(50));
-        let mut a = env.lease_mem(cfg("aaaa", "a-boot"), TEN_MIN_MS);
-        let mut b = env.lease_mem(cfg("bbbb", "b-boot"), -TEN_MIN_MS);
-        let (ra, rb) = tokio::join!(a.claim(), b.claim());
-        let (ra, rb) = (ra.unwrap(), rb.unwrap());
-        let holders = [&ra, &rb]
-            .iter()
-            .filter(|s| ***s == LeaseState::Holder)
-            .count();
-        assert_eq!(holders, 1, "{name}: {ra:?} / {rb:?}");
-        let (holder, standby, standby_state) = if ra == LeaseState::Holder {
-            (&mut a, &mut b, rb)
-        } else {
-            (&mut b, &mut a, ra)
-        };
-        assert_eq!(
-            holder_of(&standby_state).unwrap().instance_id,
-            holder.config().instance_id,
-            "{name}"
+        let mut a = env.lease_mem(cfg("aaaa", "a-boot"), 0);
+        let t = Instant::now();
+        assert_eq!(a.claim().await.unwrap(), LeaseState::Holder, "{name}");
+        assert!(
+            t.elapsed() < Duration::from_secs(1),
+            "{name}: a claim must not wait"
         );
-        // Both really claimed: two marker writes before anyone decided.
-        assert!(env.fake.calls(FakeOp::Upload) >= 2, "{name}");
-        // On duplicate-name providers the loser deleted its own separate node; where
-        // names are unique there was only ever one node and nothing is deleted.
-        let duplicates = matches!(name, "drive_like" | "mega_like");
+        assert!(a.fence_ok(EPOCH_MS), "{name}");
+        let all = env.markers().await;
+        assert_eq!(all.len(), 1, "{name}");
+        assert_eq!((all[0].1.epoch, all[0].1.state), (1, MarkerState::Active));
         assert_eq!(
-            env.fake.deleted_log().len(),
-            usize::from(duplicates),
-            "{name}"
+            a.record().marker_pid.as_deref(),
+            Some(all[0].0.pid.as_str())
         );
-        // One heartbeat later there is still exactly one holder, and exactly one
-        // fresh marker (a loser on a duplicate-name provider deleted its node).
-        assert_eq!(holder.heartbeat().await.unwrap(), Heartbeat::Held, "{name}");
-        assert!(standby.heartbeat().await.is_err(), "{name}");
-        let fresh = env.fresh().await;
-        assert_eq!(fresh.len(), 1, "{name}: {fresh:?}");
-        assert_eq!(fresh[0].instance_id, holder.config().instance_id, "{name}");
-        assert_eq!(fresh[0].epoch, 1, "{name}");
-        assert_eq!(holder.record().lease_state, LeaseRecordState::Holder);
-        assert_eq!(standby.record().lease_state, LeaseRecordState::Standby);
+        assert_eq!(a.record().lease_state, LeaseRecordState::Holder);
     }
+}
+
+/// Another Bunko's released marker (a Quit), or its expired one: claimed at once,
+/// over that marker file, one epoch up. The expired one is named as replaced.
+#[tokio::test(start_paused = true)]
+async fn claim_over_released_or_expired_foreign_marker_is_immediate() {
+    for (name, make) in profiles() {
+        let env = Env::new(make()).await;
+        let mut gone = foreign("bbbb", 4, env.fake.now_ms());
+        gone.state = MarkerState::Released;
+        env.inject(&gone).await;
+        let mut a = env.lease_mem(cfg("aaaa", "a-boot"), 0);
+        let t = Instant::now();
+        assert_eq!(a.claim().await.unwrap(), LeaseState::Holder, "{name}");
+        assert!(t.elapsed() < Duration::from_secs(1), "{name}");
+        let all = env.markers().await;
+        assert_eq!(all.len(), 1, "{name}: written into the released file");
+        assert_eq!((all[0].1.instance_id.as_str(), all[0].1.epoch), ("aaaa", 5));
+        assert_eq!(a.fence().replaced(), None, "{name}: a hand-over is no news");
+    }
+    for (name, make) in profiles() {
+        let env = Env::new(make()).await;
+        env.inject(&foreign("bbbb", 4, env.fake.now_ms())).await;
+        tokio::time::advance(Duration::from_secs(901)).await;
+        let mut a = env.lease_mem(cfg("aaaa", "a-boot"), 0);
+        assert_eq!(a.claim().await.unwrap(), LeaseState::Holder, "{name}");
+        let all = env.markers().await;
+        assert_eq!(all.len(), 1, "{name}");
+        assert_eq!((all[0].1.instance_id.as_str(), all[0].1.epoch), ("aaaa", 5));
+        let replaced = a.fence().replaced().expect("named");
+        assert_eq!(replaced.instance_name, "host-bbbb", "{name}");
+    }
+}
+
+/// A fresh marker of another store folder of this computer (another pairing or folder
+/// path of the same library) is not another Bunko: claimed at once, one epoch up.
+#[tokio::test(start_paused = true)]
+async fn marker_from_another_store_on_this_computer_counts_as_ours() {
+    let env = Env::new(FakeBackend::drive_like()).await;
+    env.inject(&foreign("cccc", 3, env.fake.now_ms())).await;
+    let mut c = cfg("aaaa", "a-boot");
+    c.also_ours = vec!["cccc".into()];
+    let mut a = env.lease_mem(c, 0);
+    assert_eq!(a.claim().await.unwrap(), LeaseState::Holder);
+    let fresh = env.fresh().await;
+    assert_eq!(fresh.len(), 1, "{fresh:?}");
+    assert_eq!((fresh[0].instance_id.as_str(), fresh[0].epoch), ("aaaa", 4));
+    assert_eq!(a.fence().replaced(), None);
+    // Without it, the same marker is another Bunko's: standby.
+    let env = Env::new(FakeBackend::drive_like()).await;
+    env.inject(&foreign("cccc", 3, env.fake.now_ms())).await;
+    let mut a = env.lease_mem(cfg("aaaa", "a-boot"), 0);
+    assert!(matches!(
+        a.claim().await.unwrap(),
+        LeaseState::Standby { .. }
+    ));
+}
+
+/// Release shuts the fence before the `released` marker is written: no write of this
+/// Bunko's starts while (or after) the marker hands the library on.
+#[tokio::test(start_paused = true)]
+async fn release_shuts_the_fence_before_writing() {
+    let env = Env::new(FakeBackend::onedrive_like()).await;
+    let h = env.lease_mem(cfg("aaaa", "a-boot"), 0).spawn();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(h.event(), LeaseEvent::Acquired);
+    assert!(h.fence().ok());
+    let hold = env.fake.hold_marker_writes();
+    let fence = h.fence().clone();
+    let release = tokio::spawn(async move { h.release().await.map(|()| h) });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        !fence.ok(),
+        "shut while the released marker is still on its way"
+    );
+    assert_eq!(env.markers().await[0].1.state, MarkerState::Active);
+    drop(hold);
+    let h = release.await.unwrap().unwrap();
+    assert_eq!(h.event(), LeaseEvent::Released);
+    assert_eq!(env.markers().await[0].1.state, MarkerState::Released);
+    assert!(!h.fence().ok());
+    h.shutdown().await;
+}
+
+/// A Bunko the library was taken from stands down at its next heartbeat and never
+/// claims it back while the taker's marker is fresh: it keeps reporting `Lost`.
+#[tokio::test(start_paused = true)]
+async fn taken_over_holder_stands_down_and_does_not_reclaim_while_taker_fresh() {
+    let env = Env::new(FakeBackend::drive_like()).await;
+    let ha = env.lease_mem(cfg("aaaa", "a-boot"), 0).spawn();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(ha.event(), LeaseEvent::Acquired);
+    let hb = env.lease_mem(cfg("bbbb", "b-boot"), 0).spawn();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(matches!(hb.event(), LeaseEvent::Standby { .. }));
+    assert_eq!(hb.take_over().await.unwrap(), LeaseState::Holder);
+    tokio::time::sleep(Duration::from_secs(301)).await;
+    match ha.event() {
+        LeaseEvent::Lost { holder } => assert_eq!(holder.instance_id, "bbbb"),
+        e => panic!("{e:?}"),
+    }
+    assert!(!ha.fence().ok());
+    // Several standby rounds later: still Lost, still not writing, b still holds.
+    tokio::time::sleep(Duration::from_secs(3 * 300 + 10)).await;
+    assert!(
+        matches!(ha.event(), LeaseEvent::Lost { .. }),
+        "{:?}",
+        ha.event()
+    );
+    assert!(!ha.fence().ok());
+    assert_eq!(hb.event(), LeaseEvent::Acquired);
+    let fresh = env.fresh().await;
+    assert_eq!(fresh.len(), 1, "{fresh:?}");
+    assert_eq!(fresh[0].instance_id, "bbbb");
+    ha.shutdown().await;
+    hb.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -458,10 +549,12 @@ async fn sqlite_store_persists_the_lease() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn background_tasks_settle_on_one_holder_and_hand_over() {
+async fn background_tasks_keep_one_holder_and_hand_over() {
     let env = Env::new(FakeBackend::drive_like()).await;
     env.fake.set_latency(Duration::from_millis(20));
     let ha = env.lease_mem(cfg("aaaa", "a-boot"), TEN_MIN_MS).spawn();
+    // Not the same moment: the second Bunko finds the first one's marker.
+    tokio::time::sleep(Duration::from_secs(5)).await;
     let hb = env.lease_mem(cfg("bbbb", "b-boot"), -TEN_MIN_MS).spawn();
     tokio::time::sleep(Duration::from_secs(120)).await;
     let (ea, eb) = (ha.event(), hb.event());
@@ -512,42 +605,40 @@ async fn background_tasks_settle_on_one_holder_and_hand_over() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_run_stopped_during_the_claim_settle_resumes_on_restart() {
+async fn a_run_stopped_mid_claim_resumes_on_restart() {
     let env = Env::new(FakeBackend::drive_like()).await;
     let store: Arc<dyn LeaseStore> = Arc::new(MemoryLeaseStore::new());
     let mut a = env.lease(cfg("aaaa", "boot-1"), 0, store.clone());
-    // Stopped mid-settle (60 s): the marker is written, the claim not yet decided.
+    // Stopped while its marker write is on its way.
+    let hold = env.fake.hold_marker_writes();
     assert!(
         tokio::time::timeout(Duration::from_secs(5), a.claim())
             .await
             .is_err()
     );
     drop(a);
-    let first = env.markers().await;
-    assert_eq!(first.len(), 1);
-    assert_eq!(
-        (first[0].1.boot_id.as_str(), first[0].1.epoch),
-        ("boot-1", 1)
-    );
+    drop(hold);
     // The boot id and epoch were recorded before the marker write.
     let rec = store.load().unwrap();
     assert_eq!((rec.boot_id(), rec.lease_epoch), (Some("boot-1"), 1));
 
-    // The next run knows nothing but its record (no `last_boot_id`).
+    // The next run knows nothing but its record (no `last_boot_id`); it claims at
+    // once, above the epoch the stopped run may have written.
     let mut a2 = env.lease(cfg("aaaa", "boot-2"), 0, store.clone());
     let t = Instant::now();
     assert_eq!(a2.claim().await.unwrap(), LeaseState::Holder);
-    assert!(t.elapsed() < Duration::from_secs(1), "resume must not wait");
+    assert!(
+        t.elapsed() < Duration::from_secs(1),
+        "a claim must not wait"
+    );
     let after = env.markers().await;
     assert_eq!(after.len(), 1);
-    assert_eq!(after[0].0.pid, first[0].0.pid, "rewritten in place");
     assert_eq!(
         (after[0].1.boot_id.as_str(), after[0].1.epoch),
-        ("boot-2", 1)
+        ("boot-2", 2)
     );
     let rec = store.load().unwrap();
     assert_eq!(rec.lease_state, LeaseRecordState::Holder);
-    assert_eq!((rec.boot_id(), rec.lease_epoch), (Some("boot-2"), 1));
     assert!(rec.boot_ids.contains(&"boot-1".to_string()));
 }
 

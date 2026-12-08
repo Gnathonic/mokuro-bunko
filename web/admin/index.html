@@ -624,6 +624,16 @@
                     <details class="card-fold own-fold" id="storage-lease-fold">
                     <summary class="card-fold__summary"><h3 class="settings-section__title">Lease</h3><span class="fold-badge" id="sl-badge" hidden>Needs attention</span></summary>
                     <p class="form-hint">Exactly one Bunko manages a cloud library.</p>
+                    <div id="sl-ask" hidden>
+                        <h4 class="form-label" id="sl-ask-title">Another Bunko is using this library</h4>
+                        <p id="sl-ask-text"></p>
+                        <p class="form-hint" id="sl-ask-hint" hidden></p>
+                        <div class="connectivity-section__actions" id="sl-ask-actions">
+                            <button class="btn btn--secondary btn--sm" id="sl-use" onclick="storageTakeOver(true)">Use this computer instead</button>
+                            <button class="btn btn--secondary btn--sm" id="sl-leave" onclick="storageLeaveLease()">Leave it to the other Bunko</button>
+                        </div>
+                    </div>
+                    <p class="form-hint" id="sl-notice" hidden></p>
                     <dl class="kv">
                         <div><dt>State</dt><dd id="sl-state">-</dd></div>
                         <div><dt>Holder</dt><dd id="sl-holder">-</dd></div>

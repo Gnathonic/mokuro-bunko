@@ -325,6 +325,23 @@ impl StorageControl {
         }
     }
 
+    /// An explicit Quit: write `released` into the cloud library's marker (§9.2 step
+    /// 5), within `timeout`. `Ok(false)`: no cloud library, or no lease runs. Blocking.
+    pub fn release_on_quit(&self, timeout: Duration) -> std::io::Result<bool> {
+        match self.handle.as_ref().and_then(|h| h.store.as_ref()) {
+            Some(s) => s.release_lease(timeout),
+            None => Ok(false),
+        }
+    }
+
+    /// "Leave it to {name}" (§9.2): the question about that Bunko is not asked again.
+    pub fn leave_lease_to(&self, instance_id: &str) -> Result<(), String> {
+        match &self.handle {
+            Some(h) => h.leave_lease_to(instance_id).map_err(|e| e.to_string()),
+            None => Err("the library is on this disk".into()),
+        }
+    }
+
     /// "Keep this copy" (`this`) / "Keep that copy" (`that`) of a `case-merge-blocked`
     /// conflict (§5.9). Blocking. Returns the merge group that trashes the other copy.
     pub fn resolve_conflict(&self, id: i64, choice: &str) -> Result<String, String> {
@@ -575,9 +592,9 @@ pub fn storage_problems(h: &StoreHandle, health: &Health, conflicts: usize) -> V
         Health::LeaseHeld { by } => push(
             "storage-lease",
             "warn",
-            format!("Another Bunko ({by}) manages this library"),
+            format!("Another Bunko ({by}) is using this library"),
             Some(
-                "This Bunko waits as a standby. Take over in Storage if that one is gone for good."
+                "This Bunko writes nothing to it. To use this one instead: Storage → Use this computer instead."
                     .into(),
             ),
         ),
@@ -592,30 +609,6 @@ pub fn storage_problems(h: &StoreHandle, health: &Health, conflicts: usize) -> V
             .into(),
             Some("Check the folder, then apply the removals in Storage.".into()),
         ),
-        _ if h
-            .store
-            .as_ref()
-            .and_then(|s| s.lease_claiming_left())
-            .is_some() =>
-        {
-            let left = h
-                .store
-                .as_ref()
-                .and_then(|s| s.lease_claiming_left())
-                .unwrap_or_default();
-            push(
-                "storage-lease",
-                "warn",
-                format!(
-                    "This Bunko is still claiming the library: about {} left",
-                    bunko_remote::status::about(left)
-                ),
-                Some(
-                    "Uploads and changes through Bunko wait until then; reading works. The first claim waits so that two Bunkos never write to one library at once."
-                        .into(),
-                ),
-            )
-        }
         _ => {}
     }
     if conflicts > 0 {

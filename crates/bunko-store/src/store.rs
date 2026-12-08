@@ -46,16 +46,6 @@ pub enum Health {
     LeaseHeld { by: String },
 }
 
-/// A remote store's own Bunko is still claiming the library (its lease, spec §9.2):
-/// its first sync, the settle wait after it wrote its marker, or confirming the claim.
-/// Deferred writes queue for the lease meanwhile; a Sync write is refused until this
-/// Bunko holds it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Claiming {
-    /// What is left of the settle wait, while it runs (`None`: not known yet).
-    pub left: Option<Duration>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Capacity {
     pub total: u64,
@@ -233,11 +223,12 @@ pub trait LibraryStore: Send + Sync + 'static {
     fn writable(&self, _p: &Path) -> io::Result<()> {
         Ok(())
     }
-    /// Is this Bunko still claiming the library ([`Claiming`])? Work that needs a Sync
-    /// write (a replace checked against the provider's current version) waits until
-    /// this is `None`; Deferred writes need not. Default: never.
-    fn claiming(&self) -> Option<Claiming> {
-        None
+    /// Is a remote store's own Bunko still claiming the library (its lease, spec §9.2):
+    /// its first sync, or the claim's marker write? Work that needs a Sync write (a
+    /// replace checked against the provider's current version) waits until this is
+    /// false; Deferred writes queue for the lease meanwhile. Default: never.
+    fn claiming(&self) -> bool {
+        false
     }
     /// Someone uses this library now ([`Activity`]): a remote store whose provider is
     /// polled for changes polls at its active cadence until five minutes after the
@@ -349,8 +340,9 @@ pub fn is_unavailable(e: &io::Error) -> bool {
     )
 }
 
-/// The tag of a "this Bunko is still claiming the library lease" refusal (its own
-/// settle wait, §9.2), as opposed to `storage-lease` (another Bunko holds it).
+/// The tag of a "this Bunko is still claiming the library lease" refusal (its first
+/// sync, or the claim's marker write, §9.2), as opposed to `storage-lease` (another
+/// Bunko holds it).
 pub const LEASE_CLAIMING: &str = "storage-lease-claiming";
 
 /// The message of a store error without its class prefix (`unavailable: `), for a
@@ -385,9 +377,9 @@ pub enum ErrorClass {
     },
     /// Another Bunko holds the lease (bridge: 503, `storage-lease`).
     LeaseHeld,
-    /// This Bunko is still claiming (or confirming) its lease: its own first-claim
-    /// settle wait, or the first sync before it (bridge: 503 with `Retry-After` set to
-    /// what is left, `storage-lease-claiming`).
+    /// This Bunko is still claiming its lease: the claim's marker write, or the first
+    /// sync before it (bridge: 503 with a short `Retry-After`,
+    /// `storage-lease-claiming`).
     LeaseClaiming {
         retry_after: Option<std::time::Duration>,
     },
