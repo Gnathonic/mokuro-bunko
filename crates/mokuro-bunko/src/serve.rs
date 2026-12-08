@@ -321,6 +321,10 @@ impl ControlSetup {
             services.core.clone(),
             services.ocr.clone(),
             services.storage_control.clone(),
+            {
+                let (flag, db) = (services.setup.clone(), services.db.clone());
+                std::sync::Arc::new(move || flag.needs_setup(&db).unwrap_or(false))
+            },
             stop.clone(),
         );
         #[cfg(feature = "ocr")]

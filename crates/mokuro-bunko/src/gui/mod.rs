@@ -1,5 +1,5 @@
 //! The desktop app's local pages (`/app/...`) and their backend (`/app/api/...`): the
-//! first-launch chooser (library server or processor), the processor's pairing,
+//! first screen (what this Bunko is for: a library or a processor), the processor's pairing,
 //! settings and status pages (docs/rust-port/GUI.md §1, §4). A library server's setup
 //! and settings are its own web pages (`/setup`, the admin panel), on any machine.
 //!
@@ -308,6 +308,53 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use bunko_control::http::safe_next;
+
+    /// The desktop app's first screen asks what the library server's wizard asks, in
+    /// its words (the wizard then starts after that question), and has no header bar
+    /// of its own while nothing is set up.
+    #[test]
+    fn the_first_screen_asks_the_wizards_question() {
+        let web = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web");
+        let app = std::fs::read_to_string(web.join("app/index.html")).unwrap();
+        let wizard = std::fs::read_to_string(web.join("setup/index.html")).unwrap();
+        let cards = |html: &str| -> Vec<String> {
+            html.split("<label class=\"radio-card\"")
+                .skip(1)
+                .filter(|c| c.contains("name=\"purpose\""))
+                .map(|c| {
+                    let body = &c[c.find("<strong>").unwrap()..c.find("</label>").unwrap()];
+                    // The words only: the markup around them may differ.
+                    let mut text = String::new();
+                    let mut tag = false;
+                    for ch in body.chars() {
+                        match ch {
+                            '<' => tag = true,
+                            '>' => tag = false,
+                            c if !tag => text.push(c),
+                            _ => {}
+                        }
+                    }
+                    text
+                })
+                .collect()
+        };
+        let ours = cards(&app);
+        assert_eq!(ours.len(), 3, "{ours:?}");
+        assert_eq!(ours, cards(&wizard));
+        let setup_js = std::fs::read_to_string(web.join("setup/setup.js")).unwrap();
+        for line in ["Welcome to Mokuro Bunko", "Get started"] {
+            assert!(app.contains(line) && wizard.contains(line), "{line}");
+        }
+        // The wizard's script puts the question in place.
+        let question = "What is this Bunko for?";
+        assert!(app.contains(question) && setup_js.contains(question));
+        assert!(!app.contains("What should this machine do?"));
+        assert!(app.contains("id=\"app-header\" data-current=\"home\" hidden"));
+        assert!(
+            setup_js.contains("get('purpose')"),
+            "the wizard takes the purpose given"
+        );
+    }
 
     #[test]
     fn page_paths() {

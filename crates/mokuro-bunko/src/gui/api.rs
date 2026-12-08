@@ -246,6 +246,95 @@ fn library_url(state: &AppState) -> Option<(String, bunko_core::Config)> {
 /// Where a page of this listener opens the library server's own admin pages when they
 /// are the desktop app's (`admin.in_app`): here on `serve`'s own listener, else through
 /// the running server's control listener, signed in ([`instance_dashboard`]).
+/// What the first screen's "Get started" chose for a library (`/app/api/server/new`):
+/// the wizard goes on from its next step with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    /// "Add OCR to my Mokuro Reader library".
+    Simple,
+    /// "Host a library for readers".
+    Host,
+}
+
+impl Purpose {
+    /// The choice as the pages send it (`simple`, `host`; empty: host, as before the
+    /// first screen asked). "processor" is not a library: nothing is made for it.
+    fn parse(s: &str) -> Result<Purpose, String> {
+        match s {
+            "simple" => Ok(Purpose::Simple),
+            "host" | "" => Ok(Purpose::Host),
+            "processor" => {
+                Err("a processor has no library here: pair it on the processor page".into())
+            }
+            other => Err(format!("unknown purpose {other:?}")),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Purpose::Simple => "simple",
+            Purpose::Host => "host",
+        }
+    }
+}
+
+/// The library server's setup wizard (its pages are the desktop app's), from its step
+/// after the purpose: `/app/library/setup?purpose=simple`.
+fn wizard_page(purpose: Purpose) -> String {
+    format!(
+        "{}setup?purpose={}",
+        crate::control::APP_PAGES,
+        purpose.as_str()
+    )
+}
+
+/// Where the first screen goes once the library server answers: the wizard, signed in
+/// on the server's control listener (from `gui`, through [`instance_dashboard`]).
+fn wizard_link(state: &AppState, purpose: Purpose) -> String {
+    if state.library_pages.is_some() {
+        wizard_page(purpose)
+    } else {
+        format!(
+            "/app/api/instances/server/dashboard?page=setup&purpose={}",
+            purpose.as_str()
+        )
+    }
+}
+
+/// `s` as one query value (everything but unreserved characters and `/` escaped).
+fn query_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The header's entries on this machine (`/app/api/info` `nav`): only pages with
+/// something behind them. Nothing set up: none (the first screen and the pairing page
+/// stand alone). The setup helper (`gui`) has no status of its own worth a page.
+fn nav_entries(
+    role: Role,
+    library: bool,
+    processor: bool,
+) -> Vec<(&'static str, &'static str, &'static str)> {
+    if role == Role::Gui && !library && !processor {
+        return Vec::new();
+    }
+    let mut nav = vec![("home", "Home", "/app/")];
+    if processor || role == Role::Processor {
+        nav.push(("settings", "Processor", "/app/settings"));
+    }
+    if role != Role::Gui {
+        nav.push(("dashboard", "Status", "/app/dashboard"));
+    }
+    nav
+}
+
 fn app_admin_link(state: &AppState) -> &'static str {
     if state.library_pages.is_some() {
         crate::control::APP_PAGES
@@ -331,6 +420,10 @@ async fn info(State(state): S) -> Response {
             "admin_path": lib.as_ref().map(|l| l.1.admin.path.clone()),
             "in_app": lib.as_ref().is_some_and(|l| l.1.admin.in_app),
             "app_admin": app_admin_link(&st),
+            "nav": nav_entries(st.role, config_exists, processor_exists)
+                .into_iter()
+                .map(|(key, label, href)| json!({"key": key, "label": label, "href": href}))
+                .collect::<Vec<_>>(),
         })
     })
     .await
@@ -390,8 +483,10 @@ async fn instances(State(state): S) -> Response {
 #[serde(default)]
 struct DashboardQuery {
     /// `library`: the library server's own setup and admin pages (`admin.in_app`), not
-    /// its dashboard.
+    /// its dashboard; `setup`: its setup wizard from the step after the purpose.
     page: Option<String>,
+    /// With `page=setup`: `simple` or `host`.
+    purpose: Option<String>,
 }
 
 /// `GET /app/api/instances/{server|processor}/dashboard[?page=library]`: sign the
@@ -417,13 +512,20 @@ async fn instance_dashboard(
         return fail(StatusCode::NOT_FOUND, "that instance is not running");
     };
     let next = match (role, q.page.as_deref()) {
-        (Role::Server, Some("library")) => crate::control::APP_PAGES,
-        _ => "/app/dashboard",
+        (Role::Server, Some("library")) => crate::control::APP_PAGES.to_string(),
+        (Role::Server, Some("setup")) => {
+            match Purpose::parse(q.purpose.as_deref().unwrap_or_default()) {
+                Ok(p) => wizard_page(p),
+                Err(e) => return bad(e),
+            }
+        }
+        _ => "/app/dashboard".to_string(),
     };
     match login_code(f.port, &f.token).await {
         Some(code) => axum::response::Redirect::to(&format!(
-            "http://127.0.0.1:{}/app/login?c={code}&next={next}",
-            f.port
+            "http://127.0.0.1:{}/app/login?c={code}&next={}",
+            f.port,
+            query_value(&next)
         ))
         .into_response(),
         None => fail(
@@ -640,14 +742,23 @@ async fn fs_list(Query(q): Query<FsQuery>) -> Response {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct ServerNew {
-    /// The library folder (empty: the default).
+    /// Bunko's own folder (empty: the default; the first screen asks only when the
+    /// default cannot be written).
     storage: String,
+    /// What the first screen chose: `simple` or `host` (empty: host). `processor` is
+    /// refused before anything is written: a processor has no library here.
+    purpose: String,
 }
 
-/// The chooser's "Library server": write a config.yaml when there is none (the
-/// folder, a free port), start the server (the tray runs it), and say where the
-/// browser goes: its first-run `/setup`, or its admin panel once set up.
+/// The first screen's "Get started" for a library: write a config.yaml when there is
+/// none (Bunko's folder, a free port), start the server (the tray runs it), and say
+/// where the window goes: the server's setup wizard from its step after the purpose
+/// (its admin panel once set up).
 async fn server_new(State(state): S, Json(b): Json<ServerNew>) -> Response {
+    let purpose = match Purpose::parse(b.purpose.trim()) {
+        Ok(p) => p,
+        Err(e) => return bad(e),
+    };
     let path = state.config_path.clone();
     let written = blocking(move || write_first_config(&path, b.storage.trim())).await;
     match written {
@@ -667,9 +778,9 @@ async fn server_new(State(state): S, Json(b): Json<ServerNew>) -> Response {
     let mut v = resp.1;
     let url = v["url"].as_str().unwrap_or_default().to_string();
     if v["in_app"].as_bool() == Some(true) {
-        // Its pages are the desktop app's: the server's control listener, signed in
-        // (its `/app/library/` leads to the setup, or to the admin panel once set up).
-        v["open"] = json!(app_admin_link(&state));
+        // Its pages are the desktop app's: the server's control listener, signed in,
+        // at the wizard's step after the purpose (the admin panel once set up).
+        v["open"] = json!(wizard_link(&state, purpose));
     } else {
         let next = match setup_needed(&url).await {
             Some(false) => "/_admin",
@@ -703,9 +814,8 @@ fn write_first_config(path: &Path, storage: &str) -> Result<(), String> {
     }
     paths::ensure_writable(&config.storage.base_path)
         .map_err(|e| format!("{}: {e}", config.storage.base_path.display()))?;
-    config.server.port = (8080..8100)
-        .find(|p| std::net::TcpListener::bind(("0.0.0.0", *p)).is_ok())
-        .ok_or("no free port between 8080 and 8099")?;
+    config.server.port =
+        free_port(FIRST_PORTS, port_taken_here).ok_or("no free port between 8080 and 8099")?;
     // The desktop app made it: its setup and admin pages are the app's, and it opens
     // its network port only to serve readers (with an admin account).
     config.admin.in_app = true;
@@ -717,6 +827,39 @@ fn write_first_config(path: &Path, storage: &str) -> Result<(), String> {
         config.server.port
     );
     Ok(())
+}
+
+/// The ports a first config may take: 8080, else the next free one.
+const FIRST_PORTS: std::ops::Range<u16> = 8080..8100;
+
+/// The addresses the port probe touches: this computer's loopback only. Binding any
+/// other address (`0.0.0.0` above all) is what makes Windows Firewall ask whether
+/// Bunko may serve the networks; a desktop config opens no network port until readers
+/// connect ("Let readers connect", which refuses a port another program holds).
+const PROBE_ADDRS: [std::net::IpAddr; 2] = [
+    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+    std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+];
+
+/// The first port of `ports` that `taken` does not claim.
+fn free_port(ports: std::ops::Range<u16>, taken: impl Fn(u16) -> bool) -> Option<u16> {
+    ports.into_iter().find(|p| !taken(*p))
+}
+
+/// Whether a program on this computer holds `port`, asked on the loopback addresses
+/// only ([`PROBE_ADDRS`]): something accepts a connection there (a server listening on
+/// all addresses answers on loopback too), or the port cannot be bound there. The
+/// connection is the test that matters: a loopback bind beside a listener on all
+/// addresses succeeds on Windows (same user) and, with `SO_REUSEADDR` (Rust sets it
+/// on Unix), on macOS; only Linux refuses it.
+fn port_taken_here(port: u16) -> bool {
+    PROBE_ADDRS.iter().any(|ip| {
+        let addr = std::net::SocketAddr::new(*ip, port);
+        // A refused connection is quick on Linux and macOS; Windows retries it for
+        // about two seconds, hence the short limit (a listener answers on loopback
+        // within milliseconds).
+        std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
+    }) || std::net::TcpListener::bind((PROBE_ADDRS[0], port)).is_err()
 }
 
 /// Does the server at `url` still need its first-run setup? (None: no answer.)
@@ -1518,20 +1661,116 @@ mod tests {
         let path = dir.path().join("config.yaml");
         assert!(write_first_config(&path, "lib").is_err());
         let lib = dir.path().join("lib");
-        // Port 8080 taken: the next free one.
-        let held = std::net::TcpListener::bind(("0.0.0.0", 8080)).ok();
         write_first_config(&path, &lib.display().to_string()).unwrap();
         let c = bunko_core::config::load_config(Some(&path)).unwrap();
         assert_eq!(c.storage.base_path, lib);
         assert!(lib.is_dir());
-        if held.is_some() {
-            assert_ne!(c.server.port, 8080);
-        }
-        assert!((8080..8100).contains(&c.server.port));
+        assert!(FIRST_PORTS.contains(&c.server.port));
+        assert!(c.admin.in_app);
         // An existing file is left alone.
         write_first_config(&path, "/elsewhere").unwrap();
         let again = bunko_core::config::load_config(Some(&path)).unwrap();
         assert_eq!(again.storage.base_path, lib);
+    }
+
+    /// The first screen's choice: simple and host make a library and go on in the
+    /// wizard's next step with it; processor is refused before anything is written.
+    #[test]
+    fn the_purpose_reaches_the_wizard() {
+        assert_eq!(Purpose::parse("simple"), Ok(Purpose::Simple));
+        assert_eq!(Purpose::parse("host"), Ok(Purpose::Host));
+        assert_eq!(Purpose::parse(""), Ok(Purpose::Host));
+        assert!(Purpose::parse("processor").is_err());
+        assert!(Purpose::parse("x").is_err());
+        assert_eq!(
+            wizard_page(Purpose::Simple),
+            "/app/library/setup?purpose=simple"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let gui = AppState::new(
+            Role::Gui,
+            "t".into(),
+            bunko_control::http::LoginCodes::default(),
+            dir.path().join("config.yaml"),
+            Some(dir.path().join("processor.yaml")),
+        );
+        assert_eq!(
+            wizard_link(&gui, Purpose::Host),
+            "/app/api/instances/server/dashboard?page=setup&purpose=host"
+        );
+        // Through the sign-in link's `next`, one query value.
+        assert_eq!(
+            query_value("/app/library/setup?purpose=simple"),
+            "/app/library/setup%3Fpurpose%3Dsimple"
+        );
+    }
+
+    /// "Get started" with the processor: no config.yaml, no server.
+    #[tokio::test]
+    async fn a_processor_choice_makes_no_library() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.yaml");
+        let state = Arc::new(AppState::new(
+            Role::Gui,
+            "secret-token".into(),
+            bunko_control::http::LoginCodes::default(),
+            config.clone(),
+            Some(dir.path().join("processor.yaml")),
+        ));
+        let req = Request::builder()
+            .method("POST")
+            .uri("/app/api/server/new")
+            .header("host", "127.0.0.1:4567")
+            .header("authorization", "Bearer secret-token")
+            .header("content-type", "application/json")
+            .header("origin", "http://127.0.0.1:4567")
+            .body(Body::from(r#"{"purpose":"processor"}"#))
+            .unwrap();
+        let resp = super::super::router(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(!config.exists(), "no library config for a processor");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// The header offers only pages with something behind them.
+    #[test]
+    fn the_header_shows_only_what_exists() {
+        let keys = |role, lib, proc_| -> Vec<&str> {
+            nav_entries(role, lib, proc_)
+                .into_iter()
+                .map(|(k, _, _)| k)
+                .collect()
+        };
+        // Nothing set up: the first screen and the pairing page stand alone.
+        assert!(keys(Role::Gui, false, false).is_empty());
+        assert_eq!(keys(Role::Gui, true, false), ["home"]);
+        assert_eq!(keys(Role::Gui, false, true), ["home", "settings"]);
+        assert_eq!(keys(Role::Gui, true, true), ["home", "settings"]);
+        assert_eq!(keys(Role::Server, true, false), ["home", "dashboard"]);
+        assert_eq!(
+            keys(Role::Processor, false, true),
+            ["home", "settings", "dashboard"]
+        );
+    }
+
+    /// The port probe never touches an address other than loopback (binding one is
+    /// what asks Windows Firewall), and it sees a port held on loopback, by a listener
+    /// or by a bind alone.
+    #[test]
+    fn the_port_probe_stays_on_loopback() {
+        assert!(PROBE_ADDRS.iter().all(std::net::IpAddr::is_loopback));
+        assert_eq!(free_port(8080..8100, |_| false), Some(8080));
+        assert_eq!(free_port(8080..8100, |p| p < 8083), Some(8083));
+        assert_eq!(free_port(8080..8100, |_| true), None);
+        // A listener on loopback: taken (only the held case is asserted: a free port
+        // could be taken by another program meanwhile).
+        let held = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        assert!(port_taken_here(port));
+        assert_eq!(free_port(port..port + 1, port_taken_here), None);
     }
 
     #[test]

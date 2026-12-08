@@ -28,7 +28,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 /// The helper's file name.
@@ -128,20 +127,20 @@ impl Window {
     ) -> std::io::Result<Shown> {
         let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = open.as_mut()
-            && !p.exited.load(Ordering::SeqCst)
+            && !p.running.has_exited()
             && writeln!(p.stdin, "{url}")
                 .and_then(|()| p.stdin.flush())
                 .is_ok()
         {
-            return Ok(Shown::Reused(p.pid));
+            return Ok(Shown::Reused(p.running.pid));
         }
         // None open (or it just went): a new one. The old pipe closes here.
         *open = None;
-        let mut p = launch::spawn_watched_piped(cmd()?, launch::EARLY, on_early_exit)?;
+        let mut p = launch::spawn_watched_piped(cmd()?, launch::EARLY, "window", on_early_exit)?;
         // A fresh pipe: the line fits its buffer, so this does not wait on the helper.
         // A helper that is gone already is the early-exit watcher's to report.
         let _ = writeln!(p.stdin, "{url}").and_then(|()| p.stdin.flush());
-        let pid = p.pid;
+        let pid = p.running.pid;
         *open = Some(p);
         Ok(Shown::Started(pid))
     }

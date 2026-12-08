@@ -3,7 +3,7 @@
 //! supervises: `{"managed":[{"role":"server"|"processor","args":[...]}],"notifications":false}`.
 //! Same format and defaults as `bunko-tray`'s `trayconf.rs` (written here so the lite
 //! build, which has no tray, still reads and edits it). A running tray picks up a role
-//! added to it. The chooser's two roles go here; "Start at login" is the tray's own
+//! added to it. The first screen's library and the pairing page go here; "Start at login" is the tray's own
 //! menu checkbox.
 
 use super::Role;

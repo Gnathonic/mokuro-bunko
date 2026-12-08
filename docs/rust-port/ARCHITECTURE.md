@@ -406,7 +406,7 @@ the program and its pack together. Details: TORCH-BACKEND.md, PACKAGING.md §8.
   binds `127.0.0.1:<ephemeral>` and writes `<storage>/.control.json` (port, token).
   `/control/{status,pause,resume,events,stop,ocr-install,login-code}` let the tray and
   the pages see and steer the instance; `/app/*` are the desktop app's local pages (the
-  first-launch chooser, the processor's pairing, settings and status), signed in with a
+  first screen, the processor's pairing, settings and status), signed in with a
   one-time code from `/control/login-code`.
 - **The tray** (`bunko-tray`, `mokuro-bunko tray`) is in the program: it finds instances
   through their `.control.json`, shows and pauses them, opens the admin panel, the

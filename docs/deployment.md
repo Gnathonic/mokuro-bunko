@@ -269,8 +269,8 @@ or run `mokuro-bunko install-ocr`.
 
 ## First start
 
-**In the desktop app.** A library server the desktop app makes (the chooser's
-**Library server**) writes `admin: {in_app: true}` into its `config.yaml`. Its setup
+**In the desktop app.** A library server the desktop app makes (a library purpose on
+its first screen) writes `admin: {in_app: true}` into its `config.yaml`. Its setup
 and admin pages are then the app's: the app opens them through its private control
 channel (the tray's **Open admin panel**, or `mokuro-bunko gui`), signed in by the
 app, and the server opens no network port. **Add OCR to my Mokuro Reader library**
@@ -722,7 +722,7 @@ Anything else runs on the CPU.
 
 Install with `install.ps1` or the zip and run `mokuro-bunko-cli.exe processor
 setup` from a terminal in the install folder (`%LOCALAPPDATA%\mokuro-bunko\app`
-by default with `install.ps1`), or choose **Processor** in the app's chooser. The questions are the
+by default with `install.ps1`), or choose **Use this computer as a processor** on the app's first screen. The questions are the
 same. The pack goes into the processor's storage as above (the `cu130` pack on
 an NVIDIA GPU; AMD and Intel GPUs run OCR on the CPU).
 `processor.yaml` is restricted to your account, and the last question is
@@ -732,7 +732,7 @@ processor keeps its storage in `%LOCALAPPDATA%\mokuro-bunko-processor`.
 #### macOS
 
 Use the disk image (Apple silicon; OCR on the CPU with the `cpu` pack) and
-choose **Processor** in the app's chooser, or run
+choose **Use this computer as a processor** on the app's first screen, or run
 `"/Applications/Mokuro Bunko.app/Contents/MacOS/mokuro-bunko" processor setup`
 (plain `mokuro-bunko` once it is on PATH: see the disk image's "Read me", or
 install with `install.sh`).

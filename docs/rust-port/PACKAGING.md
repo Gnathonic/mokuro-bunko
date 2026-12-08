@@ -197,8 +197,8 @@ Docker); on Windows and macOS tray-icon + muda on a tao event loop.
   scripts (output, exit codes, the shell waits for it), with the same no-argument rules.
 - **macOS**: `Mokuro Bunko.app/Contents/{Info.plist, PkgInfo, MacOS/mokuro-bunko,
   Resources/mokuro-bunko.icns}`; `CFBundleExecutable` is `mokuro-bunko`, so opening the
-  app is a no-argument start: the tray, and on a Mac with nothing set up the chooser in
-  the browser (GUI.md §1).
+  app is a no-argument start: the tray, and on a Mac with nothing set up the first screen in
+  Bunko's window (GUI.md §1).
   `LSUIElement` (menu-bar only), bundle id `io.github.gnathonic.mokuro-bunko.tray`.
 - **macOS disk image** (`packaging/macos/make-dmg.sh [--bundle-ocr <dir>] <full .tar.gz>
   <out.dmg>`, run on a Mac with `pip install dmgbuild`): `Mokuro Bunko.app` and an

@@ -31,6 +31,9 @@ pub fn spawn_detached_env(
     // codes (the console log honours NO_COLOR).
     cmd.args(args)
         .env("NO_COLOR", "1")
+        // A tray marks the setup app it started as its own (it stops it on Quit); what
+        // the setup app starts is not the tray's child.
+        .env_remove(bunko_control::types::MANAGED_ENV)
         .envs(envs.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::from(out))

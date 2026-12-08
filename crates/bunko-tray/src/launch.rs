@@ -4,7 +4,7 @@
 //! work says why instead of doing nothing.
 
 use std::io::{BufRead, BufReader};
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -65,47 +65,132 @@ pub fn redact(line: &str) -> String {
     out
 }
 
+/// `line` for the tray's log: [`redact`]ed, and every web address in it cut to its
+/// scheme, host and port (never a path, query or code: an address of the control
+/// channel carries a sign-in code, a provider's sign-in page its request).
+pub fn for_log(line: &str) -> String {
+    let line = redact(line);
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line.as_str();
+    loop {
+        let at = ["http://", "https://"]
+            .iter()
+            .filter_map(|s| rest.find(s).map(|i| (i, s.len())))
+            .min();
+        let Some((i, scheme_len)) = at else {
+            out.push_str(rest);
+            return out;
+        };
+        out.push_str(&rest[..i + scheme_len]);
+        rest = &rest[i + scheme_len..];
+        // The address runs to the first space, quote or bracket that ends it (not a
+        // square bracket: an IPv6 host is in them).
+        let end = rest
+            .find(|c: char| c.is_whitespace() || "\"'<>(){},;`".contains(c))
+            .unwrap_or(rest.len());
+        let address = &rest[..end];
+        let authority = address.split(['/', '?', '#']).next().unwrap_or_default();
+        // Without a name or password in it.
+        let host = authority.rsplit('@').next().unwrap_or_default();
+        out.push_str(host);
+        rest = &rest[end..];
+    }
+}
+
 /// How long after the start an error exit counts as "it did not come up".
 pub const EARLY: Duration = Duration::from_secs(10);
 
+/// A child this module started, while it runs: [`Running::stop`] ends it (until then
+/// it is not reaped, so its pid cannot name another process).
+#[derive(Clone)]
+pub struct Running {
+    pub pid: u32,
+    /// Set once the child has exited (and was reaped).
+    pub exited: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<Child>>>,
+}
+
+impl Running {
+    pub fn has_exited(&self) -> bool {
+        self.exited.load(Ordering::SeqCst)
+    }
+
+    /// Ask the child to end: SIGTERM on Unix (it shuts down as on Ctrl+C); Windows
+    /// has no such request, so it is ended there. Nothing once it has exited.
+    pub fn terminate(&self) {
+        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(child) = guard.as_mut() else { return };
+        #[cfg(unix)]
+        if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+            // SAFETY: plain kill(2) on our own child, not reaped yet (we hold it).
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = child.kill();
+    }
+
+    /// End the child now (SIGKILL / TerminateProcess). Nothing once it has exited.
+    pub fn kill(&self) {
+        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(child) = guard.as_mut() {
+            let _ = child.kill();
+        }
+    }
+
+    /// Wait up to `wait` for the child to exit; true when it did.
+    pub fn wait_exit(&self, wait: Duration) -> bool {
+        let until = Instant::now() + wait;
+        while !self.has_exited() {
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        true
+    }
+}
+
 /// Spawn `cmd` (stdin closed, stdout discarded, stderr kept), reap it in the
 /// background, and call `on_early_exit` if it exits unsuccessfully within `window`.
-/// Returns the child's pid.
 pub fn spawn_watched(
     cmd: Command,
     window: Duration,
     on_early_exit: impl FnOnce(EarlyExit) + Send + 'static,
-) -> std::io::Result<u32> {
-    spawn(cmd, false, window, on_early_exit).map(|(pid, _, _)| pid)
+) -> std::io::Result<Running> {
+    spawn(cmd, false, window, None, on_early_exit).map(|(running, _)| running)
 }
 
 /// A child started by [`spawn_watched_piped`]: its standard input stays open for
 /// more lines.
 pub struct Piped {
-    pub pid: u32,
+    pub running: Running,
     pub stdin: ChildStdin,
-    /// Set once the child has exited.
-    pub exited: Arc<AtomicBool>,
 }
 
 /// [`spawn_watched`] with the child's standard input kept open (Bunko's window: each
-/// line is a page to show; closing it closes the window).
+/// line is a page to show; closing it closes the window). Each line the child writes
+/// to its standard error goes to the tray's log, as `<log_as> (pid N): <line>` with
+/// its addresses cut to scheme, host and port ([`for_log`]).
 pub fn spawn_watched_piped(
     cmd: Command,
     window: Duration,
+    log_as: &'static str,
     on_early_exit: impl FnOnce(EarlyExit) + Send + 'static,
 ) -> std::io::Result<Piped> {
-    let (pid, stdin, exited) = spawn(cmd, true, window, on_early_exit)?;
+    let (running, stdin) = spawn(cmd, true, window, Some(log_as), on_early_exit)?;
     let stdin = stdin.ok_or_else(|| std::io::Error::other("no standard input"))?;
-    Ok(Piped { pid, stdin, exited })
+    Ok(Piped { running, stdin })
 }
 
 fn spawn(
     mut cmd: Command,
     piped: bool,
     window: Duration,
+    log_as: Option<&'static str>,
     on_early_exit: impl FnOnce(EarlyExit) + Send + 'static,
-) -> std::io::Result<(u32, Option<ChildStdin>, Arc<AtomicBool>)> {
+) -> std::io::Result<(Running, Option<ChildStdin>)> {
     cmd.stdin(if piped { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -115,15 +200,20 @@ fn spawn(
     let stdin = child.stdin.take();
     let exited = Arc::new(AtomicBool::new(false));
     let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+    // Its own thread reads standard error as it comes: the child never waits on a
+    // full pipe, and nothing here waits on the child.
     let reader = child.stderr.take().map(|err| {
         let lines = lines.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(err).lines().map_while(Result::ok) {
-                let line = redact(line.trim());
+                let line = for_log(line.trim());
                 if line.is_empty() {
                     continue;
                 }
-                tracing::debug!("pid {pid}: {line}");
+                match log_as {
+                    Some(name) => tracing::info!("{name} (pid {pid}): {line}"),
+                    None => tracing::debug!("pid {pid}: {line}"),
+                }
                 let mut l = lines.lock().unwrap_or_else(|e| e.into_inner());
                 l.push(line);
                 if l.len() > 20 {
@@ -132,10 +222,32 @@ fn spawn(
             }
         })
     });
-    let flag = exited.clone();
+    let child = Arc::new(Mutex::new(Some(child)));
+    let running = Running {
+        pid,
+        exited: exited.clone(),
+        child: child.clone(),
+    };
     std::thread::spawn(move || {
-        let status = child.wait();
-        flag.store(true, Ordering::SeqCst);
+        // Polled, not waited on: `Running` takes the lock to signal the child, and
+        // the child stays unreaped (its pid its own) until this sees it exit.
+        let status = loop {
+            let polled = {
+                let mut guard = child.lock().unwrap_or_else(|e| e.into_inner());
+                let polled = guard.as_mut().map(Child::try_wait);
+                if matches!(polled, Some(Ok(Some(_)) | Err(_))) {
+                    *guard = None;
+                }
+                polled
+            };
+            match polled {
+                Some(Ok(Some(status))) => break Ok(status),
+                Some(Err(e)) => break Err(e),
+                None => return,
+                Some(Ok(None)) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        };
+        exited.store(true, Ordering::SeqCst);
         if let Some(r) = reader {
             let _ = r.join();
         }
@@ -156,7 +268,7 @@ fn spawn(
             last_line,
         });
     });
-    Ok((pid, stdin, exited))
+    Ok((running, stdin))
 }
 
 /// A desktop notification for a failure the user caused by clicking (macOS only:
@@ -253,5 +365,66 @@ mod tests {
         );
         // Words that merely contain "c=" or short hex stay.
         assert_eq!(redact("abc=1 deadbeef"), "abc=1 deadbeef");
+    }
+
+    /// A line the window writes goes to the tray's log with every address cut to its
+    /// scheme, host and port: never a path, a query or a code.
+    #[test]
+    fn forwarded_lines_show_addresses_as_scheme_host_and_port() {
+        let code = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            for_log(&format!(
+                "the page handed the window over to another listener (http://127.0.0.1:41234/app/login?c={code}&next=/app/library/)"
+            )),
+            "the page handed the window over to another listener (http://127.0.0.1:41234)"
+        );
+        assert_eq!(
+            for_log("refused a page (https://accounts.example.com/o/oauth2/auth?state=xyz#frag)"),
+            "refused a page (https://accounts.example.com)"
+        );
+        assert_eq!(
+            for_log("two: http://[::1]:9/a and 'https://user:pw@example.net/p?q'"),
+            "two: http://[::1]:9 and 'https://example.net'"
+        );
+        assert_eq!(
+            for_log("showing another page of the app (http://127.0.0.1:5)"),
+            "showing another page of the app (http://127.0.0.1:5)"
+        );
+        // Nothing else changes; a bare code is still blanked.
+        assert_eq!(
+            for_log("no web view runtime (3)"),
+            "no web view runtime (3)"
+        );
+        assert_eq!(for_log(&format!("token {code}")), "token …");
+    }
+
+    /// The window's lines are read as they come (it never waits on a full pipe) and
+    /// the last one, cut as [`for_log`] cuts it, explains an early exit.
+    #[test]
+    fn a_piped_childs_lines_are_cut_for_the_log() {
+        let (tx, rx) = mpsc::channel();
+        let p = spawn_watched_piped(
+            sh(
+                "i=0; while [ $i -lt 2000 ]; do echo 'filler line of the window log' >&2; i=$((i+1)); done; echo 'could not show http://127.0.0.1:9/app/login?c=secret' >&2; exit 1",
+            ),
+            EARLY,
+            "window",
+            move |e| tx.send(e).unwrap(),
+        )
+        .unwrap();
+        let e = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(e.reason(), "could not show http://127.0.0.1:9");
+        assert!(p.running.wait_exit(Duration::from_secs(5)));
+    }
+
+    /// A child can be ended while it runs, and not once it has exited.
+    #[test]
+    fn a_running_child_can_be_stopped() {
+        let r = spawn_watched(sh("while :; do sleep 0.1; done"), EARLY, |_| {}).unwrap();
+        assert!(!r.has_exited());
+        r.terminate();
+        assert!(r.wait_exit(Duration::from_secs(5)));
+        r.terminate();
+        r.kill();
     }
 }

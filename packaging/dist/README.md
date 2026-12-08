@@ -33,7 +33,10 @@ The full build has the desktop tray: `./mokuro-bunko tray` puts an icon in the p
 with the status, pause/resume, the dashboard and the settings, and runs the server or
 processor for you. It needs a desktop with a system tray (KDE Plasma, Xfce, LXQt,
 Cinnamon, ...; GNOME with the AppIndicator extension); `install.sh` adds it to the
-applications menu.
+applications menu. With nothing set up yet, the tray opens the setup in Bunko's own
+window (`mokuro-bunko-window`, beside the program; the browser where it cannot open).
+Its simple path adds OCR to your Mokuro Reader library with no account and no network
+port; "Let readers connect" in the admin panel hosts readers later.
 
 ## Install, service, updates
 

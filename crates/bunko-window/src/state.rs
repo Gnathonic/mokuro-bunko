@@ -138,6 +138,36 @@ impl Paths {
     }
 }
 
+/// The web view's data store for `web_data` where the platform names stores by an
+/// identifier, not a folder (macOS 14+: WKWebView ignores a data folder): a UUID
+/// (version 8, RFC 9562) made from the folder's path, so each copy of Bunko (another
+/// data folder, a portable or test copy) has its own cookies and storage, and the same
+/// copy finds its own again at every start. The path is canonical where it exists
+/// (the folder, else its parent), so another spelling of it names the same store.
+pub fn data_store_id(web_data: &Path) -> [u8; 16] {
+    let canonical = std::fs::canonicalize(web_data)
+        .ok()
+        .or_else(|| {
+            let parent = std::fs::canonicalize(web_data.parent()?).ok()?;
+            Some(parent.join(web_data.file_name()?))
+        })
+        .unwrap_or_else(|| web_data.to_path_buf());
+    let bytes = canonical.as_os_str().as_encoded_bytes();
+    // FNV-1a, 64 bits, twice (two offsets): stable across Rust releases, unlike std's
+    // hasher. Not a secret: it only keeps the copies' stores apart.
+    let fnv = |seed: u64| {
+        bytes.iter().fold(seed, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01B3)
+        })
+    };
+    let mut id = [0u8; 16];
+    id[..8].copy_from_slice(&fnv(0xcbf2_9ce4_8422_2325).to_be_bytes());
+    id[8..].copy_from_slice(&fnv(0x6c62_272e_07bb_0142).to_be_bytes());
+    id[6] = (id[6] & 0x0F) | 0x80; // version 8
+    id[8] = (id[8] & 0x3F) | 0x80; // variant RFC 9562
+    id
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,5 +323,24 @@ mod tests {
             assert_eq!(p.state, home.join(".config/mokuro-bunko/window.json"));
             assert_eq!(p.web_data, home.join(".local/share/mokuro-bunko/webview"));
         }
+    }
+
+    /// Each data folder has its own store, the same one at every start, whatever the
+    /// spelling of its path.
+    #[test]
+    fn each_data_folder_has_its_own_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a").join("webview");
+        let b = dir.path().join("b").join("webview");
+        std::fs::create_dir_all(a.parent().unwrap()).unwrap();
+        let id = data_store_id(&a);
+        assert_eq!(id, data_store_id(&a));
+        assert_ne!(id, data_store_id(&b));
+        let other_spelling = dir.path().join("a").join(".").join("webview");
+        assert_eq!(id, data_store_id(&other_spelling));
+        std::fs::create_dir_all(&a).unwrap();
+        assert_eq!(id, data_store_id(&a), "the same once the folder exists");
+        assert_eq!(id[6] >> 4, 8, "UUID version 8");
+        assert_eq!(id[8] >> 6, 0b10, "RFC variant");
     }
 }
