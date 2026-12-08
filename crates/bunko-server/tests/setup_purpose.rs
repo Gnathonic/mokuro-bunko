@@ -4,6 +4,9 @@
 //! it (`/setup/api/options` `purpose`), so the wizard resumes past that question.
 //! "Change what this Bunko is for" forgets it; finishing setup removes it.
 
+// The purpose file is looked at with std::fs on purpose.
+#![allow(clippy::disallowed_methods)]
+
 mod accounts_support;
 
 use accounts_support::*;
