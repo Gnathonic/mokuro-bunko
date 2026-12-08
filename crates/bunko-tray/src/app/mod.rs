@@ -139,6 +139,96 @@ pub struct App {
     follow: Follow,
     /// Bunko's own window, while one is open (`crate::window`).
     window: Arc<crate::window::Window>,
+    /// The setup app started for the window, until it answers ([`SetupStart`]).
+    setup: Arc<Mutex<Option<SetupStart>>>,
+}
+
+/// `mokuro-bunko gui` started without a browser, for Bunko's window: its page opens
+/// once the monitor sees it answer ([`setup_progress`]).
+#[derive(Debug, Clone)]
+struct SetupStart {
+    pid: u32,
+    /// The page to open (`/app/`).
+    next: String,
+    since: Instant,
+}
+
+/// How long the setup app started for the window has to answer before the tray gives
+/// up on it (it answers within a second; the monitor looks every 3 s).
+const SETUP_ANSWER_WAIT: Duration = Duration::from_secs(60);
+
+/// The command line of `mokuro-bunko gui` for `next`: it opens the browser itself,
+/// unless the tray shows its page in Bunko's window (`in_window`: `--no-browser`; the
+/// tray opens the page as soon as the setup app answers).
+fn gui_args(next: &str, in_window: bool) -> Vec<String> {
+    let mut args = vec!["gui".to_string()];
+    if in_window {
+        args.push("--no-browser".into());
+    }
+    args.extend(["--open".to_string(), next.to_string()]);
+    args
+}
+
+/// Where a setup app started for the window is.
+#[derive(Debug, PartialEq)]
+enum SetupProgress {
+    /// It answers: open the page on its control listener.
+    Answers(crate::status::ControlFile),
+    /// Not yet.
+    Wait,
+    /// It did not answer in [`SETUP_ANSWER_WAIT`].
+    GaveUp,
+}
+
+/// Whether the setup app `start` answers among `lives` (the monitor's instances).
+fn setup_progress(start: &SetupStart, lives: &[Live], now: Instant) -> SetupProgress {
+    let answers = lives.iter().find(|l| {
+        l.control.pid == start.pid
+            && l.control.role == "gui"
+            && l.status.is_some()
+            && l.error.is_none()
+    });
+    match answers {
+        Some(l) => SetupProgress::Answers(l.control.clone()),
+        None if now.duration_since(start.since) > SETUP_ANSWER_WAIT => SetupProgress::GaveUp,
+        None => SetupProgress::Wait,
+    }
+}
+
+/// Whether Bunko's window can show pages: its helper is beside `exe` and of this
+/// release (the test [`open_signed_in`] makes before it starts one; asks the helper
+/// `--version` the first time, so not on the UI thread).
+fn window_usable(exe: &Path, window: &crate::window::Window) -> bool {
+    let Some(helper) = crate::window::helper_beside(exe) else {
+        return false;
+    };
+    match window.helper_is_ours(&helper, env!("CARGO_PKG_VERSION")) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("Bunko's window cannot be used ({e}): the setup app opens the browser");
+            false
+        }
+    }
+}
+
+/// Start `cli gui ...` ([`gui_args`]), watched: a failure soon after the start is
+/// reported as "Couldn't open the setup app". Returns its pid.
+fn spawn_setup_app(
+    cli: &Path,
+    env: &[(String, OsString)],
+    next: &str,
+    in_window: bool,
+    on_early_exit: impl FnOnce(launch::EarlyExit) + Send + 'static,
+) -> std::io::Result<u32> {
+    let mut cmd = std::process::Command::new(cli);
+    cmd.args(gui_args(next, in_window))
+        .envs(env.iter().map(|(k, v)| (k, v)));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    launch::spawn_watched(cmd, launch::EARLY, on_early_exit)
 }
 
 /// A `--version` answer: the replaced file that was asked, and the version it told.
@@ -294,6 +384,7 @@ impl App {
             storage_notices: crate::model::StorageNotices::default(),
             follow,
             window: Arc::default(),
+            setup: Arc::default(),
         };
         (app, lock)
     }
@@ -737,6 +828,7 @@ impl App {
     fn refresh(&mut self, ui: &mut dyn Ui) {
         self.reload_tray_config();
         self.lift_restart_pauses();
+        self.open_setup_when_it_answers();
         if let Err(e) = self.refresh_or_fail(ui) {
             tracing::error!("tray: {e:#}");
         }
@@ -767,31 +859,108 @@ impl App {
         }
     }
 
-    /// `mokuro-bunko gui --open <next>`: the app pages with nothing running; it opens
-    /// the browser itself.
+    /// `mokuro-bunko gui`: the app pages with nothing running. Where Bunko's window can
+    /// show them, it starts with `--no-browser` and the tray opens `next` on it in the
+    /// window once it answers ([`App::open_setup_when_it_answers`]), as every other
+    /// page; else `gui --open <next>`, which opens the browser itself.
     fn spawn_gui(&self, next: &str) {
-        let Some(cli) = &self.cli else {
+        let Some(cli) = self.cli.clone() else {
             self.monitor
                 .set_notice("the mokuro-bunko command line was not found".into());
             return;
         };
-        let mut cmd = std::process::Command::new(cli);
-        cmd.args(["gui", "--open", next])
-            .envs(self.child_env.iter().map(|(k, v)| (k, v)));
-        #[cfg(windows)]
+        if let Some(s) = self
+            .setup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            && s.since.elapsed() <= SETUP_ANSWER_WAIT
         {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            tracing::info!(
+                "the setup app (pid {}) is starting already: its page opens once it answers",
+                s.pid
+            );
+            return;
         }
-        let monitor = self.monitor.clone();
-        let watched = launch::spawn_watched(cmd, launch::EARLY, move |e| {
-            report_failure(&monitor, "Couldn't open the setup app", &e);
-        });
-        match watched {
-            Ok(pid) => tracing::info!("started `mokuro-bunko gui` (pid {pid})"),
-            Err(e) => self
-                .monitor
-                .set_notice(format!("could not start mokuro-bunko gui: {e}")),
+        let start = {
+            let (env, monitor, window, setup, send) = (
+                self.child_env.clone(),
+                self.monitor.clone(),
+                self.window.clone(),
+                self.setup.clone(),
+                self.send.clone(),
+            );
+            let (exe, next) = (self.exe.clone(), next.to_string());
+            move || {
+                let in_window = window_usable(&exe, &window);
+                let failed = {
+                    let (monitor, setup) = (monitor.clone(), setup.clone());
+                    move |e: launch::EarlyExit| {
+                        setup.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        report_failure(&monitor, "Couldn't open the setup app", &e);
+                    }
+                };
+                match spawn_setup_app(&cli, &env, &next, in_window, failed) {
+                    Ok(pid) if in_window => {
+                        tracing::info!(
+                            "started `mokuro-bunko gui --no-browser` (pid {pid}): {next} opens in Bunko's window once it answers"
+                        );
+                        *setup.lock().unwrap_or_else(|e| e.into_inner()) = Some(SetupStart {
+                            pid,
+                            next,
+                            since: Instant::now(),
+                        });
+                        send(UserEvent::Changed);
+                    }
+                    Ok(pid) => tracing::info!("started `mokuro-bunko gui` (pid {pid})"),
+                    Err(e) => monitor.set_notice(format!("could not start mokuro-bunko gui: {e}")),
+                }
+            }
+        };
+        if crate::window::helper_beside(&self.exe).is_some() {
+            // Asking the helper its version can take a moment: not on the UI thread.
+            std::thread::spawn(start);
+        } else {
+            start();
+        }
+    }
+
+    /// The setup app started for the window answers: open its page there, signed in,
+    /// as every other page (the browser with a fresh code where the window cannot).
+    fn open_setup_when_it_answers(&self) {
+        let mut slot = self.setup.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(start) = slot.as_ref() else { return };
+        if crate::discover::pid_alive(start.pid) == Some(false) {
+            // Gone before it answered: an error exit is reported by its watcher.
+            tracing::warn!(
+                "the setup app (pid {}) exited before it answered",
+                start.pid
+            );
+            *slot = None;
+            return;
+        }
+        match setup_progress(start, &self.monitor.instances(), Instant::now()) {
+            SetupProgress::Wait => {}
+            SetupProgress::Answers(control) => {
+                let next = start.next.clone();
+                *slot = None;
+                drop(slot);
+                tracing::info!(
+                    "the setup app (pid {}) answers: opening {next}",
+                    control.pid
+                );
+                self.open_signed_in(control, next);
+            }
+            SetupProgress::GaveUp => {
+                tracing::error!(
+                    "the setup app (pid {}) did not answer within {} s",
+                    start.pid,
+                    SETUP_ANSWER_WAIT.as_secs()
+                );
+                *slot = None;
+                self.monitor
+                    .set_notice("Couldn't open the setup app: it did not answer (see logs)".into());
+            }
         }
     }
 
@@ -1095,5 +1264,126 @@ fn open_url(url: &str, monitor: &Arc<Monitor>) {
     if let Err(e) = open::that_detached(url) {
         tracing::error!("could not open the browser: {e}");
         monitor.set_notice(format!("Couldn't open the browser: {e}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::status::ControlFile;
+
+    #[test]
+    fn the_setup_app_opens_no_browser_when_the_window_shows_its_page() {
+        assert_eq!(gui_args("/app/", false), ["gui", "--open", "/app/"]);
+        assert_eq!(
+            gui_args("/app/", true),
+            ["gui", "--no-browser", "--open", "/app/"]
+        );
+    }
+
+    fn live(role: &str, pid: u32, answers: bool) -> Live {
+        Live {
+            storage: PathBuf::from("/nonexistent"),
+            control: ControlFile {
+                role: role.into(),
+                pid,
+                port: 4000,
+                token: "t".into(),
+                version: String::new(),
+                started_at: String::new(),
+            },
+            status: answers.then(Status::default),
+            error: None,
+        }
+    }
+
+    /// The page opens on the setup app the tray started, once it answers; never on
+    /// another instance; and the tray gives up after [`SETUP_ANSWER_WAIT`].
+    #[test]
+    fn the_page_opens_once_the_setup_app_answers() {
+        let t0 = Instant::now();
+        let start = SetupStart {
+            pid: 42,
+            next: "/app/".into(),
+            since: t0,
+        };
+        assert_eq!(setup_progress(&start, &[], t0), SetupProgress::Wait);
+        let not_yet = [
+            live("gui", 42, false),
+            live("gui", 7, true),
+            live("server", 42, true),
+        ];
+        assert_eq!(setup_progress(&start, &not_yet, t0), SetupProgress::Wait);
+        let mut failing = live("gui", 42, true);
+        failing.error = Some("connection refused".into());
+        assert_eq!(setup_progress(&start, &[failing], t0), SetupProgress::Wait);
+        let answers = live("gui", 42, true);
+        assert_eq!(
+            setup_progress(&start, &[live("gui", 7, true), answers.clone()], t0),
+            SetupProgress::Answers(answers.control)
+        );
+        let late = t0 + SETUP_ANSWER_WAIT + Duration::from_secs(1);
+        assert_eq!(setup_progress(&start, &[], late), SetupProgress::GaveUp);
+    }
+
+    /// A stand-in program at `path`: answers `--version` with `version` and otherwise
+    /// writes its arguments to `<dir>/args`.
+    #[cfg(unix)]
+    fn stand_in(path: &Path, version: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let args = path.with_file_name("args");
+        let script = format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo '{version}'; exit 0; }}\necho \"$@\" > '{}.tmp' && mv '{0}.tmp' '{0}'\n",
+            args.display()
+        );
+        std::fs::write(path, script).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn args_written(dir: &Path) -> String {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(s) = std::fs::read_to_string(dir.join("args")) {
+                return s.trim().to_string();
+            }
+            assert!(Instant::now() < until, "the stand-in did not run");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The first-run decision: with Bunko's window beside the program (of this
+    /// release), the setup app starts without a browser and the tray opens its page
+    /// (`open_signed_in`, the window first); with none, or one of another release, the
+    /// command line is today's, and the setup app opens the browser itself.
+    #[cfg(unix)]
+    #[test]
+    fn the_setup_app_starts_for_the_window_only_when_it_can_show_the_page() {
+        let mine = format!("mokuro-bunko-window {}", env!("CARGO_PKG_VERSION"));
+        for (helper, want_window) in [
+            (None, false),
+            (Some(mine.as_str()), true),
+            (Some("mokuro-bunko-window 0.0.1"), false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = dir.path().join("mokuro-bunko");
+            stand_in(&exe, "mokuro-bunko 0");
+            if let Some(v) = helper {
+                stand_in(&dir.path().join(crate::window::HELPER), v);
+            }
+            let window = crate::window::Window::new();
+            let in_window = window_usable(&exe, &window);
+            assert_eq!(in_window, want_window, "helper {helper:?}");
+            spawn_setup_app(&exe, &[], "/app/", in_window, |e| {
+                panic!("the stand-in failed: {e:?}")
+            })
+            .unwrap();
+            let want = if want_window {
+                "gui --no-browser --open /app/"
+            } else {
+                "gui --open /app/"
+            };
+            assert_eq!(args_written(dir.path()), want, "helper {helper:?}");
+        }
     }
 }
