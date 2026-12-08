@@ -19,6 +19,9 @@
     'use strict';
     const $ = (id) => document.getElementById(id);
     let options = { ocr: null, pinned: {}, library: null, local: false };
+    // A browser on this computer, as the folder and sign-in routes judge it (an older
+    // server sends only `local`).
+    const thisComputer = () => (typeof options.this_computer === 'boolean' ? options.this_computer : !!options.local);
     let storage = null; // /setup/api/storage
     let where = 'local';
     let purpose = 'host'; // 'simple', 'host' or 'processor'
@@ -178,9 +181,9 @@
         }
         // Browse… lists this computer's folders: only for a browser on this computer,
         // which needs no word on Docker or on which computer the path is on.
-        $('folder-browse').hidden = !options.local || !!pinnedPath;
-        $('folder-hint-here').hidden = !options.local || !!pinnedPath;
-        $('folder-hint-server').hidden = !!options.local || !!pinnedPath;
+        $('folder-browse').hidden = !thisComputer() || !!pinnedPath;
+        $('folder-hint-here').hidden = !thisComputer() || !!pinnedPath;
+        $('folder-hint-server').hidden = thisComputer() || !!pinnedPath;
         if (!storage) {
             // This server cannot change where its library lives (an older one).
             document.querySelectorAll('input[name="where"]').forEach((r) => { r.disabled = r.value !== 'local'; });
@@ -310,7 +313,7 @@
         $('connect-lede').textContent = where === 'folder'
             ? 'The folder Mokuro Reader\'s Local Folder uses. Bunko reads and writes it in place.'
             : OAUTH.includes(where)
-            ? (options.local
+            ? (thisComputer()
                 ? 'One sign-in: the ' + (where === 'gdrive' ? 'Google' : 'Microsoft') + ' page opens in a new tab.'
                 : where === 'onedrive'
                     ? 'One sign-in: open the Microsoft page on any device, then paste here the address it ends on.'
@@ -338,7 +341,7 @@
         }
         // A code instead: where the browser flow is the default (this computer), and
         // for OneDrive's work or school accounts (personal ones cannot use a code).
-        $('connect-code-link').hidden = !(OAUTH.includes(where) && (options.local || where === 'onedrive'));
+        $('connect-code-link').hidden = !(OAUTH.includes(where) && (thisComputer() || where === 'onedrive'));
         $('connect-code-link').textContent = where === 'onedrive'
             ? 'Use a sign-in code instead (work or school accounts)'
             : 'Use a code instead';
@@ -394,7 +397,7 @@
         closeSignInTab();
         // The loopback sign-in's tab, opened while this click still counts (pop-up
         // blockers); it gets the sign-in page once the server says which flow runs.
-        if (OAUTH.includes(where) && options.local && flow !== 'device' && flow !== 'paste') {
+        if (OAUTH.includes(where) && thisComputer() && flow !== 'device' && flow !== 'paste') {
             signInTab = window.open('', '_blank');
         }
         $('connect-btn').disabled = true;
@@ -1018,7 +1021,9 @@
             let signedIn = token;
             if (data.restarting) {
                 $('done-text').textContent = 'Opening the library: the server restarts…';
-                await waitFor('api/health', 60);
+                // The desktop app's pages have no `api/health`: their own status answers.
+                const inApp = !!document.querySelector('meta[name="mokuro-in-app"]');
+                await waitFor(inApp ? 'setup/api/status' : 'api/health', 60);
             }
             if (passwordless) signedIn = await signInHere(data.admin || username);
             followFirstSync(signedIn);

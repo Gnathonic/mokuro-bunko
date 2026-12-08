@@ -695,6 +695,10 @@ async fn options(State(d): State<AccountsDeps>, client: Client, parts: Parts) ->
             "ocr": ocr,
             // Certificate files can be named from this machine only.
             "local": is_local(&client),
+            // A browser on this computer (`local`, naming this machine, unproxied, no
+            // other origin): what Browse…, the folder's wording and a sign-in that
+            // comes back to this machine go by, as the folder and sign-in routes do.
+            "this_computer": super::local::browser_on_this_machine(&client, &parts.headers),
             // The server listens on this computer only: with no readers, the admin
             // password is optional.
             "local_only": super::local::local_only(&d.core),

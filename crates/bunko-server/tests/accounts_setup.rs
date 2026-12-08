@@ -320,6 +320,38 @@ async fn the_code_opens_setup_whatever_host_the_request_names() {
     assert_eq!(r.status, 201, "{}", r.text());
 }
 
+/// `this_computer` in the options: a loopback request naming this machine is a browser
+/// on this computer; one naming another host (a mapped name, a proxy on this machine)
+/// is not, though its connection is local (`local`). The wizard's Browse…, its folder
+/// wording and its sign-in flow go by `this_computer`, as the routes behind them do.
+#[tokio::test]
+async fn the_options_say_whether_the_browser_is_on_this_computer() {
+    let env = Env::new();
+    let code = env.deps.setup.issue_code();
+    let r = env
+        .send(empty(
+            from_peer("GET", "/setup/api/options", "127.0.0.1").header("host", "localhost:18100"),
+        ))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(
+        (r.json()["local"].clone(), r.json()["this_computer"].clone()),
+        (json!(true), json!(true))
+    );
+    let r = env
+        .send(empty(
+            from_peer("GET", "/setup/api/options", "127.0.0.1")
+                .header("host", "nas.example.net:18100")
+                .header("x-setup-code", code.as_str()),
+        ))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(
+        (r.json()["local"].clone(), r.json()["this_computer"].clone()),
+        (json!(true), json!(false))
+    );
+}
+
 /// The admin without a password is for a request naming this machine: one naming
 /// another host (with the code) must give a password.
 #[tokio::test]
