@@ -1099,6 +1099,12 @@
   time after a restart, even when another Bunko had taken the library over
   meanwhile; and on MEGA, a replace a crash had interrupted removed the old file
   while another Bunko held the library. Both now wait until this Bunko holds it.
+- **On MEGA, the file a replace leaves behind is always removed.** A replace on MEGA
+  writes the new file first and removes the old one after. When the provider failed
+  for a moment at that last step (a dropped connection, a rate limit), the old file
+  stayed beside the new one for good; and a stop at the wrong moment could forget the
+  step altogether. The removal is now tried again until it goes through, and is not
+  forgotten while it is still owed.
 - **A disconnected cloud library's folder is removed even when the first try fails.**
   The start after a Disconnect removes the store's folder; when something in it could
   not be removed (a file still open), the mark that asks for the removal could already
