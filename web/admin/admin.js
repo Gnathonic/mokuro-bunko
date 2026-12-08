@@ -138,6 +138,14 @@ function applyPanelMode() {
     document.getElementById('ocr-env-field').hidden = !hosting;
     document.getElementById('status-users-card').hidden = !hosting;
     document.getElementById('processors-add').hidden = hosting;
+    // Without readers, what is rarely needed folds away (closed when the mode is
+    // entered; storage.js opens a Library card that needs attention). With
+    // readers every fold is open and its summary hidden: the page is as it was.
+    document.querySelectorAll('details.own-fold').forEach((d) => {
+        if (hosting) d.open = true;
+        else if (d.dataset.foldMode !== 'own') d.open = false;
+        d.dataset.foldMode = hosting ? 'hosting' : 'own';
+    });
     if (hosting && !hostingDataLoaded) {
         hostingDataLoaded = true;
         loadUsers();
@@ -871,7 +879,19 @@ function processorCannotStart(rows) {
 // Pages a minute, as the Processors card shows them.
 function processorPpm(value) {
     if (typeof value !== 'number' || !isFinite(value) || value <= 0) return '—';
-    return value >= 10 ? String(Math.round(value)) : value.toFixed(1).replace(/\.0$/, '');
+    return rateNumberText(value);
+}
+
+// A rate's number, as bunko_core::presets::number_text writes it: whole from 10
+// up, one decimal from 1 up, two significant digits below, so a slow rate never
+// reads as 0 ("1.5", "0.4", "0.042"). Every rate on this page is pages a minute.
+function rateNumberText(value) {
+    if (typeof value !== 'number' || !isFinite(value) || value <= 0) return '0';
+    let text;
+    if (value >= 10) text = String(Math.round(value));
+    else if (value >= 1) text = (Math.round(value * 10) / 10).toFixed(1);
+    else text = value.toFixed(Math.max(1, 1 - Math.floor(Math.log10(value))));
+    return text.indexOf('.') >= 0 ? text.replace(/0+$/, '').replace(/\.$/, '') : text;
 }
 
 // "just now", "12 min ago", "2 h ago", "6 d ago": short enough for a table
@@ -1347,7 +1367,9 @@ function initGenerations() {
     // reader's hands.
     list.addEventListener('toggle', onGenToggle, true);
     document.addEventListener('visibilitychange', onBenchVisibility);
-    document.getElementById('gen-add-btn').addEventListener('click', addGeneration);
+    // The Add button offers ready recipes (presets.js) as well as an empty row.
+    document.getElementById('gen-add-btn').addEventListener('click', () =>
+        (typeof genAddMenuToggle === 'function' ? genAddMenuToggle() : addGeneration()));
     // Failed volumes: drop their failure records so they are tried again now (a volume
     // with no decodable page or a damaged archive otherwise waits for a new archive or
     // release).
@@ -1461,6 +1483,7 @@ function adoptGenerations(data) {
         }
     });
     genRows = (data.generations || []).map((g) => genRowFromServer(g, open, machines));
+    if (typeof presetsAdopt === 'function') presetsAdopt(data);
     // A name that already equals what engine+detector would derive keeps
     // following them; anything else is the user's and is left alone.
     genRows.forEach((row) => { row.nameEdited = row.name !== genDefaultName(row); });
@@ -1808,8 +1831,8 @@ function genResolutionText(row, machine) {
         const picked = trials.filter((t) => t.precision === entry.precision);
         const others = trials.filter((t) => t.precision !== entry.precision)
             .sort((a, b) => b.pages_per_second - a.pages_per_second);
-        const rates = picked.concat(others).map((t) => String(Number(t.pages_per_second.toFixed(2))));
-        return entry.precision + ' (benchmark: ' + rates.join(' vs ') + ' p/s)';
+        const rates = picked.concat(others).map((t) => rateNumberText(t.pages_per_second * 60));
+        return entry.precision + ' (benchmark: ' + rates.join(' vs ') + ' pages/min)';
     }
     return 'runs ' + entry.precision + ' here';
 }
@@ -1908,6 +1931,7 @@ function renderGenerations(focus) {
     }
 
     list.innerHTML = genRows.map(genRowHtml).join('');
+    if (typeof presetsRenderStatus === 'function') presetsRenderStatus();
     empty.hidden = genRows.length > 0;
     empty.textContent = 'No generations yet. Add one — until you do, no volume is read.';
 
@@ -1976,6 +2000,7 @@ function genRowHtml(row, index) {
         genMachineRowHtml(row, index) +
         genNameRowHtml(row, index, shown) +
         genHistoryHtml(row, index) +
+        (typeof presetsRowRateHtml === 'function' ? presetsRowRateHtml(row) : '') +
         genBenchHtml(row, index) +
         genTuningHtml(row, index) +
         '</li>'
@@ -2487,7 +2512,7 @@ function genLocalNoteHtml(row) {
         bits.push('Not configured by hand: this server benchmarks it before it runs it.');
     }
     const pps = row.localBench && row.localBench.pages_per_second;
-    if (typeof pps === 'number') bits.push('Benchmark: ' + pps.toFixed(1) + ' pages a second.');
+    if (typeof pps === 'number' && pps > 0) bits.push('Benchmark: ' + benchRatePerMinute(pps) + '.');
     bits.push('Set any value to configure it yourself.');
     return '<p class="pools__machine-note pools__machine-note--local">' +
         escapeHtml(bits.join(' ')) + '</p>';
@@ -2510,8 +2535,7 @@ function genMachineNoteHtml(row, name) {
     }
     if (runs && runs.volumes) {
         bits.push(genCount(runs.volumes, 'volume') + ' read there, ' +
-            (typeof runs.pages_per_second === 'number' ? runs.pages_per_second.toFixed(1) : '?') +
-            ' pages a second on average.');
+            (benchRatePerMinute(runs.pages_per_second) || '? pages/min') + ' on average.');
     }
     return '<p class="pools__machine-note">' + escapeHtml(bits.join(' ')) + '</p>';
 }
@@ -2958,13 +2982,18 @@ function onGenClick(event) {
     }
 }
 
-function addGeneration() {
+// `template` ({engine, detector}, from the Add menu's recipes) fills the new row;
+// without one it is today's empty row.
+function addGeneration(template) {
     // A new row defaults to an engine of the ENGINES environment: a composed
     // one, whose detector is a choice. The mokuro engines live in their own
     // environment and find their own text, so they are a deliberate pick.
-    const engine = genCatalog.engines.find((e) => !e.monolithic && !e.own_environment)
+    const wanted = template && template.engine ? genEngine(template.engine) : null;
+    const engine = wanted || genCatalog.engines.find((e) => !e.monolithic && !e.own_environment)
         || genCatalog.engines[0];
-    const detector = genOwnsDetection(engine) ? null : (genCatalog.detectors[0] || null);
+    const pick = template && template.detector
+        ? genCatalog.detectors.find((d) => d.id === template.detector) : null;
+    const detector = genOwnsDetection(engine) ? null : (pick || genCatalog.detectors[0] || null);
     const row = {
         id: null,
         key: 'g' + (++genSeq),
@@ -3667,6 +3696,8 @@ function onGenToggle(event) {
 // the list: that would take the caret out of whatever field is being typed
 // in, and re-run the derived-name machinery for no reason.
 function benchRefreshAll() {
+    // The preset picker's layer list shows the same benchmarks.
+    if (typeof presetsRenderStatus === 'function') presetsRenderStatus();
     const list = document.getElementById('gen-list');
     if (!list) return;
     // Cancel is the one thing in here worth keeping hold of, and a poll every
@@ -3812,25 +3843,16 @@ function benchOutcomeLine(live, where) {
 // place ADDENDUM 6 defines: 0 = running, 1 = next, 2 = the one after, ...
 function benchProgressHtml(live, index) {
     const progress = live.progress || null;
-    let head;
     // The worker's own benchmark of a machine it has not measured yet: said,
     // so a Cancel here is a decision and not an accident.
     const auto = live.autobench
         ? 'Automatic benchmark on ' + genMachineLabel(benchMeasuredOn(live)) + ' — '
         : '';
-    if (live.state === 'queued') {
-        head = 'Queued — ' + benchOrdinal(live.position || 1) + ' in line';
-    } else if (live.waiting_for_queue) {
-        head = 'Pausing the OCR queue…';
-    } else if (progress && typeof progress.trial === 'number') {
-        head = 'Trial ' + progress.trial + ' of ' + (progress.max_trials || '?') +
-            ' — ' + benchWidths(progress.stage_workers);
-    } else {
-        head = 'Running…';
-    }
-    head = auto + head;
+    const where = benchPhase(live);
+    const head = auto + where.head;
 
     const parts = [];
+    if (where.time) parts.push(where.time);
     if (progress && typeof progress.pages === 'number' && progress.pages > 0) {
         parts.push(benchThousands(progress.pages_done || 0) + ' of ' + benchThousands(progress.pages) + ' pages'
             // A trial runs the sample again until the window is long enough
@@ -3838,8 +3860,8 @@ function benchProgressHtml(live, index) {
             + (typeof progress.pass_index === 'number' && progress.pass_index > 1
                 ? ', pass ' + progress.pass_index : ''));
     }
-    const rate = benchRatePerSecond(progress && progress.pages_per_second);
-    if (rate) parts.push(rate);
+    const rate = (progress && progress.rate_text) || benchRatePerMinute(progress && progress.pages_per_second);
+    if (rate) parts.push(rate + ' so far');
     const windowSoFar = progress && typeof progress.window_seconds === 'number'
         ? benchDuration(progress.window_seconds) : null;
     if (windowSoFar) parts.push(windowSoFar + ' window');
@@ -3860,8 +3882,53 @@ function benchProgressHtml(live, index) {
             : '<div class="bench-run__track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + pct + '">' +
               '<span class="bench-run__fill" style="width:' + pct + '%"></span></div>') +
         (parts.length ? '<p class="bench-run__nums">' + escapeHtml(parts.join(' · ')) + '</p>' : '') +
+        (where.note ? '<p class="bench-run__phase">' + escapeHtml(where.note) + '</p>' : '') +
         '</div>'
     );
+}
+
+// Where a running benchmark is, in plain words, and how long it has been there
+// (`phase`, `phase_seconds`, `quiet_seconds` from the server): a slow one -- a
+// model download, a card's first run choosing its kernels, a page a minute on
+// an old CPU -- must never look hung. {head, time, note}.
+function benchPhase(live) {
+    const progress = live.progress || null;
+    const clock = (s) => benchDuration(typeof s === 'number' ? s : 0) || '0 s';
+    const phase = live.phase || (live.state === 'queued' ? 'queued' : (progress ? 'measuring' : 'loading'));
+    if (live.state === 'queued' || phase === 'queued') {
+        return {
+            head: 'Queued — ' + benchOrdinal(live.position || 1) + ' in line',
+            time: 'waiting ' + clock(live.phase_seconds),
+            note: live.waiting_for_machine ? 'It waits for its machine to come back.'
+                : 'It starts when the benchmarks ahead of it on this machine finish.',
+        };
+    }
+    if (live.waiting_for_queue) return { head: 'Pausing the OCR queue…', time: clock(live.phase_seconds), note: '' };
+    if (phase === 'sampling') {
+        return { head: 'Picking sample pages from your library…', time: clock(live.phase_seconds) + ' so far', note: '' };
+    }
+    if (phase === 'loading') {
+        return {
+            head: 'Getting the model ready…',
+            time: clock(live.phase_seconds) + ' so far',
+            note: 'The machine downloads the model if it does not have it yet, loads it and reads a few warm-up ' +
+                'pages. The first run on a graphics card can take several minutes while it picks its kernels, ' +
+                'and on an old CPU a single page can take a minute or more.',
+        };
+    }
+    const trial = progress && typeof progress.trial === 'number' && progress.trial > 0
+        ? 'Trial ' + progress.trial + ' of ' + (progress.max_trials || '?')
+        : 'Measuring';
+    const widths = progress && progress.stage_workers && Object.keys(progress.stage_workers).length
+        ? ' — ' + benchWidths(progress.stage_workers) : '';
+    const quiet = typeof live.quiet_seconds === 'number' && live.quiet_seconds >= 20
+        ? ' · last progress ' + clock(live.quiet_seconds) + ' ago' : '';
+    const pagesDone = progress && typeof progress.pages_done === 'number' ? progress.pages_done : 0;
+    return {
+        head: trial + widths,
+        time: 'measuring for ' + clock(live.phase_seconds) + quiet,
+        note: pagesDone ? '' : 'Reading the first pages of this trial; on a slow machine a page can take a minute or more.',
+    };
 }
 
 // The All view's run: one line saying how many machines are being
@@ -3891,12 +3958,8 @@ function benchProgressAllHtml(row, index) {
 function benchShortState(live) {
     if (live.state === 'done') return 'done';
     if (live.state === 'queued') return 'queued, ' + benchOrdinal(live.position || 1) + ' in line';
-    if (live.waiting_for_queue) return 'pausing its OCR queue';
-    const progress = live.progress || null;
-    if (progress && typeof progress.trial === 'number') {
-        return 'trial ' + progress.trial + ' of ' + (progress.max_trials || '?');
-    }
-    return 'running';
+    const where = benchPhase(live);
+    return where.head.replace(/…$/, '').toLowerCase() + ' (' + where.time + ')';
 }
 
 function benchHeadlineRate(result) {
@@ -3920,9 +3983,9 @@ function benchResultHtml(row, index) {
     const tuned = result.tunable !== false && benchHasPools(best) &&
         typeof best.speedup === 'number' && best.speedup > 1.005;
 
-    const perPage = benchSecondsPerPage(result);
+    const perDay = benchVolumesPerDay(rate);
     const sub = [];
-    if (perPage) sub.push(perPage);
+    if (perDay) sub.push(perDay);
     sub.push(tuned ? 'with the tuned settings below' : 'as measured');
     const busy = benchBusyText(best);
     if (busy) sub.push(busy);
@@ -4239,7 +4302,7 @@ function benchTrialsHtml(result, trials, row) {
     const key = benchKeyFor(row);
     const open = genTrialsOpen[key];
     const rows = trials.map((trial) => {
-        const rate = benchRatePerSecond(trial.pages_per_second) || '—';
+        const rate = benchRatePerMinute(trial.pages_per_second) || '—';
         const verdict = trial.verdict || (trial.bottleneck ? trial.bottleneck + ' was busiest' : 'no stage singled out');
         const short = benchShortWindow(trial);
         // A step is only ever "reverted" on its own merits; one the window
@@ -4417,29 +4480,23 @@ function benchThousands(n) {
     return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 }
 
-// Pages a minute is the unit a library is planned in; pages a second is the
-// unit a trial is compared in. Both, in their own place.
+// Every rate is pages a minute, slow or fast, so they read at a glance; a trial's
+// too (its rate was measured in pages a second).
 function benchRatePerMinute(pagesPerSecond) {
     if (typeof pagesPerSecond !== 'number' || !isFinite(pagesPerSecond) || pagesPerSecond <= 0) return null;
-    const perMinute = pagesPerSecond * 60;
-    const shown = perMinute >= 10 ? Math.round(perMinute) : Math.round(perMinute * 10) / 10;
-    return shown + ' pages/min';
+    return rateNumberText(pagesPerSecond * 60) + ' pages/min';
 }
 
-function benchRatePerSecond(pagesPerSecond) {
+// "about 11 volumes a day" (200-page volumes, around the clock), as the server's
+// `layer_rates` say it.
+function benchVolumesPerDay(pagesPerSecond) {
     if (typeof pagesPerSecond !== 'number' || !isFinite(pagesPerSecond) || pagesPerSecond <= 0) return null;
-    return (Math.round(pagesPerSecond * 100) / 100).toFixed(2) + ' pages/s';
-}
-
-function benchSecondsPerPage(result) {
-    const best = result.best || {};
-    let spp = typeof best.seconds_per_page === 'number' ? best.seconds_per_page : null;
-    if (spp === null && typeof best.pages_per_second === 'number' && best.pages_per_second > 0) {
-        spp = 1 / best.pages_per_second;
+    const perDay = pagesPerSecond * 86400 / BENCH_VOLUME_PAGES;
+    if (perDay >= 1) {
+        const n = rateNumberText(perDay);
+        return 'about ' + n + (n === '1' ? ' volume' : ' volumes') + ' a day';
     }
-    if (spp === null || !isFinite(spp) || spp <= 0) return null;
-    if (spp < 10) return (Math.round(spp * 100) / 100).toFixed(2) + ' s per page';
-    return benchDuration(spp) + ' per page';
+    return 'about one volume every ' + Math.max(2, Math.round(1 / perDay)) + ' days';
 }
 
 function benchSpeedup(x) {

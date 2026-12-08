@@ -138,6 +138,10 @@ async function loadStorage() {
     const ob = st.outbox;
     stEl('storage-outbox').hidden = !ob;
     if (ob) {
+        // Folded away without readers, unless something in it needs attention:
+        // a conflict, or an upload held or failed.
+        stFoldAttention('storage-outbox-fold', 'so-badge',
+            (st.conflicts || []).length > 0 || (ob.held || 0) > 0 || (ob.failed || 0) > 0);
         stText('so-owed', ob.owed + (ob.uploading ? ' (' + ob.uploading + ' uploading now)' : ''));
         stText('so-oldest', ob.oldest ? ob.oldest.path + ' (' + ob.oldest.state.toLowerCase() + ', ' + ob.oldest.attempts + ' tries)' : '');
         stText('so-error', ob.last_error);
@@ -194,6 +198,8 @@ async function loadStorage() {
     const lease = st.lease;
     stEl('storage-lease').hidden = !lease;
     if (lease) {
+        stFoldAttention('storage-lease-fold', 'sl-badge',
+            ['standby', 'lost', 'heartbeat-failed'].includes(lease.state) || !!lease.can_take_over);
         stText('sl-state', {
             'not-started': 'Starts after the first sync',
             claiming: lease.detail ? lease.detail + ' (uploads wait until then)' : 'Claiming: uploads wait until no other Bunko answers (the first claim takes a few minutes)',
@@ -210,6 +216,17 @@ async function loadStorage() {
         stEl('sl-takeover').hidden = !lease.can_take_over;
     }
     renderStorageConnect(st.connect || {}, st);
+}
+
+// A folded card that needs attention shows a badge on its title and opens once,
+// when the need appears (closing it again is the reader's choice).
+function stFoldAttention(foldId, badgeId, needs) {
+    const fold = stEl(foldId);
+    const badge = stEl(badgeId);
+    if (!fold || !badge) return;
+    badge.hidden = !needs;
+    if (needs && fold.dataset.attention !== '1') fold.open = true;
+    fold.dataset.attention = needs ? '1' : '';
 }
 
 async function loadStorageUsers(selected) {
