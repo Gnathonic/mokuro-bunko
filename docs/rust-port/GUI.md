@@ -632,9 +632,14 @@ and exits 3); `--features webview` makes the real one (`xtask dist --window`).
   No devtools in release builds (`wry`'s `devtools` feature is off; debug builds have
   the inspector). The pages offer no downloads; a download is cancelled, one from
   another site goes to the browser.
-- The web view's data (cookies of the control channel, local storage) is kept in
-  `<data>/mokuro-bunko/webview` (the portable zip: `data\webview`); on Windows that is
-  WebView2's user data folder, never beside the program.
+- The web view's data (cookies of the control channel, local storage) is this copy's
+  own. Windows and Linux keep it in `<data>/mokuro-bunko/webview` (the portable zip:
+  `data\webview`): WebView2's user data folder (never beside the program), WebKitGTK's
+  data folder. macOS has no data folder for a WKWebView: on macOS 14 and later the
+  window uses a data store named by a UUID made from that folder's path
+  (`bunko_window::state::data_store_id`), so another copy (another data folder, a
+  test copy) has its own; on older macOS every copy shares the app's default store
+  (`~/Library/WebKit/<bundle id>`, `~/Library/Caches/<bundle id>`).
 
 **Per platform:**
 - **Windows:** WebView2's evergreen runtime is part of Windows 11 and of an updated

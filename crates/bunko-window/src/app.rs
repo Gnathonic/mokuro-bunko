@@ -95,7 +95,16 @@ pub fn run(start: Url) -> i32 {
 
     let home = Rc::new(RefCell::new(Origin::of(&start)));
     let mut context = WebContext::new(Some(paths.web_data.clone()));
-    let builder = WebViewBuilder::new_with_web_context(&mut context)
+    let builder = WebViewBuilder::new_with_web_context(&mut context);
+    // macOS: WKWebView has no data folder (the context's is ignored): a store of this
+    // copy's own, named from that folder (macOS 14+; wry keeps the app's shared default
+    // store on older systems).
+    #[cfg(target_os = "macos")]
+    let builder = {
+        use wry::WebViewBuilderExtDarwin;
+        builder.with_data_store_identifier(state::data_store_id(&paths.web_data))
+    };
+    let builder = builder
         .with_url(start.as_str())
         .with_initialization_script_for_main_only(include_str!("shim.js"), true)
         // Web inspector in debug builds only (wry's `devtools` feature is off: release
