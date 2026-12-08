@@ -229,6 +229,49 @@ impl StorageControl {
         Some(json!({"kind": "unowned-corrections", "severity": "warn", "text": text, "hint": hint}))
     }
 
+    /// The library folder field (`GET /setup/api/storage/folder`, `GET
+    /// /_admin/api/storage/folder`). Blocking (it reads the disk).
+    ///
+    /// With `path`: what Bunko finds there for this caller ([`super::folder_look::look`]).
+    /// Without: what the field offers this caller: `browse` (a browser on this
+    /// computer: the folder browser answers it), the operator's `roots` (only to a
+    /// caller elsewhere, the folders it may name), and a `suggestion` (this computer
+    /// only, [`super::folder_look::suggestion`]).
+    pub fn folder_field(&self, path: Option<&str>, origin: RequestOrigin) -> Value {
+        use super::folder_look::{Asking, look, suggestion};
+        let config = (self.read)();
+        let lib = &config.storage.library;
+        let base = self
+            .cloud_dir
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let asker = origin.asker();
+        let asking = Asking {
+            base: &base,
+            roots: &lib.folder_roots,
+            asker,
+            cloud_dir: &self.cloud_dir,
+        };
+        if let Some(p) = path.filter(|p| !p.trim().is_empty()) {
+            return json!(look(p, &asking));
+        }
+        let here = asker.anywhere();
+        let roots: Vec<String> = if here {
+            Vec::new()
+        } else {
+            lib.folder_roots
+                .iter()
+                .map(|r| r.display().to_string())
+                .collect()
+        };
+        json!({
+            "browse": here,
+            "roots": roots,
+            "suggestion": suggestion(&bunko_core::storage::home_dir(), &asking),
+        })
+    }
+
     /// Start a sign-in. `restart_after`: restart the server once it connected (admin,
     /// CLI); the setup wizard restarts at its finish instead.
     pub fn connect(

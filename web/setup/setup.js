@@ -35,6 +35,7 @@
     let polling = null;
     let attempting = false; // a Connect this page started that the server still runs
     let signInTab = null; // the tab a browser sign-in opens in
+    let folderField = null; // the library folder field (_static/folder-field.js)
 
     const NAMES = {
         local: 'this computer', gdrive: 'Google Drive', onedrive: 'OneDrive',
@@ -59,7 +60,9 @@
     function path() {
         if (purpose === 'processor') return ['step-welcome', 'step-pa', 'step-pa-done'];
         const p = asked ? ['step-where'] : ['step-welcome', 'step-where'];
-        if (isCloud()) p.push('step-connect', 'step-check');
+        // A folder says what it holds as it is chosen: no Check step of its own.
+        if (isCloud()) p.push('step-connect');
+        if (isCloud() && where !== 'folder') p.push('step-check');
         if (purpose === 'simple') {
             if (simplePassword()) p.push('step-admin');
             p.push('step-ocr');
@@ -180,22 +183,6 @@
                 r.disabled = r.value !== pinned;
             });
         }
-        // Local folder: the path on file, fixed when MOKURO_LIBRARY_PATH sets it.
-        const conf = (storage && storage.configured) || {};
-        const libPath = conf.path || lib.path;
-        if (libPath && !$('folder-path').value) $('folder-path').value = libPath;
-        const pinnedPath = (conf.pinned || {}).path || (options.pinned || {}).path;
-        if (pinnedPath) {
-            $('folder-path').value = pinnedPath;
-            $('folder-path').readOnly = true;
-            $('folder-pinned').textContent = 'Set by MOKURO_LIBRARY_PATH.';
-            $('folder-pinned').hidden = false;
-        }
-        // Browse… lists this computer's folders: only for a browser on this computer,
-        // which needs no word on Docker or on which computer the path is on.
-        $('folder-browse').hidden = !thisComputer() || !!pinnedPath;
-        $('folder-hint-here').hidden = !thisComputer() || !!pinnedPath;
-        $('folder-hint-server').hidden = thisComputer() || !!pinnedPath;
         if (!storage) {
             // This server cannot change where its library lives (an older one).
             document.querySelectorAll('input[name="where"]').forEach((r) => { r.disabled = r.value !== 'local'; });
@@ -323,7 +310,7 @@
         const conf = (storage && storage.configured) || {};
         $('connect-title').textContent = where === 'folder' ? 'Choose the library folder' : 'Connect ' + name;
         $('connect-lede').textContent = where === 'folder'
-            ? 'The folder Mokuro Reader\'s Local Folder uses. Bunko reads and writes it in place.'
+            ? 'The folder Mokuro Reader\'s Local Folder uses. Bunko works on it where it is.'
             : OAUTH.includes(where)
             ? (thisComputer()
                 ? 'One sign-in: the ' + (where === 'gdrive' ? 'Google' : 'Microsoft') + ' page opens in a new tab.'
@@ -345,7 +332,7 @@
         $('connect-mega').hidden = where !== 'mega';
         $('connect-webdav').hidden = where !== 'webdav';
         $('connect-folder').hidden = where !== 'folder';
-        $('folder-picker').hidden = true;
+        if (where === 'folder') setupFolderField(conf);
         if (where === 'webdav' && conf.webdav) {
             if (conf.webdav.url && !$('dav-url').value) $('dav-url').value = conf.webdav.url;
             if (conf.webdav.username && !$('dav-user').value) $('dav-user').value = conf.webdav.username;
@@ -357,7 +344,8 @@
         $('connect-code-link').textContent = where === 'onedrive'
             ? 'Use a sign-in code instead (work or school accounts)'
             : 'Use a code instead';
-        $('connect-btn').textContent = where === 'folder' ? 'Use this folder' : 'Connect';
+        // The folder step's one button goes on: what the folder holds is already shown.
+        $('connect-btn').textContent = where === 'folder' ? 'Next' : 'Connect';
         $('connect-live').hidden = true;
         $('connect-paste').hidden = true;
         showError($('connect-error'), '');
@@ -376,19 +364,17 @@
                 password: $('dav-password').value, allow_http: $('dav-http').checked,
             };
         }
-        if (where === 'folder') body.path = $('folder-path').value.trim();
+        if (where === 'folder') body.path = folderField ? folderField.value() : '';
         if (flow) body.flow = flow;
         return body;
     }
 
-    // A full path: /…, ~, a drive letter (D:\ or D:/) or a share (\\server\share).
-    const FULL_PATH = /^(\/|~|[A-Za-z]:[\\/]|\\\\)/;
-
     function validateConnect() {
         if (where === 'folder') {
-            const p = $('folder-path').value.trim();
-            if (!p) return 'Enter the folder\'s full path.';
-            if (!FULL_PATH.test(p)) return 'Enter the full path: it starts with / or a drive letter.';
+            if (!folderField || !folderField.value()) return 'Choose the library folder, or type its path.';
+            // The server's own refusal, already shown under the field.
+            const look = folderField.current();
+            if (look && look.usable === false) return look.detail || look.title;
         }
         if (where === 'mega' && (!$('mega-email').value.trim() || !$('mega-password').value)) return 'Enter the MEGA email and password';
         if (where === 'webdav') {
@@ -482,6 +468,10 @@
                 attempting = false;
                 stopPolling();
                 $('connect-btn').disabled = false;
+                if (s.provider === 'folder') {
+                    folderConnected(s);
+                    return;
+                }
                 renderCheck(s);
                 show('step-check');
                 return;
@@ -673,72 +663,49 @@
         }
     }
 
-    // ---- Browse… (Local folder, a browser on this computer only) ---------------------------
+    // ---- the library folder (Local folder) ---------------------------------------------
 
-    // An inline folder browser over setup/api/fs: the current folder, Up, the drives
-    // (Windows), the subfolders, and "Use this folder", which fills the path.
-    function folderPicker() {
-        const box = $('folder-picker');
-        const input = $('folder-path');
-        showError($('connect-error'), '');
-        const el = (tag, cls, text) => {
-            const e = document.createElement(tag);
-            if (cls) e.className = cls;
-            if (text != null) e.textContent = text;
-            return e;
-        };
-        const at = el('p', 'fs-picker__path');
-        const list = el('ul', 'fs-picker__list');
-        const err = el('p', 'form-error');
-        err.setAttribute('role', 'alert');
-        err.hidden = true;
-        const actions = el('div', 'fs-picker__actions');
-        const close = el('button', 'btn btn--secondary btn--sm', 'Close');
-        const use = el('button', 'btn btn--primary btn--sm', 'Use this folder');
-        close.type = use.type = 'button';
-        actions.append(close, use);
-        box.replaceChildren(at, list, err, actions);
-        box.hidden = false;
-        let current = null;
-        const row = (label, path) => {
-            const li = el('li');
-            const b = el('button', 'fs-picker__item', label);
-            b.type = 'button';
-            b.onclick = () => load(path, false);
-            li.appendChild(b);
-            return li;
-        };
-        async function load(path, first) {
-            let d;
+    // The field (_static/folder-field.js): the path on file (fixed when
+    // MOKURO_LIBRARY_PATH sets it), "Choose folder…" (the system's dialog in Bunko's
+    // window, a folder sheet in a browser on this computer), and what the server finds
+    // in the folder, shown as soon as it is chosen or typed.
+    function setupFolderField(conf) {
+        const lib = options.library || {};
+        if (folderField) {
+            folderField.refresh();
+            return;
+        }
+        const pinned = (conf.pinned || {}).path || (options.pinned || {}).path || '';
+        folderField = window.BunkoFolderField.attach($('folder-field'), {
+            id: 'folder-path',
+            pinned,
+            value: conf.path || lib.path || '',
+            context: () => getJSON('setup/api/storage/folder'),
+            look: (p) => getJSON('setup/api/storage/folder?path=' + encodeURIComponent(p)),
+            list: (p) => getJSON('setup/api/fs?path=' + encodeURIComponent(p)),
+            onEnter: () => connect(null),
+            onLook: (look) => {
+                if (where !== 'folder') return;
+                showError($('connect-error'), '');
+                if (!attempting) $('connect-btn').disabled = !!look && look.usable === false;
+            },
+        });
+    }
+
+    // The folder is connected (its Check ran): a folder that is not there yet is made
+    // now (what the field said would happen), then the wizard goes on.
+    async function folderConnected(s) {
+        const c = s.check || {};
+        $('connect-live').hidden = true;
+        if (!c.found) {
             try {
-                d = await getJSON('setup/api/fs?path=' + encodeURIComponent(path || ''));
+                await postJSON('setup/api/storage/connect/create', {});
             } catch (e) {
-                // A typed path that is not there yet: start at the home folder.
-                if (first && path) return load('', false);
-                showError(err, e.message);
+                showError($('connect-error'), e.message);
                 return;
             }
-            showError(err, '');
-            current = d;
-            at.textContent = d.path;
-            const join = (n) => d.path + (d.path.endsWith(d.sep) ? '' : d.sep) + n;
-            const items = [];
-            if (d.parent) items.push(row('\u2191 Up', d.parent));
-            (d.drives || []).filter((x) => x !== d.path).forEach((x) => items.push(row(x, x)));
-            d.dirs.forEach((n) => items.push(row('\u{1F4C1} ' + n, join(n))));
-            if (!d.dirs.length) items.push(el('li', 'fs-picker__empty', 'No folders in here.'));
-            if (d.truncated) items.push(el('li', 'fs-picker__empty', 'This folder holds more than 5,000 entries: only some are shown. Type the path to go further.'));
-            list.replaceChildren(...items);
         }
-        close.onclick = () => { box.hidden = true; };
-        // The folder shown is the choice: it goes in the field and is checked at once.
-        use.onclick = () => {
-            if (!current) return;
-            input.value = current.path;
-            box.hidden = true;
-            connect(null);
-        };
-        load(input.value.trim(), true);
+        next();
     }
 
     // ---- readers -----------------------------------------------------------------------
@@ -1673,8 +1640,6 @@
         $('connect-paste-url').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); pasteAddress(); } });
         $('connect-back').addEventListener('click', () => { leaveConnect(); show('step-where'); });
         $('connect-code-link').addEventListener('click', (ev) => { ev.preventDefault(); connect('device'); });
-        $('folder-browse').addEventListener('click', folderPicker);
-        $('folder-path').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); connect(null); } });
         $('check-back').addEventListener('click', () => { setupConnect(); show('step-connect'); });
         $('check-next').addEventListener('click', next);
         $('check-create').addEventListener('click', createFolder);

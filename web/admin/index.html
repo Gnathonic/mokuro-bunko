@@ -537,16 +537,7 @@
                         <label class="check"><input type="checkbox" id="sc-dav-http"> Allow http:// (a server on your own network; one on this computer, localhost or 127.0.0.1, needs no tick)</label>
                     </div>
                     <div id="sc-folder" hidden>
-                        <div class="form-group">
-                            <label class="form-label" for="sc-folder-path">The library folder</label>
-                            <div class="fs-row">
-                                <input class="form-input" id="sc-folder-path" placeholder="/srv/manga or D:\Manga" autocomplete="off" autocapitalize="off" spellcheck="false">
-                                <button type="button" class="btn btn--secondary btn--sm" id="sc-folder-browse" onclick="storageBrowse()" hidden>Browse…</button>
-                            </div>
-                            <p class="form-hint">The folder Mokuro Reader's Local Folder uses; Bunko reads and writes it in place. The full path as this server sees it. In Docker, mount the folder into the container first (for example <code>-v /srv/manga:/library</code>) and type <code>/library</code>.</p>
-                            <p class="form-hint" id="sc-folder-pinned" hidden>Set by MOKURO_LIBRARY_PATH.</p>
-                        </div>
-                        <div class="fs-picker" id="sc-folder-picker" hidden></div>
+                        <div class="form-group" id="sc-folder-field"></div>
                     </div>
                     <div class="connectivity-section__actions">
                         <button class="btn btn--primary btn--sm" id="sc-connect" onclick="storageConnect(null)">Connect</button>
@@ -1130,6 +1121,7 @@
 
     <script src="_static/nav.js"></script>
     <script src="_admin/admin.js"></script>
+    <script src="_static/folder-field.js"></script>
     <script src="_admin/storage.js"></script>
     <script src="_static/preset-cards.js"></script>
     <script src="_admin/presets.js"></script>

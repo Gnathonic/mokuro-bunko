@@ -803,6 +803,25 @@
   `processor.yaml`, its Settings → Updates page, or `processor setup
   --no-auto-update`. The processor's pairing page starts with the box ticked, and
   `processor setup` asks with Yes as the default (`--auto-update` is still accepted).
+- **Choosing the library folder: one field that says what is in the folder.** The
+  setup wizard's Local folder step and the admin panel's "Use another library…" share
+  one control. In Bunko's window, **Choose folder…** opens the system's own folder
+  dialog (GTK's on Linux, the Windows and macOS dialogs through rfd), at the folder the
+  field names; in a browser on the computer that runs Bunko it opens a folder sheet
+  over the page (the path bar, Up, the subfolders, one **Choose** button); a browser on
+  another computer types the path and is told up front which folders it may use. As
+  soon as a folder is chosen or typed, the field says what Bunko finds there: "A Mokuro
+  Reader library: 34 series, 412 volumes", an empty folder (a new library starts
+  there), files but no volumes, a folder not made yet, a folder Bunko cannot write,
+  the library one folder down ("The library is in the folder “mokuro-reader” inside
+  this one", with a button to use it) or why the folder cannot be used, each with what
+  happens next. A folder that holds a library shows its counts in the sheet, not its
+  series folders as things to pick. The step's one button is **Next**: it connects
+  the folder (making it when it is not there yet) and goes on, with no separate Check
+  step. On this computer the field also offers a library it finds in a few fixed
+  folders of the home folder (`Documents/Mokuro-Reader`, `Mokuro-Reader`,
+  `mokuro-reader`, `Mokuro Reader`, and the same under `Documents`), only reading them.
+  The wording of a "full path as this server sees it" is gone.
 - **A cloud library is Bunko's as soon as it starts looking after it.** Bunko no
   longer waits about 10 minutes before its first claim on a cloud library (or the
   first after a long stop): it writes its marker and holds the library at once, so
@@ -1158,6 +1177,10 @@
   that serves no readers calls it "This computer"; the hints now name the tab the panel
   shows. The setup and This computer also accept the Vulkan backend they offer
   (choosing it was refused).
+- **A library folder path is taken as it is pasted.** Windows' "Copy as path" (the
+  path in quotes), a file manager's `file://` address and spaces around the path were
+  refused as "not a full path" by the setup wizard and the admin panel; they now name
+  the folder (`library connect` over the setup and admin APIs alike).
 - **The desktop app**: on Windows a simple setup no longer sets off the Firewall's
   "allow public and private networks" question (it opens no network port); the tray's
   Quit (and on Windows a close request, a logoff) stops the setup app too; a portable

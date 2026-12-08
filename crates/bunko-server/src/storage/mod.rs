@@ -34,6 +34,7 @@ mod control;
 pub mod disconnect;
 pub mod doctor;
 pub mod folder;
+pub mod folder_look;
 pub mod hooks;
 mod unconnected;
 

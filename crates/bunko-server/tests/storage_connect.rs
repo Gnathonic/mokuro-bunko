@@ -975,7 +975,7 @@ mod folder_library {
             (base.join("cloud"), "part of Bunko's own folder"),
             (base.join("users/me"), "part of Bunko's own folder"),
             (dir.path().to_path_buf(), "holds Bunko's own folder"),
-            (PathBuf::from("manga"), "starts with / or a drive letter"),
+            (PathBuf::from("manga"), "a drive letter such as"),
             (dir.path().join("a-file"), "is a file, not a folder"),
             (dir.path().join("gone/manga"), "is missing too"),
         ] {
@@ -992,7 +992,7 @@ mod folder_library {
         };
         assert_eq!(
             c.start(empty, RequestOrigin::cli()).unwrap_err(),
-            "Enter the folder's full path."
+            "Choose the library folder, or type its path."
         );
         assert_eq!(lib.lock().backend, LibraryBackend::Local);
         assert!(!base.join("cloud/credentials.json").exists());

@@ -903,7 +903,7 @@ pub(crate) fn other_stores(cloud_dir: &Path, this: &Path) -> Vec<bunko_remote::s
 
 /// The instance ids of this machine's stores (their markers are "ours" to the connect
 /// Check's warning).
-fn our_instances(cloud_dir: &Path) -> HashSet<String> {
+pub(crate) fn our_instances(cloud_dir: &Path) -> HashSet<String> {
     let mut out = HashSet::new();
     let Ok(rd) = bunko_store::fs::read_dir(cloud_dir) else {
         return out;
@@ -1968,7 +1968,8 @@ impl Connector {
         req: ConnectRequest,
         origin: RequestOrigin,
     ) -> Result<Option<Held>, String> {
-        let typed = req.path.unwrap_or_default();
+        // Quotes, a `file://` address: the field's own normalisation.
+        let typed = super::folder_look::typed_path(&req.path.unwrap_or_default());
         let base = self
             .0
             .cloud_dir

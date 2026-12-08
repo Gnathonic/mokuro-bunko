@@ -234,9 +234,14 @@ storage:
 
 `mokuro-bunko library connect folder --path /srv/manga` does the same and checks the
 folder first (`--create` makes it when it is missing; only the last folder of the
-path is made). In the setup wizard and the Library tab, **Browse…** lists the
-server's folders only in a browser on the server's own machine; from anywhere else,
-type the path.
+path is made). In the setup wizard and the Library tab ("Use another library…"),
+**Choose folder…** opens the system's folder dialog in Bunko's window and a folder
+sheet over the page in a browser on the server's own machine; from anywhere else,
+type the path (the folders `folder_roots` allows are offered). As soon as a folder is
+chosen or typed, the field says what Bunko finds there (a Mokuro Reader library and
+its counts, an empty folder, files without volumes, a folder Bunko cannot write, the
+library in a folder inside it) by the same rules as the connect Check; nothing is
+connected until **Next** (wizard) or **Use this folder** (Library tab).
 
 ##### Which folders
 
