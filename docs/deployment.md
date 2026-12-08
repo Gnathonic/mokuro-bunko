@@ -255,8 +255,11 @@ releases and its **Update and restart** button downloads, verifies and
 installs them. From a terminal: `mokuro-bunko update check` and
 `mokuro-bunko update apply`. Root-installed system units, distro packages and
 Docker only get a notice ("re-run `install.sh`", "pull the new image"). Your
-data is never touched by an update. With `update.auto` off (the default),
-`update.check: false` stops the background check. See [configuration](configuration.md#updates).
+data is never touched by an update. Automatic updates are on by default on a
+copy that can update itself: a newer release installs at a quiet moment (nothing
+running) and the server restarts. Set `update.auto: false` (or untick the Updates
+card's box) to update only when you click; `update.check: false` stops the
+background check as well. See [configuration](configuration.md#updates).
 
 An update installs the release as one unit: the program, Bunko's window beside it
 when the release's download has one (`mokuro-bunko-window`; removed when it has
@@ -1028,7 +1031,7 @@ the storage and config directories (recursively with `TAKE_OWNERSHIP=true`).
 `--group-add`) and no nginx offload, so `/data` and the config directory must
 already be writable by that user. `MOKURO_*` variables work as everywhere
 else; `MOKURO_INSTALL_KIND=docker` is set, so the updater only reports the
-image to pull. The health check is `mokuro-bunko healthcheck`.
+image to pull (`update.auto` does nothing there). The health check is `mokuro-bunko healthcheck`.
 
 To build an image yourself, `docker build -f deploy/docker/Dockerfile.lite
 -t mokuro-bunko:lite .` (the Dockerfiles compile the binary inside). For a

@@ -56,10 +56,12 @@ FOLDER LAYOUT
 
 UPDATES
 -------
-The admin panel shows when a new release is out and can install it with
-one click: it downloads the new release, checks its signature and checksum,
-replaces mokuro-bunko.exe and mokuro-bunko-cli.exe, and restarts. Your data\
-folder is never touched.
+Updates install themselves by default, at a quiet moment (nothing running):
+the new release is downloaded, its signature and checksum checked,
+mokuro-bunko.exe and mokuro-bunko-cli.exe replaced, and the server restarts.
+Your data\ folder is never touched. To update only when you click "Update and
+restart" in the admin panel, untick "Install updates automatically" in its
+Updates card (or set update.auto: false in the config).
 
 MOVING / BACKUP / UNINSTALL
 ---------------------------

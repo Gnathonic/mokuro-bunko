@@ -74,8 +74,8 @@
                     </div>
                 </div>
                 <div class="form-group">
-                    <label class="check"><input type="checkbox" id="auto-update"> Update this processor automatically when its library updates</label>
-                    <p class="form-hint">Off by default. The running volume finishes first; never a downgrade. <span class="cli-hint">processor.auto_update</span></p>
+                    <label class="check"><input type="checkbox" id="auto-update" checked> Update this processor automatically when its library updates</label>
+                    <p class="form-hint">On by default. When the library updates, this processor installs the same release and restarts: the running volume finishes first, and it never downgrades. Untick it to update this machine yourself (Docker and package-managed installs are always updated by you). <span class="cli-hint">processor.auto_update</span></p>
                 </div>
                 <div class="form-group">
                     <label class="form-label" for="pstorage">Working folder (logs, downloads, OCR backend, models)</label>

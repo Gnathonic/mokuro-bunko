@@ -363,22 +363,20 @@ pub fn render_config(
     if let Some(name) = name.filter(|n| !n.is_empty() && *n != hostname) {
         processor.insert("name".into(), name.into());
     }
-    if auto_update {
-        processor.insert("auto_update".into(), Yaml::Bool(true));
-    }
+    // Written either way: the choice is then in the file, off or on.
+    processor.insert("auto_update".into(), Yaml::Bool(auto_update));
     if !processor.is_empty() {
         data.insert("processor".into(), Yaml::Mapping(processor));
     }
     let body = serde_yaml_ng::to_string(&Yaml::Mapping(data)).unwrap_or_default();
-    // The default (off) is written out as a comment, so the choice can be found and
-    // flipped in the file.
     let note = if auto_update {
         "\n# processor.auto_update: true updates this processor when its library updates\n\
-         # (the running volume finishes first; never a downgrade).\n"
+         # (the running volume finishes first; never a downgrade). Set it to false to\n\
+         # update this machine yourself.\n"
     } else {
-        "\n# To update this processor automatically when its library updates (the running\n\
-         # volume finishes first; never a downgrade), add under `processor:`:\n\
-         #   auto_update: true\n"
+        "\n# processor.auto_update: false leaves this processor alone when its library\n\
+         # updates. Set it to true to have it follow the library (the running volume\n\
+         # finishes first; never a downgrade).\n"
     };
     format!("{HEADER}{body}{note}")
 }
@@ -504,8 +502,9 @@ pub struct SetupOptions {
     /// Offer the service step.
     pub service: bool,
     pub force: bool,
-    /// `--auto-update`: write `processor.auto_update: true` without asking.
-    pub auto_update: bool,
+    /// `--auto-update` (Some(true)) or `--no-auto-update` (Some(false)): write
+    /// `processor.auto_update` without asking. None: ask (default yes; `--yes` takes it).
+    pub auto_update: Option<bool>,
     /// What this machine offers (printed; from the pipeline's `describe`).
     pub machine: Option<MachineInfo>,
     /// The command prefix that runs this binary, for the printed hints.
@@ -650,15 +649,17 @@ pub async fn run(
         ));
     }
 
-    let auto_update = options.auto_update
-        || (!options.yes
-            && ui
-                .confirm(
-                    "Update this processor automatically when its library updates? \
-                     (the running volume finishes first; never a downgrade)",
-                    false,
-                )
-                .map_err(|e| fail(format!("could not read the answer: {e}")))?);
+    let auto_update = match options.auto_update {
+        Some(answer) => answer,
+        None if options.yes => true,
+        None => ui
+            .confirm(
+                "Update this processor automatically when its library updates? \
+                 (the running volume finishes first; never a downgrade)",
+                true,
+            )
+            .map_err(|e| fail(format!("could not read the answer: {e}")))?,
+    };
 
     let hostname = default_name();
     let name = options
@@ -808,7 +809,12 @@ mod tests {
             false,
         );
         assert!(text.starts_with(HEADER));
-        assert!(!text.contains("\nprocessor:"), "{text}");
+        // The update choice is written either way; nothing else is.
+        assert!(
+            text.contains("\nprocessor:\n  auto_update: false\n"),
+            "{text}"
+        );
+        assert!(!text.contains("\n  name:"), "{text}");
         assert!(text.contains("tls_verify: false"));
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("processor.yaml");
@@ -816,6 +822,10 @@ mod tests {
         if std::env::var(crate::config::PASSWORD_ENV).is_err() {
             let loaded = load_processor_config(&path).unwrap();
             assert_eq!(loaded.library.password, "p#ss: word");
+            assert!(
+                !loaded.processor.auto_update,
+                "off is written and read back"
+            );
         }
         #[cfg(unix)]
         {
