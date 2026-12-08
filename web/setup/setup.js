@@ -1139,7 +1139,7 @@
                         $('done-ocr').textContent = 'OCR: ' + label(j) + ' — ' + Math.round(j.percent || 0) + '%';
                     } else if (uploading && owed.length) {
                         $('done-ocr').textContent = 'OCR\'d ' + uploading.replace(/\.mokuro$/, '') + '. ' + (claiming
-                            ? 'Its .mokuro goes up to ' + name + ' once this Bunko holds the library\'s lease (the first claim waits a few minutes, so that two Bunkos never share a folder).'
+                            ? 'Its .mokuro goes up to ' + name + ' once this Bunko holds the library\'s lease (in a moment, unless another Bunko is using the library: the Storage page then asks which one looks after it).'
                             : 'Uploading its .mokuro to ' + name + '…');
                     } else if (uploading) {
                         $('done-ocr').textContent = 'OCR\'d ' + uploading.replace(/\.mokuro$/, '') + ': its .mokuro is in ' + name + '. ' + (pending ? pending + ' more to go.' : 'Nothing else is owed.');
