@@ -87,50 +87,101 @@ const NO_CODE_YET: &str =
     "No setup code is active: restart the server and see its log for the setup code";
 
 /// What the process environment fixes for the setup.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct SetupEnv {
     /// What sets `server.host` at every start (`MOKURO_HOST`, `MOKURO_SERVER_HOST` or
     /// `--host`): the simple setup cannot move the listener to this computer then.
     pub listen_pinned_by: Option<String>,
-    /// `MOKURO_ADMIN_PASSWORD_FILE`: a file holding the admin password, given when the
-    /// container was made.
+    /// `MOKURO_ADMIN_PASSWORD`: the admin password itself, given when the container was
+    /// made (a blank value counts as unset).
+    pub admin_password: Option<String>,
+    /// `MOKURO_ADMIN_PASSWORD_FILE`: a file holding the admin password (a Docker
+    /// secret), given when the container was made.
     pub admin_password_file: Option<std::path::PathBuf>,
 }
 
-/// The variable naming the admin password's file.
+/// Never prints the password.
+impl std::fmt::Debug for SetupEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetupEnv")
+            .field("listen_pinned_by", &self.listen_pinned_by)
+            .field(
+                "admin_password",
+                &self.admin_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("admin_password_file", &self.admin_password_file)
+            .finish()
+    }
+}
+
+/// The variable holding the first admin's password.
+pub const ADMIN_PASSWORD_ENV: &str = "MOKURO_ADMIN_PASSWORD";
+/// The variable naming a file that holds it.
 pub const ADMIN_PASSWORD_FILE_ENV: &str = "MOKURO_ADMIN_PASSWORD_FILE";
 
 impl SetupEnv {
-    /// This process's: the listen address's pin ([`super::local::listen_pinned_by`]) and
-    /// [`ADMIN_PASSWORD_FILE_ENV`].
+    /// This process's: the listen address's pin ([`super::local::listen_pinned_by`]),
+    /// [`ADMIN_PASSWORD_ENV`] and [`ADMIN_PASSWORD_FILE_ENV`].
     pub fn from_process() -> SetupEnv {
         SetupEnv {
             listen_pinned_by: super::local::listen_pinned_by(),
+            admin_password: std::env::var(ADMIN_PASSWORD_ENV)
+                .ok()
+                .filter(|v| !v.trim().is_empty()),
             admin_password_file: std::env::var_os(ADMIN_PASSWORD_FILE_ENV)
                 .filter(|v| !v.is_empty())
                 .map(std::path::PathBuf::from),
         }
     }
 
-    /// The admin password the file holds (its first line), checked like any password.
-    /// None: no file was given. The error never quotes the file's content.
-    // unmounted: a secret file the container names (like MOKURO_WEBDAV_PASSWORD_FILE).
+    /// The variable the admin password comes from, as `MOKURO_SECRETS_KEY` and its
+    /// `_FILE` twin resolve: the value itself (preferred), else the file. None: neither
+    /// is set, or both are blank.
+    fn admin_preset(&self) -> Option<&'static str> {
+        if self
+            .admin_password
+            .as_ref()
+            .is_some_and(|p| !p.trim().is_empty())
+        {
+            Some(ADMIN_PASSWORD_ENV)
+        } else if self
+            .admin_password_file
+            .as_ref()
+            .is_some_and(|p| !p.as_os_str().is_empty())
+        {
+            Some(ADMIN_PASSWORD_FILE_ENV)
+        } else {
+            None
+        }
+    }
+
+    /// The admin password given at the container's creation ([`Self::admin_preset`];
+    /// the file's first line), checked like any password. None: none was given. An
+    /// error names the variable and the reason, never the value.
+    // unmounted: a secret file the container names (like MOKURO_SECRETS_KEY_FILE).
     #[allow(clippy::disallowed_methods)]
     fn admin_password(&self) -> Option<Result<String, String>> {
-        let path = self.admin_password_file.as_ref()?;
-        let read = std::fs::read_to_string(path)
-            .map_err(|e| format!("{ADMIN_PASSWORD_FILE_ENV} ({}): {e}", path.display()))
-            .and_then(|text| {
-                let password = text.lines().next().unwrap_or("").to_string();
-                match validate_password(&password) {
-                    Some(msg) => Err(format!(
-                        "{ADMIN_PASSWORD_FILE_ENV} ({}): {msg}",
-                        path.display()
-                    )),
-                    None => Ok(password),
-                }
-            });
-        Some(read)
+        let checked = |password: String, from: String| match validate_password(&password) {
+            Some(msg) => Err(format!("{from}: {msg}")),
+            None => Ok(password),
+        };
+        match self.admin_preset()? {
+            ADMIN_PASSWORD_ENV => {
+                let password = self.admin_password.clone().unwrap_or_default();
+                Some(checked(password, ADMIN_PASSWORD_ENV.to_string()))
+            }
+            _ => {
+                let path = self.admin_password_file.as_ref()?;
+                let from = format!("{ADMIN_PASSWORD_FILE_ENV} {}", path.display());
+                Some(match std::fs::read_to_string(path) {
+                    Err(e) => Err(format!("{from}: {e}")),
+                    Ok(text) if text.trim().is_empty() => {
+                        Err(format!("{from}: the password file is empty"))
+                    }
+                    Ok(text) => checked(text.lines().next().unwrap_or("").to_string(), from),
+                })
+            }
+        }
     }
 }
 
@@ -146,9 +197,9 @@ enum Purpose {
 /// Why the simple setup asks for an admin password on this request (Ok: it needs none:
 /// it may make the passwordless admin and move the listener to this computer).
 fn simple_access(d: &AccountsDeps, client: &Client, headers: &HeaderMap) -> Result<(), String> {
-    if d.setup_env.admin_password_file.is_some() {
+    if let Some(from) = d.setup_env.admin_preset() {
         return Err(format!(
-            "The admin password was given when this Bunko was made ({ADMIN_PASSWORD_FILE_ENV})."
+            "The admin password was given when this Bunko was made ({from})."
         ));
     }
     if !here(client, headers) {
@@ -592,7 +643,7 @@ async fn options(State(d): State<AccountsDeps>, client: Client, parts: Parts) ->
             },
             // The admin password was given at the container's creation: the wizard
             // asks for none.
-            "admin_preset": d.setup_env.admin_password_file.is_some(),
+            "admin_preset": d.setup_env.admin_preset().is_some(),
             "pinned": {
                 "registration": env_pin("MOKURO_REGISTRATION_MODE").map(|_| registration),
                 "ssl": env_pin("MOKURO_SSL_ENABLED").map(|_| ssl),

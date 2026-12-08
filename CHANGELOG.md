@@ -253,11 +253,14 @@
   machine, no readers, no remote access) and makes the admin without a password only
   for a request from this computer, naming it, unproxied, with readers off and the
   listener moving to this computer.
-- **`MOKURO_ADMIN_PASSWORD_FILE`**: a file whose first line is the first admin's
-  password, for a container. The setup page then asks for no admin password, and
-  finishing it creates the account `admin` with that password (read then, never logged
-  or shown). A file that cannot be read or holds a password shorter than 8 characters
-  stops the setup with its name in the message.
+- **`MOKURO_ADMIN_PASSWORD` and `MOKURO_ADMIN_PASSWORD_FILE`**: the first admin's
+  password for a container, the value itself (visible to `docker inspect`) or a file
+  whose first line it is (a Docker secret). The setup page then asks for no admin
+  password, and finishing it creates the account `admin` with that password (read
+  then; never logged, shown or written to `config.yaml`). As with
+  `MOKURO_SECRETS_KEY`, the value itself wins when both are set and a blank value
+  counts as unset. A password shorter than 8 characters, an empty file or one that
+  cannot be read stops the setup with the variable's name and the reason.
 - **The login page signs in the admin without a password by itself**, on the server's
   own computer, when a page sends it there (`?next=`): `GET /login/api/local` names that
   account only to a request that could sign in as it.

@@ -30,8 +30,10 @@ services:
       # config.yaml lives in the data volume, so admin-panel changes persist.
       - MOKURO_CONFIG=/data/config.yaml
       - MOKURO_REGISTRATION_MODE=self
-      # The first admin's password, from a file (its first line): the setup page then
-      # asks for none and creates the account `admin` with it. With Docker secrets:
+      # The first admin's password: the setup page then asks for none and creates the
+      # account `admin` with it. The value itself (visible to `docker inspect`):
+      # - MOKURO_ADMIN_PASSWORD=change-me-please
+      # or a file whose first line it is, such as a Docker secret:
       # - MOKURO_ADMIN_PASSWORD_FILE=/run/secrets/mokuro_admin_password
       # nginx in front, serving library downloads via X-Accel-Redirect:
       # - MOKURO_NGINX_ACCEL=1

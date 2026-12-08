@@ -978,7 +978,7 @@
         } else if (passwordless) {
             notes.push('The admin account has no password: sign in from this computer by leaving the password empty. Set one in Account before you share this server.');
         } else if (options.admin_preset) {
-            notes.push('Sign in to the admin panel as admin, with the password in MOKURO_ADMIN_PASSWORD_FILE.');
+            notes.push('Sign in to the admin panel as admin, with the password given when this Bunko was made (MOKURO_ADMIN_PASSWORD or MOKURO_ADMIN_PASSWORD_FILE).');
         }
         if (data.ocr && data.ocr.message && !data.ocr.installing) notes.push(data.ocr.message);
         try { sessionStorage.setItem('mokuro_setup_notes', JSON.stringify(notes)); } catch (_) { /* fine */ }
@@ -1027,9 +1027,9 @@
                 + 'Its admin page opens here without a password: ' + new URL('_admin', document.baseURI).href + '.');
         } else {
             notes.push('Bunko adds OCR to the library in ' + name + '. Sign in to its admin page as admin'
-                + (options.admin_preset ? ', with the password in MOKURO_ADMIN_PASSWORD_FILE.' : ', with the password you chose.'));
+                + (options.admin_preset ? ', with the password given when this Bunko was made.' : ', with the password you chose.'));
         }
-        notes.push('To let readers connect to Bunko later, turn on Readers connect in the admin panel\'s Library tab'
+        notes.push('To let readers connect to Bunko later, switch on "Let readers connect" in the admin panel\'s Library tab'
             + (data.passwordless ? ': it asks for a password then.' : '.'));
         return notes;
     }

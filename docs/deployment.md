@@ -312,12 +312,18 @@ CORS; no OCR step) and can create the admin; it asks before overwriting an
 existing config file. `mokuro-bunko admin add-user NAME --role admin` adds an
 admin directly, also to an existing server (which then needs no setup page).
 
-A container can be given its admin password when it is made:
-`MOKURO_ADMIN_PASSWORD_FILE` names a file (a Docker secret, for example) whose
-first line is the password. The setup page then asks for no admin password, in
-either kind of setup: finishing it creates the account `admin` with that
-password, read at that moment and never logged or shown. The page itself still
-needs the setup code from another computer.
+A container can be given its admin password when it is made, as the official
+database images take theirs: `MOKURO_ADMIN_PASSWORD` holds the password itself
+(quick, for a compose file, but anyone who can run `docker inspect` on the
+container reads it), and `MOKURO_ADMIN_PASSWORD_FILE` names a file whose first
+line is the password (a Docker secret, mounted at `/run/secrets/…`). When both
+are set, `MOKURO_ADMIN_PASSWORD` is used, as with `MOKURO_SECRETS_KEY`; a blank
+value counts as unset. The setup page then asks for no admin password, in either
+kind of setup: finishing it creates the account `admin` with that password, read
+at that moment and never logged, shown or written to `config.yaml`. A password
+shorter than 8 characters, an empty file or one that cannot be read stops the
+setup with the variable's name and the reason. The page itself still needs the
+setup code from another computer.
 
 ## Deployment Scenarios
 

@@ -1689,3 +1689,146 @@ async fn an_admin_password_given_at_creation_is_used() {
             .is_some()
     );
 }
+
+/// `MOKURO_ADMIN_PASSWORD`, the value itself (a quick compose file): used like the
+/// file, never shown.
+#[tokio::test]
+async fn an_admin_password_given_as_a_variable_is_used() {
+    let (mut env, _) = simple_env(|_| {});
+    env.deps.setup_env.admin_password = Some("a-long-secret-2".into());
+    let code = env.deps.setup.issue_code();
+    let r = env
+        .send(empty(
+            from_peer("GET", "/setup/api/options", "203.0.113.10")
+                .header("x-setup-code", code.as_str()),
+        ))
+        .await;
+    assert_eq!(r.json()["admin_preset"], true, "{}", r.text());
+    assert!(!r.text().contains("a-long-secret-2"), "never shown");
+    assert!(
+        r.json()["simple"]["password_reason"]
+            .as_str()
+            .unwrap()
+            .contains("MOKURO_ADMIN_PASSWORD)"),
+        "{}",
+        r.text()
+    );
+    let r = env
+        .send(json_body(
+            from_peer("POST", "/setup/api/complete", "203.0.113.10")
+                .header("x-setup-code", code.as_str()),
+            simple_body(""),
+        ))
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    assert!(!r.text().contains("a-long-secret-2"));
+    assert!(
+        env.db
+            .authenticate_user("admin", "a-long-secret-2")
+            .unwrap()
+            .is_some()
+    );
+    let saved = std::fs::read_to_string(env.dir.path().join("config.yaml")).unwrap();
+    assert!(!saved.contains("a-long-secret-2"), "not in the config");
+}
+
+/// Both set: the value itself wins, as `MOKURO_SECRETS_KEY` beats its `_FILE` twin.
+#[tokio::test]
+async fn the_admin_password_variable_beats_its_file() {
+    let (mut env, _) = simple_env(|_| {});
+    let file = env.dir.path().join("admin-password");
+    std::fs::write(&file, "from-the-file-1\n").unwrap();
+    env.deps.setup_env.admin_password = Some("from-the-variable-1".into());
+    env.deps.setup_env.admin_password_file = Some(file);
+    let r = env
+        .send(empty(
+            req("GET", "/setup/api/options").header("host", "localhost:18100"),
+        ))
+        .await;
+    assert_eq!(r.json()["admin_preset"], true);
+    assert!(!r.text().contains("from-the-"), "{}", r.text());
+    let r = env
+        .send(json_body(
+            req("POST", "/setup/api/complete").header("host", "localhost:18100"),
+            simple_body(""),
+        ))
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    // A preset password: no passwordless admin, and the listener stays.
+    assert_eq!(r.json()["passwordless"], false);
+    assert_eq!(env.deps.core.config.read().server.host, "0.0.0.0");
+    assert!(
+        env.db
+            .authenticate_user("admin", "from-the-variable-1")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        env.db
+            .authenticate_user("admin", "from-the-file-1")
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// A blank variable counts as unset (a template's empty default); a short one, or an
+/// empty file, stops the setup naming the variable and the reason, never the value.
+#[tokio::test]
+async fn a_blank_or_short_admin_password_preset() {
+    let (mut env, _) = simple_env(|_| {});
+    env.deps.setup_env.admin_password = Some("  ".into());
+    let r = env.send(empty(req("GET", "/setup/api/options"))).await;
+    assert_eq!(r.json()["admin_preset"], false, "{}", r.text());
+    assert_eq!(r.json()["simple"]["passwordless"], true, "{}", r.text());
+
+    env.deps.setup_env.admin_password = Some("short7x".into());
+    let r = env
+        .send(json_body(
+            req("POST", "/setup/api/complete"),
+            simple_body(""),
+        ))
+        .await;
+    assert_eq!(
+        (r.status, r.json()),
+        (
+            400,
+            json!({"error": "MOKURO_ADMIN_PASSWORD: Password must be at least 8 characters"})
+        )
+    );
+    assert!(env.db.list_users(None).unwrap().is_empty());
+
+    env.deps.setup_env.admin_password = None;
+    let file = env.dir.path().join("admin-password");
+    std::fs::write(&file, "\n").unwrap();
+    env.deps.setup_env.admin_password_file = Some(file.clone());
+    let r = env
+        .send(json_body(
+            req("POST", "/setup/api/complete"),
+            simple_body(""),
+        ))
+        .await;
+    assert_eq!(
+        (r.status, r.json()),
+        (
+            400,
+            json!({"error": format!("MOKURO_ADMIN_PASSWORD_FILE {}: the password file is empty", file.display())})
+        )
+    );
+    env.deps.setup_env.admin_password_file = Some(env.dir.path().join("missing"));
+    let r = env
+        .send(json_body(
+            req("POST", "/setup/api/complete"),
+            simple_body(""),
+        ))
+        .await;
+    assert_eq!(r.status, 400, "{}", r.text());
+    assert!(
+        r.json()["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("MOKURO_ADMIN_PASSWORD_FILE "),
+        "{}",
+        r.text()
+    );
+    assert!(env.db.list_users(None).unwrap().is_empty());
+}
