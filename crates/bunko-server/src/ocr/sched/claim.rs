@@ -17,12 +17,40 @@ use bunko_sched::job_order::{JobKey, order_jobs};
 use bunko_sched::plan::{LanePricing, MachineBench, Pricing};
 use serde_json::{Map, Value};
 
-use super::{Claimed, Lane, Scheduler};
+use super::{Claimed, Lane, Msg, Scheduler};
+use crate::ocr::owed::{PageSuffixes, read_page_suffixes};
 use crate::ocr::profiles::{Formats, RowProfile, machine_pools, profile_key, runner_pools};
-use crate::ocr::types::{Job, LOCAL, stamp_of};
+use crate::ocr::types::{Job, LOCAL, Stamp, stamp_of};
 
-/// The pseudo row id upgrade jobs are ordered under: after every real row.
-pub const UPGRADE_ORDER_KEY: &str = "\u{10FFFF}upgrade";
+/// What `machine_reads` knows of a volume's page formats.
+enum Suffixes {
+    Known(Arc<[String]>),
+    /// Not readable (gone, damaged, an I/O error on a local disk): the claim's own
+    /// checks decide, as for any machine.
+    Unknown,
+    /// Being read on a helper (remote store): offered once known.
+    Wait,
+}
+
+impl From<&PageSuffixes> for Suffixes {
+    fn from(read: &PageSuffixes) -> Self {
+        match read {
+            PageSuffixes::Read(suffixes) => Suffixes::Known(suffixes.clone()),
+            PageSuffixes::Unreadable => Suffixes::Unknown,
+        }
+    }
+}
+
+/// The most page-suffix reads asked of a helper at a time (remote store).
+pub const SUFFIX_BATCH: usize = 8;
+
+/// The start of [`Scheduler::upgrade_hold`]'s reason.
+pub const UPGRADES_WAIT: &str = "Upgrades wait until this Bunko holds the library";
+
+/// Appended to a row id to name that row's upgrade jobs in the queue order: they are a
+/// group of their own, ranked right after the row's missing files. Row ids are
+/// `[A-Za-z0-9_-]`, so the name never collides with a real row.
+pub const UPGRADE_CLASS: &str = "\u{1}upgrade";
 
 /// What phase B decided about the earliest-finish walk.
 #[derive(Default, Debug)]
@@ -34,8 +62,9 @@ pub struct EftOutcome {
 /// `supported_for(device)` on a processor's reported devices: what the row's model
 /// device computes in for a row asking `mode`, as the engines there will resolve it
 /// (`bunko_sched::precision::device_formats`: bf16 only where native for the auto
-/// modes, wherever it exists for a forced `bf16`). `auto` is the first GPU that can run
-/// a recognizer at all, else the CPU. `None`: the card is not reported.
+/// modes, wherever it exists for a forced `bf16`). `auto` is the first GPU when it runs
+/// the row's `engine` (any recognizer with `None`) in some format, else the CPU, as the
+/// engines place it. `None`: the card is not reported.
 pub fn supported_for(
     catalog: &bunko_proto::Catalog,
     device: &str,
@@ -65,15 +94,22 @@ pub fn supported_for(
     };
     match device {
         "cpu" => Some(cpu()),
-        // The engines place an automatic row on the first GPU with a package for it,
-        // else on the CPU (`runtime::place_runnable`).
+        // The engines place an automatic row on the first GPU when it runs the row's
+        // engine in some format, else on the CPU (`runtime::place_runnable`).
         "" | "auto" => Some(
-            catalog
-                .devices
-                .iter()
-                .find(|d| d.id.starts_with("gpu:") && !d.formats.is_empty())
-                .map(of)
-                .unwrap_or_else(cpu),
+            match catalog.devices.iter().find(|d| d.id.starts_with("gpu:")) {
+                Some(d)
+                    if !bunko_sched::precision::formats_for_engine(
+                        &d.formats,
+                        &d.format_engines,
+                        engine,
+                    )
+                    .is_empty() =>
+                {
+                    of(d)
+                }
+                _ => cpu(),
+            },
         ),
         id => catalog.devices.iter().find(|d| d.id == id).map(of),
     }
@@ -110,6 +146,9 @@ pub fn catalog_can_run(
     if !catalog.engines.contains(&row.engine) {
         return Some(format!("{} is not installed on this processor", row.engine));
     }
+    if let Some(why) = engine_revision_refusal(catalog, &row.engine) {
+        return Some(why);
+    }
     let detector = row.effective_detector();
     if !detector.is_empty() && !catalog.detectors.iter().any(|d| d == detector) {
         return Some(format!(
@@ -128,6 +167,19 @@ pub fn catalog_can_run(
         }
     }
     precision_refusal(row, catalog, stage_device)
+}
+
+/// A processor whose build of `engine` writes an older revision than this library's
+/// ([`bunko_layout::sidecar::engine_revision`]): what it made would be outdated at once
+/// and queued again by the upgrade, round after round.
+pub fn engine_revision_refusal(catalog: &bunko_proto::Catalog, engine: &str) -> Option<String> {
+    let has = catalog.engine_revision(engine);
+    let wanted = bunko_layout::sidecar::engine_revision(engine);
+    (has < wanted).then(|| {
+        format!(
+            "its {engine} is revision {has}, older than this library's revision {wanted}; update the processor"
+        )
+    })
 }
 
 /// `model_device(row, None)`: where the row's model sits under its own placement.
@@ -181,17 +233,44 @@ pub fn precision_pick_needed(
 impl Scheduler {
     // --- candidates -----------------------------------------------------------------------
 
-    /// `(series, volume, generation id)` as `order_jobs` reads it.
-    pub fn job_key(job: &Job) -> JobKey {
+    /// The job replaces OCR the volume already has rather than filling a gap: the
+    /// primary's upgrade (generate, then swap), or a layer that is Bunko's own output at
+    /// an older engine revision.
+    pub fn is_upgrade(&self, job: &Job) -> bool {
+        job.upgrade
+            || self
+                .owed
+                .volumes
+                .get(&*job.rel)
+                .is_some_and(|v| v.outdated.contains(&job.gid))
+    }
+
+    /// `(series, volume, order group)` as `order_jobs` reads it. A row's upgrade jobs
+    /// are a group of their own (own positions, own series cursor), ranked right after
+    /// the row's missing files by [`Self::order_rank`].
+    pub fn job_key(&self, job: &Job) -> JobKey {
+        let class = if self.is_upgrade(job) {
+            UPGRADE_CLASS
+        } else {
+            ""
+        };
         JobKey {
             series: job.series().to_string(),
             volume: job.volume().to_string(),
-            generation_id: if job.upgrade {
-                UPGRADE_ORDER_KEY.to_string()
-            } else {
-                job.gid.to_string()
-            },
+            generation_id: format!("{}{class}", job.gid),
         }
+    }
+
+    /// The rank of every order group: enabled row i's missing files 2i, its upgrades
+    /// 2i+1. Each generation's upgrades run at its place in the run order, after its
+    /// missing files and before the next generation's.
+    pub fn order_rank(&self) -> HashMap<String, usize> {
+        let mut rank = HashMap::new();
+        for (i, r) in self.enabled_rows().iter().enumerate() {
+            rank.insert(r.id.clone(), 2 * i);
+            rank.insert(format!("{}{UPGRADE_CLASS}", r.id), 2 * i + 1);
+        }
+        rank
     }
 
     pub fn failure_key_of(&self, job: &Job, row: &Generation) -> String {
@@ -220,30 +299,20 @@ impl Scheduler {
         let mut jobs = Vec::new();
         let mut stale: Vec<String> = Vec::new();
         for (rel, vol) in &self.owed.volumes {
-            let mut owed: Vec<Job> = vol
-                .rows
-                .iter()
-                .map(|g| Job {
-                    rel: rel.as_str().into(),
-                    gid: g.clone(),
-                    upgrade: false,
-                })
-                .collect();
-            if vol.upgrade
-                && let Some(p) = &primary
-                && !vol.rows.iter().any(|g| &**g == p)
-            {
-                owed.push(Job::upgrade(rel, p));
-            }
-            for job in owed {
+            for job in super::by_volume::owed_jobs(rel, vol, primary.as_deref()) {
                 let Some(row) = self.row(&job.gid) else {
                     continue;
                 };
-                let key = self.failure_key_of(&job, row);
-                let record = self.failures.get(&key).and_then(Value::as_object);
+                // The key is a new string per job, and with no failure records there is
+                // nothing to look up with it.
+                let key = (!self.failures.is_empty()).then(|| self.failure_key_of(&job, row));
+                let record = key
+                    .as_ref()
+                    .and_then(|k| self.failures.get(k))
+                    .and_then(Value::as_object);
                 match eligibility_in(record, Some(vol.mtime), now, poll, &fleet) {
                     Eligibility::BackedOff | Eligibility::Parked => continue,
-                    Eligibility::Replaced => stale.push(key),
+                    Eligibility::Replaced => stale.extend(key),
                     _ => {}
                 }
                 if !exclude.contains(&job) {
@@ -257,9 +326,17 @@ impl Scheduler {
             }
             self.save_failures();
         }
-        let mut rank = self.rank();
-        rank.insert(UPGRADE_ORDER_KEY.to_string(), rank.len());
-        order_jobs(jobs, &rank, Self::job_key, &self.last_served)
+        let ordered = order_jobs(
+            jobs,
+            &self.order_rank(),
+            |j| self.job_key(j),
+            &self.last_served,
+        );
+        if self.settings.by_volume {
+            self.volume_order(ordered)
+        } else {
+            ordered
+        }
     }
 
     /// A job is no longer owed (taken, finished, or found done at claim).
@@ -269,10 +346,30 @@ impl Scheduler {
                 vol.upgrade = false;
             } else {
                 vol.rows.retain(|g| *g != job.gid);
+                vol.outdated.retain(|g| *g != job.gid);
             }
             if vol.rows.is_empty() && !vol.upgrade && vol.skipped.is_empty() {
                 self.owed.volumes.remove(&*job.rel);
+                self.volumes_started.remove(&*job.rel);
+                self.note_finished(&job.rel);
             }
+        }
+    }
+
+    /// Volume `rel` owes nothing any more: kept a day for the queue file v2's `done`
+    /// entries ([`Self::recent_finished`]).
+    pub fn note_finished(&mut self, rel: &str) {
+        let now = self.now();
+        self.recent_finished.shift_remove(rel);
+        self.recent_finished.insert(rel.to_string(), now);
+        let day = bunko_sched::series_queue::DONE_KEEP_SECONDS as f64;
+        while self.recent_finished.len() > super::RECENT_FINISHED_MAX
+            || self
+                .recent_finished
+                .first()
+                .is_some_and(|(_, at)| *at + day <= now)
+        {
+            self.recent_finished.shift_remove_index(0);
         }
     }
 
@@ -300,51 +397,131 @@ impl Scheduler {
         runner_pools(&machine_pools(&stored, &row.pools.to_value()))
     }
 
-    /// The page suffixes of `rel`'s volume (lowercase, with the dot), read from its zip
-    /// directory and kept while its size and mtime stay. None: not readable here (the
-    /// claim's own checks then decide).
-    fn page_suffixes(&mut self, rel: &str) -> Option<Arc<[String]>> {
+    /// The page suffixes of `rel`'s volume, kept on its owed entry while its size and
+    /// mtime stay ([`crate::ocr::owed::OwedVolume::page_suffixes`]). On a local library
+    /// a miss is read here; on a remote one (spec §8: the actor reads no archive) it is
+    /// asked of a helper ([`Self::start_suffix_reads`]) and the volume waits.
+    fn page_suffixes(&mut self, rel: &str) -> Suffixes {
         let path = self.library().join(rel);
-        let meta = std::fs::metadata(&path).ok()?;
-        let stamp = (meta.len(), crate::ocr::types::mtime_ns(&meta));
-        if let Some((size, mtime, suffixes)) = self.page_suffixes.get(rel)
-            && (*size, *mtime) == stamp
+        let Some(stamp) = stamp_of(&path) else {
+            return Suffixes::Unknown;
+        };
+        if let Some(v) = self.owed.volumes.get(rel)
+            && let Some((at, read)) = &v.page_suffixes
+            && *at == stamp
         {
-            return Some(suffixes.clone());
+            return Suffixes::from(read);
         }
-        let volume = bunko_library::Volume::open(&path).ok()?;
-        let suffixes: BTreeSet<String> = volume
-            .pages()
-            .iter()
-            .filter_map(|page| {
-                let name = page.path.rsplit('/').next().unwrap_or(&page.path);
-                name.rfind('.').map(|i| name[i..].to_ascii_lowercase())
-            })
-            .collect();
-        let suffixes: Arc<[String]> = suffixes.into_iter().collect();
-        if self.page_suffixes.len() >= 4096 {
-            self.page_suffixes.clear();
+        if self.remote_library() {
+            // Only an owed volume keeps them: anything else would be asked for again
+            // and again.
+            // At most a batch is asked for at a time, in the order the volumes were
+            // looked at (claim priority): an older processor facing a long backlog of
+            // unknown volumes is offered the first it reads after one batch, not after
+            // the whole backlog; the next pass asks for the next ones.
+            if self.suffixes_wanted.len() < SUFFIX_BATCH
+                && self.owed.volumes.contains_key(rel)
+                && !self.suffixes_failed.contains(rel)
+            {
+                self.suffixes_wanted.insert(rel.to_string());
+            }
+            return Suffixes::Wait;
         }
-        self.page_suffixes
-            .insert(rel.to_string(), (stamp.0, stamp.1, suffixes.clone()));
-        Some(suffixes)
+        let Ok(read) = read_page_suffixes(&path) else {
+            return Suffixes::Unknown;
+        };
+        let out = Suffixes::from(&read);
+        if let Some(v) = self.owed.volumes.get_mut(rel) {
+            v.page_suffixes = Some((stamp, read));
+        }
+        out
+    }
+
+    /// Read the page suffixes `machine_reads` asked for, on a helper thread (one batch
+    /// of at most [`SUFFIX_BATCH`] at a time, in the order asked; called at the end of
+    /// every pump). Each batch answers on its own, so the lanes look again after it.
+    pub(super) fn start_suffix_reads(&mut self) {
+        if self.suffixes_reading || self.suffixes_wanted.is_empty() || self.stopping {
+            return;
+        }
+        self.suffixes_reading = true;
+        let library = self.library();
+        let n = self.suffixes_wanted.len().min(SUFFIX_BATCH);
+        let rels: Vec<String> = self.suffixes_wanted.drain(..n).collect();
+        self.run_background(Box::new(move || {
+            let read = rels
+                .into_iter()
+                .map(|rel| {
+                    let path = library.join(&rel);
+                    let stamp = stamp_of(&path);
+                    // A panic on a malformed archive must still answer, or no read
+                    // would start again and the scan would never end: the volume is
+                    // then judged by the claim's own checks, as a damaged one is.
+                    let read = std::panic::catch_unwind(|| read_page_suffixes(&path))
+                        .unwrap_or_else(|_| {
+                            tracing::warn!("reading the page formats of {rel} panicked");
+                            Ok(PageSuffixes::Unreadable)
+                        })
+                        .map_err(|e| e.to_string());
+                    (rel, stamp, read)
+                })
+                .collect();
+            Msg::PageSuffixesRead(read)
+        }));
+    }
+
+    /// A helper's page suffixes: kept on each volume still owed, and every lane looks
+    /// again. One that could not be read waits for the next walk.
+    pub(super) fn page_suffixes_read(
+        &mut self,
+        read: Vec<(String, Option<Stamp>, Result<PageSuffixes, String>)>,
+    ) {
+        self.suffixes_reading = false;
+        for (rel, stamp, result) in read {
+            match (stamp, result) {
+                (Some(stamp), Ok(read)) => {
+                    if let Some(v) = self.owed.volumes.get_mut(&rel) {
+                        v.page_suffixes = Some((stamp, read));
+                    }
+                }
+                (_, Err(e)) => {
+                    tracing::warn!("could not read the page formats of {rel}: {e}");
+                    self.suffixes_failed.insert(rel);
+                }
+                // Gone meanwhile: its removal follows.
+                (None, Ok(_)) => {}
+            }
+        }
+        self.bump();
+        if self.processing_hold().is_none() {
+            self.maybe_start_scan();
+        }
     }
 
     /// Whether machine `pid`'s release reads every page of `job`'s volume. This server's
     /// own OCR does; a processor is judged by the version it registered with
     /// ([`bunko_proto::PAGE_FORMATS_SINCE`]), so a volume is looked into only for a
     /// processor older than some page format. A volume it cannot read waits for one
-    /// that can instead of failing there.
+    /// that can instead of failing there; so does one whose pages are not known yet
+    /// (being read on a helper, remote store).
     pub fn machine_reads(&mut self, pid: &str, job: &Job) -> bool {
+        self.machine_reading(pid, job) == Some(true)
+    }
+
+    /// [`Self::machine_reads`], telling a volume whose pages are still being read
+    /// (None) from one the machine cannot read (`Some(false)`).
+    pub(super) fn machine_reading(&mut self, pid: &str, job: &Job) -> Option<bool> {
         let Some(machine) = self.machines.get(pid) else {
-            return false;
+            return Some(false);
         };
         if machine.local || bunko_proto::release_reads_every_page_format(&machine.host.version) {
-            return true;
+            return Some(true);
         }
         let (version, label) = (machine.host.version.clone(), machine.label());
-        let Some(suffixes) = self.page_suffixes(&job.rel) else {
-            return true;
+        let suffixes = match self.page_suffixes(&job.rel) {
+            Suffixes::Known(suffixes) => suffixes,
+            Suffixes::Unknown => return Some(true),
+            Suffixes::Wait => return None,
         };
         let unread: Vec<&str> = suffixes
             .iter()
@@ -352,7 +529,7 @@ impl Scheduler {
             .map(String::as_str)
             .collect();
         if unread.is_empty() {
-            return true;
+            return Some(true);
         }
         if self.unreadable_logged.insert((job.clone(), label.clone())) {
             let version = if version.is_empty() {
@@ -366,7 +543,7 @@ impl Scheduler {
                 unread.join(", ")
             ));
         }
-        false
+        Some(false)
     }
 
     /// The release machine `pid` runs: what it registered with; this server's own OCR
@@ -382,7 +559,7 @@ impl Scheduler {
     /// Whether machine `pid` may try `job` again, given its failure record: a failure of
     /// the volume itself only by a release that has not tried it (or any once the
     /// library's release changed); see `bunko_sched::failures::machine_may_retry`.
-    fn may_retry_on(&self, pid: &str, job: &Job) -> bool {
+    pub(super) fn may_retry_on(&self, pid: &str, job: &Job) -> bool {
         let Some(row) = self.row(&job.gid) else {
             return true;
         };
@@ -613,20 +790,76 @@ impl Scheduler {
     }
 
     pub fn held(&self, machine_name: &str) -> bool {
-        self.update_drain || self.holds.get(machine_name).copied().unwrap_or(0) > 0
+        self.update_drain
+            || self.storage_hold().is_some()
+            || self.holds.get(machine_name).copied().unwrap_or(0) > 0
     }
 
-    /// Hold (or release) every machine for an automatic update: no new claims; the
-    /// claims in flight finish and upload.
+    /// Why a remote library store takes no new claims now (spec §3.5, §9.1
+    /// `held.reason`): `storage-offline`, `storage-auth`, `storage-full`,
+    /// `storage-transfer-quota` or `storage-lease`. None on a local library, and while
+    /// the store is online or still syncing.
+    pub fn storage_hold(&self) -> Option<&'static str> {
+        use bunko_store::{Blocked, Health};
+        let store = bunko_store::store_for(&self.library())?;
+        if !store.caps().remote {
+            return None;
+        }
+        match store.health() {
+            Health::Online | Health::Syncing { .. } | Health::Suspect => None,
+            Health::Degraded { .. } | Health::Offline => Some("storage-offline"),
+            Health::NeedsReauth => Some("storage-auth"),
+            Health::Blocked(Blocked::StorageFull) => Some("storage-full"),
+            Health::Blocked(_) => Some("storage-transfer-quota"),
+            Health::LeaseHeld { .. } => Some("storage-lease"),
+        }
+    }
+
+    /// Does `job`'s result replace a file the library has, in place: an upgrade's swap,
+    /// or a generation layer written again over its own outdated file (critique C10)?
+    /// That is a Sync write; a new file is a Deferred one.
+    pub fn replaces_in_place(&self, job: &Job) -> bool {
+        job.upgrade
+            || self
+                .owed
+                .volumes
+                .get(&*job.rel)
+                .is_some_and(|v| v.outdated.iter().any(|g| **g == *job.gid))
+    }
+
+    /// Why the jobs that replace a file in place ([`Self::replaces_in_place`]: upgrades,
+    /// and outdated layers written again) wait while the rest of the queue runs, or
+    /// None: on a cloud library this Bunko is still claiming (its first sync, the
+    /// settle wait, or confirming its claim, spec §9.2). Such a replace is a Sync write
+    /// checked against the cloud's current version, which only the Bunko holding the
+    /// library may make; a new OCR file is a Deferred write that waits in the outbox,
+    /// so other jobs run.
+    pub fn upgrade_hold(&self) -> Option<String> {
+        let store = bunko_store::store_for(&self.library())?;
+        if !store.caps().remote {
+            return None;
+        }
+        let claiming = store.claiming()?;
+        Some(match claiming.left {
+            Some(left) => format!(
+                "{UPGRADES_WAIT}; it is still claiming it (about {} left)",
+                bunko_remote::status::about(left)
+            ),
+            None => format!("{UPGRADES_WAIT}; it is still claiming it"),
+        })
+    }
+
+    /// Hold (or release) every machine for an update: no new claims and no new
+    /// benchmarks; the claims in flight finish and upload.
     pub fn set_update_drain(&mut self, on: bool) {
         if self.update_drain == on {
             return;
         }
         self.update_drain = on;
         self.log(if on {
-            "OCR holds new work: an automatic update installs once the volumes in flight finish"
+            "OCR holds new work: an update installs once the volumes in flight finish"
         } else {
-            "OCR takes new work again (the automatic update is not happening now)"
+            "OCR takes new work again (the update is not happening now)"
         });
         self.bump();
         self.bump_page();
@@ -635,6 +868,7 @@ impl Scheduler {
                 lane.idle_at = None;
             }
             self.maybe_start_scan();
+            self.bench_after_update_drain();
         }
     }
 
@@ -751,6 +985,12 @@ impl Scheduler {
         precision_pick_needed(row, profile.as_ref(), supported.as_ref()).then_some("precision")
     }
 
+    /// The benchmark of row `gid` on the machine named `machine` is asked for or runs.
+    pub fn autobench_asked(&self, machine: &str, gid: &str) -> bool {
+        let key = (profile_key(machine).to_string(), gid.to_string());
+        self.autobench.asked.contains(&key) || self.autobench.inflight.contains(&key)
+    }
+
     pub fn want_autobench(&mut self, pid: &str, row: &Generation) {
         let Some(name) = self.machines.get(pid).map(|m| m.name.clone()) else {
             return;
@@ -788,12 +1028,18 @@ impl Scheduler {
         let Some(lane) = self.lanes.iter().find(|l| l.id == lane_id).cloned() else {
             return (None, false);
         };
-        let Some(mname) = self.machines.get(&lane.pid).map(|m| m.name.clone()) else {
+        let Some((mname, local)) = self
+            .machines
+            .get(&lane.pid)
+            .map(|m| (m.name.clone(), m.local))
+        else {
             return (None, false);
         };
         let pid = lane.pid.clone();
-        // Phase A.
+        // Phase A. This server's own OCR turned off takes nothing (turning it off drops
+        // its lanes; this holds whatever path the setting took).
         if self.stopping
+            || (local && !self.settings.local_processing)
             || self.held(&mname)
             || self.breaker_open(&pid)
             || self.machine_paused(&pid)
@@ -806,11 +1052,24 @@ impl Scheduler {
             .cloned()
             .chain(self.attempted.iter().cloned())
             .collect();
-        // Phase B.
-        let proposed = self.candidates(&unavailable, true);
+        // Phase B. Upgrade jobs (and outdated layers written again) wait while this
+        // Bunko is still claiming a cloud library: their replace needs the lease. The
+        // rest of the queue runs.
+        let mut proposed = self.candidates(&unavailable, true);
+        if self.upgrade_hold().is_some() {
+            proposed.retain(|j| !self.replaces_in_place(j));
+        }
+        // By volume: the jobs of volumes this lane started come first and are never left
+        // to another lane; of the rest, only the jobs open to it.
+        let by_volume = self.settings.by_volume;
+        let (mine, proposed) = if by_volume {
+            self.volume_turns(&lane, proposed)
+        } else {
+            (Vec::new(), proposed)
+        };
         let mut offered: HashMap<String, bool> = HashMap::new();
         let mut walked_rows: Vec<String> = Vec::new();
-        for job in &proposed {
+        for job in mine.iter().chain(&proposed) {
             if !offered.contains_key(&*job.gid) {
                 walked_rows.push(job.gid.to_string());
                 let ok = self
@@ -829,30 +1088,43 @@ impl Scheduler {
             }
         }
         let backed_off = self.backed_off_rows(&pid, &walked_rows);
-        let left_to_warm = if gid.is_none() {
+        // By volume a warm session elsewhere runs its own volume next, not this row's
+        // last volume.
+        let left_to_warm = if gid.is_none() && !by_volume {
             self.rows_left_to_warm(&lane, &proposed)
         } else {
             HashSet::new()
         };
         let eft = self.eft_left(&lane, &proposed);
         // Phase C.
-        let rank = self.rank();
-        let rank_of = |j: &Job| {
-            if j.upgrade {
-                rank.len()
-            } else {
-                rank.get(&*j.gid).copied().unwrap_or(rank.len())
-            }
-        };
+        // A session on row i (rank 2i) drains for any job ranked before it that this
+        // machine would take: an earlier row's missing files or upgrades. Its own row's
+        // upgrades rank after it and never do. By volume a session drains when the
+        // lane's next job is another row's (the walk below).
+        let rank = self.order_rank();
         let mut preempt = false;
-        if let Some(g) = gid {
+        if let Some(g) = gid
+            && !by_volume
+        {
             let mine = rank.get(g).copied().unwrap_or(rank.len());
-            preempt = proposed.iter().any(|j| {
-                rank_of(j) < mine
+            let ranks: Vec<usize> = proposed
+                .iter()
+                .map(|j| {
+                    rank.get(&self.job_key(j).generation_id)
+                        .copied()
+                        .unwrap_or(rank.len())
+                })
+                .collect();
+            preempt = proposed.iter().zip(ranks).any(|(j, r)| {
+                r < mine
                     && !self.stopped.contains(&(j.gid.to_string(), mname.clone()))
                     && !backed_off.contains(&*j.gid)
                     && !unmeasured.contains(&*j.gid)
                     && offered.get(&*j.gid) == Some(&true)
+                    // Not a job left to a faster lane or one this machine gave back:
+                    // the session would drain, reopen on its own row and drain again.
+                    && !eft.skip.contains(j)
+                    && !self.returned_by.get(j).is_some_and(|by| by.contains(&pid))
             });
         }
         let mut ordered = proposed.clone();
@@ -871,27 +1143,33 @@ impl Scheduler {
                 ordered = free.into_iter().chain(taken).collect();
             }
         }
-        if let Some(mine) = &eft.mine {
-            if gid.is_some_and(|g| *mine.gid != *g) {
+        if let Some(best) = &eft.mine {
+            if gid.is_some_and(|g| *best.gid != *g) {
                 ordered.clear();
-            } else if let Some(pos) = ordered.iter().position(|j| j == mine) {
+                // By volume the session makes way for the lane's best next job.
+                preempt |= by_volume && mine.is_empty();
+            } else if let Some(pos) = ordered.iter().position(|j| j == best) {
                 let j = ordered.remove(pos);
                 ordered.insert(0, j);
             }
         }
         let library = self.library();
         let mut taken: Option<(Job, Generation)> = None;
-        for job in ordered {
-            if gid.is_some_and(|g| *job.gid != *g) {
+        let walk = mine
+            .into_iter()
+            .map(|j| (j, true))
+            .chain(ordered.into_iter().map(|j| (j, false)));
+        for (job, owned) in walk {
+            if !by_volume && gid.is_some_and(|g| *job.gid != *g) {
                 continue;
             }
             if self.stopped.contains(&(job.gid.to_string(), mname.clone()))
                 || backed_off.contains(&*job.gid)
-                || left_to_warm.contains(&*job.gid)
+                || (!owned && left_to_warm.contains(&*job.gid))
             {
                 continue;
             }
-            if eft.skip.contains(&job)
+            if (!owned && eft.skip.contains(&job))
                 || self.claims.contains_key(&job)
                 || self.attempted.contains(&job)
             {
@@ -910,16 +1188,46 @@ impl Scheduler {
             if offered.get(&*job.gid) != Some(&true) {
                 continue;
             }
-            if !crate::ocr::owed::still_owed(&library, &job.rel, &row, job.upgrade) {
+            // A row this machine has not measured takes nothing here until its benchmark
+            // lands, so once that benchmark is asked for, the row's other volumes are
+            // passed over unread. Each look at a volume lists its folder several times (a
+            // provider index read on a cloud library), and a large queue holds thousands.
+            if unmeasured.contains(&*job.gid) && self.autobench_asked(&mname, &job.gid) {
+                continue;
+            }
+            let probe = self.upgrade_probe();
+            let probe = probe
+                .as_deref()
+                .map(|u| u as &dyn crate::ocr::owed::UpgradeProbe);
+            if !crate::ocr::owed::still_owed_with(&library, &job.rel, &row, job.upgrade, probe) {
                 self.forget_candidate(&job);
                 continue;
             }
-            if !self.machine_takes(&pid, &job) {
+            if !self.may_retry_on(&pid, &job) {
                 continue;
+            }
+            match self.machine_reading(&pid, &job) {
+                Some(true) => {}
+                Some(false) => continue,
+                // Its pages are being read: a lane running the volume waits for them
+                // rather than start another volume.
+                None if owned => break,
+                None => continue,
             }
             if unmeasured.contains(&*job.gid) {
                 self.want_autobench(&pid, &row);
+                if owned {
+                    // The volume's next job waits for the benchmark, on this lane.
+                    preempt |= gid.is_some_and(|g| *job.gid != *g);
+                    break;
+                }
                 continue;
+            }
+            if by_volume && gid.is_some_and(|g| *job.gid != *g) {
+                // The lane's next job is another row's: this session ends, and the lane
+                // opens one for it.
+                preempt = true;
+                break;
             }
             taken = Some((job, row));
             break;
@@ -946,8 +1254,14 @@ impl Scheduler {
         if let Some(l) = self.lanes.iter_mut().find(|l| l.id == lane.id) {
             l.waiting_for_faster = false;
         }
-        let key = Self::job_key(job);
-        self.last_served.insert(key.generation_id, key.series);
+        // By volume a series' turn is taken when one of its volumes starts.
+        if !self.settings.by_volume || !self.volumes_started.contains(&*job.rel) {
+            let key = self.job_key(job);
+            self.last_served.insert(key.generation_id, key.series);
+        }
+        if self.settings.by_volume {
+            self.own_volume(lane, job);
+        }
         self.claims.insert(
             job.clone(),
             Claimed {
@@ -959,6 +1273,7 @@ impl Scheduler {
                 stamp,
                 settling: false,
                 row,
+                spool: None,
             },
         );
         self.bump();
@@ -999,7 +1314,14 @@ impl Scheduler {
             let Some(machine) = self.machines.get(&lane.pid) else {
                 continue;
             };
-            if self.held(&machine.name) || (!machine.local && self.breaker_open(&lane.pid)) {
+            if self.held(&machine.name)
+                || (!machine.local && self.breaker_open(&lane.pid))
+                || (machine.local && !self.settings.local_processing)
+            {
+                continue;
+            }
+            // By volume a lane with a volume to finish runs that next, not this work.
+            if lane.id != asker.id && self.lane_runs_a_volume(lane.id) {
                 continue;
             }
             let cards = self.lane_cards(lane.id);
@@ -1239,5 +1561,88 @@ impl Scheduler {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod supported_for_tests {
+    use super::supported_for;
+    use bunko_proto::{Catalog, Device};
+    use std::collections::{BTreeMap, HashSet};
+
+    fn dev(id: &str, provider: &str, formats: &[&str], only: &[(&str, &[&str])]) -> Device {
+        Device {
+            id: id.into(),
+            label: id.into(),
+            formats: formats.iter().map(|f| f.to_string()).collect(),
+            format_engines: only
+                .iter()
+                .map(|(f, e)| (f.to_string(), e.iter().map(|x| x.to_string()).collect()))
+                .collect::<BTreeMap<_, _>>(),
+            provider: Some(provider.into()),
+            arch: Some(if id == "cpu" { "x86_64" } else { "gfx1201" }.into()),
+        }
+    }
+
+    fn set(f: &[&str]) -> HashSet<String> {
+        f.iter().map(|x| x.to_string()).collect()
+    }
+
+    /// `auto` matches the engines' placement (`runtime::place_runnable`): the first GPU
+    /// when it runs the row's engine in some format, else the CPU. A GPU whose formats
+    /// serve other engines only is the CPU for this one.
+    #[test]
+    fn auto_is_the_first_gpu_that_runs_the_engine_else_the_cpu() {
+        // A gfx with hayai-nova's packages and no nar-small one: fp32 is hayai's and paddle's.
+        let hayai_only = Catalog {
+            devices: vec![
+                dev("cpu", "cpu", &["fp32"], &[]),
+                dev(
+                    "gpu:0",
+                    "rocm",
+                    &["fp32", "fp16"],
+                    &[
+                        ("fp32", &["hayai-nova", "paddle-manga"]),
+                        ("fp16", &["hayai-nova", "paddle-manga"]),
+                    ],
+                ),
+            ],
+            ..Default::default()
+        };
+        let auto = |c: &Catalog, e: &str| supported_for(c, "auto", "auto-accuracy", Some(e));
+        assert_eq!(
+            auto(&hayai_only, "hayai-nova"),
+            Some(set(&["fp32", "fp16"]))
+        );
+        assert_eq!(auto(&hayai_only, "nar-small"), Some(set(&["fp32"])));
+        assert_eq!(
+            supported_for(&hayai_only, "", "auto-accuracy", Some("nar-small")),
+            Some(set(&["fp32"]))
+        );
+        // A gfx with only nar-small's package, on a host whose CPU has hayai-nova's bf16
+        // package: a hayai row reads on the CPU, so a forced bf16 is the CPU's to run.
+        let nar_only = Catalog {
+            devices: vec![
+                dev("cpu", "cpu", &["fp32", "bf16"], &[]),
+                dev("gpu:0", "rocm", &["fp32"], &[("fp32", &["nar-small"])]),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(auto(&nar_only, "nar-small"), Some(set(&["fp32"])));
+        assert_eq!(
+            supported_for(&nar_only, "auto", "bf16", Some("hayai-nova")),
+            Some(set(&["fp32", "bf16"]))
+        );
+        // The engines place `auto` on the first GPU only: a later GPU that could run the
+        // engine is not where the row goes.
+        let second = Catalog {
+            devices: vec![
+                dev("cpu", "cpu", &["fp32"], &[]),
+                dev("gpu:0", "rocm", &[], &[]),
+                dev("gpu:1", "rocm", &["fp32", "fp16"], &[]),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(auto(&second, "hayai-nova"), Some(set(&["fp32"])));
     }
 }

@@ -1,10 +1,11 @@
 //! A [`PagePipeline`] with no models, for tests and for exercising a server's
 //! scheduler end to end: configurable load and page delays and failures, and a
-//! minimal valid `.mokuro` sidecar (one blank page per image member of the archive).
+//! minimal valid `.mokuro` sidecar (one page per image member of the archive, blank or
+//! with one text block).
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -35,12 +36,25 @@ pub struct FakeConfig {
     pub overlap: usize,
     /// Engines the catalog lists (default `["fake"]`).
     pub engines: Vec<String>,
+    /// The output revision announced for every listed engine and written into its
+    /// sidecars' `ocr_engine.revision`, right after the id (default: this build's
+    /// [`bunko_layout::sidecar::engine_revision`]), to stand in for an older or newer
+    /// processor (`processor-fake --engine-revision`, the rig's upgrade scenarios).
+    pub engine_revision: Option<u32>,
     /// Adds a `gpu:0` device computing in these formats; the engine runs there unless
     /// the row pins it to the CPU.
     pub gpu_formats: Option<Vec<String>>,
     /// Time per page at a resolved precision (instead of `page_delay`), for the
     /// precision engines (`hayai-nova`, `paddle-manga`).
     pub precision_page_delay: BTreeMap<String, Duration>,
+    /// Time per page when the engine runs on the CPU (instead of `page_delay`), for a
+    /// benchmark that tries a GPU row's engine stage on the CPU.
+    pub cpu_page_delay: Option<Duration>,
+    /// Time per page when a row on the AnimeText block detector (`animetext-blocks`)
+    /// detects on the CPU (instead of the engine's page time). With it and a GPU the
+    /// fake reports a detect stage, on `gpu:0` unless the row pins it to the CPU, for a
+    /// benchmark that tries the detect stage on the CPU.
+    pub detect_cpu_page_delay: Option<Duration>,
     /// The engine stage's width (`pools.stage_workers.engine`) divides the page time,
     /// up to this many workers; each worker past it slows a page by a quarter (0:
     /// widths change nothing).
@@ -54,6 +68,16 @@ pub struct FakeConfig {
     /// While set, a volume waits before its last page (until cleared or cancelled): a
     /// test can act on a volume that is certainly still running, however slow the host.
     pub hold: Option<Arc<AtomicBool>>,
+    /// Each volume, once started, waits until this file exists (or it is cancelled): a
+    /// test in another process holds a volume mid-OCR, as `processor-fake --hold-file`
+    /// does for the interop rig's "rename during OCR".
+    pub hold_file: Option<PathBuf>,
+    /// Every page gets one text block reading this (`processor-fake --page-text`), so a
+    /// reader has a block to correct; without it, pages are blank.
+    pub page_text: Option<String>,
+    /// A cancelled volume ends with `RunError::Fatal` instead of `Cancelled`, as a page
+    /// pipeline whose feeder saw the cancel first may report it.
+    pub fatal_on_cancel: bool,
 }
 
 /// The fake engine. Cheap to clone (clones share their counters).
@@ -66,7 +90,15 @@ pub struct FakePipeline {
 struct Inner {
     config: FakeConfig,
     opened: AtomicU64,
+    ended: AtomicU64,
     ran: Mutex<Vec<String>>,
+}
+
+impl FakeConfig {
+    fn revision_of(&self, engine: &str) -> u32 {
+        self.engine_revision
+            .unwrap_or_else(|| bunko_layout::sidecar::engine_revision(engine))
+    }
 }
 
 impl FakePipeline {
@@ -75,6 +107,7 @@ impl FakePipeline {
             inner: Arc::new(Inner {
                 config,
                 opened: AtomicU64::new(0),
+                ended: AtomicU64::new(0),
                 ran: Mutex::new(Vec::new()),
             }),
         }
@@ -87,6 +120,11 @@ impl FakePipeline {
     /// How many sessions were opened.
     pub fn opened(&self) -> u64 {
         self.inner.opened.load(Ordering::SeqCst)
+    }
+
+    /// How many times [`PagePipeline::session_ended`] was called.
+    pub fn sessions_ended(&self) -> u64 {
+        self.inner.ended.load(Ordering::SeqCst)
     }
 
     /// Every claim `run_volume` was called for, in call order.
@@ -161,6 +199,10 @@ impl PagePipeline for FakePipeline {
                     .map(|n| n.get() as u32),
             },
             catalog: Catalog {
+                engine_revisions: engines
+                    .iter()
+                    .map(|e| (e.clone(), config.revision_of(e)))
+                    .collect(),
                 engines,
                 detectors: vec!["ppocr-manga".into()],
                 devices: {
@@ -242,6 +284,15 @@ impl PagePipeline for FakePipeline {
             .copied()
             .unwrap_or(1)
             .max(1);
+        let animetext = spec.detector.as_deref() == Some("animetext-blocks");
+        let detect =
+            (animetext && config.detect_cpu_page_delay.is_some() && config.gpu_formats.is_some())
+                .then(
+                    || match spec.pools.stage_device.get("detect").map(String::as_str) {
+                        Some("cpu") => "cpu".to_string(),
+                        _ => "gpu:0".to_string(),
+                    },
+                );
         Ok(Box::new(FakeRunner {
             pipeline: self.inner.clone(),
             engine: spec.engine.clone(),
@@ -249,9 +300,14 @@ impl PagePipeline for FakePipeline {
             items: AtomicU64::new(0),
             behind: Mutex::new(Duration::ZERO),
             device,
+            detect,
             precision,
             width,
         }))
+    }
+
+    fn session_ended(&self) {
+        self.inner.ended.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -263,6 +319,8 @@ struct FakeRunner {
     /// How far behind schedule the last volume ended, owed by the next ([`Pacer`]).
     behind: Mutex<Duration>,
     device: String,
+    /// The detect stage's device, when the fake reports one (`detect_cpu_page_delay`).
+    detect: Option<String>,
     precision: String,
     width: u32,
 }
@@ -270,10 +328,13 @@ struct FakeRunner {
 impl FakeRunner {
     fn page_delay(&self) -> Duration {
         let config = &self.pipeline.config;
-        let base = config
-            .precision_page_delay
-            .get(&self.precision)
-            .copied()
+        let cpu = config.cpu_page_delay.filter(|_| self.device == "cpu");
+        let detect_cpu = config
+            .detect_cpu_page_delay
+            .filter(|_| self.detect.as_deref() == Some("cpu"));
+        let base = detect_cpu
+            .or(cpu)
+            .or_else(|| config.precision_page_delay.get(&self.precision).copied())
             .unwrap_or(config.page_delay);
         let useful = self.width.min(config.useful_width).max(1);
         // Workers past the useful width contend: each costs a quarter of a page.
@@ -326,6 +387,9 @@ impl VolumeRunner for FakeRunner {
         stage_workers.insert("engine".to_string(), self.width);
         let mut stage_device = BTreeMap::new();
         stage_device.insert("engine".to_string(), self.device.clone());
+        if let Some(d) = &self.detect {
+            stage_device.insert("detect".to_string(), d.clone());
+        }
         ReadyInfo {
             weights,
             stage_workers,
@@ -356,6 +420,28 @@ impl VolumeRunner for FakeRunner {
         progress: &dyn Fn(PageProgress),
         cancel: &CancelToken,
     ) -> Result<VolumeOutcome, RunError> {
+        match self.run(archive, meta, out, progress, cancel) {
+            Err(RunError::Cancelled) if self.pipeline.config.fatal_on_cancel => Err(
+                RunError::Fatal("the OCR pipeline stopped before this volume did".into()),
+            ),
+            other => other,
+        }
+    }
+
+    fn stats(&self) -> Option<PipelineReport> {
+        self.counters()
+    }
+}
+
+impl FakeRunner {
+    fn run(
+        &self,
+        archive: &Path,
+        meta: &VolumeMeta,
+        out: &Path,
+        progress: &dyn Fn(PageProgress),
+        cancel: &CancelToken,
+    ) -> Result<VolumeOutcome, RunError> {
         let config = &self.pipeline.config;
         self.pipeline.ran.lock().push(meta.claim.clone());
         let mut pacer = Pacer::start(std::mem::take(&mut *self.behind.lock()));
@@ -368,6 +454,16 @@ impl VolumeRunner for FakeRunner {
                 "no page images found in {}.cbz",
                 meta.stem
             )));
+        }
+        if let Some(file) = &config.hold_file {
+            while !file.exists() {
+                if cancel.is_cancelled() {
+                    return Err(RunError::Cancelled);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // The page schedule starts after the wait, not before it.
+            pacer = Pacer::start(Duration::ZERO);
         }
         let total = names.len() as u32;
         let mut out_pages = Vec::new();
@@ -393,7 +489,17 @@ impl VolumeRunner for FakeRunner {
                 ));
             }
             self.items.fetch_add(1, Ordering::SeqCst);
-            out_pages.push(json!({"version": "0.2.5", "img_width": 0, "img_height": 0, "blocks": [], "img_path": name}));
+            let blocks = match &config.page_text {
+                Some(text) => json!([{
+                    "box": [10, 10, 40, 110],
+                    "vertical": true,
+                    "font_size": 30,
+                    "lines_coords": [[[10.0, 10.0], [40.0, 10.0], [40.0, 110.0], [10.0, 110.0]]],
+                    "lines": [text],
+                }]),
+                None => json!([]),
+            };
+            out_pages.push(json!({"version": "0.2.5", "img_width": 0, "img_height": 0, "blocks": blocks, "img_path": name}));
             progress(PageProgress::Page {
                 done: i as u32 + 1,
                 total,
@@ -409,7 +515,7 @@ impl VolumeRunner for FakeRunner {
             "title_uuid": meta.title_uuid,
             "volume": meta.volume,
             "volume_uuid": meta.volume_uuid,
-            "ocr_engine": {"id": self.engine, "generator": "mokuro-bunko", "precision": self.precision},
+            "ocr_engine": {"id": self.engine, "revision": config.revision_of(&self.engine), "generator": "mokuro-bunko", "precision": self.precision},
             "pages": out_pages,
         });
         let tmp = out.with_file_name(format!(
@@ -429,11 +535,11 @@ impl VolumeRunner for FakeRunner {
         Ok(VolumeOutcome {
             pages: total,
             failed_pages: 0,
-            stats: self.stats(),
+            stats: self.counters(),
         })
     }
 
-    fn stats(&self) -> Option<PipelineReport> {
+    fn counters(&self) -> Option<PipelineReport> {
         let elapsed = self.started.elapsed().as_secs_f64();
         let items = self.items.load(Ordering::SeqCst);
         Some(PipelineReport {

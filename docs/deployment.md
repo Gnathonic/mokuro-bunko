@@ -165,8 +165,10 @@ new server nothing installs until `/setup` finishes: its "OCR on this machine"
 choice decides, and finishing starts the install. After that, at every start
 (and on a processor, which has no setup), when
 local OCR is on, an enabled generation needs the backend (hayai-nova,
-paddle-manga; a processor: always) and no fitting pack of this release is
-installed, they start serving at once and run the same detection and install
+paddle-manga; when this machine's pack is a GPU one, also nar-small, charspot-small and
+rows on `animetext-blocks`; a processor: always) and no fitting pack this release opens is
+installed (its own, or one of an earlier release that builds the same pack; 0.8.0
+opens no 0.7.x pack, since backend packs are tied to the release), they start serving at once and run the same detection and install
 (`install-ocr --if-needed`, as a child process) meanwhile; with the pack in
 place, the same run fetches missing models:
 
@@ -187,10 +189,35 @@ place, the same run fetches missing models:
 - `MOKURO_OCR_AUTO_INSTALL=false`: never by itself; the missing backend is a
   problem with an Install button instead.
 
+The Vulkan pack (with `ocr.backend: auto`, any GPU on Linux x64; AMD and Intel
+GPUs on Windows) is optional: its runtimes are only more candidates for the
+machine's benchmark, and the libtorch pack serves without it. A machine whose
+libtorch pack is in place therefore never waits for it. It is fetched in the
+background after the libtorch pack's install, or at the start when only it is
+missing, and while it downloads a processor stays available and the server's
+own OCR keeps running. A fetch that fails is a warning (the optional pack is
+not installed, OCR runs without it) with a Retry button, and is recorded in
+`<backends>/.optional-pack.json`. The next automatic fetch waits 5, 15 and 60
+minutes, then a day; a release that has published nothing for it waits a day
+at once. Reconnects and restarts do not fetch it again sooner, and neither does
+another release (it starts afresh), and neither does turning local processing
+on or saving the backend preference: only Retry fetches at once. A fetch that
+succeeds makes a processor register again once, so its new runtimes join the
+benchmark, and so does a Vulkan pack installed by hand after a failed fetch (its
+warning goes at the next check).
+
+Where the Vulkan pack is the machine's only GPU route (`ocr.backend: vulkan`, AMD
+and Intel GPUs on Windows, an AMD GPU with no ROCm build, an NVIDIA driver too old
+for CUDA), the libtorch pack it has is the CPU one. Its first fetch is then waited
+for as an install is, so the machine is not benchmarked on the CPU meanwhile. A
+failed fetch ends that wait: the machine runs on the CPU, and the later tries above
+run on the side.
+
 While the install runs, and after a failed one with no pack in place, the
 machine does no OCR at all, ppocr-manga included; other processors keep
 working. Only with `MOKURO_OCR_AUTO_INSTALL=false` does it run without the
-backend, offering ppocr-manga alone.
+backend, offering ppocr-manga and the engines that read on ONNX Runtime on the CPU
+(nar-small, charspot-small).
 
 ### OCR models
 
@@ -246,8 +273,10 @@ you in and opens the admin panel's **This server** tab, where the OCR backend's
 background install shows its progress; a new server installs nothing before
 that. If setup turned on HTTPS, the server restarts instead and you sign in at
 the https:// address. From the machine
-itself that just works. From another machine
-(a server in Docker, on a NAS, or reached over SSH) the page first asks for a
+itself that just works, at `http://localhost:<port>/setup` (or `127.0.0.1`,
+`[::1]`). From another machine
+(a server in Docker, on a NAS, or reached over SSH), through a reverse proxy, or
+at another name for this machine, the page first asks for a
 one-time **setup code**: while no admin exists the server makes a new code at
 every start and prints it in its log:
 
@@ -448,10 +477,12 @@ Expose your local server to the internet without port forwarding:
    ```
 
 `mokuro-bunko tunnel cloudflare` starts a temporary quick tunnel instead, for
-testing. A tunnel or CDN in front of the library also carries the processors'
-sidecar uploads, which can be tens of MB, and a long-lived WebSocket; if it
-limits request bodies below that, point processors at an address that reaches
-the server directly (see below).
+testing. On a terminal it asks whether to add the tunnel's URL to the CORS allowed
+origins. Started without one (detached, or as a service), it asks nothing and adds
+nothing; `--cors yes` adds the URL and `--cors no` never asks. A tunnel or CDN in
+front of the library also carries the processors' sidecar uploads, which can be tens
+of MB, and a long-lived WebSocket; if it limits request bodies below that, point
+processors at an address that reaches the server directly (see below).
 
 ## Remote OCR processors
 
@@ -511,9 +542,12 @@ ocr:
   local_processing: false
 ```
 
-(or `MOKURO_OCR_LOCAL_PROCESSING=false`, or `ocr.backend: skip`). Restart the
-library after changing it. The queue then holds (the queue page and the admin
-panel say "No processor connected") until a processor logs in.
+(or `MOKURO_OCR_LOCAL_PROCESSING=false`, or `ocr.backend: skip`). A file edit
+or the environment variable applies at the next start; turning OCR on this
+machine off in the admin panel's **This server** applies at once, and ends this
+server's OCR worker, returning its memory and GPU memory. The queue then holds
+(the queue page and the admin panel say "No processor connected") until a
+processor logs in.
 
 The generations to run are configured on the library, as usual; processors
 run whatever the library sends them.
@@ -954,7 +988,8 @@ backend](#ocr-backend-install-ocr)), with what the container was given:
 3. It applies `ocr.backend` (`MOKURO_OCR_BACKEND`): `auto` takes that GPU,
    `cpu` stays on the CPU, `cuda` / `rocm` take that vendor's GPU, or the CPU
    with a note when it is not there.
-4. It downloads the matching backend pack of this release into
+4. It downloads the matching backend pack of this release (unless one of an
+   earlier release with the same pack is already there; for 0.8.0 no 0.7.x pack is) into
    `/data/backends` (~80 MB for the CPU; ~350 MB plus ~1.6 GB of NVIDIA's CUDA
    libraries from PyPI; ~3 GB for AMD) and the models of the enabled OCR
    engines into `/data/models`; local OCR then starts by itself.
@@ -963,7 +998,14 @@ Later starts find the pack and download nothing. Started with a different GPU
 (or with `MOKURO_OCR_BACKEND` asking for a GPU it now sees) the container
 installs that GPU's pack and removes the one it replaces; started without its
 GPU it keeps the GPU pack, which runs on the CPU too. An image update installs
-the new release's pack on its first start. If the download fails, the server
+the new release's pack on its first start when the release does not open the old one:
+the first start of a 0.8.0 container over a 0.7.x pack in `/data/backends` installs
+0.8.0's pack (about 350 MB for NVIDIA, whose unchanged CUDA libraries are taken from the
+old pack, about 3 GB for AMD) before OCR starts, then removes the old one; a Vulkan
+pack of 0.7.x (about 20 MB) is replaced too, in the background, or before OCR
+starts where it is the machine's only GPU route. With `MOKURO_OCR_AUTO_INSTALL=false` the
+old pack is not loaded either: OCR stays on ppocr-manga and the ONNX CPU routes
+(nar-small, charspot-small, the detectors) until `install-ocr` has run. If the download fails, the server
 keeps serving, but its own OCR, ppocr-manga included, waits for the pack;
 remote processors keep working. The admin panel shows the failure with a
 Retry button; a network failure is also retried after 5, 15 and 60 minutes,
@@ -996,6 +1038,49 @@ lite image (or `latest` with `MOKURO_OCR_LOCAL_PROCESSING=false`) and a
 [remote processor](#remote-ocr-processors) on the GPU machine. The setup page
 asks for the setup code even from a browser on the Docker host (see
 [First start](#first-start)): `docker logs mokuro-bunko` shows it.
+
+### A library folder on the host
+
+To keep the library in a folder of the host (the one Mokuro Reader's Local Folder
+uses on that machine, a second disk, a mounted share), mount it into the container
+and point `MOKURO_LIBRARY_PATH` at the mount (see [A library folder you
+choose](configuration.md#a-library-folder-you-choose)):
+
+```yaml
+services:
+  mokuro-bunko:
+    image: ghcr.io/gnathonic/mokuro-bunko:latest
+    volumes:
+      - mokuro-data:/data
+      - /srv/manga:/library
+    environment:
+      - PUID=1000   # the owner of /srv/manga
+      - PGID=1000
+      - MOKURO_LIBRARY_BACKEND=folder
+      - MOKURO_LIBRARY_PATH=/library
+      # Lets the setup wizard and the Storage tab choose a folder in the mount.
+      - MOKURO_LIBRARY_FOLDER_ROOTS=/library
+volumes:
+  mokuro-data:
+```
+
+- `bunko-init` chowns only the storage and config directories, never the library
+  folder (`TAKE_OWNERSHIP` included): set `PUID`/`PGID` to the folder's owner, or
+  make it writable for them. Connecting to a folder Bunko cannot write warns that
+  OCR results, covers and series info cannot be saved there.
+- In the setup wizard, type `/library`: **Browse…** is offered only in a browser
+  on the server's own machine, and inside a container it would list the
+  container's folders anyway.
+- A browser on the Docker host reaches the container through Docker's network, so
+  Bunko counts it as another computer: the wizard and the Storage tab connect a
+  library folder only at or under `MOKURO_LIBRARY_FOLDER_ROOTS`
+  (`storage.library.folder_roots`), which no page can change. Without it they
+  refuse and say so; `docker exec -it mokuro-bunko mokuro-bunko library connect
+  folder --path /library` works either way. See [Which
+  folders](configuration.md#which-folders).
+- On Docker Desktop (Mac, Windows) the container hears nothing of changes made on
+  the host: they show at `storage.library.poll.idle_s` (300 s by default). On Linux
+  a bind mount passes changes on at once.
 
 ### Docker Compose
 

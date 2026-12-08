@@ -15,6 +15,11 @@
 //!   for every other ending the processor removes it itself.
 //! * Dropping the op sender (or [`LocalLink::shutdown`]) is the processor leaving:
 //!   every session is abandoned and nothing more is said.
+//! * Events come out on a bounded channel ([`EVENTS_CAPACITY`]), so an owner that reads
+//!   them slowly holds them back rather than queueing them up on its side. They wait in
+//!   the hub's own queue instead, which is not bounded (the hub never waits to say
+//!   something): this link is for tests and in-process use. This server's OCR worker
+//!   does not use it; its output bounds what waits (`worker::child`).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,7 +32,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::bench::BenchConfig;
 use crate::pipeline::{MachineInfo, PagePipeline};
-use crate::session::{Hub, Link, LocalLink as LocalPaths};
+use crate::session::{Hub, HubControl, Link, LocalLink as LocalPaths};
+
+/// How many events [`LocalLink::events`] holds before the processor waits for its
+/// reader.
+pub const EVENTS_CAPACITY: usize = 16;
 
 /// Where the local processor writes sidecars for the server to collect.
 #[derive(Debug, Clone)]
@@ -50,7 +59,7 @@ pub struct LocalLink {
     /// Ops in (the same [`Op`]s a remote processor receives).
     pub ops: mpsc::Sender<Op>,
     /// Events out (the same [`Event`]s a remote processor sends).
-    pub events: mpsc::UnboundedReceiver<Event>,
+    pub events: mpsc::Receiver<Event>,
     shutdown: CancellationToken,
     task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -106,8 +115,24 @@ impl LocalProcessor {
         bench: BenchConfig,
         control: Option<bunko_control::Control>,
     ) -> LocalLink {
+        Self::spawn_with_control(
+            pipeline,
+            config,
+            bench,
+            HubControl::from_control(control.as_ref()),
+        )
+    }
+
+    /// [`LocalProcessor::spawn_with`] obeying a bare pause watch and reporting into a
+    /// bare activity (either may be absent), with no control API around them.
+    pub fn spawn_with_control(
+        pipeline: Arc<dyn PagePipeline>,
+        config: LocalConfig,
+        bench: BenchConfig,
+        control: HubControl,
+    ) -> LocalLink {
         let (ops_tx, mut ops_rx) = mpsc::channel::<Op>(64);
-        let (events_tx, events_rx) = mpsc::unbounded_channel::<Event>();
+        let (events_tx, events_rx) = bounded_events();
         let shutdown = CancellationToken::new();
         let leaving = Arc::new(AtomicBool::new(false));
         let hub = Hub::new(
@@ -141,4 +166,21 @@ impl LocalProcessor {
             task: Some(task),
         }
     }
+}
+
+/// The hub's event sender, and the bounded receiver its events reach through a
+/// forwarder. Only the receiver's side is bounded: the hub never waits to say
+/// something, so while the reader lags its events wait, unbounded, in front of the
+/// forwarder.
+pub(crate) fn bounded_events() -> (mpsc::UnboundedSender<Event>, mpsc::Receiver<Event>) {
+    let (hub_tx, mut hub_rx) = mpsc::unbounded_channel::<Event>();
+    let (tx, rx) = mpsc::channel::<Event>(EVENTS_CAPACITY);
+    tokio::spawn(async move {
+        while let Some(event) = hub_rx.recv().await {
+            if tx.send(event).await.is_err() {
+                return;
+            }
+        }
+    });
+    (hub_tx, rx)
 }

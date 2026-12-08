@@ -7,8 +7,8 @@
 //!   ([`fetch::ArchiveFetcher`]: `Range`/`If-Range` resume, CRC verification, the
 //!   `volume_returned` classes) and uploads each sidecar with a `PUT` before its
 //!   `volume_done`;
-//! * **local** — [`local::LocalProcessor`] runs inside the library server over tokio
-//!   channels, reading archives from disk.
+//! * **local** — [`local::LocalProcessor`] runs over tokio channels, reading archives
+//!   from disk; [`worker`] runs it in the server's OCR worker process, over a pipe.
 //!
 //! The OCR engines plug in through [`pipeline::PagePipeline`] /
 //! [`pipeline::VolumeRunner`]; [`fake::FakePipeline`] stands in for them in tests.
@@ -36,15 +36,16 @@ pub mod tls;
 pub mod utilization;
 pub mod verify;
 pub mod wants;
+pub mod worker;
 
 pub use bench::BenchConfig;
 pub use config::{ProcessorConfig, TlsVerify, load_processor_config};
 pub use fake::{FakeConfig, FakePipeline};
 pub use fetch::{ArchiveFetcher, FetchTiming};
-pub use local::{LocalConfig, LocalLink, LocalProcessor};
+pub use local::{EVENTS_CAPACITY, LocalConfig, LocalLink, LocalProcessor};
 pub use pipeline::{
     CancelToken, MachineInfo, PagePipeline, PageProgress, PipelineReport, QueueReport, ReadyInfo,
     RunError, StageReport, VolumeMeta, VolumeOutcome, VolumeRunner,
 };
 pub use remote::{ServeError, ServeExit, ServeOptions, serve};
-pub use session::SIDECAR_NOT_SENT;
+pub use session::{HubControl, SIDECAR_NOT_SENT};

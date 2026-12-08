@@ -1,17 +1,27 @@
 //! Shared foundations of mokuro-bunko: configuration, the storage layout, user
 //! roles and the OCR engine/generation registry.
 //!
-//! Nothing here touches the network or a database; every other crate builds on it.
+//! Nothing here touches the network or a database; every other crate builds on it. The
+//! optional `tokio` feature adds [`mem::spawn_blocking`], the way the server's crates hand
+//! work to tokio's blocking pool.
 
+pub mod casefold_table;
 pub mod config;
 pub mod engines;
+#[cfg(test)]
+mod fold_fastpath_diff;
+pub mod fold_groups;
 pub mod generations;
+pub mod ignorable_table;
+pub mod mem;
+pub mod names;
 pub mod reader_tree;
 pub mod roles;
+pub mod sidecar_names;
 pub mod storage;
 
-pub use config::{Config, ConfigError};
-pub use roles::Role;
+pub use config::{Config, ConfigError, LibraryBackend};
+pub use roles::{Perm, Role, has_perm};
 pub use storage::StorageLayout;
 
 /// The version string reported everywhere (`generator`, update checks, `/api/version`).

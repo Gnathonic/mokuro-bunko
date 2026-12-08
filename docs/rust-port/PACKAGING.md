@@ -478,8 +478,10 @@ A self-managed install updates the release as one unit (the program and its othe
 copies in the install, `layout::Plan` above, the release's backend pack for the installed variant, the models its compiled-in
 manifests name): the new binary is staged next to the running one and runs its own
 hidden `update prefetch` (stages + load-checks its pack in `backends/.staging-<variant>`,
-fetches its models) before anything is switched; then the binary and the pack switch
-together, the old ones kept (`.mokuro-bunko-previous`, `backends/.prev-<name>`) until the
+fetches its models) before anything is switched; then, once the library server's OCR
+worker (which has the pack open) is gone, the binary and the pack switch together, no
+worker starting meanwhile (a worker still running after 90 s fails the attempt with
+nothing switched; it is tried again later), the old ones kept (`.mokuro-bunko-previous`, `backends/.prev-<name>`) until the
 new release's pack has loaded after the restart (`install-ocr --probe` in a child), and
 rolled back together when it does not. Opt-in automatic updates (`update.auto`,
 `processor.auto_update`) do the same unattended at a quiet moment
@@ -781,12 +783,30 @@ longer set it), else the loader scans `<storage>/backends/` (bunko-engines
 then a processor's fallback directories, then `<exe dir>/backends` (packs shipped next
 to the executable: a `BAKE_PACK=1` image).
 
-**A pack is locked to its release.** `bunko_version` (written by `xtask torch-pack` from
-the workspace version) must equal the loading binary's version: the loader refuses any
-other release's pack (`the backend pack is from mokuro-bunko A, this is B: each release
-runs only its own pack; run 'mokuro-bunko install-ocr'`) before it checks the ABI, and
-`install-ocr` installs only the pack listed in its own release's `release.json` (an
-installed pack of another release does not count as installed). A pack without
+**A build opens the packs of the releases that build the same pack.** `bunko_version`
+(written by `xtask torch-pack` and `xtask vulkan-pack` from the workspace version) must lie
+between `bunko_torch::abi::OLDEST_PACK_RELEASE` and the loading binary's version: the
+loader refuses an older pack, or one newer than itself (`the backend pack is from
+mokuro-bunko A, this is B, which opens the packs of O to B; run 'mokuro-bunko
+install-ocr'`), before it checks the ABI. `install-ocr` downloads the pack listed in its
+own release's `release.json`, and counts an installed pack of any release it opens as
+installed, so an update between such releases downloads nothing. A pack is compiled from
+bunko-torch, bunko-vlm, bunko-vulkan and bunko-ncnn, with what `torch_specs.rs`,
+`torch_pack.rs` and `vulkan_pack.rs` pin (libtorch, wheels, ncnn, the layout). bunko-ocr
+is no part of a pack's cdylib (its code, page decoding included, runs in the host); it
+counts as a pack input for its model manifests: `torch_models.json`, which `xtask
+torch-pack` reads, and `vulkan_models.json`, which bunko-vulkan's tests check. 0.8 moved
+the floor to 0.8.0-beta.1, the workspace version of the commit that moved it (no pack of
+that version was ever published, so 0.8.0 in practice opens only its own packs): its packs
+add the text-box and block-detector routes and hayai-nova at patch budgets below 512.
+Backend packs are tied to the release; a pack that does not match what the release
+expects is not loaded, and `install-ocr` (at start, `--if-needed`, or an update's
+prefetch) installs the release's own pack before OCR uses the backend. The optional
+symbols stay, so a development pack without them runs those rows on the CPU. When a
+change to those is one an older
+pack lacks, `OLDEST_PACK_RELEASE` moves to the release being made. bunko-torch's test
+`pack_inputs` fingerprints those files and fails on any change until it is decided
+either way (move the floor, or record the new fingerprint). A pack without
 `bunko_version` (built outside a release) is a development pack and any build opens it.
 `doctor`, `/control/status` (`backend.pack`) and the tray name the pack as
 `<variant> for <release> (<dir name>)`. The `release.json` entry also carries the pack's
@@ -874,11 +894,15 @@ with a `processor.yaml` and no library configuration.
 `--if-needed` (what `serve` and `processor serve` run in the background, §2): nothing when
 `MOKURO_OCR_AUTO_INSTALL=false`, when local OCR is off (`ocr.backend: skip`,
 `ocr.local_processing: false`), when no enabled generation needs the pack (ppocr-manga
-alone) or when a pack of this release that serves the chosen
+alone; when the chosen variant is `cpu`, also nar-small, charspot-small and rows on
+`animetext-blocks`, which read on ONNX Runtime there; on a GPU they need it) or when a
+pack this release opens (below) that serves the chosen
 variant is installed (for `cpu`, an installed GPU pack counts: it runs on the CPU too, so
 a container started once without its GPU downloads nothing); otherwise the full install
 above, after which the packs it replaces in the install directory (another variant,
-another release) are removed. 0.5.2's `OCR_AUTO_INSTALL=true` keeps it on; its
+another release) are removed. A pack of a release this one does not open (for 0.8.0,
+every 0.7.x pack) counts as not installed, so a 0.8.0 container started over a 0.7.x
+pack installs 0.8.0's before OCR uses the backend. 0.5.2's `OCR_AUTO_INSTALL=true` keeps it on; its
 `OCR_AUTO_INSTALL=false` is noted and ignored.
 
 `--from DIR` installs from local files (air-gapped hosts, tests): the archive or its

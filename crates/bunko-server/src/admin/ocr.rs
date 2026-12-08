@@ -125,6 +125,11 @@ pub trait OcrAdmin: Send + Sync + 'static {
     /// to push into" and the caller answers `restart_required: <changed>`.
     fn apply(&self, config: &Config) -> Option<Value>;
 
+    /// Called from a blocking thread after OCR on this machine was turned off (through
+    /// [`Self::apply`]): wait, bounded, until it has stopped (its sessions ended, its
+    /// engine freed, its scratch swept), so that its files may go.
+    fn wait_local_stopped(&self) {}
+
     /// Forget benchmarks and processor profiles of rows that no longer exist.
     fn prune(&self, known_ids: &[String]) {
         let _ = known_ids;
@@ -201,9 +206,10 @@ fn precision_label(mode: &str) -> &'static str {
 /// The 0.5.2 `GENERATION_NAME_RE` source the page builds its name check from.
 pub const NAME_PATTERN: &str = "^[a-z0-9][a-z0-9-]{0,31}$";
 
-/// `catalog`: what a row may be set to. Only the engines and detectors 0.7 ships; the
-/// 0.5.2 flags for the mokuro engine (`monolithic`, `served`, `own_environment`) are
-/// always false and kept because `admin.js` reads them.
+/// `catalog`: what a row may be set to: the registry's engines and detectors, each with
+/// its weights' licence and licence class (a processor built without that class's
+/// feature does not offer it). The 0.5.2 flags for the mokuro engine (`monolithic`,
+/// `served`, `own_environment`) are always false and kept because `admin.js` reads them.
 pub fn catalog(devices: Value) -> Value {
     let engines: Vec<Value> = engines::ENGINES
         .iter()
@@ -211,13 +217,16 @@ pub fn catalog(devices: Value) -> Value {
             json!({
                 "id": e.id,
                 "label": e.label,
+                "license": e.license,
+                "license_class": e.class.as_str(),
+                "reads_blocks": e.blocks,
                 "monolithic": false,
                 "served": false,
                 "own_environment": false,
                 "own_detector": e.detector,
                 "patch_budget": e.patch_budget,
                 "precision": e.precision,
-                "precision_modes": if e.precision { engines::PRECISION_MODES.to_vec() } else { vec![] },
+                "precision_modes": engines::engine_modes(e.id),
                 "devices": if e.cpu_only() { json!(["cpu"]) } else { json!("any") },
                 "cpu_note": (!e.cpu_note.is_empty()).then_some(e.cpu_note),
             })
@@ -229,6 +238,9 @@ pub fn catalog(devices: Value) -> Value {
             json!({
                 "id": d.id,
                 "label": d.label,
+                "license": d.license,
+                "license_class": d.class.as_str(),
+                "line_level": d.line_level,
                 "devices": if d.cpu_only_reason.is_empty() { json!("any") } else { json!(["cpu"]) },
             })
         })
@@ -849,18 +861,129 @@ mod tests {
             .iter()
             .map(|e| e["id"].as_str().unwrap())
             .collect();
-        assert_eq!(engines, ["hayai-nova", "paddle-manga", "ppocr-manga"]);
+        assert_eq!(
+            engines,
+            [
+                "hayai-nova",
+                "paddle-manga",
+                "ppocr-manga",
+                "charspot-small",
+                "nar-small"
+            ]
+        );
         let detectors: Vec<&str> = c["detectors"]
             .as_array()
             .unwrap()
             .iter()
             .map(|e| e["id"].as_str().unwrap())
             .collect();
-        assert_eq!(detectors, ["ppocr-manga"]);
+        assert_eq!(detectors, ["ppocr-manga", "ctd-lines", "animetext-blocks"]);
+        // The block detector goes with the engines that read blocks, and no others.
+        assert_eq!(c["detectors"][2]["line_level"], json!(false));
+        assert_eq!(c["detectors"][2]["license"], json!("GPL-3.0"));
+        let readers: Vec<&str> = c["engines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["reads_blocks"] == json!(true))
+            .map(|e| e["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(readers, ["charspot-small", "nar-small"]);
+        // Each entry says what its weights are licensed as: the default stack is
+        // permissive, the text-box recognizers are non-commercial, ctd's weights GPL.
+        for e in &c["engines"].as_array().unwrap()[..3] {
+            assert_eq!(e["license"], json!("Apache-2.0"), "{e}");
+            assert_eq!(e["license_class"], json!("permissive"), "{e}");
+        }
+        for e in &c["engines"].as_array().unwrap()[3..] {
+            assert_eq!(e["license"], json!("CC-BY-NC-SA-4.0"), "{e}");
+            assert_eq!(e["license_class"], json!("non-commercial"), "{e}");
+        }
+        // charspot-small and nar-small read on the CPU and on a GPU (the libtorch route).
+        assert_eq!(c["engines"][3]["devices"], json!("any"));
+        assert_eq!(c["engines"][4]["devices"], json!("any"));
+        assert_eq!(c["detectors"][0]["license_class"], json!("permissive"));
+        assert_eq!(c["detectors"][1]["license"], json!("GPL-3.0"));
+        assert_eq!(c["detectors"][1]["license_class"], json!("gpl"));
         assert_eq!(c["engines"][2]["precision_modes"], json!([]));
         assert_eq!(c["engines"][2]["devices"], json!(["cpu"]));
         assert_eq!(c["engines"][0]["devices"], json!("any"));
         assert_eq!(c["name_pattern"], json!(NAME_PATTERN));
+    }
+
+    #[test]
+    fn nar_offers_no_bf16_mode() {
+        let c = catalog(default_devices());
+        let nar = c["engines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == "nar-small")
+            .unwrap();
+        assert_eq!(
+            nar["precision_modes"],
+            json!([
+                "auto-accuracy",
+                "auto-balanced",
+                "auto-speed",
+                "fp32",
+                "fp16"
+            ])
+        );
+        let cs = c["engines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == "charspot-small")
+            .unwrap();
+        assert_eq!(cs["precision_modes"], json!([]));
+    }
+
+    /// nar-small may be put on any device (its libtorch GPU route), with no CPU note.
+    #[test]
+    fn the_catalog_offers_nar_small_any_device() {
+        let c = catalog(default_devices());
+        let nar = c["engines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == "nar-small")
+            .unwrap();
+        assert_eq!(nar["devices"], json!("any"));
+        assert_eq!(nar["cpu_note"], Value::Null);
+    }
+
+    /// So may charspot-small (its libtorch GPU route), with no CPU note.
+    #[test]
+    fn the_catalog_offers_charspot_small_any_device() {
+        let c = catalog(default_devices());
+        let cs = c["engines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == "charspot-small")
+            .unwrap();
+        assert_eq!(cs["devices"], json!("any"));
+        assert_eq!(cs["cpu_note"], Value::Null); // an empty note is dropped
+    }
+
+    /// AnimeText may be put on any device (its libtorch GPU route); the line detectors
+    /// stay on the CPU.
+    #[test]
+    fn animetext_may_take_any_device() {
+        let c = catalog(default_devices());
+        let devices = |id: &str| {
+            c["detectors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["id"] == id)
+                .unwrap()["devices"]
+                .clone()
+        };
+        assert_eq!(devices("animetext-blocks"), json!("any"));
+        assert_eq!(devices("ppocr-manga"), json!(["cpu"]));
+        assert_eq!(devices("ctd-lines"), json!(["cpu"]));
     }
 
     #[test]

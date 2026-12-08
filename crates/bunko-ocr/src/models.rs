@@ -56,7 +56,7 @@ pub struct ModelFile {
     /// For ONNX external data: the `.onnx` file (manifest id) that loads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part_of: Option<String>,
-    /// Stable id, e.g. `ppocr-manga/det-v0.2`.
+    /// Stable id, e.g. `ppocr-manga/det-v0.3`.
     pub id: String,
     /// Path under `<storage>/models/`.
     pub path: String,
@@ -90,13 +90,50 @@ pub struct Manifest {
     pub files: Vec<ModelFile>,
 }
 
-/// Pinned PP-OCRv6 manga repository and revision ("v0.2", 2026-09-28).
+/// Pinned PP-OCRv6 manga repository and revision ("v0.3", 2026-11-05). The repo names
+/// its files without a version (`det/manga_det.onnx`); the store and the manifest ids
+/// carry it, so a models folder shared with an older build keeps both sets apart.
 pub const PPOCR_REPO: &str = "Kellenok/PP-OCRv6_manga";
-pub const PPOCR_REVISION: &str = "ba1d479e8a61a20e8318c9758c73fbbbd290b98d";
+pub const PPOCR_REVISION: &str = "d65838996a00ef6b1c73ca3a700d7a8c5fbbef8a";
 /// Manifest ids of the PP-OCR manga files (fp32).
-pub const PPOCR_DETECTOR: &str = "ppocr-manga/det-v0.2";
-pub const PPOCR_RECOGNIZER: &str = "ppocr-manga/rec-v0.2";
-pub const PPOCR_DICTIONARY: &str = "ppocr-manga/dict-v6";
+pub const PPOCR_DETECTOR: &str = "ppocr-manga/det-v0.3";
+pub const PPOCR_RECOGNIZER: &str = "ppocr-manga/rec-v0.3";
+pub const PPOCR_DICTIONARY: &str = "ppocr-manga/dict-v0.3";
+
+/// comic-text-detector's ONNX export as its authors published it (GPL-3.0): the asset
+/// of that name in the manga-image-translator release it was first shipped with. The
+/// Hugging Face copy is the same file.
+#[cfg(feature = "gpl-models")]
+pub const CTD_DETECTOR: &str = "ctd/detector";
+#[cfg(feature = "gpl-models")]
+pub const CTD_REPO: &str = "zyddnys/manga-image-translator";
+#[cfg(feature = "gpl-models")]
+pub const CTD_REVISION: &str = "beta-0.2.1";
+#[cfg(feature = "gpl-models")]
+const CTD_FILE: &str = "comictextdetector.pt.onnx";
+#[cfg(feature = "gpl-models")]
+const CTD_COPY: (&str, &str, &str) = (
+    "mayocream/comic-text-detector-onnx",
+    "a5d67ec772adef819ef5b0e7aa701fcf4c8bf74a",
+    "comic-text-detector.onnx",
+);
+
+/// AnimeText YOLO12-x (deepghs; GPL-3.0): `yolo12x_animetext/model.onnx` of the repo
+/// at this revision. The repo is gated (a download needs an account that accepted its
+/// terms), so the program fetches the same file from our release of mirrored models.
+#[cfg(feature = "gpl-models")]
+pub const ANIMETEXT_DETECTOR: &str = "animetext/yolo12x";
+#[cfg(feature = "gpl-models")]
+pub const ANIMETEXT_SOURCE: (&str, &str) = (
+    "deepghs/AnimeText_yolo",
+    "a180c191bfdb9f0e31b57e7de567e7b6bac50f84",
+);
+#[cfg(feature = "gpl-models")]
+const ANIMETEXT_FILE: &str = "animetext_yolo12x.onnx";
+
+/// The release that carries upstream model files as they are, for the ones their own
+/// repository does not hand out freely.
+pub const MIRROR_RELEASE: &str = "upstream-models-v1";
 
 /// The upstream repo an exported engine's weights come from (the sidecar's
 /// `ocr_engine.weights` names every source; this is the primary one).
@@ -114,68 +151,230 @@ fn release_source(engine: &str) -> (&'static str, &'static str) {
     }
 }
 
+/// The text-box recognizers (muscgab; weights CC BY-NC-SA 4.0), fetched from their
+/// repos at these revisions: `(repo, revision)` and the manifest ids of their files.
+#[cfg(feature = "nc-models")]
+pub const CHARSPOT_SOURCE: (&str, &str) = (
+    "muscgab/manga-ocr-charspot-small",
+    "72ca29202673880ca9c67b1c02c107535be4472b",
+);
+#[cfg(feature = "nc-models")]
+pub const CHARSPOT_MODEL: &str = "charspot-small/model";
+#[cfg(feature = "nc-models")]
+pub const CHARSPOT_VOCABULARY: &str = "charspot-small/vocabulary";
+/// The authors' `model.safetensors`: the weights charspot-small's GPU route binds to
+/// its weightless compiled graphs (`textbox-torch-v1`). The CPU route reads the ONNX
+/// file, which carries its own weights.
+#[cfg(feature = "nc-models")]
+pub const CHARSPOT_WEIGHTS: &str = "charspot-small/weights";
+/// nar-small is the model of the repo's `r16` branch (161 output slots). Its author
+/// publishes it as `model.safetensors` and PyTorch code only, so the graph is ours
+/// (`tools/textbox_export`): an ONNX graph holding no trained weights, whose weight
+/// entries point into the author's `model.safetensors`, fetched from the author's repo
+/// at this commit. ONNX Runtime gets that file from memory under the name the graph
+/// gives it ([`NAR_WEIGHTS_LOCATION`]).
+#[cfg(feature = "nc-models")]
+pub const NAR_SOURCE: (&str, &str) = (
+    "muscgab/manga-ocr-nar-small",
+    "8cc14c152ccb21da3aa88fa51a92766537c12da2",
+);
+#[cfg(feature = "nc-models")]
+pub const NAR_MODEL: &str = "nar-small/graph-r16";
+#[cfg(feature = "nc-models")]
+pub const NAR_WEIGHTS: &str = "nar-small/weights-r16";
+#[cfg(feature = "nc-models")]
+pub const NAR_VOCABULARY: &str = "nar-small/vocabulary";
+/// The external-data location the nar-small graph's weight entries name.
+#[cfg(feature = "nc-models")]
+pub const NAR_WEIGHTS_LOCATION: &str = "model.safetensors";
+/// Our release of weightless graphs for the text-box recognizers.
+#[cfg(feature = "nc-models")]
+pub const TEXTBOX_RELEASE: &str = "textbox-graphs-v1";
+
+/// One file of a text-box recognizer.
+#[cfg(feature = "nc-models")]
+struct TextboxFile {
+    id: &'static str,
+    engine: &'static str,
+    role: &'static str,
+    /// The path in the author's repo, or for [`TextboxFile::ours`] the asset name in
+    /// [`TEXTBOX_RELEASE`].
+    file: &'static str,
+    /// The name under `<storage>/models/<engine>/`.
+    stored: &'static str,
+    /// The name a local mirror and an override directory may hold it as.
+    flat: &'static str,
+    sha256: &'static str,
+    size: u64,
+    /// A file of our release (the weightless graph) rather than the author's repo.
+    ours: bool,
+    /// For a graph: the manifest id of the weights file it reads.
+    requires: Option<&'static str>,
+    /// For a weights file: the manifest id of the graph that reads it.
+    part_of: Option<&'static str>,
+}
+
+#[cfg(feature = "nc-models")]
+const TEXTBOX_FILES: [TextboxFile; 6] = [
+    TextboxFile {
+        id: CHARSPOT_MODEL,
+        engine: "charspot-small",
+        role: "recognizer",
+        file: "model.onnx",
+        stored: "model.onnx",
+        flat: "charspot-small_model.onnx",
+        sha256: "05fb79760f8e3dbc989b61f23a34c46b511818a2166573ce7e41d994f4403843",
+        size: 43_992_111,
+        ours: false,
+        requires: None,
+        part_of: None,
+    },
+    TextboxFile {
+        id: CHARSPOT_VOCABULARY,
+        engine: "charspot-small",
+        role: "dictionary",
+        file: "vocab.json",
+        stored: "vocab.json",
+        flat: "charspot-small_vocab.json",
+        sha256: "9f72fc7852b1432bcb61b3b94b2e4cd8abef52b01e9051550a6a3070e2b314d5",
+        size: 62_244,
+        ours: false,
+        requires: None,
+        part_of: None,
+    },
+    TextboxFile {
+        id: CHARSPOT_WEIGHTS,
+        engine: "charspot-small",
+        role: "weights",
+        file: "model.safetensors",
+        stored: "model.safetensors",
+        flat: "charspot-small_model.safetensors",
+        sha256: "3dec28460e10353b8a12d0e6d252bff9b892ec2d12ffb7a3d81ae02532963286",
+        size: 43_860_012,
+        ours: false,
+        requires: None,
+        part_of: None,
+    },
+    TextboxFile {
+        id: NAR_MODEL,
+        engine: "nar-small",
+        role: "recognizer",
+        file: "nar-small_r16_graph.onnx",
+        stored: "nar-small_r16_graph.onnx",
+        flat: "nar-small_r16_graph.onnx",
+        sha256: "d630455db967a243ca70e887db5a96866bbd6e052e56f27297495aa136159948",
+        size: 714_861,
+        ours: true,
+        requires: Some(NAR_WEIGHTS),
+        part_of: None,
+    },
+    TextboxFile {
+        id: NAR_WEIGHTS,
+        engine: "nar-small",
+        role: "weights",
+        file: "model.safetensors",
+        stored: "r16_model.safetensors",
+        flat: "nar-small_r16_model.safetensors",
+        sha256: "bc7418e27d476f86bb5984b45974d69cf9f7623eff6b9b57012df2c8fc9920a3",
+        size: 217_035_140,
+        ours: false,
+        requires: None,
+        part_of: Some(NAR_MODEL),
+    },
+    TextboxFile {
+        id: NAR_VOCABULARY,
+        engine: "nar-small",
+        role: "dictionary",
+        file: "nar_vocabulary_6817.json",
+        stored: "nar_vocabulary_6817.json",
+        flat: "nar-small_vocabulary_6817.json",
+        sha256: "9f1059427b54216c869dbf1244157f86bef74b1a0061c46a6001402c6f0c1dbf",
+        size: 48_538,
+        ours: false,
+        requires: None,
+        part_of: None,
+    },
+];
+
 fn hf(repo: &str, rev: &str, path: &str) -> String {
     format!("https://huggingface.co/{repo}/resolve/{rev}/{path}")
+}
+
+/// The flat name of a file that is fetched from its upstream repo: what a local mirror
+/// (`MOKURO_MODELS_MIRROR`) and an override directory may hold it as. Files of our own
+/// releases are flat-named already.
+fn flat_name(id: &str) -> Option<&'static str> {
+    #[cfg(feature = "gpl-models")]
+    if id == CTD_DETECTOR {
+        return Some("ctd_comictextdetector.pt.onnx");
+    }
+    #[cfg(feature = "gpl-models")]
+    if id == ANIMETEXT_DETECTOR {
+        return Some(ANIMETEXT_FILE);
+    }
+    #[cfg(feature = "nc-models")]
+    if let Some(f) = TEXTBOX_FILES.iter().find(|f| f.id == id) {
+        return Some(f.flat);
+    }
+    crate::models_release::PPOCR_RELEASE_NAMES
+        .iter()
+        .find(|(i, _)| *i == id)
+        .map(|(_, f)| *f)
 }
 
 impl Manifest {
     /// The manifest compiled into this build.
     pub fn builtin() -> Self {
-        let release_name = |id: &str| {
-            crate::models_release::PPOCR_RELEASE_NAMES
-                .iter()
-                .find(|(i, _)| *i == id)
-                .map(|(_, f)| *f)
-        };
-        let ppocr = |id: &str, file: &str, role: &str, sha256: &str, size: u64| ModelFile {
-            engine: "ppocr-manga".into(),
-            role: role.into(),
-            precision: file.ends_with(".onnx").then(|| "fp32".into()),
-            part_of: None,
-            id: id.into(),
-            path: format!("ppocr-manga/{}", file.rsplit('/').next().unwrap_or(file)),
-            url: hf(PPOCR_REPO, PPOCR_REVISION, file),
-            // The models-v1 release carries the same bytes under a flat name.
-            mirrors: release_name(id)
-                .map(|f| {
-                    let mut m = local_mirror(f);
-                    m.push(format!("{}/{f}", crate::models_release::RELEASE_BASE_URL));
-                    m
-                })
-                .unwrap_or_default(),
-            sha256: sha256.into(),
-            size,
-            license: "Apache-2.0".into(),
-            source: Source {
-                repo: PPOCR_REPO.into(),
-                revision: PPOCR_REVISION.into(),
-                path: file.into(),
-            },
-            target: None,
-            unpack_to: None,
-            requires: Vec::new(),
-        };
+        // `file` is the path in the pinned repo, `stored` the name under
+        // `<storage>/models/ppocr-manga/`.
+        let ppocr =
+            |id: &str, file: &str, stored: &str, role: &str, sha256: &str, size: u64| ModelFile {
+                engine: "ppocr-manga".into(),
+                role: role.into(),
+                precision: file.ends_with(".onnx").then(|| "fp32".into()),
+                part_of: None,
+                id: id.into(),
+                path: format!("ppocr-manga/{stored}"),
+                url: hf(PPOCR_REPO, PPOCR_REVISION, file),
+                // A local mirror holds the same bytes under a flat name. No release carries
+                // the v0.3 files: they come from the pinned repo.
+                mirrors: flat_name(id).map(local_mirror).unwrap_or_default(),
+                sha256: sha256.into(),
+                size,
+                license: "Apache-2.0".into(),
+                source: Source {
+                    repo: PPOCR_REPO.into(),
+                    revision: PPOCR_REVISION.into(),
+                    path: file.into(),
+                },
+                target: None,
+                unpack_to: None,
+                requires: Vec::new(),
+            };
         let mut files = vec![
             ppocr(
                 PPOCR_DETECTOR,
-                "det/manga_det_v0.2.onnx",
+                "det/manga_det.onnx",
+                "manga_det_v0.3.onnx",
                 "detector",
-                "d132078c46e292b226fb5a2ca52a7612ad319262dfdf493e7d8e3be435295978",
-                1_816_954,
+                "97c434ae8deaad83513fb132b605d5085a3af8ffac2cb15e2aa096815c206172",
+                1_816_958,
             ),
             ppocr(
                 PPOCR_RECOGNIZER,
-                "rec/manga_rec_v0.2.onnx",
+                "rec/manga_rec.onnx",
+                "manga_rec_v0.3.onnx",
                 "recognizer",
-                "de12c84c63e62c80339e882e675983d886670dcb6f0147e1ed041afd6fa81888",
-                21_167_540,
+                "5288bd221a9a047c6b7d1ff56bb98de8c875fb613df98ebe8754946448bda540",
+                21_334_702,
             ),
             ppocr(
                 PPOCR_DICTIONARY,
                 "ppocrv6_dict.txt",
+                "ppocrv6_dict_v0.3.txt",
                 "dictionary",
-                "b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d",
-                74_947,
+                "4f0f8971ecb95e3a4d278985d6eaac154413e81fda0b4c941db17389580e9e9b",
+                76_327,
             ),
         ];
         for f in crate::models_release::FILES {
@@ -209,7 +408,115 @@ impl Manifest {
             });
         }
         files.extend(torch_release_files());
+        #[cfg(feature = "nc-models")]
+        files.extend(textbox_torch_release_files());
+        #[cfg(feature = "gpl-models")]
+        files.extend(detector_torch_release_files());
         files.extend(vulkan_release_files());
+        #[cfg(feature = "gpl-models")]
+        files.push(ModelFile {
+            engine: "ctd-lines".into(),
+            role: "detector".into(),
+            precision: Some("fp32".into()),
+            part_of: None,
+            id: CTD_DETECTOR.into(),
+            path: format!("ctd/{CTD_FILE}"),
+            // The authors' release asset first, then the Hugging Face copy.
+            url: hf(CTD_COPY.0, CTD_COPY.1, CTD_COPY.2),
+            mirrors: {
+                let mut m = flat_name(CTD_DETECTOR)
+                    .map(local_mirror)
+                    .unwrap_or_default();
+                m.push(format!(
+                    "https://github.com/{CTD_REPO}/releases/download/{CTD_REVISION}/{CTD_FILE}"
+                ));
+                m
+            },
+            sha256: "1a86ace74961413cbd650002e7bb4dcec4980ffa21b2f19b86933372071d718f".into(),
+            size: 94_669_756,
+            license: "GPL-3.0".into(),
+            source: Source {
+                repo: CTD_REPO.into(),
+                revision: CTD_REVISION.into(),
+                path: CTD_FILE.into(),
+            },
+            target: None,
+            unpack_to: None,
+            requires: Vec::new(),
+        });
+        #[cfg(feature = "gpl-models")]
+        files.push(ModelFile {
+            engine: "animetext-blocks".into(),
+            role: "detector".into(),
+            precision: Some("fp32".into()),
+            part_of: None,
+            id: ANIMETEXT_DETECTOR.into(),
+            path: "animetext/yolo12x.onnx".into(),
+            url: format!(
+                "https://github.com/Gnathonic/mokuro-bunko/releases/download/{MIRROR_RELEASE}/{ANIMETEXT_FILE}"
+            ),
+            mirrors: local_mirror(ANIMETEXT_FILE),
+            sha256: "5dd2bb9f3bd1562d4a2207e38ccbfa4c81b8161552b3120cd0f7936399fe1fdd".into(),
+            size: 236_662_175,
+            license: "GPL-3.0".into(),
+            source: Source {
+                repo: ANIMETEXT_SOURCE.0.into(),
+                revision: ANIMETEXT_SOURCE.1.into(),
+                path: "yolo12x_animetext/model.onnx".into(),
+            },
+            target: None,
+            unpack_to: None,
+            requires: Vec::new(),
+        });
+        #[cfg(feature = "nc-models")]
+        for f in &TEXTBOX_FILES {
+            let (repo, revision) = if f.engine == "nar-small" {
+                NAR_SOURCE
+            } else {
+                CHARSPOT_SOURCE
+            };
+            files.push(ModelFile {
+                engine: f.engine.into(),
+                role: f.role.into(),
+                precision: (f.file.ends_with(".onnx") || f.file.ends_with(".safetensors"))
+                    .then(|| "fp32".into()),
+                part_of: f.part_of.map(str::to_string),
+                id: f.id.into(),
+                path: format!("{}/{}", f.engine, f.stored),
+                // The weights come from the author's repo at the pin and are not
+                // rehosted; only our weightless graph comes from our release.
+                url: if f.ours {
+                    format!(
+                        "https://github.com/Gnathonic/mokuro-bunko/releases/download/{TEXTBOX_RELEASE}/{}",
+                        f.file
+                    )
+                } else {
+                    hf(repo, revision, f.file)
+                },
+                mirrors: local_mirror(f.flat),
+                sha256: f.sha256.into(),
+                size: f.size,
+                // The graph is a translation of the author's Apache-2.0 model code.
+                license: if f.ours {
+                    "Apache-2.0"
+                } else {
+                    "CC-BY-NC-SA-4.0"
+                }
+                .into(),
+                source: Source {
+                    repo: repo.into(),
+                    revision: revision.into(),
+                    path: if f.ours {
+                        format!("{TEXTBOX_RELEASE}/{}", f.file)
+                    } else {
+                        f.file.into()
+                    },
+                },
+                target: None,
+                unpack_to: None,
+                requires: f.requires.map(str::to_string).into_iter().collect(),
+            });
+        }
         Manifest { files }
     }
 
@@ -313,7 +620,7 @@ impl ModelStore {
     }
 
     /// Where the override directory may hold `file`: the store's layout, the upstream
-    /// repo layout, the bare upstream name, and the release asset name.
+    /// repo layout, the bare upstream name, the release asset name and the flat name.
     fn override_candidates(&self, file: &ModelFile) -> Vec<PathBuf> {
         let Some(dir) = &self.opts.override_dir else {
             return Vec::new();
@@ -326,6 +633,9 @@ impl ModelStore {
             if let Some(name) = url.rsplit('/').next().filter(|n| !n.is_empty()) {
                 out.push(dir.join(name));
             }
+        }
+        if let Some(name) = flat_name(&file.id) {
+            out.push(dir.join(name));
         }
         out.dedup();
         out
@@ -936,6 +1246,18 @@ pub const TORCH_MODELS_DIR_ENV: &str = "MOKURO_TORCH_MODELS_DIR";
 /// unpacked into a directory of the same name (loaded in place, nothing extracted).
 pub const TORCH_GRAPHS: [&str; 3] = ["vision.pt2", "prefill.pt2", "step.pt2"];
 
+/// The graphs of one engine's package (docs/rust-port/TEXTBOX-GPU.md §8): hayai's and
+/// paddle's [`TORCH_GRAPHS`], nar-small's one `model.pt2`, charspot-small's `dense.pt2`
+/// and `tail.pt2`, AnimeText's one `detector.pt2`. Any other engine has the three.
+pub fn torch_graphs(engine: &str) -> &'static [&'static str] {
+    match engine {
+        "nar-small" => &["model.pt2"],
+        "charspot-small" => &["dense.pt2", "tail.pt2"],
+        "animetext-blocks" => &["detector.pt2"],
+        _ => &TORCH_GRAPHS,
+    }
+}
+
 /// `tools/torch_export`'s `torch-models.json` of the release this build uses (the
 /// compiled libtorch packages and their shared weights), compiled in like
 /// [`crate::models_release`]. Refresh it with each `torch-models-*` release.
@@ -988,6 +1310,58 @@ pub fn torch_release_name() -> String {
     torch_release().map_or_else(|| "unknown".into(), |r| r.release)
 }
 
+/// The release of the text-box engines' libtorch packages (weightless graphs that bind
+/// the authors' weights, fetched from the authors' repos as host files).
+#[cfg(feature = "nc-models")]
+pub const TEXTBOX_TORCH_RELEASE: &str = "textbox-torch-v1";
+
+/// `tools/torch_export`'s manifest of [`TEXTBOX_TORCH_RELEASE`], with the
+/// `torch_models.json` schema. Its rows carry no `requires`: the weights are the base
+/// manifest's host files.
+#[cfg(feature = "nc-models")]
+const TEXTBOX_TORCH_MODELS_JSON: &str = include_str!("textbox_torch_models.json");
+
+/// The engines whose packages come from [`TEXTBOX_TORCH_RELEASE`].
+#[cfg(feature = "nc-models")]
+const TEXTBOX_TORCH_ENGINES: [&str; 2] = ["nar-small", "charspot-small"];
+
+/// The release of AnimeText's libtorch packages (`detector.pt2`, weightless graphs that
+/// bind the mirrored ONNX file's initializers): AGPL-3.0 compiled Ultralytics code, kept
+/// apart from every other release and used only by `gpl-models` builds.
+#[cfg(feature = "gpl-models")]
+pub const DETECTOR_TORCH_RELEASE: &str = "detector-torch-v1";
+
+/// `tools/torch_export`'s manifest of [`DETECTOR_TORCH_RELEASE`], with the
+/// `torch_models.json` schema. Its rows carry no `requires`: the weights are the ONNX
+/// file of the CPU route (`animetext/yolo12x`).
+#[cfg(feature = "gpl-models")]
+const DETECTOR_TORCH_MODELS_JSON: &str = include_str!("detector_torch_models.json");
+
+/// The engines whose packages come from [`DETECTOR_TORCH_RELEASE`].
+#[cfg(feature = "gpl-models")]
+const DETECTOR_TORCH_ENGINES: [&str; 1] = ["animetext-blocks"];
+
+/// The torch package release `engine`'s packages come from, for provenance: the
+/// text-box release for the text-box engines, the detector release for AnimeText,
+/// [`torch_release_name`] for the others.
+pub fn torch_release_name_for(engine: &str) -> String {
+    #[cfg(feature = "nc-models")]
+    if TEXTBOX_TORCH_ENGINES.contains(&engine) {
+        // The pinned test keeps the compiled-in manifest loading and naming this release.
+        return serde_json::from_str::<TorchRelease>(TEXTBOX_TORCH_MODELS_JSON)
+            .map_or_else(|_| TEXTBOX_TORCH_RELEASE.into(), |r| r.release);
+    }
+    #[cfg(feature = "gpl-models")]
+    if DETECTOR_TORCH_ENGINES.contains(&engine) {
+        return serde_json::from_str::<TorchRelease>(DETECTOR_TORCH_MODELS_JSON)
+            .map_or_else(|_| "unknown".into(), |r| r.release);
+    }
+    // Without the features there are no such packages: every engine is the base release's.
+    #[cfg(not(any(feature = "nc-models", feature = "gpl-models")))]
+    let _ = engine;
+    torch_release_name()
+}
+
 /// A mirror of the `models-v1` release (and the PP-OCR files under their release
 /// names), tried first: a base URL, or a directory holding the release assets under
 /// their flat names (air-gapped hosts, an offline package).
@@ -1030,6 +1404,26 @@ fn torch_release_files() -> Vec<ModelFile> {
 /// never silently loses the weights it binds.
 fn torch_release_files_from(json: &str) -> std::result::Result<Vec<ModelFile>, String> {
     release_files_from(json, TORCH_MIRROR_ENV)
+}
+
+/// The compiled-in text-box packages as manifest entries, mirrored like the torch
+/// release (`MOKURO_TORCH_MODELS_MIRROR`). Empty when it does not load, logged.
+#[cfg(feature = "nc-models")]
+fn textbox_torch_release_files() -> Vec<ModelFile> {
+    release_files_from(TEXTBOX_TORCH_MODELS_JSON, TORCH_MIRROR_ENV).unwrap_or_else(|e| {
+        tracing::error!("the compiled-in text-box torch package release does not load: {e}");
+        Vec::new()
+    })
+}
+
+/// The compiled-in detector packages as manifest entries, mirrored like the torch
+/// release (`MOKURO_TORCH_MODELS_MIRROR`). Empty when it does not load, logged.
+#[cfg(feature = "gpl-models")]
+fn detector_torch_release_files() -> Vec<ModelFile> {
+    release_files_from(DETECTOR_TORCH_MODELS_JSON, TORCH_MIRROR_ENV).unwrap_or_else(|e| {
+        tracing::error!("the compiled-in detector torch package release does not load: {e}");
+        Vec::new()
+    })
 }
 
 /// The files of a `tools/*` release json (`torch-models.json`, `vulkan-models.json`: the
@@ -1322,8 +1716,9 @@ pub fn tree_size(dir: &Path) -> u64 {
     total
 }
 
-fn has_graphs(dir: &Path) -> bool {
-    TORCH_GRAPHS
+/// Whether `dir` holds every graph of `engine`'s package ([`torch_graphs`]).
+fn has_graphs(dir: &Path, engine: &str) -> bool {
+    torch_graphs(engine)
         .iter()
         .all(|g| torch_graph_path(dir, g).is_some())
 }
@@ -1352,7 +1747,7 @@ impl ModelStore {
         names
     }
 
-    /// Whether `dir` holds a whole package: its three graphs, and the shared weights
+    /// Whether `dir` holds a whole package: its graphs, and the shared weights
     /// the release binds to it beside it (`<engine>/<precision>/weights-*`, where the
     /// loader looks).
     fn torch_package_complete(
@@ -1362,7 +1757,7 @@ impl ModelStore {
         precision: &str,
         target: &str,
     ) -> bool {
-        has_graphs(dir)
+        has_graphs(dir, engine)
             && dir.parent().is_some_and(|p| {
                 self.torch_bound_weights(engine, precision, target)
                     .iter()
@@ -1401,14 +1796,14 @@ impl ModelStore {
         None
     }
 
-    /// The manifest entries of one package's graphs, when the manifest has all three.
+    /// The manifest entries of one package's graphs, when the manifest has all of them.
     fn torch_manifest_graphs(
         &self,
         engine: &str,
         precision: &str,
         target: &str,
     ) -> Option<Vec<&ModelFile>> {
-        TORCH_GRAPHS
+        torch_graphs(engine)
             .iter()
             .map(|g| {
                 self.manifest
@@ -1417,7 +1812,7 @@ impl ModelStore {
             .collect()
     }
 
-    /// The manifest ids of one release package: its three graphs and the shared weights
+    /// The manifest ids of one release package: its graphs and the shared weights
     /// they bind (each once), what [`ensure_torch_package`](Self::ensure_torch_package)
     /// fetches for `target`. None when the release has no such package.
     pub fn torch_package_ids(
@@ -1464,6 +1859,16 @@ impl ModelStore {
                 && targets
                     .iter()
                     .any(|t| self.torch_manifest_graphs(engine, precision, t).is_some()))
+    }
+
+    /// Whether a package for one of `targets` is on disk or listed in the manifest,
+    /// downloads allowed or not: the release builds `engine` for such a device.
+    pub fn torch_package_known(&self, engine: &str, precision: &str, targets: &[String]) -> bool {
+        self.locate_torch_package(engine, precision, targets)
+            .is_some()
+            || targets
+                .iter()
+                .any(|t| self.torch_manifest_graphs(engine, precision, t).is_some())
     }
 
     /// Whether the package for one of `targets` is fully here, its shared weights
@@ -1548,7 +1953,7 @@ impl ModelStore {
                 "no compiled {engine} {precision} package for this device (looked for {}) in {} or the {} release",
                 targets.join(", "),
                 self.opts.root.join(TORCH_DIR).display(),
-                torch_release_name()
+                torch_release_name_for(engine)
             ),
         })
     }
@@ -1655,6 +2060,141 @@ mod tests {
         );
     }
 
+    /// nar-small is the r16 model: our weightless graph from our release, the author's
+    /// weights and vocabulary from the author's repo at the pinned commit.
+    #[cfg(feature = "nc-models")]
+    #[test]
+    fn nar_small_is_r16_as_a_graph_over_the_authors_weights() {
+        let m = Manifest::builtin();
+        let r16 = "8cc14c152ccb21da3aa88fa51a92766537c12da2";
+        assert_eq!(NAR_SOURCE, ("muscgab/manga-ocr-nar-small", r16));
+        let graph = m.get(NAR_MODEL).unwrap();
+        let weights = m.get(NAR_WEIGHTS).unwrap();
+        let vocab = m.get(NAR_VOCABULARY).unwrap();
+        // The graph: our release, small (it holds no weights), bound to the weights.
+        assert_eq!(
+            graph.url,
+            format!(
+                "https://github.com/Gnathonic/mokuro-bunko/releases/download/{TEXTBOX_RELEASE}/nar-small_r16_graph.onnx"
+            )
+        );
+        assert!(graph.size < 2_000_000, "{}", graph.size);
+        assert_eq!(graph.license, "Apache-2.0");
+        assert_eq!(graph.requires, [NAR_WEIGHTS]);
+        assert_eq!(graph.source.revision, r16);
+        // The weights and the vocabulary: the author's repo at the pin, never rehosted.
+        for f in [weights, vocab] {
+            assert!(
+                f.url.starts_with(&format!(
+                    "https://huggingface.co/muscgab/manga-ocr-nar-small/resolve/{r16}/"
+                )),
+                "{}",
+                f.url
+            );
+            assert_eq!(f.license, "CC-BY-NC-SA-4.0");
+            assert_eq!(f.source.revision, r16);
+        }
+        assert!(weights.url.ends_with("/model.safetensors"));
+        assert_eq!(weights.size, 217_035_140);
+        assert_eq!(
+            weights.sha256,
+            "bc7418e27d476f86bb5984b45974d69cf9f7623eff6b9b57012df2c8fc9920a3"
+        );
+        assert_eq!(weights.part_of.as_deref(), Some(NAR_MODEL));
+        // The first release's 213 MB graph is no file of this build: a prune removes it.
+        assert!(
+            m.files
+                .iter()
+                .all(|f| f.path != "nar-small/mangaocr_nar_small_fp32.onnx")
+        );
+        // The host files under nar-small/; the GPU packages of textbox-torch-v1 (once its
+        // rows are compiled in) under the torch package layout.
+        for f in m.engine_files("nar-small") {
+            let dir = if f.unpack_to.is_some() {
+                "torch/nar-small/"
+            } else {
+                "nar-small/"
+            };
+            assert!(f.path.starts_with(dir), "{}", f.path);
+            assert_eq!(f.sha256.len(), 64);
+        }
+        // Ids, store paths and mirror names are each unique across the manifest.
+        let mut ids: Vec<&str> = m.files.iter().map(|f| f.id.as_str()).collect();
+        let mut paths: Vec<&str> = m.files.iter().map(|f| f.path.as_str()).collect();
+        let n = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        paths.sort_unstable();
+        paths.dedup();
+        assert_eq!((ids.len(), paths.len()), (n, n));
+        let flats: Vec<&str> = TEXTBOX_FILES.iter().map(|f| f.flat).collect();
+        let mut unique = flats.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), flats.len());
+    }
+
+    /// charspot-small's GPU route binds the authors' own `model.safetensors`, fetched
+    /// from their repo at the pin like the ONNX file, never rehosted.
+    #[cfg(feature = "nc-models")]
+    #[test]
+    fn charspot_weights_come_from_the_authors() {
+        let m = Manifest::builtin();
+        let w = m.get(CHARSPOT_WEIGHTS).unwrap();
+        assert_eq!(
+            (w.size, w.sha256.as_str()),
+            (
+                43_860_012,
+                "3dec28460e10353b8a12d0e6d252bff9b892ec2d12ffb7a3d81ae02532963286"
+            )
+        );
+        assert!(w.url.starts_with(
+            "https://huggingface.co/muscgab/manga-ocr-charspot-small/resolve/72ca29202673880ca9c67b1c02c107535be4472b/"
+        ));
+        assert!(w.url.ends_with("/model.safetensors"), "{}", w.url);
+        assert_eq!(w.path, "charspot-small/model.safetensors");
+        assert_eq!(w.role, "weights");
+        assert_eq!(w.license, "CC-BY-NC-SA-4.0");
+        assert!(w.part_of.is_none() && w.requires.is_empty());
+    }
+
+    #[cfg(feature = "nc-models")]
+    #[test]
+    fn prune_removes_the_first_nar_small_graph() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let store = ModelStore::new(
+            StoreOptions {
+                root: root.clone(),
+                override_dir: None,
+                download: false,
+            },
+            Manifest::builtin(),
+        );
+        let touch = |rel: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"x").unwrap();
+            p
+        };
+        let old = [
+            touch("nar-small/mangaocr_nar_small_fp32.onnx"),
+            touch("nar-small/mangaocr_nar_small_fp32.onnx.verified"),
+        ];
+        let kept = [
+            touch("nar-small/nar_vocabulary_6817.json"),
+            touch("nar-small/nar-small_r16_graph.onnx"),
+            touch("nar-small/r16_model.safetensors"),
+        ];
+        store.prune();
+        for p in &old {
+            assert!(!p.exists(), "removed {}", p.display());
+        }
+        for p in &kept {
+            assert!(p.exists(), "kept {}", p.display());
+        }
+    }
+
     #[test]
     fn prune_keeps_what_the_manifest_names() {
         let dir = tempfile::tempdir().unwrap();
@@ -1731,7 +2271,13 @@ mod tests {
             for r in &g.requires {
                 assert!(m.get(r).is_some(), "{} requires {r}", g.id);
             }
-            // every package, CPU ones too, binds the shared weights files
+            // The packages of textbox-torch-v1 and detector-torch-v1 bind their authors'
+            // weights, host files of this manifest, and require nothing of the release.
+            if torch_release_name_for(&g.engine) != torch_release_name() {
+                assert!(g.requires.is_empty(), "{} requires {:?}", g.id, g.requires);
+                continue;
+            }
+            // every package of the torch release, CPU ones too, binds the shared weights files
             assert!(!g.requires.is_empty(), "{} binds no weights", g.id);
         }
         assert!(torch_release_name().starts_with("torch-models"));
@@ -1999,6 +2545,192 @@ mod tests {
     }
 
     #[test]
+    fn graphs_per_engine() {
+        assert_eq!(torch_graphs("hayai-nova"), TORCH_GRAPHS.as_slice());
+        assert_eq!(torch_graphs("paddle-manga"), TORCH_GRAPHS.as_slice());
+        assert_eq!(torch_graphs("nar-small"), ["model.pt2"].as_slice());
+        assert_eq!(
+            torch_graphs("charspot-small"),
+            ["dense.pt2", "tail.pt2"].as_slice()
+        );
+        assert_eq!(
+            torch_graphs("animetext-blocks"),
+            ["detector.pt2"].as_slice()
+        );
+        assert_eq!(torch_graphs("some-engine"), TORCH_GRAPHS.as_slice());
+    }
+
+    #[cfg(feature = "nc-models")]
+    #[test]
+    fn a_single_graph_package_on_disk_is_complete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ModelStore::new(
+            StoreOptions {
+                root: tmp.path().join("models"),
+                override_dir: None,
+                download: false,
+            },
+            Manifest { files: Vec::new() },
+        );
+        let d = store.torch_package_dir("nar-small", "fp32", "linux-rocm-gfx1201");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("model.pt2"), b"pk").unwrap();
+        let t = vec!["linux-rocm-gfx1201".to_string()];
+        assert_eq!(
+            store
+                .locate_torch_package("nar-small", "fp32", &t)
+                .unwrap()
+                .dir,
+            d
+        );
+        assert_eq!(
+            store
+                .torch_package_present("nar-small", "fp32", &t)
+                .unwrap()
+                .dir,
+            d
+        );
+        // one graph is not hayai's three
+        let h = store.torch_package_dir("hayai-nova", "fp32", "linux-rocm-gfx1201");
+        fs::create_dir_all(&h).unwrap();
+        fs::write(h.join("model.pt2"), b"pk").unwrap();
+        assert!(
+            store
+                .locate_torch_package("hayai-nova", "fp32", &t)
+                .is_none()
+        );
+        // charspot needs both of its graphs
+        let c = store.torch_package_dir("charspot-small", "fp32", "linux-rocm-gfx1201");
+        fs::create_dir_all(&c).unwrap();
+        fs::write(c.join("dense.pt2"), b"pk").unwrap();
+        assert!(
+            store
+                .locate_torch_package("charspot-small", "fp32", &t)
+                .is_none()
+        );
+        fs::write(c.join("tail.pt2"), b"pk").unwrap();
+        assert!(
+            store
+                .locate_torch_package("charspot-small", "fp32", &t)
+                .is_some()
+        );
+    }
+
+    #[cfg(feature = "nc-models")]
+    #[test]
+    fn text_box_rows_load_without_requires() {
+        let json = r#"{"release":"textbox-torch-v1","files":[{"engine":"nar-small","file":"nar-small_fp32_linux-rocm-gfx1201_model.pt2",
+          "url":"https://example.com/x","size":2,"sha256":"00","role":"model","precision":"fp32",
+          "id":"torch/nar-small/fp32/linux-rocm-gfx1201/model.pt2","path":"torch/nar-small/fp32/linux-rocm-gfx1201/model.pt2",
+          "target":"linux-rocm-gfx1201","unpack_to":"torch/nar-small/fp32/linux-rocm-gfx1201/model/"}]}"#;
+        let files = release_files_from(json, TORCH_MIRROR_ENV).unwrap();
+        assert!(files[0].requires.is_empty());
+        assert_eq!(torch_release_name_for("nar-small"), "textbox-torch-v1");
+        assert_eq!(torch_release_name_for("charspot-small"), "textbox-torch-v1");
+        assert_eq!(torch_release_name_for("hayai-nova"), torch_release_name());
+    }
+
+    /// The compiled-in text-box torch release loads, is the one the constant names, and
+    /// its rows (none until `textbox-torch-v1` is published) are packages of the text-box
+    /// engines' graphs that bind nothing of the release.
+    #[cfg(feature = "nc-models")]
+    #[test]
+    fn the_text_box_torch_release_is_pinned() {
+        let files = release_files_from(TEXTBOX_TORCH_MODELS_JSON, TORCH_MIRROR_ENV).unwrap();
+        assert_eq!(
+            serde_json::from_str::<TorchRelease>(TEXTBOX_TORCH_MODELS_JSON)
+                .unwrap()
+                .release,
+            TEXTBOX_TORCH_RELEASE
+        );
+        let m = Manifest::builtin();
+        for f in &files {
+            assert!(
+                TEXTBOX_TORCH_ENGINES.contains(&f.engine.as_str()),
+                "{}",
+                f.id
+            );
+            assert!(f.requires.is_empty(), "{} requires {:?}", f.id, f.requires);
+            let file = f.id.rsplit('/').next().unwrap();
+            assert!(torch_graphs(&f.engine).contains(&file), "{}", f.id);
+            assert!(
+                m.get(&f.id).is_some(),
+                "{} is in the builtin manifest",
+                f.id
+            );
+        }
+    }
+
+    #[cfg(feature = "gpl-models")]
+    #[test]
+    fn the_detector_has_its_own_release() {
+        assert_eq!(
+            torch_release_name_for("animetext-blocks"),
+            "detector-torch-v1"
+        );
+        assert_eq!(
+            torch_graphs("animetext-blocks"),
+            ["detector.pt2"].as_slice()
+        );
+    }
+
+    /// The compiled-in detector torch release loads, is the one the constant names, and
+    /// its rows (none until `detector-torch-v1` is published) are AnimeText's
+    /// `detector.pt2` packages, which bind nothing of the release (their weights are the
+    /// CPU route's ONNX file).
+    #[cfg(feature = "gpl-models")]
+    #[test]
+    fn the_detector_torch_release_is_pinned() {
+        let files = release_files_from(DETECTOR_TORCH_MODELS_JSON, TORCH_MIRROR_ENV).unwrap();
+        assert_eq!(
+            serde_json::from_str::<TorchRelease>(DETECTOR_TORCH_MODELS_JSON)
+                .unwrap()
+                .release,
+            DETECTOR_TORCH_RELEASE
+        );
+        let m = Manifest::builtin();
+        for f in &files {
+            assert!(
+                DETECTOR_TORCH_ENGINES.contains(&f.engine.as_str()),
+                "{}",
+                f.id
+            );
+            assert!(f.requires.is_empty(), "{} requires {:?}", f.id, f.requires);
+            let file = f.id.rsplit('/').next().unwrap();
+            assert!(torch_graphs(&f.engine).contains(&file), "{}", f.id);
+            assert_eq!(f.precision.as_deref(), Some("fp32"), "{}", f.id);
+            assert!(
+                m.get(&f.id).is_some(),
+                "{} is in the builtin manifest",
+                f.id
+            );
+        }
+    }
+
+    /// A detector row of the release's shape becomes a package the store can fetch for
+    /// its target.
+    #[cfg(feature = "gpl-models")]
+    #[test]
+    fn detector_rows_load_without_requires() {
+        let json = r#"{"release":"detector-torch-v1","files":[{"engine":"animetext-blocks","file":"animetext-blocks_fp32_linux-rocm-gfx1201_detector.pt2",
+          "url":"https://example.com/x","size":2,"sha256":"00","role":"detector","precision":"fp32","licence":"AGPL-3.0",
+          "id":"torch/animetext-blocks/fp32/linux-rocm-gfx1201/detector.pt2","path":"torch/animetext-blocks/fp32/linux-rocm-gfx1201/detector.pt2",
+          "target":"linux-rocm-gfx1201","unpack_to":"torch/animetext-blocks/fp32/linux-rocm-gfx1201/detector/"}]}"#;
+        let files = release_files_from(json, TORCH_MIRROR_ENV).unwrap();
+        assert!(files[0].requires.is_empty());
+        assert_eq!(files[0].license, "AGPL-3.0");
+        assert_eq!(
+            files[0].id,
+            torch_manifest_id(
+                "animetext-blocks",
+                "fp32",
+                "linux-rocm-gfx1201",
+                "detector.pt2"
+            )
+        );
+    }
+
+    #[test]
     fn fetch_verify_and_reuse() {
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("src.bin");
@@ -2189,14 +2921,15 @@ mod tests {
         for f in &ppocr {
             assert!(f.url.contains(PPOCR_REVISION));
             assert_eq!(f.sha256.len(), 64);
-            assert!(f.mirrors[0].ends_with(&format!(
-                "/models-v1/{}",
-                crate::models_release::PPOCR_RELEASE_NAMES
-                    .iter()
-                    .find(|(i, _)| *i == f.id)
-                    .unwrap()
-                    .1
-            )));
+            // v0.3 comes from the pinned repo: no release carries it, and the store
+            // keeps it apart from the v0.2 files of an older build.
+            assert!(
+                f.mirrors.iter().all(|m| !m.contains("/models-v1/")),
+                "{:?}",
+                f.mirrors
+            );
+            assert!(f.path.contains("v0.3"), "{}", f.path);
+            assert!(flat_name(&f.id).is_some_and(|n| n.contains("v0.3")));
         }
         let models_v1 = |e: &str| -> Vec<&ModelFile> {
             m.engine_files(e)
@@ -2240,7 +2973,7 @@ mod tests {
     #[test]
     fn override_dir_finds_release_names() {
         let tmp = tempfile::tempdir().unwrap();
-        fs::write(tmp.path().join("ppocr-manga_dict.txt"), b"x").unwrap();
+        fs::write(tmp.path().join("ppocr-manga_dict_v0.3.txt"), b"x").unwrap();
         let store = ModelStore::new(
             StoreOptions {
                 root: tmp.path().join("models"),
@@ -2250,7 +2983,7 @@ mod tests {
             Manifest::builtin(),
         );
         let found = store.locate(PPOCR_DICTIONARY).unwrap();
-        assert_eq!(found, tmp.path().join("ppocr-manga_dict.txt"));
+        assert_eq!(found, tmp.path().join("ppocr-manga_dict_v0.3.txt"));
         assert!(!store.ensure(PPOCR_DICTIONARY).unwrap().verified);
         assert!(store.locate(PPOCR_DETECTOR).is_none());
         assert_eq!(store.verify(PPOCR_DETECTOR).unwrap(), None);

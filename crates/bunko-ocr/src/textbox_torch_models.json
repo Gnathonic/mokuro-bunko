@@ -1,0 +1,965 @@
+{
+ "release": "textbox-torch-v1",
+ "files": [
+  {
+   "engine": "nar-small",
+   "file": "nar-small_fp16_linux-cuda-sm_75_model.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/nar-small_fp16_linux-cuda-sm_75_model.pt2",
+   "size": 4976985,
+   "sha256": "f3e10e179cad432ce736254d6dbfee94039fccc25d51108a29d82aa38d4210a3",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-nar-small",
+     "revision": "8cc14c152ccb21da3aa88fa51a92766537c12da2"
+    }
+   ],
+   "kind": "aoti",
+   "role": "model",
+   "precision": "fp16",
+   "target": "linux-cuda-sm_75",
+   "id": "torch/nar-small/fp16/linux-cuda-sm_75/model.pt2",
+   "path": "torch/nar-small/fp16/linux-cuda-sm_75/model.pt2",
+   "unpack_to": "torch/nar-small/fp16/linux-cuda-sm_75/model/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+cu130",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "nar-small",
+   "file": "nar-small_fp16_linux-cuda-sm_80_model.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/nar-small_fp16_linux-cuda-sm_80_model.pt2",
+   "size": 5050208,
+   "sha256": "31446f9bcb37204acc3ce24448273dcd0b43523a7d48bf0ffc24a8ec8c336f67",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-nar-small",
+     "revision": "8cc14c152ccb21da3aa88fa51a92766537c12da2"
+    }
+   ],
+   "kind": "aoti",
+   "role": "model",
+   "precision": "fp16",
+   "target": "linux-cuda-sm_80",
+   "id": "torch/nar-small/fp16/linux-cuda-sm_80/model.pt2",
+   "path": "torch/nar-small/fp16/linux-cuda-sm_80/model.pt2",
+   "unpack_to": "torch/nar-small/fp16/linux-cuda-sm_80/model/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+cu130",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "nar-small",
+   "file": "nar-small_fp16_linux-rocm-gfx1030_model.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/nar-small_fp16_linux-rocm-gfx1030_model.pt2",
+   "size": 4053635,
+   "sha256": "812991074dfacefd4d537e94900b6b704a0b0b7fb0fe3d69c79e31c7fb2c07f6",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-nar-small",
+     "revision": "8cc14c152ccb21da3aa88fa51a92766537c12da2"
+    }
+   ],
+   "kind": "aoti",
+   "role": "model",
+   "precision": "fp16",
+   "target": "linux-rocm-gfx1030",
+   "id": "torch/nar-small/fp16/linux-rocm-gfx1030/model.pt2",
+   "path": "torch/nar-small/fp16/linux-rocm-gfx1030/model.pt2",
+   "unpack_to": "torch/nar-small/fp16/linux-rocm-gfx1030/model/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "nar-small",
+   "file": "nar-small_fp16_linux-rocm-gfx1100_model.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/nar-small_fp16_linux-rocm-gfx1100_model.pt2",
+   "size": 3824754,
+   "sha256": "51bea1049f8961e712545164144601f1723a58c145271abdbcda8c1744e95e5e",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-nar-small",
+     "revision": "8cc14c152ccb21da3aa88fa51a92766537c12da2"
+    }
+   ],
+   "kind": "aoti",
+   "role": "model",
+   "precision": "fp16",
+   "target": "linux-rocm-gfx1100",
+   "id": "torch/nar-small/fp16/linux-rocm-gfx1100/model.pt2",
+   "path": "torch/nar-small/fp16/linux-rocm-gfx1100/model.pt2",
+   "unpack_to": "torch/nar-small/fp16/linux-rocm-gfx1100/model/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "nar-small",
+   "file": "nar-small_fp16_linux-rocm-gfx1101_model.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/nar-small_fp16_linux-rocm-gfx1101_model.pt2",
+   "size": 3824714,
+   "sha256": "1fe815ecbea46070fc65c1050d63ce649e951d05ff927803184dab9bdf1d4921",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-nar-small",
+     "revision": "8cc14c152ccb21da3aa88fa51a92766537c12da2"
+    }
+   ],
+   "kind": "aoti",
+   "role": "model",
+   "precision": "fp16",
+   "target": "linux-rocm-gfx1101",
+   "id": "torch/nar-small/fp16/linux-rocm-gfx1101/model.pt2",
+   "path": "torch/nar-small/fp16/linux-rocm-gfx1101/model.pt2",
+   "unpack_to": "torch/nar-small/fp16/linux-rocm-gfx1101/model/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "nar-small",
+   "file": "nar-small_fp16_linux-rocm-gfx1102_model.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/nar-small_fp16_linux-rocm-gfx1102_model.pt2",
+   "size": 3823978,
+   "sha256": "27365422960d3c18e25c9215bc9216a31e86a6aabf3c0a3d43e9d18f81474e16",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-nar-small",
+     "revision": "8cc14c152ccb21da3aa88fa51a92766537c12da2"
+    }
+   ],
+   "kind": "aoti",
+   "role": "model",
+   "precision": "fp16",
+   "target": "linux-rocm-gfx1102",
+   "id": "torch/nar-small/fp16/linux-rocm-gfx1102/model.pt2",
+   "path": "torch/nar-small/fp16/linux-rocm-gfx1102/model.pt2",
+   "unpack_to": "torch/nar-small/fp16/linux-rocm-gfx1102/model/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "nar-small",
+   "file": "nar-small_fp16_linux-rocm-gfx1200_model.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/nar-small_fp16_linux-rocm-gfx1200_model.pt2",
+   "size": 3835386,
+   "sha256": "2d3274e00207b569e529d45c29784cd1d96ccc1e21f574e426df2630c3a35f92",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-nar-small",
+     "revision": "8cc14c152ccb21da3aa88fa51a92766537c12da2"
+    }
+   ],
+   "kind": "aoti",
+   "role": "model",
+   "precision": "fp16",
+   "target": "linux-rocm-gfx1200",
+   "id": "torch/nar-small/fp16/linux-rocm-gfx1200/model.pt2",
+   "path": "torch/nar-small/fp16/linux-rocm-gfx1200/model.pt2",
+   "unpack_to": "torch/nar-small/fp16/linux-rocm-gfx1200/model/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "nar-small",
+   "file": "nar-small_fp16_linux-rocm-gfx1201_model.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/nar-small_fp16_linux-rocm-gfx1201_model.pt2",
+   "size": 3835386,
+   "sha256": "771a7dabc6254f3c794eef3445e9d993bdde694bc60c3cae36502e40ee8a06ae",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-nar-small",
+     "revision": "8cc14c152ccb21da3aa88fa51a92766537c12da2"
+    }
+   ],
+   "kind": "aoti",
+   "role": "model",
+   "precision": "fp16",
+   "target": "linux-rocm-gfx1201",
+   "id": "torch/nar-small/fp16/linux-rocm-gfx1201/model.pt2",
+   "path": "torch/nar-small/fp16/linux-rocm-gfx1201/model.pt2",
+   "unpack_to": "torch/nar-small/fp16/linux-rocm-gfx1201/model/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "nar-small",
+   "file": "nar-small_fp16_windows-cuda-sm_75_model.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/nar-small_fp16_windows-cuda-sm_75_model.pt2",
+   "size": 5803691,
+   "sha256": "32c971a442708bf5edcf112ffface2b6858b5b609d86c89bae37f6716d0fd25a",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-nar-small",
+     "revision": "8cc14c152ccb21da3aa88fa51a92766537c12da2"
+    }
+   ],
+   "kind": "aoti",
+   "role": "model",
+   "precision": "fp16",
+   "target": "windows-cuda-sm_75",
+   "id": "torch/nar-small/fp16/windows-cuda-sm_75/model.pt2",
+   "path": "torch/nar-small/fp16/windows-cuda-sm_75/model.pt2",
+   "unpack_to": "torch/nar-small/fp16/windows-cuda-sm_75/model/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+cu130",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "nar-small",
+   "file": "nar-small_fp16_windows-cuda-sm_80_model.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/nar-small_fp16_windows-cuda-sm_80_model.pt2",
+   "size": 5843827,
+   "sha256": "9f60189276f91c1885c86c366003cf6a6e147c80786a38741a76a3be2c89f42d",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-nar-small",
+     "revision": "8cc14c152ccb21da3aa88fa51a92766537c12da2"
+    }
+   ],
+   "kind": "aoti",
+   "role": "model",
+   "precision": "fp16",
+   "target": "windows-cuda-sm_80",
+   "id": "torch/nar-small/fp16/windows-cuda-sm_80/model.pt2",
+   "path": "torch/nar-small/fp16/windows-cuda-sm_80/model.pt2",
+   "unpack_to": "torch/nar-small/fp16/windows-cuda-sm_80/model/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+cu130",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "nar-small",
+   "file": "nar-small_fp32_linux-cuda-sm_75_model.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/nar-small_fp32_linux-cuda-sm_75_model.pt2",
+   "size": 4962997,
+   "sha256": "347bec043f166949d09a2f45893b077176e041046a4073393ca8c016ae5a7b8b",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-nar-small",
+     "revision": "8cc14c152ccb21da3aa88fa51a92766537c12da2"
+    }
+   ],
+   "kind": "aoti",
+   "role": "model",
+   "precision": "fp32",
+   "target": "linux-cuda-sm_75",
+   "id": "torch/nar-small/fp32/linux-cuda-sm_75/model.pt2",
+   "path": "torch/nar-small/fp32/linux-cuda-sm_75/model.pt2",
+   "unpack_to": "torch/nar-small/fp32/linux-cuda-sm_75/model/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+cu130",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "nar-small",
+   "file": "nar-small_fp32_linux-cuda-sm_80_model.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/nar-small_fp32_linux-cuda-sm_80_model.pt2",
+   "size": 5083157,
+   "sha256": "8d5a29eaeb5d9545bf53a81dca657cc83395f3443cebefab82aa6b666c891d91",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-nar-small",
+     "revision": "8cc14c152ccb21da3aa88fa51a92766537c12da2"
+    }
+   ],
+   "kind": "aoti",
+   "role": "model",
+   "precision": "fp32",
+   "target": "linux-cuda-sm_80",
+   "id": "torch/nar-small/fp32/linux-cuda-sm_80/model.pt2",
+   "path": "torch/nar-small/fp32/linux-cuda-sm_80/model.pt2",
+   "unpack_to": "torch/nar-small/fp32/linux-cuda-sm_80/model/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+cu130",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "nar-small",
+   "file": "nar-small_fp32_linux-rocm-gfx1030_model.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/nar-small_fp32_linux-rocm-gfx1030_model.pt2",
+   "size": 3950285,
+   "sha256": "74f419a74afedd8ba7146a7448d6a5868b959d1be35412fd72c7f111089326c1",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-nar-small",
+     "revision": "8cc14c152ccb21da3aa88fa51a92766537c12da2"
+    }
+   ],
+   "kind": "aoti",
+   "role": "model",
+   "precision": "fp32",
+   "target": "linux-rocm-gfx1030",
+   "id": "torch/nar-small/fp32/linux-rocm-gfx1030/model.pt2",
+   "path": "torch/nar-small/fp32/linux-rocm-gfx1030/model.pt2",
+   "unpack_to": "torch/nar-small/fp32/linux-rocm-gfx1030/model/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "nar-small",
+   "file": "nar-small_fp32_linux-rocm-gfx1100_model.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/nar-small_fp32_linux-rocm-gfx1100_model.pt2",
+   "size": 3782506,
+   "sha256": "913509ca739b286d9233d7180d0ce7788bc5dd632f67232e39f2549e736f29e5",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-nar-small",
+     "revision": "8cc14c152ccb21da3aa88fa51a92766537c12da2"
+    }
+   ],
+   "kind": "aoti",
+   "role": "model",
+   "precision": "fp32",
+   "target": "linux-rocm-gfx1100",
+   "id": "torch/nar-small/fp32/linux-rocm-gfx1100/model.pt2",
+   "path": "torch/nar-small/fp32/linux-rocm-gfx1100/model.pt2",
+   "unpack_to": "torch/nar-small/fp32/linux-rocm-gfx1100/model/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "nar-small",
+   "file": "nar-small_fp32_linux-rocm-gfx1101_model.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/nar-small_fp32_linux-rocm-gfx1101_model.pt2",
+   "size": 3782338,
+   "sha256": "410aed05e8490c676e908501d06b20c4a69adb30a762843c709417ecb3334808",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-nar-small",
+     "revision": "8cc14c152ccb21da3aa88fa51a92766537c12da2"
+    }
+   ],
+   "kind": "aoti",
+   "role": "model",
+   "precision": "fp32",
+   "target": "linux-rocm-gfx1101",
+   "id": "torch/nar-small/fp32/linux-rocm-gfx1101/model.pt2",
+   "path": "torch/nar-small/fp32/linux-rocm-gfx1101/model.pt2",
+   "unpack_to": "torch/nar-small/fp32/linux-rocm-gfx1101/model/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "nar-small",
+   "file": "nar-small_fp32_linux-rocm-gfx1102_model.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/nar-small_fp32_linux-rocm-gfx1102_model.pt2",
+   "size": 3782066,
+   "sha256": "9afded7c3f71a5f65e968ee8e24201a5913f170852a101c33469c0ef8126bbbf",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-nar-small",
+     "revision": "8cc14c152ccb21da3aa88fa51a92766537c12da2"
+    }
+   ],
+   "kind": "aoti",
+   "role": "model",
+   "precision": "fp32",
+   "target": "linux-rocm-gfx1102",
+   "id": "torch/nar-small/fp32/linux-rocm-gfx1102/model.pt2",
+   "path": "torch/nar-small/fp32/linux-rocm-gfx1102/model.pt2",
+   "unpack_to": "torch/nar-small/fp32/linux-rocm-gfx1102/model/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "nar-small",
+   "file": "nar-small_fp32_linux-rocm-gfx1200_model.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/nar-small_fp32_linux-rocm-gfx1200_model.pt2",
+   "size": 3794650,
+   "sha256": "1550ea02b04e5f8203314250526d42cfcec1f90e82e7d8c431ac58db7adb27fb",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-nar-small",
+     "revision": "8cc14c152ccb21da3aa88fa51a92766537c12da2"
+    }
+   ],
+   "kind": "aoti",
+   "role": "model",
+   "precision": "fp32",
+   "target": "linux-rocm-gfx1200",
+   "id": "torch/nar-small/fp32/linux-rocm-gfx1200/model.pt2",
+   "path": "torch/nar-small/fp32/linux-rocm-gfx1200/model.pt2",
+   "unpack_to": "torch/nar-small/fp32/linux-rocm-gfx1200/model/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "nar-small",
+   "file": "nar-small_fp32_linux-rocm-gfx1201_model.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/nar-small_fp32_linux-rocm-gfx1201_model.pt2",
+   "size": 3794650,
+   "sha256": "d81c21b02dc0b833a440c91ad03d0f775b75e7bd5ded7559216dcd085402f4bc",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-nar-small",
+     "revision": "8cc14c152ccb21da3aa88fa51a92766537c12da2"
+    }
+   ],
+   "kind": "aoti",
+   "role": "model",
+   "precision": "fp32",
+   "target": "linux-rocm-gfx1201",
+   "id": "torch/nar-small/fp32/linux-rocm-gfx1201/model.pt2",
+   "path": "torch/nar-small/fp32/linux-rocm-gfx1201/model.pt2",
+   "unpack_to": "torch/nar-small/fp32/linux-rocm-gfx1201/model/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "nar-small",
+   "file": "nar-small_fp32_windows-cuda-sm_75_model.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/nar-small_fp32_windows-cuda-sm_75_model.pt2",
+   "size": 5793933,
+   "sha256": "e6ff91499b9b507fc4985988dcc2e4efdcb18a6fce39d350b63d6e306d1ca767",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-nar-small",
+     "revision": "8cc14c152ccb21da3aa88fa51a92766537c12da2"
+    }
+   ],
+   "kind": "aoti",
+   "role": "model",
+   "precision": "fp32",
+   "target": "windows-cuda-sm_75",
+   "id": "torch/nar-small/fp32/windows-cuda-sm_75/model.pt2",
+   "path": "torch/nar-small/fp32/windows-cuda-sm_75/model.pt2",
+   "unpack_to": "torch/nar-small/fp32/windows-cuda-sm_75/model/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+cu130",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "nar-small",
+   "file": "nar-small_fp32_windows-cuda-sm_80_model.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/nar-small_fp32_windows-cuda-sm_80_model.pt2",
+   "size": 5914181,
+   "sha256": "468b793181e9ebc16483edf08b626fde20bebb6ce6a37f6e7a7ea59be6260bde",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-nar-small",
+     "revision": "8cc14c152ccb21da3aa88fa51a92766537c12da2"
+    }
+   ],
+   "kind": "aoti",
+   "role": "model",
+   "precision": "fp32",
+   "target": "windows-cuda-sm_80",
+   "id": "torch/nar-small/fp32/windows-cuda-sm_80/model.pt2",
+   "path": "torch/nar-small/fp32/windows-cuda-sm_80/model.pt2",
+   "unpack_to": "torch/nar-small/fp32/windows-cuda-sm_80/model/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+cu130",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "charspot-small",
+   "file": "charspot-small_fp32_linux-cuda-sm_75_dense.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/charspot-small_fp32_linux-cuda-sm_75_dense.pt2",
+   "size": 3893569,
+   "sha256": "1ea66377db2f49857deecfffba8c4e30ac044963574c40f92c5ee19165b7c151",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-charspot-small",
+     "revision": "72ca29202673880ca9c67b1c02c107535be4472b"
+    }
+   ],
+   "kind": "aoti",
+   "role": "dense",
+   "precision": "fp32",
+   "target": "linux-cuda-sm_75",
+   "id": "torch/charspot-small/fp32/linux-cuda-sm_75/dense.pt2",
+   "path": "torch/charspot-small/fp32/linux-cuda-sm_75/dense.pt2",
+   "unpack_to": "torch/charspot-small/fp32/linux-cuda-sm_75/dense/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+cu130",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "charspot-small",
+   "file": "charspot-small_fp32_linux-cuda-sm_75_tail.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/charspot-small_fp32_linux-cuda-sm_75_tail.pt2",
+   "size": 2576001,
+   "sha256": "980b53570783770e701594b48e55838ad27218b1f0e0e4f398ee59a71b1af48e",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-charspot-small",
+     "revision": "72ca29202673880ca9c67b1c02c107535be4472b"
+    }
+   ],
+   "kind": "aoti",
+   "role": "tail",
+   "precision": "fp32",
+   "target": "linux-cuda-sm_75",
+   "id": "torch/charspot-small/fp32/linux-cuda-sm_75/tail.pt2",
+   "path": "torch/charspot-small/fp32/linux-cuda-sm_75/tail.pt2",
+   "unpack_to": "torch/charspot-small/fp32/linux-cuda-sm_75/tail/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+cu130",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "charspot-small",
+   "file": "charspot-small_fp32_linux-cuda-sm_80_dense.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/charspot-small_fp32_linux-cuda-sm_80_dense.pt2",
+   "size": 3997513,
+   "sha256": "a0d0b3ae0b6b436740e72d857c6e46117bc231242048b588d7c7fc910ec5ba5b",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-charspot-small",
+     "revision": "72ca29202673880ca9c67b1c02c107535be4472b"
+    }
+   ],
+   "kind": "aoti",
+   "role": "dense",
+   "precision": "fp32",
+   "target": "linux-cuda-sm_80",
+   "id": "torch/charspot-small/fp32/linux-cuda-sm_80/dense.pt2",
+   "path": "torch/charspot-small/fp32/linux-cuda-sm_80/dense.pt2",
+   "unpack_to": "torch/charspot-small/fp32/linux-cuda-sm_80/dense/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+cu130",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "charspot-small",
+   "file": "charspot-small_fp32_linux-cuda-sm_80_tail.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/charspot-small_fp32_linux-cuda-sm_80_tail.pt2",
+   "size": 2599593,
+   "sha256": "1c581de34e0b322c26c68ac5a8c1fa81ae3a5dbb7a61a578f1a1441707c181b6",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-charspot-small",
+     "revision": "72ca29202673880ca9c67b1c02c107535be4472b"
+    }
+   ],
+   "kind": "aoti",
+   "role": "tail",
+   "precision": "fp32",
+   "target": "linux-cuda-sm_80",
+   "id": "torch/charspot-small/fp32/linux-cuda-sm_80/tail.pt2",
+   "path": "torch/charspot-small/fp32/linux-cuda-sm_80/tail.pt2",
+   "unpack_to": "torch/charspot-small/fp32/linux-cuda-sm_80/tail/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+cu130",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "charspot-small",
+   "file": "charspot-small_fp32_linux-rocm-gfx1030_dense.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/charspot-small_fp32_linux-rocm-gfx1030_dense.pt2",
+   "size": 3484694,
+   "sha256": "e2a2d45927227fe6df8938dddd6fded933e4fd03ea7c1a13dbdfc25e017896df",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-charspot-small",
+     "revision": "72ca29202673880ca9c67b1c02c107535be4472b"
+    }
+   ],
+   "kind": "aoti",
+   "role": "dense",
+   "precision": "fp32",
+   "target": "linux-rocm-gfx1030",
+   "id": "torch/charspot-small/fp32/linux-rocm-gfx1030/dense.pt2",
+   "path": "torch/charspot-small/fp32/linux-rocm-gfx1030/dense.pt2",
+   "unpack_to": "torch/charspot-small/fp32/linux-rocm-gfx1030/dense/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "charspot-small",
+   "file": "charspot-small_fp32_linux-rocm-gfx1030_tail.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/charspot-small_fp32_linux-rocm-gfx1030_tail.pt2",
+   "size": 2371852,
+   "sha256": "82b467553ce7ca1beefc4e7e5090e7cb12e47ff41b177b8e1101ba60a12126aa",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-charspot-small",
+     "revision": "72ca29202673880ca9c67b1c02c107535be4472b"
+    }
+   ],
+   "kind": "aoti",
+   "role": "tail",
+   "precision": "fp32",
+   "target": "linux-rocm-gfx1030",
+   "id": "torch/charspot-small/fp32/linux-rocm-gfx1030/tail.pt2",
+   "path": "torch/charspot-small/fp32/linux-rocm-gfx1030/tail.pt2",
+   "unpack_to": "torch/charspot-small/fp32/linux-rocm-gfx1030/tail/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "charspot-small",
+   "file": "charspot-small_fp32_linux-rocm-gfx1100_dense.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/charspot-small_fp32_linux-rocm-gfx1100_dense.pt2",
+   "size": 3559550,
+   "sha256": "207785a9f298840699595d39e203836de3596eb90d162482b96e6acd5a691d24",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-charspot-small",
+     "revision": "72ca29202673880ca9c67b1c02c107535be4472b"
+    }
+   ],
+   "kind": "aoti",
+   "role": "dense",
+   "precision": "fp32",
+   "target": "linux-rocm-gfx1100",
+   "id": "torch/charspot-small/fp32/linux-rocm-gfx1100/dense.pt2",
+   "path": "torch/charspot-small/fp32/linux-rocm-gfx1100/dense.pt2",
+   "unpack_to": "torch/charspot-small/fp32/linux-rocm-gfx1100/dense/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "charspot-small",
+   "file": "charspot-small_fp32_linux-rocm-gfx1100_tail.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/charspot-small_fp32_linux-rocm-gfx1100_tail.pt2",
+   "size": 2382692,
+   "sha256": "4f16113b9a1f73ec1c81a59e468337c9cf8391adc43a8ad1cf5011627e4a89ea",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-charspot-small",
+     "revision": "72ca29202673880ca9c67b1c02c107535be4472b"
+    }
+   ],
+   "kind": "aoti",
+   "role": "tail",
+   "precision": "fp32",
+   "target": "linux-rocm-gfx1100",
+   "id": "torch/charspot-small/fp32/linux-rocm-gfx1100/tail.pt2",
+   "path": "torch/charspot-small/fp32/linux-rocm-gfx1100/tail.pt2",
+   "unpack_to": "torch/charspot-small/fp32/linux-rocm-gfx1100/tail/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "charspot-small",
+   "file": "charspot-small_fp32_linux-rocm-gfx1101_dense.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/charspot-small_fp32_linux-rocm-gfx1101_dense.pt2",
+   "size": 3559254,
+   "sha256": "51556cce7cdd8761d5e2361c812684e82ca5afe5f9ad7c40d1a370209c0620c6",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-charspot-small",
+     "revision": "72ca29202673880ca9c67b1c02c107535be4472b"
+    }
+   ],
+   "kind": "aoti",
+   "role": "dense",
+   "precision": "fp32",
+   "target": "linux-rocm-gfx1101",
+   "id": "torch/charspot-small/fp32/linux-rocm-gfx1101/dense.pt2",
+   "path": "torch/charspot-small/fp32/linux-rocm-gfx1101/dense.pt2",
+   "unpack_to": "torch/charspot-small/fp32/linux-rocm-gfx1101/dense/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "charspot-small",
+   "file": "charspot-small_fp32_linux-rocm-gfx1101_tail.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/charspot-small_fp32_linux-rocm-gfx1101_tail.pt2",
+   "size": 2382548,
+   "sha256": "f8942589a5954c922180a1a480ab250aaab16527ee01acf11a33fb6ba4fcce29",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-charspot-small",
+     "revision": "72ca29202673880ca9c67b1c02c107535be4472b"
+    }
+   ],
+   "kind": "aoti",
+   "role": "tail",
+   "precision": "fp32",
+   "target": "linux-rocm-gfx1101",
+   "id": "torch/charspot-small/fp32/linux-rocm-gfx1101/tail.pt2",
+   "path": "torch/charspot-small/fp32/linux-rocm-gfx1101/tail.pt2",
+   "unpack_to": "torch/charspot-small/fp32/linux-rocm-gfx1101/tail/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "charspot-small",
+   "file": "charspot-small_fp32_linux-rocm-gfx1102_dense.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/charspot-small_fp32_linux-rocm-gfx1102_dense.pt2",
+   "size": 3557374,
+   "sha256": "340a3b88e22d7731dbc22e2f340dfdf3d493e6816357b9341f0a6657f9806172",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-charspot-small",
+     "revision": "72ca29202673880ca9c67b1c02c107535be4472b"
+    }
+   ],
+   "kind": "aoti",
+   "role": "dense",
+   "precision": "fp32",
+   "target": "linux-rocm-gfx1102",
+   "id": "torch/charspot-small/fp32/linux-rocm-gfx1102/dense.pt2",
+   "path": "torch/charspot-small/fp32/linux-rocm-gfx1102/dense.pt2",
+   "unpack_to": "torch/charspot-small/fp32/linux-rocm-gfx1102/dense/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "charspot-small",
+   "file": "charspot-small_fp32_linux-rocm-gfx1102_tail.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/charspot-small_fp32_linux-rocm-gfx1102_tail.pt2",
+   "size": 2382692,
+   "sha256": "da7e0232277e8baf15ad772dc36ffc667c27540e7b0add73b5e0a946a25f7152",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-charspot-small",
+     "revision": "72ca29202673880ca9c67b1c02c107535be4472b"
+    }
+   ],
+   "kind": "aoti",
+   "role": "tail",
+   "precision": "fp32",
+   "target": "linux-rocm-gfx1102",
+   "id": "torch/charspot-small/fp32/linux-rocm-gfx1102/tail.pt2",
+   "path": "torch/charspot-small/fp32/linux-rocm-gfx1102/tail.pt2",
+   "unpack_to": "torch/charspot-small/fp32/linux-rocm-gfx1102/tail/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "charspot-small",
+   "file": "charspot-small_fp32_linux-rocm-gfx1200_dense.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/charspot-small_fp32_linux-rocm-gfx1200_dense.pt2",
+   "size": 3603966,
+   "sha256": "50aa389b49679327df5fab2a9eed464680b2f2842bbd0decc2beb3048be96682",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-charspot-small",
+     "revision": "72ca29202673880ca9c67b1c02c107535be4472b"
+    }
+   ],
+   "kind": "aoti",
+   "role": "dense",
+   "precision": "fp32",
+   "target": "linux-rocm-gfx1200",
+   "id": "torch/charspot-small/fp32/linux-rocm-gfx1200/dense.pt2",
+   "path": "torch/charspot-small/fp32/linux-rocm-gfx1200/dense.pt2",
+   "unpack_to": "torch/charspot-small/fp32/linux-rocm-gfx1200/dense/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "charspot-small",
+   "file": "charspot-small_fp32_linux-rocm-gfx1200_tail.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/charspot-small_fp32_linux-rocm-gfx1200_tail.pt2",
+   "size": 2388412,
+   "sha256": "bca89a63c27ebe9a75f326bab4b3895619a66e8d4c8c0791dc7b9e662b842474",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-charspot-small",
+     "revision": "72ca29202673880ca9c67b1c02c107535be4472b"
+    }
+   ],
+   "kind": "aoti",
+   "role": "tail",
+   "precision": "fp32",
+   "target": "linux-rocm-gfx1200",
+   "id": "torch/charspot-small/fp32/linux-rocm-gfx1200/tail.pt2",
+   "path": "torch/charspot-small/fp32/linux-rocm-gfx1200/tail.pt2",
+   "unpack_to": "torch/charspot-small/fp32/linux-rocm-gfx1200/tail/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "charspot-small",
+   "file": "charspot-small_fp32_linux-rocm-gfx1201_dense.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/charspot-small_fp32_linux-rocm-gfx1201_dense.pt2",
+   "size": 3603966,
+   "sha256": "162f71eac0405378895155f617231d07f059c19bc61ad7682a48f8ea385f8e75",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-charspot-small",
+     "revision": "72ca29202673880ca9c67b1c02c107535be4472b"
+    }
+   ],
+   "kind": "aoti",
+   "role": "dense",
+   "precision": "fp32",
+   "target": "linux-rocm-gfx1201",
+   "id": "torch/charspot-small/fp32/linux-rocm-gfx1201/dense.pt2",
+   "path": "torch/charspot-small/fp32/linux-rocm-gfx1201/dense.pt2",
+   "unpack_to": "torch/charspot-small/fp32/linux-rocm-gfx1201/dense/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "charspot-small",
+   "file": "charspot-small_fp32_linux-rocm-gfx1201_tail.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/charspot-small_fp32_linux-rocm-gfx1201_tail.pt2",
+   "size": 2388412,
+   "sha256": "81acb38056da40380bf7987be60b624223be8c061d87598b6037b99a03c47762",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-charspot-small",
+     "revision": "72ca29202673880ca9c67b1c02c107535be4472b"
+    }
+   ],
+   "kind": "aoti",
+   "role": "tail",
+   "precision": "fp32",
+   "target": "linux-rocm-gfx1201",
+   "id": "torch/charspot-small/fp32/linux-rocm-gfx1201/tail.pt2",
+   "path": "torch/charspot-small/fp32/linux-rocm-gfx1201/tail.pt2",
+   "unpack_to": "torch/charspot-small/fp32/linux-rocm-gfx1201/tail/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "charspot-small",
+   "file": "charspot-small_fp32_windows-cuda-sm_75_dense.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/charspot-small_fp32_windows-cuda-sm_75_dense.pt2",
+   "size": 4663080,
+   "sha256": "d087b0d9a1b5461f1adf21865dd7c591c2ca9e805e53bc1e9ea44aebdae0436c",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-charspot-small",
+     "revision": "72ca29202673880ca9c67b1c02c107535be4472b"
+    }
+   ],
+   "kind": "aoti",
+   "role": "dense",
+   "precision": "fp32",
+   "target": "windows-cuda-sm_75",
+   "id": "torch/charspot-small/fp32/windows-cuda-sm_75/dense.pt2",
+   "path": "torch/charspot-small/fp32/windows-cuda-sm_75/dense.pt2",
+   "unpack_to": "torch/charspot-small/fp32/windows-cuda-sm_75/dense/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+cu130",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "charspot-small",
+   "file": "charspot-small_fp32_windows-cuda-sm_75_tail.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/charspot-small_fp32_windows-cuda-sm_75_tail.pt2",
+   "size": 3326620,
+   "sha256": "cc4d33db4467042a8ed9955d0c4e3b56180851c9a7b21798ad68ea79c8f1b87e",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-charspot-small",
+     "revision": "72ca29202673880ca9c67b1c02c107535be4472b"
+    }
+   ],
+   "kind": "aoti",
+   "role": "tail",
+   "precision": "fp32",
+   "target": "windows-cuda-sm_75",
+   "id": "torch/charspot-small/fp32/windows-cuda-sm_75/tail.pt2",
+   "path": "torch/charspot-small/fp32/windows-cuda-sm_75/tail.pt2",
+   "unpack_to": "torch/charspot-small/fp32/windows-cuda-sm_75/tail/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+cu130",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "charspot-small",
+   "file": "charspot-small_fp32_windows-cuda-sm_80_dense.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/charspot-small_fp32_windows-cuda-sm_80_dense.pt2",
+   "size": 4767264,
+   "sha256": "415ed40960ced127c19d42fbe7178b17827d3621cdbcd056acb729e3b0abf07b",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-charspot-small",
+     "revision": "72ca29202673880ca9c67b1c02c107535be4472b"
+    }
+   ],
+   "kind": "aoti",
+   "role": "dense",
+   "precision": "fp32",
+   "target": "windows-cuda-sm_80",
+   "id": "torch/charspot-small/fp32/windows-cuda-sm_80/dense.pt2",
+   "path": "torch/charspot-small/fp32/windows-cuda-sm_80/dense.pt2",
+   "unpack_to": "torch/charspot-small/fp32/windows-cuda-sm_80/dense/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+cu130",
+   "io": "textbox-1"
+  },
+  {
+   "engine": "charspot-small",
+   "file": "charspot-small_fp32_windows-cuda-sm_80_tail.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/textbox-torch-v1/charspot-small_fp32_windows-cuda-sm_80_tail.pt2",
+   "size": 3349988,
+   "sha256": "8f2e8030a57876a648a55184aab4db6b9276a582793ce10a80639afdde2584fd",
+   "licence": "Apache-2.0",
+   "sources": [
+    {
+     "repo": "muscgab/manga-ocr-charspot-small",
+     "revision": "72ca29202673880ca9c67b1c02c107535be4472b"
+    }
+   ],
+   "kind": "aoti",
+   "role": "tail",
+   "precision": "fp32",
+   "target": "windows-cuda-sm_80",
+   "id": "torch/charspot-small/fp32/windows-cuda-sm_80/tail.pt2",
+   "path": "torch/charspot-small/fp32/windows-cuda-sm_80/tail.pt2",
+   "unpack_to": "torch/charspot-small/fp32/windows-cuda-sm_80/tail/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+cu130",
+   "io": "textbox-1"
+  }
+ ]
+}

@@ -21,8 +21,11 @@ fn quick() -> BenchConfig {
         progress_interval: Duration::from_millis(20),
         sample_interval: Duration::from_millis(10),
         rules: WindowRules {
-            min_window_seconds: 0.3,
-            short_window_seconds: 0.15,
+            // A trial's window is this long at least: a late timer or a pause at its end
+            // moves its rate by that much over this many seconds, so the longer the
+            // steadier.
+            min_window_seconds: 0.6,
+            short_window_seconds: 0.3,
             ..WindowRules::default()
         },
         workers_budget: Some(3),
@@ -123,23 +126,24 @@ fn f(v: &Value) -> f64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_width_search_widens_what_the_verdict_names_while_it_pays() {
     let config = FakeConfig {
-        page_delay: Duration::from_millis(4),
+        page_delay: Duration::from_millis(12),
         useful_width: 2,
         ..Default::default()
     };
-    // The fake's rate at an engine width (`FakeRunner::page_delay`): the 4 ms page
+    // The fake's rate at an engine width (`FakeRunner::page_delay`): the 12 ms page
     // divided by the width up to the useful 2, a quarter slower per worker past it.
     let rate_at = |width: u64| {
         let over = width.saturating_sub(2) as f64;
-        width.clamp(1, 2) as f64 / 0.004 / ((4.0 + over) / 4.0)
+        width.clamp(1, 2) as f64 / 0.012 / ((4.0 + over) / 4.0)
     };
-    // The search decides on measured rates. A host that freezes this process for
-    // ~0.1 s at the end of a trial's 0.3 s window (a paused CI VM; the fake makes up
-    // lost time with the pages after it, but nothing comes after a window's last page)
-    // measures that width slower than it is, and the search then rightly decides
-    // otherwise. A run is judged only when every trial measured its width's rate within
-    // 10%, near enough that no decision can turn (width 3's 400 p/s stays short of
-    // 1.03 x width 2's 500), and is repeated otherwise.
+    // The search decides on measured rates: width 2 (167 p/s) must read >= 1.03 x
+    // width 1 (83), and width 3 (133) must not read that against width 2. A host that
+    // freezes this process for ~0.1 s at the end of a trial's 0.6 s window (a paused CI
+    // VM; the fake makes up lost time with the pages after it, but nothing comes after
+    // a window's last page) measures that width slower than it is, and the search then
+    // rightly decides otherwise. A run is judged only when every trial measured its
+    // width's rate within 10%, near enough that no decision can turn, and is repeated
+    // otherwise.
     let mut disturbed = Vec::new();
     let (seen, fake) = loop {
         // The row's own width is NOT what is measured: the search starts from the
@@ -176,7 +180,7 @@ async fn the_width_search_widens_what_the_verdict_names_while_it_pays() {
     assert_eq!(ready["max_trials"], 8);
     assert_eq!(ready["stage_keys"], json!(["engine"]));
     assert_eq!(ready["stage_device"], json!({"engine": "cpu"}));
-    assert_eq!(ready["min_window_seconds"], 0.3);
+    assert_eq!(ready["min_window_seconds"], 0.6);
     assert!(f(&ready["startup_seconds"]) >= f(&ready["model_load_seconds"]));
     let notes: Vec<(&str, bool)> = seen
         .trials
@@ -228,7 +232,7 @@ async fn the_width_search_widens_what_the_verdict_names_while_it_pays() {
     assert_eq!(first["stages"][0]["busy_pct"], 100);
     assert_eq!(first["queues"][0]["name"], "engine->out");
     assert!(
-        first["window_seconds"].as_f64().unwrap() >= 0.3,
+        first["window_seconds"].as_f64().unwrap() >= 0.6,
         "the sample is re-fed until the window is long enough: {first:?}"
     );
     assert!(first["passes"].as_u64().unwrap() >= 1);
@@ -274,11 +278,13 @@ async fn the_width_search_widens_what_the_verdict_names_while_it_pays() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_engines_ceiling_bounds_the_search() {
     let config = FakeConfig {
-        page_delay: Duration::from_millis(4),
+        page_delay: Duration::from_millis(20),
         useful_width: 4,
         width_ceiling: Some(2),
         ..Default::default()
     };
+    // Width 2 is twice as fast as width 1 (100 p/s against 50) and must read >= 1.03 x
+    // it: it takes a trial measured at under 0.52 x its rate to turn that.
     let (seen, _) = run(config, spec("fake", "auto-accuracy", &[]), false).await;
     let notes: Vec<&str> = seen
         .trials
@@ -298,12 +304,18 @@ async fn a_speed_row_tries_each_candidate_and_keeps_the_fastest() {
         engines: vec!["hayai-nova".into()],
         gpu_formats: Some(vec!["fp32".into(), "fp16".into(), "bf16".into()]),
         precision_page_delay: BTreeMap::from([
-            ("bf16".to_string(), Duration::from_millis(4)),
-            ("fp16".to_string(), Duration::from_millis(7)),
-            ("fp32".to_string(), Duration::from_millis(12)),
+            ("bf16".to_string(), Duration::from_millis(10)),
+            ("fp16".to_string(), Duration::from_millis(30)),
+            ("fp32".to_string(), Duration::from_millis(60)),
         ]),
+        // A second worker costs a quarter more per page, so the width search's one
+        // trial after the phase is clearly slower, never a near tie.
+        useful_width: 1,
         ..Default::default()
     };
+    // bf16 stays first unless fp16 or fp32 reads 5% faster than it: 3x and 6x slower
+    // here, so a trial would have to be measured at a third of its rate (or bf16 at
+    // three times its own) to turn the pick.
     let (seen, _) = run(config, spec("hayai-nova", "auto-speed", &[]), false).await;
     assert_eq!(seen.fatal, None);
     let ready = seen.ready.unwrap();
@@ -353,8 +365,9 @@ async fn a_candidate_that_will_not_load_is_reported_at_zero() {
         gpu_formats: Some(vec!["fp32".into(), "fp16".into(), "bf16".into()]),
         missing_formats: vec!["fp16".into()],
         precision_page_delay: BTreeMap::from([
-            ("bf16".to_string(), Duration::from_millis(4)),
-            ("fp32".to_string(), Duration::from_millis(8)),
+            // bf16 is picked unless fp32 reads 5% faster: it is 4x slower.
+            ("bf16".to_string(), Duration::from_millis(10)),
+            ("fp32".to_string(), Duration::from_millis(40)),
         ]),
         ..Default::default()
     };
@@ -413,8 +426,10 @@ async fn precision_only_keeps_the_pools_and_tunes_nothing() {
         engines: vec!["paddle-manga".into()],
         gpu_formats: Some(vec!["fp32".into(), "fp16".into(), "bf16".into()]),
         precision_page_delay: BTreeMap::from([
-            ("bf16".to_string(), Duration::from_millis(8)),
-            ("fp32".to_string(), Duration::from_millis(3)),
+            // At the row's two workers 20 ms and 5 ms a page: fp32 (the later candidate)
+            // is picked only when it reads 5% faster than bf16, and it is 4x faster.
+            ("bf16".to_string(), Duration::from_millis(40)),
+            ("fp32".to_string(), Duration::from_millis(10)),
         ]),
         useful_width: 4,
         ..Default::default()
@@ -500,6 +515,310 @@ async fn a_cancel_ends_it_with_cancelled_and_exit() {
     assert!(seen.done.is_none());
     assert_eq!(seen.exit, Some(Some(1)));
     link.shutdown().await;
+}
+
+/// A text-box row the engines put on a GPU: `(seen, opens)` of a benchmark where a page
+/// takes `gpu_ms` with the engine on the GPU and `cpu_ms` with it on the CPU.
+async fn placement_run(gpu_ms: u64, cpu_ms: u64, spec: RowSpec) -> (Seen, u64) {
+    let config = FakeConfig {
+        engines: vec!["nar-small".into()],
+        gpu_formats: Some(vec!["fp32".into()]),
+        page_delay: Duration::from_millis(gpu_ms),
+        cpu_page_delay: Some(Duration::from_millis(cpu_ms)),
+        // A wider engine stage is slower, never a hair faster: the width search's
+        // trials cannot beat the placement's winner by a slow runner's timing noise.
+        useful_width: 1,
+        ..Default::default()
+    };
+    let (seen, fake) = run(config, spec, false).await;
+    assert_eq!(seen.fatal, None);
+    assert_eq!(seen.exit, Some(Some(0)));
+    (seen, fake.opened())
+}
+
+fn placement_notes(seen: &Seen) -> Vec<(&str, bool, &str)> {
+    seen.trials
+        .iter()
+        .map(|t| {
+            (
+                t["note"].as_str().unwrap(),
+                t["accepted"] == true,
+                t["stage_device"]["engine"].as_str().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_box_row_on_a_fast_gpu_stays_there() {
+    let (seen, _) = placement_run(4, 12, spec("nar-small", "auto-accuracy", &[])).await;
+    let ready = seen.ready.as_ref().unwrap();
+    assert_eq!(ready["stage_device"], json!({"engine": "gpu:0"}));
+    assert_eq!(
+        ready["max_trials"], 10,
+        "the placement phase brings two trials"
+    );
+    let notes = placement_notes(&seen);
+    assert_eq!(
+        &notes[..2],
+        [
+            ("engine on gpu:0", true, "gpu:0"),
+            ("engine on cpu", false, "cpu")
+        ],
+        "{:#?}",
+        seen.trials
+    );
+    assert!(notes[2..].iter().all(|n| n.2 == "gpu:0"), "{notes:?}");
+    let done = seen.done.unwrap();
+    assert_eq!(done["best"]["stage_device"], json!({}));
+    assert_eq!(done["best"]["trial"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_text_box_row_on_a_slow_gpu_reads_on_the_cpu() {
+    let (seen, opens) = placement_run(12, 4, spec("nar-small", "auto-accuracy", &[])).await;
+    let notes = placement_notes(&seen);
+    assert_eq!(
+        &notes[..2],
+        [
+            ("engine on gpu:0", false, "gpu:0"),
+            ("engine on cpu", true, "cpu")
+        ],
+        "{:#?}",
+        seen.trials
+    );
+    // Every later trial (the width search) runs the engine on the CPU too.
+    assert!(notes[2..].iter().all(|n| n.2 == "cpu"), "{notes:?}");
+    let done = seen.done.unwrap();
+    assert_eq!(done["best"]["stage_device"], json!({"engine": "cpu"}));
+    assert_eq!(done["best"]["trial"], 2);
+    // The search starts from the CPU trial: it is the baseline.
+    assert_eq!(
+        done["baseline"]["pages_per_second"],
+        seen.trials[1]["pages_per_second"]
+    );
+    assert_eq!(done["precision"], "fp32");
+    assert!(opens >= 2, "the first load and the CPU one: {opens}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cpu_that_wins_the_placement_keeps_the_gpus_precision_pick() {
+    // fp16 beats fp32 on the GPU, and the CPU beats both: the row's precision pick (the
+    // one the library stores and a GPU session reads at) stays fp16.
+    let config = FakeConfig {
+        engines: vec!["nar-small".into()],
+        gpu_formats: Some(vec!["fp32".into(), "fp16".into()]),
+        precision_page_delay: BTreeMap::from([
+            ("fp16".to_string(), Duration::from_millis(6)),
+            ("fp32".to_string(), Duration::from_millis(18)),
+        ]),
+        cpu_page_delay: Some(Duration::from_millis(3)),
+        ..Default::default()
+    };
+    let (seen, _) = run(config, spec("nar-small", "auto-balanced", &[]), false).await;
+    assert_eq!(seen.fatal, None);
+    let notes: Vec<&str> = seen
+        .trials
+        .iter()
+        .map(|t| t["note"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        &notes[..3],
+        ["precision fp16", "precision fp32", "engine on cpu"],
+        "{:#?}",
+        seen.trials
+    );
+    // The CPU trial carries the CPU's own format.
+    assert_eq!(seen.trials[2]["precision"], "fp32");
+    assert_eq!(seen.trials[2]["accepted"], true);
+    let done = seen.done.unwrap();
+    assert_eq!(done["precision"], "fp16", "{done:#?}");
+    assert_eq!(done["precision_mode"], "auto-balanced");
+    let trials = done["precision_trials"].as_array().unwrap();
+    let chosen: Vec<(&str, bool)> = trials
+        .iter()
+        .map(|t| (t["precision"].as_str().unwrap(), t["chosen"] == true))
+        .collect();
+    assert_eq!(chosen, [("fp16", true), ("fp32", false)]);
+    assert!(
+        done["precision_why"]
+            .as_str()
+            .unwrap()
+            .starts_with("benchmark: fp16 "),
+        "{done:?}"
+    );
+    assert_eq!(done["best"]["stage_device"], json!({"engine": "cpu"}));
+    // The library's pick from what it stores is the measured winner.
+    let stored = done.clone();
+    assert_eq!(
+        bunko_sched::precision::bench_pick(Some(&stored), "auto-balanced").0,
+        Some("fp16".into())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pinned_or_cpu_text_box_row_has_no_placement_phase() {
+    let mut pinned = spec("nar-small", "auto-accuracy", &[]);
+    pinned
+        .pools
+        .stage_device
+        .insert("engine".into(), "gpu:0".into());
+    let (seen, _) = placement_run(12, 4, pinned).await;
+    assert_eq!(seen.ready.as_ref().unwrap()["max_trials"], 8);
+    assert_eq!(seen.trials[0]["note"], "auto");
+    assert!(placement_notes(&seen).iter().all(|n| n.2 == "gpu:0"));
+    assert_eq!(seen.done.unwrap()["best"]["stage_device"], json!({}));
+
+    // No GPU: the row is on the CPU already.
+    let config = FakeConfig {
+        engines: vec!["nar-small".into()],
+        page_delay: Duration::from_millis(4),
+        ..Default::default()
+    };
+    let (seen, _) = run(config, spec("nar-small", "auto-accuracy", &[]), false).await;
+    assert_eq!(seen.ready.as_ref().unwrap()["max_trials"], 8);
+    assert_eq!(seen.trials[0]["note"], "auto");
+}
+
+/// A nar-small row on AnimeText the engines put on a GPU, engine and detect stage: a
+/// page takes `gpu_ms`, `engine_cpu_ms` with the engine on the CPU and `detect_cpu_ms`
+/// with the detect stage on the CPU.
+async fn detect_run(gpu_ms: u64, engine_cpu_ms: u64, detect_cpu_ms: u64, pin_engine: bool) -> Seen {
+    let config = FakeConfig {
+        engines: vec!["nar-small".into()],
+        gpu_formats: Some(vec!["fp32".into()]),
+        page_delay: Duration::from_millis(gpu_ms),
+        cpu_page_delay: Some(Duration::from_millis(engine_cpu_ms)),
+        detect_cpu_page_delay: Some(Duration::from_millis(detect_cpu_ms)),
+        // As in `placement_run`: a wider engine stage never wins by timing noise.
+        useful_width: 1,
+        ..Default::default()
+    };
+    let mut row = spec("nar-small", "auto-accuracy", &[]);
+    row.detector = Some("animetext-blocks".into());
+    if pin_engine {
+        row.pools
+            .stage_device
+            .insert("engine".into(), "gpu:0".into());
+    }
+    let (seen, _) = run(config, row, false).await;
+    assert_eq!(seen.fatal, None);
+    assert_eq!(seen.exit, Some(Some(0)));
+    seen
+}
+
+fn detect_notes(seen: &Seen) -> Vec<(&str, bool, &str)> {
+    seen.trials
+        .iter()
+        .map(|t| {
+            (
+                t["note"].as_str().unwrap(),
+                t["accepted"] == true,
+                t["stage_device"]["detect"].as_str().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gpu_detect_stage_stays_when_the_cpu_is_slower() {
+    let seen = detect_run(4, 12, 12, true).await;
+    let ready = seen.ready.as_ref().unwrap();
+    assert_eq!(
+        ready["stage_device"],
+        json!({"engine": "gpu:0", "detect": "gpu:0"})
+    );
+    assert_eq!(
+        ready["max_trials"], 10,
+        "the detect phase brings two trials"
+    );
+    let notes = detect_notes(&seen);
+    assert_eq!(
+        &notes[..2],
+        [
+            ("detect on gpu:0", true, "gpu:0"),
+            ("detect on cpu", false, "cpu")
+        ],
+        "{:#?}",
+        seen.trials
+    );
+    assert!(notes[2..].iter().all(|n| n.2 == "gpu:0"), "{notes:?}");
+    let done = seen.done.unwrap();
+    assert_eq!(done["best"]["stage_device"], json!({}));
+    assert_eq!(done["best"]["trial"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_faster_cpu_takes_the_detect_stage() {
+    let seen = detect_run(12, 12, 4, true).await;
+    let notes = detect_notes(&seen);
+    assert_eq!(
+        &notes[..2],
+        [
+            ("detect on gpu:0", false, "gpu:0"),
+            ("detect on cpu", true, "cpu")
+        ],
+        "{:#?}",
+        seen.trials
+    );
+    // Every later trial (the width search) detects on the CPU too.
+    assert!(notes[2..].iter().all(|n| n.2 == "cpu"), "{notes:?}");
+    let done = seen.done.unwrap();
+    assert_eq!(done["best"]["stage_device"], json!({"detect": "cpu"}));
+    assert_eq!(done["best"]["trial"], 2);
+    assert_eq!(
+        done["baseline"]["pages_per_second"],
+        seen.trials[1]["pages_per_second"]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_detect_phase_follows_the_engine_phase() {
+    // The engine stays on the GPU; its trial is the detect phase's GPU trial.
+    let seen = detect_run(12, 24, 4, false).await;
+    assert_eq!(
+        seen.ready.as_ref().unwrap()["max_trials"],
+        11,
+        "two engine trials, one more for the detect stage"
+    );
+    let notes = detect_notes(&seen);
+    assert_eq!(
+        &notes[..3],
+        [
+            ("engine on gpu:0", true, "gpu:0"),
+            ("engine on cpu", false, "gpu:0"),
+            ("detect on cpu", true, "cpu")
+        ],
+        "{:#?}",
+        seen.trials
+    );
+    assert!(
+        seen.trials[2..]
+            .iter()
+            .all(|t| t["stage_device"]["engine"] == "gpu:0"),
+        "{:#?}",
+        seen.trials
+    );
+    let done = seen.done.unwrap();
+    assert_eq!(done["best"]["stage_device"], json!({"detect": "cpu"}));
+
+    // A row that pins its detect stage has no detect phase.
+    let config = FakeConfig {
+        engines: vec!["nar-small".into()],
+        gpu_formats: Some(vec!["fp32".into()]),
+        page_delay: Duration::from_millis(12),
+        detect_cpu_page_delay: Some(Duration::from_millis(4)),
+        ..Default::default()
+    };
+    let mut row = spec("nar-small", "auto-accuracy", &[]);
+    row.detector = Some("animetext-blocks".into());
+    for k in ["engine", "detect"] {
+        row.pools.stage_device.insert(k.into(), "gpu:0".into());
+    }
+    let (seen, _) = run(config, row, false).await;
+    assert_eq!(seen.ready.as_ref().unwrap()["max_trials"], 8);
+    assert_eq!(seen.trials[0]["note"], "auto");
+    assert!(detect_notes(&seen).iter().all(|n| n.2 == "gpu:0"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

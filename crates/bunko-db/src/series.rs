@@ -44,6 +44,15 @@ pub struct SeriesFacts {
     pub updated_at: String,
 }
 
+/// The display-only subset of [`SeriesFacts`] read by `/catalog/api/library`: avoids
+/// decoding `external_ids`, `synonyms` and `volume_offsets` on every catalog load.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SeriesDisplayFacts {
+    pub series_key: String,
+    pub titles: Map<String, Value>,
+    pub tag: Option<String>,
+}
+
 /// One series folder's render-ready catalog entry (`catalog_folders`; filesystem-derived,
 /// rebuilt every pass). Case-variant folders (`Kingdom/`, `kingdom/`) share a `series_key`
 /// but each keeps its own row (0.5.3).
@@ -196,6 +205,23 @@ impl Database {
         })
     }
 
+    /// Only the display fields (`series_key`, `titles`, `tag`) of every stored series, for
+    /// `/catalog/api/library`.
+    pub fn list_series_display_facts(&self) -> Result<Vec<SeriesDisplayFacts>> {
+        self.read(|conn| {
+            Ok(conn
+                .prepare_cached("SELECT series_key, titles, tag FROM series_facts")?
+                .query_map([], |r| {
+                    Ok(SeriesDisplayFacts {
+                        series_key: text(r, 0)?,
+                        titles: load_json_object(opt_text(r, 1)?.as_deref()),
+                        tag: opt_text(r, 2)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     /// Insert or replace one series' facts and shelf alignment (`updated_at` = now).
     pub fn put_series_facts(&self, row: &SeriesFacts) -> Result<()> {
         let synonyms = unicode_json(&Value::Array(row.synonyms.clone()));
@@ -301,7 +327,29 @@ impl Database {
         cbz_mtime: f64,
         sidecar_key: &str,
     ) -> Result<()> {
-        let identity = identity_from_entry(entry);
+        self.put_cached_volume_entry_with(
+            volume_key,
+            series_key,
+            entry,
+            (cbz_size, cbz_mtime, sidecar_key),
+            true,
+        )
+    }
+
+    /// [`Self::put_cached_volume_entry`]; the `volume_uuid` is kept only when
+    /// `remember_identity` (never for a volume in a frozen case-variant group, whose
+    /// records stay as they are until it is merged). `stat`: `(cbz_size, cbz_mtime,
+    /// sidecar_key)`.
+    pub fn put_cached_volume_entry_with(
+        &self,
+        volume_key: &str,
+        series_key: &str,
+        entry: &Map<String, Value>,
+        stat: (i64, f64, &str),
+        remember_identity: bool,
+    ) -> Result<()> {
+        let (cbz_size, cbz_mtime, sidecar_key) = stat;
+        let identity = identity_from_entry(entry).filter(|_| remember_identity);
         let entry_json = unicode_json_map(entry);
         self.write(|conn| {
             if let Some(uuid) = &identity {

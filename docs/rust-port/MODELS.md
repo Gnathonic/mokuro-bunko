@@ -46,9 +46,11 @@ directly.
 
 ## 2. Sources, pins, licences, attribution
 
-All pins equal 0.5.2's (`REPO_REVISIONS` in `src/mokuro_bunko/ocr/engine_runner.py`,
-`REPO_REVISION` in `ppocr.py`); every export step re-parses those files and refuses to run
-if `tools/onnx_export/onnx_export/pins.py` disagrees.
+The pins of the exported models equal 0.5.2's (`REPO_REVISIONS` in
+`src/mokuro_bunko/ocr/engine_runner.py`); every export step re-parses that file and
+refuses to run if `tools/onnx_export/onnx_export/pins.py` disagrees. The PP-OCR files are
+no longer the ones of this release: since 0.8 the program reads with PP-OCRv6 manga v0.3,
+fetched from its repository (§2.1).
 
 | repo | revision | licence (model card at that revision) | used for |
 |---|---|---|---|
@@ -56,7 +58,7 @@ if `tools/onnx_export/onnx_export/pins.py` disagrees.
 | `google/siglip2-base-patch16-naflex` | `b53b807d3a2d5e2b3911292f2d69e5341cdc064c` | Apache-2.0 | hayai-nova preprocessing definition (no weights shipped from it) |
 | `PaddlePaddle/PaddleOCR-VL-1.6` | `c5630abae1d940eafe0697512a0325494b02ab42` | Apache-2.0 (card + `LICENSE` file) | paddle-manga base weights, tokenizer |
 | `sorryhyun/paddleocr-vl-1.6-manga-lora` | `26292839d1469c14212a12a1e01b5b1fe01bff15` | Apache-2.0 | LoRA (merged) + fine-tuned vision tower |
-| `Kellenok/PP-OCRv6_manga` | `ba1d479e8a61a20e8318c9758c73fbbbd290b98d` | Apache-2.0 | PP-OCR det/rec/dict (copied) |
+| `Kellenok/PP-OCRv6_manga` | `ba1d479e8a61a20e8318c9758c73fbbbd290b98d` (v0.2) | Apache-2.0 | PP-OCR det/rec/dict as copied into `models-v1`; read by 0.7 only |
 
 Licences were checked 2026-10-01 with `HfApi().model_info(repo, revision=<pin>).card_data`
 (all `license: apache-2.0`) and by reading the cards. Apache-2.0 permits redistribution of
@@ -80,7 +82,231 @@ the weights and of derived (converted, merged) weights; obligations when publish
   attribution)". We redistribute no images. Keep the Manga109 attribution/citation
   pointer in the release notes (the cards carry the BibTeX).
 
-Nothing GPL is involved; all of it is fine for app-store builds.
+Nothing in the `models-v1` and `torch-models-v1` releases is GPL; all of it is fine for
+app-store builds.
+
+### 2.1 Models fetched from their authors' repositories
+
+These are not exported: the program downloads each file as its authors published it
+and checks it against the sha256 compiled into `crates/bunko-ocr/src/models.rs`. All
+but one come straight from the pinned source; AnimeText's repository is gated, so that
+file is mirrored (§2.2). The licence class decides which builds know a model at all
+(`bunko_core::engines::LicenseClass`; Cargo features `gpl-models`, `nc-models`).
+
+| model | source and pin | files | weights' licence | class |
+|---|---|---|---|---|
+| PP-OCRv6 manga v0.3 (every engine's line detector and CTC reader) | `Kellenok/PP-OCRv6_manga` @ `d65838996a00ef6b1c73ca3a700d7a8c5fbbef8a` | `det/manga_det.onnx` 1,816,958 B, `rec/manga_rec.onnx` 21,334,702 B, `ppocrv6_dict.txt` 76,327 B | Apache-2.0 | permissive |
+| `ctd-lines` detector | the `comictextdetector.pt.onnx` asset of `zyddnys/manga-image-translator` release `beta-0.2.1` (the detector's authors' ONNX export); the same bytes at `mayocream/comic-text-detector-onnx` @ `a5d67ec772adef819ef5b0e7aa701fcf4c8bf74a` | 94,669,756 B | GPL-3.0 | `gpl-models` |
+| `animetext-blocks` detector | `deepghs/AnimeText_yolo` @ `a180c191bfdb9f0e31b57e7de567e7b6bac50f84`, `yolo12x_animetext/model.onnx`; fetched from our `upstream-models-v1` release (§2.2) | 236,662,175 B | GPL-3.0 | `gpl-models` |
+| `charspot-small` engine | `muscgab/manga-ocr-charspot-small` @ `72ca29202673880ca9c67b1c02c107535be4472b` | `model.onnx` 43,992,111 B, `vocab.json` | CC BY-NC-SA 4.0 (code Apache-2.0) | `nc-models` |
+| `nar-small` engine (the `r16` model) | `muscgab/manga-ocr-nar-small` @ `8cc14c152ccb21da3aa88fa51a92766537c12da2` (branch `r16`); the graph from our `textbox-graphs-v1` release (§2.3) | `model.safetensors` 217,035,140 B (sha256 `bc7418e2…20a3`), `nar_vocabulary_6817.json`; our `nar-small_r16_graph.onnx` 714,861 B | CC BY-NC-SA 4.0 (code Apache-2.0; our graph Apache-2.0) | `nc-models` |
+
+What each licence means for us:
+
+- **comic-text-detector (GPL-3.0).** We distribute neither its weights nor its code. The
+  program fetches the authors' own file when an admin picks the detector. Only the
+  model's line map is used, through the DBNet post-processing PP-OCR already has here:
+  `crates/bunko-ocr/src/ppocr/ctd.rs` is written against the model's tensors and holds
+  nothing of comic-text-detector's source (its block grouping and ordering are not
+  reproduced; Bunko's own layout does that).
+- **AnimeText YOLO12-x (GPL-3.0).** The weights' licence allows passing them on, and
+  §2.2 does that, unmodified, with the licence text and the source. The code that runs
+  the model (`crates/bunko-ocr/src/animetext.rs`: scaling, the candidate decoding,
+  overlap suppression) is written against the model's tensors. Its card names the
+  AnimeText dataset (CC BY-NC-SA 4.0) as training data.
+- **muscgab's recognizers (weights CC BY-NC-SA 4.0).** Non-commercial use, attribution,
+  share alike. We do not rehost the weights. The inference code they are published with
+  is Apache-2.0 and `crates/bunko-engines/src/textbox.rs` follows its pre- and
+  post-processing. `crates/bunko-vlm/src/textbox.rs` ports charspot-small's Apache-2.0
+  `core.py` (decode, NMS, reading-order chain) and `backends/cuda.py` (canvas batches,
+  tail parts) to Rust, with the attribution kept in its module header. Their cards name
+  AnimeText-OCR (CC BY-NC-SA 4.0) as real training data.
+  nar-small's `r16` model is published as PyTorch weights only; the ONNX graph Bunko runs
+  it with is ours, made from the author's Apache-2.0 model code, and holds no weights
+  (§2.3). So do the compiled libtorch graphs of its GPU route (§2.4).
+- A build made with `xtask dist --permissive-models` has none of the rows of the last
+  four lines and none of the code behind them.
+
+### 2.2 The `upstream-models-v1` release
+
+`deepghs/AnimeText_yolo` can only be downloaded by an account that accepted its terms,
+which a server cannot do for its admin. Its ONNX file is therefore mirrored, byte for
+byte, as an asset of the GitHub release `upstream-models-v1`
+(`bunko_ocr::models::MIRROR_RELEASE`), with `NOTICE.md` (source, revision, size,
+sha256) and the GPL-3.0 text beside it. A later mirrored file, or another revision of
+this one, is a new asset name or a new release, never a changed asset.
+
+How it was made, for the next file:
+
+```sh
+cd <the folder with animetext_yolo12x.onnx, NOTICE.md, LICENSE-GPL-3.0.txt, RELEASE-NOTES.md>
+gh release create upstream-models-v1 --repo Gnathonic/mokuro-bunko \
+   --title "Upstream models (mirror) v1" --notes-file RELEASE-NOTES.md \
+   --prerelease --latest=false animetext_yolo12x.onnx NOTICE.md LICENSE-GPL-3.0.txt
+```
+
+**Published** 2026-11-10 as a pre-release (never "latest"), with those three assets. An
+anonymous download gives back the sha256 above, and a build with empty storage and no
+mirror fetched the file from it and read a volume. The tag starts no release build
+(`release.yml` runs on `v*`). An air-gapped host serves the file itself with
+`MOKURO_MODELS_MIRROR=<folder>`, under its flat name `animetext_yolo12x.onnx`.
+
+Checked 2026-11-09 against the model cards and licence files at those revisions. The
+Rust host of the two recognizers was compared with their own Python packages on 200
+text boxes: identical text for both, and character boxes within 0.001 px (nar-small's
+first release; for `r16` see §2.3).
+
+### 2.3 The `textbox-graphs-v1` release: graphs without weights
+
+nar-small's author publishes the `r16` model (161 output slots, at most 160 characters;
+the first release had 65) as `model.safetensors` with PyTorch code, and no ONNX file.
+`tools/textbox_export/export_nar.py` makes one that contains **no trained weights**:
+
+- it runs the author's own `model.py` at the pinned commit (Apache-2.0), with the RMSNorm
+  eps values of the commit's `config.json` (`reparam.norm_eps`), and traces it with the
+  author's `prepare()` step inside the graph, so every value derived from the weights is
+  computed at run time;
+- it exports without constant folding and without merging initializers of equal value
+  (the exporter would fold the three untrained, all-ones `cond.{1,2,3}.s3` into
+  `cond.0.s3`), then turns each of the 181 initializers into an ONNX external-data entry:
+  location `model.safetensors`, offset 8 + header length + the tensor's start. The file's
+  other 4 tensors (`inject`, `loop_emb`, `occ.*`) are not read by the code;
+- it refuses to write the graph unless every initializer maps onto one safetensors
+  tensor of the same type and shape, the inputs and output are `P [324, 588]`, `V [324]`
+  float32, `R`, `C [324]`, `H`, `W [1]` int32 → `ids [161]` int64, and an export of the
+  same network with every parameter replaced by random numbers gives the same bytes:
+  nothing in the graph depends on the trained values. What it holds besides the
+  network is 358 KB of rotary position tables computed from the code.
+
+The output is byte-reproducible: `nar-small_r16_graph.onnx`, 714,861 B, sha256
+`d630455db967a243ca70e887db5a96866bbd6e052e56f27297495aa136159948` (two runs, export
+environment of `tools/onnx_export/pyproject.toml`: torch 2.14.0, onnx 1.23.1).
+`check_parity.py` then runs it on ONNX Runtime (CPU) with the weights handed over from
+memory, against the author's PyTorch code in fp32 on the first 200 JMangaBench_Read
+crops: identical ids on 200/200. Bunko's own preprocessing and runtime give the same
+ids on the same 200 (the ignored test `textbox::tests::nar_parity_with_the_authors_code`).
+
+Bunko fetches the graph from our pre-release `textbox-graphs-v1`
+(`bunko_ocr::models::TEXTBOX_RELEASE`) and the weights and vocabulary from the author's
+repository at the pin, each checked against its sha256. ONNX Runtime gets the weights
+from memory under the name the graph gives them
+(`bunko_ocr::runtime::Model::load_with`), so the file may sit under any name or folder
+(the store keeps it as `nar-small/r16_model.safetensors`; an override folder or
+`MOKURO_MODELS_MIRROR` may hold it as `nar-small_r16_model.safetensors`). The first
+release's 213 MB ONNX file is no file of the manifest any more, so a store prune
+removes it, and `nar-small` output is at engine revision 2.
+
+The release's assets: the graph, `NOTICE.md` (source, commit, the weights' sha256 and
+size, "contains no trained weights", both licences) and `nar-small_r16_LICENSE` (the
+author's Apache-2.0 text), all written by `export_nar.py`. Publishing, as for §2.2:
+
+```sh
+cd <the folder export_nar.py wrote>
+gh release create textbox-graphs-v1 --repo Gnathonic/mokuro-bunko \
+   --title "Text-box recognizer graphs v1" --notes-file NOTICE.md \
+   --prerelease --latest=false nar-small_r16_graph.onnx NOTICE.md nar-small_r16_LICENSE
+```
+
+A changed graph is a new asset name or a new release, never a replaced asset.
+
+### 2.4 The `textbox-torch-v1` release: nar-small and charspot-small on a GPU
+
+On an NVIDIA or AMD card with the libtorch backend pack, nar-small reads through a
+compiled AOTInductor package of the same `r16` network instead of the ONNX graph:
+`torch/nar-small/fp32/<target>/model.pt2`, one per GPU target, made by
+`tools/torch_export` (`python -m torch_export build -e nar-small -p fp32 -t <target>`). Like the
+ONNX graph it holds **no trained weights**: the exporter refuses to embed them, the
+package's 181 constants are bound at load from the author's own `model.safetensors`
+(the same file, at the same pin, the CPU route reads), and `verify` and
+`publish_textbox.sh` refuse any package whose constants live inside it. The cdylib reads
+a page's blocks in one batched call (`bt_read_chars`), with the same preprocessing code
+as the CPU route (`bunko_vlm::textbox`), at fp32 with TF32 off, and gives the same ids
+as the author's fp32 PyTorch code: a target ships only once all 7,929 JMangaBench_Read
+crops read the same text on a card of that target (or, for a target with no card to
+test, on its verified neighbours), otherwise that GPU keeps the CPU route.
+
+Beside it, `torch/nar-small/fp16/<target>/model.pt2` is the author's own fp16 mode
+(`net.to(torch.float16)`, as their `PyTorchBackend(fp16=True)` runs it), compiled the same
+way and bound to the **same** fp32 file: the package says `bunko.weights_dtype = "fp16"`
+and the cdylib casts the file's floating tensors to fp16 on the card as it loads them, so
+no fp16 copy of the weights exists anywhere. Every auto precision mode of a `nar-small`
+row reads with it on a card that has one; a row set to `fp32` reads with the fp32
+package; the CPU always reads at fp32. An fp16 package ships for a target only once its
+texts differ from the author's fp16 and from fp32 on at most 0.1% of the 7,929 crops and
+it shows no paired JMangaBench_Read loss against fp32. The details
+are in [TORCH-BACKEND.md](TORCH-BACKEND.md#single-graph-engines) and
+[TEXTBOX-GPU.md](TEXTBOX-GPU.md).
+
+charspot-small reads the same way through two packages per GPU target,
+`torch/charspot-small/fp32/<target>/dense.pt2` (the character heatmap, boxes and
+embeddings) and `tail.pt2` (the classes and the reading-order scores), made from the
+authors' Apache-2.0 model code. They hold no trained weights either: their constants
+are bound at load from the authors' `model.safetensors` (44 MB, from their repository
+at the pin), a file its CPU route never reads (the authors' ONNX file carries its own
+weights), so a card fetches the safetensors and not the ONNX file. The step between the
+two graphs (the centre threshold, the overlap suppression, the furigana drop) and the
+reading-order chain are a Rust port of the authors' `core.py` run on the host. A target
+ships only once every one of the 7,929 crops reads the same text with its boxes within
+half a pixel of the authors' ONNX model on the CPU. A block with more than 1,024
+characters, more than the tail graph takes, is read on the CPU.
+
+The 40 packages were published on 2026-12-05 as the pre-release `textbox-torch-v1` with a
+`NOTICE.md` and the author's Apache-2.0 `LICENSE`; the compiled-in manifest
+(`crates/bunko-ocr/src/textbox_torch_models.json`) lists them, and a sidecar read on
+the GPU names `textbox-torch-v1` as its export set where one read on the CPU names
+`textbox-graphs-v1`. Neither changes the engine revision: at fp32 the ids are the same,
+and fp16 is recorded as `ocr_engine.precision = "fp16"`, which re-reads nothing.
+
+Which targets carry these packages, and which of them were verified on a card, is the
+table in [TORCH-BACKEND.md](TORCH-BACKEND.md#verified-targets-of-the-text-box-packages-textbox-torch-v1).
+The detector's packages (§2.5) cover the same 10 targets; which of them were verified on
+a card is the table in
+[TORCH-BACKEND.md](TORCH-BACKEND.md#verified-targets-of-the-detector-packages-detector-torch-v1).
+
+### 2.5 The `detector-torch-v1` release: AnimeText on a GPU
+
+On an NVIDIA or AMD card with the libtorch backend pack, the `animetext-blocks` detector
+runs through a compiled AOTInductor package of the YOLO12-x network instead of ONNX
+Runtime: `torch/animetext-blocks/fp32/<target>/detector.pt2`, one per GPU target, fp32
+only, made by `tools/torch_export` (`python -m torch_export build -e animetext-blocks -p
+fp32 -t <target>`). The exporter rebuilds the network with the pinned ultralytics
+(`detector.ULTRALYTICS_VERSION`, 8.4.212; installed from `requirements-detector.txt`,
+build time only) and one patch, an `A2C2f.forward` that takes its `gamma` as a
+`[1, C, 1, 1]` parameter, so that every one of the package's 425 constants is a FLOAT
+initializer of the ONNX file §2.2 mirrors (the gammas `model.6.gamma` and
+`model.8.gamma` are `onnx::Mul_2760` and `onnx::Mul_2777`). The package holds **no
+trained weights**: `bunko.weights_format = onnx` makes the cdylib read those
+initializers out of `animetext_yolo12x.onnx` at load (a small protobuf walker,
+`bunko_torch::onnx_weights`; the file's size is checked first, and a FLOAT16,
+external-data or truncated tensor is refused), the same file at the same pin the CPU
+route reads, and `verify` and `publish_detector.sh` refuse any package whose constants
+live inside it. The package holds no suppression either: the cdylib returns the raw
+candidates scored 0.3 or more (`bt_detect_blocks`), from the same letterboxed canvas as
+the CPU route (`bunko_vlm::animetext::canvas_chw`), and the host runs the one
+post-processing both routes share (`bunko_ocr::animetext::blocks_from_output`).
+
+A target ships only when its gate passes on a card of that target (or, for a target
+with no card to test, on its verified neighbours from the same exporter commit): the
+same block set as ONNX Runtime on the CPU on every one of at least 300 pages, every
+corner within 0.01 page px, and no crop edge moved (a block's crop edges round to the
+nearest pixel, half away from zero, on both routes). A target that fails is left out,
+and that GPU detects on the CPU. All 10 targets ship: gfx1201, gfx1030 and Linux sm_80
+were verified on cards, Windows sm_80 through the Python gate only (no Windows build of
+the Rust runtime exists), and the others through their verified neighbours
+([TORCH-BACKEND.md](TORCH-BACKEND.md#verified-targets-of-the-detector-packages-detector-torch-v1)).
+
+The package is compiled Ultralytics code, so it is **AGPL-3.0**, and it goes only in its
+own pre-release `detector-torch-v1` (never in `textbox-torch-v1`), published on 2026-12-05
+(10 packages), with a `NOTICE.md`
+(the ultralytics version, `tools/torch_export/torch_export/detector.py` and the exporter
+commit every package records as `bunko.exporter_commit`, the `A2C2f` patch, the weights'
+source and sha256) and the AGPL-3.0 text as `LICENSE`. `publish_detector.sh` refuses a
+stage built from a modified tree or from more than one commit, and refuses to publish
+until that commit is public. Only builds with the `gpl-models` feature know the release
+(`crates/bunko-ocr/src/detector_torch_models.json`). A sidecar detected on the GPU names
+`detector-torch-v1` first in its export set (`detector-torch-v1+textbox-torch-v1` with
+nar-small on the GPU too); the detector has no revision, and the GPU route does not
+give it one: the blocks are the same.
 
 ## 3. The pipeline (`tools/onnx_export/`)
 
@@ -330,3 +556,55 @@ The steps, for the next export:
    (`gh release download models-v1 -p 'hayai-nova_*' -D /tmp/check && sha256sum …`).
 5. A later re-export with a pin or tool change is a **new** release (`models-v2`), never a
    re-upload under the same tag: sidecars record the export id.
+
+## 8. Accuracy on JMangaBench (2026-11-11)
+
+What the engine choices of 0.8 rest on. **JMangaBench_Read is the primary measure;
+JMangaBench_Hard only breaks ties.** Neither benchmark's data nor our harness is in this
+repository: the scripts read the benchmarks from their own clones.
+
+**Method.**
+
+- **Read**: `muscgab/JMangaBench_Read` v1.3.3, the whole main set (7,789 boxes; crops from
+  the Hugging Face dataset at `ff10b200`, labels and `eval/score.py` from the GitHub repo
+  at `e8f2b89`), scored with the benchmark's own scorer. **Composite** is 1 − NED,
+  averaged over the printed and the non-printed boxes; **EM** is the share of boxes read
+  exactly. The scorer reproduces the published scores from the benchmark's own
+  prediction files exactly.
+- **Hard**: `muscgab/JMangaBench_Hard` (3,015 boxes, its own scorer), secondary.
+- **Tight crop**: the recognizer reads the benchmark's box as it is, the way the
+  leaderboard is made. **Pipeline**: each box becomes a page with a 32 px border of its
+  own colour and goes through Bunko's whole page pipeline (`ocr_volume`, the detector
+  finds the text again). The border alone costs 0.8 to 1.8 points even when the box is
+  read as it is, so compare numbers within a column, not across.
+- Differences come with a paired bootstrap 95% interval over boxes. Speeds were taken
+  on a shared, loaded machine and are not reported.
+
+**Read (primary) and Hard (secondary), Composite / EM %:**
+
+| engine | licence | Read, tight crop | Read, pipeline, `ppocr-manga` detector | Read, pipeline, `animetext-blocks` | Hard, tight / pipeline |
+|---|---|---|---|---|---|
+| hayai-nova v2.5 (default, patch budget 512) | Apache-2.0 | 96.60 / 88.16 | 94.58 / 86.15 | — | 88.46 / 78.06 |
+| paddle-manga v3 | Apache-2.0 | 93.47 / 84.77 (64-token cap) | 94.37 / 86.39 | — | not run |
+| ppocr-manga v0.3, its own read alone | Apache-2.0 | — | 94.51 / 87.69 | — | — / 75.88 |
+| charspot-small | CC BY-NC-SA 4.0 | 97.17 / 92.37 | 93.72 / 85.95 | 95.08 / 87.98 | 89.80 / 75.89 |
+| nar-small, first release | CC BY-NC-SA 4.0 | 97.28 / 91.36 | 94.84 / 88.27 | 96.02 / 90.08 | 89.94 / 75.29 |
+| **nar-small `r16`** (0.8) | CC BY-NC-SA 4.0 | 98.12 / 93.86 | **95.84 / 90.58** | **96.73 / 92.05** | 93.91 / 81.03 |
+
+- `r16` against the first release, pipeline: +0.99 on the `ppocr-manga` detector (95%
+  interval +0.77 to +1.25), +0.71 on `animetext-blocks` (+0.49 to +0.91). It is the same
+  architecture with more output slots, on the same CPU path at the same cost, and it is
+  ahead of the default pipeline too. So `nar-small` reads with `r16` (§2.3).
+- hayai-nova's patch budget: 256 gives +0.18 on Read (+0.02 to +0.38) and no exact-match
+  gain; 384 scored 94.72 against 94.58 (+0.14, no interval computed); Hard does not
+  move and sound effects get slightly worse.
+  The default stays 512.
+- No permissively licensed model we tried beats hayai-nova on Read: PaddleOCR-VL manga
+  v6 scores 96.14 on tight crops against hayai-nova's 96.60; hayai v2.6 was rejected
+  before.
+- On Read, PP-OCR's read alone ties the default pipeline on Composite (94.51 against
+  94.58) and beats it on EM (87.69 against 86.15); taking, box by box, the better of the
+  two would score 96.10 / 91.36. Choosing between them per box is open work; hayai-nova
+  stays the default (it is ahead on Hard and on sound effects, the tie-breakers).
+- The sound-effect set beside Read (380 boxes, 1 − NED, tight crops): nar-small `r16`
+  94.92, nar-small 92.56, charspot-small 91.93, hayai-nova 91.12.

@@ -13,7 +13,7 @@ use crate::ocr_target::{self, OcrTarget, Role};
 use crate::out::{CmdResult, Fail};
 use bunko_engines::{Backend, models};
 use bunko_ocr::models::ModelStore;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub fn run(ctx: &Ctx, cmd: ModelsCmd) -> CmdResult {
@@ -43,7 +43,9 @@ fn list(target: &OcrTarget) -> CmdResult {
     if let Some(dir) = &store.options().override_dir {
         println!("Override directory (MOKURO_MODELS_DIR): {}", dir.display());
     }
-    let plan = plan(target, &wanted_rows(target, None), true);
+    bunko_engines::runtime::init();
+    let gpu = bunko_ocr::runtime::ep_compiled().len() > 1;
+    let plan = plan(target, &wanted_rows(target, None), true, gpu);
     for line in plan.table_lines() {
         println!("{line}");
     }
@@ -317,24 +319,199 @@ pub struct ModelsPlan {
     pub shared: Vec<SharedFile>,
 }
 
+impl ModelsPlan {
+    /// The admin overview's `models` (and what the OCR worker reports of them):
+    /// `{dir, engines, total, total_text, shared, downloads}`.
+    pub fn overview_json(&self, downloads: bool) -> serde_json::Value {
+        serde_json::json!({
+            "dir": self.dir, "engines": self.engines, "total": self.total,
+            "total_text": self.total_text(), "shared": self.shared, "downloads": downloads,
+        })
+    }
+}
+
+/// What an OCR worker found of the compiled packages with its backend open, for the
+/// server to plan them without opening one ([`plan_reported`]): whether the backend
+/// opened, and what each recognizer's rows run on (device, precision, package targets)
+/// for every precision mode. Which packages are on disk is not in it: the server looks
+/// at the files itself, so a download shows at once.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReportedPackages {
+    /// Why the libtorch backend did not open (as the planning says it); None: it did.
+    pub backend_error: Option<String>,
+    pub needs: Vec<ReportedNeed>,
+}
+
+/// What a row of `engine` at precision `mode` runs on, or why it runs nowhere here.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReportedNeed {
+    pub engine: String,
+    pub mode: String,
+    pub need: Result<NeedFacts, String>,
+}
+
+/// An `EngineNeed` as it travels: `precision` in words, the Vulkan runtimes that run it
+/// when its device is a Vulkan GPU.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NeedFacts {
+    pub device: String,
+    pub label: String,
+    pub precision: String,
+    pub targets: Vec<String>,
+    pub fallback: Option<String>,
+    pub vulkan_runtimes: Option<Vec<String>>,
+}
+
+/// The message for a libtorch backend that does not open.
+fn backend_missing(e: impl std::fmt::Display) -> String {
+    format!("the OCR backend is not installed here ({e}): run 'mokuro-bunko install-ocr'")
+}
+
+impl ReportedPackages {
+    /// What `pipeline` (opened in this process: the OCR worker's) plans for every
+    /// recognizer at every precision mode. Without the libtorch backend only the
+    /// text-box engines are planned: they read on the CPU without it.
+    pub fn of(pipeline: &bunko_engines::EnginePipeline) -> ReportedPackages {
+        let backend_error = pipeline.torch().err().map(backend_missing);
+        let mut needs = Vec::new();
+        for &engine in models::ENGINES {
+            if engine == models::PPOCR
+                || (backend_error.is_some() && !models::textbox_engine(engine))
+            {
+                continue;
+            }
+            for &mode in bunko_core::engines::PRECISION_MODES {
+                let need = pipeline.need_for(engine, mode).map(|n| NeedFacts {
+                    vulkan_runtimes: pipeline.vulkan_runtimes_for(&n),
+                    device: n.device,
+                    label: n.label,
+                    precision: n.precision.as_str().to_string(),
+                    targets: n.targets,
+                    fallback: n.fallback,
+                });
+                needs.push(ReportedNeed {
+                    engine: engine.to_string(),
+                    mode: mode.to_string(),
+                    need,
+                });
+            }
+        }
+        ReportedPackages {
+            backend_error,
+            needs,
+        }
+    }
+
+    /// The package `engine` at `mode` runs here, its files looked up in `store` now.
+    fn package_plan(
+        &self,
+        store: &ModelStore,
+        engine: &str,
+        mode: &str,
+    ) -> Result<bunko_engines::PackagePlan, String> {
+        let reported = self
+            .needs
+            .iter()
+            .find(|n| n.engine == engine && n.mode == mode)
+            .ok_or_else(|| UNKNOWN_PACKAGES.to_string())?;
+        let facts = reported.need.clone()?;
+        let engine = models::ENGINES
+            .iter()
+            .copied()
+            .find(|e| *e == engine)
+            .ok_or_else(|| format!("{engine} has no recognizer"))?;
+        let precision = facts
+            .precision
+            .parse::<bunko_engines::Precision>()
+            .map_err(|e| e.to_string())?;
+        let need = bunko_engines::EngineNeed {
+            engine,
+            device: facts.device,
+            label: facts.label,
+            precision,
+            targets: facts.targets,
+            fallback: facts.fallback,
+        };
+        Ok(bunko_engines::plan_package(
+            store,
+            need,
+            facts.vulkan_runtimes.as_deref(),
+        ))
+    }
+}
+
+/// The compiled packages before an OCR worker has said what its backend runs.
+const UNKNOWN_PACKAGES: &str = "not known until the OCR backend has loaded";
+
+/// Where [`plan_on`] takes the compiled packages from.
+enum Packages<'a> {
+    /// The libtorch backend, open in this process (the CLI's commands, the worker).
+    Open(&'a bunko_engines::EnginePipeline),
+    /// What an OCR worker reported of its backend (the server).
+    Reported(&'a ReportedPackages),
+    /// Nothing: not known.
+    Unknown,
+}
+
 /// Plan `rows` (as [`wanted_rows`]) on this machine. `open_backend`: the compiled
-/// packages are planned on the libtorch backend (opened if needed); false plans them
-/// only when this process already has it open (the server's admin page does not load
-/// libtorch on its own), else says why not.
-pub fn plan(target: &OcrTarget, rows: &[(String, String)], open_backend: bool) -> ModelsPlan {
+/// packages are planned on the libtorch backend, which this process opens (false: as
+/// [`plan_unopened`]). `gpu`: ONNX Runtime runs a GPU execution provider here (the
+/// commands pass `ep_compiled().len() > 1`).
+pub fn plan(
+    target: &OcrTarget,
+    rows: &[(String, String)],
+    open_backend: bool,
+    gpu: bool,
+) -> ModelsPlan {
+    let pipeline = open_backend.then(|| {
+        bunko_engines::EnginePipeline::new(
+            target.engine_config(Backend::parse(&target.backend_preference())),
+        )
+    });
+    match &pipeline {
+        Some(p) => plan_on(target, rows, Packages::Open(p), gpu),
+        None => plan_on(target, rows, Packages::Unknown, gpu),
+    }
+}
+
+/// [`plan`] without the OCR backend, which it never opens (the server, which loads no
+/// OCR runtime, before its OCR worker has said what its backend runs): the compiled
+/// packages are "not known until the OCR backend has loaded".
+pub fn plan_unopened(target: &OcrTarget, rows: &[(String, String)], gpu: bool) -> ModelsPlan {
+    plan_on(target, rows, Packages::Unknown, gpu)
+}
+
+/// [`plan`] in the server, which opens no OCR backend: the files planned now (the
+/// current configuration's rows, what is on disk now), the compiled packages from what
+/// this server's OCR worker reported of its backend ([`ReportedPackages`]).
+pub fn plan_reported(
+    target: &OcrTarget,
+    rows: &[(String, String)],
+    reported: &ReportedPackages,
+    gpu: bool,
+) -> ModelsPlan {
+    plan_on(target, rows, Packages::Reported(reported), gpu)
+}
+
+fn plan_on(
+    target: &OcrTarget,
+    rows: &[(String, String)],
+    source: Packages<'_>,
+    gpu: bool,
+) -> ModelsPlan {
     let config = target.engine_config(Backend::parse(&target.backend_preference()));
     let store = config.store();
-    let pipeline = (open_backend || bunko_engines::torch::backend_if_open().is_some())
-        .then(|| bunko_engines::EnginePipeline::new(config.clone()));
-    let backend = match &pipeline {
-        Some(p) => p.torch().map(|_| ()).map_err(|e| {
-            format!("the OCR backend is not installed here ({e}): run 'mokuro-bunko install-ocr'")
-        }),
-        None => Err("not known until the OCR backend has loaded".to_string()),
+    let backend = match &source {
+        Packages::Open(p) => p.torch().map(|_| ()).map_err(backend_missing),
+        Packages::Reported(r) => match &r.backend_error {
+            Some(e) => Err(e.clone()),
+            None => Ok(()),
+        },
+        Packages::Unknown => Err(UNKNOWN_PACKAGES.to_string()),
     };
-    let gpu = bunko_ocr::runtime::ep_compiled().len() > 1;
     let mut engines = Vec::new();
-    for engine in models::ENGINES {
+    for &engine in models::ENGINES {
         let used = if engine == models::PPOCR {
             !rows.is_empty()
         } else {
@@ -365,49 +542,65 @@ pub fn plan(target: &OcrTarget, rows: &[(String, String)], open_backend: bool) -
                 modes.push("auto-accuracy");
             }
             modes.dedup();
-            match (&pipeline, &backend) {
-                (Some(p), Ok(())) => {
-                    for mode in modes {
-                        match p.package_plan(engine, mode) {
-                            Ok(pp) => {
-                                for id in pp.package_ids.iter().map(String::as_str) {
-                                    add(id);
-                                    if let Some(dir) = &pp.package {
-                                        let name = id.rsplit('/').next().unwrap_or(id);
-                                        let at = bunko_ocr::models::torch_graph_path(dir, name)
-                                            .or_else(|| dir.parent().map(|p| p.join(name)))
-                                            .filter(|p| p.exists());
-                                        if let Some(at) = at {
-                                            fallbacks.push((id.to_string(), at));
-                                        }
+            // A text-box engine reads on the CPU without a backend pack: its plan is
+            // that route's, from the open pipeline or from what the OCR worker reported
+            // of it (which it reports whatever its backend did).
+            let planned_here = match &backend {
+                Ok(()) => true,
+                Err(_)
+                    if models::textbox_engine(engine) && !matches!(source, Packages::Unknown) =>
+                {
+                    true
+                }
+                Err(e) => {
+                    package_error = Some(format!("compiled packages: {e}"));
+                    false
+                }
+            };
+            if planned_here {
+                for mode in modes {
+                    let planned = match &source {
+                        Packages::Open(p) => p.package_plan(engine, mode),
+                        Packages::Reported(r) => r.package_plan(&store, engine, mode),
+                        Packages::Unknown => Err(UNKNOWN_PACKAGES.to_string()),
+                    };
+                    match planned {
+                        Ok(pp) => {
+                            for id in pp.package_ids.iter().map(String::as_str) {
+                                add(id);
+                                if let Some(dir) = &pp.package {
+                                    let name = id.rsplit('/').next().unwrap_or(id);
+                                    let at = bunko_ocr::models::torch_graph_path(dir, name)
+                                        .or_else(|| dir.parent().map(|p| p.join(name)))
+                                        .filter(|p| p.exists());
+                                    if let Some(at) = at {
+                                        fallbacks.push((id.to_string(), at));
                                     }
                                 }
-                                for id in &pp.host_ids {
-                                    add(id);
-                                }
-                                let pkg = PlanPackage {
-                                    mode: mode.to_string(),
-                                    precision: pp.need.precision.as_str().to_string(),
-                                    device: pp.need.device.clone(),
-                                    label: pp.need.label.clone(),
-                                    target: pp.target.clone(),
-                                    present: pp.package.is_some(),
-                                    fallback: pp.need.fallback.clone(),
-                                };
-                                if !packages.iter().any(|q: &PlanPackage| {
-                                    q.precision == pkg.precision
-                                        && q.device == pkg.device
-                                        && q.target == pkg.target
-                                }) {
-                                    packages.push(pkg);
-                                }
                             }
-                            Err(e) => package_error = Some(e),
+                            for id in &pp.host_ids {
+                                add(id);
+                            }
+                            let pkg = PlanPackage {
+                                mode: mode.to_string(),
+                                precision: pp.need.precision.as_str().to_string(),
+                                device: pp.need.device.clone(),
+                                label: pp.need.label.clone(),
+                                target: pp.target.clone(),
+                                present: pp.package.is_some(),
+                                fallback: pp.need.fallback.clone(),
+                            };
+                            if !packages.iter().any(|q: &PlanPackage| {
+                                q.precision == pkg.precision
+                                    && q.device == pkg.device
+                                    && q.target == pkg.target
+                            }) {
+                                packages.push(pkg);
+                            }
                         }
+                        Err(e) => package_error = Some(e),
                     }
                 }
-                (_, Err(e)) => package_error = Some(format!("compiled packages: {e}")),
-                (None, Ok(())) => {}
             }
         }
         let files = ids
@@ -607,11 +800,17 @@ pub fn wanted_rows(target: &OcrTarget, engine: Option<&str>) -> Vec<(String, Str
         (Some(e), _) => vec![(e.to_string(), "auto-accuracy".to_string())],
         (None, _) if target.role == Role::Processor => {
             match bunko_processor::wants::read(&target.storage) {
-                Some(wants) => wants
-                    .into_iter()
-                    .filter(|w| models::ENGINES.contains(&w.engine.as_str()))
-                    .map(|w| (w.engine, w.precision))
-                    .collect(),
+                Some(wants) => {
+                    // One row per (engine, mode): the wants may differ only by detector.
+                    let mut rows: Vec<(String, String)> = Vec::new();
+                    for w in wants {
+                        let row = (w.engine, w.precision);
+                        if models::ENGINES.contains(&row.0.as_str()) && !rows.contains(&row) {
+                            rows.push(row);
+                        }
+                    }
+                    rows
+                }
                 None => vec![(models::PPOCR.to_string(), "auto-accuracy".to_string())],
             }
         }
@@ -629,13 +828,51 @@ pub fn wanted_rows(target: &OcrTarget, engine: Option<&str>) -> Vec<(String, Str
     }
 }
 
+/// The detectors other than PP-OCR the wanted rows read with, as `(engine, precision
+/// mode, detector, the row's detect stage device)`: the library's enabled generations,
+/// or what a processor's library named (no stage device: auto). None for `--engine` or
+/// a library that did not say.
+pub fn wanted_detectors(
+    target: &OcrTarget,
+    engine: Option<&str>,
+) -> Vec<(String, String, String, Option<String>)> {
+    let mut out: Vec<(String, String, String, Option<String>)> = Vec::new();
+    let mut push = |row: (String, String, String, Option<String>)| {
+        if row.2 != models::PPOCR && !out.contains(&row) {
+            out.push(row);
+        }
+    };
+    match (engine, target.library.as_ref()) {
+        (Some(_), _) => {}
+        (None, _) if target.role == Role::Processor => {
+            for w in bunko_processor::wants::read(&target.storage).unwrap_or_default() {
+                if let Some(d) = w.detector {
+                    push((w.engine, w.precision, d, None));
+                }
+            }
+        }
+        (None, Some(cfg)) if target.role == Role::Library => {
+            for g in cfg.ocr.generations.iter().filter(|g| g.runnable()) {
+                push((
+                    g.engine.clone(),
+                    g.precision.clone(),
+                    g.effective_detector().to_string(),
+                    g.pools.stage_device.get("detect").cloned(),
+                ));
+            }
+        }
+        (None, _) => {}
+    }
+    out
+}
+
 /// The device-independent files those rows need: PP-OCR (every engine reads lines with
 /// it) and the host files of the recognizer engines they use (fp32, and fp16 with `gpu`).
 /// `models download` fetches these and `doctor` checks them, so an engine no enabled
 /// generation runs is neither fetched nor missed.
 pub fn planned_ids(rows: &[(String, String)], gpu: bool) -> Vec<&'static str> {
     let mut ids: Vec<&'static str> = Vec::new();
-    for e in models::ENGINES {
+    for &e in models::ENGINES {
         let wanted = e == models::PPOCR || rows.iter().any(|(r, _)| r == e);
         if !wanted {
             continue;
@@ -674,13 +911,22 @@ pub fn download(target: &OcrTarget, engine: Option<&str>) -> CmdResult {
     let rows = wanted_rows(target, engine);
     let recognizer_rows: Vec<(&str, &str)> = rows
         .iter()
-        .filter(|(e, _)| e == models::HAYAI || e == models::PADDLE)
+        .filter(|(e, _)| e != models::PPOCR && models::ENGINES.contains(&e.as_str()))
         .map(|(e, m)| (e.as_str(), m.as_str()))
         .collect();
     let gpu = bunko_ocr::runtime::ep_compiled().len() > 1;
-    let ids = planned_ids(&rows, gpu);
+    let mut ids = planned_ids(&rows, gpu);
+    // The detectors' files (both routes of a block detector read its ONNX file).
+    let detectors = wanted_detectors(target, engine);
+    for (_, _, d, _) in &detectors {
+        for id in models::detector_ids(d) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
     // The same plan as `models list` and the admin panel: host files and packages.
-    let total = plan(target, &rows, true).total.to_download;
+    let total = plan(target, &rows, true, gpu).total.to_download;
     println!(
         "Fetching {} into {} ({} to download)",
         engine.unwrap_or("the enabled generations"),
@@ -728,7 +974,9 @@ pub fn download(target: &OcrTarget, engine: Option<&str>) -> CmdResult {
         let pipeline = bunko_engines::EnginePipeline::new(
             target.engine_config(Backend::parse(&target.backend_preference())),
         );
-        match pipeline.torch().map(drop).or_else(|e| {
+        // Without a backend the text-box rows still read on the CPU (their ONNX files):
+        // only the other recognizers' packages fail.
+        let rows: Vec<(&str, &str)> = match pipeline.torch().map(drop).or_else(|e| {
             if pipeline.vulkan_pairings().is_empty() {
                 Err(e)
             } else {
@@ -736,34 +984,73 @@ pub fn download(target: &OcrTarget, engine: Option<&str>) -> CmdResult {
             }
         }) {
             Err(e) => {
-                println!(
-                    "  compiled packages: FAILED: the OCR backend is not installed ({e}); run 'mokuro-bunko install-ocr'"
-                );
-                failed.push("compiled packages (no OCR backend)".into());
+                if recognizer_rows
+                    .iter()
+                    .any(|(r, _)| !models::textbox_engine(r))
+                {
+                    println!(
+                        "  compiled packages: FAILED: the OCR backend is not installed ({e}); run 'mokuro-bunko install-ocr'"
+                    );
+                    failed.push("compiled packages (no OCR backend)".into());
+                }
+                recognizer_rows
+                    .iter()
+                    .copied()
+                    .filter(|(r, _)| models::textbox_engine(r))
+                    .collect()
             }
-            Ok(_) => {
-                for (e, r) in pipeline.prefetch_rows(&recognizer_rows) {
-                    step(e);
-                    match r {
-                        Ok(p) => {
-                            println!(
-                                "  {e:<14} {} on {} ({}): {} [{}]",
-                                p.need.precision,
-                                p.need.device,
-                                p.need.label,
-                                p.package.display(),
-                                p.target
-                            );
-                            if let Some(why) = &p.need.fallback {
-                                println!("  {e:<14} note: running on the CPU: {why}");
-                            }
-                        }
-                        Err(err) => {
-                            println!("  {e:<14} FAILED: {err}");
-                            failed.push(format!("{e} compiled package"));
-                        }
+            Ok(_) => recognizer_rows.clone(),
+        };
+        for (e, r) in pipeline.prefetch_rows(&rows) {
+            step(e);
+            match r {
+                Ok(p) => {
+                    println!(
+                        "  {e:<14} {} on {} ({}): {} [{}]",
+                        p.need.precision,
+                        p.need.device,
+                        p.need.label,
+                        p.package.display(),
+                        p.target
+                    );
+                    if let Some(why) = &p.need.fallback {
+                        println!("  {e:<14} note: running on the CPU: {why}");
                     }
                 }
+                // A row whose precision no device here can run (a forced fp16 row on a
+                // CPU-only machine) is never sent here: the library gives it to another
+                // machine. Nothing to fetch, and nothing failed.
+                Err(err) if err.contains(bunko_engines::precision::PRECISION_REFUSAL) => {
+                    println!("  {e:<14} skipped: this machine does not run that row ({err})");
+                }
+                Err(err) => {
+                    println!("  {e:<14} FAILED: {err}");
+                    failed.push(format!("{e} compiled package"));
+                }
+            }
+        }
+        // A block detector's compiled package on the GPU a session would detect on.
+        // Only noted when it fails: the detector reads on the CPU without it.
+        #[cfg(feature = "gpl-models")]
+        for (e, mode, d, asked) in &detectors {
+            let Some(need) = pipeline.detector_need(e, mode, d, asked.as_deref()) else {
+                continue;
+            };
+            match pipeline.prefetch_detector(&need) {
+                Ok(Some(dir)) => println!(
+                    "  {d:<14} fp32 on {} (beside {e}): {}",
+                    need.device,
+                    dir.display()
+                ),
+                Ok(None) => {
+                    if let Some(why) = &need.fallback {
+                        println!("  {d:<14} note: detecting on the CPU: {why}");
+                    }
+                }
+                Err(err) => println!(
+                    "  {d:<14} note: its package for {} could not be fetched ({err}); it detects on the CPU until it is",
+                    need.device
+                ),
             }
         }
     }
@@ -931,7 +1218,7 @@ mod tests {
             std::fs::write(p.with_extension("verified"), "ok").unwrap();
             want += f.size;
         }
-        let p = plan(&target, &wanted_rows(&target, None), false);
+        let p = plan_unopened(&target, &wanted_rows(&target, None), false);
         assert_eq!(p.total.in_use, want);
         assert_eq!(p.total.other, 3 * 2);
         assert_eq!(p.total.disk, want + 6);
@@ -956,5 +1243,142 @@ mod tests {
             "{:?}",
             hayai.details
         );
+    }
+
+    /// A processor's wants that differ only by detector are one row to fetch for, and
+    /// the detector they name is wanted (an older library names none).
+    #[test]
+    fn a_processor_wants_its_rows_detectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = OcrTarget {
+            role: Role::Processor,
+            storage: dir.path().to_path_buf(),
+            processor_config: None,
+            library: None,
+            reason: String::new(),
+        };
+        let want = |detector: Option<&str>| bunko_proto::EngineWant {
+            engine: models::PADDLE.into(),
+            precision: "auto-accuracy".into(),
+            detector: detector.map(str::to_string),
+        };
+        bunko_processor::wants::write(dir.path(), &[want(None), want(Some("ctd-lines"))]).unwrap();
+        assert_eq!(
+            wanted_rows(&target, None),
+            [(models::PADDLE.to_string(), "auto-accuracy".to_string())]
+        );
+        assert_eq!(
+            wanted_detectors(&target, None),
+            [(
+                models::PADDLE.to_string(),
+                "auto-accuracy".to_string(),
+                "ctd-lines".to_string(),
+                None
+            )]
+        );
+        assert!(wanted_detectors(&target, Some(models::PADDLE)).is_empty());
+    }
+
+    /// The server plans a text-box row on its CPU route from what a worker whose
+    /// libtorch backend did not open reported (the text-box engines read without it),
+    /// as `models list` does with the backend missing; the other recognizers' compiled
+    /// packages say why not. Before any report, the text-box packages are not known.
+    #[cfg(feature = "nc-models")]
+    #[test]
+    fn a_reported_text_box_row_is_planned_without_the_backend() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = bunko_core::Config::default();
+        let mut row = bunko_core::generations::default_generation("g-1");
+        row.engine = models::NAR.to_string();
+        config.ocr.generations = vec![row];
+        let target = OcrTarget {
+            role: Role::Library,
+            storage: tmp.path().to_path_buf(),
+            processor_config: None,
+            library: Some(config),
+            reason: String::new(),
+        };
+        let rows = wanted_rows(&target, None);
+        assert!(rows.iter().any(|(e, _)| e == models::NAR), "{rows:?}");
+        let reported = ReportedPackages {
+            backend_error: Some(backend_missing("no pack found")),
+            needs: bunko_core::engines::PRECISION_MODES
+                .iter()
+                .map(|mode| ReportedNeed {
+                    engine: models::NAR.to_string(),
+                    mode: mode.to_string(),
+                    need: Ok(NeedFacts {
+                        device: "cpu".into(),
+                        label: "CPU".into(),
+                        precision: "fp32".into(),
+                        targets: Vec::new(),
+                        fallback: Some("no pack found".into()),
+                        vulkan_runtimes: None,
+                    }),
+                })
+                .collect(),
+        };
+        let p = plan_reported(&target, &rows, &reported, false);
+        let nar = p.engines.iter().find(|e| e.engine == models::NAR).unwrap();
+        assert!(nar.used);
+        assert_eq!(nar.package_error, None, "{nar:?}");
+        assert!(
+            nar.packages
+                .iter()
+                .any(|k| k.device == "cpu" && k.target.as_deref() == Some("onnx")),
+            "{nar:?}"
+        );
+        for id in models::textbox_ids(models::NAR) {
+            assert!(nar.files.iter().any(|f| f.id == id), "{id}: {nar:?}");
+        }
+        let hayai = p
+            .engines
+            .iter()
+            .find(|e| e.engine == models::HAYAI)
+            .unwrap();
+        assert!(
+            hayai
+                .package_error
+                .as_deref()
+                .is_some_and(|e| e.contains("not installed here")),
+            "{hayai:?}"
+        );
+
+        let p = plan_unopened(&target, &rows, false);
+        let nar = p.engines.iter().find(|e| e.engine == models::NAR).unwrap();
+        assert!(
+            nar.package_error
+                .as_deref()
+                .is_some_and(|e| e.contains(UNKNOWN_PACKAGES)),
+            "{nar:?}"
+        );
+    }
+
+    /// A worker whose libtorch backend does not open still reports the text-box
+    /// engines (their CPU route), and nothing for the recognizers that need it.
+    #[cfg(feature = "nc-models")]
+    #[test]
+    fn a_worker_without_the_backend_reports_the_text_box_engines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pipeline = bunko_engines::EnginePipeline::new(bunko_engines::EngineConfig::new(
+            tmp.path().join("models"),
+            Backend::Cpu,
+        ));
+        let r = ReportedPackages::of(&pipeline);
+        // A pack in reach (MOKURO_TORCH_PACK) opens the backend: nothing to check.
+        if r.backend_error.is_none() {
+            return;
+        }
+        let engines: std::collections::BTreeSet<&str> =
+            r.needs.iter().map(|n| n.engine.as_str()).collect();
+        assert!(engines.contains(models::NAR), "{r:?}");
+        assert!(engines.contains(models::CHARSPOT), "{r:?}");
+        assert!(!engines.contains(models::HAYAI), "{r:?}");
+        assert!(!engines.contains(models::PADDLE), "{r:?}");
+        for n in &r.needs {
+            if let Ok(f) = &n.need {
+                assert_eq!(f.device, "cpu", "{n:?}");
+            }
+        }
     }
 }

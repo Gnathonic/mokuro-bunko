@@ -1,6 +1,9 @@
 //! The OCR module over HTTP: the queue page status (levels, ETag/304, viewers), the
 //! reader's queue file, and a whole remote round trip over a real WebSocket.
 
+// Fixtures are set up and checked with std::fs on purpose.
+#![allow(clippy::disallowed_methods)]
+
 mod ocr_common;
 
 use std::sync::Arc;
@@ -92,7 +95,7 @@ async fn send(app: &Router, req: Request<Body>) -> (StatusCode, http::HeaderMap,
 /// A fake processor registered straight with the scheduler.
 async fn fake_processor(ocr: &OcrControl, name: &str) -> tokio::sync::mpsc::UnboundedReceiver<Op> {
     let (reply, rx) = tokio::sync::oneshot::channel();
-    let body = json!({"protocol": 3, "name": name, "catalog": {"engines": ["hayai-nova"], "detectors": ["ppocr-manga"], "devices": []}, "max_sessions": 1});
+    let body = json!({"protocol": 3, "name": name, "catalog": {"engines": ["hayai-nova"], "detectors": ["ppocr-manga"], "devices": [], "engine_revisions": ocr_common::current_revisions(["hayai-nova"])}, "max_sessions": 1});
     ocr.send(Msg::Register {
         input: RegisterInput {
             username: format!("acct-{name}"),
@@ -126,7 +129,7 @@ async fn the_admin_retry_endpoint_answers_with_what_it_cleared() {
     let path = ["ocr", "failures", "retry"];
     let ocr = e.ocr.clone();
     let cfg2 = cfg.clone();
-    let r = tokio::task::spawn_blocking(move || {
+    let r = bunko_core::mem::spawn_blocking(move || {
         ocr.other(
             &cfg2,
             &http::Method::POST,
@@ -141,7 +144,7 @@ async fn the_admin_retry_endpoint_answers_with_what_it_cleared() {
     assert_eq!(status, 200);
     assert_eq!(body, serde_json::json!({"success": true, "cleared": 0}));
     let ocr = e.ocr.clone();
-    let r = tokio::task::spawn_blocking(move || {
+    let r = bunko_core::mem::spawn_blocking(move || {
         ocr.other(&cfg, &http::Method::GET, &path, "", &serde_json::json!({}))
     })
     .await
@@ -350,7 +353,10 @@ async fn queue_file_document_etag_gzip_and_refusals() {
     );
     assert_eq!(
         vol["jobs"][0],
-        json!({"kind": "ocr", "id": "hayai-nova", "state": "held", "eta": null, "progress": null})
+        json!({"kind": "ocr", "id": "hayai-nova",
+               "parts": [{"role": "recognizer", "name": "Hayai Nova", "version": "2.5"},
+                         {"role": "detector", "name": "PP-OCR Manga", "version": "0.3"}],
+               "state": "held", "eta": null, "progress": null})
     );
     let etag = headers["etag"].to_str().unwrap().to_string();
     assert_eq!(etag.len(), 34, "{etag}");
@@ -409,6 +415,226 @@ async fn queue_file_document_etag_gzip_and_refusals() {
         .body(Body::empty())
         .unwrap();
     assert_eq!(send(&app, opt).await.0, StatusCode::IM_A_TEAPOT);
+    e.stop.cancel();
+    e.ocr.stop().await;
+}
+
+/// The queue file v2 of each series over HTTP (`docs/design/queue-file-v2.md` §7):
+/// every job the series owes, `live` with the hold, a strong ETag and 304, a gzip form
+/// with its own tag for a long body, every spelling of the name, 404 for a folder the
+/// library does not show, an empty file for one that owes nothing, 405 for every
+/// write, 404 for a PROPFIND.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn series_queue_file_over_http() {
+    let e = env(|_| {});
+    let lib = e.core.layout.library();
+    ocr_common::write_cbz(&lib.join("Series A/V1.cbz"), 3);
+    e.ocr.archive_arrived(&lib.join("Series A/V1.cbz"));
+    for i in 0..40 {
+        let p = lib.join(format!(
+            "Long Example Series/Long Example Series Volume {i:03}.cbz"
+        ));
+        ocr_common::write_cbz(&p, 2);
+        e.ocr.archive_arrived(&p);
+    }
+    std::fs::create_dir_all(lib.join("Series B")).unwrap();
+    std::fs::write(lib.join("Series B/notes.txt"), b"x").unwrap();
+    std::fs::create_dir_all(lib.join("history")).unwrap();
+    std::fs::write(lib.join("loose.txt"), b"x").unwrap();
+    let app = Router::new()
+        .fallback(|| async { (StatusCode::IM_A_TEAPOT, "dav") })
+        .layer(axum::middleware::from_fn_with_state(
+            QueueFileState {
+                core: e.core.clone(),
+                ocr: Some(e.ocr.clone()),
+            },
+            queue_file::middleware,
+        ));
+    let path = "/mokuro-reader/Series%20A/.mokuro-series-queue.json";
+    let req = |method: &str, path: &str| {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (status, headers, body) = send(&app, req("GET", path)).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let doc: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(doc["v"], 2);
+    assert_eq!(doc["series"], "Series A");
+    assert_eq!(doc["instance_id"], e.ocr.series_queue_state().instance_id(),);
+    assert!(
+        doc["rev"].as_u64().unwrap() > 1_000_000_000_000,
+        "time-based"
+    );
+    assert_eq!(
+        doc["rows"],
+        json!([{"kind": "ocr", "id": "hayai-nova",
+                "parts": [{"role": "recognizer", "name": "Hayai Nova", "version": "2.5"},
+                          {"role": "detector", "name": "PP-OCR Manga", "version": "0.3"}]}])
+    );
+    assert_eq!(doc["vols"], json!({"V1": [[0, "q", null]]}));
+    assert_eq!(doc["done"], json!({}));
+    assert_eq!(doc["live"]["held"], json!({"reason": "no-processor"}));
+    assert_eq!(doc["live"]["held_rows"], json!([]));
+    assert_eq!(doc["live"]["batch_s"], 5);
+    assert_eq!(doc["live"]["clock"].as_array().unwrap().len(), 2);
+    assert_eq!(doc["clock_at"], doc["live"]["clock_at"]);
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.starts_with("{\"v\":2,\"instance_id\":"), "{text}");
+    let etag = headers["etag"].to_str().unwrap().to_string();
+    assert_eq!(etag.len(), 34, "{etag}");
+    assert_eq!(headers["cache-control"], "no-cache");
+    assert_eq!(headers["vary"], "Accept-Encoding");
+    assert_eq!(headers["content-type"], "application/json");
+    assert!(
+        headers.get("content-encoding").is_none(),
+        "a short body is never gzipped"
+    );
+    // The same queue, rebuilt: the same tag; 304 for any tag in the list.
+    e.ocr.series_queue_state().expire();
+    let get_if = |tag: &str| {
+        Request::get(path)
+            .header(header::IF_NONE_MATCH, tag)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (status, headers2, body) = send(&app, get_if(&format!("\"other\", {etag}"))).await;
+    assert_eq!(status, 304);
+    assert!(body.is_empty());
+    assert_eq!(headers2["etag"].to_str().unwrap(), etag);
+    // HEAD: the headers, no body.
+    let (status, headers3, body) = send(&app, req("HEAD", path)).await;
+    assert_eq!(status, 200);
+    assert!(body.is_empty());
+    assert_eq!(headers3["etag"].to_str().unwrap(), etag);
+    // Every spelling of the name and of the folder is the same file.
+    for other in [
+        "/mokuro-reader/series%20a/.MOKURO-SERIES-QUEUE.JSON",
+        "/mokuro-reader/Series%20A/.mokuro-%C5%BFeries-queue.json",
+        "/mokuro-reader/./Series%20A/.mokuro-series-queue.json",
+    ] {
+        let (status, h, _) = send(&app, req("GET", other)).await;
+        assert_eq!(status, 200, "{other}");
+        assert_eq!(h["etag"].to_str().unwrap(), etag, "{other}");
+    }
+    // A folder the library does not show: 404. One that owes nothing: an empty file.
+    for missing in [
+        "/mokuro-reader/No%20Such/.mokuro-series-queue.json",
+        "/mokuro-reader/history/.mokuro-series-queue.json",
+        "/mokuro-reader/loose.txt/.mokuro-series-queue.json",
+    ] {
+        assert_eq!(send(&app, req("GET", missing)).await.0, 404, "{missing}");
+    }
+    let (status, _, body) = send(
+        &app,
+        req("GET", "/mokuro-reader/Series%20B/.mokuro-series-queue.json"),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let empty: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(empty["series"], "Series B");
+    assert_eq!(empty["vols"], json!({}));
+    assert_eq!(empty["rows"], json!([]));
+    // A long body: gzipped on request, with its own tag; either tag is "not modified".
+    let long = "/mokuro-reader/Long%20Example%20Series/.mokuro-series-queue.json";
+    let (_, plain_h, plain) = send(&app, req("GET", long)).await;
+    assert!(plain.len() >= 1024, "{}", plain.len());
+    let plain_tag = plain_h["etag"].to_str().unwrap().to_string();
+    let gz = Request::get(long)
+        .header(header::ACCEPT_ENCODING, "gzip, br")
+        .body(Body::empty())
+        .unwrap();
+    let (status, gz_h, packed) = send(&app, gz).await;
+    assert_eq!(status, 200);
+    assert_eq!(gz_h["content-encoding"], "gzip");
+    let gz_tag = gz_h["etag"].to_str().unwrap().to_string();
+    assert_eq!(
+        gz_tag,
+        format!("{}-gz\"", &plain_tag[..plain_tag.len() - 1])
+    );
+    let mut text = Vec::new();
+    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&packed[..]), &mut text).unwrap();
+    assert_eq!(text, plain);
+    for tag in [&plain_tag, &gz_tag] {
+        let r = Request::get(long)
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .header(header::IF_NONE_MATCH, tag.as_str())
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&app, r).await.0, 304, "{tag}");
+    }
+    // Writes: 405, in every spelling, onto it as well; PROPFIND: in no listing.
+    for method in [
+        "PUT",
+        "DELETE",
+        "PROPPATCH",
+        "LOCK",
+        "UNLOCK",
+        "MKCOL",
+        "POST",
+        "MOVE",
+        "COPY",
+    ] {
+        let r = Request::builder()
+            .method(method)
+            .uri("/mokuro-reader/Series%20A/.Mokuro-Series-Queue.json")
+            .header("destination", "http://h/mokuro-reader/Series%20A/x.json")
+            .body(Body::empty())
+            .unwrap();
+        let (status, h, _) = send(&app, r).await;
+        assert_eq!(status, 405, "{method}");
+        assert_eq!(h["allow"], "GET, HEAD, OPTIONS");
+    }
+    for method in ["MOVE", "COPY"] {
+        let r = Request::builder()
+            .method(method)
+            .uri("/mokuro-reader/Series%20A/x.json")
+            .header(
+                "destination",
+                "http://h/mokuro-reader/Series%20A/.MOKURO-series-queue.json",
+            )
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&app, r).await.0, 405, "{method} onto it");
+    }
+    assert_eq!(send(&app, req("PROPFIND", path)).await.0, 404);
+    assert_eq!(
+        send(&app, req("OPTIONS", path)).await.0,
+        StatusCode::IM_A_TEAPOT
+    );
+    // Other files of the folder are WebDAV's.
+    assert_eq!(
+        send(&app, req("GET", "/mokuro-reader/Series%20A/V1.cbz"))
+            .await
+            .0,
+        StatusCode::IM_A_TEAPOT
+    );
+    e.stop.cancel();
+    e.ocr.stop().await;
+}
+
+/// The read gate is a GET of a file in the series folder: with anonymous downloads off,
+/// a visitor is asked to sign in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn series_queue_file_has_the_read_gate_of_its_folder() {
+    let e = env(|c| c.registration.allow_anonymous_download = false);
+    let lib = e.core.layout.library();
+    ocr_common::write_cbz(&lib.join("Series A/V1.cbz"), 3);
+    let app = Router::new()
+        .fallback(|| async { (StatusCode::IM_A_TEAPOT, "dav") })
+        .layer(axum::middleware::from_fn_with_state(
+            QueueFileState {
+                core: e.core.clone(),
+                ocr: Some(e.ocr.clone()),
+            },
+            queue_file::middleware,
+        ));
+    let r = Request::get("/mokuro-reader/Series%20A/.mokuro-series-queue.json")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&app, r).await.0, 401);
     e.stop.cancel();
     e.ocr.stop().await;
 }
@@ -540,7 +766,7 @@ async fn remote_round_trip_over_a_websocket() {
     let reg = http
         .post(format!("{base}/_processor/register"))
         .header("authorization", &auth)
-        .json(&json!({"protocol": 3, "name": "tower", "host": {"gpu": "RTX 4090", "version": "0.6.0"}, "catalog": {"engines": ["hayai-nova"], "detectors": ["ppocr-manga"], "devices": [{"id": "gpu:0", "label": "GPU 0"}]}, "max_sessions": 1}))
+        .json(&json!({"protocol": 3, "name": "tower", "host": {"gpu": "RTX 4090", "version": "0.6.0"}, "catalog": {"engines": ["hayai-nova"], "detectors": ["ppocr-manga"], "devices": [{"id": "gpu:0", "label": "GPU 0"}], "engine_revisions": ocr_common::current_revisions(["hayai-nova"])}, "max_sessions": 1}))
         .send()
         .await
         .unwrap();
@@ -780,7 +1006,7 @@ async fn remote_round_trip_over_a_websocket() {
     let reg: Value = http
         .post(format!("{base}/_processor/register"))
         .header("authorization", &auth)
-        .json(&json!({"protocol": 3, "name": "tower", "catalog": {"engines": ["hayai-nova"], "detectors": ["ppocr-manga"]}}))
+        .json(&json!({"protocol": 3, "name": "tower", "catalog": {"engines": ["hayai-nova"], "detectors": ["ppocr-manga"], "engine_revisions": ocr_common::current_revisions(["hayai-nova"])}}))
         .send()
         .await
         .unwrap()
@@ -834,7 +1060,7 @@ async fn answer_one_claim(stem: &str, sent: &str) -> (u16, Option<String>) {
     let reg: Value = http
         .post(format!("{base}/_processor/register"))
         .header("authorization", &auth)
-        .json(&json!({"protocol": 3, "name": "box", "catalog": {"engines": ["hayai-nova"], "detectors": ["ppocr-manga"], "devices": []}, "max_sessions": 1}))
+        .json(&json!({"protocol": 3, "name": "box", "catalog": {"engines": ["hayai-nova"], "detectors": ["ppocr-manga"], "devices": [], "engine_revisions": ocr_common::current_revisions(["hayai-nova"])}, "max_sessions": 1}))
         .send()
         .await
         .unwrap()
@@ -1023,24 +1249,28 @@ impl bunko_server::ocr::LocalProcessorFactory for FakeLocal {
     fn start(
         &self,
         results_dir: &std::path::Path,
-    ) -> Result<bunko_server::ocr::LocalChannels, String> {
-        use bunko_processor::PagePipeline;
-        let info = self.0.describe();
-        let mut link = bunko_processor::LocalProcessor::spawn(
-            Arc::new(self.0.clone()),
-            bunko_processor::LocalConfig {
-                results_dir: results_dir.to_path_buf(),
-            },
-        );
-        let finished = link.take_finished();
-        let ops = link.ops;
-        let events = link.events;
-        Ok(bunko_server::ocr::LocalChannels {
-            ops,
-            events,
-            catalog: info.catalog,
-            host: info.host,
-            finished,
+        _cancel: CancellationToken,
+    ) -> bunko_server::ocr::LocalStart {
+        let fake = self.0.clone();
+        let results_dir = results_dir.to_path_buf();
+        Box::pin(async move {
+            use bunko_processor::PagePipeline;
+            let info = fake.describe();
+            let mut link = bunko_processor::LocalProcessor::spawn(
+                Arc::new(fake),
+                bunko_processor::LocalConfig { results_dir },
+            );
+            let finished = link.take_finished();
+            let ops = link.ops;
+            let events = link.events;
+            Ok(bunko_server::ocr::LocalChannels {
+                ops,
+                events,
+                catalog: info.catalog,
+                host: info.host,
+                finished,
+                changed: None,
+            })
         })
     }
 }
@@ -1184,10 +1414,11 @@ impl bunko_server::ocr::LocalProcessorFactory for InstallingLocal {
     fn start(
         &self,
         results_dir: &std::path::Path,
-    ) -> Result<bunko_server::ocr::LocalChannels, String> {
+        cancel: CancellationToken,
+    ) -> bunko_server::ocr::LocalStart {
         self.starts
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.inner.lock().start(results_dir)
+        self.inner.lock().start(results_dir, cancel)
     }
     fn installer(&self) -> Option<Arc<dyn bunko_server::ocr::BackgroundInstall>> {
         Some(self.install.clone())
@@ -1295,6 +1526,7 @@ async fn local_ocr_waits_for_the_background_install_then_starts_by_itself() {
 struct InstallEnv {
     _dir: tempfile::TempDir,
     core: Core,
+    db: Arc<Database>,
     lib: std::path::PathBuf,
     ocr: OcrControl,
     install: Arc<FakeInstall>,
@@ -1339,7 +1571,7 @@ fn install_env(view: Option<bunko_proto::OcrInstall>, gpu: bool) -> InstallEnv {
     });
     let ocr = OcrControl::new(OcrDeps {
         core: core.clone(),
-        db: Some(db),
+        db: Some(db.clone()),
         facts: Arc::new(FileFacts),
         locks: Arc::new(DavLocks(bunko_dav::PathWriteLocks::new())),
         local: Some(factory.clone()),
@@ -1350,6 +1582,7 @@ fn install_env(view: Option<bunko_proto::OcrInstall>, gpu: bool) -> InstallEnv {
     InstallEnv {
         _dir: dir,
         core,
+        db,
         lib: layout.library(),
         ocr,
         install,
@@ -1387,7 +1620,7 @@ impl InstallEnv {
         use bunko_server::admin::OcrAdmin;
         let ocr = self.ocr.clone();
         let config = self.core.config.read().clone();
-        tokio::task::spawn_blocking(move || ocr.generations_payload(&config))
+        bunko_core::mem::spawn_blocking(move || ocr.generations_payload(&config))
             .await
             .unwrap()
     }
@@ -1525,6 +1758,123 @@ fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     out
 }
 
+/// Finding: a manifest whose OCR queue is too busy to answer within its second must not
+/// say `pending: []` (a reader takes it as finished) nor fail (a deep link then imports
+/// the volume without its layers): it names the jobs the volume owes, as the scheduler
+/// last published them, with no finishing time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_queue_still_names_the_jobs_a_volume_owes() {
+    use bunko_server::library::OutlookSource;
+    let e = env(|_| {});
+    let lib = e.core.layout.library();
+    let cbz = lib.join("Series A/V1.cbz");
+    ocr_common::write_cbz(&cbz, 3);
+    e.ocr.archive_arrived(&cbz);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !e
+        .ocr
+        .owed_pending("Series A/V1.cbz")
+        .is_some_and(|p| !p.is_empty())
+    {
+        assert!(std::time::Instant::now() < deadline, "never published");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let glue = bunko_server::glue::OcrGlue(e.ocr.clone());
+    let answered = glue.volume_outlook(&cbz, "Series A", "V1");
+    assert!(!answered.busy);
+    let ids = |pending: &[Value]| -> Vec<(Value, Value)> {
+        pending
+            .iter()
+            .map(|p| (p["kind"].clone(), p["id"].clone()))
+            .collect()
+    };
+    assert!(!answered.pending.is_empty());
+
+    // The scheduler thread is busy for 3 s: the 1 s ask times out.
+    e.ocr.send(Msg::Query(Box::new(|_| {
+        std::thread::sleep(Duration::from_secs(3))
+    })));
+    let asked = std::time::Instant::now();
+    let busy = glue.volume_outlook(&cbz, "Series A", "V1");
+    assert!(
+        asked.elapsed() >= Duration::from_millis(900),
+        "the ask timed out"
+    );
+    assert!(!busy.busy, "answered from the published board, not 503");
+    assert_eq!(ids(&busy.pending), ids(&answered.pending));
+    assert!(
+        busy.pending.iter().all(|p| p["eta"].is_null()),
+        "{:?}",
+        busy.pending
+    );
+    assert_eq!(busy.recheck_after, Some(json!(300)));
+    e.stop.cancel();
+}
+
+/// Finding: the owed board is rebuilt at most every 5 s, so a volume that arrived after
+/// it was built is not on it. Asked about while the scheduler is too busy to answer,
+/// that volume was answered `pending: []` (a reader takes it as finished and stops
+/// watching it). It is busy (503) until the board has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_volume_newer_than_the_owed_board_is_busy_not_finished() {
+    use bunko_server::library::OutlookSource;
+    let e = env(|_| {});
+    let lib = e.core.layout.library();
+    let v1 = lib.join("Series A/V1.cbz");
+    ocr_common::write_cbz(&v1, 3);
+    e.ocr.archive_arrived(&v1);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !e
+        .ocr
+        .owed_pending("Series A/V1.cbz")
+        .is_some_and(|p| !p.is_empty())
+    {
+        assert!(std::time::Instant::now() < deadline, "never published");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // The board was just built: the next one is at least 5 s away.
+    let v2 = lib.join("Series A/V2.cbz");
+    ocr_common::write_cbz(&v2, 3);
+    e.ocr.archive_arrived(&v2);
+    let block = |ocr: &OcrControl| {
+        ocr.send(Msg::Query(Box::new(|_| {
+            std::thread::sleep(Duration::from_secs(2))
+        })))
+    };
+    block(&e.ocr);
+    let glue = bunko_server::glue::OcrGlue(e.ocr.clone());
+    let asked = std::time::Instant::now();
+    let answer = glue.volume_outlook(&v2, "Series A", "V2");
+    assert!(asked.elapsed() >= Duration::from_millis(900), "timed out");
+    assert!(
+        answer.busy,
+        "a volume the board has not seen is unknown, not finished: {:?}",
+        answer.pending
+    );
+    // A volume the board knows is still answered from it.
+    block(&e.ocr);
+    let known = glue.volume_outlook(&v1, "Series A", "V1");
+    assert!(!known.busy);
+    assert!(!known.pending.is_empty());
+
+    // Once the board has it, it names its jobs.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !e
+        .ocr
+        .owed_pending("Series A/V2.cbz")
+        .is_some_and(|p| !p.is_empty())
+    {
+        assert!(std::time::Instant::now() < deadline, "never published");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    block(&e.ocr);
+    let later = glue.volume_outlook(&v2, "Series A", "V2");
+    assert!(!later.busy);
+    assert!(!later.pending.is_empty());
+    assert!(later.pending.iter().all(|p| p["eta"].is_null()));
+    e.stop.cancel();
+}
+
 #[tokio::test]
 async fn put_follow_up_names_the_manifest_and_when_to_look_again() {
     use bunko_dav::DavHooks;
@@ -1535,7 +1885,7 @@ async fn put_follow_up_names_the_manifest_and_when_to_look_again() {
     let _ops = fake_processor(&e.ocr, "tower").await;
     let ocr = e.ocr.clone();
     let c2 = cbz.clone();
-    let follow = tokio::task::spawn_blocking(move || {
+    let follow = bunko_core::mem::spawn_blocking(move || {
         DavHooks::archive_arrived(&ocr, &c2);
         DavHooks::put_follow_up(&ocr, &c2, "My Series", "Vol 2")
     })
@@ -1559,14 +1909,14 @@ async fn put_follow_up_names_the_manifest_and_when_to_look_again() {
     ocr_common::write_cbz(&lib.join("My Series/Vol 3.cbz"), 3);
     let ocr = e.ocr.clone();
     let c3 = lib.join("My Series/Vol 3.cbz");
-    let none = tokio::task::spawn_blocking(move || {
+    let none = bunko_core::mem::spawn_blocking(move || {
         DavHooks::archive_arrived(&ocr, &c3);
         DavHooks::put_follow_up(&ocr, &c3, "My Series", "Vol 3")
     })
     .await
     .unwrap();
     assert!(none.is_none());
-    let health = tokio::task::spawn_blocking({
+    let health = bunko_core::mem::spawn_blocking({
         let o = e.ocr.clone();
         move || o.health()
     })
@@ -1673,6 +2023,58 @@ async fn bench_sample_is_served_with_ranges_to_its_processor_only() {
     e.ocr.stop().await;
 }
 
+/// The next benchmark op a processor is sent within `wait`.
+async fn next_bench(
+    ops: &mut tokio::sync::mpsc::UnboundedReceiver<Op>,
+    wait: Duration,
+) -> Option<bunko_proto::BenchOp> {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        match tokio::time::timeout_at(deadline, ops.recv()).await {
+            Ok(Some(Op::Bench(b))) => return Some(b),
+            Ok(Some(_)) => continue,
+            Ok(None) | Err(_) => return None,
+        }
+    }
+}
+
+/// While an update holds new OCR work (its switch must not find an OCR worker woken
+/// under it), a benchmark asked for waits in the queue and is handed to its machine
+/// only once the hold ends.
+#[tokio::test]
+async fn a_benchmark_waits_while_an_update_holds_new_work() {
+    let e = env(|_| {});
+    ocr_common::write_cbz(&e.core.layout.library().join("S/V1.cbz"), 12);
+    let mut ops = fake_processor(&e.ocr, "bench").await;
+    e.ocr.set_update_drain(true).await;
+    let req = bunko_server::ocr::BenchRequest {
+        key: "g-1".into(),
+        processor: "bench".into(),
+        pages: Some(json!(8)),
+        ..Default::default()
+    };
+    let queued = e
+        .ocr
+        .ask(move |s| s.bench_enqueue(req))
+        .await
+        .unwrap()
+        .expect("queued");
+    assert_eq!(queued["state"], "queued", "{queued}");
+    assert!(
+        next_bench(&mut ops, Duration::from_millis(1500))
+            .await
+            .is_none(),
+        "a benchmark was sent while the update held new work"
+    );
+    e.ocr.set_update_drain(false).await;
+    let bench = next_bench(&mut ops, Duration::from_secs(10))
+        .await
+        .expect("the benchmark is sent once the hold ends");
+    assert_eq!(bench.pages, 8);
+    e.stop.cancel();
+    e.ocr.stop().await;
+}
+
 #[tokio::test]
 async fn the_admin_panel_reads_the_scheduler() {
     use bunko_server::admin::OcrAdmin;
@@ -1683,7 +2085,7 @@ async fn the_admin_panel_reads_the_scheduler() {
     let _ops = fake_processor(&e.ocr, "tower").await;
     let ocr = e.ocr.clone();
     let config = e.core.config.read().clone();
-    let (procs, payload, stats, census, outcome) = tokio::task::spawn_blocking(move || {
+    let (procs, payload, stats, census, outcome) = bunko_core::mem::spawn_blocking(move || {
         let procs = ocr.processors(&config);
         let stats = ocr.generation_stats(&config);
         let payload = ocr.generations_payload(&config);
@@ -1751,7 +2153,7 @@ async fn generations_stats_count_series_volumes_and_a_retired_primarys_files() {
     std::fs::write(lib.join("S/V2.hayai.mokuro"), b"{}").unwrap();
     let ocr = e.ocr.clone();
     let config = e.core.config.read().clone();
-    let (stats, payload) = tokio::task::spawn_blocking(move || {
+    let (stats, payload) = bunko_core::mem::spawn_blocking(move || {
         let stats = ocr.generation_stats(&config);
         let payload = ocr.generations_payload(&config);
         (stats, payload)
@@ -1810,7 +2212,7 @@ async fn oversized_and_binary_messages_close_the_socket() {
         let reg: Value = http
             .post(format!("http://{addr}/_processor/register"))
             .header("authorization", &auth)
-            .json(&json!({"protocol": 3, "name": "tower", "catalog": {"engines": ["hayai-nova"], "detectors": ["ppocr-manga"]}}))
+            .json(&json!({"protocol": 3, "name": "tower", "catalog": {"engines": ["hayai-nova"], "detectors": ["ppocr-manga"], "engine_revisions": ocr_common::current_revisions(["hayai-nova"])}}))
             .send()
             .await
             .unwrap()
@@ -1870,4 +2272,974 @@ async fn oversized_and_binary_messages_close_the_socket() {
     assert_eq!(closed_by_server(&mut rx).await, Some(1008));
     e.stop.cancel();
     e.ocr.stop().await;
+}
+
+/// Regression: a benchmark asked of this server while its OCR backend was still being
+/// installed answered "this server runs no OCR of its own (ocr.local_processing is
+/// off)". It says the install is under way, and works once it is done.
+#[tokio::test]
+async fn a_benchmark_during_the_install_says_the_ocr_is_still_being_set_up() {
+    use bunko_server::admin::OcrAdmin;
+    use bunko_server::admin::ocr::BenchRequest;
+    let e = install_env(installing(), true);
+    ocr_common::write_cbz(&e.lib.join("A/V1.cbz"), 2);
+    let gens = e.generations().await;
+    let row = &gens["generations"][0];
+    let key = row["id"]
+        .as_str()
+        .or(row["key"].as_str())
+        .unwrap()
+        .to_string();
+    let bench = |e: &InstallEnv| {
+        let (ocr, config, key) = (e.ocr.clone(), e.core.config.read().clone(), key.clone());
+        bunko_core::mem::spawn_blocking(move || {
+            ocr.bench(
+                &config,
+                &key,
+                BenchRequest::Enqueue {
+                    spec: None,
+                    pages: None,
+                    processor: "local".into(),
+                },
+            )
+        })
+    };
+    let err = bench(&e).await.unwrap().unwrap_err();
+    assert_eq!(err.status, 409, "{:?}", err.body);
+    let msg = err.body["error"].as_str().unwrap();
+    assert!(msg.contains("still being set up"), "{msg}");
+    assert!(msg.contains("installing OCR backend: 10%"), "{msg}");
+    assert!(!msg.contains("local_processing"), "{msg}");
+
+    e.install.end("done", true);
+    e.wait_starts(1).await;
+    match bench(&e).await.unwrap() {
+        Err(err) => {
+            let msg = err.body["error"].as_str().unwrap_or_default().to_string();
+            assert!(
+                !msg.contains("still being set up") && !msg.contains("local_processing"),
+                "{msg}"
+            );
+        }
+        // Its sample is packed on a helper thread the server's stop does not wait for:
+        // packed before the temp dir goes, or that thread makes `.processing` again in
+        // a temp dir already removed.
+        Ok(_) => {
+            eventually("the benchmark's sample is packed", 10, || {
+                let (ocr, key) = (e.ocr.clone(), key.clone());
+                async move {
+                    let now = ocr
+                        .ask(move |s| s.bench_get(&key, "local"))
+                        .await
+                        .unwrap_or_default();
+                    !now["sample"].is_null()
+                        || !matches!(now["state"].as_str(), Some("queued" | "running"))
+                }
+            })
+            .await;
+        }
+    }
+    e.stop.cancel();
+    e.ocr.stop().await;
+}
+
+/// Regression: a machine paired again under a new processor account (the old one
+/// deleted) was refused for good: "the name ... belongs to another processor account".
+/// The name stays with an account only while it is a processor.
+#[tokio::test]
+async fn a_machine_paired_again_under_a_new_account_takes_its_name_back() {
+    let e = env(|_| {});
+    for (user, pass) in [
+        ("old-acct", "processor-pass-1"),
+        ("new-acct", "processor-pass-2"),
+    ] {
+        e.db.create_user(user, pass, Role::Processor, UserStatus::Active, "")
+            .unwrap();
+    }
+    let app = bunko_server::ocr::processor_router(e.ocr.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = reqwest::Client::new();
+    let register = |user: &'static str, pass: &'static str| {
+        let http = http.clone();
+        async move {
+            let r = http
+                .post(format!("http://{addr}/_processor/register"))
+                .header("authorization", basic(user, pass))
+                .json(&json!({"protocol": 3, "name": "tower", "catalog": {"engines": ["hayai-nova"], "detectors": ["ppocr-manga"], "engine_revisions": ocr_common::current_revisions(["hayai-nova"])}}))
+                .send()
+                .await
+                .unwrap();
+            let status = r.status().as_u16();
+            (status, r.json::<Value>().await.unwrap())
+        }
+    };
+    let (status, first) = register("old-acct", "processor-pass-1").await;
+    assert_eq!(status, 200, "{first}");
+    // While the first account is a processor, the name is its own.
+    let (status, body) = register("new-acct", "processor-pass-2").await;
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("belongs to another processor account"),
+        "{body}"
+    );
+    // Deleted: the machine pairs under the new account, and the old entry is gone.
+    assert!(e.db.delete_user("old-acct").unwrap());
+    let (status, body) = register("new-acct", "processor-pass-2").await;
+    assert_eq!(status, 200, "{body}");
+    let names: Vec<(String, Option<String>)> = e
+        .ocr
+        .ask(|s| {
+            s.machines
+                .values()
+                .filter(|m| !m.local)
+                .map(|m| (m.name.clone(), m.username.clone()))
+                .collect()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        names,
+        vec![("tower".to_string(), Some("new-acct".to_string()))]
+    );
+}
+
+/// Regression: while this server's OCR backend (a GPU pack) was still being installed,
+/// the queue page said "Backend: CPU" (what its own machine runs until the pack is
+/// in). It names the pack's backend, as installing.
+#[tokio::test]
+async fn the_queue_names_the_backend_being_installed() {
+    let mut view = installing().unwrap();
+    view.variant = Some("rocm7.1".into());
+    let e = install_env(Some(view), true);
+    e.db.create_user(
+        "boss",
+        "boss-password-1",
+        Role::Admin,
+        UserStatus::Active,
+        "",
+    )
+    .unwrap();
+    let app = bunko_server::ocr::queue_router(e.ocr.clone());
+    let status = || {
+        Request::get("/queue/api/status")
+            .header(header::AUTHORIZATION, basic("boss", "boss-password-1"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (code, _, body) = send(&app, status()).await;
+    assert_eq!(code, 200);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["backend"], "rocm", "{v}");
+    assert_eq!(v["backend_installing"], true, "{v}");
+    // Done: what runs is reported again, and nothing says installing.
+    e.install.end("done", true);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (_, _, body) = send(&app, status()).await;
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert!(v.get("backend_installing").is_none(), "{v}");
+    assert_ne!(v["backend"], "rocm", "{v}");
+    // The install's end started this server's OCR: stopped before the temp dir goes.
+    e.stop.cancel();
+    e.ocr.stop().await;
+}
+
+/// Regression: Settings → OCR said "Auto — install state not reported" whatever the
+/// install did: the runtime status never said whether the backend is in place, nor
+/// which one runs.
+#[tokio::test]
+async fn the_ocr_runtime_says_whether_the_backend_is_installed_and_which() {
+    use bunko_server::admin::OcrAdmin;
+    let e = install_env(installing(), true);
+    let runtime = |e: &InstallEnv| {
+        let (ocr, config) = (e.ocr.clone(), e.core.config.read().clone());
+        bunko_core::mem::spawn_blocking(move || ocr.runtime_status(&config))
+    };
+    let r = runtime(&e).await.unwrap();
+    assert_eq!(r["installed"], false, "{r}");
+    assert_eq!(r["install"]["state"], "running", "{r}");
+    assert_eq!(r["installed_backend"], Value::Null, "{r}");
+    e.install.end("done", true);
+    let mut up = false;
+    for _ in 0..50 {
+        if e.local_up().await {
+            up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(up, "the local OCR starts once the install is done");
+    let r = runtime(&e).await.unwrap();
+    assert_eq!(r["installed"], true, "{r}");
+    // The fake pipeline runs on the CPU.
+    assert_eq!(r["installed_backend"], "cpu", "{r}");
+    e.stop.cancel();
+    e.ocr.stop().await;
+}
+
+/// A testing build tells its admin how many library walks have finished (`walks`), so
+/// the interop rig can wait for "two passes after X" instead of a fixed time; a
+/// visitor never sees it.
+#[tokio::test]
+async fn a_testing_build_counts_the_walks_for_its_admin() {
+    let e = env(|c| c.ocr.poll_interval = 1);
+    e.db.create_user(
+        "boss",
+        "boss-password-1",
+        Role::Admin,
+        UserStatus::Active,
+        "",
+    )
+    .unwrap();
+    let app = bunko_server::ocr::queue_router(e.ocr.clone());
+    let walks = |admin: bool| {
+        let app = app.clone();
+        async move {
+            let mut req = Request::get("/queue/api/status");
+            if admin {
+                req = req.header(header::AUTHORIZATION, basic("boss", "boss-password-1"));
+            }
+            let (status, _, body) = send(&app, req.body(Body::empty()).unwrap()).await;
+            assert_eq!(status, 200);
+            serde_json::from_slice::<Value>(&body).unwrap()["walks"].clone()
+        }
+    };
+    assert_eq!(walks(false).await, Value::Null, "a visitor never sees it");
+    let first = walks(true).await.as_u64().expect("an admin sees walks");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let now = walks(true).await.as_u64().unwrap();
+        if now >= first + 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "walks stayed at {now}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    e.stop.cancel();
+}
+
+/// A processor waits 90 s for its socket to open, because a library busy with a large
+/// queue answers late. The socket's opening asks the scheduler, and that ask gave up
+/// after 30 s and refused the socket with 503: the processor registered again, which
+/// only added to the scheduler's queue. A scheduler 35 s behind now still opens it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_socket_opens_when_the_scheduler_answers_after_30_seconds() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let e = env(|_| {});
+    e.db.create_user(
+        "tower-acct",
+        "processor-pass-1",
+        Role::Processor,
+        UserStatus::Active,
+        "",
+    )
+    .unwrap();
+    let app = bunko_server::ocr::processor_router(e.ocr.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let auth = basic("tower-acct", "processor-pass-1");
+    let reg: Value = reqwest::Client::new()
+        .post(format!("http://{addr}/_processor/register"))
+        .header("authorization", &auth)
+        .json(&json!({"protocol": 3, "name": "tower", "catalog": {"engines": ["hayai-nova"], "detectors": ["ppocr-manga"], "engine_revisions": ocr_common::current_revisions(["hayai-nova"])}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pid = reg["processor_id"].as_str().unwrap().to_string();
+    // The scheduler is busy for 35 s.
+    assert!(
+        e.ocr
+            .send(bunko_server::ocr::sched::Msg::Query(Box::new(|_| {
+                std::thread::sleep(Duration::from_secs(35));
+            })))
+    );
+    let mut req = format!("ws://{addr}/_processor/{pid}/socket")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("authorization", auth.parse().unwrap());
+    let started = std::time::Instant::now();
+    let opened = tokio::time::timeout(
+        Duration::from_secs(90),
+        tokio_tungstenite::connect_async(req),
+    )
+    .await
+    .expect("the socket's opening took longer than the processor waits");
+    assert!(
+        opened.is_ok(),
+        "refused after {:?}: {:?}",
+        started.elapsed(),
+        opened.err()
+    );
+    assert!(started.elapsed() >= Duration::from_secs(30));
+}
+
+// --- this server's OCR turned off mid-queue ------------------------------------------------
+
+/// This server's OCR as `serve` runs it (a background install), counting its starts and
+/// its processor's ends: an end is every session wound down, its models freed.
+struct CountedLocal {
+    fake: bunko_processor::FakePipeline,
+    install: Arc<FakeInstall>,
+    starts: std::sync::atomic::AtomicUsize,
+    ended: Arc<std::sync::atomic::AtomicUsize>,
+    /// How much longer than its sessions its end takes (ms): a processor slow to free
+    /// its models.
+    end_delay_ms: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl bunko_server::ocr::LocalProcessorFactory for CountedLocal {
+    fn start(
+        &self,
+        results_dir: &std::path::Path,
+        cancel: CancellationToken,
+    ) -> bunko_server::ocr::LocalStart {
+        self.starts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let start = FakeLocal(self.fake.clone()).start(results_dir, cancel);
+        let ended = self.ended.clone();
+        let delay = self.end_delay_ms.clone();
+        Box::pin(async move {
+            let mut channels = start.await?;
+            channels.finished = channels.finished.map(|f| {
+                tokio::spawn(async move {
+                    let _ = f.await;
+                    let ms = delay.load(std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                })
+            });
+            Ok(channels)
+        })
+    }
+    fn installer(&self) -> Option<Arc<dyn bunko_server::ocr::BackgroundInstall>> {
+        Some(self.install.clone())
+    }
+}
+
+/// Wait up to `secs` for `f` to hold.
+async fn eventually<F: std::future::Future<Output = bool>>(
+    what: &str,
+    secs: u64,
+    mut f: impl FnMut() -> F,
+) {
+    let until = std::time::Instant::now() + Duration::from_secs(secs);
+    while std::time::Instant::now() < until {
+        if f().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{what}: not within {secs}s");
+}
+
+/// The archives of the next `n` volume ops a processor is sent (within 10 s), sorted.
+async fn next_volumes(ops: &mut tokio::sync::mpsc::UnboundedReceiver<Op>, n: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    while out.len() < n {
+        let op = tokio::time::timeout(Duration::from_secs(10), ops.recv())
+            .await
+            .expect("a volume in time")
+            .expect("the link open");
+        if let Op::Volume(v) = op {
+            out.push(v.archive);
+        }
+    }
+    out.sort();
+    out
+}
+
+/// This server's OCR (one lane) reading `A/V1` (held before its last page until
+/// `hold` is cleared) with `A/V2` queued behind it in its session.
+struct LocalRun {
+    dir: tempfile::TempDir,
+    core: Core,
+    lib: std::path::PathBuf,
+    ocr: OcrControl,
+    fake: bunko_processor::FakePipeline,
+    factory: Arc<CountedLocal>,
+    hold: Arc<std::sync::atomic::AtomicBool>,
+    stop: CancellationToken,
+}
+
+impl LocalRun {
+    async fn start() -> LocalRun {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.storage.base_path = dir.path().join("storage");
+        config.ocr.autobench = false;
+        config.ocr.local_processing = true;
+        config.ocr.concurrency = 1;
+        let layout = config.storage.layout();
+        layout.ensure_directories().unwrap();
+        let db = Arc::new(
+            Database::open_with(
+                layout.database(),
+                &DbOptions {
+                    bcrypt_cost: 4,
+                    ..DbOptions::default()
+                },
+            )
+            .unwrap(),
+        );
+        let backend = Arc::new(DbAuthBackend::new(db.clone(), layout.clone()));
+        let core = Core::new(Arc::new(RwLock::new(config)), None, backend);
+        let hold = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let fake = bunko_processor::FakePipeline::new(bunko_processor::FakeConfig {
+            engines: vec!["hayai-nova".into()],
+            page_delay: Duration::from_millis(5),
+            overlap: 1,
+            hold: Some(hold.clone()),
+            ..Default::default()
+        });
+        let lib = layout.library();
+        for v in ["A/V1.cbz", "A/V2.cbz"] {
+            ocr_common::write_cbz(&lib.join(v), 3);
+        }
+        let factory = Arc::new(CountedLocal {
+            fake: fake.clone(),
+            install: FakeInstall::new(None),
+            starts: std::sync::atomic::AtomicUsize::new(0),
+            ended: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            end_delay_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        });
+        let ocr = OcrControl::new(OcrDeps {
+            core: core.clone(),
+            db: Some(db),
+            facts: Arc::new(FileFacts),
+            locks: Arc::new(DavLocks(bunko_dav::PathWriteLocks::new())),
+            local: Some(factory.clone()),
+            clock: None,
+        });
+        let stop = CancellationToken::new();
+        ocr.start(stop.clone());
+        let run = LocalRun {
+            dir,
+            core,
+            lib,
+            ocr,
+            fake,
+            factory,
+            hold,
+            stop,
+        };
+        eventually("this server reads a volume", 20, || {
+            let ocr = run.ocr.clone();
+            let ran = run.fake.ran().len();
+            async move { ran >= 1 && ocr.ask(|s| s.claims.len()).await == Some(2) }
+        })
+        .await;
+        run
+    }
+
+    /// `ocr.local_processing` saved and applied, as the settings pages do.
+    async fn set_local(&self, on: bool) -> Value {
+        self.core.config.write().ocr.local_processing = on;
+        let config = self.core.config.read().clone();
+        let ocr = self.ocr.clone();
+        bunko_core::mem::spawn_blocking(move || ocr.apply_config(&config))
+            .await
+            .unwrap()
+    }
+
+    /// Turned off: at once no machine, lane, session or claim of this server is left but
+    /// a claim whose finished result is being installed, which completes by itself
+    /// (`local_off`); then none at all.
+    async fn assert_local_off(&self) {
+        let unsettled = self
+            .ocr
+            .ask(|s| {
+                (
+                    s.machines.contains_key("local"),
+                    s.lanes.iter().any(|l| l.pid == "local"),
+                    s.sessions.values().any(|x| x.local),
+                    s.claims.values().any(|c| c.pid == "local" && !c.settling),
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(unsettled, (false, false, false, false));
+        eventually("its results being installed are in place", 20, || {
+            let st = self.local_state();
+            async move { st.await == (false, false, false, false) }
+        })
+        .await;
+    }
+
+    /// Whether this server is a machine, has a lane, a session, a claim.
+    async fn local_state(&self) -> (bool, bool, bool, bool) {
+        self.ocr
+            .ask(|s| {
+                (
+                    s.machines.contains_key("local"),
+                    s.lanes.iter().any(|l| l.pid == "local"),
+                    s.sessions.values().any(|x| x.local),
+                    s.claims.values().any(|c| c.pid == "local"),
+                )
+            })
+            .await
+            .unwrap()
+    }
+
+    fn starts(&self) -> usize {
+        self.factory
+            .starts
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn ended(&self) -> usize {
+        self.factory.ended.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn scratch(&self) -> Vec<std::path::PathBuf> {
+        walk(&self.dir.path().join("storage/.processing"))
+    }
+}
+
+/// Regression (owner report: "I changed settings to remove this machine's OCR backend,
+/// but it still keeps processing OCR tasks"). Turning this server's OCR off mid-queue
+/// stops it at once: the volume it was reading is cancelled, what it held goes back to
+/// the queue and on to the processor that is connected, its in-process processor ends
+/// (its engine freed), nothing it ran is installed, its scratch directory is empty, and
+/// it is no machine any more. Nothing starts it again while it is off (an install that
+/// ends, time passing). Turned on again it starts by itself and reads volumes; turned
+/// off again it stops again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turning_this_servers_ocr_off_mid_queue_stops_it_at_once() {
+    let run = LocalRun::start().await;
+    // A processor connects with nothing left to take.
+    let mut remote = fake_processor(&run.ocr, "tower").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !std::iter::from_fn(|| remote.try_recv().ok()).any(|o| matches!(o, Op::Volume(_))),
+        "nothing was left for it"
+    );
+
+    run.set_local(false).await;
+
+    // At once: no machine, lane, session or claim of this server is left (but a result
+    // being installed, which completes).
+    run.assert_local_off().await;
+    // What it held went to the processor that is connected.
+    assert_eq!(
+        next_volumes(&mut remote, 2).await,
+        ["/mokuro-reader/A/V1.cbz", "/mokuro-reader/A/V2.cbz"]
+    );
+    // Its in-process processor ended: its sessions wound down, the engine freed.
+    eventually("the processor ends", 20, || {
+        let n = run.ended();
+        async move { n == 1 }
+    })
+    .await;
+    // Nothing it ran was installed; nothing is left in its scratch directory.
+    eventually("an empty scratch directory", 10, || {
+        let left = run.scratch();
+        async move { left.is_empty() }
+    })
+    .await;
+    assert!(!run.lib.join("A/V1.mokuro").exists());
+    assert!(!run.lib.join("A/V2.mokuro").exists());
+    // It is no machine of the status.
+    let (connected, processors) = run
+        .ocr
+        .ask(|s| (s.connected_machines(), s.processors()))
+        .await
+        .unwrap();
+    assert!(
+        connected.iter().all(|m| m["machine"] != "local"),
+        "{connected:?}"
+    );
+    assert!(
+        processors.iter().all(|m| m["local"] != true),
+        "{processors:?}"
+    );
+    // Nothing starts it while it is off: an install that ends, time passing.
+    let opened = run.fake.opened();
+    run.factory.install.end("done", true);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(run.starts(), 1);
+    assert_eq!(run.fake.opened(), opened);
+    assert_eq!(run.local_state().await, (false, false, false, false));
+    assert!(
+        run.ocr
+            .running_jobs()
+            .iter()
+            .all(|j| j.get("machine") != Some(&json!("local"))),
+        "{:?}",
+        run.ocr.running_jobs()
+    );
+
+    // On again: it starts by itself and reads what arrives.
+    run.hold.store(false, std::sync::atomic::Ordering::SeqCst);
+    run.set_local(true).await;
+    eventually("this server's OCR starts again", 20, || {
+        let n = run.starts();
+        let up = run.local_state();
+        async move { n == 2 && up.await.0 }
+    })
+    .await;
+    ocr_common::write_cbz(&run.lib.join("B/V1.cbz"), 3);
+    run.ocr.archive_arrived(&run.lib.join("B/V1.cbz"));
+    eventually("B/V1 read by this server", 30, || {
+        let done = run.lib.join("B/V1.mokuro").is_file();
+        async move { done }
+    })
+    .await;
+
+    // Off again: it stops again.
+    run.set_local(false).await;
+    run.assert_local_off().await;
+    eventually("the second processor ends", 20, || {
+        let n = run.ended();
+        async move { n == 2 }
+    })
+    .await;
+    run.stop.cancel();
+    run.ocr.stop().await;
+}
+
+/// A backend change while this server's OCR runs restarts it cleanly: the old processor
+/// has ended before the new one starts, what it held goes back to the queue and to the
+/// new one, and nothing of the old one is left in its scratch directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backend_change_restarts_this_servers_ocr_cleanly() {
+    let run = LocalRun::start().await;
+    let old = run
+        .ocr
+        .ask(|s| s.sessions.keys().cloned().collect::<Vec<_>>())
+        .await
+        .unwrap();
+    assert_eq!(old.len(), 1);
+
+    run.ocr
+        .restart_local("the OCR backend preference changed")
+        .await;
+
+    assert_eq!(
+        (run.ended(), run.starts()),
+        (1, 2),
+        "ended before the start"
+    );
+    assert!(run.local_state().await.0);
+    let processing = run.dir.path().join("storage/.processing");
+    assert!(
+        !processing.join(&old[0]).exists(),
+        "the old session's scratch"
+    );
+    run.hold.store(false, std::sync::atomic::Ordering::SeqCst);
+    eventually("both volumes read by the new processor", 30, || {
+        let done = ["A/V1.mokuro", "A/V2.mokuro"]
+            .iter()
+            .all(|v| run.lib.join(v).is_file());
+        async move { done }
+    })
+    .await;
+    eventually("an empty scratch directory", 10, || {
+        let left = run.scratch();
+        async move { left.is_empty() }
+    })
+    .await;
+    run.stop.cancel();
+    run.ocr.stop().await;
+}
+
+/// The server stopping right after this server's OCR was turned off waits for the old
+/// processor's wind-down: the stop that turning it off spawned had taken the
+/// processor's end, so the server's stop found nothing to wait for and returned while
+/// the processor and its engine were still being torn down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_right_after_turning_this_servers_ocr_off_waits_for_its_wind_down() {
+    let run = LocalRun::start().await;
+    run.factory
+        .end_delay_ms
+        .store(1500, std::sync::atomic::Ordering::SeqCst);
+    run.set_local(false).await;
+    // The wind-down that turning it off started is under way.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(run.ended(), 0, "still winding down");
+
+    run.stop.cancel();
+    run.ocr.stop().await;
+
+    assert_eq!(
+        run.ended(),
+        1,
+        "the server's stop returned before its OCR ended"
+    );
+    // Nothing starts it again once stopped.
+    run.ocr.restart_local("an install ended").await;
+    assert_eq!(run.starts(), 1);
+}
+
+/// Removing this machine's OCR backend turns OCR on this machine off and waits for it
+/// to have stopped before its files go: turning it off says how many volumes went back
+/// to the queue, and the wait returns only once its processor has ended (its engine
+/// freed) and its scratch directory is empty, however slow that is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turning_off_to_remove_the_backend_waits_until_this_servers_ocr_stopped() {
+    let run = LocalRun::start().await;
+    run.factory
+        .end_delay_ms
+        .store(1000, std::sync::atomic::Ordering::SeqCst);
+    let applied = run.set_local(false).await;
+    assert_eq!(applied["returned"], 2, "{applied}");
+    assert_eq!(run.ended(), 0, "still winding down");
+
+    let ocr = run.ocr.clone();
+    bunko_core::mem::spawn_blocking(move || {
+        ocr.wait_local_stopped("its OCR backend is being removed")
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(run.ended(), 1, "returned before this server's OCR ended");
+    assert!(run.scratch().is_empty(), "{:?}", run.scratch());
+    assert_eq!(run.local_state().await, (false, false, false, false));
+    run.stop.cancel();
+    run.ocr.stop().await;
+}
+
+// --- a start of this server's OCR that is slow, or fails -------------------------------------
+
+/// An OCR control whose local processor comes from `factory`, local processing on.
+fn local_ocr(
+    dir: &std::path::Path,
+    factory: Arc<dyn bunko_server::ocr::LocalProcessorFactory>,
+) -> (Core, OcrControl) {
+    let mut config = Config::default();
+    config.storage.base_path = dir.join("storage");
+    config.ocr.autobench = false;
+    config.ocr.local_processing = true;
+    config.ocr.concurrency = 1;
+    let layout = config.storage.layout();
+    layout.ensure_directories().unwrap();
+    let db = Arc::new(
+        Database::open_with(
+            layout.database(),
+            &DbOptions {
+                bcrypt_cost: 4,
+                ..DbOptions::default()
+            },
+        )
+        .unwrap(),
+    );
+    let backend = Arc::new(DbAuthBackend::new(db.clone(), layout.clone()));
+    let core = Core::new(Arc::new(RwLock::new(config)), None, backend);
+    let ocr = OcrControl::new(OcrDeps {
+        core: core.clone(),
+        db: Some(db),
+        facts: Arc::new(FileFacts),
+        locks: Arc::new(DavLocks(bunko_dav::PathWriteLocks::new())),
+        local: Some(factory),
+        clock: None,
+    });
+    (core, ocr)
+}
+
+/// `ocr.local_processing` saved and applied, as the settings pages do.
+async fn apply_local(core: &Core, ocr: &OcrControl, on: bool) -> Value {
+    core.config.write().ocr.local_processing = on;
+    let config = core.config.read().clone();
+    let ocr = ocr.clone();
+    bunko_core::mem::spawn_blocking(move || ocr.apply_config(&config))
+        .await
+        .unwrap()
+}
+
+/// A start of this server's OCR that takes 30 s (a backend pack loading, a driver that
+/// hangs) unless it is called off, when it ends at once, as a start must (the factory's
+/// contract). It counts the starts whose token was cancelled.
+struct SlowLocal {
+    inner: FakeLocal,
+    starts: std::sync::atomic::AtomicUsize,
+    cancelled: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl bunko_server::ocr::LocalProcessorFactory for SlowLocal {
+    fn start(
+        &self,
+        results_dir: &std::path::Path,
+        cancel: CancellationToken,
+    ) -> bunko_server::ocr::LocalStart {
+        self.starts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let cancelled = self.cancelled.clone();
+        let token = cancel.clone();
+        tokio::spawn(async move {
+            token.cancelled().await;
+            cancelled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let start = self.inner.start(results_dir, cancel.clone());
+        Box::pin(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(30)) => start.await,
+                _ = cancel.cancelled() => Err("called off".to_string()),
+            }
+        })
+    }
+}
+
+/// Turning this server's OCR off while it is still starting calls the start off at
+/// once: the stop does not wait the 30 s start out, the start is told to stop, and this
+/// server never comes up as a machine. The server stopping during a start does not wait
+/// it out either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turning_this_servers_ocr_off_while_it_starts_calls_the_start_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = Arc::new(SlowLocal {
+        inner: FakeLocal(bunko_processor::FakePipeline::new(
+            bunko_processor::FakeConfig {
+                engines: vec!["hayai-nova".into()],
+                ..Default::default()
+            },
+        )),
+        starts: std::sync::atomic::AtomicUsize::new(0),
+        cancelled: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    });
+    let (core, ocr) = local_ocr(dir.path(), factory.clone());
+    let stop = CancellationToken::new();
+    ocr.start(stop.clone());
+    let starts = || factory.starts.load(std::sync::atomic::Ordering::SeqCst);
+    let cancelled = || factory.cancelled.load(std::sync::atomic::Ordering::SeqCst);
+    eventually("its start is under way", 10, || {
+        let n = starts();
+        async move { n == 1 }
+    })
+    .await;
+
+    apply_local(&core, &ocr, false).await;
+    let began = std::time::Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        ocr.stop_local("local processing was turned off"),
+    )
+    .await
+    .expect("stop_local waited for the start");
+    assert!(began.elapsed() < Duration::from_secs(1));
+    eventually("the start is told to stop", 1, || {
+        let n = cancelled();
+        async move { n == 1 }
+    })
+    .await;
+    let (was_up, machine) = ocr
+        .ask(|s| (s.local_was_up, s.machines.contains_key("local")))
+        .await
+        .unwrap();
+    assert_eq!((was_up, machine), (false, false), "no LocalUp");
+
+    // On again; the server stops while it starts.
+    apply_local(&core, &ocr, true).await;
+    eventually("its second start is under way", 10, || {
+        let n = starts();
+        async move { n == 2 }
+    })
+    .await;
+    stop.cancel();
+    let began = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(2), ocr.stop())
+        .await
+        .expect("the server's stop waited for the start");
+    assert!(began.elapsed() < Duration::from_secs(2));
+    eventually("the second start is told to stop", 1, || {
+        let n = cancelled();
+        async move { n == 2 }
+    })
+    .await;
+    assert_eq!(starts(), 2);
+}
+
+/// A start of this server's OCR that fails the first `fails` times (a backend pack
+/// that does not load), then works. It notes when each start began.
+struct FlakyLocal {
+    inner: FakeLocal,
+    fails: parking_lot::Mutex<usize>,
+    began: parking_lot::Mutex<Vec<std::time::Instant>>,
+}
+
+impl bunko_server::ocr::LocalProcessorFactory for FlakyLocal {
+    fn start(
+        &self,
+        results_dir: &std::path::Path,
+        cancel: CancellationToken,
+    ) -> bunko_server::ocr::LocalStart {
+        self.began.lock().push(std::time::Instant::now());
+        let failing = {
+            let mut left = self.fails.lock();
+            let failing = *left > 0;
+            *left = left.saturating_sub(1);
+            failing
+        };
+        if failing {
+            return Box::pin(async { Err("the OCR backend did not load".to_string()) });
+        }
+        self.inner.start(results_dir, cancel)
+    }
+}
+
+/// A start of this server's OCR that fails is tried again by itself while local
+/// processing is on, each wait longer than the last (the steps shortened here): after
+/// two failures the third start brings it up, and no further start follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_of_this_servers_ocr_that_fails_is_tried_again_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = Arc::new(FlakyLocal {
+        inner: FakeLocal(bunko_processor::FakePipeline::new(
+            bunko_processor::FakeConfig {
+                engines: vec!["hayai-nova".into()],
+                page_delay: Duration::from_millis(5),
+                ..Default::default()
+            },
+        )),
+        fails: parking_lot::Mutex::new(2),
+        began: parking_lot::Mutex::new(Vec::new()),
+    });
+    let (core, ocr) = local_ocr(dir.path(), factory.clone());
+    ocr.set_local_retry_steps(&[
+        Duration::from_millis(200),
+        Duration::from_secs(1),
+        Duration::from_secs(60),
+    ]);
+    let stop = CancellationToken::new();
+    ocr.start(stop.clone());
+    eventually("this server's OCR is up", 10, || {
+        let ocr = ocr.clone();
+        async move { ocr.ask(|s| s.machines.contains_key("local")).await == Some(true) }
+    })
+    .await;
+    let began = factory.began.lock().clone();
+    assert_eq!(began.len(), 3, "two failures, then the start that worked");
+    let first = began[1] - began[0];
+    let second = began[2] - began[1];
+    assert!(
+        first >= Duration::from_millis(200) && first < Duration::from_secs(1),
+        "first wait {first:?}"
+    );
+    assert!(
+        second >= Duration::from_secs(1) && second < Duration::from_secs(10),
+        "second wait {second:?}"
+    );
+    // Up, it reads what arrives; nothing starts it again.
+    let lib = core.layout.library();
+    ocr_common::write_cbz(&lib.join("A/V1.cbz"), 2);
+    ocr.archive_arrived(&lib.join("A/V1.cbz"));
+    eventually("A/V1 read by this server", 20, || {
+        let done = lib.join("A/V1.mokuro").is_file();
+        async move { done }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(factory.began.lock().len(), 3);
+    stop.cancel();
+    ocr.stop().await;
 }
