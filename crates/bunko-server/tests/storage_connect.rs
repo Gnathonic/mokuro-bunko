@@ -1183,10 +1183,9 @@ mod folder_library {
         assert_eq!(s.check.unwrap().volumes, 1);
     }
 
-    /// The lease on, with a short settle wait.
+    /// The lease on.
     fn leased(c: &mut bunko_remote::RemoteStoreConfig) {
         c.lease = true;
-        c.lease_settle = Some(Duration::from_millis(300));
         c.retry_base = Duration::from_millis(20);
     }
 

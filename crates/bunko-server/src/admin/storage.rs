@@ -194,6 +194,32 @@ pub(super) async fn take_over(s: &AdminState, req: &ApiRequest) -> Response {
     }
 }
 
+/// `POST /api/storage/lease/leave` `{instance_id}`: "Leave it to {name}". The
+/// question about that Bunko is not asked again while it holds the library.
+pub(super) async fn leave_lease(s: &AdminState, req: &ApiRequest) -> Response {
+    let body = match req.json() {
+        Ok(b) => b.clone(),
+        Err(r) => return r,
+    };
+    let Some(id) = body["instance_id"]
+        .as_str()
+        .map(str::to_string)
+        .filter(|i| !i.is_empty())
+    else {
+        return error(400, "instance_id: the other Bunko's id");
+    };
+    tracing::info!(
+        "admin: {} leaves the library to the other Bunko ({id})",
+        req.actor().unwrap_or_default()
+    );
+    let c = control(s);
+    match blocking(move || c.leave_lease_to(&id)).await {
+        Ok(Ok(())) => ok(json!({"success": true})),
+        Ok(Err(e)) => error(409, e),
+        Err(r) => r,
+    }
+}
+
 /// `POST /api/storage/conflicts/{id}/resolve` `{choice: "this"|"that"}`: "Keep this
 /// copy" / "Keep that copy" of a `case-merge-blocked` conflict (§5.9). The other copy
 /// goes to the provider trash; the merge then finishes by itself.

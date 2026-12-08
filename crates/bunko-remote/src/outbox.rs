@@ -727,32 +727,36 @@ impl<B: Backend> Core<B> {
     }
 
     /// The fence is shut because this Bunko is still claiming the lease (the cases
-    /// [`Self::fence_refusal`] names `storage-lease-claiming`): `Some(left)`, with what
-    /// is left of the settle wait while it runs. `None`: the fence is open, or another
-    /// Bunko holds the lease, or the store stopped.
-    pub(crate) fn claiming(&self) -> Option<Option<Duration>> {
+    /// [`Self::fence_refusal`] names `storage-lease-claiming`): its first sync, or the
+    /// claim's marker write. False: the fence is open, or another Bunko holds the
+    /// lease, or this one released it, or the store stopped.
+    pub(crate) fn claiming(&self) -> bool {
         use crate::status::LeaseRecordState;
         if self.fence_open() || self.crashed.load(Ordering::Acquire) {
-            return None;
+            return false;
         }
         let Some(fence) = self.fence.get() else {
-            return Some(None);
+            return true;
         };
-        if let Some(left) = fence.claiming_left() {
-            return Some(Some(left));
+        if fence.is_shut() {
+            return false;
         }
         match fence.state() {
-            LeaseRecordState::None | LeaseRecordState::Holder => Some(None),
-            LeaseRecordState::Standby | LeaseRecordState::Lost | LeaseRecordState::Released => None,
+            LeaseRecordState::None | LeaseRecordState::Holder => true,
+            LeaseRecordState::Standby | LeaseRecordState::Lost | LeaseRecordState::Released => {
+                false
+            }
         }
     }
 
     /// Why a Sync write may not reach the provider now (the fence is shut): this
-    /// Bunko is still claiming the lease (its first sync, or the settle wait of §9.2
-    /// step 1.2, with what is left as the retry delay), or another Bunko holds it.
+    /// Bunko is still claiming the lease (its first sync, or the claim's marker
+    /// write), or another Bunko holds it, or this one released it.
     pub(crate) fn fence_refusal(&self) -> io::Error {
         use crate::status::LeaseRecordState;
         const SOON: Duration = Duration::from_secs(30);
+        // The claim is one marker write.
+        const CLAIM_SOON: Duration = Duration::from_secs(5);
         if self.crashed.load(Ordering::Acquire) {
             return io::Error::other("the store stopped at a failpoint");
         }
@@ -766,16 +770,8 @@ impl<B: Backend> Core<B> {
                 SOON,
             );
         };
-        if let Some(left) = fence.claiming_left() {
-            let after = left.max(Duration::from_secs(1));
-            return unavailable_for(
-                format!(
-                    "{claiming}: this Bunko is still claiming the library (about {} left); \
-                     changes through Bunko wait until then",
-                    crate::status::about(after)
-                ),
-                after,
-            );
+        if fence.is_shut() {
+            return unavailable("storage-lease: this Bunko released the library");
         }
         match fence.state() {
             LeaseRecordState::Standby | LeaseRecordState::Lost => {
@@ -786,10 +782,10 @@ impl<B: Backend> Core<B> {
             }
             LeaseRecordState::None | LeaseRecordState::Holder => unavailable_for(
                 format!(
-                    "{claiming}: this Bunko is confirming its claim on the library; \
-                     changes through Bunko wait until then"
+                    "{claiming}: this Bunko is claiming the library; changes through Bunko \
+                     wait a moment"
                 ),
-                SOON,
+                CLAIM_SOON,
             ),
         }
     }
@@ -1765,6 +1761,9 @@ impl<B: Backend> Core<B> {
         op.state = OpState::SupersedeOld;
         op.superseded_pid = Some(old.pid.clone());
         let _ = self.save_op(op);
+        if self.fail_at("SUPERSEDE_OLD").is_err() {
+            return;
+        }
         // An upgrade swap always trashes (D4); otherwise only a proven own version
         // is deleted permanently (D16, decided by `discard_node`).
         if self
@@ -2143,8 +2142,16 @@ impl<B: Backend> Core<B> {
                 if o.group.is_some() {
                     continue;
                 }
-                if o.reconcile_only || o.state == OpState::SupersedeOld {
+                if o.reconcile_only {
                     pick = pick.or(Some(o.id));
+                    continue;
+                }
+                // Finishing a replace removes the version it replaced: only while this
+                // Bunko holds the library (a crash leftover waits in standby).
+                if o.state == OpState::SupersedeOld {
+                    if gate {
+                        pick = pick.or(Some(o.id));
+                    }
                     continue;
                 }
                 if o.durability != Durability::Deferred || !o.state.live() {

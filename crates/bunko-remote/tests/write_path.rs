@@ -1308,17 +1308,22 @@ fn standby_holds_deferred_ops_and_refuses_sync_writes() {
     assert!(bunko_store::is_unavailable(&e), "{e}");
 }
 
-/// The lease on, with a short CLAIM_LEASE settle wait.
+/// The lease on.
 fn lease_quick(c: &mut RemoteStoreConfig) {
     c.lease = true;
-    c.lease_settle = Some(Duration::from_millis(300));
 }
 
-/// The lease on, with a settle wait no test outlasts: a run that reaches Holder
-/// within [`WAIT`] resumed without settling.
-fn lease_slow(c: &mut RemoteStoreConfig) {
-    c.lease = true;
-    c.lease_settle = Some(Duration::from_secs(3600));
+/// A store whose lease claim never lands while the returned hold lives (its marker
+/// write waits): it stays "claiming".
+fn claiming_store(files: &[(&str, &[u8])]) -> (T, bunko_remote::fake::MarkerHold) {
+    let fake = FakeBackend::drive_like();
+    let hold = fake.hold_marker_writes();
+    let t = T::with(fake, files, lease_quick);
+    t.wait_steady();
+    wait_until("the claim", || {
+        lease_event(t.s()) == Some(LeaseEvent::Claiming)
+    });
+    (t, hold)
 }
 
 fn lease_event(s: &Store) -> Option<LeaseEvent> {
@@ -1356,7 +1361,6 @@ fn a_clean_restart_resumes_the_lease_at_once_with_the_same_epoch() {
     assert_eq!(before.len(), 1);
     assert_eq!(before[0].1.epoch, 1);
     t.stop();
-    t.tune = lease_slow;
     t.start();
     t.wait_steady();
     wait_holder(t.s());
@@ -1364,13 +1368,14 @@ fn a_clean_restart_resumes_the_lease_at_once_with_the_same_epoch() {
     assert_eq!(after.len(), 1, "{after:?}");
     assert_eq!(after[0].0.pid, before[0].0.pid, "rewritten in place");
     assert_eq!(after[0].1.instance_id, before[0].1.instance_id);
+    // Resumed, not claimed anew (a new claim would be epoch 2).
     assert_eq!(after[0].1.epoch, before[0].1.epoch, "the same epoch");
     assert_eq!(after[0].1.claimed_at, before[0].1.claimed_at);
     assert_ne!(after[0].1.boot_id, before[0].1.boot_id, "the new boot id");
     assert_eq!(t.s().health(), Health::Online);
 }
 
-/// A Sync write while this Bunko is still claiming the library (its settle wait) is
+/// A Sync write while this Bunko is still claiming the library (its marker write) is
 /// refused before the store takes the caller's bytes: the caller keeps its file, as on
 /// an outbox-full refusal, and nothing of it is left in the outbox or the cloud. (An
 /// upgrade's result was moved into
@@ -1378,15 +1383,7 @@ fn a_clean_restart_resumes_the_lease_at_once_with_the_same_epoch() {
 /// vanished file: "No such file or directory".)
 #[test]
 fn a_sync_write_refused_while_claiming_keeps_the_callers_file() {
-    let t = T::with(
-        FakeBackend::drive_like(),
-        &[("S/", b""), ("S/v.mokuro", b"old")],
-        lease_slow,
-    );
-    t.wait_steady();
-    wait_until("the claim's settle wait", || {
-        t.s().lease().and_then(|l| l.claiming_left()).is_some()
-    });
+    let (t, _hold) = claiming_store(&[("S/", b""), ("S/v.mokuro", b"old")]);
     let src = t.local("result", b"new");
     let w = WriteIntent::new(
         Mode::Replace { base: None },
@@ -1415,26 +1412,15 @@ fn a_sync_write_refused_while_claiming_keeps_the_callers_file() {
     assert_eq!(t.fake.content(&node.pid).unwrap(), b"old");
 }
 
-/// The store says whether this Bunko is still claiming the library, with what is left
-/// of the settle wait; once it holds the library it is not, and a Sync write goes.
+/// The store says whether this Bunko is still claiming the library; once its marker
+/// is written it holds the library, is not claiming, and a Sync write goes.
 #[test]
 fn the_store_says_it_is_claiming_until_it_holds_the_library() {
-    let t = T::with(FakeBackend::drive_like(), &[("S/", b"")], lease_slow);
-    t.wait_steady();
-    wait_until("the claim's settle wait", || {
-        t.s().lease().and_then(|l| l.claiming_left()).is_some()
-    });
-    let claiming = t.s().claiming().expect("the store says it is claiming");
-    assert!(
-        claiming.left.is_some_and(|l| l > Duration::from_secs(3000)),
-        "{claiming:?}"
-    );
-    drop(t);
-
-    let t = T::with(FakeBackend::drive_like(), &[("S/", b"")], lease_quick);
-    t.wait_steady();
+    let (t, hold) = claiming_store(&[("S/", b"")]);
+    assert!(t.s().claiming(), "the store says it is claiming");
+    drop(hold);
     wait_holder(t.s());
-    assert_eq!(t.s().claiming(), None);
+    assert!(!t.s().claiming());
     let w = WriteIntent::new(Mode::CreateNew, Origin::Upgrade, Durability::Sync);
     t.publish("S/v.mokuro", b"new", w);
     let node = t.fake.node_at(&format!("{FOLDER}/S/v.mokuro")).unwrap();
@@ -1442,22 +1428,19 @@ fn the_store_says_it_is_claiming_until_it_holds_the_library() {
 }
 
 #[test]
-fn a_crash_during_the_claim_settle_resumes_the_lease_at_once() {
-    let mut t = T::with(FakeBackend::drive_like(), &[], lease_slow);
-    t.wait_steady();
-    // The claim wrote its marker and now waits out the settle period: crash.
-    wait_until("the claim's marker", || markers(&t.fake).len() == 1);
-    assert_eq!(lease_event(t.s()), Some(LeaseEvent::Claiming));
-    let before = markers(&t.fake);
+fn a_crash_during_the_claim_claims_at_once_on_restart() {
+    let (mut t, hold) = claiming_store(&[]);
+    // The claim's marker write is on its way: crash.
     t.stop();
+    drop(hold);
+    assert!(markers(&t.fake).is_empty());
     t.start();
     t.wait_steady();
     wait_holder(t.s());
     let after = markers(&t.fake);
     assert_eq!(after.len(), 1, "{after:?}");
-    assert_eq!(after[0].0.pid, before[0].0.pid, "rewritten in place");
-    assert_eq!(after[0].1.epoch, 1);
-    assert_ne!(after[0].1.boot_id, before[0].1.boot_id);
+    // Above the epoch the stopped run recorded before its write.
+    assert_eq!(after[0].1.epoch, 2);
     assert_eq!(t.s().health(), Health::Online);
 }
 
@@ -2257,4 +2240,82 @@ fn an_echo_cut_before_its_commit_applies_without_a_stat() {
         assert_eq!(t.fake.calls(FakeOp::Stat), stats, "{name}: no stat");
         assert!(t.hooks.moved.lock().is_empty(), "{name}");
     });
+}
+
+/// A replace interrupted at SUPERSEDE_OLD (MEGA: the replaced node is still there)
+/// finishes only while this Bunko holds the library: in standby, after another Bunko
+/// took it, the leftover op leaves that node alone.
+#[test]
+fn supersede_old_does_not_run_in_standby() {
+    let mut t = T::with(
+        FakeBackend::mega_like(),
+        &[("S/", b""), ("S/a.json", b"old")],
+        lease_quick,
+    );
+    t.wait_steady();
+    wait_holder(t.s());
+    let old = t.fake.node_at(&format!("{FOLDER}/S/a.json")).unwrap().pid;
+    t.s()
+        .set_failpoint(Some(Arc::new(|at: &str| at == "SUPERSEDE_OLD")));
+    let w = WriteIntent::new(
+        Mode::Replace { base: None },
+        Origin::Dav { user: None },
+        Durability::Sync,
+    );
+    let _ = fs::publish(t.local("new", b"new"), t.abs("S/a.json"), &w);
+    assert!(
+        t.s().outbox().iter().any(|o| o.state == "SUPERSEDE_OLD"),
+        "{:?}",
+        t.s().outbox()
+    );
+    t.stop();
+    // Meanwhile another Bunko holds the library.
+    let other = br#"{"kind":"mokuro-bunko","instance_id":"other","instance_name":"laptop",
+        "epoch":99,"state":"active","ttl_s":900}"#;
+    t.fake.reader_put(&format!("{FOLDER}/{MARKER_NAME}"), other);
+    t.start();
+    t.wait_steady();
+    wait_until("standby", || {
+        matches!(lease_event(t.s()), Some(LeaseEvent::Standby { .. }))
+    });
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(
+        !t.fake.trashed_log().contains(&old) && !t.fake.deleted_log().contains(&old),
+        "the replaced node stays while another Bunko holds the library"
+    );
+    assert!(
+        t.s().outbox().iter().any(|o| o.state == "SUPERSEDE_OLD"),
+        "{:?}",
+        t.s().outbox()
+    );
+}
+
+/// Another Bunko's take over reaches this one through the change feed: it stands down
+/// within a feed round (MEGA pushes changes), not at its next heartbeat (20 min on
+/// MEGA), and nothing of its own is written in reply.
+#[test]
+fn feed_seen_foreign_marker_triggers_a_check() {
+    let t = T::with(FakeBackend::mega_like(), &[("S/", b"")], lease_quick);
+    t.wait_steady();
+    wait_holder(t.s());
+    let mine = markers(&t.fake);
+    assert_eq!(mine.len(), 1);
+    let uploads = t.fake.calls(FakeOp::Upload);
+    let other = format!(
+        r#"{{"kind":"mokuro-bunko","instance_id":"other","instance_name":"laptop",
+        "epoch":{},"state":"active","ttl_s":3600,"took_over_from":"{}"}}"#,
+        mine[0].1.epoch + 1,
+        mine[0].1.instance_id
+    );
+    t.fake
+        .reader_put(&format!("{FOLDER}/{MARKER_NAME}"), other.as_bytes());
+    wait_until("the take over seen", || {
+        matches!(lease_event(t.s()), Some(LeaseEvent::Lost { .. }))
+    });
+    assert!(!t.s().lease().unwrap().fence().ok());
+    assert_eq!(
+        t.fake.calls(FakeOp::Upload),
+        uploads,
+        "no marker write in reply"
+    );
 }

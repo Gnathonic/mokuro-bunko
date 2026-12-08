@@ -90,6 +90,29 @@ impl HoldInner {
     }
 }
 
+/// Marker writes held until released ([`FakeBackend::hold_marker_writes`]): a
+/// provider slow to take the lease marker, so a store stays "claiming" as long as a
+/// test needs. Dropping it releases them.
+pub struct MarkerHold {
+    inner: std::sync::Arc<HoldInner>,
+}
+
+impl MarkerHold {
+    /// Let the held marker writes (and later ones) through.
+    pub fn release(&self) {
+        self.inner
+            .released
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.inner.release.notify_waiters();
+    }
+}
+
+impl Drop for MarkerHold {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 /// A backend call, for [`FakeBackend::fail_next`] and [`FakeBackend::calls`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FakeOp {
@@ -214,6 +237,7 @@ pub struct FakeBackend {
     call_hook: Mutex<Option<CallHook>>,
     after_hook: Mutex<Option<CallHook>>,
     page_holds: Mutex<Vec<std::sync::Arc<HoldInner>>>,
+    marker_hold: Mutex<Option<std::sync::Arc<HoldInner>>>,
     clock0: Instant,
 }
 
@@ -409,6 +433,7 @@ impl FakeBackend {
             call_hook: Mutex::new(None),
             after_hook: Mutex::new(None),
             page_holds: Mutex::new(Vec::new()),
+            marker_hold: Mutex::new(None),
             clock0: Instant::now(),
         }
     }
@@ -504,6 +529,20 @@ impl FakeBackend {
     /// slow answer, so a test can let the feed poll in between. `None` removes it.
     pub fn set_after_hook(&self, hook: Option<CallHook>) {
         *self.after_hook.lock() = hook;
+    }
+
+    /// Every upload of a file named `.mokuro-bunko.json` (the lease marker) waits until
+    /// the [`MarkerHold`] is released or dropped: a claim never lands meanwhile.
+    pub fn hold_marker_writes(&self) -> MarkerHold {
+        let inner = std::sync::Arc::new(HoldInner {
+            pid: Pid::new(),
+            cut: Mutex::new(false),
+            cut_cv: parking_lot::Condvar::new(),
+            released: std::sync::atomic::AtomicBool::new(false),
+            release: Notify::new(),
+        });
+        *self.marker_hold.lock() = Some(inner.clone());
+        MarkerHold { inner }
     }
 
     /// The next change page that holds an item for `pid` is cut as usual (the log as
@@ -1639,6 +1678,22 @@ impl Backend for FakeBackend {
         _op: &mut OpCtx,
     ) -> Result<RNode, BErr> {
         self.enter(FakeOp::Upload).await?;
+        let hold = self.marker_hold.lock().clone();
+        if let Some(hold) = hold {
+            let name = match &to {
+                UploadTarget::New { name, .. } => name.as_bytes().to_vec(),
+                UploadTarget::Replace { pid, .. } => self
+                    .state
+                    .lock()
+                    .nodes
+                    .get(*pid)
+                    .map(|n| n.name.clone())
+                    .unwrap_or_default(),
+            };
+            if name == b".mokuro-bunko.json" {
+                hold.wait_released().await;
+            }
+        }
         let mut data = load_source(src)?;
         self.mutate(FakeOp::Upload, |st, prof, now| {
             if st.mangle_uploads > 0 && !data.is_empty() {

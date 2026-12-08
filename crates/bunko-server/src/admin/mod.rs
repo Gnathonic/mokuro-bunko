@@ -424,6 +424,7 @@ async fn dispatch(s: &AdminState, api_path: &str, req: ApiRequest) -> Response {
         ["storage", "disconnect"] if post => storage::disconnect(s, &req).await,
         ["storage", "local"] if post => storage::local(s).await,
         ["storage", "lease", "take-over"] if post => storage::take_over(s, &req).await,
+        ["storage", "lease", "leave"] if post => storage::leave_lease(s, &req).await,
         ["storage", "conflicts", id, "resolve"] if post => {
             storage::resolve_conflict(s, &req, id).await
         }

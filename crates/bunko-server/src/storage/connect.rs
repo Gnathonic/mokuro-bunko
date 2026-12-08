@@ -405,7 +405,7 @@ pub async fn check_backend<B: Backend>(
                         m.marker.instance_name.clone()
                     };
                     report.lease = Some(format!(
-                        "Another Bunko ({name}) manages this library. This Bunko waits as a standby until it stops, or until you take over in the admin panel."
+                        "Another Bunko ({name}) is using this library. This Bunko writes nothing to it until that one quits, or until you choose \"Use this computer instead\" in the admin panel (Storage)."
                     ));
                 }
             }
@@ -858,7 +858,7 @@ pub fn mark_disconnected(cloud_dir: &Path, id: &str) -> std::io::Result<()> {
 }
 
 /// The instance ids of this machine's stores (their markers are "ours").
-fn our_instances(cloud_dir: &Path) -> HashSet<String> {
+pub(crate) fn our_instances(cloud_dir: &Path) -> HashSet<String> {
     let mut out = HashSet::new();
     let Ok(rd) = bunko_store::fs::read_dir(cloud_dir) else {
         return out;

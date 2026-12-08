@@ -132,7 +132,7 @@ pub fn storage_line(st: &Storage, now: DateTime<Local>) -> Option<String> {
         },
         "needs-reauth" => "Needs sign-in".into(),
         "lease-held" => format!(
-            "{name} · standby ({} manages it)",
+            "{name} · {} is using it",
             h.by.as_deref().unwrap_or("another Bunko")
         ),
         "suspect" => format!("{name} · holding removals: check Storage"),
@@ -186,7 +186,7 @@ impl StorageNotices {
                 format!("The {name} storage is full: OCR results wait until there is room.")
             }
             "lease-held" => format!(
-                "Another Bunko ({}) manages this library; this one waits as a standby.",
+                "Another Bunko ({}) is using this library; this one writes nothing to it. Open the admin panel (Storage) to choose which one looks after it.",
                 st.health
                     .as_ref()
                     .and_then(|h| h.by.clone())
@@ -1154,7 +1154,7 @@ mod tests {
         );
         assert_eq!(
             line(r#"{"backend":"onedrive","health":{"state":"lease-held","by":"nas"}}"#),
-            "OneDrive · standby (nas manages it)"
+            "OneDrive · nas is using it"
         );
         // A live device code is the line, and readers served keep "Open library".
         let m = model(&[inst(

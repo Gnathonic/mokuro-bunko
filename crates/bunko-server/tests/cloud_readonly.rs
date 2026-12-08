@@ -1764,17 +1764,17 @@ fn an_older_processor_is_offered_work_after_one_batch_of_page_format_reads() {
     assert!(sched.failures.is_empty());
 }
 
-/// The lease runs, with a first-claim settle wait of a few seconds.
+/// The lease runs (its claim holds the library once the marker is written; the tests
+/// hold that write with [`FakeBackend::hold_marker_writes`]).
 fn claim_in_seconds(c: &mut bunko_remote::RemoteStoreConfig) {
     c.lease = true;
-    c.lease_settle = Some(Duration::from_secs(4));
     c.retry_base = Duration::from_millis(50);
 }
 
 /// An old main sidecar (no `ocr_engine`): the generation upgrade replaces it.
 const LEGACY: &str = r#"{"version": "0.2.1", "title": "Series", "volume": "Vol 1", "pages": [{"img_path": "001.jpg", "blocks": []}, {"img_path": "002.jpg", "blocks": []}, {"img_path": "003.jpg", "blocks": []}]}"#;
 
-/// While this Bunko is still claiming a cloud library (its settle wait, spec §9.2), an
+/// While this Bunko is still claiming a cloud library (its marker write, spec §9.2), an
 /// upgrade job is not handed out: its swap replaces the cloud's current version with a
 /// Sync write, which the store refuses until this Bunko holds the library, so the OCR
 /// run would be thrown away and the volume recorded as failed. The other jobs run (a
@@ -1789,6 +1789,7 @@ fn upgrade_jobs_wait_while_this_bunko_claims_the_cloud_library() {
     fake.reader_put(&format!("{ROOT}/Series/Vol 1.cbz"), &cbz(3, 100));
     fake.reader_put(&format!("{ROOT}/Series/Vol 1.mokuro"), LEGACY.as_bytes());
     fake.reader_put(&format!("{ROOT}/Series/Vol 2.cbz"), &cbz(3, 100));
+    let hold = fake.hold_marker_writes();
     bunko_server::storage::testing::register_tuned(&base, fake, Some(claim_in_seconds));
     let config = cloud_config(base.clone(), true);
     let layout = config.storage.layout();
@@ -1799,8 +1800,8 @@ fn upgrade_jobs_wait_while_this_bunko_claims_the_cloud_library() {
     assert!(handle.wait_steady(Duration::from_secs(20)));
     let layout = layout.with_library_root(store.root());
     let remote = handle.fake_store().unwrap().clone();
-    let claiming = || remote.lease().and_then(|l| l.claiming_left()).is_some();
-    eventually_sync("the claim's settle wait", claiming);
+    let claiming = || remote.lease().map(|l| l.event()) == Some(LeaseEvent::Claiming);
+    eventually_sync("the claim", claiming);
 
     let upgrade = Arc::new(bunko_server::ocr::upgrade::Upgrade::new(
         layout.library(),
@@ -1953,10 +1954,9 @@ fn upgrade_jobs_wait_while_this_bunko_claims_the_cloud_library() {
         .unwrap_or_else(|| panic!("the upgrade is listed: {pending:?}"));
     assert_eq!(entry["held"], true, "{entry:?}");
     let reason = entry["reason"].as_str().unwrap();
-    assert!(
-        reason.starts_with("Upgrades wait until this Bunko holds the library")
-            && reason.contains("left)"),
-        "{reason}"
+    assert_eq!(
+        reason,
+        "Upgrades wait until this Bunko holds the library; it is still claiming it"
     );
     let (held, volumes, _) = sched.queue_document();
     assert_eq!(held, None, "the queue as a whole is not held");
@@ -1968,6 +1968,7 @@ fn upgrade_jobs_wait_while_this_bunko_claims_the_cloud_library() {
     assert!(claiming(), "all of the above ran while claiming");
 
     // Once this Bunko holds the library, the upgrade is handed out.
+    drop(hold);
     eventually_sync("the lease", || {
         remote.lease().map(|l| l.event()) == Some(LeaseEvent::Acquired)
     });
@@ -2022,6 +2023,7 @@ fn layers_written_again_in_place_wait_while_this_bunko_claims_the_cloud_library(
         &format!("{ROOT}/Series/Vol 3.fast.mokuro"),
         hayai_vol3(current - 1, Some("fast")).as_bytes(),
     );
+    let hold = fake.hold_marker_writes();
     bunko_server::storage::testing::register_tuned(&base, fake, Some(claim_in_seconds));
     let config = cloud_config(base.clone(), true);
     let layout = config.storage.layout();
@@ -2032,8 +2034,8 @@ fn layers_written_again_in_place_wait_while_this_bunko_claims_the_cloud_library(
     assert!(handle.wait_steady(Duration::from_secs(20)));
     let layout = layout.with_library_root(store.root());
     let remote = handle.fake_store().unwrap().clone();
-    let claiming = || remote.lease().and_then(|l| l.claiming_left()).is_some();
-    eventually_sync("the claim's settle wait", claiming);
+    let claiming = || remote.lease().map(|l| l.event()) == Some(LeaseEvent::Claiming);
+    eventually_sync("the claim", claiming);
 
     let rows = vec![primary(), ocr_common::layer("g-2", "fast")];
     let upgrade = Arc::new(bunko_server::ocr::upgrade::Upgrade::new(
@@ -2146,6 +2148,7 @@ fn layers_written_again_in_place_wait_while_this_bunko_claims_the_cloud_library(
 
     // Once this Bunko holds the library, the layer is handed out (the upgrades too:
     // `upgrade_jobs_wait_while_this_bunko_claims_the_cloud_library`).
+    drop(hold);
     eventually_sync("the lease", || {
         remote.lease().map(|l| l.event()) == Some(LeaseEvent::Acquired)
     });
