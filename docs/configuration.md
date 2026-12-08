@@ -1110,6 +1110,7 @@ run on this machine.
 | `autobench` | boolean | `true` | Benchmark a generation on a machine the first time it is seen there, and apply the widths found, before offering it volumes. At startup. | `false` if you prefer to run the derived settings and benchmark by hand. |
 | `queue_order` | string | unset | How the queue takes work: `generation` or `volume` (see [Queue order](#queue-order-by-generation-or-by-volume)). Unset (or `auto`): `volume` on a MEGA library, `generation` otherwise. Live (Admin → OCR). | `volume` to download each archive once (any cloud library with a transfer quota); `generation` for the first generation across the whole library soonest. |
 | `preset` | string | `default` | The [preset](#presets-ready-made-sets-of-layers) the generations list was made from: `default`, `default-then-accurate`, `everything`, `open-licences`, or `custom` for a list edited by hand. `config set ocr.preset <name>` (and `MOKURO_OCR_PRESET`) applies that preset to the list. A config without the key is `default` when its list is exactly the default row, else `custom`; one whose list no longer holds its preset's layers loads as `custom`, with a warning. | To switch presets without the admin panel. |
+| `install_from` | string | empty | A folder every install without `--from` takes the backend pack from, exactly as `install-ocr --from` does (the setup's, `install-ocr --if-needed`, the background install): the pack archive of this release (or its parts), checked against `release.json` and `release.json.sig` when they lie beside it, else against the pack's own checksums with a warning. Model files there under their release names are used before the network; the rest download as usual. Empty: the published release. `MOKURO_OCR_INSTALL_FROM` sets it (also for a processor). | A host that cannot reach the release (see [A host without internet](troubleshooting.md)), or a build that is not published. |
 | `upgrade.enabled` | boolean | `false` | Replace old primary OCR with the current primary generation's (see [Replacing old OCR](#replacing-old-ocr)). | After moving from 0.5.x, when you want the whole library on the new engine. |
 | `upgrade.replace` | list | `[mokuro-legacy, mokuro]` | Which existing primary sidecars may be replaced: an engine id, or `mokuro-legacy` for files written by mokuro itself. | To also re-run when you change the primary's recipe, list the primary's own engine. |
 | `generations` | list | one `hayai-nova` row | The OCR recipes every volume gets a sidecar from, in the order the queue runs them. | To add OCR layers, change engines, or reorder. See below. |
@@ -1189,8 +1190,9 @@ backend.
 
 #### Presets: ready-made sets of layers
 
-The admin panel's OCR section (the OCR tab without readers, Settings → OCR with
-them) starts with a row of presets. A preset is a set of layers, each one
+The setup wizard's OCR step offers the same presets (Default preselected; Custom
+comes later, in the admin panel), and the admin panel's OCR section (the OCR tab
+without readers, Settings → OCR with them) starts with a row of them. A preset is a set of layers, each one
 generation: an engine and the detector it reads with. Every preset's primary is
 `hayai-nova` on `ppocr-manga` at patch budget 512, today's default row.
 
@@ -1514,7 +1516,9 @@ are unless [Replacing old OCR](#replacing-old-ocr) is turned on.
 #### OCR models
 
 Models are not shipped in the archives. A full build downloads what the
-configured generations need into `<storage>/models/`: `serve` and
+configured generations need into `<storage>/models/`: a new server's setup
+wizard fetches those of the preset it picks (with the backend pack, then a check
+that the engines start), `serve` and
 `processor serve` fetch missing models (and the backend pack) in the
 background as they start, and an engine that needs a file before then, or with
 `MOKURO_OCR_AUTO_INSTALL=false`, downloads it on first use. Each file's
@@ -2082,7 +2086,8 @@ Other variables:
 | `MOKURO_PROCESSOR_CONFIG` | — | `processor.yaml` path for `processor serve`, `status` and `service` (the same as their `--config`); `install-ocr`, `doctor` and the tray find it there too. `processor setup` ignores it. |
 | `MOKURO_PROCESSOR_PASSWORD` | — | The processor's password; overrides `library.password` and `password_file`. |
 | `MOKURO_DEBUG` | unset | Any value but empty/`0`/`false`: one line per request on stderr (`[REQUEST] METHOD path -> status (seconds)`), as in 0.5.2. |
-| `MOKURO_OCR_AUTO_INSTALL` | `true` | `false`: `serve` / `processor serve` never install a missing OCR backend by themselves (anywhere, not only in Docker); the missing backend is a problem with an Install button (dashboard, admin panel), or run `mokuro-bunko install-ocr`. 0.5.2's `OCR_AUTO_INSTALL=true` also keeps it on; `OCR_AUTO_INSTALL=false` is ignored. |
+| `MOKURO_OCR_INSTALL_FROM` | unset | `ocr.install_from`: a folder the OCR backend pack is installed from instead of the release (see [OCR](#ocr)). |
+| `MOKURO_OCR_AUTO_INSTALL` | `true` | `false`: `serve` / `processor serve` never install a missing OCR backend by themselves (anywhere, not only in Docker); the missing backend is a problem with an Install button (dashboard, admin panel), or run `mokuro-bunko install-ocr`. The setup wizard's own install still runs: it is asked for. 0.5.2's `OCR_AUTO_INSTALL=true` also keeps it on; `OCR_AUTO_INSTALL=false` is ignored. |
 
 The 0.5 variables `MOKURO_THREADS` (use `MOKURO_SERVER_THREADS`), `MOKURO_EFT_TRACE`,
 `MOKURO_BUNKO_OCR_ENV`, `MOKURO_BUNKO_OCR_ENGINES_ENV`,

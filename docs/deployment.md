@@ -161,8 +161,9 @@ foreground command for scripts; `MOKURO_BACKENDS_DIR` moves the packs elsewhere.
 
 **`serve` and `processor serve` install it themselves, in the background**, on
 any system (the full Docker image carries no pack and relies on this). On a
-new server nothing installs until `/setup` finishes: its "OCR on this machine"
-choice decides, and finishing starts the install. After that, at every start
+new server nothing installs until the setup's OCR step: choosing a preset there
+starts the install, which the next step shows part by part (setup may finish
+while it goes on). After that, at every start
 (and on a processor, which has no setup), when
 local OCR is on, an enabled generation needs the backend (hayai-nova,
 paddle-manga; when this machine's pack is a GPU one, also nar-small, charspot-small and
@@ -299,7 +300,7 @@ such as the lite image, skips the question and hosts a library):
 
 - **Add OCR to my Mokuro Reader library**: where Mokuro Reader keeps the library
   (a folder, Google Drive, OneDrive, MEGA or a WebDAV server), its sign-in, and
-  OCR on this machine. Readers do not connect to this Bunko
+  OCR on this computer (a preset, then its install). Readers do not connect to this Bunko
   (`server.serve_readers: false`) and nobody registers. From a browser on the
   server's own computer it asks for no admin password: the server listens on this
   computer only from then on (`server.host: 127.0.0.1`, applied by a restart at
@@ -315,14 +316,23 @@ such as the lite image, skips the question and hosts a library):
   password](configuration.md#server)).
 - **Host a library for readers**: where the library lives, the admin account, who
   may join, remote access (a Cloudflare tunnel, Dynamic DNS, HTTPS, other web
-  apps) and, in a full build, OCR on this machine.
+  apps) and, in a full build, OCR on this machine (a preset, then its install).
 - **Use this computer as a processor** (a build with OCR): pairs this machine
   with a library elsewhere (see [Remote OCR processors](#remote-ocr-processors)).
 
+The OCR step shows what this computer reads with (the card found, or the CPU)
+and the presets, each with its layers, the licences that are not Apache-2.0 and
+what it downloads (the backend pack for this hardware once, then its models).
+Default is preselected; a preset this build cannot run is shown with the reason.
+Choosing one installs it on the next step, part by part: the backend pack, each
+model, then a check that the engines start, with a Retry for a part that fails.
+Finish when OCR is ready, or finish at once and let the install go on (the last
+page and the tray follow it). "Another computer will read the OCR (a processor)"
+installs nothing. A new server installs nothing before that step.
+
 Finishing signs you in and opens the admin panel (a cloud library or a folder:
-its first sync and first OCR show on the last page), where the OCR backend's
-background install shows its progress; a new server installs nothing before
-that. If setup turned on HTTPS, the server restarts instead and you sign in at
+the last page follows the install, the first sync and the first volume read
+instead). If setup turned on HTTPS, the server restarts instead and you sign in at
 the https:// address. From the machine
 itself that just works, at `http://localhost:<port>/setup` (or `127.0.0.1`,
 `[::1]`). From another machine
@@ -1095,10 +1105,13 @@ docker run -d \
   ghcr.io/gnathonic/mokuro-bunko:latest
 ```
 
-Without a GPU, the setup's "OCR on this machine" starts off (it starts on
-when a GPU is found). Turned on, in setup or later in the admin panel's
-**This server** tab, OCR runs on the CPU: the server downloads the CPU backend
-and the models into `/data` in the background. For GPU OCR pass the GPU in
+Without a GPU, hosting a library starts with "another computer will read the
+OCR" ticked (unticked when a GPU is found; the simple setup always reads here).
+Unticked, in setup or later in the admin panel's **This server** tab, OCR runs on
+the CPU: setup installs the CPU backend and the preset's models into `/data`.
+A container that cannot reach the release takes the pack from a mounted folder
+with `MOKURO_OCR_INSTALL_FROM` (see [A host without
+internet](troubleshooting.md)). For GPU OCR pass the GPU in
 (below), or run the
 lite image (or `latest` with `MOKURO_OCR_LOCAL_PROCESSING=false`) and a
 [remote processor](#remote-ocr-processors) on the GPU machine. The setup page

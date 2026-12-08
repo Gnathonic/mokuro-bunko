@@ -293,6 +293,39 @@
 - **A restart keeps the control listener's port and token**: `serve` leaves
   `<storage>/.control-resume.json` (0600) as it restarts (an update, a setup or library
   change) and the next start takes it, so a page the app has open stays signed in.
+- **The setup wizard sets OCR up and installs it.** Its OCR step is a choice of
+  preset: one line says what this computer reads with (the card found, or the CPU;
+  another backend stays one click away), then the admin panel's presets (Default,
+  preselected; Default, then accurate; Everything; Open licences only), each with its
+  layers, the licences that are not Apache-2.0, and what it downloads here: the backend
+  pack for this hardware once, then each model, with sizes. A preset this build cannot
+  run is shown, cannot be picked, and says why; a memory warning shows only where this
+  computer has less memory than a preset needs. Custom is not offered (the layers can
+  be edited later under OCR). Choosing saves the layers as the admin panel's preset
+  does and starts the install (`/setup/api/ocr`). The next step shows the install part
+  by part: the backend pack (downloading, unpacking and checking each file), each model
+  (downloading, with its size), then a check that opens every layer's engine once; each
+  part names what it is doing and for how long, a part that fails says why and has a
+  Retry, and setup can also finish while the install goes on. On the simple setup OCR on
+  this computer is on; "another computer will read the OCR (a processor)" installs
+  nothing, on either path. The last page follows the install until OCR is ready (or
+  stopped, with a Retry), the first sync, the volumes waiting, the engine's first speed
+  measurement and the first volume read, and says that new volumes are read by
+  themselves. With `MOKURO_OCR_AUTO_INSTALL=false` the wizard's install still runs: it
+  is asked for. A lite build keeps "Connect a processor".
+- **`ocr.install_from` / `MOKURO_OCR_INSTALL_FROM`**: a folder every install without
+  `--from` takes the backend pack from (the setup's, `install-ocr --if-needed`, the
+  server's and a processor's background install), exactly as `install-ocr --from` does:
+  the same checksums, the same warning when no signed `release.json` lies beside the
+  archive, and model files found there under their release names before the network.
+  Models missing from it download from their usual place. For a host that cannot
+  reach the release, and for a build that is not published (no need for
+  `MOKURO_OCR_AUTO_INSTALL=false` then).
+- **Every install of the OCR backend ends with a check that the engines start**
+  (`install-ocr`, the background install): each enabled generation's engine is opened
+  once as this server's OCR opens it; one that does not start fails the install with
+  its reason instead of failing at the first volume. The install's state
+  (`status.install`, the admin panel, `/_admin/api/machine/install`) lists its parts.
 - **A simple setup: OCR for a Mokuro Reader library.** The setup page's first step asks
   what this Bunko is for: **Add OCR to my Mokuro Reader library** (the default in a
   build with OCR on this machine), **Host a library for readers** (the full setup, as
@@ -1105,6 +1138,10 @@
 - **Dependency updates**: zip 9, rcgen 0.14, windows 0.62, windows-sys 0.61.
 
 ### Fixed
+- **The setup's OCR hint named the admin panel's "This server" tab** where a Bunko
+  that serves no readers calls it "This computer"; the hints now name the tab the panel
+  shows. The setup and This computer also accept the Vulkan backend they offer
+  (choosing it was refused).
 - **The desktop app**: on Windows a simple setup no longer sets off the Firewall's
   "allow public and private networks" question (it opens no network port); the tray's
   Quit (and on Windows a close request, a logoff) stops the setup app too; a portable
