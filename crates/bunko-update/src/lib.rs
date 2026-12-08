@@ -1042,8 +1042,9 @@ mod tests {
         std::fs::create_dir_all(dir).unwrap();
         let exe = dir.join("mokuro-bunko");
         std::fs::write(&exe, b"prog-1").unwrap();
-        let mut plan = layout::Plan::for_exe(&exe);
-        plan.window = dir.join("mokuro-bunko-window");
+        // The window keeps the name the platform gives it (`.exe` on Windows): the
+        // backup and the rollback work it out from the program's path again.
+        let plan = layout::Plan::for_exe(&exe);
         if let Some(w) = window {
             std::fs::write(&plan.window, w).unwrap();
         }
@@ -1075,7 +1076,9 @@ mod tests {
         // taken for the install's.
         let dir = d.path().join("b");
         let plan = install(&dir, None);
-        std::fs::write(dir.join(".mokuro-bunko-window.previous"), b"window-0").unwrap();
+        let window = layout::WINDOW_HELPER;
+        let window_prev = format!(".{window}.previous");
+        std::fs::write(dir.join(&window_prev), b"window-0").unwrap();
         backup_install(&plan.exe).unwrap();
         std::fs::write(&plan.window, b"window-2").unwrap();
         restore_companions(&plan);
@@ -1088,15 +1091,10 @@ mod tests {
         backup_install(&plan.exe).unwrap();
         assert_eq!(
             names(&dir),
-            [
-                prev.as_str(),
-                ".mokuro-bunko-window.previous",
-                "mokuro-bunko",
-                "mokuro-bunko-window"
-            ]
+            [prev.as_str(), window_prev.as_str(), "mokuro-bunko", window]
         );
         drop_backups(&plan);
-        assert_eq!(names(&dir), ["mokuro-bunko", "mokuro-bunko-window"]);
+        assert_eq!(names(&dir), ["mokuro-bunko", window]);
     }
 
     #[test]
