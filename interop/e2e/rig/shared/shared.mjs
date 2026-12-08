@@ -39,6 +39,12 @@ export async function tabAwayAndBack(page) {
  * Wait until the reader finds the Bunko marker fresh, then until it has SEEN the marker
  * move (a heartbeat after its first look): before that a reader judges it by the
  * marker's own clock (ttl + 5 min), after it by what it observed (2 x ttl). The holder.
+ *
+ * The move is a heartbeat STAMPED after the reader's first look, not merely a different
+ * `heartbeatAt`. On MEGA a heartbeat is a new node and the old one is deleted a moment
+ * later, so a first look can list both; when the older one goes, the holder's
+ * `heartbeatAt` changes although the reader saw nothing move. A heartbeat stamped after
+ * that look is a node the look cannot have held. Bunko and this process share a clock.
  */
 export async function bunkoSeenAlive(reader) {
     await expect
@@ -50,16 +56,17 @@ export async function bunkoSeenAlive(reader) {
             { timeout: 120_000, intervals: [1000, 2000] },
         )
         .toMatchObject({ serverCompilesMetadata: true, marker: { fresh: true } });
-    const first = (await reader.controlState()).marker.holder.heartbeatAt;
+    const looked = Date.now();
     await expect
         .poll(
             async () => {
                 await tabAwayAndBack(reader.page);
-                return (await reader.controlState()).marker?.holder?.heartbeatAt ?? null;
+                const at = (await reader.controlState()).marker?.holder?.heartbeatAt;
+                return at ? Date.parse(at) > looked : false;
             },
             { timeout: 120_000, intervals: [1000, 2000] },
         )
-        .not.toBe(first);
+        .toBe(true);
     return (await reader.controlState()).marker.holder;
 }
 

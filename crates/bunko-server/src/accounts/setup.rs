@@ -9,6 +9,9 @@
 //! address resolved through trusted proxies must be loopback too (so a local reverse
 //! proxy forwarding a public client is refused). That rule stays, and it made the
 //! wizard unreachable for a server in Docker or on a NAS, opened from another computer.
+//! A loopback peer alone does not show the browser is on this machine, though: the
+//! request must also name this machine (a loopback `Host`) and carry no forwarding
+//! headers ([`super::local::browser_on_this_machine`]); any other request needs the code.
 //!
 //! New in 0.7: a **one-time setup code**. While no admin exists the server makes a new
 //! code at every start ([`SetupFlag::issue_code`]) and prints it in its log
@@ -352,10 +355,18 @@ fn session_cookie(headers: &HeaderMap) -> Option<String> {
 
 use super::local::is_local;
 
-/// May this request run setup: local, a live setup session, or the code in
-/// `X-Setup-Code` (which counts as an attempt).
+/// The request may run setup without the code: it comes from this machine and names
+/// it. A loopback peer alone does not show the browser is on this machine: the request
+/// must also name this machine (a loopback `Host`) and carry no forwarding headers
+/// ([`super::local::browser_on_this_machine`]). Any other request needs the code.
+fn here(client: &Client, headers: &HeaderMap) -> bool {
+    super::local::browser_on_this_machine(client, headers)
+}
+
+/// May this request run setup: from this machine ([`here`]), a live setup session, or
+/// the code in `X-Setup-Code` (which counts as an attempt).
 fn gate_of(deps: &AccountsDeps, client: &Client, parts: &Parts) -> Gate {
-    if is_local(client) {
+    if here(client, &parts.headers) {
         return Gate::Allowed;
     }
     if session_cookie(&parts.headers).is_some_and(|s| deps.setup.session_valid(&s)) {
@@ -538,7 +549,12 @@ async fn file(
 
 /// `POST /setup/code` (a form: `code=XXXXX-XXXXX`): a right code earns a setup session
 /// and goes on to the wizard.
-async fn code(State(d): State<AccountsDeps>, client: Client, body: Body) -> Response {
+async fn code(
+    State(d): State<AccountsDeps>,
+    client: Client,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
     let to_setup = || {
         let mut r = Response::new(Body::empty());
         *r.status_mut() = StatusCode::SEE_OTHER;
@@ -554,7 +570,7 @@ async fn code(State(d): State<AccountsDeps>, client: Client, body: Body) -> Resp
         Ok(false) => return to_setup(),
         Ok(true) => {}
     }
-    if is_local(&client) {
+    if here(&client, &headers) {
         return to_setup();
     }
     let bytes = match axum::body::to_bytes(body, 4096).await {
@@ -734,12 +750,15 @@ async fn complete(
         return json_error(400, msg);
     }
     // A server only this computer reaches, with no readers, may have an admin with no
-    // password: it signs in from this computer only (`super::local`).
+    // password, made by a request from this computer that names it ([`here`]): it signs
+    // in the same way only (`super::local`).
     let readers = plan
         .readers
         .map_or_else(|| d.core.config.read().server.serve_readers, |(r, _)| r);
-    let passwordless =
-        password.is_empty() && !readers && is_local(&client) && super::local::local_only(&d.core);
+    let passwordless = password.is_empty()
+        && !readers
+        && here(&client, &parts.headers)
+        && super::local::local_only(&d.core);
     if !passwordless && let Some(msg) = validate_password(&password) {
         return json_error(400, msg);
     }
