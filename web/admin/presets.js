@@ -140,9 +140,12 @@ function presetCardHtml(p) {
         layers = '<span class="preset-card__layers">' + (p.layers || []).map((l) => {
             const row = presetRowOf(l);
             const rate = presetRateOf(row && row.id);
+            // Name and rate on one line, the licence badges on the next.
+            const chips = presetLicenceChips(l.licences);
             return '<span class="preset-layer" title="' + escapeHtml(l.engine + ' on the ' + l.detector + ' detector') + '">' +
-                escapeHtml(l.engine) + presetLicenceChips(l.licences) +
-                (rate.measured ? ' <span class="preset-layer__rate">' + escapeHtml(rate.rate) + '</span>' : '') +
+                '<span class="preset-layer__name">' + escapeHtml(l.engine) + '</span>' +
+                (rate.measured ? '<span class="preset-layer__rate">' + escapeHtml(rate.rate) + '</span>' : '') +
+                (chips ? '<span class="preset-layer__chips">' + chips + '</span>' : '') +
                 '</span>';
         }).join('') + '</span>';
     }

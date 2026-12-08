@@ -2417,12 +2417,32 @@ details[open] > .bench-res__summary::before {
     min-width: 0;
 }
 
+/* A layer of a preset card: name and rate on one line, licence badges under them. */
 .preset-layer {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 0.5rem;
+    row-gap: 0.1rem;
+    align-items: baseline;
+    min-width: 0;
+}
+
+.preset-layer__name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.preset-layer__rate {
+    justify-self: end;
+    white-space: nowrap;
+}
+
+.preset-layer__chips {
+    grid-column: 1 / -1;
     display: flex;
     flex-wrap: wrap;
-    align-items: center;
     gap: 0.25rem;
-    min-width: 0;
 }
 
 .preset-layer .chip {
