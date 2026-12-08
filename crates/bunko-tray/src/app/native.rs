@@ -237,6 +237,8 @@ pub fn run(setup: Setup) -> anyhow::Result<()> {
     };
     #[cfg(unix)]
     quit_on_signals(send.clone());
+    #[cfg(windows)]
+    let on_close = send.clone();
     let (mut app, lock) = App::start(setup, send);
     let mut ui = Native::default();
     event_loop.run(move |event, _, control_flow| {
@@ -249,6 +251,9 @@ pub fn run(setup: Setup) -> anyhow::Result<()> {
                     tracing::error!("could not create the tray icon: {e:#}");
                     *control_flow = ControlFlow::Exit;
                 }
+                // Its hidden windows exist now (tao's and the icon's).
+                #[cfg(windows)]
+                close_request::catch(on_close.clone());
             }
             Event::UserEvent(e) => {
                 if app.on_event(&mut ui, e) {
@@ -258,9 +263,90 @@ pub fn run(setup: Setup) -> anyhow::Result<()> {
                     *control_flow = ControlFlow::Exit;
                 }
             }
+            // The loop ends without a Quit: the session ends (Windows: WM_ENDSESSION,
+            // after which tao exits the process; macOS: the app is terminated). Stop
+            // as on a signal; after a Quit this does nothing.
+            Event::LoopDestroyed => app.quit_by_system(&mut ui),
             _ => {}
         }
     })
+}
+
+/// Windows: a request to close the tray (`taskkill /PID` without `/F`, an installer,
+/// the Restart Manager: WM_CLOSE to each of its top-level windows) quits it as a
+/// signal does elsewhere ([`id::QUIT_ON_SIGNAL`]: the instances stop, a cloud library
+/// is not handed over). Left alone, WM_CLOSE destroys tao's hidden event window, and
+/// the process lives on with a menu whose clicks reach nobody. The windows are
+/// subclassed: WM_CLOSE is answered here, everything else goes on to their own
+/// procedure.
+#[cfg(windows)]
+mod close_request {
+    use super::{UserEvent, id};
+    use std::sync::{Mutex, OnceLock};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, DefWindowProcW, EnumThreadWindows, GWLP_WNDPROC, SetWindowLongPtrW,
+        WM_CLOSE, WNDPROC,
+    };
+
+    static SEND: OnceLock<crate::app::Sender> = OnceLock::new();
+    /// Each subclassed window and its own procedure (as integers: `HWND` is a pointer).
+    static OWN: Mutex<Vec<(isize, isize)>> = Mutex::new(Vec::new());
+
+    /// Subclass every top-level window of this (the UI) thread.
+    pub fn catch(send: crate::app::Sender) {
+        if SEND.set(send).is_err() {
+            return;
+        }
+        unsafe extern "system" fn each(hwnd: HWND, _: LPARAM) -> i32 {
+            // SAFETY: a window of this thread; its old procedure is kept and called.
+            let own =
+                unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, on_message as *const () as isize) };
+            if own != 0 {
+                OWN.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((hwnd as isize, own));
+            }
+            1
+        }
+        // SAFETY: enumerates this thread's windows; the callback only subclasses them.
+        unsafe {
+            EnumThreadWindows(GetCurrentThreadId(), Some(each), 0);
+        }
+        let n = OWN.lock().unwrap_or_else(|e| e.into_inner()).len();
+        tracing::debug!("a close request quits the tray ({n} windows)");
+    }
+
+    unsafe extern "system" fn on_message(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_CLOSE {
+            tracing::info!("asked to close (WM_CLOSE): quitting");
+            if let Some(send) = SEND.get() {
+                send(UserEvent::Menu(id::QUIT_ON_SIGNAL.to_string()));
+            }
+            // Not destroyed: the loop ends once the quit is done.
+            return 0;
+        }
+        let own = OWN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(w, _)| *w == hwnd as isize)
+            .map(|(_, p)| *p);
+        match own {
+            Some(p) => {
+                // SAFETY: `p` is the window's own procedure, as SetWindowLongPtrW gave it.
+                let own: WNDPROC = unsafe { std::mem::transmute::<isize, WNDPROC>(p) };
+                unsafe { CallWindowProcW(own, hwnd, msg, wparam, lparam) }
+            }
+            None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
 }
 
 /// SIGINT (Ctrl+C in the terminal it was started from) and SIGTERM quit as the menu's
