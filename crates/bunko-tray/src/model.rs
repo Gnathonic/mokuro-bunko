@@ -284,6 +284,10 @@ fn state_text(s: &Status, now: DateTime<Local>) -> String {
             }
             None => "Working".into(),
         },
+        // A library whose first-run setup is not finished reads nothing yet.
+        "idle" if s.library.as_ref().and_then(|l| l.setup_owed) == Some(true) => {
+            "setup not finished".into()
+        }
         "idle" => match s.library.as_ref().and_then(|l| l.activity.as_deref()) {
             // The first run of an engine measures its speed before the first volume.
             Some(a) if a.starts_with("Measuring") => shorten(a, 70),
@@ -816,6 +820,25 @@ mod tests {
             ["Library: Updating to 0.7.1… (after the running volume)"]
         );
         assert_eq!(m.icon, IconState::Idle);
+    }
+
+    /// A library whose first-run setup is not finished says so instead of "Idle — 0 in
+    /// queue"; one that does not say (an older server) reads as before.
+    #[test]
+    fn a_library_still_owed_its_setup_says_so() {
+        let owed = status(
+            r#"{"role":"server","state":"idle","library":{"connected":true,"queue_pending":0,"setup_owed":true},"urls":{"admin":"/app/library/"}}"#,
+        );
+        let m = model(&[inst(owed, true)]);
+        assert_eq!(m.status_lines, ["Library: setup not finished"]);
+        assert_eq!(m.admin_url.as_deref(), Some("/app/library/_admin"));
+        let done = status(
+            r#"{"role":"server","state":"idle","library":{"connected":true,"queue_pending":0}}"#,
+        );
+        assert_eq!(
+            model(&[inst(done, true)]).status_lines,
+            ["Library: Idle — 0 in queue"]
+        );
     }
 
     #[test]

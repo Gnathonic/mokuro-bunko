@@ -89,6 +89,10 @@ pub struct LibraryView {
     /// `library.storage` block; never secrets). None: not reported (a processor).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<serde_json::Value>,
+    /// 0.8: its first-run setup is not finished (the tray says so instead of "Idle").
+    /// Absent: finished, or a server that does not say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub setup_owed: bool,
 }
 
 /// One volume this machine is reading now.

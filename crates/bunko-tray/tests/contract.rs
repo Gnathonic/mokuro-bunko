@@ -24,6 +24,7 @@ fn full_status() -> bc::Status {
             error: None,
             activity: None,
             storage: None,
+            setup_owed: false,
         },
         current: vec![bc::CurrentVolume {
             volume: "Dr Stone/Dr Stone 01".into(),

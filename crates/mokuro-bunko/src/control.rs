@@ -110,6 +110,7 @@ pub fn watch_queue(
     core: bunko_server::core::Core,
     ocr: bunko_server::ocr::OcrControl,
     storage: std::sync::Arc<bunko_server::storage::StorageControl>,
+    setup_owed: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
     stop: CancellationToken,
 ) {
     tokio::spawn(async move {
@@ -144,6 +145,11 @@ pub fn watch_queue(
                 bunko_core::mem::spawn_blocking(move || bunko_server::admin::storage_block(&st))
                     .await
                     .ok();
+            // The first-run setup (a database read until it is done, then a flag).
+            let owed = setup_owed.clone();
+            let owed_now = bunko_core::mem::spawn_blocking(move || owed())
+                .await
+                .unwrap_or(false);
             let in_app = core.app_interface();
             if in_app {
                 control.set_pages(None, Some(APP_PAGES));
@@ -157,6 +163,7 @@ pub fn watch_queue(
                 error: None,
                 activity,
                 storage: storage_block,
+                setup_owed: owed_now,
             });
             tokio::select! {
                 _ = stop.cancelled() => break,

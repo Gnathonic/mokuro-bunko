@@ -115,6 +115,8 @@ pub struct Library {
     pub activity: Option<String>,
     /// Where the library lives and how its store is doing (0.8; absent before).
     pub storage: Option<Storage>,
+    /// Its first-run setup is not finished (0.8; absent: finished, or not said).
+    pub setup_owed: Option<bool>,
 }
 
 /// `status.library.storage` (0.8): the library's store, as the admin Storage panel
