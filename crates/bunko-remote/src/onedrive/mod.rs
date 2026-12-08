@@ -209,8 +209,11 @@ fn io_err(e: std::io::Error) -> BErr {
     BErr::Fatal(format!("onedrive: local file: {e}"))
 }
 
-fn transient(e: reqwest::Error) -> BErr {
-    BErr::Transient(format!("onedrive: {e}"))
+/// A transport failure. The request's address is left out: an upload session's
+/// `uploadUrl` and a download redirect work without a token, and an error string
+/// ends up in logs and in the admin UI. `what` names the operation instead.
+fn transient(what: &str, e: reqwest::Error) -> BErr {
+    BErr::Transient(format!("onedrive: {what}: {}", e.without_url()))
 }
 
 fn jitter_ms() -> u64 {
@@ -311,7 +314,7 @@ fn media_body(resp: reqwest::Response, range: Option<(u64, Option<u64>)>) -> Rem
     let status = resp.status();
     let s = resp
         .bytes_stream()
-        .map(|r| r.map_err(std::io::Error::other));
+        .map(|r| r.map_err(|e| std::io::Error::other(e.without_url())));
     match range {
         Some((first, last)) if status == StatusCode::OK => Box::pin(slice_stream(
             s,
@@ -324,12 +327,21 @@ fn media_body(resp: reqwest::Response, range: Option<(u64, Option<u64>)>) -> Rem
 
 /// What `OpCtx::resume` holds for an upload: the session's `uploadUrl` and the size
 /// it was made for.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct Resume {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     url: Option<String>,
     #[serde(default)]
     size: u64,
+}
+
+impl std::fmt::Debug for Resume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Resume")
+            .field("url", &self.url.as_ref().map(|_| "<redacted>"))
+            .field("size", &self.size)
+            .finish()
+    }
 }
 
 impl Resume {
@@ -434,7 +446,10 @@ impl Inner {
             };
             self.units.fetch_add(c.units, Ordering::Relaxed);
             crate::governor::charge(c.units);
-            let resp = rb.send().await.map_err(transient)?;
+            let resp = rb
+                .send()
+                .await
+                .map_err(|e| transient(if c.auth { "request" } else { "upload session" }, e))?;
             if c.auth && resp.status() == StatusCode::UNAUTHORIZED {
                 if refreshed {
                     return Err(BErr::AuthExpired);
@@ -490,7 +505,10 @@ impl Inner {
     }
 
     async fn parse<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T, BErr> {
-        let body = resp.bytes().await.map_err(transient)?;
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| transient("response body", e))?;
         serde_json::from_slice(&body)
             .map_err(|e| BErr::Fatal(format!("onedrive: bad response: {e}")))
     }
@@ -629,7 +647,7 @@ impl Inner {
                     if let Some(r) = range_header(range) {
                         rb = rb.header(header::RANGE, r);
                     }
-                    let r2 = rb.send().await.map_err(transient)?;
+                    let r2 = rb.send().await.map_err(|e| transient("download", e))?;
                     match r2.status() {
                         s if s.is_success() => r2,
                         // An expired pre-authenticated URL: ask for a fresh one once.
@@ -1456,5 +1474,53 @@ impl Backend for OneDriveBackend {
             };
             Some(bunko_store::Capacity { total, available })
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A transport error that carries a request address (a closed local port).
+    async fn failed_request() -> reqwest::Error {
+        reqwest::Client::new()
+            .get("http://127.0.0.1:1/secret-session?token=abc")
+            .timeout(std::time::Duration::from_secs(2))
+            .send()
+            .await
+            .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn transport_errors_carry_no_address() {
+        let e = failed_request().await;
+        assert!(e.url().is_some(), "the test needs an error with an address");
+        let text = match transient("upload session", e) {
+            BErr::Transient(m) => m,
+            other => panic!("not transient: {other:?}"),
+        };
+        for leak in ["secret-session", "token=abc", "127.0.0.1", "/secret"] {
+            assert!(!text.contains(leak), "{text}");
+        }
+        assert!(text.contains("upload session"), "{text}");
+    }
+
+    #[test]
+    fn session_urls_are_not_debug_printed() {
+        let url = "https://upload.example.com/secret-session?token=abc";
+        let r = Resume {
+            url: Some(url.into()),
+            size: 1,
+        };
+        let u = UploadSession {
+            upload_url: Some(url.into()),
+            ..Default::default()
+        };
+        for text in [format!("{r:?}"), format!("{u:?}")] {
+            assert!(
+                !text.contains("secret-session") && !text.contains("token=abc"),
+                "{text}"
+            );
+        }
     }
 }

@@ -300,7 +300,7 @@ fn media_body(resp: reqwest::Response, range: Option<(u64, Option<u64>)>) -> Rem
     let status = resp.status();
     let s = resp
         .bytes_stream()
-        .map(|r| r.map_err(std::io::Error::other));
+        .map(|r| r.map_err(|e| std::io::Error::other(e.without_url())));
     match range {
         Some((first, last)) if status == StatusCode::OK => Box::pin(slice_stream(
             s,
@@ -311,8 +311,15 @@ fn media_body(resp: reqwest::Response, range: Option<(u64, Option<u64>)>) -> Rem
     }
 }
 
+/// A transport failure. The request's address is left out: a resumable session URI
+/// works without a token, and an error string ends up in logs and in the admin UI.
+/// `what` names the operation instead.
+fn transient(what: &str, e: reqwest::Error) -> BErr {
+    BErr::Transient(format!("drive: {what}: {}", e.without_url()))
+}
+
 /// What `OpCtx::resume` holds for an upload.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct Resume {
     /// New: the `generateIds` id; Replace: the target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -320,6 +327,15 @@ struct Resume {
     /// A resumable session URI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session: Option<String>,
+}
+
+impl std::fmt::Debug for Resume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Resume")
+            .field("id", &self.id)
+            .field("session", &self.session.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 impl Resume {
@@ -381,10 +397,7 @@ impl Inner {
             };
             self.units.fetch_add(c.units, Ordering::Relaxed);
             crate::governor::charge(c.units);
-            let resp = rb
-                .send()
-                .await
-                .map_err(|e| BErr::Transient(format!("drive: {e}")))?;
+            let resp = rb.send().await.map_err(|e| transient("request", e))?;
             if resp.status() == StatusCode::UNAUTHORIZED {
                 if refreshed {
                     return Err(BErr::AuthExpired);
@@ -441,7 +454,7 @@ impl Inner {
         let body = resp
             .bytes()
             .await
-            .map_err(|e| BErr::Transient(format!("drive: {e}")))?;
+            .map_err(|e| transient("response body", e))?;
         serde_json::from_slice(&body).map_err(|e| BErr::Fatal(format!("drive: bad response: {e}")))
     }
 
@@ -1489,5 +1502,48 @@ impl Backend for GDriveBackend {
                 available: total.saturating_sub(used),
             })
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A transport error that carries a request address (a closed local port).
+    async fn failed_request() -> reqwest::Error {
+        reqwest::Client::new()
+            .get("http://127.0.0.1:1/secret-session?token=abc")
+            .timeout(std::time::Duration::from_secs(2))
+            .send()
+            .await
+            .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn transport_errors_carry_no_address() {
+        let e = failed_request().await;
+        assert!(e.url().is_some(), "the test needs an error with an address");
+        let text = match transient("upload session", e) {
+            BErr::Transient(m) => m,
+            other => panic!("not transient: {other:?}"),
+        };
+        for leak in ["secret-session", "token=abc", "127.0.0.1", "/secret"] {
+            assert!(!text.contains(leak), "{text}");
+        }
+        assert!(text.contains("upload session"), "{text}");
+    }
+
+    #[test]
+    fn session_uris_are_not_debug_printed() {
+        let r = Resume {
+            id: Some("id1".into()),
+            session: Some("https://upload.example.com/secret-session?token=abc".into()),
+        };
+        let text = format!("{r:?}");
+        assert!(
+            !text.contains("secret-session") && !text.contains("token=abc"),
+            "{text}"
+        );
+        assert!(text.contains("id1"), "{text}");
     }
 }

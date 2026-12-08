@@ -10,6 +10,9 @@ use bunko_store::fs;
 use sha2::{Digest, Sha256};
 
 use crate::pyjson::{self, JsonObject, JsonValue};
+pub use crate::sidecar_stream::{
+    CompiledPages, CompiledSidecar, compile_sidecar, compile_sidecar_capped,
+};
 
 /// Archive extensions a volume can have (`VOLUME_ARCHIVE_EXTENSIONS`). Only `.cbz`
 /// anchors sidecars (rule v1, [`sidecar_names`]).
@@ -534,7 +537,7 @@ pub fn starts_with_bom(path: &Path) -> bool {
 
 /// `mokuro_sha256` of a sidecar if it parses as a JSON object.
 pub fn sidecar_sha256(path: &Path) -> Option<String> {
-    load_sidecar(path).sha256
+    compile_sidecar(path).map(|compiled| compiled.sha256)
 }
 
 #[cfg(test)]

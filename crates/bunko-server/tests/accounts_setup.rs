@@ -136,12 +136,223 @@ async fn forwarded_clients() {
     )
     .await;
     assert_eq!(r.status, 403, "a local proxy forwarding a public client");
+    // Forwarded at all: the true client is the proxy's word only.
     let r = complete(
         &env,
         req("POST", "/setup/api/complete").header("x-forwarded-for", "127.0.0.1"),
     )
     .await;
-    assert_eq!(r.status, 201);
+    assert_eq!(r.status, 403);
+    assert!(env.db.get_user("admin").unwrap().is_none());
+}
+
+/// No account at all, and setup still waiting for one.
+async fn assert_setup_untouched(env: &Env) {
+    assert!(env.db.list_users(None).unwrap().is_empty());
+    let r = env
+        .send(empty(
+            req("GET", "/setup/api/status").header("host", "localhost:18100"),
+        ))
+        .await;
+    assert_eq!((r.status, r.json()), (200, json!({"needs_setup": true})));
+    assert!(env.deps.setup.has_code(), "the setup code still stands");
+}
+
+/// A loopback connection alone does not skip the setup code: the request must also
+/// name this machine as its host.
+#[tokio::test]
+async fn a_loopback_peer_naming_another_host_needs_the_code() {
+    for host in ["evil.example.com", "evil.example.com:8080"] {
+        let env = Env::new();
+        env.deps.setup.issue_code();
+        let named = |method: &str, path: &str| req(method, path).header("host", host);
+        for path in [
+            "/setup/api/status",
+            "/setup/api/options",
+            "/setup/api/storage",
+            "/setup/setup.js",
+        ] {
+            let r = env.send(empty(named("GET", path))).await;
+            assert_eq!(
+                (r.status, r.json()),
+                (403, remote_refusal()),
+                "{host} {path}"
+            );
+        }
+        // The wizard's address answers the code page.
+        let r = env.send(empty(named("GET", "/setup"))).await;
+        assert_eq!(r.status, 200, "{host}");
+        assert!(r.text().contains(r#"name="code""#), "{}", r.text());
+        assert!(!r.text().contains("setup.js"), "not the wizard");
+        // The code form wants the code.
+        let r = env
+            .send(
+                named("POST", "/setup/code")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(axum::body::Body::from("code="))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(r.status, 400, "{host}");
+        assert!(r.header("set-cookie").is_none());
+        let r = env
+            .send(
+                named("POST", "/setup/code")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(axum::body::Body::from("code=ZZZZZ-ZZZZZ"))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(r.status, 403, "{host}");
+        assert!(r.header("set-cookie").is_none());
+        // Completing is refused and creates nothing.
+        let r = complete(&env, named("POST", "/setup/api/complete")).await;
+        assert_eq!((r.status, r.json()), (403, remote_refusal()), "{host}");
+        let r = env
+            .send(json_body(
+                named("POST", "/setup/api/storage/local"),
+                json!({}),
+            ))
+            .await;
+        assert_eq!(r.status, 403, "{host}");
+        assert_setup_untouched(&env).await;
+    }
+}
+
+/// A loopback connection naming this machine (any loopback name, any port) needs no
+/// code.
+#[tokio::test]
+async fn a_loopback_host_needs_no_code() {
+    for (peer, host) in [
+        ("127.0.0.1", "localhost:18100"),
+        ("127.0.0.1", "127.0.0.1:18100"),
+        ("::1", "[::1]:18100"),
+        ("127.0.0.1", "localhost"),
+    ] {
+        let env = Env::new();
+        env.deps.setup.issue_code();
+        let named = |method: &str, path: &str| from_peer(method, path, peer).header("host", host);
+        let r = env.send(empty(named("GET", "/setup/api/status"))).await;
+        assert_eq!(
+            (r.status, r.json()),
+            (200, json!({"needs_setup": true})),
+            "{host}"
+        );
+        let r = env.send(empty(named("GET", "/setup"))).await;
+        assert!(r.text().contains("setup.js"), "{host}: the wizard");
+        let r = env
+            .send(
+                named("POST", "/setup/code")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(axum::body::Body::from("code="))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(
+            (r.status, r.header("location")),
+            (303, Some("../setup")),
+            "{host}"
+        );
+        let r = complete(&env, named("POST", "/setup/api/complete")).await;
+        assert_eq!(r.status, 201, "{host}: {}", r.text());
+        assert_eq!(env.db.get_user("admin").unwrap().unwrap().role, Role::Admin);
+    }
+}
+
+/// A request a proxy says it forwarded needs the code, whatever client it names.
+#[tokio::test]
+async fn a_forwarded_request_needs_the_code() {
+    for (name, value) in [
+        ("x-forwarded-for", "127.0.0.1"),
+        ("x-forwarded-for", "203.0.113.10"),
+        ("x-real-ip", "127.0.0.1"),
+        ("x-forwarded-host", "localhost:18100"),
+        ("forwarded", "for=127.0.0.1;host=localhost"),
+    ] {
+        let env = Env::new();
+        env.deps.setup.issue_code();
+        let fwd = |method: &str, path: &str| {
+            req(method, path)
+                .header("host", "localhost:18100")
+                .header(name, value)
+        };
+        let r = env.send(empty(fwd("GET", "/setup/api/status"))).await;
+        assert_eq!((r.status, r.json()), (403, remote_refusal()), "{name}");
+        let r = complete(&env, fwd("POST", "/setup/api/complete")).await;
+        assert_eq!((r.status, r.json()), (403, remote_refusal()), "{name}");
+        assert_setup_untouched(&env).await;
+    }
+}
+
+/// The setup code still opens setup for a loopback request naming another host: by the
+/// header, and by the code page's session.
+#[tokio::test]
+async fn the_code_opens_setup_whatever_host_the_request_names() {
+    let env = Env::new();
+    let code = env.deps.setup.issue_code();
+    let named =
+        |method: &str, path: &str| req(method, path).header("host", "evil.example.com:8080");
+    let r = complete(
+        &env,
+        named("POST", "/setup/api/complete").header("x-setup-code", code.as_str()),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    assert_eq!(env.db.get_user("admin").unwrap().unwrap().role, Role::Admin);
+
+    let env = Env::new();
+    let code = env.deps.setup.issue_code();
+    let r = env
+        .send(
+            named("POST", "/setup/code")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(axum::body::Body::from(format!("code={code}")))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(r.status, 303);
+    let jar = jar_of(r.header("set-cookie").expect("a session cookie"));
+    let r = complete(
+        &env,
+        named("POST", "/setup/api/complete").header("cookie", jar.as_str()),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+}
+
+/// The admin without a password is for a request naming this machine: one naming
+/// another host (with the code) must give a password.
+#[tokio::test]
+async fn an_admin_without_a_password_needs_a_request_naming_this_machine() {
+    let env = Env::with_config(|c| c.server.host = "127.0.0.1".into());
+    let code = env.deps.setup.issue_code();
+    let no_readers = json!({"admin": {"username": "owner", "password": ""},
+                            "library": {"serve_readers": false}});
+    for b in [
+        req("POST", "/setup/api/complete").header("host", "evil.example.com:18100"),
+        req("POST", "/setup/api/complete")
+            .header("host", "localhost:18100")
+            .header("x-forwarded-for", "127.0.0.1"),
+    ] {
+        let r = env
+            .send(json_body(
+                b.header("x-setup-code", code.as_str()),
+                no_readers.clone(),
+            ))
+            .await;
+        assert_eq!(
+            (r.status, r.json()),
+            (400, json!({"error": "Password is required"}))
+        );
+    }
+    assert_setup_untouched(&env).await;
+    let r = env
+        .send(json_body(
+            req("POST", "/setup/api/complete").header("host", "localhost:18100"),
+            no_readers,
+        ))
+        .await;
+    assert_eq!(r.status, 201, "{:?}", r.json());
 }
 
 #[tokio::test]

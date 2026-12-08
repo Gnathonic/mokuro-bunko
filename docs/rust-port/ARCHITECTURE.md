@@ -289,12 +289,20 @@ freshly started server; with the library measured below the static musl build id
       against 121.7 on parent; trickle 40.2 MiB against 349.0 before and 48.1 on parent;
       idle 36.5 MiB against 79.5 before and 38.5 on parent.
 
-  Not addressed: the cold first metadata pass peaks at 284-291 MiB (VmHWM; 304-318
-  before), above the 256 MiB peak budget: a sidecar (28 MB here) is read whole and parsed
-  into a full JSON tree. The catalog's library page is still built on a blocking thread
-  and freed from another once sent, so up to one page per thread still alive waits for
-  that thread's next collect (2-5 MiB at most here: dropping the page on the blocking
-  thread instead saved no more).
+  The cold first metadata pass streams each `.mokuro` / `.mokuro.gz` through a 64 KiB
+  buffer (`bunko-library` `sidecar_stream.rs`), hashing the raw inflated bytes and
+  extracting only the few fields and page counts `compile_volume` needs without building
+  the JSON tree. Measured on a cold synthetic library of 1,008 volumes (1,000 medium plus
+  dense sidecars of 32-64 MiB, plain and gzipped; glibc lite release build): peak RssAnon
+  dropped from 652-677 MiB (VmHWM 677-705 MiB, pass time 9.6-12.0 s) to 16.8-17.4 MiB
+  (VmHWM 42.2-43.0 MiB, pass time 2.7-5.6 s; median 3.0 s); on 104 volumes with 28 MiB
+  sidecars, from 312.7 MiB (VmHWM 337.7 MiB, 0.92 s) to 16.1 MiB (VmHWM 41.8 MiB, 0.50 s),
+  with byte-identical `series.json`, `catalog.json` and cache rows.
+
+  Not addressed: the catalog's library page is still built on a blocking thread and freed
+  from another once sent, so up to one page per thread still alive waits for that thread's
+  next collect (2-5 MiB at most here: dropping the page on the blocking thread instead
+  saved no more).
 - The only image decoding on the server is cover thumbnails: one at a time, the decode
   capped, so a hostile "cover" cannot take a small host's memory.
 - The same budget applies to a full build's server process: it loads no OCR backend,

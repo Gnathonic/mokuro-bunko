@@ -273,6 +273,15 @@ jobs:
         shell: pwsh
         run: |
           $clang = (Get-Command clang-cl).Source
+          # The runner's MSVC STL names the oldest Clang it accepts (14.52: Clang 22,
+          # error STL1000) and the image's LLVM can lag behind it. Take the current
+          # LLVM then; it installs over the image's, in the same folder.
+          $major = [int]((& $clang --version | Select-Object -First 1) -replace '^.*version (\d+)\..*$', '$1')
+          if ($major -lt 22) {
+            choco upgrade llvm -y --no-progress
+            if ($LASTEXITCODE) { throw "LLVM upgrade failed" }
+            $clang = (Get-Command clang-cl).Source
+          }
           & $clang --version | Select-Object -First 1
           $w = "$env:RUNNER_TEMP\clwrap"; New-Item -ItemType Directory -Force $w | Out-Null
           @"
