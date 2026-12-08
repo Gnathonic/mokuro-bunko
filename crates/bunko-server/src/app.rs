@@ -1293,13 +1293,12 @@ pub fn assemble_all(services: &Services, opts: &ServeOptions) -> Assembled {
     ];
     // 0.5.2 mounted the admin panel and API only with `admin.enabled` (server.py);
     // off, `/_admin…` still passes the auth gate and then falls through to WebDAV.
-    let admin = services
-        .core
-        .config
-        .read()
-        .admin
-        .enabled
-        .then(|| crate::admin::router(admin));
+    let admin = services.core.config.read().admin.enabled.then(|| {
+        crate::admin::router(admin).layer(axum::middleware::from_fn_with_state(
+            accounts.clone(),
+            admin_page_after_setup,
+        ))
+    });
     if let Some(a) = &admin {
         modules.push(a.clone());
     }
@@ -1410,6 +1409,39 @@ async fn app_root(State(d): State<crate::accounts::AccountsDeps>) -> Response {
         .and_then(Result::ok)
         .unwrap_or(false);
     let to = if needs { "setup" } else { "_admin" };
+    Response::builder()
+        .status(StatusCode::SEE_OTHER)
+        .header(http::header::LOCATION, to)
+        .header(http::header::CACHE_CONTROL, "no-store")
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// The admin panel's page (`/_admin`, `/_admin/`, `/_admin/index.html`) while setup is
+/// owed: the setup wizard instead (relative, so the desktop app's mount stays), as `/`
+/// leads there, on the network port and in the desktop app alike. Before setup there is
+/// nobody to sign in as and nothing to administer. Its files and API are untouched.
+async fn admin_page_after_setup(
+    State(d): State<crate::accounts::AccountsDeps>,
+    req: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = req.uri().path();
+    let page = matches!(path, "/_admin" | "/_admin/" | "/_admin/index.html")
+        && matches!(*req.method(), http::Method::GET | http::Method::HEAD);
+    if !page {
+        return next.run(req).await;
+    }
+    let (flag, db) = (d.setup.clone(), d.db.clone());
+    let needs = bunko_core::mem::spawn_blocking(move || flag.needs_setup(&db))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(false);
+    if !needs {
+        return next.run(req).await;
+    }
+    let to = crate::http::base_href::relative_to_root(path, "setup");
     Response::builder()
         .status(StatusCode::SEE_OTHER)
         .header(http::header::LOCATION, to)

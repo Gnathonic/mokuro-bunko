@@ -252,6 +252,22 @@ async fn before_setup_the_wizard_is_the_apps_alone() {
     assert_eq!(o["in_app"], true);
     assert_eq!(o["simple"]["offered"], true);
     assert_eq!(o["simple"]["passwordless"], true);
+    // The admin panel's page (the tray's "Open admin panel" and "Open library") leads
+    // to the wizard too: there is nothing to administer yet. Its files and API stay.
+    for (path, to) in [
+        ("/_admin", "setup"),
+        ("/_admin/", "../setup"),
+        ("/_admin/index.html", "../setup"),
+    ] {
+        let r = send(app, "GET", path, APP, None).await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{path}");
+        assert_eq!(r.headers["location"], to, "{path}");
+        assert_eq!(r.headers["cache-control"], "no-store", "{path}");
+    }
+    let r = send(app, "GET", "/_admin/admin.js", APP, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = send(app, "GET", "/_admin/api/status", APP, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     // The page carries the app's mark and its base.
     let r = send(app, "GET", "/setup", APP, None).await;
     assert_eq!(r.status, StatusCode::OK);
@@ -462,6 +478,10 @@ async fn a_server_the_app_did_not_make_keeps_its_web_pages() {
     assert_ne!(r.status, StatusCode::NOT_FOUND);
     let r = send(&s.routers.main, "GET", "/api/health", NOBODY, None).await;
     assert_eq!(r.status, StatusCode::OK);
+    // Before its setup the admin panel's page leads to the wizard, as in the app.
+    let r = send(&s.routers.main, "GET", "/_admin", NOBODY, None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    assert_eq!(r.headers["location"], "setup");
     // Its app pages, even marked, say the admin page is on the web.
     let r = send(&s.routers.app, "GET", "/_admin/api/status", APP, None).await;
     assert_eq!(r.status, StatusCode::GONE, "{}", r.text());
