@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bunko_remote::fake::{FakeBackend, FakeOp};
-use bunko_remote::status::{LeaseEvent, MARKER_NAME, Marker};
+use bunko_remote::status::{LeaseEvent, MARKER_NAME, Marker, MarkerState};
 use bunko_remote::{Backend, CloudHooks, RemoteStore, RemoteStoreConfig, SubmissionResult};
 use bunko_store::{
     Durability, Health, LibraryStore, Mode, MountGuard, Origin, WatchEvent, WriteIntent, fs,
@@ -2318,4 +2318,105 @@ fn feed_seen_foreign_marker_triggers_a_check() {
         uploads,
         "no marker write in reply"
     );
+}
+
+/// A start after a Quit (the record says this Bunko released the library) is a claim
+/// like any other: while its marker write is on its way the store says it is claiming
+/// (a Sync write gets `storage-lease-claiming` with a Retry-After), never "this Bunko
+/// released the library".
+#[test]
+fn a_start_after_quit_is_claiming_not_released() {
+    let mut t = T::with(FakeBackend::drive_like(), &[("S/", b"")], lease_quick);
+    t.wait_steady();
+    wait_holder(t.s());
+    assert!(t.s().release_lease(Duration::from_secs(10)).unwrap());
+    assert_eq!(markers(&t.fake)[0].1.state, MarkerState::Released);
+    t.stop();
+    let hold = t.fake.hold_marker_writes();
+    t.start();
+    t.wait_steady();
+    wait_until("the claim", || {
+        lease_event(t.s()) == Some(LeaseEvent::Claiming)
+    });
+    assert!(t.s().claiming(), "claiming, not released");
+    let w = WriteIntent::new(
+        Mode::CreateNew,
+        Origin::Dav { user: None },
+        Durability::Sync,
+    );
+    let e = fs::publish(t.local("x", b"x"), t.abs("S/x.json"), &w).unwrap_err();
+    assert!(
+        matches!(
+            bunko_store::classify(&e),
+            bunko_store::ErrorClass::LeaseClaiming {
+                retry_after: Some(_)
+            }
+        ),
+        "{e}"
+    );
+    drop(hold);
+    wait_holder(t.s());
+    assert!(!t.s().claiming());
+}
+
+/// Release waits for the write in flight (the op barrier) before the marker says
+/// `released`, so that write is never later than the hand-over; and it is bounded by
+/// its timeout when that write takes too long.
+#[test]
+fn release_waits_for_the_operation_in_flight() {
+    let t = T::with(FakeBackend::drive_like(), &[("S/", b"")], lease_quick);
+    t.wait_steady();
+    wait_holder(t.s());
+    t.fake.set_latency(Duration::from_millis(300));
+    let started = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let (src, dest) = (t.local("in-flight", b"bytes"), t.abs("S/in-flight.json"));
+        let started = started.clone();
+        std::thread::spawn(move || {
+            let w = WriteIntent::new(
+                Mode::CreateNew,
+                Origin::Dav { user: None },
+                Durability::Sync,
+            );
+            started.store(true, Ordering::SeqCst);
+            fs::publish(src, dest, &w)
+        })
+    };
+    wait_until("the write", || started.load(Ordering::SeqCst));
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(t.s().release_lease(Duration::from_secs(20)).unwrap());
+    writer.join().unwrap().unwrap();
+    let log = t.fake.upload_log();
+    let write = log
+        .iter()
+        .position(|n| n == "in-flight.json")
+        .expect("the write landed");
+    let released = log.iter().rposition(|n| n == MARKER_NAME).unwrap();
+    assert!(
+        write < released,
+        "the write before the released marker: {log:?}"
+    );
+
+    // Bounded: a write in flight longer than the release's timeout.
+    let t = T::with(FakeBackend::drive_like(), &[("S/", b"")], lease_quick);
+    t.wait_steady();
+    wait_holder(t.s());
+    t.fake.set_latency(Duration::from_secs(3));
+    let writer = {
+        let (src, dest) = (t.local("slow", b"bytes"), t.abs("S/slow.json"));
+        std::thread::spawn(move || {
+            let w = WriteIntent::new(
+                Mode::CreateNew,
+                Origin::Dav { user: None },
+                Durability::Sync,
+            );
+            let _ = fs::publish(src, dest, &w);
+        })
+    };
+    std::thread::sleep(Duration::from_millis(500));
+    let at = std::time::Instant::now();
+    let e = t.s().release_lease(Duration::from_millis(500)).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
+    assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
+    writer.join().unwrap();
 }

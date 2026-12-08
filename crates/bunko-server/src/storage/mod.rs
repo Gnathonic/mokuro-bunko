@@ -926,11 +926,9 @@ pub fn open_library_store(
         rc.bunko_version = bunko_core::VERSION.to_string();
         rc.per_user_files = bunko_core::reader_tree::advertised();
         // This computer's other store folders (another pairing or folder path of the
-        // same library): their markers are this computer's, not another Bunko's.
-        rc.also_ours = connect::our_instances(&cloud)
-            .into_iter()
-            .filter(|i| !i.is_empty())
-            .collect();
+        // same library): the markers they wrote are this computer's, not another
+        // Bunko's.
+        rc.also_ours = connect::other_stores(&cloud, &cloud.join(id));
         rc.dedup = lib.dedup;
         // Each series' OCR queue file and the marker's queue block (queue file v2 §6.10).
         rc.status_files = lib.status_files;
@@ -1576,6 +1574,38 @@ mod tests {
             (v["state"].as_str(), v["ask"].as_bool()),
             (Some("lost"), Some(true))
         );
+    }
+
+    /// Another writer's marker text reaches the card cleaned: no control characters,
+    /// a short name.
+    #[test]
+    fn a_hostile_marker_name_reaches_the_card_clean() {
+        use bunko_remote::status::LeaseEvent;
+        let raw = serde_json::json!({"kind": "mokuro-bunko", "instance_id": "them", "epoch": 2,
+            "instance_name": format!("bad\nname\r{}", "y".repeat(10_000)),
+            "heartbeat_at": "2026-10-18T05:58:56Z\n[fake log line]"});
+        let m = bunko_remote::status::Marker::parse(raw.to_string().as_bytes()).unwrap();
+        let ours = LeaseOurs {
+            instance_id: "me",
+            instance_name: "desk",
+            left_to: None,
+            replaced: None,
+        };
+        let v = lease_json(
+            Some(LeaseEvent::Standby {
+                holder: Box::new(m),
+            }),
+            None,
+            ours,
+        );
+        let name = v["holder"]["name"].as_str().unwrap();
+        assert!(
+            name.starts_with("badname") && name.chars().count() <= 64,
+            "{name}"
+        );
+        for s in [name, v["holder"]["last_seen"].as_str().unwrap()] {
+            assert!(!s.chars().any(char::is_control), "{s:?}");
+        }
     }
 
     /// A claim over another Bunko's expired marker says whose it was.

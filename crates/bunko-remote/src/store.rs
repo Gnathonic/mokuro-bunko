@@ -140,9 +140,9 @@ pub struct RemoteStoreConfig {
     pub per_user_files: Vec<String>,
     /// `ttl_s` of the marker; `None`: 900 s, 3600 s on MEGA-like providers.
     pub lease_ttl: Option<Duration>,
-    /// Instance ids of this computer's other store folders: their fresh markers are
-    /// not another Bunko's ([`crate::status::LeaseConfig::also_ours`]).
-    pub also_ours: Vec<String>,
+    /// This computer's other store folders: the fresh markers they wrote are not
+    /// another Bunko's ([`crate::status::LeaseConfig::also_ours`]).
+    pub also_ours: Vec<crate::status::OtherStore>,
     /// The first retry delay of an outbox op (doubles per attempt, capped at 5 min).
     pub retry_base: Duration,
     /// The series queue files' batch window W (queue file v2 §6.4); `None`: per
@@ -1598,7 +1598,7 @@ async fn start_lease<B: Backend>(
     lc.also_ours = cfg
         .also_ours
         .iter()
-        .filter(|i| **i != core.instance_id)
+        .filter(|o| o.instance_id != core.instance_id)
         .cloned()
         .collect();
     lc.per_user_files = cfg.per_user_files.clone();
