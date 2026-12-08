@@ -28,22 +28,26 @@
         </nav>
     </header>
 
-    <div class="admin-container">
+    <!-- data-mode: "pending" until /status says whether this Bunko hosts readers
+         ("hosting": every tab) or not ("own": Library, OCR, This computer, Status);
+         admin.js applyPanelMode() shows, hides and orders the tabs. -->
+    <div class="admin-container" data-mode="pending">
         <nav class="tabs">
-            <button class="tab active" data-tab="users">Users</button>
+            <button class="tab" data-tab="users">Users</button>
             <button class="tab" data-tab="invites">Invites</button>
             <button class="tab" data-tab="audit">Audit</button>
             <button class="tab" data-tab="settings">Settings</button>
-            <button class="tab" data-tab="storage">Storage</button>
+            <button class="tab" data-tab="storage">Library</button>
+            <button class="tab" data-tab="ocr" hidden>OCR</button>
             <button class="tab" data-tab="status">Status</button>
             <button class="tab" data-tab="analytics">Analytics</button>
             <button class="tab" data-tab="connectivity">Connectivity</button>
-            <button class="tab" data-tab="server">This server</button>
+            <button class="tab" data-tab="server" data-label-hosting="This server" data-label-own="This computer">This server</button>
         </nav>
 
         <main class="admin-main">
             <!-- Users Tab -->
-            <section id="users-tab" class="tab-content active">
+            <section id="users-tab" class="tab-content">
                 <div class="toolbar">
                     <h2 class="toolbar__title">Users</h2>
                     <button id="add-user-btn" class="btn btn--primary">
@@ -309,7 +313,7 @@
                                 <p>The sidecar files this server generates for every volume, in the order it generates them.</p>
                             </header>
 
-                            <div class="field">
+                            <div class="field" id="ocr-env-field">
                                 <span class="field__label">Environment</span>
                                 <div class="field__control">
                                     <p class="ocr-env"><span class="ocr-env__label">Backend:</span> <span id="ocr-backend">-</span></p>
@@ -336,6 +340,7 @@
                                 <span class="field__label">Processors</span>
                                 <div class="field__control">
                                     <p class="form-hint" id="processors-hint"></p>
+                                    <p class="form-hint" id="processors-add" hidden>To add another machine as a processor, make its account on this computer with <code>mokuro-bunko admin add-user NAME --role processor</code>, then run <code>mokuro-bunko processor setup</code> (or the desktop app's processor setup) on that machine with it; it reaches this Bunko over your network, so Bunko must not listen on this computer only.</p>
                                     <div class="gen-banner" id="processors-install" role="status" hidden></div>
                                     <p class="gen-banner" id="processors-hold" role="status" hidden></p>
                                     <div class="table-container processors-box">
@@ -437,17 +442,27 @@
                 </div>
             </section>
 
-            <!-- Storage Tab (0.8): where the library lives -->
+            <!-- OCR Tab: without readers, the Settings tab's OCR and Queue sections move
+                 here (admin.js applyPanelMode); with readers it stays empty and hidden. -->
+            <section id="ocr-tab" class="tab-content">
+                <!-- Mount point of the OCR preset picker (another change adds it). Empty
+                     on purpose: no UI yet. The generations editor below stays the
+                     tab's main content. -->
+                <div id="ocr-preset-mount" class="ocr-preset-mount"></div>
+            </section>
+
+            <!-- Library Tab (0.8): where the library lives (data-tab "storage" keeps
+                 the old #storage links working; #library is an alias) -->
             <section id="storage-tab" class="tab-content">
                 <div class="toolbar">
-                    <h2 class="toolbar__title">Storage</h2>
+                    <h2 class="toolbar__title">Library</h2>
                     <button class="btn btn--secondary btn--sm" onclick="loadStorage()">Refresh</button>
                 </div>
                 <div id="storage-problems"></div>
                 <div class="alert alert--info" id="storage-restart" role="status" hidden>The library changed: the server restarts to open it.</div>
 
                 <div class="card" id="storage-summary">
-                    <h3 class="settings-section__title">Library</h3>
+                    <h3 class="settings-section__title">Where the library lives</h3>
                     <dl class="kv">
                         <div><dt>Where</dt><dd id="st-provider">-</dd></div>
                         <div id="st-account-row"><dt>Account</dt><dd id="st-account">-</dd></div>
@@ -535,7 +550,28 @@
 
                 <div class="card mt-4" id="storage-readers">
                     <h3 class="settings-section__title">Readers</h3>
-                    <label class="check"><input type="checkbox" id="sr-serve" onchange="saveStorageReaders()"> Readers connect to this Bunko (its catalog and WebDAV)</label>
+                    <label class="check"><input type="checkbox" id="sr-serve" onchange="storageReadersSwitch()"> Let readers connect</label>
+                    <p class="form-hint">On, this Bunko serves Mokuro Reader and the people you let in: WebDAV, the catalog page, accounts and invites, and the admin tabs for them (Users, Invites, Audit, Analytics, Connectivity, and Settings for access, CORS and the catalog). Off, it keeps the library and reads its OCR for you alone.</p>
+                    <form class="readers-enable mt-2" id="sr-enable" hidden onsubmit="event.preventDefault(); storageReadersEnable();">
+                        <p class="form-hint" id="sr-local" hidden>Bunko listens on this computer only, so a reader in a browser on this computer can connect and phones or other computers cannot. For them, Bunko must listen on your network: set <code>server.host: 0.0.0.0</code> in its <code>config.yaml</code> (or the environment variable <code>MOKURO_HOST=0.0.0.0</code>) and restart Bunko. This switch does not change that.</p>
+                        <div id="sr-password" hidden>
+                            <p class="form-hint">Readers sign in with accounts, so the admin account needs a password first. It is set now, before readers connect, and signs you in again with it.</p>
+                            <div class="form-group">
+                                <label class="form-label" for="sr-password-new">Admin password</label>
+                                <input class="form-input" id="sr-password-new" type="password" autocomplete="new-password" minlength="8" maxlength="128">
+                                <p class="form-hint">8 to 128 characters.</p>
+                            </div>
+                            <div class="form-group">
+                                <label class="form-label" for="sr-password-again">The same password again</label>
+                                <input class="form-input" id="sr-password-again" type="password" autocomplete="new-password" minlength="8" maxlength="128">
+                            </div>
+                        </div>
+                        <p class="form-error" id="sr-enable-error" role="alert" hidden></p>
+                        <div class="connectivity-section__actions">
+                            <button type="submit" class="btn btn--primary btn--sm" id="sr-enable-btn">Let readers connect</button>
+                            <button type="button" class="btn btn--ghost btn--sm" onclick="storageReadersCancel()">Cancel</button>
+                        </div>
+                    </form>
                     <div class="form-group mt-2" id="sr-progress-row" hidden>
                         <label class="form-label" for="sr-progress">Reading progress linked to the cloud</label>
                         <select class="form-select" id="sr-progress" onchange="saveStorageReaders()"></select>
@@ -597,7 +633,7 @@
                         <div class="status-card__label">Host</div>
                         <div class="status-card__value" id="status-host">-</div>
                     </div>
-                    <div class="status-card card">
+                    <div class="status-card card" id="status-users-card">
                         <div class="status-card__label">Users</div>
                         <div class="status-card__value" id="status-users">-</div>
                     </div>
@@ -738,10 +774,10 @@
                 </div>
             </section>
 
-            <!-- This server (0.7): the machine the server runs on -->
+            <!-- This server / This computer (0.7): the machine the server runs on -->
             <section id="server-tab" class="tab-content">
                 <div class="toolbar">
-                    <h2 class="toolbar__title">This server</h2>
+                    <h2 class="toolbar__title" data-label-hosting="This server" data-label-own="This computer">This server</h2>
                     <button class="btn btn--secondary btn--sm" onclick="loadMachine()">Refresh</button>
                 </div>
                 <div class="gen-banner gen-banner--info" id="machine-notes" role="status" hidden></div>
