@@ -62,13 +62,13 @@ export function recordReaderWrites(page, rig) {
         }
         for (const n of nodes) if (typeof n?.a === 'string' && typeof n?.h === 'string') handles.set(n.a, n.h);
     };
-    /** Does this MEGA batch hold a `p` command? */
-    const puts = (request) => {
+    /** Is this MEGA batch nothing but `f` fetches? A batch with any other command may write. */
+    const fetches = (request) => {
         try {
-            const cmds = JSON.parse(request.postData() ?? '[]');
-            return Array.isArray(cmds) && cmds.some((c) => c?.a === 'p');
+            const cmds = JSON.parse(request.postData() ?? 'null');
+            return Array.isArray(cmds) && cmds.length > 0 && cmds.every((c) => c?.a === 'f');
         } catch {
-            return true;
+            return false;
         }
     };
     async function listen(request) {
@@ -83,9 +83,9 @@ export function recordReaderWrites(page, rig) {
         const url = new URL(request.url());
         const method = request.method();
         if (!origins.has(url.origin)) return;
-        // A MEGA `sc` poll (a GET or a POST) and a batch with no `p` (an `f` fetch) write
-        // nothing; they tell of nodes.
-        if (rig.provider === 'mega' && (READS.has(method) || /\/sc$/.test(url.pathname) || !puts(request))) {
+        // A MEGA `sc` poll (a GET or a POST) and a batch of `f` fetches write nothing;
+        // they tell of nodes. Every other batch stays a write, named or not.
+        if (rig.provider === 'mega' && (READS.has(method) || /\/sc$/.test(url.pathname) || fetches(request))) {
             await listen(request);
             return;
         }
