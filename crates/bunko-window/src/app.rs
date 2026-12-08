@@ -104,15 +104,23 @@ pub fn run(start: Url) -> i32 {
         .with_clipboard(true)
         .with_navigation_handler({
             let home = home.clone();
-            move |url| match policy::decide(&home.borrow(), &url) {
-                Nav::Show => true,
-                Nav::Browser(url) => {
-                    to_browser(&url);
-                    false
-                }
-                Nav::Refuse => {
-                    eprintln!("refused a page ({})", policy::for_log(&url));
-                    false
+            move |url| {
+                // Decided before the match: a hand-over changes the home.
+                let nav = policy::decide(&home.borrow(), &url);
+                match nav {
+                    Nav::Show => true,
+                    Nav::Rehome(origin) => {
+                        rehome(&home, origin);
+                        true
+                    }
+                    Nav::Browser(url) => {
+                        to_browser(&url);
+                        false
+                    }
+                    Nav::Refuse => {
+                        eprintln!("refused a page ({})", policy::for_log(&url));
+                        false
+                    }
                 }
             }
         })
@@ -121,7 +129,7 @@ pub fn run(start: Url) -> i32 {
         .with_new_window_req_handler({
             let (home, proxy) = (home.clone(), proxy.clone());
             move |url, _features| {
-                follow(&home.borrow(), &proxy, &url);
+                follow(&home, &proxy, &url);
                 NewWindowResponse::Deny
             }
         })
@@ -141,7 +149,7 @@ pub fn run(start: Url) -> i32 {
                     return;
                 }
                 if let Some(url) = policy::ipc_open(req.body()) {
-                    follow(&home.borrow(), &proxy, &url);
+                    follow(&home, &proxy, &url);
                 }
             }
         })
@@ -267,16 +275,33 @@ pub fn run(start: Url) -> i32 {
 }
 
 /// A new-window request or the pages' `window.open`: a page of the app replaces this
-/// one, any other address goes to the browser.
-fn follow(home: &Origin, proxy: &EventLoopProxy<UserEvent>, url: &str) {
-    match policy::decide(home, url) {
+/// one (a hand-over to another control listener re-homes the window first), any other
+/// address goes to the browser.
+fn follow(home: &RefCell<Origin>, proxy: &EventLoopProxy<UserEvent>, url: &str) {
+    let nav = policy::decide(&home.borrow(), url);
+    match nav {
         Nav::Show if url.starts_with("http") => {
             let _ = proxy.send_event(UserEvent::Navigate(url.to_string()));
         }
         Nav::Show => {}
+        Nav::Rehome(origin) => {
+            rehome(home, origin);
+            let _ = proxy.send_event(UserEvent::Navigate(url.to_string()));
+        }
         Nav::Browser(url) => to_browser(&url),
         Nav::Refuse => eprintln!("refused a new window ({})", policy::for_log(url)),
     }
+}
+
+/// A page handed the window over to another control listener of this computer
+/// (`policy::is_hand_over`): its origin is the home from now on; the old one's pages go
+/// to the browser (the setup app that handed over exits: nothing reloads it).
+fn rehome(home: &RefCell<Origin>, origin: Origin) {
+    eprintln!(
+        "the page handed the window over to another listener of this computer ({})",
+        origin
+    );
+    *home.borrow_mut() = origin;
 }
 
 /// How many addresses went to the system browser so far.

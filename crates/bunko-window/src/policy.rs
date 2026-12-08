@@ -1,11 +1,11 @@
 //! What the window shows and what it hands to the system browser.
 //!
 //! Only the control channel's own origin loads in the window (the origin of the last
-//! address the tray gave). A link or a new-window request to any other web address (a
-//! Google or Microsoft sign-in, MEGA, documentation, Mokuro Reader, the web admin
-//! page) goes to the system browser: Google refuses sign-ins in embedded views, and
-//! the window is not a browser. Everything else (`file:`, `data:`, `javascript:`, ...)
-//! is refused.
+//! address the tray gave, or of the last hand-over, [`Nav::Rehome`]). A link or a
+//! new-window request to any other web address (a Google or Microsoft sign-in, MEGA,
+//! documentation, Mokuro Reader, the web admin page) goes to the system browser:
+//! Google refuses sign-ins in embedded views, and the window is not a browser.
+//! Everything else (`file:`, `data:`, `javascript:`, ...) is refused.
 
 use std::fmt;
 use url::{Host, Url};
@@ -102,15 +102,64 @@ impl Origin {
     }
 }
 
+/// `http://127.0.0.1:4100` (no path: never a code).
+impl fmt::Display for Origin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "http://{}:{}", self.host, self.port)
+    }
+}
+
 /// What to do with an address the page navigates to or asks a new window for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Nav {
     /// The control channel's own page: show it in the window.
     Show,
+    /// The sign-in page of another control channel of this computer (a hand-over,
+    /// [`is_hand_over`]): show it, and its origin becomes the window's home.
+    Rehome(Origin),
     /// Another site: the system browser shows it (the address, normalised).
     Browser(String),
     /// Nothing: not a web page the window or the browser should open.
     Refuse,
+}
+
+/// The sign-in address of a control channel: exactly what the tray may give on
+/// standard input ([`start_url`]: `http`, 127.0.0.1 or `[::1]`, an explicit port, no
+/// user name or password) with the path `/app/login` and a sign-in code (`c=`, 32 hex
+/// digits, the shape `bunko_control` mints).
+///
+/// The pages hand the window over with it: the chooser's Library server, the
+/// processor's pairing page and the chooser's "Running here" links send the page to
+/// `/app/api/instances/<role>/dashboard` on their own listener, which answers with a
+/// redirect to the started instance's `/app/login?c=<code>&next=...` on ITS control
+/// listener (another port). In the window that address is shown, and its origin becomes
+/// the home ([`Nav::Rehome`]); before, it went to the system browser.
+///
+/// What this lets a page do that it could not before: a page the window shows (only
+/// the home origin's: every other site goes to the browser) can move the window,
+/// with its clipboard access and its message channel, to another listener on this
+/// computer's loopback address, one the tray did not name. It can do no more than
+/// that: the address is one the tray could have given (never another host, `https`,
+/// a name such as `localhost` or another 127.x address, a user name, or a path outside
+/// `/app/`), and only a sign-in entry: no other page of another port loads in the
+/// window, so a Bunko listener is entered only through its own `/app/login`, which
+/// lets in only with a single-use code it minted for a holder of its token. The same
+/// address went to the system browser before, which showed it all the same. Every
+/// other address keeps its rule: the library's own web address and any other page of
+/// another port go to the browser. What could still be shown is whatever answers on
+/// that port, so the trust behind the hand-over is the tray's own: Bunko's pages take
+/// these addresses only from the instances' `.control.json` files, which they read
+/// only when they are this user's and owner-only (`bunko_control::read_private_file`),
+/// the same files the tray takes its own addresses from. A safer-looking design, the
+/// window asking the tray to check the port against the instances it watches, needs a
+/// second channel back from the window and loses to a race: the redirect comes while
+/// the tray has not yet seen the instance just started (it looks every 3 s).
+pub fn is_hand_over(url: &Url) -> bool {
+    start_url(url.as_str()).is_ok()
+        && url.path() == "/app/login"
+        && url
+            .query_pairs()
+            .any(|(k, v)| k == "c" && v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Decide for `target`, given the window's `home` origin. `about:blank` and
@@ -129,6 +178,7 @@ pub fn decide(home: &Origin, target: &str) -> Nav {
                 Nav::Refuse
             }
         }
+        "http" if is_hand_over(&url) => Nav::Rehome(Origin::of(&url)),
         "http" | "https" => match url.host() {
             Some(_) => Nav::Browser(url.into()),
             None => Nav::Refuse,
@@ -263,6 +313,75 @@ mod tests {
         }
     }
 
+    /// The chooser's hand-over: the sign-in address of another control listener of this
+    /// computer is shown, and its origin becomes the home; nothing else of another port.
+    #[test]
+    fn a_sign_in_on_another_control_listener_rehomes_the_window() {
+        let home = Origin::of(&ok("http://127.0.0.1:4000/app/"));
+        let server = format!("http://127.0.0.1:4100/app/login?c={CODE}&next=/app/library/");
+        assert_eq!(
+            decide(&home, &server),
+            Nav::Rehome(Origin::of(&ok(&server)))
+        );
+        let v6 = format!("http://[::1]:4100/app/login?next=/app/dashboard&c={CODE}");
+        assert_eq!(decide(&home, &v6), Nav::Rehome(Origin::of(&ok(&v6))));
+        // Once there, the new home's pages show; the old origin's go to the browser
+        // (the setup app exits after the hand-over: nothing reloads it).
+        let Nav::Rehome(new_home) = decide(&home, &server) else {
+            unreachable!()
+        };
+        assert_eq!(
+            decide(&new_home, "http://127.0.0.1:4100/app/library/setup"),
+            Nav::Show
+        );
+        assert!(matches!(
+            decide(&new_home, "http://127.0.0.1:4000/app/"),
+            Nav::Browser(_)
+        ));
+        // A sign-in on the home's own origin is just a page of it.
+        assert_eq!(
+            decide(&home, &format!("http://127.0.0.1:4000/app/login?c={CODE}")),
+            Nav::Show
+        );
+        // Other pages of another port of this computer (the library's own web address,
+        // another instance's page past its sign-in) still go to the browser.
+        for other in [
+            "http://127.0.0.1:8090/".to_string(),
+            "http://127.0.0.1:8090/_admin".to_string(),
+            "http://127.0.0.1:8090/setup".to_string(),
+            "http://127.0.0.1:4100/app/library/_admin".to_string(),
+            "http://127.0.0.1:4100/app/dashboard".to_string(),
+            "http://127.0.0.1:4100/app/login".to_string(),
+            "http://127.0.0.1:4100/app/login?c=short".to_string(),
+            format!("http://127.0.0.1:4100/app/login?code={CODE}"),
+            format!("http://127.0.0.1:4100/app/login/?c={CODE}"),
+            format!("http://127.0.0.1:4100/app/../app/loginx?c={CODE}"),
+            // Not this computer's loopback address as the tray gives it.
+            format!("http://localhost:4100/app/login?c={CODE}"),
+            format!("http://127.0.0.2:4100/app/login?c={CODE}"),
+            format!("http://example.com:4100/app/login?c={CODE}"),
+            format!("http://192.0.2.1:4100/app/login?c={CODE}"),
+            // Not http, or no port.
+            format!("https://127.0.0.1:4100/app/login?c={CODE}"),
+            format!("http://127.0.0.1/app/login?c={CODE}"),
+            // A user name or password in it.
+            format!("http://u:p@127.0.0.1:4100/app/login?c={CODE}"),
+            format!("http://u@127.0.0.1:4100/app/login?c={CODE}"),
+        ] {
+            let got = decide(&home, &other);
+            assert!(
+                matches!(got, Nav::Browser(_)),
+                "{other}: {got:?}, not to the browser"
+            );
+        }
+        for refused in [
+            format!("file:///app/login?c={CODE}"),
+            format!("javascript:location='http://127.0.0.1:4100/app/login?c={CODE}'"),
+        ] {
+            assert_eq!(decide(&home, &refused), Nav::Refuse, "{refused}");
+        }
+    }
+
     #[test]
     fn the_home_is_the_origin_of_the_last_page_given() {
         let a = Origin::of(&ok("http://127.0.0.1:4000/app/"));
@@ -277,6 +396,10 @@ mod tests {
 
     #[test]
     fn logs_keep_only_the_origin() {
+        assert_eq!(
+            Origin::of(&ok(&format!("http://[::1]:4100/app/login?c={CODE}"))).to_string(),
+            "http://[::1]:4100"
+        );
         assert_eq!(
             for_log(&format!("http://127.0.0.1:4000/app/login?c={CODE}")),
             "http://127.0.0.1:4000"
