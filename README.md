@@ -15,7 +15,7 @@ A self-hosted manga library server with WebDAV, built-in OCR processing, and mul
 - Can hand OCR to a stronger computer: a remote processor logs in to the library and works the queue, and each volume goes to whichever machine will finish it first
 - Manages users with role-based permissions (anonymous browse, registered, uploader, editor, inviter, admin)
 - Provides a web catalog for browsing the library (display-title language options, sorting, genre filters and ratings fetched from AniList/MAL for linked series, no API key required) plus an admin panel for user, config and OCR management
-- Checks for new releases (signed) and shows them in the admin panel; self-managed installs update in one click, Docker and package installs get a notice (see [Updates](#updates))
+- Checks for new releases (signed) and shows them in the admin panel; self-managed installs update themselves by default (or in one click), Docker and package installs get a notice (see [Updates](#updates))
 - Asks search engines and crawlers to stay out (`X-Robots-Tag: noindex` on every response, deny-all `robots.txt`)
 
 See [CHANGELOG.md](CHANGELOG.md) for release history and [ROADMAP.md](ROADMAP.md) for what comes next (0.9 streaming, 1.0 books).
@@ -173,6 +173,7 @@ Copy [`config.example.yaml`](config.example.yaml) for a documented starting poin
 | `ocr.preset` | `default` | The preset the list was made from (`default`, `default-then-accurate`, `everything`, `open-licences`), or `custom` |
 | `ocr.local_processing` | `true` | `false` leaves all OCR to remote processors |
 | `update.check` | `true` | Look for new releases in the background |
+| `update.auto` | `true` | Install a newer release by itself at a quiet moment (self-managed installs only); `false` to update by hand |
 | `catalog.enabled` | `false` | Web-based library browser |
 
 Most keys can also be set from the environment (`MOKURO_<SECTION>_<KEY>`, e.g. `MOKURO_OCR_BACKEND`; not `cors.allowed_origins`, the `database.*` keys, `ocr.upgrade.*` or `update.public_key`, which only the config file sets), plus the shortcuts `MOKURO_HOST`, `MOKURO_PORT`, `MOKURO_STORAGE` and `MOKURO_CONFIG`. The full reference is [docs/configuration.md](docs/configuration.md).
@@ -286,7 +287,7 @@ The server checks `releases/latest` for a signed `release.json` every 12 hours (
 | Tarball, `install.sh` as a user, Windows zip or `install.ps1` | One click: downloads the archive, checks the ed25519 signature of the manifest and the sha256, swaps the executable and restarts. |
 | `install.sh` as root (system unit), Docker, distro packages | Notice only: re-run `install.sh`, or pull the new image. |
 
-From a terminal: `mokuro-bunko update check` and `mokuro-bunko update apply [--yes] [--restart]`. On a processor machine `update apply` replaces the binary, but `--restart` starts a library server, so restart the processor yourself (its service); `processor.auto_update: true` in processor.yaml makes a processor follow its library's version. Turn the background check off with `update.check: false`.
+From a terminal: `mokuro-bunko update check` and `mokuro-bunko update apply [--yes] [--restart]`. On a processor machine `update apply` replaces the binary, but `--restart` starts a library server, so restart the processor yourself (its service); Automatic updates are on by default: a self-managed install installs a newer release by itself when nothing is running, then restarts (Docker and package installs never do). Turn them off with `update.auto: false` (or the Updates card's box); a processor follows its library's version unless `processor.auto_update: false` is in processor.yaml. Turn the background check off with `update.check: false`.
 
 ## User roles
 

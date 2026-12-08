@@ -216,7 +216,8 @@ front (`--config`).
 | `processor setup --name` | [Pair a processor](/app/setup/processor) → Name; [Connection](/app/settings/processor) → Name |
 | `processor setup --backend` | CLI-only because it is a 0.5 flag that 0.7 accepts and ignores (any value but auto prints how to narrow the devices with MOKURO_OCR_BACKEND). [Pair a processor](/app/setup/processor) → OCR install → Backend pack is `install-ocr --processor --variant` |
 | `processor setup --tls-verify` | [Pair a processor](/app/setup/processor) → Check the library's certificate; [Connection](/app/settings/processor) |
-| `processor setup --auto-update` | [Pair a processor](/app/setup/processor) → "Update this processor automatically when its library updates" (off by default); [Updates](/app/settings/update) changes it later |
+| `processor setup --auto-update` | [Pair a processor](/app/setup/processor) → "Update this processor automatically when its library updates" (on by default); [Updates](/app/settings/update) changes it later |
+| `processor setup --no-auto-update` | [Pair a processor](/app/setup/processor) → untick "Update this processor automatically when its library updates"; [Updates](/app/settings/update) changes it later |
 | `processor setup --yes` | CLI-only because it answers terminal prompts, and the pages have no prompts |
 | `processor setup --no-install` | CLI-only because it is a hidden 0.5 flag that 0.7 accepts and ignores: neither `processor setup` nor the [pairing](/app/setup/processor) installs OCR; the processor installs its backend pack and models in the background when it first runs |
 | `processor setup --no-service` | CLI-only because the pages never write a service: the tray runs the processor, and `Tray → "Start at login"` starts it at login |

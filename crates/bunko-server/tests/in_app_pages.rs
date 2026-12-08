@@ -63,6 +63,8 @@ fn config(base: std::path::PathBuf, edit: impl FnOnce(&mut Config)) -> Config {
     c.storage.base_path = base;
     c.server.port = 0;
     c.update.check = false;
+    // Nothing in a test run may look for a release or install one.
+    c.update.auto = false;
     c.ocr.local_processing = false;
     c.ocr.autobench = false;
     c.catalog.enrich_community = false;

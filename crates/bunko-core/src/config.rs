@@ -458,7 +458,8 @@ pub struct UpdateConfig {
     /// Release manifest URL (override for mirrors/testing).
     pub manifest_url: String,
     /// Install a newer release on the channel by itself, at a quiet moment, and
-    /// restart (self-managed installs only; opt-in).
+    /// restart. On by default; only self-managed installs act on it (Docker images
+    /// and package-managed installs update from outside and ignore it).
     pub auto: bool,
     /// The ed25519 key (base64) releases are checked against, for a fork or a test
     /// release; empty: the key compiled into this build. Read from the config FILE only:
@@ -474,7 +475,7 @@ impl Default for UpdateConfig {
             manifest_url:
                 "https://github.com/Gnathonic/mokuro-bunko/releases/latest/download/release.json"
                     .into(),
-            auto: false,
+            auto: true,
             public_key: String::new(),
         }
     }
@@ -1560,7 +1561,9 @@ impl Config {
         c.update.check = get_bool(&s, "update", "check", true)?;
         c.update.channel = get_str(&s, "channel", "auto");
         c.update.manifest_url = get_str(&s, "manifest_url", &UpdateConfig::default().manifest_url);
-        c.update.auto = get_bool(&s, "update", "auto", false)?;
+        // On unless the file says off. A file that turns update checks off and says
+        // nothing about `auto` stays quiet: it keeps `auto` off too.
+        c.update.auto = get_bool(&s, "update", "auto", c.update.check)?;
         c.update.public_key = get_str(&s, "public_key", "");
         let update_extra = leftovers(
             s,
@@ -2392,6 +2395,64 @@ mod tests {
         assert_eq!(UpdateConfig::default().channel, "auto");
         let pinned = Config::from_value(&yaml("update: {channel: stable}")).unwrap();
         assert_eq!(pinned.update.channel, "stable");
+    }
+
+    #[test]
+    fn automatic_updates_are_on_unless_the_file_says_off() {
+        // A config with no `update.auto` (written by 0.7 or an earlier 0.8 build) is on.
+        assert!(UpdateConfig::default().auto);
+        assert!(Config::from_value(&Value::Null).unwrap().update.auto);
+        assert!(
+            Config::from_value(&yaml("update: {channel: stable}"))
+                .unwrap()
+                .update
+                .auto
+        );
+        // Update checks turned off, `auto` not mentioned: nothing contacts the release
+        // server, so `auto` stays off with it.
+        assert!(
+            !Config::from_value(&yaml("update: {check: false}"))
+                .unwrap()
+                .update
+                .auto
+        );
+        assert!(
+            Config::from_value(&yaml("update: {check: false, auto: true}"))
+                .unwrap()
+                .update
+                .auto
+        );
+        // A config that sets it keeps what it says.
+        assert!(
+            !Config::from_value(&yaml("update: {auto: false}"))
+                .unwrap()
+                .update
+                .auto
+        );
+        assert!(
+            Config::from_value(&yaml("update: {auto: true}"))
+                .unwrap()
+                .update
+                .auto
+        );
+    }
+
+    #[test]
+    fn turning_automatic_updates_off_is_written_and_read_back() {
+        // Off differs from the default, so `auto: false` is written and survives a reload.
+        let mut c = Config::from_value(&Value::Null).unwrap();
+        c.update.auto = false;
+        let back = Config::from_value(&c.to_value()).unwrap();
+        assert!(!back.update.auto);
+        assert_eq!(c.to_value()["update"]["auto"], json!(false));
+        // On round-trips as on, whether the section is written or left out.
+        c.update.auto = true;
+        assert!(Config::from_value(&c.to_value()).unwrap().update.auto);
+        // `config set` turns it off and on again.
+        c.set_by_dotted_key("update.auto", "false").unwrap();
+        assert!(!c.update.auto);
+        c.set_by_dotted_key("update.auto", "true").unwrap();
+        assert!(c.update.auto);
     }
 
     #[test]

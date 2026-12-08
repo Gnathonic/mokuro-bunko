@@ -14,6 +14,8 @@ fn config(base: std::path::PathBuf, registration: &str) -> Config {
     c.server.serve_readers = false;
     c.registration.mode = registration.into();
     c.update.check = false;
+    // Nothing in a test run may look for a release or install one.
+    c.update.auto = false;
     c.ocr.local_processing = false;
     c.ocr.autobench = false;
     c.catalog.enrich_community = false;

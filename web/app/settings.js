@@ -211,7 +211,7 @@
     await loadAutoUpdate();
   }
 
-  // The opt-in: the library server's update.auto and/or the processor's
+  // The switch: the library server's update.auto and/or the processor's
   // processor.auto_update, whichever this machine has.
   async function loadAutoUpdate() {
     showError($('err-update-auto'), null);
