@@ -210,7 +210,8 @@ jobs:
           $v = & $win --version | Out-String
           Write-Host "window: $v"
           if ($LASTEXITCODE -ne 0 -or $v -notmatch "mokuro-bunko-window") { throw "mokuro-bunko-window --version failed" }
-          $null = "" | & $win
+          # Piped on to Out-Null: PowerShell waits for a GUI program, and sets its exit code, only then.
+          "" | & $win | Out-Null
           if ($LASTEXITCODE -ne 2) { throw "mokuro-bunko-window without an address exited $LASTEXITCODE, not 2" }
           $wv = Get-ItemProperty -ErrorAction SilentlyContinue "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
           Write-Host "WebView2 runtime on the runner: $($wv.pv)"
