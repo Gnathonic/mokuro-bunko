@@ -114,7 +114,7 @@ fn the_tray_falls_back_when_this_helper_cannot_show_the_page() {
                 c.env_remove("DISPLAY")
                     .env_remove("WAYLAND_DISPLAY")
                     .env_remove("GDK_BACKEND");
-                c
+                Ok(c)
             },
             move |e| tx.send(e).unwrap(),
         )
@@ -123,4 +123,19 @@ fn the_tray_falls_back_when_this_helper_cannot_show_the_page() {
     let e = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(e.status, format!("exit code {}", exit::NO_WEB_VIEW));
     assert!(!e.reason().contains(CODE), "{}", e.reason());
+}
+
+/// The tray's version check (`bunko_tray::window::check_helper`) takes this helper's
+/// `--version` answer for this release, and for no other: a helper an update left
+/// beside a tray of another release is not started.
+#[test]
+fn the_tray_takes_this_helper_for_this_release_only() {
+    let exe = std::path::Path::new(env!("CARGO_BIN_EXE_mokuro-bunko-window"));
+    let wait = Duration::from_secs(10);
+    assert_eq!(
+        bunko_tray::window::check_helper(exe, env!("CARGO_PKG_VERSION"), wait),
+        Ok(())
+    );
+    let e = bunko_tray::window::check_helper(exe, "0.0.1", wait).unwrap_err();
+    assert!(e.contains("this program is 0.0.1"), "{e}");
 }

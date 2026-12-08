@@ -15,13 +15,21 @@
 //! * Any non-zero exit within [`crate::launch::EARLY`] (10 s) of its start counts as
 //!   "it could not show the page": the page opens in the system browser with a fresh
 //!   sign-in code. So does a helper that is missing or does not start.
+//! * Before it starts a helper, the tray asks it `--version`
+//!   (`mokuro-bunko-window <version>`) and uses it only when that is the tray's own
+//!   release ([`Window::helper_is_ours`]): a helper of another release (one an update
+//!   could not replace, one copied in by hand, the new one while this tray still runs
+//!   the release it replaced) may not keep this contract, so the page opens in the
+//!   browser instead. The answer is kept until the file changes.
 
 use crate::launch::{self, EarlyExit, Piped};
+use crate::selfupdate::{self, FileId};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 /// The helper's file name.
 pub const HELPER: &str = if cfg!(windows) {
@@ -30,10 +38,40 @@ pub const HELPER: &str = if cfg!(windows) {
     "mokuro-bunko-window"
 };
 
+/// How long the helper has to answer `--version` (it answers before it looks for a
+/// display or a web view: milliseconds; a virus scan of a new file can take seconds).
+pub const VERSION_WAIT: Duration = Duration::from_secs(10);
+
 /// The helper beside the program `exe` (the tray's own executable), when it is there.
 pub fn helper_beside(exe: &Path) -> Option<PathBuf> {
     let helper = exe.parent()?.join(HELPER);
     helper.is_file().then_some(helper)
+}
+
+/// The release in the helper's `--version` answer (`mokuro-bunko-window 0.8.0`).
+pub fn parse_helper_version(out: &str) -> Option<&str> {
+    let v = out
+        .lines()
+        .next()?
+        .trim()
+        .strip_prefix("mokuro-bunko-window ")?
+        .trim();
+    (!v.is_empty() && !v.contains(char::is_whitespace)).then_some(v)
+}
+
+/// Whether the helper at `helper` is of release `want` (its `--version`, at most `wait`).
+/// `Err`: why not, for the log.
+pub fn check_helper(helper: &Path, want: &str, wait: Duration) -> Result<(), String> {
+    let out = selfupdate::version_output(helper, wait)
+        .ok_or_else(|| format!("{} did not tell its version", helper.display()))?;
+    match parse_helper_version(&out) {
+        Some(v) if v.trim_start_matches('v') == want.trim_start_matches('v') => Ok(()),
+        Some(v) => Err(format!(
+            "{} is release {v}, this program is {want}",
+            helper.display()
+        )),
+        None => Err(format!("{} did not tell its version", helper.display())),
+    }
 }
 
 /// How [`Window::show`] showed a page.
@@ -45,10 +83,15 @@ pub enum Shown {
     Started(u32),
 }
 
+/// A version check's answer for one helper file: its path, the file, and the answer.
+type Checked = (PathBuf, FileId, Result<(), String>);
+
 /// The tray's one window: the helper it started last, while it runs.
 #[derive(Default)]
 pub struct Window {
     open: Mutex<Option<Piped>>,
+    /// The last version check: the helper's path and file, and the answer.
+    checked: Mutex<Option<Checked>>,
 }
 
 impl Window {
@@ -56,13 +99,31 @@ impl Window {
         Window::default()
     }
 
+    /// Whether the helper at `helper` is of release `want` ([`check_helper`]), asked
+    /// once per file: the answer stands until the file is replaced.
+    pub fn helper_is_ours(&self, helper: &Path, want: &str) -> Result<(), String> {
+        let id = selfupdate::file_id(helper)
+            .ok_or_else(|| format!("{} is not there", helper.display()))?;
+        let mut checked = self.checked.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((p, i, r)) = checked.as_ref()
+            && p == helper
+            && *i == id
+        {
+            return r.clone();
+        }
+        let r = check_helper(helper, want, VERSION_WAIT);
+        *checked = Some((helper.to_path_buf(), id, r.clone()));
+        r
+    }
+
     /// Show `url` in the open window, or start a helper (`cmd`) with it. `on_early_exit`
     /// runs when a new helper fails within [`launch::EARLY`]; the caller then opens the
-    /// page in the browser. An error: the helper did not start at all.
+    /// page in the browser. An error: no helper started (`cmd` refused one, or it did
+    /// not start at all).
     pub fn show(
         &self,
         url: &str,
-        cmd: impl FnOnce() -> Command,
+        cmd: impl FnOnce() -> std::io::Result<Command>,
         on_early_exit: impl FnOnce(EarlyExit) + Send + 'static,
     ) -> std::io::Result<Shown> {
         let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
@@ -76,7 +137,7 @@ impl Window {
         }
         // None open (or it just went): a new one. The old pipe closes here.
         *open = None;
-        let mut p = launch::spawn_watched_piped(cmd(), launch::EARLY, on_early_exit)?;
+        let mut p = launch::spawn_watched_piped(cmd()?, launch::EARLY, on_early_exit)?;
         // A fresh pipe: the line fits its buffer, so this does not wait on the helper.
         // A helper that is gone already is the early-exit watcher's to report.
         let _ = writeln!(p.stdin, "{url}").and_then(|()| p.stdin.flush());
@@ -113,11 +174,11 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn sh(script: String) -> impl FnOnce() -> Command {
+    fn sh(script: String) -> impl FnOnce() -> std::io::Result<Command> {
         move || {
             let mut c = Command::new("/bin/sh");
             c.arg("-c").arg(script);
-            c
+            Ok(c)
         }
     }
 
@@ -222,9 +283,95 @@ mod tests {
         let w = Window::new();
         let r = w.show(
             "http://127.0.0.1:1/app/",
-            || Command::new(&missing),
+            || Ok(Command::new(&missing)),
             |_| panic!("not started, so no early exit"),
         );
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn the_helper_version_line() {
+        assert_eq!(
+            parse_helper_version("mokuro-bunko-window 0.8.0\n"),
+            Some("0.8.0")
+        );
+        assert_eq!(
+            parse_helper_version("mokuro-bunko-window 0.8.0-beta.2"),
+            Some("0.8.0-beta.2")
+        );
+        assert_eq!(parse_helper_version("mokuro-bunko, version 0.8.0"), None);
+        assert_eq!(parse_helper_version("mokuro-bunko-window \n"), None);
+        assert_eq!(
+            parse_helper_version("mokuro-bunko-window 0.8.0 extra"),
+            None
+        );
+        assert_eq!(parse_helper_version(""), None);
+    }
+
+    /// A stand-in helper at `dir/HELPER` that answers `--version` with `line` (and
+    /// counts how often it was asked in `dir/asked`).
+    #[cfg(unix)]
+    fn helper_answering(dir: &Path, line: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join(HELPER);
+        let script = format!(
+            "#!/bin/sh\necho x >> '{}'\n[ \"$1\" = --version ] && echo '{line}'\n",
+            dir.join("asked").display()
+        );
+        // Through a new file: a rewrite of the same file is a new file to the cache
+        // only through its size or time, which a test cannot count on.
+        let tmp = dir.join(".helper.new");
+        std::fs::write(&tmp, script).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&tmp, &p).unwrap();
+        p
+    }
+
+    /// Only a helper of the tray's own release is used; the answer is kept until the
+    /// file is replaced (an update), and asked again then.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_helper_of_this_release_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = || {
+            std::fs::read_to_string(dir.path().join("asked"))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        let w = Window::new();
+        let h = helper_answering(dir.path(), "mokuro-bunko-window 0.8.1");
+        let e = w.helper_is_ours(&h, "0.8.0").unwrap_err();
+        assert!(e.contains("is release 0.8.1, this program is 0.8.0"), "{e}");
+        assert!(w.helper_is_ours(&h, "0.8.0").is_err());
+        assert_eq!(asked(), 1, "asked once per file");
+        // The update put this release's in its place.
+        let h = helper_answering(dir.path(), "mokuro-bunko-window 0.8.0");
+        assert_eq!(w.helper_is_ours(&h, "0.8.0"), Ok(()));
+        assert_eq!(w.helper_is_ours(&h, "0.8.0"), Ok(()));
+        assert_eq!(asked(), 2);
+        // One that does not answer as the helper does (or not at all) is not used.
+        let h = helper_answering(dir.path(), "something else");
+        assert!(w.helper_is_ours(&h, "0.8.0").is_err());
+        let none = dir.path().join("gone");
+        assert!(check_helper(&none, "0.8.0", Duration::from_secs(5)).is_err());
+        assert!(w.helper_is_ours(&none, "0.8.0").is_err());
+    }
+
+    /// A helper refused by the caller's command (another release) starts nothing: the
+    /// caller opens the browser.
+    #[test]
+    fn a_refused_helper_starts_nothing() {
+        let w = Window::new();
+        let r = w.show(
+            "http://127.0.0.1:1/app/",
+            || {
+                Err(std::io::Error::other(
+                    "mokuro-bunko-window is release 0.8.1",
+                ))
+            },
+            |_| panic!("not started, so no early exit"),
+        );
+        assert!(r.unwrap_err().to_string().contains("0.8.1"));
     }
 }

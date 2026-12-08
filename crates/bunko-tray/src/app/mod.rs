@@ -972,9 +972,9 @@ impl App {
 
 /// A page of an instance's control host (`next`, `/app/...`), signed in with a fresh
 /// single-use code (asked for off the UI thread): in Bunko's own window when its helper
-/// is beside the program (`crate::window`; the window open already takes it), else in
-/// the browser. A helper that cannot show it (it exits at once) leaves the page to the
-/// browser, with a new code.
+/// is beside the program and of this release (`crate::window`; the window open already
+/// takes it), else in the browser. A helper that cannot show it (it exits at once)
+/// leaves the page to the browser, with a new code.
 fn open_signed_in(
     exe: &Path,
     window: &Arc<crate::window::Window>,
@@ -995,7 +995,12 @@ fn open_signed_in(
             }
         };
         if let Some(helper) = helper {
+            // A new helper only when it is this release's (the window open already
+            // is: this tray started it).
             let cmd = || {
+                window
+                    .helper_is_ours(&helper, env!("CARGO_PKG_VERSION"))
+                    .map_err(std::io::Error::other)?;
                 #[allow(unused_mut)]
                 let mut cmd = std::process::Command::new(&helper);
                 #[cfg(windows)]
@@ -1003,7 +1008,7 @@ fn open_signed_in(
                     use std::os::windows::process::CommandExt;
                     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
                 }
-                cmd
+                Ok(cmd)
             };
             let (m, c, n) = (monitor.clone(), control.clone(), next.clone());
             let shown = window.show(&url, cmd, move |e| {
