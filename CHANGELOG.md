@@ -234,6 +234,16 @@
   engines that run on ONNX Runtime on the CPU.
 
 ### Added
+- **Turning readers on asks a passwordless admin for a password first.** On a server
+  set up to listen on this computer only, without an admin password, **Let readers
+  connect** (admin panel, Library) opens a short form: the password and its
+  confirmation (8 to 128 characters). `PUT /_admin/api/storage/readers` sets it and
+  turns readers on in one request (`admin_password`), and refuses with 409
+  `password_required` while the admin has none; the page then signs in again with the
+  new password, since a new password ends the account's sessions. On a server whose
+  `server.host` is a loopback address the form also says that readers on other devices
+  need `server.host: 0.0.0.0` (or `MOKURO_HOST`) and a restart: the switch does not
+  change where the server listens.
 - **Keep the library in a folder you choose** (`storage.library.backend: folder`,
   `storage.library.path`, `MOKURO_LIBRARY_PATH`): the same folder Mokuro Reader's
   Local Folder uses, on this computer, a second disk or a mounted share. Bunko treats
@@ -603,6 +613,19 @@
   are test builds, never offered as an update.
 
 ### Changed
+- **The admin panel of a Bunko that does not host readers has four tabs: Library, OCR,
+  This computer and Status.** With `server.serve_readers` off, Users, Invites, Audit,
+  Analytics, Connectivity and the Settings sections for access, CORS and the catalog are
+  hidden and their data is not loaded. Library is the Storage tab (`#storage`, and
+  `#library`); OCR holds the Settings tab's OCR section (generations, failed volumes,
+  processors, upgrades, queue order, library scan) and the queue page's switches, and
+  `#settings` opens it; This computer is the This server tab (`#server`); Status drops
+  the Users count. A link to a hidden tab opens Library. **Let readers connect** (the
+  Readers switch, reworded) brings the other tabs back at once, and turning it off
+  hides them again. `GET /_admin/api/status` says which panel to show (`panel`:
+  `serve_readers`, `local_only`, `has_password`), read before any tab appears. With
+  readers, the panel is as before, its Storage tab now named Library. The header's
+  Catalog link is left out while the catalog is not served.
 - **`nar-small` reads with the `r16` model** of `muscgab/manga-ocr-nar-small` (commit
   `8cc14c1`) instead of the model of the repository's first release: +1.0 Composite on
   JMangaBench_Read through the pipeline (95.84 against 94.84; +0.7 on

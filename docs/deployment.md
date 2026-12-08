@@ -1058,7 +1058,7 @@ services:
       - PGID=1000
       - MOKURO_LIBRARY_BACKEND=folder
       - MOKURO_LIBRARY_PATH=/library
-      # Lets the setup wizard and the Storage tab choose a folder in the mount.
+      # Lets the setup wizard and the Library tab choose a folder in the mount.
       - MOKURO_LIBRARY_FOLDER_ROOTS=/library
 volumes:
   mokuro-data:
@@ -1072,7 +1072,7 @@ volumes:
   on the server's own machine, and inside a container it would list the
   container's folders anyway.
 - A browser on the Docker host reaches the container through Docker's network, so
-  Bunko counts it as another computer: the wizard and the Storage tab connect a
+  Bunko counts it as another computer: the wizard and the Library tab connect a
   library folder only at or under `MOKURO_LIBRARY_FOLDER_ROOTS`
   (`storage.library.folder_roots`), which no page can change. Without it they
   refuse and say so; `docker exec -it mokuro-bunko mokuro-bunko library connect
