@@ -4,7 +4,8 @@
 //! work says why instead of doing nothing.
 
 use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -75,35 +76,44 @@ pub fn spawn_watched(
     window: Duration,
     on_early_exit: impl FnOnce(EarlyExit) + Send + 'static,
 ) -> std::io::Result<u32> {
-    spawn_watched_input(cmd, None, window, on_early_exit)
+    spawn(cmd, false, window, on_early_exit).map(|(pid, _, _)| pid)
 }
 
-/// [`spawn_watched`], with `input` written to the child's stdin (then closed): what a
-/// helper must not get on its command line, which other local users can read (a
-/// sign-in link).
-pub fn spawn_watched_input(
-    mut cmd: Command,
-    input: Option<String>,
+/// A child started by [`spawn_watched_piped`]: its standard input stays open for
+/// more lines.
+pub struct Piped {
+    pub pid: u32,
+    pub stdin: ChildStdin,
+    /// Set once the child has exited.
+    pub exited: Arc<AtomicBool>,
+}
+
+/// [`spawn_watched`] with the child's standard input kept open (Bunko's window: each
+/// line is a page to show; closing it closes the window).
+pub fn spawn_watched_piped(
+    cmd: Command,
     window: Duration,
     on_early_exit: impl FnOnce(EarlyExit) + Send + 'static,
-) -> std::io::Result<u32> {
-    cmd.stdin(if input.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    })
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped());
+) -> std::io::Result<Piped> {
+    let (pid, stdin, exited) = spawn(cmd, true, window, on_early_exit)?;
+    let stdin = stdin.ok_or_else(|| std::io::Error::other("no standard input"))?;
+    Ok(Piped { pid, stdin, exited })
+}
+
+fn spawn(
+    mut cmd: Command,
+    piped: bool,
+    window: Duration,
+    on_early_exit: impl FnOnce(EarlyExit) + Send + 'static,
+) -> std::io::Result<(u32, Option<ChildStdin>, Arc<AtomicBool>)> {
+    cmd.stdin(if piped { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
     let started = Instant::now();
     let mut child = cmd.spawn()?;
     let pid = child.id();
-    if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
-        std::thread::spawn(move || {
-            use std::io::Write;
-            let _ = stdin.write_all(text.as_bytes());
-            let _ = stdin.write_all(b"\n");
-        });
-    }
+    let stdin = child.stdin.take();
+    let exited = Arc::new(AtomicBool::new(false));
     let lines: Arc<Mutex<Vec<String>>> = Arc::default();
     let reader = child.stderr.take().map(|err| {
         let lines = lines.clone();
@@ -122,8 +132,10 @@ pub fn spawn_watched_input(
             }
         })
     });
+    let flag = exited.clone();
     std::thread::spawn(move || {
         let status = child.wait();
+        flag.store(true, Ordering::SeqCst);
         if let Some(r) = reader {
             let _ = r.join();
         }
@@ -144,7 +156,7 @@ pub fn spawn_watched_input(
             last_line,
         });
     });
-    Ok(pid)
+    Ok((pid, stdin, exited))
 }
 
 /// A desktop notification for a failure the user caused by clicking (macOS only:
