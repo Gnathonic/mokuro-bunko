@@ -758,13 +758,27 @@ fn disconnect_waits_then_exports() {
     bunko_server::storage::disconnect::sweep_disconnected(&cloud);
     assert!(dir.join(".upgrade-originals/keep.mokuro").is_file());
     // The sweep runs at the next start, in a new process (`bunko_update::restart`). Here
-    // it runs in the same one, after dropping the store: on Windows a file still open in
-    // a winding-down thread cannot be removed (unlinked elsewhere), so the directory is
-    // only checked off Windows; a later sweep removes it.
+    // it runs in the same one, right after dropping the store, whose runtime shuts down
+    // without waiting (`shutdown_background`): a task still winding down can write into
+    // the store directory while the sweep empties it, and the sweep fails (about once
+    // in 40 runs of this file under load). The sweep then leaves the directory marked
+    // and a later one removes it, as the next start would. On Windows a file still open in a winding-down thread cannot be removed
+    // (unlinked elsewhere), so the directory is only checked off Windows.
     #[cfg(not(windows))]
     {
-        assert!(!dir.join("state.sqlite").exists());
-        assert!(!dir.join(".disconnected").exists());
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while dir.join("state.sqlite").exists() || dir.join(".disconnected").exists() {
+            assert!(
+                std::time::Instant::now() < until,
+                "the sweep left {:?}",
+                std::fs::read_dir(&dir)
+                    .map(|rd| rd.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
+                    .unwrap_or_default()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+            bunko_server::storage::disconnect::sweep_disconnected(&cloud);
+        }
+        assert!(dir.join(".upgrade-originals/keep.mokuro").is_file());
     }
 }
 
