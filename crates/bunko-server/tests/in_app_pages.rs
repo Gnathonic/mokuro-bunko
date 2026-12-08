@@ -513,3 +513,82 @@ async fn an_app_made_server_with_readers_and_an_admin_hosts_as_before() {
     let r = send(&main, "GET", "/_admin/api/status", who, None).await;
     assert_eq!(r.status, StatusCode::OK);
 }
+
+/// The OCR presets (`POST /_admin/api/ocr/generations/preset`) and the routes the
+/// picker reads (the generations, their stats, a layer's benchmark, the queue's
+/// status) are the app's too: the desktop app's mark is the admin there; unmarked,
+/// they refuse, and nothing changes.
+#[tokio::test]
+async fn presets_through_the_apps_pages() {
+    let s = made_by_the_app();
+    let app = &s.routers.app;
+    let r = send(app, "POST", "/setup/api/complete", APP, Some(simple())).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    // The OCR scheduler answers the list's rates and memory (as `serve` starts it).
+    s.services.ocr.start(s.services.stop.child_token());
+
+    let preset = |who, body| {
+        send(
+            app,
+            "POST",
+            "/_admin/api/ocr/generations/preset",
+            who,
+            Some(body),
+        )
+    };
+    // Unmarked: refused, a dry run included.
+    let dry = json!({"preset": "open-licences", "dry_run": true});
+    let r = preset(NOBODY, dry.clone()).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    let r = preset(NOBODY, json!({"preset": "open-licences"})).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    for path in [
+        "/_admin/api/ocr/generations",
+        "/_admin/api/ocr/generations/stats",
+    ] {
+        let r = send(app, "GET", path, NOBODY, None).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{path}: {}", r.text());
+    }
+
+    // Marked: the list carries the catalog, the dry run saves nothing, Apply saves.
+    let r = send(app, "GET", "/_admin/api/ocr/generations", APP, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let listed = r.json();
+    assert_eq!(listed["preset"], "default");
+    assert!(listed["preset_catalog"]["presets"].is_array());
+    let primary = listed["generations"][0]["id"].as_str().unwrap().to_string();
+    let r = preset(APP, dry).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let d = r.json();
+    assert_eq!(d["dry_run"], true);
+    assert_eq!(
+        d["preview"]["order"],
+        json!(["hayai-nova", "ppocr-manga", "paddle-manga"])
+    );
+    assert_eq!(s.services.core.config.read().ocr.preset, "default");
+    let r = preset(APP, json!({"preset": "open-licences"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["preset"], "open-licences");
+    let saved = bunko_core::config::load_config(s.services.core.config_path.as_deref()).unwrap();
+    assert_eq!(saved.ocr.preset, "open-licences");
+    assert_eq!(saved.ocr.generations.len(), 3);
+    // The unmarked apply above changed nothing: the list is the preset's.
+    let r = send(app, "GET", "/_admin/api/ocr/generations/stats", APP, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+
+    // A layer's benchmark and the queue's status answer the app (whatever the OCR
+    // here says), and refuse the unmarked.
+    let bench = format!("/_admin/api/ocr/generations/{primary}/bench");
+    let r = send(app, "GET", &bench, APP, None).await;
+    assert!(
+        !matches!(r.status.as_u16(), 401 | 403 | 410),
+        "{}: {}",
+        r.status,
+        r.text()
+    );
+    let r = send(app, "GET", &bench, NOBODY, None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    let r = send(app, "GET", "/queue/api/status", APP, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    s.services.stop.cancel();
+}

@@ -511,6 +511,179 @@ mod tests {
         );
     }
 
+    /// The OCR presets through the real control channel: a library server the app made
+    /// (`admin.in_app`), its pages (`bunko_server::app::app_pages`) mounted here. With
+    /// the control token (bearer, or the cookie with this listener's Origin) a preset's
+    /// dry run and Apply work under `/app/library/`; without it they are refused and
+    /// nothing changes.
+    #[tokio::test]
+    async fn presets_through_the_control_channel_need_the_token() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = bunko_core::Config::default();
+        c.storage.base_path = dir.path().join("storage");
+        c.server.port = 0;
+        c.update.check = false;
+        c.ocr.local_processing = false;
+        c.ocr.autobench = false;
+        c.catalog.enrich_community = false;
+        c.analytics.enabled = false;
+        c.admin.in_app = true;
+        std::fs::create_dir_all(c.storage.layout().library()).unwrap();
+        // A machine that can run OCR (the simple setup asks for one); it does nothing.
+        struct Machine;
+        impl bunko_server::machine::Machine for Machine {
+            fn overview(&self) -> serde_json::Value {
+                serde_json::json!({})
+            }
+            fn setup_options(&self) -> serde_json::Value {
+                serde_json::json!({"default_on": false, "choices": [{"id": "auto"}]})
+            }
+            fn backend_locked(&self) -> Option<String> {
+                None
+            }
+            fn ocr_changed(&self, _: &bunko_core::Config, _: bool, _: bool) -> serde_json::Value {
+                serde_json::json!({})
+            }
+            fn install(&self, _: bool) -> Result<serde_json::Value, String> {
+                Ok(serde_json::json!({}))
+            }
+            fn remove(&self) -> Result<serde_json::Value, String> {
+                Ok(serde_json::json!({}))
+            }
+            fn start_job(&self, _: &str, _: Option<&str>) -> Result<serde_json::Value, String> {
+                Err("no".into())
+            }
+            fn job(&self, _: u64, _: u64) -> Option<serde_json::Value> {
+                None
+            }
+            fn logs(&self, _: usize) -> serde_json::Value {
+                serde_json::json!({})
+            }
+        }
+        let opts = bunko_server::app::ServeOptions {
+            machine: Some(Arc::new(Machine)),
+            ..bunko_server::app::ServeOptions::default()
+        };
+        let services =
+            bunko_server::app::Services::new(c, Some(dir.path().join("config.yaml")), &opts)
+                .unwrap();
+        let pages = bunko_server::app::assemble_all(&services, &opts).app;
+        let mut state = AppState::new(
+            Role::Server,
+            "secret-token".into(),
+            LoginCodes::default(),
+            dir.path().join("config.yaml"),
+            None,
+        );
+        state.library_pages = Some(pages);
+        let app = router(Arc::new(state));
+        let send =
+            |method: &str, uri: &str, headers: &[(&str, &str)], body: Option<serde_json::Value>| {
+                let mut b = Request::builder().method(method).uri(uri);
+                for (k, v) in headers {
+                    b = b.header(*k, *v);
+                }
+                let req = match body {
+                    Some(v) => b
+                        .header("content-type", "application/json")
+                        .body(Body::from(v.to_string()))
+                        .unwrap(),
+                    None => b.body(Body::empty()).unwrap(),
+                };
+                let app = app.clone();
+                async move {
+                    let r = app.oneshot(req).await.unwrap();
+                    let status = r.status();
+                    let body = axum::body::to_bytes(r.into_body(), 1 << 22).await.unwrap();
+                    let v: serde_json::Value =
+                        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                    (status, v)
+                }
+            };
+        let host = ("host", "127.0.0.1:4567");
+        let token = ("authorization", "Bearer secret-token");
+        let cookie = ("cookie", "bunko_control_4567=secret-token");
+        let origin = ("origin", "http://127.0.0.1:4567");
+        let preset = "/app/library/_admin/api/ocr/generations/preset";
+
+        // The simple setup, through the channel (no admin account is made).
+        let simple = serde_json::json!({"purpose": "simple",
+            "admin": {"username": "", "password": ""},
+            "registration": {"mode": "disabled"},
+            "library": {"serve_readers": false, "link_progress": false},
+            "ocr": {"on": false}});
+        let (s, v) = send(
+            "POST",
+            "/app/library/setup/api/complete",
+            &[host, token, origin],
+            Some(simple),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        // The OCR scheduler answers the list's rates and memory (as `serve` starts it).
+        services.ocr.start(services.stop.child_token());
+
+        let dry = serde_json::json!({"preset": "open-licences", "dry_run": true});
+        let apply = serde_json::json!({"preset": "open-licences"});
+        // No token, a wrong one, or the cookie from another origin: refused.
+        let (s, _) = send("POST", preset, &[host], Some(dry.clone())).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        let (s, _) = send(
+            "POST",
+            preset,
+            &[host, ("authorization", "Bearer no")],
+            Some(apply.clone()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        let (s, _) = send(
+            "POST",
+            preset,
+            &[host, cookie, ("origin", "http://127.0.0.1:5173")],
+            Some(apply.clone()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        let (s, _) = send(
+            "GET",
+            "/app/library/_admin/api/ocr/generations",
+            &[host],
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        assert_eq!(services.core.config.read().ocr.preset, "default");
+
+        // With the token: the list, a dry run (saves nothing), then Apply (the cookie,
+        // as the page sends it: no Authorization header, its own Origin).
+        let (s, v) = send(
+            "GET",
+            "/app/library/_admin/api/ocr/generations",
+            &[host, token],
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["preset"], "default");
+        let (s, v) = send("POST", preset, &[host, token], Some(dry)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["dry_run"], true);
+        assert_eq!(
+            v["preview"]["order"],
+            serde_json::json!(["hayai-nova", "ppocr-manga", "paddle-manga"])
+        );
+        assert_eq!(services.core.config.read().ocr.preset, "default");
+        let (s, v) = send("POST", preset, &[host, cookie, origin], Some(apply)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["preset"], "open-licences");
+        assert_eq!(services.core.config.read().ocr.preset, "open-licences");
+        let file = dir.path().join("config.yaml");
+        let saved = bunko_core::config::load_config(Some(file.as_path())).unwrap();
+        assert_eq!(saved.ocr.preset, "open-licences");
+        services.stop.cancel();
+    }
+
     /// The guard on every page and API route: loopback Host, the token (bearer or
     /// cookie), and a same-origin `Origin` on cookie-authenticated POSTs.
     #[tokio::test]
