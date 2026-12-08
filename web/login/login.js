@@ -43,6 +43,20 @@ function safeNext() {
     return './';
 }
 
+// Sent here by a page that needs a sign-in (`?next=`): on this computer, an admin
+// account without a password (the simple setup's) signs in by itself. The server names
+// it only to a request from this computer, to a server that listens here only.
+(async () => {
+    if (!new URLSearchParams(window.location.search).get('next')) return;
+    try {
+        const r = await fetch('login/api/local', { cache: 'no-store' });
+        const d = r.ok ? await r.json() : {};
+        if (!d.username) return;
+        await window.mokuroAuth.signIn(d.username, '');
+        window.location.replace(safeNext());
+    } catch (_) { /* the form, then */ }
+})();
+
 form.addEventListener('submit', async (e) => {
     e.preventDefault();
     

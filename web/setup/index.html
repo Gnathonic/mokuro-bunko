@@ -20,7 +20,12 @@
                     </svg>
                 </div>
                 <h1 class="setup-title">Welcome to Mokuro Bunko</h1>
-                <p class="setup-description">Set up your library in a few steps: where it lives, who reads it, and its OCR.</p>
+                <p class="setup-description" id="welcome-text">Set up your library in a few steps: where it lives, who reads it, and its OCR.</p>
+                <div class="radio-cards" id="purpose-cards" hidden>
+                    <label class="radio-card" id="purpose-simple-card"><input type="radio" name="purpose" value="simple"><div class="radio-card__content"><strong>Add OCR to my Mokuro Reader library</strong><span>The library stays where Mokuro Reader keeps it: Google Drive, OneDrive, MEGA, a WebDAV server or a folder. Bunko reads new volumes and saves their text there. <span id="purpose-simple-access">No accounts, and nothing is reachable from outside this computer.</span></span></div></label>
+                    <label class="radio-card"><input type="radio" name="purpose" value="host"><div class="radio-card__content"><strong>Host a library for readers</strong><span>Readers connect to this Bunko with their own accounts, at home or away. You choose who may join and how they reach it.</span></div></label>
+                    <label class="radio-card" id="purpose-processor-card"><input type="radio" name="purpose" value="processor"><div class="radio-card__content"><strong>Use this computer as a processor</strong><span>No library here: this computer reads the OCR for a Bunko on another machine.</span></div></label>
+                </div>
                 <div class="setup-actions">
                     <button type="button" class="btn btn--primary btn--lg" id="start-btn">Get started</button>
                 </div>
@@ -28,17 +33,16 @@
 
             <!-- Where does your library live? (0.8) -->
             <div class="setup-step" id="step-where">
-                <h2 class="setup-step-title">Where does your library live?</h2>
-                <p class="setup-lede">Bunko looks after the manga where they already are.</p>
+                <h2 class="setup-step-title" id="where-title">Where does your library live?</h2>
+                <p class="setup-lede" id="where-lede">Bunko looks after the manga where they already are.</p>
                 <p class="form-hint" id="where-pinned" hidden></p>
                 <div class="radio-cards" id="where-cards">
-                    <label class="radio-card"><input type="radio" name="where" value="local" checked><div class="radio-card__content"><strong>This computer</strong><span id="where-local-folder">The library folder on this machine.</span></div></label>
+                    <label class="radio-card" id="where-local-card"><input type="radio" name="where" value="local" checked><div class="radio-card__content"><strong>This computer</strong><span id="where-local-folder">The library folder on this machine.</span></div></label>
                     <label class="radio-card"><input type="radio" name="where" value="folder"><div class="radio-card__content"><strong>Local folder</strong><span>A folder you choose: on this computer, a second disk or a mounted share. Pick the same folder as Mokuro Reader's Local Folder.</span></div></label>
                     <label class="radio-card"><input type="radio" name="where" value="gdrive"><div class="radio-card__content"><strong>Google Drive</strong><span>The mokuro-reader folder Mokuro Reader keeps in your Drive.</span></div></label>
                     <label class="radio-card"><input type="radio" name="where" value="onedrive"><div class="radio-card__content"><strong>OneDrive</strong><span>The mokuro-reader folder in your OneDrive.</span></div></label>
                     <label class="radio-card"><input type="radio" name="where" value="mega"><div class="radio-card__content"><strong>MEGA</strong><span>The mokuro-reader folder in your MEGA account.</span></div></label>
                     <label class="radio-card"><input type="radio" name="where" value="webdav"><div class="radio-card__content"><strong>A WebDAV server</strong><span>Nextcloud, ownCloud, a NAS, rclone serve… (https).</span></div></label>
-                    <label class="radio-card" id="where-processor-card" hidden><input type="radio" name="where" value="processor"><div class="radio-card__content"><strong>No library here: read OCR for another Bunko</strong><span>This computer becomes a processor: it OCRs the volumes of a library on another machine.</span></div></label>
                 </div>
                 <div id="where-error" class="form-error" role="alert" hidden></div>
                 <div class="setup-actions">
@@ -208,9 +212,9 @@
 
             <!-- Admin account -->
             <div class="setup-step" id="step-admin">
-                <h2 class="setup-step-title">Admin account</h2>
-                <p class="setup-lede">Manages users, settings and this server.</p>
-                <div class="form-group">
+                <h2 class="setup-step-title" id="admin-title">Admin account</h2>
+                <p class="setup-lede" id="admin-lede">Manages users, settings and this server.</p>
+                <div class="form-group" id="admin-username-group">
                     <label for="admin-username" class="form-label">Username</label>
                     <input type="text" id="admin-username" class="form-input" value="admin" autocomplete="username"
                            pattern="[a-zA-Z0-9_-]{3,32}" required>
@@ -321,6 +325,7 @@
                     <p class="form-hint" id="ocr-backend-note" hidden></p>
                 </div>
                 <p class="form-hint" id="ocr-note"></p>
+                <div id="ocr-error" class="form-error" role="alert" hidden></div>
                 <div class="setup-actions">
                     <button type="button" class="btn btn--secondary" data-prev>Back</button>
                     <button type="button" class="btn btn--primary" id="finish-btn">Finish</button>
@@ -332,6 +337,7 @@
                 <h2 class="setup-step-title">Connect a processor</h2>
                 <p class="setup-lede">This build reads no OCR itself: a processor on another machine (with a GPU, ideally) does.</p>
                 <label class="toggle"><input type="checkbox" role="switch" id="proc-create" checked><span class="toggle__text"><strong>Make a processor account</strong><span>The last page shows the address, user and password to pair the processor with.</span></span></label>
+                <div id="proc-error" class="form-error" role="alert" hidden></div>
                 <div class="setup-actions">
                     <button type="button" class="btn btn--secondary" data-prev>Back</button>
                     <button type="button" class="btn btn--primary" id="proc-finish">Finish</button>

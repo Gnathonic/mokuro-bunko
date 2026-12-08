@@ -1,16 +1,24 @@
-// First-run setup (one path, 0.8 §11): where the library lives (this computer, a
-// folder you choose, Google Drive, OneDrive, MEGA or a WebDAV server), Connect (one button: the server picks
-// the sign-in flow), Check, whether readers connect to this Bunko, the admin account
-// (then who may join and remote access, when readers connect), OCR on this machine
-// (full build) or "Connect a processor" (lite build), Done. Done follows the first
-// sync of a cloud library and the OCR of its first volume; a library on this disk
-// opens the admin panel, where the OCR backend install shows its progress.
+// First-run setup (0.8 §11). The first step asks what this Bunko is for:
+// - OCR for a Mokuro Reader library (the simple setup, full build): where the reader
+//   keeps it (a folder, Google Drive, OneDrive, MEGA or a WebDAV server), Connect,
+//   Check, OCR on this machine, Done. No readers, no registration; from this computer
+//   no admin password either (the server then listens on this computer only), from
+//   another one a single admin password.
+// - Hosting a library: where it lives (this computer too), Connect (one button: the
+//   server picks the sign-in flow), Check, whether readers connect to this Bunko, the
+//   admin account (then who may join and remote access, when readers connect), OCR on
+//   this machine (full build) or "Connect a processor" (lite build), Done.
+// - A processor for another Bunko (full build).
+// Done follows the first sync of a cloud library and the OCR of its first volume; a
+// library on this disk opens the admin panel, where the OCR backend install shows its
+// progress.
 (function () {
     'use strict';
     const $ = (id) => document.getElementById(id);
     let options = { ocr: null, pinned: {}, library: null, local: false };
     let storage = null; // /setup/api/storage
     let where = 'local';
+    let purpose = 'host'; // 'simple', 'host' or 'processor'
     let check = null; // the last Check
     let current = 'step-welcome';
     let polling = null;
@@ -30,11 +38,24 @@
         return el ? el.value : '';
     }
 
+    // The simple setup asks for the admin password only where access control needs one
+    // (another computer, a listen address the environment fixes); never when the
+    // container was given one.
+    const simpleOffered = () => !!(options.simple && options.simple.offered)
+        && (options.pinned || {}).backend !== 'local';
+    const simplePassword = () => !options.admin_preset && !(options.simple && options.simple.passwordless);
+
     function path() {
-        if (where === 'processor') return ['step-welcome', 'step-where', 'step-pa', 'step-pa-done'];
+        if (purpose === 'processor') return ['step-welcome', 'step-pa', 'step-pa-done'];
         const p = ['step-welcome', 'step-where'];
         if (isCloud()) p.push('step-connect', 'step-check');
-        p.push('step-readers', 'step-admin');
+        if (purpose === 'simple') {
+            if (simplePassword()) p.push('step-admin');
+            p.push('step-ocr', 'step-done');
+            return p;
+        }
+        p.push('step-readers');
+        if (!options.admin_preset) p.push('step-admin');
         if (checked('readers') === 'yes') p.push('step-registration', 'step-remote');
         p.push(lite() ? 'step-processor' : 'step-ocr');
         p.push('step-done');
@@ -50,8 +71,10 @@
             '<span class="setup-dot' + (i <= at ? ' active' : '') + '"></span>').join('');
         const first = $(id).querySelector('input:not([type=radio]):not([type=checkbox]):not([disabled]), select, button.btn--primary');
         if (first && at > 0) first.focus();
+        if (id === 'step-where') enterWhere();
         if (id === 'step-readers') enterReaders();
         if (id === 'step-admin') enterAdmin();
+        if (id === 'step-ocr') enterOcr();
     }
     const next = () => { const p = path(); show(p[Math.min(p.indexOf(current) + 1, p.length - 1)]); };
     const prev = () => { const p = path(); show(p[Math.max(p.indexOf(current) - 1, 0)]); };
@@ -80,7 +103,49 @@
         return data;
     }
 
+    // ---- what this Bunko is for -------------------------------------------------------
+
+    function setupPurpose() {
+        const simple = simpleOffered();
+        const processor = !lite();
+        $('purpose-simple-card').hidden = !simple;
+        $('purpose-processor-card').hidden = !processor;
+        // One choice only (a lite build): today's welcome, straight into hosting.
+        const choices = simple || processor;
+        $('purpose-cards').hidden = !choices;
+        if (choices) $('welcome-text').textContent = 'What is this Bunko for?';
+        $('purpose-simple-access').textContent = (options.simple && options.simple.passwordless)
+            ? 'No accounts, and nothing is reachable from outside this computer.'
+            : options.admin_preset
+                ? 'Readers do not connect to Bunko; its admin page uses the password set when this Bunko was made.'
+                : 'Readers do not connect to Bunko; its admin page asks for a password.';
+        const def = document.querySelector('input[name="purpose"][value="' + (simple ? 'simple' : 'host') + '"]');
+        if (def) def.checked = true;
+    }
+
+    function purposeNext() {
+        purpose = checked('purpose') || 'host';
+        next();
+    }
+
     // ---- where does the library live ---------------------------------------------
+
+    // The simple setup works on a library Mokuro Reader keeps: not "This computer"
+    // (Bunko's own library folder).
+    function enterWhere() {
+        const simple = purpose === 'simple';
+        $('where-title').textContent = simple ? 'Where does Mokuro Reader keep your library?' : 'Where does your library live?';
+        $('where-lede').textContent = simple
+            ? 'Bunko works on it in place: the volumes stay where they are.'
+            : 'Bunko looks after the manga where they already are.';
+        $('where-local-card').hidden = simple;
+        const local = document.querySelector('input[name="where"][value="local"]');
+        if (simple && local && local.checked) {
+            const first = document.querySelector('input[name="where"][value="gdrive"]:not([disabled])')
+                || document.querySelector('#where-cards input[name="where"]:not([value="local"]):not([disabled])');
+            if (first) first.checked = true;
+        }
+    }
 
     function setupWhere() {
         const lib = options.library || {};
@@ -122,8 +187,8 @@
     async function whereNext() {
         where = checked('where') || 'local';
         showError($('where-error'), '');
-        if (where === 'processor') {
-            next();
+        if (purpose === 'simple' && where === 'local') {
+            showError($('where-error'), 'Choose where Mokuro Reader keeps the library.');
             return;
         }
         if (where === 'local') {
@@ -731,7 +796,17 @@
                     : 'Automatic installs are off here: install the backend in the admin panel (This server).';
         };
         $('ocr-on').addEventListener('change', note);
+        $('ocr-on').addEventListener('click', () => { ocrTouched = true; });
         note();
+    }
+
+    // The simple setup is there for the OCR: on by default (unless pinned), also
+    // without a GPU, until the toggle was touched.
+    let ocrTouched = false;
+    function enterOcr() {
+        if (purpose !== 'simple' || ocrTouched || $('ocr-on').disabled) return;
+        $('ocr-on').checked = true;
+        $('ocr-on').dispatchEvent(new Event('change'));
     }
 
     function setupPinned(p) {
@@ -754,9 +829,17 @@
 
     // A server this computer alone reaches, with no readers: the password is optional
     // (the account then signs in from this computer only).
-    const passwordOptional = () => !!options.local_only && !!options.local && checked('readers') !== 'yes';
+    const passwordOptional = () => purpose !== 'simple' && !!options.local_only && !!options.local && checked('readers') !== 'yes';
 
     function enterAdmin() {
+        // The simple setup: one password for the account admin, and why it is asked.
+        const simple = purpose === 'simple';
+        $('admin-title').textContent = simple ? 'Admin password' : 'Admin account';
+        $('admin-lede').textContent = simple
+            ? ((options.simple && options.simple.password_reason) || '') + ' You sign in to it as admin.'
+            : 'Manages users, settings and this server.';
+        $('admin-username-group').hidden = simple;
+        if (simple) $('admin-username').value = 'admin';
         const optional = passwordOptional();
         $('admin-password-optional').hidden = !optional;
         $('admin-password').required = !optional;
@@ -803,12 +886,51 @@
 
     // ---- finish and Done -------------------------------------------------------------------
 
+    // Sign in with the password (it buys a bearer token for this tab, as
+    // /_static/nav.js does; it is not kept). An empty password: the admin without one,
+    // from this computer (tries again while the server restarts onto its new address).
+    async function signIn(username, password, tries) {
+        for (let i = 0; i < (tries || 1); i++) {
+            try {
+                const t = await fetch('login/api/token', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ username, password, kind: 'web', label: 'web page' }),
+                });
+                if (t.ok) {
+                    const td = await t.json();
+                    sessionStorage.setItem('mokuro_token', td.token);
+                    sessionStorage.setItem('mokuro_user', JSON.stringify(td.user));
+                    return td.token;
+                }
+            } catch (_) { /* restarting */ }
+            if (i + 1 < (tries || 1)) await new Promise((r) => setTimeout(r, 1000));
+        }
+        return null;
+    }
+
+    // The admin without a password, once the server listens on this computer only (the
+    // restart may still be draining the old listener): wait until the server names
+    // the account to this page (GET login/api/local), then sign in.
+    async function signInHere(username) {
+        for (let i = 0; i < 60; i++) {
+            try {
+                const d = await getJSON('login/api/local');
+                if (d.username) return signIn(d.username, '');
+            } catch (_) { /* restarting */ }
+            await new Promise((r) => setTimeout(r, 1000));
+        }
+        return signIn(username, '');
+    }
+
     async function finish(btn) {
         btn.disabled = true;
-        const username = $('admin-username').value.trim();
-        const password = $('admin-password').value;
-        const readers = checked('readers') === 'yes';
+        const simple = purpose === 'simple';
+        const username = options.admin_preset ? 'admin' : $('admin-username').value.trim();
+        const password = options.admin_preset || (simple && !simplePassword()) ? '' : $('admin-password').value;
+        const readers = !simple && checked('readers') === 'yes';
         const payload = {
+            purpose: simple ? 'simple' : 'host',
             admin: { username, password },
             registration: { mode: readers ? (checked('reg-mode') || 'self') : 'disabled' },
             library: { serve_readers: readers, link_progress: readers && isCloud() && $('readers-link').checked },
@@ -835,30 +957,29 @@
             if (readers && (/^(HTTPS|Dynamic DNS|remote|http)/i.test(msg) || /origin/.test(msg))) {
                 show('step-remote');
                 showError($('remote-error'), msg);
-            } else {
+            } else if (path().includes('step-admin')) {
                 show('step-admin');
                 showError($('admin-error'), msg);
+            } else {
+                // No admin step here (the simple setup on this computer, a password
+                // given at the container's creation): the error shows where Finish was.
+                showError($(current === 'step-processor' ? 'proc-error' : 'ocr-error'), msg);
             }
             return;
         }
-        // Sign the new admin in (the password buys a bearer token for this tab, as
-        // /_static/nav.js does; it is not kept).
-        let token = null;
-        try {
-            const t = await fetch('login/api/token', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ username, password, kind: 'web', label: 'web page' }),
-            });
-            if (t.ok) {
-                const td = await t.json();
-                token = td.token;
-                sessionStorage.setItem('mokuro_token', td.token);
-                sessionStorage.setItem('mokuro_user', JSON.stringify(td.user));
-            }
-        } catch (_) { /* the login page then */ }
+        // Sign the new admin in. The admin without a password signs in once the server
+        // listens on this computer only (after its restart); a password given at the
+        // container's creation is not known here (the login page then).
+        const passwordless = !!data.passwordless;
+        const token = passwordless || options.admin_preset ? null : await signIn(username, password);
         const notes = (data.notes || []).slice();
-        if (!password) notes.push('The admin account has no password: sign in from this computer by leaving the password empty. Set one in Account before you share this server.');
+        if (simple) {
+            notes.push(...simpleNotes(data));
+        } else if (passwordless) {
+            notes.push('The admin account has no password: sign in from this computer by leaving the password empty. Set one in Account before you share this server.');
+        } else if (options.admin_preset) {
+            notes.push('Sign in to the admin panel as admin, with the password in MOKURO_ADMIN_PASSWORD_FILE.');
+        }
         if (data.ocr && data.ocr.message && !data.ocr.installing) notes.push(data.ocr.message);
         try { sessionStorage.setItem('mokuro_setup_notes', JSON.stringify(notes)); } catch (_) { /* fine */ }
         $('done-notes').replaceChildren(...notes.map((n) => {
@@ -880,11 +1001,13 @@
         }
         if (isCloud()) {
             $('done-admin').href = '_admin#storage';
+            let signedIn = token;
             if (data.restarting) {
                 $('done-text').textContent = 'Opening the library: the server restarts…';
                 await waitFor('api/health', 60);
             }
-            followFirstSync(token);
+            if (passwordless) signedIn = await signInHere(data.admin || username);
+            followFirstSync(signedIn);
             return;
         }
         if (pairing) {
@@ -892,6 +1015,23 @@
             return;
         }
         window.location.href = '_admin#server';
+    }
+
+    // The simple setup's Done: what was set up, how to open the admin page, and how
+    // readers connect later (a switch in the admin panel's Library tab).
+    function simpleNotes(data) {
+        const name = where === 'folder' ? $('folder-path').value.trim() : NAMES[where];
+        const notes = [];
+        if (data.passwordless) {
+            notes.push('Bunko adds OCR to the library in ' + name + ' and listens on this computer only. '
+                + 'Its admin page opens here without a password: ' + new URL('_admin', document.baseURI).href + '.');
+        } else {
+            notes.push('Bunko adds OCR to the library in ' + name + '. Sign in to its admin page as admin'
+                + (options.admin_preset ? ', with the password in MOKURO_ADMIN_PASSWORD_FILE.' : ', with the password you chose.'));
+        }
+        notes.push('To let readers connect to Bunko later, turn on Readers connect in the admin panel\'s Library tab'
+            + (data.passwordless ? ': it asks for a password then.' : '.'));
+        return notes;
     }
 
     function showPairing(p, token) {
@@ -1033,11 +1173,10 @@
         setupOcr(options.ocr);
         setupPinned(options.pinned || {});
         setupWhere();
-        // A full build may become a processor for another library instead.
-        $('where-processor-card').hidden = lite();
+        setupPurpose();
         show('step-welcome');
 
-        $('start-btn').addEventListener('click', next);
+        $('start-btn').addEventListener('click', purposeNext);
         document.querySelectorAll('[data-prev]').forEach((b) => b.addEventListener('click', prev));
         document.querySelectorAll('[data-next]').forEach((b) => b.addEventListener('click', next));
         $('where-next').addEventListener('click', whereNext);
