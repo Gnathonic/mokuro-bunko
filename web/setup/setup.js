@@ -364,7 +364,11 @@
                 password: $('dav-password').value, allow_http: $('dav-http').checked,
             };
         }
-        if (where === 'folder') body.path = folderField ? folderField.value() : '';
+        if (where === 'folder') {
+            body.path = folderField ? folderField.value() : '';
+            // The server refuses a folder it cannot write for this purpose too.
+            if (purpose === 'simple') body.purpose = 'simple';
+        }
         if (flow) body.flow = flow;
         return body;
     }
@@ -681,7 +685,9 @@
             pinned,
             value: conf.path || lib.path || '',
             context: () => getJSON('setup/api/storage/folder'),
-            look: (p) => getJSON('setup/api/storage/folder?path=' + encodeURIComponent(p)),
+            // The simple setup only saves OCR: there a folder Bunko cannot write is refused.
+            look: (p) => getJSON('setup/api/storage/folder?path=' + encodeURIComponent(p)
+                + (purpose === 'simple' ? '&purpose=simple' : '')),
             list: (p) => getJSON('setup/api/fs?path=' + encodeURIComponent(p)),
             onEnter: () => connect(null),
             onLook: (look) => {

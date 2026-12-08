@@ -64,7 +64,8 @@ pub(super) async fn folder(s: &AdminState, req: &ApiRequest) -> Response {
     let path = super::query_one(&q, "path");
     let c = control(s);
     let origin = origin(req);
-    match blocking(move || c.folder_field(path.as_deref(), origin)).await {
+    // The admin panel hosts or keeps a library: a read-only one is allowed (warned).
+    match blocking(move || c.folder_field(path.as_deref(), origin, false)).await {
         Ok(v) => ok(v),
         Err(r) => r,
     }

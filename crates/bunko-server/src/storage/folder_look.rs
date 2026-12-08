@@ -48,6 +48,10 @@ pub const SUGGESTED: [&str; 6] = [
 /// allows it none.
 pub const NO_ROOTS: &str = "From another computer, this Bunko takes only the folders its operator allows, and it allows none. Open this page on the computer that runs Bunko, or allow the folder there (storage.library.folder_roots in config.yaml, or MOKURO_LIBRARY_FOLDER_ROOTS) and restart Bunko.";
 
+/// A folder Bunko cannot write, for the setup that only adds OCR to a Mokuro Reader
+/// library: refused there (the field and Connect alike), since nothing could be saved.
+pub const SIMPLE_UNWRITABLE: &str = "Bunko cannot write here, so it could not save the OCR text. Choose a folder this user can write to, or change the folder's permissions.";
+
 /// What the field shows under the path.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Look {
@@ -87,6 +91,9 @@ pub struct Asking<'a> {
     /// This computer's store folders (`<base>/cloud`): their markers are not "another
     /// Bunko".
     pub cloud_dir: &'a Path,
+    /// The setup that only adds OCR to a Mokuro Reader library (purpose `simple`): a
+    /// folder Bunko cannot write is no use there ([`SIMPLE_UNWRITABLE`]).
+    pub ocr_only: bool,
 }
 
 /// The text a person typed or pasted, as a path: spaces around it, one pair of quotes
@@ -234,6 +241,15 @@ fn look_at(typed: &str, asking: &Asking<'_>, write: bool) -> Look {
         out.detail = format!(
             "{what} Change the folder's permissions so that Bunko may write to it, or choose another folder."
         );
+        if asking.ocr_only {
+            let (title, detail) = SIMPLE_UNWRITABLE
+                .split_once(". ")
+                .unwrap_or((SIMPLE_UNWRITABLE, ""));
+            out.tone = "bad";
+            out.usable = false;
+            out.title = format!("{title}.");
+            out.detail = detail.to_string();
+        }
     }
     out
 }
@@ -478,6 +494,7 @@ mod tests {
                 roots: &[],
                 asker,
                 cloud_dir: &self.cloud,
+                ocr_only: false,
             }
         }
         fn look(&self, p: &str) -> Look {
@@ -697,6 +714,29 @@ mod tests {
                 .contains("Mokuro Reader library (3 series, 6 volumes)"),
             "{l:?}"
         );
+        // Adding OCR only (the simple setup): refused, and says why.
+        ro(0o555);
+        let simple = Asking {
+            ocr_only: true,
+            ..t.asking(Asker::BrowserHere)
+        };
+        let l = look(&lib.to_string_lossy(), &simple);
+        ro(0o755);
+        assert_eq!(
+            (l.verdict, l.tone, l.usable),
+            ("unwritable", "bad", false),
+            "{l:?}"
+        );
+        assert_eq!(
+            l.title,
+            "Bunko cannot write here, so it could not save the OCR text."
+        );
+        assert_eq!(
+            l.detail,
+            "Choose a folder this user can write to, or change the folder's permissions."
+        );
+        // A folder it can write is the same for both.
+        assert_eq!(look(&lib.to_string_lossy(), &simple).verdict, "library");
     }
 
     /// The Check's refusals read the same here: Bunko's own folder, a system folder, a

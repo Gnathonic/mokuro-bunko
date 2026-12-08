@@ -1477,6 +1477,88 @@ async fn the_folder_field_says_what_is_there() {
     );
 }
 
+/// A folder Bunko cannot write: refused for the setup that only adds OCR (purpose
+/// `simple`), by the field and by Connect, whatever the page does; taken with the
+/// Check's warning for hosting, where a read-only library is fine.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unwritable_folder_is_refused_for_ocr_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new();
+    let lib = env.dir.path().join("Read Only");
+    reader_folder(&lib);
+    let mode = |m| std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o555);
+    if std::fs::create_dir(lib.join("probe")).is_ok() {
+        // Root writes anywhere: nothing to see.
+        mode(0o755);
+        return;
+    }
+    let shown = lib.to_string_lossy().into_owned();
+    let field = |simple: bool| {
+        let mut q = field_query(&shown);
+        if simple {
+            q.push_str("&purpose=simple");
+        }
+        q
+    };
+    let v = env.send(empty(req("GET", &field(true)))).await.json();
+    assert_eq!(
+        (v["verdict"].as_str(), v["usable"].as_bool()),
+        (Some("unwritable"), Some(false)),
+        "{v}"
+    );
+    assert_eq!(
+        v["title"],
+        "Bunko cannot write here, so it could not save the OCR text."
+    );
+    let v = env.send(empty(req("GET", &field(false)))).await.json();
+    assert_eq!(
+        (v["verdict"].as_str(), v["usable"].as_bool()),
+        (Some("unwritable"), Some(true)),
+        "{v}"
+    );
+    // Connect for OCR only: refused, nothing configured.
+    let r = env
+        .send(json_body(
+            req("POST", "/setup/api/storage/connect"),
+            json!({"provider": "folder", "path": shown, "purpose": "simple"}),
+        ))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let v = settled_connect(&env).await;
+    mode(0o755);
+    assert_eq!(v["state"], "failed", "{v}");
+    assert_eq!(
+        v["error"],
+        "Bunko cannot write here, so it could not save the OCR text. Choose a folder this user can write to, or change the folder's permissions."
+    );
+    assert_eq!(
+        env.deps.core.config.read().storage.library.backend,
+        bunko_core::LibraryBackend::Local
+    );
+    // Hosting: connected, with the Check's warning.
+    mode(0o555);
+    let r = env
+        .send(json_body(
+            req("POST", "/setup/api/storage/connect"),
+            json!({"provider": "folder", "path": shown}),
+        ))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let v = settled_connect(&env).await;
+    mode(0o755);
+    assert_eq!(v["state"], "connected", "{v}");
+    assert_eq!(v["check"]["unwritable"], true, "{v}");
+    assert!(
+        v["check"]["warning"]
+            .as_str()
+            .unwrap()
+            .contains("Bunko cannot write to this folder"),
+        "{v}"
+    );
+}
+
 /// The folder field for a browser on another computer (with the setup code): no
 /// browsing, no suggestion, the operator's roots named; every folder outside them
 /// refused, one inside them looked at.

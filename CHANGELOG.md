@@ -821,7 +821,10 @@
   step. On this computer the field also offers a library it finds in a few fixed
   folders of the home folder (`Documents/Mokuro-Reader`, `Mokuro-Reader`,
   `mokuro-reader`, `Mokuro Reader`, and the same under `Documents`), only reading them.
-  The wording of a "full path as this server sees it" is gone.
+  The wording of a "full path as this server sees it" is gone. On "Add OCR to my
+  Mokuro Reader library" a folder Bunko cannot write is refused (the field says so and
+  the server refuses the connect: no OCR text could be saved there); hosting still
+  takes a read-only library, with a warning.
 - **A cloud library is Bunko's as soon as it starts looking after it.** Bunko no
   longer waits about 10 minutes before its first claim on a cloud library (or the
   first after a long stop): it writes its marker and holds the library at once, so
