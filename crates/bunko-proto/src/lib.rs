@@ -109,6 +109,14 @@ pub struct HostInfo {
     pub os: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cores: Option<u32>,
+    /// The machine's memory in MiB (0.8 addition; None: not reported). The admin panel
+    /// warns when an OCR layer needs more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u64>,
+    /// The memory of the card `auto` puts a model on, in MiB (0.8 addition; None: no
+    /// card, or not reported).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_memory_mb: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

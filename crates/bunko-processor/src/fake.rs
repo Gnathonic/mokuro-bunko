@@ -197,6 +197,8 @@ impl PagePipeline for FakePipeline {
                 cores: std::thread::available_parallelism()
                     .ok()
                     .map(|n| n.get() as u32),
+                memory_mb: None,
+                gpu_memory_mb: None,
             },
             catalog: Catalog {
                 engine_revisions: engines
