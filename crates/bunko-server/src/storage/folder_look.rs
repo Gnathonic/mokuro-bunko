@@ -743,7 +743,9 @@ mod tests {
         assert_eq!(typed_path("\"/srv/manga"), "\"/srv/manga");
         assert_eq!(typed_path("\""), "\"");
         assert_eq!(typed_path("file:///srv/my%20manga"), "/srv/my manga");
-        assert_eq!(typed_path("file:///D:/Manga"), "D:/Manga");
+        // A drive letter is read as the system reads it: see the Windows spellings below.
+        assert_eq!(typed_path_on("file:///D:/Manga", false), "D:/Manga");
+        assert_eq!(typed_path_on("file:///D:/Manga", true), "D:\\Manga");
         assert_eq!(typed_path("file://localhost/srv/m"), "/srv/m");
         assert_eq!(
             typed_path("file://files.example.com/share/m"),
