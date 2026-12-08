@@ -703,9 +703,8 @@ fn write_first_config(path: &Path, storage: &str) -> Result<(), String> {
     }
     paths::ensure_writable(&config.storage.base_path)
         .map_err(|e| format!("{}: {e}", config.storage.base_path.display()))?;
-    config.server.port = (8080..8100)
-        .find(|p| std::net::TcpListener::bind(("0.0.0.0", *p)).is_ok())
-        .ok_or("no free port between 8080 and 8099")?;
+    config.server.port =
+        free_port(FIRST_PORTS, port_taken_here).ok_or("no free port between 8080 and 8099")?;
     // The desktop app made it: its setup and admin pages are the app's, and it opens
     // its network port only to serve readers (with an admin account).
     config.admin.in_app = true;
@@ -717,6 +716,39 @@ fn write_first_config(path: &Path, storage: &str) -> Result<(), String> {
         config.server.port
     );
     Ok(())
+}
+
+/// The ports a first config may take: 8080, else the next free one.
+const FIRST_PORTS: std::ops::Range<u16> = 8080..8100;
+
+/// The addresses the port probe touches: this computer's loopback only. Binding any
+/// other address (`0.0.0.0` above all) is what makes Windows Firewall ask whether
+/// Bunko may serve the networks; a desktop config opens no network port until readers
+/// connect ("Let readers connect", which refuses a port another program holds).
+const PROBE_ADDRS: [std::net::IpAddr; 2] = [
+    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+    std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+];
+
+/// The first port of `ports` that `taken` does not claim.
+fn free_port(ports: std::ops::Range<u16>, taken: impl Fn(u16) -> bool) -> Option<u16> {
+    ports.into_iter().find(|p| !taken(*p))
+}
+
+/// Whether a program on this computer holds `port`, asked on the loopback addresses
+/// only ([`PROBE_ADDRS`]): something accepts a connection there (a server listening on
+/// all addresses answers on loopback too), or the port cannot be bound there. The
+/// connection is the test that matters: a loopback bind beside a listener on all
+/// addresses succeeds on Windows (same user) and, with `SO_REUSEADDR` (Rust sets it
+/// on Unix), on macOS; only Linux refuses it.
+fn port_taken_here(port: u16) -> bool {
+    PROBE_ADDRS.iter().any(|ip| {
+        let addr = std::net::SocketAddr::new(*ip, port);
+        // A refused connection is quick on Linux and macOS; Windows retries it for
+        // about two seconds, hence the short limit (a listener answers on loopback
+        // within milliseconds).
+        std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
+    }) || std::net::TcpListener::bind((PROBE_ADDRS[0], port)).is_err()
 }
 
 /// Does the server at `url` still need its first-run setup? (None: no answer.)
@@ -1518,20 +1550,33 @@ mod tests {
         let path = dir.path().join("config.yaml");
         assert!(write_first_config(&path, "lib").is_err());
         let lib = dir.path().join("lib");
-        // Port 8080 taken: the next free one.
-        let held = std::net::TcpListener::bind(("0.0.0.0", 8080)).ok();
         write_first_config(&path, &lib.display().to_string()).unwrap();
         let c = bunko_core::config::load_config(Some(&path)).unwrap();
         assert_eq!(c.storage.base_path, lib);
         assert!(lib.is_dir());
-        if held.is_some() {
-            assert_ne!(c.server.port, 8080);
-        }
-        assert!((8080..8100).contains(&c.server.port));
+        assert!(FIRST_PORTS.contains(&c.server.port));
+        assert!(c.admin.in_app);
         // An existing file is left alone.
         write_first_config(&path, "/elsewhere").unwrap();
         let again = bunko_core::config::load_config(Some(&path)).unwrap();
         assert_eq!(again.storage.base_path, lib);
+    }
+
+    /// The port probe never touches an address other than loopback (binding one is
+    /// what asks Windows Firewall), and it sees a port held on loopback, by a listener
+    /// or by a bind alone.
+    #[test]
+    fn the_port_probe_stays_on_loopback() {
+        assert!(PROBE_ADDRS.iter().all(std::net::IpAddr::is_loopback));
+        assert_eq!(free_port(8080..8100, |_| false), Some(8080));
+        assert_eq!(free_port(8080..8100, |p| p < 8083), Some(8083));
+        assert_eq!(free_port(8080..8100, |_| true), None);
+        // A listener on loopback: taken (only the held case is asserted: a free port
+        // could be taken by another program meanwhile).
+        let held = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        assert!(port_taken_here(port));
+        assert_eq!(free_port(port..port + 1, port_taken_here), None);
     }
 
     #[test]
