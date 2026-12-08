@@ -11,7 +11,7 @@ thing is done without a terminal:
   tab, and the hosting tabs (Users, Invites, Audit, Analytics, Connectivity) come back
   with **Let readers connect** in Library; until then a link to one opens Library;
 - **the local processor pages** (`/app/...`, desktop only, on the loopback control
-  port): the first-launch chooser, the processor's pairing, settings and status;
+  port): the first screen, the processor's pairing, settings and status;
 - **the tray** (`Tray → "…"`, desktop only);
 - or **"CLI-only because …"**.
 
@@ -47,9 +47,9 @@ front (`--config`).
 
 | Command | Where |
 |---|---|
-| `serve` | The chooser's [Library server](/app/) starts it (the tray runs it from then on); `Tray → "Quit"` stops it. Docker and services run it themselves |
-| `serve --host` | CLI-only because where the server listens is fixed before it serves (`server.host`, `MOKURO_HOST`); the chooser keeps the default (the home network) |
-| `serve --port` | CLI-only because where the server listens is fixed before it serves (`server.port`, `MOKURO_PORT`); the chooser picks a free port from 8080 |
+| `serve` | The first screen's library purposes ([Home](/app/)) start it (the tray runs it from then on); `Tray → "Quit"` stops it. Docker and services run it themselves |
+| `serve --host` | CLI-only because where the server listens is fixed before it serves (`server.host`, `MOKURO_HOST`); the first screen keeps the default (the home network) |
+| `serve --port` | CLI-only because where the server listens is fixed before it serves (`server.port`, `MOKURO_PORT`); the first screen picks a free port from 8080 |
 | `serve --ocr` | [This server](/_admin#server) → OCR → Run it on (`ocr.backend`: auto, CPU, or the GPU found) |
 | `serve --generations` | [Settings](/_admin#settings) → OCR → OCR setup: a preset (`ocr.preset`, each layer with its measured rate and Benchmark & tune), or Custom, the generations edited by hand (Add generation offers the presets' layers as templates) |
 | `setup` | The server's own [setup](/setup): where the library lives (this computer, a local folder, Google Drive, OneDrive, MEGA, a WebDAV server), Connect and Check, whether readers connect, admin account, who may join and remote access (tunnel, Dynamic DNS, HTTPS) when they do, OCR on this machine (lite build: connect a processor). From another computer it asks for the one-time code in the server log |
@@ -105,7 +105,7 @@ front (`--config`).
 | `config set <KEY>` | CLI-only because `config set` is |
 | `config set <VALUE>` | CLI-only because `config set` is |
 | `config path` | [This server](/_admin#server) → Log names the storage folder; CLI-only for the config file's path, which a page cannot open |
-| `config init` | The chooser's [Library server](/app/) writes a new file on a desktop; [setup](/setup) fills it in |
+| `config init` | The first screen ([Home](/app/)) writes a new file on a desktop; [setup](/setup) fills it in |
 | `config init --force` | CLI-only because resetting the file under a running server would undo its own settings; stop it first |
 | `config cors-add` | [Settings](/_admin#settings) → CORS; also [setup](/setup) → Remote access → Other web apps |
 | `config cors-add <ORIGIN>` | [Settings](/_admin#settings) → CORS → the origin |
@@ -251,10 +251,10 @@ front (`--config`).
 
 | Command | Where |
 |---|---|
-| `gui` | [Home](/app/): the first-launch chooser (library server or processor). The tray opens it when nothing is set up (`Tray → "Set up…"`) |
+| `gui` | [Home](/app/): the first screen (what this Bunko is for: a library, simple or hosting, or a processor). The tray opens it when nothing is set up (`Tray → "Set up…"`) |
 | `gui --no-browser` | CLI-only because it starts the pages without opening a browser, for remote shells; it prints the sign-in link |
 | `gui --open` | [Home](/app/) is the default; any local page can be the start page (`--open /app/settings/update`) |
 | `tray` | `Tray → "Start at login"` starts it at login; `mokuro-bunko` with no arguments on a desktop runs it (the Windows app, the macOS app) |
 | `tray --storage` | CLI-only because the tray finds the instances of this machine by itself (the default storages, the configs, the services); this adds another folder for a hand-made setup |
-| `tray --no-supervise` | CLI-only because it is for watching instances something else runs (a service); the chooser and the pairing hand what they start to the tray |
+| `tray --no-supervise` | CLI-only because it is for watching instances something else runs (a service); the first screen and the pairing hand what they start to the tray |
 | `tray --log-stderr` | CLI-only because it only moves the tray's log to the terminal |

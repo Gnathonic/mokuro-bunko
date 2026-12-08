@@ -60,7 +60,7 @@ pub struct MenuModel {
     /// on the server's control host (`/app/library/...`, [`is_app_page`]), opened
     /// signed in like "Open processor".
     pub admin_url: Option<String>,
-    /// Nothing runs and the tray runs nothing: "Set up…" (the chooser).
+    /// Nothing runs and the tray runs nothing: "Set up…" (the first screen).
     pub show_setup: bool,
     pub library_url: Option<String>,
     /// The cloud library needs a new sign-in: "Sign in again…" opens the admin

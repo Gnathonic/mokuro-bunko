@@ -234,8 +234,19 @@
   engines that run on ONNX Runtime on the CPU.
 
 ### Added
+- **One first screen for the desktop app: "What is this Bunko for?"** A first run (and
+  "Set up…" with nothing set up) opens on the setup wizard's own question, asked once:
+  **Add OCR to my Mokuro Reader library**, **Host a library for readers** or **Use this
+  computer as a processor**, with no header bar of pages that have nothing behind them.
+  A library choice starts the library server with Bunko's default folder (asked for
+  only when that cannot be written) and goes on in the wizard's next step, which does
+  not ask the purpose again; the processor goes to the pairing page, and nothing is
+  written or started for a library. With something set up, the same page shows what is
+  set up and what can be added (a processor beside a library, a library beside a
+  processor). The app's header lists only pages with something behind them. Replaces
+  the two-card chooser (Library / Processor) and its folder question.
 - **The desktop app shows its library server's setup and admin pages itself.** A
-  library server the desktop app makes (the chooser's Library server) has
+  library server the desktop app makes (a library choice on its first screen) has
   `admin: {in_app: true}` in its config. Its setup wizard and admin panel are served on
   the app's private control channel (`/app/library/` on the 127.0.0.1 control listener,
   signed in by the app with a single-use code, as its other pages), and the network
@@ -257,9 +268,9 @@
   terminal) or hosting readers keeps its web pages.
 - **Bunko's own window.** The desktop downloads have `mokuro-bunko-window` beside the
   program (inside `Mokuro Bunko.app` on macOS): the tray shows the app's pages (the
-  first-run chooser, the setup wizard, the admin panel, a processor's pages) in one
-  window titled Mokuro Bunko instead of a browser tab; the chooser's step to the server
-  or processor it starts stays in that window. The window is reused (the next page from the tray
+  first screen, the setup wizard, the admin panel, a processor's pages) in one
+  window titled Mokuro Bunko instead of a browser tab; the first screen's step to the
+  server it starts stays in that window. The window is reused (the next page from the tray
   goes to it and brings it to the front), keeps its size and position
   (`window.json` beside `tray.json`), and closes when the tray quits. Only the app's own
   pages load in it: a link to any other site, a cloud sign-in page included, opens in

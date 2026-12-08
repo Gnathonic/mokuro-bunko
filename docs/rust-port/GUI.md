@@ -3,7 +3,7 @@
 **Status:** built; describes the code of 0.7 (released as 0.7.0; first designed 2026-10-04,
 reshaped in 0.7.0-beta.4). **Owner decisions:** browser UI + native tray; a library server is
 set up and run from **its own web pages**, the same on the desktop, from another computer
-and in Docker; the desktop app keeps only what is local (the first-launch chooser and a
+and in Docker; the desktop app keeps only what is local (the first screen and a
 processor's pages); *everything that is a flag in the CLI* has a home in a page, the tray
 or a "CLI-only because …" row (GUI-COVERAGE.md); tray pause offers both "after this
 volume" and "now" (plus timed pauses); tray on Windows, macOS and Linux.
@@ -15,7 +15,7 @@ volume" and "now" (plus timed pauses); tray on Windows, macOS and Linux.
    ├─ menu: version, status, stats,            ├─ the library server's own pages, any machine:
    │   pause/resume, Open admin panel,         │     /setup (first run), /_admin (This server, …)
    │   Open processor, Open library,           └─ local pages, this machine only (127.0.0.1):
-   │   Set up…, Start at login, Quit                 /app/ chooser, /app/setup/processor,
+   │   Set up…, Start at login, Quit                 /app/ first screen, /app/setup/processor,
    └─ talks to ──► local control API  ◄───────────── /app/settings, /app/dashboard
                     (127.0.0.1, token)               (served by the control listener)
                          │
@@ -90,16 +90,28 @@ volume" and "now" (plus timed pauses); tray on Windows, macOS and Linux.
   `.control.json` only when (on Unix) it is a regular file owned by the user with no
   group/other permission bits.
 - **The library server's pages in the app** (0.8, `admin.in_app`; §8): a library
-  server the chooser makes has its `/setup` wizard and admin panel served on its
+  server the first screen makes has its `/setup` wizard and admin panel served on its
   control listener at `/app/library/` (the same handlers and files, prefix stripped,
   behind the control token) and opens no network port until it hosts readers.
 - **The local pages** (`/app/...`, `crates/mokuro-bunko/src/gui/`), mounted on every
-  control listener: the first-launch **chooser** (`/app/`: **Library server** — pick the
-  folder; a config is written with port 8080 or the next free one and `admin.in_app`, the
-  tray runs `serve` and the page goes on to its pages on its control listener (§8),
-  signed in: in Bunko's window it stays there, the window following it to that
-  listener (§8, "In the window"), else the browser does;
-  **Processor** — the pairing page), the processor's **pairing** (`/app/setup/processor`:
+  control listener: the **first screen** (`/app/` with nothing set up: "Welcome to
+  Mokuro Bunko / What is this Bunko for?", the library server's wizard's own three
+  purposes, asked once, no header bar). **Add OCR to my Mokuro Reader library** and
+  **Host a library for readers**: `POST /app/api/server/new {purpose}` writes a config
+  (Bunko's folder at its default; the screen asks for another only when the default
+  cannot be written; port 8080 or the next free one, probed on loopback only;
+  `admin.in_app`), the tray runs `serve`, and the page goes on, signed in, to the
+  server's wizard at the step after the purpose (`/app/library/setup?purpose=simple|host`:
+  it does not ask again, and has no Back to the question): in Bunko's window the window
+  follows it to that listener (§8, "In the window"), else the browser does. **Use this
+  computer as a processor**: the pairing page; nothing is written or started for a
+  library (`server/new` refuses `processor`). With something set up, `/app/` shows what is
+  set up and what can be added (a processor beside a library; a library beside a
+  processor: the first screen without the processor, `/app/?add=library`). The header
+  shows only entries with something behind them (`/app/api/info` `nav`: none while
+  nothing is set up; Processor only with a processor.yaml; Status not on `gui`);
+  `/app/settings` without a processor goes to the pairing page. The processor's
+  **pairing** (`/app/setup/processor`:
   the library and a tested login, this machine's name, sessions, working folder and
   automatic updates, the OCR choices; saving writes processor.yaml, keeps the OCR choices
   and starts the processor through the tray, else itself, then waits until the processor
@@ -111,18 +123,20 @@ volume" and "now" (plus timed pauses); tray on Windows, macOS and Linux.
 - **`mokuro-bunko gui`**: the control API + local pages with nothing running yet (first
   run, or setting up a stopped machine), opens the browser at its one-time sign-in link
   (not with `--no-browser`, which only prints it), and exits a few seconds after the
-  chooser or the pairing page hands the page on to a started instance
-  (`/app/api/handoff`), or when no page has talked to it for 10 min. The tray runs it
-  for "Set up…" and on a first run when nothing answers: where Bunko's window can show
-  pages (§8) with `--no-browser`, and the tray opens the chooser on it in the window
-  once it answers, as any other page; else `gui --open /app/`, the browser.
+  first screen or the pairing page hands the page on to a started instance
+  (`/app/api/handoff`), when the tray that started it quits (`POST /control/stop`), or
+  when no page has talked to it for 10 min. The tray runs it for "Set up…" and on a
+  first run when nothing answers: where Bunko's window can show pages (§8) with
+  `--no-browser`, and the tray opens the first screen on it in the window once it
+  answers, as any other page; else `gui --open /app/`, the browser (the same pages in
+  the same order).
 - **`mokuro-bunko tray`** (crate `bunko-tray`, in the program since 0.7.0-beta.3; a separate
   `mokuro-bunko-tray` executable before): on Linux a StatusNotifierItem + dbusmenu on the
   session D-Bus (ksni on zbus, pure Rust: no GTK or AppIndicator library, so the full
   binary still runs headless and in Docker); on Windows and macOS `tray-icon` + `muda` on a
   `tao` event loop. `mokuro-bunko` with no arguments starts the app: in a desktop session
-  the tray (nothing set up: the chooser, in Bunko's window where it has one, §8, else in
-  the browser), headless what is configured
+  the tray (nothing set up: the first screen, in Bunko's window where it has one, §8, else
+  in the browser), headless what is configured
   (`serve`, `processor serve`, both) or `setup` (PACKAGING.md §1). Windows ships the program
   twice from one build: `mokuro-bunko.exe` (the app, GUI subsystem: no console window) and
   `mokuro-bunko-cli.exe` (console, for terminals). On macOS the app's main program is
@@ -166,8 +180,8 @@ automatic installs off.)
 - `POST /control/stop` (managed instances only: the tray's Quit).
 - `POST /control/ocr-install`: start (or retry) the background OCR backend install
   (202 `{installing, status}`; 409 when the instance has none).
-- `/app/...` serves the local pages (§1); `/app/api/...` their backend: the chooser's
-  server start, the processor's pairing, test and settings, hardware, logs, and long
+- `/app/...` serves the local pages (§1); `/app/api/...` their backend: the first
+  screen's server start, the processor's pairing, test and settings, hardware, logs, and long
   work (install-ocr, models, doctor, update apply, …) run as this executable in a child
   process and streamed over SSE (`gui/jobs.rs`).
 
@@ -266,11 +280,13 @@ automatic installs off.)
 
 ## 4. Setup and settings: where each thing lives
 
-Flows (the chooser picks a role first; a machine can be both):
+Flows (the first screen asks the purpose once; a machine can be both):
 
-1. **Library server**: the chooser asks for the library folder and starts the server
-   (port 8080 or the next free one; the tray runs it from then on), and the browser
-   moves to the server's own `/setup` (§1): admin account, who may join, remote access
+1. **Library server** (Add OCR to my Mokuro Reader library, or Host a library for
+   readers): the first screen starts the server with Bunko's default folder (port 8080 or
+   the next free one; the tray runs it from then on), and the page moves to the server's
+   own wizard at the step after the purpose (§1): where the library lives, then for
+   hosting the admin account, who may join, remote access
    (tunnel / Dynamic DNS / HTTPS / CORS: the `ssl`, `tunnel`, `dyndns`, `config
    cors-add` commands), OCR on this machine. From then on everything is in the admin
    panel: Settings, Status (→ Updates), Connectivity, This server. Docker, a NAS or a
@@ -348,7 +364,7 @@ process exits: from then on the processor's dashboard (serving, the install's pr
 `library.activity` ("Measuring <engine>'s speed on <machine>…") only in the library
 server's status (its tray line, remote processors' benchmarks included), not on a paired
 processor's dashboard.
-When a tray runs, what the chooser or the pairing page starts is handed to it
+When a tray runs, what the first screen or the pairing page starts is handed to it
 (tray.json; a running tray picks up added roles, and adopts an instance started for it
 with `MOKURO_CONTROL_MANAGED=1`), so the tray's Quit stops it.
 
@@ -368,7 +384,7 @@ Menu (state-dependent), as built in `bunko-tray`'s `model.rs` and `app/{sni,nati
   **Sign in again…** then, at its Library tab),
   **Open processor** (shown while a processor answers: its status page, signed in),
   **Open library** (the server's URL), **Set up…** (only while nothing runs and the tray
-  runs nothing: the chooser).
+  runs nothing: the first screen, §1).
 - **Start at login** (checkbox), **Quit** (stops instances the tray started; a
   system-service instance keeps running and the item says so).
 Icon states: idle, working, paused, attention (problem).
@@ -394,12 +410,12 @@ instance when a service-managed one is running.
   `args`: `serve`, or `processor serve --config <default processor.yaml>`. `install.ps1`
   writes `{"managed":[{"role":"server"}]}`. The tray starts its instances with the
   tray's own program (on Windows the app `mokuro-bunko.exe`, so no console window). The
-  chooser's Library server and the processor's pairing page write their role's entry
+  first screen's library choices and the processor's pairing page write their role's entry
   (the server's without `args` for the default config, else `["-c", <config>, "serve"]`;
   the processor's with `--config <its processor.yaml>`) and start the tray when none
   runs; a running tray picks up an added role. The tray's **Start at login** checkbox
   writes its login item (below). With no `tray.json`, no instance and no config at all,
-  the tray opens the chooser once: in Bunko's window where it can (§8: `gui --no-browser`,
+  the tray opens the first screen once: in Bunko's window where it can (§8: `gui --no-browser`,
   then `/app/` signed in, through the window as any page; the browser with a fresh code
   if the window cannot show it), else `gui --open /app/`, which opens the browser.
 - Supervision: children get `MOKURO_CONTROL_MANAGED=1` (so `POST /control/stop` is allowed) and
@@ -415,8 +431,8 @@ instance when a service-managed one is running.
   icon to attention. Pause items follow `can_pause`; the timed pauses send `mode: "now"` with
   `until`. Open admin panel and Open library open the server's own URLs (the admin signs
   in there); for a server whose pages are the app's (`urls.admin`, §8) they and Sign in
-  again… open those pages through its control host, signed in. Open processor opens the processor's `/app/dashboard` and Set up… the chooser
-  `/app/`, each through an instance's control host (`POST /control/login-code`, then
+  again… open those pages through its control host, signed in. Open processor opens the processor's `/app/dashboard` and Set up… the first
+  screen `/app/`, each through an instance's control host (`POST /control/login-code`, then
   `/app/login?c=<code>&next=…`), else `mokuro-bunko gui` as on a first run (above).
 - One tray per user and data folder: `.tray.lock` sits in the tray's log folder, so a
   portable copy or a tray with another `MOKURO_STORAGE` runs alongside. Logs:
@@ -483,8 +499,8 @@ view); where that hits a real snag, the same pages in the user's browser through
 same channel. Docker, a NAS, a server run from a terminal and any install that hosts
 readers keep the web admin with a password.
 
-**Which servers.** `admin.in_app: true` in the server's config, which the chooser writes
-when it makes a library server. At each start the server decides
+**Which servers.** `admin.in_app: true` in the server's config, which the first screen
+writes when it makes a library server. At each start the server decides
 (`accounts::local::app_interface`): the pages are the app's, and the network port stays
 closed, while readers are not served or no active admin account with a password exists.
 Otherwise it hosts as any server does. Without `admin.in_app` nothing changes.
@@ -509,7 +525,7 @@ every path there answers 410 with the web address of the admin page.
 **The network port** is not bound in this mode (`app::serve_router_with` waits on
 `Core::network`); the main router also answers 404 to everything while the mode holds.
 Nothing else needs it: the OCR worker talks over pipes, the cloud sign-in's loopback
-redirect has its own listener (bunko-remote), the tray and the chooser use the control
+redirect has its own listener (bunko-remote), the tray and the first screen use the control
 listener (`/control/status` instead of `/api/health`), and a second machine as a
 processor belongs to hosting.
 
@@ -532,13 +548,13 @@ first") and, done by an admin with a password, sign it out at once; its own-orig
 is exact (scheme, host, port).
 
 **Bunko's own window (built, 0.8):** the tray shows these pages, and every other
-`/app/` page it opens (a processor's dashboard, the chooser's pages), in a window of the
+`/app/` page it opens (a processor's dashboard, the first screen), in a window of the
 app, `mokuro-bunko-window` (crates/bunko-window: `wry` 0.57 on the tray's `tao` 0.37).
-A first run (nothing set up) and "Set up…" with nothing running show the chooser
+A first run (nothing set up) and "Set up…" with nothing running show the first screen
 there too: the tray starts `gui --no-browser` when the window is usable (the helper
 beside the program, of this release: the test below) and opens `/app/` on it once the
 monitor sees it answer (at most 60 s, else the menu says the setup app did not answer);
-the chooser's hand-over to the server or processor it started stays in the window
+the first screen's hand-over to the server it started stays in the window
 ("In the window" below).
 **Fallback route:** where the window cannot open, the same page opens in the system
 browser with a fresh single-use sign-in code, as before.
@@ -604,9 +620,10 @@ and exits 3); `--features webview` makes the real one (`xtask dist --window`).
 - One exception, the **hand-over** (`policy::is_hand_over`): the sign-in address of
   another control listener of this computer, an address the tray could have given on
   standard input whose path is `/app/login` with a sign-in code (`c=`, 32 hex digits),
-  is shown, and its origin becomes the window's home from then on. The chooser's
-  Library server, the pairing page's move to the processor's dashboard and the
-  chooser's "Running here" links all reach it the same way: the page goes to
+  is shown, and its origin becomes the window's home from then on. The first
+  screen's library choices (`?page=setup&purpose=…`: the wizard after its purpose
+  question), the pairing page's move to the processor's dashboard and the overview's
+  library link all reach it the same way: the page goes to
   `/app/api/instances/<role>/dashboard` on its own listener, which redirects to the
   started instance's `/app/login?c=…&next=…` on its control listener. Any other page of
   another port still goes to the browser, and so does the old home once the window

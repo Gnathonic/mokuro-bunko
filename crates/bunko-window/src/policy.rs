@@ -128,8 +128,8 @@ pub enum Nav {
 /// user name or password) with the path `/app/login` and a sign-in code (`c=`, 32 hex
 /// digits, the shape `bunko_control` mints).
 ///
-/// The pages hand the window over with it: the chooser's Library server, the
-/// processor's pairing page and the chooser's "Running here" links send the page to
+/// The pages hand the window over with it: the first screen's library purposes, the
+/// processor's pairing page and the overview's library link send the page to
 /// `/app/api/instances/<role>/dashboard` on their own listener, which answers with a
 /// redirect to the started instance's `/app/login?c=<code>&next=...` on ITS control
 /// listener (another port). In the window that address is shown, and its origin becomes
@@ -313,7 +313,7 @@ mod tests {
         }
     }
 
-    /// The chooser's hand-over: the sign-in address of another control listener of this
+    /// The first screen's hand-over: the sign-in address of another control listener of this
     /// computer is shown, and its origin becomes the home; nothing else of another port.
     #[test]
     fn a_sign_in_on_another_control_listener_rehomes_the_window() {
