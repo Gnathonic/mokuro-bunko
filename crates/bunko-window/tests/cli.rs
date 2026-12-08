@@ -89,7 +89,9 @@ fn no_web_view_exits_at_once() {
         "{}",
         stderr(&out)
     );
-    assert!(took < Duration::from_secs(2), "{took:?}");
+    // Well inside the 10 s in which the tray takes an early exit for "use the browser"
+    // (a loaded CI runner needs a little over 2 s to find it has no display).
+    assert!(took < Duration::from_secs(6), "{took:?}");
     let err = stderr(&out);
     assert!(!err.contains(CODE), "{err}");
     assert!(

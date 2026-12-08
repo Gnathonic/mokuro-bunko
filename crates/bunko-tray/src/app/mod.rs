@@ -195,6 +195,9 @@ impl Helpers {
                     h.pid
                 );
                 h.kill();
+                // A kill is not instant: Quit leaves once the process is really gone
+                // (or a second has passed), so nothing of it outlives the tray's exit.
+                let _ = h.wait_exit(Duration::from_secs(1));
             }
         }
     }
