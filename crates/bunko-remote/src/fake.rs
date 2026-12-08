@@ -176,6 +176,10 @@ struct Profile {
     names: Names,
     /// A replace makes a new node and removes the old one (MEGA).
     replace_is_new_node: bool,
+    /// An upload over a node makes a new node beside it and leaves the old one, as the
+    /// MEGA driver's replace does (Bunko's SUPERSEDE_OLD removes it): see
+    /// [`FakeBackend::replace_keeps_old`].
+    replace_keeps_old: bool,
     /// Old content versions stay readable by their pin (Drive revisions).
     keeps_revisions: bool,
     /// `locate_roots` finds the name anywhere, not only at the top level.
@@ -287,6 +291,7 @@ impl FakeBackend {
             ids: Ids::Opaque,
             names: Names::Duplicates,
             replace_is_new_node: false,
+            replace_keeps_old: false,
             keeps_revisions: true,
             roots_anywhere: true,
             trash_flags: true,
@@ -320,6 +325,7 @@ impl FakeBackend {
             ids: Ids::Path,
             names: Names::Exact,
             replace_is_new_node: false,
+            replace_keeps_old: false,
             keeps_revisions: false,
             roots_anywhere: false,
             trash_flags: false,
@@ -358,6 +364,7 @@ impl FakeBackend {
             ids: Ids::Path,
             names,
             replace_is_new_node: false,
+            replace_keeps_old: false,
             keeps_revisions: false,
             roots_anywhere: false,
             trash_flags: false,
@@ -379,6 +386,7 @@ impl FakeBackend {
             ids: Ids::Opaque,
             names: Names::CaseInsensitive,
             replace_is_new_node: false,
+            replace_keeps_old: false,
             keeps_revisions: false,
             roots_anywhere: false,
             trash_flags: false,
@@ -399,10 +407,25 @@ impl FakeBackend {
             ids: Ids::Opaque,
             names: Names::Duplicates,
             replace_is_new_node: true,
+            replace_keeps_old: false,
             keeps_revisions: false,
             roots_anywhere: true,
             trash_flags: false,
         })
+    }
+
+    /// An upload over a file (`UploadTarget::Replace`) makes a new node of the same
+    /// name beside it and leaves the old node in place, as the MEGA driver's replace
+    /// does: the replaced node goes only when Bunko's SUPERSEDE_OLD step removes it.
+    /// Without this a replace removes the old node itself, so SUPERSEDE_OLD finds
+    /// nothing to remove. Needs a profile with duplicate names.
+    pub fn replace_keeps_old(mut self) -> Self {
+        assert!(
+            self.profile.names == Names::Duplicates,
+            "replace_keeps_old needs duplicate names"
+        );
+        self.profile.replace_keeps_old = true;
+        self
     }
 
     /// The same provider, claiming it cannot hold two nodes of one name: a gate that
@@ -1744,8 +1767,18 @@ impl Backend for FakeBackend {
                         return Err(BErr::NotFound);
                     }
                     st.check_cas(prof, pid, if_cver)?;
-                    st.check_quota(data.len() as u64, st.nodes[pid].data.len() as u64)?;
-                    st.replace(prof, pid, data, now)
+                    if prof.replace_keeps_old {
+                        st.check_quota(data.len() as u64, 0)?;
+                        let n = st.nodes[pid].clone();
+                        let parent = n.parent.unwrap_or_default();
+                        let name = String::from_utf8_lossy(&n.name).into_owned();
+                        let new = st.insert(prof, &parent, &name, false, data, now);
+                        st.log_upsert(prof, &new);
+                        new
+                    } else {
+                        st.check_quota(data.len() as u64, st.nodes[pid].data.len() as u64)?;
+                        st.replace(prof, pid, data, now)
+                    }
                 }
             };
             let name = String::from_utf8_lossy(&st.nodes[&pid].name).into_owned();

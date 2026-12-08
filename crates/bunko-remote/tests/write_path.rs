@@ -2254,7 +2254,7 @@ fn an_echo_cut_before_its_commit_applies_without_a_stat() {
 #[test]
 fn supersede_old_does_not_run_in_standby() {
     let mut t = T::with(
-        FakeBackend::mega_like(),
+        FakeBackend::mega_like().replace_keeps_old(),
         &[("S/", b""), ("S/a.json", b"old")],
         lease_quick,
     );
@@ -2273,6 +2273,10 @@ fn supersede_old_does_not_run_in_standby() {
         t.s().outbox().iter().any(|o| o.state == "SUPERSEDE_OLD"),
         "{:?}",
         t.s().outbox()
+    );
+    assert!(
+        t.fake.content(&old).is_some(),
+        "the replaced node is still there"
     );
     t.stop();
     // Meanwhile another Bunko holds the library.
