@@ -804,6 +804,7 @@ pub async fn serve_router_with(
     let scheme = if tls.is_some() { "https" } else { "http" };
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
     let bound = listener.local_addr()?;
+    *services.core.listener.write() = Some(bound.ip());
     info!(
         "Starting mokuro-bunko server on {scheme}://{host}:{}",
         bound.port()
@@ -1147,6 +1148,7 @@ pub fn assemble(services: &Services, opts: &ServeOptions) -> Router {
     accounts.machine = opts.machine.clone();
     accounts.dyndns = Some(services.dyndns.clone());
     accounts.restart = Some(restart.clone());
+    accounts.setup_env = crate::accounts::SetupEnv::from_process();
     services.storage_control.set_restart(restart.clone());
     accounts.storage = Some(services.storage_control.clone());
     let admin = crate::admin::AdminDeps {

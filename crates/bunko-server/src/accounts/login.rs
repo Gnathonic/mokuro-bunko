@@ -30,6 +30,7 @@ pub fn routes() -> Router<AccountsDeps> {
         .route("/login/api/check", post(check))
         .route("/login/api/token", post(issue_token).delete(revoke_token))
         .route("/login/api/me", get(me))
+        .route("/login/api/local", get(local))
         .route("/api/nav/config", get(nav_config))
         .route("/login", get(index))
         .route("/login/", get(index))
@@ -38,6 +39,32 @@ pub fn routes() -> Router<AccountsDeps> {
 
 async fn index() -> Response {
     serve_page_text_errors("login", "index.html")
+}
+
+/// `GET /login/api/local`: the admin account without a password that may sign in on this
+/// request (`super::local::passwordless_sign_in`: this computer, naming it, unproxied,
+/// a server listening here only), so the login page signs it in by itself and the admin
+/// page needs no sign-in on this computer. `{"username": null}` for any other request:
+/// it names an account only to a request that could already sign in as it.
+async fn local(State(d): State<AccountsDeps>, client: Client, headers: HeaderMap) -> Response {
+    if !super::local::passwordless_sign_in(&d.core, &client, &headers) {
+        return json_response(200, json!({ "username": null }));
+    }
+    let db = d.db.clone();
+    let found = blocking(move || -> bunko_db::Result<Option<String>> {
+        for u in db.list_users(None)? {
+            if u.role == Role::Admin && db.passwordless_user(&u.username)?.is_some() {
+                return Ok(Some(u.username));
+            }
+        }
+        Ok(None)
+    })
+    .await;
+    match found {
+        Ok(Ok(name)) => json_response(200, json!({ "username": name })),
+        Ok(Err(e)) => db_failed("passwordless admin lookup", &e),
+        Err(resp) => resp,
+    }
 }
 
 async fn file(Path(file): Path<String>) -> Response {

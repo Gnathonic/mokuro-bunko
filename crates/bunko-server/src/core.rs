@@ -27,6 +27,10 @@ pub struct CoreInner {
     pub dav_limiter: AuthLimiter,
     pub login_limiter: AuthLimiter,
     pub started_at: std::time::Instant,
+    /// The address the HTTP listener is bound to, once it is (`None`: not serving, as
+    /// in tests): [`crate::accounts::local::local_only`] goes by the socket, not only by
+    /// `server.host`, which a setup may change for the next start.
+    pub listener: RwLock<Option<IpAddr>>,
 }
 
 impl std::ops::Deref for Core {
@@ -64,6 +68,7 @@ impl Core {
             dav_limiter: AuthLimiter::default(),
             login_limiter: AuthLimiter::default(),
             started_at: std::time::Instant::now(),
+            listener: RwLock::new(None),
         }))
     }
 

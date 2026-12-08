@@ -25,9 +25,42 @@ pub fn loopback_host(host: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// This server listens on this computer only.
+/// This server listens on this computer only: `server.host` is a loopback address, and
+/// so is the socket it is bound to (a setup that moves `server.host` to this computer
+/// takes effect at the restart; until then the old listener still takes every address).
 pub fn local_only(core: &Core) -> bool {
     loopback_host(&core.config.read().server.host)
+        && core.listener.read().is_none_or(|ip| ip.is_loopback())
+}
+
+/// What sets `server.host` at every start, beating the config file: `MOKURO_HOST` or
+/// `MOKURO_SERVER_HOST` (set, even empty), or `serve --host` (a restart runs the same
+/// command line again).
+pub fn listen_pinned_by() -> Option<String> {
+    if let Some(name) = ["MOKURO_HOST", "MOKURO_SERVER_HOST"]
+        .into_iter()
+        .find(|n| std::env::var_os(n).is_some())
+    {
+        return Some(name.to_string());
+    }
+    std::env::args_os()
+        .skip(1)
+        .any(|a| a == "--host" || a.to_string_lossy().starts_with("--host="))
+        .then(|| "--host".to_string())
+}
+
+/// The loopback address a server moving to this computer listens on: `::1` for a
+/// browser that named it (`http://[::1]:…`), else `127.0.0.1`.
+pub fn loopback_for(headers: &HeaderMap) -> &'static str {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if host.starts_with("[::1]") {
+        "::1"
+    } else {
+        "127.0.0.1"
+    }
 }
 
 /// 0.5.2 `_is_local_request`: loopback peer, and a loopback client address if proxy

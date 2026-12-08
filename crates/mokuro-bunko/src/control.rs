@@ -153,12 +153,14 @@ pub fn watch_queue(
     });
 }
 
-/// The library's own address (`server.host` 0.0.0.0 / :: shown as localhost).
+/// The library's own address (`server.host` 0.0.0.0 / :: shown as localhost; an IPv6
+/// address such as the simple setup's `::1` in brackets).
 pub fn library_url(config: &bunko_core::Config) -> String {
     let scheme = if config.ssl.enabled { "https" } else { "http" };
     let host = match config.server.host.as_str() {
-        "0.0.0.0" | "::" | "" => "localhost",
-        h => h,
+        "0.0.0.0" | "::" | "" => "localhost".to_string(),
+        h if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
+        h => h.to_string(),
     };
     format!("{scheme}://{host}:{}", config.server.port)
 }
@@ -201,4 +203,18 @@ pub fn config(
     let mut c = bunko_control::ControlConfig::new(role, name, bunko_core::VERSION, storage);
     c.ocr = ocr;
     c
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn library_urls() {
+        let mut c = bunko_core::Config::default();
+        c.server.port = 8095;
+        assert_eq!(super::library_url(&c), "http://localhost:8095");
+        c.server.host = "127.0.0.1".into();
+        assert_eq!(super::library_url(&c), "http://127.0.0.1:8095");
+        c.server.host = "::1".into();
+        assert_eq!(super::library_url(&c), "http://[::1]:8095");
+    }
 }
