@@ -14,10 +14,10 @@ use bunko_remote::auth::{CredentialStore, StoredCredential};
 /// The `credentials.json` provider name of a folder store.
 pub const PROVIDER: &str = "folder";
 
-/// "Enter the folder's full path."
-pub const EMPTY: &str = "Enter the folder's full path.";
+/// "Choose the library folder, or type its path."
+pub const EMPTY: &str = "Choose the library folder, or type its path.";
 /// A relative path.
-pub const RELATIVE: &str = "Enter the full path: it starts with / or a drive letter.";
+pub const RELATIVE: &str = "Type the folder's path from the start: / or ~ on Linux and macOS, a drive letter such as D:\\ on Windows.";
 
 /// Who names the library folder, which decides which folders it may name.
 ///

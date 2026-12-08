@@ -1223,7 +1223,10 @@ async fn the_folder_step_takes_a_full_path() {
         ))
         .await;
     assert_eq!(r.status, 400, "{}", r.text());
-    assert_eq!(r.json()["error"], "Enter the folder's full path.");
+    assert_eq!(
+        r.json()["error"],
+        "Choose the library folder, or type its path."
+    );
     // A relative path: the Connect fails before any folder is opened.
     let r = env
         .send(json_body(
@@ -1235,7 +1238,8 @@ async fn the_folder_step_takes_a_full_path() {
     let v = settled_connect(&env).await;
     assert_eq!(v["state"], "failed", "{v}");
     assert_eq!(
-        v["error"], "Enter the full path: it starts with / or a drive letter.",
+        v["error"],
+        "Type the folder's path from the start: / or ~ on Linux and macOS, a drive letter such as D:\\ on Windows.",
         "{v}"
     );
     assert_eq!(
@@ -1342,6 +1346,189 @@ async fn setup_from_elsewhere_needs_a_folder_root() {
     assert_eq!(r.status, 200, "{}", r.text());
     let v = settled_connect(&env).await;
     assert_eq!(v["state"], "connected", "{v}");
+}
+
+/// `?path=` of the folder field for a path (every byte but `A-Za-z0-9-_.~/` encoded).
+fn field_query(p: &str) -> String {
+    let mut q = String::from("/setup/api/storage/folder?path=");
+    for b in p.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~/".contains(&b) {
+            q.push(b as char);
+        } else {
+            q.push_str(&format!("%{b:02X}"));
+        }
+    }
+    q
+}
+
+/// A folder shaped like Mokuro Reader's Local Folder: series folders of `.cbz` volumes
+/// and `.mokuro` sidecars, the root files and `history/`.
+fn reader_folder(at: &std::path::Path) {
+    for (series, vols) in [("Series A", 2), ("Series B", 1)] {
+        std::fs::create_dir_all(at.join(series)).unwrap();
+        for v in 1..=vols {
+            std::fs::write(at.join(series).join(format!("Vol {v}.cbz")), b"zip").unwrap();
+            std::fs::write(at.join(series).join(format!("Vol {v}.mokuro")), b"{}").unwrap();
+        }
+    }
+    std::fs::write(at.join("catalog.json"), b"{}").unwrap();
+    std::fs::write(at.join("volume-data.json"), b"{}").unwrap();
+    std::fs::create_dir_all(at.join("history/dev")).unwrap();
+}
+
+/// The folder field's live answer: a Mokuro Reader library however its path is
+/// written (a trailing slash, quotes, a `file://` address), an empty folder, files
+/// without volumes, a missing folder, Bunko's own folder; nothing is connected or
+/// configured by asking. "Use this folder" then takes the same spellings.
+#[tokio::test]
+async fn the_folder_field_says_what_is_there() {
+    let env = Env::new();
+    let lib = env.dir.path().join("Reader Library");
+    reader_folder(&lib);
+    let shown = lib.to_string_lossy().into_owned();
+    for typed in [
+        shown.clone(),
+        format!("{shown}/"),
+        format!("\"{shown}\""),
+        format!("file://{}", shown.replace(' ', "%20")),
+    ] {
+        let r = env.send(empty(req("GET", &field_query(&typed)))).await;
+        assert_eq!(r.status, 200, "{typed}: {}", r.text());
+        let v = r.json();
+        assert_eq!(v["verdict"], "library", "{typed}: {v}");
+        assert_eq!(v["path"], shown.as_str(), "{typed}: {v}");
+        assert_eq!(
+            (v["volumes"].as_u64(), v["series"].as_u64()),
+            (Some(3), Some(2))
+        );
+        assert_eq!(v["title"], "A Mokuro Reader library: 2 series, 3 volumes.");
+        assert_eq!(v["usable"], true);
+        assert_eq!(v["writable"], true);
+    }
+    let empty_dir = env.dir.path().join("Empty");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    let v = env
+        .send(empty(req(
+            "GET",
+            &field_query(&empty_dir.to_string_lossy()),
+        )))
+        .await
+        .json();
+    assert_eq!(
+        (v["verdict"].as_str(), v["usable"].as_bool()),
+        (Some("empty"), Some(true)),
+        "{v}"
+    );
+    let photos = env.dir.path().join("Photos");
+    std::fs::create_dir_all(&photos).unwrap();
+    std::fs::write(photos.join("a.jpg"), b"x").unwrap();
+    let v = env
+        .send(empty(req("GET", &field_query(&photos.to_string_lossy()))))
+        .await
+        .json();
+    assert_eq!(v["verdict"], "files", "{v}");
+    let v = env
+        .send(empty(req(
+            "GET",
+            &field_query(&env.dir.path().join("Later").to_string_lossy()),
+        )))
+        .await
+        .json();
+    assert_eq!(v["verdict"], "missing", "{v}");
+    let cloud = env.deps.core.layout.cloud_dir();
+    let v = env
+        .send(empty(req("GET", &field_query(&cloud.to_string_lossy()))))
+        .await
+        .json();
+    assert_eq!(
+        (v["verdict"].as_str(), v["usable"].as_bool()),
+        (Some("refused"), Some(false)),
+        "{v}"
+    );
+    // Asking configured nothing.
+    assert_eq!(
+        env.deps.core.config.read().storage.library.backend,
+        bunko_core::LibraryBackend::Local
+    );
+    assert_eq!(
+        env.send(empty(req("GET", "/setup/api/storage/connect")))
+            .await
+            .json()["state"],
+        "idle"
+    );
+    // "Use this folder" with the path as it was pasted.
+    let r = env
+        .send(json_body(
+            req("POST", "/setup/api/storage/connect"),
+            json!({"provider": "folder", "path": format!("\"{shown}/\"")}),
+        ))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let v = settled_connect(&env).await;
+    assert_eq!(v["state"], "connected", "{v}");
+    assert_eq!(v["account"], shown.as_str());
+    assert_eq!(v["check"]["found"], true);
+    assert_eq!(
+        (
+            v["check"]["volumes"].as_u64(),
+            v["check"]["series"].as_u64()
+        ),
+        (Some(3), Some(2))
+    );
+}
+
+/// The folder field for a browser on another computer (with the setup code): no
+/// browsing, no suggestion, the operator's roots named; every folder outside them
+/// refused, one inside them looked at.
+#[tokio::test]
+async fn the_folder_field_from_elsewhere_stays_in_the_roots() {
+    let roots_tmp = tempfile::tempdir().unwrap();
+    let root = roots_tmp.path().join("library");
+    let env = Env::with_config(|c| c.storage.library.folder_roots = vec![root.clone()]);
+    let lib = root.join("Manga");
+    reader_folder(&lib);
+    let outside = env.dir.path().join("Elsewhere");
+    reader_folder(&outside);
+    let code = normalize_code(&env.deps.setup.issue_code());
+    let far = "203.0.113.10";
+    let ask = |uri: String| from_peer("GET", &uri, far).header("x-setup-code", code.as_str());
+    let v = env
+        .send(empty(ask("/setup/api/storage/folder".into())))
+        .await
+        .json();
+    assert_eq!(v["browse"], false, "{v}");
+    assert_eq!(v["roots"], json!([root.to_string_lossy()]), "{v}");
+    assert!(v["suggestion"].is_null(), "{v}");
+    let v = env
+        .send(empty(ask(field_query(&outside.to_string_lossy()))))
+        .await
+        .json();
+    assert_eq!(v["verdict"], "refused", "{v}");
+    assert_eq!(v["volumes"], 0, "nothing of the folder is told: {v}");
+    assert!(
+        v["detail"]
+            .as_str()
+            .unwrap()
+            .contains("is not inside the folders"),
+        "{v}"
+    );
+    let v = env
+        .send(empty(ask(field_query(&lib.to_string_lossy()))))
+        .await
+        .json();
+    assert_eq!(v["verdict"], "library", "{v}");
+    // Without the code: the setup gate.
+    let r = env
+        .send(empty(from_peer(
+            "GET",
+            &field_query(&lib.to_string_lossy()),
+            far,
+        )))
+        .await;
+    assert_eq!(r.status, 403, "{}", r.text());
+    // The folder browser stays refused there, roots or not.
+    let r = env.send(empty(ask(fs_query(&root)))).await;
+    assert_eq!(r.status, 403);
 }
 
 /// "Create it?" through setup: a folder whose parent exists is made, one level only.

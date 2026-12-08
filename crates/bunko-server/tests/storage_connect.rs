@@ -992,7 +992,7 @@ mod folder_library {
         };
         assert_eq!(
             c.start(empty, RequestOrigin::cli()).unwrap_err(),
-            "Enter the folder's full path."
+            "Choose the library folder, or type its path."
         );
         assert_eq!(lib.lock().backend, LibraryBackend::Local);
         assert!(!base.join("cloud/credentials.json").exists());

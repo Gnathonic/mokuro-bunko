@@ -4,8 +4,9 @@
 //! request comes from; a pasted redirect address for the paste flow), the account
 //! choice, "Create it?", Disconnect (Wait / Export /
 //! Discard), "This computer", Take over, "Keep this copy" / "Keep that copy" of a
-//! blocked case merge, whether readers connect, and Browse… for a library folder
-//! (`/api/fs`, an admin on this machine only). No answer ever
+//! blocked case merge, whether readers connect, the library folder field
+//! (`/api/storage/folder`) and its folder browser (`/api/fs`, an admin on this machine
+//! only). No answer ever
 //! carries a token, password or session blob.
 
 use super::{AdminState, ApiRequest, blocking, error, ok};
@@ -49,6 +50,22 @@ pub(super) async fn fs(req: &ApiRequest) -> Response {
     match blocking(move || crate::fs_browse::list_dir(&dir, &[])).await {
         Ok(Ok(v)) => ok(v),
         Ok(Err(e)) => error(400, e),
+        Err(r) => r,
+    }
+}
+
+/// `GET /api/storage/folder[?path=…]`: the library folder field of "Use another
+/// library…", as the setup wizard's ([`StorageControl::folder_field`]): what Bunko finds
+/// at `path` for this admin (the Check's rules for where the admin is), or, without
+/// one, whether this admin may browse, the folders it may name and the one library it
+/// is offered.
+pub(super) async fn folder(s: &AdminState, req: &ApiRequest) -> Response {
+    let q = super::parse_qs(&req.query);
+    let path = super::query_one(&q, "path");
+    let c = control(s);
+    let origin = origin(req);
+    match blocking(move || c.folder_field(path.as_deref(), origin)).await {
+        Ok(v) => ok(v),
         Err(r) => r,
     }
 }

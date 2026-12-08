@@ -1439,7 +1439,7 @@ async fn a_folder_connects_by_its_path() {
     e.connector.start(r("manga"), RequestOrigin::cli()).unwrap();
     let s = settle(&e.connector).await;
     assert_eq!(s.state, "failed");
-    assert!(s.error.unwrap().contains("starts with / or a drive letter"));
+    assert!(s.error.unwrap().contains("a drive letter such as"));
     let gone = outside
         .path()
         .join("gone/manga")
@@ -1453,7 +1453,7 @@ async fn a_folder_connects_by_its_path() {
         e.connector
             .start(r("  "), RequestOrigin::cli())
             .unwrap_err(),
-        "Enter the folder's full path."
+        "Choose the library folder, or type its path."
     );
     assert_eq!(e.creds().store_ids().unwrap(), vec![id]);
 }
