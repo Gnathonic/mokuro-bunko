@@ -242,6 +242,12 @@ on Windows also the other of the pair (from the zip); on macOS the app bundle ar
 again with `codesign` once the staging folder is gone, and again when the previous
 release's backup leaves the bundle (`drop_previous`) or returns (`restore_previous`).
 codesign writes the signed program as a new file, so a running copy is not disturbed.
+On every platform Bunko's window (`mokuro-bunko-window`, beside the program; on macOS
+in `Contents/MacOS`) follows the download: installed or replaced when the download has
+it, removed when it has none, kept and restored with the program by a rollback
+(GUI.md §8 "Updates"). Nothing else of a download (licences, `run.bat`, `share/`) is
+installed by an update. The 0.7.12 updater, which installs 0.8, takes only the program:
+a copy updated from 0.7 gets the window with the next update.
 
 ### Licences
 

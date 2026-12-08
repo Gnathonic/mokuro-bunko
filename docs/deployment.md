@@ -258,9 +258,12 @@ Docker only get a notice ("re-run `install.sh`", "pull the new image"). Your
 data is never touched by an update. With `update.auto` off (the default),
 `update.check: false` stops the background check. See [configuration](configuration.md#updates).
 
-An update installs the release as one unit: the program, its OCR backend pack
-for the variant installed here and its models (a pack belongs to exactly one
-release). A pack of another release does not load ("the backend pack is from
+An update installs the release as one unit: the program, Bunko's window beside it
+when the release's download has one (`mokuro-bunko-window`; removed when it has
+none), its OCR backend pack for the variant installed here and its models (a pack
+belongs to exactly one release). A copy updated from 0.7 opens the app's pages in the
+browser until the next update brings the window (the 0.7 updater installs only the
+program); installing 0.8 afresh has it at once. A pack of another release does not load ("the backend pack is from
 mokuro-bunko A, this is B"); the server then installs its own in the background,
 or run `mokuro-bunko install-ocr`.
 

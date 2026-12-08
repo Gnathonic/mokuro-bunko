@@ -269,6 +269,15 @@
   (no WebView2 runtime, no WebKitGTK 4.1, no display) the page opens in the browser
   as before. The server, lite and Docker builds do not have it. On macOS the window
   has a Dock icon and a menu bar (Edit: copy and paste) while it is open.
+- **Updates install Bunko's window with the program.** An in-app update installs or
+  replaces `mokuro-bunko-window` beside the program (inside `Mokuro Bunko.app` on
+  macOS, sealed with the bundle) when the new release's download has it, and removes
+  it when the download has none, so an updated copy has the programs of a fresh
+  install. A rollback puts back the window the copy had before. The tray starts the
+  window only when its `--version` is the tray's own release; otherwise the page opens
+  in the browser. A window open during an update keeps running until the tray restarts
+  into the new release. A copy updated in place from 0.7 opens the app's pages in the
+  browser until its next update: the 0.7 updater installs only the program.
 - **A restart keeps the control listener's port and token**: `serve` leaves
   `<storage>/.control-resume.json` (0600) as it restarts (an update, a setup or library
   change) and the next start takes it, so a page the app has open stays signed in.

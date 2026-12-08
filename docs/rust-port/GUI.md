@@ -566,6 +566,15 @@ and exits 3); `--features webview` makes the real one (`xtask dist --window`).
   could not show the page" and opens the page in the browser with a fresh code (the
   helper's last stderr line, redacted, goes to the tray's log). A helper that is
   missing or does not start at all: the browser at once.
+- Before it starts a helper the tray asks it `--version` (`mokuro-bunko-window
+  <version>`, answered before any display or web view is looked for) and starts it
+  only when that is the tray's own release (`Window::helper_is_ours`, asked once per
+  file: the answer stands until the file is replaced); any other answer, or none
+  within 10 s, is the browser at once. So a helper of another release never runs
+  against this contract: one an update could not replace, one copied in by hand, or
+  the new one an update installed while this tray still runs the release it replaced
+  (until it restarts into the update). The window that is open already is this tray's
+  own and keeps taking pages.
 
 **In the window:**
 - One window titled "Mokuro Bunko", the app icon, 1180x760 logical pixels by default
@@ -648,11 +657,42 @@ real click), a same-frame link and `window.open` to other sites all went to the
 browser stub with the panel still shown; a wrong address exited 2 in 0.03 s; closing
 standard input exited 0 and wrote `window.json`, and a saved size came back.
 
-**Not covered yet:** the in-app updater replaces the program (and on Windows its
-`-cli` pair, on macOS the bundle's resources), not `mokuro-bunko-window`: a copy
-updated in place keeps the helper it was installed with (none, for an update from 0.7),
-which still works through the same contract or leaves the browser. `wry` 0.58 needs
-`tao` 0.38 and gtk-rs 0.19: moving needs the tray's `tao` moved with it.
+**Updates** (`bunko_update::layout`). The in-app updater installs the programs of a
+download, never its other files (licences, `run.bat`, `share/`): the program, on
+Windows its `-cli` pair, on macOS the bundle's resources, and `mokuro-bunko-window`
+beside the program (on macOS in `Contents/MacOS`), so the install keeps the programs a
+fresh install of the new release has:
+- The download has the window (`layout::unpack` takes it by file name, as the
+  program): it is installed, or replaced, executable. Its copy is written beside its
+  place (`.mokuro-bunko-window.new`) before the program changes, so a copy that cannot
+  be written fails the update with nothing changed; once the program is replaced it is
+  renamed into place. On Windows a window that is open has its file renamed aside
+  (`mokuro-bunko-window.exe.old`; Windows lets a running program be renamed, not
+  overwritten or deleted), keeps running the old file, and closes when the tray
+  restarts into the update (the tray closes its standard input first); the `.old` file
+  goes with the next update. If the rename fails all the same, the old window is taken
+  away too: pages open in the browser until the next update.
+- The download has none (the Linux arm64 server and lite builds, a release built
+  without the window job): a window an earlier release left is removed, so no window of
+  an older release stays beside a newer tray. The tray's version check would refuse it
+  anyway (above); removing it keeps the install's files those of a fresh install.
+- macOS: the bundle is sealed again after the update (`codesign --force --deep -s -`,
+  ad hoc, the same command as `make-dmg.sh`), with the new window in it, so
+  `codesign --verify --deep --strict` passes as on a fresh disk image.
+- An automatic update keeps a copy of the window (`.mokuro-bunko-window.previous`) with
+  the program's; a rollback puts it back, or removes the update's window when there was
+  none before. A proven update deletes the copy.
+
+**Updating from 0.7.** The updater of 0.7.12, which installs 0.8, cannot be changed: it
+takes only `mokuro-bunko` (on Windows the `.exe` pair, on macOS the bundle's resources
+outside `Contents/MacOS`) from the 0.8 download and ignores `mokuro-bunko-window` in it.
+0.8 does not fetch the window afterwards (that would be a second download path outside
+an update): a copy updated in place from 0.7 opens the app's pages in the browser, signed
+in through the control channel as before, until the next update (0.8.1 or later)
+installs the window; installing 0.8 afresh (the zip, `install.sh`, `install.ps1`, the
+disk image) has it at once.
+
+`wry` 0.58 needs `tao` 0.38 and gtk-rs 0.19: moving needs the tray's `tao` moved with it.
 
 ## 7. Streams and gates (how it was first built, 2026-10-04)
 
