@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Setup - Mokuro Bunko</title>
     <link rel="stylesheet" href="_static/shared.css">
+    <link rel="stylesheet" href="_static/preset-cards.css">
     <link rel="stylesheet" href="setup/setup.css">
 </head>
 <body>
@@ -314,22 +315,46 @@
                 </div>
             </div>
 
-            <!-- OCR on this machine -->
+            <!-- OCR: what this computer reads with, and a preset (0.8) -->
             <div class="setup-step" id="step-ocr">
-                <h2 class="setup-step-title">OCR on this machine</h2>
-                <p class="setup-lede">Reads the text of each volume. Processors on other machines can do it instead.</p>
-                <label class="toggle"><input type="checkbox" role="switch" id="ocr-on"><span class="toggle__text"><strong>OCR on this machine</strong><span id="ocr-hw">Checking the hardware…</span></span></label>
-                <div class="form-group mt-3" id="ocr-backend-group">
-                    <label class="form-label" for="ocr-backend">Run it on</label>
-                    <select class="form-select" id="ocr-backend"></select>
-                    <p class="form-hint" id="ocr-backend-note" hidden></p>
+                <h2 class="setup-step-title">OCR: how Bunko reads the text</h2>
+                <p class="setup-lede" id="ocr-lede">Bunko reads the text of every volume and saves it beside the volume. Pick what it reads with.</p>
+                <div id="ocr-here">
+                    <p class="ocr-uses" id="ocr-uses">Checking this computer…</p>
+                    <details class="ocr-backend" id="ocr-backend-group">
+                        <summary>Use another backend</summary>
+                        <label class="form-label" for="ocr-backend">Run the OCR on</label>
+                        <select class="form-select" id="ocr-backend"></select>
+                        <p class="form-hint" id="ocr-backend-note" hidden></p>
+                    </details>
+                    <div class="preset-cards" id="ocr-presets" role="radiogroup" aria-label="OCR presets"></div>
+                    <p class="form-hint" id="ocr-presets-note">The layers can be edited one by one later, under OCR in the admin panel.</p>
                 </div>
-                <p class="form-hint" id="ocr-note"></p>
+                <p class="form-hint" id="ocr-note" hidden></p>
+                <label class="ocr-elsewhere"><input type="checkbox" id="ocr-elsewhere"> <span id="ocr-elsewhere-text">Another computer will read the OCR (a processor): install nothing here.</span></label>
+                <!-- The OCR here, on or off (what Finish sends). -->
+                <input type="checkbox" id="ocr-on" hidden>
                 <div id="ocr-error" class="form-error" role="alert" hidden></div>
                 <div class="setup-actions">
                     <button type="button" class="btn btn--secondary" data-prev>Back</button>
-                    <button type="button" class="btn btn--primary" id="finish-btn">Finish</button>
+                    <button type="button" class="btn btn--primary" id="ocr-next">Install</button>
+                    <button type="button" class="btn btn--primary" id="finish-btn" hidden>Finish</button>
                 </div>
+            </div>
+
+            <!-- The OCR install, part by part (0.8) -->
+            <div class="setup-step" id="step-install">
+                <h2 class="setup-step-title" id="install-title">Installing OCR</h2>
+                <p class="setup-lede" id="install-lede"></p>
+                <ol class="install-parts" id="install-parts" aria-live="polite"></ol>
+                <p class="form-hint install-overall" id="install-overall" role="status"></p>
+                <div id="install-error" class="form-error" role="alert" hidden></div>
+                <div class="setup-actions">
+                    <button type="button" class="btn btn--secondary" id="install-back">Back</button>
+                    <button type="button" class="btn btn--secondary" id="install-background" hidden>Finish now, keep installing</button>
+                    <button type="button" class="btn btn--primary" id="install-finish">Finish</button>
+                </div>
+                <p class="form-hint setup-center" id="install-background-note" hidden>Bunko keeps installing after setup: the last page and the tray icon say when OCR is ready.</p>
             </div>
 
             <!-- Lite build: connect a processor -->
@@ -358,7 +383,10 @@
                 <div class="done-progress" id="done-progress" role="status" aria-live="polite" hidden>
                     <p class="done-line" id="done-sync"></p>
                     <div class="progress-bar" id="done-sync-bar" hidden><div class="progress-bar__fill" id="done-sync-fill"></div></div>
+                    <p class="done-line" id="done-install" hidden></p>
+                    <div class="progress-bar" id="done-install-bar" hidden><div class="progress-bar__fill" id="done-install-fill"></div></div>
                     <p class="done-line" id="done-ocr"></p>
+                    <p class="done-line done-line--quiet" id="done-auto" hidden>New volumes are read by themselves as they arrive: nothing else to do.</p>
                 </div>
                 <div class="done-pairing" id="done-pairing" hidden>
                     <p class="form-label">Pair the processor</p>
@@ -380,6 +408,7 @@
         </div>
     </div>
 
+    <script src="_static/preset-cards.js"></script>
     <script src="setup/setup.js"></script>
 </body>
 </html>

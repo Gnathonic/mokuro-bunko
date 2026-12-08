@@ -1,17 +1,19 @@
 // First-run setup (0.8 §11). The first step asks what this Bunko is for:
 // - OCR for a Mokuro Reader library (the simple setup, full build): where the reader
 //   keeps it (a folder, Google Drive, OneDrive, MEGA or a WebDAV server), Connect,
-//   Check, OCR on this machine, Done. No readers, no registration; from this computer
-//   no admin password either (the server then listens on this computer only), from
-//   another one a single admin password.
+//   Check, OCR (a preset), its install, Done. No readers, no registration; from this
+//   computer no admin password either (the server then listens on this computer only),
+//   from another one a single admin password.
 // - Hosting a library: where it lives (this computer too), Connect (one button: the
 //   server picks the sign-in flow), Check, whether readers connect to this Bunko, the
-//   admin account (then who may join and remote access, when readers connect), OCR on
-//   this machine (full build) or "Connect a processor" (lite build), Done.
+//   admin account (then who may join and remote access, when readers connect), OCR
+//   (full build: a preset, then its install) or "Connect a processor" (lite build), Done.
 // - A processor for another Bunko (full build).
-// Done follows the first sync of a cloud library and the OCR of its first volume; a
-// library on this disk opens the admin panel, where the OCR backend install shows its
-// progress.
+// The OCR step picks a preset (the server's, as the admin panel shows them) and the
+// install step fetches what it needs, part by part (the backend pack, each model, a
+// check that the engines start), with a Retry for a part that failed; setup may also
+// finish while it goes on. Done follows the install, the first sync of a cloud library
+// and the OCR of its first volume; a library on this disk opens the admin panel.
 // In the desktop app's own window (options.in_app) its owner is signed in by the app:
 // the simple setup makes no admin account and its pages stay in the app; hosting
 // readers makes the admin account with a password and moves the admin page to the web.
@@ -60,20 +62,26 @@
         if (isCloud()) p.push('step-connect', 'step-check');
         if (purpose === 'simple') {
             if (simplePassword()) p.push('step-admin');
-            p.push('step-ocr', 'step-done');
+            p.push('step-ocr');
+            if (ocrHere()) p.push('step-install');
+            p.push('step-done');
             return p;
         }
         p.push('step-readers');
         if (!options.admin_preset) p.push('step-admin');
         if (checked('readers') === 'yes') p.push('step-registration', 'step-remote');
         p.push(lite() ? 'step-processor' : 'step-ocr');
+        if (ocrHere()) p.push('step-install');
         p.push('step-done');
         return p;
     }
 
     function show(id) {
+        if (current === 'step-install' && id !== 'step-install') leaveInstall();
         current = id;
         const steps = path();
+        // The OCR step's preset cards and the install's parts want a wider card.
+        document.querySelector('.setup-card').classList.toggle('setup-card--wide', id === 'step-ocr' || id === 'step-install');
         document.querySelectorAll('.setup-step').forEach((el) => el.classList.toggle('active', el.id === id));
         const at = steps.indexOf(id);
         $('setup-progress').innerHTML = steps.slice(0, -1).map((_, i) =>
@@ -84,6 +92,7 @@
         if (id === 'step-readers') enterReaders();
         if (id === 'step-admin') enterAdmin();
         if (id === 'step-ocr') enterOcr();
+        if (id === 'step-install') enterInstall();
     }
     const next = () => { const p = path(); show(p[Math.min(p.indexOf(current) + 1, p.length - 1)]); };
     const prev = () => { const p = path(); show(p[Math.max(p.indexOf(current) - 1, 0)]); };
@@ -764,7 +773,19 @@
         $('readers-link-row').hidden = !(isCloud() && checked('readers') === 'yes');
     }
 
-    // ---- OCR (full build) ------------------------------------------------------------
+    // ---- OCR (full build): a preset, then its install ---------------------------------
+
+    const P = () => window.BunkoPresets;
+    let ocrStep = null; // GET setup/api/ocr for the backend shown
+    let ocrStepFor = null; // that backend
+    let ocrTouched = false; // the "another computer" choice was touched
+    let chosen = null; // {preset, backend} the install was started for
+    let installPolling = null;
+    let installStatus = null; // the last status, and when it came
+    let installAt = 0;
+
+    // OCR here (the install step follows), or on another computer (a processor).
+    const ocrHere = () => !lite() && $('ocr-on').checked;
 
     function gpus(hw) {
         const g = [];
@@ -775,16 +796,19 @@
         return g.join('; ');
     }
 
+    // The admin panel's tab for this machine: "This server" while readers connect.
+    const machineTab = () => (purpose !== 'simple' && checked('readers') === 'yes' ? 'This server' : 'This computer');
+
     function setupOcr(o) {
         if (!o) return;
-        const g = gpus(o.hardware);
-        $('ocr-hw').textContent = g ? 'Found: ' + g + '.' : 'No GPU found: OCR runs on the CPU (slower).';
-        $('ocr-on').checked = !!o.default_on;
+        // The simple setup is there for the OCR: on, also without a GPU. Hosting: on
+        // with a usable GPU, as before.
+        $('ocr-on').checked = purpose === 'simple' ? true : !!o.default_on;
         const sel = $('ocr-backend');
         sel.replaceChildren(...o.choices.map((c) => {
             const opt = document.createElement('option');
             opt.value = c.id;
-            opt.textContent = c.id === 'auto' ? 'Auto (' + (o.hardware.auto_variant === 'cpu' && !o.hardware.vulkan_pack ? 'CPU' : 'GPU') + ')' : c.label;
+            opt.textContent = c.id === 'auto' ? 'Automatic (' + (o.hardware.auto_variant === 'cpu' && !o.hardware.vulkan_pack ? 'the CPU' : 'the card') + ')' : c.label;
             return opt;
         }));
         sel.value = o.backend_locked ? o.backend : 'auto';
@@ -795,27 +819,368 @@
         }
         if (o.local_locked) {
             $('ocr-on').checked = !/^(0|false|no|off)$/i.test(o.local_locked);
-            $('ocr-on').disabled = true;
+            $('ocr-elsewhere').disabled = true;
         }
-        const note = () => {
-            const on = $('ocr-on').checked;
-            $('ocr-backend-group').hidden = !on;
-            $('ocr-note').textContent = !on ? 'You can turn it on later in the admin panel (This server).'
-                : o.auto_install ? 'The OCR backend downloads in the background after setup (several GB for a GPU).'
-                    : 'Automatic installs are off here: install the backend in the admin panel (This server).';
-        };
-        $('ocr-on').addEventListener('change', note);
-        $('ocr-on').addEventListener('click', () => { ocrTouched = true; });
-        note();
+        $('ocr-elsewhere').checked = !$('ocr-on').checked;
+        $('ocr-elsewhere').addEventListener('change', () => {
+            ocrTouched = true;
+            $('ocr-on').checked = !$('ocr-elsewhere').checked;
+            ocrLayout();
+        });
+        sel.addEventListener('change', () => loadOcrStep());
     }
 
-    // The simple setup is there for the OCR: on by default (unless pinned), also
-    // without a GPU, until the toggle was touched.
-    let ocrTouched = false;
     function enterOcr() {
-        if (purpose !== 'simple' || ocrTouched || $('ocr-on').disabled) return;
-        $('ocr-on').checked = true;
-        $('ocr-on').dispatchEvent(new Event('change'));
+        if (lite()) return;
+        if (purpose === 'simple' && !ocrTouched && !$('ocr-elsewhere').disabled) {
+            $('ocr-on').checked = true;
+            $('ocr-elsewhere').checked = false;
+        }
+        ocrLayout();
+        if (!ocrStep || ocrStepFor !== $('ocr-backend').value) loadOcrStep();
+    }
+
+    // What the step shows for "here" or "another computer".
+    function ocrLayout() {
+        const here = ocrHere();
+        $('ocr-here').hidden = !here;
+        $('ocr-next').hidden = !here;
+        $('finish-btn').hidden = here;
+        $('ocr-elsewhere-text').textContent = purpose === 'simple'
+            ? 'Another computer will read the OCR (a processor): install nothing here. It needs this Bunko on the network, set up later in the admin panel (Processors).'
+            : 'Another computer will read the OCR (a processor): install nothing here.';
+        const note = $('ocr-note');
+        note.hidden = here;
+        const cpuOnly = ocrStep && ocrStep.machine && !ocrStep.machine.card;
+        note.textContent = here ? '' : 'No volume is read until a processor is paired (admin panel, Processors). To read the OCR on this computer instead'
+            + (cpuOnly ? ' (it has no graphics card: its CPU reads more slowly)' : '')
+            + ', untick the box below; the admin panel (' + machineTab() + ') can also turn it on later.';
+        showError($('ocr-error'), '');
+        // Here, the line on what this computer reads with says it.
+        $('ocr-lede').hidden = here;
+        $('ocr-lede').textContent = 'Bunko reads the text of every volume and saves it beside the volume.';
+    }
+
+    async function loadOcrStep() {
+        const backend = $('ocr-backend').value || 'auto';
+        ocrStepFor = backend;
+        $('ocr-uses').textContent = 'Checking this computer…';
+        try {
+            const d = await getJSON('setup/api/ocr?backend=' + encodeURIComponent(backend));
+            if (ocrStepFor !== backend) return;
+            ocrStep = d;
+            renderOcrStep();
+            ocrLayout();
+        } catch (e) {
+            $('ocr-uses').textContent = '';
+            showError($('ocr-error'), e.message);
+        }
+    }
+
+    function selectedPreset() {
+        const r = document.querySelector('input[name="setup-preset"]:checked');
+        return r ? r.value : null;
+    }
+
+    // `about 614 MB` for an estimate.
+    const sizeOf = (bytes, about) => (bytes == null ? 'a size not known yet' : (about ? 'about ' : '') + P().sizeText(bytes));
+
+    function renderOcrStep() {
+        const d = ocrStep;
+        if (!d || !d.offered) return;
+        const m = d.machine || {};
+        const uses = $('ocr-uses');
+        uses.replaceChildren(document.createTextNode('Bunko reads the text of every volume. This computer reads it with '));
+        const strong = document.createElement('strong');
+        strong.textContent = m.uses || 'the CPU';
+        uses.append(strong, document.createTextNode(
+            m.card || gpus(m.hardware || {}) ? '.' : ' (no graphics card found: slower, and every preset works).'));
+        const pack = m.pack || {};
+        const keep = selectedPreset() || (d.presets.some((p) => p.id === d.current && p.offered) ? d.current : d.default);
+        const cards = d.presets.map((p) => {
+            const models = (p.downloads || []).filter((x) => !x.present);
+            const parts = [];
+            if (!pack.in_place) parts.push('backend pack ' + P().sizeText(pack.bytes) + ' (once)');
+            models.forEach((x) => parts.push(x.model + ' ' + P().sizeText(x.bytes)));
+            const foot = '<span class="preset-card__download">' + (parts.length
+                ? '<strong>' + P().esc('Downloads about ' + P().sizeText(p.total_bytes)) + '</strong>: ' + P().esc(parts.join(' · '))
+                : 'Nothing to download: it is all on this computer.') + '</span>';
+            return P().cardHtml(p, { name: 'setup-preset', checked: p.id === keep && p.offered, foot });
+        });
+        $('ocr-presets').innerHTML = cards.join('');
+        if (!selectedPreset()) {
+            const def = document.querySelector('input[name="setup-preset"][value="' + d.default + '"]');
+            if (def && !def.disabled) def.checked = true;
+        }
+        $('ocr-presets').hidden = !!d.layers_pinned;
+        $('ocr-presets-note').textContent = d.layers_pinned
+            ? d.layers_pinned + ' sets the layers here: Bunko installs what they need.'
+            : 'Each layer writes its own OCR file. Your own list of layers can be set up later, under OCR in the admin panel.';
+        if (pack.source === 'folder' && !pack.in_place) {
+            $('ocr-presets-note').textContent += ' The backend pack comes from ' + pack.from + ' (ocr.install_from).';
+        }
+    }
+
+    // Install: the choice is saved and its install starts (or, already started for the
+    // same choice, the install step shows it again).
+    async function ocrNext(btn) {
+        showError($('ocr-error'), '');
+        const preset = selectedPreset() || (ocrStep && ocrStep.default) || 'default';
+        const backend = $('ocr-backend').value || 'auto';
+        const same = chosen && chosen.preset === preset && chosen.backend === backend;
+        if (!same) {
+            btn.disabled = true;
+            try {
+                const r = await postJSON('setup/api/ocr', { preset, backend });
+                chosen = { preset, backend, label: labelOf(preset), plan: plannedParts(preset) };
+                adoptInstall(r.status);
+            } catch (e) {
+                showError($('ocr-error'), e.message);
+                return;
+            } finally {
+                btn.disabled = false;
+            }
+        }
+        next();
+    }
+
+    // What the install will go through, from the step's facts: shown as waiting until
+    // the install itself names its parts.
+    function plannedParts(id) {
+        const out = [];
+        const m = (ocrStep && ocrStep.machine) || {};
+        const pack = m.pack || {};
+        const p = ocrStep && ocrStep.presets.find((x) => x.id === id);
+        if (!pack.in_place) {
+            out.push({ id: 'pack', label: pack.variant === 'cpu' ? 'Backend pack for the CPU' : 'Backend pack for this card', state: 'waiting', total_bytes: pack.bytes });
+        }
+        ((p && p.downloads) || []).filter((x) => !x.present).forEach((x) => {
+            out.push({ id: 'model:' + x.model, label: x.model, state: 'waiting', total_bytes: x.bytes });
+        });
+        out.push({ id: 'check', label: 'Check that the engines start', state: 'waiting' });
+        return out;
+    }
+
+    // The install's own parts, and the planned ones it has not reached yet.
+    function shownParts(i, running) {
+        const have = (i && i.parts) || [];
+        const plan = (chosen && chosen.plan) || [];
+        if (!running) return have;
+        const models = have.some((p) => p.id.startsWith('model:'));
+        const rest = plan.filter((p) => !have.some((h) => h.id === p.id)
+            && !(p.id.startsWith('model:') && models)
+            && !(p.id === 'pack' && (have.length || chosen.packDone)));
+        const out = have.concat(rest);
+        // Nothing reported yet: the first planned part is what runs.
+        if (!have.length && out.length) {
+            out[0] = Object.assign({}, out[0], { state: 'running', stage: 'checking', started: i && i.since ? Math.floor(Date.parse(i.since) / 1000) : null });
+        }
+        return out;
+    }
+
+    function labelOf(id) {
+        const p = ocrStep && ocrStep.presets.find((x) => x.id === id);
+        return p ? p.label : id;
+    }
+
+    function enterInstall() {
+        renderInstall();
+        pollInstall();
+    }
+
+    function leaveInstall() {
+        if (installPolling) clearTimeout(installPolling);
+        installPolling = null;
+    }
+
+    function adoptInstall(s) {
+        installStatus = s || null;
+        installAt = Date.now();
+        // The pack in place: a retry does not fetch it again.
+        const parts = (s && s.install && s.install.parts) || [];
+        if (chosen && parts.some((p) => p.id === 'pack' && p.state === 'done')) chosen.packDone = true;
+    }
+
+    async function pollInstall() {
+        leaveInstall();
+        const tick = async () => {
+            try {
+                adoptInstall(await getJSON('setup/api/ocr/install'));
+                showError($('install-error'), '');
+            } catch (e) {
+                showError($('install-error'), e.message);
+            }
+            renderInstall();
+            if (current === 'step-install') installPolling = setTimeout(tick, 1000);
+        };
+        tick();
+    }
+
+    // Seconds since `t` (Unix seconds), on the server's clock.
+    function since(t) {
+        const now = (installStatus && installStatus.now) || 0;
+        return Math.max(0, now + (Date.now() - installAt) / 1000 - t);
+    }
+
+    function clock(secs) {
+        const s = Math.round(secs);
+        return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+    }
+
+    const STAGES = {
+        checking: 'checking what is needed',
+        waiting: 'waiting for another install on this computer',
+        downloading: 'downloading',
+        unpacking: 'unpacking and checking each file',
+        libraries: "fetching NVIDIA's CUDA libraries",
+        loading: 'starting the engines',
+    };
+
+    function partState(p) {
+        if (p.state === 'done') return 'done';
+        if (p.state === 'failed') return 'failed';
+        if (p.state === 'waiting') return 'waiting';
+        const what = STAGES[p.stage] || 'working';
+        return p.percent != null && p.stage !== 'loading' ? what + ' · ' + p.percent + '%' : what;
+    }
+
+    function partLine(p) {
+        const bits = [];
+        if (p.state === 'failed') return p.message || 'failed';
+        if (p.total_bytes != null) {
+            bits.push(p.state === 'done' || (p.state === 'waiting' && !p.done_bytes) ? P().sizeText(p.total_bytes)
+                : P().sizeText(p.done_bytes || 0) + ' of ' + P().sizeText(p.total_bytes));
+        } else if (p.done_bytes) {
+            bits.push(P().sizeText(p.done_bytes));
+        }
+        if (p.message && p.state !== 'waiting') bits.push(p.message);
+        else if (p.message && p.state === 'waiting') bits.push(p.message);
+        if (p.started != null) {
+            const secs = p.state === 'running' ? since(p.started) : (p.ended != null ? p.ended - p.started : null);
+            if (secs != null && (p.state === 'running' || secs >= 1)) bits.push(clock(secs) + (p.state === 'running' ? ' so far' : ''));
+        }
+        return bits.join(' · ');
+    }
+
+    function partItem(p, canRetry) {
+        const li = document.createElement('li');
+        li.className = 'install-part install-part--' + p.state;
+        const head = document.createElement('div');
+        head.className = 'install-part__head';
+        const mark = document.createElement('span');
+        mark.className = 'install-part__mark';
+        mark.setAttribute('aria-hidden', 'true');
+        if (p.state === 'running') {
+            const spin = document.createElement('span');
+            spin.className = 'install-spin';
+            mark.appendChild(spin);
+        } else {
+            mark.textContent = p.state === 'done' ? '✓' : p.state === 'failed' ? '✕' : '·';
+        }
+        const name = document.createElement('span');
+        name.className = 'install-part__name';
+        name.textContent = p.id.startsWith('model:') ? 'Model: ' + p.label : p.label;
+        const state = document.createElement('span');
+        state.className = 'install-part__state';
+        state.textContent = partState(p);
+        head.append(mark, name, state);
+        li.appendChild(head);
+        const text = partLine(p);
+        if (text) {
+            const line = document.createElement('p');
+            line.className = 'install-part__line';
+            line.textContent = text;
+            li.appendChild(line);
+        }
+        if (p.state === 'running') {
+            const bar = document.createElement('div');
+            bar.className = 'progress-bar' + (p.percent == null || p.stage === 'loading' ? ' progress-bar--busy' : '');
+            const fill = document.createElement('div');
+            fill.className = 'progress-bar__fill';
+            if (p.percent != null && p.stage !== 'loading') fill.style.width = Math.min(100, p.percent) + '%';
+            bar.appendChild(fill);
+            li.appendChild(bar);
+        }
+        if (p.state === 'failed' && canRetry) {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'btn btn--secondary btn--sm install-part__retry';
+            b.textContent = 'Retry';
+            b.addEventListener('click', () => retryInstall(b));
+            li.appendChild(b);
+        }
+        return li;
+    }
+
+    async function retryInstall(btn) {
+        btn.disabled = true;
+        showError($('install-error'), '');
+        try {
+            adoptInstall(await postJSON('setup/api/ocr/install', {}));
+        } catch (e) {
+            showError($('install-error'), e.message);
+        } finally {
+            btn.disabled = false;
+        }
+        renderInstall();
+    }
+
+    function renderInstall() {
+        const s = installStatus || {};
+        const i = s.install || null;
+        const running = !!s.running;
+        const failed = !!(i && i.state === 'failed');
+        const ready = !!s.ready;
+        const label = chosen ? chosen.label : 'Default';
+        $('install-title').textContent = ready ? 'OCR is ready' : failed ? 'The OCR install stopped' : 'Installing OCR';
+        $('install-lede').textContent = ready
+            ? 'Everything the ' + label + ' preset reads with is on this computer, and its engines start.'
+            : failed && !running
+                ? 'Part of what the ' + label + ' preset reads with could not be installed.'
+                : 'Bunko is fetching what the ' + label + ' preset reads with. You can wait here, or finish now and let it go on.';
+        const parts = shownParts(i, running);
+        const list = parts.length ? parts.map((p) => partItem(p, failed && !running))
+            : [partItem({
+                id: 'all', label: ready ? 'Backend and models' : 'Getting ready',
+                state: ready ? 'done' : (running ? 'running' : 'waiting'),
+                stage: running ? 'checking' : '',
+                message: ready ? 'already on this computer' : (i && i.message) || '',
+                started: i && i.since ? Math.floor(Date.parse(i.since) / 1000) : null,
+            }, false)];
+        $('install-parts').replaceChildren(...list);
+        const overall = $('install-overall');
+        if (ready) {
+            overall.textContent = 'OCR on this computer is ready: new volumes are read as soon as setup ends.';
+        } else if (failed) {
+            const named = parts.some((p) => p.state === 'failed');
+            const again = /trying again in (\d+) min/.exec(i.message || '');
+            overall.textContent = (named ? '' : (i.message || 'The install failed.') + ' ')
+                + (i.action && i.needs_owner ? i.action + ' ' : '')
+                + (again
+                    ? 'Retry, or finish now: Bunko tries again by itself in ' + again[1] + ' min, and the last page can retry too.'
+                    : 'Retry, or finish now and retry from the last page.');
+        } else if (running && i && i.since) {
+            overall.textContent = 'Working for ' + clock(since(Date.parse(i.since) / 1000)) + '.';
+        } else if (!running && !ready) {
+            overall.textContent = (i && i.message) || 'The install has not started.';
+        } else {
+            overall.textContent = '';
+        }
+        // A failure with nothing listed (it never started): one Retry for it all.
+        if (failed && !parts.some((p) => p.state === 'failed') && !running) {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'btn btn--secondary btn--sm';
+            b.textContent = 'Retry';
+            b.addEventListener('click', () => retryInstall(b));
+            overall.append(' ', b);
+        }
+        $('install-back').disabled = running;
+        $('install-finish').disabled = !ready;
+        $('install-finish').hidden = !ready;
+        $('install-background').hidden = ready;
+        $('install-background').textContent = failed ? 'Finish without OCR for now' : 'Finish now, keep installing';
+        $('install-background-note').hidden = ready || failed;
     }
 
     function setupPinned(p) {
@@ -933,6 +1298,7 @@
     }
 
     async function finish(btn) {
+        leaveInstall();
         btn.disabled = true;
         const simple = purpose === 'simple';
         const username = options.admin_preset ? 'admin' : $('admin-username').value.trim();
@@ -972,7 +1338,8 @@
             } else {
                 // No admin step here (the simple setup on this computer, a password
                 // given at the container's creation): the error shows where Finish was.
-                showError($(current === 'step-processor' ? 'proc-error' : 'ocr-error'), msg);
+                showError($(current === 'step-processor' ? 'proc-error'
+                    : current === 'step-install' ? 'install-error' : 'ocr-error'), msg);
             }
             return;
         }
@@ -986,6 +1353,8 @@
         const notes = (data.notes || []).slice();
         if (simple) {
             notes.push(...simpleNotes(data));
+            // Nothing there is needed: the button is there for later.
+            $('done-admin').classList.replace('btn--primary', 'btn--secondary');
         } else if (passwordless) {
             notes.push('The admin account has no password: sign in from this computer by leaving the password empty. Set one in Account before you share this server.');
         } else if (options.admin_preset) {
@@ -1087,6 +1456,62 @@
         tick();
     }
 
+    // Done: the OCR install on this computer, live, until OCR is ready (the admin API:
+    // setup is over, so the setup's own routes answer no more).
+    let doneInstall = null; // the last state seen
+    function followInstall(token) {
+        if (!ocrHere()) return;
+        const line = $('done-install');
+        line.hidden = false;
+        const tick = async () => {
+            let s = null;
+            try { s = await getJSON('_admin/api/machine/install', token); } catch (_) { /* restarting */ }
+            if (s) {
+                doneInstall = s;
+                const i = s.install || {};
+                const parts = i.parts || [];
+                const now = parts.find((p) => p.state === 'running');
+                const bar = $('done-install-bar');
+                if (s.ready) {
+                    line.textContent = 'OCR is ready on this computer.';
+                    bar.hidden = true;
+                    $('done-auto').hidden = false;
+                    return;
+                }
+                if (s.running) {
+                    const done = parts.filter((p) => p.state === 'done').length;
+                    line.textContent = 'OCR is still installing'
+                        + (now ? ': ' + (now.id.startsWith('model:') ? 'model ' : '') + now.label + (now.percent != null ? ' ' + now.percent + '%' : '') : '')
+                        + (parts.length ? ' (' + done + ' of ' + parts.length + ' parts done)' : '') + '.';
+                    bar.hidden = !parts.length;
+                    if (parts.length) $('done-install-fill').style.width = ((100 * done) / parts.length).toFixed(1) + '%';
+                } else if (i.state === 'failed') {
+                    bar.hidden = true;
+                    line.textContent = 'The OCR install stopped: ' + (i.message || 'it failed') + '. ';
+                    const b = document.createElement('button');
+                    b.type = 'button';
+                    b.className = 'btn btn--secondary btn--sm';
+                    b.textContent = 'Retry';
+                    b.addEventListener('click', async () => {
+                        b.disabled = true;
+                        try {
+                            await fetch('_admin/api/machine/install', {
+                                method: 'POST',
+                                headers: Object.assign({ 'Content-Type': 'application/json' }, token ? { Authorization: 'Bearer ' + token } : {}),
+                                body: '{}',
+                            });
+                        } catch (_) { /* the next tick says */ }
+                    });
+                    line.appendChild(b);
+                } else {
+                    line.textContent = 'OCR is getting ready on this computer…';
+                }
+            }
+            setTimeout(tick, 2000);
+        };
+        tick();
+    }
+
     // Done for a cloud library: the first sync, then the OCR of the first volume owed.
     function followFirstSync(token) {
         $('done-progress').hidden = false;
@@ -1096,6 +1521,7 @@
             return;
         }
         $('done-text').textContent = 'Set up. Bunko now reads the library in ' + name + '.';
+        followInstall(token);
         let synced = false;
         let firstJob = null;
         let uploading = null; // the first OCR result seen waiting to go up
@@ -1146,13 +1572,29 @@
                             : 'Uploading its .mokuro to ' + name + '…');
                     } else if (uploading) {
                         $('done-ocr').textContent = 'OCR\'d ' + uploading.replace(/\.mokuro$/, '') + ': its .mokuro is in ' + name + '. ' + (pending ? pending + ' more to go.' : 'Nothing else is owed.');
+                        $('done-auto').hidden = false;
                         return;
+                    } else if (firstJob && !pending) {
+                        // A folder library: the text is written beside the volume at once.
+                        $('done-ocr').textContent = 'Read ' + firstJob + ': its text is saved beside it, in ' + name + '. Nothing else waits.';
+                        $('done-auto').hidden = false;
+                        return;
+                    } else if (pending && q.paused_for_benchmark) {
+                        // The first run of an engine on a machine measures its speed first.
+                        const b = q.paused_for_benchmark;
+                        $('done-ocr').textContent = pending + (pending === 1 ? ' volume waits' : ' volumes wait')
+                            + ': Bunko first measures ' + (b.generation || 'the engine') + '\'s speed on '
+                            + (b.processor && b.processor !== 'local' ? b.processor : 'this computer') + ' (once, a minute or two)…';
                     } else if (pending) {
-                        $('done-ocr').textContent = (q.machines || []).length
-                            ? pending + ' volume' + (pending === 1 ? '' : 's') + ' wait for OCR…'
-                            : pending + ' volume' + (pending === 1 ? '' : 's') + ' wait for OCR: ' + (lite() ? 'pair a processor.' : 'the OCR backend is getting ready (This server shows its install).');
+                        const installing = doneInstall && !doneInstall.ready;
+                        $('done-ocr').textContent = (q.machines || []).length && !installing
+                            ? pending + (pending === 1 ? ' volume waits' : ' volumes wait') + ' for OCR…'
+                            : pending + (pending === 1 ? ' volume waits' : ' volumes wait') + ' for OCR: ' + (lite() || !ocrHere()
+                                ? 'pair a processor (admin panel, Processors).'
+                                : (pending === 1 ? 'it is' : 'they are') + ' read as soon as OCR is installed.');
                     } else if (idle >= 8) {
                         $('done-ocr').textContent = 'Every volume already has its OCR.';
+                        if (!ocrHere() || (doneInstall && doneInstall.ready)) $('done-auto').hidden = false;
                         return;
                     } else {
                         $('done-ocr').textContent = 'Looking for volumes to OCR…';
@@ -1250,6 +1692,10 @@
             if (!e) next();
         });
         $('finish-btn').addEventListener('click', () => finish($('finish-btn')));
+        $('ocr-next').addEventListener('click', () => ocrNext($('ocr-next')));
+        $('install-back').addEventListener('click', prev);
+        $('install-finish').addEventListener('click', () => finish($('install-finish')));
+        $('install-background').addEventListener('click', () => finish($('install-background')));
         $('proc-finish').addEventListener('click', () => finish($('proc-finish')));
         document.querySelectorAll('input[name="access"]').forEach((r) => r.addEventListener('change', () => {
             $('dyndns-fields').hidden = checked('access') !== 'dyndns';

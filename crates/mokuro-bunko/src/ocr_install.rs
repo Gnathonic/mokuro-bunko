@@ -1414,6 +1414,11 @@ struct Parts {
     current: Option<(String, u64, u64)>,
     /// The pack part went through a download or an unpack (else it was in place).
     pack_worked: bool,
+    /// The files the events named (`start`); a file the store's log names besides
+    /// (a compiled package's) is the running part's too, counted on its own.
+    named: std::collections::HashSet<String>,
+    /// Such a file downloading now: its id and size.
+    unnamed: Option<(String, u64)>,
 }
 
 const PACK_PART: &str = "pack";
@@ -1583,6 +1588,7 @@ impl Parts {
                     }
                     let file = s("file").unwrap_or_default();
                     let size = n("size").unwrap_or(0);
+                    self.named.insert(file.clone());
                     let part = self.get(&id, || name.clone());
                     Parts::start(part);
                     part.stage = "downloading".into();
@@ -1640,6 +1646,47 @@ impl Parts {
                 part.message = Some("the engines start".into());
             }
             _ => {}
+        }
+    }
+
+    /// The store's log names a file it fetches (`downloading model file id=… size=…`):
+    /// one no event named (a compiled package's files, fetched in one step) adds its
+    /// size to the running part, so its bytes count from here.
+    fn store_file_started(&mut self, file: &str, size: u64) {
+        if self.named.contains(file) || self.unnamed.as_ref().is_some_and(|(f, _)| f == file) {
+            return;
+        }
+        let Some((id, _, _)) = self.current.clone() else {
+            return;
+        };
+        if let Some(part) = self.list.iter_mut().find(|p| p.id == id) {
+            let done = part.done_bytes.unwrap_or(0);
+            part.total_bytes = Some(part.total_bytes.unwrap_or(0).max(done) + size);
+            part.message = Some(file.rsplit('/').next().unwrap_or(file).to_string());
+            if let Some(t) = part.total_bytes.filter(|t| *t > 0) {
+                part.percent = Some(((done.min(t) * 100) / t) as u32);
+            }
+            self.current = Some((id, done, size));
+            self.unnamed = Some((file.to_string(), size));
+        }
+    }
+
+    /// The store put such a file in place (`model file installed id=…`).
+    fn store_file_installed(&mut self, file: &str) {
+        let Some((_, size)) = self.unnamed.clone().filter(|(f, _)| f == file) else {
+            return;
+        };
+        self.unnamed = None;
+        let Some((id, before, _)) = self.current.clone() else {
+            return;
+        };
+        if let Some(part) = self.list.iter_mut().find(|p| p.id == id) {
+            let done = before + size;
+            part.done_bytes = Some(part.total_bytes.map_or(done, |t| done.min(t)));
+            if let Some(t) = part.total_bytes.filter(|t| *t > 0) {
+                part.percent = Some(((done.min(t) * 100) / t) as u32);
+            }
+            self.current = Some((id, part.done_bytes.unwrap_or(0), 0));
         }
     }
 
@@ -1732,6 +1779,21 @@ impl Tracker {
         }
         if stderr || text.starts_with("Error:") {
             self.last_error = Some(text.trim_start_matches("Error:").trim().to_string());
+        }
+        // The store names each file it fetches, and says when it is in place.
+        if self.view.stage == "models" {
+            if let Some((file, size)) = parse_store_file(text, "downloading model file") {
+                self.parts.store_file_started(&file, size.unwrap_or(0));
+                self.view.parts = self.parts.list.clone();
+                info!("{}: {}", self.label, strip_log_prefix(text));
+                return Some(self.view.clone());
+            }
+            if let Some((file, _)) = parse_store_file(text, "model file installed") {
+                self.parts.store_file_installed(&file);
+                self.view.parts = self.parts.list.clone();
+                info!("{}: {}", self.label, strip_log_prefix(text));
+                return Some(self.view.clone());
+            }
         }
         // A model file downloading (bunko-ocr's log): "downloading NAME: a / b MB (p%), ...".
         if self.view.stage == "models"
@@ -1902,6 +1964,20 @@ fn parse_model_download(line: &str) -> Option<(String, u64, u64, u32)> {
     ))
 }
 
+/// `… downloading model file id=torch/x/vision.pt2 url=… size=123` → (the file's id, its
+/// size): the model store's structured line `what` (None: another line).
+fn parse_store_file(line: &str, what: &str) -> Option<(String, Option<u64>)> {
+    let at = line.find(what)?;
+    let rest = &line[at + what.len()..];
+    let field = |name: &str| {
+        rest.split_whitespace()
+            .find_map(|w| w.strip_prefix(name))
+            .map(str::to_string)
+    };
+    let id = field("id=")?;
+    Some((id, field("size=").and_then(|v| v.parse().ok())))
+}
+
 /// The child's own log lines carry a timestamp and level: keep the message.
 fn strip_log_prefix(line: &str) -> &str {
     for level in [" INFO ", " WARN ", " ERROR ", " DEBUG "] {
@@ -2068,6 +2144,39 @@ mod tests {
         assert_eq!(part(&v, "check").state, "done");
         let parts = t.closed_parts(None);
         assert!(parts.iter().all(|p| p.state == "done"), "{parts:?}");
+    }
+
+    /// A compiled package's files, which the store fetches in one step, count in their
+    /// model's bytes from the store's own lines (each named once, mirrors aside).
+    #[test]
+    fn compiled_package_files_count_in_their_part() {
+        let mut t = Tracker::new("x".into());
+        for json in [
+            r#"{"stage":"models","plan":[{"part":"hayai-nova","size":30,"files":1}]}"#,
+            r#"{"stage":"models","part":"hayai-nova","file":"hayai-nova/tokenizer","start":true,"size":30}"#,
+            r#"{"stage":"models","part":"hayai-nova","file":"hayai-nova/tokenizer","ok":true}"#,
+            r#"{"stage":"models","part":"hayai-nova","file":"compiled package","start":true}"#,
+        ] {
+            t.line(&format!("{EVENT_PREFIX}{json}"), false);
+        }
+        let log = |what: &str| format!("2026-12-08T20:25:11.404354Z  INFO x: {what}");
+        for line in [
+            "downloading model file id=hayai-nova/tokenizer url=https://example.com/t size=30",
+            "downloading model file id=torch/hayai-nova/fp32/cpu/weights.safetensors url=file:///mirror/w size=500",
+            "downloading model file id=torch/hayai-nova/fp32/cpu/weights.safetensors url=https://example.com/w size=500",
+        ] {
+            t.line(&log(line), false);
+        }
+        let v = t.view.clone();
+        let p = part(&v, "model:hayai-nova");
+        assert_eq!((p.done_bytes, p.total_bytes), (Some(30), Some(530)));
+        assert_eq!(p.message.as_deref(), Some("weights.safetensors"));
+        t.line(
+            &log("model file installed id=torch/hayai-nova/fp32/cpu/weights.safetensors path=/x"),
+            false,
+        );
+        let p = part(&t.view, "model:hayai-nova").clone();
+        assert_eq!((p.done_bytes, p.percent), (Some(530), Some(100)));
     }
 
     /// A failure marks the part it happened in, with the reason; what never started

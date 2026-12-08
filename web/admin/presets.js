@@ -104,8 +104,7 @@ function presetsRenderStatus() {
 }
 
 function presetLicenceChips(licences) {
-    return (licences || []).map((l) =>
-        ' <span class="chip ' + (l.indexOf('GPL') >= 0 ? 'chip--gpl' : 'chip--nc') + '">' + escapeHtml(l) + '</span>').join('');
+    return window.BunkoPresets.licenceChips(licences);
 }
 
 // The row of the list that reads as `layer` (engine, effective detector, and the
@@ -127,6 +126,8 @@ function presetMemoryOf(engine) {
     return memory[engine] || [];
 }
 
+// A card (web/_static/preset-cards.js, shared with the setup wizard), with each layer's
+// measured rate, and for Custom the rows of the list.
 function presetCardHtml(p) {
     const active = p.id === presetState.active;
     const checked = p.id === presetState.selected;
@@ -136,36 +137,24 @@ function presetCardHtml(p) {
         layers = active && own.length
             ? '<span class="preset-card__layers">' + own.map((n) => '<span class="preset-layer">' + escapeHtml(n) + '</span>').join('') + '</span>'
             : '';
-    } else {
-        layers = '<span class="preset-card__layers">' + (p.layers || []).map((l) => {
-            const row = presetRowOf(l);
-            const rate = presetRateOf(row && row.id);
-            // Name and rate on one line, the licence badges on the next.
-            const chips = presetLicenceChips(l.licences);
-            return '<span class="preset-layer" title="' + escapeHtml(l.engine + ' on the ' + l.detector + ' detector') + '">' +
-                '<span class="preset-layer__name">' + escapeHtml(l.engine) + '</span>' +
-                (rate.measured ? '<span class="preset-layer__rate">' + escapeHtml(rate.rate) + '</span>' : '') +
-                (chips ? '<span class="preset-layer__chips">' + chips + '</span>' : '') +
-                '</span>';
-        }).join('') + '</span>';
     }
     const warnings = [];
     (p.layers || []).forEach((l) => presetMemoryOf(l.engine).forEach((w) => {
         if (!warnings.includes(w)) warnings.push(w);
     }));
-    return (
-        '<label class="choice preset-card' + (active ? ' preset-card--active' : '') + (p.offered ? '' : ' preset-card--off') + '">' +
-        '<input type="radio" name="ocr-preset" value="' + escapeHtml(p.id) + '"' + (checked ? ' checked' : '') +
-        (p.offered ? '' : ' disabled') + '>' +
-        '<span class="choice__body">' +
-        '<span class="choice__title">' + escapeHtml(p.label) +
-        (active ? ' <span class="chip chip--apache">Active</span>' : '') + '</span>' +
-        '<span class="choice__desc">' + escapeHtml(p.blurb) + '</span>' +
-        layers +
-        (p.why_not ? '<span class="preset-card__why">' + escapeHtml(p.why_not) + '</span>' : '') +
-        warnings.map((w) => '<span class="preset-warn" role="note">' + escapeHtml(w) + '</span>').join('') +
-        '</span></label>'
-    );
+    return window.BunkoPresets.cardHtml(p, {
+        name: 'ocr-preset',
+        checked,
+        active,
+        layers,
+        warnings,
+        // Name and rate on one line, the licence badges on the next.
+        layerExtra: (l) => {
+            const row = presetRowOf(l);
+            const rate = presetRateOf(row && row.id);
+            return rate.measured ? '<span class="preset-layer__rate">' + escapeHtml(rate.rate) + '</span>' : '';
+        },
+    });
 }
 
 function presetPanelHtml() {
