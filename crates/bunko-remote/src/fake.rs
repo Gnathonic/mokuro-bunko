@@ -98,6 +98,16 @@ pub struct MarkerHold {
 }
 
 impl MarkerHold {
+    /// Wait (blocking) until a marker write is being held; false on timeout. The
+    /// claim has then recorded its epoch and sent its marker, which has not landed.
+    pub fn wait_held(&self, timeout: Duration) -> bool {
+        let mut held = self.inner.cut.lock();
+        if !*held {
+            let _ = self.inner.cut_cv.wait_for(&mut held, timeout);
+        }
+        *held
+    }
+
     /// Let the held marker writes (and later ones) through.
     pub fn release(&self) {
         self.inner
@@ -1691,6 +1701,8 @@ impl Backend for FakeBackend {
                     .unwrap_or_default(),
             };
             if name == b".mokuro-bunko.json" {
+                *hold.cut.lock() = true;
+                hold.cut_cv.notify_all();
                 hold.wait_released().await;
             }
         }

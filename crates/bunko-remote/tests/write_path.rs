@@ -1323,6 +1323,12 @@ fn claiming_store(files: &[(&str, &[u8])]) -> (T, bunko_remote::fake::MarkerHold
     wait_until("the claim", || {
         lease_event(t.s()) == Some(LeaseEvent::Claiming)
     });
+    // The claim says it is claiming before it records its epoch and sends its marker:
+    // wait for the marker itself, so a test that stops the store here stops it mid-write.
+    assert!(
+        hold.wait_held(Duration::from_secs(30)),
+        "the claim's marker write never reached the provider"
+    );
     (t, hold)
 }
 
