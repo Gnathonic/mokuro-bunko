@@ -250,10 +250,10 @@
   that account signs in. Registration, Dynamic DNS and a tunnel are refused there until
   readers connect. The tray's **Open admin panel**, **Open library** and **Sign in
   again…** open these pages signed in; the control status names them (`urls.admin`).
-  For now they open in the system browser; a window of the app's own is planned
-  (docs/rust-port/GUI.md §8): the tray hands such a page to a `mokuro-bunko-window`
-  program beside it when there is one (its address on the program's standard input),
-  and opens it in the browser when there is none or it cannot show the page. A server set up elsewhere (Docker, a NAS, `serve` from a
+  They show in Bunko's own window where it is installed (docs/rust-port/GUI.md §8):
+  the tray hands such a page to the `mokuro-bunko-window` program beside it (its
+  address on the program's standard input), and opens it in the system browser when
+  there is none or it cannot show the page. A server set up elsewhere (Docker, a NAS, `serve` from a
   terminal) or hosting readers keeps its web pages.
 - **Bunko's own window.** The desktop downloads have `mokuro-bunko-window` beside the
   program (inside `Mokuro Bunko.app` on macOS): the tray shows the app's pages (the
