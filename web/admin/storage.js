@@ -5,8 +5,11 @@
 // choice, "Create it?", Sign in again, Change pairing (a Disconnect, then a Connect
 // with the other reader), Disconnect (Wait / Export / Discard), Take over, readers,
 // "Keep this copy" / "Keep that copy" of a blocked case merge; "Recent merges".
-// A library in a folder you choose (Local folder) connects like a cloud one, with a
-// typed path or, for an admin on this machine, Browse… (`/_admin/api/fs`).
+// A library in a folder you choose (Local folder) connects like a cloud one, through
+// the setup wizard's folder field (_static/folder-field.js): the system's folder dialog
+// in Bunko's window, a folder sheet for an admin on this machine (`/_admin/api/fs`), a
+// typed path elsewhere; what the folder holds shows as soon as it is chosen
+// (`/_admin/api/storage/folder`).
 // Nothing here ever sees a token or a password beyond the form it was typed into.
 'use strict';
 
@@ -459,10 +462,6 @@ function storageShowConnect(reauth) {
         stEl('sc-provider').value = conf.backend;
     }
     if (conf.google_project && conf.google_project !== 'custom') stEl('sc-reader-select').value = conf.google_project;
-    const pinnedPath = (conf.pinned || {}).path;
-    if (pinnedPath || (conf.path && !stEl('sc-folder-path').value)) stEl('sc-folder-path').value = pinnedPath || conf.path;
-    stEl('sc-folder-path').readOnly = !!pinnedPath;
-    stEl('sc-folder-pinned').hidden = !pinnedPath;
     if (conf.webdav) {
         if (conf.webdav.url) stEl('sc-dav-url').value = conf.webdav.url;
         if (conf.webdav.username) stEl('sc-dav-user').value = conf.webdav.username;
@@ -482,10 +481,8 @@ function storageConnectForm() {
     stEl('sc-mega').hidden = p !== 'mega';
     stEl('sc-webdav').hidden = p !== 'webdav';
     stEl('sc-folder').hidden = p !== 'folder';
-    if (p !== 'folder') stEl('sc-folder-picker').hidden = true;
-    // Browse… lists this machine's folders: for a browser on this machine only (the
-    // server refuses anyone else).
-    stEl('sc-folder-browse').hidden = !STORAGE_LOOPBACK || stEl('sc-folder-path').readOnly;
+    if (p === 'folder') storageFolderField((storageState && storageState.configured) || {});
+    else stEl('sc-connect').disabled = false;
     // OneDrive's code is for work or school accounts (personal ones cannot use one).
     stEl('sc-code').hidden = !(p === 'gdrive' || p === 'onedrive');
     stEl('sc-code').textContent = p === 'onedrive' ? 'Use a sign-in code (work or school)' : 'Use a code instead';
@@ -507,11 +504,12 @@ async function storageConnect(flow) {
         loadStorage();
         return;
     }
-    const path = stEl('sc-folder-path').value.trim();
+    const path = storageFolder ? storageFolder.value() : '';
     if (p === 'folder') {
-        // A full path: /…, ~, a drive letter (D:\ or D:/) or a share (\\server\share).
-        if (!path) { showToast('Enter the folder\'s full path.', 'error'); return; }
-        if (!/^(\/|~|[A-Za-z]:[\\/]|\\\\)/.test(path)) { showToast('Enter the full path: it starts with / or a drive letter.', 'error'); return; }
+        if (!path) { showToast('Choose the library folder, or type its path.', 'error'); return; }
+        // The server's own refusal, already shown under the field.
+        const look = storageFolder.current();
+        if (look && look.usable === false) { showToast(look.detail || look.title, 'error'); return; }
     }
     const where = p === 'folder' ? path : STORAGE_NAMES[p];
     if (st.backend === 'local' && !confirm('Keep the library in ' + where + ' instead? This is a different library: the one on this computer stays where it is.')) return;
@@ -629,7 +627,8 @@ function renderStorageConnect(c, st) {
         }
         case 'connected': {
             const ck = c.check || {};
-            p((c.provider === 'folder' ? 'Folder: ' + (ck.folder || c.account || '?') : 'Connected as ' + (c.account || '?')) + '. ' + (ck.summary || ''));
+            // A folder's summary names it ("Found <path>: …").
+            p(c.provider === 'folder' ? (ck.summary || 'Folder: ' + (ck.folder || c.account || '?') + '.') : 'Connected as ' + (c.account || '?') + '. ' + (ck.summary || ''));
             if (ck.pairing || c.pairing) p('Pairing: ' + stPairing(ck.pairing || c.pairing) + ' · ' + (ck.volumes || 0) + ' volumes visible.');
             if (ck.warning) p(ck.warning);
             if (ck.lease) p(ck.lease);
@@ -677,70 +676,30 @@ function renderStorageConnect(c, st) {
     }
 }
 
-// ---- Browse… (Local folder, an admin on this machine only) ------------------------------
+// ---- the library folder (Local folder) -------------------------------------------------
 
-// An inline folder browser over /_admin/api/fs: the current folder, Up, the drives
-// (Windows), the subfolders, and "Use this folder", which fills the path.
-function storageBrowse() {
-    const box = stEl('sc-folder-picker');
-    const input = stEl('sc-folder-path');
-    const el = (tag, cls, text) => {
-        const e = document.createElement(tag);
-        if (cls) e.className = cls;
-        if (text != null) e.textContent = text;
-        return e;
-    };
-    const at = el('p', 'fs-picker__path');
-    const list = el('ul', 'fs-picker__list');
-    const err = el('p', 'form-error');
-    err.setAttribute('role', 'alert');
-    err.hidden = true;
-    const actions = el('div', 'fs-picker__actions');
-    const close = el('button', 'btn btn--secondary btn--sm', 'Close');
-    const use = el('button', 'btn btn--primary btn--sm', 'Use this folder');
-    close.type = use.type = 'button';
-    actions.append(close, use);
-    box.replaceChildren(at, list, err, actions);
-    box.hidden = false;
-    let current = null;
-    const row = (label, path) => {
-        const li = el('li');
-        const b = el('button', 'fs-picker__item', label);
-        b.type = 'button';
-        b.onclick = () => load(path, false);
-        li.appendChild(b);
-        return li;
-    };
-    async function load(path, first) {
-        let d;
-        try {
-            d = await apiGet('/fs?path=' + encodeURIComponent(path || ''));
-        } catch (e) {
-            // A typed path that is not there yet: start at the home folder.
-            if (first && path) return load('', false);
-            err.textContent = e.message;
-            err.hidden = false;
-            return;
-        }
-        err.hidden = true;
-        current = d;
-        at.textContent = d.path;
-        const join = (n) => d.path + (d.path.endsWith(d.sep) ? '' : d.sep) + n;
-        const items = [];
-        if (d.parent) items.push(row('\u2191 Up', d.parent));
-        (d.drives || []).filter((x) => x !== d.path).forEach((x) => items.push(row(x, x)));
-        d.dirs.forEach((n) => items.push(row('\u{1F4C1} ' + n, join(n))));
-        if (!d.dirs.length) items.push(el('li', 'fs-picker__empty', 'No folders in here.'));
-        if (d.truncated) items.push(el('li', 'fs-picker__empty', 'This folder holds more than 5,000 entries: only some are shown. Type the path to go further.'));
-        list.replaceChildren(...items);
+// The setup wizard's folder field, attached once; its context (browse, roots, the
+// suggestion) is asked again each time the form opens.
+let storageFolder = null;
+function storageFolderField(conf) {
+    if (storageFolder) {
+        storageFolder.refresh();
+        return;
     }
-    close.onclick = () => { box.hidden = true; };
-    use.onclick = () => {
-        if (current) input.value = current.path;
-        box.hidden = true;
-        input.focus();
-    };
-    load(input.value.trim(), true);
+    const pinned = (conf.pinned || {}).path || '';
+    storageFolder = window.BunkoFolderField.attach(stEl('sc-folder-field'), {
+        id: 'sc-folder-path',
+        pinned,
+        value: pinned || conf.path || '',
+        context: () => apiGet('/storage/folder'),
+        look: (p) => apiGet('/storage/folder?path=' + encodeURIComponent(p)),
+        list: (p) => apiGet('/fs?path=' + encodeURIComponent(p)),
+        onEnter: () => storageConnect(null),
+        onLook: (look) => {
+            if (stEl('sc-provider').value !== 'folder') return;
+            stEl('sc-connect').disabled = !!look && look.usable === false;
+        },
+    });
 }
 
 // ---- Disconnect, pairing, lease -------------------------------------------------------

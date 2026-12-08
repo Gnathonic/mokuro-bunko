@@ -645,6 +645,20 @@ and exits 3); `--features webview` makes the real one (`xtask dist --window`).
   server as in a browser. Links with `target="_blank"`, a middle click and
   Ctrl/Cmd-click go the same way; the web view's own new-window handler stays as the
   backstop and never opens a second window.
+- The library folder field's **Choose folder…** (setup wizard, "Use another
+  library…") asks the window for the system's folder dialog: `window.bunkoApp
+  .pickFolder(start)` in the shim sends `{"pick_folder": {"start": "<the field's
+  text>"}}`. Only a page of the home origin itself may ask (not `about:blank`, not
+  another site's page); any other message shape is ignored, and one dialog is open at a
+  time. The dialog is modal over the window and opens at the folder the text names
+  (selected in its parent), else the nearest folder above it, else the home folder;
+  never at a network share or device path (`policy::dialog_start`). The answer is a
+  `bunko-folder` event with the chosen path (`null`: cancelled); the page puts it in
+  the field and the server checks it as any typed path, so nothing from the dialog is
+  trusted on its own. Linux uses GTK's `FileChooserNative` (the desktop portal where one
+  is set up) on the window's main loop; Windows and macOS use rfd (IFileOpenDialog,
+  NSOpenPanel). rfd's GTK 3 backend runs GTK on a thread of its own, which cannot share
+  GTK with the window's, so it is not used on Linux.
 - The context menu shows only in text fields and on selected text (cut, copy, paste).
   No devtools in release builds (`wry`'s `devtools` feature is off; debug builds have
   the inspector). The pages offer no downloads; a download is cancelled, one from

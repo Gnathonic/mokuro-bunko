@@ -44,6 +44,10 @@ pub const SUGGESTED: [&str; 6] = [
     "Mokuro Reader",
 ];
 
+/// The answer to a browser on another computer when `storage.library.folder_roots`
+/// allows it none.
+pub const NO_ROOTS: &str = "From another computer, this Bunko takes only the folders its operator allows, and it allows none. Open this page on the computer that runs Bunko, or allow the folder there (storage.library.folder_roots in config.yaml, or MOKURO_LIBRARY_FOLDER_ROOTS) and restart Bunko.";
+
 /// What the field shows under the path.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Look {
@@ -144,6 +148,11 @@ fn look_at(typed: &str, asking: &Asking<'_>, write: bool) -> Look {
         detail: why,
         ..Look::default()
     };
+    // Another computer, and the operator allows it no folder: the same answer for
+    // every path, in a few words (the Check's own names every way to allow one).
+    if asking.asker == Asker::Elsewhere && asking.roots.is_empty() {
+        return refused(text, NO_ROOTS.into());
+    }
     let path = match check_path(Path::new(&text), asking.base, asking.roots, asking.asker) {
         Ok(p) => p,
         Err(why) => return refused(text, why),
