@@ -25,6 +25,9 @@
     let storage = null; // /setup/api/storage
     let where = 'local';
     let purpose = 'host'; // 'simple', 'host' or 'processor'
+    // The desktop app's first screen asked the purpose already (`?purpose=simple|host`):
+    // the wizard starts at the step after it and does not ask again.
+    let asked = false;
     let check = null; // the last Check
     let current = 'step-welcome';
     let polling = null;
@@ -53,7 +56,7 @@
 
     function path() {
         if (purpose === 'processor') return ['step-welcome', 'step-pa', 'step-pa-done'];
-        const p = ['step-welcome', 'step-where'];
+        const p = asked ? ['step-where'] : ['step-welcome', 'step-where'];
         if (isCloud()) p.push('step-connect', 'step-check');
         if (purpose === 'simple') {
             if (simplePassword()) p.push('step-admin');
@@ -1200,7 +1203,19 @@
         setupPinned(options.pinned || {});
         setupWhere();
         setupPurpose();
-        show('step-welcome');
+        const given = new URLSearchParams(window.location.search).get('purpose');
+        if (given === 'host' || (given === 'simple' && simpleOffered())) {
+            asked = true;
+            purpose = given;
+            const radio = document.querySelector('input[name="purpose"][value="' + given + '"]');
+            if (radio) radio.checked = true;
+            // Nothing to go Back to: the purpose was the app's first screen.
+            const back = document.querySelector('#step-where [data-prev]');
+            if (back) back.hidden = true;
+            show(path()[0]);
+        } else {
+            show('step-welcome');
+        }
 
         $('start-btn').addEventListener('click', purposeNext);
         document.querySelectorAll('[data-prev]').forEach((b) => b.addEventListener('click', prev));

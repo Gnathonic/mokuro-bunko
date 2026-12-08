@@ -8,43 +8,54 @@
     <link rel="stylesheet" href="/app/app.css">
 </head>
 <body>
-    <header class="mokuro-header" id="app-header" data-current="home"></header>
-    <main class="app-main">
-        <h1 class="page-title">Mokuro Bunko</h1>
-        <p class="page-lede" id="home-lede">What should this machine do?</p>
-        <div class="alert alert--error" id="home-error" hidden></div>
+    <!-- The header shows only once something is set up (`/app/api/info` `nav`). -->
+    <header class="mokuro-header" id="app-header" data-current="home" hidden></header>
 
-        <section aria-labelledby="running-title" class="panel" id="running-panel" hidden>
-            <h2 id="running-title">Running here</h2>
-            <ul class="link-list" id="running-list"></ul>
-        </section>
-
-        <div class="choice-grid choice-grid--two" id="home-choices">
-            <a class="choice" href="#server" id="choice-server">
-                <span class="choice__title">Library</span>
-                <span class="choice__text">Look after a manga library on this computer, in a folder you choose, or in your Google Drive, OneDrive, MEGA or WebDAV storage. Bunko OCRs new volumes, here or on other machines, and adds covers and series info. Readers can connect to Bunko, or keep reading straight from your cloud storage.</span>
-                <span class="choice__state" id="state-server"></span>
-            </a>
-            <a class="choice" href="/app/setup/processor" id="choice-processor">
-                <span class="choice__title">Processor</span>
-                <span class="choice__text">Read OCR for a library on another machine.</span>
-                <span class="choice__state" id="state-processor"></span>
-            </a>
-        </div>
-
-        <section class="panel mt-4" id="server-start" aria-labelledby="server-start-title" hidden>
-            <h2 id="server-start-title">Library</h2>
-            <div class="form-group">
+    <!-- Nothing set up (or a library to add): the first screen, asked once. The
+         purposes read as the library server's setup wizard words them (web/setup). -->
+    <div class="welcome" id="welcome" hidden>
+        <div class="welcome-card">
+            <div class="welcome-logo">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="48" height="48" aria-hidden="true">
+                    <circle cx="12" cy="12" r="10"/>
+                    <path d="M8 12h8"/>
+                    <path d="M12 8v8"/>
+                </svg>
+            </div>
+            <h1 class="welcome-title">Welcome to Mokuro Bunko</h1>
+            <p class="welcome-text" id="welcome-text">What is this Bunko for?</p>
+            <div class="radio-cards" id="purpose-cards">
+                <label class="radio-card" id="purpose-simple-card"><input type="radio" name="purpose" value="simple"><div class="radio-card__content"><strong>Add OCR to my Mokuro Reader library</strong><span>The library stays where Mokuro Reader keeps it: Google Drive, OneDrive, MEGA, a WebDAV server or a folder. Bunko reads new volumes and saves their text there. <span>No accounts, and nothing is reachable from outside this computer.</span></span></div></label>
+                <label class="radio-card" id="purpose-host-card"><input type="radio" name="purpose" value="host"><div class="radio-card__content"><strong>Host a library for readers</strong><span>Readers connect to this Bunko with their own accounts, at home or away. You choose who may join and how they reach it.</span></div></label>
+                <label class="radio-card" id="purpose-processor-card"><input type="radio" name="purpose" value="processor"><div class="radio-card__content"><strong>Use this computer as a processor</strong><span>No library here: this computer reads the OCR for a Bunko on another machine.</span></div></label>
+            </div>
+            <!-- Only when Bunko's default folder cannot be written (a ~/.local owned by
+                 root): where Bunko keeps its data instead. -->
+            <div class="form-group mt-4" id="storage-group" hidden>
+                <div class="alert alert--warning" id="storage-note" role="status" hidden></div>
                 <label class="form-label" for="storage">Bunko's folder</label>
                 <div class="input-row">
                     <input class="form-input" id="storage" autocomplete="off">
-                    <button type="button" class="btn btn--secondary" data-pick="storage" data-title="Choose the library folder">Browse…</button>
+                    <button type="button" class="btn btn--secondary" data-pick="storage" data-title="Choose Bunko's folder">Browse…</button>
                 </div>
-                <p class="form-hint">Bunko keeps its data here. A library on this computer goes in its <code>library</code> folder; a library in another folder or in the cloud is chosen on the next page.</p>
-                <div class="alert alert--warning" id="storage-note" role="status" hidden></div>
             </div>
-            <div class="panel__footer"><span class="spacer"></span><button type="button" class="btn btn--primary" id="server-go">Start</button></div>
-            <p class="form-hint" id="server-status" role="status"></p>
+            <div class="alert alert--error mt-4" id="home-error" hidden></div>
+            <div class="welcome-actions">
+                <button type="button" class="btn btn--primary btn--lg" id="start-btn">Get started</button>
+            </div>
+            <p class="form-hint welcome-status" id="start-status" role="status"></p>
+        </div>
+    </div>
+
+    <!-- Something is set up: what it is, and what can be added. -->
+    <main class="app-main" id="overview" hidden>
+        <h1 class="page-title">Mokuro Bunko</h1>
+        <p class="page-lede">Set up on this computer:</p>
+        <div class="alert alert--error" id="overview-error" hidden></div>
+        <ul class="link-list" id="setup-list"></ul>
+        <section class="panel mt-4" id="add-panel" aria-labelledby="add-title" hidden>
+            <h2 id="add-title">Add</h2>
+            <ul class="link-list" id="add-list"></ul>
         </section>
     </main>
     <script src="/app/app.js"></script>
