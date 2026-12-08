@@ -264,6 +264,48 @@ pub struct OcrInstall {
     /// When this install began, or ended (RFC 3339, UTC).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
+    /// Each part of the install on its own (0.8): the backend pack, each model's files,
+    /// then the check that the engines start. Empty from an older instance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<InstallPart>,
+}
+
+/// One part of an OCR install ([`OcrInstall::parts`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallPart {
+    /// `pack`, `model:<engine or detector>`, `check`.
+    pub id: String,
+    /// What it is, for a person (`the CPU backend pack`, `hayai-nova`).
+    pub label: String,
+    /// `waiting`, `running`, `done`, `failed`.
+    pub state: String,
+    /// What it is doing now: the pack's `checking`, `waiting` (another install holds the
+    /// lock), `downloading`, `unpacking` (unpacked and verified file by file),
+    /// `libraries`; a model's `downloading`; the check's `loading`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_bytes: Option<u64>,
+    /// Its size, when known (before it starts too).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    /// The latest line (what is downloading, what went wrong, what was already there).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// When it started and when it ended (Unix seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<u64>,
+}
+
+impl InstallPart {
+    pub const WAITING: &'static str = "waiting";
+    pub const RUNNING: &'static str = "running";
+    pub const DONE: &'static str = "done";
+    pub const FAILED: &'static str = "failed";
 }
 
 impl OcrInstall {
@@ -296,6 +338,7 @@ impl OcrInstall {
             _ => {
                 let what = match self.stage.as_str() {
                     "models" => "installing OCR models",
+                    "check" => "checking that the OCR engines start",
                     "waiting" => "waiting for another OCR install",
                     _ => "installing OCR backend",
                 };

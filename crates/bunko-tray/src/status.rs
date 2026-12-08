@@ -67,10 +67,11 @@ impl InstallInfo {
         if self.state != "running" {
             return None;
         }
-        let what = if self.stage == "models" {
-            "Installing OCR models"
-        } else {
-            "Installing OCR backend"
+        let what = match self.stage.as_str() {
+            "models" => "Installing OCR models",
+            // The last part: the engines are opened once to see that they start.
+            "check" => "Checking the OCR engines",
+            _ => "Installing OCR backend",
         };
         Some(match self.percent {
             Some(p) => format!("{what}: {}%", p.min(100)),

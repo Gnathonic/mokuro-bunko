@@ -399,6 +399,11 @@ pub struct OcrConfig {
     /// `ocr.preset`: the preset the generations list was made from (a
     /// [`crate::presets::PRESETS`] id), or `custom` for a list edited by hand.
     pub preset: String,
+    /// `ocr.install_from` (`MOKURO_OCR_INSTALL_FROM`): a folder every automatic install
+    /// takes the backend pack from, as `install-ocr --from` does, instead of the
+    /// published release (a host without internet, a build that is not published).
+    /// Empty: the release.
+    pub install_from: String,
 }
 
 impl Default for OcrConfig {
@@ -415,6 +420,7 @@ impl Default for OcrConfig {
             vulkan_backends: VULKAN_RUNTIMES.iter().map(|s| s.to_string()).collect(),
             queue_order: None,
             preset: crate::presets::DEFAULT_PRESET.to_string(),
+            install_from: String::new(),
         }
     }
 }
@@ -1510,6 +1516,7 @@ impl Config {
                 }
             }
         };
+        c.ocr.install_from = get_str(&s, "install_from", "").trim().to_string();
         c.ocr.validate()?;
         let ocr_extra = leftovers(
             s,
@@ -1525,6 +1532,7 @@ impl Config {
                 "vulkan_backends",
                 "queue_order",
                 "preset",
+                "install_from",
             ],
         );
 
@@ -1777,6 +1785,9 @@ impl Config {
         if let Some(order) = self.ocr.queue_order {
             ocr["queue_order"] = json!(order.as_str());
         }
+        if !self.ocr.install_from.is_empty() {
+            ocr["install_from"] = json!(self.ocr.install_from);
+        }
         // Written only when a config without it would not read the same.
         if self.ocr.preset != crate::presets::infer_preset(&self.ocr.generations) {
             ocr["preset"] = json!(self.ocr.preset);
@@ -1966,6 +1977,7 @@ impl Config {
                 self.ocr.preset = crate::presets::infer_preset(&self.ocr.generations).to_string();
             }
             "ocr.preset" => self.set_preset(value)?,
+            "ocr.install_from" => self.ocr.install_from = value.trim().to_string(),
             "dyndns.enabled" => self.dyndns.enabled = b()?,
             "dyndns.provider" => {
                 self.dyndns.provider = value.to_string();
@@ -2050,6 +2062,7 @@ impl Config {
         "ocr.queue_order",
         "ocr.generations",
         "ocr.preset",
+        "ocr.install_from",
         "dyndns.enabled",
         "dyndns.provider",
         "dyndns.token",

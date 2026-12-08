@@ -50,6 +50,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
+mod ocr;
 mod processor;
 mod storage;
 
@@ -625,6 +626,7 @@ pub fn routes() -> Router<AccountsDeps> {
     Router::new()
         .merge(storage::routes())
         .merge(processor::routes())
+        .merge(ocr::routes())
         .route("/setup/api/status", get(status))
         .route("/setup/api/options", get(options))
         .route("/setup/api/complete", post(complete))

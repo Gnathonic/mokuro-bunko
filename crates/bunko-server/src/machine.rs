@@ -54,6 +54,32 @@ pub trait Machine: Send + Sync {
     /// Install (or retry) the OCR backend now; `reinstall`: even if it is in place.
     fn install(&self, reinstall: bool) -> Result<Value, String>;
 
+    /// The setup's OCR step for the backend preference `backend` (`auto`, `cpu`,
+    /// `cuda`, `rocm`, `vulkan`): what this computer reads with, in plain words
+    /// (`uses`), the backend pack that needs (`pack`: its label, its size and whether
+    /// that is an estimate, whether it is in place, where it comes from), the memory
+    /// here, the models already on disk, the licence classes this build runs, and
+    /// whether automatic installs are on. `null`: this build runs no OCR of its own.
+    fn setup_ocr(&self, _backend: &str) -> Value {
+        Value::Null
+    }
+
+    /// The setup chose OCR here and saved it (`config`, its layers included): this
+    /// server's OCR takes the settings, and the install of what they need starts now,
+    /// as asked for (whatever the automatic-install setting says). Returns
+    /// `{installing, message}`.
+    fn setup_install(&self, _config: &Config) -> Result<Value, String> {
+        Err("This build installs no OCR backend (lite build)".into())
+    }
+
+    /// Where this machine's OCR install stands, for a page that follows it:
+    /// `{install, running, ready, local, auto_install, now}` (`install`: the background
+    /// install's state with its parts, null before one ran; `ready`: OCR here has all it
+    /// needs; `now`: Unix seconds, for the parts' elapsed time).
+    fn install_status(&self) -> Value {
+        Value::Null
+    }
+
     /// Why the installed packs cannot be removed now (an install runs), or None. Asked
     /// before anything changes: removing them turns OCR on this machine off first.
     fn remove_refused(&self) -> Option<String> {

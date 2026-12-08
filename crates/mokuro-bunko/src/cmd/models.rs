@@ -938,15 +938,57 @@ pub fn download(target: &OcrTarget, engine: Option<&str>) -> CmdResult {
     // For the background installer: the files and packages done, of how many.
     let items = ids.len() + recognizer_rows.len();
     let mut done_items = 0usize;
-    let mut step = |label: &str| {
+    // Each file belongs to a part of the install: its engine or detector.
+    let part_of = |id: &str| -> String {
+        store
+            .manifest()
+            .get(id)
+            .map(|f| f.engine.clone())
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| id.split('/').next().unwrap_or(id).to_string())
+    };
+    // The parts, and what each still downloads (files already in place cost nothing).
+    let mut plan_parts: Vec<(String, u64, usize)> = Vec::new();
+    for id in &ids {
+        let part = part_of(id);
+        let missing = match (store.manifest().get(id), store.locate(id)) {
+            (Some(f), None) => f.size,
+            _ => 0,
+        };
+        match plan_parts.iter_mut().find(|(p, _, _)| *p == part) {
+            Some(entry) => {
+                entry.1 += missing;
+                entry.2 += 1;
+            }
+            None => plan_parts.push((part, missing, 1)),
+        }
+    }
+    for (e, _) in &recognizer_rows {
+        if !plan_parts.iter().any(|(p, _, _)| p == e) {
+            plan_parts.push((e.to_string(), 0, 0));
+        }
+    }
+    super::install_ocr::event(serde_json::json!({
+        "stage": "models",
+        "plan": plan_parts.iter().map(|(part, size, files)| serde_json::json!({
+            "part": part, "size": size, "files": files,
+        })).collect::<Vec<_>>(),
+    }));
+    let mut step = |label: &str, part: &str, error: Option<String>| {
         done_items += 1;
         super::install_ocr::event(serde_json::json!({
             "stage": "models", "label": label, "done": done_items, "total": items, "unit": "files",
+            "part": part, "file": label, "ok": error.is_none(), "error": error,
         }));
     };
     for id in ids {
+        let part = part_of(id);
+        let size = store.manifest().get(id).map(|f| f.size);
+        super::install_ocr::event(serde_json::json!({
+            "stage": "models", "part": part, "file": id, "start": true, "size": size,
+        }));
         let result = store.ensure(id);
-        step(id);
+        step(id, &part, result.as_ref().err().map(|e| e.to_string()));
         match result {
             Ok(r) => println!(
                 "  {id:<34} {}{}",
@@ -992,6 +1034,16 @@ pub fn download(target: &OcrTarget, engine: Option<&str>) -> CmdResult {
                         "  compiled packages: FAILED: the OCR backend is not installed ({e}); run 'mokuro-bunko install-ocr'"
                     );
                     failed.push("compiled packages (no OCR backend)".into());
+                    for (r, _) in recognizer_rows
+                        .iter()
+                        .filter(|(r, _)| !models::textbox_engine(r))
+                    {
+                        step(
+                            "compiled package",
+                            r,
+                            Some(format!("the OCR backend is not installed ({e})")),
+                        );
+                    }
                 }
                 recognizer_rows
                     .iter()
@@ -1001,8 +1053,19 @@ pub fn download(target: &OcrTarget, engine: Option<&str>) -> CmdResult {
             }
             Ok(_) => recognizer_rows.clone(),
         };
+        for (e, _) in &rows {
+            super::install_ocr::event(serde_json::json!({
+                "stage": "models", "part": e, "file": "compiled package", "start": true,
+            }));
+        }
         for (e, r) in pipeline.prefetch_rows(&rows) {
-            step(e);
+            let error = match &r {
+                Err(err) if !err.contains(bunko_engines::precision::PRECISION_REFUSAL) => {
+                    Some(err.clone())
+                }
+                _ => None,
+            };
+            step("compiled package", e, error);
             match r {
                 Ok(p) => {
                     println!(

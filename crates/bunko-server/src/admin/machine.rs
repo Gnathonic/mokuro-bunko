@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 const COOLDOWN: Duration = Duration::from_secs(3);
 
 /// The backends a page may choose (`skip` is "OCR on this machine" off).
-pub const CHOOSABLE_BACKENDS: [&str; 4] = ["auto", "cpu", "cuda", "rocm"];
+pub const CHOOSABLE_BACKENDS: [&str; 5] = ["auto", "cpu", "cuda", "rocm", "vulkan"];
 
 fn machine(s: &AdminState) -> Result<Arc<dyn Machine>, Response> {
     s.deps
@@ -169,6 +169,18 @@ pub(super) async fn install(s: &AdminState, req: &ApiRequest) -> Response {
         );
     }
     blocking(move || result(m.install(reinstall)))
+        .await
+        .unwrap_or_else(|r| r)
+}
+
+/// `GET /api/machine/install`: where this machine's OCR install stands, part by part
+/// (what the setup's Done page follows once setup is over).
+pub(super) async fn install_status(s: &AdminState) -> Response {
+    let m = match machine(s) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    blocking(move || ok(m.install_status()))
         .await
         .unwrap_or_else(|r| r)
 }

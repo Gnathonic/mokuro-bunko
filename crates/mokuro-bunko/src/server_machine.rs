@@ -167,6 +167,39 @@ impl Machine for ServerMachine {
         }
     }
 
+    fn setup_ocr(&self, backend: &str) -> Value {
+        #[cfg(feature = "ocr")]
+        {
+            full::setup_ocr(self, backend)
+        }
+        #[cfg(not(feature = "ocr"))]
+        {
+            let _ = backend;
+            Value::Null
+        }
+    }
+
+    fn setup_install(&self, config: &Config) -> Result<Value, String> {
+        #[cfg(feature = "ocr")]
+        {
+            full::setup_install(self, config)
+        }
+        #[cfg(not(feature = "ocr"))]
+        {
+            let _ = config;
+            Err("This build runs no OCR of its own (lite build)".into())
+        }
+    }
+
+    fn install_status(&self) -> Value {
+        #[cfg(feature = "ocr")]
+        {
+            full::install_status(self)
+        }
+        #[cfg(not(feature = "ocr"))]
+        Value::Null
+    }
+
     fn remove_refused(&self) -> Option<String> {
         #[cfg(feature = "ocr")]
         {
@@ -665,6 +698,181 @@ mod full {
         })
     }
 
+    /// The backend pack's download, roughly, when nothing better is known (the docs'
+    /// figures: the CPU pack about 80 MB; NVIDIA's about 2 GB with its CUDA libraries;
+    /// AMD's about 3 GB), in MB.
+    fn pack_about_mb(variant: &str) -> Option<u64> {
+        match variant {
+            "cpu" => Some(80),
+            "cu130" => Some(2048),
+            "rocm7.1" => Some(3072),
+            "vulkan" => Some(20),
+            _ => None,
+        }
+    }
+
+    /// What this computer reads with, in plain words.
+    fn uses_text(hw: &hwdetect::Hardware, variant: &str, vulkan: bool) -> String {
+        let named = |kind: &str, names: &[String]| match names.first() {
+            Some(n) => format!("your {kind} card ({n})"),
+            None => format!("your {kind} card"),
+        };
+        match variant {
+            "cu130" => named("NVIDIA", &hw.nvidia_gpus),
+            "rocm7.1" => named("AMD", &hw.amd_gfx),
+            _ if vulkan => {
+                let names: Vec<String> = hw
+                    .vulkan_gpus
+                    .iter()
+                    .map(hwdetect::Adapter::label)
+                    .collect();
+                match names.first() {
+                    Some(n) => format!("the CPU, and your card ({n}) through Vulkan"),
+                    None => "the CPU, and your card through Vulkan".into(),
+                }
+            }
+            _ => "the CPU".into(),
+        }
+    }
+
+    /// The settings `config` with OCR here on, preferring `backend`.
+    fn with_backend(config: &Config, backend: &str) -> Config {
+        let mut c = config.clone();
+        c.ocr.local_processing = true;
+        if !backend.trim().is_empty() {
+            c.ocr.backend = backend.trim().to_string();
+        }
+        c
+    }
+
+    pub(super) fn setup_ocr(m: &ServerMachine, backend: &str) -> Value {
+        let config = with_backend(&m.config(), backend);
+        let t = target(m, &config);
+        let hw = hwdetect::detect();
+        let root = t.backends_dir();
+        let choice = install_ocr::wanted_choice(&t, &hw, &root);
+        let variant = choice.variant;
+        let vulkan =
+            hwdetect::vulkan_wanted(&t.backend_preference(), &hw, bunko_update::TARGET).is_some();
+        let in_place = install_ocr::already_fits(&t.backends_dirs(), variant).is_some();
+        let (bytes, about, source, from) = match install_ocr::install_from_pack(&t, variant) {
+            Some((dir, size)) => (Some(size), false, "folder", Some(dir)),
+            None => match install_ocr::bundled_offline_dir() {
+                Some(dir) => {
+                    let parts = install_ocr::local_parts(
+                        &dir,
+                        bunko_update::TARGET,
+                        variant,
+                        bunko_core::VERSION,
+                    );
+                    let size: u64 = parts
+                        .iter()
+                        .filter_map(|p| std::fs::metadata(p).ok())
+                        .map(|m| m.len())
+                        .sum();
+                    ((size > 0).then_some(size), false, "bundled", Some(dir))
+                }
+                None => (
+                    pack_about_mb(variant).map(|mb| mb * 1024 * 1024),
+                    true,
+                    "release",
+                    None,
+                ),
+            },
+        };
+        // The models already on disk (a model whose files are all there downloads
+        // nothing).
+        let store = t.engine_config(bunko_engines::Backend::Auto).store();
+        let present: Vec<&str> = bunko_core::engines::FOOTPRINTS
+            .iter()
+            .map(|f| f.id)
+            .filter(|id| {
+                let files = store.manifest().engine_files(id);
+                !files.is_empty() && files.iter().all(|f| store.locate(&f.id).is_some())
+            })
+            .collect();
+        let (auto, _) = install_ocr::auto_install_setting(|n| std::env::var(n).ok());
+        json!({
+            "backend": t.backend_preference(),
+            "backend_locked": m.backend_locked(),
+            "choices": choices(&hw, &config.ocr.backend),
+            "hardware": hardware_json(&hw),
+            "variant": variant,
+            "reason": choice.reason,
+            "uses": uses_text(&hw, variant, vulkan),
+            "card": variant != "cpu" || vulkan,
+            "pack": {
+                "variant": variant,
+                "bytes": bytes,
+                "about": about,
+                "in_place": in_place,
+                "source": source,
+                "from": from,
+            },
+            "memory": {
+                "ram_mb": bunko_core::engines::system_memory_mb(),
+                "card_mb": null,
+                "has_card": variant != "cpu",
+            },
+            "models_present": present,
+            "licence_classes": crate::license_classes().iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+            "auto_install": auto,
+            "local_locked": std::env::var("MOKURO_OCR_LOCAL_PROCESSING").ok().filter(|v| !v.trim().is_empty()),
+        })
+    }
+
+    pub(super) fn setup_install(m: &ServerMachine, config: &Config) -> Result<Value, String> {
+        let installer = m
+            .installer
+            .clone()
+            .ok_or("This server installs no OCR backend")?;
+        // The scheduler takes the settings: OCR here on, with the chosen layers.
+        if let Some(h) = m.hooks() {
+            h.ocr.apply_config(config);
+        }
+        if installer.running() {
+            return Ok(json!({"installing": true, "message": ""}));
+        }
+        let running = installer.start_manual()?;
+        Ok(json!({
+            "installing": running,
+            "message": if running { "" } else { "Nothing to install: OCR here has what it needs." },
+        }))
+    }
+
+    pub(super) fn install_status(m: &ServerMachine) -> Value {
+        let Some(installer) = m.installer.as_ref() else {
+            return Value::Null;
+        };
+        let config = m.config();
+        let local = config.processes_locally(true);
+        let running = installer.running();
+        let ready = local && !running && installer.nothing_to_install().unwrap_or(false);
+        let (auto, _) = install_ocr::auto_install_setting(|n| std::env::var(n).ok());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        json!({
+            "install": installer.view(),
+            "running": running,
+            "ready": ready,
+            "local": local,
+            "auto_install": auto,
+            "now": now,
+        })
+    }
+
+    /// The admin panel's tab for this machine: "This server" while readers connect,
+    /// "This computer" otherwise.
+    fn machine_tab(config: &Config) -> &'static str {
+        if config.server.serve_readers {
+            "This server"
+        } else {
+            "This computer"
+        }
+    }
+
     pub(super) fn ocr_changed(
         m: &ServerMachine,
         config: &Config,
@@ -679,10 +887,21 @@ mod full {
         let hooks = m.hooks();
         if from_setup {
             if on && !auto {
+                // The setup's own install step started it, or it is in place.
+                if installer.running() {
+                    return json!({"installing": true, "restarting": false,
+                        "message": "Installing in the background."});
+                }
+                if installer.nothing_to_install().unwrap_or(false) {
+                    if let Some(h) = &hooks {
+                        h.ocr.apply_config(config);
+                    }
+                    return json!({"installing": false, "restarting": false, "message": ""});
+                }
                 // Automatic installs are off: say what is missing (an Install button).
                 installer.start_if_needed();
                 return json!({"installing": false, "restarting": false,
-                    "message": "Automatic OCR installs are off here: install the backend in This server."});
+                    "message": format!("Automatic OCR installs are off here: install the backend in the admin panel ({}).", machine_tab(config))});
             }
             // The scheduler takes OCR on or off (turning it on starts the install).
             if let Some(h) = &hooks {

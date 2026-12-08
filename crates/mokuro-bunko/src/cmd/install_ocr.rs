@@ -175,7 +175,11 @@ mod full {
             );
             return;
         };
-        let from = args.from.clone().or_else(bundled_offline_dir);
+        let from = args
+            .from
+            .clone()
+            .or_else(|| install_from_setting(ocr))
+            .or_else(bundled_offline_dir);
         let source = ReleaseSource::for_target(ocr, bunko_core::VERSION);
         let r = crate::out::runtime()
             .map_err(|e| e.to_string())
@@ -401,16 +405,25 @@ mod full {
             return Ok(());
         }
 
-        // No `--from`: the offline OCR files bundled with this copy (the macOS app), if
-        // any, else the network.
+        // No `--from`: the folder `ocr.install_from` names, then the offline OCR files
+        // bundled with this copy (the macOS app), if any, else the network.
         let from: Option<PathBuf> = match &args.from {
             Some(f) => Some(f.clone()),
-            None => bundled_offline_dir().inspect(|d| {
-                println!(
-                    "Installing from the OCR files bundled with this app: {}",
-                    d.display()
-                )
-            }),
+            None => install_from_setting(&ocr)
+                .inspect(|d| {
+                    println!(
+                        "Installing the backend pack from {} ({INSTALL_FROM_ENV} / ocr.install_from)",
+                        d.display()
+                    )
+                })
+                .or_else(|| {
+                    bundled_offline_dir().inspect(|d| {
+                        println!(
+                            "Installing from the OCR files bundled with this app: {}",
+                            d.display()
+                        )
+                    })
+                }),
         };
 
         // Already there (installed, or baked into a Docker image)?
@@ -537,7 +550,81 @@ mod full {
                 let _ = std::fs::write(&marker, bunko_core::VERSION);
             }
         }
-        fetched
+        fetched?;
+        if variant == VULKAN {
+            return Ok(());
+        }
+        check_engines(&ocr)
+    }
+
+    /// The last part of an install: open each enabled generation of the library once,
+    /// as this server's OCR worker will (its models load on the device it reads on),
+    /// so that an install that cannot read shows here and not at the first volume.
+    /// A processor runs whatever its library asks for: nothing to check here.
+    pub fn check_engines(ocr: &crate::ocr_target::OcrTarget) -> CmdResult {
+        use bunko_processor::PagePipeline as _;
+        let Some(config) = ocr.library.as_ref() else {
+            return Ok(());
+        };
+        let rows: Vec<&bunko_core::generations::Generation> = config
+            .ocr
+            .generations
+            .iter()
+            .filter(|g| g.runnable())
+            .collect();
+        if rows.is_empty() {
+            return Ok(());
+        }
+        println!("Checking that the OCR engines start...");
+        event(serde_json::json!({"stage": "check"}));
+        let pipeline = bunko_engines::EnginePipeline::new(crate::local_ocr::engine_config(config));
+        for g in rows {
+            event(serde_json::json!({"stage": "check", "label": g.name}));
+            let spec = bunko_proto::RowSpec {
+                id: g.id.clone(),
+                name: g.name.clone(),
+                engine: g.engine.clone(),
+                detector: g.detector.clone(),
+                patch_budget: g.patch_budget,
+                precision: g.precision.clone(),
+                pools: bunko_proto::PoolsSpec {
+                    stage_workers: g.pools.stage_workers.clone(),
+                    queue_capacity: g.pools.queue_capacity.clone(),
+                    stage_device: g.pools.stage_device.clone(),
+                },
+                precision_pick: None,
+                precision_why: String::new(),
+                primary: g.primary,
+            };
+            let started = std::time::Instant::now();
+            let opened =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pipeline.open(&spec)))
+                    .unwrap_or_else(|_| Err("loading the models panicked".into()));
+            match opened {
+                Ok(runner) => {
+                    drop(runner);
+                    pipeline.session_ended();
+                    println!(
+                        "  {}: {} started ({:.1} s)",
+                        g.name,
+                        g.engine,
+                        started.elapsed().as_secs_f64()
+                    );
+                }
+                Err(e) => {
+                    let message = format!("{} ({}) did not start: {e}", g.name, g.engine);
+                    event(serde_json::json!({
+                        "stage": "failed", "message": message, "needs_owner": true,
+                        "part": "check",
+                        "action": "Retry; if it fails again, the server log and Diagnostics (doctor) say more.",
+                    }));
+                    return Err(Fail::msg(message));
+                }
+            }
+        }
+        event(serde_json::json!({"stage": "checked"}));
+        println!("The OCR engines start.");
+        Ok(())
     }
 
     /// The pack's host libraries that the dynamic loader cannot find (`ldconfig -p`,
@@ -586,6 +673,50 @@ mod full {
             deb.join(" "),
             arch.join(" ")
         )
+    }
+
+    /// The variable that names a folder to install the backend pack from (the
+    /// environment form of `ocr.install_from`).
+    pub const INSTALL_FROM_ENV: &str = "MOKURO_OCR_INSTALL_FROM";
+
+    /// The folder every install without `--from` takes the backend pack from:
+    /// `ocr.install_from` of the library's configuration (`MOKURO_OCR_INSTALL_FROM`
+    /// included), else, for a processor, that variable. None: the release (or the
+    /// files bundled with this copy).
+    pub fn install_from_setting(ocr: &crate::ocr_target::OcrTarget) -> Option<PathBuf> {
+        let configured = ocr
+            .library
+            .as_ref()
+            .map(|c| c.ocr.install_from.trim().to_string())
+            .filter(|v| !v.is_empty());
+        configured
+            .or_else(|| {
+                std::env::var(INSTALL_FROM_ENV)
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            })
+            .map(PathBuf::from)
+    }
+
+    /// The pack archive of `variant` in the install folder and its size: what an
+    /// install from there unpacks (None: no folder is set, or it holds no such
+    /// archive).
+    pub fn install_from_pack(
+        ocr: &crate::ocr_target::OcrTarget,
+        variant: &str,
+    ) -> Option<(PathBuf, u64)> {
+        let dir = install_from_setting(ocr)?;
+        let parts = local_parts(&dir, bunko_update::TARGET, variant, bunko_core::VERSION);
+        if parts.is_empty() {
+            return None;
+        }
+        let size = parts
+            .iter()
+            .filter_map(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .sum();
+        Some((dir, size))
     }
 
     /// The offline OCR files (pack archive + model files, what `--from` takes) shipped
