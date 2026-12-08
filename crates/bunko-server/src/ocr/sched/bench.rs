@@ -63,6 +63,41 @@ pub struct BenchRun {
     pub sent: bool,
     /// The processor's `fatal`, said before its `exit`.
     pub fatal: Option<String>,
+    /// When it was asked for, when it entered its `phase`, and when it last said
+    /// anything (the scheduler's monotonic clock): what lets the panel show a slow
+    /// benchmark is alive ([`BenchRun::clock`]).
+    pub enqueued_mono: f64,
+    pub phase_mono: f64,
+    pub progress_mono: f64,
+}
+
+/// `phase` of a benchmark: where it is, in the order it gets there. `queued` (waiting
+/// for the machine), `sampling` (picking pages from the library), `loading` (the
+/// machine fetches the model if it has not got it, loads it, and reads a few warm-up
+/// pages: on a card's first run this includes choosing its kernels and can take
+/// minutes), `measuring` (trials, with `progress`), then its end state (`done`,
+/// `failed`, `cancelled`).
+impl BenchRun {
+    /// Enter `phase` (its clock restarts only when the phase changes); either way the
+    /// run was heard from at `mono`.
+    pub fn set_phase(&mut self, phase: &str, mono: f64) {
+        if self.data.get("phase").and_then(Value::as_str) != Some(phase) {
+            self.data.insert("phase".into(), json!(phase));
+            self.phase_mono = mono;
+        }
+        self.progress_mono = mono;
+    }
+
+    /// `elapsed_seconds` since it was asked for, `phase_seconds` in its phase, and
+    /// `quiet_seconds` since it last reported, at `now`.
+    pub fn clock(&self, now: f64) -> Map<String, Value> {
+        let secs = |since: f64| json!(((now - since).max(0.0) * 10.0).round() / 10.0);
+        let mut out = Map::new();
+        out.insert("elapsed_seconds".into(), secs(self.enqueued_mono));
+        out.insert("phase_seconds".into(), secs(self.phase_mono));
+        out.insert("quiet_seconds".into(), secs(self.progress_mono));
+        out
+    }
 }
 
 #[derive(Default, Debug)]
@@ -670,8 +705,10 @@ impl Scheduler {
             ));
         }
         let bid = format!("bench-{}", crate::ocr::types::token_hex(6));
+        let mono = self.mono();
         let mut data = Map::new();
         data.insert("state".into(), json!("queued"));
+        data.insert("phase".into(), json!("queued"));
         data.insert("key".into(), json!(req.key));
         data.insert("generation".into(), json!(req.key));
         data.insert("processor".into(), json!(machine));
@@ -719,6 +756,9 @@ impl Scheduler {
             built: None,
             sent: false,
             fatal: None,
+            enqueued_mono: mono,
+            phase_mono: mono,
+            progress_mono: mono,
         };
         self.bench
             .lines
@@ -741,6 +781,7 @@ impl Scheduler {
             if data.get("state") != Some(&json!("running")) {
                 data.insert("progress".into(), Value::Null);
             }
+            data.extend(line[pos].clock(self.mono()));
             data.insert("position".into(), json!(pos));
             data.insert("queue".into(), self.queue_value());
             return Value::Object(data);
@@ -756,6 +797,7 @@ impl Scheduler {
             data.insert("progress".into(), Value::Null);
             data.insert("position".into(), Value::Null);
             data.insert("waiting_for_machine".into(), json!(true));
+            data.extend(run.clock(self.mono()));
             data.insert("queue".into(), self.queue_value());
             return Value::Object(data);
         }
@@ -834,6 +876,7 @@ impl Scheduler {
         #[allow(clippy::disallowed_methods)]
         let _ = std::fs::remove_file(self.sample_path(&run.bid));
         run.data.insert("state".into(), json!("cancelled"));
+        run.data.insert("phase".into(), json!("cancelled"));
         run.data.insert("finished_at".into(), json!(self.now_iso()));
         run.data.insert("progress".into(), Value::Null);
         run.data.insert("waiting_for_queue".into(), json!(false));
@@ -994,8 +1037,17 @@ impl Scheduler {
         let packed = run
             .built
             .filter(|_| bunko_store::fs::is_file(self.sample_path(&run.bid)));
+        let mono = self.mono();
         if let Some(head) = self.head_mut(machine) {
             head.building = packed.is_none();
+            head.set_phase(
+                if packed.is_none() {
+                    "sampling"
+                } else {
+                    "loading"
+                },
+                mono,
+            );
             head.data.insert("state".into(), json!("running"));
             head.data.insert("waiting_for_queue".into(), json!(false));
             head.data.insert("host".into(), host);
@@ -1122,6 +1174,7 @@ impl Scheduler {
         if let Some(head) = self.head_mut(machine) {
             head.sent = sent;
             head.started_mono = Some(mono);
+            head.set_phase("loading", mono);
             head.data
                 .insert("sample".into(), json!({"pages": pages, "volumes": volumes}));
         }
@@ -1162,6 +1215,7 @@ impl Scheduler {
         }
         let finished_at = self.now_iso();
         run.data.insert("state".into(), json!(state));
+        run.data.insert("phase".into(), json!(state));
         run.data.insert("finished_at".into(), json!(finished_at));
         run.data.insert("progress".into(), Value::Null);
         run.data.insert("waiting_for_queue".into(), json!(false));
@@ -1378,6 +1432,7 @@ impl Scheduler {
             return;
         }
         let mut finish: Option<(&str, Option<String>)> = None;
+        let now = self.mono();
         {
             let Some(run) = self
                 .bench
@@ -1388,9 +1443,16 @@ impl Scheduler {
                 return;
             };
             match event {
-                Event::BenchReady { detail, .. } => bench_ready(run, &detail),
-                Event::BenchProgress { detail, .. } => bench_progress(run, &detail),
+                Event::BenchReady { detail, .. } => {
+                    bench_ready(run, &detail);
+                    run.set_phase("measuring", now);
+                }
+                Event::BenchProgress { detail, .. } => {
+                    bench_progress(run, &detail);
+                    run.progress_mono = now;
+                }
                 Event::BenchTrial { detail, .. } => {
+                    run.progress_mono = now;
                     // A trial carries the busy percentages sampled on the machine that
                     // ran it (the processor samples them, local or remote).
                     if let Some(Value::Array(trials)) = run.data.get_mut("trials") {
@@ -1653,6 +1715,8 @@ impl Scheduler {
                 }
                 run.data.insert("trials".into(), json!([]));
                 run.data.insert("state".into(), json!("queued"));
+                let now = self.mono();
+                run.set_phase("queued", now);
                 run.data.insert("waiting_for_queue".into(), json!(true));
                 let key = (profile_key(machine).to_string(), run.row.id.clone());
                 self.autobench.inflight.remove(&key);
@@ -1685,6 +1749,7 @@ impl Scheduler {
         #[allow(clippy::disallowed_methods)]
         let _ = std::fs::remove_file(self.sample_path(&run.bid));
         run.data.insert("state".into(), json!("failed"));
+        run.data.insert("phase".into(), json!("failed"));
         run.data.insert("finished_at".into(), json!(self.now_iso()));
         run.data.insert("progress".into(), Value::Null);
         run.data.insert("waiting_for_queue".into(), json!(false));
@@ -1988,6 +2053,15 @@ fn bench_progress(run: &mut BenchRun, detail: &Map<String, Value>) {
         .unwrap_or_else(|| json!({}));
     progress.insert("stage_workers".into(), workers);
     progress.insert("pages_per_second".into(), field("pages_per_second"));
+    // The rate as the panel shows every rate: pages a minute.
+    progress.insert(
+        "rate_text".into(),
+        detail
+            .get("pages_per_second")
+            .and_then(Value::as_f64)
+            .and_then(bunko_core::presets::pages_per_minute_text)
+            .map_or(Value::Null, Value::String),
+    );
     progress.insert("pass_index".into(), field("pass_index"));
     progress.insert("window_seconds".into(), field("window_seconds"));
     progress.insert("pages_measured".into(), field("pages_measured"));

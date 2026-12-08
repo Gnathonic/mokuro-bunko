@@ -130,6 +130,17 @@ pub trait LocalProcessorFactory: Send + Sync {
     fn installer(&self) -> Option<Arc<dyn BackgroundInstall>> {
         None
     }
+
+    /// The licence classes this build's OCR runs (`gpl-models`, `nc-models`). The
+    /// default runs every class.
+    fn license_classes(&self) -> Vec<bunko_core::engines::LicenseClass> {
+        use bunko_core::engines::LicenseClass;
+        vec![
+            LicenseClass::Permissive,
+            LicenseClass::Gpl,
+            LicenseClass::NonCommercial,
+        ]
+    }
 }
 
 /// The OCR backend install a server runs in the background while it serves.
@@ -487,6 +498,15 @@ impl OcrControl {
             stop.cancelled().await;
             me.send(Msg::Stop);
         });
+    }
+
+    /// The licence classes this server's own OCR runs (none without local OCR).
+    pub fn local_license_classes(&self) -> Vec<bunko_core::engines::LicenseClass> {
+        self.0
+            .local
+            .as_ref()
+            .map(|f| f.license_classes())
+            .unwrap_or_default()
     }
 
     /// The background OCR backend install, when this build runs one.

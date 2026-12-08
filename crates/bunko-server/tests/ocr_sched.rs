@@ -885,6 +885,69 @@ fn bench_preempts_and_holds_its_machine() {
     assert!(!h.storage().join(".ocr-bench.json").exists());
 }
 
+/// A benchmark says where it is and how long it has been there, so a slow one (a model
+/// download, a card's first-run tuning, a page a minute on an old CPU) never looks hung:
+/// `phase`, `phase_seconds`, `elapsed_seconds`, `quiet_seconds`, and a live rate in pages
+/// a minute; it stays cancellable throughout.
+#[test]
+fn a_running_benchmark_reports_its_phase_and_clock() {
+    let mut h = harness(vec![primary()]);
+    h.add("A/V1.cbz", 4);
+    h.at(0.0);
+    let mut p = h.connect("box", 1);
+    p.drain();
+    let req = bunko_server::ocr::sched::BenchRequest {
+        key: "g-1".into(),
+        processor: "box".into(),
+        ..Default::default()
+    };
+    let v = h.s.bench_enqueue(req).expect("bench queued");
+    assert_eq!(v["phase"], "sampling", "{v:#}");
+    h.at(0.0);
+    let op = bench_op(&p.drain()).expect("the bench op was sent");
+    // The machine is fetching and loading the model: no progress yet, but the clock runs.
+    h.at(20.0);
+    let got = h.s.bench_get("g-1", "box");
+    assert_eq!(got["state"], "running");
+    assert_eq!(got["phase"], "loading");
+    assert_eq!(got["phase_seconds"], 20.0);
+    assert_eq!(got["elapsed_seconds"], 20.0);
+    assert_eq!(got["quiet_seconds"], 20.0);
+    h.at(25.0);
+    h.event(
+        &p,
+        Event::BenchReady {
+            bid: op.bid.clone(),
+            detail: detail(serde_json::json!({"startup_seconds": 24.0, "pages": 4, "tunable": true, "max_trials": 3})),
+        },
+    );
+    let got = h.s.bench_get("g-1", "box");
+    assert_eq!(got["phase"], "measuring");
+    assert_eq!(got["phase_seconds"], 0.0);
+    h.at(40.0);
+    h.event(
+        &p,
+        Event::BenchProgress {
+            bid: op.bid.clone(),
+            detail: detail(serde_json::json!({"trial": 1, "pages_done": 1, "pages": 4,
+                "pages_per_second": 0.0125, "window_seconds": 0.0, "pages_measured": 1})),
+        },
+    );
+    h.at(55.0);
+    let got = h.s.bench_get("g-1", "box");
+    assert_eq!(got["phase"], "measuring");
+    assert_eq!(got["phase_seconds"], 30.0);
+    assert_eq!(got["quiet_seconds"], 15.0);
+    assert_eq!(got["elapsed_seconds"], 55.0);
+    assert_eq!(got["progress"]["pages_done"], 1);
+    assert_eq!(got["progress"]["rate_text"], "0.75 pages/min");
+    let got =
+        h.s.bench_cancel("g-1", "box")
+            .expect("cancellable while measuring");
+    assert_eq!(got["state"], "cancelled");
+    assert_eq!(got["phase"], "cancelled");
+}
+
 #[test]
 fn bench_done_is_completed_and_stored_as_0_5_2_did() {
     let mut row = primary();

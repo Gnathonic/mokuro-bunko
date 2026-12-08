@@ -283,6 +283,8 @@
                                 <h3>Queue</h3>
                                 <p>The page that shows what OCR is working on and what is waiting.</p>
                             </header>
+                            <details class="own-fold" id="queue-page-fold">
+                            <summary class="own-fold__summary">The queue page's settings</summary>
                             <div class="field">
                                 <span class="field__label">Visibility</span>
                                 <div class="field__control">
@@ -303,15 +305,20 @@
                                 </div>
                             </div>
                             <footer class="settings-section__footer">
-                                <button class="btn btn--primary" onclick="saveQueueSettings()">Save queue settings</button>
+                                <button class="btn btn--primary" onclick="saveQueueSettings()">Save queue page settings</button>
                             </footer>
+                            </details>
                         </section>
 
                         <section class="settings-section" id="settings-ocr">
                             <header class="settings-section__header">
                                 <h3>OCR</h3>
-                                <p>The sidecar files this server generates for every volume, in the order it generates them.</p>
+                                <p data-label-hosting="The sidecar files this server generates for every volume, in the order it generates them." data-label-own="The OCR files this computer makes for every volume, in the order it makes them.">The sidecar files this server generates for every volume, in the order it generates them.</p>
                             </header>
+
+                            <!-- The preset picker (presets.js); it moves with this section
+                                 between the Settings tab and the OCR tab. -->
+                            <div id="ocr-preset-mount" class="ocr-preset-mount"></div>
 
                             <div class="field" id="ocr-env-field">
                                 <span class="field__label">Environment</span>
@@ -364,6 +371,8 @@
                                 </div>
                             </div>
 
+                            <details class="gen-custom" id="gen-custom" open>
+                            <summary class="gen-custom__summary" id="gen-custom-summary">Custom: the generations, edited by hand</summary>
                             <div class="field" id="settings-ocr-generations-field">
                                 <span class="field__label">Generations</span>
                                 <div class="field__control">
@@ -372,7 +381,10 @@
                                     <ol class="gen-list" id="gen-list"></ol>
                                     <p class="gen-empty" id="gen-empty" hidden>No generations yet. Add one and no volume will be read until you do.</p>
                                     <div class="gen-actions">
-                                        <button type="button" class="btn btn--secondary btn--sm" id="gen-add-btn">Add generation</button>
+                                        <span class="gen-add">
+                                            <button type="button" class="btn btn--secondary btn--sm" id="gen-add-btn" aria-haspopup="true" aria-expanded="false" aria-controls="gen-add-menu">Add generation ▾</button>
+                                            <span class="gen-add__menu" id="gen-add-menu" role="menu" hidden></span>
+                                        </span>
                                         <span class="gen-dirty" id="gen-dirty" hidden>Unsaved changes</span>
                                         <button type="button" class="btn btn--secondary btn--sm" id="gen-revert-btn" disabled>Revert</button>
                                         <button type="button" class="btn btn--primary btn--sm" id="gen-save-btn">Save generations</button>
@@ -380,10 +392,12 @@
                                     <p class="form-hint" id="gen-save-note" hidden></p>
                                 </div>
                             </div>
+                            </details>
 
                             <div class="field" id="upgrade-field" hidden>
                                 <span class="field__label">Upgrade old OCR</span>
-                                <div class="field__control">
+                                <details class="field__control own-fold" id="upgrade-fold">
+                                    <summary class="own-fold__summary">Replace the main OCR file of volumes read by an older recipe</summary>
                                     <p class="form-hint">Replace the bare <code>&lt;Volume&gt;.mokuro</code> files made by an older recipe with the primary generation's: copied in when a matching layer exists, generated otherwise. The old file is replaced outright, with no copy kept (on a cloud library it goes to the provider's trash), so a correction a reader saved into it is lost. A file a reader marked edited is never replaced: its new OCR goes beside it as a layer.</p>
                                     <label class="check"><input type="checkbox" id="upgrade-enabled"> Upgrade volumes in the families checked below</label>
                                     <div class="upgrade-families" id="upgrade-families"></div>
@@ -391,9 +405,11 @@
                                     <div class="gen-actions">
                                         <button type="button" class="btn btn--primary btn--sm" id="upgrade-save-btn">Save upgrade settings</button>
                                     </div>
-                                </div>
+                                </details>
                             </div>
 
+                            <details class="own-fold" id="queue-order-fold">
+                            <summary class="own-fold__summary">Queue order and library scan</summary>
                             <div class="field">
                                 <label class="field__label" for="settings-ocr-queue-order">Queue order</label>
                                 <div class="field__control">
@@ -415,9 +431,10 @@
                             </div>
 
                             <footer class="settings-section__footer">
-                                <button class="btn btn--primary" onclick="saveOcrSettings()">Save queue settings</button>
+                                <button class="btn btn--primary" onclick="saveOcrSettings()">Save queue order and scan</button>
                                 <span class="form-hint">Generations have their own Save button above.</span>
                             </footer>
+                            </details>
 
                             <details class="bench">
                                 <summary>Reference: quality and hardware of each setup</summary>
@@ -445,10 +462,8 @@
             <!-- OCR Tab: without readers, the Settings tab's OCR and Queue sections move
                  here (admin.js applyPanelMode); with readers it stays empty and hidden. -->
             <section id="ocr-tab" class="tab-content">
-                <!-- Mount point of the OCR preset picker (another change adds it). Empty
-                     on purpose: no UI yet. The generations editor below stays the
-                     tab's main content. -->
-                <div id="ocr-preset-mount" class="ocr-preset-mount"></div>
+                <!-- The OCR section (with its preset picker) and the Queue section are
+                     moved in here by applyPanelMode. -->
             </section>
 
             <!-- Library Tab (0.8): where the library lives (data-tab "storage" keeps
@@ -580,7 +595,8 @@
                 </div>
 
                 <div class="card mt-4" id="storage-outbox" hidden>
-                    <h3 class="settings-section__title">Uploads, caches and conflicts</h3>
+                    <details class="card-fold own-fold" id="storage-outbox-fold">
+                    <summary class="card-fold__summary"><h3 class="settings-section__title">Uploads, caches and conflicts</h3><span class="fold-badge" id="so-badge" hidden>Needs attention</span></summary>
                     <dl class="kv">
                         <div><dt>Waiting to upload</dt><dd id="so-owed">-</dd></div>
                         <div><dt>Oldest</dt><dd id="so-oldest">-</dd></div>
@@ -600,10 +616,12 @@
                     <p class="form-hint">Folders and volumes whose names differed only in case, joined into the oldest spelling.</p>
                     <p class="form-hint" id="so-merges-none">None.</p>
                     <ul class="storage-list" id="so-merges"></ul>
+                    </details>
                 </div>
 
                 <div class="card mt-4" id="storage-lease" hidden>
-                    <h3 class="settings-section__title">Lease</h3>
+                    <details class="card-fold own-fold" id="storage-lease-fold">
+                    <summary class="card-fold__summary"><h3 class="settings-section__title">Lease</h3><span class="fold-badge" id="sl-badge" hidden>Needs attention</span></summary>
                     <p class="form-hint">Exactly one Bunko manages a cloud library.</p>
                     <dl class="kv">
                         <div><dt>State</dt><dd id="sl-state">-</dd></div>
@@ -614,13 +632,14 @@
                     <div class="connectivity-section__actions">
                         <button class="btn btn--danger btn--sm" id="sl-takeover" onclick="storageTakeOver()" hidden>Take over</button>
                     </div>
+                    </details>
                 </div>
             </section>
 
             <!-- Status Tab -->
             <section id="status-tab" class="tab-content">
                 <div class="toolbar">
-                    <h2 class="toolbar__title">Server Status</h2>
+                    <h2 class="toolbar__title">Status</h2>
                     <button class="btn btn--secondary btn--sm" onclick="loadStatus()">Refresh</button>
                 </div>
 
@@ -1101,6 +1120,7 @@
     <script src="_static/nav.js"></script>
     <script src="_admin/admin.js"></script>
     <script src="_admin/storage.js"></script>
+    <script src="_admin/presets.js"></script>
     <script src="_admin/analytics-charts.js"></script>
     <script src="_admin/analytics.js"></script>
 </body>

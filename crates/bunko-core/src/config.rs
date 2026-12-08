@@ -396,6 +396,9 @@ pub struct OcrConfig {
     /// `ocr.queue_order` as configured; None: by volume on a MEGA library, else by
     /// generation ([`Config::queue_order`]).
     pub queue_order: Option<QueueOrder>,
+    /// `ocr.preset`: the preset the generations list was made from (a
+    /// [`crate::presets::PRESETS`] id), or `custom` for a list edited by hand.
+    pub preset: String,
 }
 
 impl Default for OcrConfig {
@@ -411,6 +414,7 @@ impl Default for OcrConfig {
             upgrade: UpgradeConfig::default(),
             vulkan_backends: VULKAN_RUNTIMES.iter().map(|s| s.to_string()).collect(),
             queue_order: None,
+            preset: crate::presets::DEFAULT_PRESET.to_string(),
         }
     }
 }
@@ -1489,6 +1493,23 @@ impl Config {
             &OcrConfig::default().vulkan_backends,
         )?;
         c.ocr.queue_order = parse_queue_order(get_opt_str(&s, "queue_order").as_deref())?;
+        c.ocr.preset = match get_opt_str(&s, "preset").filter(|v| !v.trim().is_empty()) {
+            None => crate::presets::infer_preset(&c.ocr.generations).to_string(),
+            Some(v) => {
+                let id = crate::presets::parse_preset_id(&v).map_err(invalid)?;
+                let now = crate::presets::effective_preset(id, &c.ocr.generations);
+                if now != id && id != crate::presets::CUSTOM {
+                    c.warnings.push(format!(
+                        "ocr.preset is {id}, but ocr.generations was edited by hand since: the list is custom now"
+                    ));
+                }
+                if id == crate::presets::CUSTOM {
+                    crate::presets::CUSTOM.to_string()
+                } else {
+                    now.to_string()
+                }
+            }
+        };
         c.ocr.validate()?;
         let ocr_extra = leftovers(
             s,
@@ -1503,6 +1524,7 @@ impl Config {
                 "upgrade",
                 "vulkan_backends",
                 "queue_order",
+                "preset",
             ],
         );
 
@@ -1584,6 +1606,38 @@ impl Config {
             }
         }
         Ok(c)
+    }
+
+    /// `ocr.preset` set from the command line or the environment: the generations list
+    /// becomes the preset's ([`crate::presets::apply_preset`], starting order; the
+    /// server sorts it by measured speed). A preset that is already in place changes
+    /// nothing. One that would move the primary to another row is refused: the admin
+    /// panel says what that changes and asks first.
+    pub fn set_preset(&mut self, value: &str) -> Result<(), ConfigError> {
+        use crate::presets;
+        let id = presets::parse_preset_id(value).map_err(invalid)?;
+        let Some(p) = presets::preset(id) else {
+            self.ocr.preset = presets::CUSTOM.to_string();
+            return Ok(());
+        };
+        if self.ocr.preset == id && presets::list_matches(p, &self.ocr.generations) {
+            return Ok(());
+        }
+        let plan = presets::apply_preset(p, &self.ocr.generations, &Default::default());
+        if let Some(change) = &plan.primary_change {
+            let from = change
+                .from
+                .as_deref()
+                .and_then(|f| self.ocr.generations.iter().find(|g| g.id == f))
+                .map_or_else(|| "none".to_string(), |g| format!("'{}'", g.name));
+            return Err(invalid(format!(
+                "ocr.preset {id} makes hayai-nova the primary generation in place of {from}; choose the preset \
+                 in the admin panel (OCR), which says what that changes and asks first"
+            )));
+        }
+        self.ocr.generations = plan.rows;
+        self.ocr.preset = id.to_string();
+        Ok(())
     }
 
     fn apply_parsed_generations(&mut self, parsed: ParsedGenerations) {
@@ -1722,6 +1776,10 @@ impl Config {
         }
         if let Some(order) = self.ocr.queue_order {
             ocr["queue_order"] = json!(order.as_str());
+        }
+        // Written only when a config without it would not read the same.
+        if self.ocr.preset != crate::presets::infer_preset(&self.ocr.generations) {
+            ocr["preset"] = json!(self.ocr.preset);
         }
         if self.ocr.upgrade != UpgradeConfig::default() {
             ocr["upgrade"] =
@@ -1905,7 +1963,9 @@ impl Config {
             "ocr.generations" => {
                 let parsed = generations::parse_generation_list(&Value::String(value.to_string()))?;
                 self.apply_parsed_generations(parsed);
+                self.ocr.preset = crate::presets::infer_preset(&self.ocr.generations).to_string();
             }
+            "ocr.preset" => self.set_preset(value)?,
             "dyndns.enabled" => self.dyndns.enabled = b()?,
             "dyndns.provider" => {
                 self.dyndns.provider = value.to_string();
@@ -1989,6 +2049,7 @@ impl Config {
         "ocr.vulkan_backends",
         "ocr.queue_order",
         "ocr.generations",
+        "ocr.preset",
         "dyndns.enabled",
         "dyndns.provider",
         "dyndns.token",
@@ -2441,6 +2502,91 @@ mod tests {
                 .set_by_dotted_key("ocr.queue_order", "fastest")
                 .is_err()
         );
+    }
+
+    /// `ocr.preset`: a fresh config is the Default preset and does not write the key; a
+    /// hand-made list is custom; a named preset round-trips; a list edited outside the
+    /// panel since its preset was applied is custom again.
+    #[test]
+    fn ocr_preset_is_inferred_saved_and_checked() {
+        let c = Config::default();
+        assert_eq!(c.ocr.preset, "default");
+        assert!(c.to_value()["ocr"].get("preset").is_none());
+        let loaded = Config::from_value(&yaml("ocr: {}")).unwrap();
+        assert_eq!(loaded.ocr.preset, "default");
+        let hand = Config::from_value(&yaml(
+            "ocr:\n  generations:\n    - {name: main, engine: hayai-nova, primary: true}\n    - {name: vl, engine: paddle-manga}\n",
+        ))
+        .unwrap();
+        assert_eq!(hand.ocr.preset, "custom");
+        assert!(hand.to_value()["ocr"].get("preset").is_none());
+        let mut c = Config::default();
+        c.set_by_dotted_key("ocr.preset", "everything").unwrap();
+        assert_eq!(c.ocr.preset, "everything");
+        assert_eq!(c.ocr.generations.len(), 5);
+        assert_eq!(c.to_value()["ocr"]["preset"], "everything");
+        let again = Config::from_value(&c.to_value()).unwrap();
+        assert_eq!(again.ocr.preset, "everything");
+        assert_eq!(again.ocr.generations, c.ocr.generations);
+        // Setting it again changes nothing, the order included.
+        let mut same = again.clone();
+        same.ocr.generations.swap(1, 2);
+        let order: Vec<String> = same.ocr.generations.iter().map(|g| g.id.clone()).collect();
+        same.set_by_dotted_key("ocr.preset", "everything").unwrap();
+        assert_eq!(
+            same.ocr
+                .generations
+                .iter()
+                .map(|g| g.id.clone())
+                .collect::<Vec<_>>(),
+            order
+        );
+        // Back to Default: the other layers are turned off, not removed.
+        c.set_by_dotted_key("ocr.preset", "default").unwrap();
+        assert_eq!(c.ocr.generations.len(), 5);
+        assert_eq!(c.ocr.generations.iter().filter(|g| g.enabled).count(), 1);
+        assert_eq!(c.to_value()["ocr"]["preset"], "default");
+        // Edited outside the panel: custom, with a warning.
+        let mut v = c.to_value();
+        v["ocr"]["generations"][1]["enabled"] = json!(true);
+        let edited = Config::from_value(&v).unwrap();
+        assert_eq!(edited.ocr.preset, "custom");
+        assert!(
+            edited.warnings.iter().any(|w| w.contains("ocr.preset")),
+            "{:?}",
+            edited.warnings
+        );
+        // custom keeps the list; a list set by hand is custom.
+        c.set_by_dotted_key("ocr.preset", "custom").unwrap();
+        assert_eq!(c.ocr.preset, "custom");
+        assert_eq!(
+            Config::from_value(&c.to_value()).unwrap().ocr.preset,
+            "custom"
+        );
+        c.set_by_dotted_key("ocr.preset", "open-licences").unwrap();
+        c.set_by_dotted_key(
+            "ocr.generations",
+            r#"[{"engine": "hayai-nova", "primary": true}]"#,
+        )
+        .unwrap();
+        assert_eq!(c.ocr.preset, "default");
+        // Unknown, and a primary change, are refused.
+        let e = c.set_by_dotted_key("ocr.preset", "fastest").unwrap_err();
+        assert!(e.to_string().contains("ocr.preset"), "{e}");
+        assert!(Config::from_value(&yaml("ocr: {preset: fastest}")).is_err());
+        let mut vl = Config::from_value(&yaml(
+            "ocr:\n  generations:\n    - {name: vl, engine: paddle-manga, primary: true}\n",
+        ))
+        .unwrap();
+        let e = vl.set_by_dotted_key("ocr.preset", "default").unwrap_err();
+        assert!(e.to_string().contains("in place of 'vl'"), "{e}");
+        assert_eq!(vl.ocr.generations.len(), 1);
+        let mut env = Config::default();
+        env.apply_env_overrides(|k| {
+            (k == "MOKURO_OCR_PRESET").then(|| "default-then-accurate".into())
+        })
+        .unwrap();
+        assert_eq!(env.ocr.preset, "default-then-accurate");
     }
 
     #[test]

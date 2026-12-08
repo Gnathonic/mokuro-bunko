@@ -15,6 +15,7 @@ pub mod generations;
 pub mod ignorable_table;
 pub mod mem;
 pub mod names;
+pub mod presets;
 pub mod reader_tree;
 pub mod roles;
 pub mod sidecar_names;

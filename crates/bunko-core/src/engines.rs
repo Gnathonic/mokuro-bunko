@@ -304,6 +304,176 @@ pub const REMOVED_DETECTORS: &[(&str, &str)] = &[
     ),
 ];
 
+// --- footprint: downloads and memory -----------------------------------------
+
+/// What a model costs a machine: the files it downloads the first time a row uses it,
+/// and the memory it needs to run. The one place these figures live; the admin panel's
+/// preset preview, its memory warnings and the docs' tables say the same.
+///
+/// Sources: downloads, docs/configuration.md ("OCR engines", "Detectors") and
+/// docs/deployment.md; memory, the admin panel's reference table
+/// (web/admin/index.html "Minimum hardware") and docs/troubleshooting.md. A figure the
+/// project has not measured is None, and nothing is said about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Footprint {
+    /// An engine or a detector id.
+    pub id: &'static str,
+    /// Model files at fp32 (what the CPU and `auto-accuracy` fetch), in MB. Every figure
+    /// here is in MiB, a "GB" of the docs being 1024 of them.
+    pub download_mb: u32,
+    /// Model files in bf16/fp16 (a card that runs them), in MB; None: the same files.
+    pub download_half_mb: Option<u32>,
+    /// Memory it needs while it reads on the CPU, in MB.
+    pub ram_mb: Option<u32>,
+    /// Card memory it needs at fp32, in MB.
+    pub card_fp32_mb: Option<u32>,
+    /// Card memory it needs in bf16/fp16, in MB.
+    pub card_half_mb: Option<u32>,
+}
+
+pub const FOOTPRINTS: &[Footprint] = &[
+    Footprint {
+        id: "hayai-nova",
+        download_mb: 614,
+        download_half_mb: Some(307),
+        ram_mb: Some(2048),
+        card_fp32_mb: None,
+        card_half_mb: Some(922),
+    },
+    Footprint {
+        id: "paddle-manga",
+        download_mb: 3686,
+        download_half_mb: Some(1843),
+        ram_mb: Some(6144),
+        card_fp32_mb: Some(4198),
+        card_half_mb: Some(2253),
+    },
+    Footprint {
+        id: "ppocr-manga",
+        download_mb: 23,
+        download_half_mb: None,
+        ram_mb: Some(1024),
+        card_fp32_mb: None,
+        card_half_mb: None,
+    },
+    // The text-box readers and AnimeText adapt to a small card (fewer blocks at a time,
+    // or the CPU): no requirement to fall short of.
+    Footprint {
+        id: "charspot-small",
+        download_mb: 44,
+        download_half_mb: None,
+        ram_mb: None,
+        card_fp32_mb: None,
+        card_half_mb: None,
+    },
+    Footprint {
+        id: "nar-small",
+        download_mb: 218,
+        download_half_mb: None,
+        ram_mb: None,
+        card_fp32_mb: None,
+        card_half_mb: None,
+    },
+    Footprint {
+        id: "ctd-lines",
+        download_mb: 95,
+        download_half_mb: None,
+        ram_mb: None,
+        card_fp32_mb: None,
+        card_half_mb: None,
+    },
+    Footprint {
+        id: "animetext-blocks",
+        download_mb: 237,
+        download_half_mb: None,
+        ram_mb: None,
+        card_fp32_mb: None,
+        card_half_mb: None,
+    },
+];
+
+pub fn footprint(id: &str) -> Option<&'static Footprint> {
+    FOOTPRINTS.iter().find(|f| f.id == id)
+}
+
+/// What a machine reports of its memory, in MB (None: not reported).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MachineMemory {
+    pub ram_mb: Option<u64>,
+    /// The card `auto` puts a model on; None when it has none or did not say.
+    pub card_mb: Option<u64>,
+    /// It has a card that runs models (its memory may still be unknown).
+    pub has_card: bool,
+}
+
+/// Why `engine` will not fit on a machine, in one plain line, or None when it fits or
+/// nothing is known. On a machine with a card (and an engine that may use one) the
+/// card's memory is compared with the least the engine needs there (bf16/fp16 when it
+/// has that figure); otherwise the machine's memory with what it needs on the CPU.
+/// Speed is never a reason: a slow engine fits.
+pub fn memory_shortfall(engine_id: &str, machine: &MachineMemory, who: &str) -> Option<String> {
+    let need = footprint(engine_id)?;
+    let on_card = machine.has_card && engine(engine_id).is_some_and(|e| !e.cpu_only());
+    if on_card {
+        let least = need.card_half_mb.or(need.card_fp32_mb)?;
+        let have = machine.card_mb?;
+        return (have < u64::from(least)).then(|| {
+            format!(
+                "needs about {} of card memory; {who}'s card has {}",
+                gigabytes(u64::from(least)),
+                gigabytes(have)
+            )
+        });
+    }
+    let least = need.ram_mb?;
+    let have = machine.ram_mb?;
+    (have < u64::from(least)).then(|| {
+        format!(
+            "needs about {} of memory; {who} has {}",
+            gigabytes(u64::from(least)),
+            gigabytes(have)
+        )
+    })
+}
+
+/// `6 GB`, `0.9 GB`, `512 MB`.
+pub fn gigabytes(mb: u64) -> String {
+    if mb < 900 {
+        return format!("{mb} MB");
+    }
+    let gb = mb as f64 / 1024.0;
+    if gb >= 9.95 || (gb - gb.round()).abs() < 0.05 {
+        format!("{} GB", gb.round() as u64)
+    } else {
+        format!("{gb:.1} GB")
+    }
+}
+
+/// This computer's memory in MB (Linux: `/proc/meminfo`; elsewhere None, and nothing is
+/// compared with it).
+pub fn system_memory_mb() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        return meminfo_total_mb(&text);
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// `MemTotal` of a `/proc/meminfo` text, in MB.
+pub fn meminfo_total_mb(text: &str) -> Option<u64> {
+    let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
+    let kb: u64 = line
+        .trim_start_matches("MemTotal:")
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()?;
+    Some(kb / 1024)
+}
+
 pub const PATCH_BUDGETS: &[u32] = &[256, 384, 512];
 pub const DEFAULT_PATCH_BUDGET: u32 = 512;
 
@@ -522,6 +692,85 @@ mod tests {
         let nar = engine("nar-small").unwrap();
         assert!(!nar.cpu_only());
         assert_eq!(nar.cpu_note, "");
+    }
+
+    /// Every engine and detector has its footprint; the memory warning says what will
+    /// not fit, and nothing when it fits or the machine did not say.
+    #[test]
+    fn memory_shortfall_fits_falls_short_or_says_nothing() {
+        for id in ENGINES
+            .iter()
+            .map(|e| e.id)
+            .chain(DETECTORS.iter().map(|d| d.id))
+        {
+            assert!(footprint(id).is_some(), "{id}");
+        }
+        let cpu = |ram: Option<u64>| MachineMemory {
+            ram_mb: ram,
+            card_mb: None,
+            has_card: false,
+        };
+        // paddle-manga on a 4 GB CPU box: does not fit.
+        assert_eq!(
+            memory_shortfall("paddle-manga", &cpu(Some(4096)), "this computer").as_deref(),
+            Some("needs about 6 GB of memory; this computer has 4 GB")
+        );
+        // On 16 GB it fits, slow or not.
+        assert_eq!(
+            memory_shortfall("paddle-manga", &cpu(Some(16384)), "this computer"),
+            None
+        );
+        // Unknown memory: no warning.
+        assert_eq!(
+            memory_shortfall("paddle-manga", &cpu(None), "this computer"),
+            None
+        );
+        // No figure for the engine: no warning.
+        assert_eq!(memory_shortfall("nar-small", &cpu(Some(512)), "x"), None);
+        assert_eq!(
+            memory_shortfall("no-such-engine", &cpu(Some(512)), "x"),
+            None
+        );
+        // On a card, the least the engine needs there (bf16 for paddle-manga).
+        let card = |mb: Option<u64>| MachineMemory {
+            ram_mb: Some(2048),
+            card_mb: mb,
+            has_card: true,
+        };
+        assert_eq!(
+            memory_shortfall("paddle-manga", &card(Some(2048)), "box").as_deref(),
+            Some("needs about 2.2 GB of card memory; box's card has 2 GB")
+        );
+        assert_eq!(
+            memory_shortfall("paddle-manga", &card(Some(3072)), "box"),
+            None
+        );
+        assert_eq!(memory_shortfall("paddle-manga", &card(None), "box"), None);
+        assert_eq!(
+            memory_shortfall("hayai-nova", &card(Some(512)), "box").as_deref(),
+            Some("needs about 0.9 GB of card memory; box's card has 512 MB")
+        );
+        // ppocr-manga runs on the CPU only: the machine's memory decides.
+        assert_eq!(
+            memory_shortfall("ppocr-manga", &card(Some(512)), "box"),
+            None
+        );
+        let small = MachineMemory {
+            ram_mb: Some(512),
+            card_mb: Some(8192),
+            has_card: true,
+        };
+        assert_eq!(
+            memory_shortfall("ppocr-manga", &small, "box").as_deref(),
+            Some("needs about 1 GB of memory; box has 512 MB")
+        );
+        assert_eq!(
+            meminfo_total_mb("MemTotal:       16384000 kB\nMemFree: 1 kB\n"),
+            Some(16000)
+        );
+        assert_eq!(meminfo_total_mb("nothing"), None);
+        assert_eq!(gigabytes(3686), "3.6 GB");
+        assert_eq!(gigabytes(237), "237 MB");
     }
 
     /// charspot-small may leave the CPU too (its libtorch GPU route), with no caution

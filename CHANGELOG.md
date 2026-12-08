@@ -291,6 +291,51 @@
 - **The login page signs in the admin without a password by itself**, on the server's
   own computer, when a page sends it there (`?next=`): `GET /login/api/local` names that
   account only to a request that could sign in as it (answered `no-store`).
+- **OCR presets** (`ocr.preset`): the admin panel's OCR section starts with ready-made
+  sets of layers beside the hand-made list. **Default** (hayai-nova), **Default, then
+  accurate** (hayai-nova, nar-small), **Everything** (hayai-nova, ppocr-manga,
+  charspot-small, nar-small, paddle-manga), **Open licences only** (hayai-nova,
+  ppocr-manga, paddle-manga) and **Custom** (the generations editor, folded away while
+  a preset is active). hayai-nova on `ppocr-manga` is the primary of every preset;
+  nar-small and charspot-small read with `animetext-blocks`. Choosing a preset shows
+  the layers it adds, keeps, turns on again and turns off, and the downloads the new
+  ones need, before Apply. A row that already reads as a layer keeps its id and name,
+  so switching presets reads nothing again; a row the preset does not hold is turned
+  off, never removed. A preset that would make hayai-nova the primary in place of
+  another row says what that changes and applies only once that is confirmed. Cards
+  name each layer's licence when it is not Apache-2.0, and a preset whose models no
+  machine of the library runs (no `gpl-models` or `nc-models` build) cannot be picked.
+  A fresh install is `default`; a config with a hand-made list is `custom`. `POST
+  /_admin/api/ocr/generations/preset` (`dry_run`, `confirm_primary`) applies one, and
+  `mokuro-bunko config set ocr.preset <name>` does from the command line.
+- **A preset's layers run fastest first, by measured speed.** Each layer's rate is its
+  benchmark on each machine (else its recent volumes' real rate), added up over the
+  machines that measured it; layers not measured yet follow in the order hayai-nova,
+  ppocr-manga, charspot-small, nar-small, paddle-manga, and the primary stays first.
+  The server re-sorts within 20 s of new results while a preset is active. Only the
+  order changes: no layer is renamed, the primary stays, nothing is read again. A
+  slow layer runs last.
+- **Rates say how much a day they come to.** Each layer shows its rate in pages a
+  minute with about how many volumes a day that is (200-page volumes, read around the
+  clock), and whose rate it is (this computer, a processor, or the machines combined);
+  before a result, "not measured yet".
+- **Memory warnings.** A preset card, the preview and a layer say when a machine
+  reports less memory than an engine needs ("paddle-manga needs about 6 GB of memory;
+  this computer has 4 GB"), its card's memory where it runs on a card. Processors
+  report the machine's memory and the card's (`host.memory_mb`, `host.gpu_memory_mb`).
+  A warning never blocks a preset.
+- **Recipes for Add generation.** The Custom editor's Add generation offers Balanced
+  (hayai-nova on `ppocr-manga`), Highest accuracy (nar-small on `animetext-blocks`),
+  Fast on CPU (charspot-small on `animetext-blocks`), Lightest (ppocr-manga), Display
+  text and sound effects (paddle-manga on `ppocr-manga`), and an empty row, each with
+  what it is for and its licence.
+- **A running benchmark says where it is.** The bench answer carries `phase`
+  (`queued`, `sampling`, `loading`, `measuring`, then its end state), `phase_seconds`,
+  `elapsed_seconds`, `quiet_seconds` and `progress.rate_text`; the panel shows the
+  phase in words with its time (getting the model ready: downloading it if needed,
+  loading it, warm-up pages, with a note that a card's first run can take several
+  minutes), then the trial, its pages and the rate so far. Cancel works in every
+  phase.
 - **Turning readers on asks a passwordless admin for a password first.** On a server
   set up to listen on this computer only, without an admin password, **Let readers
   connect** (admin panel, Library) opens a short form: the password and its
@@ -702,6 +747,18 @@
 - **A setup whose config cannot be saved while it moves the listen address fails**
   (500), creates no admin and leaves setup open; before, the admin without a password
   was made and could never sign in.
+- **Every rate in the admin panel is pages a minute**, slow or fast, with enough
+  decimals that a slow one never reads as 0 (`0.4 pages/min`): the benchmark's live
+  rate, its trials and result, a precision pick's comparison, and the pools notes, which
+  said pages a second or seconds per page.
+- **The admin panel's OCR area is shorter without readers.** Upgrade old OCR, the queue
+  order with the library scan, and the queue page's switches fold under a line each;
+  in Library, Uploads, caches and conflicts and Lease fold too, and open with a "Needs
+  attention" badge by themselves when there is a conflict, a held or failed upload, or
+  a lease in standby, lost or failing. With readers they are open as before. The two
+  buttons that both said "Save queue settings" are "Save queue order and scan" and
+  "Save queue page settings"; the Status tab is titled Status; the OCR section says
+  "this computer" without readers.
 - **The admin panel of a Bunko that does not host readers has four tabs: Library, OCR,
   This computer and Status.** With `server.serve_readers` off, Users, Invites, Audit,
   Analytics, Connectivity and the Settings sections for access, CORS and the catalog are
@@ -1674,12 +1731,6 @@ On Windows, a console window no longer flashes up every few seconds while the ap
   verification now show those names as written instead of as mojibake, and a new cover
   for such an archive is the first image by its real names (covers already made are
   kept).
-- **A member that inflates past its declared size is damaged.** Processor verification
-  passed such a member when its checksum matched; it now reports it as damaged, as the
-  upload check already did.
-- **An upload whose zip directory has a malformed extra field is refused as damaged.**
-  An extra field that runs past its directory entry used to be ignored at upload. The
-  library's own archive reader already refused nearly every such archive.
 - **Dependency updates**: zip 9, rcgen 0.14, windows 0.62, windows-sys 0.61.
 
 ## [0.7.11] - 2026-11-07

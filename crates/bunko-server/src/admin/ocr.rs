@@ -18,6 +18,17 @@ use bunko_core::Config;
 use bunko_core::engines::{self, Road};
 use bunko_core::generations::{self, Generation, GenerationError, ParsedGenerations};
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+
+/// One machine's measured speed of each row (row id → pages a second): its benchmark,
+/// else what its recent volumes really ran at. `machine` is the processor's name,
+/// `local` for this server's own OCR.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MachineRates {
+    pub machine: String,
+    pub local: bool,
+    pub rates: HashMap<String, f64>,
+}
 
 /// An OCR endpoint's refusal: the status and the whole JSON body (`{"error", ...}`;
 /// generation errors also carry `row` and `field`).
@@ -168,6 +179,31 @@ pub trait OcrAdmin: Send + Sync + 'static {
 
     /// `PUT /api/settings/queue` saved: the queue page's state must move.
     fn queue_changed(&self) {}
+
+    /// The licence classes some machine of this library runs (the presets offer only
+    /// layers of these). The default knows no machine and restricts nothing.
+    fn license_classes(&self, config: &Config) -> Vec<engines::LicenseClass> {
+        let _ = config;
+        vec![
+            engines::LicenseClass::Permissive,
+            engines::LicenseClass::Gpl,
+            engines::LicenseClass::NonCommercial,
+        ]
+    }
+
+    /// Each machine's measured speed of the rows (what orders a preset's layers and
+    /// labels their rates). The default: nothing measured.
+    fn layer_rates(&self, config: &Config) -> Vec<MachineRates> {
+        let _ = config;
+        Vec::new()
+    }
+
+    /// The memory of each machine that runs OCR for this library, by the name the
+    /// panel gives it (`this computer`, a processor's name). The default: none known.
+    fn machine_memory(&self, config: &Config) -> Vec<(String, engines::MachineMemory)> {
+        let _ = config;
+        Vec::new()
+    }
 
     /// Any other `/api/ocr/...` path (`path` = the segments after `/api/`), so the OCR
     /// subsystem can add endpoints without touching the admin router. `None` → 404.
@@ -647,10 +683,17 @@ pub(super) mod http {
     }
 
     pub async fn list(s: &AdminState) -> Response {
-        with_ocr(s, |o, c| o.generations_payload(c))
-            .await
-            .map(ok)
-            .unwrap_or_else(|r| r)
+        with_ocr(s, |o, c| {
+            let mut body = match o.generations_payload(c) {
+                Value::Object(m) => m,
+                _ => Map::new(),
+            };
+            crate::admin::presets::merge_payload(&mut body, o, c);
+            Value::Object(body)
+        })
+        .await
+        .map(ok)
+        .unwrap_or_else(|r| r)
     }
 
     pub async fn stats(s: &AdminState) -> Response {
@@ -729,7 +772,15 @@ pub(super) mod http {
             };
             let as_values = |g: &[bunko_core::generations::Generation]| g.iter().map(|r| r.to_value()).collect::<Vec<_>>();
             let changed = as_values(&parsed.rows) != as_values(&current.ocr.generations);
-            s2.core().config.write().ocr.generations = parsed.rows;
+            // A list edited by hand is no preset's any more (a pools edit leaves it be).
+            let hand = bunko_core::presets::hand_edited(&current.ocr.generations, &parsed.rows);
+            {
+                let mut cfg = s2.core().config.write();
+                cfg.ocr.generations = parsed.rows;
+                if hand {
+                    cfg.ocr.preset = bunko_core::presets::CUSTOM.to_string();
+                }
+            }
             if let Err(r) = save_config(&s2) {
                 return r;
             }
@@ -744,6 +795,7 @@ pub(super) mod http {
             merge(&mut body, ocr.generations_payload(&saved));
             merge(&mut body, outcome);
             body.insert("ocr_runtime".into(), ocr.runtime_status(&saved));
+            crate::admin::presets::merge_payload(&mut body, ocr.as_ref(), &saved);
             ok(Value::Object(body))
         })
         .await
