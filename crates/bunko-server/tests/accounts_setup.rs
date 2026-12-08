@@ -326,7 +326,9 @@ async fn the_code_opens_setup_whatever_host_the_request_names() {
 async fn an_admin_without_a_password_needs_a_request_naming_this_machine() {
     let env = Env::with_config(|c| c.server.host = "127.0.0.1".into());
     let code = env.deps.setup.issue_code();
+    // As the wizard sends it for "readers: no": nobody registers.
     let no_readers = json!({"admin": {"username": "owner", "password": ""},
+                            "registration": {"mode": "disabled"},
                             "library": {"serve_readers": false}});
     for b in [
         req("POST", "/setup/api/complete").header("host", "evil.example.com:18100"),
@@ -955,7 +957,9 @@ async fn every_setup_route_is_gated() {
 #[tokio::test]
 async fn a_local_only_server_may_have_an_admin_without_a_password() {
     let env = Env::with_config(|c| c.server.host = "127.0.0.1".into());
+    // As the wizard sends it for "readers: no": nobody registers.
     let no_readers = json!({"admin": {"username": "owner", "password": ""},
+                            "registration": {"mode": "disabled"},
                             "library": {"serve_readers": false}});
     // With readers, the password is still required.
     let r = env
@@ -987,7 +991,7 @@ async fn a_local_only_server_may_have_an_admin_without_a_password() {
     let bearer = r.json()["token"].as_str().unwrap().to_string();
     assert_eq!(token("localhost:18100", None).await.status, 200);
     // A DNS-rebinding page names its own host; a proxy says it forwarded.
-    assert_eq!(token("evil.example:18100", None).await.status, 400);
+    assert_eq!(token("evil.example.com:18100", None).await.status, 400);
     assert_eq!(
         token("127.0.0.1:18100", Some(("x-forwarded-for", "203.0.113.10")))
             .await
@@ -1435,7 +1439,7 @@ async fn the_simple_setup_on_this_computer_needs_no_password_and_closes_the_list
     // ...and nothing else: a page naming another host (DNS rebinding), a proxied
     // request, another computer.
     for b in [
-        || req("GET", "/login/api/local").header("host", "evil.example:18100"),
+        || req("GET", "/login/api/local").header("host", "evil.example.com:18100"),
         || {
             req("GET", "/login/api/local")
                 .header("host", "localhost:18100")
@@ -1447,7 +1451,7 @@ async fn the_simple_setup_on_this_computer_needs_no_password_and_closes_the_list
         assert_eq!((r.status, r.json()), (200, json!({"username": null})));
     }
     for b in [
-        req("POST", "/login/api/token").header("host", "evil.example:18100"),
+        req("POST", "/login/api/token").header("host", "evil.example.com:18100"),
         req("POST", "/login/api/token")
             .header("host", "localhost:18100")
             .header("x-forwarded-for", "203.0.113.10"),
@@ -1466,7 +1470,7 @@ async fn the_simple_setup_from_another_computer_asks_for_the_password() {
     let code = env.deps.setup.issue_code();
     let far = || {
         from_peer("POST", "/setup/api/complete", "203.0.113.10")
-            .header("host", "nas.example:8080")
+            .header("host", "nas.example.net:8080")
             .header("x-setup-code", code.as_str())
     };
     let r = env.send(json_body(far(), simple_body(""))).await;
@@ -1831,4 +1835,367 @@ async fn a_blank_or_short_admin_password_preset() {
         r.text()
     );
     assert!(env.db.list_users(None).unwrap().is_empty());
+}
+
+// ---- The passwordless admin, hardened (security review) -----------------------------
+
+/// A simple setup finished from this computer, restarted onto 127.0.0.1.
+async fn passwordless_env() -> Env {
+    let (env, _) = simple_env(|_| {});
+    let r = env
+        .send(json_body(
+            req("POST", "/setup/api/complete").header("host", "localhost:18100"),
+            simple_body(""),
+        ))
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    *env.deps.core.listener.write() = Some("127.0.0.1".parse().unwrap());
+    env
+}
+
+/// `GET /login/api/local` and the empty-password token with extra headers: (the name it
+/// answers, the token's status).
+async fn passwordless_answers(env: &Env, extra: &[(&str, &str)]) -> (serde_json::Value, u16) {
+    let with = |mut b: http::request::Builder| {
+        for (k, v) in extra {
+            b = b.header(*k, *v);
+        }
+        b
+    };
+    let local = env
+        .send(empty(with(
+            req("GET", "/login/api/local").header("host", "localhost:18100"),
+        )))
+        .await;
+    let token = passwordless_token(
+        env,
+        with(req("POST", "/login/api/token").header("host", "localhost:18100")),
+    )
+    .await;
+    (local.json()["username"].clone(), token.status)
+}
+
+/// A page on another origin of this computer (a dev server, the reader) is not this
+/// computer's owner: an `Origin` must be this server's own, a `Sec-Fetch-Site` must be
+/// `same-origin` or `none`. No `Origin` (curl, a top-level navigation) passes as before.
+#[tokio::test]
+async fn pages_on_other_origins_are_not_this_computer() {
+    let env = passwordless_env().await;
+    assert_eq!(passwordless_answers(&env, &[]).await, (json!("admin"), 200));
+    assert_eq!(
+        passwordless_answers(
+            &env,
+            &[
+                ("origin", "http://localhost:18100"),
+                ("sec-fetch-site", "same-origin")
+            ]
+        )
+        .await,
+        (json!("admin"), 200)
+    );
+    assert_eq!(
+        passwordless_answers(&env, &[("sec-fetch-site", "none")]).await,
+        (json!("admin"), 200)
+    );
+    for extra in [
+        &[("origin", "http://localhost:5173")][..],
+        &[("origin", "https://reader.mokuro.app")][..],
+        &[("origin", "null")][..],
+        &[("sec-fetch-site", "cross-site")][..],
+        &[("sec-fetch-site", "same-site")][..],
+        &[
+            ("origin", "http://localhost:18100"),
+            ("sec-fetch-site", "same-site"),
+        ][..],
+    ] {
+        assert_eq!(
+            passwordless_answers(&env, extra).await,
+            (serde_json::Value::Null, 400),
+            "{extra:?}"
+        );
+    }
+    // Finishing setup without the code, on a fresh install.
+    for origin in ["http://localhost:5173", "https://reader.mokuro.app"] {
+        let env = Env::new();
+        env.deps.setup.issue_code();
+        let r = complete(
+            &env,
+            req("POST", "/setup/api/complete")
+                .header("host", "localhost:18100")
+                .header("origin", origin),
+        )
+        .await;
+        assert_eq!((r.status, r.json()), (403, remote_refusal()), "{origin}");
+        assert_setup_untouched(&env).await;
+    }
+    let env = Env::new();
+    let r = complete(
+        &env,
+        req("POST", "/setup/api/complete")
+            .header("host", "localhost:18100")
+            .header("origin", "http://localhost:18100"),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+}
+
+/// The passwordless admin signs in only while nothing but this computer reaches
+/// Bunko: readers off, registration disabled, Dynamic DNS off, no tunnel, and no sign
+/// that a proxy or tunnel forwarded the request.
+#[tokio::test]
+async fn the_passwordless_admin_needs_bunko_closed() {
+    let env = passwordless_env().await;
+    type Edit = fn(&mut bunko_core::Config);
+    let opens: [(&str, Edit, Edit); 3] = [
+        (
+            "readers",
+            |c| c.server.serve_readers = true,
+            |c| c.server.serve_readers = false,
+        ),
+        (
+            "registration",
+            |c| c.registration.mode = "self".into(),
+            |c| c.registration.mode = "disabled".into(),
+        ),
+        (
+            "dyndns",
+            |c| c.dyndns.enabled = true,
+            |c| c.dyndns.enabled = false,
+        ),
+    ];
+    for (what, open, close) in opens {
+        open(&mut env.config());
+        assert_eq!(
+            passwordless_answers(&env, &[]).await,
+            (serde_json::Value::Null, 400),
+            "{what}"
+        );
+        close(&mut env.config());
+        assert_eq!(
+            passwordless_answers(&env, &[]).await,
+            (json!("admin"), 200),
+            "{what}"
+        );
+    }
+    let up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let probe = up.clone();
+    *env.deps.core.tunnel_up.write() = Some(std::sync::Arc::new(move || {
+        probe.load(std::sync::atomic::Ordering::SeqCst)
+    }));
+    assert_eq!(
+        passwordless_answers(&env, &[]).await,
+        (serde_json::Value::Null, 400),
+        "tunnel"
+    );
+    up.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(passwordless_answers(&env, &[]).await, (json!("admin"), 200));
+    for (name, value) in [
+        ("x-real-ip", "127.0.0.1"),
+        ("forwarded", "for=127.0.0.1"),
+        ("x-forwarded-host", "localhost:18100"),
+        ("x-forwarded-proto", "https"),
+        ("cf-connecting-ip", "203.0.113.10"),
+        ("true-client-ip", "203.0.113.10"),
+        ("via", "1.1 proxy"),
+    ] {
+        assert_eq!(
+            passwordless_answers(&env, &[(name, value)]).await,
+            (serde_json::Value::Null, 400),
+            "{name}"
+        );
+    }
+    // No Host, or a name that only looks like this computer.
+    let r = env.send_as_is(empty(req("GET", "/login/api/local"))).await;
+    assert_eq!(r.json()["username"], serde_json::Value::Null);
+    let r = env
+        .send_as_is(json_body(
+            req("POST", "/login/api/token"),
+            json!({"username": "admin", "password": ""}),
+        ))
+        .await;
+    assert_eq!(r.status, 400);
+    for host in ["localhost.:18100", "127.0.0.1.example.com:18100"] {
+        let r = env
+            .send(empty(req("GET", "/login/api/local").header("host", host)))
+            .await;
+        assert_eq!(r.json()["username"], serde_json::Value::Null, "{host}");
+    }
+    // The answer is not cached.
+    let r = env
+        .send(empty(
+            req("GET", "/login/api/local").header("host", "localhost:18100"),
+        ))
+        .await;
+    assert_eq!(r.header("cache-control"), Some("no-store"));
+}
+
+/// The code-free setup path wants a `Host` naming this computer too.
+#[tokio::test]
+async fn setup_without_a_host_needs_the_code() {
+    let env = Env::new();
+    env.deps.setup.issue_code();
+    let r = env
+        .send_as_is(json_body(
+            req("POST", "/setup/api/complete"),
+            complete_body(),
+        ))
+        .await;
+    assert_eq!((r.status, r.json()), (403, remote_refusal()));
+    assert_setup_untouched(&env).await;
+}
+
+/// Without a password only a web token (7 days) is issued; and the token route reads
+/// JSON only.
+#[tokio::test]
+async fn a_passwordless_sign_in_gets_a_web_token_only() {
+    let env = passwordless_env().await;
+    for kind in ["reader", "processor"] {
+        let r = env
+            .send(json_body(
+                req("POST", "/login/api/token").header("host", "localhost:18100"),
+                json!({"username": "admin", "password": "", "kind": kind}),
+            ))
+            .await;
+        assert_eq!(r.status, 400, "{kind}: {}", r.text());
+    }
+    let r = passwordless_token(
+        &env,
+        req("POST", "/login/api/token").header("host", "localhost:18100"),
+    )
+    .await;
+    assert_eq!((r.status, r.json()["kind"].clone()), (200, json!("web")));
+    let body = json!({"username": "admin", "password": ""}).to_string();
+    let r = env
+        .send(
+            req("POST", "/login/api/token")
+                .header("host", "localhost:18100")
+                .header("content-type", "text/plain")
+                .header("content-length", body.len().to_string())
+                .body(axum::body::Body::from(body))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(r.status, 415, "{}", r.text());
+}
+
+/// A config that cannot be saved must not leave an admin behind whose sign-in waits for
+/// a listen address that never comes: the completion fails and setup stays open.
+#[tokio::test]
+async fn a_failed_save_leaves_setup_open() {
+    let (env, restarts) = simple_env(|_| {});
+    std::fs::create_dir(env.dir.path().join("config.yaml")).unwrap();
+    let r = env
+        .send(json_body(
+            req("POST", "/setup/api/complete").header("host", "localhost:18100"),
+            simple_body(""),
+        ))
+        .await;
+    assert_eq!(r.status, 500, "{}", r.text());
+    assert!(
+        r.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("could not save"),
+        "{}",
+        r.text()
+    );
+    assert!(env.db.list_users(None).unwrap().is_empty());
+    assert_eq!(env.deps.core.config.read().server.host, "0.0.0.0");
+    assert_eq!(restarts_after_the_answer(&restarts).await, 0);
+    let r = env
+        .send(empty(
+            req("GET", "/setup/api/status").header("host", "localhost:18100"),
+        ))
+        .await;
+    assert_eq!(r.json(), json!({"needs_setup": true}));
+}
+
+/// A browser at `http://[::1]:…` keeps reaching the server: it listens on `::1`.
+#[tokio::test]
+async fn a_browser_at_the_ipv6_loopback_keeps_it() {
+    let (env, _) = simple_env(|_| {});
+    let r = env
+        .send(json_body(
+            from_peer("POST", "/setup/api/complete", "::1").header("host", "[::1]:18100"),
+            simple_body(""),
+        ))
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    assert_eq!(r.json()["listen"], "::1");
+    let saved = bunko_core::config::load_config(Some(&env.dir.path().join("config.yaml"))).unwrap();
+    assert_eq!(saved.server.host, "::1");
+}
+
+/// The simple setup's completion from this computer.
+async fn simple_here(env: &Env) -> Resp {
+    env.send(json_body(
+        req("POST", "/setup/api/complete").header("host", "localhost:18100"),
+        simple_body(""),
+    ))
+    .await
+}
+
+/// A password file: a UTF-8 BOM and the line end go, inner and outer spaces stay; a
+/// second line or a large file is refused.
+#[tokio::test]
+async fn the_admin_password_file_is_read_carefully() {
+    let (mut env, _) = simple_env(|_| {});
+    let file = env.dir.path().join("admin-password");
+    env.deps.setup_env.admin_password_file = Some(file.clone());
+    std::fs::write(&file, "one\nsecond-line-2\n").unwrap();
+    let r = simple_here(&env).await;
+    assert_eq!(r.status, 400, "{}", r.text());
+    assert!(
+        r.json()["error"].as_str().unwrap().contains("one line"),
+        "{}",
+        r.text()
+    );
+    std::fs::write(&file, vec![b'x'; 5000]).unwrap();
+    let r = simple_here(&env).await;
+    assert_eq!(r.status, 400, "{}", r.text());
+    assert!(
+        r.json()["error"].as_str().unwrap().contains("4 KiB"),
+        "{}",
+        r.text()
+    );
+    assert!(env.db.list_users(None).unwrap().is_empty());
+    std::fs::write(&file, "\u{feff} two words 1 \r\n").unwrap();
+    let r = simple_here(&env).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    assert!(
+        env.db
+            .authenticate_user("admin", " two words 1 ")
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// `--host` in either spelling pins the listen address, as the variables do.
+#[test]
+fn the_listen_address_pins() {
+    use bunko_server::accounts::local::listen_pinned_in;
+    let args = |a: &[&str]| {
+        a.iter()
+            .map(std::ffi::OsString::from)
+            .collect::<Vec<_>>()
+            .into_iter()
+    };
+    let none = |_: &str| false;
+    assert_eq!(
+        listen_pinned_in(none, args(&["-c", "x.yaml", "serve"])),
+        None
+    );
+    assert_eq!(
+        listen_pinned_in(none, args(&["serve", "--host", "0.0.0.0"])).as_deref(),
+        Some("--host")
+    );
+    assert_eq!(
+        listen_pinned_in(none, args(&["serve", "--host=::"])).as_deref(),
+        Some("--host")
+    );
+    assert_eq!(listen_pinned_in(none, args(&["serve", "--hostname"])), None);
+    assert_eq!(
+        listen_pinned_in(|n| n == "MOKURO_SERVER_HOST", args(&[])).as_deref(),
+        Some("MOKURO_SERVER_HOST")
+    );
 }

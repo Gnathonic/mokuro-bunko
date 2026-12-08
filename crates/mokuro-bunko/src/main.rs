@@ -60,6 +60,11 @@ pub fn update_flavor() -> &'static str {
 }
 
 fn main() {
+    // MOKURO_ADMIN_PASSWORD leaves the environment before anything is started, so no
+    // child (a processor, the OCR worker, a tunnel, a restart) inherits it; the setup
+    // keeps its value.
+    // SAFETY: the first thing `main` does: one thread, nothing reads the environment.
+    unsafe { bunko_server::accounts::take_admin_password_env() };
     // Old macOS versions pass -psn_… to apps the Finder starts.
     let args: Vec<std::ffi::OsString> = std::env::args_os()
         .enumerate()

@@ -31,7 +31,13 @@ pub struct CoreInner {
     /// in tests): [`crate::accounts::local::local_only`] goes by the socket, not only by
     /// `server.host`, which a setup may change for the next start.
     pub listener: RwLock<Option<IpAddr>>,
+    /// Is a Cloudflare quick tunnel running (the server sets it; `None`: no tunnel can
+    /// run, as in tests)?
+    pub tunnel_up: RwLock<Option<TunnelProbe>>,
 }
+
+/// Answers whether a tunnel forwards outside connections to this server now.
+pub type TunnelProbe = Arc<dyn Fn() -> bool + Send + Sync>;
 
 impl std::ops::Deref for Core {
     type Target = CoreInner;
@@ -69,6 +75,7 @@ impl Core {
             login_limiter: AuthLimiter::default(),
             started_at: std::time::Instant::now(),
             listener: RwLock::new(None),
+            tunnel_up: RwLock::new(None),
         }))
     }
 

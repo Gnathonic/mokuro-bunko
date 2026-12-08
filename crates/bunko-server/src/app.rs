@@ -805,6 +805,14 @@ pub async fn serve_router_with(
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
     let bound = listener.local_addr()?;
     *services.core.listener.write() = Some(bound.ip());
+    // An admin without a password signs in only while Bunko is closed to others: a
+    // start that finds it open (a changed listen address, readers, registration,
+    // Dynamic DNS) ends that admin's sign-ins (crate::accounts::local).
+    {
+        let tunnel = services.tunnel.clone();
+        *services.core.tunnel_up.write() = Some(Arc::new(move || tunnel.running()));
+    }
+    crate::accounts::local::revoke_passwordless_tokens_if_open(&services.core, &services.db);
     info!(
         "Starting mokuro-bunko server on {scheme}://{host}:{}",
         bound.port()

@@ -259,11 +259,14 @@
   password, and finishing it creates the account `admin` with that password (read
   then; never logged, shown or written to `config.yaml`). As with
   `MOKURO_SECRETS_KEY`, the value itself wins when both are set and a blank value
-  counts as unset. A password shorter than 8 characters, an empty file or one that
-  cannot be read stops the setup with the variable's name and the reason.
+  counts as unset. A password shorter than 8 characters, an empty file, a file of more
+  than one line or 4 KiB, or one that cannot be read stops the setup with the
+  variable's name and the reason (a UTF-8 BOM and the line end are dropped, spaces
+  kept). The server takes `MOKURO_ADMIN_PASSWORD` out of its environment at start, so
+  nothing it starts inherits it.
 - **The login page signs in the admin without a password by itself**, on the server's
   own computer, when a page sends it there (`?next=`): `GET /login/api/local` names that
-  account only to a request that could sign in as it.
+  account only to a request that could sign in as it (answered `no-store`).
 - **Keep the library in a folder you choose** (`storage.library.backend: folder`,
   `storage.library.path`, `MOKURO_LIBRARY_PATH`): the same folder Mokuro Reader's
   Local Folder uses, on this computer, a second disk or a mounted share. Bunko treats
@@ -633,10 +636,25 @@
   are test builds, never offered as an update.
 
 ### Changed
-- **An admin without a password signs in only once the server listens on this
-  computer only**: the socket the server is bound to counts, not only `server.host`,
-  which a setup may change for the next start. `MOKURO_SERVE_READERS` set to true also
-  rules out that account in the full setup (it serves readers whatever the answer).
+- **An admin without a password signs in only while the server is closed to
+  others**: the socket it is bound to is a loopback address (not only `server.host`,
+  which a setup may change for the next start), readers are not served, registration
+  is disabled, Dynamic DNS is off and no Cloudflare tunnel runs. A start that finds it
+  open revokes that account's tokens, and it gets a web token only (`kind: reader` or
+  `processor` without a password is refused). The setup makes such an account only
+  under the same rule, so `MOKURO_SERVE_READERS` set to true, or
+  `MOKURO_REGISTRATION_MODE` other than `disabled`, makes the setup ask for a password.
+- **"This computer" means a request with no page of another origin behind it.** The
+  passwordless sign-in, the setup without a code and the folder browser refuse a
+  request whose `Origin` is not this server's own or whose `Sec-Fetch-Site` is not
+  `same-origin` or `none` (a page on another local origin, such as a dev server, could
+  otherwise act as this computer), one with no `Host`, and one carrying
+  `X-Forwarded-Proto`, `CF-Connecting-IP`, `True-Client-IP` or `Via` as well as the
+  forwarding headers checked before.
+- **`POST /login/api/token` reads JSON only**: a body of another type answers 415.
+- **A setup whose config cannot be saved while it moves the listen address fails**
+  (500), creates no admin and leaves setup open; before, the admin without a password
+  was made and could never sign in.
 - **`nar-small` reads with the `r16` model** of `muscgab/manga-ocr-nar-small` (commit
   `8cc14c1`) instead of the model of the repository's first release: +1.0 Composite on
   JMangaBench_Read through the pipeline (95.84 against 94.84; +0.7 on

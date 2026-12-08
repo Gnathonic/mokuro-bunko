@@ -43,16 +43,35 @@ server:
 | `cache_mb` | integer | `32` | Byte budget, in MiB (1-65536), of the in-memory caches: half for WebDAV `Depth: infinity` listings, a quarter for the library index (a soft cap). Raise it for a very large library on a machine with spare RAM, lower it on a tiny host. At startup. |
 | `serve_readers` | boolean | `true` | New in 0.8. `false`: readers do not connect to this server. `/catalog` (page, API and manifest) answers 404, and WebDAV is not served, except that processors can still `GET` archives under `/mokuro-reader/`; everyone else gets 403 there (401 when not signed in). Admin, setup, login, the queue page and `/_processor/*` stay. Use it for a cloud library that readers open directly (see [Library location](#library-location)). Set as `MOKURO_SERVE_READERS`. |
 
-**An admin without a password.** A server that listens on this computer only
-(`host` a loopback address, and the socket bound to one) and serves no readers may
+**An admin without a password.** A server closed to everyone but this computer may
 have an admin account with no password: the setup's **Add OCR to my Mokuro Reader
 library** makes one (`admin`) when finished on the server's own computer, and the
 full setup may (an empty password, offered on such a server). No password matches
-that account, Basic auth included; it signs in with an empty password only from
-this computer, with a request naming this computer as its host (`localhost`,
-`127.0.0.1`, `[::1]`), that no proxy forwarded, and the login page does that by
-itself when a page sends it there. Once it sets a password in Account it is an
-ordinary account.
+that account, Basic auth included. It signs in with an empty password, and gets a
+web token (7 days) only, while all of this holds:
+
+- the server listens on a loopback address (`host`, and the socket it is bound to),
+  serves no readers (`serve_readers: false`), lets nobody register
+  (`registration.mode: disabled`), Dynamic DNS is off and no Cloudflare tunnel runs;
+- the request comes over a loopback connection and names this computer as its host
+  (`localhost`, `127.0.0.1`, `[::1]`);
+- it carries none of the headers a proxy, CDN or tunnel adds (`Forwarded`,
+  `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`,
+  `CF-Connecting-IP`, `True-Client-IP`, `Via`);
+- no page of another origin sent it: an `Origin`, if any, is this server's own, and a
+  `Sec-Fetch-Site`, if any, is `same-origin` or `none`.
+
+The login page signs that account in by itself when a page sends it there. A start
+that finds the server open to others revokes that account's tokens. Once it sets a
+password in Account it is an ordinary account.
+
+What that means: every program on this computer that can open a connection to Bunko
+is treated as its owner, including other users of the computer, browser extensions
+and containers on the host network. Anything that forwards outside connections to it
+without adding a forwarding header (a reverse proxy configured without them, a raw
+TCP forward such as an SSH remote forward) makes every remote client the admin. Set a
+password in Account before putting anything in front of Bunko or letting others
+reach it.
 
 ### Storage
 
@@ -1943,7 +1962,7 @@ Other variables:
 | `MOKURO_LIBRARY_FOLDER_ROOTS` | — | `storage.library.folder_roots`: the folders a browser on another computer may connect a library folder in, separated as in `PATH` (`:`, `;` on Windows) (see [Which folders](#which-folders)). |
 | `MOKURO_WEBDAV_URL`, `MOKURO_WEBDAV_USERNAME`, `MOKURO_WEBDAV_ALLOW_HTTP` | — | `storage.library.webdav.url`, `username`, `allow_http`. |
 | `MOKURO_WEBDAV_PASSWORD_FILE` | — | A file holding the WebDAV library's password (never set in `config.yaml`). |
-| `MOKURO_ADMIN_PASSWORD`, `MOKURO_ADMIN_PASSWORD_FILE` | — | The first admin's password, itself or in a file (its first line; a Docker secret). The setup page then asks for none, and finishing it creates the account `admin` with it (see [Deployment](deployment.md#first-start)). `MOKURO_ADMIN_PASSWORD` wins when both are set, and is visible to `docker inspect`; use the file for a Docker secret. Read when the setup finishes; never logged or written to `config.yaml`. |
+| `MOKURO_ADMIN_PASSWORD`, `MOKURO_ADMIN_PASSWORD_FILE` | — | The first admin's password, itself or in a file (a Docker secret: at most 4 KiB, one line; a UTF-8 BOM and the line end are dropped, spaces kept). The setup page then asks for none, and finishing it creates the account `admin` with it (see [Deployment](deployment.md#first-start)). `MOKURO_ADMIN_PASSWORD` wins when both are set; it is visible to `docker inspect`, so use the file for a Docker secret. The server takes `MOKURO_ADMIN_PASSWORD` out of its environment at start, so nothing it starts inherits it (a restart before setup is finished forgets it). Never logged or written to `config.yaml`. |
 | `MOKURO_GOOGLE_PROJECT` | `release` | `storage.library.google_project`: `release` or `beta`. |
 | `MOKURO_LOG` | `info` (`debug` with `-v`) | The log filter (`tracing` syntax), for example `debug` or `info,bunko_server=debug`. |
 | `MOKURO_NGINX_ACCEL` | unset | On the full Docker image, `1` (or `true`/`yes`) starts the bundled nginx in front, which serves library downloads via `X-Accel-Redirect`; the server moves to `127.0.0.1:MOKURO_BACKEND_PORT`. Without nginx (a lite image, or a container not started as root) it is dropped with a warning. Outside Docker, set `1` only when your own nginx serves the `/internal-library/` location. |

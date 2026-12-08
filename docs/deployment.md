@@ -281,6 +281,11 @@ such as the lite image, skips the question and hosts a library):
   `serve --host` sets a listen address other computers reach, it asks for one
   admin password instead (the account is `admin`) and the server keeps listening
   where it did. Readers can be let in later from the admin panel's Library tab.
+  Without a password, every program on this computer that can connect to Bunko is
+  its owner, and anything that forwards outside connections to it (a reverse proxy,
+  an SSH forward) makes every remote client the admin: set a password in Account
+  before putting anything in front of it (see [the admin without a
+  password](configuration.md#server)).
 - **Host a library for readers**: where the library lives, the admin account, who
   may join, remote access (a Cloudflare tunnel, Dynamic DNS, HTTPS, other web
   apps) and, in a full build, OCR on this machine.
@@ -315,8 +320,10 @@ admin directly, also to an existing server (which then needs no setup page).
 A container can be given its admin password when it is made, as the official
 database images take theirs: `MOKURO_ADMIN_PASSWORD` holds the password itself
 (quick, for a compose file, but anyone who can run `docker inspect` on the
-container reads it), and `MOKURO_ADMIN_PASSWORD_FILE` names a file whose first
-line is the password (a Docker secret, mounted at `/run/secrets/…`). When both
+container reads it; the server removes it from its own environment at start, so
+the processes it starts do not inherit it), and `MOKURO_ADMIN_PASSWORD_FILE` names
+a file that holds the password (a Docker secret, mounted at `/run/secrets/…`): one
+line, at most 4 KiB, a UTF-8 BOM and the line end dropped, spaces kept. When both
 are set, `MOKURO_ADMIN_PASSWORD` is used, as with `MOKURO_SECRETS_KEY`; a blank
 value counts as unset. The setup page then asks for no admin password, in either
 kind of setup: finishing it creates the account `admin` with that password, read

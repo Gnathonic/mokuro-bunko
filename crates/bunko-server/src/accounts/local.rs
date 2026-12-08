@@ -3,9 +3,19 @@
 //! The setup wizard lets the owner of such a server skip the admin password. That
 //! account has no password hash, so no password (Basic auth included) ever matches
 //! it; it signs in with an empty password, and only when every check here holds:
-//! the server listens on a loopback address, the connection comes from this machine,
-//! the request names this machine as its host (a DNS-rebinding page names its own)
-//! and no proxy forwarded it.
+//! - Bunko is closed to everyone else ([`closed_to_others`]): it listens on a loopback
+//!   address, serves no readers, lets nobody register, and no Dynamic DNS name or
+//!   Cloudflare tunnel points at it;
+//! - the request is this computer's own ([`browser_on_this_machine`]): a loopback
+//!   connection, a `Host` naming this machine (a DNS-rebinding page names its own), no
+//!   header a proxy or tunnel adds, and no page of another origin behind it (`Origin`,
+//!   `Sec-Fetch-Site`).
+//!
+//! Every program on this computer that can open a connection to Bunko is its owner
+//! then; and anything that forwards outside connections to it without saying so (a
+//! raw TCP forward, a proxy that adds no forwarding header) makes every remote client
+//! the admin. Hence the documented rule: set a password before putting anything in
+//! front of it.
 
 use http::{HeaderMap, header};
 
@@ -37,15 +47,25 @@ pub fn local_only(core: &Core) -> bool {
 /// `MOKURO_SERVER_HOST` (set, even empty), or `serve --host` (a restart runs the same
 /// command line again).
 pub fn listen_pinned_by() -> Option<String> {
+    listen_pinned_in(
+        |name| std::env::var_os(name).is_some(),
+        std::env::args_os().skip(1),
+    )
+}
+
+/// [`listen_pinned_by`] over a given environment (`set`: is the variable set) and
+/// command line (without the program name).
+pub fn listen_pinned_in(
+    set: impl Fn(&str) -> bool,
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Option<String> {
     if let Some(name) = ["MOKURO_HOST", "MOKURO_SERVER_HOST"]
         .into_iter()
-        .find(|n| std::env::var_os(n).is_some())
+        .find(|n| set(n))
     {
         return Some(name.to_string());
     }
-    std::env::args_os()
-        .skip(1)
-        .any(|a| a == "--host" || a.to_string_lossy().starts_with("--host="))
+    args.any(|a| a == "--host" || a.to_string_lossy().starts_with("--host="))
         .then(|| "--host".to_string())
 }
 
@@ -87,30 +107,102 @@ fn host_header_is_local(headers: &HeaderMap) -> bool {
     loopback_host(name)
 }
 
-/// Headers a proxy adds when it forwards a request.
-const FORWARDED: [&str; 4] = [
+/// Headers a proxy, a CDN or a tunnel adds when it forwards a request.
+const FORWARDED: [&str; 8] = [
     "forwarded",
     "x-forwarded-for",
     "x-forwarded-host",
+    "x-forwarded-proto",
     "x-real-ip",
+    "cf-connecting-ip",
+    "true-client-ip",
+    "via",
 ];
+
+/// The passwordless admin's rule for the server (module docs): it signs in only while
+/// nothing but this computer can reach Bunko: the listener is on a loopback address
+/// ([`local_only`]), readers are not served (`server.serve_readers`), nobody may
+/// register (`registration.mode: disabled`), Dynamic DNS is off (`dyndns.enabled`) and
+/// no Cloudflare tunnel runs ([`Core::tunnel_up`]). Read per request, so a change
+/// applies to the next one.
+pub fn closed_to_others(core: &Core) -> bool {
+    if !local_only(core) {
+        return false;
+    }
+    {
+        let c = core.config.read();
+        if c.server.serve_readers || c.registration.mode != "disabled" || c.dyndns.enabled {
+            return false;
+        }
+    }
+    let tunnel = core.tunnel_up.read().clone();
+    !tunnel.is_some_and(|up| up())
+}
 
 /// A passwordless account may sign in on this request (module docs).
 pub fn passwordless_sign_in(core: &Core, client: &Client, headers: &HeaderMap) -> bool {
-    local_only(core)
-        && is_local(client)
-        && host_header_is_local(headers)
-        && !FORWARDED.iter().any(|h| headers.contains_key(*h))
+    closed_to_others(core) && browser_on_this_machine(client, headers)
 }
 
-/// A browser on this computer, as the folder browser needs it (it lists this disk):
-/// a local connection ([`is_local`]) that no proxy forwarded, and whose `Host`, when it
-/// names one, is this machine. A DNS-rebinding page reaches the server over loopback
-/// too, but names its own host.
+/// No page of another origin is behind the request: an `Origin`, when present, is this
+/// server's own (it names the request's `Host`), and a `Sec-Fetch-Site`, when present,
+/// is `same-origin` or `none` (a typed address, a bookmark). A request with neither
+/// (curl, a top-level navigation) passes.
+fn not_cross_origin(headers: &HeaderMap) -> bool {
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+        let own = match (origin.to_str(), host) {
+            (Ok(o), Some(h)) => crate::http::csrf::origin_names_host(o, h),
+            _ => false,
+        };
+        if !own {
+            return false;
+        }
+    }
+    match headers.get("sec-fetch-site").map(|v| v.to_str()) {
+        None => true,
+        Some(Ok(site)) => matches!(site, "same-origin" | "none"),
+        Some(Err(_)) => false,
+    }
+}
+
+/// A browser on this computer: a local connection ([`is_local`]) that no proxy
+/// forwarded, whose `Host` names this machine (every HTTP/1.1 request has one: this
+/// server speaks HTTP/1 only), and that no page of another origin sent. A
+/// DNS-rebinding page reaches the server over loopback too, but names its own host; a
+/// page on another local origin (a dev server, a web app) names its own origin. The
+/// code-free setup, the folder browser and the passwordless sign-in go by it.
 pub fn browser_on_this_machine(client: &Client, headers: &HeaderMap) -> bool {
     is_local(client)
-        && (!headers.contains_key(header::HOST) || host_header_is_local(headers))
+        && host_header_is_local(headers)
         && !FORWARDED.iter().any(|h| headers.contains_key(*h))
+        && not_cross_origin(headers)
+}
+
+/// At a start (and whenever the rule may no longer hold): when Bunko is not closed to
+/// others ([`closed_to_others`]), the tokens of every admin without a password are
+/// revoked, so none issued while it was outlives the change. The number revoked.
+pub fn revoke_passwordless_tokens_if_open(core: &Core, db: &bunko_db::Database) -> usize {
+    if closed_to_others(core) {
+        return 0;
+    }
+    let Ok(users) = db.list_users(None) else {
+        return 0;
+    };
+    let mut revoked = 0;
+    for u in users {
+        if u.role == bunko_core::Role::Admin
+            && db.passwordless_user(&u.username).ok().flatten().is_some()
+        {
+            revoked += db.revoke_user_auth_tokens(&u.username).unwrap_or(0);
+        }
+    }
+    if revoked > 0 {
+        tracing::warn!(
+            "{revoked} sign-in(s) of an admin without a password were revoked: Bunko is reachable by others now (set a password in Account)"
+        );
+    }
+    revoked
 }
 
 /// [`browser_on_this_machine`] from a request's parts: its connection's address (none
@@ -170,7 +262,7 @@ mod tests {
         assert!(of("localhost:18100"));
         assert!(of("[::1]:18100"));
         assert!(of("localhost"));
-        assert!(!of("evil.example:18100"));
+        assert!(!of("evil.example.com:18100"));
         assert!(!of("127.0.0.1.nip.io:18100"));
         assert!(!host_header_is_local(&HeaderMap::new()));
     }
@@ -189,7 +281,8 @@ mod tests {
             }
             h
         };
-        assert!(browser_on_this_machine(&here, &HeaderMap::new()));
+        // Every HTTP/1.1 request names a host: none is not this computer's browser.
+        assert!(!browser_on_this_machine(&here, &HeaderMap::new()));
         assert!(browser_on_this_machine(
             &here,
             &with(&[("host", "localhost:18100")])

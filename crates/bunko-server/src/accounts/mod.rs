@@ -30,6 +30,7 @@ pub use home::{HealthSource, LibraryCounts, is_browser_request, root_middleware,
 pub use setup::{
     ATTEMPTS_PER_IP, LEGACY_TOKEN_FILE, REMOTE_NEEDS_CODE, ROTATE_AFTER, SESSION_COOKIE,
     SETUP_CODE_HEADER, SetupEnv, SetupFlag, normalize_code, remove_legacy_token,
+    take_admin_password_env,
 };
 
 use crate::core::Core;

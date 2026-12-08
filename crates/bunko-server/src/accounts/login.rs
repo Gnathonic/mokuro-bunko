@@ -47,8 +47,15 @@ async fn index() -> Response {
 /// page needs no sign-in on this computer. `{"username": null}` for any other request:
 /// it names an account only to a request that could already sign in as it.
 async fn local(State(d): State<AccountsDeps>, client: Client, headers: HeaderMap) -> Response {
+    let no_store = |mut r: Response| {
+        r.headers_mut().insert(
+            header::CACHE_CONTROL,
+            http::HeaderValue::from_static("no-store"),
+        );
+        r
+    };
     if !super::local::passwordless_sign_in(&d.core, &client, &headers) {
-        return json_response(200, json!({ "username": null }));
+        return no_store(json_response(200, json!({ "username": null })));
     }
     let db = d.db.clone();
     let found = blocking(move || -> bunko_db::Result<Option<String>> {
@@ -61,7 +68,7 @@ async fn local(State(d): State<AccountsDeps>, client: Client, headers: HeaderMap
     })
     .await;
     match found {
-        Ok(Ok(name)) => json_response(200, json!({ "username": name })),
+        Ok(Ok(name)) => no_store(json_response(200, json!({ "username": name }))),
         Ok(Err(e)) => db_failed("passwordless admin lookup", &e),
         Err(resp) => resp,
     }
@@ -187,6 +194,11 @@ async fn issue_token(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    // A body is JSON: a cross-site form or `text/plain` POST (no preflight) issues
+    // nothing.
+    if let Some((status, msg)) = crate::http::csrf::require_json(&headers) {
+        return json_error(status, msg);
+    }
     let data = match read_body(&headers, body).await {
         JsonBody::Empty => serde_json::Map::new(),
         JsonBody::TooLarge => return json_error(413, "Request body too large"),
@@ -223,6 +235,11 @@ async fn issue_token(
             _ => return json_error(400, "kind must be one of web, reader, processor"),
         },
     };
+    // Without a password, only the short-lived web token: a reader or processor token
+    // would outlive the conditions that let it be issued.
+    if password.is_empty() && kind != TokenKind::Web {
+        return json_error(400, "Without a password only a web token is issued");
+    }
     let label = str_field(&data, "label").unwrap_or("").to_string();
 
     let key = client.limiter_key(username);

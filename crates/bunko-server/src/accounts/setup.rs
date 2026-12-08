@@ -119,15 +119,42 @@ pub const ADMIN_PASSWORD_ENV: &str = "MOKURO_ADMIN_PASSWORD";
 /// The variable naming a file that holds it.
 pub const ADMIN_PASSWORD_FILE_ENV: &str = "MOKURO_ADMIN_PASSWORD_FILE";
 
+/// [`ADMIN_PASSWORD_ENV`]'s value, once [`take_admin_password_env`] took it.
+static TAKEN_ADMIN_PASSWORD: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Take [`ADMIN_PASSWORD_ENV`] out of the process environment, keeping its value for
+/// [`SetupEnv::from_process`]: nothing this process starts (the OCR worker, a tunnel,
+/// a processor, the restart's new process) inherits it. A restart before the setup is
+/// finished therefore forgets it: the setup page then asks for the password (the
+/// `_FILE` form survives restarts).
+///
+/// # Safety
+/// Only while the process has one thread (from `main`), as changing the environment
+/// needs.
+pub unsafe fn take_admin_password_env() {
+    let value = std::env::var(ADMIN_PASSWORD_ENV).ok();
+    if value.is_some() {
+        // SAFETY: the caller's: one thread, nothing reads the environment meanwhile.
+        unsafe { std::env::remove_var(ADMIN_PASSWORD_ENV) };
+    }
+    let _ = TAKEN_ADMIN_PASSWORD.set(value);
+}
+
+/// The most of a password file read (a password is short; a large file is a mistake).
+const ADMIN_PASSWORD_FILE_MAX: u64 = 4096;
+
 impl SetupEnv {
     /// This process's: the listen address's pin ([`super::local::listen_pinned_by`]),
     /// [`ADMIN_PASSWORD_ENV`] and [`ADMIN_PASSWORD_FILE_ENV`].
     pub fn from_process() -> SetupEnv {
         SetupEnv {
             listen_pinned_by: super::local::listen_pinned_by(),
-            admin_password: std::env::var(ADMIN_PASSWORD_ENV)
-                .ok()
-                .filter(|v| !v.trim().is_empty()),
+            admin_password: match TAKEN_ADMIN_PASSWORD.get() {
+                Some(taken) => taken.clone(),
+                // Not taken (a server embedded without the binary's `main`).
+                None => std::env::var(ADMIN_PASSWORD_ENV).ok(),
+            }
+            .filter(|v| !v.trim().is_empty()),
             admin_password_file: std::env::var_os(ADMIN_PASSWORD_FILE_ENV)
                 .filter(|v| !v.is_empty())
                 .map(std::path::PathBuf::from),
@@ -155,11 +182,11 @@ impl SetupEnv {
         }
     }
 
-    /// The admin password given at the container's creation ([`Self::admin_preset`];
-    /// the file's first line), checked like any password. None: none was given. An
-    /// error names the variable and the reason, never the value.
-    // unmounted: a secret file the container names (like MOKURO_SECRETS_KEY_FILE).
-    #[allow(clippy::disallowed_methods)]
+    /// The admin password given at the container's creation ([`Self::admin_preset`]),
+    /// checked like any password. A file is read whole (at most 4 KiB): a UTF-8 BOM and
+    /// the line end (`\n` or `\r\n`) go, every other character stays, spaces included;
+    /// a second line is refused. None: none was given. An error names the variable and
+    /// the reason, never the value.
     fn admin_password(&self) -> Option<Result<String, String>> {
         let checked = |password: String, from: String| match validate_password(&password) {
             Some(msg) => Err(format!("{from}: {msg}")),
@@ -173,16 +200,43 @@ impl SetupEnv {
             _ => {
                 let path = self.admin_password_file.as_ref()?;
                 let from = format!("{ADMIN_PASSWORD_FILE_ENV} {}", path.display());
-                Some(match std::fs::read_to_string(path) {
-                    Err(e) => Err(format!("{from}: {e}")),
-                    Ok(text) if text.trim().is_empty() => {
-                        Err(format!("{from}: the password file is empty"))
-                    }
-                    Ok(text) => checked(text.lines().next().unwrap_or("").to_string(), from),
-                })
+                Some(
+                    read_password_file(path)
+                        .map_err(|e| format!("{from}: {e}"))
+                        .and_then(|p| checked(p, from)),
+                )
             }
         }
     }
+}
+
+/// The password in `path` ([`SetupEnv::admin_password`]'s rules); the error is the
+/// reason only.
+// unmounted: a secret file the container names (like MOKURO_SECRETS_KEY_FILE).
+#[allow(clippy::disallowed_methods)]
+fn read_password_file(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(ADMIN_PASSWORD_FILE_MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > ADMIN_PASSWORD_FILE_MAX {
+        return Err("the password file is larger than 4 KiB".into());
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "the password file is not UTF-8")?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let text = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text);
+    if text.trim().is_empty() {
+        return Err("the password file is empty".into());
+    }
+    if text.contains(['\n', '\r']) {
+        return Err("the password file holds more than one line".into());
+    }
+    Ok(text.to_string())
 }
 
 /// What the wizard's first step chose: OCR for a Mokuro Reader library (the simple
@@ -217,6 +271,12 @@ fn simple_access(d: &AccountsDeps, client: &Client, headers: &HeaderMap) -> Resu
         };
         return Err(format!(
             "{by} makes Bunko listen on {host} at every start: other computers can reach it, so the admin page needs a password."
+        ));
+    }
+    if env_pin("MOKURO_REGISTRATION_MODE").is_some() && c.registration.mode != "disabled" {
+        return Err(format!(
+            "MOKURO_REGISTRATION_MODE lets people register here ({}), so the admin page needs a password.",
+            c.registration.mode
         ));
     }
     if env_pin("MOKURO_SERVE_READERS").is_some() && c.server.serve_readers {
@@ -938,50 +998,6 @@ async fn complete(
         && simple_access(&d, &client, &parts.headers).is_ok()
         && !super::local::loopback_host(&d.core.config.read().server.host))
     .then(|| super::local::loopback_for(&parts.headers));
-    // A server only this computer reaches (now, or from the restart this setup asks
-    // for), with no readers, may have an admin with no password, made by a request from
-    // this computer that names it ([`here`]): it signs in the same way only, and only
-    // once the listener is on this computer (`super::local`).
-    let passwordless = password.is_empty()
-        && !readers
-        && here(&client, &parts.headers)
-        && (listen.is_some() || super::local::local_only(&d.core));
-    if !passwordless && let Some(msg) = validate_password(&password) {
-        return json_error(400, msg);
-    }
-    let db = d.db.clone();
-    let admin_name = username.clone();
-    match blocking(move || {
-        if passwordless {
-            db.create_user_without_password(&username, Role::Admin, UserStatus::Active, "")
-        } else {
-            db.create_user(&username, &password, Role::Admin, UserStatus::Active, "")
-        }
-    })
-    .await
-    {
-        Ok(Ok(_)) => {}
-        Ok(Err(e @ (DbError::Invalid(_) | DbError::Conflict(_)))) => {
-            return json_error(409, &e.to_string());
-        }
-        Ok(Err(e)) => return db_failed("setup admin", &e),
-        Err(resp) => return resp,
-    }
-    // The admin exists: the code and the sessions end now.
-    d.setup.mark_complete();
-    // Lite build (no OCR here): an account for the first processor to pair with.
-    let mut processor = Value::Null;
-    if plan.processor {
-        let db = d.db.clone();
-        match blocking(move || create_processor_account(&db)).await {
-            Ok(Ok((name, password))) => {
-                info!("setup: created the processor account '{name}' for the first processor");
-                processor = json!({"username": name, "password": password});
-            }
-            Ok(Err(e)) => warn!("setup: could not create a processor account: {e}"),
-            Err(_) => {}
-        }
-    }
     // The simple setup: nobody registers.
     let mode = match purpose {
         Purpose::Simple => Some("disabled"),
@@ -989,10 +1005,43 @@ async fn complete(
             .get("registration")
             .and_then(|r| r.get("mode"))
             .and_then(Value::as_str),
+    }
+    .filter(|m| VALID_MODES.contains(m));
+    // Closed to others once this setup is applied (`super::local::closed_to_others`):
+    // the passwordless admin's sign-in rule, so that none is made who could never sign
+    // in. MOKURO_REGISTRATION_MODE beats the answer at the next start.
+    let closed_after = {
+        let c = d.core.config.read();
+        let mode_after = match mode {
+            Some(m) if env_pin("MOKURO_REGISTRATION_MODE").is_none() => m,
+            _ => c.registration.mode.as_str(),
+        };
+        let tunnel = d.core.tunnel_up.read().clone();
+        !readers
+            && mode_after == "disabled"
+            && plan.dyndns.is_none()
+            && !c.dyndns.enabled
+            && !tunnel.is_some_and(|up| up())
     };
+    // A server only this computer reaches (now, or from the restart this setup asks
+    // for) and closed to others, may have an admin with no password, made by a request
+    // from this computer that names it ([`here`]): it signs in the same way only, and
+    // only once the listener is on this computer (`super::local`).
+    let passwordless = password.is_empty()
+        && closed_after
+        && here(&client, &parts.headers)
+        && (listen.is_some() || super::local::local_only(&d.core));
+    if !passwordless && let Some(msg) = validate_password(&password) {
+        return json_error(400, msg);
+    }
+    let admin_name = username.clone();
+    // The answers are applied and saved before the admin is made: a listen address
+    // that could not be saved would leave an admin without a password whose sign-in
+    // waits for a restart onto it that never comes. Undone if the admin cannot be made.
+    let before = d.core.config.read().clone();
     let applied = {
         let mut c = d.core.config.write();
-        if let Some(mode) = mode.filter(|m| VALID_MODES.contains(m)) {
+        if let Some(mode) = mode {
             c.registration.mode = mode.to_string();
         }
         if let Some(host) = listen {
@@ -1008,12 +1057,73 @@ async fn complete(
         }
         plan.apply(&mut c)
     };
-    let core = d.core.clone();
-    let saved = blocking(move || core.save_config()).await;
-    // The admin exists either way; 0.5.2 answered 500 here, leaving the wizard stuck on
-    // "Setup already completed" for a retry.
-    if let Ok(Err(e)) = saved {
+    let save = |core: crate::core::Core| async move {
+        match blocking(move || core.save_config()).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("the save did not finish".to_string()),
+        }
+    };
+    let undo = |before: bunko_core::Config| {
+        let core = d.core.clone();
+        async move {
+            *core.config.write() = before;
+            let _ = blocking(move || core.save_config()).await;
+        }
+    };
+    if let Err(e) = save(d.core.clone()).await {
+        if listen.is_some() {
+            *d.core.config.write() = before;
+            warn!("setup: could not save the config: {e}");
+            return json_error(
+                500,
+                &format!(
+                    "Setup could not save the configuration ({e}): nothing was set up. Make the config file writable and finish setup again."
+                ),
+            );
+        }
+        // Nothing waits on the file: the setup goes on (0.5.2 answered 500 here, leaving
+        // the wizard stuck on "Setup already completed" for a retry).
         warn!("setup: could not save the config: {e}");
+    }
+    let db = d.db.clone();
+    let made = blocking(move || {
+        if passwordless {
+            db.create_user_without_password(&username, Role::Admin, UserStatus::Active, "")
+        } else {
+            db.create_user(&username, &password, Role::Admin, UserStatus::Active, "")
+        }
+    })
+    .await;
+    match made {
+        Ok(Ok(_)) => {}
+        Ok(Err(e @ (DbError::Invalid(_) | DbError::Conflict(_)))) => {
+            undo(before).await;
+            return json_error(409, &e.to_string());
+        }
+        Ok(Err(e)) => {
+            undo(before).await;
+            return db_failed("setup admin", &e);
+        }
+        Err(resp) => {
+            undo(before).await;
+            return resp;
+        }
+    }
+    // The admin exists: the code and the sessions end now.
+    d.setup.mark_complete();
+    // Lite build (no OCR here): an account for the first processor to pair with.
+    let mut processor = Value::Null;
+    if plan.processor {
+        let db = d.db.clone();
+        match blocking(move || create_processor_account(&db)).await {
+            Ok(Ok((name, password))) => {
+                info!("setup: created the processor account '{name}' for the first processor");
+                processor = json!({"username": name, "password": password});
+            }
+            Ok(Err(e)) => warn!("setup: could not create a processor account: {e}"),
+            Err(_) => {}
+        }
     }
     let snapshot = d.core.config.read().clone();
     if applied.dyndns

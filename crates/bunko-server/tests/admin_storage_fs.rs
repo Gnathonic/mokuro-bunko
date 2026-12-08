@@ -33,10 +33,12 @@ fn get(uri: &str, token: Option<&str>, peer: &str) -> Request<Body> {
     let addr: SocketAddr = format!("{peer}:50000")
         .parse()
         .unwrap_or_else(|_| format!("[{peer}]:50000").parse().expect("peer"));
+    // A browser names the server it talks to (HTTP/1.1 always sends a Host).
     let mut b = Request::builder()
         .method(Method::GET)
         .uri(uri)
-        .extension(ConnectInfo(addr));
+        .extension(ConnectInfo(addr))
+        .header(header::HOST, "localhost:18100");
     if let Some(t) = token {
         b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
     }
@@ -173,6 +175,7 @@ fn post_json(uri: &str, token: &str, peer: &str, body: serde_json::Value) -> Req
         .method(Method::POST)
         .uri(uri)
         .extension(ConnectInfo(addr))
+        .header(header::HOST, "localhost:18100")
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(serde_json::to_vec(&body).unwrap()))
