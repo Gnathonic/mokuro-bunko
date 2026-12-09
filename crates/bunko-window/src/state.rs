@@ -85,24 +85,66 @@ impl WindowState {
 /// part windows may use).
 pub const SCREEN_MARGIN: (f64, f64) = (24.0, 80.0);
 
+/// How a window is fitted to the area it opens in (logical pixels): `frame` is what its
+/// frame and title bar add to the page's size (outer size less inner size), `spare`
+/// the room kept free beyond the window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fit {
+    pub frame: (f64, f64),
+    pub spare: (f64, f64),
+}
+
+impl Fit {
+    /// The area is the monitor's whole size (Linux, macOS: tao gives no work area):
+    /// [`SCREEN_MARGIN`], half of it for the frame, half for a task bar or dock.
+    pub const MONITOR: Fit = Fit {
+        frame: (SCREEN_MARGIN.0 / 2.0, SCREEN_MARGIN.1 / 2.0),
+        spare: (SCREEN_MARGIN.0 / 2.0, SCREEN_MARGIN.1 / 2.0),
+    };
+
+    /// Windows: the area is the monitor's work area (its task bar left out already),
+    /// and the frame a standard one at 100 % until the window's own is measured: 8 px
+    /// borders left, right and below (part of them the invisible resize border, part
+    /// of the window's outer size all the same) and a 31 px title bar.
+    pub const WINDOWS_WORK_AREA: Fit = Fit {
+        frame: (16.0, 39.0),
+        spare: (0.0, 0.0),
+    };
+
+    /// A measured frame (outer less inner size, physical pixels at `scale`) in the
+    /// work area.
+    pub fn measured(outer: (u32, u32), inner: (u32, u32), scale: f64) -> Fit {
+        let scale = sane_scale(scale);
+        let d = |o: u32, i: u32| f64::from(o.saturating_sub(i)) / scale;
+        Fit {
+            frame: (d(outer.0, inner.0), d(outer.1, inner.1)),
+            spare: (0.0, 0.0),
+        }
+    }
+}
+
+fn sane_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
 impl WindowState {
-    /// The state made to fit `area` (the monitor it opens on, physical pixels, at
-    /// `scale`): the size no larger than the monitor less [`SCREEN_MARGIN`] (never
-    /// below [`MIN_SIZE`]), and a position that keeps the whole window on it.
-    pub fn fitted(&self, area: Rect, scale: f64) -> WindowState {
-        let scale = if scale.is_finite() && scale > 0.0 {
-            scale
-        } else {
-            1.0
-        };
+    /// The state made to fit `area` (physical pixels, at `scale`: the monitor it opens
+    /// on, or its work area where the system says it) as `fit` says: the inner size no
+    /// larger than the area less the frame and the spare room (never below
+    /// [`MIN_SIZE`]), and a remembered position moved so the whole outer window is in
+    /// the area.
+    pub fn fitted(&self, area: Rect, scale: f64, fit: Fit) -> WindowState {
+        let scale = sane_scale(scale);
         let (mx, my, mw, mh) = area;
-        let room_w = (f64::from(mw) / scale - SCREEN_MARGIN.0).max(MIN_SIZE.0);
-        let room_h = (f64::from(mh) / scale - SCREEN_MARGIN.1).max(MIN_SIZE.1);
+        let room_w = (f64::from(mw) / scale - fit.frame.0 - fit.spare.0).max(MIN_SIZE.0);
+        let room_h = (f64::from(mh) / scale - fit.frame.1 - fit.spare.1).max(MIN_SIZE.1);
         let width = self.width.min(room_w);
         let height = self.height.min(room_h);
-        // The outer window in physical pixels, its frame counted in the margin.
-        let outer_w = ((width + SCREEN_MARGIN.0 / 2.0) * scale).round() as i64;
-        let outer_h = ((height + SCREEN_MARGIN.1 / 2.0) * scale).round() as i64;
+        let (outer_w, outer_h) = outer_size(width, height, scale, fit);
         let clamp = |v: i32, start: i32, len: u32, size: i64| -> i32 {
             let lo = i64::from(start);
             let hi = (lo + i64::from(len) - size).max(lo);
@@ -116,6 +158,35 @@ impl WindowState {
             maximized: self.maximized,
         }
     }
+
+    /// A window with no remembered position placed in the middle of `area` (Windows: the
+    /// system's own place for a new window is offset from the corner, which puts a
+    /// window as tall as the work area partly under the task bar); a remembered
+    /// position stays.
+    pub fn placed(&self, area: Rect, scale: f64, fit: Fit) -> WindowState {
+        if self.x.is_some() && self.y.is_some() {
+            return self.clone();
+        }
+        let scale = sane_scale(scale);
+        let (mx, my, mw, mh) = area;
+        let (outer_w, outer_h) = outer_size(self.width, self.height, scale, fit);
+        let mid = |start: i32, len: u32, size: i64| -> i32 {
+            (i64::from(start) + ((i64::from(len) - size) / 2).max(0)) as i32
+        };
+        WindowState {
+            x: Some(mid(mx, mw, outer_w)),
+            y: Some(mid(my, mh, outer_h)),
+            ..self.clone()
+        }
+    }
+}
+
+/// The outer window for an inner size (logical) at `scale`, in physical pixels.
+fn outer_size(width: f64, height: f64, scale: f64, fit: Fit) -> (i64, i64) {
+    (
+        ((width + fit.frame.0) * scale).round() as i64,
+        ((height + fit.frame.1) * scale).round() as i64,
+    )
 }
 
 /// Read `window.json`; anything missing or unreadable is the default.
@@ -388,15 +459,15 @@ mod tests {
     #[test]
     fn the_window_fits_the_monitor_it_opens_on() {
         let d = WindowState::default();
-        let small = d.fitted((0, 0, 1024, 768), 1.0);
+        let small = d.fitted((0, 0, 1024, 768), 1.0, Fit::MONITOR);
         assert_eq!((small.width, small.height), (1000.0, 688.0));
-        let big = d.fitted((0, 0, 1920, 1080), 1.0);
+        let big = d.fitted((0, 0, 1920, 1080), 1.0, Fit::MONITOR);
         assert_eq!((big.width, big.height), (1180.0, 760.0));
         // Scaled 1.5: 1920x1080 physical is 1280x720 logical.
-        let scaled = d.fitted((0, 0, 1920, 1080), 1.5);
+        let scaled = d.fitted((0, 0, 1920, 1080), 1.5, Fit::MONITOR);
         assert_eq!((scaled.width, scaled.height), (1180.0, 640.0));
         // Never below the smallest size, even on a tiny screen.
-        let tiny = d.fitted((0, 0, 600, 400), 1.0);
+        let tiny = d.fitted((0, 0, 600, 400), 1.0, Fit::MONITOR);
         assert_eq!((tiny.width, tiny.height), MIN_SIZE);
         // A position past the right and bottom edges comes back on; one on a second
         // monitor at negative coordinates stays there.
@@ -405,7 +476,7 @@ mod tests {
             y: Some(700),
             ..d.clone()
         };
-        let f = s.fitted((0, 0, 1024, 768), 1.0);
+        let f = s.fitted((0, 0, 1024, 768), 1.0, Fit::MONITOR);
         // 1000 + 12 of frame wide, 688 + 40 high: what is left of 1024x768.
         assert_eq!((f.x, f.y), (Some(12), Some(40)));
         let s = WindowState {
@@ -413,14 +484,110 @@ mod tests {
             y: Some(50),
             ..d.clone()
         };
-        let f = s.fitted((-1920, 0, 1920, 1080), 1.0);
+        let f = s.fitted((-1920, 0, 1920, 1080), 1.0, Fit::MONITOR);
         assert_eq!((f.x, f.y), (Some(-1900), Some(50)));
         let s = WindowState {
             x: Some(-100),
             y: Some(-5),
             ..d
         };
-        let f = s.fitted((0, 0, 1920, 1080), 1.0);
+        let f = s.fitted((0, 0, 1920, 1080), 1.0, Fit::MONITOR);
         assert_eq!((f.x, f.y), (Some(0), Some(0)));
+    }
+
+    /// The outer rectangle a fitted state gives, physical pixels.
+    fn outer(s: &WindowState, scale: f64, fit: Fit) -> (i64, i64, i64, i64) {
+        let (w, h) = outer_size(s.width, s.height, scale, fit);
+        let (x, y) = (i64::from(s.x.unwrap()), i64::from(s.y.unwrap()));
+        (x, y, x + w, y + h)
+    }
+
+    /// Windows on a 1024x768 screen with a 48 px task bar (the work area 1024x720): the
+    /// whole window, frame and title bar counted, stays above the task bar, wherever it
+    /// was remembered and where the system would have put a new one (8, 26).
+    #[test]
+    fn on_windows_the_window_stays_in_the_work_area() {
+        let work = (0, 0, 1024, 720);
+        let fit = Fit::WINDOWS_WORK_AREA;
+        let d = WindowState::default();
+        let f = d.fitted(work, 1.0, fit);
+        assert_eq!((f.width, f.height), (1008.0, 681.0));
+        // No remembered position: the middle of the work area, not the system's offset.
+        let p = f.placed(work, 1.0, fit);
+        assert_eq!(outer(&p, 1.0, fit), (0, 0, 1024, 720));
+        // The positions the tester saw: moved back in.
+        for (x, y) in [(8, 26), (8, 41), (500, 700)] {
+            let s = WindowState {
+                x: Some(x),
+                y: Some(y),
+                ..d.clone()
+            };
+            let (l, t, r, b) = outer(&s.fitted(work, 1.0, fit), 1.0, fit);
+            assert!(
+                l >= 0 && t >= 0 && r <= 1024 && b <= 720,
+                "{x},{y}: {l},{t},{r},{b}"
+            );
+        }
+        // A smaller remembered window keeps its place and size.
+        let s = WindowState {
+            width: 800.0,
+            height: 500.0,
+            x: Some(100),
+            y: Some(50),
+            maximized: false,
+        };
+        assert_eq!(s.fitted(work, 1.0, fit), s);
+        assert_eq!(s.placed(work, 1.0, fit), s);
+        let centred = WindowState {
+            x: None,
+            y: None,
+            ..s.clone()
+        }
+        .placed(work, 1.0, fit);
+        assert_eq!((centred.x, centred.y), (Some(104), Some(90)));
+        // 150 %, a 1920x1080 screen with a 72 px task bar: 1280x672 logical of work area.
+        let work = (0, 0, 1920, 1008);
+        let f = d.fitted(work, 1.5, fit).placed(work, 1.5, fit);
+        assert_eq!((f.width, f.height), (1180.0, 633.0));
+        let (l, t, r, b) = outer(&f, 1.5, fit);
+        assert!(
+            l >= 0 && t >= 0 && r <= 1920 && b <= 1008,
+            "{l},{t},{r},{b}"
+        );
+        // A work area that does not start at 0 (a task bar on top, a second monitor).
+        let work = (-1920, 40, 1920, 1040);
+        let s = WindowState {
+            x: Some(-100),
+            y: Some(0),
+            ..d
+        };
+        let (l, t, r, b) = outer(&s.fitted(work, 1.0, fit), 1.0, fit);
+        assert!(
+            l >= -1920 && t >= 40 && r <= 0 && b <= 1080,
+            "{l},{t},{r},{b}"
+        );
+    }
+
+    /// The frame the window measures (outer less inner size) is what it fits with; a
+    /// bigger frame than the standard one (a theme, a scale) leaves the page less room.
+    #[test]
+    fn a_measured_frame_is_counted() {
+        let fit = Fit::measured((1024, 727), (1008, 688), 1.0);
+        assert_eq!(fit.frame, (16.0, 39.0));
+        let fit = Fit::measured((1556, 1102), (1530, 1044), 1.5);
+        assert_eq!(fit.frame, (26.0 / 1.5, 58.0 / 1.5));
+        // An inner size larger than the outer (never seen) counts as no frame.
+        assert_eq!(Fit::measured((10, 10), (20, 20), 1.0).frame, (0.0, 0.0));
+        let work = (0, 0, 1024, 720);
+        let s = WindowState {
+            x: Some(8),
+            y: Some(26),
+            ..WindowState::default()
+        };
+        let big = Fit::measured((1040, 760), (1000, 700), 1.0);
+        let f = s.fitted(work, 1.0, big);
+        assert_eq!((f.width, f.height), (984.0, 660.0));
+        let (l, t, r, b) = outer(&f, 1.0, big);
+        assert!(l >= 0 && t >= 0 && r <= 1024 && b <= 720, "{l},{t},{r},{b}");
     }
 }

@@ -96,10 +96,32 @@ pub fn run(start: Url) -> i32 {
         })
         .or_else(|| event_loop.primary_monitor())
         .or_else(|| event_loop.available_monitors().next());
-    let saved = match on {
+    // Windows: its work area (the task bar left out) and a standard frame, measured
+    // again once the window exists; elsewhere the monitor's whole size with a margin.
+    let (area, fit) = match &on {
         Some(m) => {
             let (p, s) = (m.position(), m.size());
-            saved.fitted((p.x, p.y, s.width, s.height), m.scale_factor())
+            let whole = (p.x, p.y, s.width, s.height);
+            #[cfg(windows)]
+            let (area, fit) = match work_area(m) {
+                Some(work) => (work, state::Fit::WINDOWS_WORK_AREA),
+                None => (whole, state::Fit::MONITOR),
+            };
+            #[cfg(not(windows))]
+            let (area, fit) = (whole, state::Fit::MONITOR);
+            (Some(area), fit)
+        }
+        None => (None, state::Fit::MONITOR),
+    };
+    let scale = on.as_ref().map_or(1.0, |m| m.scale_factor());
+    let saved = match area {
+        Some(area) => {
+            let fitted = saved.fitted(area, scale, fit);
+            if cfg!(windows) {
+                fitted.placed(area, scale, fit)
+            } else {
+                fitted
+            }
         }
         None => saved,
     };
@@ -120,6 +142,14 @@ pub fn run(start: Url) -> i32 {
             return exit::NO_WEB_VIEW;
         }
     };
+    // Windows: fitted again with the frame it really has (a theme or a scale can make
+    // it bigger than the standard one), before the page is in it.
+    #[cfg(windows)]
+    if let Some(area) = area
+        && !saved.maximized
+    {
+        refit(&window, area, &saved);
+    }
 
     let home = Rc::new(RefCell::new(Origin::of(&start)));
     let mut context = WebContext::new(Some(paths.web_data.clone()));
@@ -501,6 +531,52 @@ fn to_browser(url: &str) {
             "could not open the browser for {}: {e}",
             policy::for_log(url)
         ),
+    }
+}
+
+/// The monitor's work area (its task bar left out), physical pixels.
+#[cfg(windows)]
+fn work_area(m: &tao::monitor::MonitorHandle) -> Option<state::Rect> {
+    use tao::platform::windows::MonitorHandleExtWindows;
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
+    // SAFETY: MONITORINFO is plain data; all zeros is a valid value.
+    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    // SAFETY: a monitor handle the system gave tao, and `info` sized for the call.
+    let ok = unsafe { GetMonitorInfoW(m.hmonitor() as HMONITOR, &mut info) };
+    if ok == 0 {
+        return None;
+    }
+    let r = info.rcWork;
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    (w > 0 && h > 0).then_some((r.left, r.top, w as u32, h as u32))
+}
+
+/// Fit `window` (made from `saved`) to `area` again with its measured frame: a smaller
+/// inner size and a position inside the area when the standard frame was too small.
+#[cfg(windows)]
+fn refit(window: &Window, area: state::Rect, saved: &WindowState) {
+    let scale = window.scale_factor();
+    let (outer, inner) = (window.outer_size(), window.inner_size());
+    let fit = state::Fit::measured(
+        (outer.width, outer.height),
+        (inner.width, inner.height),
+        scale,
+    );
+    let pos = window.outer_position().ok();
+    let now = WindowState {
+        x: pos.map(|p| p.x),
+        y: pos.map(|p| p.y),
+        ..saved.clone()
+    };
+    let want = now.fitted(area, scale, fit);
+    if (want.width, want.height) != (now.width, now.height) {
+        window.set_inner_size(LogicalSize::new(want.width, want.height));
+    }
+    if let (Some(x), Some(y)) = (want.x, want.y)
+        && (want.x, want.y) != (now.x, now.y)
+    {
+        window.set_outer_position(PhysicalPosition::new(x, y));
     }
 }
 

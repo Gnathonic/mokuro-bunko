@@ -22,7 +22,7 @@ publish = false
 
 [features]
 default = []
-webview = ["dep:wry", "dep:tao", "dep:png", "dep:open", "dep:gtk", "dep:muda", "dep:rfd"]
+webview = ["dep:wry", "dep:tao", "dep:png", "dep:open", "dep:gtk", "dep:muda", "dep:rfd", "dep:windows-sys"]
 
 [[bin]]
 name = "mokuro-bunko-window"
@@ -57,6 +57,10 @@ muda = { version = "0.19", default-features = false, optional = true }
 # (`gtk::FileChooserNative`, the portal where one is set up), because rfd's GTK 3 backend
 # runs GTK on a thread of its own, which cannot share GTK with the window's main loop.
 rfd = { version = "0.17", default-features = false, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+# The monitor's work area (GetMonitorInfoW), so the window fits above the task bar.
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi"], optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
