@@ -1825,6 +1825,13 @@ mod full {
         /// be read leaves that unknown (null), never 0.
         #[test]
         fn the_install_folders_pack_says_what_it_fetches_on_top() {
+            // The host's own install folder or backends folder would be used instead.
+            for var in [install_ocr::INSTALL_FROM_ENV, "MOKURO_BACKENDS_DIR"] {
+                if std::env::var_os(var).is_some_and(|v| !v.is_empty()) {
+                    eprintln!("skipped: {var} is set here");
+                    return;
+                }
+            }
             let dir = tempfile::tempdir().unwrap();
             let folder = dir.path().join("packs");
             std::fs::create_dir_all(&folder).unwrap();
@@ -1847,7 +1854,8 @@ mod full {
             let pack = &v["pack"];
             assert_eq!(pack["source"], "folder", "{v:#}");
             assert_eq!(pack["bytes"], json!(18), "{v:#}");
-            assert_eq!(pack["external_bytes"], Value::Null, "{v:#}");
+            // Said, and said to be unknown (not merely left out).
+            assert_eq!(pack.get("external_bytes"), Some(&Value::Null), "{v:#}");
             assert_eq!(pack["external_included"], false, "{v:#}");
         }
 
