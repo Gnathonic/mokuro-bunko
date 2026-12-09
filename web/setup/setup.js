@@ -421,6 +421,8 @@
             : 'Use a code instead';
         // The folder step's one button goes on: what the folder holds is already shown.
         $('connect-btn').textContent = where === 'folder' ? 'Next' : 'Connect';
+        // The folder field holds it back while it has no usable folder (its onLook).
+        $('connect-btn').disabled = false;
         $('connect-live').hidden = true;
         $('connect-paste').hidden = true;
         showError($('connect-error'), '');
@@ -768,7 +770,9 @@
             onLook: (look) => {
                 if (where !== 'folder') return;
                 showError($('connect-error'), '');
-                if (!attempting) $('connect-btn').disabled = !!look && look.usable === false;
+                // Nothing to go on with: an empty field, or a folder Bunko cannot use.
+                const empty = !$('folder-path').value.trim();
+                if (!attempting) $('connect-btn').disabled = empty || (!!look && look.usable === false);
             },
         });
     }
