@@ -383,6 +383,9 @@ async fn a_speed_row_tries_each_candidate_and_keeps_the_fastest() {
         // A second worker costs a quarter more per page, so the width search's one
         // trial after the phase is clearly slower, never a near tie.
         useful_width: 1,
+        // A second engine worker makes a page 3x slower, not a quarter slower: a stall
+        // in the winner's window on a busy runner once let the wider trial read 3% faster.
+        crowding: 7,
         ..Default::default()
     };
     // bf16 stays first unless fp16 or fp32 reads 5% faster than it: 3x and 6x slower
@@ -600,6 +603,9 @@ async fn placement_run(gpu_ms: u64, cpu_ms: u64, spec: RowSpec) -> (Seen, u64) {
         // A wider engine stage is slower, never a hair faster: the width search's
         // trials cannot beat the placement's winner by a slow runner's timing noise.
         useful_width: 1,
+        // A second engine worker makes a page 3x slower, not a quarter slower: a stall
+        // in the winner's window on a busy runner once let the wider trial read 3% faster.
+        crowding: 7,
         ..Default::default()
     };
     let (seen, fake) = run(config, spec, false).await;
@@ -764,6 +770,9 @@ async fn detect_run(gpu_ms: u64, engine_cpu_ms: u64, detect_cpu_ms: u64, pin_eng
         detect_cpu_page_delay: Some(Duration::from_millis(detect_cpu_ms)),
         // As in `placement_run`: a wider engine stage never wins by timing noise.
         useful_width: 1,
+        // A second engine worker makes a page 3x slower, not a quarter slower: a stall
+        // in the winner's window on a busy runner once let the wider trial read 3% faster.
+        crowding: 7,
         ..Default::default()
     };
     let mut row = spec("nar-small", "auto-accuracy", &[]);

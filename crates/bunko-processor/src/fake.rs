@@ -59,6 +59,10 @@ pub struct FakeConfig {
     /// up to this many workers; each worker past it slows a page by a quarter (0:
     /// widths change nothing).
     pub useful_width: u32,
+    /// Further quarters of a page each worker past `useful_width` costs. A test that
+    /// names the winner of a benchmark sets it so a wider trial is several times
+    /// slower: a quarter is a gap a stall on a busy machine can close.
+    pub crowding: u32,
     /// What `width_ceilings` says of the engine stage (None: nothing).
     pub width_ceiling: Option<u32>,
     /// Formats the card reports but has no model files for: forcing one fails to load.
@@ -345,7 +349,7 @@ impl FakeRunner {
         } else {
             0
         };
-        base / useful * (4 + over) / 4
+        base / useful * (4 + over * (1 + config.crowding)) / 4
     }
 }
 
