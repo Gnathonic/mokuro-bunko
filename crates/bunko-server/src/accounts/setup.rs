@@ -80,6 +80,60 @@ pub fn stored_purpose(base: &std::path::Path) -> Option<&'static str> {
     }
 }
 
+/// The library the wizard was pointed at before it got that far (`{"where": kind}`,
+/// and for a folder `"path"`: what was typed), kept in the storage folder while setup
+/// is owed so a wizard quit before connecting it offers it again. Never a password,
+/// address or token. Removed when setup completes.
+pub const DRAFT_FILE: &str = ".setup-draft";
+
+/// The library kinds the wizard offers.
+const DRAFT_KINDS: [&str; 6] = ["local", "folder", "gdrive", "onedrive", "mega", "webdav"];
+
+/// What a draft may hold, from what the page sent: its kind, and a folder's path
+/// (trimmed, at most 4096 characters). None: not a draft.
+pub fn draft_of(v: &Value) -> Option<Value> {
+    let kind = v.get("where")?.as_str()?;
+    if !DRAFT_KINDS.contains(&kind) {
+        return None;
+    }
+    let path = v
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|p| {
+            kind == "folder" && !p.is_empty() && p.chars().count() <= 4096 && !p.contains('\0')
+        });
+    Some(match path {
+        Some(p) => json!({"where": kind, "path": p}),
+        None => json!({"where": kind}),
+    })
+}
+
+/// The draft kept in `base` ([`DRAFT_FILE`]), if any.
+// unmounted: a file in the storage dir, beside the library.
+#[allow(clippy::disallowed_methods)]
+pub fn stored_draft(base: &std::path::Path) -> Option<Value> {
+    let v: Value = serde_json::from_slice(&std::fs::read(base.join(DRAFT_FILE)).ok()?).ok()?;
+    draft_of(&v)
+}
+
+/// Keep (`Some`) or forget (`None`) the draft.
+// unmounted: a file in the storage dir, beside the library.
+#[allow(clippy::disallowed_methods)]
+pub fn store_draft(base: &std::path::Path, draft: Option<&Value>) -> std::io::Result<()> {
+    let path = base.join(DRAFT_FILE);
+    match draft {
+        Some(d) => {
+            std::fs::create_dir_all(base)?;
+            std::fs::write(path, d.to_string())
+        }
+        None => match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    }
+}
+
 /// Keep (`Some`) or forget (`None`) what the setup is for.
 // unmounted: a file in the storage dir, beside the library.
 #[allow(clippy::disallowed_methods)]
@@ -666,6 +720,7 @@ pub fn routes() -> Router<AccountsDeps> {
         .route("/setup/api/status", get(status))
         .route("/setup/api/options", get(options))
         .route("/setup/api/purpose", post(purpose_set))
+        .route("/setup/api/draft", post(draft_set))
         .route("/setup/api/complete", post(complete))
         .route("/setup/code", post(code))
         .route("/setup", get(index))
@@ -708,9 +763,9 @@ async fn options(State(d): State<AccountsDeps>, client: Client, parts: Parts) ->
     };
     // What this setup is for, read off the async workers (a file in the storage folder).
     let base = d.core.config.read().storage.base_path.clone();
-    let stored = blocking(move || stored_purpose(&base))
+    let (stored, draft) = blocking(move || (stored_purpose(&base), stored_draft(&base)))
         .await
-        .unwrap_or(None);
+        .unwrap_or((None, None));
     let machine = d.machine.clone();
     let ocr = match machine {
         Some(m) => blocking(move || m.setup_options())
@@ -774,6 +829,8 @@ async fn options(State(d): State<AccountsDeps>, client: Client, parts: Parts) ->
             // What this setup is for, as chosen before (the desktop app's first screen,
             // or the wizard's first step): the wizard resumes past that question.
             "purpose": stored,
+            // The library chosen before the wizard was quit (kind, a folder's path).
+            "draft": draft,
         }),
     )
 }
@@ -810,6 +867,39 @@ async fn purpose_set(
     match blocking(move || store_purpose(&base, p2.as_deref())).await {
         Ok(Ok(())) => json_response(200, json!({"purpose": purpose})),
         Ok(Err(e)) => json_error(500, &format!("could not keep the purpose: {e}")),
+        Err(r) => r,
+    }
+}
+
+/// `POST /setup/api/draft {where, path?}`: keep the library the wizard is pointed at
+/// ([`DRAFT_FILE`]). Only while setup is needed, behind the setup gate, JSON only.
+async fn draft_set(
+    State(d): State<AccountsDeps>,
+    client: Client,
+    parts: Parts,
+    body: Body,
+) -> Response {
+    match needs_setup(&d).await {
+        Err(resp) => return resp,
+        Ok(false) => return json_error(410, "Setup already completed"),
+        Ok(true) => {}
+    }
+    match gate_of(&d, &client, &parts) {
+        Gate::Allowed => {}
+        g => return refusal(g),
+    }
+    let body = match storage::json_body(&parts, body).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let Some(draft) = draft_of(&Value::Object(body)) else {
+        return json_error(400, "where: one of the library kinds");
+    };
+    let base = d.core.config.read().storage.base_path.clone();
+    let kept = draft.clone();
+    match blocking(move || store_draft(&base, Some(&kept))).await {
+        Ok(Ok(())) => json_response(200, json!({"draft": draft})),
+        Ok(Err(e)) => json_error(500, &format!("could not keep the choice: {e}")),
         Err(r) => r,
     }
 }
@@ -1264,7 +1354,11 @@ async fn complete(
     // sessions end now, and what the setup was for is no longer needed.
     d.setup.mark_complete();
     let base = d.core.config.read().storage.base_path.clone();
-    let _ = blocking(move || store_purpose(&base, None)).await;
+    let _ = blocking(move || {
+        let _ = store_draft(&base, None);
+        store_purpose(&base, None)
+    })
+    .await;
     if let Some(m) = d.machine.clone() {
         let _ = blocking(move || m.setup_done()).await;
     }

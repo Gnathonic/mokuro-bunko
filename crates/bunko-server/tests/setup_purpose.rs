@@ -11,7 +11,7 @@ mod accounts_support;
 
 use accounts_support::*;
 use bunko_core::Role;
-use bunko_server::accounts::{PURPOSE_FILE, store_purpose, stored_purpose};
+use bunko_server::accounts::{DRAFT_FILE, PURPOSE_FILE, store_purpose, stored_purpose};
 use serde_json::json;
 
 #[tokio::test]
@@ -120,4 +120,49 @@ async fn hosting_needs_the_readers_and_join_answers() {
                             "registration": {"mode": "invite"}}))
     .await;
     assert_eq!(r.status, 201, "{}", r.text());
+}
+
+/// The library the wizard was pointed at before it was quit (its kind and, for a
+/// folder, the path typed) is offered again until setup ends; nothing else is kept,
+/// and nothing is kept from another computer without the code.
+#[tokio::test]
+async fn the_chosen_library_is_offered_again_until_setup_ends() {
+    let env = Env::new();
+    let base = env.deps.core.config.read().storage.base_path.clone();
+    let draft = |v: serde_json::Value| env.send(json_body(req("POST", "/setup/api/draft"), v));
+    let options = || env.send(empty(req("GET", "/setup/api/options")));
+    assert_eq!(options().await.json()["draft"], serde_json::Value::Null);
+    let r = draft(json!({"where": "folder", "path": "/home/a/Manga"})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(
+        options().await.json()["draft"],
+        json!({"where": "folder", "path": "/home/a/Manga"})
+    );
+    // A cloud: its kind only (a path, or anything else sent, is not kept).
+    let r = draft(json!({"where": "webdav", "path": "/x", "password": "secret"})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(options().await.json()["draft"], json!({"where": "webdav"}));
+    let kept = std::fs::read_to_string(base.join(DRAFT_FILE)).unwrap();
+    assert!(!kept.contains("secret") && !kept.contains("/x"), "{kept}");
+    // Not a kind of library: refused.
+    assert_eq!(draft(json!({"where": "ftp"})).await.status, 400);
+    // From another computer without the code: refused.
+    let r = env
+        .send(json_body(
+            from_peer("POST", "/setup/api/draft", "203.0.113.10"),
+            json!({"where": "mega"}),
+        ))
+        .await;
+    assert_eq!(r.status, 403);
+    assert_eq!(options().await.json()["draft"], json!({"where": "webdav"}));
+    // Finishing setup removes it.
+    let r = env
+        .send(json_body(
+            req("POST", "/setup/api/complete"),
+            json!({"purpose": "host", "admin": {"username": "admin", "password": "password123"},
+                   "library": {"serve_readers": false}}),
+        ))
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    assert!(!base.join(DRAFT_FILE).exists());
 }

@@ -249,7 +249,11 @@
     function setupWhere() {
         const lib = options.library || {};
         if (lib.local_folder) $('where-local-folder').textContent = 'The library folder on this machine: ' + lib.local_folder;
-        const configured = (storage && storage.configured && storage.configured.backend) || lib.backend || 'local';
+        let configured = (storage && storage.configured && storage.configured.backend) || lib.backend || 'local';
+        // Nothing connected yet, but a library was chosen before the wizard was quit:
+        // that one again.
+        const draft = options.draft || {};
+        if (configured === 'local' && draft.where) configured = draft.where;
         const radio = document.querySelector('input[name="where"][value="' + configured + '"]');
         if (radio) radio.checked = true;
         const pinned = (options.pinned || {}).backend;
@@ -267,9 +271,22 @@
         }
     }
 
+    // The library chosen so far (its kind; a folder's typed path), kept by the server
+    // until setup ends so a wizard quit before connecting it offers it again. Nothing
+    // secret: kind and folder path only.
+    let draftSent = '';
+    function keepDraft(kind, path) {
+        const body = kind === 'folder' && path ? { where: kind, path } : { where: kind };
+        const text = JSON.stringify(body);
+        if (text === draftSent) return;
+        draftSent = text;
+        postJSON('setup/api/draft', body).catch(() => { draftSent = ''; });
+    }
+
     async function whereNext() {
         where = checked('where') || 'local';
         showError($('where-error'), '');
+        keepDraft(where, where === 'folder' ? ((folderField && folderField.value()) || (options.draft || {}).path || '') : '');
         if (purpose === 'simple' && where === 'local') {
             showError($('where-error'), 'Choose where Mokuro Reader keeps the library.');
             return;
@@ -763,7 +780,7 @@
         folderField = window.BunkoFolderField.attach($('folder-field'), {
             id: 'folder-path',
             pinned,
-            value: conf.path || lib.path || '',
+            value: conf.path || (options.draft || {}).path || lib.path || '',
             context: () => getJSON('setup/api/storage/folder'),
             // The simple setup only saves OCR: there a folder Bunko cannot write is refused.
             look: (p) => getJSON('setup/api/storage/folder?path=' + encodeURIComponent(p)
@@ -775,6 +792,7 @@
                 showError($('connect-error'), '');
                 // Nothing to go on with: an empty field, or a folder Bunko cannot use.
                 const empty = !$('folder-path').value.trim();
+                if (look && !empty) keepDraft('folder', $('folder-path').value.trim());
                 if (!attempting) $('connect-btn').disabled = empty || (!!look && look.usable === false);
             },
         });
