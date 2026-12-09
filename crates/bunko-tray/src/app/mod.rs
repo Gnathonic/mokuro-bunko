@@ -932,7 +932,8 @@ impl App {
         self.maybe_first_run();
         self.notify_update_problems();
         let m = self.current_model();
-        let autostart_on = autostart::is_enabled(&ProcessEnv);
+        // Ticked for this program's own login item only (another copy's is not this one).
+        let autostart_on = autostart::menu_state(autostart::entry_is_for(&ProcessEnv, &self.exe)).0;
         if self.model.as_ref() == Some(&m) && self.autostart_shown == Some(autostart_on) {
             return Ok(());
         }
@@ -1277,7 +1278,8 @@ impl App {
 
     fn toggle_autostart(&mut self) {
         let env = ProcessEnv;
-        let want = !autostart::is_enabled(&env);
+        // Another copy's item: the click writes this program's in its place.
+        let want = autostart::menu_state(autostart::entry_is_for(&env, &self.exe)).1;
         if let Err(e) = autostart::set(&env, &self.exe, want) {
             tracing::error!("start at login: {e}");
             self.monitor.set_notice(format!("start at login: {e}"));

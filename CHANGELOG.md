@@ -1211,7 +1211,10 @@
   writes, a path relative to the shortcut's folder, or the local path Explorer and the
   install script store, in the system code page), so "Start Bunko when I sign in"
   shows ticked for this program's item, also one made by 0.7, and unticking removes
-  it. Before, the box showed unticked beside an item it had just written.
+  it. Before, the box showed unticked beside an item it had just written. The tray's
+  "Start at login" agrees: ticked only for this program's item; beside another copy's
+  it shows unticked, and ticking it puts this program's item in place of the other
+  (a click no longer removes another copy's item unasked).
 - **A setup quit half-way opens again at the next start.** A tray that finds its
   library's setup still owed opens the setup page once (in Bunko's window, or the
   browser where there is none), and its menu reads "Finish setup…" until setup ends.

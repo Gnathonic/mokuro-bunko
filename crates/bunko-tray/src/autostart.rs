@@ -52,6 +52,18 @@ pub fn entry_is_for(env: &dyn Env, exe: &Path) -> Option<bool> {
     ))
 }
 
+/// The tray's "Start at login" for a login item that is `whose` ([`entry_is_for`]):
+/// `(ticked, a click writes this program's item)`. Ticked only for this program's own
+/// item (as the setup's Done page shows it); with another copy's item it is unticked,
+/// and a click writes this program's in its place: a deliberate tick, never a silent
+/// removal of the other copy's.
+pub fn menu_state(whose: Option<bool>) -> (bool, bool) {
+    match whose {
+        Some(true) => (true, false),
+        None | Some(false) => (false, true),
+    }
+}
+
 /// The login item `entry` (a `.desktop` file, a launchd plist or a Windows shortcut)
 /// starts the program `prog` ([`entry_names_at`], not knowing where the entry lies).
 pub fn entry_names(entry: &[u8], prog: &Path) -> bool {
@@ -819,6 +831,28 @@ mod tests {
             Some(STARTUP),
             Path::new(r"D:\mokuro-bunko.exe")
         ));
+    }
+
+    /// The tray's "Start at login" agrees with the setup's Done page: ticked only for
+    /// this program's item; another copy's shows unticked, and a click writes this
+    /// program's in its place (never a silent removal of the other's).
+    #[test]
+    fn the_menu_ticks_only_this_programs_item() {
+        assert_eq!(
+            menu_state(None),
+            (false, true),
+            "none: unticked, a click writes"
+        );
+        assert_eq!(
+            menu_state(Some(true)),
+            (true, false),
+            "ours: ticked, a click removes"
+        );
+        assert_eq!(
+            menu_state(Some(false)),
+            (false, true),
+            "another copy's: unticked, a click writes ours"
+        );
     }
 
     /// A shortcut cut short anywhere, or bytes that are no shortcut, belong to no one.
