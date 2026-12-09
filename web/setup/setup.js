@@ -93,7 +93,10 @@
         const first = $(id).querySelector('input:not([type=radio]):not([type=checkbox]):not([disabled]), select, button.btn--primary');
         if (first && at > 0) first.focus();
         if (id === 'step-where') enterWhere();
+        // A field made for another step (the wizard resumed past this one) looked at
+        // the folder then: shown later, this step looks again.
         if (id === 'step-connect') enterConnect();
+        else folderFieldNew = false;
         if (id === 'step-readers') enterReaders();
         if (id === 'step-registration') registrationSeen = true;
         if (id === 'step-admin') enterAdmin();
