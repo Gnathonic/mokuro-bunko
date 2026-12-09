@@ -1044,6 +1044,8 @@
                 : pack.missing ? 'backend pack: not in the install folder'
                 : pack.external_included && String(pack.variant || '').startsWith('cu')
                     ? 'backend pack with NVIDIA\'s CUDA libraries ' + P().sizeText(pack.bytes) + ' (once)'
+                    : pack.source === 'folder' ? 'backend pack ' + P().sizeText(pack.bytes) + ' from the install folder'
+                    : pack.source === 'bundled' ? 'backend pack ' + P().sizeText(pack.bytes) + ' from the files bundled with Bunko'
                     : 'backend pack ' + P().sizeText(pack.bytes) + ' (once)');
             if (cuda) parts.push(cuda);
             (p.downloads || []).forEach((x) => parts.push(x.model + (x.present ? ' already here' : ' ' + P().sizeText(x.bytes))));

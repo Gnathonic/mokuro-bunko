@@ -1225,7 +1225,8 @@
   them beside a pack from the install folder (a further 1.3 GB on a CUDA pack), as its
   own part; where the size cannot be read the total says "more than". The install's
   log and status lines count sizes as the page does (1 MB = 1024 x 1024 bytes), so the
-  two give the same figures.
+  two give the same figures. A pack copied from the install folder (or the files
+  bundled with Bunko) is named so and not counted in "Downloads about".
 - **A missing pack in the install folder is looked for again by itself** every few
   seconds and on "Check again", and the message names where the folder was set (the
   environment variable or `ocr.install_from`); it no longer asks for a reload, and it

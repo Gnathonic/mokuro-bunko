@@ -20,6 +20,9 @@ struct FakeMachine {
     present: Vec<&'static str>,
     /// What the pack's install fetches on top of its archive (NVIDIA's CUDA wheels).
     pack_external: Value,
+    /// Where the pack comes from: `folder` (copied from the install folder) or
+    /// `release` (downloaded).
+    pack_source: &'static str,
     installs: parking_lot::Mutex<Vec<(String, bool, String)>>,
     retries: parking_lot::Mutex<usize>,
 }
@@ -31,6 +34,7 @@ impl FakeMachine {
             ram_mb: Some(16384),
             present: Vec::new(),
             pack_external: json!(0),
+            pack_source: "folder",
             installs: parking_lot::Mutex::new(Vec::new()),
             retries: parking_lot::Mutex::new(0),
         }
@@ -93,7 +97,7 @@ impl Machine for FakeMachine {
             "hardware": {},
             "choices": [{"id": "auto"}, {"id": "cpu"}],
             "pack": {"variant": "cpu", "bytes": 79_400_091, "about": false, "in_place": false,
-                     "source": "folder", "from": "/packs",
+                     "source": self.pack_source, "from": "/packs",
                      "external_bytes": self.pack_external},
             "memory": {"ram_mb": self.ram_mb, "card_mb": null, "has_card": false},
             "models_present": self.present,
@@ -169,7 +173,8 @@ async fn the_ocr_step_offers_the_presets_with_their_downloads() {
     );
     assert_eq!(downloads[0]["bytes"], 614 * MIB);
     assert_eq!(default["models_bytes"], (614 + 23) * MIB);
-    assert_eq!(default["total_bytes"], (614 + 23) * MIB + 79_400_091);
+    // The pack is copied from the install folder: nothing to download for it.
+    assert_eq!(default["total_bytes"], (614 + 23) * MIB);
     // Licences that are not Apache-2.0 are named on the layer.
     let accurate = preset(&a, "default-then-accurate");
     assert_eq!(
@@ -200,13 +205,19 @@ async fn the_download_counts_the_cuda_libraries_the_install_fetches() {
     assert_eq!(a["machine"]["pack"]["external_bytes"], 1429 * MIB);
     assert_eq!(
         preset(&a, "default")["total_bytes"],
-        (614 + 23) * MIB + 79_400_091 + 1429 * MIB
+        (614 + 23) * MIB + 1429 * MIB
     );
     let mut m = FakeMachine::new(ALL);
     m.pack_external = Value::Null;
     let (env, _) = env_with(m);
     let a = env.send(empty(req("GET", "/setup/api/ocr"))).await.json();
     assert_eq!(a["machine"]["pack"]["external_bytes"], Value::Null);
+    assert_eq!(preset(&a, "default")["total_bytes"], (614 + 23) * MIB);
+    // Downloaded with the release: the pack counts.
+    let mut m = FakeMachine::new(ALL);
+    m.pack_source = "release";
+    let (env, _) = env_with(m);
+    let a = env.send(empty(req("GET", "/setup/api/ocr"))).await.json();
     assert_eq!(
         preset(&a, "default")["total_bytes"],
         (614 + 23) * MIB + 79_400_091

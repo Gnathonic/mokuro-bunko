@@ -121,10 +121,18 @@ pub(crate) fn preset_cards(facts: &Value) -> Vec<Value> {
     // The backend pack's archive and what its install fetches on top of it (NVIDIA's
     // CUDA libraries from PyPI, `external_bytes`; null: not known, counted as 0 here and
     // named without a figure by the page).
+    // A pack copied from the install folder or the files bundled with this copy is no
+    // download; NVIDIA's libraries its install fetches are.
+    let local_pack = matches!(pack["source"].as_str(), Some("folder" | "bundled"));
     let pack_bytes = if pack["in_place"].as_bool().unwrap_or(false) {
         0
     } else {
-        pack["bytes"].as_u64().unwrap_or(0) + pack["external_bytes"].as_u64().unwrap_or(0)
+        let archive = if local_pack {
+            0
+        } else {
+            pack["bytes"].as_u64().unwrap_or(0)
+        };
+        archive + pack["external_bytes"].as_u64().unwrap_or(0)
     };
     presets::PRESETS
         .iter()
