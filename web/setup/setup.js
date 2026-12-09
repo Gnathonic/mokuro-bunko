@@ -931,6 +931,19 @@
         return r ? r.value : null;
     }
 
+    // The pack's install fetches NVIDIA's CUDA libraries on top of it, and their size
+    // is not known before it starts (its pack.json could not be read).
+    const cudaUnknown = (pack) => !pack.in_place && !pack.missing && !pack.external_included
+        && pack.external_bytes === null && String(pack.variant || '').startsWith('cu');
+
+    // The CUDA libraries' own part of a download line, or null.
+    function cudaPart(pack) {
+        if (pack.in_place || pack.missing) return null;
+        if (cudaUnknown(pack)) return 'NVIDIA\'s CUDA libraries from PyPI (size known once the install starts)';
+        if (pack.external_bytes > 0) return 'NVIDIA\'s CUDA libraries ' + P().sizeText(pack.external_bytes) + ' from PyPI (once)';
+        return null;
+    }
+
     // `about 614 MB` for an estimate.
     const sizeOf = (bytes, about) => (bytes == null ? 'a size not known yet' : (about ? 'about ' : '') + P().sizeText(bytes));
 
@@ -949,13 +962,20 @@
         const cards = d.presets.map((p) => {
             // What is already here is named so, and only what remains counts.
             const parts = [];
+            // NVIDIA's CUDA libraries, fetched from PyPI by the install on top of the
+            // pack: their own part, or without a figure when it is not known yet.
+            const cuda = cudaPart(pack);
             parts.push(pack.in_place ? 'backend pack already here'
                 : pack.missing ? 'backend pack: not in the install folder'
-                : 'backend pack ' + P().sizeText(pack.bytes) + ' (once)');
+                : pack.external_included && String(pack.variant || '').startsWith('cu')
+                    ? 'backend pack with NVIDIA\'s CUDA libraries ' + P().sizeText(pack.bytes) + ' (once)'
+                    : 'backend pack ' + P().sizeText(pack.bytes) + ' (once)');
+            if (cuda) parts.push(cuda);
             (p.downloads || []).forEach((x) => parts.push(x.model + (x.present ? ' already here' : ' ' + P().sizeText(x.bytes))));
             const remains = p.total_bytes > 0;
+            const more = cudaUnknown(pack) ? 'Downloads more than ' : 'Downloads about ';
             const foot = '<span class="preset-card__download">' + (remains
-                ? '<strong>' + P().esc('Downloads about ' + P().sizeText(p.total_bytes)) + '</strong>: ' + P().esc(parts.join(' · '))
+                ? '<strong>' + P().esc(more + P().sizeText(p.total_bytes)) + '</strong>: ' + P().esc(parts.join(' · '))
                 : '<strong>Nothing to download</strong>: ' + P().esc(parts.join(' · '))) + '</span>';
             return P().cardHtml(p, { name: 'setup-preset', checked: p.id === keep && p.offered, foot });
         });
@@ -1012,7 +1032,8 @@
         const pack = m.pack || {};
         const p = ocrStep && ocrStep.presets.find((x) => x.id === id);
         if (!pack.in_place) {
-            out.push({ id: 'pack', label: pack.variant === 'cpu' ? 'Backend pack for the CPU' : 'Backend pack for this card', state: 'waiting', total_bytes: pack.bytes });
+            const total = pack.bytes == null ? null : pack.bytes + (pack.external_bytes || 0);
+            out.push({ id: 'pack', label: pack.variant === 'cpu' ? 'Backend pack for the CPU' : 'Backend pack for this card', state: 'waiting', total_bytes: total });
         }
         ((p && p.downloads) || []).filter((x) => !x.present).forEach((x) => {
             out.push({ id: 'model:' + x.model, label: x.model, state: 'waiting', total_bytes: x.bytes });

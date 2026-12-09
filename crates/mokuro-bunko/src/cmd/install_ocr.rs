@@ -719,6 +719,45 @@ mod full {
         Some((dir, size))
     }
 
+    /// What an install from the pack archive `parts` downloads on top of it: the NVIDIA
+    /// CUDA wheels its `pack.json` lists (fetched from PyPI), less the ones lying in
+    /// `wheels` (the install folder, or the files bundled with this copy) and the ones
+    /// an installed pack under `root` has already (taken from it). None: the archive's
+    /// `pack.json` could not be read (then the size is not known before the install).
+    pub fn external_fetch_bytes(
+        parts: &[PathBuf],
+        wheels: Option<&Path>,
+        root: &Path,
+    ) -> Option<u64> {
+        let m = pack::read_archive_manifest(parts).ok()?;
+        Some(external_to_fetch(&m, wheels, &pack::installed(root)))
+    }
+
+    /// [`external_fetch_bytes`] for the manifest `m`, as the install decides it: a
+    /// wheel is local when its file name is in `wheels`; one is taken from an installed
+    /// pack of the same variant that lists the same wheel (same sha256).
+    pub fn external_to_fetch(
+        m: &PackManifest,
+        wheels: Option<&Path>,
+        installed: &[(PathBuf, PackManifest)],
+    ) -> u64 {
+        m.external
+            .iter()
+            .filter(|ext| {
+                let file = ext.url.rsplit('/').next().unwrap_or(&ext.name);
+                let local = wheels.is_some_and(|d| d.join(file).is_file());
+                let have = installed.iter().any(|(_, i)| {
+                    i.variant == m.variant
+                        && i.external
+                            .iter()
+                            .any(|e| e.sha256.eq_ignore_ascii_case(&ext.sha256))
+                });
+                !local && !have
+            })
+            .map(|e| e.size)
+            .sum()
+    }
+
     /// The offline OCR files (pack archive + model files, what `--from` takes) shipped
     /// with this copy of the program: inside the macOS app
     /// (`Mokuro Bunko.app/Contents/Resources/ocr-offline`), or `ocr-offline` next to the
@@ -1791,6 +1830,55 @@ pub(crate) mod tests {
     fn touch(p: &Path) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, b"x").unwrap();
+    }
+
+    /// The setup's estimate counts NVIDIA's wheels an install would fetch from PyPI:
+    /// not the ones lying in the install folder, not the ones an installed pack of the
+    /// same variant has already.
+    #[test]
+    fn the_estimate_counts_the_nvidia_wheels_to_fetch() {
+        let ext = |name: &str, sha: &str, size: u64| {
+            serde_json::json!({
+                "name": name, "version": "13", "url": format!("https://example.com/{name}.whl"),
+                "sha256": sha, "size": size, "license": "LicenseRef-NVIDIA-CUDA-EULA", "files": []
+            })
+        };
+        let manifest = |variant: &str, external: Vec<serde_json::Value>| {
+            serde_json::from_value::<bunko_update::backend::PackManifest>(serde_json::json!({
+                "format": 1, "name": format!("torch-{variant}-2.13.0"), "variant": variant,
+                "torch": "2.13.0", "target": bunko_update::TARGET, "os": "windows",
+                "arch": "x86_64", "abi": 1, "library": "", "bunko_version": "0.8.0",
+                "files": [], "external": external
+            }))
+            .unwrap()
+        };
+        let mb = 1024 * 1024;
+        let m = manifest(
+            "cu130",
+            vec![
+                ext("nvidia-cublas", "aa", 900 * mb),
+                ext("nvidia-cudnn", "bb", 529 * mb),
+            ],
+        );
+        assert_eq!(external_to_fetch(&m, None, &[]), 1429 * mb);
+        // A wheel in the install folder is unpacked from there.
+        let dir = tempfile::tempdir().unwrap();
+        touch(&dir.path().join("nvidia-cudnn.whl"));
+        assert_eq!(external_to_fetch(&m, Some(dir.path()), &[]), 900 * mb);
+        // One an installed pack of this variant has: taken from it.
+        let old = (
+            dir.path().join("torch-cu130-old"),
+            manifest("cu130", vec![ext("nvidia-cublas", "AA", 900 * mb)]),
+        );
+        assert_eq!(external_to_fetch(&m, Some(dir.path()), &[old]), 0);
+        // Another variant's pack is no source.
+        let rocm = (
+            dir.path().join("torch-rocm"),
+            manifest("rocm7.1", vec![ext("nvidia-cublas", "aa", 900 * mb)]),
+        );
+        assert_eq!(external_to_fetch(&m, None, &[rocm]), 1429 * mb);
+        // The CPU pack fetches nothing.
+        assert_eq!(external_to_fetch(&manifest("cpu", vec![]), None, &[]), 0);
     }
 
     #[test]

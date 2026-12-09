@@ -118,10 +118,13 @@ pub(crate) fn preset_cards(facts: &Value) -> Vec<Value> {
         .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
     let pack = &facts["pack"];
+    // The backend pack's archive and what its install fetches on top of it (NVIDIA's
+    // CUDA libraries from PyPI, `external_bytes`; null: not known, counted as 0 here and
+    // named without a figure by the page).
     let pack_bytes = if pack["in_place"].as_bool().unwrap_or(false) {
         0
     } else {
-        pack["bytes"].as_u64().unwrap_or(0)
+        pack["bytes"].as_u64().unwrap_or(0) + pack["external_bytes"].as_u64().unwrap_or(0)
     };
     presets::PRESETS
         .iter()

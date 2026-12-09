@@ -339,6 +339,33 @@ impl Read for Concat<'_> {
     }
 }
 
+/// Read `pack.json` (the archive's first entry) from a pack archive, possibly split in
+/// `parts` (in order), without unpacking the rest: what an install from these files
+/// would fetch on top of them (its `external` NVIDIA wheels) is known before it starts.
+/// Only the archive's start is decompressed. Nothing is checked against a sha256 here.
+pub fn read_archive_manifest(parts: &[PathBuf]) -> Result<PackManifest> {
+    let mut reader: Box<dyn Read> = Box::new(std::io::empty());
+    for p in parts {
+        reader = Box::new(reader.chain(File::open(p)?));
+    }
+    let dec = zstd::stream::read::Decoder::new(reader)?;
+    let mut tar = tar::Archive::new(dec);
+    let mut entry = tar
+        .entries()?
+        .next()
+        .ok_or_else(|| PackError::Invalid("an empty pack archive".into()))??;
+    let path = entry.path()?.to_string_lossy().replace('\\', "/");
+    if !path.ends_with(&format!("/{PACK_JSON}")) {
+        return Err(PackError::Invalid(format!(
+            "the archive's first entry is {path}, not {PACK_JSON}"
+        )));
+    }
+    // A pack.json is a few hundred kB at most; a bigger "first entry" is no pack.
+    let mut bytes = Vec::new();
+    (&mut entry).take(64 << 20).read_to_end(&mut bytes)?;
+    PackManifest::parse(&bytes)
+}
+
 /// Unpack a pack archive (`.tar.zst`, possibly split in `parts`, in order) into
 /// `staging`, then verify the whole archive's sha256 (when given) and every file
 /// against `pack.json`. The archive has one top directory (the pack name); its
@@ -806,6 +833,17 @@ mod tests {
         let staging = tmp.path().join("staging");
         let m = unpack_archive(&parts, Some((&whole_sha, whole_size)), &staging).unwrap();
         assert_eq!(m.name, "torch-cpu-2.13.0");
+        // pack.json alone, from the parts or the whole archive, as unpacking reads it.
+        assert_eq!(read_archive_manifest(&parts).unwrap(), m);
+        assert_eq!(
+            read_archive_manifest(std::slice::from_ref(&archive)).unwrap(),
+            m
+        );
+        // A file that is no pack archive.
+        let junk = tmp.path().join("junk.tar.zst");
+        std::fs::write(&junk, b"not zstd").unwrap();
+        assert!(read_archive_manifest(&[junk]).is_err());
+        assert!(read_archive_manifest(&[]).is_err());
         // The loader's view (bunko_torch::abi::PackManifest) needs these keys.
         let v: serde_json::Value =
             serde_json::from_slice(&std::fs::read(staging.join(PACK_JSON)).unwrap()).unwrap();

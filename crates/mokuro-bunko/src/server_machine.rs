@@ -820,39 +820,66 @@ mod full {
         // fails, naming the file), and this step says so before Install.
         let folder = install_ocr::install_from_setting(&t);
         let mut missing = None;
-        let (bytes, about, source, from) = match install_ocr::install_from_pack(&t, variant) {
-            Some((dir, size)) => (Some(size), false, "folder", Some(dir)),
-            None if folder.is_some() => {
-                missing = Some(install_ocr::pack_file_name(
-                    bunko_update::TARGET,
-                    variant,
-                    bunko_core::VERSION,
-                ));
-                (None, false, "folder", folder)
-            }
-            None => match install_ocr::bundled_offline_dir() {
-                Some(dir) => {
-                    let parts = install_ocr::local_parts(
-                        &dir,
+        // A pack archive here: what its install fetches on top of it (NVIDIA's CUDA
+        // wheels from PyPI), read from its pack.json; None: not known.
+        let external_of = |dir: &Path| {
+            let parts =
+                install_ocr::local_parts(dir, bunko_update::TARGET, variant, bunko_core::VERSION);
+            install_ocr::external_fetch_bytes(&parts, Some(dir), &root)
+        };
+        // `external`: the bytes fetched on top of `bytes` (None: not known);
+        // `included`: `bytes` is the release's rough figure, CUDA libraries included.
+        let (bytes, about, source, external, from, included) =
+            match install_ocr::install_from_pack(&t, variant) {
+                Some((dir, size)) => (
+                    Some(size),
+                    false,
+                    "folder",
+                    external_of(&dir),
+                    Some(dir),
+                    false,
+                ),
+                None if folder.is_some() => {
+                    missing = Some(install_ocr::pack_file_name(
                         bunko_update::TARGET,
                         variant,
                         bunko_core::VERSION,
-                    );
-                    let size: u64 = parts
-                        .iter()
-                        .filter_map(|p| std::fs::metadata(p).ok())
-                        .map(|m| m.len())
-                        .sum();
-                    ((size > 0).then_some(size), false, "bundled", Some(dir))
+                    ));
+                    (None, false, "folder", Some(0), folder, false)
                 }
-                None => (
-                    pack_about_mb(variant).map(|mb| mb * 1024 * 1024),
-                    true,
-                    "release",
-                    None,
-                ),
-            },
-        };
+                None => match install_ocr::bundled_offline_dir() {
+                    Some(dir) => {
+                        let parts = install_ocr::local_parts(
+                            &dir,
+                            bunko_update::TARGET,
+                            variant,
+                            bunko_core::VERSION,
+                        );
+                        let size: u64 = parts
+                            .iter()
+                            .filter_map(|p| std::fs::metadata(p).ok())
+                            .map(|m| m.len())
+                            .sum();
+                        let external = external_of(&dir);
+                        (
+                            (size > 0).then_some(size),
+                            false,
+                            "bundled",
+                            external,
+                            Some(dir),
+                            false,
+                        )
+                    }
+                    None => (
+                        pack_about_mb(variant).map(|mb| mb * 1024 * 1024),
+                        true,
+                        "release",
+                        Some(0),
+                        None,
+                        variant.starts_with("cu"),
+                    ),
+                },
+            };
         // The models already on disk (a model whose files are all there downloads
         // nothing).
         let store = t.engine_config(bunko_engines::Backend::Auto).store();
@@ -896,6 +923,11 @@ mod full {
                 "in_place": in_place,
                 "source": source,
                 "from": from,
+                // NVIDIA's CUDA libraries the install fetches from PyPI on top of
+                // `bytes` (0: none; null: not known before the install starts), and
+                // whether `bytes` (the release's rough figure) includes them already.
+                "external_bytes": if in_place { Some(0) } else { external },
+                "external_included": included,
                 // The archive the install folder lacks (the install would fail).
                 "missing": missing.filter(|_| !in_place),
             },
@@ -1779,6 +1811,37 @@ mod full {
                 )),
                 "{v:#}"
             );
+        }
+
+        /// A pack archive in the install folder: its size, and what the install would
+        /// fetch on top of it read from its pack.json; an archive whose pack.json cannot
+        /// be read leaves that unknown (null), never 0.
+        #[test]
+        fn the_install_folders_pack_says_what_it_fetches_on_top() {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path().join("packs");
+            std::fs::create_dir_all(&folder).unwrap();
+            let name =
+                install_ocr::pack_file_name(bunko_update::TARGET, "cpu", bunko_core::VERSION);
+            std::fs::write(folder.join(&name), b"not a pack archive").unwrap();
+            let storage = dir.path().join("storage");
+            let config = dir.path().join("config.yaml");
+            std::fs::write(
+                &config,
+                format!(
+                    "storage:\n  base_path: {:?}\nocr:\n  local_processing: true\n  backend: cpu\n  autobench: false\n  install_from: {:?}\n",
+                    storage.display().to_string(),
+                    folder.display().to_string()
+                ),
+            )
+            .unwrap();
+            let m = ServerMachine::new(config, storage, None, None, Default::default());
+            let v = setup_ocr(&m, "cpu");
+            let pack = &v["pack"];
+            assert_eq!(pack["source"], "folder", "{v:#}");
+            assert_eq!(pack["bytes"], json!(18), "{v:#}");
+            assert_eq!(pack["external_bytes"], Value::Null, "{v:#}");
+            assert_eq!(pack["external_included"], false, "{v:#}");
         }
 
         /// The install the setup asked for is the wizard's to resume into (`asked`)
