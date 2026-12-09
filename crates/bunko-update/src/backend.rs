@@ -348,8 +348,18 @@ pub fn read_archive_manifest(parts: &[PathBuf]) -> Result<PackManifest> {
     for p in parts {
         reader = Box::new(reader.chain(File::open(p)?));
     }
-    let dec = zstd::stream::read::Decoder::new(reader)?;
-    let mut tar = tar::Archive::new(dec);
+    manifest_from_tar(zstd::stream::read::Decoder::new(reader)?)
+}
+
+/// The most of an archive's decompressed start [`read_archive_manifest`] reads: tar
+/// headers, long names and pack.json (a few hundred kB) fit many times over.
+const MANIFEST_READ_LIMIT: u64 = 64 << 20;
+
+/// [`read_archive_manifest`] from the decompressed tar stream `tar`.
+fn manifest_from_tar(tar: impl Read) -> Result<PackManifest> {
+    // The tar reader reads a long-name or PAX record whole, as big as its header says:
+    // bounded here, the whole stream it sees.
+    let mut tar = tar::Archive::new(tar.take(MANIFEST_READ_LIMIT));
     let mut entry = tar
         .entries()?
         .next()
@@ -360,9 +370,8 @@ pub fn read_archive_manifest(parts: &[PathBuf]) -> Result<PackManifest> {
             "the archive's first entry is {path}, not {PACK_JSON}"
         )));
     }
-    // A pack.json is a few hundred kB at most; a bigger "first entry" is no pack.
     let mut bytes = Vec::new();
-    (&mut entry).take(64 << 20).read_to_end(&mut bytes)?;
+    entry.read_to_end(&mut bytes)?;
     PackManifest::parse(&bytes)
 }
 
@@ -811,6 +820,55 @@ mod tests {
         out
     }
 
+    /// A reader of `len` bytes of 'a' after `head` that counts what was read from it.
+    struct Counted {
+        head: std::io::Cursor<Vec<u8>>,
+        left: u64,
+        read: std::rc::Rc<std::cell::Cell<u64>>,
+    }
+
+    impl Read for Counted {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = match self.head.read(buf)? {
+                0 => {
+                    let n = buf.len().min(self.left as usize);
+                    buf[..n].fill(b'a');
+                    self.left -= n as u64;
+                    n
+                }
+                n => n,
+            };
+            self.read.set(self.read.get() + n as u64);
+            Ok(n)
+        }
+    }
+
+    /// A first entry whose GNU long-name record claims a huge size (a file named like
+    /// the pack, in the install folder the setup page looks at) is refused after a
+    /// bounded read, never read whole into memory.
+    #[test]
+    fn a_huge_first_record_is_refused_after_a_bounded_read() {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::GNULongName);
+        h.set_size(1 << 40);
+        h.set_mode(0o644);
+        h.set_cksum();
+        let read = std::rc::Rc::new(std::cell::Cell::new(0));
+        let src = Counted {
+            head: std::io::Cursor::new(h.as_bytes().to_vec()),
+            left: 256 << 20,
+            read: read.clone(),
+        };
+        let t = std::time::Instant::now();
+        assert!(manifest_from_tar(src).is_err());
+        assert!(
+            read.get() <= MANIFEST_READ_LIMIT + 4096,
+            "read {} bytes",
+            read.get()
+        );
+        assert!(t.elapsed() < std::time::Duration::from_secs(20));
+    }
+
     #[test]
     fn unpack_and_verify_split_archive() {
         let tmp = tempfile::tempdir().unwrap();
@@ -833,7 +891,7 @@ mod tests {
         let staging = tmp.path().join("staging");
         let m = unpack_archive(&parts, Some((&whole_sha, whole_size)), &staging).unwrap();
         assert_eq!(m.name, "torch-cpu-2.13.0");
-        // pack.json alone, from the parts or the whole archive, as unpacking reads it.
+        // A pack.json alone, from the parts or the whole archive, as unpacking reads it.
         assert_eq!(read_archive_manifest(&parts).unwrap(), m);
         assert_eq!(
             read_archive_manifest(std::slice::from_ref(&archive)).unwrap(),
