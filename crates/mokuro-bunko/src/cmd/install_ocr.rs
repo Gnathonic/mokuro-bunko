@@ -699,6 +699,17 @@ mod full {
             .map(PathBuf::from)
     }
 
+    /// Where the install folder was set, to name it to the owner: the variable
+    /// `MOKURO_OCR_INSTALL_FROM` when `env` has it (it wins over the file), else the
+    /// configuration's `ocr.install_from`.
+    pub fn install_from_named_by(env: impl Fn(&str) -> Option<String>) -> &'static str {
+        if env(INSTALL_FROM_ENV).is_some_and(|v| !v.trim().is_empty()) {
+            INSTALL_FROM_ENV
+        } else {
+            "ocr.install_from"
+        }
+    }
+
     /// The pack archive of `variant` in the install folder and its size: what an
     /// install from there unpacks (None: no folder is set, or it holds no such
     /// archive).
@@ -1830,6 +1841,26 @@ pub(crate) mod tests {
     fn touch(p: &Path) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, b"x").unwrap();
+    }
+
+    /// The install folder is named by where it was set: the variable when it is set
+    /// (blank counts as unset), else the configuration key.
+    #[test]
+    fn the_install_folder_is_named_by_where_it_was_set() {
+        let env = |v: Option<&'static str>| {
+            move |k: &str| {
+                (k == INSTALL_FROM_ENV)
+                    .then_some(v)
+                    .flatten()
+                    .map(str::to_string)
+            }
+        };
+        assert_eq!(
+            install_from_named_by(env(Some("/packs"))),
+            "MOKURO_OCR_INSTALL_FROM"
+        );
+        assert_eq!(install_from_named_by(env(Some("  "))), "ocr.install_from");
+        assert_eq!(install_from_named_by(env(None)), "ocr.install_from");
     }
 
     /// The setup's estimate counts NVIDIA's wheels an install would fetch from PyPI:

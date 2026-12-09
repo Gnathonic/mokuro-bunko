@@ -923,6 +923,9 @@ mod full {
                 "in_place": in_place,
                 "source": source,
                 "from": from,
+                // Where `from` was set (the variable or the configuration key).
+                "from_set_by": (source == "folder")
+                    .then(|| install_ocr::install_from_named_by(|k| std::env::var(k).ok())),
                 // NVIDIA's CUDA libraries the install fetches from PyPI on top of
                 // `bytes` (0: none; null: not known before the install starts), and
                 // whether `bytes` (the release's rough figure) includes them already.
@@ -1802,6 +1805,10 @@ mod full {
             assert_eq!(pack["source"], "folder", "{v:#}");
             assert_eq!(pack["from"], json!(folder), "{v:#}");
             assert_eq!(pack["bytes"], Value::Null);
+            // Set in the file here (the test's environment has no such variable).
+            if std::env::var_os(install_ocr::INSTALL_FROM_ENV).is_none() {
+                assert_eq!(pack["from_set_by"], "ocr.install_from", "{v:#}");
+            }
             assert_eq!(
                 pack["missing"],
                 json!(install_ocr::pack_file_name(

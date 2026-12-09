@@ -886,7 +886,10 @@
             $('ocr-elsewhere').checked = false;
         }
         ocrLayout();
-        if (!ocrStep || ocrStepFor !== $('ocr-backend').value) loadOcrStep();
+        // An install folder that lacked the pack is looked at again: the file may be
+        // there now.
+        const missing = ocrStep && ocrStep.machine && ocrStep.machine.pack && ocrStep.machine.pack.missing;
+        if (!ocrStep || ocrStepFor !== $('ocr-backend').value || missing) loadOcrStep(!!missing);
     }
 
     // What the step shows for "here" or "another computer".
@@ -910,20 +913,53 @@
         $('ocr-lede').textContent = 'Bunko reads the text of every volume and saves it beside the volume.';
     }
 
-    async function loadOcrStep() {
+    // `quiet`: a look again (no "Checking…" line; drawn again only when the answer
+    // changed), as while the install folder lacks this computer's pack.
+    async function loadOcrStep(quiet) {
         const backend = $('ocr-backend').value || 'auto';
         ocrStepFor = backend;
-        $('ocr-uses').textContent = 'Checking this computer…';
+        if (!quiet) $('ocr-uses').textContent = 'Checking this computer…';
         try {
             const d = await getJSON('setup/api/ocr?backend=' + encodeURIComponent(backend));
             if (ocrStepFor !== backend) return;
+            const same = quiet && ocrStep && JSON.stringify(d) === JSON.stringify(ocrStep);
             ocrStep = d;
-            renderOcrStep();
-            ocrLayout();
+            if (!same) {
+                renderOcrStep();
+                ocrLayout();
+            }
         } catch (e) {
-            $('ocr-uses').textContent = '';
-            showError($('ocr-error'), e.message);
+            if (!quiet) {
+                $('ocr-uses').textContent = '';
+                showError($('ocr-error'), e.message);
+            }
         }
+        watchPackFolder();
+    }
+
+    // While the install folder lacks this computer's pack, the step looks again every
+    // few seconds by itself (Bunko's window has no reload), until it is there or the
+    // step is left (coming back looks again).
+    let packRecheck = null;
+    const PACK_RECHECK_MS = 5000;
+    function watchPackFolder() {
+        clearTimeout(packRecheck);
+        packRecheck = null;
+        const pack = (ocrStep && ocrStep.machine && ocrStep.machine.pack) || {};
+        if (!pack.missing) return;
+        packRecheck = setTimeout(() => {
+            packRecheck = null;
+            if ($('step-ocr').classList.contains('active')) loadOcrStep(true);
+        }, PACK_RECHECK_MS);
+    }
+
+    // Where the install folder was set, in words, and how to stop using it. A value
+    // from the variable is also written to config.yaml when the setup saves the
+    // settings (every MOKURO_* value is), so both places are named then.
+    function folderSetBy(pack) {
+        return pack.from_set_by === 'MOKURO_OCR_INSTALL_FROM'
+            ? { by: 'the variable MOKURO_OCR_INSTALL_FROM', undo: 'unset that variable, remove ocr.install_from from config.yaml if it is there too,' }
+            : { by: 'ocr.install_from in config.yaml', undo: 'remove that line' };
     }
 
     function selectedPreset() {
@@ -989,15 +1025,29 @@
             ? d.layers_pinned + ' sets the layers here: Bunko installs what they need.'
             : 'Each layer writes its own OCR file. Your own list of layers can be set up later, under OCR in the admin panel.';
         if (pack.source === 'folder' && !pack.in_place && !pack.missing) {
-            $('ocr-presets-note').textContent += ' The backend pack comes from ' + pack.from + ' (ocr.install_from).';
+            $('ocr-presets-note').textContent += ' The backend pack comes from ' + pack.from + ' (set by ' + folderSetBy(pack).by + ').';
         }
         // The install folder lacks this computer's pack: said before Install (the
         // install takes the pack from that folder only, so it would fail).
         const miss = $('ocr-pack-missing');
         miss.hidden = !pack.missing;
+        miss.replaceChildren();
         if (pack.missing) {
-            miss.textContent = 'The install folder ' + pack.from + ' (ocr.install_from) has no ' + pack.missing
-                + ', the backend pack this computer needs. Put that file there, or clear ocr.install_from to download it, then reload this page.';
+            const set = folderSetBy(pack);
+            miss.append(document.createTextNode('The install folder ' + pack.from + ' (set by ' + set.by + ') has no ' + pack.missing
+                + ', the backend pack this computer needs. Put that file there: this step sees it by itself. To download it instead, '
+                + set.undo + ' and start Bunko again. '));
+            const again = document.createElement('button');
+            again.type = 'button';
+            again.className = 'btn btn--secondary btn--sm';
+            again.id = 'ocr-pack-recheck';
+            again.textContent = 'Check again';
+            again.addEventListener('click', async () => {
+                again.disabled = true;
+                await loadOcrStep(true);
+                again.disabled = false;
+            });
+            miss.append(again);
         }
     }
 
