@@ -103,7 +103,7 @@
                     <dl class="kv" id="update-kv"><dt>Status</dt><dd>Checking…</dd></dl>
                     <div class="form-group" id="update-auto-box">
                         <label class="check" id="update-auto-proc-row" hidden><input type="checkbox" id="update-auto-proc"> Install updates automatically (processor) <span class="cli-hint">processor.auto_update</span></label>
-                        <p class="form-hint">Off by default. When on, an update is held until nothing is running (the running volume or upload finishes first), installed, and the program restarts. Never a downgrade.</p>
+                        <p class="form-hint">On by default. An update is held until nothing is running (the running volume or upload finishes first), installed, and the program restarts. Never a downgrade. Untick the box to update by hand (Docker and package-managed installs are always updated by you).</p>
                         <p class="form-error" id="err-update-auto" role="alert" hidden></p>
                     </div>
                     <div class="panel__footer"><button type="button" class="btn btn--secondary" id="update-check">Check again</button><button type="button" class="btn btn--primary" data-job="update-apply" id="update-apply" disabled>Install the update</button></div>

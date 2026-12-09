@@ -1,24 +1,41 @@
-// Home: the chooser. Library server: the tray runs a server and the browser moves to
-// its own setup page (then its admin panel). Processor: the local pairing page.
+// Home. Nothing set up: the first screen, "What is this Bunko for?", asked once. A
+// library (simple or host): `/app/api/server/new` makes Bunko's config with the default
+// folder, starts the library server (the tray runs it) and the window goes on to the
+// server's setup wizard at its next step, the purpose carried over. A processor: the
+// pairing page; nothing is made for a library. Something set up: what it is, and what
+// can be added (`?add=library` is the first screen without the processor).
 (function () {
   'use strict';
-  const { esc, get, post, info, showError, setBusy, wirePickers } = window.App;
+  const { esc, post, info, showError, setBusy, wirePickers } = window.App;
   const $ = (id) => document.getElementById(id);
   let i = null;
 
-  async function startServer() {
-    const btn = $('server-go');
-    const status = $('server-status');
+  const checked = () => {
+    const el = document.querySelector('input[name="purpose"]:checked');
+    return el ? el.value : '';
+  };
+
+  async function getStarted() {
+    const purpose = checked() || 'host';
+    if (purpose === 'processor') {
+      window.location.href = '/app/setup/processor';
+      return;
+    }
+    const btn = $('start-btn');
+    const status = $('start-status');
+    showError($('home-error'), null);
     setBusy(btn, true, 'Starting…');
-    status.textContent = 'Starting the server…';
+    status.textContent = 'Starting Bunko…';
     try {
-      const r = await post('/app/api/server/new', { storage: $('storage').value.trim() });
+      const body = { purpose: purpose };
+      // Bunko's folder only when the default cannot be written.
+      if (!$('storage-group').hidden) body.storage = $('storage').value.trim();
+      const r = await post('/app/api/server/new', body);
       if (!r.up || !r.open) {
         status.textContent = '';
-        showError($('home-error'), new Error(r.error || ('The server did not start.' + (r.output ? '\n' + r.output : ''))));
+        showError($('home-error'), new Error(r.error || ('Bunko did not start.' + (r.output ? '\n' + r.output : ''))));
         return;
       }
-      status.textContent = 'Opening ' + r.open + '…';
       window.location.href = r.open;
     } catch (e) {
       status.textContent = '';
@@ -28,49 +45,77 @@
     }
   }
 
-  async function load() {
-    try {
-      i = await info(true);
-      $('state-server').textContent = i.config_exists ? 'Set up · opens its admin panel' : '';
-      if (!i.ocr_build) {
-        const el = $('choice-processor');
-        el.removeAttribute('href');
-        el.setAttribute('aria-disabled', 'true');
-        el.style.opacity = '0.5';
-        $('state-processor').textContent = 'Needs the full build';
-      } else if (i.processor_config_exists) {
-        $('state-processor').textContent = 'Paired';
-        $('choice-processor').href = '/app/settings';
-      }
+  function welcome(addLibrary) {
+    const processor = i.ocr_build && !addLibrary;
+    const simple = !!i.ocr_build;
+    $('purpose-simple-card').hidden = !simple;
+    $('purpose-processor-card').hidden = !processor;
+    if (!simple && !processor) {
+      // One choice only (a lite build): straight into hosting, as the wizard words it.
+      $('purpose-cards').hidden = true;
+      $('welcome-text').textContent = 'Set up your library in a few steps: where it lives, who reads it, and its OCR.';
+    }
+    const def = document.querySelector('input[name="purpose"][value="' + (simple ? 'simple' : 'host') + '"]');
+    if (def) def.checked = true;
+    const check = i.server_storage_check;
+    if (check && check.writable === false) {
       $('storage').value = i.server_storage;
-      window.App.storageNote($('storage-note'), $('storage'), i.server_storage_check);
+      $('storage-group').hidden = false;
+      window.App.storageNote($('storage-note'), $('storage'), check);
+    }
+    $('welcome').hidden = false;
+    $('start-btn').addEventListener('click', getStarted);
+  }
 
-      const r = await get('/app/api/instances');
-      const items = [];
-      if (r.library && r.library.up) {
-        items.push('<li>Library server: <a href="' + esc(r.library.url) + '/_admin" target="_blank" rel="noopener">admin panel</a>' +
-          ' · <a href="' + esc(r.library.url) + '" target="_blank" rel="noopener">' + esc(r.library.url) + '</a></li>');
-      }
-      r.instances.filter((x) => x.alive && x.role === 'processor').forEach((x) => {
-        items.push('<li>Processor (' + esc(x.version) + ')' +
-          (x.dashboard ? ' — <a href="' + esc(x.dashboard) + '">its status</a>' : '') + '</li>');
+  function overview() {
+    const have = [];
+    if (i.config_exists) {
+      have.push('<li><strong>Library</strong> · <a href="#" id="open-library">' +
+        (i.in_app ? 'open its admin panel' : 'open it') + '</a></li>');
+    }
+    if (i.processor_config_exists) {
+      have.push('<li><strong>Processor</strong> (OCR for a library on another machine) · <a href="/app/settings">its settings</a></li>');
+    }
+    $('setup-list').innerHTML = have.join('');
+    const add = [];
+    if (i.config_exists && !i.processor_config_exists && i.ocr_build) {
+      add.push('<li><a href="/app/setup/processor">Also use this computer as a processor</a> for a library on another machine</li>');
+    }
+    if (i.processor_config_exists && !i.config_exists) {
+      add.push('<li><a href="/app/?add=library">Add a library on this computer</a></li>');
+    }
+    $('add-list').innerHTML = add.join('');
+    $('add-panel').hidden = add.length === 0;
+    $('overview').hidden = false;
+    const open = $('open-library');
+    if (open) {
+      open.addEventListener('click', async (ev) => {
+        ev.preventDefault();
+        try {
+          const r = await post('/app/api/server/start');
+          if (!r.up) throw new Error(r.error || 'The library server did not start.');
+          window.location.href = r.in_app ? i.app_admin : (r.url + (i.admin_path || '/_admin'));
+        } catch (e) {
+          showError($('overview-error'), e);
+        }
       });
-      $('running-list').innerHTML = items.join('');
-      $('running-panel').hidden = items.length === 0;
-    } catch (e) {
-      showError($('home-error'), e);
     }
   }
 
-  document.addEventListener('DOMContentLoaded', () => {
+  document.addEventListener('DOMContentLoaded', async () => {
     wirePickers();
-    $('choice-server').addEventListener('click', (ev) => {
-      ev.preventDefault();
-      if (i && i.config_exists) { startServer(); return; }
-      $('server-start').hidden = false;
-      $('storage').focus();
-    });
-    $('server-go').addEventListener('click', startServer);
-    load();
+    try {
+      i = await info(true);
+    } catch (e) {
+      $('welcome').hidden = false;
+      showError($('home-error'), e);
+      return;
+    }
+    const addLibrary = new URLSearchParams(window.location.search).get('add') === 'library';
+    if (!i.config_exists && (!i.processor_config_exists || addLibrary)) {
+      welcome(addLibrary);
+    } else {
+      overview();
+    }
   });
 })();

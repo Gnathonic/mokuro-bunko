@@ -209,6 +209,9 @@ impl FeedState for NoFeedState {}
 /// version, or a `series.json` in a series folder without facts (task 8 persists it
 /// as a submission).
 pub type ForeignJsonFn = Arc<dyn Fn(&RelPath, &str, &str) + Send + Sync>;
+/// Called when another writer changed the lease marker at the library root (another
+/// Bunko's claim, heartbeat, take over or release).
+pub type ForeignMarkerFn = Arc<dyn Fn() + Send + Sync>;
 
 /// Test-only: called on the engine task with every STEADY page's items as the
 /// provider answered them, before the page waits for the commit window (feature
@@ -695,6 +698,7 @@ struct Core<B: Backend> {
     hooks: Option<Arc<dyn CloudHooks>>,
     fstate: Arc<dyn FeedState>,
     on_json: Option<ForeignJsonFn>,
+    on_marker: Option<ForeignMarkerFn>,
     clock: Clock,
     state_tx: watch::Sender<EngineState>,
     signals: Arc<Signals>,
@@ -909,6 +913,14 @@ impl<B: Backend> Core<B> {
             })
         {
             enqueue(c, "json", &b.to_string(), &n.pid, &n.cver, false)?;
+        }
+        if !n.is_dir
+            && !changes.is_empty()
+            && let Some(b) = &post
+            && b.segments().len() == 1
+            && last_seg(b) == crate::status::MARKER_NAME
+        {
+            enqueue(c, "marker", &b.to_string(), &n.pid, &n.cver, false)?;
         }
         out.extend(changes);
         Ok(foreign)
@@ -1251,6 +1263,11 @@ impl<B: Backend> Core<B> {
                         f(&rel, b, cv);
                     }
                 }
+                "marker" => {
+                    if let Some(f) = &self.on_marker {
+                        f();
+                    }
+                }
                 "series_check" => {
                     let facts = self
                         .hooks
@@ -1295,6 +1312,7 @@ impl<B: Backend> Feed<B> {
                 hooks: None,
                 fstate: Arc::new(NoFeedState),
                 on_json: None,
+                on_marker: None,
                 clock: Clock::now(),
                 state_tx,
                 signals: Arc::new(Signals::new(cfg.active_for)),
@@ -1333,6 +1351,13 @@ impl<B: Backend> Feed<B> {
     /// Where foreign `series.json` / `catalog.json` versions are reported.
     pub fn on_foreign_json(mut self, f: ForeignJsonFn) -> Self {
         self.core.on_json = Some(f);
+        self
+    }
+
+    /// Where a foreign write of the lease marker at the library root is reported (the
+    /// lease then looks at the marker set at once, not at its next heartbeat).
+    pub fn on_foreign_marker(mut self, f: ForeignMarkerFn) -> Self {
+        self.core.on_marker = Some(f);
         self
     }
 

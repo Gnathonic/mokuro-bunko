@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 const COOLDOWN: Duration = Duration::from_secs(3);
 
 /// The backends a page may choose (`skip` is "OCR on this machine" off).
-pub const CHOOSABLE_BACKENDS: [&str; 4] = ["auto", "cpu", "cuda", "rocm"];
+pub const CHOOSABLE_BACKENDS: [&str; 5] = ["auto", "cpu", "cuda", "rocm", "vulkan"];
 
 fn machine(s: &AdminState) -> Result<Arc<dyn Machine>, Response> {
     s.deps
@@ -171,6 +171,59 @@ pub(super) async fn install(s: &AdminState, req: &ApiRequest) -> Response {
     blocking(move || result(m.install(reinstall)))
         .await
         .unwrap_or_else(|r| r)
+}
+
+/// `GET /api/machine/install`: where this machine's OCR install stands, part by part
+/// (what the setup's Done page follows once setup is over).
+pub(super) async fn install_status(s: &AdminState) -> Response {
+    let m = match machine(s) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    blocking(move || ok(m.install_status()))
+        .await
+        .unwrap_or_else(|r| r)
+}
+
+/// `GET` / `PUT {on}` `/api/machine/autostart`: the desktop tray's "Start at login",
+/// from the desktop app's own pages only (the setup's Done page): a page on the
+/// network port, a terminal server's or a browser elsewhere is answered 404, as the
+/// login item is the desktop user's. `{available, on}`.
+pub(super) async fn autostart(s: &AdminState, req: &ApiRequest) -> Response {
+    if !req.ctx.identity.in_app {
+        return error(404, "Start at login is set in the desktop app");
+    }
+    let m = match machine(s) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let set = if req.method == http::Method::PUT {
+        match req.json() {
+            Ok(d) => match d.get("on").and_then(Value::as_bool) {
+                Some(b) => Some(b),
+                None => return error(400, "on: true or false"),
+            },
+            Err(r) => return r,
+        }
+    } else {
+        None
+    };
+    if let Some(on) = set {
+        tracing::info!(
+            "the desktop app: start at login {}",
+            if on { "on" } else { "off" }
+        );
+    }
+    blocking(move || match m.autostart(set) {
+        // `on`: this program starts at sign-in; `other`: another copy of Bunko does.
+        Ok(Some(a)) => {
+            ok(json!({"available": true, "on": a.on && a.ours, "other": a.on && !a.ours}))
+        }
+        Ok(None) => ok(json!({"available": false, "on": false, "other": false})),
+        Err(e) => error(409, e),
+    })
+    .await
+    .unwrap_or_else(|r| r)
 }
 
 /// `POST /api/machine/remove`: this machine runs no OCR any more, then its installed

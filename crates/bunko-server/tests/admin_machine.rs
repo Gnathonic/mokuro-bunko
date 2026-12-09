@@ -58,6 +58,11 @@ impl Machine for Fake {
     fn logs(&self, lines: usize) -> Value {
         json!({"path": "/x/server.log", "text": format!("{lines} lines")})
     }
+    fn install_status(&self) -> Value {
+        json!({"install": {"state": "running", "stage": "models", "parts": [
+            {"id": "model:hayai-nova", "label": "hayai-nova", "state": "running", "started": 5}
+        ]}, "running": true, "ready": false, "local": true, "now": 9, "seen_on": "gfx1201"})
+    }
 }
 
 /// This server's OCR as the admin panel drives it: the settings it is handed, and when
@@ -157,6 +162,7 @@ async fn admins_only_and_absent_without_a_machine() {
             Some(json!({"backend": "cpu"})),
         ),
         ("POST", "/_admin/api/machine/install", Some(json!({}))),
+        ("GET", "/_admin/api/machine/install", None),
         ("POST", "/_admin/api/machine/remove", Some(json!({}))),
         (
             "POST",
@@ -283,6 +289,25 @@ async fn install_jobs_and_logs() {
         .await;
     assert_eq!(r.status, 200);
     assert_eq!(fake.installs.lock().as_slice(), &[true]);
+    // Where it stands, part by part (the setup's Done page follows it).
+    let r = h
+        .call("GET", "/_admin/api/machine/install", Some(&admin), None)
+        .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["running"], true);
+    assert_eq!(r.json()["install"]["parts"][0]["id"], "model:hayai-nova");
+    // Start at login is the desktop app's: never from a page on the network port.
+    for method in ["GET", "PUT"] {
+        let r = h
+            .call(
+                method,
+                "/_admin/api/machine/autostart",
+                Some(&admin),
+                (method == "PUT").then(|| json!({"on": true})),
+            )
+            .await;
+        assert_eq!(r.status, 404, "{method}");
+    }
     let r = h
         .call(
             "POST",

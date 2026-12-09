@@ -159,7 +159,7 @@ impl ksni::Tray for Sni {
         ));
         items.push(self.item(id::RESUME, "Resume", m.can_resume));
         items.push(MenuItem::Separator);
-        items.push(self.item(id::ADMIN, "Open admin panel", m.admin_url.is_some()));
+        items.push(self.item(id::ADMIN, m.admin_text(), m.admin_url.is_some()));
         if m.processor_up {
             items.push(self.item(id::PROCESSOR, "Open processor", true));
         }
@@ -283,7 +283,7 @@ pub fn run(setup: Setup) -> anyhow::Result<()> {
                 _ = int.recv() => {}
             }
             tracing::info!("signal: quitting");
-            send(UserEvent::Menu(id::QUIT.to_string()));
+            send(UserEvent::Menu(id::QUIT_ON_SIGNAL.to_string()));
         });
     }
     let (mut app, lock) = App::start(setup, send.clone());

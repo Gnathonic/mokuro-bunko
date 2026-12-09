@@ -211,7 +211,7 @@
     await loadAutoUpdate();
   }
 
-  // The opt-in: the library server's update.auto and/or the processor's
+  // The switch: the library server's update.auto and/or the processor's
   // processor.auto_update, whichever this machine has.
   async function loadAutoUpdate() {
     showError($('err-update-auto'), null);
@@ -244,6 +244,12 @@
   const LOADERS = { processor: loadProcessor, ocr: loadOcr, logs: loadLogs, doctor: () => {}, update: loadUpdate };
 
   document.addEventListener('DOMContentLoaded', async () => {
+    // No processor on this machine: its settings have nothing behind them; pairing does.
+    const here = await info().catch(() => null);
+    if (here && here.role !== 'processor' && !here.processor_config_exists) {
+      window.location.replace('/app/setup/processor');
+      return;
+    }
     wirePickers();
     wireJobs();
     document.querySelectorAll('.settings-rail a[data-section]').forEach((a) => {

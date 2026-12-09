@@ -5,8 +5,11 @@
 // choice, "Create it?", Sign in again, Change pairing (a Disconnect, then a Connect
 // with the other reader), Disconnect (Wait / Export / Discard), Take over, readers,
 // "Keep this copy" / "Keep that copy" of a blocked case merge; "Recent merges".
-// A library in a folder you choose (Local folder) connects like a cloud one, with a
-// typed path or, for an admin on this machine, Browse… (`/_admin/api/fs`).
+// A library in a folder you choose (Local folder) connects like a cloud one, through
+// the setup wizard's folder field (_static/folder-field.js): the system's folder dialog
+// in Bunko's window, a folder sheet for an admin on this machine (`/_admin/api/fs`), a
+// typed path elsewhere; what the folder holds shows as soon as it is chosen
+// (`/_admin/api/storage/folder`).
 // Nothing here ever sees a token or a password beyond the form it was typed into.
 'use strict';
 
@@ -56,9 +59,62 @@ function stHealth(st) {
         case 'needs-reauth': return st.connected ? 'Needs sign-in' : 'Not connected';
         case 'blocked': return 'Paused: ' + (h.reason || 'quota');
         case 'suspect': return 'Holding removals (many files disappeared at once)';
-        case 'lease-held': return 'Standby: ' + (h.by || 'another Bunko') + ' manages this library';
+        case 'lease-held': return (h.by || 'Another Bunko') + ' is using this library';
         default: return h.state || '-';
     }
+}
+
+// How long ago an ISO time was, as "5 min", "2 h", "3 days" ("less than a minute").
+function stSince(iso) {
+    const t = Date.parse(iso || '');
+    if (!Number.isFinite(t)) return 'a while';
+    const s = Math.max(0, Math.round((Date.now() - t) / 1000));
+    if (s < 60) return 'less than a minute';
+    if (s < 3600) return Math.round(s / 60) + ' min';
+    if (s < 86400) return Math.round(s / 3600) + ' h';
+    return Math.round(s / 86400) + ' days';
+}
+
+// The other Bunko the lease question is about (its instance id), for "Leave it to".
+let storageLeaseOther = null;
+
+// Another Bunko holds the library (`standby`), or took it from this one (`lost`): ask
+// which one should look after it, worded by who the other one seems to be (`kind`).
+function renderLeaseAsk(lease) {
+    const h = lease.holder || {};
+    const ask = (lease.state === 'standby' || lease.state === 'lost') && lease.ask !== false;
+    stEl('sl-ask').hidden = !ask;
+    storageLeaseOther = ask ? h.instance_id : null;
+    if (!ask) return;
+    const name = h.name || 'another Bunko';
+    const use = stEl('sl-use');
+    const leave = stEl('sl-leave');
+    const hint = stEl('sl-ask-hint');
+    if (lease.state === 'lost') {
+        stText('sl-ask-title', 'Another Bunko took over this library');
+        stText('sl-ask-text', '"' + name + '" took over this library ' + stSince(h.claimed_at) + ' ago. This Bunko has stopped writing to it.');
+        use.textContent = 'Take it back';
+    } else {
+        stText('sl-ask-title', 'Another Bunko is using this library');
+        stText('sl-ask-text', '"' + name + '" last checked in ' + stSince(h.last_seen) + ' ago. Only one Bunko can look after a library at a time.');
+        use.textContent = 'Use this computer instead';
+    }
+    leave.textContent = 'Leave it to ' + name;
+    // `earlier-install` rests on a name and `own-copy` on a copied id: either can be
+    // another Bunko that is running, so the page says when to choose this computer and
+    // marks neither answer as the likelier one. Another computer's Bunko is most
+    // likely right to keep the library.
+    const mine = lease.kind === 'earlier-install' || lease.kind === 'own-copy';
+    const choose = ', choose \u201c' + use.textContent + '\u201d.';
+    hint.hidden = !mine;
+    hint.textContent = lease.kind === 'earlier-install'
+        ? 'If that was this computer before a reinstall' + choose
+        : lease.kind === 'own-copy' ? "If this Bunko's data was restored from a backup" + choose : '';
+    use.className = 'btn btn--sm btn--secondary';
+    leave.className = 'btn btn--sm ' + (mine ? 'btn--secondary' : 'btn--primary');
+    const actions = stEl('sl-ask-actions');
+    if (mine) actions.replaceChildren(use, leave);
+    else actions.replaceChildren(leave, use);
 }
 
 // How often the feed asks the provider for changes, and why (0.8 §5.3).
@@ -129,14 +185,20 @@ async function loadStorage() {
     stEl('st-disconnect').hidden = !cloud;
     stEl('st-pairing-change').hidden = !(st.backend === 'gdrive' && st.pairing && !st.pairing.startsWith('custom'));
     stEl('st-change').textContent = cloud ? 'Use another library…' : 'Keep the library in a folder or the cloud…';
-    // Readers.
+    // Readers. The panel's tabs follow the server (a change made elsewhere too).
     stEl('sr-serve').checked = !!st.serve_readers;
+    if (typeof hostsReaders === 'function' && hostsReaders() !== !!st.serve_readers) setPanelMode(!!st.serve_readers);
     stEl('sr-progress-row').hidden = !(cloud && st.serve_readers);
     if (cloud && st.serve_readers) await loadStorageUsers(st.progress_user);
     // Outbox, caches, conflicts.
     const ob = st.outbox;
     stEl('storage-outbox').hidden = !ob;
     if (ob) {
+        // Folded away without readers, unless something in it needs attention
+        // (the server's `attention`: a conflict, a failed upload, or one held for
+        // another reason than the library's first claim, which every upload waits for).
+        stFoldAttention('storage-outbox-fold', 'so-badge', typeof ob.attention === 'boolean' ? ob.attention
+            : (st.conflicts || []).length > 0 || (ob.held || 0) > 0 || (ob.failed || 0) > 0);
         stText('so-owed', ob.owed + (ob.uploading ? ' (' + ob.uploading + ' uploading now)' : ''));
         stText('so-oldest', ob.oldest ? ob.oldest.path + ' (' + ob.oldest.state.toLowerCase() + ', ' + ob.oldest.attempts + ' tries)' : '');
         stText('so-error', ob.last_error);
@@ -193,12 +255,14 @@ async function loadStorage() {
     const lease = st.lease;
     stEl('storage-lease').hidden = !lease;
     if (lease) {
+        const asking = ['standby', 'lost'].includes(lease.state) && lease.ask !== false;
+        stFoldAttention('storage-lease-fold', 'sl-badge', asking || lease.state === 'heartbeat-failed');
         stText('sl-state', {
             'not-started': 'Starts after the first sync',
-            claiming: lease.detail ? lease.detail + ' (uploads wait until then)' : 'Claiming: uploads wait until no other Bunko answers (the first claim takes a few minutes)',
+            claiming: 'Claiming: uploads wait a moment',
             held: 'Held by this Bunko',
-            standby: 'Standby: another Bunko manages this library',
-            lost: 'Lost to another Bunko',
+            standby: 'Another Bunko is using this library: this one writes nothing to it',
+            lost: 'Taken over by another Bunko: this one writes nothing to it',
             'heartbeat-failed': 'Heartbeat failed, retrying' + (lease.error ? ': ' + lease.error : ''),
             released: 'Released',
         }[lease.state] || lease.state);
@@ -206,9 +270,29 @@ async function loadStorage() {
         stText('sl-holder', h.ours ? 'this Bunko' : (h.name || h.instance_id || ''));
         stText('sl-epoch', h.epoch);
         stText('sl-seen', h.last_seen);
-        stEl('sl-takeover').hidden = !lease.can_take_over;
+        renderLeaseAsk(lease);
+        // Left to the other Bunko: no question, but it can still be taken over here.
+        stEl('sl-takeover').hidden = !lease.can_take_over || asking;
+        const from = lease.state === 'held' ? lease.took_over_from : null;
+        stEl('sl-notice').hidden = !from;
+        if (from) {
+            const when = Date.parse(from.last_seen || '');
+            stText('sl-notice', 'Took over from "' + (from.name || from.instance_id) + '", last seen '
+                + (Number.isFinite(when) ? new Date(when).toLocaleString() : 'a while ago') + '.');
+        }
     }
     renderStorageConnect(st.connect || {}, st);
+}
+
+// A folded card that needs attention shows a badge on its title and opens once,
+// when the need appears (closing it again is the reader's choice).
+function stFoldAttention(foldId, badgeId, needs) {
+    const fold = stEl(foldId);
+    const badge = stEl(badgeId);
+    if (!fold || !badge) return;
+    badge.hidden = !needs;
+    if (needs && fold.dataset.attention !== '1') fold.open = true;
+    fold.dataset.attention = needs ? '1' : '';
 }
 
 async function loadStorageUsers(selected) {
@@ -229,11 +313,141 @@ async function saveStorageReaders() {
     const user = stEl('sr-progress').value || null;
     try {
         await apiPut('/storage/readers', { serve_readers: serve, progress_user: serve ? user : null });
-        showToast(serve ? 'Readers connect to this Bunko.' : 'Readers keep reading from the cloud; this Bunko serves none.', 'success');
+        const cloud = storageState && storageState.backend !== 'local';
+        showToast(serve ? 'Readers connect to this Bunko.'
+            : cloud ? 'Readers keep reading from the cloud; this Bunko serves none.' : 'Readers no longer connect to this Bunko.', 'success');
+        setPanelMode(serve);
         loadStorage();
     } catch (err) {
+        if (serve && err.payload && err.payload.password_required) {
+            // The admin has no password after all: ask for one.
+            panelMode = Object.assign({}, panelMode || {}, { has_password: false });
+            stEl('sr-serve').checked = true;
+            storageReadersSwitch();
+            return;
+        }
         showToast(err.message, 'error');
     }
+}
+
+// "Let readers connect": off is immediate. On asks first when it needs to: an admin
+// with no password (a server set up to listen on this computer only) sets one in
+// the same request, and a server that listens on this computer only says that
+// readers elsewhere cannot reach it yet (the switch does not open it to the
+// network). Until the form is sent, the switch stays off.
+//
+// In the desktop app (panel.in_app) there is no admin account yet, and Bunko has no
+// network port: letting readers connect makes the account `admin` with the password
+// asked here (unless an admin with a password exists), opens the port, and the admin
+// page moves to the web, where that account signs in.
+function storageReadersSwitch() {
+    if (!stEl('sr-serve').checked) {
+        storageReadersCancel();
+        saveStorageReaders();
+        return;
+    }
+    const mode = panelMode || {};
+    const needPassword = mode.has_password === false;
+    const inApp = !!mode.in_app;
+    const local = !inApp && !!mode.local_only;
+    if (!needPassword && !local && !inApp) {
+        saveStorageReaders();
+        return;
+    }
+    stEl('sr-serve').checked = false;
+    if (inApp) {
+        stEl('sr-local').textContent = 'Bunko then opens its network port for readers, and its admin page moves from this window to the web, where you sign in as the admin.';
+        const hint = stEl('sr-password').querySelector('.form-hint');
+        if (hint) hint.textContent = 'Readers sign in with accounts, and so does the admin page on the web: the admin account "admin" is made now, with this password.';
+    }
+    stEl('sr-local').hidden = !local && !inApp;
+    stEl('sr-password').hidden = !needPassword;
+    stReadersError('');
+    stEl('sr-enable').hidden = false;
+    (needPassword ? stEl('sr-password-new') : stEl('sr-enable-btn')).focus();
+}
+
+function storageReadersCancel() {
+    stEl('sr-enable').hidden = true;
+    stEl('sr-password-new').value = '';
+    stEl('sr-password-again').value = '';
+    stReadersError('');
+}
+
+function stReadersError(msg) {
+    const el = stEl('sr-enable-error');
+    el.textContent = msg || '';
+    el.hidden = !msg;
+}
+
+async function storageReadersEnable() {
+    const needPassword = !stEl('sr-password').hidden;
+    const body = { serve_readers: true, progress_user: stEl('sr-progress').value || null };
+    const password = stEl('sr-password-new').value;
+    if (needPassword) {
+        if (password.length < 8) { stReadersError('The password needs at least 8 characters.'); return; }
+        if (password !== stEl('sr-password-again').value) { stReadersError('The two passwords are not the same.'); return; }
+        body.admin_password = password;
+    }
+    stReadersError('');
+    const btn = stEl('sr-enable-btn');
+    btn.disabled = true;
+    // A new password ends this tab's session: nothing polls with it meanwhile.
+    stopStoragePolling();
+    let r;
+    try {
+        r = await apiPut('/storage/readers', body);
+    } catch (err) {
+        if (err.payload && err.payload.password_required) stEl('sr-password').hidden = false;
+        stReadersError(err.message);
+        btn.disabled = false;
+        startStoragePolling();
+        return;
+    }
+    if (r.web_admin) {
+        // The desktop app's window: the admin page is on the web from now on.
+        storageMovedToWeb(r.web_admin, r.admin_created);
+        return;
+    }
+    if (r.password_set) {
+        // Sign in again with the password just set (the old session ended with it).
+        const user = JSON.parse(sessionStorage.getItem('mokuro_user') || '{}');
+        try {
+            await window.mokuroAuth.signIn(user.username, password);
+        } catch (_) {
+            window.mokuroAuth.clear();
+            window.location.href = 'login?next=' + encodeURIComponent('_admin#storage');
+            return;
+        }
+    }
+    btn.disabled = false;
+    storageReadersCancel();
+    setPanelMode(true, r.password_set ? { has_password: true } : null);
+    showToast(r.password_set ? 'Password set. Readers connect to this Bunko.' : 'Readers connect to this Bunko.', 'success');
+    loadStorage();
+    startStoragePolling();
+}
+
+// Readers connect, and the admin page left the desktop app for the web: say where
+// (the link opens in the browser), in place of the panel.
+function storageMovedToWeb(url, admin) {
+    const main = document.querySelector('.admin-main') || document.body;
+    const box = document.createElement('div');
+    box.className = 'card';
+    const h = document.createElement('h2');
+    h.textContent = 'Readers connect to this Bunko';
+    const p = document.createElement('p');
+    p.textContent = 'Its admin page is on the web now. Sign in there as '
+        + (admin || 'the admin') + ', with the password you set: ';
+    const a = document.createElement('a');
+    a.href = url;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    a.textContent = url;
+    p.appendChild(a);
+    box.append(h, p);
+    main.replaceChildren(box);
+    document.querySelectorAll('.tabs').forEach((t) => { t.style.display = 'none'; });
 }
 
 // ---- Connect ------------------------------------------------------------------------
@@ -248,10 +462,6 @@ function storageShowConnect(reauth) {
         stEl('sc-provider').value = conf.backend;
     }
     if (conf.google_project && conf.google_project !== 'custom') stEl('sc-reader-select').value = conf.google_project;
-    const pinnedPath = (conf.pinned || {}).path;
-    if (pinnedPath || (conf.path && !stEl('sc-folder-path').value)) stEl('sc-folder-path').value = pinnedPath || conf.path;
-    stEl('sc-folder-path').readOnly = !!pinnedPath;
-    stEl('sc-folder-pinned').hidden = !pinnedPath;
     if (conf.webdav) {
         if (conf.webdav.url) stEl('sc-dav-url').value = conf.webdav.url;
         if (conf.webdav.username) stEl('sc-dav-user').value = conf.webdav.username;
@@ -271,10 +481,8 @@ function storageConnectForm() {
     stEl('sc-mega').hidden = p !== 'mega';
     stEl('sc-webdav').hidden = p !== 'webdav';
     stEl('sc-folder').hidden = p !== 'folder';
-    if (p !== 'folder') stEl('sc-folder-picker').hidden = true;
-    // Browse… lists this machine's folders: for a browser on this machine only (the
-    // server refuses anyone else).
-    stEl('sc-folder-browse').hidden = !STORAGE_LOOPBACK || stEl('sc-folder-path').readOnly;
+    if (p === 'folder') storageFolderField((storageState && storageState.configured) || {});
+    else stEl('sc-connect').disabled = false;
     // OneDrive's code is for work or school accounts (personal ones cannot use one).
     stEl('sc-code').hidden = !(p === 'gdrive' || p === 'onedrive');
     stEl('sc-code').textContent = p === 'onedrive' ? 'Use a sign-in code (work or school)' : 'Use a code instead';
@@ -296,11 +504,12 @@ async function storageConnect(flow) {
         loadStorage();
         return;
     }
-    const path = stEl('sc-folder-path').value.trim();
+    const path = storageFolder ? storageFolder.value() : '';
     if (p === 'folder') {
-        // A full path: /…, ~, a drive letter (D:\ or D:/) or a share (\\server\share).
-        if (!path) { showToast('Enter the folder\'s full path.', 'error'); return; }
-        if (!/^(\/|~|[A-Za-z]:[\\/]|\\\\)/.test(path)) { showToast('Enter the full path: it starts with / or a drive letter.', 'error'); return; }
+        if (!path) { showToast('Choose the library folder, or type its path.', 'error'); return; }
+        // The server's own refusal, already shown under the field.
+        const look = storageFolder.current();
+        if (look && look.usable === false) { showToast(look.detail || look.title, 'error'); return; }
     }
     const where = p === 'folder' ? path : STORAGE_NAMES[p];
     if (st.backend === 'local' && !confirm('Keep the library in ' + where + ' instead? This is a different library: the one on this computer stays where it is.')) return;
@@ -418,7 +627,8 @@ function renderStorageConnect(c, st) {
         }
         case 'connected': {
             const ck = c.check || {};
-            p((c.provider === 'folder' ? 'Folder: ' + (ck.folder || c.account || '?') : 'Connected as ' + (c.account || '?')) + '. ' + (ck.summary || ''));
+            // A folder's summary names it ("Found <path>: …").
+            p(c.provider === 'folder' ? (ck.summary || 'Folder: ' + (ck.folder || c.account || '?') + '.') : 'Connected as ' + (c.account || '?') + '. ' + (ck.summary || ''));
             if (ck.pairing || c.pairing) p('Pairing: ' + stPairing(ck.pairing || c.pairing) + ' · ' + (ck.volumes || 0) + ' volumes visible.');
             if (ck.warning) p(ck.warning);
             if (ck.lease) p(ck.lease);
@@ -466,70 +676,30 @@ function renderStorageConnect(c, st) {
     }
 }
 
-// ---- Browse… (Local folder, an admin on this machine only) ------------------------------
+// ---- the library folder (Local folder) -------------------------------------------------
 
-// An inline folder browser over /_admin/api/fs: the current folder, Up, the drives
-// (Windows), the subfolders, and "Use this folder", which fills the path.
-function storageBrowse() {
-    const box = stEl('sc-folder-picker');
-    const input = stEl('sc-folder-path');
-    const el = (tag, cls, text) => {
-        const e = document.createElement(tag);
-        if (cls) e.className = cls;
-        if (text != null) e.textContent = text;
-        return e;
-    };
-    const at = el('p', 'fs-picker__path');
-    const list = el('ul', 'fs-picker__list');
-    const err = el('p', 'form-error');
-    err.setAttribute('role', 'alert');
-    err.hidden = true;
-    const actions = el('div', 'fs-picker__actions');
-    const close = el('button', 'btn btn--secondary btn--sm', 'Close');
-    const use = el('button', 'btn btn--primary btn--sm', 'Use this folder');
-    close.type = use.type = 'button';
-    actions.append(close, use);
-    box.replaceChildren(at, list, err, actions);
-    box.hidden = false;
-    let current = null;
-    const row = (label, path) => {
-        const li = el('li');
-        const b = el('button', 'fs-picker__item', label);
-        b.type = 'button';
-        b.onclick = () => load(path, false);
-        li.appendChild(b);
-        return li;
-    };
-    async function load(path, first) {
-        let d;
-        try {
-            d = await apiGet('/fs?path=' + encodeURIComponent(path || ''));
-        } catch (e) {
-            // A typed path that is not there yet: start at the home folder.
-            if (first && path) return load('', false);
-            err.textContent = e.message;
-            err.hidden = false;
-            return;
-        }
-        err.hidden = true;
-        current = d;
-        at.textContent = d.path;
-        const join = (n) => d.path + (d.path.endsWith(d.sep) ? '' : d.sep) + n;
-        const items = [];
-        if (d.parent) items.push(row('\u2191 Up', d.parent));
-        (d.drives || []).filter((x) => x !== d.path).forEach((x) => items.push(row(x, x)));
-        d.dirs.forEach((n) => items.push(row('\u{1F4C1} ' + n, join(n))));
-        if (!d.dirs.length) items.push(el('li', 'fs-picker__empty', 'No folders in here.'));
-        if (d.truncated) items.push(el('li', 'fs-picker__empty', 'This folder holds more than 5,000 entries: only some are shown. Type the path to go further.'));
-        list.replaceChildren(...items);
+// The setup wizard's folder field, attached once; its context (browse, roots, the
+// suggestion) is asked again each time the form opens.
+let storageFolder = null;
+function storageFolderField(conf) {
+    if (storageFolder) {
+        storageFolder.refresh();
+        return;
     }
-    close.onclick = () => { box.hidden = true; };
-    use.onclick = () => {
-        if (current) input.value = current.path;
-        box.hidden = true;
-        input.focus();
-    };
-    load(input.value.trim(), true);
+    const pinned = (conf.pinned || {}).path || '';
+    storageFolder = window.BunkoFolderField.attach(stEl('sc-folder-field'), {
+        id: 'sc-folder-path',
+        pinned,
+        value: pinned || conf.path || '',
+        context: () => apiGet('/storage/folder'),
+        look: (p) => apiGet('/storage/folder?path=' + encodeURIComponent(p)),
+        list: (p) => apiGet('/fs?path=' + encodeURIComponent(p)),
+        onEnter: () => storageConnect(null),
+        onLook: (look) => {
+            if (stEl('sc-provider').value !== 'folder') return;
+            stEl('sc-connect').disabled = !!look && look.usable === false;
+        },
+    });
 }
 
 // ---- Disconnect, pairing, lease -------------------------------------------------------
@@ -597,11 +767,25 @@ async function storageKeepCopy(k, choice) {
     loadStorage();
 }
 
-async function storageTakeOver() {
-    if (!confirm('Take the library over from the other Bunko? Only do this when that one is gone for good: two Bunkos on one folder fight over it.')) return;
+// `asked`: the answer to the lease question, which is the confirmation itself.
+async function storageTakeOver(asked) {
+    if (!asked && !confirm('Take the library over from the other Bunko? It stops writing to the library when it next checks in.')) return;
     try {
         await apiPost('/storage/lease/take-over', {});
-        showToast('This Bunko manages the library now.', 'success');
+        showToast('This Bunko looks after the library now.', 'success');
+    } catch (err) {
+        showToast(err.message, 'error');
+    }
+    loadStorage();
+}
+
+// "Leave it to {name}": the question is not asked again while that Bunko holds the
+// library; this one takes it by itself once that one quits or stops checking in.
+async function storageLeaveLease() {
+    if (!storageLeaseOther) return;
+    try {
+        await apiPost('/storage/lease/leave', { instance_id: storageLeaseOther });
+        showToast('This Bunko leaves the library to the other one.', 'success');
     } catch (err) {
         showToast(err.message, 'error');
     }

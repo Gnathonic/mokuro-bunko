@@ -6,12 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-/// Start `exe args...` in the background; returns its pid.
-pub fn spawn_detached(exe: &Path, args: &[String], log: &Path) -> std::io::Result<u32> {
-    spawn_detached_env(exe, args, log, &[])
-}
-
-/// [`spawn_detached`] with extra environment variables.
+/// Start `exe args...` in the background, with the extra environment variables
+/// `envs`; returns its pid.
 pub fn spawn_detached_env(
     exe: &Path,
     args: &[String],
@@ -31,6 +27,9 @@ pub fn spawn_detached_env(
     // codes (the console log honours NO_COLOR).
     cmd.args(args)
         .env("NO_COLOR", "1")
+        // A tray marks the setup app it started as its own (it stops it on Quit); what
+        // the setup app starts is not the tray's child.
+        .env_remove(bunko_control::types::MANAGED_ENV)
         .envs(envs.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::from(out))
@@ -82,20 +81,6 @@ pub async fn healthy(url: &str) -> bool {
         .send()
         .await
         .is_ok_and(|r| r.status().is_success())
-}
-
-/// Wait up to `timeout` for the server to answer.
-pub async fn wait_healthy(url: &str, timeout: Duration) -> bool {
-    let end = tokio::time::Instant::now() + timeout;
-    loop {
-        if healthy(url).await {
-            return true;
-        }
-        if tokio::time::Instant::now() >= end {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(400)).await;
-    }
 }
 
 /// Whether a process with this pid is alive (best effort; true when it cannot tell).
@@ -194,7 +179,7 @@ mod tests {
             "-c".to_string(),
             "printf 'NO_COLOR=%s.' \"$NO_COLOR\"".to_string(),
         ];
-        spawn_detached(Path::new("sh"), &args, &log).unwrap();
+        spawn_detached_env(Path::new("sh"), &args, &log, &[]).unwrap();
         // Wait for its whole line (a loaded machine may start it late).
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         let mut out = String::new();

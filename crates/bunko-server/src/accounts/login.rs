@@ -30,6 +30,7 @@ pub fn routes() -> Router<AccountsDeps> {
         .route("/login/api/check", post(check))
         .route("/login/api/token", post(issue_token).delete(revoke_token))
         .route("/login/api/me", get(me))
+        .route("/login/api/local", get(local))
         .route("/api/nav/config", get(nav_config))
         .route("/login", get(index))
         .route("/login/", get(index))
@@ -38,6 +39,39 @@ pub fn routes() -> Router<AccountsDeps> {
 
 async fn index() -> Response {
     serve_page_text_errors("login", "index.html")
+}
+
+/// `GET /login/api/local`: the admin account without a password that may sign in on this
+/// request (`super::local::passwordless_sign_in`: this computer, naming it, unproxied,
+/// a server listening here only), so the login page signs it in by itself and the admin
+/// page needs no sign-in on this computer. `{"username": null}` for any other request:
+/// it names an account only to a request that could already sign in as it.
+async fn local(State(d): State<AccountsDeps>, client: Client, headers: HeaderMap) -> Response {
+    let no_store = |mut r: Response| {
+        r.headers_mut().insert(
+            header::CACHE_CONTROL,
+            http::HeaderValue::from_static("no-store"),
+        );
+        r
+    };
+    if !super::local::passwordless_sign_in(&d.core, &client, &headers) {
+        return no_store(json_response(200, json!({ "username": null })));
+    }
+    let db = d.db.clone();
+    let found = blocking(move || -> bunko_db::Result<Option<String>> {
+        for u in db.list_users(None)? {
+            if u.role == Role::Admin && db.passwordless_user(&u.username)?.is_some() {
+                return Ok(Some(u.username));
+            }
+        }
+        Ok(None)
+    })
+    .await;
+    match found {
+        Ok(Ok(name)) => no_store(json_response(200, json!({ "username": name }))),
+        Ok(Err(e)) => db_failed("passwordless admin lookup", &e),
+        Err(resp) => resp,
+    }
 }
 
 async fn file(Path(file): Path<String>) -> Response {
@@ -160,6 +194,11 @@ async fn issue_token(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    // A body is JSON: a cross-site form or `text/plain` POST (no preflight) issues
+    // nothing.
+    if let Some((status, msg)) = crate::http::csrf::require_json(&headers) {
+        return json_error(status, msg);
+    }
     let data = match read_body(&headers, body).await {
         JsonBody::Empty => serde_json::Map::new(),
         JsonBody::TooLarge => return json_error(413, "Request body too large"),
@@ -196,6 +235,11 @@ async fn issue_token(
             _ => return json_error(400, "kind must be one of web, reader, processor"),
         },
     };
+    // Without a password, only the short-lived web token: a reader or processor token
+    // would outlive the conditions that let it be issued.
+    if password.is_empty() && kind != TokenKind::Web {
+        return json_error(400, "Without a password only a web token is issued");
+    }
     let label = str_field(&data, "label").unwrap_or("").to_string();
 
     let key = client.limiter_key(username);
@@ -527,8 +571,9 @@ async fn me(State(d): State<AccountsDeps>, client: Client, headers: HeaderMap) -
     let library = d.core.layout.library();
     match auth_header(&headers) {
         AuthHeader::Bearer(token) => {
+            let (core, h) = (d.core.clone(), headers.clone());
             let result = blocking(move || -> bunko_db::Result<Option<Value>> {
-                match db.resolve_auth_token(&token)? {
+                match super::local::token_user(&core, &db, &token, &h)? {
                     Some(user) => Ok(Some(identity_body(&db, &library, &user))),
                     None => Ok(None),
                 }

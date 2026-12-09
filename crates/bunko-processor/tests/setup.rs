@@ -213,10 +213,10 @@ async fn the_wizard_checks_then_writes_only_non_defaults() {
     assert!(text.contains(&format!("url: {url}")), "{text}");
     assert!(text.contains("name: tower-x"));
     assert!(!text.contains("tls_verify"));
-    // Asked, default No: off, with the way to turn it on left as a comment.
+    // Asked, default Yes: on, written out so the choice can be found and flipped.
     let loaded = bunko_processor::config::load_processor_config(&config).unwrap();
-    assert!(!loaded.processor.auto_update, "{text}");
-    assert!(text.contains("#   auto_update: true"), "{text}");
+    assert!(loaded.processor.auto_update, "{text}");
+    assert!(text.contains("  auto_update: true"), "{text}");
     assert!(ui.said.iter().any(|l| l.starts_with("No scheme given")));
     assert!(
         ui.said
@@ -279,7 +279,7 @@ impl Prompter for Auto {
 }
 
 #[tokio::test]
-async fn auto_update_is_asked_defaults_off_and_the_flag_skips_the_question() {
+async fn auto_update_is_asked_defaults_on_and_the_flags_skip_the_question() {
     let url = library(lib()).await;
     let dir = tempfile::tempdir().unwrap();
     let base = |name: &str| SetupOptions {
@@ -307,20 +307,44 @@ async fn auto_update_is_asked_defaults_off_and_the_flag_skips_the_question() {
     let text = std::fs::read_to_string(dir.path().join("yes.yaml")).unwrap();
     assert!(text.contains("  auto_update: true"), "{text}");
 
+    // Asked, and answered no: off is written and read back as off.
+    let mut ui = Auto {
+        yes: false,
+        asked: false,
+    };
+    run(&base("no.yaml"), &mut ui, None).await.unwrap();
+    assert!(ui.asked);
+    assert!(!load("no.yaml"));
+    let text = std::fs::read_to_string(dir.path().join("no.yaml")).unwrap();
+    assert!(text.contains("  auto_update: false"), "{text}");
+
+    // --no-auto-update: not asked, off.
+    let mut ui = Auto {
+        yes: true,
+        asked: false,
+    };
+    let declined = SetupOptions {
+        auto_update: Some(false),
+        ..base("declined.yaml")
+    };
+    run(&declined, &mut ui, None).await.unwrap();
+    assert!(!ui.asked);
+    assert!(!load("declined.yaml"));
+
     // --auto-update: not asked.
     let mut ui = Auto {
         yes: false,
         asked: false,
     };
     let flagged = SetupOptions {
-        auto_update: true,
+        auto_update: Some(true),
         ..base("flag.yaml")
     };
     run(&flagged, &mut ui, None).await.unwrap();
     assert!(!ui.asked);
     assert!(load("flag.yaml"));
 
-    // --yes with no flag: off, not asked.
+    // --yes with no flag: on (the default), not asked.
     let mut ui = Auto {
         yes: true,
         asked: false,
@@ -333,5 +357,5 @@ async fn auto_update_is_asked_defaults_off_and_the_flag_skips_the_question() {
     };
     run(&quiet, &mut ui, None).await.unwrap();
     assert!(!ui.asked);
-    assert!(!load("quiet.yaml"));
+    assert!(load("quiet.yaml"));
 }

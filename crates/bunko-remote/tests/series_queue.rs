@@ -242,7 +242,6 @@ impl T {
 
 fn lease_quick(c: &mut RemoteStoreConfig) {
     c.lease = true;
-    c.lease_settle = Some(Duration::from_millis(300));
 }
 
 /// No file staged (each staging takes a new revision) and none uploaded for `d`.

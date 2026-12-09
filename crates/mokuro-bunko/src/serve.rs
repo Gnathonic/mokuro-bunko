@@ -83,7 +83,7 @@ pub fn run(args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Res
     if started.proven {
         crate::autoupdate::prune_models(&config.storage.base_path);
     }
-    if config.update.auto {
+    if config.update.auto && bunko_update::InstallKind::detect().can_apply() {
         info!(
             "Automatic updates are on (update.auto): a newer release on the {} channel installs itself when nothing is running",
             bunko_update::resolve_channel(&config.update.channel, bunko_core::VERSION)
@@ -199,15 +199,34 @@ pub fn run(args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Res
                         c.set_update_problems(problems);
                     }));
             }
+            let routers = app::assemble_all(&services, &opts);
             let control_server = match (&control, control_setup) {
-                (Some(c), Some(setup)) => setup.start(c, &services, config_path).await,
+                (Some(c), Some(setup)) => {
+                    setup
+                        .start(c, &services, config_path, routers.app)
+                        .await
+                }
                 _ => None,
             };
-            let router = app::assemble(&services, &opts);
+            if services.core.app_interface() && control_server.is_none() {
+                tracing::error!(
+                    "This Bunko's setup and admin pages are the desktop app's (admin.in_app), but its control channel did not start, so they cannot be opened. Start it without MOKURO_CONTROL=off, or remove `in_app: true` from the admin section of {} to serve them on the network port.",
+                    config_path_shown(&services)
+                );
+            }
             println!("Press Ctrl+C to stop");
-            let served = app::serve_router_with(&services, router, Some(installer)).await;
+            let served = app::serve_router_with(&services, routers.main, Some(installer)).await;
+            let restarting = services
+                .restart_requested
+                .load(std::sync::atomic::Ordering::SeqCst);
             if let Some(server) = control_server {
-                server.shutdown().await;
+                // A restart keeps the control listener's address and token: a page the
+                // desktop app has open stays signed in.
+                if restarting {
+                    server.shutdown_for_restart().await;
+                } else {
+                    server.shutdown().await;
+                }
             }
             served?;
             Ok::<_, anyhow::Error>(
@@ -223,6 +242,16 @@ pub fn run(args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Res
             }
             Ok(())
         })
+}
+
+/// The config file this server saves to, for a message.
+fn config_path_shown(services: &Services) -> String {
+    services
+        .core
+        .config_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "config.yaml".into())
 }
 
 /// The background runtime, shut down when `run` returns: a background job stuck in a
@@ -269,22 +298,33 @@ impl ControlSetup {
         }
     }
 
-    /// Keep the control current (stop, queue, problems, load) and start its listener.
+    /// Keep the control current (stop, queue, problems, load) and start its listener,
+    /// with the desktop app's pages of this server (`app_pages`).
     async fn start(
         self,
         control: &bunko_control::Control,
         services: &Services,
         config_path: PathBuf,
+        app_pages: axum::Router,
     ) -> Option<bunko_control::ControlServer> {
         let stop = services.stop.clone();
         let storage_control = services.storage_control.clone();
         control.set_stop(stop.clone());
-        control.set_library_url(&self.library_url);
+        // The tray's Quit (not a restart for an update) hands a cloud library over.
+        control.set_release_on_quit(services.release_on_quit.clone());
+        if !services.core.app_interface() {
+            control.set_library_url(&self.library_url);
+        }
         crate::control::watch_queue(
             control.clone(),
             self.library_url.clone(),
+            services.core.clone(),
             services.ocr.clone(),
             services.storage_control.clone(),
+            {
+                let (flag, db) = (services.setup.clone(), services.db.clone());
+                std::sync::Arc::new(move || flag.needs_setup(&db).unwrap_or(false))
+            },
             stop.clone(),
         );
         #[cfg(feature = "ocr")]
@@ -317,6 +357,13 @@ impl ControlSetup {
             problems.extend(crate::cmd::doctor::control_problems(&storage, true));
             problems
         });
-        crate::control::start(control, config_path, None, Some(storage_control)).await
+        crate::control::start(
+            control,
+            config_path,
+            None,
+            Some(storage_control),
+            Some(app_pages),
+        )
+        .await
     }
 }

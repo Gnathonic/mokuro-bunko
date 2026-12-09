@@ -2526,8 +2526,19 @@ impl PagePipeline for EnginePipeline {
         };
         #[cfg(not(feature = "torch"))]
         let (torch, cpu): (Option<String>, Option<String>) = (None, None);
+        #[cfg_attr(not(feature = "torch"), allow(unused_mut))]
+        let mut host = runtime::host_info(&devices, torch.as_deref(), cpu.as_deref());
+        // The memory of the card `auto` takes: the first one that runs a model.
+        #[cfg(feature = "torch")]
+        if let Ok(tb) = self.torch() {
+            host.gpu_memory_mb = devices
+                .iter()
+                .find(|d| d.id != "cpu" && !d.formats.is_empty())
+                .and_then(|d| tb.device(&d.id))
+                .and_then(|d| d.vram_mb);
+        }
         MachineInfo {
-            host: runtime::host_info(&devices, torch.as_deref(), cpu.as_deref()),
+            host,
             catalog: Catalog {
                 engine_revisions: engines
                     .iter()

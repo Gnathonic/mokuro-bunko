@@ -16,6 +16,16 @@ use tracing::{debug, info, warn};
 /// Peer address of the connection, inserted into every request's extensions.
 pub type PeerAddr = ConnectInfo<SocketAddr>;
 
+/// The connection is TLS (inserted into the extensions of every request on one): the
+/// request's own origin is `https://`.
+#[derive(Debug, Clone, Copy)]
+pub struct Tls;
+
+/// The request came over a TLS connection ([`Tls`]).
+pub fn is_tls(extensions: &http::Extensions) -> bool {
+    extensions.get::<Tls>().is_some()
+}
+
 /// Resolve when SIGINT or SIGTERM arrives.
 pub async fn shutdown_signal() {
     let ctrl_c = async {
@@ -96,12 +106,16 @@ pub async fn serve_with(
         let conn_stop = conn_stop.clone();
         let conn_abort = conn_abort.clone();
         let open = gauges.as_ref().map(|g| g.connection());
+        let tls = acceptor.is_some();
         tracker.spawn(async move {
             let _permit = permit;
             let _open = open;
             let svc = hyper::service::service_fn(
                 move |mut req: hyper::Request<hyper::body::Incoming>| {
                     req.extensions_mut().insert(ConnectInfo(peer));
+                    if tls {
+                        req.extensions_mut().insert(Tls);
+                    }
                     let mut app = app.clone();
                     async move { app.call(req.map(axum::body::Body::new)).await }
                 },

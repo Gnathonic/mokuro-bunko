@@ -20,14 +20,22 @@
   const TOKEN_KEY = 'mokuro_token';
   const USER_KEY = 'mokuro_user';
 
+  // A page shown in the desktop app (the server marks it): the app's private control
+  // channel signs its owner in (a cookie this page cannot read), with no account and
+  // no token. `token()` then answers 'in-app' so that a page asking "signed in?" goes
+  // on, and no Authorization header is sent.
+  const IN_APP = !!document.querySelector('meta[name="mokuro-in-app"]');
+
   function getSessionAuth() {
-    return sessionStorage.getItem(TOKEN_KEY);
+    return IN_APP ? 'in-app' : sessionStorage.getItem(TOKEN_KEY);
   }
 
   const mokuroAuth = {
+    inApp: IN_APP,
     token: getSessionAuth,
-    // Headers carrying the token, or none when signed out.
+    // Headers carrying the token, or none when signed out (or in the desktop app).
     headers: function () {
+      if (IN_APP) return {};
       const token = getSessionAuth();
       return token ? { Authorization: 'Bearer ' + token } : {};
     },
@@ -56,6 +64,7 @@
     },
     // Revoke the token on the server, then forget it.
     signOut: async function () {
+      if (IN_APP) return;
       const headers = mokuroAuth.headers();
       mokuroAuth.clear();
       if (headers.Authorization) {
@@ -91,6 +100,11 @@
   async function renderMokuroHeaderNav(currentKey) {
     const nav = document.getElementById('header-nav');
     if (!nav) return;
+    // In the desktop app the window is the app: no site links, no sign-out.
+    if (IN_APP) {
+      nav.innerHTML = '';
+      return;
+    }
 
     const config = await fetchNavConfig();
     const auth = getSessionAuth();
@@ -98,7 +112,8 @@
     const isAuthed = !!(auth && user);
 
     const showHome = config.home_enabled !== false;
-    const showCatalog = !!config.catalog_enabled;
+    // Without readers the catalog is not served (it answers 404).
+    const showCatalog = !!config.catalog_enabled && config.serve_readers !== false;
     const showQueue = !!config.queue_show_in_nav && (!!config.queue_public_access || isAuthed);
 
     const parts = [];

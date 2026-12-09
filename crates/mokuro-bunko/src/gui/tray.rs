@@ -3,7 +3,7 @@
 //! supervises: `{"managed":[{"role":"server"|"processor","args":[...]}],"notifications":false}`.
 //! Same format and defaults as `bunko-tray`'s `trayconf.rs` (written here so the lite
 //! build, which has no tray, still reads and edits it). A running tray picks up a role
-//! added to it. The chooser's two roles go here; "Start at login" is the tray's own
+//! added to it. The first screen's library and the pairing page go here; "Start at login" is the tray's own
 //! menu checkbox.
 
 use super::Role;
@@ -42,6 +42,13 @@ pub fn config_path(exe: &Path) -> PathBuf {
             .unwrap_or_else(|| PathBuf::from("tray.json")),
     }
 }
+
+/// Set on a tray the setup app starts when it hands its server over: that tray opens no
+/// second setup page (`bunko_tray::app::FROM_SETUP_ENV`; the lite build starts no tray).
+#[cfg(feature = "tray")]
+pub const FROM_SETUP_ENV: &str = bunko_tray::app::FROM_SETUP_ENV;
+#[cfg(not(feature = "tray"))]
+pub const FROM_SETUP_ENV: &str = "BUNKO_TRAY_FROM_SETUP";
 
 /// How to start the tray of this program (`exe`): `mokuro-bunko tray`, on Windows the
 /// app `mokuro-bunko.exe`. None in the lite build, which has no tray.

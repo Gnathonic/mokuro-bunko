@@ -161,8 +161,9 @@ foreground command for scripts; `MOKURO_BACKENDS_DIR` moves the packs elsewhere.
 
 **`serve` and `processor serve` install it themselves, in the background**, on
 any system (the full Docker image carries no pack and relies on this). On a
-new server nothing installs until `/setup` finishes: its "OCR on this machine"
-choice decides, and finishing starts the install. After that, at every start
+new server nothing installs until the setup's OCR step: choosing a preset there
+starts the install, which the next step shows part by part (setup may finish
+while it goes on). After that, at every start
 (and on a processor, which has no setup), when
 local OCR is on, an enabled generation needs the backend (hayai-nova,
 paddle-manga; when this machine's pack is a GPU one, also nar-small, charspot-small and
@@ -255,23 +256,86 @@ releases and its **Update and restart** button downloads, verifies and
 installs them. From a terminal: `mokuro-bunko update check` and
 `mokuro-bunko update apply`. Root-installed system units, distro packages and
 Docker only get a notice ("re-run `install.sh`", "pull the new image"). Your
-data is never touched by an update. With `update.auto` off (the default),
-`update.check: false` stops the background check. See [configuration](configuration.md#updates).
+data is never touched by an update. Automatic updates are on by default on a
+copy that can update itself: a newer release installs at a quiet moment (nothing
+running) and the server restarts. Set `update.auto: false` (or untick the Updates
+card's box) to update only when you click; `update.check: false` stops the
+background check as well. See [configuration](configuration.md#updates).
 
-An update installs the release as one unit: the program, its OCR backend pack
-for the variant installed here and its models (a pack belongs to exactly one
-release). A pack of another release does not load ("the backend pack is from
+An update installs the release as one unit: the program, Bunko's window beside it
+when the release's download has one (`mokuro-bunko-window`; removed when it has
+none), its OCR backend pack for the variant installed here and its models (a pack
+belongs to exactly one release). A copy updated from 0.7 opens the app's pages in the
+browser until the next update brings the window (the 0.7 updater installs only the
+program); installing 0.8 afresh has it at once. A pack of another release does not load ("the backend pack is from
 mokuro-bunko A, this is B"); the server then installs its own in the background,
 or run `mokuro-bunko install-ocr`.
 
 ## First start
 
-The first browser visit to a new server opens its setup page (`/setup`): the
-admin account, who may join, remote access (a Cloudflare tunnel, Dynamic DNS,
-HTTPS, other web apps) and, in a full build, OCR on this machine. Finishing signs
-you in and opens the admin panel's **This server** tab, where the OCR backend's
-background install shows its progress; a new server installs nothing before
-that. If setup turned on HTTPS, the server restarts instead and you sign in at
+**In the desktop app.** A library server the desktop app makes (a library purpose on
+its first screen) writes `admin: {in_app: true}` into its `config.yaml`. Its setup
+and admin pages are then the app's: the app opens them through its private control
+channel (the tray's **Open admin panel**, or `mokuro-bunko gui`), signed in by the
+app, and the server opens no network port. **Add OCR to my Mokuro Reader library**
+then makes no account at all: whoever can use the app on this computer, as the user
+that runs Bunko, is its admin. **Host a library for readers** makes the admin account
+with a password, opens the network port and moves the admin page to the web, as on
+any other server. Switching **Let readers connect** on later does the same: it asks
+for the admin password (the account is `admin`), opens the network port, and the
+admin page is `http://localhost:<port>/_admin` from then on. To serve the web pages
+on the network port again, remove `in_app: true` from the `admin` section and
+restart Bunko. A server set up outside the desktop app (Docker, a NAS, `mokuro-bunko
+serve` from a terminal) is as below.
+
+**The app's window.** The desktop downloads show these pages in a window of their own
+(`mokuro-bunko-window`, beside the program). It needs the system's web view: on
+Windows the Microsoft Edge WebView2 runtime (part of Windows 11 and of an up-to-date
+Windows 10), on macOS nothing extra, on Linux WebKitGTK 4.1 (`libwebkit2gtk-4.1-0` on
+Debian 12, Ubuntu 22.04 and newer; `webkit2gtk4.1` on Fedora) and glibc 2.35 or newer.
+Without it the pages open in your browser instead, signed in the same way, and
+nothing else changes. Links to other sites, the cloud sign-in pages included, always
+open in the browser.
+
+The first browser visit to a new server opens its setup page (`/setup`). Its
+first step asks what this Bunko is for (a build without OCR on this machine,
+such as the lite image, skips the question and hosts a library):
+
+- **Add OCR to my Mokuro Reader library**: where Mokuro Reader keeps the library
+  (a folder, Google Drive, OneDrive, MEGA or a WebDAV server), its sign-in, and
+  OCR on this computer (a preset, then its install). Readers do not connect to this Bunko
+  (`server.serve_readers: false`) and nobody registers. From a browser on the
+  server's own computer it asks for no admin password: the server listens on this
+  computer only from then on (`server.host: 127.0.0.1`, applied by a restart at
+  the end of setup), and its admin page opens there without a sign-in. From
+  another computer (Docker, a NAS), or when `MOKURO_HOST`, `MOKURO_SERVER_HOST` or
+  `serve --host` sets a listen address other computers reach, it asks for one
+  admin password instead (the account is `admin`) and the server keeps listening
+  where it did. Readers can be let in later from the admin panel's Library tab.
+  Without a password, every program on this computer that can connect to Bunko is
+  its owner, and anything that forwards outside connections to it (a reverse proxy,
+  an SSH forward) makes every remote client the admin: set a password in Account
+  before putting anything in front of it (see [the admin without a
+  password](configuration.md#server)).
+- **Host a library for readers**: where the library lives, the admin account, who
+  may join, remote access (a Cloudflare tunnel, Dynamic DNS, HTTPS, other web
+  apps) and, in a full build, OCR on this machine (a preset, then its install).
+- **Use this computer as a processor** (a build with OCR): pairs this machine
+  with a library elsewhere (see [Remote OCR processors](#remote-ocr-processors)).
+
+The OCR step shows what this computer reads with (the card found, or the CPU)
+and the presets, each with its layers, the licences that are not Apache-2.0 and
+what it downloads (the backend pack for this hardware once, then its models).
+Default is preselected; a preset this build cannot run is shown with the reason.
+Choosing one installs it on the next step, part by part: the backend pack, each
+model, then a check that the engines start, with a Retry for a part that fails.
+Finish when OCR is ready, or finish at once and let the install go on (the last
+page and the tray follow it). "Another computer will read the OCR (a processor)"
+installs nothing. A new server installs nothing before that step.
+
+Finishing signs you in and opens the admin panel (a cloud library or a folder:
+the last page follows the install, the first sync and the first volume read
+instead). If setup turned on HTTPS, the server restarts instead and you sign in at
 the https:// address. From the machine
 itself that just works, at `http://localhost:<port>/setup` (or `127.0.0.1`,
 `[::1]`). From another machine
@@ -291,7 +355,22 @@ guesses never locks setup). `mokuro-bunko setup` is a console wizard instead: it
 writes a fresh config file (storage, port, SSL, registration, access method,
 CORS; no OCR step) and can create the admin; it asks before overwriting an
 existing config file. `mokuro-bunko admin add-user NAME --role admin` adds an
-admin directly, also to an existing server.
+admin directly, also to an existing server (which then needs no setup page).
+
+A container can be given its admin password when it is made, as the official
+database images take theirs: `MOKURO_ADMIN_PASSWORD` holds the password itself
+(quick, for a compose file, but anyone who can run `docker inspect` on the
+container reads it; the server removes it from its own environment at start, so
+the processes it starts do not inherit it), and `MOKURO_ADMIN_PASSWORD_FILE` names
+a file that holds the password (a Docker secret, mounted at `/run/secrets/…`): one
+line, at most 4 KiB, a UTF-8 BOM and the line end dropped, spaces kept. When both
+are set, `MOKURO_ADMIN_PASSWORD` is used, as with `MOKURO_SECRETS_KEY`; a blank
+value counts as unset. The setup page then asks for no admin password, in either
+kind of setup: finishing it creates the account `admin` with that password, read
+at that moment and never logged, shown or written to `config.yaml`. A password
+shorter than 8 characters, an empty file or one that cannot be read stops the
+setup with the variable's name and the reason. The page itself still needs the
+setup code from another computer.
 
 ## Deployment Scenarios
 
@@ -656,7 +735,7 @@ Anything else runs on the CPU.
 
 Install with `install.ps1` or the zip and run `mokuro-bunko-cli.exe processor
 setup` from a terminal in the install folder (`%LOCALAPPDATA%\mokuro-bunko\app`
-by default with `install.ps1`), or choose **Processor** in the app's chooser. The questions are the
+by default with `install.ps1`), or choose **Use this computer as a processor** on the app's first screen. The questions are the
 same. The pack goes into the processor's storage as above (the `cu130` pack on
 an NVIDIA GPU; AMD and Intel GPUs run OCR on the CPU).
 `processor.yaml` is restricted to your account, and the last question is
@@ -666,7 +745,7 @@ processor keeps its storage in `%LOCALAPPDATA%\mokuro-bunko-processor`.
 #### macOS
 
 Use the disk image (Apple silicon; OCR on the CPU with the `cpu` pack) and
-choose **Processor** in the app's chooser, or run
+choose **Use this computer as a processor** on the app's first screen, or run
 `"/Applications/Mokuro Bunko.app/Contents/MacOS/mokuro-bunko" processor setup`
 (plain `mokuro-bunko` once it is on PATH: see the disk image's "Read me", or
 install with `install.sh`).
@@ -962,7 +1041,7 @@ the storage and config directories (recursively with `TAKE_OWNERSHIP=true`).
 `--group-add`) and no nginx offload, so `/data` and the config directory must
 already be writable by that user. `MOKURO_*` variables work as everywhere
 else; `MOKURO_INSTALL_KIND=docker` is set, so the updater only reports the
-image to pull. The health check is `mokuro-bunko healthcheck`.
+image to pull (`update.auto` does nothing there). The health check is `mokuro-bunko healthcheck`.
 
 To build an image yourself, `docker build -f deploy/docker/Dockerfile.lite
 -t mokuro-bunko:lite .` (the Dockerfiles compile the binary inside). For a
@@ -1029,10 +1108,13 @@ docker run -d \
   ghcr.io/gnathonic/mokuro-bunko:latest
 ```
 
-Without a GPU, the setup's "OCR on this machine" starts off (it starts on
-when a GPU is found). Turned on, in setup or later in the admin panel's
-**This server** tab, OCR runs on the CPU: the server downloads the CPU backend
-and the models into `/data` in the background. For GPU OCR pass the GPU in
+Without a GPU, hosting a library starts with "another computer will read the
+OCR" ticked (unticked when a GPU is found; the simple setup always reads here).
+Unticked, in setup or later in the admin panel's **This server** tab, OCR runs on
+the CPU: setup installs the CPU backend and the preset's models into `/data`.
+A container that cannot reach the release takes the pack from a mounted folder
+with `MOKURO_OCR_INSTALL_FROM` (see [A host without
+internet](troubleshooting.md)). For GPU OCR pass the GPU in
 (below), or run the
 lite image (or `latest` with `MOKURO_OCR_LOCAL_PROCESSING=false`) and a
 [remote processor](#remote-ocr-processors) on the GPU machine. The setup page
@@ -1058,7 +1140,7 @@ services:
       - PGID=1000
       - MOKURO_LIBRARY_BACKEND=folder
       - MOKURO_LIBRARY_PATH=/library
-      # Lets the setup wizard and the Storage tab choose a folder in the mount.
+      # Lets the setup wizard and the Library tab choose a folder in the mount.
       - MOKURO_LIBRARY_FOLDER_ROOTS=/library
 volumes:
   mokuro-data:
@@ -1068,11 +1150,13 @@ volumes:
   folder (`TAKE_OWNERSHIP` included): set `PUID`/`PGID` to the folder's owner, or
   make it writable for them. Connecting to a folder Bunko cannot write warns that
   OCR results, covers and series info cannot be saved there.
-- In the setup wizard, type `/library`: **Browse…** is offered only in a browser
-  on the server's own machine, and inside a container it would list the
-  container's folders anyway.
+- In the setup wizard, type `/library`: **Choose folder…** is offered only in a
+  browser on the server's own machine, and inside a container it would list the
+  container's folders anyway. With `MOKURO_LIBRARY_FOLDER_ROOTS` set, the field
+  offers those folders; the field says what it finds in the folder as soon as it is
+  typed.
 - A browser on the Docker host reaches the container through Docker's network, so
-  Bunko counts it as another computer: the wizard and the Storage tab connect a
+  Bunko counts it as another computer: the wizard and the Library tab connect a
   library folder only at or under `MOKURO_LIBRARY_FOLDER_ROOTS`
   (`storage.library.folder_roots`), which no page can change. Without it they
   refuse and say so; `docker exec -it mokuro-bunko mokuro-bunko library connect

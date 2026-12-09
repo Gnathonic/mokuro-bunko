@@ -4,8 +4,9 @@
 //! request comes from; a pasted redirect address for the paste flow), the account
 //! choice, "Create it?", Disconnect (Wait / Export /
 //! Discard), "This computer", Take over, "Keep this copy" / "Keep that copy" of a
-//! blocked case merge, whether readers connect, and Browse… for a library folder
-//! (`/api/fs`, an admin on this machine only). No answer ever
+//! blocked case merge, whether readers connect, the library folder field
+//! (`/api/storage/folder`) and its folder browser (`/api/fs`, an admin on this machine
+//! only). No answer ever
 //! carries a token, password or session blob.
 
 use super::{AdminState, ApiRequest, blocking, error, ok};
@@ -13,6 +14,7 @@ use crate::storage::StorageControl;
 use crate::storage::connect::{ConnectRequest, RequestOrigin};
 use crate::storage::disconnect::DisconnectMode;
 use axum::response::Response;
+use bunko_db::validate_password;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -48,6 +50,32 @@ pub(super) async fn fs(req: &ApiRequest) -> Response {
     match blocking(move || crate::fs_browse::list_dir(&dir, &[])).await {
         Ok(Ok(v)) => ok(v),
         Ok(Err(e)) => error(400, e),
+        Err(r) => r,
+    }
+}
+
+/// `GET /api/storage/folder[?path=…]`: the library folder field of "Use another
+/// library…", as the setup wizard's ([`StorageControl::folder_field`]): what Bunko finds
+/// at `path` for this admin (the Check's rules for where the admin is), or, without
+/// one, whether this admin may browse, the folders it may name and the one library it
+/// is offered.
+pub(super) async fn folder(s: &AdminState, req: &ApiRequest) -> Response {
+    let q = super::parse_qs(&req.query);
+    let path = super::query_one(&q, "path");
+    let c = control(s);
+    let origin = origin(req);
+    // One look at a time per client: a later one replaces one still waiting.
+    let _turn = if path.is_some() {
+        match c.looks.turn(&req.ctx.client_ip).await {
+            Some(t) => Some(t),
+            None => return ok(json!({"superseded": true})),
+        }
+    } else {
+        None
+    };
+    // The admin panel hosts or keeps a library: a read-only one is allowed (warned).
+    match blocking(move || c.folder_field(path.as_deref(), origin, false)).await {
+        Ok(v) => ok(v),
         Err(r) => r,
     }
 }
@@ -193,6 +221,34 @@ pub(super) async fn take_over(s: &AdminState, req: &ApiRequest) -> Response {
     }
 }
 
+/// `POST /api/storage/lease/leave` `{instance_id}`: "Leave it to {name}". The
+/// question about that Bunko is not asked again while it holds the library.
+pub(super) async fn leave_lease(s: &AdminState, req: &ApiRequest) -> Response {
+    let body = match req.json() {
+        Ok(b) => b.clone(),
+        Err(r) => return r,
+    };
+    // The id comes from another writer's marker (cleaned at parse): anything else is
+    // not stored, nor logged.
+    let Some(id) = body["instance_id"]
+        .as_str()
+        .filter(|i| !i.is_empty() && i.chars().count() <= 128 && !i.chars().any(char::is_control))
+        .map(str::to_string)
+    else {
+        return error(400, "instance_id: the other Bunko's id");
+    };
+    tracing::info!(
+        "admin: {} leaves the library to the other Bunko ({id})",
+        req.actor().unwrap_or_default()
+    );
+    let c = control(s);
+    match blocking(move || c.leave_lease_to(&id)).await {
+        Ok(Ok(())) => ok(json!({"success": true})),
+        Ok(Err(e)) => error(409, e),
+        Err(r) => r,
+    }
+}
+
 /// `POST /api/storage/conflicts/{id}/resolve` `{choice: "this"|"that"}`: "Keep this
 /// copy" / "Keep that copy" of a `case-merge-blocked` conflict (§5.9). The other copy
 /// goes to the provider trash; the merge then finishes by itself.
@@ -223,9 +279,26 @@ pub(super) async fn resolve_conflict(s: &AdminState, req: &ApiRequest, id: &str)
     }
 }
 
-/// `PUT /api/storage/readers` `{serve_readers: bool, progress_user?: string|null}`:
-/// whether readers connect to this Bunko, and (bridge) whose progress files are the
-/// cloud root's. Read per request: no restart.
+/// `PUT /api/storage/readers` `{serve_readers: bool, progress_user?: string|null,
+/// admin_password?: string, admin_username?: string}`: whether readers connect to this
+/// Bunko, and (bridge) whose progress files are the cloud root's. Read per request: no
+/// restart.
+///
+/// Readers sign in with accounts, so turning them on needs an admin with a password:
+/// - an admin with no password (the passwordless admin of a server that listens on
+///   this computer only, `accounts::local`) sends `admin_password`, which becomes its
+///   password (the password rules apply) before readers are served, in this one
+///   request; it signs the account's sessions out, as every password change does
+///   (`password_set: true`): the page signs in again with it;
+/// - the desktop app's owner (`admin.in_app`), when no admin with a password exists,
+///   sends `admin_password` too: the account `admin_username` (default `admin`) is made
+///   with it (`admin_created`), and the network port opens (`web_admin`: where the
+///   admin page is from now on, signed in with that account).
+///
+/// Without one the answer is 409 `{password_required: true}` and nothing changes; so it
+/// is when the network port cannot be opened (another program holds it). Turning
+/// readers on also ends the sign-ins of other admins without a password
+/// (`super::opening`).
 pub(super) async fn readers(s: &AdminState, req: &ApiRequest) -> Response {
     let body = match req.json() {
         Ok(b) => b.clone(),
@@ -233,6 +306,18 @@ pub(super) async fn readers(s: &AdminState, req: &ApiRequest) -> Response {
     };
     let Some(serve) = body.get("serve_readers").and_then(Value::as_bool) else {
         return error(400, "serve_readers (true or false) is required");
+    };
+    let admin_password = match body.get("admin_password") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(p)) if p.is_empty() => None,
+        Some(Value::String(p)) => Some(p.clone()),
+        Some(_) => return error(400, "admin_password: a string"),
+    };
+    let admin_username = match body.get("admin_username") {
+        None | Some(Value::Null) => "admin".to_string(),
+        Some(Value::String(u)) if u.trim().is_empty() => "admin".to_string(),
+        Some(Value::String(u)) => u.trim().to_string(),
+        Some(_) => return error(400, "admin_username: a string"),
     };
     let progress_user = match body.get("progress_user") {
         None | Some(Value::Null) => None,
@@ -249,14 +334,167 @@ pub(super) async fn readers(s: &AdminState, req: &ApiRequest) -> Response {
             Err(r) => return r,
         }
     }
-    let _lock = s.config_lock.lock();
+    let password_required =
+        |msg: String| super::json_response(409, &json!({"error": msg, "password_required": true}));
+    // Who gets `admin_password` (None: nobody needs one).
+    let mut password_for: Option<(String, bool)> = None; // (account, make it)
+    if serve && req.ctx.identity.in_app {
+        let db = s.db();
+        let found = blocking(move || -> bunko_db::Result<(bool, Vec<String>)> {
+            Ok((
+                crate::accounts::local::admin_with_password(&db)?,
+                crate::accounts::local::passwordless_admins(&db)?,
+            ))
+        })
+        .await;
+        let (has_admin, passwordless) = match found {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => return super::internal("admin lookup", e),
+            Err(r) => return r,
+        };
+        if !has_admin {
+            password_for = Some(match passwordless.into_iter().next() {
+                Some(name) => (name, false),
+                None => (admin_username.clone(), true),
+            });
+        }
+    } else if serve && let Some(actor) = req.actor() {
+        let (db, name) = (s.db(), actor.clone());
+        let passwordless = match blocking(move || db.passwordless_user(&name)).await {
+            Ok(Ok(found)) => found.is_some(),
+            Ok(Err(e)) => return super::internal("password check", e),
+            Err(r) => return r,
+        };
+        if passwordless {
+            password_for = Some((actor, false));
+        }
+    }
+    let password = match (&password_for, admin_password) {
+        (None, _) => None,
+        (Some((name, make)), None) => {
+            return password_required(if *make {
+                "Readers sign in with accounts: the admin account needs a password first".into()
+            } else {
+                format!("{name} has no password: set one before readers connect")
+            });
+        }
+        (Some((name, make)), Some(p)) => {
+            if let Some(msg) = validate_password(&p) {
+                return error(400, msg);
+            }
+            if *make && let Some(msg) = bunko_db::validate_username(name) {
+                return error(400, format!("admin_username: {msg}"));
+            }
+            Some(p)
+        }
+    };
+    // Readers of an install whose pages are the desktop app's: the network port opens
+    // (bound first, so that a port another program holds changes nothing).
+    let listener = if serve && s.core().app_interface() {
+        match s.core().bind_network().await {
+            Ok(l) => l,
+            Err(e) => {
+                let (host, port) = {
+                    let c = s.core().config.read();
+                    (c.server.host.clone(), c.server.port)
+                };
+                return error(
+                    409,
+                    format!(
+                        "Bunko could not open its network port {host}:{port} for readers ({e}): free the port, or set another server.port in its config.yaml and restart Bunko"
+                    ),
+                );
+            }
+        }
+    } else {
+        None
+    };
+    let mut password_set = false;
+    let mut admin_created = None;
+    if let (Some((name, make)), Some(password)) = (password_for, password) {
+        let (db, n) = (s.db(), name.clone());
+        let done = blocking(move || {
+            if make {
+                db.create_user(
+                    &n,
+                    &password,
+                    bunko_core::Role::Admin,
+                    bunko_db::UserStatus::Active,
+                    "",
+                )
+                .map(|_| true)
+            } else {
+                db.update_user_password(&n, &password)
+            }
+        })
+        .await;
+        match done {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => return error(409, format!("no account {name:?}")),
+            Ok(Err(e @ (bunko_db::DbError::Invalid(_) | bunko_db::DbError::Conflict(_)))) => {
+                return error(409, e.to_string());
+            }
+            Ok(Err(e)) => return super::internal("setting the password", e),
+            Err(r) => return r,
+        }
+        if make {
+            tracing::info!(
+                "admin: {} made the admin account {name} to let readers connect",
+                req.actor().unwrap_or_default()
+            );
+            admin_created = Some(name);
+        } else {
+            tracing::info!("admin: {name} set a password to let readers connect");
+            password_set = true;
+        }
+    }
     {
-        let mut c = s.core().config.write();
-        c.server.serve_readers = serve;
-        c.storage.library.progress_user = progress_user.clone();
+        let _lock = s.config_lock.lock();
+        {
+            let mut c = s.core().config.write();
+            c.server.serve_readers = serve;
+            c.storage.library.progress_user = progress_user.clone();
+        }
+        if let Err(e) = s.core().save_config() {
+            return super::internal("saving the config", e);
+        }
     }
-    if let Err(e) = s.core().save_config() {
-        return super::internal("saving the config", e);
+    // Readers let others in: admins still without a password are signed out now.
+    if serve
+        && !req.ctx.identity.in_app
+        && let Err(r) = super::opening(s, req, "Letting readers connect").await
+    {
+        return r;
     }
-    ok(json!({"serve_readers": serve, "progress_user": progress_user}))
+    let web_admin = if serve && s.core().app_interface() {
+        s.core().open_network(listener);
+        let c = s.core().config.read();
+        tracing::info!(
+            "readers connect now: the network port {}:{} is open, and the admin page is the network port's",
+            c.server.host,
+            c.server.port
+        );
+        Some(format!("{}{}", web_address(&c), c.admin.path))
+    } else {
+        None
+    };
+    ok(json!({
+        "serve_readers": serve,
+        "progress_user": progress_user,
+        "password_set": password_set,
+        "admin_created": admin_created,
+        "web_admin": web_admin,
+    }))
+}
+
+/// This server's address on this computer (`server.host` 0.0.0.0 / :: as localhost, an
+/// IPv6 address in brackets).
+pub fn web_address(c: &bunko_core::Config) -> String {
+    let scheme = if c.ssl.enabled { "https" } else { "http" };
+    let host = match c.server.host.trim() {
+        "0.0.0.0" | "::" | "[::]" | "" => "localhost".to_string(),
+        h if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
+        h => h.to_string(),
+    };
+    format!("{scheme}://{host}:{}", c.server.port)
 }

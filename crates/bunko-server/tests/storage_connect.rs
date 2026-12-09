@@ -758,13 +758,27 @@ fn disconnect_waits_then_exports() {
     bunko_server::storage::disconnect::sweep_disconnected(&cloud);
     assert!(dir.join(".upgrade-originals/keep.mokuro").is_file());
     // The sweep runs at the next start, in a new process (`bunko_update::restart`). Here
-    // it runs in the same one, after dropping the store: on Windows a file still open in
-    // a winding-down thread cannot be removed (unlinked elsewhere), so the directory is
-    // only checked off Windows; a later sweep removes it.
+    // it runs in the same one, right after dropping the store, whose runtime shuts down
+    // without waiting (`shutdown_background`): a task still winding down can write into
+    // the store directory while the sweep empties it, and the sweep fails (about once
+    // in 40 runs of this file under load). The sweep then leaves the directory marked
+    // and a later one removes it, as the next start would. On Windows a file still open in a winding-down thread cannot be removed
+    // (unlinked elsewhere), so the directory is only checked off Windows.
     #[cfg(not(windows))]
     {
-        assert!(!dir.join("state.sqlite").exists());
-        assert!(!dir.join(".disconnected").exists());
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while dir.join("state.sqlite").exists() || dir.join(".disconnected").exists() {
+            assert!(
+                std::time::Instant::now() < until,
+                "the sweep left {:?}",
+                std::fs::read_dir(&dir)
+                    .map(|rd| rd.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
+                    .unwrap_or_default()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+            bunko_server::storage::disconnect::sweep_disconnected(&cloud);
+        }
+        assert!(dir.join(".upgrade-originals/keep.mokuro").is_file());
     }
 }
 
@@ -961,7 +975,7 @@ mod folder_library {
             (base.join("cloud"), "part of Bunko's own folder"),
             (base.join("users/me"), "part of Bunko's own folder"),
             (dir.path().to_path_buf(), "holds Bunko's own folder"),
-            (PathBuf::from("manga"), "starts with / or a drive letter"),
+            (PathBuf::from("manga"), "a drive letter such as"),
             (dir.path().join("a-file"), "is a file, not a folder"),
             (dir.path().join("gone/manga"), "is missing too"),
         ] {
@@ -978,7 +992,7 @@ mod folder_library {
         };
         assert_eq!(
             c.start(empty, RequestOrigin::cli()).unwrap_err(),
-            "Enter the folder's full path."
+            "Choose the library folder, or type its path."
         );
         assert_eq!(lib.lock().backend, LibraryBackend::Local);
         assert!(!base.join("cloud/credentials.json").exists());
@@ -1169,10 +1183,9 @@ mod folder_library {
         assert_eq!(s.check.unwrap().volumes, 1);
     }
 
-    /// The lease on, with a short settle wait.
+    /// The lease on.
     fn leased(c: &mut bunko_remote::RemoteStoreConfig) {
         c.lease = true;
-        c.lease_settle = Some(Duration::from_millis(300));
         c.retry_base = Duration::from_millis(20);
     }
 

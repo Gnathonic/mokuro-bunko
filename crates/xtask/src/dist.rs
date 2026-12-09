@@ -2,7 +2,7 @@
 
 use crate::archive;
 use crate::licenses;
-use crate::names::{self, BIN, Build, Ep, Flavor};
+use crate::names::{self, BIN, Build, Ep, Flavor, WINDOW_BIN, WINDOW_FEATURES, WINDOW_PKG};
 use crate::util;
 use anyhow::{Context, Result, bail};
 use std::io::BufRead;
@@ -57,6 +57,16 @@ pub struct DistArgs {
     /// runs them. For distribution where those licences are a problem.
     #[arg(long)]
     pub permissive_models: bool,
+    /// Also build Bunko's window (`mokuro-bunko-window`: crates/bunko-window with its web
+    /// view, docs/rust-port/GUI.md §8) and ship it beside the program. Desktop builds
+    /// only; on Linux the build needs WebKitGTK 4.1's development files.
+    #[arg(long, conflicts_with = "window_bin")]
+    pub window: bool,
+    /// Ship this `mokuro-bunko-window`, built elsewhere for the same target, beside the
+    /// program (the Linux release: built on a runner with WebKitGTK 4.1, packaged in
+    /// the manylinux container).
+    #[arg(long)]
+    pub window_bin: Option<PathBuf>,
 }
 
 /// Returns the archive written.
@@ -92,8 +102,37 @@ pub fn run(args: &DistArgs) -> Result<PathBuf> {
         cargo_build(&root, &build, args)?
     };
 
+    // Bunko's window: built here, or the one given. Without either the archive is as
+    // before (the pages open in the browser).
+    let window = if args.window || args.window_bin.is_some() {
+        if !build.has_tray() {
+            bail!("Bunko's window ships only in a desktop build (with the tray)");
+        }
+        Some(match &args.window_bin {
+            Some(bin) => {
+                if !bin.is_file() {
+                    bail!("--window-bin: {} does not exist", bin.display());
+                }
+                bin.clone()
+            }
+            None if args.no_build => {
+                let bin = util::target_dir(&root)
+                    .join(&target)
+                    .join("release")
+                    .join(build.window_exe_name());
+                if !bin.is_file() {
+                    bail!("--no-build --window: {} does not exist", bin.display());
+                }
+                bin
+            }
+            None => cargo_build_window(&root, &build, args)?,
+        })
+    } else {
+        None
+    };
+
     // Licences first: a copyleft dependency stops the release before anything is written.
-    let report = licenses::collect(&root, &build, &version, &native_dirs)?;
+    let report = licenses::collect(&root, &build, &version, &native_dirs, window.is_some())?;
     for c in report.unknown() {
         eprintln!(
             "warning: {} {} has an unreviewed licence: {}",
@@ -146,6 +185,11 @@ pub fn run(args: &DistArgs) -> Result<PathBuf> {
         build.exe_name()
     });
     std::fs::copy(&exe, &staged_cli).with_context(|| format!("copying {}", exe.display()))?;
+    let staged_window = cli_dir.join(build.window_exe_name());
+    if let Some(bin) = &window {
+        std::fs::copy(bin, &staged_window).with_context(|| format!("copying {}", bin.display()))?;
+        eprintln!("    {} (Bunko's window)", build.window_exe_name());
+    }
     for dir in &native_dirs {
         for lib in shared_libs(dir, &args.exclude_lib, build.ep, build.is_windows())? {
             let name = lib.file_name().context("library name")?;
@@ -156,7 +200,14 @@ pub fn run(args: &DistArgs) -> Result<PathBuf> {
     }
     let mut third_party = report.markdown.clone();
     if build.is_windows() && !args.no_vc_runtime {
-        let wanted = crate::vcredist::imported_by(&exe)?;
+        let mut wanted = crate::vcredist::imported_by(&exe)?;
+        if let Some(bin) = &window {
+            for dll in crate::vcredist::imported_by(bin)? {
+                if !wanted.iter().any(|w| w.eq_ignore_ascii_case(&dll)) {
+                    wanted.push(dll);
+                }
+            }
+        }
         let names: Vec<&str> = wanted.iter().map(String::as_str).collect();
         for dll in crate::vcredist::find(&names)? {
             let name = dll.file_name().context("dll name")?;
@@ -179,6 +230,11 @@ pub fn run(args: &DistArgs) -> Result<PathBuf> {
         smoke_test(&staged_cli, &version, &build)?;
         if build.is_windows() && desktop {
             smoke_test(&stage.join(names::WINDOWS_GUI_EXE), &version, &build)?;
+        }
+        // A window built elsewhere was tested where it was built (here it may lack its
+        // libraries: the manylinux container has no WebKitGTK 4.1).
+        if window.is_some() && args.window_bin.is_none() {
+            smoke_test_window(&staged_window, &version)?;
         }
     }
 
@@ -292,6 +348,49 @@ fn cargo_build(root: &Path, build: &Build, args: &DistArgs) -> Result<(PathBuf, 
     Ok((exe, native))
 }
 
+/// Build Bunko's window for `build`'s target, with its web view; return the program.
+fn cargo_build_window(root: &Path, build: &Build, args: &DistArgs) -> Result<PathBuf> {
+    let mut cmd = util::cargo();
+    cmd.current_dir(root);
+    cmd.arg(if args.zig { "zigbuild" } else { "build" });
+    cmd.args([
+        "--release",
+        "-p",
+        WINDOW_PKG,
+        "--bin",
+        WINDOW_BIN,
+        "--target",
+        &build.target,
+        "--features",
+        &WINDOW_FEATURES.join(","),
+        "--message-format=json-render-diagnostics",
+    ]);
+    if args.locked {
+        cmd.arg("--locked");
+    }
+    cmd.stdout(Stdio::piped());
+    eprintln!("+ {cmd:?}");
+    let mut child = cmd.spawn().context("starting cargo")?;
+    let stdout = child.stdout.take().context("cargo stdout")?;
+    let mut exe = None;
+    for line in std::io::BufReader::new(stdout).lines() {
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(&line?) else {
+            continue;
+        };
+        if msg["reason"] == "compiler-artifact"
+            && msg["target"]["name"] == WINDOW_BIN
+            && msg["executable"].is_string()
+        {
+            exe = msg["executable"].as_str().map(PathBuf::from);
+        }
+    }
+    let status = child.wait()?;
+    if !status.success() {
+        bail!("cargo build of {WINDOW_BIN} failed: {status}");
+    }
+    exe.with_context(|| format!("cargo reported no {WINDOW_BIN} executable"))
+}
+
 /// The ONNX Runtime libraries a build needs next to the executable. ONNX Runtime itself
 /// is linked statically, so a release `full` build (no GPU execution provider) needs
 /// none; only the (unreleased) EP builds load provider libraries at run time. Anything
@@ -366,6 +465,14 @@ fn stage_desktop(root: &Path, build: &Build, version: &str, stage: &Path) -> Res
         let cli = contents.join("MacOS").join(BIN);
         if std::fs::hard_link(stage.join(BIN), &cli).is_err() {
             std::fs::copy(stage.join(BIN), &cli)?;
+        }
+        // Bunko's window beside the program in the bundle (the tray looks beside its
+        // own executable), stored once like the program.
+        if stage.join(WINDOW_BIN).is_file() {
+            let window = contents.join("MacOS").join(WINDOW_BIN);
+            if std::fs::hard_link(stage.join(WINDOW_BIN), &window).is_err() {
+                std::fs::copy(stage.join(WINDOW_BIN), &window)?;
+            }
         }
         std::fs::create_dir_all(contents.join("Resources"))?;
         std::fs::copy(
@@ -462,6 +569,26 @@ fn crlf(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\n', "\r\n")
 }
 
+/// `mokuro-bunko-window --version` (it starts without a display for that).
+fn smoke_test_window(exe: &Path, version: &str) -> Result<()> {
+    let out = std::process::Command::new(exe)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("running {}", exe.display()))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() || text.trim() != format!("{WINDOW_BIN} {}", names::strip_v(version)) {
+        bail!(
+            "smoke test: `{} --version` printed {:?} (status {})",
+            exe.display(),
+            text.trim(),
+            out.status
+        );
+    }
+    eprintln!("    smoke test: {}", text.trim());
+    Ok(())
+}
+
 fn smoke_test(exe: &Path, version: &str, build: &Build) -> Result<()> {
     let out = std::process::Command::new(exe)
         .arg("--version")
@@ -500,6 +627,35 @@ fn smoke_test(exe: &Path, version: &str, build: &Build) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bunko's window sits beside the program: in the macOS bundle's `Contents/MacOS`
+    /// too (the tray looks beside its own executable), stored once (a hard link), with
+    /// the executable bit in the archive.
+    #[test]
+    fn the_window_goes_beside_the_program() {
+        let root = util::workspace_root();
+        let dir = tempfile::tempdir().unwrap();
+        let build = Build::new("aarch64-apple-darwin", Flavor::Full, None).unwrap();
+        std::fs::write(dir.path().join(BIN), b"program").unwrap();
+        std::fs::write(dir.path().join(WINDOW_BIN), b"window").unwrap();
+        stage_desktop(&root, &build, "0.0.0", dir.path()).unwrap();
+        let macos = dir.path().join(MAC_APP).join("Contents/MacOS");
+        assert_eq!(std::fs::read(macos.join(WINDOW_BIN)).unwrap(), b"window");
+        assert_eq!(std::fs::read(macos.join(BIN)).unwrap(), b"program");
+        // Without the window the bundle is as before.
+        let bare = tempfile::tempdir().unwrap();
+        std::fs::write(bare.path().join(BIN), b"program").unwrap();
+        stage_desktop(&root, &build, "0.0.0", bare.path()).unwrap();
+        let names: Vec<_> = std::fs::read_dir(bare.path().join(MAC_APP).join("Contents/MacOS"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [BIN]);
+        assert!(archive::is_executable(Path::new(WINDOW_BIN)));
+        assert!(archive::is_executable(Path::new("mokuro-bunko-window.exe")));
+        let win = Build::new("x86_64-pc-windows-msvc", Flavor::Full, None).unwrap();
+        assert_eq!(win.window_exe_name(), "mokuro-bunko-window.exe");
+    }
 
     #[test]
     fn crlf_is_idempotent() {

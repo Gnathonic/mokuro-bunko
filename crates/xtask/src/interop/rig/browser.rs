@@ -281,8 +281,7 @@ fn setup(paths: &Paths, suite: Suite, p: Provider, work: &Path, reader: &str) ->
         let mut env = Vec::new();
         if on == BunkoOn::Cloud {
             let tune = lease_tune(suite, p);
-            // A spec that holds a claim open (`restartBunko`) keeps its settle wait under
-            // this: a claimant writes no heartbeat while it settles.
+            // The specs time a lease handover (`restartBunko` with `stale`) by it.
             context["lease"] = json!({"ttl_s": control::tune_value(&tune, "lease_ttl_s")});
             env.push((control::TUNE_VAR.to_string(), tune));
         }

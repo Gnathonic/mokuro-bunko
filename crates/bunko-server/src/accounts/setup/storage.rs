@@ -23,7 +23,40 @@ pub(super) fn routes() -> Router<AccountsDeps> {
         .route("/setup/api/storage/connect/account", post(account))
         .route("/setup/api/storage/connect/create", post(create))
         .route("/setup/api/storage/local", post(local))
+        .route("/setup/api/storage/folder", get(folder))
         .route("/setup/api/fs", get(fs))
+}
+
+/// `GET /setup/api/storage/folder[?path=…][&purpose=simple]`: the library folder field
+/// (`simple`: a folder Bunko cannot write is refused). With `path`,
+/// what Bunko finds there (the Check's rules for this caller, a bounded look at the
+/// folder, nothing connected); without, whether this caller may browse, the folders
+/// it may name and the one library it is offered ([`StorageControl::folder_field`]).
+async fn folder(
+    State(d): State<AccountsDeps>,
+    client: Client,
+    parts: Parts,
+    axum::extract::Query(q): axum::extract::Query<FsQuery>,
+) -> Response {
+    let c = match allowed(&d, &client, &parts).await {
+        Ok(c) => c,
+        Err(r) => return r,
+    };
+    let origin = origin(&client, &parts);
+    let ocr_only = q.purpose.as_deref() == Some("simple");
+    // One look at a time per client: a later one replaces one still waiting.
+    let _turn = if q.path.is_some() {
+        match c.looks.turn(&client.ip).await {
+            Some(t) => Some(t),
+            None => return json_response(200, serde_json::json!({"superseded": true})),
+        }
+    } else {
+        None
+    };
+    match blocking(move || c.folder_field(q.path.as_deref(), origin, ocr_only)).await {
+        Ok(v) => json_response(200, v),
+        Err(r) => r,
+    }
 }
 
 /// The gate: setup still needed, and this caller may run it.
@@ -225,6 +258,8 @@ async fn create(
 #[derive(serde::Deserialize)]
 struct FsQuery {
     path: Option<String>,
+    /// The folder field: `simple` for the setup that only adds OCR.
+    purpose: Option<String>,
 }
 
 /// `GET /setup/api/fs?path=…`: Browse… for the library folder, the subfolders of a

@@ -230,8 +230,14 @@ async fn resume(State(st): State<AppState>) -> Response {
     }
 }
 
-async fn stop(State(st): State<AppState>) -> Response {
-    match st.control.stop() {
+/// `POST /control/stop`, with `{"release": true}` from the tray's Quit (a restart for
+/// an update sends none): an empty or other body stops without releasing.
+async fn stop(State(st): State<AppState>, body: axum::body::Bytes) -> Response {
+    let release = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v.get("release").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false);
+    match st.control.stop(release) {
         Ok(()) => (
             StatusCode::ACCEPTED,
             axum::Json(serde_json::json!({"stopping": true})),
@@ -429,7 +435,73 @@ pub struct ControlListener {
     port: u16,
 }
 
+/// What a server restarting itself (an update, a setup or library change) leaves for
+/// its next start in its storage (0600, like `.control.json`): the address and token of
+/// its listener, so that a page the desktop app has open stays signed in (its cookie
+/// holds the token) and finds it again. Honoured once, for [`RESUME_FOR`].
+pub const RESUME_FILE: &str = ".control-resume.json";
+/// How long after the restart a resume file counts.
+pub const RESUME_FOR: Duration = Duration::from_secs(120);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Resume {
+    role: Role,
+    port: u16,
+    token: String,
+    /// Unix seconds.
+    written: u64,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The resume file of `storage` for `role`, taken (removed) whatever it holds: only a
+/// fresh one of the same role, written by this user (`read_private_file`), counts.
+fn take_resume(storage: &std::path::Path, role: Role) -> Option<Resume> {
+    let path = storage.join(RESUME_FILE);
+    let text = crate::types::read_private_file(&path);
+    let _ = std::fs::remove_file(&path);
+    let r: Resume = serde_json::from_str(&text?).ok()?;
+    let fresh = unix_now().saturating_sub(r.written) <= RESUME_FOR.as_secs();
+    (fresh && r.role == role && r.port != 0 && r.token.len() >= 32).then_some(r)
+}
+
 impl ControlListener {
+    /// [`ControlListener::bind`], on the address and with the token a restart of this
+    /// instance left ([`RESUME_FILE`], [`ControlServer::shutdown_for_restart`]) when
+    /// there is one and its port is free again within a few seconds.
+    pub async fn bind_resuming(
+        storage: &std::path::Path,
+        role: Role,
+    ) -> std::io::Result<ControlListener> {
+        if let Some(r) = take_resume(storage, role) {
+            // The old process may still be letting go of the port (Windows restarts in
+            // a new process).
+            for _ in 0..20 {
+                if let Ok(listener) =
+                    TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, r.port))).await
+                {
+                    return Ok(ControlListener {
+                        listener,
+                        token: r.token,
+                        codes: LoginCodes::default(),
+                        port: r.port,
+                    });
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            tracing::info!(
+                "the control port {} of the previous run is taken: listening on a new one",
+                r.port
+            );
+        }
+        Self::bind().await
+    }
+
     /// `127.0.0.1:0` — never any other address.
     pub async fn bind() -> std::io::Result<ControlListener> {
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
@@ -488,6 +560,7 @@ impl ControlListener {
             ));
         }
         let url = self.url();
+        let role = control.role();
         let stop = CancellationToken::new();
         let file = ControlFile {
             role: control.role(),
@@ -511,9 +584,13 @@ impl ControlListener {
         );
         let shutdown = stop.clone();
         let task = tokio::spawn(async move {
-            let served = axum::serve(self.listener, app)
-                .with_graceful_shutdown(async move { shutdown.cancelled().await })
-                .await;
+            // The peer's address in every request (always 127.0.0.1 here).
+            let served = axum::serve(
+                self.listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move { shutdown.cancelled().await })
+            .await;
             if let Err(e) = served {
                 tracing::warn!("the control listener failed: {e}");
             }
@@ -524,6 +601,7 @@ impl ControlListener {
         );
         Ok(ControlServer {
             storage,
+            role,
             token: self.token,
             codes: self.codes,
             port: self.port,
@@ -538,6 +616,7 @@ impl ControlListener {
 /// `.control.json`.
 pub struct ControlServer {
     storage: PathBuf,
+    role: Role,
     token: String,
     codes: LoginCodes,
     port: u16,
@@ -568,6 +647,24 @@ impl ControlServer {
             url.push_str(&percent_encode(n));
         }
         url
+    }
+
+    /// [`ControlServer::shutdown`] for a restart of this instance: the next start
+    /// listens on the same address with the same token ([`RESUME_FILE`]).
+    pub async fn shutdown_for_restart(self) {
+        let resume = Resume {
+            role: self.role,
+            port: self.port,
+            token: self.token.clone(),
+            written: unix_now(),
+        };
+        if let Ok(text) = serde_json::to_string(&resume)
+            && let Err(e) =
+                crate::file::write_atomic(&self.storage.join(RESUME_FILE), text.as_bytes(), true)
+        {
+            tracing::warn!("the control listener's address is not kept for the restart: {e}");
+        }
+        self.shutdown().await;
     }
 
     /// Stop serving (open event streams end) and remove `.control.json`.
@@ -706,6 +803,82 @@ mod tests {
         assert!(!token_matches("", ""));
         assert_eq!(safe_next(Some("//evil")), "/app/");
         assert_eq!(safe_next(Some("/app/dashboard")), "/app/dashboard");
+    }
+
+    /// A restart keeps the listener's address and token: the resume file is taken
+    /// once, only by the same role, only while fresh, only when private.
+    #[test]
+    fn a_resume_file_is_taken_once_by_its_role_while_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |role: Role, written: u64| {
+            let r = Resume {
+                role,
+                port: 45678,
+                token: "a".repeat(64),
+                written,
+            };
+            crate::file::write_atomic(
+                &dir.path().join(RESUME_FILE),
+                serde_json::to_string(&r).unwrap().as_bytes(),
+                true,
+            )
+            .unwrap();
+        };
+        write(Role::Server, unix_now());
+        let r = take_resume(dir.path(), Role::Server).unwrap();
+        assert_eq!((r.port, r.token.len()), (45678, 64));
+        assert!(
+            take_resume(dir.path(), Role::Server).is_none(),
+            "taken once"
+        );
+        write(Role::Server, unix_now());
+        assert!(take_resume(dir.path(), Role::Processor).is_none());
+        assert!(
+            !dir.path().join(RESUME_FILE).exists(),
+            "removed all the same"
+        );
+        write(Role::Server, unix_now() - RESUME_FOR.as_secs() - 5);
+        assert!(take_resume(dir.path(), Role::Server).is_none(), "stale");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            write(Role::Server, unix_now());
+            let p = dir.path().join(RESUME_FILE);
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                take_resume(dir.path(), Role::Server).is_none(),
+                "not private"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bind_resuming_reuses_the_port_and_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = ControlListener::bind().await.unwrap();
+        let (port, token) = (first.port(), first.token().to_string());
+        drop(first);
+        let r = Resume {
+            role: Role::Server,
+            port,
+            token: token.clone(),
+            written: unix_now(),
+        };
+        crate::file::write_atomic(
+            &dir.path().join(RESUME_FILE),
+            serde_json::to_string(&r).unwrap().as_bytes(),
+            true,
+        )
+        .unwrap();
+        let again = ControlListener::bind_resuming(dir.path(), Role::Server)
+            .await
+            .unwrap();
+        assert_eq!((again.port(), again.token()), (port, token.as_str()));
+        // No resume file: a new port and token.
+        let fresh = ControlListener::bind_resuming(dir.path(), Role::Server)
+            .await
+            .unwrap();
+        assert_ne!(fresh.token(), token);
     }
 
     #[test]

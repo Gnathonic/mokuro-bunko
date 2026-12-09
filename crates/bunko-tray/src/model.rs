@@ -55,15 +55,38 @@ pub struct MenuModel {
     pub can_resume: bool,
     /// A processor here answers: "Open processor" (its local status page).
     pub processor_up: bool,
-    /// The library server here: its admin panel (`<url>/_admin`).
+    /// The library server here: its admin panel (`<url>/_admin`). Each link here is a
+    /// web address, or (a library server whose pages are the desktop app's, 0.8) a path
+    /// on the server's control host (`/app/library/...`, [`is_app_page`]), opened
+    /// signed in like "Open processor".
     pub admin_url: Option<String>,
-    /// Nothing runs and the tray runs nothing: "Set up…" (the chooser).
+    /// The library server here has not finished its first-run setup: the admin item
+    /// ([`MenuModel::admin_text`]) reads as finishing it (its page leads to the wizard).
+    pub setup_owed: bool,
+    /// Nothing runs and the tray runs nothing: "Set up…" (the first screen).
     pub show_setup: bool,
     pub library_url: Option<String>,
     /// The cloud library needs a new sign-in: "Sign in again…" opens the admin
     /// Storage panel (0.8).
     pub sign_in_url: Option<String>,
     pub quit_text: String,
+}
+
+impl MenuModel {
+    /// The text of the menu item that opens [`MenuModel::admin_url`].
+    pub fn admin_text(&self) -> &'static str {
+        if self.setup_owed {
+            "Finish setup…"
+        } else {
+            "Open admin panel"
+        }
+    }
+}
+
+/// A menu link that is a page of the library server's control host (`/app/...`), not
+/// a web address ([`MenuModel::admin_url`]).
+pub fn is_app_page(link: &str) -> bool {
+    link.starts_with("/app/")
 }
 
 /// How long ago a unix time was: "just now", "1 min ago", "3 h ago".
@@ -123,7 +146,7 @@ pub fn storage_line(st: &Storage, now: DateTime<Local>) -> Option<String> {
         },
         "needs-reauth" => "Needs sign-in".into(),
         "lease-held" => format!(
-            "{name} · standby ({} manages it)",
+            "{name} · {} is using it",
             h.by.as_deref().unwrap_or("another Bunko")
         ),
         "suspect" => format!("{name} · holding removals: check Storage"),
@@ -177,7 +200,7 @@ impl StorageNotices {
                 format!("The {name} storage is full: OCR results wait until there is room.")
             }
             "lease-held" => format!(
-                "Another Bunko ({}) manages this library; this one waits as a standby.",
+                "Another Bunko ({}) is using this library; this one writes nothing to it. Open the admin panel (Storage) to choose which one looks after it.",
                 st.health
                     .as_ref()
                     .and_then(|h| h.by.clone())
@@ -275,12 +298,28 @@ fn state_text(s: &Status, now: DateTime<Local>) -> String {
             }
             None => "Working".into(),
         },
+        // A library whose first-run setup is not finished reads nothing yet.
+        "idle" if s.library.as_ref().and_then(|l| l.setup_owed) == Some(true) => {
+            "setup not finished".into()
+        }
         "idle" => match s.library.as_ref().and_then(|l| l.activity.as_deref()) {
             // The first run of an engine measures its speed before the first volume.
             Some(a) if a.starts_with("Measuring") => shorten(a, 70),
             // An instance from before the `installing` state reads the same.
             _ => match s.install.as_ref().and_then(|i| i.line()) {
                 Some(installing) => installing,
+                // An install that ended in this run: said once in plain words, until a
+                // first volume is read.
+                None if s.install.as_ref().is_some_and(|i| i.state == "done")
+                    && s.stats
+                        .as_ref()
+                        .and_then(|st| st.today.as_ref())
+                        .and_then(|c| c.volumes)
+                        .unwrap_or(0.0)
+                        == 0.0 =>
+                {
+                    format!("OCR ready{}", queue.unwrap_or_default())
+                }
                 None => format!("Idle{}", queue.unwrap_or_default()),
             },
         },
@@ -405,6 +444,7 @@ pub fn build(inp: &Inputs) -> MenuModel {
     let mut pausable_not_fully_paused = false; // pausing counts: "now" still helps
     let mut library_url = None;
     let mut admin_url = None;
+    let mut setup_owed = false;
     let mut sign_in_url = None;
     let mut processor_up = false;
     let multi = inp.instances.len() + inp.supervised.len() > 1;
@@ -434,10 +474,21 @@ pub fn build(inp: &Inputs) -> MenuModel {
                 if inst.role == "processor" {
                     processor_up = true;
                 }
-                if inst.role == "server" && admin_url.is_none() {
-                    admin_url = s
+                // The desktop app's pages of a library server (`urls.admin`), else its own.
+                let app_admin = (inst.role == "server")
+                    .then(|| s.urls.admin.clone())
+                    .flatten()
+                    .filter(|p| is_app_page(p))
+                    .map(|p| format!("{}/", p.trim_end_matches('/')));
+                let admin_at = |tab: &str| match &app_admin {
+                    Some(p) => Some(format!("{p}_admin{tab}")),
+                    None => s
                         .library_url()
-                        .map(|u| format!("{}/_admin", u.trim_end_matches('/')));
+                        .map(|u| format!("{}/_admin{tab}", u.trim_end_matches('/'))),
+                };
+                if inst.role == "server" && admin_url.is_none() {
+                    admin_url = admin_at("");
+                    setup_owed = s.library.as_ref().and_then(|l| l.setup_owed) == Some(true);
                 }
                 let text = updating_line(s).unwrap_or_else(|| {
                     if s.state == "disconnected" && inst.role == "processor" && library_restarting {
@@ -508,20 +559,16 @@ pub fn build(inp: &Inputs) -> MenuModel {
                         attention = true;
                     }
                     if st.needs_sign_in() && sign_in_url.is_none() {
-                        sign_in_url = s
-                            .library_url()
-                            .map(|u| format!("{}/_admin#storage", u.trim_end_matches('/')));
+                        sign_in_url = admin_at("#storage");
                     }
                 }
                 if library_url.is_none() {
                     let no_readers = storage.is_some_and(|st| st.serve_readers == Some(false));
-                    library_url = s.library_url().map(|u| {
-                        if no_readers {
-                            format!("{}/_admin#storage", u.trim_end_matches('/'))
-                        } else {
-                            u.to_string()
-                        }
-                    });
+                    library_url = if no_readers || app_admin.is_some() {
+                        admin_at("#storage")
+                    } else {
+                        s.library_url().map(str::to_string)
+                    };
                 }
                 stats_lines.extend(stats_for(s, multi.then_some(label)));
             }
@@ -602,6 +649,7 @@ pub fn build(inp: &Inputs) -> MenuModel {
         can_resume: paused_any,
         processor_up,
         admin_url,
+        setup_owed,
         show_setup: inp.instances.iter().all(|i| i.role == "gui") && inp.supervised.is_empty(),
         library_url,
         sign_in_url,
@@ -738,6 +786,31 @@ mod tests {
     /// processor alike), under another state it is a line of its own; its failure (a
     /// fail problem) asks for attention.
     #[test]
+    fn an_install_that_ended_says_ocr_ready_until_a_volume_is_read() {
+        let m = model(&[inst(
+            status(
+                r#"{"role":"server","state":"idle","install":{"state":"running","stage":"check"}}"#,
+            ),
+            true,
+        )]);
+        assert_eq!(m.status_lines, ["Library: Checking the OCR engines…"]);
+        let m = model(&[inst(
+            status(
+                r#"{"role":"server","state":"idle","install":{"state":"done","stage":"done"},"stats":{"today":{"volumes":0}}}"#,
+            ),
+            true,
+        )]);
+        assert_eq!(m.status_lines, ["Library: OCR ready"]);
+        let m = model(&[inst(
+            status(
+                r#"{"role":"server","state":"idle","install":{"state":"done"},"stats":{"today":{"volumes":1}}}"#,
+            ),
+            true,
+        )]);
+        assert_eq!(m.status_lines, ["Library: Idle"]);
+    }
+
+    #[test]
     fn ocr_install_progress_and_failure() {
         for role in ["server", "processor"] {
             let m = model(&[inst(
@@ -801,6 +874,27 @@ mod tests {
             ["Library: Updating to 0.7.1… (after the running volume)"]
         );
         assert_eq!(m.icon, IconState::Idle);
+    }
+
+    /// A library whose first-run setup is not finished says so instead of "Idle — 0 in
+    /// queue"; one that does not say (an older server) reads as before.
+    #[test]
+    fn a_library_still_owed_its_setup_says_so() {
+        let owed = status(
+            r#"{"role":"server","state":"idle","library":{"connected":true,"queue_pending":0,"setup_owed":true},"urls":{"admin":"/app/library/"}}"#,
+        );
+        let m = model(&[inst(owed, true)]);
+        assert_eq!(m.status_lines, ["Library: setup not finished"]);
+        assert_eq!(m.admin_url.as_deref(), Some("/app/library/_admin"));
+        assert!(m.setup_owed);
+        assert_eq!(m.admin_text(), "Finish setup…");
+        let done = status(
+            r#"{"role":"server","state":"idle","library":{"connected":true,"queue_pending":0}}"#,
+        );
+        let m = model(&[inst(done, true)]);
+        assert_eq!(m.status_lines, ["Library: Idle — 0 in queue"]);
+        assert!(!m.setup_owed);
+        assert_eq!(m.admin_text(), "Open admin panel");
     }
 
     #[test]
@@ -1065,6 +1159,37 @@ mod tests {
         assert_eq!(group(1234567), "1,234,567");
     }
 
+    /// A library server whose pages are the desktop app's (`urls.admin`, no web
+    /// address): every link is a page of its control host, the admin panel's tabs.
+    #[test]
+    fn the_desktop_apps_pages_open_on_the_control_host() {
+        let s = status(
+            r#"{"role":"server","state":"idle","library":{"connected":true,"storage":{"backend":"gdrive","connected":true,"serve_readers":false,"health":{"state":"needs-reauth"},"problems":[{"severity":"fail","text":"Sign in to Google Drive again","kind":"storage-auth"}]}},"urls":{"admin":"/app/library/"}}"#,
+        );
+        let m = model(&[inst(s, true)]);
+        assert_eq!(m.admin_url.as_deref(), Some("/app/library/_admin"));
+        assert_eq!(
+            m.library_url.as_deref(),
+            Some("/app/library/_admin#storage")
+        );
+        assert_eq!(
+            m.sign_in_url.as_deref(),
+            Some("/app/library/_admin#storage")
+        );
+        assert!(is_app_page(m.admin_url.as_deref().unwrap()));
+        // Hosting readers: the web pages, as before.
+        let s = status(
+            r#"{"role":"server","state":"idle","urls":{"library":"http://localhost:8080"}}"#,
+        );
+        let m = model(&[inst(s, true)]);
+        assert_eq!(m.admin_url.as_deref(), Some("http://localhost:8080/_admin"));
+        assert_eq!(m.library_url.as_deref(), Some("http://localhost:8080"));
+        assert!(!is_app_page(m.admin_url.as_deref().unwrap()));
+        // A processor's `urls.admin` (none sends one) names no admin panel.
+        let s = status(r#"{"role":"processor","state":"idle","urls":{"admin":"/app/library/"}}"#);
+        assert!(model(&[inst(s, true)]).admin_url.is_none());
+    }
+
     fn cloud(storage: &str) -> Status {
         status(&format!(
             r#"{{"role":"server","state":"idle","library":{{"url":"http://localhost:8080","connected":true,"storage":{storage}}},"urls":{{"library":"http://localhost:8080"}}}}"#
@@ -1108,7 +1233,7 @@ mod tests {
         );
         assert_eq!(
             line(r#"{"backend":"onedrive","health":{"state":"lease-held","by":"nas"}}"#),
-            "OneDrive · standby (nas manages it)"
+            "OneDrive · nas is using it"
         );
         // A live device code is the line, and readers served keep "Open library".
         let m = model(&[inst(

@@ -52,6 +52,8 @@ pub struct StorageControl {
     busy: Mutex<()>,
     /// Physical correction files nobody owns, from the startup sweep (D27).
     unowned_corrections: AtomicUsize,
+    /// The folder field's looks: one at a time per client.
+    pub looks: super::folder_look::OneLook,
 }
 
 impl std::fmt::Debug for StorageControl {
@@ -93,6 +95,7 @@ impl StorageControl {
             restart_pending: AtomicBool::new(false),
             busy: Mutex::new(()),
             unowned_corrections: AtomicUsize::new(0),
+            looks: Default::default(),
         });
         // "Use this account's library instead": the old store's Disconnect, drained.
         let weak = Arc::downgrade(&control);
@@ -229,6 +232,52 @@ impl StorageControl {
         Some(json!({"kind": "unowned-corrections", "severity": "warn", "text": text, "hint": hint}))
     }
 
+    /// The library folder field (`GET /setup/api/storage/folder`, `GET
+    /// /_admin/api/storage/folder`). Blocking (it reads the disk).
+    ///
+    /// With `path`: what Bunko finds there for this caller ([`super::folder_look::look`]).
+    /// Without: what the field offers this caller: `browse` (a browser on this
+    /// computer: the folder browser answers it), the operator's `roots` (only to a
+    /// caller elsewhere, the folders it may name), and a `suggestion` (this computer
+    /// only, [`super::folder_look::suggestion`]).
+    /// `ocr_only`: the setup that only adds OCR (purpose `simple`), where a folder
+    /// Bunko cannot write is refused.
+    pub fn folder_field(&self, path: Option<&str>, origin: RequestOrigin, ocr_only: bool) -> Value {
+        use super::folder_look::{Asking, look, suggestion};
+        let config = (self.read)();
+        let lib = &config.storage.library;
+        let base = self
+            .cloud_dir
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let asker = origin.asker();
+        let asking = Asking {
+            base: &base,
+            roots: &lib.folder_roots,
+            asker,
+            cloud_dir: &self.cloud_dir,
+            ocr_only,
+        };
+        if let Some(p) = path.filter(|p| !p.trim().is_empty()) {
+            return json!(look(p, &asking));
+        }
+        let here = asker.anywhere();
+        let roots: Vec<String> = if here {
+            Vec::new()
+        } else {
+            lib.folder_roots
+                .iter()
+                .map(|r| r.display().to_string())
+                .collect()
+        };
+        json!({
+            "browse": here,
+            "roots": roots,
+            "suggestion": suggestion(&bunko_core::storage::home_dir(), &asking),
+        })
+    }
+
     /// Start a sign-in. `restart_after`: restart the server once it connected (admin,
     /// CLI); the setup wizard restarts at its finish instead.
     pub fn connect(
@@ -321,6 +370,23 @@ impl StorageControl {
     pub fn take_over(&self) -> Result<(), String> {
         match &self.handle {
             Some(h) => h.take_over().map_err(|e| e.to_string()),
+            None => Err("the library is on this disk".into()),
+        }
+    }
+
+    /// An explicit Quit: write `released` into the cloud library's marker (§9.2 step
+    /// 5), within `timeout`. `Ok(false)`: no cloud library, or no lease runs. Blocking.
+    pub fn release_on_quit(&self, timeout: Duration) -> std::io::Result<bool> {
+        match self.handle.as_ref().and_then(|h| h.store.as_ref()) {
+            Some(s) => s.release_lease(timeout),
+            None => Ok(false),
+        }
+    }
+
+    /// "Leave it to {name}" (§9.2): the question about that Bunko is not asked again.
+    pub fn leave_lease_to(&self, instance_id: &str) -> Result<(), String> {
+        match &self.handle {
+            Some(h) => h.leave_lease_to(instance_id).map_err(|e| e.to_string()),
             None => Err("the library is on this disk".into()),
         }
     }
@@ -575,9 +641,9 @@ pub fn storage_problems(h: &StoreHandle, health: &Health, conflicts: usize) -> V
         Health::LeaseHeld { by } => push(
             "storage-lease",
             "warn",
-            format!("Another Bunko ({by}) manages this library"),
+            format!("Another Bunko ({by}) is using this library"),
             Some(
-                "This Bunko waits as a standby. Take over in Storage if that one is gone for good."
+                "This Bunko writes nothing to it. To use this one instead: Storage → Use this computer instead."
                     .into(),
             ),
         ),
@@ -592,30 +658,6 @@ pub fn storage_problems(h: &StoreHandle, health: &Health, conflicts: usize) -> V
             .into(),
             Some("Check the folder, then apply the removals in Storage.".into()),
         ),
-        _ if h
-            .store
-            .as_ref()
-            .and_then(|s| s.lease_claiming_left())
-            .is_some() =>
-        {
-            let left = h
-                .store
-                .as_ref()
-                .and_then(|s| s.lease_claiming_left())
-                .unwrap_or_default();
-            push(
-                "storage-lease",
-                "warn",
-                format!(
-                    "This Bunko is still claiming the library: about {} left",
-                    bunko_remote::status::about(left)
-                ),
-                Some(
-                    "Uploads and changes through Bunko wait until then; reading works. The first claim waits so that two Bunkos never write to one library at once."
-                        .into(),
-                ),
-            )
-        }
         _ => {}
     }
     if conflicts > 0 {

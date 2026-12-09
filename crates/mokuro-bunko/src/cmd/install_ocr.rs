@@ -175,7 +175,11 @@ mod full {
             );
             return;
         };
-        let from = args.from.clone().or_else(bundled_offline_dir);
+        let from = args
+            .from
+            .clone()
+            .or_else(|| install_from_setting(ocr))
+            .or_else(bundled_offline_dir);
         let source = ReleaseSource::for_target(ocr, bunko_core::VERSION);
         let r = crate::out::runtime()
             .map_err(|e| e.to_string())
@@ -401,16 +405,25 @@ mod full {
             return Ok(());
         }
 
-        // No `--from`: the offline OCR files bundled with this copy (the macOS app), if
-        // any, else the network.
+        // No `--from`: the folder `ocr.install_from` names, then the offline OCR files
+        // bundled with this copy (the macOS app), if any, else the network.
         let from: Option<PathBuf> = match &args.from {
             Some(f) => Some(f.clone()),
-            None => bundled_offline_dir().inspect(|d| {
-                println!(
-                    "Installing from the OCR files bundled with this app: {}",
-                    d.display()
-                )
-            }),
+            None => install_from_setting(&ocr)
+                .inspect(|d| {
+                    println!(
+                        "Installing the backend pack from {} ({INSTALL_FROM_ENV} / ocr.install_from)",
+                        d.display()
+                    )
+                })
+                .or_else(|| {
+                    bundled_offline_dir().inspect(|d| {
+                        println!(
+                            "Installing from the OCR files bundled with this app: {}",
+                            d.display()
+                        )
+                    })
+                }),
         };
 
         // Already there (installed, or baked into a Docker image)?
@@ -537,7 +550,81 @@ mod full {
                 let _ = std::fs::write(&marker, bunko_core::VERSION);
             }
         }
-        fetched
+        fetched?;
+        if variant == VULKAN {
+            return Ok(());
+        }
+        check_engines(&ocr)
+    }
+
+    /// The last part of an install: open each enabled generation of the library once,
+    /// as this server's OCR worker will (its models load on the device it reads on),
+    /// so that an install that cannot read shows here and not at the first volume.
+    /// A processor runs whatever its library asks for: nothing to check here.
+    pub fn check_engines(ocr: &crate::ocr_target::OcrTarget) -> CmdResult {
+        use bunko_processor::PagePipeline as _;
+        let Some(config) = ocr.library.as_ref() else {
+            return Ok(());
+        };
+        let rows: Vec<&bunko_core::generations::Generation> = config
+            .ocr
+            .generations
+            .iter()
+            .filter(|g| g.runnable())
+            .collect();
+        if rows.is_empty() {
+            return Ok(());
+        }
+        println!("Checking that the OCR engines start...");
+        event(serde_json::json!({"stage": "check"}));
+        let pipeline = bunko_engines::EnginePipeline::new(crate::local_ocr::engine_config(config));
+        for g in rows {
+            event(serde_json::json!({"stage": "check", "label": g.name}));
+            let spec = bunko_proto::RowSpec {
+                id: g.id.clone(),
+                name: g.name.clone(),
+                engine: g.engine.clone(),
+                detector: g.detector.clone(),
+                patch_budget: g.patch_budget,
+                precision: g.precision.clone(),
+                pools: bunko_proto::PoolsSpec {
+                    stage_workers: g.pools.stage_workers.clone(),
+                    queue_capacity: g.pools.queue_capacity.clone(),
+                    stage_device: g.pools.stage_device.clone(),
+                },
+                precision_pick: None,
+                precision_why: String::new(),
+                primary: g.primary,
+            };
+            let started = std::time::Instant::now();
+            let opened =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pipeline.open(&spec)))
+                    .unwrap_or_else(|_| Err("loading the models panicked".into()));
+            match opened {
+                Ok(runner) => {
+                    drop(runner);
+                    pipeline.session_ended();
+                    println!(
+                        "  {}: {} started ({:.1} s)",
+                        g.name,
+                        g.engine,
+                        started.elapsed().as_secs_f64()
+                    );
+                }
+                Err(e) => {
+                    let message = format!("{} ({}) did not start: {e}", g.name, g.engine);
+                    event(serde_json::json!({
+                        "stage": "failed", "message": message, "needs_owner": true,
+                        "part": "check",
+                        "action": "Retry; if it fails again, the server log and Diagnostics (doctor) say more.",
+                    }));
+                    return Err(Fail::msg(message));
+                }
+            }
+        }
+        event(serde_json::json!({"stage": "checked"}));
+        println!("The OCR engines start.");
+        Ok(())
     }
 
     /// The pack's host libraries that the dynamic loader cannot find (`ldconfig -p`,
@@ -586,6 +673,100 @@ mod full {
             deb.join(" "),
             arch.join(" ")
         )
+    }
+
+    /// The variable that names a folder to install the backend pack from (the
+    /// environment form of `ocr.install_from`).
+    pub const INSTALL_FROM_ENV: &str = "MOKURO_OCR_INSTALL_FROM";
+
+    /// The folder every install without `--from` takes the backend pack from:
+    /// `ocr.install_from` of the library's configuration (`MOKURO_OCR_INSTALL_FROM`
+    /// included), else, for a processor, that variable. None: the release (or the
+    /// files bundled with this copy).
+    pub fn install_from_setting(ocr: &crate::ocr_target::OcrTarget) -> Option<PathBuf> {
+        let configured = ocr
+            .library
+            .as_ref()
+            .map(|c| c.ocr.install_from.trim().to_string())
+            .filter(|v| !v.is_empty());
+        configured
+            .or_else(|| {
+                std::env::var(INSTALL_FROM_ENV)
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            })
+            .map(PathBuf::from)
+    }
+
+    /// Where the install folder was set, to name it to the owner: the variable
+    /// `MOKURO_OCR_INSTALL_FROM` when `env` has it (it wins over the file), else the
+    /// configuration's `ocr.install_from`.
+    pub fn install_from_named_by(env: impl Fn(&str) -> Option<String>) -> &'static str {
+        if env(INSTALL_FROM_ENV).is_some_and(|v| !v.trim().is_empty()) {
+            INSTALL_FROM_ENV
+        } else {
+            "ocr.install_from"
+        }
+    }
+
+    /// The pack archive of `variant` in the install folder and its size: what an
+    /// install from there unpacks (None: no folder is set, or it holds no such
+    /// archive).
+    pub fn install_from_pack(
+        ocr: &crate::ocr_target::OcrTarget,
+        variant: &str,
+    ) -> Option<(PathBuf, u64)> {
+        let dir = install_from_setting(ocr)?;
+        let parts = local_parts(&dir, bunko_update::TARGET, variant, bunko_core::VERSION);
+        if parts.is_empty() {
+            return None;
+        }
+        let size = parts
+            .iter()
+            .filter_map(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .sum();
+        Some((dir, size))
+    }
+
+    /// What an install from the pack archive `parts` downloads on top of it: the NVIDIA
+    /// CUDA wheels its `pack.json` lists (fetched from PyPI), less the ones lying in
+    /// `wheels` (the install folder, or the files bundled with this copy) and the ones
+    /// an installed pack under `root` has already (taken from it). None: the archive's
+    /// `pack.json` could not be read (then the size is not known before the install).
+    pub fn external_fetch_bytes(
+        parts: &[PathBuf],
+        wheels: Option<&Path>,
+        root: &Path,
+    ) -> Option<u64> {
+        let m = pack::read_archive_manifest(parts).ok()?;
+        Some(external_to_fetch(&m, wheels, &pack::installed(root)))
+    }
+
+    /// [`external_fetch_bytes`] for the manifest `m`, as the install decides it: a
+    /// wheel is local when its file name is in `wheels`; one is taken from an installed
+    /// pack of the same variant that lists the same wheel (same sha256).
+    pub fn external_to_fetch(
+        m: &PackManifest,
+        wheels: Option<&Path>,
+        installed: &[(PathBuf, PackManifest)],
+    ) -> u64 {
+        m.external
+            .iter()
+            .filter(|ext| {
+                let file = ext.url.rsplit('/').next().unwrap_or(&ext.name);
+                let local = wheels.is_some_and(|d| d.join(file).is_file());
+                let have = installed.iter().any(|(_, i)| {
+                    i.variant == m.variant
+                        && i.external
+                            .iter()
+                            .any(|e| e.sha256.eq_ignore_ascii_case(&ext.sha256))
+                });
+                !local && !have
+            })
+            .map(|e| e.size)
+            .sum()
     }
 
     /// The offline OCR files (pack archive + model files, what `--from` takes) shipped
@@ -1300,6 +1481,15 @@ mod full {
     /// Pack archive files for `variant` in a local directory: the whole archive or its
     /// numbered parts, preferring this version's:
     /// `mokuro-bunko-backend-<ver>-<platform>-<variant>.tar.zst`.
+    /// The file name of release `version`'s pack archive of `variant` for `target`
+    /// (what an install folder must hold, whole or in `.001`… parts).
+    pub fn pack_file_name(target: &str, variant: &str, version: &str) -> String {
+        format!(
+            "mokuro-bunko-backend-{version}-{}-{variant}.tar.zst",
+            pack_platform(target)
+        )
+    }
+
     pub fn local_parts(dir: &Path, target: &str, variant: &str, version: &str) -> Vec<PathBuf> {
         let platform = pack_platform(target);
         let new_ours = format!("mokuro-bunko-backend-{version}-{platform}-{variant}.tar.zst");
@@ -1370,8 +1560,9 @@ mod full {
         }
     }
 
-    fn mb(n: u64) -> String {
-        format!("{:.0} MB", n as f64 / 1e6)
+    /// A size as the setup page writes it (1 MB = 1024 x 1024 bytes).
+    pub(crate) fn mb(n: u64) -> String {
+        format!("{:.0} MB", n as f64 / (1024.0 * 1024.0))
     }
 
     /// Download (or take from `from`), verify and activate this release's pack.
@@ -1437,8 +1628,8 @@ mod full {
                 if files.is_empty() {
                     return Err(PackFailure::owner(
                         format!(
-                            "no mokuro-bunko-backend-{version}-{}-{variant}.tar.zst in {}",
-                            pack_platform(target),
+                            "no {} in {}",
+                            pack_file_name(target, variant, version),
                             dir.display()
                         ),
                         "Put the pack archive of this release in that folder, or install without --from.",
@@ -1651,6 +1842,75 @@ pub(crate) mod tests {
     fn touch(p: &Path) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, b"x").unwrap();
+    }
+
+    /// The install folder is named by where it was set: the variable when it is set
+    /// (blank counts as unset), else the configuration key.
+    #[test]
+    fn the_install_folder_is_named_by_where_it_was_set() {
+        let env = |v: Option<&'static str>| {
+            move |k: &str| {
+                (k == INSTALL_FROM_ENV)
+                    .then_some(v)
+                    .flatten()
+                    .map(str::to_string)
+            }
+        };
+        assert_eq!(
+            install_from_named_by(env(Some("/packs"))),
+            "MOKURO_OCR_INSTALL_FROM"
+        );
+        assert_eq!(install_from_named_by(env(Some("  "))), "ocr.install_from");
+        assert_eq!(install_from_named_by(env(None)), "ocr.install_from");
+    }
+
+    /// The setup's estimate counts NVIDIA's wheels an install would fetch from PyPI:
+    /// not the ones lying in the install folder, not the ones an installed pack of the
+    /// same variant has already.
+    #[test]
+    fn the_estimate_counts_the_nvidia_wheels_to_fetch() {
+        let ext = |name: &str, sha: &str, size: u64| {
+            serde_json::json!({
+                "name": name, "version": "13", "url": format!("https://example.com/{name}.whl"),
+                "sha256": sha, "size": size, "license": "LicenseRef-NVIDIA-CUDA-EULA", "files": []
+            })
+        };
+        let manifest = |variant: &str, external: Vec<serde_json::Value>| {
+            serde_json::from_value::<bunko_update::backend::PackManifest>(serde_json::json!({
+                "format": 1, "name": format!("torch-{variant}-2.13.0"), "variant": variant,
+                "torch": "2.13.0", "target": bunko_update::TARGET, "os": "windows",
+                "arch": "x86_64", "abi": 1, "library": "", "bunko_version": "0.8.0",
+                "files": [], "external": external
+            }))
+            .unwrap()
+        };
+        let mb = 1024 * 1024;
+        let m = manifest(
+            "cu130",
+            vec![
+                ext("nvidia-cublas", "aa", 900 * mb),
+                ext("nvidia-cudnn", "bb", 529 * mb),
+            ],
+        );
+        assert_eq!(external_to_fetch(&m, None, &[]), 1429 * mb);
+        // A wheel in the install folder is unpacked from there.
+        let dir = tempfile::tempdir().unwrap();
+        touch(&dir.path().join("nvidia-cudnn.whl"));
+        assert_eq!(external_to_fetch(&m, Some(dir.path()), &[]), 900 * mb);
+        // One an installed pack of this variant has: taken from it.
+        let old = (
+            dir.path().join("torch-cu130-old"),
+            manifest("cu130", vec![ext("nvidia-cublas", "AA", 900 * mb)]),
+        );
+        assert_eq!(external_to_fetch(&m, Some(dir.path()), &[old]), 0);
+        // Another variant's pack is no source.
+        let rocm = (
+            dir.path().join("torch-rocm"),
+            manifest("rocm7.1", vec![ext("nvidia-cublas", "aa", 900 * mb)]),
+        );
+        assert_eq!(external_to_fetch(&m, None, &[rocm]), 1429 * mb);
+        // The CPU pack fetches nothing.
+        assert_eq!(external_to_fetch(&manifest("cpu", vec![]), None, &[]), 0);
     }
 
     #[test]

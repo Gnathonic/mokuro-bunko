@@ -90,6 +90,39 @@ impl HoldInner {
     }
 }
 
+/// Marker writes held until released ([`FakeBackend::hold_marker_writes`]): a
+/// provider slow to take the lease marker, so a store stays "claiming" as long as a
+/// test needs. Dropping it releases them.
+pub struct MarkerHold {
+    inner: std::sync::Arc<HoldInner>,
+}
+
+impl MarkerHold {
+    /// Wait (blocking) until a marker write is being held; false on timeout. The
+    /// claim has then recorded its epoch and sent its marker, which has not landed.
+    pub fn wait_held(&self, timeout: Duration) -> bool {
+        let mut held = self.inner.cut.lock();
+        if !*held {
+            let _ = self.inner.cut_cv.wait_for(&mut held, timeout);
+        }
+        *held
+    }
+
+    /// Let the held marker writes (and later ones) through.
+    pub fn release(&self) {
+        self.inner
+            .released
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.inner.release.notify_waiters();
+    }
+}
+
+impl Drop for MarkerHold {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 /// A backend call, for [`FakeBackend::fail_next`] and [`FakeBackend::calls`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FakeOp {
@@ -143,6 +176,10 @@ struct Profile {
     names: Names,
     /// A replace makes a new node and removes the old one (MEGA).
     replace_is_new_node: bool,
+    /// An upload over a node makes a new node beside it and leaves the old one, as the
+    /// MEGA driver's replace does (Bunko's SUPERSEDE_OLD removes it): see
+    /// [`FakeBackend::replace_keeps_old`].
+    replace_keeps_old: bool,
     /// Old content versions stay readable by their pin (Drive revisions).
     keeps_revisions: bool,
     /// `locate_roots` finds the name anywhere, not only at the top level.
@@ -214,6 +251,7 @@ pub struct FakeBackend {
     call_hook: Mutex<Option<CallHook>>,
     after_hook: Mutex<Option<CallHook>>,
     page_holds: Mutex<Vec<std::sync::Arc<HoldInner>>>,
+    marker_hold: Mutex<Option<std::sync::Arc<HoldInner>>>,
     clock0: Instant,
 }
 
@@ -253,6 +291,7 @@ impl FakeBackend {
             ids: Ids::Opaque,
             names: Names::Duplicates,
             replace_is_new_node: false,
+            replace_keeps_old: false,
             keeps_revisions: true,
             roots_anywhere: true,
             trash_flags: true,
@@ -286,6 +325,7 @@ impl FakeBackend {
             ids: Ids::Path,
             names: Names::Exact,
             replace_is_new_node: false,
+            replace_keeps_old: false,
             keeps_revisions: false,
             roots_anywhere: false,
             trash_flags: false,
@@ -324,6 +364,7 @@ impl FakeBackend {
             ids: Ids::Path,
             names,
             replace_is_new_node: false,
+            replace_keeps_old: false,
             keeps_revisions: false,
             roots_anywhere: false,
             trash_flags: false,
@@ -345,6 +386,7 @@ impl FakeBackend {
             ids: Ids::Opaque,
             names: Names::CaseInsensitive,
             replace_is_new_node: false,
+            replace_keeps_old: false,
             keeps_revisions: false,
             roots_anywhere: false,
             trash_flags: false,
@@ -365,10 +407,25 @@ impl FakeBackend {
             ids: Ids::Opaque,
             names: Names::Duplicates,
             replace_is_new_node: true,
+            replace_keeps_old: false,
             keeps_revisions: false,
             roots_anywhere: true,
             trash_flags: false,
         })
+    }
+
+    /// An upload over a file (`UploadTarget::Replace`) makes a new node of the same
+    /// name beside it and leaves the old node in place, as the MEGA driver's replace
+    /// does: the replaced node goes only when Bunko's SUPERSEDE_OLD step removes it.
+    /// Without this a replace removes the old node itself, so SUPERSEDE_OLD finds
+    /// nothing to remove. Needs a profile with duplicate names.
+    pub fn replace_keeps_old(mut self) -> Self {
+        assert!(
+            self.profile.names == Names::Duplicates,
+            "replace_keeps_old needs duplicate names"
+        );
+        self.profile.replace_keeps_old = true;
+        self
     }
 
     /// The same provider, claiming it cannot hold two nodes of one name: a gate that
@@ -409,6 +466,7 @@ impl FakeBackend {
             call_hook: Mutex::new(None),
             after_hook: Mutex::new(None),
             page_holds: Mutex::new(Vec::new()),
+            marker_hold: Mutex::new(None),
             clock0: Instant::now(),
         }
     }
@@ -504,6 +562,20 @@ impl FakeBackend {
     /// slow answer, so a test can let the feed poll in between. `None` removes it.
     pub fn set_after_hook(&self, hook: Option<CallHook>) {
         *self.after_hook.lock() = hook;
+    }
+
+    /// Every upload of a file named `.mokuro-bunko.json` (the lease marker) waits until
+    /// the [`MarkerHold`] is released or dropped: a claim never lands meanwhile.
+    pub fn hold_marker_writes(&self) -> MarkerHold {
+        let inner = std::sync::Arc::new(HoldInner {
+            pid: Pid::new(),
+            cut: Mutex::new(false),
+            cut_cv: parking_lot::Condvar::new(),
+            released: std::sync::atomic::AtomicBool::new(false),
+            release: Notify::new(),
+        });
+        *self.marker_hold.lock() = Some(inner.clone());
+        MarkerHold { inner }
     }
 
     /// The next change page that holds an item for `pid` is cut as usual (the log as
@@ -1639,6 +1711,24 @@ impl Backend for FakeBackend {
         _op: &mut OpCtx,
     ) -> Result<RNode, BErr> {
         self.enter(FakeOp::Upload).await?;
+        let hold = self.marker_hold.lock().clone();
+        if let Some(hold) = hold {
+            let name = match &to {
+                UploadTarget::New { name, .. } => name.as_bytes().to_vec(),
+                UploadTarget::Replace { pid, .. } => self
+                    .state
+                    .lock()
+                    .nodes
+                    .get(*pid)
+                    .map(|n| n.name.clone())
+                    .unwrap_or_default(),
+            };
+            if name == b".mokuro-bunko.json" {
+                *hold.cut.lock() = true;
+                hold.cut_cv.notify_all();
+                hold.wait_released().await;
+            }
+        }
         let mut data = load_source(src)?;
         self.mutate(FakeOp::Upload, |st, prof, now| {
             if st.mangle_uploads > 0 && !data.is_empty() {
@@ -1677,8 +1767,18 @@ impl Backend for FakeBackend {
                         return Err(BErr::NotFound);
                     }
                     st.check_cas(prof, pid, if_cver)?;
-                    st.check_quota(data.len() as u64, st.nodes[pid].data.len() as u64)?;
-                    st.replace(prof, pid, data, now)
+                    if prof.replace_keeps_old {
+                        st.check_quota(data.len() as u64, 0)?;
+                        let n = st.nodes[pid].clone();
+                        let parent = n.parent.unwrap_or_default();
+                        let name = String::from_utf8_lossy(&n.name).into_owned();
+                        let new = st.insert(prof, &parent, &name, false, data, now);
+                        st.log_upsert(prof, &new);
+                        new
+                    } else {
+                        st.check_quota(data.len() as u64, st.nodes[pid].data.len() as u64)?;
+                        st.replace(prof, pid, data, now)
+                    }
                 }
             };
             let name = String::from_utf8_lossy(&st.nodes[&pid].name).into_owned();

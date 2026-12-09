@@ -2330,12 +2330,358 @@ details[open] > .bench-res__summary::before {
 #storage-tab [hidden] { display: none !important; }
 
 /* Storage → Local folder: the path, Browse… and the folder browser (this computer only). */
-.fs-row { display: flex; gap: 0.5rem; }
-.fs-row .form-input { flex: 1; min-width: 0; }
-.fs-picker { margin-top: 0.75rem; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); padding: 0.5rem; }
-.fs-picker__path { font-size: 0.8125rem; color: var(--text-secondary); word-break: break-all; margin: 0 0 0.5rem; }
-.fs-picker__list { list-style: none; margin: 0; padding: 0; max-height: 260px; overflow: auto; }
-.fs-picker__item { width: 100%; text-align: left; background: none; border: 0; color: var(--text-primary); padding: 0.35rem 0.5rem; cursor: pointer; font-size: 0.875rem; border-radius: var(--radius-sm, 4px); }
-.fs-picker__item:hover, .fs-picker__item:focus-visible { background: var(--bg-hover); }
-.fs-picker__empty { padding: 0.35rem 0.5rem; font-size: 0.875rem; color: var(--text-muted); }
-.fs-picker__actions { display: flex; justify-content: flex-end; gap: 0.5rem; margin-top: 0.5rem; }
+
+/* Until /status says whether this Bunko hosts readers, no tab shows: the panel
+   never flashes the nine tabs of a hosting install on one that hosts none. */
+.admin-container[data-mode="pending"] .tabs,
+.admin-container[data-mode="pending"] .admin-main {
+    visibility: hidden;
+}
+
+/* `hidden` hides, whatever display a class gives (.field is a grid, .card a block):
+   the OCR and Queue sections move between these tabs with the panel's mode. */
+#settings-tab [hidden], #ocr-tab [hidden], #status-tab [hidden] { display: none !important; }
+
+/* The OCR tab holds the Settings tab's OCR (and Queue) sections without the rail. */
+#ocr-tab > .settings-section {
+    max-width: 56rem;
+}
+
+#ocr-tab > .settings-section:first-child {
+    border-top: 0;
+    padding-top: 0.25rem;
+}
+
+.ocr-preset-mount:empty {
+    display: none;
+}
+
+.readers-enable {
+    border-top: 1px solid var(--border-subtle);
+    padding-top: 0.75rem;
+}
+
+.readers-enable .form-input {
+    max-width: 24rem;
+}
+
+/* ---- OCR presets (presets.js) ---- */
+.presets {
+    margin: 0.25rem 0 1.25rem;
+}
+
+.presets__title {
+    font-size: 0.9375rem;
+    font-weight: 600;
+    color: var(--text-primary);
+    margin: 0 0 0.25rem;
+}
+
+.presets__intro .form-hint {
+    max-width: 70ch;
+    margin: 0 0 0.6rem;
+}
+
+.presets__cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
+    gap: 0.5rem;
+}
+
+.preset-card {
+    height: 100%;
+}
+
+.preset-card--off {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+.preset-card__layers {
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+    margin-top: 0.3rem;
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+    min-width: 0;
+}
+
+/* A layer of a preset card: name and rate on one line, licence badges under them. */
+.preset-layer {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 0.5rem;
+    row-gap: 0.1rem;
+    align-items: baseline;
+    min-width: 0;
+}
+
+.preset-layer__name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.preset-layer__rate {
+    justify-self: end;
+    white-space: nowrap;
+}
+
+.preset-layer__chips {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem;
+}
+
+.preset-layer .chip {
+    font-size: 0.625rem;
+    padding: 0 0.35rem;
+}
+
+.preset-layer__rate,
+.preset-dim {
+    color: var(--text-muted);
+    font-family: var(--font-sans, inherit);
+    font-size: 0.75rem;
+}
+
+.preset-card__why {
+    display: block;
+    font-size: 0.75rem;
+    color: var(--text-muted);
+}
+
+.preset-warn {
+    display: block;
+    font-size: 0.75rem;
+    color: var(--warning);
+}
+
+.preset-warn::before {
+    content: "Memory: ";
+    font-weight: 600;
+}
+
+.chip--nc {
+    background: var(--accent-secondary-muted);
+    color: var(--accent-secondary);
+}
+
+.presets__panel:not(:empty) {
+    margin-top: 0.75rem;
+}
+
+.preset-preview {
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    padding: 0.75rem 0.9rem;
+    max-width: 56rem;
+}
+
+.preset-preview__h {
+    font-size: 0.8125rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+    margin: 0.6rem 0 0.2rem;
+}
+
+.preset-preview__list,
+.preset-status__list {
+    margin: 0;
+    padding-left: 1.25rem;
+    font-size: 0.8125rem;
+    color: var(--text-primary);
+}
+
+.preset-preview__list li,
+.preset-status__list li {
+    margin: 0.15rem 0;
+}
+
+.preset-preview__primary {
+    margin: 0.4rem 0;
+}
+
+.preset-preview__primary p {
+    margin: 0 0 0.4rem;
+}
+
+.preset-preview .gen-actions {
+    margin-top: 0.6rem;
+}
+
+.preset-status__item {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.2rem 0.75rem;
+}
+
+.preset-status__name {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    min-width: 9rem;
+}
+
+.preset-status__state {
+    color: var(--text-secondary);
+    min-width: 7rem;
+}
+
+.preset-rate {
+    font-variant-numeric: tabular-nums;
+}
+
+.preset-status__bench {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.25rem 0.5rem;
+}
+
+.preset-bench {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    font-size: 0.75rem;
+}
+
+.preset-bench__note {
+    flex-basis: 100%;
+    max-width: 60ch;
+}
+
+.preset-status__item .preset-warn {
+    flex-basis: 100%;
+}
+
+.gen__rate {
+    font-size: 0.75rem;
+    color: var(--text-muted);
+    margin: 0.15rem 0 0;
+}
+
+.bench-run__phase {
+    font-size: 0.75rem;
+    color: var(--text-muted);
+    max-width: 70ch;
+    margin: 0.2rem 0 0;
+}
+
+/* The generations editor: Custom, folded away while a preset is active. */
+.gen-custom {
+    margin: 0.5rem 0 0.75rem;
+}
+
+.gen-custom__summary {
+    cursor: pointer;
+    color: var(--accent-primary);
+    font-size: 0.875rem;
+    margin-bottom: 0.5rem;
+}
+
+/* Add generation: the recipes. */
+.gen-add {
+    position: relative;
+    display: inline-block;
+}
+
+.gen-add__menu {
+    position: absolute;
+    z-index: 20;
+    top: calc(100% + 0.25rem);
+    left: 0;
+    width: min(28rem, 80vw);
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-elevated, var(--bg-secondary));
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    padding: 0.25rem;
+}
+
+.gen-add__menu[hidden] {
+    display: none;
+}
+
+.gen-add__item {
+    display: flex;
+    flex-direction: column;
+    gap: 0.1rem;
+    text-align: left;
+    background: none;
+    border: 0;
+    border-radius: var(--radius-sm);
+    padding: 0.45rem 0.6rem;
+    color: var(--text-primary);
+    cursor: pointer;
+    font: inherit;
+}
+
+.gen-add__item:hover:not([disabled]),
+.gen-add__item:focus-visible {
+    background: var(--bg-hover);
+}
+
+.gen-add__item[disabled] {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
+.gen-add__label {
+    font-size: 0.875rem;
+    font-weight: 600;
+}
+
+.gen-add__blurb {
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+}
+
+/* Without readers, rarely needed blocks fold away; with readers every fold is open
+   and its summary hidden, so that layout reads as it did. */
+.own-fold__summary {
+    cursor: pointer;
+    color: var(--accent-primary);
+    font-size: 0.875rem;
+    margin: 0.5rem 0;
+}
+
+.admin-container[data-mode="hosting"] .own-fold > .own-fold__summary {
+    display: none;
+}
+
+.card-fold__summary {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    cursor: pointer;
+}
+
+.card-fold__summary .settings-section__title {
+    margin: 0;
+}
+
+.card-fold[open] > .card-fold__summary {
+    margin-bottom: 0.75rem;
+}
+
+.admin-container[data-mode="hosting"] .card-fold__summary {
+    list-style: none;
+    pointer-events: none;
+}
+
+.admin-container[data-mode="hosting"] .card-fold__summary::-webkit-details-marker {
+    display: none;
+}
+
+.fold-badge {
+    font-size: 0.6875rem;
+    padding: 0.1rem 0.45rem;
+    border-radius: 9999px;
+    background: var(--accent-secondary-muted);
+    color: var(--warning);
+}

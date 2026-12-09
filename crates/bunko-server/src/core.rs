@@ -27,7 +27,56 @@ pub struct CoreInner {
     pub dav_limiter: AuthLimiter,
     pub login_limiter: AuthLimiter,
     pub started_at: std::time::Instant,
+    /// The address the HTTP listener is bound to, once it is (`None`: not serving, as
+    /// in tests): [`crate::accounts::local::local_only`] goes by the socket, not only by
+    /// `server.host`, which a setup may change for the next start.
+    pub listener: RwLock<Option<IpAddr>>,
+    /// Is a Cloudflare quick tunnel running (the server sets it; `None`: no tunnel can
+    /// run, as in tests)?
+    pub tunnel_up: RwLock<Option<TunnelProbe>>,
+    /// The setup and admin pages are the desktop app's and the network port is closed
+    /// ([`crate::accounts::local::app_interface`], decided at the start); cleared when
+    /// the port opens ([`Core::open_network`]).
+    pub app_interface: std::sync::atomic::AtomicBool,
+    /// Where a server started with its network port closed waits for it.
+    pub network: NetworkGate,
 }
+
+/// The network port of a server started with it closed (`admin.in_app`): the server
+/// waits ([`NetworkGate::wait`]) until the port is opened for readers
+/// ([`Core::open_network`]).
+#[derive(Default)]
+pub struct NetworkGate {
+    waiting: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<tokio::net::TcpListener>>>,
+}
+
+impl NetworkGate {
+    /// The server waits for its listener here.
+    pub fn wait(&self) -> tokio::sync::oneshot::Receiver<tokio::net::TcpListener> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *self.waiting.lock() = Some(tx);
+        rx
+    }
+
+    /// A server waits for its listener.
+    pub fn waiting(&self) -> bool {
+        self.waiting
+            .lock()
+            .as_ref()
+            .is_some_and(|tx| !tx.is_closed())
+    }
+
+    /// Hand `listener` to the waiting server: false when none waits.
+    fn hand_over(&self, listener: tokio::net::TcpListener) -> bool {
+        match self.waiting.lock().take() {
+            Some(tx) => tx.send(listener).is_ok(),
+            None => false,
+        }
+    }
+}
+
+/// Answers whether a tunnel forwards outside connections to this server now.
+pub type TunnelProbe = Arc<dyn Fn() -> bool + Send + Sync>;
 
 impl std::ops::Deref for Core {
     type Target = CoreInner;
@@ -64,7 +113,47 @@ impl Core {
             dav_limiter: AuthLimiter::default(),
             login_limiter: AuthLimiter::default(),
             started_at: std::time::Instant::now(),
+            listener: RwLock::new(None),
+            tunnel_up: RwLock::new(None),
+            app_interface: std::sync::atomic::AtomicBool::new(false),
+            network: NetworkGate::default(),
         }))
+    }
+
+    /// The setup and admin pages are the desktop app's, and the network port is closed
+    /// (`admin.in_app`; see [`crate::accounts::local::app_interface`]).
+    pub fn app_interface(&self) -> bool {
+        self.app_interface.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Bind the network port (`server.host`, `server.port`) for [`Core::open_network`],
+    /// when a server waits for it; `Ok(None)` when none does (the port is open already,
+    /// or nothing serves: tests). A port another program holds is the error, before
+    /// anything changed.
+    pub async fn bind_network(&self) -> std::io::Result<Option<tokio::net::TcpListener>> {
+        if !self.network.waiting() {
+            return Ok(None);
+        }
+        let (host, port) = {
+            let c = self.config.read();
+            (c.server.host.clone(), c.server.port)
+        };
+        tokio::net::TcpListener::bind((host.as_str(), port))
+            .await
+            .map(Some)
+    }
+
+    /// The network port opens (readers connect, with an admin who has a password): the
+    /// waiting server serves on `listener` ([`Core::bind_network`]), and the setup and
+    /// admin pages are the network port's from now on.
+    pub fn open_network(&self, listener: Option<tokio::net::TcpListener>) {
+        self.app_interface
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        if let Some(l) = listener
+            && !self.network.hand_over(l)
+        {
+            tracing::warn!("the network port was opened, but no server waits for it");
+        }
     }
 
     /// Re-read `server.trusted_proxies` after a config change.
@@ -154,11 +243,41 @@ impl RequestCtx {
             core.backend.as_ref(),
             &core.dav_limiter,
         );
+        // A token of an account without a password works only while Bunko is closed to
+        // others, decided now (crate::accounts::local::token_honoured).
+        if !crate::accounts::local::token_honoured(core, identity.passwordless, &parts.headers) {
+            identity = Identity {
+                error: Some(
+                    "This sign-in needs a password now: Bunko is reachable by others".into(),
+                ),
+                bearer_failed: true,
+                ..Default::default()
+            };
+        }
         identity.owns_cloud_root = core.owns_cloud_root(identity.username());
         RequestCtx {
             peer,
             client_ip,
             identity,
+        }
+    }
+
+    /// The desktop app's owner, through its control channel
+    /// ([`crate::accounts::local::InApp`]): an admin with no account, whatever the
+    /// request's `Authorization` says.
+    pub fn in_app(parts: &Parts) -> Self {
+        RequestCtx {
+            peer: Self::peer_of(parts),
+            client_ip: Self::peer_of(parts).to_string(),
+            identity: Identity {
+                user: Some(auth::AuthUser {
+                    id: 0,
+                    username: crate::accounts::local::IN_APP_ACTOR.to_string(),
+                    role: bunko_core::Role::Admin,
+                }),
+                in_app: true,
+                ..Default::default()
+            },
         }
     }
 }
@@ -174,6 +293,11 @@ where
         let core = <Core as axum::extract::FromRef<S>>::from_ref(state);
         if let Some(ctx) = parts.extensions.get::<RequestCtx>() {
             return Ok(ctx.clone());
+        }
+        if crate::accounts::local::in_app(&parts.extensions) {
+            let ctx = RequestCtx::in_app(parts);
+            parts.extensions.insert(ctx.clone());
+            return Ok(ctx);
         }
         // Anonymous requests and recently verified logins are decided here, with no I/O;
         // only a password check (bcrypt) or a token lookup (the database) goes to a

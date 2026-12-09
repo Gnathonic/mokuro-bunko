@@ -107,6 +107,11 @@ pub struct Services {
     pub stop: CancellationToken,
     /// Set by the admin "Update and restart" action: the binary re-execs after shutdown.
     pub restart_requested: Arc<std::sync::atomic::AtomicBool>,
+    /// Set by an explicit Quit (the tray's menu, `POST /control/stop` with
+    /// `release`) before `stop` is cancelled: a cloud library's marker says
+    /// `released` on the way out, so another Bunko takes the library at once. Never
+    /// set by a restart or a signal.
+    pub release_on_quit: Arc<std::sync::atomic::AtomicBool>,
     /// Requests that write (uploads, moves, deletes, processor results) being served
     /// now: an automatic update restarts only when there are none.
     pub writes: WritesInFlight,
@@ -276,6 +281,20 @@ impl Services {
             layout.library(),
         ));
         let core = Core::with_layout(config, config_path, backend, layout.clone());
+        // The desktop app's pages (`admin.in_app`): no network port while readers are not
+        // served or no admin account with a password exists; without readers the app's
+        // owner is the admin, so no setup is owed (crate::accounts::local).
+        let setup = crate::accounts::SetupFlag::default();
+        {
+            let has_admin = crate::accounts::local::admin_with_password(&db)?;
+            let c = core.config.read();
+            let app = crate::accounts::local::app_interface(&c, has_admin);
+            core.app_interface
+                .store(app, std::sync::atomic::Ordering::SeqCst);
+            if c.admin.in_app && !c.server.serve_readers {
+                setup.mark_complete();
+            }
+        }
         let storage_control = crate::storage::StorageControl::for_core(&core, storage.clone());
         let late_ocr: Arc<std::sync::OnceLock<crate::ocr::OcrControl>> =
             Arc::new(std::sync::OnceLock::new());
@@ -386,8 +405,9 @@ impl Services {
             analytics,
             stop: CancellationToken::new(),
             restart_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            release_on_quit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             writes: WritesInFlight::default(),
-            setup: crate::accounts::SetupFlag::default(),
+            setup,
             _library_mount: library_mount,
         })
     }
@@ -802,15 +822,41 @@ pub async fn serve_router_with(
     };
     let tls = crate::tls::server_config(&ssl)?;
     let scheme = if tls.is_some() { "https" } else { "http" };
-    let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
-    let bound = listener.local_addr()?;
-    info!(
-        "Starting mokuro-bunko server on {scheme}://{host}:{}",
-        bound.port()
-    );
-    if ssl.enabled {
-        info!("SSL: {}", crate::tls::describe(&ssl));
+    // The network port: now, or for the desktop app's pages (`admin.in_app`) only once
+    // readers connect with an admin account (`Core::open_network`).
+    let listener = if services.core.app_interface() {
+        info!(
+            "The setup and admin pages are in the desktop app (admin.in_app): no network port is open until readers connect"
+        );
+        None
+    } else {
+        Some(tokio::net::TcpListener::bind((host.as_str(), port)).await?)
+    };
+    let waiting = listener.is_none().then(|| services.core.network.wait());
+    let started = |listener: &tokio::net::TcpListener| -> std::io::Result<()> {
+        let bound = listener.local_addr()?;
+        *services.core.listener.write() = Some(bound.ip());
+        info!(
+            "Starting mokuro-bunko server on {scheme}://{}:{}",
+            bound.ip(),
+            bound.port()
+        );
+        if ssl.enabled {
+            info!("SSL: {}", crate::tls::describe(&ssl));
+        }
+        Ok(())
+    };
+    if let Some(l) = &listener {
+        started(l)?;
     }
+    // An admin without a password signs in only while Bunko is closed to others: a
+    // start that finds it open (a changed listen address, readers, registration,
+    // Dynamic DNS) ends that admin's sign-ins (crate::accounts::local).
+    {
+        let tunnel = services.tunnel.clone();
+        *services.core.tunnel_up.write() = Some(Arc::new(move || tunnel.running()));
+    }
+    crate::accounts::local::revoke_passwordless_tokens_if_open(&services.core, &services.db);
     let stop = services.stop.clone();
     tokio::spawn({
         let stop = stop.clone();
@@ -846,7 +892,31 @@ pub async fn serve_router_with(
         start_library_services(services, stop.clone())
     };
     let gauges = Some(services.analytics.gauges().clone());
-    crate::serve::serve_with(listener, app, tls, stop, Duration::from_secs(5), gauges).await?;
+    let listener = match (listener, waiting) {
+        (Some(l), _) => Some(l),
+        (None, Some(rx)) => {
+            let opened = tokio::select! {
+                got = rx => got.ok(),
+                _ = stop.cancelled() => None,
+            };
+            if let Some(l) = &opened {
+                started(l)?;
+            }
+            opened
+        }
+        (None, None) => None,
+    };
+    match listener {
+        Some(l) => {
+            crate::serve::serve_with(l, app, tls, stop, Duration::from_secs(5), gauges).await?;
+        }
+        // Stopped before the network port ever opened.
+        None => stop.cancelled().await,
+    }
+    // A Quit hands a cloud library over first, before the slow stops below (the tray
+    // kills a process that takes too long): the fence shuts, so OCR results that land
+    // while OCR stops wait in the outbox for the next run.
+    release_on_quit(services).await;
     // Ordered shutdown (0.5.2 shutdown_app order, plus the new services). Analytics
     // first: every response has recorded by now, and its last window is written
     // before the library and the databases go.
@@ -859,6 +929,37 @@ pub async fn serve_router_with(
     services.updates.stop().await;
     services.tunnel.stop().await;
     Ok(())
+}
+
+/// How long a Quit waits for the `released` marker write before it goes anyway (the
+/// marker then runs out after its ttl).
+pub const RELEASE_ON_QUIT_WAIT: Duration = Duration::from_secs(5);
+
+/// An explicit Quit ([`Services::release_on_quit`], never a restart): write
+/// `released` into a cloud library's marker, so another Bunko takes it at once. At
+/// most [`RELEASE_ON_QUIT_WAIT`].
+async fn release_on_quit(services: &Services) {
+    use std::sync::atomic::Ordering;
+    if !services.release_on_quit.load(Ordering::SeqCst)
+        || services.restart_requested.load(Ordering::SeqCst)
+    {
+        return;
+    }
+    let control = services.storage_control.clone();
+    let done =
+        bunko_core::mem::spawn_blocking(move || control.release_on_quit(RELEASE_ON_QUIT_WAIT))
+            .await;
+    match done {
+        Ok(Ok(true)) => {
+            info!("Quit: the cloud library is handed over (its marker says \"released\")")
+        }
+        Ok(Ok(false)) => {}
+        Ok(Err(e)) => tracing::warn!(
+            "Quit: could not write \"released\" into the library's marker ({e}); another \
+             Bunko takes the library once the marker runs out"
+        ),
+        Err(e) => tracing::warn!("Quit: releasing the library: {e}"),
+    }
 }
 
 /// How long the library services wait for a cloud store's first sync before they start
@@ -1090,6 +1191,19 @@ impl CorrectionSweeper {
 /// Build every module router and the WebDAV fallback for these services. Modules are
 /// added here as they land; the order is 0.5.2's precedence (spec http-webdav §2.1).
 pub fn assemble(services: &Services, opts: &ServeOptions) -> Router {
+    assemble_all(services, opts).main
+}
+
+/// The routers of a server: the network port's, and the desktop app's pages.
+pub struct Assembled {
+    /// What the network port serves ([`assemble`]).
+    pub main: Router,
+    /// The desktop app's pages ([`app_pages`]), for the binary's control listener.
+    pub app: Router,
+}
+
+/// [`assemble`], and the desktop app's pages over the same modules ([`app_pages`]).
+pub fn assemble_all(services: &Services, opts: &ServeOptions) -> Assembled {
     let ocr = services.ocr.clone();
     let refused: RefusalHook = {
         let ocr = ocr.clone();
@@ -1138,15 +1252,22 @@ pub fn assemble(services: &Services, opts: &ServeOptions) -> Router {
     };
     if let Some(m) = &opts.machine {
         let stop = services.stop.clone();
+        let release = services.release_on_quit.clone();
         m.attach(crate::machine::MachineHooks {
             restart: restart.clone(),
-            stop: Arc::new(move || stop.cancel()),
+            // A stop for good (the setup made this machine a processor): a cloud
+            // library is handed over, as on Quit.
+            stop: Arc::new(move || {
+                release.store(true, std::sync::atomic::Ordering::SeqCst);
+                stop.cancel();
+            }),
             ocr: ocr.clone(),
         });
     }
     accounts.machine = opts.machine.clone();
     accounts.dyndns = Some(services.dyndns.clone());
     accounts.restart = Some(restart.clone());
+    accounts.setup_env = crate::accounts::SetupEnv::from_process();
     services.storage_control.set_restart(restart.clone());
     accounts.storage = Some(services.storage_control.clone());
     let admin = crate::admin::AdminDeps {
@@ -1163,17 +1284,25 @@ pub fn assemble(services: &Services, opts: &ServeOptions) -> Router {
         storage_control: Some(services.storage_control.clone()),
         analytics: Some(services.analytics.clone()),
     };
+    let queue = crate::ocr::queue_router(ocr.clone());
     let mut modules: Vec<Router> = vec![
         crate::accounts::router(accounts.clone()),
-        crate::ocr::queue_router(ocr.clone()),
+        queue.clone(),
         crate::library::router(library.clone()),
         crate::ocr::processor_router(ocr.clone()),
     ];
     // 0.5.2 mounted the admin panel and API only with `admin.enabled` (server.py);
     // off, `/_admin…` still passes the auth gate and then falls through to WebDAV.
-    if services.core.config.read().admin.enabled {
-        modules.push(crate::admin::router(admin));
+    let admin = services.core.config.read().admin.enabled.then(|| {
+        crate::admin::router(admin).layer(axum::middleware::from_fn_with_state(
+            accounts.clone(),
+            admin_page_after_setup,
+        ))
+    });
+    if let Some(a) = &admin {
+        modules.push(a.clone());
     }
+    let app = app_pages(services.core.clone(), accounts.clone(), admin, queue);
     let queue_file = crate::ocr::queue_file::QueueFileState {
         core: services.core.clone(),
         ocr: Some(ocr.clone()),
@@ -1186,7 +1315,7 @@ pub fn assemble(services: &Services, opts: &ServeOptions) -> Router {
     let catalog = library.clone();
     let writes = services.writes.clone();
     let path_case = services.dav.path_case().clone();
-    build_router_with(
+    let main = build_router_with(
         services.core.clone(),
         modules,
         dav,
@@ -1214,6 +1343,162 @@ pub fn assemble(services: &Services, opts: &ServeOptions) -> Router {
             ))
         },
     )
+    // Outermost: while the pages are the desktop app's, the network port serves nothing.
+    .layer(axum::middleware::from_fn_with_state(
+        services.core.clone(),
+        network_port_closed,
+    ));
+    Assembled { main, app }
+}
+
+/// While the setup and admin pages are the desktop app's (`Core::app_interface`), the
+/// network port is not even open ([`serve_router_with`]); a request that reaches this
+/// router anyway (a test, the moment before the port opens) gets 404, whatever it asks
+/// for: no page, no API, no WebDAV.
+async fn network_port_closed(
+    State(core): State<Core>,
+    req: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if core.app_interface() {
+        return text_status(
+            StatusCode::NOT_FOUND,
+            "This Bunko's pages are in the desktop app",
+        );
+    }
+    next.run(req).await
+}
+
+/// The desktop app's pages (`admin.in_app`): the setup wizard, the admin panel and the
+/// OCR queue's status, the same handlers and files as on the network port, for the
+/// binary to mount on its control listener (`/app/library/`, prefix stripped) behind
+/// the control token. The mount marks every request [`crate::accounts::local::InApp`]
+/// (never this router: nothing on the network port reaches it). `/` leads to the wizard
+/// while setup is owed, else to the admin panel. While the pages are not the app's
+/// (`Core::app_interface` false: a server that hosts readers, or one the desktop app
+/// did not make) every path answers where they are instead: 410, with `web_admin` (the
+/// network port's admin page, where an admin signs in).
+pub fn app_pages(
+    core: Core,
+    accounts: crate::accounts::AccountsDeps,
+    admin: Option<Router>,
+    queue: Router,
+) -> Router {
+    let mut r = Router::new()
+        .route("/", get(app_root))
+        .with_state(accounts.clone())
+        .route("/_static/{*file}", get(static_files::shared_static))
+        .merge(crate::accounts::app_router(accounts))
+        .merge(queue);
+    if let Some(a) = admin {
+        r = r.merge(a);
+    }
+    r.layer(axum::middleware::from_fn(base_href::inject))
+        .layer(axum::middleware::from_fn(base_href::mark_in_app))
+        .layer(axum::middleware::from_fn_with_state(core, app_pages_gate))
+        .layer(axum::middleware::from_fn(headers::security_headers))
+}
+
+/// `/` of the desktop app's pages: the wizard while setup is owed, else the admin panel
+/// (relative: the mount's `/app/library/` stays).
+async fn app_root(State(d): State<crate::accounts::AccountsDeps>) -> Response {
+    let (flag, db) = (d.setup.clone(), d.db.clone());
+    let needs = bunko_core::mem::spawn_blocking(move || flag.needs_setup(&db))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(false);
+    let to = if needs { "setup" } else { "_admin" };
+    Response::builder()
+        .status(StatusCode::SEE_OTHER)
+        .header(http::header::LOCATION, to)
+        .header(http::header::CACHE_CONTROL, "no-store")
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// The admin panel's page (`/_admin`, `/_admin/`, `/_admin/index.html`) while setup is
+/// owed: the setup wizard instead (relative, so the desktop app's mount stays), as `/`
+/// leads there, on the network port and in the desktop app alike. Before setup there is
+/// nobody to sign in as and nothing to administer. Its files and API are untouched.
+async fn admin_page_after_setup(
+    State(d): State<crate::accounts::AccountsDeps>,
+    req: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = req.uri().path();
+    let page = matches!(path, "/_admin" | "/_admin/" | "/_admin/index.html")
+        && matches!(*req.method(), http::Method::GET | http::Method::HEAD);
+    if !page {
+        return next.run(req).await;
+    }
+    let (flag, db) = (d.setup.clone(), d.db.clone());
+    let needs = bunko_core::mem::spawn_blocking(move || flag.needs_setup(&db))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(false);
+    if !needs {
+        return next.run(req).await;
+    }
+    let to = crate::http::base_href::relative_to_root(path, "setup");
+    Response::builder()
+        .status(StatusCode::SEE_OTHER)
+        .header(http::header::LOCATION, to)
+        .header(http::header::CACHE_CONTROL, "no-store")
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// [`app_pages`] answer only while they are the app's.
+async fn app_pages_gate(
+    State(core): State<Core>,
+    req: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if core.app_interface() {
+        return next.run(req).await;
+    }
+    let web_admin = {
+        let c = core.config.read();
+        format!("{}{}", crate::admin::web_address(&c), c.admin.path)
+    };
+    let api = req.uri().path().split('/').any(|seg| seg == "api");
+    if api {
+        let mut r = Response::new(Body::from(
+            serde_json::json!({
+                "error": "This Bunko's admin page is on the web now: sign in there with an admin account",
+                "web_admin": web_admin,
+            })
+            .to_string(),
+        ));
+        *r.status_mut() = StatusCode::GONE;
+        r.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+        return r;
+    }
+    let esc = |t: &str| {
+        t.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('"', "&quot;")
+    };
+    let html = format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Mokuro Bunko</title>\
+         <link rel=\"stylesheet\" href=\"_static/shared.css\"></head>\
+         <body style=\"padding:2rem\"><h1>Mokuro Bunko</h1>\
+         <p>This Bunko lets readers connect, so its admin page is on the web, where an admin signs in: \
+         <a href=\"{0}\" target=\"_blank\" rel=\"noopener\">{0}</a></p></body></html>",
+        esc(&web_admin)
+    );
+    let mut r = Response::new(Body::from(html));
+    *r.status_mut() = StatusCode::GONE;
+    r.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    r
 }
 
 /// When nobody can sign in yet: a new one-time setup code ([`crate::accounts::SetupFlag`]),
@@ -1222,6 +1507,13 @@ pub fn assemble(services: &Services, opts: &ServeOptions) -> Router {
 pub fn announce_setup(services: &Services) {
     crate::accounts::remove_legacy_token(&services.core.layout);
     if !services.setup.needs_setup(&services.db).unwrap_or(false) {
+        return;
+    }
+    // The desktop app's pages: no network port, so no setup code either.
+    if services.core.app_interface() {
+        info!(
+            "First run: set up this Bunko in the desktop app (its tray icon: Finish setup…, or run `mokuro-bunko gui`)"
+        );
         return;
     }
     let (host, port, ssl) = {

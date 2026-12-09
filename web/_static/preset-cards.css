@@ -1,0 +1,151 @@
+/* The OCR preset cards (preset-cards.js) outside the admin panel, which styles its own
+   in web/admin/styles.css: the setup wizard. Everything is under .preset-cards. */
+
+.preset-cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
+    gap: 0.5rem;
+    margin: 0.75rem 0 0.5rem;
+}
+
+.preset-cards .choice {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 0.6rem;
+    align-items: start;
+    padding: 0.6rem 0.75rem;
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-md);
+    background: var(--bg-secondary);
+    cursor: pointer;
+    transition: border-color var(--transition-fast), background var(--transition-fast);
+}
+
+.preset-cards .choice:hover {
+    border-color: var(--accent-primary);
+}
+
+.preset-cards .choice:has(input:checked) {
+    border-color: var(--accent-primary);
+    background: var(--accent-primary-muted);
+}
+
+.preset-cards .choice:has(input:focus-visible) {
+    outline: 2px solid var(--accent-primary);
+    outline-offset: 2px;
+}
+
+.preset-cards .choice input {
+    margin: 0.2rem 0 0;
+    accent-color: var(--accent-primary);
+}
+
+.preset-cards .preset-card--off {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+.preset-cards .preset-card--off:hover {
+    border-color: var(--border-default);
+}
+
+.preset-cards .choice__body {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+    min-width: 0;
+}
+
+.preset-cards .choice__title {
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.preset-cards .choice__desc {
+    color: var(--text-secondary);
+    font-size: 0.8125rem;
+    line-height: 1.4;
+}
+
+.preset-cards .chip {
+    font-size: 0.625rem;
+    padding: 0 0.35rem;
+    border-radius: 9999px;
+    line-height: 1.5;
+    background: var(--accent-secondary-muted);
+    color: var(--accent-secondary);
+}
+
+.preset-cards .preset-card__layers {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.15rem 0.9rem;
+    margin-top: 0.2rem;
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+    min-width: 0;
+}
+
+/* The layers side by side, each with its licence badges. */
+.preset-cards .preset-layer {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+    align-items: baseline;
+    min-width: 0;
+}
+
+.preset-cards .preset-layer__name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.preset-cards .preset-layer__size {
+    justify-self: end;
+    white-space: nowrap;
+    color: var(--text-muted);
+    font-family: var(--font-sans, inherit);
+}
+
+.preset-cards .preset-layer__chips {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 0.25rem;
+}
+
+.preset-cards .preset-card__why {
+    display: block;
+    font-size: 0.75rem;
+    color: var(--text-muted);
+}
+
+.preset-cards .preset-card__why::before {
+    content: "Not here: ";
+    font-weight: 600;
+}
+
+.preset-cards .preset-warn {
+    display: block;
+    font-size: 0.75rem;
+    color: var(--warning);
+}
+
+.preset-cards .preset-warn::before {
+    content: "Memory: ";
+    font-weight: 600;
+}
+
+.preset-cards .preset-card__download {
+    display: block;
+    margin-top: 0.25rem;
+    font-size: 0.75rem;
+    line-height: 1.4;
+    color: var(--text-muted);
+}
+
+.preset-cards .preset-card__download strong {
+    color: var(--text-secondary);
+    font-weight: 600;
+}

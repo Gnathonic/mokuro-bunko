@@ -727,32 +727,36 @@ impl<B: Backend> Core<B> {
     }
 
     /// The fence is shut because this Bunko is still claiming the lease (the cases
-    /// [`Self::fence_refusal`] names `storage-lease-claiming`): `Some(left)`, with what
-    /// is left of the settle wait while it runs. `None`: the fence is open, or another
-    /// Bunko holds the lease, or the store stopped.
-    pub(crate) fn claiming(&self) -> Option<Option<Duration>> {
+    /// [`Self::fence_refusal`] names `storage-lease-claiming`): its first sync, or the
+    /// claim's marker write. False: the fence is open, or another Bunko holds the
+    /// lease, or this one released it, or the store stopped.
+    pub(crate) fn claiming(&self) -> bool {
         use crate::status::LeaseRecordState;
         if self.fence_open() || self.crashed.load(Ordering::Acquire) {
-            return None;
+            return false;
         }
         let Some(fence) = self.fence.get() else {
-            return Some(None);
+            return true;
         };
-        if let Some(left) = fence.claiming_left() {
-            return Some(Some(left));
+        if fence.is_shut() {
+            return false;
         }
         match fence.state() {
-            LeaseRecordState::None | LeaseRecordState::Holder => Some(None),
-            LeaseRecordState::Standby | LeaseRecordState::Lost | LeaseRecordState::Released => None,
+            LeaseRecordState::None | LeaseRecordState::Holder => true,
+            LeaseRecordState::Standby | LeaseRecordState::Lost | LeaseRecordState::Released => {
+                false
+            }
         }
     }
 
     /// Why a Sync write may not reach the provider now (the fence is shut): this
-    /// Bunko is still claiming the lease (its first sync, or the settle wait of §9.2
-    /// step 1.2, with what is left as the retry delay), or another Bunko holds it.
+    /// Bunko is still claiming the lease (its first sync, or the claim's marker
+    /// write), or another Bunko holds it, or this one released it.
     pub(crate) fn fence_refusal(&self) -> io::Error {
         use crate::status::LeaseRecordState;
         const SOON: Duration = Duration::from_secs(30);
+        // The claim is one marker write.
+        const CLAIM_SOON: Duration = Duration::from_secs(5);
         if self.crashed.load(Ordering::Acquire) {
             return io::Error::other("the store stopped at a failpoint");
         }
@@ -766,16 +770,8 @@ impl<B: Backend> Core<B> {
                 SOON,
             );
         };
-        if let Some(left) = fence.claiming_left() {
-            let after = left.max(Duration::from_secs(1));
-            return unavailable_for(
-                format!(
-                    "{claiming}: this Bunko is still claiming the library (about {} left); \
-                     changes through Bunko wait until then",
-                    crate::status::about(after)
-                ),
-                after,
-            );
+        if fence.is_shut() {
+            return unavailable("storage-lease: this Bunko released the library");
         }
         match fence.state() {
             LeaseRecordState::Standby | LeaseRecordState::Lost => {
@@ -784,13 +780,28 @@ impl<B: Backend> Core<B> {
             LeaseRecordState::Released => {
                 unavailable("storage-lease: this Bunko released the library")
             }
-            LeaseRecordState::None | LeaseRecordState::Holder => unavailable_for(
-                format!(
-                    "{claiming}: this Bunko is confirming its claim on the library; \
-                     changes through Bunko wait until then"
+            // The claim failed (an outage, a throttle, a folder it cannot write):
+            // retry when the lease tries again.
+            LeaseRecordState::None | LeaseRecordState::Holder => match fence.retry_in() {
+                Some(d) => {
+                    let after = d.max(Duration::from_secs(1));
+                    unavailable_for(
+                        format!(
+                            "{claiming}: this Bunko could not claim the library yet; it \
+                             tries again in about {}",
+                            crate::status::about(after)
+                        ),
+                        after,
+                    )
+                }
+                None => unavailable_for(
+                    format!(
+                        "{claiming}: this Bunko is claiming the library; changes through \
+                         Bunko wait a moment"
+                    ),
+                    CLAIM_SOON,
                 ),
-                SOON,
-            ),
+            },
         }
     }
 
@@ -1760,19 +1771,48 @@ impl<B: Backend> Core<B> {
     }
 
     /// SUPERSEDE_OLD (MEGA-style replaces): the previous node goes away — trashed
-    /// for an upgrade swap or a version Bunko did not write, else deleted.
+    /// for an upgrade swap or a version Bunko did not write, else deleted. A failure
+    /// that may pass (a dropped connection, a throttle) keeps the op at SUPERSEDE_OLD:
+    /// the worker tries again after a back-off, while the fence is open. A node that
+    /// is gone already, or a removal the provider refuses for good, ends the op (the
+    /// node then stays, a duplicate the index hides).
     async fn supersede(&self, op: &mut Op, old: &RNode) {
         op.state = OpState::SupersedeOld;
         op.superseded_pid = Some(old.pid.clone());
         let _ = self.save_op(op);
+        if self.fail_at("SUPERSEDE_OLD").is_err() {
+            return;
+        }
         // An upgrade swap always trashes (D4); otherwise only a proven own version
         // is deleted permanently (D16, decided by `discard_node`).
-        if self
+        match self
             .discard_node(&old.pid, op.origin != Origin::Upgrade, None)
             .await
-            .is_ok()
         {
-            let _ = self.state.ledger_trash(&old.pid);
+            Ok(_) => {
+                let _ = self.state.ledger_trash(&old.pid);
+            }
+            Err(e) => match classify(&e) {
+                Class::Gone => {}
+                Class::Retry(after) => {
+                    tracing::info!(
+                        op = op.id,
+                        dest = %op.dest,
+                        pid = %old.pid,
+                        "the replaced version was not removed yet: {e}; trying again"
+                    );
+                    self.retry(op, format!("removing the replaced version: {e}"), after);
+                    return;
+                }
+                Class::Conflict | Class::Permanent => {
+                    tracing::warn!(
+                        op = op.id,
+                        dest = %op.dest,
+                        pid = %old.pid,
+                        "the replaced version stays: {e}"
+                    );
+                }
+            },
         }
         op.state = OpState::Committed;
         let _ = self.save_op(op);
@@ -2107,7 +2147,26 @@ impl<B: Backend> Core<B> {
     // ---- the worker -----------------------------------------------------------------
 
     /// COMMITTED ops whose echo the feed delivered: CONFIRMED, bytes deleted.
-    fn confirm_echoes(&self) {
+    ///
+    /// Under the op lock (`exec`), which every run of an op holds: an op can be
+    /// COMMITTED in the middle of its run (a MEGA-style replace commits, then removes
+    /// the version it replaced at SUPERSEDE_OLD). Confirmed then, its row went while
+    /// that step still had to run, or right after the step had written it: a stop at
+    /// SUPERSEDE_OLD then left the replaced node for good, and a run that went on
+    /// wrote the op back as COMMITTED with its echo used up.
+    async fn confirm_echoes(&self) {
+        if !self
+            .ops
+            .lock()
+            .values()
+            .any(|o| o.state == OpState::Committed)
+        {
+            return;
+        }
+        let _g = self.exec.lock().await;
+        if self.crashed.load(Ordering::Acquire) {
+            return;
+        }
         let committed: Vec<Op> = self
             .ops
             .lock()
@@ -2115,9 +2174,6 @@ impl<B: Backend> Core<B> {
             .filter(|o| o.state == OpState::Committed)
             .cloned()
             .collect();
-        if committed.is_empty() {
-            return;
-        }
         let mut echoed = self.echoed.lock();
         for mut op in committed {
             if let (Some(p), Some(c)) = (&op.result_pid, &op.result_cver)
@@ -2143,8 +2199,16 @@ impl<B: Backend> Core<B> {
                 if o.group.is_some() {
                     continue;
                 }
-                if o.reconcile_only || o.state == OpState::SupersedeOld {
+                if o.reconcile_only {
                     pick = pick.or(Some(o.id));
+                    continue;
+                }
+                // Finishing a replace removes the version it replaced: only while this
+                // Bunko holds the library (a crash leftover waits in standby).
+                if o.state == OpState::SupersedeOld {
+                    if gate && o.next_at <= now {
+                        pick = pick.or(Some(o.id));
+                    }
                     continue;
                 }
                 if o.durability != Durability::Deferred || !o.state.live() {
@@ -2183,7 +2247,7 @@ impl<B: Backend> Core<B> {
             if self.crashed.load(Ordering::Acquire) {
                 return;
             }
-            self.confirm_echoes();
+            self.confirm_echoes().await;
             let Ok(next) = self.next_ready() else {
                 return;
             };
@@ -2213,6 +2277,11 @@ impl<B: Backend> Core<B> {
             };
             let running = Running(&self.running);
             if op.state == OpState::SupersedeOld {
+                // The fence may have shut while this waited for the governor and the
+                // op lock (a release, a lost lease): the old node stays for now.
+                if !self.gate_open() {
+                    continue;
+                }
                 // Interrupted at SUPERSEDE_OLD: finish it.
                 if let (Some(old), Some(cver)) = (op.superseded_pid.clone(), op.result_cver.clone())
                 {
@@ -2311,6 +2380,10 @@ impl<B: Backend> Core<B> {
                 | OpState::Superseded => self.drop_op(&op, false),
                 OpState::SupersedeOld | OpState::Conflict | OpState::Failed => {
                     keep.extend(op.staged.clone());
+                    if op.state == OpState::SupersedeOld {
+                        // A restart tries a failed removal again at once.
+                        op.next_at = 0;
+                    }
                     self.ops.lock().insert(op.id, op);
                 }
             }

@@ -23,6 +23,7 @@ pub mod session;
 pub mod status;
 pub mod supervise;
 pub mod trayconf;
+pub mod window;
 
 use anyhow::{Context, Result};
 use paths::{Layout, ProcessEnv};

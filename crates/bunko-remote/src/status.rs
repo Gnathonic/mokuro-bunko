@@ -31,7 +31,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
@@ -60,8 +60,6 @@ pub const DEFAULT_TTL: Duration = Duration::from_secs(900);
 /// The TTL on MEGA (`ttl_s` 3600); the caller picks it for that provider.
 pub const MEGA_TTL: Duration = Duration::from_secs(3600);
 
-/// The shortest CLAIM_LEASE settle wait (`max(60 s, 2 × feed interval)`).
-pub const CLAIM_SETTLE_MIN: Duration = Duration::from_secs(60);
 /// A same-named node larger than this is not read: it is not a marker.
 const MARKER_MAX_BYTES: u64 = 64 * 1024;
 /// Evaluate-and-write rounds before CLAIM_LEASE gives up for now.
@@ -173,12 +171,42 @@ pub struct Marker {
     pub per_user_files: Vec<String>,
 }
 
+/// Marker text is written by whoever can write the folder: what Bunko shows of it (in
+/// the admin page, the tray, the log) is cleaned first. The longest name kept.
+pub const MARKER_NAME_MAX: usize = 64;
+const MARKER_VERSION_MAX: usize = 32;
+const MARKER_TIME_MAX: usize = 40;
+const MARKER_ID_MAX: usize = 128;
+
+/// `s` without control characters (newlines included), at most `max` characters.
+pub fn clean_text(s: &str, max: usize) -> String {
+    s.chars().filter(|c| !c.is_control()).take(max).collect()
+}
+
+fn clean_in_place(s: &mut String, max: usize) {
+    if s.chars().any(char::is_control) || s.chars().count() > max {
+        *s = clean_text(s, max);
+    }
+}
+
 impl Marker {
-    /// Parse a marker file; `None` when it is not a Bunko marker.
+    /// Parse a marker file; `None` when it is not a Bunko marker. Its text fields come
+    /// back without control characters and cut to a sane length (another writer's
+    /// marker is shown as it says).
     pub fn parse(bytes: &[u8]) -> Option<Marker> {
-        serde_json::from_slice::<Marker>(bytes)
+        let mut m = serde_json::from_slice::<Marker>(bytes)
             .ok()
-            .filter(|m| m.kind == MARKER_KIND)
+            .filter(|m| m.kind == MARKER_KIND)?;
+        clean_in_place(&mut m.instance_name, MARKER_NAME_MAX);
+        clean_in_place(&mut m.bunko_version, MARKER_VERSION_MAX);
+        clean_in_place(&mut m.claimed_at, MARKER_TIME_MAX);
+        clean_in_place(&mut m.heartbeat_at, MARKER_TIME_MAX);
+        clean_in_place(&mut m.instance_id, MARKER_ID_MAX);
+        clean_in_place(&mut m.boot_id, MARKER_ID_MAX);
+        if let Some(t) = &mut m.took_over_from {
+            clean_in_place(t, MARKER_ID_MAX);
+        }
+        Some(m)
     }
 
     /// `claimed_at` in unix ms; an unreadable value ranks last among equal epochs.
@@ -270,6 +298,17 @@ fn existing_marker_node(set: &MarkerSet) -> Option<RNode> {
 
 // ---- configuration, clocks, persisted state ----------------------------------
 
+/// Another store folder of this computer, as its own `state.sqlite` describes it: its
+/// install id and the boot ids its runs recorded. A marker counts as that store's (so
+/// this computer's) only when it carries that id, one of those boot ids, and this
+/// computer's name: a copy of the data folder on another computer carries the same
+/// ids but, on a computer of another name, not the name.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OtherStore {
+    pub instance_id: String,
+    pub boot_ids: Vec<String>,
+}
+
 /// What this Bunko writes into its marker, and the lease timings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaseConfig {
@@ -284,14 +323,14 @@ pub struct LeaseConfig {
     /// another folder (a copied `state.sqlite`) is not ours: its boot ids are dropped,
     /// so the marker it describes reads as another Bunko's. `None`: not checked.
     pub home: Option<String>,
-    /// Overrides [`LeaseConfig::settle`] (tests).
-    pub claim_settle: Option<Duration>,
+    /// This computer's other store folders (another pairing, another folder path of
+    /// the same library): a fresh marker one of them wrote is not another Bunko's,
+    /// and a claim writes over it at once ([`OtherStore`] says what proves it).
+    pub also_ours: Vec<OtherStore>,
     pub instance_name: String,
     pub bunko_version: String,
     /// `ttl_s`: [`DEFAULT_TTL`], [`MEGA_TTL`] on MEGA.
     pub ttl: Duration,
-    /// The change feed's poll interval; CLAIM_LEASE waits `max(60 s, 2 × this)`.
-    pub feed_interval: Duration,
     /// The marker's `compiles`.
     pub compiles: Vec<String>,
     /// The marker's `ocr`.
@@ -311,7 +350,7 @@ pub struct LeaseConfig {
 }
 
 impl LeaseConfig {
-    /// The defaults: TTL 900 s, feed interval 300 s, compiles `series.json` and
+    /// The defaults: TTL 900 s, compiles `series.json` and
     /// `catalog.json`, OCR on, no root queue file, the curated layer kept, heartbeats
     /// replace in place.
     pub fn new(
@@ -325,11 +364,10 @@ impl LeaseConfig {
             boot_id: boot_id.into(),
             last_boot_id: None,
             home: None,
-            claim_settle: None,
+            also_ours: Vec::new(),
             instance_name: instance_name.into(),
             bunko_version: bunko_version.into(),
             ttl: DEFAULT_TTL,
-            feed_interval: Duration::from_secs(300),
             compiles: vec!["series.json".into(), "catalog.json".into()],
             ocr: true,
             queue: None,
@@ -340,12 +378,6 @@ impl LeaseConfig {
             per_user_files: Vec::new(),
             heartbeat_new_node: false,
         }
-    }
-
-    /// How long CLAIM_LEASE waits before re-listing: `max(60 s, 2 × feed interval)`.
-    pub fn settle(&self) -> Duration {
-        self.claim_settle
-            .unwrap_or_else(|| CLAIM_SETTLE_MIN.max(self.feed_interval.saturating_mul(2)))
     }
 
     /// The heartbeat period, `ttl / 3`.
@@ -730,9 +762,15 @@ pub struct Lease<B: Backend> {
     mine: Option<Marker>,
     /// Parsed marker contents by `(pid, cver)`; `None` = not a marker.
     cache: HashMap<Pid, (String, Option<Marker>)>,
-    /// When CLAIM_LEASE's settle wait ends, while it runs (shared with the [`Fence`],
-    /// so a refused write can say how long this Bunko is still claiming).
-    settle_until: Arc<Mutex<Option<Instant>>>,
+    /// The fence is shut for good: the library is being released (shared with the
+    /// [`Fence`], which shuts it before the `released` marker is written).
+    closed: Arc<AtomicBool>,
+    /// The other Bunko whose expired marker our last claim replaced (a notice).
+    replaced: Arc<Mutex<Option<Marker>>>,
+    /// When the next attempt runs after a failed claim or heartbeat (none while the
+    /// last one went through): a refused write says so, and a feed check never runs
+    /// before it.
+    backoff: Arc<Mutex<Option<Instant>>>,
     /// Fills each marker's `series_queue` block.
     block: Option<Arc<dyn MarkerBlock>>,
     /// `server_now − local_now` of the last [`CLOCK_SAMPLES`] marker listings, ms.
@@ -772,6 +810,18 @@ impl<B: Backend> Lease<B> {
         if cfg.home.is_some() {
             rec.home = cfg.home.clone();
         }
+        // The fence opens only on this run's own claim: a previous run's `Holder` with a
+        // recent `lease_ok_at` says nothing about who holds the library now (another
+        // Bunko may have taken it over), and a write must not slip out before the claim.
+        // A previous run's `Released` (a Quit) is no answer either: this run claims
+        // the library afresh.
+        if matches!(
+            rec.lease_state,
+            LeaseRecordState::Holder | LeaseRecordState::Released
+        ) {
+            rec.lease_state = LeaseRecordState::None;
+            rec.lease_ok_at = None;
+        }
         let root: Pid = root.into();
         Lease {
             backend,
@@ -788,7 +838,9 @@ impl<B: Backend> Lease<B> {
             record: Arc::new(Mutex::new(rec)),
             mine: None,
             cache: HashMap::new(),
-            settle_until: Arc::new(Mutex::new(None)),
+            closed: Arc::new(AtomicBool::new(false)),
+            replaced: Arc::new(Mutex::new(None)),
+            backoff: Arc::new(Mutex::new(None)),
             block: None,
             offsets: Arc::new(Mutex::new(VecDeque::new())),
         }
@@ -804,14 +856,27 @@ impl<B: Backend> Lease<B> {
     /// time; None without a [`MarkerBlock`].
     async fn marker_block(&self, heartbeat: bool, was: Option<Value>) -> Option<Value> {
         let b = self.block.clone()?;
-        match tokio::time::timeout(BLOCK_WAIT, b.prepare(heartbeat)).await {
-            Ok(v) => v,
-            Err(_) => {
-                tracing::warn!(
-                    "lease: the queue block did not come in time; the marker keeps its last"
-                );
-                was
+        // A Quit shuts the fence, then waits for the lease task to write "released";
+        // the task reads its commands between heartbeats. A heartbeat waiting here for a
+        // slow block (the queue's snapshot may take its whole SNAPSHOT_WAIT, as long as
+        // a Quit waits) would hold the release up: the fence shut ends the wait at once.
+        let closed = self.closed.clone();
+        let shut = async move {
+            while !closed.load(AtomicOrdering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
+        };
+        tokio::select! {
+            r = tokio::time::timeout(BLOCK_WAIT, b.prepare(heartbeat)) => match r {
+                Ok(v) => v,
+                Err(_) => {
+                    tracing::warn!(
+                        "lease: the queue block did not come in time; the marker keeps its last"
+                    );
+                    was
+                }
+            },
+            _ = shut => was,
         }
     }
 
@@ -861,7 +926,8 @@ impl<B: Backend> Lease<B> {
     /// The outbox fence: an upload may start only while we hold the lease and the
     /// last confirmation is within `ttl / 2` of `now_ms` (local unix ms).
     pub fn fence_ok(&self, now_ms: i64) -> bool {
-        fence_open(&self.record.lock(), self.cfg.fence_window(), now_ms)
+        !self.closed.load(AtomicOrdering::Acquire)
+            && fence_open(&self.record.lock(), self.cfg.fence_window(), now_ms)
     }
 
     /// A cloneable view of the fence for the outbox worker.
@@ -870,7 +936,9 @@ impl<B: Backend> Lease<B> {
             record: self.record.clone(),
             window: self.cfg.fence_window(),
             clock: self.clock.clone(),
-            settle_until: self.settle_until.clone(),
+            closed: self.closed.clone(),
+            replaced: self.replaced.clone(),
+            backoff: self.backoff.clone(),
             offsets: self.offsets.clone(),
         }
     }
@@ -968,6 +1036,17 @@ impl<B: Backend> Lease<B> {
                 || self.record.lock().boot_ids.contains(&m.boot_id))
     }
 
+    /// Written by another store folder of this computer ([`OtherStore`]): its id, a
+    /// boot id it recorded, and this computer's name.
+    fn is_also_ours(&self, m: &Marker) -> bool {
+        m.instance_name == self.cfg.instance_name
+            && self
+                .cfg
+                .also_ours
+                .iter()
+                .any(|o| o.instance_id == m.instance_id && o.boot_ids.contains(&m.boot_id))
+    }
+
     /// Another Bunko with our `instance_id` (a cloned data folder): a boot id this
     /// install never recorded.
     fn is_twin(&self, m: &Marker) -> bool {
@@ -1007,12 +1086,13 @@ impl<B: Backend> Lease<B> {
     ///
     /// - The top fresh marker is ours (our `instance_id`, and our `last_boot_id` or
     ///   this run's `boot_id`): resume at once, rewriting it with the new `boot_id`.
+    /// - It is another store's of this computer ([`LeaseConfig::also_ours`]): as if
+    ///   none were fresh.
     /// - It is anyone else's — including our `instance_id` with an unknown `boot_id`,
     ///   a cloned data folder, which is logged: standby.
-    /// - None fresh: write ours with `epoch = max(seen) + 1` (our own node replaced in
-    ///   place, else a new node), wait [`LeaseConfig::settle`], re-list, and hold the
-    ///   lease only if the top fresh marker is ours with our `boot_id`. A loser
-    ///   permanently deletes its own node.
+    /// - None fresh (no marker, a released one, an expired one): write ours with
+    ///   `epoch = max(seen) + 1` (our own node replaced in place, else the marker file
+    ///   that is there, else a new node) and hold the lease as soon as it is written.
     pub async fn claim(&mut self) -> Result<LeaseState, LeaseError> {
         for _ in 0..CLAIM_ATTEMPTS {
             let set = self.marker_set().await?;
@@ -1041,60 +1121,63 @@ impl<B: Backend> Lease<B> {
                     return Ok(LeaseState::Holder);
                 }
                 let holder = top.marker.clone();
-                if self.is_twin(&holder) {
-                    tracing::warn!(
-                        boot_id = %holder.boot_id,
-                        "lease: a fresh marker carries this install's instance id but a \
-                         boot id this install never recorded; treating it as another Bunko \
-                         (a cloned data folder?)"
+                if self.is_also_ours(&holder) {
+                    tracing::info!(
+                        instance = %holder.instance_name,
+                        "lease: the fresh marker is another store's of this computer; claiming"
                     );
-                }
-                self.become_standby(&set, false).await?;
-                return Ok(LeaseState::Standby {
-                    holder: Box::new(holder),
-                });
-            }
-            let epoch = set.max_epoch().max(self.record.lock().lease_epoch) + 1;
-            let mut m = self.new_marker(epoch, None);
-            m.series_queue = self.marker_block(false, None).await;
-            if self
-                .write_marker(&m, &set, WriteMode::Claim)
-                .await?
-                .is_none()
-            {
-                continue;
-            }
-            let settle = self.cfg.settle();
-            *self.settle_until.lock() = Some(Instant::now() + settle);
-            tracing::info!(
-                epoch,
-                settle_s = settle.as_secs(),
-                "lease: marker written; waiting for the marker set to settle before \
-                 holding the lease"
-            );
-            tokio::time::sleep(settle).await;
-            *self.settle_until.lock() = None;
-            let ok_at = self.clock.now_ms();
-            let after = self.marker_set().await?;
-            match after.holder() {
-                Some(top) if self.is_mine(&top.marker) => {
-                    let (marker, node) = (top.marker.clone(), top.node.clone());
-                    tracing::info!(epoch, "lease: claimed");
-                    self.become_holder(marker, &node, ok_at)?;
-                    self.block_held();
-                    return Ok(LeaseState::Holder);
-                }
-                Some(top) => {
-                    let holder = top.marker.clone();
-                    tracing::info!(holder = %holder.instance_name, "lease: lost the claim");
-                    self.become_standby(&after, true).await?;
+                } else {
+                    if self.is_twin(&holder) {
+                        tracing::warn!(
+                            boot_id = %holder.boot_id,
+                            "lease: a fresh marker carries this install's instance id but a \
+                             boot id this install never recorded; treating it as another Bunko \
+                             (a cloned data folder?)"
+                        );
+                    }
+                    self.become_standby(&set, false).await?;
                     return Ok(LeaseState::Standby {
                         holder: Box::new(holder),
                     });
                 }
-                // Our marker is not visible as fresh: drop what is ours and go again.
-                None => self.delete_own(&after).await,
             }
+            let epoch = set.max_epoch().max(self.record.lock().lease_epoch) + 1;
+            // The Bunko whose expired marker this claim replaces, if another one's (a
+            // released marker was handed over; this computer's own are not news).
+            let replaced = set
+                .nodes
+                .iter()
+                .filter(|n| {
+                    n.marker.state == MarkerState::Active
+                        && !n.is_fresh(set.server_now)
+                        && !self.is_ours(&n.marker)
+                        && !self.is_also_ours(&n.marker)
+                })
+                .min_by(|a, b| rank(&a.marker, &b.marker))
+                .map(|n| n.marker.clone());
+            let mut m = self.new_marker(epoch, None);
+            m.series_queue = self.marker_block(false, None).await;
+            let ok_at = self.clock.now_ms();
+            let Some(node) = self.write_marker(&m, &set, WriteMode::Claim).await? else {
+                continue;
+            };
+            match &replaced {
+                Some(r) => tracing::info!(
+                    epoch,
+                    "lease: claimed; took over from \"{}\", last seen {}",
+                    if r.instance_name.is_empty() {
+                        &r.instance_id
+                    } else {
+                        &r.instance_name
+                    },
+                    r.heartbeat_at
+                ),
+                None => tracing::info!(epoch, "lease: claimed"),
+            }
+            *self.replaced.lock() = replaced;
+            self.become_holder(m, &node, ok_at)?;
+            self.block_held();
+            return Ok(LeaseState::Holder);
         }
         Err(LeaseError::Unsettled(CLAIM_ATTEMPTS))
     }
@@ -1112,18 +1195,7 @@ impl<B: Backend> Lease<B> {
         let ok_at = self.clock.now_ms();
         for _ in 0..2 {
             let set = self.marker_set().await?;
-            // A twin (our instance id, a boot id we never recorded) holding a fresh
-            // marker is a cloned data folder that resumed our marker: it ranks level
-            // with ours, so step down rather than have two holders.
-            let above = set
-                .fresh()
-                .into_iter()
-                .find(|n| {
-                    !self.is_mine(&n.marker)
-                        && (rank(&n.marker, &mine) == Ordering::Less || self.is_twin(&n.marker))
-                })
-                .map(|n| n.marker.clone());
-            if let Some(holder) = above {
+            if let Some(holder) = self.outranked(&set, &mine) {
                 tracing::warn!(
                     holder = %holder.instance_name,
                     epoch = holder.epoch,
@@ -1146,6 +1218,43 @@ impl<B: Backend> Lease<B> {
             }
         }
         Err(LeaseError::Unsettled(2))
+    }
+
+    /// A fresh marker that ranks above `mine` in `set`, if any. A twin (our instance id,
+    /// a boot id we never recorded) holding a fresh marker is a cloned data folder that
+    /// resumed our marker: it ranks level with ours, so it counts too, rather than
+    /// have two holders.
+    fn outranked(&self, set: &MarkerSet, mine: &Marker) -> Option<Marker> {
+        set.fresh()
+            .into_iter()
+            .find(|n| {
+                !self.is_mine(&n.marker)
+                    && (rank(&n.marker, mine) == Ordering::Less || self.is_twin(&n.marker))
+            })
+            .map(|n| n.marker.clone())
+    }
+
+    /// The heartbeat's evaluation without its write (the change feed saw another
+    /// writer change the marker): a marker ranking above ours → [`Heartbeat::Lost`].
+    /// Nothing is written, so an own write the feed took for another's costs a listing.
+    pub async fn evaluate(&mut self) -> Result<Heartbeat, LeaseError> {
+        let Some(mine) = self.mine.clone() else {
+            return Err(LeaseError::NotHolder);
+        };
+        let set = self.marker_set().await?;
+        if let Some(holder) = self.outranked(&set, &mine) {
+            tracing::warn!(
+                holder = %holder.instance_name,
+                epoch = holder.epoch,
+                "lease: another Bunko's marker ranks above ours; stepping down"
+            );
+            self.mine = None;
+            self.update_record(|r| r.lease_state = LeaseRecordState::Lost)?;
+            return Ok(Heartbeat::Lost {
+                holder: Box::new(holder),
+            });
+        }
+        Ok(Heartbeat::Held)
     }
 
     /// Take over (§9.2 step 2): write `epoch = holder.epoch + 1`, `took_over_from =
@@ -1171,10 +1280,13 @@ impl<B: Backend> Lease<B> {
         Err(LeaseError::Unsettled(CLAIM_ATTEMPTS))
     }
 
-    /// "Disconnect library" (§7 step 2): write `state: "released"` into our marker.
-    /// Without the lease there is nothing to release; the state still becomes
-    /// `Released`.
+    /// Quit and "Disconnect library" (§7 step 2): write `state: "released"` into our
+    /// marker. The fence shuts first, so nothing this Bunko writes lands after the
+    /// marker hands the library on (the caller waits for the op in flight, see
+    /// `RemoteStore::release_lease`). Without the lease there is nothing to release;
+    /// the state still becomes `Released`.
     pub async fn release(&mut self) -> Result<(), LeaseError> {
+        self.closed.store(true, AtomicOrdering::Release);
         if let Some(mine) = self.mine.clone() {
             let set = self.marker_set().await?;
             let mut m = mine;
@@ -1201,7 +1313,7 @@ impl<B: Backend> Lease<B> {
 
     /// Before writing a marker with `epoch` and this run's boot id: persist both, so
     /// the next run recognises the marker as its own however this run stops (during
-    /// a claim's settle wait included).
+    /// a claim's marker write included).
     fn note_write(&self, epoch: u64) -> Result<(), LeaseError> {
         let recorded = {
             let r = self.record.lock();
@@ -1363,7 +1475,8 @@ impl<B: Backend> Lease<B> {
             // One marker file per library, on every provider: a claim or a take-over
             // writes into the marker file that is there (another Bunko's, stale or
             // the holder's) rather than beside it. Two Bunkos claiming at once then
-            // write the same file, and the settle re-read decides between them.
+            // write the same file, and the next heartbeat's evaluation decides between
+            // them.
             (None, _) => match existing_marker_node(set) {
                 Some(t) => self.put_replace(m, &t).await?,
                 None => match self.put(m, Target::New).await {
@@ -1498,8 +1611,10 @@ impl<B: Backend> Lease<B> {
 
     /// The background loop: claim; while holding, heartbeat every `ttl / 3`; in
     /// standby (or after a loss) run CLAIM_LEASE again every `ttl / 3`, so a holder
-    /// that goes away is replaced. Failures are retried after `ttl / 12` (or the
-    /// provider's `Retry-After`).
+    /// that goes away (released, or its marker expired) is replaced. A Bunko that lost
+    /// the lease to a take over keeps reporting [`LeaseEvent::Lost`] while the taker's
+    /// marker stays fresh (it never claims over a fresh marker). Failures are retried
+    /// after `ttl / 12` (or the provider's `Retry-After`).
     pub async fn run(
         mut self,
         mut cmds: mpsc::UnboundedReceiver<LeaseCommand>,
@@ -1521,29 +1636,66 @@ impl<B: Backend> Lease<B> {
             _ => (ttl / 12).max(Duration::from_secs(1)),
         };
         let mut released = false;
+        // The instance that took the lease from us, while its marker is the holder.
+        let mut lost_to: Option<String> = None;
         let mut deadline = Instant::now();
+        let backoff = self.backoff.clone();
+        let failed = |d: Duration| {
+            *backoff.lock() = Some(Instant::now() + d);
+            d
+        };
+        let went_through = |d: Duration| {
+            *backoff.lock() = None;
+            d
+        };
         loop {
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline), if !released => {
+                    // The fence was shut for a release whose write never came (it
+                    // timed out, or failed): no more heartbeats, so the marker runs
+                    // out and another Bunko is not locked out by one that no longer
+                    // writes.
+                    if self.closed.load(AtomicOrdering::Acquire) {
+                        released = true;
+                        self.mine = None;
+                        emit(LeaseEvent::Released);
+                        continue;
+                    }
                     let holding = self.mine.is_some();
                     deadline = Instant::now() + if holding {
                         match self.heartbeat().await {
-                            Ok(Heartbeat::Held) => { emit(LeaseEvent::Acquired); every }
-                            Ok(Heartbeat::Lost { holder }) => { emit(LeaseEvent::Lost { holder }); every }
+                            Ok(Heartbeat::Held) => { emit(LeaseEvent::Acquired); went_through(every) }
+                            Ok(Heartbeat::Lost { holder }) => {
+                                lost_to = Some(holder.instance_id.clone());
+                                emit(LeaseEvent::Lost { holder });
+                                went_through(every)
+                            }
                             Err(e) => {
                                 let d = retry(&e);
                                 emit(LeaseEvent::HeartbeatFailed { error: e.to_string() });
-                                d
+                                failed(d)
                             }
                         }
                     } else {
                         match self.claim().await {
-                            Ok(LeaseState::Holder) => { emit(LeaseEvent::Acquired); every }
-                            Ok(LeaseState::Standby { holder }) => { emit(LeaseEvent::Standby { holder }); every }
+                            Ok(LeaseState::Holder) => {
+                                lost_to = None;
+                                emit(LeaseEvent::Acquired);
+                                went_through(every)
+                            }
+                            Ok(LeaseState::Standby { holder }) => {
+                                if lost_to.as_deref() == Some(holder.instance_id.as_str()) {
+                                    emit(LeaseEvent::Lost { holder });
+                                } else {
+                                    lost_to = None;
+                                    emit(LeaseEvent::Standby { holder });
+                                }
+                                went_through(every)
+                            }
                             Err(e) => {
                                 let d = retry(&e);
                                 emit(LeaseEvent::HeartbeatFailed { error: e.to_string() });
-                                d
+                                failed(d)
                             }
                         }
                     };
@@ -1552,20 +1704,45 @@ impl<B: Backend> Lease<B> {
                     Some(LeaseCommand::TakeOver(reply)) => {
                         let r = self.take_over().await;
                         match &r {
-                            Ok(LeaseState::Holder) => { emit(LeaseEvent::Acquired); deadline = Instant::now() + every; }
+                            Ok(LeaseState::Holder) => { lost_to = None; emit(LeaseEvent::Acquired); deadline = Instant::now() + every; }
                             Ok(LeaseState::Standby { holder }) => emit(LeaseEvent::Standby { holder: holder.clone() }),
                             Err(e) => emit(LeaseEvent::HeartbeatFailed { error: e.to_string() }),
                         }
                         let _ = reply.send(r);
                     }
                     Some(LeaseCommand::Release(reply)) => {
+                        // Whatever the write's answer: the fence is shut for good, so
+                        // heartbeats stop and an unwritten marker simply runs out.
                         let r = self.release().await;
-                        if r.is_ok() {
-                            released = true;
-                            emit(LeaseEvent::Released);
+                        if let Err(e) = &r {
+                            tracing::warn!(
+                                error = %e,
+                                "lease: \"released\" was not written; the marker runs out \
+                                 after its ttl"
+                            );
                         }
+                        released = true;
+                        emit(LeaseEvent::Released);
                         let _ = reply.send(r);
                     }
+                    Some(LeaseCommand::Check) if !released => {
+                        let after_backoff = (*self.backoff.lock()).unwrap_or_else(Instant::now);
+                        if self.mine.is_some() {
+                            // Look, do not write: a holder's heartbeat keeps its pace. A
+                            // holder whose heartbeat is failing waits for its retry.
+                            if after_backoff <= Instant::now()
+                                && let Ok(Heartbeat::Lost { holder }) = self.evaluate().await
+                            {
+                                lost_to = Some(holder.instance_id.clone());
+                                emit(LeaseEvent::Lost { holder });
+                                deadline = Instant::now() + every;
+                            }
+                        } else {
+                            // Never before a throttle's (or a failure's) back-off ends.
+                            deadline = after_backoff.max(Instant::now());
+                        }
+                    }
+                    Some(LeaseCommand::Check) => {}
                     Some(LeaseCommand::Heartbeat) => {
                         // An early heartbeat (the queue's hold changed, §6.8): at once
                         // while we hold the lease; the caller debounces.
@@ -1589,6 +1766,11 @@ pub enum LeaseCommand {
     Release(oneshot::Sender<Result<(), LeaseError>>),
     /// Heartbeat now (while holding): the marker's queue block changed.
     Heartbeat,
+    /// Another writer changed the marker (the change feed saw it): a holder evaluates
+    /// the marker set now, without writing ([`Lease::evaluate`]), so a take over makes
+    /// it stand down at once; a standby runs CLAIM_LEASE now, so it takes a released
+    /// marker at once.
+    Check,
     /// Stop the task (a clean shutdown writes nothing).
     Stop,
 }
@@ -1599,7 +1781,9 @@ pub struct Fence {
     record: Arc<Mutex<LeaseRecord>>,
     window: Duration,
     clock: Arc<dyn WallClock>,
-    settle_until: Arc<Mutex<Option<Instant>>>,
+    closed: Arc<AtomicBool>,
+    replaced: Arc<Mutex<Option<Marker>>>,
+    backoff: Arc<Mutex<Option<Instant>>>,
     offsets: Arc<Mutex<VecDeque<i64>>>,
 }
 
@@ -1611,19 +1795,35 @@ impl Fence {
 
     /// [`Lease::fence_ok`] at `now_ms` (local unix ms).
     pub fn ok_at(&self, now_ms: i64) -> bool {
-        fence_open(&self.record.lock(), self.window, now_ms)
+        !self.closed.load(AtomicOrdering::Acquire)
+            && fence_open(&self.record.lock(), self.window, now_ms)
+    }
+
+    /// Shut the fence for good: the library is about to be released (Quit,
+    /// Disconnect). No write starts from now on.
+    pub fn shut(&self) {
+        self.closed.store(true, AtomicOrdering::Release);
+    }
+
+    /// The last claim or heartbeat failed: how long until the lease tries again.
+    pub fn retry_in(&self) -> Option<Duration> {
+        let until = (*self.backoff.lock())?;
+        Some(until.saturating_duration_since(Instant::now()))
+    }
+
+    /// [`Fence::shut`] ran (or the lease was released).
+    pub fn is_shut(&self) -> bool {
+        self.closed.load(AtomicOrdering::Acquire)
+    }
+
+    /// The other Bunko whose expired marker this one's last claim replaced, if any.
+    pub fn replaced(&self) -> Option<Marker> {
+        self.replaced.lock().clone()
     }
 
     /// [`Fence::ok_at`] on the lease's clock.
     pub fn ok(&self) -> bool {
         self.ok_at(self.clock.now_ms())
-    }
-
-    /// How much of CLAIM_LEASE's settle wait is left, while it runs (§9.2 step 1.2):
-    /// this Bunko wrote its marker and waits before it may hold the lease.
-    pub fn claiming_left(&self) -> Option<Duration> {
-        let until = (*self.settle_until.lock())?;
-        Some(until.saturating_duration_since(Instant::now()))
     }
 
     /// The lease's persisted state as it stands.
@@ -1662,11 +1862,6 @@ impl LeaseHandle {
         &self.fence
     }
 
-    /// What is left of this Bunko's first-claim settle wait, while it runs.
-    pub fn claiming_left(&self) -> Option<Duration> {
-        self.fence.claiming_left()
-    }
-
     /// Run [`Lease::take_over`] in the task.
     pub async fn take_over(&self) -> Result<LeaseState, LeaseError> {
         let (tx, rx) = oneshot::channel();
@@ -1674,6 +1869,11 @@ impl LeaseHandle {
             .send(LeaseCommand::TakeOver(tx))
             .map_err(|_| LeaseError::Stopped)?;
         rx.await.map_err(|_| LeaseError::Stopped)?
+    }
+
+    /// Another writer changed the marker: look at the marker set now.
+    pub fn check_now(&self) {
+        let _ = self.cmds.send(LeaseCommand::Check);
     }
 
     /// Ask for a heartbeat now (ignored unless the lease is held).
@@ -1917,6 +2117,43 @@ mod tests {
         .unwrap();
         assert_eq!(m.queue, None);
         assert_eq!(m.series_queue.unwrap()["future"], true);
+    }
+
+    /// Another writer's marker text is cleaned at parse: no control characters, and
+    /// a name, version and times of sane length.
+    #[test]
+    fn marker_text_is_cleaned_at_parse() {
+        let name = format!("evil\nline\u{1b}[31m{}", "x".repeat(10_000));
+        let raw = serde_json::json!({
+            "kind": "mokuro-bunko", "instance_id": "id\r\nforged", "epoch": 1,
+            "instance_name": name, "bunko_version": format!("0.8\n{}", "9".repeat(100)),
+            "claimed_at": format!("2026\t{}", "1".repeat(100)), "heartbeat_at": "x\u{7}",
+        });
+        let m = Marker::parse(raw.to_string().as_bytes()).unwrap();
+        for s in [
+            &m.instance_name,
+            &m.bunko_version,
+            &m.claimed_at,
+            &m.heartbeat_at,
+            &m.instance_id,
+        ] {
+            assert!(!s.chars().any(char::is_control), "{s:?}");
+        }
+        assert_eq!(m.instance_name.chars().count(), MARKER_NAME_MAX);
+        assert!(
+            m.instance_name.starts_with("evilline[31m"),
+            "{}",
+            m.instance_name
+        );
+        assert_eq!(m.bunko_version.chars().count(), 32);
+        assert_eq!(m.claimed_at.chars().count(), 40);
+        assert_eq!(m.instance_id, "idforged");
+        // Bunko's own markers come back as written.
+        let own = Marker::parse(br#"{"kind":"mokuro-bunko","instance_id":"6f1c","epoch":3,"instance_name":"desk","claimed_at":"2026-10-12T10:00:00.123Z"}"#).unwrap();
+        assert_eq!(
+            (own.instance_name.as_str(), own.claimed_at.as_str()),
+            ("desk", "2026-10-12T10:00:00.123Z")
+        );
     }
 
     #[test]

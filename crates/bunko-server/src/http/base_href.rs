@@ -65,6 +65,11 @@ fn is_html(resp: &Response) -> bool {
 /// `body` with `<base href="{root}">` right after its first `<head>` tag, or `None`
 /// when it has none.
 fn with_base(body: &[u8], root: &str) -> Option<Vec<u8>> {
+    after_head(body, &format!("<base href=\"{root}\">"))
+}
+
+/// `body` with `tag` right after its first `<head>` tag, or `None` when it has none.
+fn after_head(body: &[u8], tag: &str) -> Option<Vec<u8>> {
     let lower = body.to_ascii_lowercase();
     let start = lower.windows(5).position(|w| w == b"<head")?;
     // `<head>` or `<head ...>`, never `<header>`.
@@ -73,12 +78,36 @@ fn with_base(body: &[u8], root: &str) -> Option<Vec<u8>> {
         return None;
     }
     let end = start + lower[start..].iter().position(|&b| b == b'>')? + 1;
-    let tag = format!("<base href=\"{root}\">");
     let mut out = Vec::with_capacity(body.len() + tag.len());
     out.extend_from_slice(&body[..end]);
     out.extend_from_slice(tag.as_bytes());
     out.extend_from_slice(&body[end..]);
     Some(out)
+}
+
+/// The mark a page shown in the desktop app carries (`/_static/nav.js` reads it: its
+/// owner is signed in by the app's control channel, with no account or token).
+pub const IN_APP_META: &str = "<meta name=\"mokuro-in-app\" content=\"1\">";
+
+/// The middleware of the desktop app's pages (`crate::app::app_pages`): every HTML
+/// page gets [`IN_APP_META`].
+pub async fn mark_in_app(req: Request, next: Next) -> Response {
+    let head = req.method() == Method::HEAD;
+    let resp = next.run(req).await;
+    if head || !is_html(&resp) {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_PAGE).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let Some(out) = after_head(&bytes, IN_APP_META) else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    parts
+        .headers
+        .insert(header::CONTENT_LENGTH, HeaderValue::from(out.len()));
+    Response::from_parts(parts, Body::from(out))
 }
 
 /// The middleware: an HTML page answered for a page path gets its `<base href>`.

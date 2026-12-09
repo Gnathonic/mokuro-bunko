@@ -290,6 +290,24 @@ body {
     margin-bottom: 1rem;
 }
 
+/* A group of options under one question: no browser frame, the legend a plain label. */
+fieldset.form-group {
+    border: 0;
+    padding: 0;
+    margin-inline: 0;
+    min-width: 0;
+}
+
+fieldset.form-group > legend {
+    padding: 0;
+    float: left;
+    width: 100%;
+}
+
+fieldset.form-group > legend + * {
+    clear: both;
+}
+
 .form-label {
     display: block;
     font-size: 0.875rem;
@@ -874,3 +892,178 @@ body {
         padding: 0.25rem 0.4rem;
     }
 }
+
+/* ============================================
+   LIBRARY FOLDER FIELD (_static/folder-field.js)
+   The setup wizard's folder step and the admin panel's "Use another library…".
+   ============================================ */
+
+.ff__row { display: flex; gap: 0.5rem; }
+.ff__row .form-input { flex: 1; min-width: 0; }
+.ff__choose { flex: none; }
+
+.ff__verdict,
+.ff__suggest {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.75rem;
+    margin-top: 0.75rem;
+    padding: 0.75rem 0.875rem;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-default);
+    border-left-width: 4px;
+    background: var(--bg-tertiary);
+    font-size: 0.875rem;
+    line-height: 1.45;
+}
+.ff__verdict-text,
+.ff__suggest-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 0.25rem; }
+.ff__verdict strong { color: var(--text-primary); font-weight: 600; }
+.ff__verdict span { color: var(--text-secondary); }
+.ff__verdict .btn, .ff__suggest .btn { flex: none; align-self: center; }
+.ff__verdict--ok { border-color: var(--success); background: var(--success-muted); }
+.ff__verdict--info { border-color: var(--info); background: var(--info-muted); }
+.ff__verdict--warn { border-color: var(--warning); background: var(--warning-muted); }
+.ff__verdict--bad { border-color: var(--error); background: var(--error-muted); }
+.ff__verdict--busy { border-left-color: var(--border-default); color: var(--text-muted); }
+.ff__lease { color: var(--warning) !important; }
+
+.ff__suggest { border-color: var(--accent-primary); background: var(--accent-primary-muted); }
+.ff__path {
+    display: block;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    direction: rtl;
+    text-align: left;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.8125rem;
+    color: var(--text-secondary);
+}
+.ff__suggest-text strong { color: var(--text-primary); }
+.ff__hint code { white-space: nowrap; }
+
+.ff__roots { display: flex; flex-wrap: wrap; align-items: center; gap: 0.375rem 0.5rem; margin-top: 0.625rem; }
+.ff__roots .form-hint { margin: 0; }
+.ff__chip {
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border-default);
+    border-radius: 999px;
+    color: var(--text-primary);
+    font: inherit;
+    font-size: 0.8125rem;
+    padding: 0.2rem 0.75rem;
+    cursor: pointer;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    text-align: left;
+}
+.ff__chip:hover, .ff__chip:focus-visible { border-color: var(--accent-primary); }
+.ff__hint { margin-top: 0.625rem; }
+
+/* The folder sheet: one panel over the page, like the system's folder dialog. */
+body.ff-sheet-open { overflow: hidden; }
+.ff-sheet {
+    position: fixed;
+    inset: 0;
+    z-index: 10000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 1.5rem;
+    background: rgba(0, 0, 0, 0.6);
+}
+.ff-sheet__panel {
+    width: min(640px, 100%);
+    height: min(600px, 100%);
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-lg);
+    overflow: hidden;
+}
+.ff-sheet__title { margin: 0; padding: 1rem 1.25rem 0.75rem; font-size: 1.0625rem; font-weight: 600; }
+.ff-sheet__bar {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0 1.25rem 0.75rem;
+    border-bottom: 1px solid var(--border-subtle);
+}
+.ff-sheet__crumbs {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    gap: 0.125rem;
+    overflow-x: auto;
+    white-space: nowrap;
+    scrollbar-width: thin;
+}
+.ff-sheet__crumb {
+    background: none;
+    border: 0;
+    border-radius: var(--radius-sm);
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: 0.875rem;
+    padding: 0.25rem 0.375rem;
+    cursor: pointer;
+}
+.ff-sheet__crumb + .ff-sheet__crumb::before { content: "\203A"; margin-right: 0.375rem; color: var(--text-muted); }
+.ff-sheet__crumb:hover:not(.is-here) { background: var(--bg-hover); color: var(--text-primary); }
+.ff-sheet__crumb.is-here { color: var(--text-primary); font-weight: 600; cursor: default; }
+.ff-sheet__note { margin: 0.75rem 1.25rem 0; padding: 0.5rem 0.75rem; border-radius: var(--radius-md); border-left: 4px solid; font-size: 0.875rem; }
+.ff-sheet__list { flex: 1; min-height: 0; overflow: auto; list-style: none; margin: 0; padding: 0.5rem 0.75rem; }
+.ff-sheet__item {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 0.625rem;
+    text-align: left;
+    background: none;
+    border: 0;
+    border-radius: var(--radius-sm);
+    color: var(--text-primary);
+    font: inherit;
+    font-size: 0.9375rem;
+    padding: 0.5rem 0.625rem;
+    cursor: pointer;
+}
+.ff-sheet__item::before {
+    content: "";
+    flex: none;
+    width: 1.125rem;
+    height: 0.875rem;
+    border-radius: 2px 3px 3px 3px;
+    background: var(--accent-primary);
+    opacity: 0.75;
+    clip-path: polygon(0 0, 40% 0, 50% 18%, 100% 18%, 100% 100%, 0 100%);
+}
+.ff-sheet__item.is-drive::before { clip-path: none; border-radius: 3px; background: var(--text-secondary); }
+.ff-sheet__item:hover, .ff-sheet__item:focus-visible { background: var(--bg-hover); outline: none; }
+.ff-sheet__empty { padding: 0.75rem 0.625rem; color: var(--text-muted); font-size: 0.875rem; }
+.ff-sheet__library {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    height: 100%;
+    min-height: 10rem;
+    text-align: center;
+    color: var(--text-secondary);
+    font-size: 0.9375rem;
+}
+.ff-sheet__library strong { color: var(--success); font-size: 1rem; }
+.ff-sheet__list.is-library { display: flex; flex-direction: column; }
+.ff-sheet__foot {
+    display: flex;
+    justify-content: flex-end;
+    gap: 0.5rem;
+    padding: 0.875rem 1.25rem;
+    border-top: 1px solid var(--border-subtle);
+    background: var(--bg-tertiary);
+}
+.ff-sheet__foot .btn--primary { max-width: 60%; overflow: hidden; text-overflow: ellipsis; }

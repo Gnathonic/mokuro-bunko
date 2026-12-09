@@ -192,6 +192,12 @@ mod full {
     }
 
     impl LocalProcessorFactory for Factory {
+        /// The classes this binary was built to run: the permissive one, and those of
+        /// the `gpl-models` and `nc-models` features it has.
+        fn license_classes(&self) -> Vec<bunko_core::engines::LicenseClass> {
+            crate::license_classes()
+        }
+
         fn installer(&self) -> Option<Arc<dyn bunko_server::ocr::BackgroundInstall>> {
             self.installer
                 .clone()

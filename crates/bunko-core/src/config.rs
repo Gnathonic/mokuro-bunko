@@ -244,6 +244,12 @@ pub struct SslConfig {
 pub struct AdminConfig {
     pub enabled: bool,
     pub path: String,
+    /// New in 0.8: the desktop app shows this server's setup and admin pages in its own
+    /// window, through its private control channel, and the network port serves none of
+    /// them; while readers are not served (or no admin account exists yet) the server
+    /// opens no network port at all. Written by the desktop app when it makes a library
+    /// server; no environment variable sets it (a container has no desktop app).
+    pub in_app: bool,
 }
 
 impl Default for AdminConfig {
@@ -251,6 +257,7 @@ impl Default for AdminConfig {
         Self {
             enabled: true,
             path: "/_admin".into(),
+            in_app: false,
         }
     }
 }
@@ -389,6 +396,14 @@ pub struct OcrConfig {
     /// `ocr.queue_order` as configured; None: by volume on a MEGA library, else by
     /// generation ([`Config::queue_order`]).
     pub queue_order: Option<QueueOrder>,
+    /// `ocr.preset`: the preset the generations list was made from (a
+    /// [`crate::presets::PRESETS`] id), or `custom` for a list edited by hand.
+    pub preset: String,
+    /// `ocr.install_from` (`MOKURO_OCR_INSTALL_FROM`): a folder every automatic install
+    /// takes the backend pack from, as `install-ocr --from` does, instead of the
+    /// published release (a host without internet, a build that is not published).
+    /// Empty: the release.
+    pub install_from: String,
 }
 
 impl Default for OcrConfig {
@@ -404,6 +419,8 @@ impl Default for OcrConfig {
             upgrade: UpgradeConfig::default(),
             vulkan_backends: VULKAN_RUNTIMES.iter().map(|s| s.to_string()).collect(),
             queue_order: None,
+            preset: crate::presets::DEFAULT_PRESET.to_string(),
+            install_from: String::new(),
         }
     }
 }
@@ -441,7 +458,8 @@ pub struct UpdateConfig {
     /// Release manifest URL (override for mirrors/testing).
     pub manifest_url: String,
     /// Install a newer release on the channel by itself, at a quiet moment, and
-    /// restart (self-managed installs only; opt-in).
+    /// restart. On by default; only self-managed installs act on it (Docker images
+    /// and package-managed installs update from outside and ignore it).
     pub auto: bool,
     /// The ed25519 key (base64) releases are checked against, for a fork or a test
     /// release; empty: the key compiled into this build. Read from the config FILE only:
@@ -457,7 +475,7 @@ impl Default for UpdateConfig {
             manifest_url:
                 "https://github.com/Gnathonic/mokuro-bunko/releases/latest/download/release.json"
                     .into(),
-            auto: false,
+            auto: true,
             public_key: String::new(),
         }
     }
@@ -1407,7 +1425,8 @@ impl Config {
         let s = section(data, "admin")?;
         c.admin.enabled = get_bool(&s, "admin", "enabled", true)?;
         c.admin.path = get_str(&s, "path", "/_admin");
-        let admin_extra = leftovers(s, &["enabled", "path"]);
+        c.admin.in_app = get_bool(&s, "admin", "in_app", false)?;
+        let admin_extra = leftovers(s, &["enabled", "path", "in_app"]);
 
         let s = section(data, "catalog")?;
         c.catalog.enabled = get_bool(&s, "catalog", "enabled", false)?;
@@ -1481,6 +1500,24 @@ impl Config {
             &OcrConfig::default().vulkan_backends,
         )?;
         c.ocr.queue_order = parse_queue_order(get_opt_str(&s, "queue_order").as_deref())?;
+        c.ocr.preset = match get_opt_str(&s, "preset").filter(|v| !v.trim().is_empty()) {
+            None => crate::presets::infer_preset(&c.ocr.generations).to_string(),
+            Some(v) => {
+                let id = crate::presets::parse_preset_id(&v).map_err(invalid)?;
+                let now = crate::presets::effective_preset(id, &c.ocr.generations);
+                if now != id && id != crate::presets::CUSTOM {
+                    c.warnings.push(format!(
+                        "ocr.preset is {id}, but ocr.generations was edited by hand since: the list is custom now"
+                    ));
+                }
+                if id == crate::presets::CUSTOM {
+                    crate::presets::CUSTOM.to_string()
+                } else {
+                    now.to_string()
+                }
+            }
+        };
+        c.ocr.install_from = get_str(&s, "install_from", "").trim().to_string();
         c.ocr.validate()?;
         let ocr_extra = leftovers(
             s,
@@ -1495,6 +1532,8 @@ impl Config {
                 "upgrade",
                 "vulkan_backends",
                 "queue_order",
+                "preset",
+                "install_from",
             ],
         );
 
@@ -1522,7 +1561,9 @@ impl Config {
         c.update.check = get_bool(&s, "update", "check", true)?;
         c.update.channel = get_str(&s, "channel", "auto");
         c.update.manifest_url = get_str(&s, "manifest_url", &UpdateConfig::default().manifest_url);
-        c.update.auto = get_bool(&s, "update", "auto", false)?;
+        // On unless the file says off. A file that turns update checks off and says
+        // nothing about `auto` stays quiet: it keeps `auto` off too.
+        c.update.auto = get_bool(&s, "update", "auto", c.update.check)?;
         c.update.public_key = get_str(&s, "public_key", "");
         let update_extra = leftovers(
             s,
@@ -1576,6 +1617,38 @@ impl Config {
             }
         }
         Ok(c)
+    }
+
+    /// `ocr.preset` set from the command line or the environment: the generations list
+    /// becomes the preset's ([`crate::presets::apply_preset`], starting order; the
+    /// server sorts it by measured speed). A preset that is already in place changes
+    /// nothing. One that would move the primary to another row is refused: the admin
+    /// panel says what that changes and asks first.
+    pub fn set_preset(&mut self, value: &str) -> Result<(), ConfigError> {
+        use crate::presets;
+        let id = presets::parse_preset_id(value).map_err(invalid)?;
+        let Some(p) = presets::preset(id) else {
+            self.ocr.preset = presets::CUSTOM.to_string();
+            return Ok(());
+        };
+        if self.ocr.preset == id && presets::list_matches(p, &self.ocr.generations) {
+            return Ok(());
+        }
+        let plan = presets::apply_preset(p, &self.ocr.generations, &Default::default());
+        if let Some(change) = &plan.primary_change {
+            let from = change
+                .from
+                .as_deref()
+                .and_then(|f| self.ocr.generations.iter().find(|g| g.id == f))
+                .map_or_else(|| "none".to_string(), |g| format!("'{}'", g.name));
+            return Err(invalid(format!(
+                "ocr.preset {id} makes hayai-nova the primary generation in place of {from}; choose the preset \
+                 in the admin panel (OCR), which says what that changes and asks first"
+            )));
+        }
+        self.ocr.generations = plan.rows;
+        self.ocr.preset = id.to_string();
+        Ok(())
     }
 
     fn apply_parsed_generations(&mut self, parsed: ParsedGenerations) {
@@ -1663,6 +1736,9 @@ impl Config {
                 json!({"enabled": self.admin.enabled, "path": self.admin.path}),
             ),
         );
+        if self.admin.in_app {
+            out["admin"]["in_app"] = json!(true);
+        }
         out.insert(
             "catalog".into(),
             merge(
@@ -1711,6 +1787,13 @@ impl Config {
         }
         if let Some(order) = self.ocr.queue_order {
             ocr["queue_order"] = json!(order.as_str());
+        }
+        if !self.ocr.install_from.is_empty() {
+            ocr["install_from"] = json!(self.ocr.install_from);
+        }
+        // Written only when a config without it would not read the same.
+        if self.ocr.preset != crate::presets::infer_preset(&self.ocr.generations) {
+            ocr["preset"] = json!(self.ocr.preset);
         }
         if self.ocr.upgrade != UpgradeConfig::default() {
             ocr["upgrade"] =
@@ -1894,7 +1977,10 @@ impl Config {
             "ocr.generations" => {
                 let parsed = generations::parse_generation_list(&Value::String(value.to_string()))?;
                 self.apply_parsed_generations(parsed);
+                self.ocr.preset = crate::presets::infer_preset(&self.ocr.generations).to_string();
             }
+            "ocr.preset" => self.set_preset(value)?,
+            "ocr.install_from" => self.ocr.install_from = value.trim().to_string(),
             "dyndns.enabled" => self.dyndns.enabled = b()?,
             "dyndns.provider" => {
                 self.dyndns.provider = value.to_string();
@@ -1978,6 +2064,8 @@ impl Config {
         "ocr.vulkan_backends",
         "ocr.queue_order",
         "ocr.generations",
+        "ocr.preset",
+        "ocr.install_from",
         "dyndns.enabled",
         "dyndns.provider",
         "dyndns.token",
@@ -2035,6 +2123,15 @@ impl Config {
                 self.set_by_dotted_key(key, &v)
                     .map_err(|e| invalid(format!("{name}: {e}")))?;
             }
+        }
+        // `MOKURO_UPDATE_CHECK=false` stops automatic updates too (they check by
+        // themselves) unless `MOKURO_UPDATE_AUTO` says otherwise: what the environment
+        // says about a deployment wins over the file's default.
+        if env("MOKURO_UPDATE_CHECK").is_some()
+            && env("MOKURO_UPDATE_AUTO").is_none()
+            && !self.update.check
+        {
+            self.update.auto = false;
         }
         for (name, key) in [
             ("MOKURO_HOST", "server.host"),
@@ -2309,6 +2406,97 @@ mod tests {
         assert_eq!(pinned.update.channel, "stable");
     }
 
+    /// `MOKURO_UPDATE_CHECK=false` stops automatic updates as the file's `check:
+    /// false` does, unless `MOKURO_UPDATE_AUTO` sets them.
+    #[test]
+    fn the_environment_turning_checks_off_turns_automatic_updates_off() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        let mut c = Config::from_value(&Value::Null).unwrap();
+        c.apply_env_overrides(env(&[("MOKURO_UPDATE_CHECK", "false")]))
+            .unwrap();
+        assert!(!c.update.check);
+        assert!(!c.update.auto);
+        let mut c = Config::from_value(&Value::Null).unwrap();
+        c.apply_env_overrides(env(&[
+            ("MOKURO_UPDATE_CHECK", "false"),
+            ("MOKURO_UPDATE_AUTO", "true"),
+        ]))
+        .unwrap();
+        assert!(c.update.auto);
+        let mut c = Config::from_value(&Value::Null).unwrap();
+        c.apply_env_overrides(env(&[("MOKURO_UPDATE_CHECK", "true")]))
+            .unwrap();
+        assert!(c.update.auto);
+        let mut c = Config::from_value(&Value::Null).unwrap();
+        c.apply_env_overrides(env(&[])).unwrap();
+        assert!(c.update.auto);
+    }
+
+    #[test]
+    fn automatic_updates_are_on_unless_the_file_says_off() {
+        // A config with no `update.auto` (written by 0.7 or an earlier 0.8 build) is on.
+        assert!(UpdateConfig::default().auto);
+        assert!(Config::from_value(&Value::Null).unwrap().update.auto);
+        assert!(
+            Config::from_value(&yaml("update: {channel: stable}"))
+                .unwrap()
+                .update
+                .auto
+        );
+        // Update checks turned off, `auto` not mentioned: nothing contacts the release
+        // server, so `auto` stays off with it.
+        assert!(
+            !Config::from_value(&yaml("update: {check: false}"))
+                .unwrap()
+                .update
+                .auto
+        );
+        assert!(
+            Config::from_value(&yaml("update: {check: false, auto: true}"))
+                .unwrap()
+                .update
+                .auto
+        );
+        // A config that sets it keeps what it says.
+        assert!(
+            !Config::from_value(&yaml("update: {auto: false}"))
+                .unwrap()
+                .update
+                .auto
+        );
+        assert!(
+            Config::from_value(&yaml("update: {auto: true}"))
+                .unwrap()
+                .update
+                .auto
+        );
+    }
+
+    #[test]
+    fn turning_automatic_updates_off_is_written_and_read_back() {
+        // Off differs from the default, so `auto: false` is written and survives a reload.
+        let mut c = Config::from_value(&Value::Null).unwrap();
+        c.update.auto = false;
+        let back = Config::from_value(&c.to_value()).unwrap();
+        assert!(!back.update.auto);
+        assert_eq!(c.to_value()["update"]["auto"], json!(false));
+        // On round-trips as on, whether the section is written or left out.
+        c.update.auto = true;
+        assert!(Config::from_value(&c.to_value()).unwrap().update.auto);
+        // `config set` turns it off and on again.
+        c.set_by_dotted_key("update.auto", "false").unwrap();
+        assert!(!c.update.auto);
+        c.set_by_dotted_key("update.auto", "true").unwrap();
+        assert!(c.update.auto);
+    }
+
     #[test]
     fn legacy_require_login() {
         let c = Config::from_value(&yaml("registration: {require_login: true}")).unwrap();
@@ -2430,6 +2618,91 @@ mod tests {
                 .set_by_dotted_key("ocr.queue_order", "fastest")
                 .is_err()
         );
+    }
+
+    /// `ocr.preset`: a fresh config is the Default preset and does not write the key; a
+    /// hand-made list is custom; a named preset round-trips; a list edited outside the
+    /// panel since its preset was applied is custom again.
+    #[test]
+    fn ocr_preset_is_inferred_saved_and_checked() {
+        let c = Config::default();
+        assert_eq!(c.ocr.preset, "default");
+        assert!(c.to_value()["ocr"].get("preset").is_none());
+        let loaded = Config::from_value(&yaml("ocr: {}")).unwrap();
+        assert_eq!(loaded.ocr.preset, "default");
+        let hand = Config::from_value(&yaml(
+            "ocr:\n  generations:\n    - {name: main, engine: hayai-nova, primary: true}\n    - {name: vl, engine: paddle-manga}\n",
+        ))
+        .unwrap();
+        assert_eq!(hand.ocr.preset, "custom");
+        assert!(hand.to_value()["ocr"].get("preset").is_none());
+        let mut c = Config::default();
+        c.set_by_dotted_key("ocr.preset", "everything").unwrap();
+        assert_eq!(c.ocr.preset, "everything");
+        assert_eq!(c.ocr.generations.len(), 5);
+        assert_eq!(c.to_value()["ocr"]["preset"], "everything");
+        let again = Config::from_value(&c.to_value()).unwrap();
+        assert_eq!(again.ocr.preset, "everything");
+        assert_eq!(again.ocr.generations, c.ocr.generations);
+        // Setting it again changes nothing, the order included.
+        let mut same = again.clone();
+        same.ocr.generations.swap(1, 2);
+        let order: Vec<String> = same.ocr.generations.iter().map(|g| g.id.clone()).collect();
+        same.set_by_dotted_key("ocr.preset", "everything").unwrap();
+        assert_eq!(
+            same.ocr
+                .generations
+                .iter()
+                .map(|g| g.id.clone())
+                .collect::<Vec<_>>(),
+            order
+        );
+        // Back to Default: the other layers are turned off, not removed.
+        c.set_by_dotted_key("ocr.preset", "default").unwrap();
+        assert_eq!(c.ocr.generations.len(), 5);
+        assert_eq!(c.ocr.generations.iter().filter(|g| g.enabled).count(), 1);
+        assert_eq!(c.to_value()["ocr"]["preset"], "default");
+        // Edited outside the panel: custom, with a warning.
+        let mut v = c.to_value();
+        v["ocr"]["generations"][1]["enabled"] = json!(true);
+        let edited = Config::from_value(&v).unwrap();
+        assert_eq!(edited.ocr.preset, "custom");
+        assert!(
+            edited.warnings.iter().any(|w| w.contains("ocr.preset")),
+            "{:?}",
+            edited.warnings
+        );
+        // custom keeps the list; a list set by hand is custom.
+        c.set_by_dotted_key("ocr.preset", "custom").unwrap();
+        assert_eq!(c.ocr.preset, "custom");
+        assert_eq!(
+            Config::from_value(&c.to_value()).unwrap().ocr.preset,
+            "custom"
+        );
+        c.set_by_dotted_key("ocr.preset", "open-licences").unwrap();
+        c.set_by_dotted_key(
+            "ocr.generations",
+            r#"[{"engine": "hayai-nova", "primary": true}]"#,
+        )
+        .unwrap();
+        assert_eq!(c.ocr.preset, "default");
+        // Unknown, and a primary change, are refused.
+        let e = c.set_by_dotted_key("ocr.preset", "fastest").unwrap_err();
+        assert!(e.to_string().contains("ocr.preset"), "{e}");
+        assert!(Config::from_value(&yaml("ocr: {preset: fastest}")).is_err());
+        let mut vl = Config::from_value(&yaml(
+            "ocr:\n  generations:\n    - {name: vl, engine: paddle-manga, primary: true}\n",
+        ))
+        .unwrap();
+        let e = vl.set_by_dotted_key("ocr.preset", "default").unwrap_err();
+        assert!(e.to_string().contains("in place of 'vl'"), "{e}");
+        assert_eq!(vl.ocr.generations.len(), 1);
+        let mut env = Config::default();
+        env.apply_env_overrides(|k| {
+            (k == "MOKURO_OCR_PRESET").then(|| "default-then-accurate".into())
+        })
+        .unwrap();
+        assert_eq!(env.ocr.preset, "default-then-accurate");
     }
 
     #[test]
@@ -2679,6 +2952,24 @@ mod tests {
         let beta = Config::from_value(&yaml("storage: {library: {google_project: beta}}")).unwrap();
         assert_eq!(beta.storage.library.google_project, GoogleProject::Beta);
         assert_eq!(beta.google_flows(), (true, true));
+    }
+
+    /// `admin.in_app`: off by default and then not written; on, it round-trips; no
+    /// environment variable sets it (a container has no desktop app).
+    #[test]
+    fn admin_in_app() {
+        let c = Config::default();
+        assert!(!c.admin.in_app);
+        assert!(c.to_value()["admin"].get("in_app").is_none());
+        let c = Config::from_value(&yaml("admin: {in_app: true}")).unwrap();
+        assert!(c.admin.in_app);
+        let v = c.to_value();
+        assert_eq!(v["admin"]["in_app"], true);
+        assert!(Config::from_value(&v).unwrap().admin.in_app);
+        let mut c = Config::default();
+        c.apply_env_overrides(|k| (k == "MOKURO_ADMIN_IN_APP").then(|| "true".to_string()))
+            .unwrap();
+        assert!(!c.admin.in_app);
     }
 
     #[test]

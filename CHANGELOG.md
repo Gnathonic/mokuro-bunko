@@ -234,6 +234,204 @@
   engines that run on ONNX Runtime on the CPU.
 
 ### Added
+- **One first screen for the desktop app: "What is this Bunko for?"** A first run (and
+  "Set up…" with nothing set up) opens on the setup wizard's own question, asked once:
+  **Add OCR to my Mokuro Reader library**, **Host a library for readers** or **Use this
+  computer as a processor**, with no header bar of pages that have nothing behind them.
+  A library choice starts the library server with Bunko's default folder (asked for
+  only when that cannot be written) and goes on in the wizard's next step, which does
+  not ask the purpose again; the processor goes to the pairing page, and nothing is
+  written or started for a library. With something set up, the same page shows what is
+  set up and what can be added (a processor beside a library, a library beside a
+  processor). The app's header lists only pages with something behind them. Replaces
+  the two-card chooser (Library / Processor) and its folder question.
+- **The desktop app shows its library server's setup and admin pages itself.** A
+  library server the desktop app makes (a library choice on its first screen) has
+  `admin: {in_app: true}` in its config. Its setup wizard and admin panel are served on
+  the app's private control channel (`/app/library/` on the 127.0.0.1 control listener,
+  signed in by the app with a single-use code, as its other pages), and the network
+  port serves none of them. While it serves no readers, or no admin account with a
+  password exists, it opens no network port at all. Whoever holds the control token
+  (readable only by the user that runs Bunko) is its admin there, with no account. **Add
+  OCR to my Mokuro Reader library** in the app makes no admin account, moves no listen
+  address and needs no restart for a library on this disk. **Host a library for
+  readers**, or **Let readers connect** later, asks for the admin password (the account
+  `admin` when none exists), opens the network port in the same step (or refuses, and
+  changes nothing, when the port is in use) and the admin page moves to the web, where
+  that account signs in. Registration, Dynamic DNS and a tunnel are refused there until
+  readers connect. The tray's **Open admin panel**, **Open library** and **Sign in
+  again…** open these pages signed in; the control status names them (`urls.admin`).
+  They show in Bunko's own window where it is installed (docs/rust-port/GUI.md §8):
+  the tray hands such a page to the `mokuro-bunko-window` program beside it (its
+  address on the program's standard input), and opens it in the system browser when
+  there is none or it cannot show the page. A server set up elsewhere (Docker, a NAS, `serve` from a
+  terminal) or hosting readers keeps its web pages.
+- **Bunko's own window.** The desktop downloads have `mokuro-bunko-window` beside the
+  program (inside `Mokuro Bunko.app` on macOS): the tray shows the app's pages (the
+  first screen, the setup wizard, the admin panel, a processor's pages) in one
+  window titled Mokuro Bunko instead of a browser tab; the first screen's step to the
+  server it starts stays in that window. The window is reused (the next page from the tray
+  goes to it and brings it to the front), keeps its size and position
+  (`window.json` beside `tray.json`), and closes when the tray quits. Only the app's own
+  pages load in it: a link to any other site, a cloud sign-in page included, opens in
+  the system browser, and the setup wizard waits for that sign-in as before. It uses
+  the system's web view: WebView2 on Windows, WebKit on macOS, WebKitGTK 4.1 on Linux
+  (`libwebkit2gtk-4.1-0` on Debian and Ubuntu, `webkit2gtk4.1` on Fedora; the Linux
+  build needs glibc 2.35, Ubuntu 22.04 or Debian 12 and newer). Where it cannot open
+  (no WebView2 runtime, no WebKitGTK 4.1, no display) the page opens in the browser
+  as before. The server, lite and Docker builds do not have it. On macOS the window
+  has a Dock icon and a menu bar (Edit: copy and paste) while it is open.
+- **Updates install Bunko's window with the program.** An in-app update installs or
+  replaces `mokuro-bunko-window` beside the program (inside `Mokuro Bunko.app` on
+  macOS, sealed with the bundle) when the new release's download has it, and removes
+  it when the download has none, so an updated copy has the programs of a fresh
+  install. A rollback puts back the window the copy had before. The tray starts the
+  window only when its `--version` is the tray's own release; otherwise the page opens
+  in the browser. A window open during an update keeps running until the tray restarts
+  into the new release. A copy updated in place from 0.7 opens the app's pages in the
+  browser until its next update: the 0.7 updater installs only the program.
+- **A restart keeps the control listener's port and token**: `serve` leaves
+  `<storage>/.control-resume.json` (0600) as it restarts (an update, a setup or library
+  change) and the next start takes it, so a page the app has open stays signed in.
+- **The setup wizard sets OCR up and installs it.** Its OCR step is a choice of
+  preset: one line says what this computer reads with (the card found, or the CPU;
+  another backend stays one click away), then the admin panel's presets (Default,
+  preselected; Default, then accurate; Everything; Open licences only), each with its
+  layers, the licences that are not Apache-2.0, and what it downloads here: the backend
+  pack for this hardware once, then each model, with sizes. A preset this build cannot
+  run is shown, cannot be picked, and says why; a memory warning shows only where this
+  computer has less memory than a preset needs. Custom is not offered (the layers can
+  be edited later under OCR). Choosing saves the layers as the admin panel's preset
+  does and starts the install (`/setup/api/ocr`). The next step shows the install part
+  by part: the backend pack (downloading, unpacking and checking each file), each model
+  (downloading, with its size), then a check that opens every layer's engine once; each
+  part names what it is doing and for how long, a part that fails says why and has a
+  Retry, and setup can also finish while the install goes on. On the simple setup OCR on
+  this computer is on; "another computer will read the OCR (a processor)" installs
+  nothing, on either path. The last page follows the install until OCR is ready (or
+  stopped, with a Retry), the first sync, the volumes waiting, the engine's first speed
+  measurement and the first volume read, and says that new volumes are read by
+  themselves. With `MOKURO_OCR_AUTO_INSTALL=false` the wizard's install still runs: it
+  is asked for. A lite build keeps "Connect a processor".
+- **An unfinished setup picks up where it stands.** What the setup is for (chosen on
+  the desktop app's first screen, or on the wizard's first step) is kept by the server
+  until setup ends (`<storage>/.setup-purpose`), so the tray's "Open admin panel", a
+  reload or a new window never asks it again; a small "Change what this Bunko is for"
+  link asks it again on purpose. The wizard opens at the first step still owed: past a
+  library already connected, and at the OCR install while it runs (or once it ended).
+  An install the wizard started and setup finished during goes on after the server's
+  restart whatever `MOKURO_OCR_AUTO_INSTALL` says: it was asked for.
+- **"Start Bunko when I sign in"** on the simple setup's last page in the desktop app,
+  ticked: it sets the tray's own "Start at login" entry (through the server; never from
+  a page on the network port). The last page leads with what Bunko is doing now (the
+  library, OCR ready or installing, what it read or what waits) and says in two short
+  lines where the settings are and that readers can be let in later. After an install
+  the tray reads "OCR ready" until a first volume is read.
+- **`ocr.install_from` / `MOKURO_OCR_INSTALL_FROM`**: a folder every install without
+  `--from` takes the backend pack from (the setup's, `install-ocr --if-needed`, the
+  server's and a processor's background install), exactly as `install-ocr --from` does:
+  the same checksums, the same warning when no signed `release.json` lies beside the
+  archive, and model files found there under their release names before the network.
+  Models missing from it download from their usual place. For a host that cannot
+  reach the release, and for a build that is not published (no need for
+  `MOKURO_OCR_AUTO_INSTALL=false` then).
+- **Every install of the OCR backend ends with a check that the engines start**
+  (`install-ocr`, the background install): each enabled generation's engine is opened
+  once as this server's OCR opens it; one that does not start fails the install with
+  its reason instead of failing at the first volume. The install's state
+  (`status.install`, the admin panel, `/_admin/api/machine/install`) lists its parts.
+- **A simple setup: OCR for a Mokuro Reader library.** The setup page's first step asks
+  what this Bunko is for: **Add OCR to my Mokuro Reader library** (the default in a
+  build with OCR on this machine), **Host a library for readers** (the full setup, as
+  before) or **Use this computer as a processor** (before, a hidden choice of the
+  library step). The simple setup asks where Mokuro Reader keeps the library (a
+  folder, Google Drive, OneDrive, MEGA or a WebDAV server; not "This computer"),
+  connects and checks it, then asks about OCR on this machine. It serves no readers
+  and lets nobody register. In the desktop app it makes no admin account (see the
+  entry above). On a server set up from its own web pages (`serve` from a terminal,
+  Docker, a NAS), finished on the server's own computer it asks for no
+  admin password: the server listens on this computer only from then on (`server.host`
+  becomes `127.0.0.1`, or `::1` for a browser at `http://[::1]:…`; the server restarts
+  at the end of setup), the account `admin` has no password, and the admin page opens
+  on this computer without a sign-in. From another computer, or when `MOKURO_HOST`,
+  `MOKURO_SERVER_HOST` or `serve --host` sets the listen address to one other
+  computers reach, it asks for one admin password instead (the account `admin`) and
+  says why; the listen address stays. The setup request names its purpose
+  (`purpose: "simple"` or `"host"`), and the server checks the simple one (OCR on this
+  machine, no readers, no remote access) and makes the admin without a password only
+  for a request from this computer, naming it, unproxied, with readers off and the
+  listener moving to this computer.
+- **`MOKURO_ADMIN_PASSWORD` and `MOKURO_ADMIN_PASSWORD_FILE`**: the first admin's
+  password for a container, the value itself (visible to `docker inspect`) or a file
+  whose first line it is (a Docker secret). The setup page then asks for no admin
+  password, and finishing it creates the account `admin` with that password (read
+  then; never logged, shown or written to `config.yaml`). As with
+  `MOKURO_SECRETS_KEY`, the value itself wins when both are set and a blank value
+  counts as unset. A password shorter than 8 characters, an empty file, a file of more
+  than one line or 4 KiB, or one that cannot be read stops the setup with the
+  variable's name and the reason (a UTF-8 BOM and the line end are dropped, spaces
+  kept). The server takes `MOKURO_ADMIN_PASSWORD` out of its environment at start, so
+  nothing it starts inherits it.
+- **The login page signs in the admin without a password by itself**, on the server's
+  own computer, when a page sends it there (`?next=`): `GET /login/api/local` names that
+  account only to a request that could sign in as it (answered `no-store`).
+- **OCR presets** (`ocr.preset`): the admin panel's OCR section starts with ready-made
+  sets of layers beside the hand-made list. **Default** (hayai-nova), **Default, then
+  accurate** (hayai-nova, nar-small), **Everything** (hayai-nova, ppocr-manga,
+  charspot-small, nar-small, paddle-manga), **Open licences only** (hayai-nova,
+  ppocr-manga, paddle-manga) and **Custom** (the generations editor, folded away while
+  a preset is active). hayai-nova on `ppocr-manga` is the primary of every preset;
+  nar-small and charspot-small read with `animetext-blocks`. Choosing a preset shows
+  the layers it adds, keeps, turns on again and turns off, and the downloads the new
+  ones need, before Apply. A row that already reads as a layer keeps its id and name,
+  so switching presets reads nothing again; a row the preset does not hold is turned
+  off, never removed. A preset that would make hayai-nova the primary in place of
+  another row says what that changes and applies only once that is confirmed. Cards
+  name each layer's licence when it is not Apache-2.0, and a preset whose models no
+  machine of the library runs (no `gpl-models` or `nc-models` build) cannot be picked.
+  A fresh install is `default`; a config with a hand-made list is `custom`. `POST
+  /_admin/api/ocr/generations/preset` (`dry_run`, `confirm_primary`) applies one, and
+  `mokuro-bunko config set ocr.preset <name>` does from the command line.
+- **A preset's layers run fastest first, by measured speed.** Each layer's rate is its
+  benchmark on each machine (else its recent volumes' real rate), added up over the
+  machines that measured it; layers not measured yet follow in the order hayai-nova,
+  ppocr-manga, charspot-small, nar-small, paddle-manga, and the primary stays first.
+  The server re-sorts within 20 s of new results while a preset is active. Only the
+  order changes: no layer is renamed, the primary stays, nothing is read again. A
+  slow layer runs last.
+- **Rates say how much a day they come to.** Each layer shows its rate in pages a
+  minute with about how many volumes a day that is (200-page volumes, read around the
+  clock), and whose rate it is (this computer, a processor, or the machines combined);
+  before a result, "not measured yet".
+- **Memory warnings.** A preset card, the preview and a layer say when a machine
+  reports less memory than an engine needs ("paddle-manga needs about 6 GB of memory;
+  this computer has 4 GB"), its card's memory where it runs on a card. Processors
+  report the machine's memory and the card's (`host.memory_mb`, `host.gpu_memory_mb`).
+  A warning never blocks a preset.
+- **Recipes for Add generation.** The Custom editor's Add generation offers Balanced
+  (hayai-nova on `ppocr-manga`), Highest accuracy (nar-small on `animetext-blocks`),
+  Fast on CPU (charspot-small on `animetext-blocks`), Lightest (ppocr-manga), Display
+  text and sound effects (paddle-manga on `ppocr-manga`), and an empty row, each with
+  what it is for and its licence.
+- **A running benchmark says where it is.** The bench answer carries `phase`
+  (`queued`, `sampling`, `loading`, `measuring`, then its end state), `phase_seconds`,
+  `elapsed_seconds`, `quiet_seconds` and `progress.rate_text`; the panel shows the
+  phase in words with its time (getting the model ready: downloading it if needed,
+  loading it, warm-up pages, with a note that a card's first run can take several
+  minutes), then the trial, its pages and the rate so far. Cancel works in every
+  phase.
+- **Turning readers on asks a passwordless admin for a password first.** On a server
+  run outside the desktop app and set up to listen on this computer only, without an
+  admin password, **Let readers connect** (admin panel, Library) opens a short form: the password and its
+  confirmation (8 to 128 characters). `PUT /_admin/api/storage/readers` sets it and
+  turns readers on in one request (`admin_password`), and refuses with 409
+  `password_required` while the admin has none; the page then signs in again with the
+  new password, since a new password ends the account's sessions. On a server whose
+  `server.host` is a loopback address the form also says that readers on other devices
+  need `server.host: 0.0.0.0` (or `MOKURO_HOST`) and a restart: the switch does not
+  change where the server listens. In the desktop app, where there is no admin
+  account, the same form makes the account `admin` and opens the network port (see
+  above).
 - **Keep the library in a folder you choose** (`storage.library.backend: folder`,
   `storage.library.path`, `MOKURO_LIBRARY_PATH`): the same folder Mokuro Reader's
   Local Folder uses, on this computer, a second disk or a mounted share. Bunko treats
@@ -242,7 +440,7 @@
   This computer (Bunko's own `library` folder); switching between them, or to another
   folder, leaves the old library where it is. Bunko's removals go to a hidden
   `.mokuro-bunko-trash` folder inside the library, kept 30 days. The setup wizard and
-  the admin panel's Storage tab offer **Local folder**, with **Browse…** for a browser
+  the admin panel's Library tab offer **Local folder**, with **Browse…** for a browser
   on the server's own machine (`/setup/api/fs`, `/_admin/api/fs`, which refuse any
   other caller, a request a proxy forwarded or a page naming another host included);
   elsewhere the path is typed. A browser on another computer may connect a folder
@@ -536,7 +734,7 @@
   is kept beside it: the younger folder's goes to the provider's trash, and the older
   folder's is written over in place (a provider that keeps old versions keeps it).
   Two different archives (or OCR files Bunko cannot choose between)
-  stay where they are, listed under the Storage tab's conflicts with **Keep this copy**
+  stay where they are, listed under the Library tab's conflicts with **Keep this copy**
   / **Keep that copy**; the tab also lists the **Recent merges**. Upload owners, OCR
   records and volume ids follow every moved volume. A folder Mokuro Reader keeps
   recreating is left alone after the fourth merge in a day.
@@ -544,7 +742,7 @@
   came early in 0.7.8 (see there). 0.8 carries them to cloud libraries (next entry) and
   reserves the per-user names in any spelling (see Breaking).
 - **Per-account files on a cloud library's folder.** The account named as the readers'
-  progress account (Storage tab) now really shares its files with a reader that reads
+  progress account (Library tab) now really shares its files with a reader that reads
   the cloud folder directly: its volume-data, profiles, goals, positions and reading
   history are the cloud folder's own, as the 0.8 design intended; every other account
   keeps its own files on this server. A change of that account in the admin panel
@@ -603,6 +801,126 @@
   are test builds, never offered as an update.
 
 ### Changed
+- **Automatic updates are on by default.** `update.auto` (the library server) and
+  `processor.auto_update` (a processor) were off unless set; they now read as on for a
+  config that does not mention them, so an install upgraded from 0.7 that never set
+  the option updates itself from now on: when a newer release is out and nothing is
+  running (the running volume or upload finishes first), it installs the release and
+  restarts, and it never downgrades. A config that sets either key keeps what it
+  says, and so does one that sets `update.check: false` and says nothing about
+  `update.auto` (it stays off). Only an install that can replace itself acts on it (a
+  tarball, `install.sh` as a user, the Windows zip, the macOS app); a Docker image or a
+  package-managed install ignores it and is updated by pulling the image or through the
+  package manager. To keep it off: untick **Install updates automatically** in the
+  admin panel's Updates card, or set `update.auto: false` (`mokuro-bunko config set
+  update.auto false`); on a processor, `processor.auto_update: false` in
+  `processor.yaml`, its Settings → Updates page, or `processor setup
+  --no-auto-update`. The processor's pairing page starts with the box ticked, and
+  `processor setup` asks with Yes as the default (`--auto-update` is still accepted).
+- **Choosing the library folder: one field that says what is in the folder.** The
+  setup wizard's Local folder step and the admin panel's "Use another library…" share
+  one control. In Bunko's window, **Choose folder…** opens the system's own folder
+  dialog (GTK's on Linux, the Windows and macOS dialogs through rfd), at the folder the
+  field names; in a browser on the computer that runs Bunko it opens a folder sheet
+  over the page (the path bar, Up, the subfolders, one **Choose** button); a browser on
+  another computer types the path and is told up front which folders it may use. As
+  soon as a folder is chosen or typed, the field says what Bunko finds there: "A Mokuro
+  Reader library: 34 series, 412 volumes", an empty folder (a new library starts
+  there), files but no volumes, a folder not made yet, a folder Bunko cannot write,
+  the library one folder down ("The library is in the folder “mokuro-reader” inside
+  this one", with a button to use it) or why the folder cannot be used, each with what
+  happens next. A folder that holds a library shows its counts in the sheet, not its
+  series folders as things to pick. The step's one button is **Next**: it connects
+  the folder (making it when it is not there yet) and goes on, with no separate Check
+  step. On this computer the field also offers a library it finds in a few fixed
+  folders of the home folder (`Documents/Mokuro-Reader`, `Mokuro-Reader`,
+  `mokuro-reader`, `Mokuro Reader`, and the same under `Documents`), only reading them.
+  The wording of a "full path as this server sees it" is gone. On "Add OCR to my
+  Mokuro Reader library" a folder Bunko cannot write is refused (the field says so and
+  the server refuses the connect: no OCR text could be saved there); hosting still
+  takes a read-only library, with a warning.
+- **A cloud library is Bunko's as soon as it starts looking after it.** Bunko no
+  longer waits about 10 minutes before its first claim on a cloud library (or the
+  first after a long stop): it writes its marker and holds the library at once, so
+  uploads, moves and OCR results go through from the start. Only another Bunko's
+  marker that is still live keeps it out. The Storage page then asks: **Another Bunko
+  is using this library**, "laptop" last checked in 3 min ago, with **Use this
+  computer instead** and **Leave it to laptop**; when the other one may be an earlier
+  install on this computer, or this Bunko's own earlier run restored from a backup,
+  it says when to choose this computer. "Leave it" is remembered; this Bunko still
+  takes the library by itself once the other one quits or stops checking in. A Bunko
+  whose library was taken over says so and never takes it back by itself. A marker
+  this computer's other store folder for the same library wrote (another Google
+  pairing, another folder path), from a run that folder recorded and under this
+  computer's name, is not "another Bunko"; a copy of the data folder on another
+  computer is. The tray says "{name} is using it", and a server without a screen logs
+  one line saying how to take over.
+- **Quit hands a cloud library over.** The tray's Quit writes `released` into the
+  library's marker (waiting at most 5 s), so another Bunko takes the library at once
+  instead of after its marker runs out. A restart for an update, and a stop by a
+  signal (`docker stop`, Ctrl+C), still write nothing. Before `released` is written,
+  Bunko stops starting writes and lets the one in flight finish, also on Disconnect.
+- **An admin without a password signs in only while the server is closed to
+  others**: the socket it is bound to is a loopback address (not only `server.host`,
+  which a setup may change for the next start), readers are not served, registration
+  is disabled, Dynamic DNS is off and no Cloudflare tunnel runs. A start that finds it
+  open revokes that account's tokens, and it gets a web token only (`kind: reader` or
+  `processor` without a password is refused). The setup makes such an account only
+  under the same rule, so `MOKURO_SERVE_READERS` set to true, or
+  `MOKURO_REGISTRATION_MODE` other than `disabled`, makes the setup ask for a password.
+- **A token of an admin without a password works only while Bunko is closed to
+  others, checked on every request**: readers, registration, Dynamic DNS, a tunnel or
+  another listen address turned on while Bunko runs refuse it at once (before, only
+  the next start revoked it). The admin panel refuses that admin what would open Bunko
+  (registration, Dynamic DNS, a tunnel, readers: 409 `password_required`, "set a
+  password first"), and when an admin with a password does it, that account's
+  sign-ins end at that moment.
+- **"This computer" takes this server's exact own origin**: the passwordless sign-in,
+  the setup without a code and the folder browser compare an `Origin` with the
+  request's scheme, host and port exactly (a default port written or not alike; a
+  `Host` without a port is the default port, not any port), with or without
+  `Sec-Fetch-Site`. Another port of the same name, such as a dev server on
+  `localhost:5173`, or the other scheme, is another origin.
+- **"This computer" means a request with no page of another origin behind it.** The
+  passwordless sign-in, the setup without a code and the folder browser refuse a
+  request whose `Origin` is not this server's own or whose `Sec-Fetch-Site` is not
+  `same-origin` or `none` (a page on another local origin, such as a dev server, could
+  otherwise act as this computer), one with no `Host`, and one carrying
+  `X-Forwarded-Proto`, `CF-Connecting-IP`, `True-Client-IP` or `Via` as well as the
+  forwarding headers checked before.
+- **`POST /login/api/token` reads JSON only**: a body of another type answers 415.
+- **A setup whose config cannot be saved while it moves the listen address fails**
+  (500), creates no admin and leaves setup open; before, the admin without a password
+  was made and could never sign in.
+- **Every rate in the admin panel is pages a minute**, slow or fast, with enough
+  decimals that a slow one never reads as 0 (`0.4 pages/min`): the benchmark's live
+  rate, its trials and result, a precision pick's comparison, and the pools notes, which
+  said pages a second or seconds per page.
+- **The admin panel's OCR area is shorter without readers.** Upgrade old OCR, the queue
+  order with the library scan, and the queue page's switches fold under a line each;
+  in Library, Uploads, caches and conflicts and Lease fold too, and open with a "Needs
+  attention" badge by themselves when there is a conflict, a held or failed upload, or
+  a lease in standby, lost or failing. Uploads held while Bunko first reads and claims
+  the library are expected and raise no badge (the outbox's `attention`). With readers they are open as before. The two
+  buttons that both said "Save queue settings" are "Save queue order and scan" and
+  "Save queue page settings"; the Status tab is titled Status; the OCR section says
+  "this computer" without readers (the Processors line, the install banner and the
+  machine table too). In the desktop app, where Bunko has no network port until
+  readers connect, Processors says that another machine can connect once readers do
+  (Library → Let readers connect) instead of the command-line steps.
+- **The admin panel of a Bunko that does not host readers has four tabs: Library, OCR,
+  This computer and Status.** With `server.serve_readers` off, Users, Invites, Audit,
+  Analytics, Connectivity and the Settings sections for access, CORS and the catalog are
+  hidden and their data is not loaded. Library is the Storage tab (`#storage`, and
+  `#library`); OCR holds the Settings tab's OCR section (generations, failed volumes,
+  processors, upgrades, queue order, library scan) and the queue page's switches, and
+  `#settings` opens it; This computer is the This server tab (`#server`); Status drops
+  the Users count. A link to a hidden tab opens Library. **Let readers connect** (the
+  Readers switch, reworded) brings the other tabs back at once, and turning it off
+  hides them again. `GET /_admin/api/status` says which panel to show (`panel`:
+  `serve_readers`, `local_only`, `has_password`), read before any tab appears. With
+  readers, the panel is as before, its Storage tab now named Library. The header's
+  Catalog link is left out while the catalog is not served.
 - **`nar-small` reads with the `r16` model** of `muscgab/manga-ocr-nar-small` (commit
   `8cc14c1`) instead of the model of the repository's first release: +1.0 Composite on
   JMangaBench_Read through the pipeline (95.84 against 94.84; +0.7 on
@@ -730,7 +1048,7 @@
   still moves them along under the same name); OCR generations can no longer take any
   of these names (see Breaking). A library on this disk
   that already holds `<Volume>.edit.mokuro` files gives each, at start, to the account
-  the audit log shows wrote it last; the Storage tab counts the ones with no such
+  the audit log shows wrote it last; the Library tab counts the ones with no such
   account ("N correction files have no owner"), which nobody sees. In a cloud library
   they are the readers' progress account's, and are counted while none is chosen.
   Layer names are matched exactly as
@@ -754,7 +1072,7 @@
   puts the other in the provider's trash (an edited `.mokuro` too; a `series.json` is
   merged into the series first),
   `volume-data.json`, `goals.json` and `positions.json` keep both copies, and each
-  emptied folder goes to the trash (never a permanent delete). The Storage tab lists
+  emptied folder goes to the trash (never a permanent delete). The Library tab lists
   them under **Recent merges**; `storage.library.dedup: false` turns this off. Its
   `.mokuro-bunko.json` says `"dedup": true`, so a reader can leave the merging to
   Bunko. When the reader merges them instead, or both do at once, Bunko no longer stops
@@ -872,6 +1190,153 @@
 - **Dependency updates**: zip 9, rcgen 0.14, windows 0.62, windows-sys 0.61.
 
 ### Fixed
+- **A first-run benchmark no longer holds the first volume for minutes.** A fast card
+  with a small library fed its 3-page sample 64 times, found the window short, and
+  grew the run by one (x65, x66, … about 13 s each), every trial starting over; and
+  narrowing a stage was held to the rate before narrowing, so a stage was narrowed
+  step by step back below its fastest setting. A trial's run is now sized from the
+  measured rate with a margin, carried over to the next trial and stopped once its
+  window is full; narrowing is held to the fastest trial so far; and an automatic
+  benchmark starts no trial after 120 s, using the best measured by then. Measured on
+  a Radeon RX 9070 XT with the 3-page sample: 10 min 31 s before, 1 min 44 s after.
+- **The setup's install step keeps its parts** when the optional Vulkan pack is fetched
+  after the backend's install: the pack is one more row, marked optional, and the
+  status no longer drops to one row "already on this computer".
+- **"Start Bunko when I sign in" leaves another copy's login item alone.** The Done page
+  shows the box ticked for this program's item, unticked with a word for another
+  copy's (nothing is written until it is ticked), and ticks and writes it when there
+  is none.
+- **Bunko knows its own login item on Windows.** The Startup shortcut is read as the
+  shortcut format lays it out (the working folder and the relative path the tray
+  writes, a path relative to the shortcut's folder, or the local path Explorer and the
+  install script store, in the system code page), so "Start Bunko when I sign in"
+  shows ticked for this program's item, also one made by 0.7, and unticking removes
+  it. Before, the box showed unticked beside an item it had just written. The tray's
+  "Start at login" agrees: ticked only for this program's item; beside another copy's
+  it shows unticked, and ticking it puts this program's item in place of the other
+  (a click no longer removes another copy's item unasked).
+- **A setup quit half-way opens again at the next start.** A tray that finds its
+  library's setup still owed opens the setup page once (in Bunko's window, or the
+  browser where there is none), and its menu reads "Finish setup…" until setup ends.
+  The library chosen before the quit, and a typed folder, are offered again
+  (`<storage>/.setup-draft`: the kind and a folder path, nothing else; removed when
+  setup ends).
+- **The OCR step's download counts NVIDIA's CUDA libraries** where the install fetches
+  them beside a pack from the install folder (a further 1.3 GB on a CUDA pack), as its
+  own part; where the size cannot be read the total says "more than". The install's
+  log and status lines count sizes as the page does (1 MB = 1024 x 1024 bytes), so the
+  two give the same figures. A pack copied from the install folder (or the files
+  bundled with Bunko) is named so and not counted in "Downloads about".
+- **A missing pack in the install folder is looked for again by itself** every few
+  seconds and on "Check again", and the message names where the folder was set (the
+  environment variable or `ocr.install_from`); it no longer asks for a reload, and it
+  stands above the presets, in view on a 1024x768 screen.
+- **The folder step looks at the folder again when it is shown** (after Back, and
+  after a resume), and Next waits for a folder.
+- **A processor that cannot update itself** (a container, a package manager's install)
+  and finds the library on a newer release says to update the way it was installed,
+  not to turn on automatic updates that are already on.
+- **`MOKURO_UPDATE_CHECK=false` turns automatic updates off again** (unless
+  `MOKURO_UPDATE_AUTO` says otherwise), as the file's `check: false` does.
+- **An unfinished wizard resumes into the install step only for the install it asked
+  for**, and the hosting setup resumes at its first owed step; `complete` refuses a
+  hosting setup that never said whether readers connect, or who may join.
+- **An asked-for OCR install that keeps failing stops after 3 failures** at the starts
+  that follow, saying so with a Retry (a Retry starts the count again); the wizard's
+  button after a failure says what it does ("Finish, and try the install again
+  later"), and the setup reports an install it started as running.
+- **An install folder without this computer's pack is said before Install**
+  (`ocr.install_from`): the OCR step names the folder and the file it looked for.
+- **The library folder field's look:** a huge folder stops being read at the walk's
+  limit, the write probe runs only where the answer needs it (a library or an empty
+  folder), a client has one look running at a time (a later one replaces one still
+  waiting), and for a browser on another computer links out of
+  `storage.library.folder_roots` are not followed.
+- **Windows file addresses in the folder field:** `file:///C:/Users/x/My%20Manga` and
+  `file://C:\…` are read as the local folder `C:\Users\x\My Manga`, and the suggested
+  Mokuro Reader folder is named as it is on disk on a file system that ignores case.
+- **A Quit could leave a cloud library's marker "active"** when it came while the lease
+  was writing a heartbeat that waited for the OCR queue's snapshot (up to 5 s, as long
+  as a Quit waits for the "released" write): such a heartbeat now stops waiting when
+  the Quit shuts the fence.
+- **A card named "NVIDIA GeForce …" read "NVIDIA NVIDIA GeForce …"** in the setup, This
+  computer and the desktop app's pages: a vendor the name starts with is not repeated.
+- **Bunko's window could be larger than the screen** (a 1024x768 screen): its size and a
+  remembered position are fitted to the monitor it opens on, with room for the frame
+  and a task bar. On Windows it is fitted to the monitor's work area with the frame as
+  measured, so it stays above the taskbar, and opens in the middle of that area when
+  no position is remembered.
+- **A close request from the system was logged as "menu: quit_on_signal"**; only where
+  it came from is logged now. Option groups (the pairing page's certificate question)
+  no longer show the browser's own fieldset frame.
+- **The setup's OCR hint named the admin panel's "This server" tab** where a Bunko
+  that serves no readers calls it "This computer"; the hints now name the tab the panel
+  shows. The setup and This computer also accept the Vulkan backend they offer
+  (choosing it was refused).
+- **A library folder path is taken as it is pasted.** Windows' "Copy as path" (the
+  path in quotes), a file manager's `file://` address and spaces around the path were
+  refused as "not a full path" by the setup wizard and the admin panel; they now name
+  the folder (`library connect` over the setup and admin APIs alike).
+- **The desktop app**: on Windows a simple setup no longer sets off the Firewall's
+  "allow public and private networks" question (it opens no network port); the tray's
+  Quit (and on Windows a close request, a logoff) stops the setup app too; a portable
+  copy sets itself up even when another install on the PC is set up; "Open admin
+  panel" and "Open library" before the setup is done open the setup; the Windows
+  programs carry the name "Mokuro Bunko".
+- **The tray's log keeps what Bunko's window reports** (addresses cut to scheme, host
+  and port), and says why a page opened in the browser or no setup opened. Its menu
+  reads "Library: setup not finished" until the setup is done, not "Idle".
+- **Bunko's window on macOS 14 and later keeps its cookies and storage per copy** of
+  Bunko (named from its data folder), not in one store every copy of the app shares.
+- **A restarted Bunko writes nothing to a cloud library before its claim.** The
+  lease state the previous run left let writes through for up to half the lease
+  time after a restart, even when another Bunko had taken the library over
+  meanwhile; and on MEGA, a replace a crash had interrupted removed the old file
+  while another Bunko held the library. Both now wait until this Bunko holds it.
+- **On MEGA, the file a replace leaves behind is always removed.** A replace on MEGA
+  writes the new file first and removes the old one after. When the provider failed
+  for a moment at that last step (a dropped connection, a rate limit), the old file
+  stayed beside the new one for good; and a stop at the wrong moment could forget the
+  step altogether. The removal is now tried again until it goes through, and is not
+  forgotten while it is still owed.
+- **A disconnected cloud library's folder is removed even when the first try fails.**
+  The start after a Disconnect removes the store's folder; when something in it could
+  not be removed (a file still open), the mark that asks for the removal could already
+  be gone, and the rest of the folder stayed for good. The mark now goes last, so the
+  next start tries again.
+- **The setup wizard tells a browser on another computer by its address, as the server
+  does.** A browser that reached Bunko through this computer's loopback under another
+  name (a mapped name, a proxy on the same machine) was offered Browse… and read "The
+  folder's full path on this computer", while the server treats it as another computer
+  and refuses both. `GET /setup/api/options` says `this_computer`, and the wizard's
+  folder step and its cloud sign-in go by it.
+- **The setup wizard in the desktop app waits for the restart on its own pages** (it
+  asked for `api/health`, which the app's pages do not have).
+- **The setup wizard's Connect button works after Back.** Going Back from a Connect
+  step while a sign-in or a folder Check was still running left Connect (and "Use
+  this folder") greyed out for every library chosen afterwards, Google Drive, OneDrive
+  and MEGA included, until the page was reloaded. The server's browser sign-in also
+  kept waiting for five minutes, and finishing it in its tab still connected that
+  library. Back now stops the sign-in and closes the tab it opened, and the step's
+  button is enabled whenever the step is shown.
+- **Choosing a folder in the setup wizard's Browse… list checks it.** The list's "Use
+  this folder" only copied the path into the field, and a second "Use this folder"
+  under the field had to be pressed; it now goes on to the Check. The Check names a
+  folder library once (it showed the path twice).
+- **"This computer" in the setup wizard replaces a library connected earlier in the
+  same visit.** After a folder or cloud library had been connected, Back and "This
+  computer" kept the connected library: the page went by what the server had said
+  when it opened.
+- **The setup wizard's folder step fits where the browser is.** A browser on the
+  server's own computer reads "The folder's full path on this computer. Browse… lets
+  you pick it."; any other browser reads that the path is the one on the computer
+  Bunko runs on, with the Docker mount example. Before, everyone read "The full path
+  as this server sees it" and the Docker example.
+- **The setup wizard's MEGA step says what it asks for:** "The email and password of
+  your MEGA account." (it read "Your MEGA account, once."). A browser sign-in whose
+  tab a pop-up blocker stopped now says to open the sign-in page, not "in the tab
+  that opened"; and the tab is no longer closed when the server's first answer is
+  that the sign-in is still starting.
 - **First-run setup skips the setup code only for a request addressed to this
   machine.** Until an admin exists, `/setup` needed no code for any connection from
   this machine's loopback address, whatever host the request named. It now also wants
@@ -1405,7 +1870,7 @@
   sure no other Bunko manages the library before it writes. Uploads and other changes
   through Bunko in that time are refused with 503 and a `Retry-After` of the time left,
   and the message says this Bunko is still claiming the library and roughly how long is
-  left, instead of "another Bunko manages this library". The admin Storage tab and
+  left, instead of "another Bunko manages this library". The admin Library tab and
   status show the same.
 - **OCR upgrades no longer fail while Bunko is still claiming a cloud library.** OCR
   runs during the claim, and a new OCR file waits in the upload queue until it ends,

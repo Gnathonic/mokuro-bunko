@@ -60,31 +60,37 @@
 
   const LOGO = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M8 12h8"/><path d="M12 8v8"/></svg>';
 
-  // The header: brand + Home / Processor / Status (+ the library, when known).
+  // The header: brand + the entries this machine has something behind
+  // (`/app/api/info` `nav`: none while nothing is set up, then no header at all),
+  // + the library's admin panel when there is one.
   async function header(current) {
     const el = document.getElementById('app-header');
     if (!el) return;
-    const links = [
-      ['home', 'Home', '/app/'],
-      ['settings', 'Processor', '/app/settings'],
-      ['dashboard', 'Status', '/app/dashboard'],
-    ];
+    let i;
+    try {
+      i = await info();
+    } catch (_) { return; } // the page shows its own error
+    const links = (i.nav || []).map((n) => [n.key, n.label, n.href]);
+    let library = '';
+    if (i.in_app && i.config_exists) {
+      // The library server's pages are the desktop app's (`admin.in_app`).
+      library = '<a href="' + esc(i.app_admin) + '" class="btn btn--ghost btn--sm">Admin panel</a>';
+    } else if (i.library_url && i.config_exists) {
+      library = '<a href="' + esc(i.library_url) + '/_admin" target="_blank" rel="noopener" class="btn btn--ghost btn--sm">Admin panel &#8599;</a>';
+    }
+    if (!links.length && !library) {
+      el.hidden = true;
+      return;
+    }
     const nav = links.map(([k, label, href]) =>
       '<a href="' + href + '" class="btn ' + (k === current ? 'btn--secondary' : 'btn--ghost') + ' btn--sm"' +
       (k === current ? ' aria-current="page"' : '') + '>' + label + '</a>').join('');
+    const role = { gui: 'setup', server: 'library server', processor: 'processor' }[i.role] || i.role;
     el.innerHTML =
       '<a href="/app/" class="mokuro-header__brand"><div class="mokuro-header__logo">' + LOGO + '</div>' +
-      '<span class="mokuro-header__title">Mokuro Bunko</span><span class="app-role" id="app-role"></span></a>' +
-      '<nav class="mokuro-header__nav" aria-label="App">' + nav + '<span id="app-library-link"></span></nav>';
-    try {
-      const i = await info();
-      const role = { gui: 'setup', server: 'library server', processor: 'processor' }[i.role] || i.role;
-      document.getElementById('app-role').textContent = role + ' · ' + i.version;
-      if (i.library_url && i.config_exists) {
-        document.getElementById('app-library-link').innerHTML =
-          '<a href="' + esc(i.library_url) + '/_admin" target="_blank" rel="noopener" class="btn btn--ghost btn--sm">Admin panel &#8599;</a>';
-      }
-    } catch (_) { /* the page shows its own error */ }
+      '<span class="mokuro-header__title">Mokuro Bunko</span><span class="app-role">' + esc(role + ' · ' + i.version) + '</span></a>' +
+      '<nav class="mokuro-header__nav" aria-label="App">' + nav + library + '</nav>';
+    el.hidden = false;
   }
 
   // Keep the `gui` command from closing while a page is open.
@@ -328,6 +334,7 @@
   // The library's admin panel, at a tab (`#settings`, `#connectivity`, ...).
   async function adminLink(tab) {
     const i = await info();
+    if (i.in_app) return i.app_admin;
     if (!i.library_url) return null;
     return i.library_url + (i.admin_path || '/_admin') + (tab ? '#' + tab : '');
   }

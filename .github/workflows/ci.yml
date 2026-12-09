@@ -66,6 +66,32 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo check --workspace --locked
 
+  # Bunko's window with its web view (crates/bunko-window, feature `webview`): the
+  # workspace jobs build it without one. Linux needs WebKitGTK 4.1's development files
+  # (Ubuntu 22.04, as the release builds it); WebView2 and WKWebView need nothing. The
+  # tests never open a window.
+  window:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends libwebkit2gtk-4.1-dev
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.99.1" # not stable: see the note in ci.yml
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: window
+      - run: cargo clippy -p bunko-window --features webview --all-targets --locked -- -D warnings
+      - run: cargo test -p bunko-window --features webview --locked
+
   test:
     strategy:
       fail-fast: false

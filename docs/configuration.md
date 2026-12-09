@@ -36,12 +36,54 @@ server:
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `host` | string | `"0.0.0.0"` | Network interface to bind to. Use `127.0.0.1` for local-only access. |
+| `host` | string | `"0.0.0.0"` | Network interface to bind to. Use `127.0.0.1` for local-only access. The setup's **Add OCR to my Mokuro Reader library**, finished on the server's own computer, sets `127.0.0.1` (or `::1` for a browser at `http://[::1]:…`) unless `MOKURO_HOST`, `MOKURO_SERVER_HOST` or `serve --host` sets it (see [Deployment](deployment.md#first-start)). |
 | `port` | integer | `8080` | TCP port for the server. |
 | `trusted_proxies` | list | `[]` | Networks or addresses of reverse proxies whose `X-Real-IP` / `X-Forwarded-For` are believed. Only a loopback peer (such as the Docker image's own nginx) is trusted without an entry. Add one for a proxy on another host or container, or on the host in front of a published Docker port (the server then sees the Docker gateway address); otherwise every client is counted as the proxy and login rate limits are shared. With `MOKURO_NGINX_ACCEL=1` the bundled nginx already takes the client from `X-Forwarded-For` of private-range proxies. Set as `MOKURO_SERVER_TRUSTED_PROXIES=172.16.0.0/12,10.0.0.5`. |
 | `threads` | integer | `0` | Worker threads of the runtime that serves requests, 0-256. `0` means the smaller of the CPU count and 4. Background work (metadata compiles, cache refreshes, thumbnails, OCR control) runs on a separate runtime of two threads and never takes these. Each connected processor costs a socket, not a thread, so this rarely needs raising. Replaces 0.5's `MOKURO_THREADS`. At startup. |
 | `cache_mb` | integer | `32` | Byte budget, in MiB (1-65536), of the in-memory caches: half for WebDAV `Depth: infinity` listings, a quarter for the library index (a soft cap). Raise it for a very large library on a machine with spare RAM, lower it on a tiny host. At startup. |
-| `serve_readers` | boolean | `true` | New in 0.8. `false`: readers do not connect to this server. `/catalog` (page, API and manifest) answers 404, and WebDAV is not served, except that processors can still `GET` archives under `/mokuro-reader/`; everyone else gets 403 there (401 when not signed in). Admin, setup, login, the queue page and `/_processor/*` stay. Use it for a cloud library that readers open directly (see [Library location](#library-location)). Set as `MOKURO_SERVE_READERS`. |
+| `serve_readers` | boolean | `true` | New in 0.8. `false`: readers do not connect to this server. `/catalog` (page, API and manifest) answers 404, and WebDAV is not served, except that processors can still `GET` archives under `/mokuro-reader/`; everyone else gets 403 there (401 when not signed in). Admin, setup, login, the queue page and `/_processor/*` stay. Use it for a cloud library that readers open directly (see [Library location](#library-location)). Set as `MOKURO_SERVE_READERS`, or with **Let readers connect** in the admin panel's Library tab. Off, the admin panel shows only Library, OCR, This computer and Status. Turning it on there asks an admin who has no password (a server set up to listen on this computer only) for one first, and sets it in the same step; on a server whose `host` is a loopback address it also says that readers on other devices need `host: 0.0.0.0` and a restart (the switch does not change `host`). |
+
+**An admin without a password.** A server closed to everyone but this computer may
+have an admin account with no password: the setup's **Add OCR to my Mokuro Reader
+library** makes one (`admin`) when finished on the server's own computer, and the
+full setup may (an empty password, offered on such a server). No password matches
+that account, Basic auth included. It signs in with an empty password, and gets a
+web token (7 days) only, while all of this holds:
+
+- the server listens on a loopback address (`host`, and the socket it is bound to),
+  serves no readers (`serve_readers: false`), lets nobody register
+  (`registration.mode: disabled`), Dynamic DNS is off and no Cloudflare tunnel runs;
+- the request comes over a loopback connection and names this computer as its host
+  (`localhost`, `127.0.0.1`, `[::1]`);
+- it carries none of the headers a proxy, CDN or tunnel adds (`Forwarded`,
+  `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Real-IP`,
+  `CF-Connecting-IP`, `True-Client-IP`, `Via`);
+- no page of another origin sent it: an `Origin`, if any, is exactly this server's
+  own (the same scheme, host and port; a default port may be written or left out,
+  and a `Host` without a port means the default port, not any port), also when the
+  browser sends no `Sec-Fetch-Site`; and a `Sec-Fetch-Site`, if any, is
+  `same-origin` or `none`.
+
+The login page signs that account in by itself when a page sends it there. Its
+tokens work only while the first condition holds, checked on every request: once
+Bunko is open to others (readers, registration, Dynamic DNS, a tunnel, another listen
+address) they are refused, also before any restart. The admin panel does not let that
+account open Bunko (readers, registration, Dynamic DNS, a tunnel): it asks for a
+password first ("Let readers connect" sets it in the same step). When an admin with a
+password opens Bunko, the passwordless account's sign-ins end at that moment. A start
+that finds the server open to others revokes that account's tokens too. Once it sets
+a password in Account it is an ordinary account.
+
+A server the desktop app made (`admin.in_app`) has no such account: its pages are
+the app's (see [`admin.in_app`](#admin-panel)).
+
+What that means: every program on this computer that can open a connection to Bunko
+is treated as its owner, including other users of the computer, browser extensions
+and containers on the host network. Anything that forwards outside connections to it
+without adding a forwarding header (a reverse proxy configured without them, a raw
+TCP forward such as an SSH remote forward) makes every remote client the admin. Set a
+password in Account before putting anything in front of Bunko or letting others
+reach it.
 
 ### Storage
 
@@ -123,7 +165,7 @@ storage:
 | `backend` | string | `local` | `local`, `folder` (a folder you choose), `gdrive` (Google Drive), `onedrive`, `mega` or `webdav`. `MOKURO_LIBRARY_BACKEND`. |
 | `folder` | string | `mokuro-reader` | The library folder in the cloud account (the one Mokuro Reader uses). `MOKURO_LIBRARY_FOLDER`. With `backend: folder` it is only the name the library's top folder is known by, whatever it is called on disk: leave it as it is. |
 | `path` | string | — | Required for `folder`: the library folder, a full path as the server sees it (`/srv/manga`, `D:\Manga`, `\\files.example.com\manga`; `~` is expanded). It may not be Bunko's `base_path`, hold it, or lie inside it, except in `base_path/library/` (so a library on this computer can become a folder library in place); nor Bunko's settings folder or one holding it; nor a system folder (see [Which folders](#which-folders)). Ignored by the other backends. `MOKURO_LIBRARY_PATH`. |
-| `folder_roots` | list | `[]` | The folders a browser on another computer (the setup wizard, the admin panel's Storage tab) may connect a library folder in: at or under one of these only, and none when empty. Only `config.yaml` and `MOKURO_LIBRARY_FOLDER_ROOTS` (paths separated as in `PATH`: `:`, `;` on Windows) set it; no page or API call changes it. The CLI, the desktop app and a browser on the server itself are not held to it. Each a full path. In Docker, the library mount (`/library`). |
+| `folder_roots` | list | `[]` | The folders a browser on another computer (the setup wizard, the admin panel's Library tab) may connect a library folder in: at or under one of these only, and none when empty. Only `config.yaml` and `MOKURO_LIBRARY_FOLDER_ROOTS` (paths separated as in `PATH`: `:`, `;` on Windows) set it; no page or API call changes it. The CLI, the desktop app and a browser on the server itself are not held to it. Each a full path. In Docker, the library mount (`/library`). |
 | `webdav.url` | string | — | The WebDAV server's folder URL; required for `webdav`. `http://` is refused unless `webdav.allow_http` is `true`, except for a server on this machine (`localhost`, `127.0.0.0/8`, `[::1]`). `MOKURO_WEBDAV_URL`. |
 | `webdav.username` | string | — | `MOKURO_WEBDAV_USERNAME`. |
 | `webdav.allow_http` | boolean | `false` | Allow a plain `http://` URL (the password then travels unencrypted). Not needed for a loopback host (`localhost`, `127.0.0.0/8`, `[::1]`). `MOKURO_WEBDAV_ALLOW_HTTP`. |
@@ -136,7 +178,7 @@ storage:
 | `drive_background_units_per_min` | integer | `20000` | Google Drive API quota units per minute for background work. |
 | `status_files` | boolean | `true` | Write each series' OCR queue file (`<Series>/.mokuro-series-queue.json`) into the cloud folder, and the queue's hold and work clock into the lease marker, for readers that read the cloud directly. Off: neither is written; Bunko's WebDAV still serves the queue files. |
 | `dedup` | boolean | `true` | Google Drive and MEGA: merge folders that have the same name in the same place (two `mokuro-reader` folders, two copies of a series folder) the way Mokuro Reader does, and tell readers so they leave it to Bunko. On Google Drive a copy that looks empty to Bunko can still hold files added through the Drive website (Bunko, like Mokuro Reader, sees only the files made through Mokuro Reader's Google project); the merge moves that copy to Drive's trash with them, for 30 days, as Mokuro Reader's merge does. After a merge `volume-data.json`, `goals.json` and `positions.json` can stay as two copies until a reader reading the cloud folder directly writes them again; of two copies of any other file (folders and Bunko's own status files excepted, which are kept as both) the strictly newer stays and the other goes to the trash (on a tie, or when a time is unknown, the copy in the folder that is kept stays). |
-| `progress_user` | string | — | When readers are served too: the Bunko user who owns the cloud folder's per-account files: the progress files, the reading history and the OCR corrections (`<Vol>.edit.mokuro`) Mokuro Reader keeps there. A reader that reads the cloud folder directly shares them with that account. With nobody chosen they belong to no one and nobody sees the corrections (the Storage tab counts them). Choosing another account moves no file: it gets the cloud folder's corrections as they are, the previous account's corrections kept on this server (`users/<u>/edits`) are not brought into the cloud folder, and correction files without an owner are looked for only when Bunko starts. |
+| `progress_user` | string | — | When readers are served too: the Bunko user who owns the cloud folder's per-account files: the progress files, the reading history and the OCR corrections (`<Vol>.edit.mokuro`) Mokuro Reader keeps there. A reader that reads the cloud folder directly shares them with that account. With nobody chosen they belong to no one and nobody sees the corrections (the Library tab counts them). Choosing another account moves no file: it gets the cloud folder's corrections as they are, the previous account's corrections kept on this server (`users/<u>/edits`) are not brought into the cloud folder, and correction files without an owner are looked for only when Bunko starts. |
 | `google_project` | string | `release` | Which Mokuro Reader's Google project Bunko signs in with, so it sees that reader's Drive files: `release` (reader.mokuro.app) or `beta`. `MOKURO_GOOGLE_PROJECT`. Becomes `custom` by itself when `oauth.google` is set; `custom` without it is refused. |
 | `oauth.google.*` | string | — | Your own Google OAuth clients, replacing both built-in ones: `client_id` + `client_secret` (Desktop client, browser sign-in on this machine) and `device_client_id` + `device_client_secret` ("TVs and Limited Input" client, sign-in with a code). Either pair may be left out; that sign-in flow is then unavailable. An id without its secret (or the reverse) is refused. |
 | `oauth.microsoft.client_id` | string | — | Your own Microsoft app registration for OneDrive: a public client with the "Mobile and desktop" redirect `http://localhost` (any port is used at sign-in). |
@@ -150,7 +192,7 @@ All the numbers must be above 0. Passwords and tokens are never kept in
 
 #### Signing in to Google Drive or OneDrive
 
-The setup wizard, the admin panel's Storage tab and
+The setup wizard, the admin panel's Library tab and
 `mokuro-bunko library connect gdrive|onedrive` pick the sign-in by where you are:
 
 - **A browser on the server's computer** (the wizard opened on `localhost`, or
@@ -161,7 +203,7 @@ The setup wizard, the admin panel's Storage tab and
   - OneDrive shows the Microsoft sign-in address to open on any device. After
     you sign in, that browser ends on a page that does not load, at
     `http://localhost:<port>/bunko?code=…`. Copy that page's whole address and paste
-    it back into the wizard, the Storage tab or the terminal (within 10 minutes).
+    it back into the wizard, the Library tab or the terminal (within 10 minutes).
     Bunko checks that the address belongs to this sign-in and redeems its code;
     the address is not logged or kept. A personal Microsoft account cannot sign in
     with a code, so the code is offered for work or school accounts only ("Use a
@@ -192,9 +234,14 @@ storage:
 
 `mokuro-bunko library connect folder --path /srv/manga` does the same and checks the
 folder first (`--create` makes it when it is missing; only the last folder of the
-path is made). In the setup wizard and the Storage tab, **Browse…** lists the
-server's folders only in a browser on the server's own machine; from anywhere else,
-type the path.
+path is made). In the setup wizard and the Library tab ("Use another library…"),
+**Choose folder…** opens the system's folder dialog in Bunko's window and a folder
+sheet over the page in a browser on the server's own machine; from anywhere else,
+type the path (the folders `folder_roots` allows are offered). As soon as a folder is
+chosen or typed, the field says what Bunko finds there (a Mokuro Reader library and
+its counts, an empty folder, files without volumes, a folder Bunko cannot write, the
+library in a folder inside it) by the same rules as the connect Check; nothing is
+connected until **Next** (wizard) or **Use this folder** (Library tab).
 
 ##### Which folders
 
@@ -242,7 +289,7 @@ folders may be chosen depends on who chooses:
 - **Names**: the library's paths are case-insensitive and case-preserving on every
   host, as on Windows. On Windows, Bunko cannot write a name Windows refuses
   (`<>:"|?*`, a trailing dot or space, `CON`, `NUL`…): that write shows as failed in
-  the Storage tab, and is not retried. A folder made case-insensitive on its own (`chattr +F`) inside a
+  the Library tab, and is not retried. A folder made case-insensitive on its own (`chattr +F`) inside a
   case-sensitive disk is not noticed.
 - **Links**: symbolic links (and junctions on Windows) inside the library are not
   listed and never followed. Nothing Bunko reads, writes, moves, trashes or deletes
@@ -256,7 +303,7 @@ folders may be chosen depends on who chooses:
   [deployment](deployment.md)). Bunko never changes the folder's owner: run it as
   that owner (`PUID`/`PGID`). A browser on the Docker host is not on the server's
   machine (it reaches the container through Docker's network), so to choose the
-  folder in the setup wizard or the Storage tab, set `MOKURO_LIBRARY_FOLDER_ROOTS`
+  folder in the setup wizard or the Library tab, set `MOKURO_LIBRARY_FOLDER_ROOTS`
   to the mount (`/library`).
 - **Windows service**: a service does not see mapped drive letters; use the share's
   UNC path (`\\files.example.com\manga`).
@@ -493,6 +540,7 @@ admin:
 |--------|------|---------|-------------|
 | `enabled` | boolean | `true` | Enable the admin web panel. |
 | `path` | string | `"/_admin"` | Kept for older files; leave it as is. The panel is always served at `/_admin` (only the desktop app's admin link reads this value). |
+| `in_app` | boolean | `false` | New in 0.8. The desktop app made this server: its setup wizard and admin panel are shown by the app, through its private control channel (`/app/library/` on the control listener, signed in by the app), and the network port serves none of them. While readers are not served (`server.serve_readers: false`), or while no admin account with a password exists, the server opens no network port at all. Whoever holds the control token (in `<storage>/.control.json`, readable only by the user that runs Bunko) is its admin there, with no account. **Let readers connect** makes the account `admin` with the password it asks for (when no admin with a password exists), opens the network port (`server.host`, `server.port`) and moves the admin page to it, where that account signs in. The desktop app's first screen writes it for a new library server; no environment variable sets it. Remove it (and restart) to serve the setup and admin pages on the network port again. |
 
 Access the admin panel at `http://your-server:8080/_admin/` (requires admin credentials).
 
@@ -891,9 +939,9 @@ update:
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `check` | boolean | `true` | Look for new releases in the background (first check a minute after start, then every 12 hours) and show the result in the admin panel's **Updates** card (Status tab). With `false` and `auto` off, nothing is fetched in the background; **Check now**, the desktop app's Settings page and `mokuro-bunko update check` still fetch. |
+| `check` | boolean | `true` | Look for new releases in the background (first check a minute after start, then every 12 hours) and show the result in the admin panel's **Updates** card (Status tab). With `false` and `auto` off (or an install that cannot update itself), nothing is fetched in the background; **Check now**, the desktop app's Settings page and `mokuro-bunko update check` still fetch. |
 | `channel` | string | `auto` | Which releases count as updates. `auto` follows the installed build: a pre-release (such as `0.7.0-beta.1`) is on `prerelease`, so it sees the next beta or release candidate as well as the next stable release, and a stable release is on `stable`, so it only sees stable releases. `stable` or `prerelease` pins the channel whatever is installed. On `prerelease` with the GitHub URL, the newest published release that carries a `release.json` is looked up through GitHub's releases API (unauthenticated: 60 requests an hour per address), since `releases/latest` never points at a pre-release. A processor following its library (`processor.auto_update`) installs exactly the library's version and ignores the channel. |
-| `auto` | boolean | `false` | Install a newer release on the channel by itself, at a quiet moment, then restart. See [Automatic updates](#automatic-updates). Also settable in the admin panel's **Updates** card. An install that cannot update itself (Docker, a package manager) ignores it, and the card says how to update it instead. |
+| `auto` | boolean | `true` | On by default: install a newer release on the channel by itself, at a quiet moment, then restart. Set `auto: false` (or untick the Updates card's box) to update by hand. A file that sets `check: false` and does not mention `auto` keeps `auto` off too, and so does `MOKURO_UPDATE_CHECK=false` without `MOKURO_UPDATE_AUTO`. See [Automatic updates](#automatic-updates). Also settable in the admin panel's **Updates** card. An install that cannot update itself (Docker, a package manager) ignores it, and the card says how to update it instead. |
 | `manifest_url` | string | the GitHub `releases/latest` `release.json` | Where the release manifest comes from. Change it for a mirror or a fork (a fork also needs its own signing key: compiled in, or `public_key`). |
 | `public_key` | string | empty (the compiled-in key) | The ed25519 public key (base64) release manifests are checked against, for a fork or a test release. Read **only from the config file**: no `MOKURO_UPDATE_*` variable, `config set`, admin API or app page can set it, and every start (server, CLI, processor) logs `UPDATES ARE TRUSTED FROM A NON-DEFAULT SIGNING KEY …`. Anyone who can write the config file can already replace the program, so this adds no new way in; an attacker who only controls the environment of a release build cannot use it. |
 
@@ -918,10 +966,21 @@ its models together.
 
 #### Automatic updates
 
-Opt-in: `update.auto: true` on the library server (also the admin panel's
-Updates card), `processor.auto_update: true` in a processor's `processor.yaml`
-(`processor setup --auto-update`, the processor's pairing page, or its Settings
-→ Updates page).
+On by default, for the library server and for a processor. A config that does not
+mention the option (a 0.7 file, or one written by an earlier 0.8 build) updates
+itself. Turn it off with `update.auto: false` on the library server (also the
+admin panel's Updates card, or `mokuro-bunko config set update.auto false`) and
+`processor.auto_update: false` in a processor's `processor.yaml`
+(`processor setup --no-auto-update`, the processor's pairing page, or its Settings
+→ Updates page). A file that sets `update.check: false` and says nothing about
+`update.auto` keeps it off too, so turning the background check off stays quiet.
+
+It acts only where the install can replace itself (the table above: a tarball,
+`install.sh` as a user, the Windows zip, the macOS app). A Docker image and a
+package-managed install ignore it: nothing is downloaded or installed, no check
+runs for it, and they are updated by pulling the image or through the package
+manager. It never downgrades, and it waits for the running volume (or upload) to
+finish first.
 
 **A release is one unit.** An OCR backend pack is built by one mokuro-bunko
 release (its `pack.json` says `bunko_version`; a pack built outside a release,
@@ -1011,7 +1070,7 @@ running volumes, with reason `update`: they finish and upload, unstarted claims
 go back at once), installs exactly the library's release the same way (from
 `<manifest_url base>/v<library version>/release.json`), restarts and reconnects.
 A library that is older is only reported (a `fail` problem: a processor never
-downgrades); with `auto_update` off a newer library is reported as a warning.
+downgrades); with `auto_update` off (or an install that cannot update itself) a newer library is reported as a warning.
 Its progress reaches the library (`update_status`) and shows in the admin
 panel's processor list.
 
@@ -1043,6 +1102,7 @@ ocr:
   local_processing: true
   autobench: true
   # queue_order: volume   # unset: volume on a MEGA library, generation otherwise
+  # preset: default       # written only when it is not what the list implies
   upgrade:
     enabled: false
     replace: [mokuro-legacy, mokuro]
@@ -1065,6 +1125,8 @@ run on this machine.
 | `local_processing` | boolean | `true` | Whether the machine serving the library runs OCR at all. A file edit applies at the next start; the admin panel's Machine card applies it at once (refused when `MOKURO_OCR_LOCAL_PROCESSING` sets it). | `false` on a small always-on server that leaves OCR to [remote processors](#remote-ocr-processors). |
 | `autobench` | boolean | `true` | Benchmark a generation on a machine the first time it is seen there, and apply the widths found, before offering it volumes. At startup. | `false` if you prefer to run the derived settings and benchmark by hand. |
 | `queue_order` | string | unset | How the queue takes work: `generation` or `volume` (see [Queue order](#queue-order-by-generation-or-by-volume)). Unset (or `auto`): `volume` on a MEGA library, `generation` otherwise. Live (Admin → OCR). | `volume` to download each archive once (any cloud library with a transfer quota); `generation` for the first generation across the whole library soonest. |
+| `preset` | string | `default` | The [preset](#presets-ready-made-sets-of-layers) the generations list was made from: `default`, `default-then-accurate`, `everything`, `open-licences`, or `custom` for a list edited by hand. `config set ocr.preset <name>` (and `MOKURO_OCR_PRESET`) applies that preset to the list. A config without the key is `default` when its list is exactly the default row, else `custom`; one whose list no longer holds its preset's layers loads as `custom`, with a warning. | To switch presets without the admin panel. |
+| `install_from` | string | empty | A folder every install without `--from` takes the backend pack from, exactly as `install-ocr --from` does (the setup's, `install-ocr --if-needed`, the background install): the pack archive of this release (or its parts), checked against `release.json` and `release.json.sig` when they lie beside it, else against the pack's own checksums with a warning. Model files there under their release names are used before the network; the rest download as usual. Empty: the published release. `MOKURO_OCR_INSTALL_FROM` sets it (also for a processor). | A host that cannot reach the release (see [A host without internet](troubleshooting.md)), or a build that is not published. |
 | `upgrade.enabled` | boolean | `false` | Replace old primary OCR with the current primary generation's (see [Replacing old OCR](#replacing-old-ocr)). | After moving from 0.5.x, when you want the whole library on the new engine. |
 | `upgrade.replace` | list | `[mokuro-legacy, mokuro]` | Which existing primary sidecars may be replaced: an engine id, or `mokuro-legacy` for files written by mokuro itself. | To also re-run when you change the primary's recipe, list the primary's own engine. |
 | `generations` | list | one `hayai-nova` row | The OCR recipes every volume gets a sidecar from, in the order the queue runs them. | To add OCR layers, change engines, or reorder. See below. |
@@ -1141,6 +1203,91 @@ admin panel's **This server** applies without restarting the server: it
 installs what is missing, then restarts only this server's OCR. The first
 volume after a quiet minute waits for the worker to start and open the
 backend.
+
+#### Presets: ready-made sets of layers
+
+The setup wizard's OCR step offers the same presets (Default preselected; Custom
+comes later, in the admin panel), and the admin panel's OCR section (the OCR tab
+without readers, Settings → OCR with them) starts with a row of them. A preset is a set of layers, each one
+generation: an engine and the detector it reads with. Every preset's primary is
+`hayai-nova` on `ppocr-manga` at patch budget 512, today's default row.
+
+| Preset (`ocr.preset`) | Layers | For |
+|---|---|---|
+| **Default** (`default`) | hayai-nova | Good text on a card or a CPU, Apache-licensed. What a new install runs. |
+| **Default, then accurate** (`default-then-accurate`) | hayai-nova, nar-small | A second OCR file per volume from the most accurate reader of ordinary manga text. |
+| **Everything** (`everything`) | hayai-nova, ppocr-manga, charspot-small, nar-small, paddle-manga | Every engine, each its own file per volume, to compare in the reader. |
+| **Open licences only** (`open-licences`) | hayai-nova, ppocr-manga, paddle-manga | Apache-licensed models only. |
+| **Custom** (`custom`) | whatever the list holds | The generations editor, by hand. |
+
+`nar-small` and `charspot-small` read with the `animetext-blocks` block detector in
+presets and in the Add-generation recipes (nar-small reads 96.73 on JMangaBench_Read
+with it, 95.84 with `ppocr-manga`; charspot-small builds real lines from its blocks).
+A card names the licence of each layer that is not Apache-2.0 (`CC-BY-NC-SA-4.0`,
+`GPL-3.0`). A preset whose models no machine of the library runs (a build without
+`gpl-models` or `nc-models`, and no processor that has them) is shown but cannot be
+picked.
+
+**Applying a preset** shows first what it does: the layers added, kept, turned on
+again and turned off, and the downloads the new ones need. Then:
+
+- a row that already reads as one of the preset's layers (same engine, detector and,
+  for hayai-nova, patch budget) keeps its id and its name, whatever its name is. Names
+  are file names, so switching between presets never reads a layer again;
+- a row that is no layer of the preset is **turned off, not removed**: its files stay,
+  and a later preset that has it turns it on again under the same name;
+- a new layer gets the engine's name (`<Volume>.nar-small.mokuro`), or `-2` after it
+  when a turned-off row has that name;
+- when the primary is not hayai-nova, the preview says what changing it means and
+  Apply needs a tick to confirm it: new volumes get their `<Volume>.mokuro` from
+  hayai-nova, the volumes already read keep theirs until
+  [Upgrade old OCR](#replacing-old-ocr) replaces them, and an old primary that stays in
+  the preset as a layer writes `<Volume>.<name>.mokuro` from then on, so it reads every
+  volume again.
+
+**Order by measured speed.** A preset's layers run fastest first. Each layer's speed is
+its benchmark on each machine (Benchmark & tune, or the automatic benchmark before a
+machine's first volume), else the rate its recent volumes really ran at, added up over
+the machines that measured it: the library's combined rate. Measured layers run
+fastest first; a layer not measured yet runs after them, in the starting order
+hayai-nova, ppocr-manga, charspot-small, nar-small, paddle-manga. The primary stays
+first whatever is measured, so every volume gets its main file before any extra layer.
+The server checks the order every 20 s while a preset is active and saves a new one
+when results change. Only the order changes: no name, no primary, nothing read again.
+A slow layer, such as paddle-manga at about 40 s a page on a CPU, simply runs last.
+
+**Rates and memory.** Each layer's rate is shown in pages a minute with roughly how
+many volumes a day that is (a volume counted as 200 pages, read around the clock):
+`1.5 pages/min · about 11 volumes a day`, and whose rate it is (`on this computer`,
+`on <processor>`, or `combined over 2 machines`). Before a result it says `not measured
+yet`. The only hardware warning is memory, when a machine reports less than an engine
+needs: `paddle-manga needs about 6 GB of memory; this computer has 4 GB`. The figures
+(about 2 GB for hayai-nova on a CPU and 0.9 GB of card memory in bf16; 6 GB for
+paddle-manga on a CPU, 2.2 GB of card memory in bf16 and 4.1 GB in fp32; 1 GB for
+ppocr-manga) are compared with the machine's memory, or its card's when it has one. A
+warning never stops a preset from being applied.
+
+**Custom.** While a preset is active the generations editor is folded away under the
+presets, with a short list of the layers in queue order: each one's state, rate and its
+Benchmark & tune. Saving an edit in the editor (a row added, removed, renamed, moved,
+turned on or off, made primary, or given another recipe or precision) makes the list
+`custom`, and its order stays as you set it; a pools change does not. Choosing Custom
+keeps the list as it is.
+
+**Add generation** in the editor offers ready recipes: **Balanced** (hayai-nova on
+`ppocr-manga`), **Highest accuracy** (nar-small on `animetext-blocks`), **Fast on
+CPU** (charspot-small on `animetext-blocks`), **Lightest** (ppocr-manga alone; reads
+novels too), **Display text and sound effects** (paddle-manga on `ppocr-manga`), and an
+empty row.
+
+```bash
+mokuro-bunko config set ocr.preset everything
+```
+
+applies a preset from the command line (refused when it would change the primary:
+choose it in the admin panel, which asks first). The admin API is
+`POST /_admin/api/ocr/generations/preset {"preset": "<name>", "dry_run": true}` for the
+preview and `{"preset": "<name>", "confirm_primary": true}` to apply.
 
 #### `ocr.generations`: the OCR recipes, in the order they run
 
@@ -1350,7 +1497,7 @@ CPU. Nothing that runs on ONNX Runtime needs a backend pack.
 | `hayai-nova` | [hayai-ocr v2.5 "Nova"](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.5-nova) | card or CPU | The default. Better text than 0.5's mokuro engine, especially display lettering, sound effects and colour pages. Reads at the row's `patch_budget`. Needs a detector. |
 | `paddle-manga` | [PaddleOCR-VL 1.6 + manga LoRA](https://huggingface.co/sorryhyun/paddleocr-vl-1.6-manga-lora) | card recommended | The most accurate and the slowest; about 1.8 GB of model files in bf16/fp16, 3.6 GB in fp32, which the CPU and the default `auto-accuracy` mode run. Needs a detector. On the CPU about 40 s a page on 16 threads: there hayai-nova is the engine of choice. |
 | `ppocr-manga` | [PP-OCRv6 manga](https://huggingface.co/Kellenok/PP-OCRv6_manga) line detector + CTC recognizer, 23 MB | CPU only | Reads lines rather than bubbles, removes furigana, and reads scanned **novel** pages (as do the other engines on the `ppocr-manga` detector). Brings its own detector. |
-| `charspot-small` | [manga-ocr-charspot-small](https://huggingface.co/muscgab/manga-ocr-charspot-small), 44 MB | card or CPU | Detects and classifies each character of a text block; no decoder, so it is fast on a CPU (about five times hayai-nova there), and it leaves furigana out by itself. Japanese only. On an NVIDIA or AMD card with the libtorch backend pack it reads in fp32 with the same characters and reading order as on the CPU, all of a page's blocks in one call, from two compiled graphs of this project's `textbox-torch-v1` release (no weights in them) bound to the authors' 44 MB `model.safetensors`, which a card fetches instead of the ONNX file; a block with more than 1,024 characters is read on the CPU. Elsewhere it reads on the CPU. Needs a detector, a line or a block one. Weights CC BY-NC-SA 4.0. |
+| `charspot-small` | [manga-ocr-charspot-small](https://huggingface.co/muscgab/manga-ocr-charspot-small), 44 MB | card or CPU | Detects and classifies each character of a text block; no decoder, so it is fast on a CPU (over twenty times hayai-nova there, measured on a 16-core desktop), and it leaves furigana out by itself. Japanese only. On an NVIDIA or AMD card with the libtorch backend pack it reads in fp32 with the same characters and reading order as on the CPU, all of a page's blocks in one call, from two compiled graphs of this project's `textbox-torch-v1` release (no weights in them) bound to the authors' 44 MB `model.safetensors`, which a card fetches instead of the ONNX file; a block with more than 1,024 characters is read on the CPU. Elsewhere it reads on the CPU. Needs a detector, a line or a block one. Weights CC BY-NC-SA 4.0. |
 | `nar-small` | [manga-ocr-nar-small](https://huggingface.co/muscgab/manga-ocr-nar-small) `r16`: the author's 217 MB weights and a 0.7 MB graph from this project's `textbox-graphs-v1` release | card or CPU | Writes a text block in one pass (at most 160 characters). Japanese only. On an NVIDIA or AMD card with the libtorch backend pack it reads all of a page's blocks in one call, from a compiled graph of this project's `textbox-torch-v1` release (about 4 MB, no weights) bound to the same author's weights: at fp16 in every auto mode, the default included, or at fp32 with the same text as on the CPU when the row says `fp32` (see [Precision modes](#precision-modes)); elsewhere it reads on the CPU, at fp32. Needs a detector, a line or a block one. The most accurate engine on JMangaBench_Read through Bunko's pipeline: 95.84 (90.6% of the boxes exact) on the `ppocr-manga` detector, 96.73 (92.1%) on `animetext-blocks`, where hayai-nova reads 94.58 (86.2%); see [MODELS.md](rust-port/MODELS.md) §8. Weights CC BY-NC-SA 4.0. |
 
 **Licences.** `hayai-nova`, `paddle-manga`, `ppocr-manga` and the `ppocr-manga`
@@ -1385,7 +1532,9 @@ are unless [Replacing old OCR](#replacing-old-ocr) is turned on.
 #### OCR models
 
 Models are not shipped in the archives. A full build downloads what the
-configured generations need into `<storage>/models/`: `serve` and
+configured generations need into `<storage>/models/`: a new server's setup
+wizard fetches those of the preset it picks (with the backend pack, then a check
+that the engines start), `serve` and
 `processor serve` fetch missing models (and the backend pack) in the
 background as they start, and an engine that needs a file before then, or with
 `MOKURO_OCR_AUTO_INSTALL=false`, downloads it on first use. Each file's
@@ -1621,7 +1770,17 @@ the result.
   or at the 15-minute budget. A trial measured over less than 10 seconds is
   shown but flagged and never decides a width (a short format trial still
   picks the format).
-- It reports pages per second, what a 200-page volume would take, how long
+- While it runs, the row (and a preset's layer list) says where it is and for how
+  long, so a slow one never looks stuck: queued, picking sample pages, getting the
+  model ready (the machine downloads it if it has not got it, loads it and reads a few
+  warm-up pages; the first run on a graphics card can spend several minutes choosing
+  its kernels, and on an old CPU a single page can take a minute or more), then the
+  trial, its pages and the rate so far, with how long since it last reported. Cancel
+  works in every phase. The bench endpoint carries `phase` (`queued`, `sampling`,
+  `loading`, `measuring`, then `done`, `failed` or `cancelled`), `phase_seconds`,
+  `elapsed_seconds`, `quiet_seconds` and `progress.rate_text`.
+- It reports pages a minute (every rate the panel shows is in pages a minute, slow or
+  fast, with about how many volumes a day that is), what a 200-page volume would take, how long
   the volumes still owing this generation a sidecar would take at that rate,
   and, where the machine can measure them, how busy the GPU and CPU were
   during each trial, the process's peak memory and how far the card's VRAM
@@ -1649,6 +1808,14 @@ earlier automatic benchmark saved (`@local.json`) keep precedence over the
 table until the row's recipe changes. In every case a balanced/speed row still
 gets its precision-only benchmark. A machine whose automatic benchmark fails
 runs the row untuned (and on its first supported format) rather than never.
+
+An automatic benchmark holds that machine's volumes until it ends, so it is
+bounded: no trial starts more than 120 seconds after it began, and the best
+setting measured by then is used (the trial running at that moment finishes,
+about 20 seconds more). A benchmark asked for by hand keeps the full budget
+(900 seconds). Each trial measures a window of at least 20 seconds; the sample
+is fed as one run sized from the rate measured so far (with a margin), the
+next trial starts at that size, and a run stops as soon as its window is full.
 
 #### Concurrency
 
@@ -1732,7 +1899,7 @@ while that runs.
 | `processor.max_sessions` | `1` | How many OCR pipelines this machine runs at once: one per card is the rule, like `ocr.concurrency`. |
 | `processor.storage` | `$XDG_DATA_HOME/mokuro-bunko-processor` (`~/.local/share/...`) on Linux and macOS, `%LOCALAPPDATA%\mokuro-bunko-processor` on Windows | Logs, working directories, archives too big for memory, the status file, the downloaded OCR models (`<storage>/models`, several GB), the backend pack (`<storage>/backends`) and update state. One per processor; a second processor on the same storage refuses to start. |
 | `processor.archive_memory_mb` | `2048` | RAM for the archives being read and the one on deck, shared by every session (in-memory files on Linux), and, when the library takes work [by volume](#queue-order-by-generation-or-by-volume), the copy of a volume's archive kept for its next job; an archive that does not fit goes to `storage`. `0` keeps every archive on disk. Other platforms always use `storage`. |
-| `processor.auto_update` | `false` | Follow the library: when it reports a newer version, finish the running volume, install exactly the library's release and restart (never a downgrade). See [Automatic updates](#automatic-updates). |
+| `processor.auto_update` | `true` | On by default. Follow the library: when it reports a newer version, finish the running volume, install exactly the library's release and restart (never a downgrade). Set `false` to update the machine yourself. Docker and package-managed installs never update themselves. See [Automatic updates](#automatic-updates). |
 | `update.manifest_url`, `update.public_key` | GitHub latest, empty | A mirror or fork's latest `release.json`, and its signing key (from this file only; logged loudly). Used by `auto_update` and by the processor's OCR backend pack downloads. |
 
 A 0.5 `ocr:` section in the file (`ocr.backend` chose a torch build) is
@@ -1932,6 +2099,7 @@ Other variables:
 | `MOKURO_LIBRARY_FOLDER_ROOTS` | — | `storage.library.folder_roots`: the folders a browser on another computer may connect a library folder in, separated as in `PATH` (`:`, `;` on Windows) (see [Which folders](#which-folders)). |
 | `MOKURO_WEBDAV_URL`, `MOKURO_WEBDAV_USERNAME`, `MOKURO_WEBDAV_ALLOW_HTTP` | — | `storage.library.webdav.url`, `username`, `allow_http`. |
 | `MOKURO_WEBDAV_PASSWORD_FILE` | — | A file holding the WebDAV library's password (never set in `config.yaml`). |
+| `MOKURO_ADMIN_PASSWORD`, `MOKURO_ADMIN_PASSWORD_FILE` | — | The first admin's password, itself or in a file (a Docker secret: at most 4 KiB, one line; a UTF-8 BOM and the line end are dropped, spaces kept). The setup page then asks for none, and finishing it creates the account `admin` with it (see [Deployment](deployment.md#first-start)). `MOKURO_ADMIN_PASSWORD` wins when both are set; it is visible to `docker inspect`, so use the file for a Docker secret. The server takes `MOKURO_ADMIN_PASSWORD` out of its environment at start, so nothing it starts inherits it (a restart before setup is finished forgets it). Never logged or written to `config.yaml`. |
 | `MOKURO_GOOGLE_PROJECT` | `release` | `storage.library.google_project`: `release` or `beta`. |
 | `MOKURO_LOG` | `info` (`debug` with `-v`) | The log filter (`tracing` syntax), for example `debug` or `info,bunko_server=debug`. |
 | `MOKURO_NGINX_ACCEL` | unset | On the full Docker image, `1` (or `true`/`yes`) starts the bundled nginx in front, which serves library downloads via `X-Accel-Redirect`; the server moves to `127.0.0.1:MOKURO_BACKEND_PORT`. Without nginx (a lite image, or a container not started as root) it is dropped with a warning. Outside Docker, set `1` only when your own nginx serves the `/internal-library/` location. |
@@ -1942,7 +2110,8 @@ Other variables:
 | `MOKURO_PROCESSOR_CONFIG` | — | `processor.yaml` path for `processor serve`, `status` and `service` (the same as their `--config`); `install-ocr`, `doctor` and the tray find it there too. `processor setup` ignores it. |
 | `MOKURO_PROCESSOR_PASSWORD` | — | The processor's password; overrides `library.password` and `password_file`. |
 | `MOKURO_DEBUG` | unset | Any value but empty/`0`/`false`: one line per request on stderr (`[REQUEST] METHOD path -> status (seconds)`), as in 0.5.2. |
-| `MOKURO_OCR_AUTO_INSTALL` | `true` | `false`: `serve` / `processor serve` never install a missing OCR backend by themselves (anywhere, not only in Docker); the missing backend is a problem with an Install button (dashboard, admin panel), or run `mokuro-bunko install-ocr`. 0.5.2's `OCR_AUTO_INSTALL=true` also keeps it on; `OCR_AUTO_INSTALL=false` is ignored. |
+| `MOKURO_OCR_INSTALL_FROM` | unset | `ocr.install_from`: a folder the OCR backend pack is installed from instead of the release (see [OCR](#ocr)). |
+| `MOKURO_OCR_AUTO_INSTALL` | `true` | `false`: `serve` / `processor serve` never install a missing OCR backend by themselves (anywhere, not only in Docker); the missing backend is a problem with an Install button (dashboard, admin panel), or run `mokuro-bunko install-ocr`. The setup wizard's own install still runs: it is asked for. 0.5.2's `OCR_AUTO_INSTALL=true` also keeps it on; `OCR_AUTO_INSTALL=false` is ignored. |
 
 The 0.5 variables `MOKURO_THREADS` (use `MOKURO_SERVER_THREADS`), `MOKURO_EFT_TRACE`,
 `MOKURO_BUNKO_OCR_ENV`, `MOKURO_BUNKO_OCR_ENGINES_ENV`,

@@ -126,7 +126,17 @@ shows what it detects without installing anything.
   `mokuro-bunko install-ocr --from <dir>`. Add `release.json` and
   `release.json.sig` to check the archive against the signed manifest; without
   them only the pack's own checksums are checked. A wheel missing from the
-  directory is fetched from PyPI.
+  directory is fetched from PyPI. To have every install take the pack from
+  there (the setup wizard's, the server's in the background, `install-ocr
+  --if-needed` in Docker), set `ocr.install_from: <dir>` in the config, or
+  `MOKURO_OCR_INSTALL_FROM=<dir>` in the environment (a processor's too): each
+  install then does what `--from <dir>` does, checks and warning included, and
+  says so in its log. Model files that lie in the folder under their release
+  names are used; the others still download from their usual place, so a host
+  with no internet at all also needs `MOKURO_MODELS_DIR` (see [OCR
+  models](configuration.md#ocr-models)). A build that is not published (a test
+  build) has no release to fetch from: point the variable at the folder of its
+  packs.
 - **A processor machine**: `install-ocr` installs into the processor's own
   storage when the machine has a `processor.yaml` and no library
   configuration, or with `install-ocr --processor`. The processor also finds
@@ -139,7 +149,8 @@ shows what it detects without installing anything.
   dashboard and the tray. Nothing is installed when `MOKURO_OCR_AUTO_INSTALL=false`
   (the admin panel then offers Install), when local OCR is off
   (`MOKURO_OCR_BACKEND=skip`, `MOKURO_OCR_LOCAL_PROCESSING=false`), or on a new
-  server before its first-run setup (its OCR step decides). A failed
+  server before its first-run setup (its OCR step decides and installs, part by
+  part, before it finishes or in the background after). A failed
   install is a problem with a Retry button and is tried again at the next
   start. Network and checksum errors are also retried after 5, 15 and 60
   minutes; failures only you can fix (no disk space, the NVIDIA driver, no

@@ -27,8 +27,18 @@ pub const BENCH_PROGRESS_INTERVAL: f64 = 1.0;
 pub const BENCH_MIN_WINDOW_SECONDS: f64 = 20.0;
 /// ... or this many feeds have run.
 pub const BENCH_MAX_PASSES: usize = 8;
-/// How many times one feed may repeat the sample.
-pub const BENCH_MAX_REPEAT: usize = 64;
+/// How many times one feed may repeat the sample. Only a guard against a nonsense
+/// rate: a feed stops by itself once its window is full, so a generous size costs
+/// nothing. (It was 64, which a fast card outran on a small sample: every feed came
+/// out short and the next grew by one, x64, x65, … at about 13 s each.)
+pub const BENCH_MAX_REPEAT: usize = 4096;
+/// The window a feed is sized for, over the one it must reach: one more feed fills it
+/// even when the rate measured on a short feed was a little high.
+pub const BENCH_SIZE_MARGIN: f64 = 1.5;
+/// The search budget of a benchmark the library started by itself (autobench) while
+/// volumes wait for its result: no trial starts after this, and the best measured so
+/// far is used.
+pub const BENCH_FIRST_RUN_BUDGET_SECONDS: f64 = 120.0;
 /// A feed's own window is its steady-state rate only when it spans this much of it.
 pub const BENCH_WINDOW_IS_THE_FEED: f64 = 0.25;
 /// Under this the number is reported, flagged and never decided on.
@@ -154,7 +164,8 @@ pub fn sized_repeat(
     if rate <= 0.0 {
         return rules.max_repeat.min((was + 1).max(was * 2));
     }
-    let wanted = bench_fill(pages) + (rules.min_window_seconds * 1.2 * rate) as usize + 1;
+    let wanted =
+        bench_fill(pages) + (rules.min_window_seconds * BENCH_SIZE_MARGIN * rate) as usize + 1;
     let needed = wanted.div_ceil(pages.max(1));
     (was + 1).max(rules.max_repeat.min(needed))
 }
@@ -222,17 +233,38 @@ mod tests {
     #[test]
     fn repeat_is_sized_to_fill_the_window() {
         let rules = WindowRules::default();
-        // 32 pages at 4 p/s over 8 s: wants 8 + 96 + 1 = 105 pages = 4 feeds.
+        // 32 pages at 4 p/s over 8 s: wants 8 + 120 + 1 = 129 pages = 5 feeds.
         let feed: Vec<f64> = (0..32).map(|i| f64::from(i) * 0.25).collect();
-        assert_eq!(sized_repeat(32, &feed, 8.0, 1, &rules), 4);
+        assert_eq!(sized_repeat(32, &feed, 8.0, 1, &rules), 5);
         // Nothing measured: double.
         assert_eq!(sized_repeat(32, &[], 0.0, 3, &rules), 6);
-        // A burst's window says nothing: the wall clock sizes it (3.2 p/s -> 85 pages).
+        // A burst's window says nothing: the wall clock sizes it (3.2 p/s -> 105 pages).
         let burst: Vec<f64> = (0..32).map(|i| f64::from(i) * 0.0001).collect();
-        assert_eq!(sized_repeat(32, &burst, 10.0, 1, &rules), 3);
+        assert_eq!(sized_repeat(32, &burst, 10.0, 1, &rules), 4);
         // Never less than one more.
         let slow: Vec<f64> = (0..32).map(|i| f64::from(i) * 100.0).collect();
         assert_eq!(sized_repeat(32, &slow, 3100.0, 5, &rules), 6);
+    }
+
+    /// A fast card on a small sample: the next feed is sized from the measured rate
+    /// and fills the window in one step (with margin), never creeping by one.
+    #[test]
+    fn a_fast_card_on_a_small_sample_fills_the_window_in_one_more_feed() {
+        let rules = WindowRules::default();
+        // 3 pages fed 64 times at 15 pages/s: 192 pages over 12.8 s, a short window.
+        let feed: Vec<f64> = (0..192).map(|i| f64::from(i) / 15.0).collect();
+        let next = sized_repeat(3, &feed, 12.8, 64, &rules);
+        // 20 s x 1.5 x 15 p/s = 450 pages (+1) over 3 pages a feed.
+        assert_eq!(next, 151);
+        // That feed's window: 453 pages at 15 p/s, past the 20 s it needs.
+        assert!((next * 3) as f64 / 15.0 >= rules.min_window_seconds);
+        // The first, tiny feed (one pass of 3 pages in 0.4 s: 7.5 p/s by the clock)
+        // jumps straight to the size of its rate (x76), not to x2.
+        let first = [0.0, 0.2, 0.4];
+        assert_eq!(sized_repeat(3, &first, 0.4, 1, &rules), 76);
+        // A nonsense rate stays bounded.
+        let burst: Vec<f64> = (0..3).map(|i| f64::from(i) * 1e-9).collect();
+        assert_eq!(sized_repeat(3, &burst, 1e-9, 1, &rules), BENCH_MAX_REPEAT);
     }
 
     #[test]

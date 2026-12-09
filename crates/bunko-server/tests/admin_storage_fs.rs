@@ -33,10 +33,12 @@ fn get(uri: &str, token: Option<&str>, peer: &str) -> Request<Body> {
     let addr: SocketAddr = format!("{peer}:50000")
         .parse()
         .unwrap_or_else(|_| format!("[{peer}]:50000").parse().expect("peer"));
+    // A browser names the server it talks to (HTTP/1.1 always sends a Host).
     let mut b = Request::builder()
         .method(Method::GET)
         .uri(uri)
-        .extension(ConnectInfo(addr));
+        .extension(ConnectInfo(addr))
+        .header(header::HOST, "localhost:18100");
     if let Some(t) = token {
         b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
     }
@@ -173,6 +175,7 @@ fn post_json(uri: &str, token: &str, peer: &str, body: serde_json::Value) -> Req
         .method(Method::POST)
         .uri(uri)
         .extension(ConnectInfo(addr))
+        .header(header::HOST, "localhost:18100")
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(serde_json::to_vec(&body).unwrap()))
@@ -302,4 +305,61 @@ async fn no_admin_call_sets_the_folder_roots() {
     if h.config_path.exists() {
         assert!(h.saved_config().storage.library.folder_roots.is_empty());
     }
+}
+
+/// `?path=` of the library folder field (`/_admin/api/storage/folder`).
+fn field(p: &Path) -> String {
+    query(p).replacen("/_admin/api/fs", "/_admin/api/storage/folder", 1)
+}
+
+/// "Use another library…" has the setup wizard's folder field: what Bunko finds in a
+/// folder, for admins only, by the Check's rules for where the admin is (an admin
+/// elsewhere without folder roots is told nothing of the folder), and the context
+/// (browsing, the roots) for an admin elsewhere.
+#[tokio::test]
+async fn the_folder_field_answers_admins_by_where_they_are() {
+    let h = with_storage();
+    let admin = h.admin();
+    let lib = h.dir.path().join("Reader Library");
+    for (series, vols) in [("Series A", 2), ("Series B", 1)] {
+        std::fs::create_dir_all(lib.join(series)).unwrap();
+        for v in 1..=vols {
+            std::fs::write(lib.join(series).join(format!("Vol {v}.cbz")), b"zip").unwrap();
+        }
+    }
+    let r = h.send(get(&field(&lib), Some(&admin), "127.0.0.1")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let v = r.json();
+    assert_eq!(v["verdict"], "library", "{v}");
+    assert_eq!(v["title"], "A Mokuro Reader library: 2 series, 3 volumes.");
+    // Elsewhere, no roots: refused, nothing told.
+    let v = h
+        .send(get(&field(&lib), Some(&admin), "203.0.113.10"))
+        .await
+        .json();
+    assert_eq!(v["verdict"], "refused", "{v}");
+    assert_eq!(v["volumes"], 0);
+    assert!(v["detail"].as_str().unwrap().contains("allows none"), "{v}");
+    let v = h
+        .send(get(
+            "/_admin/api/storage/folder",
+            Some(&admin),
+            "203.0.113.10",
+        ))
+        .await
+        .json();
+    assert_eq!(v["browse"], false, "{v}");
+    assert_eq!(v["roots"], json!([]));
+    assert!(v["suggestion"].is_null());
+    // Readers and strangers get nothing.
+    let reader = h.login("reader", Role::Registered);
+    let r = h.send(get(&field(&lib), Some(&reader), "127.0.0.1")).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(!r.text().contains("Series"));
+    let r = h.send(get(&field(&lib), None, "127.0.0.1")).await;
+    assert!(
+        r.status == StatusCode::UNAUTHORIZED || r.status == StatusCode::FORBIDDEN,
+        "{}",
+        r.status
+    );
 }
