@@ -1226,7 +1226,8 @@
   own part; where the size cannot be read the total says "more than".
 - **A missing pack in the install folder is looked for again by itself** every few
   seconds and on "Check again", and the message names where the folder was set (the
-  environment variable or `ocr.install_from`); it no longer asks for a reload.
+  environment variable or `ocr.install_from`); it no longer asks for a reload, and it
+  stands above the presets, in view on a 1024x768 screen.
 - **The folder step looks at the folder again when it is shown** (after Back, and
   after a resume), and Next waits for a folder.
 - **A processor that cannot update itself** (a container, a package manager's install)
