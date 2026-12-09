@@ -2218,24 +2218,29 @@ fn an_echo_cut_before_its_commit_applies_without_a_stat() {
         let t = T::new(mk(), &[("S/v.cbz", b"zip")]);
         t.wait_steady();
         let pid = t.fake.node_at(&format!("{FOLDER}/S/v.cbz")).unwrap().pid;
-        let (fake, store) = (Arc::downgrade(&t.fake), Arc::downgrade(t.s()));
+        let store = Arc::downgrade(t.s());
         let cut = Arc::new(AtomicBool::new(false));
         let c2 = cut.clone();
+        // The hold is set before the rename: the feed may cut the page by itself the
+        // moment the provider has renamed, before the hook below runs, and a hold set
+        // only in the hook then never saw that page (the test failed so, once).
+        let held = Arc::new(Mutex::new(Some(t.fake.hold_page_with(&pid))));
+        let h2 = held.clone();
         t.fake.set_after_hook(Some(Arc::new(move |op| {
             if op != FakeOp::Update {
                 return;
             }
-            let (Some(fake), Some(store)) = (fake.upgrade(), store.upgrade()) else {
+            let (Some(store), Some(held)) = (store.upgrade(), h2.lock().take()) else {
                 return;
             };
             // The provider renamed it; Bunko has not committed yet.
-            let held = fake.hold_page_with(&pid);
             store.feed().poll_now();
             c2.store(held.wait_cut(WAIT), Ordering::SeqCst);
         })));
         let stats = t.fake.calls(FakeOp::Stat);
         fs::rename(t.abs("S/v.cbz"), t.abs("S/w.cbz")).unwrap();
         t.fake.set_after_hook(None);
+        drop(held.lock().take());
         assert!(
             cut.load(Ordering::SeqCst),
             "{name}: a page was cut in between"
