@@ -1206,6 +1206,29 @@
   shows the box ticked for this program's item, unticked with a word for another
   copy's (nothing is written until it is ticked), and ticks and writes it when there
   is none.
+- **Bunko knows its own login item on Windows.** The Startup shortcut is read as the
+  shortcut format lays it out (the working folder and the relative path the tray
+  writes, a path relative to the shortcut's folder, or the local path Explorer and the
+  install script store, in the system code page), so "Start Bunko when I sign in"
+  shows ticked for this program's item, also one made by 0.7, and unticking removes
+  it. Before, the box showed unticked beside an item it had just written.
+- **A setup quit half-way opens again at the next start.** A tray that finds its
+  library's setup still owed opens the setup page once (in Bunko's window, or the
+  browser where there is none), and its menu reads "Finish setup…" until setup ends.
+  The library chosen before the quit, and a typed folder, are offered again
+  (`<storage>/.setup-draft`: the kind and a folder path, nothing else; removed when
+  setup ends).
+- **The OCR step's download counts NVIDIA's CUDA libraries** where the install fetches
+  them beside a pack from the install folder (a further 1.4 GB on a CUDA pack), as its
+  own part; where the size cannot be read the total says "more than".
+- **A missing pack in the install folder is looked for again by itself** every few
+  seconds and on "Check again", and the message names where the folder was set (the
+  environment variable or `ocr.install_from`); it no longer asks for a reload.
+- **The folder step looks at the folder again when it is shown** (after Back, and
+  after a resume), and Next waits for a folder.
+- **A processor that cannot update itself** (a container, a package manager's install)
+  and finds the library on a newer release says to update the way it was installed,
+  not to turn on automatic updates that are already on.
 - **`MOKURO_UPDATE_CHECK=false` turns automatic updates off again** (unless
   `MOKURO_UPDATE_AUTO` says otherwise), as the file's `check: false` does.
 - **An unfinished wizard resumes into the install step only for the install it asked
@@ -1233,7 +1256,9 @@
   computer and the desktop app's pages: a vendor the name starts with is not repeated.
 - **Bunko's window could be larger than the screen** (a 1024x768 screen): its size and a
   remembered position are fitted to the monitor it opens on, with room for the frame
-  and a task bar.
+  and a task bar. On Windows it is fitted to the monitor's work area with the frame as
+  measured, so it stays above the taskbar, and opens in the middle of that area when
+  no position is remembered.
 - **A close request from the system was logged as "menu: quit_on_signal"**; only where
   it came from is logged now. Option groups (the pairing page's certificate question)
   no longer show the browser's own fieldset frame.
