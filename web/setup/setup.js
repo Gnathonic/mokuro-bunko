@@ -36,6 +36,7 @@
     let attempting = false; // a Connect this page started that the server still runs
     let signInTab = null; // the tab a browser sign-in opens in
     let folderField = null; // the library folder field (_static/folder-field.js)
+    let folderFieldNew = false; // made by this showing of the step (it looks by itself)
 
     const NAMES = {
         local: 'this computer', gdrive: 'Google Drive', onedrive: 'OneDrive',
@@ -92,6 +93,7 @@
         const first = $(id).querySelector('input:not([type=radio]):not([type=checkbox]):not([disabled]), select, button.btn--primary');
         if (first && at > 0) first.focus();
         if (id === 'step-where') enterWhere();
+        if (id === 'step-connect') enterConnect();
         if (id === 'step-readers') enterReaders();
         if (id === 'step-registration') registrationSeen = true;
         if (id === 'step-admin') enterAdmin();
@@ -748,10 +750,10 @@
     // in the folder, shown as soon as it is chosen or typed.
     function setupFolderField(conf) {
         const lib = options.library || {};
-        if (folderField) {
-            folderField.refresh();
-            return;
-        }
+        // Made once; the step looks at the folder again each time it is shown
+        // (enterConnect).
+        if (folderField) return;
+        folderFieldNew = true;
         const pinned = (conf.pinned || {}).path || (options.pinned || {}).path || '';
         folderField = window.BunkoFolderField.attach($('folder-field'), {
             id: 'folder-path',
@@ -769,6 +771,18 @@
                 if (!attempting) $('connect-btn').disabled = !!look && look.usable === false;
             },
         });
+    }
+
+    // The folder step shown (on its way forward, or back from a later step): the field
+    // looks at the folder again, as it may have changed meanwhile (Bunko made a folder
+    // that was not there; files were added). A field made just now looks by itself.
+    function enterConnect() {
+        if (where !== 'folder' || !folderField) return;
+        if (folderFieldNew) {
+            folderFieldNew = false;
+            return;
+        }
+        folderField.refresh();
     }
 
     // The folder is connected (its Check ran): a folder that is not there yet is made
