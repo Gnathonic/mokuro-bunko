@@ -156,7 +156,7 @@ impl ShellLink {
             } else {
                 let bytes = b.get(at..at.checked_add(count)?)?;
                 at += count;
-                String::from_utf8_lossy(bytes).into_owned()
+                decode_ansi(bytes)
             };
             Some(Some(text))
         };
@@ -197,8 +197,36 @@ impl ShellLink {
     }
 }
 
+/// A shortcut's ANSI text: in the system's ANSI code page on Windows (a user folder
+/// with an accented or Japanese name is not UTF-8 there); elsewhere, where no such
+/// shortcut is made, as UTF-8 with replacements.
+fn decode_ansi(bytes: &[u8]) -> String {
+    #[cfg(windows)]
+    if let Some(s) = windows_ansi(bytes) {
+        return s;
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// `bytes` in the system's ANSI code page (`MultiByteToWideChar(CP_ACP)`).
+#[cfg(windows)]
+fn windows_ansi(bytes: &[u8]) -> Option<String> {
+    use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    let len = i32::try_from(bytes.len()).ok()?;
+    // SAFETY: `bytes` is `len` bytes long; a null output with 0 asks for the length.
+    let n = unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0) };
+    let mut wide = vec![0u16; usize::try_from(n).ok().filter(|&n| n > 0)?];
+    // SAFETY: `wide` holds the `n` units the first call asked for.
+    let m = unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n) };
+    wide.truncate(usize::try_from(m).ok().filter(|&m| m > 0)?);
+    Some(String::from_utf16_lossy(&wide))
+}
+
 /// LinkInfo's local base path joined with its common path suffix (Unicode when the
-/// header carries the Unicode offsets, else ANSI).
+/// header carries the Unicode offsets, else ANSI in the system's code page).
 fn link_info_local_path(info: &[u8]) -> Option<String> {
     let u32_at = |at: usize| -> Option<usize> {
         Some(u32::from_le_bytes(info.get(at..at + 4)?.try_into().ok()?) as usize)
@@ -211,7 +239,7 @@ fn link_info_local_path(info: &[u8]) -> Option<String> {
     let ansi = |off: usize| -> Option<String> {
         let rest = info.get(off..)?;
         let end = rest.iter().position(|&c| c == 0)?;
-        Some(String::from_utf8_lossy(&rest[..end]).into_owned())
+        Some(decode_ansi(&rest[..end]))
     };
     let wide = |off: usize| -> Option<String> {
         let rest = info.get(off..)?;
@@ -686,6 +714,80 @@ mod tests {
             Some(r"c:\x.exe")
         );
         assert_eq!(windows_path_key(r"relative\x.exe"), None);
+    }
+
+    /// A LinkInfo with Unicode offsets (header 0x24) is read in Unicode: a user folder
+    /// with a Japanese name matches, whatever its ANSI bytes say.
+    #[test]
+    fn a_link_info_unicode_path_is_preferred() {
+        let target = r"C:\Users\たろう\AppData\Local\mokuro-bunko\app\mokuro-bunko.exe";
+        let mut b = lnk_header(0x82, &[]);
+        let ansi = b"C:\\Users\\??\\AppData\\Local\\mokuro-bunko\\app\\mokuro-bunko.exe\0";
+        let wide: Vec<u8> = target
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let header = 0x24u32;
+        let ansi_at = header;
+        let suffix_at = ansi_at + ansi.len() as u32; // an empty ANSI suffix
+        let wide_at = suffix_at + 1;
+        let wide_suffix_at = wide_at + wide.len() as u32; // an empty Unicode suffix
+        let size = wide_suffix_at + 2;
+        for v in [
+            size,
+            header,
+            1,
+            0,
+            ansi_at,
+            0,
+            suffix_at,
+            wide_at,
+            wide_suffix_at,
+        ] {
+            b.extend(v.to_le_bytes());
+        }
+        b.extend(ansi);
+        b.push(0);
+        b.extend(&wide);
+        b.extend([0, 0]);
+        assert_eq!(
+            ShellLink::parse(&b).unwrap().local_path.as_deref(),
+            Some(target)
+        );
+        assert!(entry_names(&b, Path::new(target)));
+    }
+
+    /// Windows: ANSI text is read in the system's code page, as a shortcut made there
+    /// writes it.
+    #[cfg(windows)]
+    #[test]
+    fn ansi_text_is_the_system_code_page() {
+        use windows_sys::Win32::Globalization::{CP_ACP, WideCharToMultiByte};
+        let text = "C:\\Users\\Andr\u{e9}\\mokuro-bunko.exe";
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let mut out = vec![0u8; 256];
+        let mut defaulted = 0;
+        // SAFETY: buffers sized as passed.
+        let n = unsafe {
+            WideCharToMultiByte(
+                CP_ACP,
+                0,
+                wide.as_ptr(),
+                wide.len() as i32,
+                out.as_mut_ptr(),
+                out.len() as i32,
+                std::ptr::null(),
+                &mut defaulted,
+            )
+        };
+        assert!(n > 0);
+        out.truncate(n as usize);
+        if defaulted == 0 {
+            // The code page has every character: it comes back as it was.
+            assert_eq!(decode_ansi(&out), text);
+        }
+        assert_eq!(decode_ansi(b"C:\\x\\y.exe"), "C:\\x\\y.exe");
     }
 
     /// A relative path rooted without a drive (`\mokuro-bunko.exe`) is the root of the

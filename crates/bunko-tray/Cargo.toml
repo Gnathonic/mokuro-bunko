@@ -60,7 +60,7 @@ libc = "0.2"
 mslnk = "0.1"
 # Whether a server or processor the tray watches is still running (discover::pid_alive).
 # Its UI thread's windows answer a close request (app/native.rs: WM_CLOSE quits the tray).
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 tempfile.workspace = true
