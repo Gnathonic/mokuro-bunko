@@ -1222,8 +1222,10 @@
   (`<storage>/.setup-draft`: the kind and a folder path, nothing else; removed when
   setup ends).
 - **The OCR step's download counts NVIDIA's CUDA libraries** where the install fetches
-  them beside a pack from the install folder (a further 1.4 GB on a CUDA pack), as its
-  own part; where the size cannot be read the total says "more than".
+  them beside a pack from the install folder (a further 1.3 GB on a CUDA pack), as its
+  own part; where the size cannot be read the total says "more than". The install's
+  log and status lines count sizes as the page does (1 MB = 1024 x 1024 bytes), so the
+  two give the same figures.
 - **A missing pack in the install folder is looked for again by itself** every few
   seconds and on "Check again", and the message names where the folder was set (the
   environment variable or `ocr.install_from`); it no longer asks for a reload, and it

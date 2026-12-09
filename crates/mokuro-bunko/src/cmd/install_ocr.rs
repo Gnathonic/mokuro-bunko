@@ -1560,8 +1560,9 @@ mod full {
         }
     }
 
-    fn mb(n: u64) -> String {
-        format!("{:.0} MB", n as f64 / 1e6)
+    /// A size as the setup page writes it (1 MB = 1024 x 1024 bytes).
+    pub(crate) fn mb(n: u64) -> String {
+        format!("{:.0} MB", n as f64 / (1024.0 * 1024.0))
     }
 
     /// Download (or take from `from`), verify and activate this release's pack.

@@ -672,7 +672,7 @@ impl Progress {
             tracing::info!(
                 "update: {} {pct}% of {:.0} MB",
                 self.name,
-                self.total as f64 / 1e6
+                self.total as f64 / (1024.0 * 1024.0)
             );
             self.next = (pct / 10 + 1) * 10;
         }

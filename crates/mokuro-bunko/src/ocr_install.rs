@@ -2076,13 +2076,18 @@ pub fn stage_text(v: &OcrInstall) -> String {
     out
 }
 
+/// A size as the setup page writes it (1 MB = 1024 x 1024 bytes, GB from 1024 MB).
 fn size(n: u64) -> String {
-    if n >= 1_000_000_000 {
-        format!("{:.1} GB", n as f64 / 1e9)
+    let mb = n as f64 / MIB as f64;
+    if mb >= 1024.0 {
+        format!("{:.1} GB", mb / 1024.0)
     } else {
-        format!("{:.0} MB", n as f64 / 1e6)
+        format!("{mb:.0} MB")
     }
 }
+
+/// The page's megabyte (and the model store's progress line's).
+const MIB: u64 = 1024 * 1024;
 
 /// `2026-…Z  INFO downloading x.pt2: 120 / 900 MB (13%), 40.1 MB/s` → (name, bytes
 /// done, bytes total, percent).
@@ -2095,8 +2100,8 @@ fn parse_model_download(line: &str) -> Option<(String, u64, u64, u32)> {
     let (pct, _) = rest.split_once("%)")?;
     Some((
         name.to_string(),
-        done.trim().parse::<u64>().ok()? * 1_000_000,
-        total.trim().parse::<u64>().ok()? * 1_000_000,
+        done.trim().parse::<u64>().ok()? * MIB,
+        total.trim().parse::<u64>().ok()? * MIB,
         pct.trim().parse::<f64>().ok()?.round().clamp(0.0, 100.0) as u32,
     ))
 }
@@ -2130,6 +2135,17 @@ fn strip_log_prefix(line: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sizes in the install's lines are counted as the setup page counts them (1 MB =
+    /// 1024 x 1024 bytes): the CUDA libraries the page calls 1.4 GB are "1.4 GB" here.
+    #[test]
+    fn sizes_are_counted_as_the_page_counts_them() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(size(321 * MIB), "321 MB");
+        assert_eq!(size(1429 * MIB), "1.4 GB");
+        assert_eq!(size(1023 * MIB), "1023 MB");
+        assert_eq!(crate::cmd::install_ocr::mb(1429 * MIB), "1429 MB");
+    }
 
     #[test]
     fn events_become_the_state() {
@@ -2171,7 +2187,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(v.percent, Some(50));
-        assert_eq!(v.total_bytes, Some(900_000_000));
+        assert_eq!(v.total_bytes, Some(900 * MIB));
         assert_eq!(v.message.as_deref(), Some("file 2 of 4: hayai.pt2"));
         // Plain lines are only logged; a failure event is kept for the end.
         assert!(t.line("Installed /x/backends/torch-cpu", false).is_none());
@@ -2250,11 +2266,11 @@ mod tests {
         // The store's progress line counts within the file being fetched.
         let v = t
             .line(
-                "2026-10-09T12:00:00.000Z  INFO downloading vision.onnx: 300 / 600 MB (50%), 40.0 MB/s",
+                "2026-10-09T12:00:00.000Z  INFO downloading vision.onnx: 287 / 572 MB (50%), 40.0 MB/s",
                 false,
             )
             .unwrap();
-        assert_eq!(part(&v, "model:hayai-nova").done_bytes, Some(300_000_000));
+        assert_eq!(part(&v, "model:hayai-nova").done_bytes, Some(287 * MIB));
         assert_eq!(part(&v, "model:hayai-nova").percent, Some(30));
         let v = ev(
             &mut t,
@@ -2397,8 +2413,8 @@ mod tests {
             state: "running".into(),
             stage: "downloading".into(),
             percent: Some(42),
-            done_bytes: Some(1_200_000_000),
-            total_bytes: Some(2_900_000_000),
+            done_bytes: Some(1229 * MIB),
+            total_bytes: Some(2970 * MIB),
             variant: Some("cu130".into()),
             ..OcrInstall::default()
         };
