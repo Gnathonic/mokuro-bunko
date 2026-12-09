@@ -133,6 +133,8 @@ pub struct App {
     resume_checked: bool,
     /// When this tray started (how long a half-finished setup's server may take to say so).
     started: Instant,
+    /// The setup app started this tray ([`FROM_SETUP_ENV`]).
+    from_setup: bool,
     /// Each role's last status that came from a live answer, and when (restart grace).
     last_good: HashMap<String, (Status, Instant)>,
     /// Which "the update needs you" alarms were already shown.
@@ -288,6 +290,10 @@ fn first_run_decision(found: Option<&Path>, running: &[String]) -> Option<String
     }
 }
 
+/// Set (to `1`) by the setup app (`mokuro-bunko gui`) on the tray it starts when it
+/// hands its server over: that tray opens no second setup page in that start.
+pub const FROM_SETUP_ENV: &str = "BUNKO_TRAY_FROM_SETUP";
+
 /// How long a start waits for the library server it runs to say whether its setup is
 /// finished (it answers within seconds; a slow disk or a cloud library takes longer).
 const RESUME_WAIT: Duration = Duration::from_secs(180);
@@ -308,16 +314,24 @@ enum SetupResume {
 /// first-run setup (a setup quit half-way), so that its wizard opens again (not asked
 /// when this start's first run opened the wizard). `runs_server`: tray.json
 /// has this tray run a library server; `owed`: that server's word once it answers with
-/// its library (`None`: not yet); `page`: the menu's admin link; `waited`: since start.
+/// its library (`None`: not yet); `page`: the menu's admin link; `waited`: since start;
+/// `from_setup`: the setup app started this tray when it handed its server over
+/// ([`FROM_SETUP_ENV`]): the page that did so is the wizard, so nothing opens.
 /// The same at a start at login as at any other: the login item starts the program with
 /// the arguments of a start by hand (`autostart::launch_command`), and a library whose
 /// setup is not finished reads nothing until it is.
 fn setup_resume_decision(
+    from_setup: bool,
     runs_server: bool,
     owed: Option<bool>,
     page: Option<&str>,
     waited: Duration,
 ) -> SetupResume {
+    if from_setup {
+        return SetupResume::Nothing(
+            "this tray was started by the setup's hand-off: its page runs the wizard".into(),
+        );
+    }
     if !runs_server {
         return SetupResume::Nothing("this tray runs no library server".into());
     }
@@ -531,6 +545,7 @@ impl App {
             first_run_checked: false,
             resume_checked: false,
             started: Instant::now(),
+            from_setup: std::env::var_os(FROM_SETUP_ENV).is_some_and(|v| v == "1"),
             last_good: HashMap::new(),
             notified: Notified::default(),
             storage_notices: crate::model::StorageNotices::default(),
@@ -1033,7 +1048,13 @@ impl App {
             .and_then(|s| s.library)
             .map(|l| l.setup_owed == Some(true));
         let page = self.model.as_ref().and_then(|m| m.admin_url.clone());
-        match setup_resume_decision(runs_server, owed, page.as_deref(), self.started.elapsed()) {
+        match setup_resume_decision(
+            self.from_setup,
+            runs_server,
+            owed,
+            page.as_deref(),
+            self.started.elapsed(),
+        ) {
             SetupResume::Wait => {}
             SetupResume::Open(page) => {
                 self.resume_checked = true;
@@ -1571,33 +1592,41 @@ mod tests {
         let page = Some("/app/library/_admin");
         let soon = Duration::from_secs(5);
         assert_eq!(
-            setup_resume_decision(true, Some(true), page, soon),
+            setup_resume_decision(false, true, Some(true), page, soon),
             SetupResume::Open("/app/library/_admin".into())
         );
         // Finished: nothing, however long it took to say so.
         for waited in [soon, RESUME_WAIT * 2] {
             assert!(matches!(
-                setup_resume_decision(true, Some(false), page, waited),
+                setup_resume_decision(false, true, Some(false), page, waited),
                 SetupResume::Nothing(_)
             ));
         }
         // Not answering yet (or no link yet): wait, then give up.
         assert_eq!(
-            setup_resume_decision(true, None, page, soon),
+            setup_resume_decision(false, true, None, page, soon),
             SetupResume::Wait
         );
         assert_eq!(
-            setup_resume_decision(true, Some(true), None, soon),
+            setup_resume_decision(false, true, Some(true), None, soon),
             SetupResume::Wait
         );
-        let SetupResume::Nothing(why) = setup_resume_decision(true, None, page, RESUME_WAIT + soon)
+        let SetupResume::Nothing(why) =
+            setup_resume_decision(false, true, None, page, RESUME_WAIT + soon)
         else {
             panic!("gives up");
         };
         assert!(why.contains("did not say"), "{why}");
+        // A tray the setup's own hand-off started: the page that started it runs the
+        // wizard already.
+        let SetupResume::Nothing(why) = setup_resume_decision(true, true, Some(true), page, soon)
+        else {
+            panic!("a tray the setup started opens no second setup");
+        };
+        assert!(why.contains("hand-off"), "{why}");
         // A tray that runs no library server (a processor, or one it only watches).
         assert!(matches!(
-            setup_resume_decision(false, Some(true), page, soon),
+            setup_resume_decision(false, false, Some(true), page, soon),
             SetupResume::Nothing(_)
         ));
     }

@@ -678,7 +678,9 @@ pub(crate) async fn hand_to_tray_at(
             return None;
         }
         let _ = std::fs::create_dir_all(log.parent()?);
-        match spawn::spawn_detached(&cmd.0, &cmd.1, &log) {
+        // The page that hands over is the wizard: the tray opens no second one.
+        let envs = [(tray::FROM_SETUP_ENV, "1")];
+        match spawn::spawn_detached_env(&cmd.0, &cmd.1, &log, &envs) {
             Ok(pid) => Some(format!(
                 "started the tray (pid {pid}); it runs the {}",
                 role.as_str()

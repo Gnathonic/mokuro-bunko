@@ -6,12 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-/// Start `exe args...` in the background; returns its pid.
-pub fn spawn_detached(exe: &Path, args: &[String], log: &Path) -> std::io::Result<u32> {
-    spawn_detached_env(exe, args, log, &[])
-}
-
-/// [`spawn_detached`] with extra environment variables.
+/// Start `exe args...` in the background, with the extra environment variables
+/// `envs`; returns its pid.
 pub fn spawn_detached_env(
     exe: &Path,
     args: &[String],
@@ -183,7 +179,7 @@ mod tests {
             "-c".to_string(),
             "printf 'NO_COLOR=%s.' \"$NO_COLOR\"".to_string(),
         ];
-        spawn_detached(Path::new("sh"), &args, &log).unwrap();
+        spawn_detached_env(Path::new("sh"), &args, &log, &[]).unwrap();
         // Wait for its whole line (a loaded machine may start it late).
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         let mut out = String::new();

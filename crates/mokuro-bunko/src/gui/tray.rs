@@ -43,6 +43,13 @@ pub fn config_path(exe: &Path) -> PathBuf {
     }
 }
 
+/// Set on a tray the setup app starts when it hands its server over: that tray opens no
+/// second setup page (`bunko_tray::app::FROM_SETUP_ENV`; the lite build starts no tray).
+#[cfg(feature = "tray")]
+pub const FROM_SETUP_ENV: &str = bunko_tray::app::FROM_SETUP_ENV;
+#[cfg(not(feature = "tray"))]
+pub const FROM_SETUP_ENV: &str = "BUNKO_TRAY_FROM_SETUP";
+
 /// How to start the tray of this program (`exe`): `mokuro-bunko tray`, on Windows the
 /// app `mokuro-bunko.exe`. None in the lite build, which has no tray.
 pub fn tray_command(exe: &Path) -> Option<(PathBuf, Vec<String>)> {
