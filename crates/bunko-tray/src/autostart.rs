@@ -158,8 +158,12 @@ impl ShellLink {
         if let Some(rel) = &self.relative_path {
             if is_windows_absolute(rel) {
                 out.push(rel.clone());
-            } else if let Some(dir) = &self.working_dir {
-                out.push(format!("{}\\{rel}", dir.trim_end_matches(['\\', '/'])));
+            } else if let Some(t) = self
+                .working_dir
+                .as_deref()
+                .and_then(|d| windows_join(d, rel))
+            {
+                out.push(t);
             }
         }
         out.extend(self.local_path.clone());
@@ -217,6 +221,26 @@ fn is_windows_absolute(p: &str) -> bool {
     (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
         || p.starts_with("\\\\")
         || p.starts_with("//")
+}
+
+/// `rel` resolved against the folder `base` as Windows does: a full path stays, one
+/// rooted without a drive (`\x`) is on `base`'s drive, a drive-relative one (`C:x`) is
+/// not resolved (None), anything else is joined.
+fn windows_join(base: &str, rel: &str) -> Option<String> {
+    if is_windows_absolute(rel) {
+        return Some(rel.to_string());
+    }
+    let r = rel.as_bytes();
+    if r.len() >= 2 && r[0].is_ascii_alphabetic() && r[1] == b':' {
+        return None;
+    }
+    if rel.starts_with(['\\', '/']) {
+        let b = base.as_bytes();
+        let drive =
+            (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':').then(|| &base[..2])?;
+        return Some(format!("{drive}{rel}"));
+    }
+    Some(format!("{}\\{rel}", base.trim_end_matches(['\\', '/'])))
 }
 
 /// A Windows path as one key to compare: either slash, any case, `.` and `..` worked
@@ -599,6 +623,24 @@ mod tests {
         lnk_string(&mut b, r"D:\Bunko\mokuro-bunko.exe");
         assert!(entry_names(&b, Path::new(r"d:\bunko\MOKURO-BUNKO.EXE")));
         assert!(!entry_names(&b, Path::new(r"D:\Bunko2\mokuro-bunko.exe")));
+    }
+
+    /// A relative path rooted without a drive (`\mokuro-bunko.exe`) is the drive's root,
+    /// never a file in the working folder.
+    #[test]
+    fn a_rooted_relative_path_is_not_joined() {
+        // Flags: NAME, RELATIVE_PATH, WORKING_DIR, Unicode.
+        let mut b = lnk_header(0x9c, &[]);
+        lnk_string(&mut b, "Mokuro Bunko");
+        lnk_string(&mut b, r"\mokuro-bunko.exe");
+        lnk_string(&mut b, r"C:\Users\a\mb\app");
+        assert!(!entry_names(
+            &b,
+            Path::new(r"C:\Users\a\mb\app\mokuro-bunko.exe")
+        ));
+        // Rooted on the working folder's drive.
+        assert!(entry_names(&b, Path::new(r"C:\mokuro-bunko.exe")));
+        assert!(!entry_names(&b, Path::new(r"D:\mokuro-bunko.exe")));
     }
 
     /// A shortcut cut short anywhere, or bytes that are no shortcut, belong to no one.
