@@ -2514,22 +2514,24 @@ fn release_waits_for_the_operation_in_flight() {
     t.wait_steady();
     wait_holder(t.s());
     t.fake.set_latency(Duration::from_millis(300));
-    let started = Arc::new(AtomicBool::new(false));
+    let uploads = t.fake.calls(FakeOp::Upload);
     let writer = {
         let (src, dest) = (t.local("in-flight", b"bytes"), t.abs("S/in-flight.json"));
-        let started = started.clone();
         std::thread::spawn(move || {
             let w = WriteIntent::new(
                 Mode::CreateNew,
                 Origin::Dav { user: None },
                 Durability::Sync,
             );
-            started.store(true, Ordering::SeqCst);
             fs::publish(src, dest, &w)
         })
     };
-    wait_until("the write", || started.load(Ordering::SeqCst));
-    std::thread::sleep(Duration::from_millis(150));
+    // In flight means its upload has started (a call is counted as it starts, before
+    // the latency): a write that has not reached the provider yet is rightly refused
+    // by a release, and a fixed sleep let a slow machine release first.
+    wait_until("the write's upload to start", || {
+        t.fake.calls(FakeOp::Upload) > uploads
+    });
     assert!(t.s().release_lease(Duration::from_secs(20)).unwrap());
     writer.join().unwrap().unwrap();
     let log = t.fake.upload_log();
