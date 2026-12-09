@@ -63,27 +63,182 @@ pub fn entry_names(entry: &[u8], prog: &Path) -> bool {
     if text.contains(&format!("<string>{}</string>", xml(&prog_text))) {
         return true;
     }
-    // A shortcut (its header starts 4C 00 00 00) keeps its target's path, in ANSI or
-    // UTF-16 (any case on Windows).
-    if !entry.starts_with(&[0x4c, 0, 0, 0]) {
+    // A Windows shortcut: the targets it names, read as [MS-SHLLINK] lays them out.
+    let Some(link) = ShellLink::parse(entry) else {
         return false;
+    };
+    let want = windows_path_key(&prog_text);
+    !want.is_empty() && link.targets().iter().any(|t| windows_path_key(t) == want)
+}
+
+/// What a Windows shortcut (`.lnk`, [MS-SHLLINK]) says about its target. Bunko's own
+/// shortcut (written by `mslnk`, by 0.7 as now) holds no full path: only the working
+/// folder and `./mokuro-bunko.exe` relative to it. Shortcuts made by Explorer or
+/// `WScript.Shell` (`install.ps1`) also keep the full path in their LinkInfo.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ShellLink {
+    pub name: Option<String>,
+    pub relative_path: Option<String>,
+    pub working_dir: Option<String>,
+    pub arguments: Option<String>,
+    /// LinkInfo's local base path with its common path suffix, when it has one.
+    pub local_path: Option<String>,
+}
+
+impl ShellLink {
+    const HEADER_SIZE: usize = 0x4c;
+    const CLSID: [u8; 16] = [
+        0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x46,
+    ];
+
+    /// Reads a shortcut; `None` when `b` is not one (or is cut short).
+    pub fn parse(b: &[u8]) -> Option<ShellLink> {
+        let u16_at = |at: usize| -> Option<usize> {
+            Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?) as usize)
+        };
+        let u32_at = |at: usize| -> Option<usize> {
+            Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize)
+        };
+        if u32_at(0)? != Self::HEADER_SIZE || b.get(4..20)? != Self::CLSID {
+            return None;
+        }
+        let flags = u32_at(0x14)?;
+        let has = |bit: usize| flags & bit != 0;
+        let unicode = has(0x80);
+        let mut at = Self::HEADER_SIZE;
+        // LinkTargetIDList: its size, then the list (not read: the paths below say it).
+        if has(0x01) {
+            at = at.checked_add(2 + u16_at(at)?)?;
+        }
+        let mut link = ShellLink::default();
+        // LinkInfo: its size counts itself.
+        if has(0x02) {
+            let size = u32_at(at)?;
+            let info = b.get(at..at.checked_add(size)?)?;
+            link.local_path = link_info_local_path(info);
+            at += size;
+        }
+        // StringData: NAME, RELATIVE_PATH, WORKING_DIR, COMMAND_LINE_ARGUMENTS,
+        // ICON_LOCATION, each when its flag says so: a count of characters, then them.
+        let mut string = |bit: usize| -> Option<Option<String>> {
+            if !has(bit) {
+                return Some(None);
+            }
+            let count = u16_at(at)?;
+            at += 2;
+            let text = if unicode {
+                let bytes = b.get(at..at.checked_add(count * 2)?)?;
+                at += count * 2;
+                let units: Vec<u16> = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect();
+                String::from_utf16_lossy(&units)
+            } else {
+                let bytes = b.get(at..at.checked_add(count)?)?;
+                at += count;
+                String::from_utf8_lossy(bytes).into_owned()
+            };
+            Some(Some(text))
+        };
+        link.name = string(0x04)?;
+        link.relative_path = string(0x08)?;
+        link.working_dir = string(0x10)?;
+        link.arguments = string(0x20)?;
+        Some(link)
     }
-    let lower = prog_text.to_lowercase();
-    let ansi = String::from_utf8_lossy(entry).to_lowercase();
-    if ansi.contains(&lower) {
-        return true;
+
+    /// The full paths this shortcut may start: the working folder joined with the
+    /// relative path, the relative path itself when it is a full path, and LinkInfo's.
+    pub fn targets(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(rel) = &self.relative_path {
+            if is_windows_absolute(rel) {
+                out.push(rel.clone());
+            } else if let Some(dir) = &self.working_dir {
+                out.push(format!("{}\\{rel}", dir.trim_end_matches(['\\', '/'])));
+            }
+        }
+        out.extend(self.local_path.clone());
+        out
     }
-    // UTF-16 at either byte alignment.
-    let utf16 = |bytes: &[u8]| {
-        let units: Vec<u16> = bytes
+}
+
+/// LinkInfo's local base path joined with its common path suffix (Unicode when the
+/// header carries the Unicode offsets, else ANSI).
+fn link_info_local_path(info: &[u8]) -> Option<String> {
+    let u32_at = |at: usize| -> Option<usize> {
+        Some(u32::from_le_bytes(info.get(at..at + 4)?.try_into().ok()?) as usize)
+    };
+    let header = u32_at(4)?;
+    let flags = u32_at(8)?;
+    if flags & 0x01 == 0 {
+        return None;
+    }
+    let ansi = |off: usize| -> Option<String> {
+        let rest = info.get(off..)?;
+        let end = rest.iter().position(|&c| c == 0)?;
+        Some(String::from_utf8_lossy(&rest[..end]).into_owned())
+    };
+    let wide = |off: usize| -> Option<String> {
+        let rest = info.get(off..)?;
+        let units: Vec<u16> = rest
             .as_chunks::<2>()
             .0
             .iter()
             .map(|c| u16::from_le_bytes(*c))
+            .take_while(|&u| u != 0)
             .collect();
-        String::from_utf16_lossy(&units).to_lowercase()
+        Some(String::from_utf16_lossy(&units))
     };
-    utf16(entry).contains(&lower) || utf16(entry.get(1..).unwrap_or_default()).contains(&lower)
+    if header >= 0x24
+        && let (Some(base), Some(suffix)) = (wide(u32_at(0x1c)?), wide(u32_at(0x20)?))
+    {
+        return Some(join_base_suffix(&base, &suffix));
+    }
+    let base = ansi(u32_at(0x10)?)?;
+    let suffix = ansi(u32_at(0x18)?).unwrap_or_default();
+    Some(join_base_suffix(&base, &suffix))
+}
+
+fn join_base_suffix(base: &str, suffix: &str) -> String {
+    if suffix.is_empty() || base.ends_with(['\\', '/']) {
+        format!("{base}{suffix}")
+    } else {
+        format!("{base}\\{suffix}")
+    }
+}
+
+fn is_windows_absolute(p: &str) -> bool {
+    let b = p.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
+        || p.starts_with("\\\\")
+        || p.starts_with("//")
+}
+
+/// A Windows path as one key to compare: either slash, any case, `.` and `..` worked
+/// out, no `\\?\` prefix, no trailing slash.
+fn windows_path_key(p: &str) -> String {
+    let p = p.strip_prefix(r"\\?\").unwrap_or(p);
+    let unc = p.starts_with("\\\\") || p.starts_with("//");
+    let mut parts: Vec<String> = Vec::new();
+    for part in p.split(['\\', '/']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                // Never above the drive (or the UNC server).
+                if parts.len() > 1 {
+                    parts.pop();
+                }
+            }
+            _ => parts.push(part.to_lowercase()),
+        }
+    }
+    let joined = parts.join("\\");
+    if unc { format!("\\\\{joined}") } else { joined }
 }
 
 /// What a login item runs to start the tray of the program `exe`: `(program, args)`.
@@ -308,16 +463,197 @@ mod tests {
         let plist = launchd_plist(mine);
         assert!(entry_names(plist.as_bytes(), mine));
         assert!(!entry_names(plist.as_bytes(), other));
-        // A shortcut's target in UTF-16.
-        let target = r"C:\Users\a\AppData\Local\mokuro-bunko\app\mokuro-bunko.exe";
-        let mut lnk = vec![0x4c, 0, 0, 0, 1];
-        lnk.extend(
-            target
-                .to_uppercase()
-                .encode_utf16()
-                .flat_map(u16::to_le_bytes),
+    }
+
+    /// A shell link header with `flags` and an ID list of `id_list` bytes (its items:
+    /// opaque here, closed by the 2-byte terminator).
+    fn lnk_header(flags: u32, id_list: &[u8]) -> Vec<u8> {
+        let mut b = vec![0u8; ShellLink::HEADER_SIZE];
+        b[0..4].copy_from_slice(&(ShellLink::HEADER_SIZE as u32).to_le_bytes());
+        b[4..20].copy_from_slice(&ShellLink::CLSID);
+        b[0x14..0x18].copy_from_slice(&flags.to_le_bytes());
+        b[0x3c..0x40].copy_from_slice(&1u32.to_le_bytes()); // SW_SHOWNORMAL
+        if flags & 1 != 0 {
+            let size = id_list.len() + 2;
+            b.extend((size as u16).to_le_bytes());
+            b.extend(id_list);
+            b.extend([0, 0]);
+        }
+        b
+    }
+
+    fn lnk_string(b: &mut Vec<u8>, s: &str) {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        b.extend((units.len() as u16).to_le_bytes());
+        b.extend(units.iter().flat_map(|u| u.to_le_bytes()));
+    }
+
+    /// The shortcut `write_entry` (`mslnk`, as Bunko 0.7 too) makes, byte for byte in
+    /// its shape: flags 0x9d (an ID list, NAME, RELATIVE_PATH, WORKING_DIR, Unicode),
+    /// no LinkInfo, no full path anywhere.
+    fn mslnk_shaped(working_dir: &str) -> Vec<u8> {
+        // An ID list item: size, then opaque bytes (a real one names each folder).
+        let item = [
+            0x14, 0x00, 0x1f, 0x50, 0xe0, 0x4f, 0xd0, 0x20, 0xea, 0x3a, 0x69, 0x10,
+        ]
+        .into_iter()
+        .chain([0xa2, 0xd8, 0x08, 0x00, 0x2b, 0x30, 0x30, 0x9d])
+        .collect::<Vec<u8>>();
+        let mut b = lnk_header(0x9d, &item);
+        lnk_string(&mut b, "Mokuro Bunko");
+        lnk_string(&mut b, "./mokuro-bunko.exe");
+        lnk_string(&mut b, working_dir);
+        b
+    }
+
+    #[test]
+    fn reads_bunkos_own_shortcut() {
+        let lnk = mslnk_shaped(r"C:\Users\a\mb\app");
+        let parsed = ShellLink::parse(&lnk).unwrap();
+        assert_eq!(parsed.name.as_deref(), Some("Mokuro Bunko"));
+        assert_eq!(parsed.relative_path.as_deref(), Some("./mokuro-bunko.exe"));
+        assert_eq!(parsed.working_dir.as_deref(), Some(r"C:\Users\a\mb\app"));
+        assert_eq!(parsed.local_path, None);
+        // This program's, in any case and with either slash.
+        assert!(entry_names(
+            &lnk,
+            Path::new(r"C:\Users\a\mb\app\mokuro-bunko.exe")
+        ));
+        assert!(entry_names(
+            &lnk,
+            Path::new(r"c:\users\A\MB\app\Mokuro-Bunko.exe")
+        ));
+        assert!(entry_names(
+            &lnk,
+            Path::new("C:/Users/a/mb/app/mokuro-bunko.exe")
+        ));
+        assert!(entry_names(
+            &lnk,
+            Path::new(r"\\?\C:\Users\a\mb\app\mokuro-bunko.exe")
+        ));
+        // Not another folder's, not even one whose name starts the same.
+        assert!(!entry_names(
+            &lnk,
+            Path::new(r"C:\Users\a\mb\app2\mokuro-bunko.exe")
+        ));
+        assert!(!entry_names(
+            &lnk,
+            Path::new(r"C:\Users\a\mb\mokuro-bunko.exe")
+        ));
+        assert!(!entry_names(
+            &lnk,
+            Path::new(r"D:\Users\a\mb\app\mokuro-bunko.exe")
+        ));
+        assert!(!entry_names(
+            &lnk,
+            Path::new(r"C:\Users\a\mb\app\other.exe")
+        ));
+        let lnk2 = mslnk_shaped(r"C:\Users\a\mb\app2\");
+        assert!(entry_names(
+            &lnk2,
+            Path::new(r"C:\Users\a\mb\app2\mokuro-bunko.exe")
+        ));
+        assert!(!entry_names(
+            &lnk2,
+            Path::new(r"C:\Users\a\mb\app\mokuro-bunko.exe")
+        ));
+    }
+
+    /// An Explorer or `WScript.Shell` shortcut keeps the full path in its LinkInfo.
+    #[test]
+    fn reads_a_link_info_path() {
+        // Flags: ID list, LinkInfo, RELATIVE_PATH, WORKING_DIR, Unicode.
+        let mut b = lnk_header(0x9b, &[0x04, 0x00, 0x00, 0x00]);
+        // LinkInfo with a 0x1c header (ANSI paths only): base path + suffix.
+        let base = b"C:\\Program Files\\Mokuro Bunko\\mokuro-bunko.exe\0";
+        let suffix = b"\0";
+        let header = 0x1cu32;
+        let base_at = header;
+        let suffix_at = base_at + base.len() as u32;
+        let size = suffix_at + suffix.len() as u32;
+        for v in [size, header, 1, 0, base_at, 0, suffix_at] {
+            b.extend(v.to_le_bytes());
+        }
+        b.extend(base);
+        b.extend(suffix);
+        lnk_string(
+            &mut b,
+            r"..\..\..\..\..\..\Program Files\Mokuro Bunko\mokuro-bunko.exe",
         );
-        assert!(entry_names(&lnk, Path::new(target)));
-        assert!(!entry_names(&lnk, Path::new(r"D:\Bunko\mokuro-bunko.exe")));
+        lnk_string(&mut b, r"C:\Program Files\Mokuro Bunko");
+        let parsed = ShellLink::parse(&b).unwrap();
+        assert_eq!(
+            parsed.local_path.as_deref(),
+            Some(r"C:\Program Files\Mokuro Bunko\mokuro-bunko.exe")
+        );
+        assert!(entry_names(
+            &b,
+            Path::new(r"C:\PROGRAM FILES\Mokuro Bunko\mokuro-bunko.exe")
+        ));
+        assert!(!entry_names(
+            &b,
+            Path::new(r"C:\Program Files\Mokuro Bunko2\mokuro-bunko.exe")
+        ));
+        // A full path as the relative path.
+        let mut b = lnk_header(0x88, &[]);
+        lnk_string(&mut b, r"D:\Bunko\mokuro-bunko.exe");
+        assert!(entry_names(&b, Path::new(r"d:\bunko\MOKURO-BUNKO.EXE")));
+        assert!(!entry_names(&b, Path::new(r"D:\Bunko2\mokuro-bunko.exe")));
+    }
+
+    /// A shortcut cut short anywhere, or bytes that are no shortcut, belong to no one.
+    #[test]
+    fn a_broken_shortcut_is_nobodys() {
+        let prog = Path::new(r"C:\Users\a\mb\app\mokuro-bunko.exe");
+        let lnk = mslnk_shaped(r"C:\Users\a\mb\app");
+        assert!(entry_names(&lnk, prog));
+        for len in 0..lnk.len() {
+            assert!(!entry_names(&lnk[..len], prog), "cut at {len}");
+        }
+        // Lengths that point far past the end.
+        let mut big = lnk.clone();
+        big[ShellLink::HEADER_SIZE] = 0xff;
+        big[ShellLink::HEADER_SIZE + 1] = 0xff;
+        assert!(!entry_names(&big, prog));
+        let mut info = lnk_header(0x82, &[]);
+        info.extend(u32::MAX.to_le_bytes());
+        assert!(!entry_names(&info, prog));
+        // A LinkInfo whose offsets point outside it.
+        let mut info = lnk_header(0x82, &[]);
+        for v in [0x1cu32, 0x1c, 1, 0, 0xffff, 0, 0xffff] {
+            info.extend(v.to_le_bytes());
+        }
+        assert_eq!(ShellLink::parse(&info).unwrap().local_path, None);
+        // Not a shortcut at all.
+        assert!(!entry_names(b"", prog));
+        assert!(!entry_names(&[0x4c, 0, 0, 0, 1, 2, 3], prog));
+        let noise: Vec<u8> = (0..2000u32).map(|i| (i * 7919 % 251) as u8).collect();
+        assert!(!entry_names(&noise, prog));
+        let mut noise_lnk = lnk_header(0xff, &[]);
+        noise_lnk.extend(&noise);
+        assert!(!entry_names(&noise_lnk, prog));
+    }
+
+    /// The shortcut `write_entry` writes is this program's.
+    #[cfg(windows)]
+    #[test]
+    fn written_shortcut_is_ours() {
+        use crate::paths::test_env::FakeEnv;
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let exe = app.join("mokuro-bunko.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        let app2 = dir.path().join("app2");
+        std::fs::create_dir_all(&app2).unwrap();
+        let exe2 = app2.join("mokuro-bunko.exe");
+        std::fs::write(&exe2, b"MZ").unwrap();
+        let env = FakeEnv::default().with("APPDATA", dir.path().join("roaming"));
+        assert_eq!(entry_is_for(&env, &exe), None);
+        set(&env, &exe, true).unwrap();
+        assert_eq!(entry_is_for(&env, &exe), Some(true));
+        assert_eq!(entry_is_for(&env, &exe2), Some(false));
+        set(&env, &exe, false).unwrap();
+        assert_eq!(entry_is_for(&env, &exe), None);
     }
 }
