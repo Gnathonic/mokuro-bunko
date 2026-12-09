@@ -42,13 +42,25 @@ pub fn is_enabled(env: &dyn Env) -> bool {
 /// the program `exe` (as [`launch_command`] names it), `Some(false)` when it starts
 /// another program (another copy of Bunko).
 pub fn entry_is_for(env: &dyn Env, exe: &Path) -> Option<bool> {
-    let bytes = std::fs::read(entry_path(env)?).ok()?;
-    Some(entry_names(&bytes, &launch_command(exe).0))
+    let path = entry_path(env)?;
+    let bytes = std::fs::read(&path).ok()?;
+    let dir = path.parent().map(|d| d.to_string_lossy().into_owned());
+    Some(entry_names_at(
+        &bytes,
+        dir.as_deref(),
+        &launch_command(exe).0,
+    ))
 }
 
 /// The login item `entry` (a `.desktop` file, a launchd plist or a Windows shortcut)
-/// starts the program `prog`.
+/// starts the program `prog` ([`entry_names_at`], not knowing where the entry lies).
 pub fn entry_names(entry: &[u8], prog: &Path) -> bool {
+    entry_names_at(entry, None, prog)
+}
+
+/// [`entry_names`] for an entry in the folder `dir`: a shortcut's relative path is
+/// relative to the shortcut's own folder.
+pub fn entry_names_at(entry: &[u8], dir: Option<&str>, prog: &Path) -> bool {
     let prog_text = prog.to_string_lossy();
     let text = String::from_utf8_lossy(entry);
     // A .desktop entry: Exec's first word.
@@ -67,8 +79,12 @@ pub fn entry_names(entry: &[u8], prog: &Path) -> bool {
     let Some(link) = ShellLink::parse(entry) else {
         return false;
     };
-    let want = windows_path_key(&prog_text);
-    !want.is_empty() && link.targets().iter().any(|t| windows_path_key(t) == want)
+    let Some(want) = windows_path_key(&prog_text) else {
+        return false;
+    };
+    link.targets(dir)
+        .iter()
+        .any(|t| windows_path_key(t).as_ref() == Some(&want))
 }
 
 /// What a Windows shortcut (`.lnk`, [MS-SHLLINK]) says about its target. Bunko's own
@@ -151,19 +167,29 @@ impl ShellLink {
         Some(link)
     }
 
-    /// The full paths this shortcut may start: the working folder joined with the
-    /// relative path, the relative path itself when it is a full path, and LinkInfo's.
-    pub fn targets(&self) -> Vec<String> {
+    /// The full paths this shortcut may start, it lying in the folder `dir` (when
+    /// known): the relative path read from `dir` ([MS-SHLLINK]: relative to the
+    /// shortcut's own folder), or itself when it is a full path; `mslnk`'s shape
+    /// (`./<name>`, the program's folder as the working folder: what Bunko writes) read
+    /// from the working folder; and LinkInfo's path.
+    pub fn targets(&self, dir: Option<&str>) -> Vec<String> {
         let mut out = Vec::new();
         if let Some(rel) = &self.relative_path {
             if is_windows_absolute(rel) {
                 out.push(rel.clone());
-            } else if let Some(t) = self
-                .working_dir
-                .as_deref()
-                .and_then(|d| windows_join(d, rel))
-            {
-                out.push(t);
+            } else {
+                let mslnk = rel
+                    .strip_prefix("./")
+                    .or_else(|| rel.strip_prefix(".\\"))
+                    .is_some_and(|name| !name.is_empty() && !name.contains(['\\', '/']));
+                if mslnk {
+                    out.extend(
+                        self.working_dir
+                            .as_deref()
+                            .and_then(|d| windows_join(d, rel)),
+                    );
+                }
+                out.extend(dir.and_then(|d| windows_join(d, rel)));
             }
         }
         out.extend(self.local_path.clone());
@@ -243,26 +269,30 @@ fn windows_join(base: &str, rel: &str) -> Option<String> {
     Some(format!("{}\\{rel}", base.trim_end_matches(['\\', '/'])))
 }
 
-/// A Windows path as one key to compare: either slash, any case, `.` and `..` worked
-/// out, no `\\?\` prefix, no trailing slash.
-fn windows_path_key(p: &str) -> String {
+/// A full Windows path as one key to compare: either slash, any case, `.` and `..`
+/// worked out, no `\\?\` prefix, no trailing slash. None: not a full path (a drive or
+/// a UNC share), or one whose `..` climbs above its drive or share.
+fn windows_path_key(p: &str) -> Option<String> {
     let p = p.strip_prefix(r"\\?\").unwrap_or(p);
+    if !is_windows_absolute(p) {
+        return None;
+    }
     let unc = p.starts_with("\\\\") || p.starts_with("//");
+    // What `..` never leaves: the drive, or the UNC server and its share.
+    let root = if unc { 2 } else { 1 };
     let mut parts: Vec<String> = Vec::new();
     for part in p.split(['\\', '/']) {
         match part {
             "" | "." => {}
+            ".." if parts.len() <= root => return None,
             ".." => {
-                // Never above the drive (or the UNC server).
-                if parts.len() > 1 {
-                    parts.pop();
-                }
+                parts.pop();
             }
             _ => parts.push(part.to_lowercase()),
         }
     }
     let joined = parts.join("\\");
-    if unc { format!("\\\\{joined}") } else { joined }
+    Some(if unc { format!("\\\\{joined}") } else { joined })
 }
 
 /// What a login item runs to start the tray of the program `exe`: `(program, args)`.
@@ -600,10 +630,8 @@ mod tests {
         }
         b.extend(base);
         b.extend(suffix);
-        lnk_string(
-            &mut b,
-            r"..\..\..\..\..\..\Program Files\Mokuro Bunko\mokuro-bunko.exe",
-        );
+        // RELATIVE_PATH is relative to the shortcut's own folder (the Startup folder).
+        lnk_string(&mut b, STARTUP_TO_PROGRAM_FILES);
         lnk_string(&mut b, r"C:\Program Files\Mokuro Bunko");
         let parsed = ShellLink::parse(&b).unwrap();
         assert_eq!(
@@ -618,6 +646,23 @@ mod tests {
             &b,
             Path::new(r"C:\Program Files\Mokuro Bunko2\mokuro-bunko.exe")
         ));
+        // Without its LinkInfo, the relative path alone names it, read from the
+        // shortcut's folder; joined to the working folder it would leave the drive.
+        let mut b = lnk_header(0x98, &[]);
+        lnk_string(&mut b, STARTUP_TO_PROGRAM_FILES);
+        lnk_string(&mut b, r"C:\Program Files\Mokuro Bunko");
+        let prog = Path::new(r"C:\Program Files\Mokuro Bunko\mokuro-bunko.exe");
+        assert!(entry_names_at(&b, Some(STARTUP), prog));
+        assert!(!entry_names(&b, prog), "not from the working folder");
+        assert!(!entry_names_at(&b, Some(r"D:\Elsewhere"), prog));
+        // A relative path of another shape is not read from the working folder either.
+        let mut b = lnk_header(0x98, &[]);
+        lnk_string(&mut b, r"..\app\mokuro-bunko.exe");
+        lnk_string(&mut b, r"C:\Users\a\mb\app");
+        assert!(!entry_names(
+            &b,
+            Path::new(r"C:\Users\a\mb\app\mokuro-bunko.exe")
+        ));
         // A full path as the relative path.
         let mut b = lnk_header(0x88, &[]);
         lnk_string(&mut b, r"D:\Bunko\mokuro-bunko.exe");
@@ -625,8 +670,26 @@ mod tests {
         assert!(!entry_names(&b, Path::new(r"D:\Bunko2\mokuro-bunko.exe")));
     }
 
-    /// A relative path rooted without a drive (`\mokuro-bunko.exe`) is the drive's root,
-    /// never a file in the working folder.
+    const STARTUP: &str =
+        r"C:\Users\a\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup";
+    /// From [`STARTUP`] (nine folders deep) to the program.
+    const STARTUP_TO_PROGRAM_FILES: &str =
+        r"..\..\..\..\..\..\..\..\..\Program Files\Mokuro Bunko\mokuro-bunko.exe";
+
+    /// A path whose `..` would climb above its drive names nothing.
+    #[test]
+    fn a_path_above_its_drive_is_no_path() {
+        assert_eq!(windows_path_key(r"C:\a\..\..\x.exe"), None);
+        assert_eq!(windows_path_key(r"\\srv\share\..\..\x"), None);
+        assert_eq!(
+            windows_path_key(r"C:\a\..\x.exe").as_deref(),
+            Some(r"c:\x.exe")
+        );
+        assert_eq!(windows_path_key(r"relative\x.exe"), None);
+    }
+
+    /// A relative path rooted without a drive (`\mokuro-bunko.exe`) is the root of the
+    /// shortcut's drive, never a file in the working folder.
     #[test]
     fn a_rooted_relative_path_is_not_joined() {
         // Flags: NAME, RELATIVE_PATH, WORKING_DIR, Unicode.
@@ -638,9 +701,22 @@ mod tests {
             &b,
             Path::new(r"C:\Users\a\mb\app\mokuro-bunko.exe")
         ));
-        // Rooted on the working folder's drive.
-        assert!(entry_names(&b, Path::new(r"C:\mokuro-bunko.exe")));
-        assert!(!entry_names(&b, Path::new(r"D:\mokuro-bunko.exe")));
+        assert!(!entry_names_at(
+            &b,
+            Some(STARTUP),
+            Path::new(r"C:\Users\a\mb\app\mokuro-bunko.exe")
+        ));
+        // Rooted on the drive of the shortcut's folder.
+        assert!(entry_names_at(
+            &b,
+            Some(STARTUP),
+            Path::new(r"C:\mokuro-bunko.exe")
+        ));
+        assert!(!entry_names_at(
+            &b,
+            Some(STARTUP),
+            Path::new(r"D:\mokuro-bunko.exe")
+        ));
     }
 
     /// A shortcut cut short anywhere, or bytes that are no shortcut, belong to no one.
