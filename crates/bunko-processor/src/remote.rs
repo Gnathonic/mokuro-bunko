@@ -323,15 +323,28 @@ fn on_registered(
             }
         }
         ProcessorAction::ReportNewer(v) => {
-            tracing::warn!(
-                "The library runs mokuro-bunko {v}, this processor {ours}: update this machine (or set processor.auto_update: true in processor.yaml)"
-            );
+            // Turning automatic updates on is advice only where they are off. On with
+            // no installer: this copy cannot replace itself (a container, a package
+            // manager's install).
+            let hint = if !options.config.processor.auto_update {
+                "Update this machine, or turn on automatic updates (processor.auto_update: true) so it follows the library."
+            } else if options.installer.is_none() {
+                "Update this machine the way it was installed (pull the new image, or update the package): this copy cannot update itself."
+            } else {
+                "Update this machine."
+            };
+            tracing::warn!("The library runs mokuro-bunko {v}, this processor {ours}. {hint}");
             track.set(
                 options,
-                report("off", Some(&v), Some(format!("the library runs {v}; this processor runs {ours}")), None),
+                report(
+                    "off",
+                    Some(&v),
+                    Some(format!("the library runs {v}; this processor runs {ours}")),
+                    None,
+                ),
                 vec![bunko_control::Problem::update_warning(
                     format!("The library runs mokuro-bunko {v}; this processor runs {ours}"),
-                    Some("Update this machine, or turn on automatic updates (processor.auto_update: true) so it follows the library.".into()),
+                    Some(hint.into()),
                 )],
             );
             None
