@@ -129,6 +129,10 @@ pub struct App {
     model: Option<MenuModel>,
     autostart_shown: Option<bool>,
     first_run_checked: bool,
+    /// A setup left half-way was looked at this start ([`setup_resume_decision`]).
+    resume_checked: bool,
+    /// When this tray started (how long a half-finished setup's server may take to say so).
+    started: Instant,
     /// Each role's last status that came from a live answer, and when (restart grace).
     last_good: HashMap<String, (Status, Instant)>,
     /// Which "the update needs you" alarms were already shown.
@@ -281,6 +285,50 @@ fn first_run_decision(found: Option<&Path>, running: &[String]) -> Option<String
         (None, []) => None,
         (Some(p), _) => Some(format!("{} says this Bunko is set up", p.display())),
         (None, r) => Some(format!("already running here: {}", r.join(", "))),
+    }
+}
+
+/// How long a start waits for the library server it runs to say whether its setup is
+/// finished (it answers within seconds; a slow disk or a cloud library takes longer).
+const RESUME_WAIT: Duration = Duration::from_secs(180);
+
+/// What a start does about a setup that was left half-way ([`setup_resume_decision`]).
+#[derive(Debug, PartialEq)]
+enum SetupResume {
+    /// Not known yet: look again at the next refresh.
+    Wait,
+    /// Open this page (the server's admin page, which leads to the wizard while setup
+    /// is owed), as the first run opens the wizard.
+    Open(String),
+    /// Nothing to open, and why (for the log).
+    Nothing(String),
+}
+
+/// Once per start: whether the library server this tray runs has not finished its
+/// first-run setup (a setup quit half-way), so that its wizard opens again (not asked
+/// when this start's first run opened the wizard). `runs_server`: tray.json
+/// has this tray run a library server; `owed`: that server's word once it answers with
+/// its library (`None`: not yet); `page`: the menu's admin link; `waited`: since start.
+/// The same at a start at login as at any other: the login item starts the program with
+/// the arguments of a start by hand (`autostart::launch_command`), and a library whose
+/// setup is not finished reads nothing until it is.
+fn setup_resume_decision(
+    runs_server: bool,
+    owed: Option<bool>,
+    page: Option<&str>,
+    waited: Duration,
+) -> SetupResume {
+    if !runs_server {
+        return SetupResume::Nothing("this tray runs no library server".into());
+    }
+    match (owed, page) {
+        (Some(false), _) => SetupResume::Nothing("the library's setup is finished".into()),
+        (Some(true), Some(page)) => SetupResume::Open(page.to_string()),
+        _ if waited > RESUME_WAIT => SetupResume::Nothing(format!(
+            "the library server did not say within {} s whether its setup is finished",
+            RESUME_WAIT.as_secs()
+        )),
+        _ => SetupResume::Wait,
     }
 }
 
@@ -481,6 +529,8 @@ impl App {
             model: None,
             autostart_shown: None,
             first_run_checked: false,
+            resume_checked: false,
+            started: Instant::now(),
             last_good: HashMap::new(),
             notified: Notified::default(),
             storage_notices: crate::model::StorageNotices::default(),
@@ -936,6 +986,7 @@ impl App {
         if let Err(e) = self.refresh_or_fail(ui) {
             tracing::error!("tray: {e:#}");
         }
+        self.maybe_resume_setup();
     }
 
     /// Nothing configured and nothing running: open the setup wizard once. When it does
@@ -956,8 +1007,43 @@ impl App {
             None => {
                 tracing::info!("nothing is set up here yet: starting the setup wizard");
                 self.spawn_gui("/app/");
+                self.resume_checked = true;
             }
             Some(why) => tracing::info!("no first-run setup: {why}"),
+        }
+    }
+
+    /// A setup quit half-way (the library server this tray runs says its setup is not
+    /// finished): open its wizard again, once per start, as the first run does.
+    fn maybe_resume_setup(&mut self) {
+        if self.resume_checked || !self.first_run_checked {
+            return;
+        }
+        let runs_server = self
+            .supervisor
+            .as_ref()
+            .is_some_and(|s| s.slots.iter().any(|x| x.managed.role == "server"));
+        let owed = self
+            .supervised_lives()
+            .into_iter()
+            .find(|(role, _)| role == "server")
+            .and_then(|(_, live)| live)
+            .filter(|l| l.error.is_none())
+            .and_then(|l| l.status)
+            .and_then(|s| s.library)
+            .map(|l| l.setup_owed == Some(true));
+        let page = self.model.as_ref().and_then(|m| m.admin_url.clone());
+        match setup_resume_decision(runs_server, owed, page.as_deref(), self.started.elapsed()) {
+            SetupResume::Wait => {}
+            SetupResume::Open(page) => {
+                self.resume_checked = true;
+                tracing::info!("the library's setup is not finished: opening it again ({page})");
+                self.open_link(&page);
+            }
+            SetupResume::Nothing(why) => {
+                self.resume_checked = true;
+                tracing::info!("no setup to resume: {why}");
+            }
         }
     }
 
@@ -1475,6 +1561,45 @@ mod tests {
         assert!(why.contains("/x/config.yaml"), "{why}");
         let why = first_run_decision(None, &["server (pid 7)".into()]).unwrap();
         assert_eq!(why, "already running here: server (pid 7)");
+    }
+
+    /// A setup quit half-way opens again at the next start, once the library server
+    /// the tray runs says so; a finished one, or a tray that runs no server, opens
+    /// nothing; a server that never says gives up after a while.
+    #[test]
+    fn a_setup_quit_half_way_opens_again() {
+        let page = Some("/app/library/_admin");
+        let soon = Duration::from_secs(5);
+        assert_eq!(
+            setup_resume_decision(true, Some(true), page, soon),
+            SetupResume::Open("/app/library/_admin".into())
+        );
+        // Finished: nothing, however long it took to say so.
+        for waited in [soon, RESUME_WAIT * 2] {
+            assert!(matches!(
+                setup_resume_decision(true, Some(false), page, waited),
+                SetupResume::Nothing(_)
+            ));
+        }
+        // Not answering yet (or no link yet): wait, then give up.
+        assert_eq!(
+            setup_resume_decision(true, None, page, soon),
+            SetupResume::Wait
+        );
+        assert_eq!(
+            setup_resume_decision(true, Some(true), None, soon),
+            SetupResume::Wait
+        );
+        let SetupResume::Nothing(why) = setup_resume_decision(true, None, page, RESUME_WAIT + soon)
+        else {
+            panic!("gives up");
+        };
+        assert!(why.contains("did not say"), "{why}");
+        // A tray that runs no library server (a processor, or one it only watches).
+        assert!(matches!(
+            setup_resume_decision(false, Some(true), page, soon),
+            SetupResume::Nothing(_)
+        ));
     }
 
     /// Quit stops the setup apps the tray started: through their control channel when

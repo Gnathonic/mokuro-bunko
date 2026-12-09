@@ -159,7 +159,7 @@ impl ksni::Tray for Sni {
         ));
         items.push(self.item(id::RESUME, "Resume", m.can_resume));
         items.push(MenuItem::Separator);
-        items.push(self.item(id::ADMIN, "Open admin panel", m.admin_url.is_some()));
+        items.push(self.item(id::ADMIN, m.admin_text(), m.admin_url.is_some()));
         if m.processor_up {
             items.push(self.item(id::PROCESSOR, "Open processor", true));
         }

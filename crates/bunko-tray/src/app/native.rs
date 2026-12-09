@@ -75,7 +75,7 @@ fn build_menu(m: &MenuModel, autostart_on: bool) -> anyhow::Result<Items> {
         &resume,
     ])?;
     menu.append(&PredefinedMenuItem::separator())?;
-    let admin = item(id::ADMIN, "Open admin panel", m.admin_url.is_some());
+    let admin = item(id::ADMIN, m.admin_text(), m.admin_url.is_some());
     menu.append(&admin)?;
     if m.processor_up {
         menu.append(&item(id::PROCESSOR, "Open processor", true))?;
@@ -139,6 +139,9 @@ impl Items {
         self.pause_tomorrow.set_enabled(m.can_pause_now);
         self.resume.set_enabled(m.can_resume);
         self.admin.set_enabled(m.admin_url.is_some());
+        if self.admin.text() != m.admin_text() {
+            self.admin.set_text(m.admin_text());
+        }
         self.library.set_enabled(m.library_url.is_some());
         if self.quit.text() != m.quit_text {
             self.quit.set_text(&m.quit_text);

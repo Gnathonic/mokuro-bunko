@@ -1512,7 +1512,7 @@ pub fn announce_setup(services: &Services) {
     // The desktop app's pages: no network port, so no setup code either.
     if services.core.app_interface() {
         info!(
-            "First run: set up this Bunko in the desktop app (its tray icon: Open admin panel, or run `mokuro-bunko gui`)"
+            "First run: set up this Bunko in the desktop app (its tray icon: Finish setup…, or run `mokuro-bunko gui`)"
         );
         return;
     }

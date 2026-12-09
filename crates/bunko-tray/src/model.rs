@@ -60,6 +60,9 @@ pub struct MenuModel {
     /// on the server's control host (`/app/library/...`, [`is_app_page`]), opened
     /// signed in like "Open processor".
     pub admin_url: Option<String>,
+    /// The library server here has not finished its first-run setup: the admin item
+    /// ([`MenuModel::admin_text`]) reads as finishing it (its page leads to the wizard).
+    pub setup_owed: bool,
     /// Nothing runs and the tray runs nothing: "Set up…" (the first screen).
     pub show_setup: bool,
     pub library_url: Option<String>,
@@ -67,6 +70,17 @@ pub struct MenuModel {
     /// Storage panel (0.8).
     pub sign_in_url: Option<String>,
     pub quit_text: String,
+}
+
+impl MenuModel {
+    /// The text of the menu item that opens [`MenuModel::admin_url`].
+    pub fn admin_text(&self) -> &'static str {
+        if self.setup_owed {
+            "Finish setup…"
+        } else {
+            "Open admin panel"
+        }
+    }
 }
 
 /// A menu link that is a page of the library server's control host (`/app/...`), not
@@ -430,6 +444,7 @@ pub fn build(inp: &Inputs) -> MenuModel {
     let mut pausable_not_fully_paused = false; // pausing counts: "now" still helps
     let mut library_url = None;
     let mut admin_url = None;
+    let mut setup_owed = false;
     let mut sign_in_url = None;
     let mut processor_up = false;
     let multi = inp.instances.len() + inp.supervised.len() > 1;
@@ -473,6 +488,7 @@ pub fn build(inp: &Inputs) -> MenuModel {
                 };
                 if inst.role == "server" && admin_url.is_none() {
                     admin_url = admin_at("");
+                    setup_owed = s.library.as_ref().and_then(|l| l.setup_owed) == Some(true);
                 }
                 let text = updating_line(s).unwrap_or_else(|| {
                     if s.state == "disconnected" && inst.role == "processor" && library_restarting {
@@ -633,6 +649,7 @@ pub fn build(inp: &Inputs) -> MenuModel {
         can_resume: paused_any,
         processor_up,
         admin_url,
+        setup_owed,
         show_setup: inp.instances.iter().all(|i| i.role == "gui") && inp.supervised.is_empty(),
         library_url,
         sign_in_url,
@@ -869,13 +886,15 @@ mod tests {
         let m = model(&[inst(owed, true)]);
         assert_eq!(m.status_lines, ["Library: setup not finished"]);
         assert_eq!(m.admin_url.as_deref(), Some("/app/library/_admin"));
+        assert!(m.setup_owed);
+        assert_eq!(m.admin_text(), "Finish setup…");
         let done = status(
             r#"{"role":"server","state":"idle","library":{"connected":true,"queue_pending":0}}"#,
         );
-        assert_eq!(
-            model(&[inst(done, true)]).status_lines,
-            ["Library: Idle — 0 in queue"]
-        );
+        let m = model(&[inst(done, true)]);
+        assert_eq!(m.status_lines, ["Library: Idle — 0 in queue"]);
+        assert!(!m.setup_owed);
+        assert_eq!(m.admin_text(), "Open admin panel");
     }
 
     #[test]
