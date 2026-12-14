@@ -637,6 +637,25 @@ async fn a_walked_library_serves_covers_as_an_unwalked_one() {
         assert_eq!(r.status, 403, "{}", r.text());
         drop(outside);
     }
+    // A series the walk listed as a real folder, then swapped for a link out of the
+    // library: the snapshot still names its cover, and the cover is still refused.
+    #[cfg(unix)]
+    {
+        let swapped = env.series_dir("U");
+        write_cbz(&swapped.join("U.cbz"), 1);
+        std::fs::write(swapped.join("U.webp"), b"RIFFwebp").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        write_cbz(&outside.path().join("U.cbz"), 1);
+        std::fs::write(outside.path().join("U.webp"), b"RIFFwebp").unwrap();
+        assert!(env.runtime.recompile_all_now().await > 0);
+        env.runtime.index().get_snapshot_fresh();
+        let r = env.send(get("/catalog/api/cover/U/U.webp")).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        std::fs::remove_dir_all(&swapped).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &swapped).unwrap();
+        let r = env.send(get("/catalog/api/cover/U/U.webp")).await;
+        assert_eq!(r.status, 403, "{}", r.text());
+    }
 }
 
 /// Two folders that fold alike (only a case-sensitive disk holds both): the series view
