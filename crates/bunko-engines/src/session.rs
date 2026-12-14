@@ -101,19 +101,6 @@ pub struct EngineRunner {
     _engines: Arc<Engines>,
 }
 
-/// The stages whose width the pipeline tunes live: the CPU detect pool of a pipeline
-/// with a stage on a GPU, to keep that GPU fed, unless its width was pinned. An all-CPU
-/// pipeline is left as `plan()` partitioned it (extra concurrent CPU models only add
-/// memory there), even when its engine is one device-bound CPU instance.
-fn auto_tuned(stages: &[StagePlan]) -> Vec<&'static str> {
-    let on_gpu = stages.iter().any(|s| s.device.starts_with("gpu"));
-    stages
-        .iter()
-        .filter(|s| on_gpu && !s.pinned && !s.device_bound && s.key == STAGE_DETECT)
-        .map(|s| s.key)
-        .collect()
-}
-
 impl EngineRunner {
     pub fn start(
         info: SessionInfo,
@@ -123,7 +110,6 @@ impl EngineRunner {
         source_capacity: u32,
         ceilings: BTreeMap<String, u32>,
     ) -> Result<EngineRunner, String> {
-        let tuned = auto_tuned(stages);
         let defs: Vec<StageDef<Work>> = stages
             .iter()
             .map(|s| {
@@ -141,20 +127,12 @@ impl EngineRunner {
                         })
                     }
                 };
-                let ceiling = ceilings
-                    .get(s.key)
-                    .copied()
-                    .unwrap_or(s.workers)
-                    .max(s.workers);
-                let auto_tune = tuned.contains(&s.key);
                 StageDef {
                     key: s.key.to_string(),
                     name: s.name.to_string(),
                     device: s.device.clone(),
                     device_bound: s.device_bound,
                     workers: s.workers,
-                    ceiling,
-                    auto_tune,
                     capacity: s.capacity,
                     run,
                 }
@@ -492,41 +470,6 @@ pub fn stage_devices(stages: &[StagePlan]) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn stage(key: &'static str, device: &str, device_bound: bool) -> StagePlan {
-        StagePlan {
-            key,
-            name: key,
-            device: device.into(),
-            device_bound,
-            workers: 1,
-            capacity: 1,
-            seconds: 0.1,
-            pinned: false,
-        }
-    }
-
-    #[test]
-    fn only_a_gpu_pipeline_tunes_its_detect_pool() {
-        let cpu_bound = [
-            stage(STAGE_DETECT, "cpu", false),
-            stage(STAGE_ENGINE, "cpu", true),
-        ];
-        assert!(auto_tuned(&cpu_bound).is_empty());
-        let gpu = [
-            stage(STAGE_DETECT, "cpu", false),
-            stage(STAGE_ENGINE, "gpu:0", true),
-        ];
-        assert_eq!(auto_tuned(&gpu), vec![STAGE_DETECT]);
-        let mut pinned = gpu.clone();
-        pinned[0].pinned = true;
-        assert!(auto_tuned(&pinned).is_empty());
-        let detect_on_gpu = [
-            stage(STAGE_DETECT, "gpu:0", true),
-            stage(STAGE_ENGINE, "gpu:0", true),
-        ];
-        assert!(auto_tuned(&detect_on_gpu).is_empty());
-    }
 
     #[test]
     fn turnstile_serves_in_ticket_order_and_skips_quitters() {
