@@ -2,13 +2,13 @@
   "body": {
     "ok": false,
     "reason": "server-error",
-    "detail": "The upload was not stored: storage-lease-claiming: this Bunko is still claiming the library (about <n> min left); changes through Bunko wait until then.",
+    "detail": "The upload was not stored: storage-lease-claiming: this Bunko is claiming the library; changes through Bunko wait a moment.",
     "retry": true
   },
   "headers": {
     "cache-control": "no-store",
     "content-type": "application/json",
-    "retry-after": "3600",
+    "retry-after": "5",
     "x-mokuro-put": "verified"
   },
   "request": {

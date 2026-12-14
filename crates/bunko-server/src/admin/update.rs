@@ -460,7 +460,7 @@ impl UpdateService {
                 };
                 let status = if kicked {
                     me.cached().unwrap_or_else(unchecked_status)
-                } else if me.checks_enabled() || me.auto_enabled() {
+                } else if me.checks_enabled() || me.auto_effective() {
                     me.check_now().await
                 } else {
                     wait = period;

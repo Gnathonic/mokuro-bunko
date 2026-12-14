@@ -125,15 +125,15 @@ pub fn refuse_if_set() -> Result<(), String> {
 
 /// `MOKURO_TEST_CLOUD_TUNE`: the lease and retry timing of a store in a server started
 /// as its own process, which the in-process [`register_tune`] cannot reach (the
-/// interop rig's lease handover cannot wait out a 60 s settle and a 15 min ttl).
+/// interop rig's lease handover cannot wait out a 15 min ttl).
 /// Comma-separated `key=value` pairs: `lease` (`on`/`off`), `lease_ttl_s`,
-/// `lease_settle_ms`, `retry_base_ms`, `queue_floor_ms`; a key left out keeps the
-/// store's own setting.
+/// `retry_base_ms`, `queue_floor_ms`; a key left out keeps the store's own setting.
+/// `lease_settle_ms` is still read and does nothing: a claim no longer waits (an
+/// older rig may still send it).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StoreTune {
     pub lease: Option<bool>,
     pub lease_ttl: Option<std::time::Duration>,
-    pub lease_settle: Option<std::time::Duration>,
     pub retry_base: Option<std::time::Duration>,
     pub queue_floor: Option<std::time::Duration>,
 }
@@ -161,7 +161,9 @@ impl StoreTune {
                     })
                 }
                 "lease_ttl_s" => t.lease_ttl = Some(Duration::from_secs(n()?)),
-                "lease_settle_ms" => t.lease_settle = Some(Duration::from_millis(n()?)),
+                "lease_settle_ms" => {
+                    n()?;
+                }
                 "retry_base_ms" => t.retry_base = Some(Duration::from_millis(n()?)),
                 "queue_floor_ms" => t.queue_floor = Some(Duration::from_millis(n()?)),
                 _ => return Err(format!("unknown key `{key}`")),
@@ -187,9 +189,6 @@ impl StoreTune {
         }
         if self.lease_ttl.is_some() {
             rc.lease_ttl = self.lease_ttl;
-        }
-        if self.lease_settle.is_some() {
-            rc.lease_settle = self.lease_settle;
         }
         if let Some(d) = self.retry_base {
             rc.retry_base = d;
@@ -301,15 +300,23 @@ mod tests {
         t.apply(&mut rc);
         assert!(!rc.lease);
         assert_eq!(rc.lease_ttl, Some(std::time::Duration::from_secs(12)));
-        assert_eq!(rc.lease_settle, Some(std::time::Duration::from_millis(500)));
         assert_eq!(rc.retry_base, std::time::Duration::from_millis(50));
         assert_eq!(rc.queue_floor, Some(std::time::Duration::from_millis(200)));
         // Unset keys keep the store's own settings.
         let mut rc = bunko_remote::RemoteStoreConfig::new("/tmp/r", "/tmp/b/cloud/x", "f");
         StoreTune::parse("lease_ttl_s=30").unwrap().apply(&mut rc);
         assert!(rc.lease);
-        assert_eq!(rc.lease_settle, None);
         assert_eq!(StoreTune::parse(" ").unwrap(), StoreTune::default());
+    }
+
+    /// An older rig's `lease_settle_ms` still parses; it does nothing now.
+    #[test]
+    fn tune_lease_settle_ms_still_parses() {
+        assert_eq!(
+            StoreTune::parse("lease_settle_ms=500").unwrap(),
+            StoreTune::default()
+        );
+        assert!(StoreTune::parse("lease_settle_ms=soon").is_err());
     }
 
     #[test]

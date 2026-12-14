@@ -67,10 +67,11 @@ impl InstallInfo {
         if self.state != "running" {
             return None;
         }
-        let what = if self.stage == "models" {
-            "Installing OCR models"
-        } else {
-            "Installing OCR backend"
+        let what = match self.stage.as_str() {
+            "models" => "Installing OCR models",
+            // The last part: the engines are opened once to see that they start.
+            "check" => "Checking the OCR engines",
+            _ => "Installing OCR backend",
         };
         Some(match self.percent {
             Some(p) => format!("{what}: {}%", p.min(100)),
@@ -115,6 +116,8 @@ pub struct Library {
     pub activity: Option<String>,
     /// Where the library lives and how its store is doing (0.8; absent before).
     pub storage: Option<Storage>,
+    /// Its first-run setup is not finished (0.8; absent: finished, or not said).
+    pub setup_owed: Option<bool>,
 }
 
 /// `status.library.storage` (0.8): the library's store, as the admin Storage panel
@@ -250,6 +253,9 @@ pub struct Urls {
     pub dashboard: Option<String>,
     pub library: Option<String>,
     pub logs_dir: Option<String>,
+    /// 0.8: the library server's admin pages are the desktop app's, at this path on its
+    /// control host (opened signed in); absent: they are `<library>/_admin`.
+    pub admin: Option<String>,
 }
 
 impl Status {

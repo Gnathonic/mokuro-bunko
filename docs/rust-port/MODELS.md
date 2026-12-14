@@ -608,3 +608,160 @@ repository: the scripts read the benchmarks from their own clones.
   stays the default (it is ahead on Hard and on sound effects, the tie-breakers).
 - The sound-effect set beside Read (380 boxes, 1 − NED, tight crops): nar-small `r16`
   94.92, nar-small 92.56, charspot-small 91.93, hayai-nova 91.12.
+
+
+### Complementary readings and nar-small crops
+
+On the same 7,789 Read boxes as §8, count a box once if **any** selected model
+matches the reference after RIN 1.2 normalization. This measures the options
+available to a reader who knows which answer to pick. Bunko does not select that
+answer automatically. The inputs here are the saved pipeline predictions from §8,
+with AnimeText blocks for both Japanese block readers.
+
+| Tested combination | Boxes with an exact reading | Share |
+|---|---:|---:|
+| PP-OCR | 6,830 | 87.69% |
+| Essential (PP-OCR + CharSpot) | 7,299 | 93.71% |
+| NAR-small | 7,170 | 92.05% |
+| NAR-small + PP-OCR | 7,435 | 95.46% |
+| PP-OCR + NAR-small + CharSpot | 7,495 | 96.23% |
+| Hayai only | 6,710 | 86.15% |
+| Hayai + PP-OCR | 7,116 | 91.36% |
+| Comprehensive | 7,543 | 96.84% |
+| Everything (Comprehensive + Paddle with AnimeText) | 7,584 | 97.37% |
+| Comprehensive + Paddle with PP-OCR (legacy) | 7,563 | 97.10% |
+
+In the legacy five-model combination, only hayai-nova matched on 26 boxes, only ppocr-manga on 34,
+only charspot-small on 33, only nar-small on 100 and only paddle-manga on 20.
+Adding paddle-manga to the four buys those last 20 at a substantial cost on CPU.
+
+The full comparison gives every box equal weight, including 5,877 printed
+boxes. Comprehensive recovered 244 of Essential’s 490 misses. Everything
+recovered 41 of the remaining 246, including nine printed boxes. Among
+the 1,266 human-confirmed labels, the three tiers matched 1,036, 1,137
+and 1,158 respectively. That subset includes deliberately difficult cases.
+
+| Upgrade | Gain in percentage points | 95% page bootstrap interval |
+|---|---:|---:|
+| Essential to Comprehensive | +3.13 | +2.74 to +3.54 |
+| Comprehensive to Everything | +0.53 | +0.37 to +0.69 |
+| Legacy Paddle to Everything | +0.27 | +0.10 to +0.44 |
+
+Of the 246 boxes missed by Comprehensive, Paddle with AnimeText and Paddle
+with PP-OCR both recovered eight. AnimeText alone recovered 33 more and
+PP-OCR alone recovered 12 more. This is a comparison of the two fifth
+readings on the four-model set's misses. The 24 repeat crops from the
+[handwriting pilot](#paddle-on-handwriting) all reproduced their normalized
+predictions. That pilot informed detector selection and overlaps this set.
+
+#### Reproduce the tier comparison
+
+Run [the scorer](../../tools/ocr_preset_benchmark.py) with Python and NumPy
+from the benchmark directory. Keep the v1.3.3 checkout in
+`JMangaBench_Read`, the original 32-pixel-padded archives in
+`cbz/read/vol_*.cbz`, and the four saved pipeline outputs and legacy Paddle
+run at the JSONL paths listed in the scorer. Set `BUNKO` to the repository,
+`OCR_VOLUME` to the built `bunko-engines` example and `MODELS` to the
+Bunko model directory. Use fresh output paths for each run.
+
+```sh
+python3 "$BUNKO/tools/ocr_preset_benchmark.py" --prepare misses.cbz
+"$OCR_VOLUME" paddle-manga misses.cbz misses.mokuro --models "$MODELS" \
+  --device gpu:0 --precision fp32 --detector animetext-blocks
+python3 "$BUNKO/tools/ocr_preset_benchmark.py" --score misses.mokuro
+```
+
+Every box gets one vote. The four-model set already covers 7,543 boxes.
+The fifth model can change the union only on the remaining 246. We copy
+all 246 original crops, including empty predictions from earlier runs, in
+archive order. Join each result's lines in page order without a separator
+and apply RIN 1.2. The scorer checks for missing, extra and duplicate keys.
+This shortcut measures full-set tier coverage. Standalone Paddle accuracy,
+character placement and throughput on full pages require separate runs.
+
+The table reports exact counts on this fixed set. To estimate sensitivity
+to page selection, draw 1,847 source pages with replacement 10,000 times
+(NumPy default RNG, seed 804). Each draw keeps every box on each sampled
+page and uses the same pages for all tiers. Recompute the box-weighted
+coverage and paired differences on each draw. The 2.5th and 97.5th
+percentiles form the 95% bootstrap intervals. These intervals assume
+independent pages. They cannot account for shared books, benchmark selection,
+reference errors, or the distribution of a particular library.
+
+#### NAR-small crop analysis
+
+The author's r16 predictions matched on 233 boxes where Bunko's AnimeText
+pipeline missed. The reverse happened on 92 boxes. Of the 233, the saved pipeline
+returned no text block on 33, multiple blocks on 50 and a single block on 150.
+This includes detection, cropping and output assembly effects.
+
+To check cropping, run the CPU `textbox_read` example with r16 on the original
+Read image, the saved single output box on its padded page, and that box expanded
+on all sides by 5% of its shorter dimension (rounded to pixels, clipped to the
+page). On 400 randomly sampled single-block results (sorted keys, Python
+`random.Random(12345).sample`), all original-crop readings matched the author's
+after normalization. The saved box coordinates gave 375 exact readings, and
+the expansion fixed one and lost two. On the 150 single-block misses selected
+above, expansion fixed 41 and lost one compared with rereading the saved boxes.
+Those boxes are output coordinates, so rereading them need not reproduce the
+pipeline exactly. The second group was selected for errors and overlaps the
+random sample. These results do not justify padding every crop. Neither test
+measures full-page reading order or selection in Reader.
+
+### NAR-small line placement with AnimeText
+
+The block recognizer supplies a string without character coordinates. Bunko
+looks for bands of dark ink, estimates a common character pitch from their
+lengths and the text length, and requires the rounded cell counts to account
+for the entire string. Vertical bands run right to left. Horizontal bands run
+top to bottom. Ambiguous crops keep the original block. Both CPU and GPU
+use the same postprocessing.
+
+For a diagnostic comparison, select padded JMangaBench_Read pages where
+NAR-small and CharSpot each emitted one block with identical concatenated
+text. Replay the saved NAR box on the source image. Among 6,772 such pages,
+CharSpot reported multiple lines on 4,110. The estimator split 2,518 of those
+and none of the CharSpot single lines. Direction and every line break agreed
+on 2,208 of the splits. CharSpot is a comparison model, not ground truth.
+
+In Chromium at 360 CSS pixels, Mokuro Reader's auto layout function flagged
+2,510 of the 2,518 original blocks for wrapping. Replaying the estimated line
+rectangles produced no wrap flags in that subset. This checks layout decisions
+on selected crops. It cannot verify individual glyph positions or device fonts.
+Three full sample pages processed on CPU also produced the same text as before
+and separate lines matching CharSpot, with no wrap flags.
+
+### Paddle on handwriting
+
+We compared two ways to add Paddle to the four-model set. Choose 240 of
+the 1,804 JMangaBench_Read boxes marked `font == "h"` with Python
+`random.Random(804).sample(sorted(keys), 240)`. Copy the corresponding
+32-pixel-padded PNGs in source archive order into one CBZ. Run the same
+0.8 `ocr_volume` binary on it with `paddle-manga --precision fp32` and each
+of `--detector animetext-blocks` and `--detector ppocr-manga`. Paddle ran on
+an RX 9070 XT. The line route includes PP-OCR reconciliation and second
+reads. The block route reads each AnimeText crop once and estimates line
+breaks using the same spacing method as NAR-small.
+
+Join the saved lines in page order with no separator and compare the RIN
+1.2 normalized result with `text_rin`. Count any nonblank output separately.
+Use the four saved pipeline runs above for the same keys. PP-OCR, CharSpot,
+NAR-small and Hayai together covered 216 of the 240 boxes exactly. The last
+column below counts exact readings among the 24 they all missed.
+
+| Paddle detector | Nonblank | Exact | Additional exact |
+|---|---:|---:|---:|
+| PP-OCR | 231 | 154 | 2 |
+| AnimeText | 239 | 130 | 5 |
+
+For context, standalone PP-OCR returned 229 nonblank and 168 exact readings.
+Paddle with AnimeText covered 5 of the 24 misses, including
+`11135435_7` and `12198172_8`. The two PP-OCR wins were different boxes
+(`10963925_8` and `11119580_3`). Coverage reached 221/240 with AnimeText,
+218/240 with Paddle lines and 223/240 with both. These seven cases favor
+AnimeText as the fifth reading in this sample. The difference is too small
+to predict a consistent advantage across books.
+
+Paddle took 205 s with AnimeText and 186 s with PP-OCR in single runs, each
+with 240 crops treated as separate pages. These times include pipeline startup
+after model loading. They do not estimate throughput on full manga pages.

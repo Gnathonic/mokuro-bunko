@@ -14,10 +14,10 @@ use bunko_remote::auth::{CredentialStore, StoredCredential};
 /// The `credentials.json` provider name of a folder store.
 pub const PROVIDER: &str = "folder";
 
-/// "Enter the folder's full path."
-pub const EMPTY: &str = "Enter the folder's full path.";
+/// "Choose the library folder, or type its path."
+pub const EMPTY: &str = "Choose the library folder, or type its path.";
 /// A relative path.
-pub const RELATIVE: &str = "Enter the full path: it starts with / or a drive letter.";
+pub const RELATIVE: &str = "Type the folder's path from the start: / or ~ on Linux and macOS, a drive letter such as D:\\ on Windows.";
 
 /// Who names the library folder, which decides which folders it may name.
 ///
@@ -153,6 +153,13 @@ fn written(root: &Path) -> PathBuf {
 
 /// `p` is `root` or inside it. Exact on hosts whose paths keep case (a folder that
 /// differs from a root only in case is another folder there); without case on Windows.
+/// `p`, with every link on the way followed, lies at or under one of `roots` (the
+/// rule [`check_path`] applies for [`Asker::Elsewhere`]).
+pub(super) fn under_roots(p: &Path, roots: &[PathBuf]) -> bool {
+    let resolved = resolve(p);
+    roots.iter().any(|r| inside_root(&resolved, &resolve(r)))
+}
+
 fn inside_root(p: &Path, root: &Path) -> bool {
     if cfg!(windows) {
         fold(p).starts_with(fold(root))

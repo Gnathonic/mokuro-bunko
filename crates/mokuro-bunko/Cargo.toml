@@ -48,6 +48,8 @@ coreml = ["ocr", "bunko-engines/coreml"]
 testing = ["bunko-server/testing", "dep:bunko-processor"]
 
 [dependencies]
+# The library server's own pages, called from the control listener (gui::library_page).
+tower = { workspace = true, features = ["util"] }
 bunko-core = { workspace = true, features = ["tokio"] }
 bunko-db.workspace = true
 bunko-server.workspace = true
@@ -118,6 +120,5 @@ tempfile.workspace = true
 bunko-dav.workspace = true
 # processor-fake's test volume
 zip.workspace = true
-tower = { workspace = true, features = ["util"] }
 assert_cmd = "2"
 predicates = "3"

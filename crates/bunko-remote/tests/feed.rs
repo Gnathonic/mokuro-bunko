@@ -1510,8 +1510,7 @@ async fn a_hard_deleted_root_member_and_its_marker_do_not_hold() {
 
     // Bunko's lease writes its marker into roots()[0], as the store starts it.
     let root = r.index.lock().roots()[0].clone();
-    let mut lc = LeaseConfig::new("inst", "boot", "host", "0.8.0");
-    lc.claim_settle = Some(Duration::ZERO);
+    let lc = LeaseConfig::new("inst", "boot", "host", "0.8.0");
     let lease_dir = r.dir.path().join("lease");
     let mut lease = Lease::new(
         r.fake.clone(),

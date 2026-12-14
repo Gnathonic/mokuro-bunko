@@ -223,7 +223,7 @@ pub fn describe(v: &Value, source: &str) -> Vec<String> {
     }
     let lease = &v["lease"];
     if let Some(state) = text(&lease["state"]) {
-        // This Bunko's own claim (with the time left), or the other Bunko's name.
+        // A detail when there is one, else the other Bunko's name.
         let line = match (text(&lease["detail"]), text(&lease["holder"]["name"])) {
             (Some(d), _) => format!("Lease:   {state}: {d}"),
             (None, Some(by)) if lease["holder"]["ours"] != true => {
@@ -1289,16 +1289,10 @@ mod tests {
                 "(from the running server)",
             ]
         );
-        // This Bunko's first claim: what the bridge's 503 says, with the time left.
+        // This Bunko writing its marker: the state alone (no wait to count down).
         let mut v = v;
-        v["lease"] = json!({"state": "claiming", "can_take_over": false, "claiming_left_s": 540,
-            "detail": "This Bunko is still claiming the library: about 9 min left"});
-        assert!(
-            describe(&v, "running server").contains(
-                &"Lease:   claiming: This Bunko is still claiming the library: about 9 min left"
-                    .to_string()
-            )
-        );
+        v["lease"] = json!({"state": "claiming", "can_take_over": false});
+        assert!(describe(&v, "running server").contains(&"Lease:   claiming".to_string()));
         v["lease"] = json!({"state": "standby", "can_take_over": true,
             "holder": {"name": "nas", "ours": false}});
         assert!(

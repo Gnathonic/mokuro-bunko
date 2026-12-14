@@ -205,6 +205,9 @@ pub fn host_info(devices: &[Device], torch: Option<&str>, cpu: Option<&str>) -> 
         cores: std::thread::available_parallelism()
             .ok()
             .map(|n| n.get() as u32),
+        memory_mb: bunko_core::engines::system_memory_mb(),
+        // The caller fills it in from the backend's device report.
+        gpu_memory_mb: None,
     }
 }
 

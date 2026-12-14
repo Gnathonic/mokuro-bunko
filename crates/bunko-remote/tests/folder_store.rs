@@ -41,10 +41,9 @@ struct T {
 
 fn no_tune(_: &mut RemoteStoreConfig) {}
 
-/// The lease on, with a short settle wait.
+/// The lease on.
 fn lease_quick(c: &mut RemoteStoreConfig) {
     c.lease = true;
-    c.lease_settle = Some(Duration::from_millis(300));
 }
 
 impl T {

@@ -86,7 +86,10 @@ fn serve(ctx: &Ctx, config: &Path, verbose: bool) -> CmdResult {
     if started.proven {
         crate::autoupdate::prune_models(&cfg.processor.storage);
     }
-    if cfg.processor.auto_update {
+    // A Docker image or a package-managed install is updated from outside: with the
+    // default (on) it must not even try, so it gets no installer.
+    let self_updating = bunko_update::InstallKind::detect().can_apply();
+    if cfg.processor.auto_update && self_updating {
         tracing::info!(
             "Automatic updates are on (processor.auto_update): this processor follows its library's version"
         );
@@ -108,7 +111,7 @@ fn serve(ctx: &Ctx, config: &Path, verbose: bool) -> CmdResult {
     );
     let mut options = ServeOptions::new(cfg, engines);
     options.verbose = verbose;
-    options.installer = Some(installer);
+    options.installer = self_updating.then_some(installer);
     // The OCR backend installs in the background when it is missing: the processor
     // registers at once, as not available until it is done (crate::ocr_install).
     let ocr_installer = crate::ocr_install::Installer::new(crate::ocr_install::Who::Processor {
@@ -195,7 +198,7 @@ fn serve(ctx: &Ctx, config: &Path, verbose: bool) -> CmdResult {
             control.set_update(started.view);
             control.set_update_problems(started.problems);
             options.control = Some(control.clone());
-            crate::control::start(&control, config_path, Some(processor_config), None).await
+            crate::control::start(&control, config_path, Some(processor_config), None, None).await
         } else {
             if owns_storage {
                 ocr_installer.start_if_needed();
@@ -308,7 +311,13 @@ fn setup(ctx: &Ctx, args: ProcessorSetupArgs) -> CmdResult {
         yes: args.yes,
         service: !args.no_service,
         force: args.force,
-        auto_update: args.auto_update,
+        auto_update: if args.no_auto_update {
+            Some(false)
+        } else if args.auto_update {
+            Some(true)
+        } else {
+            None
+        },
         machine,
         command: exe,
     };

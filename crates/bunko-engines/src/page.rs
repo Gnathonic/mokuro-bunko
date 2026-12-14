@@ -471,14 +471,28 @@ impl Engines {
     /// `engine` on a block detector's page: the block reader finds and reads the lines
     /// of every block; they come back in page pixels.
     fn read_blocks(mut work: Work, page: Blocked, rec: &dyn Recognizer) -> Work {
-        let Some(reader) = rec.block_reader() else {
+        let found = if let Some(reader) = rec.block_reader() {
+            reader.read_lines(&page.crops)
+        } else if rec.info().engine == crate::models::PADDLE {
+            // AnimeText has already cropped the full upright block. Pass it once,
+            // without line margins, rotation or a PP-OCR reconciliation pass.
+            let crops: Vec<_> = page.crops.into_iter().map(CropSet::one).collect();
+            rec.read(&crops, None).map(|texts| {
+                texts
+                    .into_iter()
+                    .zip(&crops)
+                    .map(|(text, set)| crate::block_layout::lines(text, &set.crops[0]))
+                    .collect()
+            })
+        } else {
             return work.fail(format!(
                 "{} reads lines, and this page has blocks",
                 rec.info().engine
             ));
         };
-        let found = match reader.read_lines(&page.crops) {
-            Ok(found) => found,
+        let found = match found {
+            Ok(found) if found.len() == page.places.len() => found,
+            Ok(_) => return work.fail("recognizer returned a different number of blocks"),
             Err(e) => return work.fail(format!("recognizer: {e}")),
         };
         let mut blocks = Vec::with_capacity(found.len());

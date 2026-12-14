@@ -19,5 +19,5 @@
   <text x="320" y="330" text-anchor="middle" font-family="Helvetica Neue, Helvetica, Arial, sans-serif"
         font-size="13" fill="#4b5a55">Then open Mokuro Bunko from Applications: a book icon appears</text>
   <text x="320" y="350" text-anchor="middle" font-family="Helvetica Neue, Helvetica, Arial, sans-serif"
-        font-size="13" fill="#4b5a55">in the menu bar and the setup wizard opens in your browser.</text>
+        font-size="13" fill="#4b5a55">in the menu bar and the setup opens in Bunko's own window.</text>
 </svg>

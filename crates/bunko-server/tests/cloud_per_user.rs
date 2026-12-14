@@ -1211,3 +1211,178 @@ async fn a_volume_name_taken_mid_upload_refuses_the_upload_in_the_cloud() {
         }
     }
 }
+
+const SHARE: &str = "/_admin/api/storage/readers";
+
+fn personal_mode(e: &Env) {
+    let mut config = e.services.core.config.write();
+    config.server.serve_readers = false;
+    config.storage.library.progress_user = None;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversion_moves_only_tracking_and_settings_to_the_acting_admin() {
+    let fake = library_fake();
+    let files = [
+        ("positions.json", b"last page".as_slice()),
+        ("profiles.json", b"profiles"),
+        ("goals.json", b"goals"),
+        ("volume-data.json", b"volume data"),
+        ("history/device/2026-10.events", b"events"),
+        ("history/device/device.json", b"device"),
+        ("history/device/legacy.events", b"legacy"),
+    ];
+    let edit = correction("personal");
+    let keep = [
+        ("Series/Vol 1.edit.mokuro", edit.as_slice()),
+        ("Series/Vol 1.mokuro", b"ocr"),
+        ("Series/profiles.json", b"other"),
+        ("history/unrelated.txt", b"other"),
+        ("history/device/other.json", b"other"),
+        ("history/device/unrelated.events", b"other"),
+        ("history/device/book.cbz", b"book"),
+    ];
+    for (rel, data) in files.into_iter().chain(keep) {
+        fake.reader_put(&format!("{ROOT}/{rel}"), data);
+    }
+    let e = env(LibraryBackend::GDrive, Some(fake.clone())).await;
+    personal_mode(&e);
+    let request = serde_json::json!({"serve_readers":true, "admin_username":"other"});
+    let (status, response) = e.admin("PUT", SHARE, request).await;
+    assert_eq!(status, 200, "{response}");
+    assert!(e.services.core.config.read().server.serve_readers);
+    assert!(
+        e.services
+            .core
+            .config
+            .read()
+            .storage
+            .library
+            .progress_user
+            .is_none()
+    );
+    for (rel, data) in files {
+        assert_eq!(
+            std::fs::read(e.users(&format!("boss/{rel}"))).unwrap(),
+            data
+        );
+        let path = format!("/mokuro-reader/{rel}");
+        assert_eq!(e.get("boss", &path).await, (200, data.to_vec()));
+        assert_eq!(e.get("other", &path).await.0, 404);
+    }
+    eventually("personal files moved", || {
+        files
+            .iter()
+            .all(|(rel, _)| cloud_bytes(&fake, rel).is_none())
+    })
+    .await;
+    for (rel, data) in keep {
+        assert_eq!(cloud_bytes(&fake, rel).unwrap(), data, "{rel}");
+    }
+    assert!(cloud_bytes(&fake, "Series/Vol 1.cbz").is_some());
+    assert!(!e.users("other/positions.json").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversion_keeps_unrelated_files_when_copies_match() {
+    let e = env(LibraryBackend::Local, None).await;
+    personal_mode(&e);
+    let lib = e.services.core.layout.library();
+    let positions = lib.join("positions.json");
+    let private = e.users("boss/positions.json");
+    std::fs::create_dir_all(private.parent().unwrap()).unwrap();
+    std::fs::write(&private, b"latest").unwrap();
+    let extra = e.users("boss/volume-data.json");
+    std::fs::write(&extra, b"account only").unwrap();
+    std::fs::write(&positions, b"latest").unwrap();
+    std::fs::write(lib.join("Goals.json"), b"goals").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&private, lib.join("profiles.json")).unwrap();
+    let body = serde_json::json!({"serve_readers":true});
+    let (status, result) = e.admin("PUT", SHARE, body.clone()).await;
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(std::fs::read(&private).unwrap(), b"latest");
+    assert_eq!(std::fs::read(&extra).unwrap(), b"account only");
+    assert_eq!(std::fs::read(e.users("boss/goals.json")).unwrap(), b"goals");
+    assert!(!positions.exists() && !lib.join("Goals.json").exists());
+    assert!(!e.users("boss/profiles.json").exists());
+    // Submitting an already-hosted setting is not another conversion.
+    std::fs::write(&positions, b"other").unwrap();
+    assert_eq!(e.admin("PUT", SHARE, body).await.0, 200);
+    assert_eq!(std::fs::read(&positions).unwrap(), b"other");
+    assert_eq!(std::fs::read(&private).unwrap(), b"latest");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversion_conflict_replaces_only_the_converting_admin_folder() {
+    let fake = library_fake();
+    let incoming = [
+        ("positions.json", b"current page".as_slice()),
+        ("goals.json", b"same"),
+        ("history/device/2026-10.events", b"new month"),
+    ];
+    for (rel, data) in incoming {
+        fake.reader_put(&format!("{ROOT}/{rel}"), data);
+    }
+    let e = env(LibraryBackend::GDrive, Some(fake.clone())).await;
+    personal_mode(&e);
+    let admin = e.users("boss");
+    std::fs::create_dir_all(admin.join("edits/Series")).unwrap();
+    std::fs::write(admin.join("edits/Series/V.edit.mokuro"), b"old edit").unwrap();
+    std::fs::write(admin.join("profiles.json"), b"old profile").unwrap();
+    std::fs::write(admin.join("positions.json"), b"old page").unwrap();
+    std::fs::write(admin.join("goals.json"), b"same").unwrap();
+    std::fs::create_dir_all(e.users("other")).unwrap();
+    let unrelated = e.users("other/positions.json");
+    std::fs::write(&unrelated, b"private").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(e.users("other"), admin.join("unrelated-link")).unwrap();
+    let (status, response) = e
+        .admin("PUT", SHARE, serde_json::json!({"serve_readers":true}))
+        .await;
+    assert_eq!(status, 200, "{response}");
+    assert!(e.services.core.config.read().server.serve_readers);
+    assert!(!admin.join("edits").exists());
+    assert!(!admin.join("profiles.json").exists());
+    assert_eq!(std::fs::read(&unrelated).unwrap(), b"private");
+    for (rel, data) in incoming {
+        assert_eq!(std::fs::read(admin.join(rel)).unwrap(), data);
+        assert_eq!(
+            e.get("boss", &format!("/mokuro-reader/{rel}")).await,
+            (200, data.to_vec())
+        );
+    }
+    eventually("originals moved", || {
+        incoming
+            .iter()
+            .all(|(rel, _)| cloud_bytes(&fake, rel).is_none())
+    })
+    .await;
+    assert!(cloud_bytes(&fake, "Series/Vol 1.cbz").is_some());
+    assert_eq!(
+        std::fs::read_dir(e.services.core.layout.users())
+            .unwrap()
+            .count(),
+        2
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conversion_does_not_follow_a_linked_account_folder() {
+    let e = env(LibraryBackend::Local, None).await;
+    personal_mode(&e);
+    let source = e.services.core.layout.library().join("profiles.json");
+    std::fs::write(&source, b"test").unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), e.users("boss")).unwrap();
+    assert_eq!(
+        e.admin("PUT", SHARE, serde_json::json!({"serve_readers":true}))
+            .await
+            .0,
+        409
+    );
+    assert!(source.exists());
+    assert!(!outside.path().join("profiles.json").exists());
+    assert!(!e.services.core.config.read().server.serve_readers);
+}

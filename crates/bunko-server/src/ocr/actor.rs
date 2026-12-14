@@ -150,7 +150,7 @@ pub fn run(
             let due = owed_at.is_none_or(|(g, at)| {
                 (g != generation && at.elapsed() >= OWED_EVERY) || at.elapsed() >= OWED_AT_LEAST
             });
-            if due {
+            if due && !sched.waiting_for_library {
                 // Taken before the board is built, settled after it is published: a
                 // manifest that finds an arrival settled finds it on the board.
                 let settled = std::mem::take(&mut sched.settled_arrivals);

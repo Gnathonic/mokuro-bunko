@@ -66,6 +66,7 @@ fn bench_op(bid: &str, spec: RowSpec, sample: &Path, precision_only: bool) -> Op
         sample: sample.to_string_lossy().into_owned(),
         pages: 16,
         precision_only,
+        budget_seconds: None,
     })
 }
 
@@ -275,6 +276,77 @@ async fn the_width_search_widens_what_the_verdict_names_while_it_pays() {
     assert_eq!(fake.opened(), 3);
 }
 
+/// The feeds a trial took, from its progress (`pass_index`).
+fn feeds_per_trial(seen: &Seen) -> BTreeMap<u64, u64> {
+    let mut out = BTreeMap::new();
+    for p in &seen.progress {
+        let (Some(t), Some(i)) = (p["trial"].as_u64(), p["pass_index"].as_u64()) else {
+            continue;
+        };
+        let e = out.entry(t).or_insert(0);
+        *e = (*e).max(i);
+    }
+    out
+}
+
+/// A feed is sized from the measured rate and the next trial starts where the last
+/// one ended: no trial creeps towards its window one repeat at a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trials_reach_their_window_in_few_feeds() {
+    let config = FakeConfig {
+        page_delay: Duration::from_millis(12),
+        useful_width: 2,
+        ..Default::default()
+    };
+    let (seen, _) = run(config, spec("fake", "auto-accuracy", &[]), false).await;
+    assert!(seen.done.is_some(), "{seen:?}");
+    let feeds = feeds_per_trial(&seen);
+    assert!(feeds.len() >= 2, "{feeds:?}");
+    for (trial, n) in &feeds {
+        // The first trial: the single pass, then one sized from it (one more when
+        // that rate read high). Later ones start at the carried size.
+        let most = if *trial == 1 { 3 } else { 2 };
+        assert!(*n <= most, "trial {trial} took {n} feeds: {feeds:?}");
+    }
+    // A feed stops once its window is full.
+    for t in &seen.trials {
+        assert!(f(&t["window_seconds"]) < 2.0, "{t:?}");
+    }
+}
+
+/// A benchmark the library bounds (volumes wait for it) starts no trial past its
+/// budget and reports the best measured so far.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bounded_benchmark_ends_with_the_best_so_far() {
+    let config = FakeConfig {
+        page_delay: Duration::from_millis(12),
+        useful_width: 2,
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = sample(dir.path(), 16);
+    let (mut link, _fake) = start(config, dir.path());
+    let mut op = bench_op("bench-1", spec("fake", "auto-accuracy", &[]), &path, false);
+    if let Op::Bench(b) = &mut op {
+        // Less than one trial's window: the baseline is all there is time for.
+        b.budget_seconds = Some(0.3);
+    }
+    link.ops.send(op).await.unwrap();
+    let events = until_exit(&mut link.events, "bench-1", 120).await;
+    link.shutdown().await;
+    let seen = sort(events, "bench-1");
+    assert_eq!(seen.fatal, None);
+    let notes: Vec<&str> = seen
+        .trials
+        .iter()
+        .map(|t| t["note"].as_str().unwrap())
+        .collect();
+    assert_eq!(notes, ["auto"], "{:#?}", seen.trials);
+    let done = seen.done.expect("bench_done");
+    assert_eq!(done["best"]["trial"], 1);
+    assert!(f(&done["best"]["pages_per_second"]) > 0.0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_engines_ceiling_bounds_the_search() {
     let config = FakeConfig {
@@ -311,6 +383,9 @@ async fn a_speed_row_tries_each_candidate_and_keeps_the_fastest() {
         // A second worker costs a quarter more per page, so the width search's one
         // trial after the phase is clearly slower, never a near tie.
         useful_width: 1,
+        // A second engine worker makes a page 3x slower, not a quarter slower: a stall
+        // in the winner's window on a busy runner once let the wider trial read 3% faster.
+        crowding: 7,
         ..Default::default()
     };
     // bf16 stays first unless fp16 or fp32 reads 5% faster than it: 3x and 6x slower
@@ -528,6 +603,9 @@ async fn placement_run(gpu_ms: u64, cpu_ms: u64, spec: RowSpec) -> (Seen, u64) {
         // A wider engine stage is slower, never a hair faster: the width search's
         // trials cannot beat the placement's winner by a slow runner's timing noise.
         useful_width: 1,
+        // A second engine worker makes a page 3x slower, not a quarter slower: a stall
+        // in the winner's window on a busy runner once let the wider trial read 3% faster.
+        crowding: 7,
         ..Default::default()
     };
     let (seen, fake) = run(config, spec, false).await;
@@ -692,6 +770,9 @@ async fn detect_run(gpu_ms: u64, engine_cpu_ms: u64, detect_cpu_ms: u64, pin_eng
         detect_cpu_page_delay: Some(Duration::from_millis(detect_cpu_ms)),
         // As in `placement_run`: a wider engine stage never wins by timing noise.
         useful_width: 1,
+        // A second engine worker makes a page 3x slower, not a quarter slower: a stall
+        // in the winner's window on a busy runner once let the wider trial read 3% faster.
+        crowding: 7,
         ..Default::default()
     };
     let mut row = spec("nar-small", "auto-accuracy", &[]);

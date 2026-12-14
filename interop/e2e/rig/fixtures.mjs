@@ -85,9 +85,9 @@ function rigFromEnv() {
         /**
          * Stop the suite's Bunko server and start it again on the same data (the
          * runner's control port, crates/xtask/src/interop/rig/control.rs); resolves
-         * once it serves HTTP, its lease still to settle. `{stale: true}` stays down
+         * once it serves HTTP, its lease about to be claimed. `{stale: true}` stays down
          * until its lease marker is past its ttl, so it claims the library afresh;
-         * `{tune: {lease_settle_ms: n}}` sets store tune keys for the new process.
+         * `{tune: {key: value}}` sets store tune keys for the new process.
          */
         restartBunko: (options = {}) => control('restart', options),
         /**

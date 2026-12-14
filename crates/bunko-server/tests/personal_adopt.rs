@@ -253,7 +253,7 @@ async fn a_cloud_library_without_an_owner_only_reports() {
     assert!(
         p["hint"]
             .as_str()
-            .is_some_and(|h| h.contains("Reading progress linked to the cloud")),
+            .is_some_and(|h| h.contains("stay in the library folder")),
         "{p}"
     );
     assert!(fake.node_at(&format!("{ROOT}/S/V.edit.mokuro")).is_some());

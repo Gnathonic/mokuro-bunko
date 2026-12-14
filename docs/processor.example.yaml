@@ -79,7 +79,8 @@ processor:
   # installs exactly the library's release (program, OCR backend pack, models),
   # restarts and reconnects. Never a downgrade: a library that is older is only
   # reported. Only a self-managed install updates itself.
-  auto_update: false
+  # On by default; set false to update this machine yourself.
+  auto_update: true
 
 # Where releases come from: for auto_update, and for the OCR backend pack
 # download even with `auto_update: false`.

@@ -108,9 +108,9 @@ and OCR-status APIs) are not read by the reader and stay out:
   an existing series with nothing owed, the PUT refused 405, the stored copy, and a
   bridged listing that leaves it out (`queue-file-v2.md` §12.2);
 - `.mokuro-bunko.json` as `active` and as `released`. The file has only those two
-  states: "claiming" and "held" are both `active`, the difference being whether the
-  settle wait has passed. `released` is written by a disconnect; a shutdown writes
-  nothing;
+  states: a claim holds the library as soon as its `active` marker is written.
+  `released` is written by a disconnect and by an explicit Quit; a restart or a
+  signal writes nothing;
 - `series.json` and `catalog.json` as compiled;
 - `OPTIONS /mokuro-reader/` as the reader sends it (its write-permission fallback reads
   `Allow`, its sign-in probe `X-Mokuro-Put`);
@@ -231,10 +231,10 @@ does.
   `MOKURO_TEST_CLOUD_TOKEN_URL_{GOOGLE,MICROSOFT}` point the stores and the connect
   probe at cloudsim in a build with the `testing` feature (`mokuro-bunko` has one); a
   build without it refuses to start while one is set, naming it.
-  `MOKURO_TEST_CLOUD_TUNE` (`lease=on|off,lease_ttl_s=N,lease_settle_ms=N,
-  retry_base_ms=N,queue_floor_ms=N`) sets a spawned server's store timing, so the rig's
-  lease handover takes seconds, not a 60 s settle and a 15 min ttl; a tune the server
-  cannot read stops it starting. `POST /_sim/mega/account` answers the account's saved
+  `MOKURO_TEST_CLOUD_TUNE` (`lease=on|off,lease_ttl_s=N,retry_base_ms=N,
+  queue_floor_ms=N`; an old `lease_settle_ms=N` is read and does nothing) sets a spawned
+  server's store timing, so the rig's lease handover takes seconds, not a 15 min ttl; a
+  tune the server cannot read stops it starting. `POST /_sim/mega/account` answers the account's saved
   session, which a rig server keeps in its credentials as a connected server does.
 - **A processor with no models.** The same `testing` build has a hidden
   `mokuro-bunko processor-fake --url URL --username U --password P --storage DIR`
@@ -398,9 +398,7 @@ fixtures), answering once it serves HTTP; `POST /bunko/stop` leaves it down (SIG
 `released`, its marker just stops moving) and `POST /bunko/start` starts it again
 (`rig.stopBunko`, `rig.startBunko`). `stale` stays down until the marker it last wrote is past its ttl,
 so it claims the library afresh; `tune` sets `MOKURO_TEST_CLOUD_TUNE` keys for that
-process over the suite's own, and a `lease_settle_ms` not under the ttl is refused (a
-claimant writes no heartbeat while it settles, so it would find its own marker stale
-and claim again forever). The fixtures
+process over the suite's own. The fixtures
 (`interop/e2e/rig/fixtures.mjs`, the rule in `egress.mjs`) refuse every request off this
 machine except `apis.google.com/js/api.js` and `accounts.google.com/gsi/client`, which
 load as empty scripts (`stubbed_urls` in the results), and FAIL the spec a refused one
@@ -564,14 +562,12 @@ Bunko's disk. The owner case runs in `shared/cloud-owner` (below).
   `<Vol>.edit.mokuro` and never reaches the cloud; its Publish (the bridge PUT of
   `<Vol>.curated.mokuro`) lands in the cloud, the bytes Bunko serves hashing as the
   cloud's.
-- `bridge/lease` (serial): **the claim**: a restart with `stale` and a settle wait of
-  half the ttl; once the Storage panel shows `claiming` with time left, a Publish
-  answers 503 `storage-lease-claiming` with a Retry-After (every 503 the page got says
-  so), the claim still running when it comes back, `failed` and no reconnect banner;
-  once `held` (a higher epoch) the same Publish lands in the cloud. **The resume**: a
-  plain restart reaches `held` with the same epoch and never a settle wait
-  (`claiming_left_s`); the reader's next sync and Publish land with no 503, on the bearer
-  token it had before, with no request to `/login/`.
+- `bridge/lease` (serial): **the claim**: a restart with `stale` reaches `held` with a
+  higher epoch and no countdown (`claiming_left_s` never shows); a Publish lands in the
+  cloud, any 503 the page got on the way saying `storage-lease-claiming` with a
+  Retry-After, and no reconnect banner. **The resume**: a plain restart reaches `held`
+  with the same epoch; the reader's next sync and Publish land with no 503, on the
+  bearer token it had before, with no request to `/login/`.
 
 **As built (I3, `shared`, on google, microsoft, mega and rclone).** The reader signs in
 to the cloud directly (as `direct` does) while the suite's Bunko holds the same

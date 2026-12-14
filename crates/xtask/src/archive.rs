@@ -30,6 +30,7 @@ pub fn is_executable(rel: &Path) -> bool {
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
     name == crate::names::BIN
+        || name == crate::names::WINDOW_BIN
         || name.ends_with(".exe")
         || name.ends_with(".sh")
         || name.ends_with(".dll")
@@ -301,5 +302,63 @@ mod tests {
             std::fs::read(x.join("top/mokuro-bunko.app/Contents/MacOS/mokuro-bunko")).unwrap(),
             big
         );
+    }
+
+    /// The updater installs Bunko's window from the downloads `dist` writes: the Linux
+    /// and macOS archives (the bundle's copy a hard link) and the Windows zip.
+    #[test]
+    fn the_updater_finds_the_window_in_the_downloads() {
+        use bunko_update::layout::{Kind, unpack};
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("stage");
+        let macos = stage.join("mokuro-bunko.app/Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::write(stage.join("mokuro-bunko"), b"bin").unwrap();
+        std::fs::write(stage.join(crate::names::WINDOW_BIN), b"window").unwrap();
+        std::fs::write(stage.join("LICENSE"), b"licence").unwrap();
+        #[cfg(unix)]
+        std::fs::hard_link(
+            stage.join(crate::names::WINDOW_BIN),
+            macos.join(crate::names::WINDOW_BIN),
+        )
+        .unwrap();
+        let tgz = dir.path().join("a.tar.gz");
+        write_tar_gz(&stage, "top", &tgz, 0).unwrap();
+        let un = unpack(&tgz, Kind::TarGz, "mokuro-bunko", &dir.path().join("u")).unwrap();
+        assert_eq!(
+            std::fs::read(un.window.as_ref().unwrap()).unwrap(),
+            b"window"
+        );
+
+        let win = dir.path().join("win");
+        std::fs::create_dir_all(&win).unwrap();
+        for (n, body) in [
+            (crate::names::WINDOWS_GUI_EXE, &b"gui"[..]),
+            (crate::names::WINDOWS_CLI_EXE, b"cli"),
+            ("mokuro-bunko-window.exe", b"window-exe"),
+        ] {
+            std::fs::write(win.join(n), body).unwrap();
+        }
+        let zip = dir.path().join("a.zip");
+        write_zip(&win, "top", &zip).unwrap();
+        let un = unpack(
+            &zip,
+            Kind::Zip,
+            crate::names::WINDOWS_GUI_EXE,
+            &dir.path().join("v"),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(un.window.as_ref().unwrap()).unwrap(),
+            b"window-exe"
+        );
+
+        // A server build: no window, so an update removes the one an earlier release left.
+        std::fs::remove_file(stage.join(crate::names::WINDOW_BIN)).unwrap();
+        std::fs::remove_dir_all(stage.join("mokuro-bunko.app")).unwrap();
+        let server = dir.path().join("s.tar.gz");
+        write_tar_gz(&stage, "top", &server, 0).unwrap();
+        let un = unpack(&server, Kind::TarGz, "mokuro-bunko", &dir.path().join("w")).unwrap();
+        assert!(un.window.is_none());
     }
 }

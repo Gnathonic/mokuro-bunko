@@ -88,10 +88,9 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
     bunko_core::mem::spawn_blocking(f).await.unwrap()
 }
 
-/// The lease runs, and its first claim waits an hour before it may hold the lease.
-fn slow_claim(c: &mut bunko_remote::RemoteStoreConfig) {
+/// The lease runs (a claim holds the library once its marker is written).
+fn with_lease(c: &mut bunko_remote::RemoteStoreConfig) {
     c.lease = true;
-    c.lease_settle = Some(Duration::from_secs(3600));
     c.retry_base = Duration::from_millis(50);
 }
 
@@ -614,7 +613,8 @@ async fn collect_job(
 }
 
 /// An upgrade job's result that arrives while this Bunko is still claiming the cloud
-/// library (its settle wait, §9.2): the swap is a Sync write, which the store refuses
+/// library (its marker write, §9.2, held here by the fake provider): the swap is a Sync
+/// write, which the store refuses
 /// until it holds the library. That is no failure of the volume: the job goes back to
 /// the queue (`Held`), and the cloud's main sidecar is as it was, with nothing left in
 /// the outbox. (It failed with the store's refusal hidden behind "No such file or
@@ -625,11 +625,14 @@ async fn an_upgrade_result_while_the_library_is_being_claimed_is_held() {
     use bunko_server::ocr::collect::Outcome;
     let fake = Arc::new(FakeBackend::drive_like());
     library(&fake, LEGACY);
-    let cloud = Cloud::start_tuned(fake.clone(), slow_claim).await;
+    let _hold = fake.hold_marker_writes();
+    let cloud = Cloud::start_tuned(fake.clone(), with_lease).await;
     let store = cloud.store().clone();
+    let claiming =
+        || store.lease().map(|l| l.event()) == Some(bunko_remote::status::LeaseEvent::Claiming);
     let until = Instant::now() + Duration::from_secs(20);
-    while store.lease().and_then(|l| l.claiming_left()).is_none() {
-        assert!(Instant::now() < until, "the settle wait");
+    while !claiming() {
+        assert!(Instant::now() < until, "the claim");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(cloud.judge("Series/Vol 1.cbz").await, Verdict::NeedsOcr);
@@ -639,7 +642,7 @@ async fn an_upgrade_result_while_the_library_is_being_claimed_is_held() {
     let Outcome::Held(reason) = &outcome else {
         panic!("held, not failed: {outcome:?}");
     };
-    assert!(reason.contains("still claiming the library"), "{reason}");
+    assert!(reason.contains("claiming the library"), "{reason}");
     assert!(!reason.contains("No such file"), "{reason}");
     assert_eq!(
         cloud.cloud_bytes("Series/Vol 1.mokuro").as_deref(),
@@ -652,10 +655,7 @@ async fn an_upgrade_result_while_the_library_is_being_claimed_is_held() {
         store.outbox()
     );
     assert!(cloud.upgrade_audits().is_empty());
-    assert!(
-        store.lease().and_then(|l| l.claiming_left()).is_some(),
-        "still claiming throughout"
-    );
+    assert!(claiming(), "still claiming throughout");
 }
 
 /// The rename race on a cloud library (critique S6): what a reader moved to the

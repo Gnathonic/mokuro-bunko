@@ -2,10 +2,10 @@
 //! stopped machine): the local control listener (bunko-control, role `gui`) with the
 //! `/app` pages, then the browser at its one-time sign-in link.
 //!
-//! It exits on Ctrl+C, a little after the wizard hands the browser on to a server or
-//! processor it started (`/app/api/handoff`), or when no page has talked to it for
-//! [`IDLE_EXIT`] (the tab was closed). Double-clicking the program on Windows or
-//! macOS runs this (`main.rs`).
+//! It exits on Ctrl+C, when the tray that started it quits (`POST /control/stop`), a
+//! little after the wizard hands the browser on to a server or processor it started
+//! (`/app/api/handoff`), or when no page has talked to it for [`IDLE_EXIT`] (the tab
+//! was closed). Double-clicking the program on Windows or macOS runs this (`main.rs`).
 
 use super::Ctx;
 use crate::cli::GuiArgs;
@@ -37,6 +37,10 @@ pub fn run(ctx: &Ctx, args: GuiArgs) -> CmdResult {
             bunko_core::VERSION,
             &storage,
         ));
+        // The tray that started it stops it on Quit (`POST /control/stop`, honoured
+        // only for a program the tray started: `MOKURO_LAUNCHER=tray`).
+        let stop = tokio_util::sync::CancellationToken::new();
+        control.set_stop(stop.clone());
         let listener = ControlListener::bind().await.map_err(Fail::from)?;
         let state = Arc::new(AppState::new(
             Role::Gui,
@@ -64,6 +68,10 @@ pub fn run(ctx: &Ctx, args: GuiArgs) -> CmdResult {
         loop {
             tokio::select! {
                 _ = bunko_server::serve::shutdown_signal() => break,
+                _ = stop.cancelled() => {
+                    println!("The tray quit; closing the setup app.");
+                    break;
+                }
                 changed = handoff.changed() => {
                     if changed.is_err() || *handoff.borrow() {
                         println!("Handed over to the running instance; closing the setup app.");

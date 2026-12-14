@@ -32,7 +32,7 @@ const PREFLIGHT_ORIGIN: &str = "http://127.0.0.1:4173";
 /// so MEGA, at one API command a second, gets a longer ttl than a 4 s heartbeat.
 pub fn tune(p: Provider) -> String {
     let ttl = if p == Provider::Mega { 30 } else { 12 };
-    format!("lease_ttl_s={ttl},lease_settle_ms=1000,retry_base_ms=200,queue_floor_ms=500")
+    format!("lease_ttl_s={ttl},retry_base_ms=200,queue_floor_ms=500")
 }
 const READER: &str = "reader";
 const PROCESSOR: &str = "ocr";

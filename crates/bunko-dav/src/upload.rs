@@ -1062,22 +1062,21 @@ mod tests {
     }
 
     /// A library store's errors keep their class in the PUT verdict (spec §3.5): not now
-    /// is 503 with the store's Retry-After (the lease's settle wait included), a
+    /// is 503 with the store's Retry-After (a lease still being claimed included), a
     /// precondition 412, a taken name 412; only the server's own failures are 500.
     #[test]
     fn store_errors_keep_their_class_in_the_verdict() {
         use std::time::Duration;
         let r = Rejection::from_io(
             &bunko_store::unavailable_for(
-                "storage-lease-claiming: this Bunko is still claiming the library (about 9 min left)",
-                Duration::from_secs(530),
+                "storage-lease-claiming: this Bunko is claiming the library",
+                Duration::from_secs(5),
             ),
             "moving the upload into place",
         );
-        assert_eq!((r.status, r.retry, r.retry_after), (503, true, Some(530)));
+        assert_eq!((r.status, r.retry, r.retry_after), (503, true, Some(5)));
         assert!(
-            r.detail
-                .contains("still claiming the library (about 9 min left)"),
+            r.detail.contains("this Bunko is claiming the library"),
             "{}",
             r.detail
         );

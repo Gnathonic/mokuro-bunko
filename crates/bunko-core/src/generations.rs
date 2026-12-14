@@ -1189,7 +1189,11 @@ mod tests {
             detector_of(rows("paddle-manga", "ctd-lines")).as_deref(),
             Some("ctd-lines")
         );
-        let err = parse_generation_list(&rows("paddle-manga", "animetext-blocks")).unwrap_err();
+        assert_eq!(
+            detector_of(rows("paddle-manga", "animetext-blocks")).as_deref(),
+            Some("animetext-blocks")
+        );
+        let err = parse_generation_list(&rows("hayai-nova", "animetext-blocks")).unwrap_err();
         let text = format!("{err:?}");
         assert!(
             text.contains("finds text blocks") && text.contains("charspot-small, nar-small"),
