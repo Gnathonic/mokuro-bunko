@@ -41,25 +41,17 @@ pub const PITCH_MIN_LINES: usize = 3;
 pub const NEIGHBOUR_ANGLE: f64 = 15.0;
 pub const NEIGHBOUR_REACH: f64 = 3.0;
 
-fn pts(quad: &[[f64; 2]]) -> Vec<(f64, f64)> {
-    quad.iter().take(4).map(|p| (p[0], p[1])).collect()
-}
-
 /// `(main, cross)` extents of a line quad, the way the reader computes them
 /// (`(dx**2 + dy**2) ** 0.5`, i.e. libm `pow`, not `hypot`).
 pub fn quad_extents(quad: &[[f64; 2]], vertical: bool) -> (f64, f64) {
-    let p = pts(quad);
-    if p.len() < 4 {
+    if quad.len() < 4 {
         return (0.0, 0.0);
     }
-    let mid: Vec<(f64, f64)> = (0..4)
-        .map(|i| {
-            (
-                (p[i].0 + p[(i + 1) % 4].0) / 2.0,
-                (p[i].1 + p[(i + 1) % 4].1) / 2.0,
-            )
-        })
-        .collect();
+    let mid: [(f64, f64); 4] = std::array::from_fn(|i| {
+        let a = quad[i];
+        let b = quad[(i + 1) & 3];
+        ((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5)
+    });
     let vec_v = (mid[2].0 - mid[0].0, mid[2].1 - mid[0].1);
     let vec_h = (mid[1].0 - mid[3].0, mid[1].1 - mid[3].1);
     let len_v = py::pow(py::pow(vec_v.0, 2.0) + py::pow(vec_v.1, 2.0), 0.5);
@@ -100,12 +92,13 @@ pub fn parallel_neighbours(lines: &[RawLine]) -> Vec<usize> {
         .iter()
         .map(|l| {
             let thick = quad_extents(&l.quad, l.vertical).1;
-            let p = pts(&l.quad);
-            let count = p.len().max(1) as f64;
+            // A quad's first four points only, as everywhere else in the road.
+            let q = &l.quad[..l.quad.len().min(4)];
+            let count = q.len().max(1) as f64;
             (
                 thick,
-                py::sum(p.iter().map(|q| q.0)) / count,
-                py::sum(p.iter().map(|q| q.1)) / count,
+                py::sum(q.iter().map(|q| q[0])) / count,
+                py::sum(q.iter().map(|q| q[1])) / count,
             )
         })
         .collect();
@@ -284,10 +277,10 @@ impl EngineRoad {
             let mut spans: Vec<(f64, f64, usize)> = group
                 .iter()
                 .map(|&i| {
-                    let q = pts(&lines[i].quad);
+                    let q = &lines[i].quad[..lines[i].quad.len().min(4)];
                     (
-                        py::min_of(q.iter().map(|p| if axis == 1 { p.1 } else { p.0 })),
-                        py::max_of(q.iter().map(|p| if axis == 1 { p.1 } else { p.0 })),
+                        py::min_of(q.iter().map(|p| p[axis])),
+                        py::max_of(q.iter().map(|p| p[axis])),
                         i,
                     )
                 })
@@ -385,4 +378,34 @@ pub fn doubtful_lines(raw: &Value) -> Vec<Value> {
         out.push(Value::Object(entry));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(quad: Vec<[f64; 2]>) -> RawLine {
+        RawLine {
+            quad,
+            score: 0.9,
+            text: "あ".into(),
+            conf: 0.9,
+            vertical: true,
+            angle: 0.0,
+            char_confs: Vec::new(),
+        }
+    }
+
+    /// A quad's points past the fourth are not the line's: they move neither its
+    /// centre nor its span.
+    #[test]
+    fn points_past_the_fourth_are_ignored() {
+        let a = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 100.0], [0.0, 100.0]];
+        let b = vec![[14.0, 0.0], [24.0, 0.0], [24.0, 100.0], [14.0, 100.0]];
+        let mut a5 = a.clone();
+        a5.push([5000.0, 5000.0]);
+        let four = parallel_neighbours(&[line(a.clone()), line(b.clone())]);
+        assert_eq!(four, vec![1, 1]);
+        assert_eq!(parallel_neighbours(&[line(a5), line(b)]), four);
+    }
 }

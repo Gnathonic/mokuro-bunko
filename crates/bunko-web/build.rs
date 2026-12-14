@@ -144,17 +144,26 @@ fn gen_ppocr(src: &str, ocr: &Path, out: &Path) -> String {
         &format!("\n#[path = {:?}]\nmod reader;", out.join("reader.rs")),
         "mod reader",
     );
+    // The native gate on huge detector runs is a lock: held across an await it would
+    // stall the browser's one thread, and a page there runs one detector at a time.
+    for line in [
+        "    /// Serializes huge fine-pass DBNet runs (`> 1.5M px`) so multiple workers do not\n    /// simultaneously hold 200+ MiB activation peaks while others can still run `rec`/decode.\n    fine_gate: Arc<parking_lot::Mutex<()>>,\n",
+        "            fine_gate: Arc::new(parking_lot::Mutex::new(())),\n",
+        "        let _fine_guard = (size.0 * size.1 > 1_500_000).then(|| self.fine_gate.lock());\n",
+    ] {
+        s = replace_once(&s, line, "", line);
+    }
     // the recognizer answers with reduced steps (see the module docs)
     s = replace_once(
         &s,
-        "let (shape, out) = self.rec.run_f32(&[n, 3, REC_HEIGHT, bw], x)?;",
-        "let (shape, out) = self.rec.run_steps(&[n, 3, REC_HEIGHT, bw], x)?;",
+        ".run_f32_ref_with(&[n, 3, REC_HEIGHT, bw], input_slice, |shape, out| {",
+        ".run_steps_with(&[n, 3, REC_HEIGHT, bw], input_slice, |shape, out| {",
         "recognizer call",
     );
     s = replace_once(
         &s,
-        "probs[k] = ctc::reduce_rows(&out[base..base + steps * cc], cc);",
-        "let _ = base;\n                probs[k] = (row * tt..row * tt + steps)\n                    .map(|t| Step { cls: out.cls[t], conf: out.conf[t], blank: out.blank[t] })\n                    .collect();",
+        "let base = row * tt * cc;\n                        probs[k] = ctc::reduce_rows(&out[base..base + steps * cc], cc);",
+        "probs[k] = (row * tt..row * tt + steps)\n                            .map(|t| Step { cls: out.cls[t], conf: out.conf[t], blank: out.blank[t] })\n                            .collect();",
         "reduce_rows",
     );
     // the comic-text-detector route is a server feature (GPL weights, its own session)
@@ -207,7 +216,7 @@ fn asyncify(src: &str, file: &str) -> String {
         }
     }
     let mut calls = ASYNC_FNS.to_vec();
-    calls.extend(["run_f32", "run_steps"]);
+    calls.extend(["run_f32_with", "run_steps_with"]);
     let mut awaited = 0;
     for f in calls {
         let pat = format!(".{f}(");

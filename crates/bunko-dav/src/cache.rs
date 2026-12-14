@@ -58,10 +58,13 @@ impl Default for CacheConfig {
 }
 
 /// One compressed listing: gzip header + non-final deflate blocks of everything before
-/// `</D:multistatus>`.
+/// `</D:multistatus>` (`full_gz[..prefix_len]`), followed by the rest of the answer with
+/// no injected tail: `</D:multistatus>` deflated at level 6 and the gzip trailer, the
+/// bytes [`respond`] would build for it. A hit without a tail is served as `full_gz`.
 #[derive(Clone)]
 struct Entry {
-    gz_prefix: Bytes,
+    full_gz: Bytes,
+    prefix_len: usize,
     crc: crc32fast::Hasher,
     raw_len: u64,
     /// The physical personal files the anonymous walk hid (D27), rendered: appended to
@@ -69,6 +72,38 @@ struct Entry {
     owner_tail: Arc<str>,
     generated: Instant,
     last_used: u64,
+}
+
+impl Entry {
+    pub(super) fn from_prefix(mut gz: Vec<u8>, crc: crc32fast::Hasher, raw_len: u64) -> Self {
+        let prefix_len = gz.len();
+        let close_deflated = deflated_close();
+        let mut final_crc = crc.clone();
+        final_crc.update(MULTISTATUS_CLOSE.as_bytes());
+        let final_len = raw_len + MULTISTATUS_CLOSE.len() as u64;
+        gz.reserve(close_deflated.len() + 8);
+        gz.extend_from_slice(&close_deflated);
+        gz.extend_from_slice(&final_crc.finalize().to_le_bytes());
+        gz.extend_from_slice(&(final_len as u32).to_le_bytes());
+        Entry {
+            full_gz: Bytes::from(gz),
+            prefix_len,
+            crc,
+            raw_len,
+            owner_tail: Arc::from(""),
+            generated: Instant::now(),
+            last_used: 0,
+        }
+    }
+
+    fn gz_prefix(&self) -> Bytes {
+        self.full_gz.slice(..self.prefix_len)
+    }
+
+    /// What the entry holds, for the cache's byte budget.
+    fn byte_len(&self) -> usize {
+        self.full_gz.len()
+    }
 }
 
 #[derive(Default)]
@@ -192,14 +227,7 @@ fn compress(level: Compression, body: impl FnOnce(&mut dyn FnMut(&str))) -> Opti
         return None;
     }
     let gz = enc.finish_sync().ok()?;
-    Some(Entry {
-        gz_prefix: Bytes::from(gz),
-        crc,
-        raw_len,
-        owner_tail: Arc::from(""),
-        generated: Instant::now(),
-        last_used: 0,
-    })
+    Some(Entry::from_prefix(gz, crc, raw_len))
 }
 
 /// A cache answer, before per-user injection.
@@ -268,12 +296,12 @@ impl PropfindCache {
         if st.stopped || st.epoch != epoch {
             return; // an invalidation raced this generation: it may predate the write
         }
-        let size = entry.gz_prefix.len();
+        let size = entry.byte_len();
         if size > self.cfg.budget_bytes {
             return;
         }
         if let Some(old) = st.entries.remove(key) {
-            st.bytes -= old.gz_prefix.len();
+            st.bytes -= old.byte_len();
         }
         while (st.bytes + size > self.cfg.budget_bytes || st.entries.len() >= self.cfg.max_entries)
             && !st.entries.is_empty()
@@ -287,7 +315,7 @@ impl PropfindCache {
                 break;
             };
             if let Some(old) = st.entries.remove(&victim) {
-                st.bytes -= old.gz_prefix.len();
+                st.bytes -= old.byte_len();
             }
         }
         st.tick += 1;
@@ -386,7 +414,7 @@ impl PropfindCache {
             .collect();
         for k in doomed {
             if let Some(e) = st.entries.remove(&k) {
-                st.bytes -= e.gz_prefix.len();
+                st.bytes -= e.byte_len();
             }
         }
     }
@@ -456,7 +484,7 @@ impl PropfindCache {
                 tracing::info!(
                     path = %key,
                     raw_mb = hit.entry.raw_len as f64 / 1048576.0,
-                    gzip_kb = hit.entry.gz_prefix.len() as f64 / 1024.0,
+                    gzip_kb = hit.entry.byte_len() as f64 / 1024.0,
                     secs = started.elapsed().as_secs_f64(),
                     "PROPFIND cache warmed"
                 );
@@ -480,40 +508,72 @@ impl PropfindCache {
     }
 }
 
+/// `MULTISTATUS_CLOSE` deflated at level 6 by a fresh encoder: what [`respond`] deflates
+/// for a hit with no injected tail, built once.
+fn deflated_close() -> Bytes {
+    static CLOSE: std::sync::OnceLock<Bytes> = std::sync::OnceLock::new();
+    CLOSE
+        .get_or_init(|| {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::new(6));
+            let bytes = enc
+                .write_all(MULTISTATUS_CLOSE.as_bytes())
+                .and_then(|_| enc.finish())
+                .unwrap_or_default();
+            Bytes::from(bytes)
+        })
+        .clone()
+}
+
 /// Build the 207 answer of a hit with `tail_xml` (injected responses) appended.
 pub(crate) fn respond(hit: Hit, tail_xml: &str, gzip: bool) -> Response<Body> {
-    let mut tail = String::with_capacity(tail_xml.len() + MULTISTATUS_CLOSE.len());
-    tail.push_str(tail_xml);
-    tail.push_str(MULTISTATUS_CLOSE);
-    let total = hit.entry.raw_len + tail.len() as u64;
+    let total = hit.entry.raw_len + (tail_xml.len() + MULTISTATUS_CLOSE.len()) as u64;
     let mut resp = if gzip {
-        let mut enc = DeflateEncoder::new(Vec::new(), Compression::new(6));
-        let tail_deflated = enc
-            .write_all(tail.as_bytes())
-            .and_then(|_| enc.finish())
-            .unwrap_or_default();
-        let mut crc = hit.entry.crc.clone();
-        crc.update(tail.as_bytes());
-        let mut trailer = Vec::with_capacity(8);
-        trailer.extend_from_slice(&crc.finalize().to_le_bytes());
-        trailer.extend_from_slice(&(total as u32).to_le_bytes());
-        let len = hit.entry.gz_prefix.len() + tail_deflated.len() + trailer.len();
-        let parts: Vec<Result<Bytes, std::io::Error>> = vec![
-            Ok(hit.entry.gz_prefix.clone()),
-            Ok(Bytes::from(tail_deflated)),
-            Ok(Bytes::from(trailer)),
-        ];
-        let mut r = Response::new(Body::from_stream(stream::iter(parts)));
-        r.headers_mut()
-            .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-        r.headers_mut()
-            .insert(CONTENT_LENGTH, HeaderValue::from(len));
-        r
+        if tail_xml.is_empty() {
+            let len = hit.entry.full_gz.len();
+            let mut r = Response::new(Body::from(hit.entry.full_gz));
+            r.headers_mut()
+                .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            r.headers_mut()
+                .insert(CONTENT_LENGTH, HeaderValue::from(len));
+            r
+        } else {
+            let mut tail = String::with_capacity(tail_xml.len() + MULTISTATUS_CLOSE.len());
+            tail.push_str(tail_xml);
+            tail.push_str(MULTISTATUS_CLOSE);
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::new(6));
+            let tail_deflated = enc
+                .write_all(tail.as_bytes())
+                .and_then(|_| enc.finish())
+                .unwrap_or_default();
+            let mut crc = hit.entry.crc.clone();
+            crc.update(tail.as_bytes());
+            let mut trailer = Vec::with_capacity(8);
+            trailer.extend_from_slice(&crc.finalize().to_le_bytes());
+            trailer.extend_from_slice(&(total as u32).to_le_bytes());
+            let prefix = hit.entry.gz_prefix();
+            let len = prefix.len() + tail_deflated.len() + trailer.len();
+            let parts: Vec<Result<Bytes, std::io::Error>> = vec![
+                Ok(prefix),
+                Ok(Bytes::from(tail_deflated)),
+                Ok(Bytes::from(trailer)),
+            ];
+            let mut r = Response::new(Body::from_stream(stream::iter(parts)));
+            r.headers_mut()
+                .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            r.headers_mut()
+                .insert(CONTENT_LENGTH, HeaderValue::from(len));
+            r
+        }
     } else {
-        let body = inflate_stream(
-            hit.entry.gz_prefix.slice(GZIP_HEADER.len()..),
-            Bytes::from(tail),
-        );
+        let tail = if tail_xml.is_empty() {
+            Bytes::from_static(MULTISTATUS_CLOSE.as_bytes())
+        } else {
+            let mut s = String::with_capacity(tail_xml.len() + MULTISTATUS_CLOSE.len());
+            s.push_str(tail_xml);
+            s.push_str(MULTISTATUS_CLOSE);
+            Bytes::from(s)
+        };
+        let body = inflate_stream(hit.entry.gz_prefix().slice(GZIP_HEADER.len()..), tail);
         let mut r = Response::new(body);
         r.headers_mut()
             .insert(CONTENT_LENGTH, HeaderValue::from(total));

@@ -139,6 +139,15 @@ impl std::fmt::Debug for AnalyticsDb {
     }
 }
 
+/// The keys of a batched lookup, each once (the order does not matter: the answers go
+/// into a map). A key repeated across two `IN (...)` chunks would get its rows twice.
+pub(crate) fn distinct<'a>(keys: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut keys: Vec<&str> = keys.collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
 /// The open write transaction [`AnalyticsDb::write`] hands its closure. Each area adds
 /// its upserts to it (`impl AnalyticsTx<'_>` in the area's module).
 pub struct AnalyticsTx<'a> {
@@ -151,6 +160,7 @@ fn open_connection(path: &Path) -> Result<Connection> {
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_URI;
     let conn = Connection::open_with_flags(path, flags)?;
+    conn.set_prepared_statement_cache_capacity(64);
     conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.pragma_update(None, "cache_size", -CACHE_KIB)?;
     Ok(conn)

@@ -147,10 +147,20 @@ pub async fn users(a: &Analytics, q: &ApiQuery) -> Response {
             .into_iter()
             .map(|r| (r.username.clone(), r))
             .collect();
-        let mut rows = Vec::new();
-        for r in db.account_traffic(d0, d1, ACCOUNTS)? {
-            let devices: Vec<Value> = db
-                .devices_of(&r.username)?
+        let accounts = db.account_traffic(d0, d1, ACCOUNTS)?;
+        let usernames: Vec<&str> = accounts.iter().map(|r| r.username.as_str()).collect();
+        let principals: Vec<String> = accounts
+            .iter()
+            .map(|r| format!("u:{}", r.username))
+            .collect();
+        let mut devices_map = db.devices_of_batch(&usernames)?;
+        let mut apps_map = db.apps_of_batch(&principals, d0, d1)?;
+        let progress_map = db.progress_counts_batch(&usernames)?;
+        let mut rows = Vec::with_capacity(accounts.len());
+        for (r, principal) in accounts.into_iter().zip(principals.iter()) {
+            let devices: Vec<Value> = devices_map
+                .remove(&r.username)
+                .unwrap_or_default()
                 .into_iter()
                 .map(|d| {
                     json!({
@@ -162,8 +172,8 @@ pub async fn users(a: &Analytics, q: &ApiQuery) -> Response {
                     })
                 })
                 .collect();
-            let clients = db.apps_of(&format!("u:{}", r.username), d0, d1)?;
-            let progress = db.progress_counts(&r.username)?;
+            let clients = apps_map.remove(principal).unwrap_or_default();
+            let progress = progress_map.get(&r.username).copied().unwrap_or_default();
             let read = reading.get(&r.username);
             rows.push(json!({
                 "username": r.username,
@@ -182,19 +192,21 @@ pub async fn users(a: &Analytics, q: &ApiQuery) -> Response {
                 "volumes_completed": progress.completed,
             }));
         }
+        let (v_dau, v_wau, v_mau) = db.active_principals_windows(today)?;
         let visitors = json!({
-            "dau": db.active_principals(today, today)?,
-            "wau": db.active_principals(today - 6, today)?,
-            "mau": db.active_principals(today - 29, today)?,
+            "dau": v_dau,
+            "wau": v_wau,
+            "mau": v_mau,
         });
+        let (a_dau, a_wau, a_mau) = db.active_accounts_windows(today)?;
         Ok(json!({
             "t": day_axis(d0, d1),
             "series_granularity": "day",
             "series": [{"key": "dau", "label": "Active accounts", "values": per_day(d0, d1,
                 dau.into_iter().map(|(d, n)| (d, json!(n))))}],
-            "dau": db.active_accounts(today, today)?,
-            "wau": db.active_accounts(today - 6, today)?,
-            "mau": db.active_accounts(today - 29, today)?,
+            "dau": a_dau,
+            "wau": a_wau,
+            "mau": a_mau,
             "visitors": visitors,
             // Every account active in the range: `rows` lists at most `rows_limit` of
             // them (the most bytes first), so the UI counts from this.
@@ -474,8 +486,22 @@ fn library_funnel(a: &Analytics) -> bunko_db::Result<Value> {
     let db = a.db();
     let main = a.main_db();
     let progress = db.progress_rows(None)?;
-    let uuid_key = a.reading().resolver().all_volumes(main);
-    let page_counts = main.analytics_page_counts(None)?;
+    let uuid_key = a
+        .reading()
+        .resolver()
+        .resolve_uuids(main, progress.iter().map(|p| p.volume_uuid.as_str()));
+    let page_counts = if uuid_key.is_empty() {
+        HashMap::new()
+    } else {
+        let mut keys: Vec<String> = uuid_key
+            .values()
+            .cloned()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        keys.sort_unstable();
+        main.analytics_page_counts(Some(&keys))?
+    };
     let mut series: HashMap<String, Row> = HashMap::new();
     let mut stages = Stages::default();
     let mut readers_started: HashSet<&str> = HashSet::new();

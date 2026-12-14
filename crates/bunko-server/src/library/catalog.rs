@@ -44,8 +44,13 @@ pub async fn catalog_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    let raw_path = req.uri().path();
+    // Fast path: non-catalog requests without percent-encoding skip unquote allocation.
+    if !raw_path.starts_with("/catalog") && !raw_path.contains('%') {
+        return next.run(req).await;
+    }
     // PATH_INFO: the percent-decoded path.
-    let path = unquote(req.uri().path());
+    let path = unquote(raw_path);
     let method = req.method().clone();
     if !path.starts_with("/catalog") || (path == MANIFEST_PATH && method == Method::GET) {
         return next.run(req).await;
@@ -54,7 +59,7 @@ pub async fn catalog_middleware(
         return next.run(req).await;
     }
     if path == "/catalog" || path == "/catalog/" {
-        return serve_static("index.html");
+        return serve_static("index.html", req.headers());
     }
     if let Some(rest) = path.strip_prefix("/catalog/api/") {
         let rest = rest.to_owned();
@@ -68,7 +73,7 @@ pub async fn catalog_middleware(
         .await;
     }
     if let Some(file) = path.strip_prefix("/catalog/") {
-        return serve_static(file);
+        return serve_static(file, req.headers());
     }
     next.run(req).await
 }
@@ -374,25 +379,25 @@ fn active_progress(deps: &LibraryDeps) -> Option<Map<String, Value>> {
         .then_some(progress)
 }
 
-/// `_active_ocr_job`: the running job whose `relative_cbz` is this volume (casefolded).
-fn active_job<'a>(
-    progress: Option<&'a Map<String, Value>>,
-    series: &str,
-    volume: &str,
-) -> Option<&'a Map<String, Value>> {
-    let progress = progress?;
-    let expected = pyunicode::casefold(&format!("{series}/{volume}.cbz"));
-    let candidates: Vec<&Map<String, Value>> = match progress.get("jobs").and_then(Value::as_array)
-    {
+/// Pre-index running jobs by casefolded `relative_cbz` so `get_series` does O(J + V)
+/// lookups instead of O(J * V) casefolding per volume.
+fn active_jobs_by_rel(
+    progress: Option<&Map<String, Value>>,
+) -> std::collections::HashMap<String, &Map<String, Value>> {
+    let mut map = std::collections::HashMap::new();
+    let Some(progress) = progress else {
+        return map;
+    };
+    let iter_jobs: Vec<&Map<String, Value>> = match progress.get("jobs").and_then(Value::as_array) {
         Some(jobs) if !jobs.is_empty() => jobs.iter().filter_map(Value::as_object).collect(),
         _ => vec![progress],
     };
-    candidates.into_iter().find(|entry| {
-        entry
-            .get("relative_cbz")
-            .and_then(Value::as_str)
-            .is_some_and(|rel| pyunicode::casefold(rel) == expected)
-    })
+    for entry in iter_jobs {
+        if let Some(rel) = entry.get("relative_cbz").and_then(Value::as_str) {
+            map.entry(pyunicode::casefold(rel)).or_insert(entry);
+        }
+    }
+    map
 }
 
 fn volume_progress(job: &Map<String, Value>) -> Value {
@@ -460,53 +465,64 @@ fn get_series(deps: &LibraryDeps, name: &str) -> Response {
     if resolves_under_per_user_name(&series_dir, &base) {
         return json_error(404, "Series not found");
     }
-    let Some(series) = deps.runtime.index().series(name) else {
+    let Some(response) = deps.runtime.index().with_series(name, |series| {
+        let progress = active_progress(deps);
+        let active_jobs = active_jobs_by_rel(progress.as_ref());
+        let series_folded = (!active_jobs.is_empty()).then(|| pyunicode::casefold(name));
+        let damage = damage_by_volume_title(&series_dir);
+        let mut volumes: Vec<Value> = Vec::with_capacity(series.volumes.len());
+        let mut series_cover = Value::Null;
+        for volume in &series.volumes {
+            let mut info = Map::new();
+            let cover = volume.cover.clone().map_or(Value::Null, Value::String);
+            if series_cover.is_null() && !cover.is_null() {
+                series_cover = cover.clone();
+            }
+            info.insert("name".into(), Value::String(volume.name.clone()));
+            info.insert("cover".into(), cover);
+            let active = series_folded.as_deref().and_then(|sf| {
+                let mut key = String::with_capacity(sf.len() + 1 + volume.name.len() + 4);
+                key.push_str(sf);
+                key.push('/');
+                key.push_str(&pyunicode::casefold(&volume.name));
+                key.push_str(".cbz");
+                active_jobs.get(&key).copied()
+            });
+            let owed = volume.has_cbz && !volume.has_mokuro && !volume.has_mokuro_gz;
+            // Owed and failing (a live failure record): "OCR failed", with the failure's
+            // public text, instead of pending. The keys appear only then, so every other
+            // entry keeps the 0.5.2 shape.
+            let failure = (owed && active.is_none())
+                .then(|| {
+                    deps.ocr_status
+                        .as_ref()
+                        .and_then(|s| s.volume_failure(name, &volume.name))
+                })
+                .flatten();
+            info.insert("ocr_pending".into(), Value::Bool(owed && failure.is_none()));
+            info.insert("ocr_active".into(), Value::Bool(active.is_some()));
+            if let Some(text) = failure {
+                info.insert("ocr_failed".into(), Value::Bool(true));
+                info.insert("ocr_failure".into(), Value::String(text));
+            }
+            if let Some(job) = active {
+                info.insert("ocr_pending".into(), Value::Bool(false));
+                info.insert("ocr_progress".into(), volume_progress(job));
+            }
+            if let Some((pages, missing)) = damage.get(&volume.name) {
+                info.insert("page_count".into(), Value::from(*pages));
+                info.insert("missing_pages".into(), Value::from(*missing));
+            }
+            volumes.push(Value::Object(info));
+        }
+        json(
+            200,
+            &json!({ "name": name, "cover": series_cover, "volumes": volumes }),
+        )
+    }) else {
         return json_error(404, "Series not found");
     };
-    let progress = active_progress(deps);
-    let damage = damage_by_volume_title(&series_dir);
-    let mut volumes: Vec<Value> = Vec::with_capacity(series.volumes.len());
-    let mut series_cover = Value::Null;
-    for volume in &series.volumes {
-        let mut info = Map::new();
-        let cover = volume.cover.clone().map_or(Value::Null, Value::String);
-        if series_cover.is_null() && !cover.is_null() {
-            series_cover = cover.clone();
-        }
-        info.insert("name".into(), Value::String(volume.name.clone()));
-        info.insert("cover".into(), cover);
-        let active = active_job(progress.as_ref(), name, &volume.name);
-        let owed = volume.has_cbz && !volume.has_mokuro && !volume.has_mokuro_gz;
-        // Owed and failing (a live failure record): "OCR failed", with the failure's
-        // public text, instead of pending. The keys appear only then, so every other
-        // entry keeps the 0.5.2 shape.
-        let failure = (owed && active.is_none())
-            .then(|| {
-                deps.ocr_status
-                    .as_ref()
-                    .and_then(|s| s.volume_failure(name, &volume.name))
-            })
-            .flatten();
-        info.insert("ocr_pending".into(), Value::Bool(owed && failure.is_none()));
-        info.insert("ocr_active".into(), Value::Bool(active.is_some()));
-        if let Some(text) = failure {
-            info.insert("ocr_failed".into(), Value::Bool(true));
-            info.insert("ocr_failure".into(), Value::String(text));
-        }
-        if let Some(job) = active {
-            info.insert("ocr_pending".into(), Value::Bool(false));
-            info.insert("ocr_progress".into(), volume_progress(job));
-        }
-        if let Some((pages, missing)) = damage.get(&volume.name) {
-            info.insert("page_count".into(), Value::from(*pages));
-            info.insert("missing_pages".into(), Value::from(*missing));
-        }
-        volumes.push(Value::Object(info));
-    }
-    json(
-        200,
-        &json!({ "name": name, "cover": series_cover, "volumes": volumes }),
-    )
+    response
 }
 
 // ---------------------------------------------------------------------------
@@ -649,7 +665,9 @@ async fn serve_cover(deps: &LibraryDeps, cover: &str, headers: &HeaderMap) -> Re
     };
     // A remote cover streams from the store; its length is the opened version's.
     let body = match handle {
-        bunko_store::afs::File::Tokio(f) => Body::from_stream(tokio_util::io::ReaderStream::new(f)),
+        bunko_store::afs::File::Tokio(f) => {
+            Body::from_stream(tokio_util::io::ReaderStream::with_capacity(f, 64 * 1024))
+        }
         remote => {
             let Ok(meta) = remote.metadata().await else {
                 return util::text(500, "Error");
@@ -675,22 +693,9 @@ async fn serve_cover(deps: &LibraryDeps, cover: &str, headers: &HeaderMap) -> Re
 // Static files
 // ---------------------------------------------------------------------------
 
-fn static_type(name: &str) -> &'static str {
-    match pyunicode::lower(bunko_library::sidecar::py_suffix(name)).as_str() {
-        ".html" => "text/html; charset=utf-8",
-        ".js" => "application/javascript; charset=utf-8",
-        ".css" => "text/css; charset=utf-8",
-        ".json" => "application/json",
-        ".png" => "image/png",
-        ".jpg" | ".jpeg" => "image/jpeg",
-        ".webp" => "image/webp",
-        _ => "application/octet-stream",
-    }
-}
-
 /// `_serve_static`: `web/catalog/<file>`, unknown files fall back to `index.html` (the
 /// SPA), a path escaping the directory is 403.
-fn serve_static(file: &str) -> Response {
+fn serve_static(file: &str, req_headers: &HeaderMap) -> Response {
     let file = if file.is_empty() || file == "/" {
         "index.html"
     } else {
@@ -712,24 +717,13 @@ fn serve_static(file: &str) -> Response {
         }
     }
     let wanted = parts.join("/");
-    let (name, asset) = match crate::http::static_files::asset("catalog", &wanted) {
-        Some(asset) => (wanted.as_str(), asset),
-        None => match crate::http::static_files::asset("catalog", "index.html") {
-            Some(asset) => ("index.html", asset),
-            None => return util::text(404, "Not found"),
-        },
+    let name = if crate::http::static_files::asset("catalog", &wanted).is_some() {
+        wanted.as_str()
+    } else {
+        "index.html"
     };
-    let body = asset.data.into_owned();
-    let length = body.len();
-    let mut resp = Response::new(Body::from(body));
-    let h = resp.headers_mut();
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(static_type(name)),
-    );
-    h.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    resp
+    crate::http::static_files::serve_for("catalog", name, Some("no-cache"), Some(req_headers))
+        .unwrap_or_else(|| util::text(404, "Not found"))
 }
 
 // ---------------------------------------------------------------------------

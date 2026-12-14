@@ -5,10 +5,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::meta::Meta;
-use crate::mount::store_for;
+use crate::mount::is_remote;
 
 fn local(p: &Path) -> bool {
-    store_for(p).is_none_or(|s| !s.caps().remote)
+    !is_remote(p)
 }
 
 /// The tokio shim serves requests (bridge reads and writes, catalog covers), so its

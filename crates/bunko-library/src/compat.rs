@@ -29,8 +29,15 @@ const COUNTED_RANGES: &[(u32, u32)] = &[
 /// Merge stamps more than this far in the future are clamped to "now".
 pub const FUTURE_TOLERANCE_SECONDS: f64 = 5.0 * 60.0;
 
+#[inline]
 pub(crate) fn is_counted(c: char) -> bool {
     let cp = c as u32;
+    if cp < 0x25CB {
+        return false;
+    }
+    if matches!(cp, 0x3041..=0x3096 | 0x30A1..=0x30FA | 0x4E00..=0x9FFF) {
+        return true;
+    }
     let index = COUNTED_RANGES.partition_point(|&(start, _)| start <= cp);
     index > 0 && cp <= COUNTED_RANGES[index - 1].1
 }
@@ -263,23 +270,25 @@ const EXCLUDED_EXTENSIONS: &[&str] = &["bak", "tmp", "temp"];
 
 /// OS junk the client refuses to import (client: `isSystemFile`).
 pub fn is_system_file(path: &str) -> bool {
-    let normalized = path.replace('\\', "/");
-    let segments: Vec<&str> = normalized.split('/').collect();
-    for segment in &segments {
+    let mut filename = "";
+    for segment in path.split(['/', '\\']) {
+        filename = segment;
         if segment.is_empty() {
             continue;
         }
         if segment.starts_with("._")
             || segment.ends_with('~')
-            || EXCLUDED_SYSTEM_PATTERNS.contains(segment)
+            || EXCLUDED_SYSTEM_PATTERNS.contains(&segment)
         {
             return true;
         }
     }
-    let filename = segments.last().copied().unwrap_or("");
     if let Some(dot) = filename.rfind('.') {
-        let extension = pyunicode::lower(&filename[dot + 1..]);
-        if EXCLUDED_EXTENSIONS.contains(&extension.as_str()) {
+        let ext = &filename[dot + 1..];
+        if EXCLUDED_EXTENSIONS
+            .iter()
+            .any(|e| ext.eq_ignore_ascii_case(e))
+        {
             return true;
         }
     }
@@ -288,7 +297,9 @@ pub fn is_system_file(path: &str) -> bool {
 
 /// Client `isImageExtension`.
 pub fn is_image_extension(extension: &str) -> bool {
-    IMAGE_EXTENSIONS.contains(&pyunicode::lower(extension).as_str())
+    IMAGE_EXTENSIONS
+        .iter()
+        .any(|e| extension.eq_ignore_ascii_case(e))
 }
 
 /// The client's `path.split('.').pop()` of the WHOLE path, lowercased (quirk

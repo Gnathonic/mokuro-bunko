@@ -1,6 +1,6 @@
 //! OPTIONS, PROPFIND, GET and HEAD.
 
-use std::io::SeekFrom;
+use std::io::{Seek, SeekFrom};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -310,9 +310,218 @@ pub(crate) async fn get(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
             "Only Depth: 0 supported.",
         ));
     }
-    let res = lookup(inner, &req.path, req)
-        .await?
-        .ok_or_else(|| DavError::new(StatusCode::NOT_FOUND, &req.path))?;
+    // Local files: `lookup`, `File::open` and `fstat` in one blocking hop, not one each.
+    let norm = paths::normalize(&req.path);
+    match paths::classify(&norm) {
+        Target::Root | Target::ReaderRoot => {
+            return Err(DavError::new(
+                StatusCode::FORBIDDEN,
+                "Directory browsing is not enabled.",
+            ));
+        }
+        Target::Inbox | Target::Other => {
+            return Err(DavError::new(StatusCode::NOT_FOUND, &req.path));
+        }
+        _ => {}
+    }
+
+    enum Prepared {
+        Remote(Resource),
+        LocalDone(Resp),
+        LocalStream {
+            resp: Resp,
+            file: std::fs::File,
+            len: u64,
+        },
+    }
+
+    let inner2 = inner.clone();
+    let req2 = req.clone();
+    let norm2 = norm.clone();
+    let prepared = blocking(move || -> DavResult<Prepared> {
+        let res = inner2
+            .roots
+            .lookup(&norm2, req2.caller())
+            .ok_or_else(|| DavError::new(StatusCode::NOT_FOUND, &req2.path))?;
+        let Resource::File { phys, kind, .. } = &res else {
+            return Err(DavError::new(
+                StatusCode::FORBIDDEN,
+                "Directory browsing is not enabled.",
+            ));
+        };
+        if bunko_store::mount::is_remote(phys) {
+            return Ok(Prepared::Remote(res));
+        }
+        let info = DavInfo {
+            target: match kind {
+                FileKind::Library => DavTarget::Library,
+                FileKind::Progress => DavTarget::Progress,
+                FileKind::Personal => DavTarget::Personal,
+            },
+            rel: crate::analytics::dav_target_of(&req2.path).1,
+            depth: None,
+        };
+        let annotate = |resp: &mut Resp, served: Option<Served>| {
+            resp.extensions_mut().insert(info.clone());
+            if let Some(served) = served {
+                resp.extensions_mut().insert(served);
+            }
+        };
+        // Open first and fstat the opened handle: validators match the exact inode sent.
+        #[allow(clippy::disallowed_methods)]
+        let mut std_file = std::fs::File::open(phys).map_err(read_error)?;
+        let stat = Stat::from_meta(&bunko_store::Meta::Std(std_file.metadata()?));
+        let res = match res {
+            Resource::File {
+                path, phys, kind, ..
+            } => Resource::File {
+                path,
+                phys,
+                stat,
+                kind,
+            },
+            other => other,
+        };
+        let etag = stat.file_etag();
+        let last_modified = stat.mtime_int();
+        if let Err(e) = eval_if(&inner2, &req2, &res) {
+            if e.status == StatusCode::NOT_MODIFIED {
+                let mut resp = response::empty(StatusCode::NOT_MODIFIED);
+                response::set_header(&mut resp, "etag", &format!("\"{etag}\""));
+                response::set_header(&mut resp, "last-modified", &stat.last_modified_http());
+                annotate(
+                    &mut resp,
+                    Some(Served {
+                        size: stat.size,
+                        len: 0,
+                        accel: false,
+                    }),
+                );
+                return Ok(Prepared::LocalDone(resp));
+            }
+            return Err(e);
+        }
+        let name = paths::file_name(res.phys().unwrap_or(std::path::Path::new("")));
+        let mut resp = Response::new(Body::empty());
+        let headers = resp.headers_mut();
+        headers.insert(
+            LAST_MODIFIED,
+            HeaderValue::from_str(&stat.last_modified_http())
+                .map_err(|_| DavError::status(crate::SERVER_ERROR))?,
+        );
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type(&name)));
+        headers.insert(
+            ETAG,
+            HeaderValue::from_str(&format!("\"{etag}\""))
+                .map_err(|_| DavError::status(crate::SERVER_ERROR))?,
+        );
+        if let Some(accel) = accel_path(&inner2, &req2, &res) {
+            let honoured = req2
+                .header("if-range")
+                .is_none_or(|cond| conditional::if_range_holds(cond, &etag, last_modified));
+            let len = match req2.header("range") {
+                Some(value) if stat.size > 0 && !head && honoured => {
+                    match conditional::parse_range(value, stat.size) {
+                        Ok(RangeOutcome::Partial { start, end }) => end - start + 1,
+                        Ok(RangeOutcome::Full) => stat.size,
+                        Err(e) => {
+                            let mut r = DavError::new(StatusCode::RANGE_NOT_SATISFIABLE, "")
+                                .into_response();
+                            response::set_header(&mut r, "content-range", &e.context);
+                            annotate(&mut r, None);
+                            return Ok(Prepared::LocalDone(r));
+                        }
+                    }
+                }
+                _ if head => 0,
+                _ => stat.size,
+            };
+            let headers = resp.headers_mut();
+            headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+            response::set_header(&mut resp, "x-accel-redirect", &accel);
+            annotate(
+                &mut resp,
+                Some(Served {
+                    size: stat.size,
+                    len,
+                    accel: true,
+                }),
+            );
+            return Ok(Prepared::LocalDone(resp));
+        }
+        headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        let size = stat.size;
+        let mut range = RangeOutcome::Full;
+        if let Some(value) = req2.header("range")
+            && size > 0
+        {
+            let honoured = match req2.header("if-range") {
+                Some(cond) => conditional::if_range_holds(cond, &etag, last_modified),
+                None => true,
+            };
+            if honoured {
+                range = match conditional::parse_range(value, size) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let mut r =
+                            DavError::new(StatusCode::RANGE_NOT_SATISFIABLE, "").into_response();
+                        response::set_header(&mut r, "content-range", &e.context);
+                        annotate(&mut r, None);
+                        return Ok(Prepared::LocalDone(r));
+                    }
+                };
+            }
+        }
+        let (start, len) = match range {
+            RangeOutcome::Full => (0, size),
+            RangeOutcome::Partial { start, end } => {
+                *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+                let v = format!("bytes {start}-{end}/{size}");
+                resp.headers_mut().insert(
+                    CONTENT_RANGE,
+                    HeaderValue::from_str(&v).map_err(|_| DavError::status(crate::SERVER_ERROR))?,
+                );
+                (start, end - start + 1)
+            }
+        };
+        resp.headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from(len));
+        annotate(
+            &mut resp,
+            Some(Served {
+                size,
+                len: if head { 0 } else { len },
+                accel: false,
+            }),
+        );
+        if head || len == 0 {
+            return Ok(Prepared::LocalDone(resp));
+        }
+        if start > 0 {
+            std_file.seek(SeekFrom::Start(start))?;
+        }
+        Ok(Prepared::LocalStream {
+            resp,
+            file: std_file,
+            len,
+        })
+    })
+    .await??;
+
+    let res = match prepared {
+        Prepared::LocalDone(resp) => return Ok(resp),
+        Prepared::LocalStream {
+            mut resp,
+            file,
+            len,
+        } => {
+            let file = tokio::fs::File::from_std(file);
+            let stream = ReaderStream::with_capacity(file.take(len), 64 * 1024);
+            *resp.body_mut() = Body::from_stream(stream);
+            return Ok(resp);
+        }
+        Prepared::Remote(res) => res,
+    };
     let Resource::File { phys, kind, .. } = &res else {
         return Err(DavError::new(
             StatusCode::FORBIDDEN,

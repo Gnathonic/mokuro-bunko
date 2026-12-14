@@ -648,6 +648,28 @@ pub fn ascii_escape(text: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A profile rewritten outside this process with the same length and mtime reads as
+    /// written: reads go to the file, not a cache keyed by its stamp.
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn a_profile_rewritten_with_the_same_stamp_reads_as_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Profiles::new(dir.path());
+        std::fs::create_dir_all(dir.path().join(PROFILES_DIRNAME)).unwrap();
+        let file = p.path("box");
+        std::fs::write(&file, br#"{"a": 1}"#).unwrap();
+        let when = std::fs::metadata(&file).unwrap().modified().unwrap();
+        assert_eq!(p.load("box")["a"], 1);
+        std::fs::write(&file, br#"{"a": 2}"#).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        assert_eq!(p.load("box")["a"], 2);
+    }
+
     #[test]
     fn filenames() {
         assert_eq!(profile_filename("tower"), "tower.json");

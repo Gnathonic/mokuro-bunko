@@ -344,6 +344,7 @@ impl TorchCharspot {
         for r in over {
             reads[r].chars = None;
         }
+        let mut tail_outputs = Vec::with_capacity(parts.len());
         for part in parts {
             let rows: Vec<&Detected> = part.iter().filter_map(|&r| dets[r].as_ref()).collect();
             if rows.len() != part.len() {
@@ -353,9 +354,19 @@ impl TorchCharspot {
             }
             let t = charspot_tail_input(&rows);
             let (r_, n) = (t.rows as i64, t.width as i64);
-            let idx: Vec<i64> = part.iter().map(|&r| r as i64).collect();
+            // Skip identity `index_select` (saves ~38 MB GPU copy when all crops are in one part).
+            let identity =
+                part.len() == items.len() && part.iter().enumerate().all(|(i, &r)| i == r);
+            let selected;
+            let part_emb = if identity {
+                emb
+            } else {
+                let idx: Vec<i64> = part.iter().map(|&r| r as i64).collect();
+                selected = emb.index_select(0, &dev_i64(&idx, &[r_], dev));
+                &selected
+            };
             let o = tail.run(&[
-                &emb.index_select(0, &dev_i64(&idx, &[r_], dev)),
+                part_emb,
                 &dev_f32(&t.boxes, &[r_, n, 4], dev),
                 &dev_f32(&t.geo, &[r_, n, 4], dev),
                 &Tensor::from_slice(&t.mask).view([r_, n]).to_device(dev),
@@ -369,10 +380,16 @@ impl TorchCharspot {
             shape("tail end", end, &[r_, n])?;
             let ids = host_i64(&ids.to_kind(Kind::Int64).contiguous().reshape([-1]))?;
             let (pair, start, end) = (host_f32(pair)?, host_f32(start)?, host_f32(end)?);
+            tail_outputs.push((part, t.width, ids, pair, start, end));
+        }
+        // Release the GPU lock before CPU reading-order chaining.
+        drop((_ng, out, _g));
+        for (part, width, ids, pair, start, end) in tail_outputs {
+            let rows: Vec<&Detected> = part.iter().filter_map(|&r| dets[r].as_ref()).collect();
             let backs: Vec<(f32, f32)> = part.iter().map(|&r| items[r].1).collect();
             let read = charspot_part_chars(
                 &rows,
-                t.width,
+                width,
                 &ids,
                 &pair,
                 &start,

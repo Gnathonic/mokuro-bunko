@@ -225,6 +225,11 @@ int bt_aoti_run(void* h, at::Tensor** ins, int n_in, at::Tensor** outs, int max_
       *err = dup_err("too many outputs");
       return -1;
     }
+    // Dense first (AOTI may hand back a non-dense layout, e.g. a paddle prefill KV of
+    // strides (10240,128,256,1), while the next graph assumes the example strides),
+    // then hand them over: a throw while copying leaves nothing allocated in `outs`.
+    for (auto& t : out)
+      if (!t.is_contiguous()) t = t.contiguous();
     for (size_t i = 0; i < out.size(); i++) outs[i] = new at::Tensor(std::move(out[i]));
     return (int)out.size();
   } catch (const std::exception& e) {

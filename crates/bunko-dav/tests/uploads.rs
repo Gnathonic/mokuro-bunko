@@ -503,6 +503,33 @@ fn path_write_locks_are_shared_with_other_writers() {
     assert!(dav.write_locks().try_lock(&env.lib("S/V1.cbz")).is_some());
 }
 
+/// A PUT through a series folder that is a symlink takes the lock other writers take on
+/// the resolved file: while one of them holds it, the PUT is refused and the file stays.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_put_through_a_symlinked_folder_meets_the_resolved_lock() {
+    let env = env();
+    std::fs::write(env.lib("S/notes.txt"), b"original").unwrap();
+    std::os::unix::fs::symlink(env.lib("S"), env.lib("Linked")).unwrap();
+    let resolved = std::fs::canonicalize(env.lib("S")).unwrap().join("new.txt");
+    let guard = env.dav.write_locks().try_lock(&resolved).unwrap();
+    let r = put(&env, "/mokuro-reader/Linked/new.txt", b"other", &[]).await;
+    assert_eq!(r.code(), 423, "new: {}", r.text());
+    drop(guard);
+    let guard = env
+        .dav
+        .write_locks()
+        .try_lock(&env.lib("S/notes.txt"))
+        .unwrap();
+    let r = put(&env, "/mokuro-reader/Linked/notes.txt", b"other", &[]).await;
+    assert_eq!(r.code(), 423, "{}", r.text());
+    assert_eq!(std::fs::read(env.lib("S/notes.txt")).unwrap(), b"original");
+    drop(guard);
+    let r = put(&env, "/mokuro-reader/Linked/notes.txt", b"other", &[]).await;
+    assert_eq!(r.code(), 204, "{}", r.text());
+    assert_eq!(std::fs::read(env.lib("S/notes.txt")).unwrap(), b"other");
+}
+
 /// Two history PUTs of one account to different files each measured the tree before the
 /// other landed, so together they overran the account's cap. The second now waits for
 /// the first and is measured after it; another account is not held up.

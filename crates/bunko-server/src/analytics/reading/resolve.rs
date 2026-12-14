@@ -153,7 +153,30 @@ impl Resolver {
             .collect()
     }
 
+    /// `uuid → volume_key` for only the requested `uuids` (avoids cloning the entire
+    /// up-to-50k volume map when a query only needs the volumes referenced by progress).
+    pub fn resolve_uuids<'a>(
+        &self,
+        db: &Database,
+        uuids: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<String, String> {
+        let Some(map) = self.map(db) else {
+            return HashMap::new();
+        };
+        let mut out = HashMap::new();
+        for uuid in uuids {
+            if out.contains_key(uuid) {
+                continue;
+            }
+            if let Some(key) = map.by_uuid.get(uuid) {
+                out.insert(uuid.to_string(), key.to_string());
+            }
+        }
+        out
+    }
+
     /// `uuid → volume_key` of every mapped volume.
+    #[allow(dead_code)]
     pub fn all_volumes(&self, db: &Database) -> HashMap<String, String> {
         self.map(db)
             .map(|m| {

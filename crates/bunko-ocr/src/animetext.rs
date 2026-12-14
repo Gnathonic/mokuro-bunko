@@ -45,17 +45,24 @@ impl AnimeText {
     }
 }
 
-/// The page shrunk to `(w, h)` by averaging the pixels each new pixel covers (what a
-/// detector wants of a page four times its input), or stretched bilinearly when the
-/// page is the smaller one.
-fn fit(bgr: &BgrImage, w: usize, h: usize) -> BgrImage {
+/// Area downscale of `bgr` (`sw > w && sh > h`) into `dst` (row stride `dst_stride`
+/// pixels). When `SWAP_RB` is true, writes RGB order; otherwise keeps BGR.
+///
+/// The arithmetic is the reference's, term for term: each output pixel sums
+/// `pixel * wx * wy` in row-major order and divides by the summed weight. A separable
+/// form (row sums, then a product of reciprocals) adds the same terms in another order
+/// and rounds a mean that is exactly `.5` (or a hair from it) the other way, so it is
+/// not used: the detector must see the bytes it always saw.
+fn area_shrink_into<const SWAP_RB: bool>(
+    bgr: &BgrImage,
+    w: usize,
+    h: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+) {
     let (sw, sh) = (bgr.width(), bgr.height());
-    if w >= sw || h >= sh {
-        return resize_linear(bgr.view(), w, h);
-    }
     let (fx, fy) = (sw as f64 / w as f64, sh as f64 / h as f64);
     let src = bgr.as_raw();
-    let mut out = vec![0u8; w * h * 3];
     // Per axis: the source span of each destination pixel, with the share of its
     // first and last source pixels.
     let spans = |n: usize, f: f64, limit: usize| -> Vec<(usize, usize, f64, f64)> {
@@ -69,7 +76,8 @@ fn fit(bgr: &BgrImage, w: usize, h: usize) -> BgrImage {
     };
     let (xs, ys) = (spans(w, fx, sw), spans(h, fy, sh));
     for (y, &(y0, y1, wy0, wy1)) in ys.iter().enumerate() {
-        for (x, &(x0, x1, wx0, wx1)) in xs.iter().enumerate() {
+        let drow = &mut dst[y * dst_stride * 3..y * dst_stride * 3 + w * 3];
+        for (dpx, &(x0, x1, wx0, wx1)) in drow.as_chunks_mut::<3>().0.iter_mut().zip(&xs) {
             let (mut sum, mut weight) = ([0.0f64; 3], 0.0f64);
             for sy in y0..y1 {
                 let wy = if sy == y0 {
@@ -79,6 +87,7 @@ fn fit(bgr: &BgrImage, w: usize, h: usize) -> BgrImage {
                 } else {
                     1.0
                 };
+                let srow = &src[sy * sw * 3..(sy + 1) * sw * 3];
                 for sx in x0..x1 {
                     let wx = if sx == x0 {
                         wx0
@@ -87,18 +96,31 @@ fn fit(bgr: &BgrImage, w: usize, h: usize) -> BgrImage {
                     } else {
                         1.0
                     };
-                    let px = &src[(sy * sw + sx) * 3..][..3];
+                    let px = &srow[sx * 3..sx * 3 + 3];
                     for c in 0..3 {
                         sum[c] += f64::from(px[c]) * wx * wy;
                     }
                     weight += wx * wy;
                 }
             }
-            for c in 0..3 {
-                out[(y * w + x) * 3 + c] = (sum[c] / weight.max(f64::MIN_POSITIVE)).round() as u8;
-            }
+            let weight = weight.max(f64::MIN_POSITIVE);
+            let c = sum.map(|v| (v / weight).round() as u8);
+            *dpx = if SWAP_RB { [c[2], c[1], c[0]] } else { c };
         }
     }
+}
+
+/// The page shrunk to `(w, h)` by averaging the pixels each new pixel covers (what a
+/// detector wants of a page four times its input), or stretched bilinearly when the
+/// page is the smaller one.
+#[cfg_attr(not(test), allow(dead_code))]
+fn fit(bgr: &BgrImage, w: usize, h: usize) -> BgrImage {
+    let (sw, sh) = (bgr.width(), bgr.height());
+    if w >= sw || h >= sh {
+        return resize_linear(bgr.view(), w, h);
+    }
+    let mut out = vec![0u8; w * h * 3];
+    area_shrink_into::<false>(bgr, w, h, &mut out, w);
     BgrImage::from_raw(w, h, out).unwrap_or_else(|| BgrImage::zeros(w, h))
 }
 
@@ -137,18 +159,21 @@ pub fn canvas(bgr: &BgrImage) -> Option<Canvas> {
         return None;
     }
     let (scale, w, h, cw, ch) = input_size(pw, ph);
-    let small = fit(bgr, w, h);
     let mut data = vec![PAD_BYTE; cw * ch * 3];
-    for (row, line) in small.as_raw().chunks_exact(w * 3).enumerate() {
-        let dst = &mut data[row * cw * 3..][..w * 3];
-        for (d, s) in dst
-            .as_chunks_mut::<3>()
-            .0
-            .iter_mut()
-            .zip(line.as_chunks::<3>().0)
-        {
-            *d = [s[2], s[1], s[0]];
-        }
+    if w < pw && h < ph {
+        area_shrink_into::<true>(bgr, w, h, &mut data, cw);
+    } else {
+        crate::image::resize_linear_rows(bgr.view(), w, h, |row, line| {
+            let dst = &mut data[row * cw * 3..][..w * 3];
+            for (d, s) in dst
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(line.as_chunks::<3>().0)
+            {
+                *d = [s[2], s[1], s[0]];
+            }
+        });
     }
     Some(Canvas {
         rgb: bunko_vlm::Rgb::from_raw(cw, ch, data)?,
@@ -224,23 +249,25 @@ impl BlockDetector for AnimeText {
         };
         let (cw, ch) = (c.rgb.width, c.rgb.height);
         let x = bunko_vlm::animetext::canvas_chw(&c.rgb);
-        let out = self.model.run_named(
+        let blocks = self.model.run_named_with(
             vec![("images", TensorBuf::f32(&[1, 3, ch, cw], x))],
             &["output0"],
+            |out| {
+                let (n, data) = out
+                    .first()
+                    .and_then(|t| match t.shape.as_slice() {
+                        [1, 5, n] => t.as_f32().map(|d| (*n, d)),
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        Error::ModelOutput(format!(
+                            "AnimeText output has shape {:?}",
+                            out.first().map(|t| t.shape.clone())
+                        ))
+                    })?;
+                Ok(blocks_from_output(data, n, c.scale, c.page))
+            },
         )?;
-        let (n, data) = out
-            .first()
-            .and_then(|t| match t.shape.as_slice() {
-                [1, 5, n] => t.as_f32().map(|d| (*n, d)),
-                _ => None,
-            })
-            .ok_or_else(|| {
-                Error::ModelOutput(format!(
-                    "AnimeText output has shape {:?}",
-                    out.first().map(|t| t.shape.clone())
-                ))
-            })?;
-        let blocks = blocks_from_output(data, n, c.scale, c.page);
         info.passes.push(DetectorPass {
             scale: py::round_to(c.scale, 4),
             tiles: 1,
@@ -254,6 +281,107 @@ impl BlockDetector for AnimeText {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `fit` as it was before the separable rewrite (a8150c0f..0c94d930), kept verbatim
+    /// as the reference: the area shrink must give these bytes exactly.
+    fn reference_fit(bgr: &BgrImage, w: usize, h: usize) -> BgrImage {
+        let (sw, sh) = (bgr.width(), bgr.height());
+        if w >= sw || h >= sh {
+            return resize_linear(bgr.view(), w, h);
+        }
+        let (fx, fy) = (sw as f64 / w as f64, sh as f64 / h as f64);
+        let src = bgr.as_raw();
+        let mut out = vec![0u8; w * h * 3];
+        // Per axis: the source span of each destination pixel, with the share of its
+        // first and last source pixels.
+        let spans = |n: usize, f: f64, limit: usize| -> Vec<(usize, usize, f64, f64)> {
+            (0..n)
+                .map(|i| {
+                    let (a, b) = (i as f64 * f, ((i + 1) as f64 * f).min(limit as f64));
+                    let (i0, i1) = (a.floor() as usize, (b.ceil() as usize).min(limit).max(1));
+                    (i0, i1, 1.0 - (a - i0 as f64), 1.0 - (i1 as f64 - b))
+                })
+                .collect()
+        };
+        let (xs, ys) = (spans(w, fx, sw), spans(h, fy, sh));
+        for (y, &(y0, y1, wy0, wy1)) in ys.iter().enumerate() {
+            for (x, &(x0, x1, wx0, wx1)) in xs.iter().enumerate() {
+                let (mut sum, mut weight) = ([0.0f64; 3], 0.0f64);
+                for sy in y0..y1 {
+                    let wy = if sy == y0 {
+                        wy0
+                    } else if sy + 1 == y1 {
+                        wy1
+                    } else {
+                        1.0
+                    };
+                    for sx in x0..x1 {
+                        let wx = if sx == x0 {
+                            wx0
+                        } else if sx + 1 == x1 {
+                            wx1
+                        } else {
+                            1.0
+                        };
+                        let px = &src[(sy * sw + sx) * 3..][..3];
+                        for c in 0..3 {
+                            sum[c] += f64::from(px[c]) * wx * wy;
+                        }
+                        weight += wx * wy;
+                    }
+                }
+                for c in 0..3 {
+                    out[(y * w + x) * 3 + c] =
+                        (sum[c] / weight.max(f64::MIN_POSITIVE)).round() as u8;
+                }
+            }
+        }
+        BgrImage::from_raw(w, h, out).unwrap_or_else(|| BgrImage::zeros(w, h))
+    }
+
+    #[test]
+    fn the_area_shrink_is_the_reference_byte_for_byte() {
+        // Means of exactly .5 round up. A 6x15 block of 1s and 2s (sum 135 over 90
+        // pixels: 1.5) is one where `sum * (1/6 * 1/15)` comes out under 1.5 and
+        // rounded to 1; likewise 7x14 summing to 147.
+        for (bw, bh, ones) in [(6usize, 15usize, 45usize), (7, 14, 49)] {
+            let mut block = vec![0u8; bw * bh * 3];
+            for (i, px) in block.chunks_mut(3).enumerate() {
+                px.fill(if i < ones { 1 } else { 2 });
+            }
+            let block = BgrImage::from_raw(bw, bh, block).unwrap();
+            assert_eq!(
+                reference_fit(&block, 1, 1).as_raw(),
+                &[2, 2, 2],
+                "{bw}x{bh}"
+            );
+            assert_eq!(fit(&block, 1, 1).as_raw(), &[2, 2, 2], "{bw}x{bh}");
+        }
+        // Noise at integer and fractional factors.
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        for (sw, sh, w, h) in [
+            (12, 12, 2, 2),
+            (1000, 700, 640, 448),
+            (1654, 2339, 453, 640),
+            (777, 333, 640, 274),
+            (31, 17, 7, 5),
+        ] {
+            let data: Vec<u8> = (0..sw * sh * 3)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    (seed >> 56) as u8
+                })
+                .collect();
+            let page = BgrImage::from_raw(sw, sh, data).unwrap();
+            assert_eq!(
+                fit(&page, w, h).as_raw(),
+                reference_fit(&page, w, h).as_raw(),
+                "{sw}x{sh} -> {w}x{h}"
+            );
+        }
+    }
 
     #[test]
     fn the_page_fits_640_on_a_canvas_of_32s() {

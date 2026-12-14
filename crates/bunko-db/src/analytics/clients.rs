@@ -6,6 +6,7 @@
 use super::{AnalyticsDb, AnalyticsTx, int, uint};
 use crate::error::Result;
 use rusqlite::params;
+use std::collections::{HashMap, HashSet};
 
 pub(crate) const DDL: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS clients_daily (
@@ -19,6 +20,7 @@ pub(crate) const DDL: &[&str] = &[
         day INTEGER NOT NULL, app TEXT NOT NULL, principal TEXT NOT NULL,
         PRIMARY KEY (day, app, principal)
     ) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS idx_client_principals_principal ON client_principals (principal, day)",
     "CREATE TABLE IF NOT EXISTS origins_daily (
         day INTEGER NOT NULL, origin TEXT NOT NULL, requests INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (day, origin)
@@ -164,6 +166,19 @@ pub struct MixRow {
     pub bytes_out: u64,
 }
 
+/// Distinct principal counts across all client dimensions, returned by
+/// [`AnalyticsDb::client_principal_counts_all`].
+#[derive(Debug, Clone, Default)]
+pub struct ClientPrincipalCounts {
+    pub apps: HashMap<String, u64>,
+    pub clients: HashMap<String, u64>,
+    pub browsers: HashMap<String, u64>,
+    pub oses: HashMap<String, u64>,
+    pub protocols: HashMap<String, u64>,
+    pub dav_clients: HashMap<String, u64>,
+    pub dav_apps: HashMap<String, u64>,
+}
+
 /// A column of the client mix to count distinct principals by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientDim {
@@ -235,6 +250,123 @@ impl AnalyticsDb {
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
+        })
+    }
+
+    /// Distinct principals across all client breakdowns (app, client, browser, os,
+    /// protocol, plus `dav_protocol`-scoped client and app) in a single scan of
+    /// `client_mix_principals`, replacing seven separate full range scans.
+    pub fn client_principal_counts_all(
+        &self,
+        from_day: i64,
+        to_day: i64,
+        dav_protocol: &str,
+    ) -> Result<ClientPrincipalCounts> {
+        self.read(|c| {
+            let mut out = ClientPrincipalCounts::default();
+            let mut st = c.prepare_cached(
+                "SELECT principal, app, client, browser, os, protocol \
+                 FROM client_mix_principals WHERE day BETWEEN ?1 AND ?2 \
+                 ORDER BY principal",
+            )?;
+            let mut rows = st.query(params![from_day, to_day])?;
+            let mut cur_principal: Option<String> = None;
+            let mut seen_app: HashSet<String> = HashSet::new();
+            let mut seen_client: HashSet<String> = HashSet::new();
+            let mut seen_browser: HashSet<String> = HashSet::new();
+            let mut seen_os: HashSet<String> = HashSet::new();
+            let mut seen_proto: HashSet<String> = HashSet::new();
+            let mut seen_dav_client: HashSet<String> = HashSet::new();
+            let mut seen_dav_app: HashSet<String> = HashSet::new();
+            let flush = |out: &mut ClientPrincipalCounts,
+                         seen_app: &mut HashSet<String>,
+                         seen_client: &mut HashSet<String>,
+                         seen_browser: &mut HashSet<String>,
+                         seen_os: &mut HashSet<String>,
+                         seen_proto: &mut HashSet<String>,
+                         seen_dav_client: &mut HashSet<String>,
+                         seen_dav_app: &mut HashSet<String>| {
+                for k in seen_app.drain() {
+                    *out.apps.entry(k).or_default() += 1;
+                }
+                for k in seen_client.drain() {
+                    *out.clients.entry(k).or_default() += 1;
+                }
+                for k in seen_browser.drain() {
+                    *out.browsers.entry(k).or_default() += 1;
+                }
+                for k in seen_os.drain() {
+                    *out.oses.entry(k).or_default() += 1;
+                }
+                for k in seen_proto.drain() {
+                    *out.protocols.entry(k).or_default() += 1;
+                }
+                for k in seen_dav_client.drain() {
+                    *out.dav_clients.entry(k).or_default() += 1;
+                }
+                for k in seen_dav_app.drain() {
+                    *out.dav_apps.entry(k).or_default() += 1;
+                }
+            };
+            while let Some(r) = rows.next()? {
+                let principal = r.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?;
+                if cur_principal.as_deref() != Some(principal) {
+                    if cur_principal.is_some() {
+                        flush(
+                            &mut out,
+                            &mut seen_app,
+                            &mut seen_client,
+                            &mut seen_browser,
+                            &mut seen_os,
+                            &mut seen_proto,
+                            &mut seen_dav_client,
+                            &mut seen_dav_app,
+                        );
+                    }
+                    cur_principal = Some(principal.to_string());
+                }
+                let app = r.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
+                let client = r.get_ref(2)?.as_str().map_err(rusqlite::Error::from)?;
+                let browser = r.get_ref(3)?.as_str().map_err(rusqlite::Error::from)?;
+                let os = r.get_ref(4)?.as_str().map_err(rusqlite::Error::from)?;
+                let protocol = r.get_ref(5)?.as_str().map_err(rusqlite::Error::from)?;
+                if !seen_app.contains(app) {
+                    seen_app.insert(app.to_string());
+                }
+                if !seen_client.contains(client) {
+                    seen_client.insert(client.to_string());
+                }
+                if !seen_browser.contains(browser) {
+                    seen_browser.insert(browser.to_string());
+                }
+                if !seen_os.contains(os) {
+                    seen_os.insert(os.to_string());
+                }
+                if !seen_proto.contains(protocol) {
+                    seen_proto.insert(protocol.to_string());
+                }
+                if protocol == dav_protocol {
+                    if !seen_dav_client.contains(client) {
+                        seen_dav_client.insert(client.to_string());
+                    }
+                    if !seen_dav_app.contains(app) {
+                        seen_dav_app.insert(app.to_string());
+                    }
+                }
+            }
+            if cur_principal.is_some() {
+                flush(
+                    &mut out,
+                    &mut seen_app,
+                    &mut seen_client,
+                    &mut seen_browser,
+                    &mut seen_os,
+                    &mut seen_proto,
+                    &mut seen_dav_client,
+                    &mut seen_dav_app,
+                );
+            }
+            Ok(out)
         })
     }
 

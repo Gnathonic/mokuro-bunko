@@ -66,34 +66,81 @@ pub fn fit_grid(height: usize, width: usize, budget: usize) -> (f64, usize, usiz
     (lo, cells(height, lo), cells(width, lo))
 }
 
+#[inline]
+fn median_from_hist(hist: &[u32; 256], mid: usize) -> u8 {
+    // Even count `2 * mid`: average of elements at 0-based indices `mid - 1` and `mid`.
+    let mut acc = 0usize;
+    let mut lo = 0u16;
+    let mut found_lo = false;
+    for (val, &cnt) in hist.iter().enumerate() {
+        if cnt == 0 {
+            continue;
+        }
+        acc += cnt as usize;
+        if !found_lo && acc >= mid {
+            lo = val as u16;
+            found_lo = true;
+        }
+        if acc > mid {
+            return ((lo + val as u16) / 2) as u8;
+        }
+    }
+    lo as u8
+}
+
+/// Compute the median RGB border color of `small` (top/bottom rows + left/right columns,
+/// corners twice) using 3 stack histograms (zero heap allocations).
+fn border_median(small: &Rgb) -> [u8; 3] {
+    let (rw, rh) = (small.width, small.height);
+    let mut hists = [[0u32; 256]; 3];
+    for y in [0, rh - 1] {
+        let row = small.data[y * rw * 3..(y + 1) * rw * 3].as_chunks::<3>().0;
+        for px in row {
+            hists[0][px[0] as usize] += 1;
+            hists[1][px[1] as usize] += 1;
+            hists[2][px[2] as usize] += 1;
+        }
+    }
+    for y in 0..rh {
+        let left = y * rw * 3;
+        let right = (y * rw + (rw - 1)) * 3;
+        hists[0][small.data[left] as usize] += 1;
+        hists[1][small.data[left + 1] as usize] += 1;
+        hists[2][small.data[left + 2] as usize] += 1;
+        hists[0][small.data[right] as usize] += 1;
+        hists[1][small.data[right + 1] as usize] += 1;
+        hists[2][small.data[right + 2] as usize] += 1;
+    }
+    let mid = rw + rh;
+    [
+        median_from_hist(&hists[0], mid),
+        median_from_hist(&hists[1], mid),
+        median_from_hist(&hists[2], mid),
+    ]
+}
+
 /// Scale `crop` to `scaled` and put it in the top-left corner of a `canvas` sized
 /// image filled with the median colour of the scaled crop's border.
 pub fn on_canvas(crop: &Rgb, scaled: (usize, usize), canvas: (usize, usize)) -> Rgb {
     let (rw, rh) = scaled;
     let small = resize(crop, rw, rh, Filter::Bicubic);
-    // The top and bottom rows and the left and right columns, corners twice.
-    let mut fill = [0u8; 3];
-    for (c, out) in fill.iter_mut().enumerate() {
-        let mut border: Vec<u8> = Vec::with_capacity(2 * (rw + rh));
-        for y in [0, rh - 1] {
-            border.extend((0..rw).map(|x| small.data[(y * rw + x) * 3 + c]));
-        }
-        for x in [0, rw - 1] {
-            border.extend((0..rh).map(|y| small.data[(y * rw + x) * 3 + c]));
-        }
-        border.sort_unstable();
-        // An even count: the mean of the two middle values, cut to a whole number.
-        let mid = border.len() / 2;
-        *out = ((u16::from(border[mid - 1]) + u16::from(border[mid])) / 2) as u8;
-    }
+    let fill = border_median(&small);
     let (cw, ch) = canvas;
-    let mut data = Vec::with_capacity(cw * ch * 3);
-    for _ in 0..cw * ch {
-        data.extend_from_slice(&fill);
-    }
+    let mut data = vec![0u8; cw * ch * 3];
     for y in 0..rh {
-        let row = &small.data[y * rw * 3..(y + 1) * rw * 3];
-        data[y * cw * 3..y * cw * 3 + rw * 3].copy_from_slice(row);
+        let src_row = &small.data[y * rw * 3..(y + 1) * rw * 3];
+        let dst_row = &mut data[y * cw * 3..(y + 1) * cw * 3];
+        dst_row[..rw * 3].copy_from_slice(src_row);
+        if cw > rw {
+            for px in dst_row[rw * 3..].as_chunks_mut::<3>().0 {
+                *px = fill;
+            }
+        }
+    }
+    if ch > rh {
+        for px in data[rh * cw * 3..].as_chunks_mut::<3>().0 {
+            *px = fill;
+        }
     }
     Rgb {
         width: cw,
@@ -126,6 +173,50 @@ pub fn empty(crop: &Rgb) -> bool {
 // batched NMS, chain and canvas grouping run per crop on the host. This notice stays
 // with the port. (The model's weights are CC BY-NC-SA 4.0 and are not part of this
 // code.)
+
+/// Fused [`charspot_canvas`] + CHW `f32` conversion directly into caller-owned `out`,
+/// avoiding the intermediate RGB canvas allocation and copy. Returns `((cw, ch), (fx, fy))`.
+pub fn charspot_chw_into(crop: &Rgb, out: &mut Vec<f32>) -> ((usize, usize), (f32, f32)) {
+    let (s, rows, cols) = fit_grid(crop.height, crop.width, CHARSPOT_BUDGET);
+    let s = s * CHARSPOT_CELL as f64 / 14.0;
+    let (cw, ch) = (cols * CHARSPOT_CELL, rows * CHARSPOT_CELL);
+    let rw = round(crop.width as f64 * s).clamp(1, cw);
+    let rh = round(crop.height as f64 * s).clamp(1, ch);
+    let small = resize(crop, rw, rh, Filter::Bicubic);
+    let fill = border_median(&small);
+    let (f0, f1, f2) = (f32::from(fill[0]), f32::from(fill[1]), f32::from(fill[2]));
+    let plane = cw * ch;
+    out.resize(3 * plane, 0.0);
+    let (p0, rest) = out.split_at_mut(plane);
+    let (p1, p2) = rest.split_at_mut(plane);
+    for y in 0..rh {
+        let src = small.data[y * rw * 3..(y + 1) * rw * 3].as_chunks::<3>().0;
+        let row_off = y * cw;
+        let d0 = &mut p0[row_off..row_off + cw];
+        let d1 = &mut p1[row_off..row_off + cw];
+        let d2 = &mut p2[row_off..row_off + cw];
+        for (x, px) in src.iter().enumerate() {
+            d0[x] = f32::from(px[0]);
+            d1[x] = f32::from(px[1]);
+            d2[x] = f32::from(px[2]);
+        }
+        if cw > rw {
+            d0[rw..].fill(f0);
+            d1[rw..].fill(f1);
+            d2[rw..].fill(f2);
+        }
+    }
+    if ch > rh {
+        p0[rh * cw..].fill(f0);
+        p1[rh * cw..].fill(f1);
+        p2[rh * cw..].fill(f2);
+    }
+    let back = (
+        (crop.width as f64 / rw as f64) as f32,
+        (crop.height as f64 / rh as f64) as f32,
+    );
+    ((cw, ch), back)
+}
 
 /// charspot's input for a crop: the canvas, and the factors that take canvas pixels
 /// back to crop pixels (`x`, `y`).
@@ -292,7 +383,8 @@ pub fn charspot_detect(maps: &DenseMaps, h8: usize, w8: usize) -> Option<Detecte
 /// (`1e-6` added to the union, in f32) or whose centre lies within a quarter of the
 /// kept box's sides of its centre. The kept boxes' indices, in keep order.
 pub fn charspot_nms(boxes: &[[f32; 4]], scores: &[f32]) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..boxes.len().min(scores.len())).collect();
+    let count = boxes.len().min(scores.len());
+    let mut order: Vec<usize> = (0..count).collect();
     // `argsort(-s, kind="stable")`: NaN scores last, as numpy sorts them.
     order.sort_by(|&a, &b| {
         let (x, y) = (-scores[a], -scores[b]);
@@ -301,28 +393,42 @@ pub fn charspot_nms(boxes: &[[f32; 4]], scores: &[f32]) -> Vec<usize> {
             (a, b) => a.cmp(&b),
         }
     });
-    let area = |b: &[f32; 4]| clip_low(b[2] - b[0], 0.0) * clip_low(b[3] - b[1], 0.0);
-    let suppresses = |a: &[f32; 4], b: &[f32; 4]| {
-        let inter = clip_low(np_min(a[2], b[2]) - np_max(a[0], b[0]), 0.0)
-            * clip_low(np_min(a[3], b[3]) - np_max(a[1], b[1]), 0.0);
-        let iou = inter / (area(a) + area(b) - inter + 1e-6);
-        let (acx, acy) = ((a[0] + a[2]) / 2.0, (a[1] + a[3]) / 2.0);
-        let (bcx, bcy) = ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
-        let (hx, hy) = ((a[2] - a[0]) * 0.25, (a[3] - a[1]) * 0.25);
-        let inside = (bcx - acx).abs() <= hx && (bcy - acy).abs() <= hy;
-        // numpy's `~(iou < thr)`: a NaN IoU suppresses too.
-        iou >= CHARSPOT_NMS_IOU || iou.is_nan() || inside
-    };
+    let areas: Vec<f32> = boxes[..count]
+        .iter()
+        .map(|b| clip_low(b[2] - b[0], 0.0) * clip_low(b[3] - b[1], 0.0))
+        .collect();
+    let centres: Vec<(f32, f32)> = boxes[..count]
+        .iter()
+        .map(|b| ((b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5))
+        .collect();
     let mut alive = vec![true; order.len()];
     let mut keep = Vec::new();
     for i in 0..order.len() {
         if !alive[i] {
             continue;
         }
-        let kept = &boxes[order[i]];
-        keep.push(order[i]);
+        let ki = order[i];
+        let a = &boxes[ki];
+        let area_a = areas[ki];
+        let (acx, acy) = centres[ki];
+        let (hx, hy) = ((a[2] - a[0]) * 0.25, (a[3] - a[1]) * 0.25);
+        keep.push(ki);
         for (j, live) in alive.iter_mut().enumerate().skip(i + 1) {
-            if *live && suppresses(kept, &boxes[order[j]]) {
+            if !*live {
+                continue;
+            }
+            let kj = order[j];
+            let b = &boxes[kj];
+            let (bcx, bcy) = centres[kj];
+            if (bcx - acx).abs() <= hx && (bcy - acy).abs() <= hy {
+                *live = false;
+                continue;
+            }
+            let inter = clip_low(np_min(a[2], b[2]) - np_max(a[0], b[0]), 0.0)
+                * clip_low(np_min(a[3], b[3]) - np_max(a[1], b[1]), 0.0);
+            let iou = inter / (area_a + areas[kj] - inter + 1e-6);
+            // numpy's `~(iou < thr)`: a NaN IoU suppresses too.
+            if iou >= CHARSPOT_NMS_IOU || iou.is_nan() {
                 *live = false;
             }
         }
@@ -336,17 +442,29 @@ pub fn charspot_nms(boxes: &[[f32; 4]], scores: &[f32]) -> Vec<usize> {
 /// `end[cur]` is strictly greater than that successor's score. Ties go to the first
 /// index, as numpy's `argmax`.
 pub fn charspot_chain(pair: &[f32], start: &[f32], end: &[f32]) -> Vec<usize> {
+    charspot_chain_strided(pair, start.len(), start, end)
+}
+
+/// [`charspot_chain`] reading directly from a strided `n x stride` `pair` matrix (zero copy).
+pub fn charspot_chain_strided(
+    pair: &[f32],
+    stride: usize,
+    start: &[f32],
+    end: &[f32],
+) -> Vec<usize> {
     let n = start.len();
     if n == 0 {
         return Vec::new();
     }
+    // The reference's walk, term for term (numpy `argmax` over the whole row with the
+    // used entries at -inf: a NaN wins at its first index, ties go to the first index).
     let mut used = vec![false; n];
     let mut cur = argmax(start.iter().copied());
     let mut seq = Vec::with_capacity(n);
     seq.push(cur);
     used[cur] = true;
     while seq.len() < n {
-        let row = &pair[cur * n..(cur + 1) * n];
+        let row = &pair[cur * stride..cur * stride + n];
         let next = |k: usize| if used[k] { f32::NEG_INFINITY } else { row[k] };
         let mut j = argmax((0..n).map(next));
         if end[cur] > next(j) {
@@ -567,14 +685,21 @@ pub fn charspot_dense_input(canvases: &[&Rgb], canvas: (usize, usize)) -> DenseI
     let mut hw = Vec::with_capacity(2 * canvases.len());
     for (r, c) in canvases.iter().enumerate() {
         hw.extend([c.height as i64, c.width as i64]);
-        for ch in 0..3 {
-            let base = (r * 3 + ch) * plane;
-            for y in 0..c.height {
-                let src = &c.data[y * c.width * 3..(y + 1) * c.width * 3];
-                let dst = &mut img[base + y * width..base + y * width + c.width];
-                for (d, px) in dst.iter_mut().zip(src.as_chunks::<3>().0) {
-                    *d = f32::from(px[ch]);
-                }
+        let item = &mut img[r * 3 * plane..(r + 1) * 3 * plane];
+        let (p0, rest) = item.split_at_mut(plane);
+        let (p1, p2) = rest.split_at_mut(plane);
+        for y in 0..c.height {
+            let src = c.data[y * c.width * 3..(y + 1) * c.width * 3]
+                .as_chunks::<3>()
+                .0;
+            let row_off = y * width;
+            let d0 = &mut p0[row_off..row_off + c.width];
+            let d1 = &mut p1[row_off..row_off + c.width];
+            let d2 = &mut p2[row_off..row_off + c.width];
+            for (x, px) in src.iter().enumerate() {
+                d0[x] = f32::from(px[0]);
+                d1[x] = f32::from(px[1]);
+                d2[x] = f32::from(px[2]);
             }
         }
     }
@@ -707,10 +832,7 @@ pub fn charspot_part_chars(
             let n = det.boxes.len();
             let row = p * width;
             let sq = &pair[p * width * width..(p + 1) * width * width];
-            let own: Vec<f32> = (0..n)
-                .flat_map(|a| sq[a * width..a * width + n].iter().copied())
-                .collect();
-            let seq = charspot_chain(&own, &start[row..row + n], &end[row..row + n]);
+            let seq = charspot_chain_strided(sq, width, &start[row..row + n], &end[row..row + n]);
             charspot_chars(&seq, &ids[row..row + n], det, classes, back)
         })
         .collect()
@@ -730,44 +852,136 @@ pub struct NarInput {
     pub grid: (usize, usize),
 }
 
-/// nar-small's inputs for one non-empty crop.
-pub fn nar_input(crop: &Rgb) -> NarInput {
+const NAR_LUTS: [[f32; 256]; 3] = {
+    let mut t = [[0.0f32; 256]; 3];
+    let mut ch = 0;
+    while ch < 3 {
+        let mut v = 0;
+        while v < 256 {
+            t[ch][v] = (v as f32 / 255.0 - NAR_MEAN[ch]) / NAR_STD[ch];
+            v += 1;
+        }
+        ch += 1;
+    }
+    t
+};
+
+/// Write one non-empty crop's nar-small patches directly into caller-owned batch slices,
+/// fusing `on_canvas` so no intermediate RGB canvas is allocated. Returns `(rows, cols)`.
+fn fill_nar_crop(
+    crop: &Rgb,
+    patches: &mut [f32],
+    valid: &mut [f32],
+    prow: &mut [i32],
+    pcol: &mut [i32],
+) -> (usize, usize) {
     let (s, rows, cols) = fit_grid(crop.height, crop.width, NAR_BUDGET);
     let rw = round(crop.width as f64 * s).clamp(1, cols * NAR_PATCH);
     let rh = round(crop.height as f64 * s).clamp(1, rows * NAR_PATCH);
-    let canvas = on_canvas(crop, (rw, rh), (cols * NAR_PATCH, rows * NAR_PATCH));
+    let small = resize(crop, rw, rh, Filter::Bicubic);
+    let fill = border_median(&small);
+    let fill_lut = [
+        NAR_LUTS[0][fill[0] as usize],
+        NAR_LUTS[1][fill[1] as usize],
+        NAR_LUTS[2][fill[2] as usize],
+    ];
     let feat = 3 * NAR_PATCH * NAR_PATCH;
-    let mut patches = vec![0.0f32; NAR_BUDGET * feat];
-    let (mut valid, mut prow, mut pcol) = (
-        vec![0.0f32; NAR_BUDGET],
-        vec![0i32; NAR_BUDGET],
-        vec![0i32; NAR_BUDGET],
-    );
+    let plane = NAR_PATCH * NAR_PATCH;
     for r in 0..rows {
+        let y0 = r * NAR_PATCH;
+        let y_inside = y0 + NAR_PATCH <= rh;
         for c in 0..cols {
+            let x0 = c * NAR_PATCH;
             let n = r * cols + c;
             valid[n] = 1.0;
             prow[n] = r as i32;
             pcol[n] = c as i32;
             let patch = &mut patches[n * feat..(n + 1) * feat];
-            for ch in 0..3 {
+            let (p0, rest) = patch.split_at_mut(plane);
+            let (p1, p2) = rest.split_at_mut(plane);
+            if y_inside && x0 + NAR_PATCH <= rw {
+                // Interior fast path: every pixel lies inside `small`.
                 for py in 0..NAR_PATCH {
-                    for px in 0..NAR_PATCH {
-                        let v = canvas.data
-                            [((r * NAR_PATCH + py) * canvas.width + c * NAR_PATCH + px) * 3 + ch];
-                        patch[(ch * NAR_PATCH + py) * NAR_PATCH + px] =
-                            (f32::from(v) / 255.0 - NAR_MEAN[ch]) / NAR_STD[ch];
+                    let srow = &small.data[((y0 + py) * rw + x0) * 3..][..NAR_PATCH * 3];
+                    let d0 = &mut p0[py * NAR_PATCH..(py + 1) * NAR_PATCH];
+                    let d1 = &mut p1[py * NAR_PATCH..(py + 1) * NAR_PATCH];
+                    let d2 = &mut p2[py * NAR_PATCH..(py + 1) * NAR_PATCH];
+                    for (px, s) in srow.as_chunks::<3>().0.iter().enumerate() {
+                        d0[px] = NAR_LUTS[0][s[0] as usize];
+                        d1[px] = NAR_LUTS[1][s[1] as usize];
+                        d2[px] = NAR_LUTS[2][s[2] as usize];
+                    }
+                }
+            } else {
+                // Border patch: fill pixels past `(rw, rh)` with `fill_lut`.
+                let x_valid = rw.saturating_sub(x0).min(NAR_PATCH);
+                for py in 0..NAR_PATCH {
+                    let d0 = &mut p0[py * NAR_PATCH..(py + 1) * NAR_PATCH];
+                    let d1 = &mut p1[py * NAR_PATCH..(py + 1) * NAR_PATCH];
+                    let d2 = &mut p2[py * NAR_PATCH..(py + 1) * NAR_PATCH];
+                    if y0 + py < rh && x_valid > 0 {
+                        let srow = &small.data[((y0 + py) * rw + x0) * 3..][..x_valid * 3];
+                        for (px, s) in srow.as_chunks::<3>().0.iter().enumerate() {
+                            d0[px] = NAR_LUTS[0][s[0] as usize];
+                            d1[px] = NAR_LUTS[1][s[1] as usize];
+                            d2[px] = NAR_LUTS[2][s[2] as usize];
+                        }
+                        if x_valid < NAR_PATCH {
+                            d0[x_valid..].fill(fill_lut[0]);
+                            d1[x_valid..].fill(fill_lut[1]);
+                            d2[x_valid..].fill(fill_lut[2]);
+                        }
+                    } else {
+                        d0.fill(fill_lut[0]);
+                        d1.fill(fill_lut[1]);
+                        d2.fill(fill_lut[2]);
                     }
                 }
             }
         }
     }
+    (rows, cols)
+}
+
+/// Fill caller-reused scratch buffers for one non-empty `nar-small` crop, zeroing only
+/// unused padding slots `[rows*cols..NAR_BUDGET]`. Returns `(rows, cols)`.
+pub fn fill_nar_scratch(
+    crop: &Rgb,
+    patches: &mut Vec<f32>,
+    valid: &mut Vec<f32>,
+    prow: &mut Vec<i32>,
+    pcol: &mut Vec<i32>,
+) -> (usize, usize) {
+    let feat = 3 * NAR_PATCH * NAR_PATCH;
+    patches.resize(NAR_BUDGET * feat, 0.0);
+    valid.resize(NAR_BUDGET, 0.0);
+    prow.resize(NAR_BUDGET, 0);
+    pcol.resize(NAR_BUDGET, 0);
+    let (rows, cols) = fill_nar_crop(crop, patches, valid, prow, pcol);
+    let used = rows * cols;
+    if used < NAR_BUDGET {
+        patches[used * feat..].fill(0.0);
+        valid[used..].fill(0.0);
+        prow[used..].fill(0);
+        pcol[used..].fill(0);
+    }
+    (rows, cols)
+}
+
+/// nar-small's inputs for one non-empty crop.
+pub fn nar_input(crop: &Rgb) -> NarInput {
+    let feat = 3 * NAR_PATCH * NAR_PATCH;
+    let mut patches = vec![0.0f32; NAR_BUDGET * feat];
+    let mut valid = vec![0.0f32; NAR_BUDGET];
+    let mut prow = vec![0i32; NAR_BUDGET];
+    let mut pcol = vec![0i32; NAR_BUDGET];
+    let grid = fill_nar_crop(crop, &mut patches, &mut valid, &mut prow, &mut pcol);
     NarInput {
         patches,
         valid,
         rows: prow,
         cols: pcol,
-        grid: (rows, cols),
+        grid,
     }
 }
 
@@ -1161,6 +1375,166 @@ mod tests {
             ),
             vec![0]
         );
+    }
+
+    /// NMS is the reference's (kept verbatim here) on boxes with infinite, NaN and huge
+    /// coordinates, where two boxes apart in x can still meet with a NaN IoU (`0 * inf`)
+    /// and suppress, and on plain ones.
+    #[test]
+    fn nms_is_the_reference_on_infinite_and_huge_boxes() {
+        fn reference(boxes: &[[f32; 4]], scores: &[f32]) -> Vec<usize> {
+            let mut order: Vec<usize> = (0..boxes.len().min(scores.len())).collect();
+            order.sort_by(|&a, &b| {
+                let (x, y) = (-scores[a], -scores[b]);
+                match (x.is_nan(), y.is_nan()) {
+                    (false, false) => x.partial_cmp(&y).unwrap().then(a.cmp(&b)),
+                    (a_nan, b_nan) if a_nan != b_nan => a_nan.cmp(&b_nan),
+                    _ => a.cmp(&b),
+                }
+            });
+            let area = |b: &[f32; 4]| clip_low(b[2] - b[0], 0.0) * clip_low(b[3] - b[1], 0.0);
+            let suppresses = |a: &[f32; 4], b: &[f32; 4]| {
+                let inter = clip_low(np_min(a[2], b[2]) - np_max(a[0], b[0]), 0.0)
+                    * clip_low(np_min(a[3], b[3]) - np_max(a[1], b[1]), 0.0);
+                let iou = inter / (area(a) + area(b) - inter + 1e-6);
+                let (acx, acy) = ((a[0] + a[2]) / 2.0, (a[1] + a[3]) / 2.0);
+                let (bcx, bcy) = ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
+                let (hx, hy) = ((a[2] - a[0]) * 0.25, (a[3] - a[1]) * 0.25);
+                let inside = (bcx - acx).abs() <= hx && (bcy - acy).abs() <= hy;
+                iou >= CHARSPOT_NMS_IOU || iou.is_nan() || inside
+            };
+            let mut alive = vec![true; order.len()];
+            let mut keep = Vec::new();
+            for i in 0..order.len() {
+                if !alive[i] {
+                    continue;
+                }
+                let kept = &boxes[order[i]];
+                keep.push(order[i]);
+                for (j, live) in alive.iter_mut().enumerate().skip(i + 1) {
+                    if *live && suppresses(kept, &boxes[order[j]]) {
+                        *live = false;
+                    }
+                }
+            }
+            keep
+        }
+        let inf = f32::INFINITY;
+        // Apart in x, unbounded in y: the reference suppresses the second.
+        let tall = [[0.0, -inf, 1.0, inf], [5.0, -inf, 6.0, inf]];
+        assert_eq!(reference(&tall, &[0.9, 0.8]), [0]);
+        assert_eq!(charspot_nms(&tall, &[0.9, 0.8]), [0]);
+        // Apart in x, finite but overflowing in y.
+        let huge = [[0.0, -3e38, 1.0, 3e38], [5.0, -3e38, 6.0, 3e38]];
+        assert_eq!(
+            charspot_nms(&huge, &[0.9, 0.8]),
+            reference(&huge, &[0.9, 0.8])
+        );
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..3000 {
+            let n = (next() % 8) as usize;
+            let mut boxes = Vec::with_capacity(n);
+            let mut scores = Vec::with_capacity(n);
+            for _ in 0..n {
+                let coord = |r: u64| match r % 12 {
+                    0 => inf,
+                    1 => -inf,
+                    2 => f32::NAN,
+                    3 => 3e38,
+                    4 => -3e38,
+                    _ => ((r >> 8) % 64) as f32,
+                };
+                let (x0, y0) = (coord(next()), coord(next()));
+                let (w, h) = ((next() % 20) as f32, (next() % 20) as f32);
+                boxes.push(if next() % 3 == 0 {
+                    [x0, y0, coord(next()), coord(next())]
+                } else {
+                    [x0, y0, x0 + w, y0 + h]
+                });
+                scores.push(match next() % 10 {
+                    0 => f32::NAN,
+                    _ => (next() % 100) as f32 / 100.0,
+                });
+            }
+            assert_eq!(
+                charspot_nms(&boxes, &scores),
+                reference(&boxes, &scores),
+                "{boxes:?} {scores:?}"
+            );
+        }
+    }
+
+    /// The chain on strided rows is the reference's (kept verbatim here) on inputs
+    /// with NaN, -inf and ties, where a skip-the-NaN walk picked another successor.
+    #[test]
+    fn the_strided_chain_is_the_reference_with_nan_and_ties() {
+        fn reference(pair: &[f32], start: &[f32], end: &[f32]) -> Vec<usize> {
+            let n = start.len();
+            if n == 0 {
+                return Vec::new();
+            }
+            let mut used = vec![false; n];
+            let mut cur = argmax(start.iter().copied());
+            let mut seq = Vec::with_capacity(n);
+            seq.push(cur);
+            used[cur] = true;
+            while seq.len() < n {
+                let row = &pair[cur * n..(cur + 1) * n];
+                let next = |k: usize| if used[k] { f32::NEG_INFINITY } else { row[k] };
+                let mut j = argmax((0..n).map(next));
+                if end[cur] > next(j) {
+                    let rest: Vec<usize> = (0..n).filter(|&k| !used[k]).collect();
+                    j = rest[argmax(rest.iter().map(|&k| start[k]))];
+                }
+                seq.push(j);
+                used[j] = true;
+                cur = j;
+            }
+            seq
+        }
+        // A NaN successor wins at its index (numpy argmax), not the largest number.
+        let pair = [0.0, 0.9, f32::NAN, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let (start, end) = ([1.0, 0.0, 0.0], [0.0; 3]);
+        assert_eq!(charspot_chain_strided(&pair, 3, &start, &end), [0, 2, 1]);
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut pick = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            match seed % 9 {
+                0 => f32::NAN,
+                1 => f32::NEG_INFINITY,
+                2 => 0.5,
+                _ => (seed >> 40) as f32 / (1u64 << 24) as f32,
+            }
+        };
+        for n in 1..9usize {
+            for _ in 0..200 {
+                let stride = n + 3;
+                let mut strided = vec![0.0f32; n * stride];
+                let mut dense = vec![0.0f32; n * n];
+                for r in 0..n {
+                    for c in 0..n {
+                        let v = pick();
+                        strided[r * stride + c] = v;
+                        dense[r * n + c] = v;
+                    }
+                }
+                let start: Vec<f32> = (0..n).map(|_| pick()).collect();
+                let end: Vec<f32> = (0..n).map(|_| pick()).collect();
+                assert_eq!(
+                    charspot_chain_strided(&strided, stride, &start, &end),
+                    reference(&dense, &start, &end),
+                    "n={n}"
+                );
+            }
+        }
     }
 
     #[test]

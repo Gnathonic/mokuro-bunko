@@ -87,18 +87,33 @@ impl FoldGroups {
         preferred: impl Fn(&str) -> Option<String>,
     ) -> Self {
         let entries: Vec<(&str, bool)> = entries.into_iter().collect();
-        let mut folds: HashMap<String, Vec<&str>> = HashMap::new();
-        for (name, _) in &entries {
-            folds.entry(fold_name(name)).or_default().push(name);
+        // One pass: a fold's first name waits in `single`; a second name moves both to
+        // `dups`, keeping the names in listing order (no search for the first one).
+        let mut single: HashMap<String, &str> = HashMap::with_capacity(entries.len());
+        let mut dups: HashMap<String, Vec<&str>> = HashMap::new();
+        for &(name, _) in &entries {
+            let fold = fold_name(name);
+            if let Some(members) = dups.get_mut(&fold) {
+                members.push(name);
+            } else if let Some(first) = single.remove(&fold) {
+                dups.insert(fold, vec![first, name]);
+            } else {
+                single.insert(fold, name);
+            }
         }
-        let mut out = FoldGroups::default();
-        let mut sorted: Vec<(String, Vec<&str>)> = folds.into_iter().collect();
+        let mut out = FoldGroups {
+            single: single
+                .into_iter()
+                .map(|(fold, name)| (fold, name.to_string()))
+                .collect(),
+            ..FoldGroups::default()
+        };
+        if dups.is_empty() {
+            return out;
+        }
+        let mut sorted: Vec<(String, Vec<&str>)> = dups.into_iter().collect();
         sorted.sort();
         for (fold, mut members) in sorted {
-            if members.len() < 2 {
-                out.single.insert(fold, members[0].to_string());
-                continue;
-            }
             members.sort_unstable();
             members.dedup();
             let winner = preferred(&fold)
@@ -111,9 +126,6 @@ impl FoldGroups {
                 members: members.iter().map(|m| m.to_string()).collect(),
                 files: Vec::new(),
             });
-        }
-        if out.groups.is_empty() {
-            return out;
         }
         let mut files: Vec<&str> = entries
             .iter()
@@ -395,6 +407,63 @@ pub fn frozen_along(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The groups and the single names are the trunk's: every fold with one listed name
+    /// is single, every fold with two or more (a name listed twice included) a group of
+    /// its distinct names, the winner the store's or the byte-smallest.
+    #[test]
+    fn groups_are_the_folds_with_more_than_one_listed_name() {
+        let mut names: Vec<String> = Vec::new();
+        for i in 0..3000 {
+            names.push(format!("Vol {i}.cbz"));
+            if i % 2 == 0 {
+                names.push(format!("vol {i}.CBZ"));
+            }
+            if i % 7 == 0 {
+                names.push(format!("VOL {i}.cbz"));
+                names.push(format!("Vol {i}.cbz"));
+            }
+        }
+        names.push("Stra\u{df}e".into());
+        names.push("STRASSE".into());
+        let entries: Vec<(&str, bool)> = names.iter().map(|n| (n.as_str(), false)).collect();
+        let preferred =
+            |fold: &str| (fold == fold_name("vol 14.cbz")).then(|| "VOL 14.cbz".to_string());
+        let got = FoldGroups::new(entries.iter().copied(), preferred);
+
+        let mut folds: HashMap<String, Vec<&str>> = HashMap::new();
+        for (name, _) in &entries {
+            folds.entry(fold_name(name)).or_default().push(name);
+        }
+        let mut want_single = HashMap::new();
+        let mut want_groups = Vec::new();
+        let mut sorted: Vec<(String, Vec<&str>)> = folds.into_iter().collect();
+        sorted.sort();
+        for (fold, mut members) in sorted {
+            if members.len() < 2 {
+                want_single.insert(fold, members[0].to_string());
+                continue;
+            }
+            members.sort_unstable();
+            members.dedup();
+            let winner = preferred(&fold)
+                .filter(|w| members.contains(&w.as_str()))
+                .unwrap_or_else(|| members[0].to_string());
+            want_groups.push((
+                fold,
+                winner,
+                members.iter().map(|m| m.to_string()).collect::<Vec<_>>(),
+            ));
+        }
+        assert_eq!(got.single, want_single);
+        let got_groups: Vec<(String, String, Vec<String>)> = got
+            .groups
+            .iter()
+            .map(|g| (g.fold.clone(), g.winner.clone(), g.members.clone()))
+            .collect();
+        assert_eq!(got_groups, want_groups);
+        assert!(want_groups.iter().any(|(_, w, _)| w == "VOL 14.cbz"));
+    }
 
     fn none(_: &str) -> Option<String> {
         None

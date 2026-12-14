@@ -453,13 +453,24 @@ pub fn walk(
     ctx: &PropCtx<'_>,
     sink: &mut dyn FnMut(&str),
 ) {
-    let mut buf = String::with_capacity(64 * 1024);
+    let cap = if depth == Some(0) || !res.is_collection() {
+        1024
+    } else if depth == Some(1) {
+        8 * 1024
+    } else {
+        64 * 1024
+    };
+    let mut buf = String::with_capacity(cap);
     let mut scratch = ResponseScratch::default();
     let mut ancestors: Vec<PathBuf> = Vec::new();
-    match res.phys() {
-        Some(p) => ancestors.extend(bunko_store::fs::canonicalize(p).ok()),
-        // The virtual roots list the library itself.
-        None => ancestors.push(roots.library.clone()),
+    // `ancestors` is only consulted when descending beyond depth 1 (i.e. Depth: infinity),
+    // so skip the `canonicalize` syscall for Depth 0 and Depth 1 walks.
+    if depth.is_none() || depth.is_some_and(|d| d > 1) {
+        match res.phys() {
+            Some(p) => ancestors.extend(bunko_store::fs::canonicalize(p).ok()),
+            // The virtual roots list the library itself.
+            None => ancestors.push(roots.library.clone()),
+        }
     }
     walk_inner(
         roots,
