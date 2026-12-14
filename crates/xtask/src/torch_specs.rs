@@ -395,7 +395,14 @@ const CU130_WINDOWS_WHEELS: &[Wheel] = &[
         // with convolutions (AnimeText, charspot-small's dense graph) uses them. With
         // the dispatcher alone the worker died on its first page, 0xC0000409 in
         // cudnn64_9.dll after "Cannot load symbol cudnnGetVersion" (0.8.0-beta.1, RTX
-        // 3070). They import only each other and KERNEL32; +418 MiB unpacked.
+        // 3070). They import only each other and KERNEL32; +418 MiB unpacked. Measured on
+        // that card (Ampere) with charspot-small and nar-small: graph, heuristic,
+        // engines_precompiled and engines_runtime_compiled load; ops, cnn and adv did
+        // not. All seven ship anyway: a missing one is an uncatchable abort, and cuDNN's
+        // heuristics may choose differently on other GPU generations. The dispatcher's
+        // bare-name LoadLibrary does not search the pack's lib/ (AddDllDirectory only
+        // serves LOAD_LIBRARY_SEARCH_* loads), so bunko-engines' loader preloads them by
+        // full path (`Pack::prepare_cudnn`) before such a graph goes onto the GPU.
         libs: &[
             "nvidia/cudnn/bin/cudnn64_9.dll",
             "nvidia/cudnn/bin/cudnn_adv64_9.dll",

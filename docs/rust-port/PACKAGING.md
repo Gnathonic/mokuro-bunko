@@ -1025,6 +1025,17 @@ without them, or when CUDA packages of the detector or text-box manifests exist 
 platform whose cu130 pack lacks them. The components import only each other, the base
 set and zlib (Windows: KERNEL32), carry their file name as SONAME (no links), and open
 libcublasLt, libnvrtc and the driver at run time (all in the pack or the system list).
+On Linux the dispatcher's RUNPATH is `$ORIGIN` and its `dlopen()` searches it, so the
+pack's flat `lib/` serves (the installer extracts the wheel members unchanged). On Windows
+shipping them is not enough: the dispatcher's bare-name `LoadLibrary` does not search a
+directory made known with `AddDllDirectory`, and with the components copied into `lib\`
+the worker still died (4 of 4; with `lib\` also on PATH, 0 failed pages). The loader
+therefore preloads them by full path, with the cublasLt and nvrtc DLLs they name,
+before a text-box or block-detector graph goes onto an NVIDIA GPU
+(`Pack::prepare_cudnn`; a bare-name load resolves to an already loaded module of that
+name), and refuses that GPU route, so it reads on the CPU, when a CUDA pack lacks a
+component. Measured on an Ampere card: graph, heuristic and both engine libraries load;
+ops, cnn and adv did not, but all seven ship (another GPU generation may differ).
 
 The Linux libtorch **cu130 zip does not bundle the CUDA libraries** (unlike Windows):
 its RUNPATH points at pip's `nvidia/*/lib`, i.e. it expects torch's PyPI dependencies,

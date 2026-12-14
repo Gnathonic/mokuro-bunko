@@ -40,7 +40,9 @@ the other NVIDIA libraries are taken from the installed pack.
   of every volume; on Windows the error was "this server's OCR worker stopped
   unexpectedly (exit status -1073740791)". These models use NVIDIA's cuDNN libraries,
   of which the pack carried only the first. The NVIDIA pack now carries all of them,
-  and updating installs it. hayai-nova and ppocr-manga were not affected.
+  Bunko makes sure Windows finds them, and updating installs the new pack. A pack
+  that still lacks them reads those layers on the CPU instead of stopping. hayai-nova
+  and ppocr-manga were not affected.
 - **An update on Linux no longer fails now and then with "Text file busy".** The
   updater starts the program it has just written. If another part of Bunko started
   a process at that moment, Linux could refuse to run the new file, and the update
