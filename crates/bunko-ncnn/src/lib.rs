@@ -13,9 +13,10 @@
     allow(unused_mut, unused_variables, dead_code, unused_imports)
 )]
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use bunko_vlm::crop::{LINE_MARGIN_EM, Quad, SECOND_MARGIN_EM, hayai_line_crops, paddle_quad_crop};
 use bunko_vlm::detok::Detokenizer;
@@ -277,6 +278,31 @@ pub struct HayaiFiles<'a> {
     pub tokenizer: &'a Path,
 }
 
+const POS_CACHE_MAX: usize = 64;
+
+const HAYAI_NORM_LUT: [f32; 256] = {
+    let inv255 = (1.0f64 / 255.0) as f32;
+    let mut lut = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        lut[i] = (i as f32 * inv255 - 0.5) / 0.5;
+        i += 1;
+    }
+    lut
+};
+
+const PADDLE_NORM_LUT: [f32; 256] = {
+    let mut lut = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        lut[i] = (i as f32 / 255.0 - 0.5) / 0.5;
+        i += 1;
+    }
+    lut
+};
+
+type PosCache = Mutex<HashMap<(usize, usize), Arc<Vec<f32>>>>;
+
 pub struct NcnnHayai {
     handle: Mutex<Handle>,
     /// The crops' patch budget (at most [`HAYAI_BUDGET`]).
@@ -284,6 +310,7 @@ pub struct NcnnHayai {
     pos_grid: Vec<f32>,
     grid: usize,
     pos_dim: usize,
+    pos_cache: PosCache,
     detok: Detokenizer,
     info: RecognizerInfo,
 }
@@ -347,6 +374,7 @@ impl NcnnHayai {
                 pos_grid,
                 grid,
                 pos_dim,
+                pos_cache: Mutex::new(HashMap::new()),
                 detok,
                 info,
             })
@@ -357,8 +385,16 @@ impl NcnnHayai {
         ))
     }
 
-    /// The resized position table of an (hp, wp) grid (bunko-torch's `pos_for`).
-    fn pos_for(&self, hp: usize, wp: usize) -> Vec<f32> {
+    /// The resized position table of an (hp, wp) grid (cached per grid shape).
+    fn pos_for(&self, hp: usize, wp: usize) -> Arc<Vec<f32>> {
+        if let Some(v) = self
+            .pos_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(hp, wp))
+        {
+            return Arc::clone(v);
+        }
         let (g, d) = (self.grid, self.pos_dim);
         let wy = aa_weights(g, hp);
         let wx = aa_weights(g, wp);
@@ -384,13 +420,23 @@ impl NcnnHayai {
                 }
             }
         }
+        let r = Arc::new(r);
+        let mut cache = self.pos_cache.lock().unwrap_or_else(|p| p.into_inner());
+        if cache.len() >= POS_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert((hp, wp), Arc::clone(&r));
         r
     }
 
     /// Generated ids per crop (EOS/PAD removed), one batch.
     pub fn generate_ids(&self, crops: &[&Rgb]) -> Result<Vec<Vec<u32>>, NcnnError> {
-        let inv255 = (1.0f64 / 255.0) as f32;
-        let (mut hp, mut wp, mut pvs, mut poss) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut hp, mut wp, mut pvs, mut poss) = (
+            Vec::with_capacity(crops.len()),
+            Vec::with_capacity(crops.len()),
+            Vec::with_capacity(crops.len()),
+            Vec::with_capacity(crops.len()),
+        );
         for crop in crops {
             let (th, tw) = hayai::size_for_budget(crop.height, crop.width, self.budget);
             let img = resize(crop, tw, th, Filter::Bilinear);
@@ -399,14 +445,14 @@ impl NcnnHayai {
             for py in 0..h {
                 for px in 0..w {
                     let base = (py * w + px) * hayai::PATCH_DIM;
+                    let dst_patch = &mut pv[base..base + hayai::PATCH_DIM];
                     for iy in 0..hayai::PATCH {
-                        for ix in 0..hayai::PATCH {
-                            let s = ((py * hayai::PATCH + iy) * tw + px * hayai::PATCH + ix) * 3;
-                            for c in 0..3 {
-                                let v = f32::from(img.data[s + c]);
-                                pv[base + (iy * hayai::PATCH + ix) * 3 + c] =
-                                    (v * inv255 - 0.5) / 0.5;
-                            }
+                        let s0 = ((py * hayai::PATCH + iy) * tw + px * hayai::PATCH) * 3;
+                        let src_row = &img.data[s0..s0 + hayai::PATCH * 3];
+                        let dst_row =
+                            &mut dst_patch[iy * hayai::PATCH * 3..(iy + 1) * hayai::PATCH * 3];
+                        for (o, &v) in dst_row.iter_mut().zip(src_row) {
+                            *o = HAYAI_NORM_LUT[usize::from(v)];
                         }
                     }
                 }
@@ -617,17 +663,21 @@ impl NcnnPaddle {
         let img = resize(crop, wb, hb, Filter::Bicubic);
         let (gh, gw) = (hb / PATCH, wb / PATCH);
         let n = gh * gw;
-        let mut pixels = vec![0f32; n * 3 * PATCH * PATCH];
+        const PLANE: usize = PATCH * PATCH;
+        let mut pixels = vec![0f32; n * 3 * PLANE];
         for r in 0..gh {
             for c in 0..gw {
-                let base = (r * gw + c) * 3 * PATCH * PATCH;
+                let base = (r * gw + c) * 3 * PLANE;
+                let (p0, rest) = pixels[base..base + 3 * PLANE].split_at_mut(PLANE);
+                let (p1, p2) = rest.split_at_mut(PLANE);
                 for iy in 0..PATCH {
+                    let src_start = ((r * PATCH + iy) * wb + c * PATCH) * 3;
+                    let src_row = &img.data[src_start..src_start + PATCH * 3];
+                    let dst_off = iy * PATCH;
                     for ix in 0..PATCH {
-                        let s = ((r * PATCH + iy) * wb + c * PATCH + ix) * 3;
-                        for ch in 0..3 {
-                            let v = f32::from(img.data[s + ch]);
-                            pixels[base + (ch * PATCH + iy) * PATCH + ix] = (v / 255.0 - 0.5) / 0.5;
-                        }
+                        p0[dst_off + ix] = PADDLE_NORM_LUT[usize::from(src_row[ix * 3])];
+                        p1[dst_off + ix] = PADDLE_NORM_LUT[usize::from(src_row[ix * 3 + 1])];
+                        p2[dst_off + ix] = PADDLE_NORM_LUT[usize::from(src_row[ix * 3 + 2])];
                     }
                 }
             }
@@ -642,37 +692,58 @@ impl NcnnPaddle {
             let i0 = (fl.max(0.0) as usize).min(SIDE - 1);
             (i0, (i0 + 1).min(SIDE - 1), src - fl)
         };
-        let inv: [f32; V_HALF / 2] =
+        const Q: usize = V_HALF / 2;
+        let inv: [f32; Q] =
             std::array::from_fn(|i| 1.0 / 10000f32.powf((2 * i) as f32 / V_HALF as f32));
+        let col_taps: Vec<(usize, usize, f64)> = (0..gw).map(|c| taps(c, gw)).collect();
+        let mut r_cos = Vec::with_capacity(gh * Q);
+        let mut r_sin = Vec::with_capacity(gh * Q);
+        for r in 0..gh {
+            let rf = r as f32;
+            for &f in &inv {
+                let a = rf * f;
+                r_cos.push(a.cos());
+                r_sin.push(a.sin());
+            }
+        }
+        let mut c_cos = Vec::with_capacity(gw * Q);
+        let mut c_sin = Vec::with_capacity(gw * Q);
+        for c in 0..gw {
+            let cf = c as f32;
+            for &f in &inv {
+                let a = cf * f;
+                c_cos.push(a.cos());
+                c_sin.push(a.sin());
+            }
+        }
         let mut pos_idx = Vec::with_capacity(n * 4);
         let mut pos_w = Vec::with_capacity(n * 4);
         let mut cos = Vec::with_capacity(n * V_HALF);
         let mut sin = Vec::with_capacity(n * V_HALF);
         for r in 0..gh {
             let (r0, r1, fr) = taps(r, gh);
-            for c in 0..gw {
-                let (c0, c1, fc) = taps(c, gw);
-                pos_idx.extend(
-                    [
-                        r0 * SIDE + c0,
-                        r0 * SIDE + c1,
-                        r1 * SIDE + c0,
-                        r1 * SIDE + c1,
-                    ]
-                    .map(|v| v as i32),
-                );
-                let (rw0, rw1, cw0, cw1) = (1.0 - fr, fr, 1.0 - fc, fc);
-                pos_w.extend([rw0 * cw0, rw0 * cw1, rw1 * cw0, rw1 * cw1].map(|v| v as f32));
+            let (rw0, rw1) = (1.0 - fr, fr);
+            let rc = &r_cos[r * Q..(r + 1) * Q];
+            let rs = &r_sin[r * Q..(r + 1) * Q];
+            for (c, &(c0, c1, fc)) in col_taps.iter().enumerate() {
+                pos_idx.extend_from_slice(&[
+                    (r0 * SIDE + c0) as i32,
+                    (r0 * SIDE + c1) as i32,
+                    (r1 * SIDE + c0) as i32,
+                    (r1 * SIDE + c1) as i32,
+                ]);
+                let (cw0, cw1) = (1.0 - fc, fc);
+                pos_w.extend_from_slice(&[
+                    (rw0 * cw0) as f32,
+                    (rw0 * cw1) as f32,
+                    (rw1 * cw0) as f32,
+                    (rw1 * cw1) as f32,
+                ]);
                 // one half of the cat(f, f) table: the graph's RotaryEmbed takes halves
-                for k in 0..V_HALF {
-                    let a = if k < V_HALF / 2 {
-                        r as f32 * inv[k]
-                    } else {
-                        c as f32 * inv[k - V_HALF / 2]
-                    };
-                    cos.push(a.cos());
-                    sin.push(a.sin());
-                }
+                cos.extend_from_slice(rc);
+                cos.extend_from_slice(&c_cos[c * Q..(c + 1) * Q]);
+                sin.extend_from_slice(rs);
+                sin.extend_from_slice(&c_sin[c * Q..(c + 1) * Q]);
             }
         }
         Ok(VisionPrep {

@@ -102,14 +102,6 @@ pub(crate) fn load_json_object(raw: Option<&str>) -> Map<String, Value> {
     }
 }
 
-/// `_load_json_object(raw, [])`.
-pub(crate) fn load_json_array(raw: Option<&str>) -> Vec<Value> {
-    match raw.map(serde_json::from_str::<Value>) {
-        Some(Ok(Value::Array(items))) => items,
-        _ => Vec::new(),
-    }
-}
-
 /// `_bindable_offset`, applied to what JSON can carry.
 fn bindable_offset(n: &Option<Number>) -> rusqlite::types::Value {
     use rusqlite::types::Value as Sql;
@@ -132,6 +124,14 @@ fn numeric(row: &Row<'_>, idx: usize) -> rusqlite::Result<Option<Number>> {
     })
 }
 
+/// `_load_json_object(raw, [])`.
+pub(crate) fn load_json_array(raw: Option<&str>) -> Vec<Value> {
+    match raw.map(serde_json::from_str::<Value>) {
+        Some(Ok(Value::Array(items))) => items,
+        _ => Vec::new(),
+    }
+}
+
 fn facts_from_row(r: &Row<'_>) -> rusqlite::Result<SeriesFacts> {
     Ok(SeriesFacts {
         series_key: text(r, 0)?,
@@ -149,8 +149,12 @@ fn facts_from_row(r: &Row<'_>) -> rusqlite::Result<SeriesFacts> {
     })
 }
 
-const FACTS_COLUMNS: &str = "series_key, series_title, external_ids, titles, synonyms, tag, unit, \
-    facts_updated_at, spine_offset, volume_offsets, updated_by, updated_at";
+const SELECT_SERIES_FACTS_ONE: &str = "SELECT series_key, series_title, external_ids, titles, \
+    synonyms, tag, unit, facts_updated_at, spine_offset, volume_offsets, updated_by, updated_at \
+    FROM series_facts WHERE series_key = ?";
+const SELECT_SERIES_FACTS_ALL: &str = "SELECT series_key, series_title, external_ids, titles, \
+    synonyms, tag, unit, facts_updated_at, spine_offset, volume_offsets, updated_by, updated_at \
+    FROM series_facts";
 
 fn unicode_json(v: &Value) -> String {
     pyfmt::dumps(v, JsonStyle::DEFAULT_UNICODE)
@@ -187,9 +191,7 @@ impl Database {
     pub fn get_series_facts(&self, series_key: &str) -> Result<Option<SeriesFacts>> {
         self.read(|conn| {
             Ok(conn
-                .prepare_cached(&format!(
-                    "SELECT {FACTS_COLUMNS} FROM series_facts WHERE series_key = ?"
-                ))?
+                .prepare_cached(SELECT_SERIES_FACTS_ONE)?
                 .query_row([series_key], facts_from_row)
                 .optional()?)
         })
@@ -199,7 +201,7 @@ impl Database {
     pub fn list_series_facts(&self) -> Result<Vec<SeriesFacts>> {
         self.read(|conn| {
             Ok(conn
-                .prepare_cached(&format!("SELECT {FACTS_COLUMNS} FROM series_facts"))?
+                .prepare_cached(SELECT_SERIES_FACTS_ALL)?
                 .query_map([], facts_from_row)?
                 .collect::<rusqlite::Result<_>>()?)
         })
@@ -226,7 +228,7 @@ impl Database {
     pub fn put_series_facts(&self, row: &SeriesFacts) -> Result<()> {
         let synonyms = unicode_json(&Value::Array(row.synonyms.clone()));
         self.write(|conn| {
-            conn.execute(
+            conn.prepare_cached(
                 "INSERT INTO series_facts (series_key, series_title, external_ids, titles, \
                  synonyms, tag, unit, facts_updated_at, spine_offset, volume_offsets, \
                  updated_by, updated_at) \
@@ -243,20 +245,20 @@ impl Database {
                  volume_offsets = excluded.volume_offsets, \
                  updated_by = excluded.updated_by, \
                  updated_at = datetime('now')",
-                params![
-                    row.series_key,
-                    row.series_title,
-                    unicode_json_map(&row.external_ids),
-                    unicode_json_map(&row.titles),
-                    synonyms,
-                    row.tag,
-                    row.unit,
-                    row.facts_updated_at,
-                    bindable_offset(&row.spine_offset),
-                    unicode_json_map(&row.volume_offsets),
-                    row.updated_by,
-                ],
-            )?;
+            )?
+            .execute(params![
+                row.series_key,
+                row.series_title,
+                unicode_json_map(&row.external_ids),
+                unicode_json_map(&row.titles),
+                synonyms,
+                row.tag,
+                row.unit,
+                row.facts_updated_at,
+                bindable_offset(&row.spine_offset),
+                unicode_json_map(&row.volume_offsets),
+                row.updated_by,
+            ])?;
             Ok(())
         })
     }
@@ -451,13 +453,28 @@ impl Database {
 
     fn prune_keyed(&self, table: &str, key: &str, keep: &HashSet<String>) -> Result<usize> {
         self.write(|conn| {
-            let stale: Vec<String> = conn
-                .prepare(&format!("SELECT {key} FROM {table}"))?
-                .query_map([], |r| text(r, 0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-                .into_iter()
-                .filter(|k| !keep.contains(k))
-                .collect();
+            let mut stale = Vec::new();
+            {
+                let mut stmt = conn.prepare(&format!("SELECT {key} FROM {table}"))?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    if let ValueRef::Text(b) = r.get_ref(0)?
+                        && let Ok(s) = std::str::from_utf8(b)
+                    {
+                        if !keep.contains(s) {
+                            stale.push(s.to_string());
+                        }
+                    } else {
+                        let k = text(r, 0)?;
+                        if !keep.contains(&k) {
+                            stale.push(k);
+                        }
+                    }
+                }
+            }
+            if stale.is_empty() {
+                return Ok(0);
+            }
             let mut delete = conn.prepare(&format!("DELETE FROM {table} WHERE {key} = ?"))?;
             for k in &stale {
                 delete.execute([k])?;
@@ -518,6 +535,29 @@ mod tests {
     use super::*;
     use crate::testutil::temp_db;
     use serde_json::json;
+
+    /// A facts column holding bytes that are not UTF-8 reads as before: decoded with
+    /// U+FFFD in their place, then parsed (it never reads as an empty object or list).
+    #[test]
+    fn a_facts_column_that_is_not_utf8_reads_with_replacement_characters() {
+        let (_dir, db) = temp_db();
+        db.put_series_facts(&facts("k", None)).unwrap();
+        db.write(|c| {
+            // {"ja": "<FF>"} and ["<FF>"], as text and as a blob.
+            c.execute(
+                "UPDATE series_facts SET titles = CAST(X'7B226A61223A2022FF227D' AS TEXT), \
+                 synonyms = X'5B22FF225D'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let got = db.get_series_facts("k").unwrap().unwrap();
+        assert_eq!(got.titles["ja"], "\u{FFFD}");
+        assert_eq!(got.synonyms, vec![json!("\u{FFFD}")]);
+        let listed = db.list_series_facts().unwrap();
+        assert_eq!(listed[0].titles, got.titles);
+    }
 
     fn facts(key: &str, offset: Option<Number>) -> SeriesFacts {
         SeriesFacts {

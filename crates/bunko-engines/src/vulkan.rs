@@ -20,6 +20,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1178,11 +1179,9 @@ fn file_stamp(path: &Path) -> String {
 }
 
 struct Current {
-    runtime: String,
+    runtime: Arc<str>,
     reader: Arc<dyn Reader>,
-    key: String,
-    /// The crash marker is still up (cleared after the first batch).
-    first: bool,
+    key: Arc<str>,
     /// Runtimes that failed while reading in this process.
     failed: Vec<String>,
 }
@@ -1199,6 +1198,8 @@ pub struct VulkanRecognizer {
     golden: Option<Golden>,
     info: RecognizerInfo,
     fetch: Option<Arc<Fetch>>,
+    /// The crash marker is still up (cleared after the first batch, checked lock-free).
+    first: AtomicBool,
     current: Mutex<Current>,
 }
 
@@ -1247,11 +1248,11 @@ impl VulkanRecognizer {
             golden,
             info,
             fetch,
+            first: AtomicBool::new(true),
             current: Mutex::new(Current {
-                runtime: sel.runtime,
+                runtime: Arc::from(sel.runtime),
                 reader: Arc::from(sel.reader),
-                key: sel.key,
-                first: true,
+                key: Arc::from(sel.key),
                 failed: Vec::new(),
             }),
         })
@@ -1263,7 +1264,7 @@ impl VulkanRecognizer {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .runtime
-            .clone()
+            .to_string()
     }
 
     fn read_crops(&self, crops: &[&Rgb], caps: Option<&[u32]>) -> Result<Vec<String>, VlmError> {
@@ -1274,14 +1275,20 @@ impl VulkanRecognizer {
         loop {
             let (reader, key, runtime) = {
                 let c = self.current.lock().unwrap_or_else(|p| p.into_inner());
-                (c.reader.clone(), c.key.clone(), c.runtime.clone())
+                (
+                    Arc::clone(&c.reader),
+                    Arc::clone(&c.key),
+                    Arc::clone(&c.runtime),
+                )
             };
             match reader.read(&raw, caps) {
                 Ok(t) => {
-                    let mut c = self.current.lock().unwrap_or_else(|p| p.into_inner());
-                    if c.first && c.key == key {
-                        c.first = false;
-                        self.store.unmark(&key);
+                    if self.first.load(Ordering::Acquire) {
+                        let c = self.current.lock().unwrap_or_else(|p| p.into_inner());
+                        if self.first.load(Ordering::Relaxed) && c.key == key {
+                            self.first.store(false, Ordering::Release);
+                            self.store.unmark(&key);
+                        }
                     }
                     return Ok(t);
                 }
@@ -1295,7 +1302,7 @@ impl VulkanRecognizer {
                     if c.key != key {
                         continue; // another thread moved on already
                     }
-                    c.failed.push(runtime);
+                    c.failed.push(runtime.to_string());
                     let sel = select(
                         self.loader.as_ref(),
                         &self.store,
@@ -1318,10 +1325,10 @@ impl VulkanRecognizer {
                         "{} on {} now reads with {}",
                         self.engine, self.dev.name, sel.runtime
                     );
-                    c.runtime = sel.runtime;
+                    c.runtime = Arc::from(sel.runtime);
                     c.reader = Arc::from(sel.reader);
-                    c.key = sel.key;
-                    c.first = true;
+                    c.key = Arc::from(sel.key);
+                    self.first.store(true, Ordering::Release);
                 }
             }
         }

@@ -14,9 +14,20 @@ const ALWAYS: &[(&str, &str)] = &[
     ("x-robots-tag", "noindex, nofollow"),
 ];
 
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+fn is_no_cache_path(path: &str) -> bool {
+    ends_with_ignore_ascii_case(path, ".mokuro")
+        || ends_with_ignore_ascii_case(path, ".mokuro.gz")
+        || ends_with_ignore_ascii_case(path, ".cbz")
+}
+
 pub async fn security_headers(req: Request, next: Next) -> Response {
-    let method = req.method().clone();
-    let path_lower = req.uri().path().to_ascii_lowercase();
+    let no_cache_path =
+        matches!(*req.method(), Method::GET | Method::HEAD) && is_no_cache_path(req.uri().path());
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     for (name, value) in ALWAYS {
@@ -28,23 +39,14 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
         let media = headers
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .map(|v| {
-                v.split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_lowercase()
-            })
-            .unwrap_or_default();
-        let value = if media == "application/json" {
+            .and_then(|v| v.split(';').next())
+            .map(str::trim)
+            .unwrap_or("");
+        let value = if media.eq_ignore_ascii_case("application/json") {
             Some("no-store")
-        } else if media.starts_with("image/") {
+        } else if media.len() >= 6 && media.as_bytes()[..6].eq_ignore_ascii_case(b"image/") {
             Some("private, max-age=86400")
-        } else if (method == Method::GET || method == Method::HEAD)
-            && (path_lower.ends_with(".mokuro")
-                || path_lower.ends_with(".mokuro.gz")
-                || path_lower.ends_with(".cbz"))
-        {
+        } else if no_cache_path {
             Some("no-cache")
         } else {
             None
@@ -116,6 +118,10 @@ pub fn destination_is_clean(raw: &str) -> bool {
 }
 
 pub fn path_is_clean(raw: &str) -> bool {
+    if !raw.contains('%') {
+        return !raw.contains('\0')
+            && (!raw.contains("..") || !raw.split(['/', '\\']).any(|seg| seg == ".."));
+    }
     let Ok(decoded) = percent_encoding::percent_decode_str(raw).decode_utf8() else {
         return false;
     };

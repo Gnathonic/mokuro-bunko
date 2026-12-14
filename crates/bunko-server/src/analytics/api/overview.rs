@@ -26,25 +26,20 @@ pub(super) async fn get(a: &Analytics, q: &ApiQuery) -> Response {
     let uptime = a.core().started_at.elapsed().as_secs();
     let body = query("analytics overview", move || {
         let none = TrafficFilter::default();
-        let totals = db
-            .traffic(&range.span, None, false, &none)?
-            .into_iter()
-            .next()
-            .map(|r| r.counts)
-            .unwrap_or_default();
-        let errors_5xx: u64 = db
-            .traffic(&range.span, Some(TrafficDim::StatusClass), false, &none)?
-            .into_iter()
-            .filter(|r| r.key == "5")
-            .map(|r| r.counts.requests)
-            .sum();
+        let by_status = db.traffic(&range.span, Some(TrafficDim::StatusClass), false, &none)?;
+        let mut totals = TrafficCounts::default();
+        let mut errors_5xx = 0u64;
+        for r in &by_status {
+            totals.add(&r.counts);
+            if r.key == "5" {
+                errors_5xx += r.counts.requests;
+            }
+        }
         let (d0, d1) = range.days();
         let (downloads, downloaders) = db.download_totals(d0, d1)?;
         let reading = db.reading_totals(d0, d1)?;
         let today = now.div_euclid(86400);
-        let dau = db.active_principals(today, today)?;
-        let wau = db.active_principals(today - 6, today)?;
-        let mau = db.active_principals(today - 29, today)?;
+        let (dau, wau, mau) = db.active_principals_windows(today)?;
         let crawl_episodes = db.crawl_episodes_between(range.from, range.to + 1)?;
         let auth_failures = db.auth_failure_total(&range.span)?;
         let dropped = db.meta_i64(keys::DROPPED_TOTAL)?.unwrap_or(0);
@@ -72,19 +67,27 @@ pub(super) async fn get(a: &Analytics, q: &ApiQuery) -> Response {
         let bandwidth = time_series(&range, &order, points);
 
         let mut series: Vec<(String, String, u64, u64, f64)> = Vec::new();
+        let mut series_idx: HashMap<String, usize> = HashMap::new();
         for s in db.series_downloads(d0, d1)? {
+            let idx = series.len();
+            series_idx.insert(s.series_key.clone(), idx);
             series.push((s.series_key, s.title, s.downloads, 0, 0.0));
         }
         for r in db.series_reading(d0, d1)? {
-            match series.iter_mut().find(|s| s.0 == r.series_key) {
-                Some(s) => {
+            match series_idx.get(&r.series_key).copied() {
+                Some(idx) => {
+                    let s = &mut series[idx];
                     s.3 = r.readers;
                     s.4 = r.minutes;
                     if s.1.is_empty() {
                         s.1 = r.title;
                     }
                 }
-                None => series.push((r.series_key, r.title, 0, r.readers, r.minutes)),
+                None => {
+                    let idx = series.len();
+                    series_idx.insert(r.series_key.clone(), idx);
+                    series.push((r.series_key, r.title, 0, r.readers, r.minutes));
+                }
             }
         }
         series.sort_by(|a, b| {

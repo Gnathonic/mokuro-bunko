@@ -60,7 +60,7 @@ use ort::AsPointer;
 use ort::ep::{self, ExecutionProviderDispatch};
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
-use ort::value::{DynValue, Tensor};
+use ort::value::{DynValue, Tensor, TensorRef};
 use parking_lot::Mutex;
 use tracing::{info, warn};
 
@@ -216,6 +216,56 @@ pub enum Elements {
     I64(Vec<i64>),
 }
 
+/// Borrowed tensor elements returned to a [`Model::run_named_with`] callback.
+#[derive(Debug, Clone, Copy)]
+pub enum ElementsRef<'a> {
+    F32(&'a [f32]),
+    I32(&'a [i32]),
+    I64(&'a [i64]),
+}
+
+/// Borrowed output tensor backed directly by an ONNX Runtime buffer (zero copy).
+#[derive(Debug, Clone)]
+pub struct TensorView<'a> {
+    pub shape: Vec<usize>,
+    pub data: ElementsRef<'a>,
+}
+
+impl<'a> TensorView<'a> {
+    pub fn as_f32(&self) -> Option<&'a [f32]> {
+        match self.data {
+            ElementsRef::F32(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<&'a [i64]> {
+        match self.data {
+            ElementsRef::I64(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_i32(&self) -> Option<&'a [i32]> {
+        match self.data {
+            ElementsRef::I32(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn to_owned_buf(&self) -> TensorBuf {
+        let data = match self.data {
+            ElementsRef::F32(s) => Elements::F32(s.to_vec()),
+            ElementsRef::I32(s) => Elements::I32(s.to_vec()),
+            ElementsRef::I64(s) => Elements::I64(s.to_vec()),
+        };
+        TensorBuf {
+            shape: self.shape.clone(),
+            data,
+        }
+    }
+}
+
 /// A tensor going into or coming out of [`Model::run_named`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct TensorBuf {
@@ -297,6 +347,7 @@ fn build_session(
     let threads = opts.intra_threads;
     let mut builder = Session::builder()?
         .with_optimization_level(GraphOptimizationLevel::All)?
+        .with_inter_threads(1)?
         .with_log_level(ort::logging::LogLevel::Error)?;
     if threads > 0 {
         builder = builder.with_intra_threads(threads)?;
@@ -431,10 +482,43 @@ impl Model {
         self.fallback_reason.as_deref()
     }
 
-    /// Run the model on one float32 input; returns the first output's shape and data.
-    pub fn run_f32(&self, shape: &[usize], data: Vec<f32>) -> Result<(Vec<usize>, Vec<f32>)> {
+    /// Run the model on one float32 input and inspect the first output directly in place
+    /// (zero copy of the ORT output buffer; input tensor is dropped before `f` runs).
+    pub fn run_f32_with<R>(
+        &self,
+        shape: &[usize],
+        data: Vec<f32>,
+        f: impl FnOnce(&[usize], &[f32]) -> Result<R>,
+    ) -> Result<R> {
         let dims: Vec<i64> = shape.iter().map(|&d| d as i64).collect();
         let tensor = Tensor::from_array((dims, data))?;
+        let out = self.run_single_value(tensor.ptr())?;
+        // Free the input tensor before inspecting/reducing the output so input and any
+        // caller allocations do not overlap at peak RSS.
+        drop(tensor);
+        let (out_shape, slice) = out.try_extract_tensor::<f32>()?;
+        let out_shape: Vec<usize> = out_shape.iter().map(|&d| d.max(0) as usize).collect();
+        f(&out_shape, slice)
+    }
+
+    /// Run the model on a borrowed float32 input slice and inspect the first output in
+    /// place (zero copy on both input and output).
+    pub fn run_f32_ref_with<R>(
+        &self,
+        shape: &[usize],
+        data: &[f32],
+        f: impl FnOnce(&[usize], &[f32]) -> Result<R>,
+    ) -> Result<R> {
+        let dims: Vec<i64> = shape.iter().map(|&d| d as i64).collect();
+        let tensor = TensorRef::from_array_view((dims, data))?;
+        let out = self.run_single_value(tensor.ptr())?;
+        drop(tensor);
+        let (out_shape, slice) = out.try_extract_tensor::<f32>()?;
+        let out_shape: Vec<usize> = out_shape.iter().map(|&d| d.max(0) as usize).collect();
+        f(&out_shape, slice)
+    }
+
+    fn run_single_value(&self, in_ptr: *const ort::sys::OrtValue) -> Result<DynValue> {
         // Concurrent EPs: the one session. Else a free session if there is one, else
         // wait for the first.
         let (session, _guard) = match &self.locks {
@@ -449,7 +533,7 @@ impl Model {
             }
         };
         let in_names = [self.input_name.as_ptr()];
-        let in_vals = [tensor.ptr()];
+        let in_vals = [in_ptr];
         let out_names = [self.output_name.as_ptr()];
         let mut out_vals: [*mut ort::sys::OrtValue; 1] = [ptr::null_mut()];
         // SAFETY: the names and the input value outlive the call, and `out_vals` has
@@ -474,10 +558,325 @@ impl Model {
             .ok_or_else(|| Error::ModelOutput("run returned a null output".into()))?;
         // SAFETY: an output ONNX Runtime allocated for this call; we own it now and keep
         // the session alive as long as the value.
-        let out: DynValue = unsafe { DynValue::from_ptr(out, Some(session.inner())) };
-        let (out_shape, out) = out.try_extract_tensor::<f32>()?;
-        let out_shape: Vec<usize> = out_shape.iter().map(|&d| d.max(0) as usize).collect();
-        Ok((out_shape, out.to_vec()))
+        Ok(unsafe { DynValue::from_ptr(out, Some(session.inner())) })
+    }
+
+    /// Run the model on one float32 input; returns the first output's shape and data.
+    pub fn run_f32(&self, shape: &[usize], data: Vec<f32>) -> Result<(Vec<usize>, Vec<f32>)> {
+        self.run_f32_with(shape, data, |out_shape, out| {
+            Ok((out_shape.to_vec(), out.to_vec()))
+        })
+    }
+
+    /// Run the model on named inputs and inspect the named outputs directly in place
+    /// (zero copy of ORT output buffers; inputs are dropped before `f` runs).
+    pub fn run_named_with<R>(
+        &self,
+        inputs: Vec<(&str, TensorBuf)>,
+        outputs: &[&str],
+        f: impl FnOnce(&[TensorView<'_>]) -> Result<R>,
+    ) -> Result<R> {
+        // Pack NUL-terminated tensor names into one flat stack/small buffer to avoid
+        // per-name `CString` heap allocations on every block call.
+        let mut name_buf: Vec<u8> = Vec::with_capacity(
+            inputs.iter().map(|(n, _)| n.len() + 1).sum::<usize>()
+                + outputs.iter().map(|n| n.len() + 1).sum::<usize>(),
+        );
+        let mut in_offs: [usize; 8] = [0; 8];
+        let mut in_offs_vec: Vec<usize> = Vec::new();
+        let mut out_offs: [usize; 8] = [0; 8];
+        let mut out_offs_vec: Vec<usize> = Vec::new();
+        let small_in = inputs.len() <= 8;
+        let small_out = outputs.len() <= 8;
+        if !small_in {
+            in_offs_vec.reserve(inputs.len());
+        }
+        if !small_out {
+            out_offs_vec.reserve(outputs.len());
+        }
+        for (i, (n, _)) in inputs.iter().enumerate() {
+            if n.as_bytes().contains(&0) {
+                return Err(Error::ModelOutput(format!("bad tensor name {n:?}")));
+            }
+            let off = name_buf.len();
+            name_buf.extend_from_slice(n.as_bytes());
+            name_buf.push(0);
+            if small_in {
+                in_offs[i] = off;
+            } else {
+                in_offs_vec.push(off);
+            }
+        }
+        for (i, n) in outputs.iter().enumerate() {
+            if n.as_bytes().contains(&0) {
+                return Err(Error::ModelOutput(format!("bad tensor name {n:?}")));
+            }
+            let off = name_buf.len();
+            name_buf.extend_from_slice(n.as_bytes());
+            name_buf.push(0);
+            if small_out {
+                out_offs[i] = off;
+            } else {
+                out_offs_vec.push(off);
+            }
+        }
+        let in_len = inputs.len();
+        let out_len = outputs.len();
+        let mut values: Vec<DynValue> = Vec::with_capacity(in_len);
+        for (_, t) in inputs {
+            let dims: Vec<i64> = t.shape.iter().map(|&d| d as i64).collect();
+            values.push(match t.data {
+                Elements::F32(v) => Tensor::from_array((dims, v))?.into_dyn(),
+                Elements::I32(v) => Tensor::from_array((dims, v))?.into_dyn(),
+                Elements::I64(v) => Tensor::from_array((dims, v))?.into_dyn(),
+            });
+        }
+        let owned: Vec<Option<DynValue>> = {
+            let (session, _guard) = match &self.locks {
+                None => (&self.sessions[0], None),
+                Some(locks) => {
+                    let (i, guard) = locks
+                        .iter()
+                        .enumerate()
+                        .find_map(|(i, l)| l.try_lock().map(|g| (i, g)))
+                        .unwrap_or_else(|| (0, locks[0].lock()));
+                    (&self.sessions[i], Some(guard))
+                }
+            };
+            let base = name_buf.as_ptr().cast::<std::ffi::c_char>();
+            let mut in_ptrs_arr = [ptr::null::<std::ffi::c_char>(); 8];
+            let mut in_vals_arr = [ptr::null::<ort::sys::OrtValue>(); 8];
+            let mut out_ptrs_arr = [ptr::null::<std::ffi::c_char>(); 8];
+            let mut out_vals_arr = [ptr::null_mut::<ort::sys::OrtValue>(); 8];
+            let mut in_ptrs_vec = Vec::new();
+            let mut in_vals_vec = Vec::new();
+            let mut out_ptrs_vec = Vec::new();
+            let mut out_vals_vec = Vec::new();
+            let (in_ptrs_ptr, in_vals_ptr) = if small_in {
+                for i in 0..in_len {
+                    // SAFETY: `in_offs[i]` points to the NUL-terminated string inside `name_buf`.
+                    in_ptrs_arr[i] = unsafe { base.add(in_offs[i]) };
+                    in_vals_arr[i] = values[i].ptr();
+                }
+                (in_ptrs_arr.as_ptr(), in_vals_arr.as_ptr())
+            } else {
+                in_ptrs_vec.extend(in_offs_vec.iter().map(|&o| unsafe { base.add(o) }));
+                in_vals_vec.extend(values.iter().map(|v| v.ptr()));
+                (in_ptrs_vec.as_ptr(), in_vals_vec.as_ptr())
+            };
+            let (out_ptrs_ptr, out_vals_slice): (
+                *const *const std::ffi::c_char,
+                &mut [*mut ort::sys::OrtValue],
+            ) = if small_out {
+                for i in 0..out_len {
+                    // SAFETY: `out_offs[i]` points to the NUL-terminated string inside `name_buf`.
+                    out_ptrs_arr[i] = unsafe { base.add(out_offs[i]) };
+                }
+                (out_ptrs_arr.as_ptr(), &mut out_vals_arr[..out_len])
+            } else {
+                out_ptrs_vec.extend(out_offs_vec.iter().map(|&o| unsafe { base.add(o) }));
+                out_vals_vec.resize(out_len, ptr::null_mut());
+                (out_ptrs_vec.as_ptr(), out_vals_vec.as_mut_slice())
+            };
+            // SAFETY: as in `run_f32`: the names and input values outlive the call, and
+            // `out_vals_slice` has one (null) slot per requested output.
+            let status = unsafe {
+                (ort::api().Run)(
+                    session.ptr().cast_mut(),
+                    ptr::null(),
+                    in_ptrs_ptr,
+                    in_vals_ptr,
+                    in_len,
+                    out_ptrs_ptr,
+                    out_len,
+                    out_vals_slice.as_mut_ptr(),
+                )
+            };
+            // Take ownership of whatever came back before looking at the status, so that
+            // nothing leaks when a later output is missing.
+            let owned: Vec<Option<DynValue>> = out_vals_slice
+                .iter()
+                // SAFETY: outputs ONNX Runtime allocated for this call; we own them now and
+                // keep the session alive as long as the values.
+                .map(|p| {
+                    NonNull::new(*p)
+                        .map(|p| unsafe { DynValue::from_ptr(p, Some(session.inner())) })
+                })
+                .collect();
+            // SAFETY: `status` comes straight from the C API.
+            unsafe { ort::Error::result_from_status(status) }?;
+            owned
+        };
+        drop(name_buf);
+        // Release input tensors before inspecting/reducing outputs to reduce peak RSS.
+        drop(values);
+        let mut present: Vec<DynValue> = Vec::with_capacity(owned.len());
+        for (value, name) in owned.into_iter().zip(outputs) {
+            present
+                .push(value.ok_or_else(|| Error::ModelOutput(format!("run returned no {name}")))?);
+        }
+        let mut views: Vec<TensorView<'_>> = Vec::with_capacity(present.len());
+        for (value, name) in present.iter().zip(outputs) {
+            views.push(extract_tensor_view(value, name)?);
+        }
+        f(&views)
+    }
+
+    /// Zero-copy variant of [`Model::run_named_with`] that borrows caller input slices
+    /// directly via `TensorRef::from_array_view` without allocating or moving input `Vec`s.
+    pub fn run_named_ref_with<R>(
+        &self,
+        inputs: &[(&str, TensorView<'_>)],
+        outputs: &[&str],
+        f: impl FnOnce(&[TensorView<'_>]) -> Result<R>,
+    ) -> Result<R> {
+        let mut name_buf: Vec<u8> = Vec::with_capacity(
+            inputs.iter().map(|(n, _)| n.len() + 1).sum::<usize>()
+                + outputs.iter().map(|n| n.len() + 1).sum::<usize>(),
+        );
+        let mut in_offs: [usize; 8] = [0; 8];
+        let mut in_offs_vec: Vec<usize> = Vec::new();
+        let mut out_offs: [usize; 8] = [0; 8];
+        let mut out_offs_vec: Vec<usize> = Vec::new();
+        let small_in = inputs.len() <= 8;
+        let small_out = outputs.len() <= 8;
+        if !small_in {
+            in_offs_vec.reserve(inputs.len());
+        }
+        if !small_out {
+            out_offs_vec.reserve(outputs.len());
+        }
+        for (i, (n, _)) in inputs.iter().enumerate() {
+            if n.as_bytes().contains(&0) {
+                return Err(Error::ModelOutput(format!("bad tensor name {n:?}")));
+            }
+            let off = name_buf.len();
+            name_buf.extend_from_slice(n.as_bytes());
+            name_buf.push(0);
+            if small_in {
+                in_offs[i] = off;
+            } else {
+                in_offs_vec.push(off);
+            }
+        }
+        for (i, n) in outputs.iter().enumerate() {
+            if n.as_bytes().contains(&0) {
+                return Err(Error::ModelOutput(format!("bad tensor name {n:?}")));
+            }
+            let off = name_buf.len();
+            name_buf.extend_from_slice(n.as_bytes());
+            name_buf.push(0);
+            if small_out {
+                out_offs[i] = off;
+            } else {
+                out_offs_vec.push(off);
+            }
+        }
+        let in_len = inputs.len();
+        let out_len = outputs.len();
+        // Keep TensorRef wrappers alive across `Run`.
+        enum RefVal<'a> {
+            F32(TensorRef<'a, f32>),
+            I32(TensorRef<'a, i32>),
+            I64(TensorRef<'a, i64>),
+        }
+        impl RefVal<'_> {
+            fn ptr(&self) -> *const ort::sys::OrtValue {
+                match self {
+                    Self::F32(v) => v.ptr(),
+                    Self::I32(v) => v.ptr(),
+                    Self::I64(v) => v.ptr(),
+                }
+            }
+        }
+        let mut ref_vals: Vec<RefVal<'_>> = Vec::with_capacity(in_len);
+        for (_, t) in inputs {
+            let dims: Vec<i64> = t.shape.iter().map(|&d| d as i64).collect();
+            ref_vals.push(match t.data {
+                ElementsRef::F32(s) => RefVal::F32(TensorRef::from_array_view((dims, s))?),
+                ElementsRef::I32(s) => RefVal::I32(TensorRef::from_array_view((dims, s))?),
+                ElementsRef::I64(s) => RefVal::I64(TensorRef::from_array_view((dims, s))?),
+            });
+        }
+        let owned: Vec<Option<DynValue>> = {
+            let (session, _guard) = match &self.locks {
+                None => (&self.sessions[0], None),
+                Some(locks) => {
+                    let (i, guard) = locks
+                        .iter()
+                        .enumerate()
+                        .find_map(|(i, l)| l.try_lock().map(|g| (i, g)))
+                        .unwrap_or_else(|| (0, locks[0].lock()));
+                    (&self.sessions[i], Some(guard))
+                }
+            };
+            let base = name_buf.as_ptr().cast::<std::ffi::c_char>();
+            let mut in_ptrs_arr = [ptr::null::<std::ffi::c_char>(); 8];
+            let mut in_vals_arr = [ptr::null::<ort::sys::OrtValue>(); 8];
+            let mut out_ptrs_arr = [ptr::null::<std::ffi::c_char>(); 8];
+            let mut out_vals_arr = [ptr::null_mut::<ort::sys::OrtValue>(); 8];
+            let mut in_ptrs_vec = Vec::new();
+            let mut in_vals_vec = Vec::new();
+            let mut out_ptrs_vec = Vec::new();
+            let mut out_vals_vec = Vec::new();
+            let (in_ptrs_ptr, in_vals_ptr) = if small_in {
+                for i in 0..in_len {
+                    in_ptrs_arr[i] = unsafe { base.add(in_offs[i]) };
+                    in_vals_arr[i] = ref_vals[i].ptr();
+                }
+                (in_ptrs_arr.as_ptr(), in_vals_arr.as_ptr())
+            } else {
+                in_ptrs_vec.extend(in_offs_vec.iter().map(|&o| unsafe { base.add(o) }));
+                in_vals_vec.extend(ref_vals.iter().map(RefVal::ptr));
+                (in_ptrs_vec.as_ptr(), in_vals_vec.as_ptr())
+            };
+            let (out_ptrs_ptr, out_vals_slice): (
+                *const *const std::ffi::c_char,
+                &mut [*mut ort::sys::OrtValue],
+            ) = if small_out {
+                for i in 0..out_len {
+                    out_ptrs_arr[i] = unsafe { base.add(out_offs[i]) };
+                }
+                (out_ptrs_arr.as_ptr(), &mut out_vals_arr[..out_len])
+            } else {
+                out_ptrs_vec.extend(out_offs_vec.iter().map(|&o| unsafe { base.add(o) }));
+                out_vals_vec.resize(out_len, ptr::null_mut());
+                (out_ptrs_vec.as_ptr(), out_vals_vec.as_mut_slice())
+            };
+            let status = unsafe {
+                (ort::api().Run)(
+                    session.ptr().cast_mut(),
+                    ptr::null(),
+                    in_ptrs_ptr,
+                    in_vals_ptr,
+                    in_len,
+                    out_ptrs_ptr,
+                    out_len,
+                    out_vals_slice.as_mut_ptr(),
+                )
+            };
+            let owned: Vec<Option<DynValue>> = out_vals_slice
+                .iter()
+                .map(|p| {
+                    NonNull::new(*p)
+                        .map(|p| unsafe { DynValue::from_ptr(p, Some(session.inner())) })
+                })
+                .collect();
+            unsafe { ort::Error::result_from_status(status) }?;
+            owned
+        };
+        drop(name_buf);
+        drop(ref_vals);
+        let mut present: Vec<DynValue> = Vec::with_capacity(owned.len());
+        for (value, name) in owned.into_iter().zip(outputs) {
+            present
+                .push(value.ok_or_else(|| Error::ModelOutput(format!("run returned no {name}")))?);
+        }
+        let mut views: Vec<TensorView<'_>> = Vec::with_capacity(present.len());
+        for (value, name) in present.iter().zip(outputs) {
+            views.push(extract_tensor_view(value, name)?);
+        }
+        f(&views)
     }
 
     /// Run the model on named inputs and return the named outputs, in the order asked
@@ -489,94 +888,45 @@ impl Model {
         inputs: Vec<(&str, TensorBuf)>,
         outputs: &[&str],
     ) -> Result<Vec<TensorBuf>> {
-        let cname = |n: &str| {
-            CString::new(n).map_err(|_| Error::ModelOutput(format!("bad tensor name {n:?}")))
-        };
-        let in_names: Vec<CString> = inputs
-            .iter()
-            .map(|(n, _)| cname(n))
-            .collect::<Result<_>>()?;
-        let out_names: Vec<CString> = outputs.iter().map(|n| cname(n)).collect::<Result<_>>()?;
-        let mut values: Vec<DynValue> = Vec::with_capacity(inputs.len());
-        for (_, t) in inputs {
-            let dims: Vec<i64> = t.shape.iter().map(|&d| d as i64).collect();
-            values.push(match t.data {
-                Elements::F32(v) => Tensor::from_array((dims, v))?.into_dyn(),
-                Elements::I32(v) => Tensor::from_array((dims, v))?.into_dyn(),
-                Elements::I64(v) => Tensor::from_array((dims, v))?.into_dyn(),
-            });
-        }
-        let (session, _guard) = match &self.locks {
-            None => (&self.sessions[0], None),
-            Some(locks) => {
-                let (i, guard) = locks
-                    .iter()
-                    .enumerate()
-                    .find_map(|(i, l)| l.try_lock().map(|g| (i, g)))
-                    .unwrap_or_else(|| (0, locks[0].lock()));
-                (&self.sessions[i], Some(guard))
-            }
-        };
-        let in_ptrs: Vec<*const std::ffi::c_char> = in_names.iter().map(|n| n.as_ptr()).collect();
-        let in_vals: Vec<*const ort::sys::OrtValue> = values.iter().map(|v| v.ptr()).collect();
-        let out_ptrs: Vec<*const std::ffi::c_char> = out_names.iter().map(|n| n.as_ptr()).collect();
-        let mut out_vals: Vec<*mut ort::sys::OrtValue> = vec![ptr::null_mut(); out_names.len()];
-        // SAFETY: as in `run_f32`: the names and input values outlive the call, and
-        // `out_vals` has one (null) slot per requested output.
-        let status = unsafe {
-            (ort::api().Run)(
-                session.ptr().cast_mut(),
-                ptr::null(),
-                in_ptrs.as_ptr(),
-                in_vals.as_ptr(),
-                in_vals.len(),
-                out_ptrs.as_ptr(),
-                out_ptrs.len(),
-                out_vals.as_mut_ptr(),
-            )
-        };
-        // Take ownership of whatever came back before looking at the status, so that
-        // nothing leaks when a later output is missing.
-        let owned: Vec<Option<DynValue>> = out_vals
-            .iter()
-            // SAFETY: outputs ONNX Runtime allocated for this call; we own them now and
-            // keep the session alive as long as the values.
-            .map(|p| {
-                NonNull::new(*p).map(|p| unsafe { DynValue::from_ptr(p, Some(session.inner())) })
+        self.run_named_with(inputs, outputs, |views| {
+            Ok(views.iter().map(TensorView::to_owned_buf).collect())
+        })
+    }
+}
+
+/// Extract a zero-copy [`TensorView`] by inspecting `value.dtype()` directly, avoiding
+/// probing `try_extract_tensor::<f32>()` (and allocating/discarding `ort::Error`s) on
+/// `i64`/`i32` outputs.
+fn extract_tensor_view<'a>(value: &'a DynValue, name: &str) -> Result<TensorView<'a>> {
+    use ort::value::TensorElementType;
+    let dims = |shape: &ort::value::Shape| -> Vec<usize> {
+        shape.iter().map(|&d| d.max(0) as usize).collect()
+    };
+    match value.dtype().tensor_type() {
+        Some(TensorElementType::Float32) => {
+            let (shape, data) = value.try_extract_tensor::<f32>()?;
+            Ok(TensorView {
+                shape: dims(shape),
+                data: ElementsRef::F32(data),
             })
-            .collect();
-        // SAFETY: `status` comes straight from the C API.
-        unsafe { ort::Error::result_from_status(status) }?;
-        let mut out = Vec::with_capacity(owned.len());
-        for (value, name) in owned.into_iter().zip(outputs) {
-            let value =
-                value.ok_or_else(|| Error::ModelOutput(format!("run returned no {name}")))?;
-            let dims = |shape: &ort::value::Shape| -> Vec<usize> {
-                shape.iter().map(|&d| d.max(0) as usize).collect()
-            };
-            let buf = if let Ok((shape, data)) = value.try_extract_tensor::<f32>() {
-                TensorBuf {
-                    shape: dims(shape),
-                    data: Elements::F32(data.to_vec()),
-                }
-            } else if let Ok((shape, data)) = value.try_extract_tensor::<i64>() {
-                TensorBuf {
-                    shape: dims(shape),
-                    data: Elements::I64(data.to_vec()),
-                }
-            } else if let Ok((shape, data)) = value.try_extract_tensor::<i32>() {
-                TensorBuf {
-                    shape: dims(shape),
-                    data: Elements::I32(data.to_vec()),
-                }
-            } else {
-                return Err(Error::ModelOutput(format!(
-                    "output {name} is not a float32, int64 or int32 tensor"
-                )));
-            };
-            out.push(buf);
         }
-        Ok(out)
+        Some(TensorElementType::Int64) => {
+            let (shape, data) = value.try_extract_tensor::<i64>()?;
+            Ok(TensorView {
+                shape: dims(shape),
+                data: ElementsRef::I64(data),
+            })
+        }
+        Some(TensorElementType::Int32) => {
+            let (shape, data) = value.try_extract_tensor::<i32>()?;
+            Ok(TensorView {
+                shape: dims(shape),
+                data: ElementsRef::I32(data),
+            })
+        }
+        _ => Err(Error::ModelOutput(format!(
+            "output {name} is not a float32, int64 or int32 tensor"
+        ))),
     }
 }
 

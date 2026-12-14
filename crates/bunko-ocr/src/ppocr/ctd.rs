@@ -14,10 +14,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use super::detect::{DbParams, ProbMap, db_postprocess_with};
+use super::detect::{DbParams, db_postprocess_strided};
 use super::{LineDetector, Quad};
 use crate::error::{Error, Result};
-use crate::image::{BgrImage, resize_linear};
+use crate::image::{BgrImage, resize_linear_rows};
 use crate::lines::{DetectorInfo, DetectorPass};
 use crate::py;
 use crate::runtime::{Model, RuntimeOptions, TensorBuf};
@@ -58,18 +58,33 @@ pub fn fitted_size(width: usize, height: usize) -> (usize, usize) {
     (fit(width), fit(height))
 }
 
+const INV_255: [f32; 256] = {
+    let mut t = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = i as f32 / 255.0;
+        i += 1;
+    }
+    t
+};
+
 /// `[3, SIDE, SIDE]`: the page at `size` in the top-left corner, zeros elsewhere.
 fn input_tensor(bgr: &BgrImage, size: (usize, usize)) -> Vec<f32> {
-    let resized = resize_linear(bgr.view(), size.0, size.1);
     let plane = SIDE * SIDE;
     let mut x = vec![0.0f32; 3 * plane];
-    for (y, row) in resized.as_raw().chunks_exact(size.0 * 3).enumerate() {
+    let (p0, rest) = x.split_at_mut(plane);
+    let (p1, p2) = rest.split_at_mut(plane);
+    resize_linear_rows(bgr.view(), size.0, size.1, |y, row| {
+        let base = y * SIDE;
+        let d0 = &mut p0[base..base + size.0];
+        let d1 = &mut p1[base..base + size.0];
+        let d2 = &mut p2[base..base + size.0];
         for (col, px) in row.as_chunks::<3>().0.iter().enumerate() {
-            for c in 0..3 {
-                x[c * plane + y * SIDE + col] = px[c] as f32 / 255.0;
-            }
+            d0[col] = INV_255[px[0] as usize];
+            d1[col] = INV_255[px[1] as usize];
+            d2[col] = INV_255[px[2] as usize];
         }
-    }
+    });
     x
 }
 
@@ -78,17 +93,8 @@ fn input_tensor(bgr: &BgrImage, size: (usize, usize)) -> Vec<f32> {
 /// and is left out.
 pub fn lines_from_map(map: &[f32], size: (usize, usize), page: (usize, usize)) -> Vec<(Quad, f64)> {
     let (nw, nh) = size;
-    let mut region = Vec::with_capacity(nw * nh);
-    for y in 0..nh {
-        region.extend_from_slice(&map[y * SIDE..y * SIDE + nw]);
-    }
-    let prob = ProbMap {
-        width: nw,
-        height: nh,
-        data: &region,
-    };
     let (sx, sy) = (page.0 as f32 / nw as f32, page.1 as f32 / nh as f32);
-    db_postprocess_with(&prob, &CTD_DB)
+    db_postprocess_strided(map, SIDE, nw, nh, &CTD_DB)
         .into_iter()
         .map(|(mut q, score)| {
             for p in &mut q {
@@ -112,24 +118,26 @@ impl LineDetector for Ctd {
             return Ok((Vec::new(), info));
         }
         let size = fitted_size(w, h);
-        let out = self.model.run_named(
+        let lines = self.model.run_named_with(
             vec![(
                 INPUT,
                 TensorBuf::f32(&[1, 3, SIDE, SIDE], input_tensor(bgr, size)),
             )],
             &[LINE_MAP],
+            |out| {
+                let map = out
+                    .first()
+                    .filter(|t| matches!(t.shape.as_slice(), [1, c, s1, s2] if *c >= 1 && *s1 == SIDE && *s2 == SIDE))
+                    .and_then(|t| t.as_f32())
+                    .ok_or_else(|| {
+                        Error::ModelOutput(format!(
+                            "comic-text-detector line map has shape {:?}",
+                            out.first().map(|t| t.shape.clone())
+                        ))
+                    })?;
+                Ok(lines_from_map(&map[..SIDE * SIDE], size, (w, h)))
+            },
         )?;
-        let map = out
-            .first()
-            .filter(|t| matches!(t.shape.as_slice(), [1, c, s1, s2] if *c >= 1 && *s1 == SIDE && *s2 == SIDE))
-            .and_then(|t| t.as_f32())
-            .ok_or_else(|| {
-                Error::ModelOutput(format!(
-                    "comic-text-detector line map has shape {:?}",
-                    out.first().map(|t| t.shape.clone())
-                ))
-            })?;
-        let lines = lines_from_map(&map[..SIDE * SIDE], size, (w, h));
         info.passes.push(DetectorPass {
             scale: py::round_to(size.0 as f64 / w as f64, 4),
             tiles: 1,

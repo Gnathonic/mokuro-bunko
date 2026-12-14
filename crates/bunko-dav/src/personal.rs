@@ -128,19 +128,8 @@ fn resolve_existing(library: &Path, base: &Path, rel: &str) -> Option<String> {
         if segment.is_empty() {
             continue;
         }
-        // The library's folders here (an overlay folder mirrors one; overlay files are
-        // matched to archives by rule v1, [`PersonalOverlays::owned`]).
-        let listed_here: Vec<String> = library_dir
-            .as_deref()
-            .and_then(|d| fs::read_dir(d).ok())
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                    .filter_map(|e| e.file_name().into_string().ok())
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Scan the overlay folder first: when it does not exist or has no case-variant
+        // match (the overwhelming majority of requests), skip listing `library_dir`.
         let folded = crate::fold_name(&segment);
         let alike: Vec<String> = fs::read_dir(&overlay_dir)
             .map(|entries| {
@@ -151,6 +140,26 @@ fn resolve_existing(library: &Path, base: &Path, rel: &str) -> Option<String> {
                     .collect()
             })
             .unwrap_or_default();
+        if alike.is_empty() {
+            break;
+        }
+        // Only scan the library folder when an overlay entry has a different spelling
+        // than `segment` (exact matches are always ours).
+        let listed_here: Vec<String> = if alike.iter().any(|n| *n != segment) {
+            library_dir
+                .as_deref()
+                .and_then(|d| fs::read_dir(d).ok())
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                        .filter_map(|e| e.file_name().into_string().ok())
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         // The correction file itself: an overlay spelled otherwise that rule v1 gives
         // to another archive of the library folder (a hidden case variant's own
         // correction, named by its exact stem) is that archive's, never this one's.

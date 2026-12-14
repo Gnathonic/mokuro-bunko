@@ -159,19 +159,25 @@ impl Database {
     /// Every row of one archive (library-relative `.cbz` path).
     pub fn forget_ocr_sidecars_of_volume(&self, volume_key: &str) -> Result<usize> {
         let key = volume_key.trim_matches('/');
-        self.write(|conn| Ok(conn.execute("DELETE FROM ocr_sidecars WHERE volume_key = ?", [key])?))
+        self.write(|conn| {
+            Ok(conn
+                .prepare_cached("DELETE FROM ocr_sidecars WHERE volume_key = ?")?
+                .execute([key])?)
+        })
     }
 
     /// Every row under a folder (exact prefix).
     pub fn forget_ocr_sidecars_under_prefix(&self, library_prefix: &str) -> Result<usize> {
-        let Some((head, n)) = head(library_prefix) else {
+        let Some((head, _)) = head(library_prefix) else {
             return Ok(0);
         };
+        let upper = crate::uploads::slash_prefix_upper(&head);
         self.write(|conn| {
-            Ok(conn.execute(
-                "DELETE FROM ocr_sidecars WHERE substr(sidecar_path, 1, ?) = ?",
-                params![n, head],
-            )?)
+            Ok(conn
+                .prepare_cached(
+                    "DELETE FROM ocr_sidecars WHERE sidecar_path >= ? AND sidecar_path < ?",
+                )?
+                .execute(params![head, upper])?)
         })
     }
 
@@ -245,14 +251,16 @@ impl Database {
         if old_head == new_head {
             return Ok(0);
         }
+        let upper = crate::uploads::slash_prefix_upper(&old_head);
         self.write(|conn| {
-            Ok(conn.execute(
-                "UPDATE OR REPLACE ocr_sidecars SET \
-                 sidecar_path = ? || substr(sidecar_path, ?), \
-                 volume_key = ? || substr(volume_key, ?) \
-                 WHERE substr(sidecar_path, 1, ?) = ?",
-                params![new_head, n + 1, new_head, n + 1, n, old_head],
-            )?)
+            Ok(conn
+                .prepare_cached(
+                    "UPDATE OR REPLACE ocr_sidecars SET \
+                     sidecar_path = ? || substr(sidecar_path, ?), \
+                     volume_key = ? || substr(volume_key, ?) \
+                     WHERE sidecar_path >= ? AND sidecar_path < ?",
+                )?
+                .execute(params![new_head, n + 1, new_head, n + 1, old_head, upper])?)
         })
     }
 }

@@ -23,7 +23,7 @@
 use super::{AnalyticsDb, AnalyticsTx, int, uint};
 use crate::Database;
 use crate::error::Result;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, ToSql, params, params_from_iter};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(crate) const DDL: &[&str] = &[
@@ -1101,7 +1101,7 @@ impl AnalyticsDb {
                 "SELECT d.principal, SUM(d.requests), SUM(d.bytes_out) AS b, SUM(d.bytes_in), \
                  COUNT(DISTINCT d.day), s.last_seen FROM principal_daily d \
                  LEFT JOIN principal_seen s ON s.principal = d.principal \
-                 WHERE d.day >= ?1 AND d.day <= ?2 AND substr(d.principal, 1, 2) = 'u:' \
+                 WHERE d.day >= ?1 AND d.day <= ?2 AND d.principal >= 'u:' AND d.principal < 'u;' \
                  GROUP BY d.principal ORDER BY b DESC, d.principal ASC LIMIT ?3",
             )?;
             let rows = stmt
@@ -1126,7 +1126,7 @@ impl AnalyticsDb {
         self.read(|c| {
             let mut stmt = c.prepare_cached(
                 "SELECT day, COUNT(DISTINCT principal) FROM principal_daily \
-                 WHERE day >= ?1 AND day <= ?2 AND substr(principal, 1, 2) = 'u:' \
+                 WHERE day >= ?1 AND day <= ?2 AND principal >= 'u:' AND principal < 'u;' \
                  GROUP BY day ORDER BY day",
             )?;
             let rows = stmt
@@ -1144,10 +1144,28 @@ impl AnalyticsDb {
             Ok(uint(
                 c.prepare_cached(
                     "SELECT COUNT(DISTINCT principal) FROM principal_daily \
-                     WHERE day >= ?1 AND day <= ?2 AND substr(principal, 1, 2) = 'u:'",
+                     WHERE day >= ?1 AND day <= ?2 AND principal >= 'u:' AND principal < 'u;'",
                 )?
                 .query_row(params![from_day, to_day], |r| r.get(0))?,
             ))
+        })
+    }
+
+    /// `(dau, wau, mau)` of distinct accounts (`u:` principals) ending on `today`,
+    /// computed in one range scan instead of three.
+    pub fn active_accounts_windows(&self, today: i64) -> Result<(u64, u64, u64)> {
+        self.read(|c| {
+            Ok(c.prepare_cached(
+                "SELECT \
+                 COUNT(DISTINCT CASE WHEN day = ?1 THEN principal END), \
+                 COUNT(DISTINCT CASE WHEN day >= ?2 THEN principal END), \
+                 COUNT(DISTINCT principal) \
+                 FROM principal_daily \
+                 WHERE day >= ?3 AND day <= ?1 AND principal >= 'u:' AND principal < 'u;'",
+            )?
+            .query_row(params![today, today - 6, today - 29], |r| {
+                Ok((uint(r.get(0)?), uint(r.get(1)?), uint(r.get(2)?)))
+            })?)
         })
     }
 
@@ -1173,6 +1191,39 @@ impl AnalyticsDb {
         })
     }
 
+    /// Batched [`AnalyticsDb::devices_of`] for many usernames at once. A username named
+    /// twice is looked up once.
+    pub fn devices_of_batch(&self, usernames: &[&str]) -> Result<HashMap<String, Vec<DeviceRow>>> {
+        let mut out: HashMap<String, Vec<DeviceRow>> = HashMap::new();
+        if usernames.is_empty() {
+            return Ok(out);
+        }
+        let usernames = crate::analytics::distinct(usernames.iter().copied());
+        self.read(|c| {
+            for chunk in usernames.chunks(200) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let sql = format!(
+                    "SELECT username, device_id, label, first_seen, last_seen, source \
+                     FROM devices WHERE username IN ({placeholders}) \
+                     ORDER BY username ASC, last_seen DESC, device_id ASC"
+                );
+                let mut stmt = c.prepare(&sql)?;
+                let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
+                while let Some(r) = rows.next()? {
+                    let username: String = r.get(0)?;
+                    out.entry(username).or_default().push(DeviceRow {
+                        device_id: r.get(1)?,
+                        label: r.get(2)?,
+                        first_seen: r.get(3)?,
+                        last_seen: r.get(4)?,
+                        source: r.get(5)?,
+                    });
+                }
+            }
+            Ok(out)
+        })
+    }
+
     /// The client apps `principal` used in `from..=to` (`client_principals`, kept for
     /// the IP retention only), most days first.
     pub fn apps_of(&self, principal: &str, from_day: i64, to_day: i64) -> Result<Vec<String>> {
@@ -1189,6 +1240,45 @@ impl AnalyticsDb {
         })
     }
 
+    /// Batched [`AnalyticsDb::apps_of`] for many principals at once. A principal named
+    /// twice is looked up once.
+    pub fn apps_of_batch(
+        &self,
+        principals: &[String],
+        from_day: i64,
+        to_day: i64,
+    ) -> Result<HashMap<String, Vec<String>>> {
+        let mut out: HashMap<String, Vec<String>> = HashMap::new();
+        if principals.is_empty() {
+            return Ok(out);
+        }
+        let principals = crate::analytics::distinct(principals.iter().map(String::as_str));
+        self.read(|c| {
+            for chunk in principals.chunks(200) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let sql = format!(
+                    "SELECT principal, app, COUNT(*) AS n FROM client_principals \
+                     WHERE day >= ? AND day <= ? AND principal IN ({placeholders}) \
+                     GROUP BY principal, app ORDER BY principal ASC, n DESC, app ASC"
+                );
+                let mut bound: Vec<&dyn ToSql> = Vec::with_capacity(chunk.len() + 2);
+                bound.push(&from_day);
+                bound.push(&to_day);
+                for p in chunk {
+                    bound.push(p);
+                }
+                let mut stmt = c.prepare(&sql)?;
+                let mut rows = stmt.query(params_from_iter(bound))?;
+                while let Some(r) = rows.next()? {
+                    let principal: String = r.get(0)?;
+                    let app: String = r.get(1)?;
+                    out.entry(principal).or_default().push(app);
+                }
+            }
+            Ok(out)
+        })
+    }
+
     /// A user's volumes started (progress or completed) and completed.
     pub fn progress_counts(&self, username: &str) -> Result<ProgressCounts> {
         self.read(|c| {
@@ -1202,6 +1292,39 @@ impl AnalyticsDb {
                     completed: uint(r.get(1)?),
                 })
             })?)
+        })
+    }
+
+    /// Batched [`AnalyticsDb::progress_counts`] for many usernames at once.
+    pub fn progress_counts_batch(
+        &self,
+        usernames: &[&str],
+    ) -> Result<HashMap<String, ProgressCounts>> {
+        let mut out: HashMap<String, ProgressCounts> = HashMap::new();
+        if usernames.is_empty() {
+            return Ok(out);
+        }
+        self.read(|c| {
+            for chunk in usernames.chunks(200) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let sql = format!(
+                    "SELECT username, COALESCE(SUM(progress > 0 OR completed != 0), 0), \
+                     COALESCE(SUM(completed != 0), 0) FROM volume_progress \
+                     WHERE username IN ({placeholders}) GROUP BY username"
+                );
+                let mut stmt = c.prepare(&sql)?;
+                let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
+                while let Some(r) = rows.next()? {
+                    out.insert(
+                        r.get(0)?,
+                        ProgressCounts {
+                            started: uint(r.get(1)?),
+                            completed: uint(r.get(2)?),
+                        },
+                    );
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -1372,14 +1495,18 @@ impl Database {
             let mut out = HashMap::new();
             match volume_keys {
                 Some(keys) => {
-                    let mut stmt = c.prepare_cached(
-                        "SELECT json_extract(entry_json, '$.page_count') FROM series_entry_cache \
-                         WHERE volume_key = ?1 AND json_valid(entry_json) \
-                         AND json_type(entry_json, '$.page_count') = 'integer'",
-                    )?;
-                    for k in keys {
-                        if let Some(n) = stmt.query_row([k], |r| r.get::<_, i64>(0)).optional()? {
-                            out.insert(k.clone(), n);
+                    for chunk in keys.chunks(200) {
+                        let placeholders = vec!["?"; chunk.len()].join(",");
+                        let sql = format!(
+                            "SELECT volume_key, json_extract(entry_json, '$.page_count') \
+                             FROM series_entry_cache WHERE volume_key IN ({placeholders}) \
+                             AND json_valid(entry_json) \
+                             AND json_type(entry_json, '$.page_count') = 'integer'"
+                        );
+                        let mut stmt = c.prepare(&sql)?;
+                        let mut rows = stmt.query(params_from_iter(chunk.iter()))?;
+                        while let Some(r) = rows.next()? {
+                            out.insert(r.get(0)?, r.get(1)?);
                         }
                     }
                 }
@@ -1937,5 +2064,42 @@ mod tests {
                 .unwrap(),
             [("S/v1.cbz".to_string(), 80), ("S/v2.cbz".to_string(), 120)]
         );
+    }
+
+    /// A username or principal named twice, in two different 200-key chunks, gets its
+    /// devices and apps once.
+    #[test]
+    fn a_repeated_key_gets_its_devices_and_apps_once() {
+        let (_d, db) = temp_db();
+        db.write(|tx| {
+            tx.conn.execute(
+                "INSERT INTO devices (username, device_id, label, first_seen, last_seen, source) \
+                 VALUES ('alice', 'dev-a', NULL, 1, 2, 'positions')",
+                [],
+            )?;
+            tx.add_client_principal(5, "Mokuro Reader", "user:alice")
+        })
+        .unwrap();
+        let filler: Vec<String> = (0..250).map(|i| format!("nobody-{i:03}")).collect();
+
+        let mut users: Vec<&str> = vec!["alice"];
+        users.extend(filler.iter().map(String::as_str));
+        users.push("alice");
+        let devices = db.devices_of_batch(&users).unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(
+            devices["alice"]
+                .iter()
+                .map(|d| d.device_id.as_str())
+                .collect::<Vec<_>>(),
+            ["dev-a"]
+        );
+
+        let mut principals = vec!["user:alice".to_string()];
+        principals.extend(filler.iter().cloned());
+        principals.push("user:alice".to_string());
+        let apps = db.apps_of_batch(&principals, 0, 10).unwrap();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps["user:alice"], ["Mokuro Reader"]);
     }
 }

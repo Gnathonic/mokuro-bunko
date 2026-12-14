@@ -483,17 +483,20 @@ impl Parser<'_> {
 
     fn string(&mut self) -> Result<String, JsonError> {
         self.pos += 1; // opening quote
-        let mut out = String::new();
-        loop {
-            let start = self.pos;
-            while let Some(&byte) = self.bytes.get(self.pos) {
-                if byte == b'"' || byte == b'\\' || byte < 0x20 {
-                    break;
-                }
+        let start = self.pos;
+        while let Some(&byte) = self.bytes.get(self.pos) {
+            if byte == b'"' {
+                let s = self.text[start..self.pos].to_owned();
                 self.pos += 1;
+                return Ok(s);
             }
-            // Splits only happen at ASCII bytes, so this is a char boundary.
-            out.push_str(&self.text[start..self.pos]);
+            if byte == b'\\' || byte < 0x20 {
+                break;
+            }
+            self.pos += 1;
+        }
+        let mut out = String::from(&self.text[start..self.pos]);
+        loop {
             match self.bytes.get(self.pos) {
                 None => return Err(self.error("Unterminated string starting at")),
                 Some(b'"') => {
@@ -517,18 +520,22 @@ impl Parser<'_> {
                         b't' => out.push('\t'),
                         b'u' => {
                             let unit = self.hex4()?;
+                            let mut combined = None;
                             if (0xD800..0xDC00).contains(&unit) && self.starts_with("\\u") {
                                 let save = self.pos;
                                 self.pos += 2;
                                 let low = self.hex4()?;
                                 if (0xDC00..0xE000).contains(&low) {
                                     let cp = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
-                                    out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
-                                    continue;
+                                    combined = Some(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                                } else {
+                                    self.pos = save;
                                 }
-                                self.pos = save;
                             }
-                            out.push(char::from_u32(unit).unwrap_or('\u{fffd}'));
+                            out.push(
+                                combined
+                                    .unwrap_or_else(|| char::from_u32(unit).unwrap_or('\u{fffd}')),
+                            );
                         }
                         _ => {
                             self.pos -= 1;
@@ -538,6 +545,14 @@ impl Parser<'_> {
                 }
                 Some(_) => return Err(self.error("Invalid control character at")),
             }
+            let chunk_start = self.pos;
+            while let Some(&byte) = self.bytes.get(self.pos) {
+                if byte == b'"' || byte == b'\\' || byte < 0x20 {
+                    break;
+                }
+                self.pos += 1;
+            }
+            out.push_str(&self.text[chunk_start..self.pos]);
         }
     }
 

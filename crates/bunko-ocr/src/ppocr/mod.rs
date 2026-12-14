@@ -30,13 +30,13 @@ pub use reader::{LayoutHooks, NoLayout, PpocrPageReader, ReadLines, page_to_json
 
 use crate::error::{Error, Result};
 use crate::image::{
-    BgrImage, ImageView, get_perspective_transform, rotate90_ccw, warp_perspective_cubic,
+    BgrImage, ImageView, get_perspective_transform, resize_linear_rows, warp_perspective_cubic,
+    warp_perspective_cubic_ccw,
 };
 use crate::lines::{DetectorInfo, DetectorPass};
 use crate::py;
 use crate::runtime::{Model, RuntimeOptions};
 use ctc::{RecTensor, Step};
-use detect::ProbMap;
 use geometry::{
     order_quad, quad_angle, quad_is_vertical, quad_size, quad_thickness, slice_quad, union_quad,
     widen_quad,
@@ -124,43 +124,67 @@ pub fn crop_line(bgr: ImageView<'_>, quad: &Quad) -> BgrImage {
         [w as f32, h as f32],
         [0.0, h as f32],
     ];
-    let crop = match get_perspective_transform(quad, &target) {
+    match get_perspective_transform(quad, &target) {
+        Some(m) if h > w => warp_perspective_cubic_ccw(bgr, &m, w, h),
         Some(m) => warp_perspective_cubic(bgr, &m, w, h),
+        None if h > w => BgrImage::zeros(h, w),
         None => BgrImage::zeros(w, h),
-    };
-    if h > w { rotate90_ccw(&crop) } else { crop }
+    }
 }
+
+const REC_NORM_LUT: [f32; 256] = {
+    let mut t = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = (i as f32 / 255.0 - 0.5) / 0.5;
+        i += 1;
+    }
+    t
+};
 
 /// `[3, 48, W]` recognizer input: `(x / 255 - 0.5) / 0.5` on BGR.
 fn recognizer_tensor(crop: &BgrImage) -> RecTensor {
     let width = recognizer_width(crop.width(), crop.height());
-    let resized = crate::image::resize_linear(crop.view(), width, REC_HEIGHT);
     let plane = width * REC_HEIGHT;
     let mut data = vec![0.0f32; 3 * plane];
-    for (i, px) in resized.as_raw().as_chunks::<3>().0.iter().enumerate() {
-        for c in 0..3 {
-            data[c * plane + i] = (px[c] as f32 / 255.0 - 0.5) / 0.5;
+    let (p0, rest) = data.split_at_mut(plane);
+    let (p1, p2) = rest.split_at_mut(plane);
+    resize_linear_rows(crop.view(), width, REC_HEIGHT, |y, row| {
+        let base = y * width;
+        let d0 = &mut p0[base..base + width];
+        let d1 = &mut p1[base..base + width];
+        let d2 = &mut p2[base..base + width];
+        for (x, px) in row.as_chunks::<3>().0.iter().enumerate() {
+            d0[x] = REC_NORM_LUT[px[0] as usize];
+            d1[x] = REC_NORM_LUT[px[1] as usize];
+            d2[x] = REC_NORM_LUT[px[2] as usize];
         }
-    }
+    });
     RecTensor { width, data }
 }
 
-/// Map `f` over `items` on up to `threads` scoped threads, keeping order.
+/// Map `f` over `items` on up to `threads` workers (running one chunk on the calling
+/// thread so only `threads - 1` scoped OS threads are spawned), keeping order.
 fn par_map<T: Sync, U: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> U + Sync) -> Vec<U> {
     let threads = threads.max(1).min(items.len().max(1));
-    if threads <= 1 || items.len() < 4 {
+    if threads <= 1 || items.len() < 6 {
         return items.iter().map(f).collect();
     }
     let chunk = items.len().div_ceil(threads);
+    let mut chunks = items.chunks(chunk);
+    let Some(first) = chunks.next() else {
+        return Vec::new();
+    };
     std::thread::scope(|s| {
-        let handles: Vec<_> = items
-            .chunks(chunk)
+        let handles: Vec<_> = chunks
             .map(|c| s.spawn(|| c.iter().map(&f).collect::<Vec<U>>()))
             .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-            .collect()
+        let mut out = Vec::with_capacity(items.len());
+        out.extend(first.iter().map(&f));
+        for h in handles {
+            out.extend(h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+        }
+        out
     })
 }
 
@@ -184,6 +208,9 @@ pub struct PpOcr {
     tile: TileMode,
     /// Threads for crop/tensor preparation (CPU work outside ORT).
     prep_threads: usize,
+    /// Serializes huge fine-pass DBNet runs (`> 1.5M px`) so multiple workers do not
+    /// simultaneously hold 200+ MiB activation peaks while others can still run `rec`/decode.
+    fine_gate: Arc<parking_lot::Mutex<()>>,
 }
 
 impl std::fmt::Debug for PpOcr {
@@ -223,6 +250,7 @@ impl PpOcr {
             side: DEFAULT_SIDE,
             tile: TileMode::Auto,
             prep_threads,
+            fine_gate: Arc::new(parking_lot::Mutex::new(())),
         }
     }
 
@@ -267,38 +295,38 @@ impl PpOcr {
         origin: (usize, usize),
     ) -> Result<Vec<(Quad, f64, f64)>> {
         let (w, h) = (bgr.width(), bgr.height());
+        let _fine_guard = (size.0 * size.1 > 1_500_000).then(|| self.fine_gate.lock());
         let tensor = detect::detector_tensor(bgr, size);
-        let (shape, prob) = self.det.run_f32(&[1, 3, size.1, size.0], tensor)?;
-        let (ph, pw) = match shape.as_slice() {
-            [_, _, ph, pw] => (*ph, *pw),
-            _ => {
-                return Err(Error::ModelOutput(format!(
-                    "detector output shape {shape:?}"
-                )));
-            }
-        };
-        let map = ProbMap {
-            width: pw,
-            height: ph,
-            data: &prob[..pw * ph],
-        };
         let (sx, sy) = (
             (w as f64 / size.0 as f64) as f32,
             (h as f64 / size.1 as f64) as f32,
         );
         let (ox, oy) = (origin.0 as f32, origin.1 as f32);
-        Ok(detect::db_postprocess(&map)
-            .into_iter()
-            .map(|(q, score)| {
-                let thickness = quad_thickness(&q);
-                let mut page = q;
-                for p in &mut page {
-                    p[0] = p[0] * sx + ox;
-                    p[1] = p[1] * sy + oy;
-                }
-                (page, score, thickness)
+        self.det
+            .run_f32_with(&[1, 3, size.1, size.0], tensor, |shape, prob| {
+                let (ph, pw) = match shape {
+                    [_, _, ph, pw] => (*ph, *pw),
+                    _ => {
+                        return Err(Error::ModelOutput(format!(
+                            "detector output shape {shape:?}"
+                        )));
+                    }
+                };
+                Ok(
+                    detect::db_postprocess_strided(&prob[..pw * ph], pw, pw, ph, &detect::PPOCR_DB)
+                        .into_iter()
+                        .map(|(q, score)| {
+                            let thickness = quad_thickness(&q);
+                            let mut page = q;
+                            for p in &mut page {
+                                p[0] = p[0] * sx + ox;
+                                p[1] = p[1] * sy + oy;
+                            }
+                            (page, score, thickness)
+                        })
+                        .collect(),
+                )
             })
-            .collect())
     }
 
     /// Detect at `scale` (page → detector) over overlapping tiles.
@@ -426,41 +454,67 @@ impl PpOcr {
         let widths: Vec<usize> = pieces.iter().map(|(_, (s, e))| (e - s) * stride).collect();
         let mut probs: Vec<Vec<Step>> = vec![Vec::new(); pieces.len()];
         let classes = self.vocab.len();
+        let mut x_buf: Vec<f32> = Vec::new();
         for batch in ctc::plan_batches(&widths) {
             let bw = batch.iter().map(|&k| widths[k]).max().unwrap_or(0);
             let n = batch.len();
-            let mut x = vec![0.0f32; n * 3 * REC_HEIGHT * bw];
-            for (row, &k) in batch.iter().enumerate() {
-                let (i, (s, e)) = pieces[k];
+            // Zero-copy input fast path for a single unwindowed crop (common since exact
+            // width matching leaves many unique widths as batch size 1).
+            let direct: Option<&[f32]> = if n == 1 {
+                let (i, (s, e)) = pieces[batch[0]];
                 let t = &tensors[i];
-                for c in 0..3 {
-                    for y in 0..REC_HEIGHT {
-                        let src = (c * REC_HEIGHT + y) * t.width;
-                        let dst = ((row * 3 + c) * REC_HEIGHT + y) * bw;
-                        x[dst..dst + (e - s) * stride]
-                            .copy_from_slice(&t.data[src + s * stride..src + e * stride]);
+                (s == 0 && e * stride == t.width && bw == t.width).then_some(t.data.as_slice())
+            } else {
+                None
+            };
+            let input_slice: &[f32] = if let Some(d) = direct {
+                d
+            } else {
+                let needed = n * 3 * REC_HEIGHT * bw;
+                x_buf.clear();
+                x_buf.resize(needed, 0.0f32);
+                for (row, &k) in batch.iter().enumerate() {
+                    let (i, (s, e)) = pieces[k];
+                    let t = &tensors[i];
+                    let w_copy = (e - s) * stride;
+                    if s == 0 && w_copy == t.width && bw == t.width {
+                        let plane = 3 * REC_HEIGHT * bw;
+                        x_buf[row * plane..(row + 1) * plane].copy_from_slice(&t.data);
+                    } else {
+                        for c in 0..3 {
+                            for y in 0..REC_HEIGHT {
+                                let src = (c * REC_HEIGHT + y) * t.width;
+                                let dst = ((row * 3 + c) * REC_HEIGHT + y) * bw;
+                                x_buf[dst..dst + w_copy]
+                                    .copy_from_slice(&t.data[src + s * stride..src + e * stride]);
+                            }
+                        }
                     }
                 }
-            }
-            let (shape, out) = self.rec.run_f32(&[n, 3, REC_HEIGHT, bw], x)?;
-            let (tt, cc) = match shape.as_slice() {
-                [_, tt, cc] => (*tt, *cc),
-                _ => {
-                    return Err(Error::ModelOutput(format!(
-                        "recognizer output shape {shape:?}"
-                    )));
-                }
+                &x_buf[..needed]
             };
-            if cc != classes {
-                return Err(Error::ModelOutput(format!(
-                    "recognizer has {cc} classes, dictionary {classes}"
-                )));
-            }
-            for (row, &k) in batch.iter().enumerate() {
-                let steps = (widths[k] / stride).min(tt);
-                let base = row * tt * cc;
-                probs[k] = ctc::reduce_rows(&out[base..base + steps * cc], cc);
-            }
+            self.rec
+                .run_f32_ref_with(&[n, 3, REC_HEIGHT, bw], input_slice, |shape, out| {
+                    let (tt, cc) = match shape {
+                        [_, tt, cc] => (*tt, *cc),
+                        _ => {
+                            return Err(Error::ModelOutput(format!(
+                                "recognizer output shape {shape:?}"
+                            )));
+                        }
+                    };
+                    if cc != classes {
+                        return Err(Error::ModelOutput(format!(
+                            "recognizer has {cc} classes, dictionary {classes}"
+                        )));
+                    }
+                    for (row, &k) in batch.iter().enumerate() {
+                        let steps = (widths[k] / stride).min(tt);
+                        let base = row * tt * cc;
+                        probs[k] = ctc::reduce_rows(&out[base..base + steps * cc], cc);
+                    }
+                    Ok(())
+                })?;
         }
         let mut results = Vec::with_capacity(tensors.len());
         let mut k = 0;

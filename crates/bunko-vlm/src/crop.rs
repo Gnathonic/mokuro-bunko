@@ -6,7 +6,7 @@
 
 use crate::image::{Bgr, Rgb};
 use crate::pyfmt::round_half_even;
-use crate::warp::{Border, Interp, perspective_transform, warp_perspective};
+use crate::warp::{Border, Interp, perspective_transform, warp_perspective, warp_perspective_rgb};
 
 /// A line quad: TL, TR, BR, BL, page pixels.
 pub type Quad = [[f64; 2]; 4];
@@ -108,9 +108,7 @@ fn norm_f32(dx: f32, dy: f32) -> f32 {
     (dx * dx + dy * dy).sqrt()
 }
 
-/// `warp_line` (ER:1202): the quad deskewed to a strip 64 px thick, orientation kept
-/// (a vertical line becomes a 64-px-wide column). Black outside the page.
-pub fn warp_line(page: &Bgr, quad: &Quad, vertical: bool) -> Bgr {
+fn line_geom(quad: &Quad, vertical: bool) -> ([[f32; 2]; 4], [[f32; 2]; 4], usize, usize) {
     let src: [[f32; 2]; 4] = quad.map(|p| [p[0] as f32, p[1] as f32]);
     let mid: [[f32; 2]; 4] = std::array::from_fn(|i| {
         [
@@ -132,9 +130,23 @@ pub fn warp_line(page: &Bgr, quad: &Quad, vertical: bool) -> Bgr {
     };
     let (wf, hf) = ((w - 1) as f32, (h - 1) as f32);
     let dst = [[0.0, 0.0], [wf, 0.0], [wf, hf], [0.0, hf]];
+    (src, dst, w, h)
+}
+
+/// `warp_line` (ER:1202): the quad deskewed to a strip 64 px thick, orientation kept
+/// (a vertical line becomes a 64-px-wide column). Black outside the page.
+pub fn warp_line(page: &Bgr, quad: &Quad, vertical: bool) -> Bgr {
+    let (src, dst, w, h) = line_geom(quad, vertical);
     perspective_transform(&src, &dst)
         .and_then(|m| warp_perspective(page, &m, w, h, Interp::Linear, Border::Black))
         .unwrap_or_else(|| Bgr::new(w, h))
+}
+
+fn warp_line_rgb(page: &Bgr, quad: &Quad, vertical: bool) -> Rgb {
+    let (src, dst, w, h) = line_geom(quad, vertical);
+    perspective_transform(&src, &dst)
+        .and_then(|m| warp_perspective_rgb(page, &m, w, h, Interp::Linear, Border::Black))
+        .unwrap_or_else(|| Rgb::new(w, h))
 }
 
 /// `chunk_cut_points` (ER:1140): cut columns at the density minimum nearest each of
@@ -163,6 +175,38 @@ pub fn chunk_cut_points(density: &[f64], width: usize, n: usize, window: usize) 
     cuts
 }
 
+#[inline]
+fn bgr_gray(p: &[u8; 3]) -> u8 {
+    let v = u32::from(p[0]) * 3735 + u32::from(p[1]) * 19235 + u32::from(p[2]) * 9798 + 16384;
+    (v >> 15) as u8
+}
+
+#[inline]
+fn rgb_gray(p: &[u8; 3]) -> u8 {
+    let v = u32::from(p[2]) * 3735 + u32::from(p[1]) * 19235 + u32::from(p[0]) * 9798 + 16384;
+    (v >> 15) as u8
+}
+
+fn smooth_and_cuts(density: &[f64], n: usize) -> Vec<usize> {
+    let len = density.len();
+    // np.convolve(density, K, "same") for the even 128-tap kernel: full[i + 63].
+    let klen = 2 * TEXT_HEIGHT;
+    let off = (klen - 1) / 2;
+    let smooth: Vec<f64> = (0..len)
+        .map(|i| {
+            let nfull = i + off;
+            let kmin = nfull.saturating_sub(klen - 1);
+            let kmax = nfull.min(len - 1);
+            let mut s = 0.0;
+            for (k, d) in density.iter().enumerate().take(kmax + 1).skip(kmin) {
+                s += d * gauss(nfull - k);
+            }
+            s
+        })
+        .collect();
+    chunk_cut_points(&smooth, len, n, ANCHOR_WINDOW * TEXT_HEIGHT)
+}
+
 /// `split_long_line` (ER:1230) on a horizontal strip: pieces no longer than
 /// `max_ratio` strip heights, cut between glyphs (smoothed column-ink minima).
 pub fn split_long_line(strip: &Bgr, max_ratio: usize) -> Vec<Bgr> {
@@ -172,29 +216,14 @@ pub fn split_long_line(strip: &Bgr, max_ratio: usize) -> Vec<Bgr> {
         return vec![strip.clone()];
     }
     let n = (ratio / max_ratio as f64).ceil() as usize;
-    let gray = strip.gray();
     let mut density = vec![0f64; w];
     for y in 0..h {
-        for (x, d) in density.iter_mut().enumerate() {
-            *d += f64::from(255 - gray[y * w + x]);
+        let row = strip.data[y * w * 3..(y + 1) * w * 3].as_chunks::<3>().0;
+        for (d, px) in density.iter_mut().zip(row) {
+            *d += f64::from(255 - bgr_gray(px));
         }
     }
-    // np.convolve(density, K, "same") for the even 128-tap kernel: full[i + 63].
-    let klen = 2 * TEXT_HEIGHT;
-    let off = (klen - 1) / 2;
-    let smooth: Vec<f64> = (0..w)
-        .map(|i| {
-            let nfull = i + off; // index into the full convolution
-            let kmin = nfull.saturating_sub(klen - 1);
-            let kmax = nfull.min(w - 1);
-            let mut s = 0.0;
-            for (k, d) in density.iter().enumerate().take(kmax + 1).skip(kmin) {
-                s += d * gauss(nfull - k);
-            }
-            s
-        })
-        .collect();
-    let cuts = chunk_cut_points(&smooth, w, n, ANCHOR_WINDOW * TEXT_HEIGHT);
+    let cuts = smooth_and_cuts(&density, n);
     let mut bounds = Vec::with_capacity(cuts.len() + 2);
     bounds.push(0);
     bounds.extend(cuts);
@@ -207,25 +236,75 @@ pub fn split_long_line(strip: &Bgr, max_ratio: usize) -> Vec<Bgr> {
 }
 
 /// hayai-nova's crops of one line (`make_line_crop_fn`, ER:1253): the deskewed strip,
-/// chunked when long, as RGB, glyphs upright. A vertical line is rotated only while
-/// it is chunked.
+/// chunked when long, as RGB, glyphs upright. Warps directly to RGB (no separate BGR->RGB
+/// pass) and cuts vertical lines along their rows directly.
 pub fn hayai_line_crops(page: &Bgr, quad: &Quad, vertical: bool) -> Vec<Rgb> {
-    let region = warp_line(page, quad, vertical);
-    let strip = if vertical {
-        region.rotate_ccw()
+    let region = warp_line_rgb(page, quad, vertical);
+    let (w, h) = (region.width, region.height);
+    if vertical {
+        let ratio = h as f64 / w.max(1) as f64;
+        if ratio <= MAX_RATIO_VERTICAL as f64 {
+            return vec![region];
+        }
+        let n = (ratio / MAX_RATIO_VERTICAL as f64).ceil() as usize;
+        // Column ink of `region.rotate_ccw()` equals row ink of `region` identically.
+        let density: Vec<f64> = (0..h)
+            .map(|y| {
+                let row = region.data[y * w * 3..(y + 1) * w * 3].as_chunks::<3>().0;
+                let sum: u32 = row.iter().map(|px| u32::from(255 - rgb_gray(px))).sum();
+                f64::from(sum)
+            })
+            .collect();
+        let cuts = smooth_and_cuts(&density, n);
+        let mut bounds = Vec::with_capacity(cuts.len() + 2);
+        bounds.push(0);
+        bounds.extend(cuts);
+        bounds.push(h);
+        bounds
+            .windows(2)
+            .filter(|ab| ab[1] > ab[0])
+            .map(|ab| Rgb {
+                width: w,
+                height: ab[1] - ab[0],
+                data: region.data[ab[0] * w * 3..ab[1] * w * 3].to_vec(),
+            })
+            .collect()
     } else {
-        region
-    };
-    let max_ratio = if vertical {
-        MAX_RATIO_VERTICAL
-    } else {
-        MAX_RATIO_HORIZONTAL
-    };
-    split_long_line(&strip, max_ratio)
-        .into_iter()
-        .map(|c| if vertical { c.rotate_cw() } else { c })
-        .map(|c| c.to_rgb())
-        .collect()
+        let ratio = w as f64 / h.max(1) as f64;
+        if ratio <= MAX_RATIO_HORIZONTAL as f64 {
+            return vec![region];
+        }
+        let n = (ratio / MAX_RATIO_HORIZONTAL as f64).ceil() as usize;
+        let mut density = vec![0f64; w];
+        for y in 0..h {
+            let row = region.data[y * w * 3..(y + 1) * w * 3].as_chunks::<3>().0;
+            for (d, px) in density.iter_mut().zip(row) {
+                *d += f64::from(255 - rgb_gray(px));
+            }
+        }
+        let cuts = smooth_and_cuts(&density, n);
+        let mut bounds = Vec::with_capacity(cuts.len() + 2);
+        bounds.push(0);
+        bounds.extend(cuts);
+        bounds.push(w);
+        bounds
+            .windows(2)
+            .filter(|ab| ab[1] > ab[0])
+            .map(|ab| {
+                let cw = ab[1] - ab[0];
+                let mut data = Vec::with_capacity(cw * h * 3);
+                for y in 0..h {
+                    let s = (y * w + ab[0]) * 3;
+                    data.extend_from_slice(&region.data[s..s + cw * 3]);
+                }
+                Rgb {
+                    width: cw,
+                    height: h,
+                    data,
+                }
+            })
+            .collect()
+    }
 }
 
 /// `quad_extents(quad, vertical)` (ER:882): `(main, cross)` lengths between edge midpoints.
@@ -288,9 +367,8 @@ pub fn paddle_quad_crop(page: &Bgr, quad: &Quad, margin_em: f64) -> Rgb {
     let (wf, hf) = (w as f32, h as f32);
     let dst = [[0.0, 0.0], [wf, 0.0], [wf, hf], [0.0, hf]];
     perspective_transform(&src, &dst)
-        .and_then(|m| warp_perspective(page, &m, w, h, Interp::Cubic, Border::Replicate))
-        .unwrap_or_else(|| Bgr::new(w, h))
-        .to_rgb()
+        .and_then(|m| warp_perspective_rgb(page, &m, w, h, Interp::Cubic, Border::Replicate))
+        .unwrap_or_else(|| Rgb::new(w, h))
 }
 
 #[cfg(test)]

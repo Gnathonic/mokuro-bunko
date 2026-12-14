@@ -25,6 +25,52 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
         .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"))
 }
 
+/// Whether `Accept-Encoding` takes gzip (RFC 9110 §12.5.3): `gzip`, or its alias
+/// `x-gzip`, listed with a weight above 0; or, when neither is listed, `*` with a weight
+/// above 0. Codings are case-insensitive; a weight that does not parse refuses its
+/// coding; no header takes identity only. For the embedded UI assets. The catalog's JSON
+/// keeps 0.5.2's test, [`accepts_gzip`] (`"gzip" in header.lower()`).
+pub(crate) fn accepts_gzip_coding(headers: &HeaderMap) -> bool {
+    let mut gzip: Option<bool> = None;
+    let mut star: Option<bool> = None;
+    for value in headers.get_all(header::ACCEPT_ENCODING) {
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        for item in value.split(',') {
+            let mut parts = item.split(';');
+            let coding = parts.next().unwrap_or("").trim();
+            let mut accepted = true;
+            for param in parts {
+                if let Some((key, v)) = param.split_once('=')
+                    && key.trim().eq_ignore_ascii_case("q")
+                {
+                    accepted = weight(v.trim()).is_some_and(|q| q > 0.0);
+                }
+            }
+            let slot =
+                if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+                    &mut gzip
+                } else if coding == "*" {
+                    &mut star
+                } else {
+                    continue;
+                };
+            *slot = Some(slot.unwrap_or(false) || accepted);
+        }
+    }
+    gzip.or(star).unwrap_or(false)
+}
+
+/// An RFC 9110 weight: `0` or `1`, with up to three decimals (`1` only as `1.000`).
+fn weight(v: &str) -> Option<f32> {
+    let (int, frac) = v.split_once('.').unwrap_or((v, ""));
+    let valid = frac.len() <= 3
+        && frac.bytes().all(|b| b.is_ascii_digit())
+        && (int == "0" || (int == "1" && frac.bytes().all(|b| b == b'0')));
+    valid.then(|| v.parse().ok()).flatten()
+}
+
 /// `gzip.compress(body, compresslevel=6)`.
 fn gzip(body: &[u8]) -> Option<Vec<u8>> {
     let mut encoder = flate2::write::GzEncoder::new(

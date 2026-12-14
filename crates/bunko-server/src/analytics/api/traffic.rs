@@ -83,8 +83,10 @@ pub(super) async fn get(a: &Analytics, q: &ApiQuery) -> Response {
     let body = query("analytics traffic", move || {
         let rows = db.traffic(&range.span, Some(by), true, &filter)?;
         let mut per_key: HashMap<String, u64> = HashMap::new();
+        let mut totals_map: HashMap<String, TrafficCounts> = HashMap::new();
         for r in &rows {
             *per_key.entry(r.key.clone()).or_default() += metric.of(&r.counts);
+            totals_map.entry(r.key.clone()).or_default().add(&r.counts);
         }
         let (top, more) = top_with_other(per_key.into_iter().collect(), SERIES_TOP);
         let other_key = "(other)";
@@ -102,22 +104,18 @@ pub(super) async fn get(a: &Analytics, q: &ApiQuery) -> Response {
             Some((r.bucket?, key, metric.of(&r.counts)))
         });
         let mut body = time_series(&range, &order, points);
-        let mut totals = db.traffic(&range.span, Some(by), false, &filter)?;
-        totals.sort_by(|a, b| {
-            out(&b.counts)
-                .cmp(&out(&a.counts))
-                .then_with(|| a.key.cmp(&b.key))
-        });
+        let mut totals: Vec<(String, TrafficCounts)> = totals_map.into_iter().collect();
+        totals.sort_by(|a, b| out(&b.1).cmp(&out(&a.1)).then_with(|| a.0.cmp(&b.0)));
         let totals: Vec<Value> = totals
             .iter()
-            .map(|t| {
+            .map(|(key, counts)| {
                 json!({
-                    "key": t.key,
-                    "label": label_of(by, &t.key),
-                    "requests": t.counts.requests,
-                    "bytes_out": t.counts.bytes_out,
-                    "bytes_in": t.counts.bytes_in,
-                    "est_bytes_out": t.counts.est_bytes_out,
+                    "key": key,
+                    "label": label_of(by, key),
+                    "requests": counts.requests,
+                    "bytes_out": counts.bytes_out,
+                    "bytes_in": counts.bytes_in,
+                    "est_bytes_out": counts.est_bytes_out,
                 })
             })
             .collect();

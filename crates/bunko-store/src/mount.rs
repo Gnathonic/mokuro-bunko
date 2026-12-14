@@ -10,6 +10,7 @@ use crate::store::{Activity, LibraryStore};
 
 struct Mount {
     id: u64,
+    remote: bool,
     /// The root's bytes, for a cheap prefix test on every call.
     root: Vec<u8>,
     store: Arc<dyn LibraryStore>,
@@ -17,6 +18,7 @@ struct Mount {
 
 static MOUNTS: RwLock<Vec<Mount>> = RwLock::new(Vec::new());
 static COUNT: AtomicUsize = AtomicUsize::new(0);
+static REMOTE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The store stays mounted while this lives.
@@ -28,7 +30,28 @@ impl Drop for MountGuard {
         let mut m = MOUNTS.write();
         m.retain(|mount| mount.id != self.0);
         COUNT.store(m.len(), Ordering::Release);
+        REMOTE_COUNT.store(m.iter().filter(|x| x.remote).count(), Ordering::Release);
     }
+}
+
+/// Whether any remote (`caps().remote == true`) store is currently mounted.
+#[inline]
+pub fn has_remote() -> bool {
+    REMOTE_COUNT.load(Ordering::Acquire) != 0
+}
+
+/// Whether `p` is covered by a mounted remote store.
+#[inline]
+pub fn is_remote(p: &Path) -> bool {
+    if !has_remote() {
+        return false;
+    }
+    let bytes = path_bytes(p);
+    let m = MOUNTS.read_recursive();
+    m.iter()
+        .filter(|mount| under(bytes, &mount.root))
+        .max_by_key(|mount| mount.root.len())
+        .is_some_and(|mount| mount.remote)
 }
 
 fn path_bytes(p: &Path) -> &[u8] {
@@ -55,22 +78,29 @@ fn under(p: &[u8], root: &[u8]) -> bool {
 /// Mount `store` at `store.root()`.
 pub fn mount(store: Arc<dyn LibraryStore>) -> MountGuard {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let remote = store.caps().remote;
     let root = path_bytes(store.root()).to_vec();
     let mut m = MOUNTS.write();
-    m.push(Mount { id, root, store });
+    m.push(Mount {
+        id,
+        remote,
+        root,
+        store,
+    });
     COUNT.store(m.len(), Ordering::Release);
+    REMOTE_COUNT.store(m.iter().filter(|x| x.remote).count(), Ordering::Release);
     MountGuard(id)
 }
 
 /// Run `found` with the store whose root is the longest prefix of `p`, or `none`
-/// when no store covers it. The table stays read-locked (recursively, so a store may
-/// itself use the shim) while `found` runs; no reference count is touched.
+/// when no remote store covers it (`LocalStore` forwards every fs op directly to
+/// `std::fs`, so when no remote store is mounted we skip locking `MOUNTS`).
 pub(crate) fn route<R>(
     p: &Path,
     found: impl FnOnce(&dyn LibraryStore) -> R,
     none: impl FnOnce() -> R,
 ) -> R {
-    if COUNT.load(Ordering::Acquire) == 0 {
+    if !has_remote() {
         return none();
     }
     let bytes = path_bytes(p);

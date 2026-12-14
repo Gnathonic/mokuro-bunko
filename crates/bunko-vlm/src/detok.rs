@@ -20,13 +20,20 @@ enum Chain {
     SentencePiece,
 }
 
+#[derive(Debug)]
+enum DecodedEntry {
+    Skip,
+    Bytes(Box<[u8]>),
+    Text(Box<str>),
+    Byte(u8),
+}
+
 /// A decode-only tokenizer.
 #[derive(Debug)]
 pub struct Detokenizer {
-    id2tok: Vec<Option<String>>,
-    special: HashSet<String>,
+    entries: Vec<DecodedEntry>,
+    special_count: usize,
     chain: Chain,
-    byte_of: HashMap<char, u8>,
 }
 
 impl Detokenizer {
@@ -68,41 +75,73 @@ impl Detokenizer {
                 special.insert(content.to_owned());
             }
         }
+        let special_count = special.len();
+        let byte_of = if chain == Chain::ByteLevel {
+            Some(byte_decoder())
+        } else {
+            None
+        };
+        let entries: Vec<DecodedEntry> = id2tok
+            .into_iter()
+            .map(|opt| {
+                let Some(tok) = opt else {
+                    return DecodedEntry::Skip;
+                };
+                if special.contains(&tok) {
+                    return DecodedEntry::Skip;
+                }
+                match chain {
+                    Chain::ByteLevel => {
+                        let map = byte_of.as_ref().unwrap();
+                        let mapped: Option<Vec<u8>> =
+                            tok.chars().map(|c| map.get(&c).copied()).collect();
+                        let bytes = mapped.unwrap_or_else(|| tok.into_bytes());
+                        DecodedEntry::Bytes(bytes.into_boxed_slice())
+                    }
+                    Chain::SentencePiece => {
+                        let replaced = if tok.contains('\u{2581}') {
+                            tok.replace('\u{2581}', " ")
+                        } else {
+                            tok
+                        };
+                        if let Some(b) = byte_token(&replaced) {
+                            DecodedEntry::Byte(b)
+                        } else {
+                            DecodedEntry::Text(replaced.into_boxed_str())
+                        }
+                    }
+                }
+            })
+            .collect();
         Ok(Self {
-            id2tok,
-            special,
+            entries,
+            special_count,
             chain,
-            byte_of: byte_decoder(),
         })
     }
 
     /// Number of ids that are dropped as special.
     pub fn special_count(&self) -> usize {
-        self.special.len()
+        self.special_count
     }
 
     /// `decode(ids, skip_special_tokens=True)` (no strip, no normalisation).
     pub fn decode(&self, ids: &[u32]) -> String {
-        let toks: Vec<&str> = ids
-            .iter()
-            .filter_map(|&id| self.id2tok.get(id as usize).and_then(Option::as_deref))
-            .filter(|t| !self.special.contains(*t))
-            .collect();
         match self.chain {
             Chain::ByteLevel => {
-                let mut bytes = Vec::new();
-                for t in toks {
-                    let mapped: Option<Vec<u8>> =
-                        t.chars().map(|c| self.byte_of.get(&c).copied()).collect();
-                    match mapped {
-                        Some(b) => bytes.extend(b),
-                        None => bytes.extend_from_slice(t.as_bytes()),
+                let mut bytes = Vec::with_capacity(ids.len() * 3);
+                for &id in ids {
+                    if let Some(DecodedEntry::Bytes(b)) = self.entries.get(id as usize) {
+                        bytes.extend_from_slice(b);
                     }
                 }
-                String::from_utf8_lossy(&bytes).into_owned()
+                match String::from_utf8(bytes) {
+                    Ok(s) => s,
+                    Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+                }
             }
             Chain::SentencePiece => {
-                let mut out = String::new();
+                let mut out = String::with_capacity(ids.len() * 3);
                 let mut pending: Vec<u8> = Vec::new();
                 let flush = |pending: &mut Vec<u8>, out: &mut String| {
                     if pending.is_empty() {
@@ -114,13 +153,14 @@ impl Detokenizer {
                     }
                     pending.clear();
                 };
-                for t in toks {
-                    let t = t.replace('\u{2581}', " ");
-                    if let Some(b) = byte_token(&t) {
-                        pending.push(b);
-                    } else {
-                        flush(&mut pending, &mut out);
-                        out.push_str(&t);
+                for &id in ids {
+                    match self.entries.get(id as usize) {
+                        Some(DecodedEntry::Byte(b)) => pending.push(*b),
+                        Some(DecodedEntry::Text(t)) => {
+                            flush(&mut pending, &mut out);
+                            out.push_str(t);
+                        }
+                        _ => {}
                     }
                 }
                 flush(&mut pending, &mut out);

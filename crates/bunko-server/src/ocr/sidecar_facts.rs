@@ -649,6 +649,73 @@ impl SidecarFactsCache {
 mod tests {
     use super::*;
 
+    /// A sealed sidecar of hayai-nova revision `revision` (the stamp as written).
+    fn sealed_own_output(revision: &str) -> String {
+        let text = format!(
+            r#"{{"version":"0.2.4","ocr_engine":{{"id":"hayai-nova","revision":{revision}}},"pages":[]}}"#
+        );
+        let mut data = bunko_layout::json::Value::parse(&text).unwrap();
+        bunko_layout::seal::seal(&mut data).unwrap()
+    }
+
+    /// The upgrade decision reads the stamp with `serde_json`: a file `serde_json`
+    /// refuses (an out-of-range number anywhere in it, though Python's JSON reads it as
+    /// infinity) has no stamp `serde_json` read, so it is kept, never replaced; the seal
+    /// is still read (it covers the block and the pages only).
+    #[test]
+    fn a_file_serde_refuses_is_kept_whatever_its_seal_says() {
+        let sealed = sealed_own_output("1");
+        assert!(super::super::upgrade::superseded_own_output(
+            sealed.as_bytes(),
+            "hayai-nova",
+            2
+        ));
+        for extra in [
+            r#""extra":1e999,"#,
+            r#""extra":NaN,"#,
+            r#""extra":-Infinity,"#,
+        ] {
+            let with = sealed.replacen('{', &format!("{{{extra}"), 1);
+            let facts = SidecarFacts::of(with.as_bytes());
+            assert!(facts.sealed, "{extra}");
+            assert!(facts.json.is_none(), "{extra}");
+            assert!(facts.object.is_some(), "{extra}: Python's JSON reads it");
+            assert!(
+                !super::super::upgrade::superseded_own_output(with.as_bytes(), "hayai-nova", 2),
+                "{extra}"
+            );
+        }
+    }
+
+    /// A revision past i64 is no integer to Python's JSON reader: the block's revision is
+    /// the default 1, as for a missing or fractional revision.
+    #[test]
+    fn a_revision_past_i64_reads_as_revision_one() {
+        for revision in ["9223372036854775808", "18446744073709551616", "2.0", "-3"] {
+            let facts = SidecarFacts::of(sealed_own_output(revision).as_bytes());
+            let block = facts.object.unwrap().block.unwrap();
+            assert_eq!(block.revision, 1, "{revision}");
+        }
+        let facts = SidecarFacts::of(sealed_own_output("9223372036854775807").as_bytes());
+        assert_eq!(facts.object.unwrap().block.unwrap().revision, u32::MAX);
+    }
+
+    /// A seal covers the block and the pages only: a NaN beside them leaves the file
+    /// sealed, and a second `ocr_engine` key ahead of the sealed one (the last key wins
+    /// for every reader) does too.
+    #[test]
+    fn a_seal_is_read_by_the_seal_reader_whatever_else_the_file_holds() {
+        let sealed = sealed_own_output("1");
+        assert!(SidecarFacts::of(sealed.as_bytes()).sealed);
+        let with_nan = sealed.replacen('{', r#"{"extra":NaN,"#, 1);
+        assert!(SidecarFacts::of(with_nan.as_bytes()).sealed);
+        let twice = sealed.replacen('{', r#"{"ocr_engine":{"id":"x"},"#, 1);
+        assert!(SidecarFacts::of(twice.as_bytes()).sealed);
+        let tampered = sealed.replacen(r#""revision":1"#, r#""revision":2"#, 1);
+        assert_ne!(tampered, sealed);
+        assert!(!SidecarFacts::of(tampered.as_bytes()).sealed);
+    }
+
     fn pages(names: &[&str]) -> PageFacts {
         let text = format!(
             r#"{{"pages":[{}]}}"#,

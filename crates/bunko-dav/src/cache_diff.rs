@@ -11,7 +11,10 @@ use super::*;
 use crate::diff_gen::{self, Rng};
 
 /// `compress` at a8150c0f (deflate into a separate `Vec`, then copy after `GZIP_HEADER`).
-fn old_compress(level: Compression, body: impl FnOnce(&mut dyn FnMut(&str))) -> Option<Entry> {
+fn old_compress(
+    level: Compression,
+    body: impl FnOnce(&mut dyn FnMut(&str)),
+) -> Option<(Bytes, crc32fast::Hasher, u64)> {
     let mut crc = crc32fast::Hasher::new();
     let mut raw_len = 0u64;
     let mut raw = flate2::Compress::new(level, false);
@@ -61,14 +64,62 @@ fn old_compress(level: Compression, body: impl FnOnce(&mut dyn FnMut(&str))) -> 
     let mut gz = Vec::with_capacity(GZIP_HEADER.len() + deflated.len());
     gz.extend_from_slice(&GZIP_HEADER);
     gz.extend_from_slice(&deflated);
-    Some(Entry {
-        gz_prefix: Bytes::from(gz),
-        crc,
-        raw_len,
-        owner_tail: Arc::from(""),
-        generated: Instant::now(),
-        last_used: 0,
-    })
+    Some((Bytes::from(gz), crc, raw_len))
+}
+
+/// `respond` at the trunk (906d3183), verbatim but for reading the entry's three fields
+/// as arguments: every gzip answer deflates the tail and `</D:multistatus>` at level 6.
+fn old_respond(
+    (gz_prefix, entry_crc, raw_len): (Bytes, crc32fast::Hasher, u64),
+    tail_xml: &str,
+    gzip: bool,
+) -> Response<Body> {
+    let mut tail = String::with_capacity(tail_xml.len() + MULTISTATUS_CLOSE.len());
+    tail.push_str(tail_xml);
+    tail.push_str(MULTISTATUS_CLOSE);
+    let total = raw_len + tail.len() as u64;
+    let mut resp = if gzip {
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::new(6));
+        let tail_deflated = enc
+            .write_all(tail.as_bytes())
+            .and_then(|_| enc.finish())
+            .unwrap_or_default();
+        let mut crc = entry_crc.clone();
+        crc.update(tail.as_bytes());
+        let mut trailer = Vec::with_capacity(8);
+        trailer.extend_from_slice(&crc.finalize().to_le_bytes());
+        trailer.extend_from_slice(&(total as u32).to_le_bytes());
+        let len = gz_prefix.len() + tail_deflated.len() + trailer.len();
+        let parts: Vec<Result<Bytes, std::io::Error>> = vec![
+            Ok(gz_prefix.clone()),
+            Ok(Bytes::from(tail_deflated)),
+            Ok(Bytes::from(trailer)),
+        ];
+        let mut r = Response::new(Body::from_stream(stream::iter(parts)));
+        r.headers_mut()
+            .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        r.headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from(len));
+        r
+    } else {
+        let body = inflate_stream(gz_prefix.slice(GZIP_HEADER.len()..), Bytes::from(tail));
+        let mut r = Response::new(body);
+        r.headers_mut()
+            .insert(CONTENT_LENGTH, HeaderValue::from(total));
+        r
+    };
+    *resp.status_mut() = StatusCode::MULTI_STATUS;
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/xml; charset=utf-8"),
+    );
+    resp.headers_mut()
+        .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+    resp.extensions_mut().insert(crate::ListingInfo {
+        raw_len: total,
+        gzip,
+    });
+    resp
 }
 
 struct Seen {
@@ -159,37 +210,48 @@ async fn live_matches_the_old_live_path() {
                 }
                 out
             };
-            for gzip in [false, true] {
-                let p_old = pieces.clone();
-                let entry = old_compress(Compression::fast(), move |feed| {
-                    for p in &p_old {
-                        feed(p);
-                    }
-                })
-                .unwrap();
-                let old = seen(respond(Hit { entry }, "", gzip)).await;
-                let p_new = pieces.clone();
-                let hit = cache
-                    .live(move |feed| {
-                        for p in &p_new {
+            // No tail, a small per-user tail, and one past a stored block's 64 KiB.
+            let big_tail = "<D:response>x</D:response>".repeat(3000);
+            for tail in [
+                "",
+                "<D:response><D:href>/p</D:href></D:response>",
+                big_tail.as_str(),
+            ] {
+                for gzip in [false, true] {
+                    let p_old = pieces.clone();
+                    let parts = old_compress(Compression::fast(), move |feed| {
+                        for p in &p_old {
                             feed(p);
                         }
                     })
-                    .await
                     .unwrap();
-                let new = seen(respond(hit, "", gzip)).await;
-                let label = format!("size={size} gzip={gzip} chunking={chunking:?}");
-                assert_eq!(new.status, old.status, "{label}");
-                assert_eq!(new.info, old.info, "{label}");
-                assert_eq!(new.headers, old.headers, "{label} (headers and order)");
-                assert_eq!(new.body, old.body, "{label}");
-                if gzip {
-                    assert_eq!(gunzip(&new.body), gunzip(&old.body), "{label}");
-                } else {
-                    let want = format!("{MULTISTATUS_OPEN}{body}{MULTISTATUS_CLOSE}");
-                    assert_eq!(new.body, want.as_bytes(), "{label}");
+                    let old = seen(old_respond(parts, tail, gzip)).await;
+                    let p_new = pieces.clone();
+                    let hit = cache
+                        .live(move |feed| {
+                            for p in &p_new {
+                                feed(p);
+                            }
+                        })
+                        .await
+                        .unwrap();
+                    let new = seen(respond(hit, tail, gzip)).await;
+                    let label = format!(
+                        "size={size} gzip={gzip} tail={} chunking={chunking:?}",
+                        tail.len()
+                    );
+                    assert_eq!(new.status, old.status, "{label}");
+                    assert_eq!(new.info, old.info, "{label}");
+                    assert_eq!(new.headers, old.headers, "{label} (headers and order)");
+                    assert_eq!(new.body, old.body, "{label}");
+                    let want = format!("{MULTISTATUS_OPEN}{body}{tail}{MULTISTATUS_CLOSE}");
+                    if gzip {
+                        assert_eq!(gunzip(&new.body), want.as_bytes(), "{label}");
+                    } else {
+                        assert_eq!(new.body, want.as_bytes(), "{label}");
+                    }
+                    cases += 1;
                 }
-                cases += 1;
             }
         }
     }

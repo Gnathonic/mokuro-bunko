@@ -139,7 +139,11 @@ impl SessionFactory for OrtSessionFactory {
                 .map_err(ort_err(&what))?;
         }
         if !opts.spinning {
-            b = b.with_intra_op_spinning(false).map_err(ort_err(&what))?;
+            b = b
+                .with_intra_op_spinning(false)
+                .map_err(ort_err(&what))?
+                .with_inter_op_spinning(false)
+                .map_err(ort_err(&what))?;
         }
         if opts.provider == Provider::Cpu {
             // Every call has new shapes (crop counts, patch grids, KV lengths), so a
@@ -401,15 +405,48 @@ impl SharedSession {
             )));
         }
         prealloc.resize_with(self.outputs.len(), || None);
-        let in_names: Vec<*const std::ffi::c_char> =
-            self.inputs.iter().map(|c| c.as_ptr()).collect();
-        let out_names: Vec<*const std::ffi::c_char> =
-            self.outputs.iter().map(|c| c.as_ptr()).collect();
-        let in_vals: Vec<*const ort::sys::OrtValue> = inputs.iter().map(|v| v.ptr()).collect();
-        let mut out_vals: Vec<*mut ort::sys::OrtValue> = prealloc
-            .iter_mut()
-            .map(|v| v.as_mut().map_or(ptr::null_mut(), |v| v.ptr_mut()))
-            .collect();
+        const STACK: usize = 64;
+        let in_len = self.inputs.len();
+        let out_len = self.outputs.len();
+        let mut in_names_arr = [ptr::null::<std::ffi::c_char>(); STACK];
+        let mut in_vals_arr = [ptr::null::<ort::sys::OrtValue>(); STACK];
+        let mut out_names_arr = [ptr::null::<std::ffi::c_char>(); STACK];
+        let mut out_vals_arr = [ptr::null_mut::<ort::sys::OrtValue>(); STACK];
+        let mut in_names_vec = Vec::new();
+        let mut in_vals_vec = Vec::new();
+        let mut out_names_vec = Vec::new();
+        let mut out_vals_vec = Vec::new();
+        let (in_names_ptr, in_vals_ptr) = if in_len <= STACK {
+            for i in 0..in_len {
+                in_names_arr[i] = self.inputs[i].as_ptr();
+                in_vals_arr[i] = inputs[i].ptr();
+            }
+            (in_names_arr.as_ptr(), in_vals_arr.as_ptr())
+        } else {
+            in_names_vec.extend(self.inputs.iter().map(|c| c.as_ptr()));
+            in_vals_vec.extend(inputs.iter().map(|v| v.ptr()));
+            (in_names_vec.as_ptr(), in_vals_vec.as_ptr())
+        };
+        let (out_names_ptr, out_vals_slice): (
+            *const *const std::ffi::c_char,
+            &mut [*mut ort::sys::OrtValue],
+        ) = if out_len <= STACK {
+            for i in 0..out_len {
+                out_names_arr[i] = self.outputs[i].as_ptr();
+                out_vals_arr[i] = prealloc[i]
+                    .as_mut()
+                    .map_or(ptr::null_mut(), |v| v.ptr_mut());
+            }
+            (out_names_arr.as_ptr(), &mut out_vals_arr[..out_len])
+        } else {
+            out_names_vec.extend(self.outputs.iter().map(|c| c.as_ptr()));
+            out_vals_vec.extend(
+                prealloc
+                    .iter_mut()
+                    .map(|v| v.as_mut().map_or(ptr::null_mut(), |v| v.ptr_mut())),
+            );
+            (out_names_vec.as_ptr(), out_vals_vec.as_mut_slice())
+        };
         let _guard = if self.provider == Provider::WebGpu {
             (!HOLDS_WEBGPU.with(|h| h.get()))
                 .then(|| WEBGPU_RUN.lock().unwrap_or_else(|p| p.into_inner()))
@@ -418,24 +455,25 @@ impl SharedSession {
                 .as_ref()
                 .map(|m| m.lock().unwrap_or_else(|p| p.into_inner()))
         };
-        // SAFETY: names and values outlive the call; `out_vals` has one slot per output,
+        // SAFETY: names and values outlive the call; `out_vals_slice` has one slot per output,
         // pre-filled with owned values or null. Concurrency: see the module docs.
         let status = unsafe {
             (ort::api().Run)(
                 self.session.ptr().cast_mut(),
                 ptr::null(),
-                in_names.as_ptr(),
-                in_vals.as_ptr(),
-                in_vals.len(),
-                out_names.as_ptr(),
-                out_names.len(),
-                out_vals.as_mut_ptr(),
+                in_names_ptr,
+                in_vals_ptr,
+                in_len,
+                out_names_ptr,
+                out_len,
+                out_vals_slice.as_mut_ptr(),
             )
         };
+        let out_vals = out_vals_slice;
         // SAFETY: `status` comes straight from the C API.
         unsafe { ort::Error::result_from_status(status) }.map_err(ort_err("run"))?;
         let mut out = Vec::with_capacity(out_vals.len());
-        for (slot, p) in prealloc.into_iter().zip(out_vals) {
+        for (slot, &p) in prealloc.into_iter().zip(out_vals.iter()) {
             match slot {
                 Some(v) => out.push(v),
                 None => {

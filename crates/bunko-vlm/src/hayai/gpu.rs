@@ -6,9 +6,10 @@
 //! are nobody's keys). Its keys become the batch's `ctx`; decoding then grows `gen` one
 //! token per step.
 
-use super::{BOS, D_AXIS, EOS, HEAD_DIM, HayaiNova, KV_HEADS, MAX_NEW_TOKENS, NEG, PAD, freqs};
+use super::onnx::prefill_rope;
+use super::{BOS, D_AXIS, EOS, HEAD_DIM, HayaiNova, KV_HEADS, MAX_NEW_TOKENS, NEG, PAD};
 use crate::VlmError;
-use crate::gpudec::{Call, SharedDecoder};
+use crate::gpudec::{BiasInput, Call, SharedDecoder, XInput};
 use crate::pyfmt::py_strip;
 use crate::runtime::{SessionFactory, SessionOptions};
 use crate::tensor::FloatKind;
@@ -69,37 +70,20 @@ impl GpuDecode {
                 }
             }
         }
-        let f = freqs();
-        let mut cos = vec![1f32; b * l0 * D_AXIS];
-        let mut sin = vec![0f32; b * l0 * D_AXIS];
-        for (i, &(_, _, ho, wo)) in outs.iter().enumerate() {
-            for t in 0..(ho * wo).min(m) {
-                let (y, xx) = ((t / wo) as f32, (t % wo) as f32);
-                let row = (i * l0 + t) * D_AXIS;
-                for (kk, &fk) in f.iter().enumerate() {
-                    let (ay, ax) = (y * fk, xx * fk);
-                    cos[row + kk] = ay.cos();
-                    sin[row + kk] = ay.sin();
-                    cos[row + 16 + kk] = ax.cos();
-                    sin[row + 16 + kk] = ax.sin();
-                }
-            }
-            let row = (i * l0 + m) * D_AXIS;
-            cos[row..row + D_AXIS].copy_from_slice(&nova.text_cos[..D_AXIS]);
-            sin[row..row + D_AXIS].copy_from_slice(&nova.text_sin[..D_AXIS]);
-        }
-        let dummy_ctx = self.0.dummy("ctx", b)?;
-        let dummy_gen = self.0.dummy("gen", b)?;
+        let (cos, sin) = prefill_rope(outs, l0, m, &nova.text_cos, &nova.text_sin);
+        let dummy_ctx = self.0.dummy(b)?;
+        let dummy_gen = self.0.dummy(b)?;
         let (first, grow) = self.0.run(
             alloc.as_ref(),
             Call {
                 b,
                 s: l0,
-                x,
+                x: XInput::F32(x),
                 cos,
                 sin,
+                pos: None,
                 ctx: &dummy_ctx,
-                ctx_bias: vec![NEG; b * l0],
+                ctx_bias: BiasInput::Host(vec![NEG; b * l0]),
                 grow: &dummy_gen,
                 gen_bias,
             },
@@ -107,7 +91,7 @@ impl GpuDecode {
         )?;
         drop(dummy_ctx);
         let ctx = SharedDecoder::into_ctx(grow);
-        // ctx keys: [dummy, vision tokens, bos]
+        // ctx keys: [dummy, vision tokens, bos] — uploaded once and reused across every step.
         let ctx_bias: Vec<f32> = (0..b)
             .flat_map(|i| {
                 std::iter::once(NEG)
@@ -115,6 +99,8 @@ impl GpuDecode {
                     .chain(std::iter::once(0.0))
             })
             .collect();
+        let ctx_bias_val = self.0.make_bias(b, 1, SharedDecoder::len(&ctx), ctx_bias)?;
+        let step_pos = self.0.make_pos(b, 1)?;
         let mut grow = dummy_gen;
         let mut nxt = first;
         let (eos, pad) = (i64::from(EOS), i64::from(PAD));
@@ -145,11 +131,12 @@ impl GpuDecode {
                 Call {
                     b,
                     s: 1,
-                    x,
+                    x: XInput::F32(x),
                     cos,
                     sin,
+                    pos: Some(&step_pos),
                     ctx: &ctx,
-                    ctx_bias: ctx_bias.clone(),
+                    ctx_bias: BiasInput::Pre(&ctx_bias_val),
                     grow: &grow,
                     gen_bias,
                 },

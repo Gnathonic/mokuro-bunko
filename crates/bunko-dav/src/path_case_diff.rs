@@ -416,3 +416,34 @@ fn ambiguous_rows_answer_the_same_in_every_order() {
 pub(crate) fn old_on_disk_name_for_measure(parent: &Path, name: &str, top: bool) -> Option<String> {
     old_on_disk_name(parent, name, top)
 }
+
+/// A request may spell a sidecar's suffix with a character the filename fold joins to
+/// it (`.mo\u{212A}uro`, a Kelvin sign): it still reaches `kingdom.edit.mokuro`, which
+/// rule v1 gives the hidden `kingdom.cbz` (`KıNgdom.cbZ` is its group's byte-smallest
+/// winner), so it must be hidden for that spelling too, not only for `.mokuro` (seen on
+/// macOS, where the generated listings differ from Linux).
+#[test]
+fn a_sidecar_suffix_spelled_by_the_fold_is_still_hidden() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("kingdom");
+    let names = ["KıNgdom.cbZ", "kingdom.cbz", "kingdom.edit.mokuro"];
+    if create(&dir, &names.map(|n| (n.to_string(), false))) > 0 {
+        eprintln!("this file system files the two archive spellings as one: nothing to check");
+        return;
+    }
+    for q in [
+        "kingdom.edit.mokuro",
+        "kingdom.eDit.moKuro",
+        "kingdom.edit.mo\u{212A}uro",
+    ] {
+        for top in [false, true] {
+            assert_eq!(old_on_disk_name(&dir, q, top), None, "{q:?} top={top}");
+            assert_eq!(on_disk_name(&dir, q, top), None, "{q:?} top={top}");
+        }
+    }
+    // The winner's own spelling is reached, Kelvin sign or not.
+    assert_eq!(
+        on_disk_name(&dir, "\u{212A}ıngdom.cbz", false).as_deref(),
+        Some("KıNgdom.cbZ")
+    );
+}

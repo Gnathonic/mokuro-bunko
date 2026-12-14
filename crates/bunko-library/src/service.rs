@@ -690,10 +690,19 @@ impl MetadataService {
             self.retry_later();
             return Ok(0);
         };
+        self.recompile_series_with_folders(series_title, fill_hashes, &folders)
+    }
+
+    fn recompile_series_with_folders(
+        &self,
+        series_title: &str,
+        fill_hashes: bool,
+        folders: &[SeriesFolder],
+    ) -> Result<usize, StoreError> {
         let key = normalize_volume_title_key(series_title);
         let mut changed = 0;
         let mut catalog_entries = Vec::with_capacity(folders.len());
-        for folder in &folders {
+        for folder in folders {
             let series_key = normalize_volume_title_key(&folder.title);
             let (facts, index) = self.row_for(&series_key)?;
             catalog_entries.push((folder.title.clone(), facts.clone()));
@@ -805,7 +814,7 @@ impl MetadataService {
                     .map_err(UpdateError::Store)?;
             }
             if compile {
-                match self.recompile_series_locked(series_title, false) {
+                match self.recompile_series_with_folders(series_title, false, &folders) {
                     Ok(count) => changed = count,
                     Err(error) => {
                         // The facts are durable; the PUT is still accepted.
