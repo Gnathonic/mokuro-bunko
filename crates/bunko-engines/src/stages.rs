@@ -241,6 +241,9 @@ struct StageInfo {
     device: String,
     device_bound: bool,
     active_workers: AtomicU32,
+    /// Worker-seconds run at earlier widths, and when the current width began: the
+    /// pool a stage's utilisation is measured against when its width changes live.
+    width_log: Mutex<(f64, Instant)>,
     ceiling: u32,
     auto_tune: bool,
     closed: AtomicBool,
@@ -357,6 +360,7 @@ impl<T: Send + 'static> Pipeline<T> {
             )));
         }
         let tune_enabled = defs.iter().any(|d| d.auto_tune);
+        let started = Instant::now();
         let stages: Vec<Arc<StageInfo>> = defs
             .iter()
             .map(|d| {
@@ -368,6 +372,7 @@ impl<T: Send + 'static> Pipeline<T> {
                     device: d.device.clone(),
                     device_bound: d.device_bound,
                     active_workers: AtomicU32::new(initial),
+                    width_log: Mutex::new((0.0, started)),
                     ceiling,
                     auto_tune: d.auto_tune,
                     closed: AtomicBool::new(false),
@@ -406,7 +411,7 @@ impl<T: Send + 'static> Pipeline<T> {
             stages,
             spawners: Mutex::new(spawners),
             threads: Mutex::new(handles),
-            started: Instant::now(),
+            started,
             items_out: AtomicU64::new(0),
             tune_enabled,
             tune_next_item: AtomicU64::new(min_items),
@@ -448,7 +453,13 @@ impl<T: Send + 'static> Pipeline<T> {
         }
         let effective = target.min(spawner.spawned).max(1);
         drop(spawners);
-        info.active_workers.store(effective, Ordering::Release);
+        {
+            let mut log = info.width_log.lock();
+            let was = info.active_workers.load(Ordering::Acquire).max(1);
+            log.0 += f64::from(was) * log.1.elapsed().as_secs_f64();
+            log.1 = Instant::now();
+            info.active_workers.store(effective, Ordering::Release);
+        }
         let _g = info.gate.lock();
         info.gate_cv.notify_all();
     }
@@ -682,8 +693,14 @@ impl<T: Send + 'static> Pipeline<T> {
             .iter()
             .map(|s| {
                 let c = s.counters.lock();
-                let workers = s.active_workers.load(Ordering::Relaxed).max(1);
-                let pool = f64::from(workers) * elapsed;
+                let (workers, pool) = {
+                    let log = s.width_log.lock();
+                    let workers = s.active_workers.load(Ordering::Acquire).max(1);
+                    (
+                        workers,
+                        log.0 + f64::from(workers) * log.1.elapsed().as_secs_f64(),
+                    )
+                };
                 StageReport {
                     key: s.key.clone(),
                     name: s.name.clone(),
@@ -797,6 +814,52 @@ fn worker<T: Send + 'static>(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// A stage widened late in a run is measured against the worker-seconds it had: one
+    /// worker kept busy, then widened to four just before the report, is still about fully
+    /// used, not a quarter.
+    #[test]
+    fn utilisation_counts_each_width_for_the_time_it_ran() {
+        let slow: StageFn<u64> = Arc::new(|x| {
+            std::thread::sleep(Duration::from_millis(20));
+            x
+        });
+        let p = Pipeline::start(
+            "t",
+            vec![StageDef {
+                key: "detect".into(),
+                name: "d".into(),
+                device: "cpu".into(),
+                device_bound: false,
+                workers: 1,
+                ceiling: 4,
+                auto_tune: false,
+                capacity: 1,
+                run: slow,
+            }],
+            1,
+            None,
+        )
+        .unwrap();
+        let feeder = {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                for i in 0..15u64 {
+                    p.put(i).unwrap();
+                }
+            })
+        };
+        for _ in 0..15 {
+            p.take().unwrap();
+        }
+        feeder.join().unwrap();
+        p.set_stage_workers(0, 4);
+        let r = p.report();
+        assert_eq!(r.stages[0].workers, 4);
+        assert!(r.stages[0].utilisation > 0.5, "{:?}", r.stages[0]);
+        assert!(r.stages[0].utilisation <= 1.0, "{:?}", r.stages[0]);
+        p.shutdown();
+    }
 
     #[test]
     fn items_flow_in_order_through_one_worker_per_stage() {
