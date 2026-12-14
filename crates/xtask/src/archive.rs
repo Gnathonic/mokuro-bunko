@@ -57,6 +57,9 @@ pub fn write_tar_gz(stage: &Path, top: &str, out: &Path, mtime: u64) -> Result<(
     dir.set_mode(0o755);
     dir.set_size(0);
     dir.set_mtime(mtime);
+    // Not left blank: a blank uid/gid field is no number at all to strict readers.
+    dir.set_uid(0);
+    dir.set_gid(0);
     dir.set_cksum();
     tar.append_data(&mut dir, format!("{top}/"), std::io::empty())?;
     // Files staged as hard links of an earlier file (the macOS bundle's copy of the

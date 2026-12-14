@@ -2,8 +2,9 @@
 # (a dry run on any branch): tests, the four downloads (Windows zip, macOS disk image,
 # Linux x64, Linux arm64 server) and the macOS archive older updaters take, Bunko's
 # window (mokuro-bunko-window, in the three desktop downloads), the OCR
-# backend packs and (opt-in) the Android APK, each uploaded as a workflow artifact
-# (`dist-*`, `pack-*`, `android-apk`), and the static x64 server the lite Docker image
+# backend packs, the browser OCR package Mokuro Reader is built from
+# (bunko-web-<ver>.tar.gz) and (opt-in) the Android APK, each uploaded as a workflow
+# artifact (`dist-*`, `pack-*`, `android-apk`), and the static x64 server the lite Docker image
 # is made from (`docker-*`: not a release file). It signs, publishes and pushes nothing, uses no
 # secret except the optional Android keystore and the optional Google client secrets the
 # binaries embed (BUNKO_GOOGLE_*_SECRET, compiled in by bunko-remote's auth::clients; a
@@ -314,6 +315,43 @@ jobs:
         with:
           name: window-linux-x64
           path: window/mokuro-bunko-window
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention-days }}
+
+  # The browser OCR package (crates/bunko-web, `xtask web-pack`, as ci.yml's `web` job
+  # builds it): bunko-web-<ver>.tar.gz, the build input of Mokuro Reader's in-browser
+  # OCR. A release file in SHA256SUMS, not in release.json (nothing installs it), and
+  # not a row of the notes' table.
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.99.1" # not stable: see the note in ci.yml
+          targets: wasm32-unknown-unknown
+          components: rust-src
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: web
+      - name: xtask web-pack
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -eux
+          cargo run -p xtask --locked -- web-pack --out dist
+          cargo run -q -p xtask --locked -- web-pack --check "dist/bunko-web-$VERSION.tar.gz" > source.json
+          cat source.json
+          test "$(jq -r .bunko_version source.json)" = "$VERSION"
+          test "$(jq -r .bunko_commit source.json)" = "$(git rev-parse HEAD)"
+          tar -xzf "dist/bunko-web-$VERSION.tar.gz" -C "$RUNNER_TEMP"
+          node crates/bunko-web/tests/smoke.mjs "$RUNNER_TEMP/bunko-web"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-bunko-web
+          path: dist/bunko-web-*.tar.gz
           if-no-files-found: error
           retention-days: ${{ inputs.retention-days }}
 

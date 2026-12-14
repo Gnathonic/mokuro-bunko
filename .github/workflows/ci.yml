@@ -112,6 +112,43 @@ jobs:
       - name: lite build compiles and tests on every OS
         run: cargo test -p mokuro-bunko --locked --no-default-features
 
+  # The browser OCR package Mokuro Reader vendors (crates/bunko-web, `xtask web-pack`,
+  # a file of every release): the wasm32 build with std rebuilt without reference types
+  # (WebKit on iOS), wasm-bindgen glue from the CLI version Cargo.lock pins (installed
+  # with `cargo install --locked` into target/), SOURCE.json, bunko-web-<ver>.tar.gz.
+  # It is also the guard on build.rs, which rewrites bunko-ocr's PP-OCR reader into
+  # async at build time: a bunko-ocr change one of its edits no longer applies to fails
+  # here, naming the edit.
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.99.1" # not stable: see the note in ci.yml
+          targets: wasm32-unknown-unknown
+          components: rust-src
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: web
+      - name: xtask web-pack
+        run: cargo run -p xtask --locked -- web-pack --out dist
+      - name: the package reads back (entries, digests, no reference types)
+        run: cargo run -q -p xtask --locked -- web-pack --check dist/bunko-web-*.tar.gz
+      # Synthetic models in Node: four pages to their goldens, and bad page sizes and
+      # model answers reject the promise without trapping the instance.
+      - name: the package's JavaScript boundary (Node)
+        run: |
+          set -eux
+          tar -xzf dist/bunko-web-*.tar.gz -C "$RUNNER_TEMP"
+          node --version
+          node crates/bunko-web/tests/smoke.mjs "$RUNNER_TEMP/bunko-web"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bunko-web
+          path: dist/bunko-web-*.tar.gz
+          if-no-files-found: error
+
   # The lite build as it ships: a static musl binary packaged by xtask, then the
   # release tooling end to end (manifest, sign, verify, install.sh) with a throwaway key.
   lite-smoke:
