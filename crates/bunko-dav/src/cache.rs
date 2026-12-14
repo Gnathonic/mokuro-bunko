@@ -58,9 +58,9 @@ impl Default for CacheConfig {
 }
 
 /// One compressed listing: gzip header + non-final deflate blocks of everything before
-/// `</D:multistatus>`, plus the final empty-tail gzip bytes (`deflated_close` + 8-byte
-/// trailer) appended so empty-tail gzip hits serve ONE `Bytes` directly with zero CRC/stream
-/// work while non-empty tails slice `full_gz.slice(..prefix_len)` in O(1).
+/// `</D:multistatus>` (`full_gz[..prefix_len]`), followed by the rest of the answer with
+/// no injected tail: `</D:multistatus>` deflated at level 6 and the gzip trailer, the
+/// bytes [`respond`] would build for it. A hit without a tail is served as `full_gz`.
 #[derive(Clone)]
 struct Entry {
     full_gz: Bytes,
@@ -100,8 +100,9 @@ impl Entry {
         self.full_gz.slice(..self.prefix_len)
     }
 
+    /// What the entry holds, for the cache's byte budget.
     fn byte_len(&self) -> usize {
-        self.prefix_len
+        self.full_gz.len()
     }
 }
 
@@ -507,8 +508,8 @@ impl PropfindCache {
     }
 }
 
-/// Pre-deflated `MULTISTATUS_CLOSE` (raw deflate, level 6) for the common empty-tail
-/// gzip cache hit so we never initialize a ~320 KiB `DeflateEncoder` per hit.
+/// `MULTISTATUS_CLOSE` deflated at level 6 by a fresh encoder: what [`respond`] deflates
+/// for a hit with no injected tail, built once.
 fn deflated_close() -> Bytes {
     static CLOSE: std::sync::OnceLock<Bytes> = std::sync::OnceLock::new();
     CLOSE
@@ -536,39 +537,26 @@ pub(crate) fn respond(hit: Hit, tail_xml: &str, gzip: bool) -> Response<Body> {
                 .insert(CONTENT_LENGTH, HeaderValue::from(len));
             r
         } else {
+            let mut tail = String::with_capacity(tail_xml.len() + MULTISTATUS_CLOSE.len());
+            tail.push_str(tail_xml);
+            tail.push_str(MULTISTATUS_CLOSE);
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::new(6));
+            let tail_deflated = enc
+                .write_all(tail.as_bytes())
+                .and_then(|_| enc.finish())
+                .unwrap_or_default();
             let mut crc = hit.entry.crc.clone();
-            crc.update(tail_xml.as_bytes());
-            crc.update(MULTISTATUS_CLOSE.as_bytes());
-            let tail_len = tail_xml.len() + MULTISTATUS_CLOSE.len();
-            let tail_and_trailer = if tail_len <= 65_535 {
-                // RFC 1951 final stored deflate block (BTYPE=00, BFINAL=1) + 8-byte gzip
-                // trailer: avoids initializing a ~320 KiB DeflateEncoder for small per-user
-                // tails (progress/overlays) while producing 100% standard gzip output.
-                let n = tail_len as u16;
-                let nlen = !n;
-                let mut buf = Vec::with_capacity(5 + tail_len + 8);
-                buf.push(0x01);
-                buf.extend_from_slice(&n.to_le_bytes());
-                buf.extend_from_slice(&nlen.to_le_bytes());
-                buf.extend_from_slice(tail_xml.as_bytes());
-                buf.extend_from_slice(MULTISTATUS_CLOSE.as_bytes());
-                buf.extend_from_slice(&crc.finalize().to_le_bytes());
-                buf.extend_from_slice(&(total as u32).to_le_bytes());
-                Bytes::from(buf)
-            } else {
-                let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
-                let mut bytes = enc
-                    .write_all(tail_xml.as_bytes())
-                    .and_then(|_| enc.write_all(MULTISTATUS_CLOSE.as_bytes()))
-                    .and_then(|_| enc.finish())
-                    .unwrap_or_default();
-                bytes.extend_from_slice(&crc.finalize().to_le_bytes());
-                bytes.extend_from_slice(&(total as u32).to_le_bytes());
-                Bytes::from(bytes)
-            };
+            crc.update(tail.as_bytes());
+            let mut trailer = Vec::with_capacity(8);
+            trailer.extend_from_slice(&crc.finalize().to_le_bytes());
+            trailer.extend_from_slice(&(total as u32).to_le_bytes());
             let prefix = hit.entry.gz_prefix();
-            let len = prefix.len() + tail_and_trailer.len();
-            let parts: [Result<Bytes, std::io::Error>; 2] = [Ok(prefix), Ok(tail_and_trailer)];
+            let len = prefix.len() + tail_deflated.len() + trailer.len();
+            let parts: Vec<Result<Bytes, std::io::Error>> = vec![
+                Ok(prefix),
+                Ok(Bytes::from(tail_deflated)),
+                Ok(Bytes::from(trailer)),
+            ];
             let mut r = Response::new(Body::from_stream(stream::iter(parts)));
             r.headers_mut()
                 .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));

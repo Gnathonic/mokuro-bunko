@@ -1,6 +1,6 @@
 //! OPTIONS, PROPFIND, GET and HEAD.
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Seek, SeekFrom};
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -310,10 +310,7 @@ pub(crate) async fn get(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
             "Only Depth: 0 supported.",
         ));
     }
-    // Fast path for local files: combine `lookup` + `std::fs::File::open` + `fstat`
-    // (and inline read for small GETs <= 64 KiB) into ONE single blocking hop instead of
-    // 4-5 sequential `spawn_blocking` roundtrips.
-    const SMALL_FILE_INLINE: u64 = 64 * 1024;
+    // Local files: `lookup`, `File::open` and `fstat` in one blocking hop, not one each.
     let norm = paths::normalize(&req.path);
     match paths::classify(&norm) {
         Target::Root | Target::ReaderRoot => {
@@ -502,21 +499,6 @@ pub(crate) async fn get(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
         }
         if start > 0 {
             std_file.seek(SeekFrom::Start(start))?;
-        }
-        if len <= SMALL_FILE_INLINE {
-            let mut buf = vec![0u8; len as usize];
-            let mut read = 0usize;
-            while read < buf.len() {
-                match std_file.read(&mut buf[read..]) {
-                    Ok(0) => break,
-                    Ok(n) => read += n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(read_error(e)),
-                }
-            }
-            buf.truncate(read);
-            *resp.body_mut() = Body::from(buf);
-            return Ok(Prepared::LocalDone(resp));
         }
         Ok(Prepared::LocalStream {
             resp,
