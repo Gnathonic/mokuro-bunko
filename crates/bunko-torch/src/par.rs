@@ -197,27 +197,36 @@ mod tests {
             .expect("hung: a panicking job must not leave the caller waiting")
     }
 
-    /// 4 items on 2 helpers, item 0 panics: the caller gets the panic, no hang, and no
-    /// job is still running when it does (the scope joined them).
+    /// 4 items on 2 helpers, one panics at once while the others take 50 ms: the caller
+    /// gets the panic, no hang, and only once no job is running any more (the scope
+    /// joined them): `running` is read where the panic reaches the caller.
     #[test]
     fn a_panicking_item_reaches_the_caller() {
-        for bad in [0usize, 2, 3] {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for bad in [0usize, 1, 2, 3] {
             let msg = within_30s(move || {
                 let items: Vec<usize> = (0..4).collect();
-                let running = std::sync::atomic::AtomicUsize::new(0);
-                let _ = super::map_ordered(
-                    &items,
-                    2,
-                    |i| {
-                        running.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                        running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                        assert!(*i != bad, "item {bad} failed");
-                        *i
-                    },
-                    |_, _| -> Result<(), ()> { Ok(()) },
+                let running = AtomicUsize::new(0);
+                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    super::map_ordered(
+                        &items,
+                        2,
+                        |i| {
+                            assert!(*i != bad, "item {bad} failed");
+                            running.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                            running.fetch_sub(1, Ordering::SeqCst);
+                            *i
+                        },
+                        |_, _| -> Result<(), ()> { Ok(()) },
+                    )
+                }));
+                let still = running.load(Ordering::SeqCst);
+                assert_eq!(
+                    still, 0,
+                    "{still} jobs running when the panic reached the caller"
                 );
-                unreachable!("returned {}", running.into_inner());
+                std::panic::resume_unwind(caught.expect_err("the panic reaches the caller"));
             });
             assert_eq!(msg.as_deref(), Some(format!("item {bad} failed").as_str()));
         }
