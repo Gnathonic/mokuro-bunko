@@ -107,15 +107,67 @@ pub(crate) fn to_f32(v: &DynValue) -> Result<Vec<f32>, VlmError> {
 pub(crate) fn argmax_rows(v: &[f32], n: usize) -> Vec<u32> {
     v.chunks_exact(n)
         .map(|row| {
-            let mut best = 0;
-            for (i, &x) in row.iter().enumerate() {
-                if x > row[best] {
+            let mut best = 0usize;
+            let mut best_val = row.first().copied().unwrap_or(f32::NEG_INFINITY);
+            for (i, &x) in row.iter().enumerate().skip(1) {
+                if x > best_val {
+                    best_val = x;
                     best = i;
                 }
             }
             best as u32
         })
         .collect()
+}
+
+/// Zero-copy argmax directly over an ORT `f32` or `f16` logits tensor `[b, vocab]`,
+/// avoiding per-step multi-megabyte `to_f32` copies in autoregressive decode loops.
+pub(crate) fn argmax_tensor(
+    v: &DynValue,
+    b: usize,
+    vocab: usize,
+) -> Result<Vec<u32>, VlmError> {
+    match v.dtype().tensor_type() {
+        Some(TensorElementType::Float32) => {
+            let slice = v.try_extract_tensor::<f32>().map_err(rt)?.1;
+            if slice.len() != b * vocab {
+                return Err(VlmError::Runtime(format!(
+                    "decoder returned {} logits for {b} rows of {vocab}",
+                    slice.len()
+                )));
+            }
+            Ok(argmax_rows(slice, vocab))
+        }
+        Some(TensorElementType::Float16) => {
+            let slice = v.try_extract_tensor::<f16>().map_err(rt)?.1;
+            if slice.len() != b * vocab {
+                return Err(VlmError::Runtime(format!(
+                    "decoder returned {} logits for {b} rows of {vocab}",
+                    slice.len()
+                )));
+            }
+            Ok(slice
+                .chunks_exact(vocab)
+                .map(|row| {
+                    let mut best = 0usize;
+                    let mut best_val = row
+                        .first()
+                        .map_or(f32::NEG_INFINITY, |h| h.to_f32());
+                    for (i, &h) in row.iter().enumerate().skip(1) {
+                        let x = h.to_f32();
+                        if x > best_val {
+                            best_val = x;
+                            best = i;
+                        }
+                    }
+                    best as u32
+                })
+                .collect())
+        }
+        other => Err(VlmError::Runtime(format!(
+            "expected a float output, got {other:?}"
+        ))),
+    }
 }
 
 #[cfg(test)]

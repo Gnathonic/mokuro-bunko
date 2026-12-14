@@ -16,11 +16,25 @@ use bunko_vlm::paddle::{
 };
 use bunko_vlm::pyfmt::py_strip;
 use bunko_vlm::resample::{Filter, resize};
-use tch::Tensor;
+use tch::{Kind, Tensor};
 
 use crate::TorchError;
 use crate::aoti::{Aoti, Placement, TPrec, dev_f32, dev_i64, host_i64};
 use crate::package::{PackageSet, Weights, split_decoder_out};
+
+/// How often the GPU-resident decode loop polls whether every row is done.
+const SYNC_STRIDE: usize = 4;
+
+/// Exact lookup table for `(f32::from(v) / 255.0 - 0.5) / 0.5`.
+const NORM_LUT: [f32; 256] = {
+    let mut lut = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        lut[i] = (i as f32 / 255.0 - 0.5) / 0.5;
+        i += 1;
+    }
+    lut
+};
 
 /// The host files of paddle-manga (the graphs come as a [`PackageSet`]).
 pub struct PaddleFiles<'a> {
@@ -55,6 +69,9 @@ pub struct TorchPaddle {
     dev: tch::Device,
     prec: TPrec,
     embed: Tensor,
+    pre_e: Tensor,
+    suf_e: Tensor,
+    pad_row: Tensor,
     d_model: i64,
     detok: Detokenizer,
     text_inv: [f32; T_HD / 2],
@@ -124,6 +141,11 @@ impl TorchPaddle {
             )));
         }
         let d_model = embed.size().get(1).copied().unwrap_or(0);
+        let pre_ids = dev_i64(&PREFIX, &[PREFIX.len() as i64], dev);
+        let suf_ids = dev_i64(&SUFFIX, &[SUFFIX.len() as i64], dev);
+        let pre_e = embed.index_select(0, &pre_ids);
+        let suf_e = embed.index_select(0, &suf_ids);
+        let pad_row = embed.get(0).view([1, d_model]);
         let detok = Detokenizer::from_file(files.tokenizer)?;
         let text_inv = std::array::from_fn(|i| 1.0 / 500_000f32.powf((2 * i) as f32 / T_HD as f32));
         Ok(Self {
@@ -135,6 +157,9 @@ impl TorchPaddle {
             dev,
             prec,
             embed,
+            pre_e,
+            suf_e,
+            pad_row,
             d_model,
             detok,
             text_inv,
@@ -147,19 +172,20 @@ impl TorchPaddle {
     }
 
     fn mrope(&self, t: i64, h: i64, w: i64, cos: &mut Vec<f32>, sin: &mut Vec<f32>) {
-        let mut ang = [0f32; T_HD / 2];
+        let start = cos.len();
         let pos = [t as f32, h as f32, w as f32];
         let mut o = 0;
         for (axis, &sz) in MROPE.iter().enumerate() {
-            for (k, a) in ang.iter_mut().enumerate().skip(o).take(sz) {
-                *a = pos[axis] * self.text_inv[k];
+            let p = pos[axis];
+            for &inv in &self.text_inv[o..o + sz] {
+                let a = p * inv;
+                cos.push(a.cos());
+                sin.push(a.sin());
             }
             o += sz;
         }
-        for _ in 0..2 {
-            cos.extend(ang.iter().map(|a| a.cos()));
-            sin.extend(ang.iter().map(|a| a.sin()));
-        }
+        cos.extend_from_within(start..start + T_HD / 2);
+        sin.extend_from_within(start..start + T_HD / 2);
     }
 
     /// The vision graph's host inputs for one crop (no device work: runs in parallel).
@@ -168,17 +194,21 @@ impl TorchPaddle {
         let img = resize(crop, wb, hb, Filter::Bicubic);
         let (gh, gw) = (hb / PATCH, wb / PATCH);
         let n = gh * gw;
-        let mut pixels = vec![0f32; n * 3 * PATCH * PATCH];
+        const PLANE: usize = PATCH * PATCH;
+        let mut pixels = vec![0f32; n * 3 * PLANE];
         for r in 0..gh {
             for c in 0..gw {
-                let base = (r * gw + c) * 3 * PATCH * PATCH;
+                let base = (r * gw + c) * 3 * PLANE;
+                let (p0, rest) = pixels[base..base + 3 * PLANE].split_at_mut(PLANE);
+                let (p1, p2) = rest.split_at_mut(PLANE);
                 for iy in 0..PATCH {
+                    let src_start = ((r * PATCH + iy) * wb + c * PATCH) * 3;
+                    let src_row = &img.data[src_start..src_start + PATCH * 3];
+                    let dst_off = iy * PATCH;
                     for ix in 0..PATCH {
-                        let s = ((r * PATCH + iy) * wb + c * PATCH + ix) * 3;
-                        for ch in 0..3 {
-                            let v = f32::from(img.data[s + ch]);
-                            pixels[base + (ch * PATCH + iy) * PATCH + ix] = (v / 255.0 - 0.5) / 0.5;
-                        }
+                        p0[dst_off + ix] = NORM_LUT[usize::from(src_row[ix * 3])];
+                        p1[dst_off + ix] = NORM_LUT[usize::from(src_row[ix * 3 + 1])];
+                        p2[dst_off + ix] = NORM_LUT[usize::from(src_row[ix * 3 + 2])];
                     }
                 }
             }
@@ -193,36 +223,60 @@ impl TorchPaddle {
             let i0 = (fl.max(0.0) as usize).min(SIDE - 1);
             (i0, (i0 + 1).min(SIDE - 1), src - fl)
         };
-        let inv: [f32; V_HALF / 2] =
+        const Q: usize = V_HALF / 2;
+        let inv: [f32; Q] =
             std::array::from_fn(|i| 1.0 / 10000f32.powf((2 * i) as f32 / V_HALF as f32));
+        let col_taps: Vec<(usize, usize, f64)> = (0..gw).map(|c| taps(c, gw)).collect();
+        let mut r_cos = Vec::with_capacity(gh * Q);
+        let mut r_sin = Vec::with_capacity(gh * Q);
+        for r in 0..gh {
+            let rf = r as f32;
+            for &f in &inv {
+                let a = rf * f;
+                r_cos.push(a.cos());
+                r_sin.push(a.sin());
+            }
+        }
+        let mut c_cos = Vec::with_capacity(gw * Q);
+        let mut c_sin = Vec::with_capacity(gw * Q);
+        for c in 0..gw {
+            let cf = c as f32;
+            for &f in &inv {
+                let a = cf * f;
+                c_cos.push(a.cos());
+                c_sin.push(a.sin());
+            }
+        }
         let mut pos_idx = Vec::with_capacity(n * 4);
         let mut pos_w = Vec::with_capacity(n * 4);
         let mut cos = Vec::with_capacity(n * 2 * V_HALF);
         let mut sin = Vec::with_capacity(n * 2 * V_HALF);
         for r in 0..gh {
             let (r0, r1, fr) = taps(r, gh);
-            for c in 0..gw {
-                let (c0, c1, fc) = taps(c, gw);
-                pos_idx.extend(
-                    [
-                        r0 * SIDE + c0,
-                        r0 * SIDE + c1,
-                        r1 * SIDE + c0,
-                        r1 * SIDE + c1,
-                    ]
-                    .map(|v| v as i64),
-                );
-                let (rw0, rw1, cw0, cw1) = (1.0 - fr, fr, 1.0 - fc, fc);
-                pos_w.extend([rw0 * cw0, rw0 * cw1, rw1 * cw0, rw1 * cw1].map(|v| v as f32));
-                let mut ang = [0f32; V_HALF];
-                for (k, &f) in inv.iter().enumerate() {
-                    ang[k] = r as f32 * f;
-                    ang[V_HALF / 2 + k] = c as f32 * f;
-                }
-                for _ in 0..2 {
-                    cos.extend(ang.iter().map(|a| a.cos()));
-                    sin.extend(ang.iter().map(|a| a.sin()));
-                }
+            let (rw0, rw1) = (1.0 - fr, fr);
+            let rc = &r_cos[r * Q..(r + 1) * Q];
+            let rs = &r_sin[r * Q..(r + 1) * Q];
+            for (c, &(c0, c1, fc)) in col_taps.iter().enumerate() {
+                pos_idx.extend_from_slice(&[
+                    (r0 * SIDE + c0) as i64,
+                    (r0 * SIDE + c1) as i64,
+                    (r1 * SIDE + c0) as i64,
+                    (r1 * SIDE + c1) as i64,
+                ]);
+                let (cw0, cw1) = (1.0 - fc, fc);
+                pos_w.extend_from_slice(&[
+                    (rw0 * cw0) as f32,
+                    (rw0 * cw1) as f32,
+                    (rw1 * cw0) as f32,
+                    (rw1 * cw1) as f32,
+                ]);
+                let start = cos.len();
+                cos.extend_from_slice(rc);
+                cos.extend_from_slice(&c_cos[c * Q..(c + 1) * Q]);
+                cos.extend_from_within(start..start + V_HALF);
+                sin.extend_from_slice(rs);
+                sin.extend_from_slice(&c_sin[c * Q..(c + 1) * Q]);
+                sin.extend_from_within(start..start + V_HALF);
             }
         }
         let (hb2, wb2) = (gh / 2, gw / 2);
@@ -284,24 +338,18 @@ impl TorchPaddle {
         let kind = self.prec.kind();
         let dm = self.d_model;
         let neg = self.prec.finfo_min();
-        let pre_ids = dev_i64(&PREFIX, &[PREFIX.len() as i64], dev);
-        let suf_ids = dev_i64(&SUFFIX, &[SUFFIX.len() as i64], dev);
-        let pre_e = self.embed.index_select(0, &pre_ids);
-        let suf_e = self.embed.index_select(0, &suf_ids);
         let mut rows: Vec<(Tensor, Vec<[i64; 3]>)> = Vec::with_capacity(b);
-        // Crops are prepared on host threads while the device runs the vision graph of
-        // the ones before (in crop order: the same tensors as one-by-one).
-        // On the CPU the crops' preparation shares the cores. On a GPU paddle-manga is
-        // device-bound and helper threads measured ~1% slower (4090): prepare in line.
-        let helpers = if self.dev == tch::Device::Cpu { 8 } else { 0 };
+        // Crops are prepared on persistent host pool threads while the device runs the
+        // vision graph of the ones before (bounded sliding window caps host memory).
+        let helpers = if self.dev == tch::Device::Cpu { 8 } else { 2 };
         crate::par::map_ordered(
             crops,
             helpers,
             |crop| Self::vision_prep(crop),
             |_, prep| {
                 let (img, hb, wb) = self.vision_embeds(&prep?)?;
-                let e = Tensor::cat(&[&pre_e, &img.to_kind(kind), &suf_e], 0);
-                let mut pos = Vec::new();
+                let e = Tensor::cat(&[&self.pre_e, &img.to_kind(kind), &self.suf_e], 0);
+                let mut pos = Vec::with_capacity(PREFIX.len() + hb * wb + SUFFIX.len());
                 for j in 0..PREFIX.len() {
                     pos.push([j as i64; 3]);
                 }
@@ -320,27 +368,28 @@ impl TorchPaddle {
             },
         )?;
         let s = rows.iter().map(|r| r.1.len()).max().unwrap_or(0);
-        let pad_row = self.embed.get(0).view([1, dm]);
         let mut xs = Vec::with_capacity(b);
         let mut cos = Vec::with_capacity(b * s * T_HD);
         let mut sin = Vec::with_capacity(b * s * T_HD);
-        let mut valid = vec![false; b * s];
+        let mut pads = Vec::with_capacity(b);
         let mut base = vec![0i64; b];
         for (i, (e, pos)) in rows.iter().enumerate() {
             let pad = s - pos.len();
-            let mut parts: Vec<Tensor> = Vec::new();
+            pads.push(pad as i64);
             if pad > 0 {
-                parts.push(pad_row.expand([pad as i64, dm], false));
+                xs.push(Tensor::cat(
+                    &[&self.pad_row.expand([pad as i64, dm], false), e],
+                    0,
+                ));
                 for _ in 0..pad {
                     self.mrope(0, 0, 0, &mut cos, &mut sin);
                 }
+            } else {
+                xs.push(e.shallow_clone());
             }
-            parts.push(e.shallow_clone());
-            xs.push(Tensor::cat(&parts, 0));
             for p in pos {
                 self.mrope(p[0], p[1], p[2], &mut cos, &mut sin);
             }
-            valid[i * s + pad..(i + 1) * s].fill(true);
             base[i] = pos
                 .iter()
                 .flat_map(|p| p.iter().copied())
@@ -351,86 +400,90 @@ impl TorchPaddle {
         drop(rows);
         let x = Tensor::stack(&xs, 0).contiguous();
         drop(xs);
-        let mut bias = vec![0f32; b * s * s];
-        for i in 0..b {
-            for q in 0..s {
-                for k in 0..s {
-                    let allow = (k <= q && valid[i * s + k]) || k == q;
-                    if !allow {
-                        bias[(i * s + q) * s + k] = neg;
-                    }
-                }
-            }
-        }
         let (bi, si) = (b as i64, s as i64);
+        // Build the prefill causal+left-pad mask directly on the target device in `kind`
+        // (avoids allocating and uploading up to 81 MB of host f32 mask per batch).
+        let idx = Tensor::arange(si, (Kind::Int64, dev));
+        let pads_t = dev_i64(&pads, &[bi, 1, 1], dev);
+        let q_idx = idx.view([1, si, 1]);
+        let k_idx = idx.view([1, 1, si]);
+        let allow = k_idx
+            .le_tensor(&q_idx)
+            .logical_and(&k_idx.ge_tensor(&pads_t))
+            .logical_or(&k_idx.eq_tensor(&q_idx));
+        let zero = Tensor::zeros([], (kind, dev));
+        let neg_t = Tensor::full([], f64::from(neg), (kind, dev));
+        let bias = Tensor::where_self(&allow, &zero, &neg_t)
+            .unsqueeze(1)
+            .contiguous();
         let out = self.prefill.run(&[
             &x,
             &dev_f32(&cos, &[bi, si, T_HD as i64], dev).to_kind(kind),
             &dev_f32(&sin, &[bi, si, T_HD as i64], dev).to_kind(kind),
-            &dev_f32(&bias, &[bi, 1, si, si], dev).to_kind(kind),
+            &bias,
         ])?;
+        drop(bias);
         let (first, _, mut past) = split_decoder_out(out, self.io)?;
-        let mut tok = host_i64(&first)?;
         let max_new = caps.iter().copied().max().unwrap_or(DEFAULT_MAX_NEW_TOKENS) as usize;
-        let mut out: Vec<Vec<u32>> = vec![Vec::new(); b];
-        let mut done: Vec<bool> = caps.iter().map(|&c| c == 0).collect();
-        let mut keyvalid = valid;
+        // Pre-build the step attention mask [b, s + max_new] on device once (k < pads[i]
+        // masked to `neg`, everything else 0).
+        let max_total = (s + max_new) as i64;
+        let k_full = Tensor::arange(max_total, (Kind::Int64, dev)).view([1, max_total]);
+        let step_bias = Tensor::where_self(
+            &k_full.ge_tensor(&pads_t.view([bi, 1])),
+            &zero,
+            &neg_t,
+        )
+        .contiguous();
+
+        // Keep token ids and done mask on device throughout decode; poll `done.all()`
+        // every `SYNC_STRIDE` steps and do one D2H transfer at the end.
+        let caps_i64: Vec<i64> = caps.iter().map(|&c| i64::from(c)).collect();
+        let cap_t = dev_i64(&caps_i64, &[bi], dev);
+        let zero_i64 = Tensor::zeros([], (Kind::Int64, dev));
+        let mut done_t = cap_t.le(0);
+        let mut tok_t = first;
+        let mut cols: Vec<Tensor> = Vec::with_capacity(max_new);
         let mut total = s;
+        let mut cs = Vec::with_capacity(b * T_HD);
+        let mut sn = Vec::with_capacity(b * T_HD);
         for step in 0..max_new {
             if crate::runtime::shutting_down() {
                 return Err(TorchError::Run("the process is exiting".into()));
             }
-            for i in 0..b {
-                if done[i] {
-                    continue;
-                }
-                if tok[i] as u32 == EOS {
-                    done[i] = true;
-                } else {
-                    out[i].push(tok[i] as u32);
-                    if out[i].len() >= caps[i] as usize {
-                        done[i] = true;
-                    }
-                }
-            }
-            if done.iter().all(|&d| d) || step + 1 == max_new {
+            cols.push(tok_t.shallow_clone());
+            done_t = done_t
+                .logical_or(&tok_t.eq(i64::from(EOS)))
+                .logical_or(&cap_t.le((step + 1) as i64));
+            if step + 1 == max_new {
                 break;
             }
-            let ids: Vec<i64> = (0..b).map(|i| if done[i] { 0 } else { tok[i] }).collect();
-            let xs = self
-                .embed
-                .index_select(0, &dev_i64(&ids, &[bi], dev))
-                .view([bi, 1, dm]);
-            let mut cs = Vec::with_capacity(b * T_HD);
-            let mut sn = Vec::with_capacity(b * T_HD);
-            let mut nb = Vec::with_capacity(b * (total + 1));
-            for i in 0..b {
-                let p = base[i] + step as i64;
+            if (step == 0 || (step + 1) % SYNC_STRIDE == 0)
+                && bool::try_from(&done_t.all()).unwrap_or(false)
+            {
+                break;
+            }
+            let ids = Tensor::where_self(&done_t, &zero_i64, &tok_t);
+            let xs = self.embed.index_select(0, &ids).view([bi, 1, dm]);
+            cs.clear();
+            sn.clear();
+            for &b0 in &base {
+                let p = b0 + step as i64;
                 self.mrope(p, p, p, &mut cs, &mut sn);
-                nb.extend(
-                    keyvalid[i * total..(i + 1) * total]
-                        .iter()
-                        .map(|&v| if v { 0.0 } else { neg }),
-                );
-                nb.push(0.0);
             }
-            let mut kv2 = Vec::with_capacity(b * (total + 1));
-            for i in 0..b {
-                kv2.extend_from_slice(&keyvalid[i * total..(i + 1) * total]);
-                kv2.push(true);
-            }
-            keyvalid = kv2;
             total += 1;
             let c = dev_f32(&cs, &[bi, 1, T_HD as i64], dev).to_kind(kind);
             let sv = dev_f32(&sn, &[bi, 1, T_HD as i64], dev).to_kind(kind);
-            let bb = dev_f32(&nb, &[bi, 1, 1, total as i64], dev).to_kind(kind);
-            // I/O v2: the rows still generating (the host's caps decide, so the mask is
-            // the host's); finished rows come back as token 0 and are not read.
-            let live_t = (self.io >= 2).then(|| {
-                let live: Vec<bool> = done.iter().map(|d| !d).collect();
-                Tensor::from_slice(&live).to_device(dev)
-            });
-            let mut ins: Vec<&Tensor> = vec![&xs, &c, &sv, &bb];
+            let bb = step_bias
+                .narrow(1, 0, total as i64)
+                .contiguous()
+                .view([bi, 1, 1, total as i64]);
+            let live_t = (self.io >= 2).then(|| done_t.logical_not());
+            let mut ins: Vec<&Tensor> = Vec::with_capacity(5 + past.len());
+            ins.push(&xs);
+            ins.push(&c);
+            ins.push(&sv);
+            ins.push(&bb);
             if let Some(l) = &live_t {
                 ins.push(l);
             }
@@ -439,14 +492,24 @@ impl TorchPaddle {
             drop(ins);
             let (next, _, p) = split_decoder_out(o, self.io)?;
             past = p;
-            tok = host_i64(&next)?;
+            tok_t = next;
         }
-        Ok(out
-            .into_iter()
-            .zip(caps)
-            .map(|(mut t, &cap)| {
-                t.truncate(cap as usize);
-                t
+        let n_steps = cols.len();
+        if n_steps == 0 {
+            return Ok(vec![Vec::new(); b]);
+        }
+        let flat = host_i64(&Tensor::stack(&cols, 1).reshape([-1]))?;
+        Ok((0..b)
+            .map(|i| {
+                let cap = caps[i] as usize;
+                let mut row = Vec::new();
+                for &t in &flat[i * n_steps..(i + 1) * n_steps] {
+                    if row.len() >= cap || t as u32 == EOS {
+                        break;
+                    }
+                    row.push(t as u32);
+                }
+                row
             })
             .collect())
     }

@@ -102,6 +102,24 @@ impl TorchAnimeText {
             self.helpers,
             |&i| canvas_chw(canvases[i]),
             |k, x| {
+                if let Some((end, chunk)) = current
+                    && end == k + 1
+                    && chunk.len() == 1
+                {
+                    if crate::runtime::shutting_down() {
+                        return Err(TorchError::Run("the process is exiting".into()));
+                    }
+                    let (w, h) = sizes[chunk[0]];
+                    let (n, data) = self.run(&x, 1, w, h)?;
+                    out[chunk[0]] = Some(candidates(&data, n, min_score).map_err(TorchError::Run)?);
+                    current = ends.next();
+                    return Ok(());
+                }
+                if pending.is_empty()
+                    && let Some((_, chunk)) = current
+                {
+                    pending.reserve(chunk.len() * x.len());
+                }
                 pending.extend_from_slice(&x);
                 let Some((_, chunk)) = current.filter(|(end, _)| *end == k + 1) else {
                     return Ok(());

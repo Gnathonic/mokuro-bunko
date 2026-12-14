@@ -112,6 +112,18 @@ impl Bgr {
         }
     }
 
+    /// In-place channel swap (`cv2.cvtColor(BGR2RGB)`), zero allocation.
+    pub fn into_rgb(mut self) -> Rgb {
+        for p in self.data.as_chunks_mut::<3>().0 {
+            p.swap(0, 2);
+        }
+        Rgb {
+            width: self.width,
+            height: self.height,
+            data: self.data,
+        }
+    }
+
     /// `cv2.cvtColor(BGR2GRAY)` as OpenCV 5.0 computes it: 15-bit fixed point
     /// `(B*3735 + G*19235 + R*9798 + 16384) >> 15` (spec §3.4, verified bit-exact).
     pub fn gray(&self) -> Vec<u8> {

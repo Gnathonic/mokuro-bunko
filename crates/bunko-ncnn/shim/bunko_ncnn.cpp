@@ -265,6 +265,8 @@ void main()
 )GLSL";
 
 // In-place softmax over each row (w) of a (c, h, w) blob, one 256-thread group per row.
+// Caches up to 4 exp() results per thread in registers (w <= 1024) to avoid a second exp()
+// and global read while preserving exact fp32 intermediates even under fp16 storage.
 const char* SOFTMAX_BODY = R"GLSL(
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(binding = 0) buffer X_blob { sfp x[]; };
@@ -276,6 +278,45 @@ void main()
     const int z = row / p.h, y = row % p.h;
     const int base = z * p.cstep + y * p.w;
     const int t = int(gl_LocalInvocationID.x);
+    if (p.w <= 1024)
+    {
+        float v[4];
+        float m = -3.402823466e+38;
+        for (int k = 0; k < 4; k++)
+        {
+            int i = t + k * 256;
+            if (i < p.w)
+            {
+                v[k] = float(buffer_ld1(x, base + i));
+                m = max(m, v[k]);
+            }
+        }
+        red[t] = m;
+        barrier();
+        for (int s = 128; s > 0; s >>= 1) { if (t < s) red[t] = max(red[t], red[t + s]); barrier(); }
+        m = red[0];
+        barrier();
+        float sum = 0.f;
+        for (int k = 0; k < 4; k++)
+        {
+            int i = t + k * 256;
+            if (i < p.w)
+            {
+                v[k] = exp(v[k] - m);
+                sum += v[k];
+            }
+        }
+        red[t] = sum;
+        barrier();
+        for (int s = 128; s > 0; s >>= 1) { if (t < s) red[t] += red[t + s]; barrier(); }
+        float inv = 1.f / red[0];
+        for (int k = 0; k < 4; k++)
+        {
+            int i = t + k * 256;
+            if (i < p.w) buffer_st1(x, base + i, afp(v[k] * inv));
+        }
+        return;
+    }
     float m = -3.402823466e+38;
     for (int i = t; i < p.w; i += 256) m = max(m, float(buffer_ld1(x, base + i)));
     red[t] = m;
@@ -288,8 +329,112 @@ void main()
     red[t] = sum;
     barrier();
     for (int s = 128; s > 0; s >>= 1) { if (t < s) red[t] += red[t + s]; barrier(); }
-    sum = red[0];
-    for (int i = t; i < p.w; i += 256) buffer_st1(x, base + i, afp(exp(float(buffer_ld1(x, base + i)) - m) / sum));
+    float inv = 1.f / red[0];
+    for (int i = t; i < p.w; i += 256) buffer_st1(x, base + i, afp(exp(float(buffer_ld1(x, base + i)) - m) * inv));
+}
+)GLSL";
+
+// Fused Mq == 1 decode attention: one 256-thread group per query head z, replacing three
+// dispatches (bmm_qk + softmax + bmm_sv) and the intermediate score VRAM round-trip.
+// K-dot uses 16x16 coalesced tiling (16 threads contiguous along D x 16 keys in flight)
+// so global K reads are 100% coalesced across wavefronts; V-sum uses 256/Dv stripes
+// contiguous along Dv. Valid for D <= 256, Dv <= 256, Lk <= 1024 (6 KB shared memory).
+const char* DECODE_ATTN_BODY = R"GLSL(
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(binding = 0) readonly buffer Q_blob { sfp q[]; };
+layout(binding = 1) readonly buffer K_blob { sfp k[]; };
+layout(binding = 2) readonly buffer V_blob { sfp v[]; };
+layout(binding = 3) writeonly buffer O_blob { sfp o[]; };
+layout(binding = 4) readonly buffer M_blob { sfp mk[]; };
+layout(push_constant) uniform parameter {
+    int D; int Dv; int Lk; int qstep; int kstep; int vstep; int ostep;
+    float scale; int rep; int mstep; int mdiv;
+} p;
+shared float q_s[256];
+shared float sc_s[1024];
+shared float red[256];
+void main()
+{
+    const int z = int(gl_WorkGroupID.x);
+    const int t = int(gl_LocalInvocationID.x);
+    const int kvz = z / p.rep;
+    const int qo = z * p.qstep;
+    const int ko = kvz * p.kstep;
+    const int vo = kvz * p.vstep;
+    const int oo = z * p.ostep;
+#if HAS_MASK
+    const int mo = (z / p.mdiv) * p.mstep;
+#endif
+    if (t < p.D) q_s[t] = float(buffer_ld1(q, qo + t));
+    barrier();
+    // Coalesced K-dot: tx = 0..15 walks D contiguously, ty = 0..15 walks 16 keys at once.
+    const int tx = t & 15;
+    const int ty = t >> 4;
+    float m = -3.402823466e+38;
+    for (int j0 = 0; j0 < p.Lk; j0 += 16)
+    {
+        const int j = j0 + ty;
+        float dot = 0.f;
+        if (j < p.Lk)
+        {
+            const int kb = ko + j * p.D;
+            for (int d = tx; d < p.D; d += 16)
+                dot = fma(q_s[d], float(buffer_ld1(k, kb + d)), dot);
+        }
+        red[t] = dot;
+        barrier();
+        if (tx < 8) red[t] += red[t + 8];
+        barrier();
+        if (tx < 4) red[t] += red[t + 4];
+        barrier();
+        if (tx < 2) red[t] += red[t + 2];
+        barrier();
+        if (tx == 0 && j < p.Lk)
+        {
+            float s = (red[t] + red[t + 1]) * p.scale;
+#if HAS_MASK
+            s += float(buffer_ld1(mk, mo + j));
+#endif
+            sc_s[j] = s;
+            m = max(m, s);
+        }
+        barrier();
+    }
+    red[t] = m;
+    barrier();
+    for (int s = 128; s > 0; s >>= 1) { if (t < s) red[t] = max(red[t], red[t + s]); barrier(); }
+    m = red[0];
+    barrier();
+    float sum = 0.f;
+    for (int j = t; j < p.Lk; j += 256)
+    {
+        float e = exp(sc_s[j] - m);
+        sc_s[j] = e;
+        sum += e;
+    }
+    red[t] = sum;
+    barrier();
+    for (int s = 128; s > 0; s >>= 1) { if (t < s) red[t] += red[t + s]; barrier(); }
+    const float inv = 1.f / red[0];
+    barrier();
+    // All 256 threads cooperate across keys in `stripes = max(1, 256 / Dv)` stripes.
+    const int stripes = max(1, 256 / p.Dv);
+    if (t < stripes * p.Dv)
+    {
+        const int d = t % p.Dv;
+        const int stripe = t / p.Dv;
+        float acc = 0.f;
+        for (int j = stripe; j < p.Lk; j += stripes)
+            acc = fma(sc_s[j], float(buffer_ld1(v, vo + j * p.Dv + d)), acc);
+        red[t] = acc;
+    }
+    barrier();
+    if (t < p.Dv)
+    {
+        float total = 0.f;
+        for (int s = 0; s < stripes; s++) total += red[s * p.Dv + t];
+        buffer_st1(o, oo + t, afp(total * inv));
+    }
 }
 )GLSL";
 
@@ -538,7 +683,8 @@ public:
     // A decode step's few rows over a long K leave most of the GPU idle (N/64 groups):
     // split K into up to 8 slices of >= 256, then sum the slices in order.
     static int split_count(int M, int N, int K) {
-        if (M > 16 || env_on("BN_NO_SPLITK")) return 1;
+        static const bool no_splitk = env_on("BN_NO_SPLITK");
+        if (M > 16 || no_splitk) return 1;
         const int groups = (N + 63) / 64;
         if (groups >= 64 || K < 512) return 1;
         return std::max(1, std::min({8, K / 256, (96 + groups - 1) / groups}));
@@ -667,6 +813,8 @@ public:
                           BMM_BODY, 16, 16);
         sv = get_pipeline(vkdev, opt, "bmm_sv", "#define TRANSB 0\n#define HAS_MASK 0\n", BMM_BODY, 16, 16);
         sm = get_pipeline(vkdev, opt, "softmax", "", SOFTMAX_BODY, 256, 1);
+        dec1 = get_pipeline(vkdev, opt, has_mask ? "dec_attn_mask" : "dec_attn",
+                            has_mask ? "#define HAS_MASK 1\n" : "#define HAS_MASK 0\n", DECODE_ATTN_BODY, 256, 1);
         return qk && sv && sm ? 0 : -1;
     }
     int destroy_pipeline(const ncnn::Option& opt) override {
@@ -707,10 +855,26 @@ public:
         ncnn::VkMat& o = out[0];
         o.create(Dv, Mq, Cq, es, 1, opt.blob_vkallocator);
         if (o.empty()) return -100;
+        // Fast fused Mq == 1 decode attention: 1 dispatch, 0 score VRAM traffic, 100% thread utilization.
+        if (Mq == 1 && dec1 && chunk_rows == 0 && D <= 256 && Dv <= 256 && Lk <= 1024) {
+            std::vector<ncnn::vk_constant_type> c(11);
+            c[0].i = D; c[1].i = Dv; c[2].i = Lk;
+            c[3].i = (int)q.cstep; c[4].i = (int)k.cstep; c[5].i = (int)v.cstep; c[6].i = (int)o.cstep;
+            c[7].f = scale; c[8].i = rep;
+            c[9].i = has_mask ? (int)mask.cstep : 0; c[10].i = mdiv;
+            ncnn::VkMat d;
+            d.w = Cq * 256;
+            d.h = 1;
+            d.c = 1;
+            cmd.record_pipeline(dec1, {q, k, v, o, has_mask ? mask : q}, c, d);
+            return 0;
+        }
         int rows = chunk_rows;
         if (rows <= 0) {
-            const char* mb = std::getenv("BN_ATTN_MB");
-            const double budget = (mb ? std::atof(mb) : 128.0) * 1024 * 1024;
+            static const double budget = [] {
+                const char* mb = std::getenv("BN_ATTN_MB");
+                return (mb ? std::atof(mb) : 128.0) * 1024 * 1024;
+            }();
             rows = (int)std::max(16.0, std::floor(budget / ((double)Cq * Lk * es)));
         }
         rows = std::max(1, std::min({rows, Mq, 65535 / Cq}));  // softmax groups = Cq * rows
@@ -786,7 +950,7 @@ public:
     int has_mask = 0, mdiv = 1;
     ncnn::Layer* stock = nullptr;
 #if NCNN_VULKAN
-    const ncnn::Pipeline *qk = nullptr, *sv = nullptr, *sm = nullptr;
+    const ncnn::Pipeline *qk = nullptr, *sv = nullptr, *sm = nullptr, *dec1 = nullptr;
 #endif
 };
 
@@ -1021,6 +1185,24 @@ void self_check(ncnn::VulkanDevice* dev, const ncnn::Option& base) {
                     log += "BnAttn: max diff " + std::to_string(d) + "\n";
                 }
             }
+            if (attn && L.dec1) {  // also verify the fused Mq == 1 decode-attention kernel
+                ncnn::Mat q1 = rnd(64, 1, 4, rng), k1 = rnd(64, 317, 2, rng), v1 = rnd(64, 317, 2, rng),
+                          m1 = rnd(317, 1, 2, rng);
+                std::vector<ncnn::Mat> ref1(1);
+                L.forward({q1, k1, v1, m1}, ref1, cpu);
+                std::vector<ncnn::VkMat> vin1{gs.up(q1), gs.up(k1), gs.up(v1), gs.up(m1)}, vout1(1);
+                ncnn::VkCompute cmd1(dev);
+                if (L.run(vin1, vout1, cmd1, gs.opt, 0) != 0 || cmd1.submit_and_wait() != 0) {
+                    attn = 0;
+                    log += "BnAttn(dec1): run failed\n";
+                } else {
+                    const double d1 = maxdiff(gs.down(vout1[0]), ref1[0]);
+                    if (!(d1 <= tol)) {
+                        attn = 0;
+                        log += "BnAttn(dec1): max diff " + std::to_string(d1) + "\n";
+                    }
+                }
+            }
         }
     }
     {  // BnArgmax: 3 rows of 1000 with a planted tie (the first index wins)
@@ -1246,13 +1428,62 @@ constexpr int P_MROPE[3] = {16, 24, 24};
 // C++ only (profiling tools): the shim's custom layers on a bare ncnn::Net.
 void bn_register_layers(ncnn::Net& net) { register_layers(net); }
 
+struct DecoderIds {
+    int p_x = -1, p_mask = -1, p_cos = -1, p_sin = -1, p_out = -1;
+    std::vector<int> p_k, p_v;
+    int s_x = -1, s_mask = -1, s_cos = -1, s_sin = -1, s_out = -1;
+    std::vector<int> s_pk, s_pv, s_nk, s_nv;
+
+    bool init(const ncnn::Net& prefill, const ncnn::Net& step, int layers, bool gpu_argmax) {
+        auto id = [](const ncnn::Net& n, const char* name) -> int {
+            const auto& bs = n.blobs();
+            for (size_t i = 0; i < bs.size(); i++)
+                if (bs[i].name == name) return (int)i;
+            return -1;
+        };
+        const char* out_name = gpu_argmax ? "ids" : "logits";
+        p_x = id(prefill, "x");
+        p_mask = id(prefill, "mask");
+        p_cos = id(prefill, "cos");
+        p_sin = id(prefill, "sin");
+        p_out = id(prefill, out_name);
+        s_x = id(step, "x");
+        s_mask = id(step, "mask");
+        s_cos = id(step, "cos");
+        s_sin = id(step, "sin");
+        s_out = id(step, out_name);
+        if (p_x < 0 || p_mask < 0 || p_cos < 0 || p_sin < 0 || p_out < 0 || s_x < 0 || s_mask < 0 || s_cos < 0 ||
+            s_sin < 0 || s_out < 0)
+            return false;
+        p_k.resize(layers);
+        p_v.resize(layers);
+        s_pk.resize(layers);
+        s_pv.resize(layers);
+        s_nk.resize(layers);
+        s_nv.resize(layers);
+        for (int j = 0; j < layers; j++) {
+            const std::string js = std::to_string(j);
+            p_k[j] = id(prefill, ("k" + js).c_str());
+            p_v[j] = id(prefill, ("v" + js).c_str());
+            s_pk[j] = id(step, ("pk" + js).c_str());
+            s_pv[j] = id(step, ("pv" + js).c_str());
+            s_nk[j] = id(step, ("nk" + js).c_str());
+            s_nv[j] = id(step, ("nv" + js).c_str());
+            if (p_k[j] < 0 || p_v[j] < 0 || s_pk[j] < 0 || s_pv[j] < 0 || s_nk[j] < 0 || s_nv[j] < 0) return false;
+        }
+        return true;
+    }
+};
+
 struct bn_hayai : Engine {
     ncnn::Net *vision = nullptr, *prefill = nullptr, *step = nullptr;
+    DecoderIds dids;
     std::vector<float> emb;  // H_VOCAB x H_DM
 };
 
 struct bn_paddle : Engine {
     ncnn::Net *vision = nullptr, *prefill = nullptr, *step = nullptr;
+    DecoderIds dids;
     std::vector<float> emb;        // vocab x P_DT
     std::vector<float> pos_table;  // 729 x P_DV
     int vocab = 0;
@@ -1403,6 +1634,10 @@ bn_hayai* bn_hayai_load(const char* dir, int gpu, uint32_t flags, char* err, siz
             set_err(err, errlen, why);
             return nullptr;
         }
+        if (!h->dids.init(*h->prefill, *h->step, H_LAYERS, h->gpu_argmax)) {
+            set_err(err, errlen, "hayai decoder graphs missing expected blob names");
+            return nullptr;
+        }
         return h.release();
     } catch (const std::exception& e) {
         set_err(err, errlen, std::string("internal error: ") + e.what());
@@ -1517,19 +1752,24 @@ int bn_hayai_generate(bn_hayai* h, int n, const int32_t* hp, const int32_t* wp, 
             return BN_ERR_RUN;
         }
         ncnn::Extractor ep = h->ex(*h->prefill);
-        ep.input("x", x);
-        ep.input("mask", mask);
-        ep.input("cos", cs);
-        ep.input("sin", sn);
+        ep.input(h->dids.p_x, x);
+        ep.input(h->dids.p_mask, mask);
+        ep.input(h->dids.p_cos, cs);
+        ep.input(h->dids.p_sin, sn);
         for (int j = 0; j < H_LAYERS; j++)
-            if (ep.extract(("k" + std::to_string(j)).c_str(), past[2 * j], cmd) != 0 ||
-                ep.extract(("v" + std::to_string(j)).c_str(), past[2 * j + 1], cmd) != 0) {
+            if (ep.extract(h->dids.p_k[j], past[2 * j], cmd) != 0 ||
+                ep.extract(h->dids.p_v[j], past[2 * j + 1], cmd) != 0) {
                 set_err(err, errlen, "prefill failed");
                 return BN_ERR_RUN;
             }
         ncnn::VkMat keep;
         ncnn::Mat host;
-        if (h->record_ids(ep, cmd, host, keep) != 0 || cmd.submit_and_wait() != 0) {
+        if (ep.extract(h->dids.p_out, keep, cmd) != 0) {
+            set_err(err, errlen, "prefill failed");
+            return BN_ERR_RUN;
+        }
+        cmd.record_download(keep, host, h->dl);
+        if (cmd.submit_and_wait() != 0) {
             set_err(err, errlen, "prefill failed");
             return BN_ERR_RUN;
         }
@@ -1572,24 +1812,29 @@ int bn_hayai_generate(bn_hayai* h, int n, const int32_t* hp, const int32_t* wp, 
         }
         ncnn::VkCompute cmd(h->vkdev);
         ncnn::Extractor es = h->ex(*h->step);
-        es.input("x", x);
-        es.input("mask", sm);
-        es.input("cos", c1);
-        es.input("sin", s1);
+        es.input(h->dids.s_x, x);
+        es.input(h->dids.s_mask, sm);
+        es.input(h->dids.s_cos, c1);
+        es.input(h->dids.s_sin, s1);
         for (int j = 0; j < H_LAYERS; j++) {
-            es.input(("pk" + std::to_string(j)).c_str(), past[2 * j]);
-            es.input(("pv" + std::to_string(j)).c_str(), past[2 * j + 1]);
+            es.input(h->dids.s_pk[j], past[2 * j]);
+            es.input(h->dids.s_pv[j], past[2 * j + 1]);
         }
         std::vector<ncnn::VkMat> np(2 * H_LAYERS);
         for (int j = 0; j < H_LAYERS; j++)
-            if (es.extract(("nk" + std::to_string(j)).c_str(), np[2 * j], cmd) != 0 ||
-                es.extract(("nv" + std::to_string(j)).c_str(), np[2 * j + 1], cmd) != 0) {
+            if (es.extract(h->dids.s_nk[j], np[2 * j], cmd) != 0 ||
+                es.extract(h->dids.s_nv[j], np[2 * j + 1], cmd) != 0) {
                 set_err(err, errlen, "decode step failed");
                 return BN_ERR_RUN;
             }
         ncnn::VkMat keep;
         ncnn::Mat host;
-        if (h->record_ids(es, cmd, host, keep) != 0 || cmd.submit_and_wait() != 0) {
+        if (es.extract(h->dids.s_out, keep, cmd) != 0) {
+            set_err(err, errlen, "decode step failed");
+            return BN_ERR_RUN;
+        }
+        cmd.record_download(keep, host, h->dl);
+        if (cmd.submit_and_wait() != 0) {
             set_err(err, errlen, "decode step failed");
             return BN_ERR_RUN;
         }
@@ -1648,6 +1893,10 @@ bn_paddle* bn_paddle_load(const char* dir, int gpu, uint32_t flags, const int32_
         h->prefix.assign(prefix, prefix + n_prefix);
         h->suffix.assign(suffix, suffix + n_suffix);
         for (int i = 0; i < P_HD / 2; i++) h->text_inv[i] = 1.0f / std::pow(500000.0f, (float)(2 * i) / P_HD);
+        if (!h->dids.init(*h->prefill, *h->step, P_LAYERS, h->gpu_argmax)) {
+            set_err(err, errlen, "paddle decoder graphs missing expected blob names");
+            return nullptr;
+        }
         return h.release();
     } catch (const std::exception& e) {
         set_err(err, errlen, std::string("internal error: ") + e.what());
@@ -1723,10 +1972,11 @@ int bn_paddle_generate(bn_paddle* h, int n, const int32_t* gh, const int32_t* gw
     std::vector<ncnn::Mat> heads(b), tails(b);
     ncnn::Mat cs = mat2(P_HD / 2, b * S), sn = mat2(P_HD / 2, b * S);
     ncnn::Mat mask(S, S, b, (size_t)4u);
-    std::vector<char> valid((size_t)b * S, 0);
+    std::vector<int> pads(b);
     std::vector<long> base(b);
     for (int i = 0; i < b; i++) {
         const int len = npre + nimg[i] + nsuf, pad = S - len;
+        pads[i] = pad;
         heads[i] = mat2(P_DT, pad + npre);
         for (int r = 0; r < pad; r++) std::memcpy(heads[i].row(r), &h->emb[(size_t)P_PAD * P_DT], P_DT * 4);
         for (int r = 0; r < npre; r++)
@@ -1752,12 +2002,11 @@ int bn_paddle_generate(bn_paddle* h, int n, const int32_t* gh, const int32_t* gw
             mx = std::max(mx, nx + r);
         }
         base[i] = mx + 1;
-        for (int r = pad; r < S; r++) valid[(size_t)i * S + r] = 1;
         ncnn::Mat mc = mask.channel(i);
         for (int q = 0; q < S; q++) {
             float* mr = mc.row(q);
             for (int k = 0; k < S; k++) {
-                const bool allow = (k <= q && valid[(size_t)i * S + k]) || k == q;
+                const bool allow = (k <= q && k >= pad) || k == q;
                 mr[k] = allow ? 0.f : NEG_PADDLE;
             }
         }
@@ -1783,19 +2032,24 @@ int bn_paddle_generate(bn_paddle* h, int n, const int32_t* gh, const int32_t* gw
             return BN_ERR_RUN;
         }
         ncnn::Extractor ep = h->ex(*h->prefill);
-        ep.input("x", x);
-        ep.input("mask", mask);
-        ep.input("cos", cs);
-        ep.input("sin", sn);
+        ep.input(h->dids.p_x, x);
+        ep.input(h->dids.p_mask, mask);
+        ep.input(h->dids.p_cos, cs);
+        ep.input(h->dids.p_sin, sn);
         for (int j = 0; j < P_LAYERS; j++)
-            if (ep.extract(("k" + std::to_string(j)).c_str(), past[2 * j], cmd) != 0 ||
-                ep.extract(("v" + std::to_string(j)).c_str(), past[2 * j + 1], cmd) != 0) {
+            if (ep.extract(h->dids.p_k[j], past[2 * j], cmd) != 0 ||
+                ep.extract(h->dids.p_v[j], past[2 * j + 1], cmd) != 0) {
                 set_err(err, errlen, "prefill failed");
                 return BN_ERR_RUN;
             }
         ncnn::VkMat keep;
         ncnn::Mat host;
-        if (h->record_ids(ep, cmd, host, keep) != 0 || cmd.submit_and_wait() != 0) {
+        if (ep.extract(h->dids.p_out, keep, cmd) != 0) {
+            set_err(err, errlen, "prefill failed");
+            return BN_ERR_RUN;
+        }
+        cmd.record_download(keep, host, h->dl);
+        if (cmd.submit_and_wait() != 0) {
             set_err(err, errlen, "prefill failed");
             return BN_ERR_RUN;
         }
@@ -1808,7 +2062,6 @@ int bn_paddle_generate(bn_paddle* h, int n, const int32_t* gh, const int32_t* gw
     std::vector<std::vector<int>> out(b);
     std::vector<char> done(b);
     for (int i = 0; i < b; i++) done[i] = caps[i] <= 0;
-    std::vector<char> keyvalid = valid;
     int total = S;
     for (int stepi = 0; stepi < max_cap; stepi++) {
         for (int i = 0; i < b; i++) {
@@ -1821,9 +2074,10 @@ int bn_paddle_generate(bn_paddle* h, int n, const int32_t* gh, const int32_t* gw
             }
         }
         if (std::all_of(done.begin(), done.end(), [](char d) { return d; }) || stepi + 1 == max_cap) break;
+        total++;
         ncnn::Mat x = mat2(P_DT, b), c1 = mat2(P_HD / 2, b), s1 = mat2(P_HD / 2, b);
-        ncnn::Mat sm(total + 1, 1, b, (size_t)4u);
-        std::vector<char> kv2((size_t)b * (total + 1));
+        ncnn::Mat sm(total, 1, b, (size_t)4u);
+        sm.fill(0.f);
         for (int i = 0; i < b; i++) {
             const int id = done[i] ? P_PAD : tok[i];
             if (id < 0 || id >= h->vocab) {
@@ -1834,35 +2088,33 @@ int bn_paddle_generate(bn_paddle* h, int n, const int32_t* gh, const int32_t* gw
             const long p = base[i] + stepi;
             mrope(h, p, p, p, c1.row(i), s1.row(i));
             float* r = sm.channel(i);
-            for (int k = 0; k < total; k++) {
-                r[k] = keyvalid[(size_t)i * total + k] ? 0.f : NEG_PADDLE;
-                kv2[(size_t)i * (total + 1) + k] = keyvalid[(size_t)i * total + k];
-            }
-            r[total] = 0.f;
-            kv2[(size_t)i * (total + 1) + total] = 1;
+            for (int k = 0; k < pads[i]; k++) r[k] = NEG_PADDLE;
         }
-        keyvalid.swap(kv2);
-        total++;
         ncnn::VkCompute cmd(h->vkdev);
         ncnn::Extractor es = h->ex(*h->step);
-        es.input("x", x);
-        es.input("mask", sm);
-        es.input("cos", c1);
-        es.input("sin", s1);
+        es.input(h->dids.s_x, x);
+        es.input(h->dids.s_mask, sm);
+        es.input(h->dids.s_cos, c1);
+        es.input(h->dids.s_sin, s1);
         for (int j = 0; j < P_LAYERS; j++) {
-            es.input(("pk" + std::to_string(j)).c_str(), past[2 * j]);
-            es.input(("pv" + std::to_string(j)).c_str(), past[2 * j + 1]);
+            es.input(h->dids.s_pk[j], past[2 * j]);
+            es.input(h->dids.s_pv[j], past[2 * j + 1]);
         }
         std::vector<ncnn::VkMat> np(2 * P_LAYERS);
         for (int j = 0; j < P_LAYERS; j++)
-            if (es.extract(("nk" + std::to_string(j)).c_str(), np[2 * j], cmd) != 0 ||
-                es.extract(("nv" + std::to_string(j)).c_str(), np[2 * j + 1], cmd) != 0) {
+            if (es.extract(h->dids.s_nk[j], np[2 * j], cmd) != 0 ||
+                es.extract(h->dids.s_nv[j], np[2 * j + 1], cmd) != 0) {
                 set_err(err, errlen, "decode step failed");
                 return BN_ERR_RUN;
             }
         ncnn::VkMat keep;
         ncnn::Mat host;
-        if (h->record_ids(es, cmd, host, keep) != 0 || cmd.submit_and_wait() != 0) {
+        if (es.extract(h->dids.s_out, keep, cmd) != 0) {
+            set_err(err, errlen, "decode step failed");
+            return BN_ERR_RUN;
+        }
+        cmd.record_download(keep, host, h->dl);
+        if (cmd.submit_and_wait() != 0) {
             set_err(err, errlen, "decode step failed");
             return BN_ERR_RUN;
         }

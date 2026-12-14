@@ -10,22 +10,32 @@ pub const MAX_SIDE: usize = 640;
 /// Canvas sides are multiples of the network's largest stride.
 pub const STRIDE: usize = 32;
 
+const INV_255: [f32; 256] = {
+    let mut t = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = i as f32 / 255.0;
+        i += 1;
+    }
+    t
+};
+
 /// The canvas as the network's `images` tensor without its batch axis: `[3, h, w]`,
 /// red plane first, each byte as `f32::from(v) / 255.0`.
 pub fn canvas_chw(canvas: &Rgb) -> Vec<f32> {
     let plane = canvas.width * canvas.height;
     let mut x = vec![0.0f32; 3 * plane];
-    for (at, px) in canvas
-        .data
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .enumerate()
-        .take(plane)
+    let (r, rest) = x.split_at_mut(plane);
+    let (g, b) = rest.split_at_mut(plane);
+    for (((dr, dg), db), px) in r
+        .iter_mut()
+        .zip(g.iter_mut())
+        .zip(b.iter_mut())
+        .zip(canvas.data.as_chunks::<3>().0)
     {
-        x[at] = f32::from(px[0]) / 255.0;
-        x[plane + at] = f32::from(px[1]) / 255.0;
-        x[2 * plane + at] = f32::from(px[2]) / 255.0;
+        *dr = INV_255[px[0] as usize];
+        *dg = INV_255[px[1] as usize];
+        *db = INV_255[px[2] as usize];
     }
     x
 }

@@ -3,6 +3,8 @@
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::Path;
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tch::{Device as TDev, Kind, Tensor};
 use torch_sys::C_tensor;
@@ -108,6 +110,7 @@ impl Aoti {
         }
         #[cfg(windows)]
         pin_msvc_openmp();
+        OMP_GEN.fetch_add(1, Ordering::Release);
         Ok(Self {
             h,
             name: path.display().to_string(),
@@ -177,17 +180,28 @@ impl Aoti {
     }
 
     /// Runs the graph. Inputs must be contiguous (the package bakes the example strides
-    /// in); outputs are made contiguous for the same reason.
+    /// in); `bt_aoti_run` makes non-contiguous outputs contiguous in C++ before returning.
     pub fn run(&self, ins: &[&Tensor]) -> Result<Vec<Tensor>, TorchError> {
-        let ptrs: Vec<*mut C_tensor> = ins.iter().map(|t| t.as_ptr() as *mut C_tensor).collect();
-        let mut outs: Vec<*mut C_tensor> = vec![std::ptr::null_mut(); MAX_OUTPUTS];
+        const STACK_IN: usize = 64;
+        let mut stack_in = [std::ptr::null_mut::<C_tensor>(); STACK_IN];
+        let heap_in: Vec<*mut C_tensor>;
+        let in_ptr = if ins.len() <= STACK_IN {
+            for (slot, t) in stack_in.iter_mut().zip(ins) {
+                *slot = t.as_ptr() as *mut C_tensor;
+            }
+            stack_in.as_ptr()
+        } else {
+            heap_in = ins.iter().map(|t| t.as_ptr() as *mut C_tensor).collect();
+            heap_in.as_ptr()
+        };
+        let mut outs = [std::ptr::null_mut::<C_tensor>(); MAX_OUTPUTS];
         let mut err = std::ptr::null_mut();
         // SAFETY: the tensors outlive the call; `outs` has MAX_OUTPUTS slots.
         let n = unsafe {
             bt_aoti_run(
                 self.h,
-                ptrs.as_ptr(),
-                ptrs.len() as c_int,
+                in_ptr,
+                ins.len() as c_int,
                 outs.as_mut_ptr(),
                 MAX_OUTPUTS as c_int,
                 &mut err,
@@ -196,12 +210,11 @@ impl Aoti {
         if n < 0 {
             return Err(TorchError::Run(format!("{}: {}", self.name, take_err(err))));
         }
-        // AOTI may hand outputs back in a non-dense layout (seen: paddle prefill KV
-        // (10240,128,256,1)) while the next graph assumes the dense example strides.
+        // `bt_aoti_run` already made every output contiguous in C++.
         Ok(outs[..n as usize]
             .iter()
             // SAFETY: each slot is a heap `at::Tensor*` the shim gave us to own.
-            .map(|&p| unsafe { Tensor::from_ptr(p) }.contiguous())
+            .map(|&p| unsafe { Tensor::from_ptr(p) })
             .collect())
     }
 }
@@ -375,15 +388,38 @@ fn loaded_omp_setters() -> Vec<OmpSetNumThreads> {
     out
 }
 
+/// Bumped whenever a new AOTI package loads (which may pull in an OpenMP runtime such as
+/// `vcomp140.dll`), so `set_omp_threads` refreshes its cached function pointers lazily
+/// without calling `dlopen(RTLD_NOLOAD)` on every inference call.
+static OMP_GEN: AtomicU64 = AtomicU64::new(1);
+static OMP_CACHE: RwLock<(u64, Vec<OmpSetNumThreads>)> = RwLock::new((0, Vec::new()));
+
 /// Sets the calling thread's OpenMP width in every loaded OpenMP runtime (the setting
-/// is per thread, and per runtime). Cheap: no libtorch cache is touched.
+/// is per thread, and per runtime). Cheap: no libtorch cache is touched and `dlopen`
+/// runs only when a new package has loaded since the last call.
 pub fn set_omp_threads(n: u32) {
     if n == 0 {
         return;
     }
-    for f in loaded_omp_setters() {
+    let epoch = OMP_GEN.load(Ordering::Acquire);
+    {
+        let cache = OMP_CACHE.read().unwrap_or_else(|p| p.into_inner());
+        if cache.0 == epoch {
+            for &f in &cache.1 {
+                // SAFETY: a plain C call with an int.
+                unsafe { f(n as std::ffi::c_int) };
+            }
+            return;
+        }
+    }
+    let setters = loaded_omp_setters();
+    for &f in &setters {
         // SAFETY: a plain C call with an int.
         unsafe { f(n as std::ffi::c_int) };
+    }
+    let mut cache = OMP_CACHE.write().unwrap_or_else(|p| p.into_inner());
+    if cache.0 < epoch {
+        *cache = (epoch, setters);
     }
 }
 

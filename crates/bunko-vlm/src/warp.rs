@@ -5,7 +5,7 @@
 //! pixel in f32 (spec §3.4): OpenCV 5.0's kernels are not reproduced bit-for-bit, the
 //! measured difference of this model is ±1 on < 0.1 % of channel values (open question Q2).
 
-use crate::image::Bgr;
+use crate::image::{Bgr, Rgb};
 
 /// A 3×3 row-major homography, f64.
 pub type Mat3 = [f64; 9];
@@ -124,45 +124,58 @@ pub fn warp_perspective(
     interp: Interp,
     border: Border,
 ) -> Option<Bgr> {
-    let inv = invert3(m)?;
-    let mf: [f32; 9] = inv.map(|v| v as f32);
     let mut out = Bgr::new(w, h);
-    if img.width == 0 || img.height == 0 {
-        return Some(out);
-    }
-    for y in 0..h {
-        let yf = y as f32;
-        let bx = mf[1] * yf + mf[2];
-        let by = mf[4] * yf + mf[5];
-        let bw = mf[7] * yf + mf[8];
-        for x in 0..w {
-            let xf = x as f32;
-            let wv = mf[6] * xf + bw;
-            let iw = if wv != 0.0 { 1.0 / wv } else { 0.0 };
-            let sx = (mf[0] * xf + bx) * iw;
-            let sy = (mf[3] * xf + by) * iw;
-            let px = match interp {
-                Interp::Linear => sample_linear(img, sx, sy, border),
-                Interp::Cubic => sample_cubic(img, sx, sy, border),
-            };
-            let d = (y * w + x) * 3;
-            out.data[d..d + 3].copy_from_slice(&px);
-        }
-    }
+    warp_into::<false>(img, m, w, h, interp, border, &mut out.data)?;
     Some(out)
 }
 
+/// Fused [`warp_perspective`] + BGR-to-RGB channel swap in a single pass.
+pub fn warp_perspective_rgb(
+    img: &Bgr,
+    m: &Mat3,
+    w: usize,
+    h: usize,
+    interp: Interp,
+    border: Border,
+) -> Option<Rgb> {
+    let mut out = Rgb::new(w, h);
+    warp_into::<true>(img, m, w, h, interp, border, &mut out.data)?;
+    Some(out)
+}
+
+fn warp_into<const SWAP_RB: bool>(
+    img: &Bgr,
+    m: &Mat3,
+    w: usize,
+    h: usize,
+    interp: Interp,
+    border: Border,
+    out: &mut [u8],
+) -> Option<()> {
+    let inv = invert3(m)?;
+    let mf: [f32; 9] = inv.map(|v| v as f32);
+    if img.width == 0 || img.height == 0 {
+        return Some(());
+    }
+    match (interp, border) {
+        (Interp::Linear, Border::Black) => warp_linear::<false, SWAP_RB>(img, &mf, w, h, out),
+        (Interp::Linear, Border::Replicate) => warp_linear::<true, SWAP_RB>(img, &mf, w, h, out),
+        (Interp::Cubic, Border::Black) => warp_cubic::<false, SWAP_RB>(img, &mf, w, h, out),
+        (Interp::Cubic, Border::Replicate) => warp_cubic::<true, SWAP_RB>(img, &mf, w, h, out),
+    }
+    Some(())
+}
+
 #[inline]
-fn tap(img: &Bgr, x: i64, y: i64, border: Border) -> [f32; 3] {
+fn tap_const<const REPLICATE: bool>(img: &Bgr, x: i64, y: i64) -> [f32; 3] {
     let (w, h) = (img.width as i64, img.height as i64);
-    let (x, y) = match border {
-        Border::Black => {
-            if x < 0 || y < 0 || x >= w || y >= h {
-                return [0.0; 3];
-            }
-            (x, y)
+    let (x, y) = if REPLICATE {
+        (x.clamp(0, w - 1), y.clamp(0, h - 1))
+    } else {
+        if x < 0 || y < 0 || x >= w || y >= h {
+            return [0.0; 3];
         }
-        Border::Replicate => (x.clamp(0, w - 1), y.clamp(0, h - 1)),
+        (x, y)
     };
     let i = ((y * w + x) * 3) as usize;
     [
@@ -190,21 +203,65 @@ fn floor_coord(v: f32) -> Option<(i64, f32)> {
     Some((f as i64, v - f))
 }
 
-fn sample_linear(img: &Bgr, sx: f32, sy: f32, border: Border) -> [u8; 3] {
-    let (Some((x0, a)), Some((y0, b))) = (floor_coord(sx), floor_coord(sy)) else {
-        return [0; 3];
-    };
-    let p00 = tap(img, x0, y0, border);
-    let p01 = tap(img, x0 + 1, y0, border);
-    let p10 = tap(img, x0, y0 + 1, border);
-    let p11 = tap(img, x0 + 1, y0 + 1, border);
-    let mut out = [0u8; 3];
-    for c in 0..3 {
-        let t = p00[c] + a * (p01[c] - p00[c]);
-        let u = p10[c] + a * (p11[c] - p10[c]);
-        out[c] = sat(t + b * (u - t));
+fn warp_linear<const REPLICATE: bool, const SWAP_RB: bool>(
+    img: &Bgr,
+    mf: &[f32; 9],
+    w: usize,
+    h: usize,
+    out: &mut [u8],
+) {
+    let (sw, sh) = (img.width, img.height);
+    let (sw_i, sh_i) = (sw as i64, sh as i64);
+    let row_stride = sw * 3;
+    for y in 0..h {
+        let yf = y as f32;
+        let bx = mf[1] * yf + mf[2];
+        let by = mf[4] * yf + mf[5];
+        let bw = mf[7] * yf + mf[8];
+        let drow = out[y * w * 3..(y + 1) * w * 3].as_chunks_mut::<3>().0;
+        for (x, dpx) in drow.iter_mut().enumerate() {
+            let xf = x as f32;
+            let wv = mf[6] * xf + bw;
+            let iw = if wv != 0.0 { 1.0 / wv } else { 0.0 };
+            let sx = (mf[0] * xf + bx) * iw;
+            let sy = (mf[3] * xf + by) * iw;
+            let (Some((x0, a)), Some((y0, b))) = (floor_coord(sx), floor_coord(sy)) else {
+                *dpx = [0; 3];
+                continue;
+            };
+            let mut px = [0u8; 3];
+            if x0 >= 0 && x0 + 1 < sw_i && y0 >= 0 && y0 + 1 < sh_i {
+                let i0 = y0 as usize * row_stride + x0 as usize * 3;
+                let i1 = i0 + row_stride;
+                let r0 = &img.data[i0..i0 + 6];
+                let r1 = &img.data[i1..i1 + 6];
+                for c in 0..3 {
+                    let p00 = f32::from(r0[c]);
+                    let p01 = f32::from(r0[3 + c]);
+                    let p10 = f32::from(r1[c]);
+                    let p11 = f32::from(r1[3 + c]);
+                    let t = p00 + a * (p01 - p00);
+                    let u = p10 + a * (p11 - p10);
+                    px[c] = sat(t + b * (u - t));
+                }
+            } else {
+                let p00 = tap_const::<REPLICATE>(img, x0, y0);
+                let p01 = tap_const::<REPLICATE>(img, x0 + 1, y0);
+                let p10 = tap_const::<REPLICATE>(img, x0, y0 + 1);
+                let p11 = tap_const::<REPLICATE>(img, x0 + 1, y0 + 1);
+                for c in 0..3 {
+                    let t = p00[c] + a * (p01[c] - p00[c]);
+                    let u = p10[c] + a * (p11[c] - p10[c]);
+                    px[c] = sat(t + b * (u - t));
+                }
+            }
+            *dpx = if SWAP_RB {
+                [px[2], px[1], px[0]]
+            } else {
+                px
+            };
+        }
     }
-    out
 }
 
 /// OpenCV's `interpolateCubic` weights for fraction `x`.
@@ -217,26 +274,71 @@ fn cubic_weights(x: f32) -> [f32; 4] {
     [c0, c1, c2, 1.0 - c0 - c1 - c2]
 }
 
-fn sample_cubic(img: &Bgr, sx: f32, sy: f32, border: Border) -> [u8; 3] {
-    let (Some((x0, a)), Some((y0, b))) = (floor_coord(sx), floor_coord(sy)) else {
-        return [0; 3];
-    };
-    let wx = cubic_weights(a);
-    let wy = cubic_weights(b);
-    let mut acc = [0f32; 3];
-    for (r, wyr) in wy.iter().enumerate() {
-        let mut row = [0f32; 3];
-        for (c, wxc) in wx.iter().enumerate() {
-            let p = tap(img, x0 - 1 + c as i64, y0 - 1 + r as i64, border);
-            for k in 0..3 {
-                row[k] += wxc * p[k];
+fn warp_cubic<const REPLICATE: bool, const SWAP_RB: bool>(
+    img: &Bgr,
+    mf: &[f32; 9],
+    w: usize,
+    h: usize,
+    out: &mut [u8],
+) {
+    let (sw, sh) = (img.width, img.height);
+    let (sw_i, sh_i) = (sw as i64, sh as i64);
+    let row_stride = sw * 3;
+    for y in 0..h {
+        let yf = y as f32;
+        let bx = mf[1] * yf + mf[2];
+        let by = mf[4] * yf + mf[5];
+        let bw = mf[7] * yf + mf[8];
+        let drow = out[y * w * 3..(y + 1) * w * 3].as_chunks_mut::<3>().0;
+        for (x, dpx) in drow.iter_mut().enumerate() {
+            let xf = x as f32;
+            let wv = mf[6] * xf + bw;
+            let iw = if wv != 0.0 { 1.0 / wv } else { 0.0 };
+            let sx = (mf[0] * xf + bx) * iw;
+            let sy = (mf[3] * xf + by) * iw;
+            let (Some((x0, a)), Some((y0, b))) = (floor_coord(sx), floor_coord(sy)) else {
+                *dpx = [0; 3];
+                continue;
+            };
+            let wx = cubic_weights(a);
+            let wy = cubic_weights(b);
+            let mut acc = [0f32; 3];
+            let (ix, iy) = (x0 - 1, y0 - 1);
+            if ix >= 0 && ix + 3 < sw_i && iy >= 0 && iy + 3 < sh_i {
+                let ix3 = (ix as usize) * 3;
+                let iy0 = iy as usize;
+                for (r, &wyr) in wy.iter().enumerate() {
+                    let base = (iy0 + r) * row_stride + ix3;
+                    let s = &img.data[base..base + 12];
+                    for c in 0..3 {
+                        let row = wx[0] * f32::from(s[c])
+                            + wx[1] * f32::from(s[3 + c])
+                            + wx[2] * f32::from(s[6 + c])
+                            + wx[3] * f32::from(s[9 + c]);
+                        acc[c] += wyr * row;
+                    }
+                }
+            } else {
+                for (r, wyr) in wy.iter().enumerate() {
+                    let mut row = [0f32; 3];
+                    for (c, wxc) in wx.iter().enumerate() {
+                        let p = tap_const::<REPLICATE>(img, ix + c as i64, iy + r as i64);
+                        for k in 0..3 {
+                            row[k] += wxc * p[k];
+                        }
+                    }
+                    for k in 0..3 {
+                        acc[k] += wyr * row[k];
+                    }
+                }
             }
-        }
-        for k in 0..3 {
-            acc[k] += wyr * row[k];
+            *dpx = if SWAP_RB {
+                [sat(acc[2]), sat(acc[1]), sat(acc[0])]
+            } else {
+                acc.map(sat)
+            };
         }
     }
-    acc.map(sat)
 }
 
 #[cfg(test)]

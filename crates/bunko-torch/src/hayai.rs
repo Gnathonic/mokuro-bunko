@@ -43,6 +43,24 @@ pub struct HayaiFiles<'a> {
 /// Resized position tables by (hp, wp) patch grid.
 type PosCache = Mutex<HashMap<(usize, usize), Arc<Vec<f32>>>>;
 
+/// Bound on cached resized position tables.
+const POS_CACHE_MAX: usize = 64;
+
+/// How often the GPU-resident I/O v2 decode loop polls whether every row has finished.
+const SYNC_STRIDE: usize = 4;
+
+/// Exact lookup table for `(v * ((1.0f64 / 255.0) as f32) - 0.5) / 0.5`.
+const NORM_LUT: [f32; 256] = {
+    let inv255 = (1.0f64 / 255.0) as f32;
+    let mut lut = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        lut[i] = (i as f32 * inv255 - 0.5) / 0.5;
+        i += 1;
+    }
+    lut
+};
+
 pub struct TorchHayai {
     vision: Aoti,
     prefill: Aoti,
@@ -128,6 +146,14 @@ impl TorchHayai {
             }
         }
         let rows = (MAX_NEW_TOKENS + 1) as i64;
+        // Pre-expand to [rows, BATCH, 1, D_AXIS] once so each decode step takes a
+        // zero-copy contiguous `narrow(0, 0, b)` view without `.expand().contiguous()`.
+        let text_cos = dev_f32(&tc, &[rows, 1, 1, D_AXIS as i64], dev)
+            .expand([rows, BATCH as i64, 1, D_AXIS as i64], false)
+            .contiguous();
+        let text_sin = dev_f32(&ts, &[rows, 1, 1, D_AXIS as i64], dev)
+            .expand([rows, BATCH as i64, 1, D_AXIS as i64], false)
+            .contiguous();
         Ok(Self {
             vision,
             prefill,
@@ -143,8 +169,8 @@ impl TorchHayai {
             d_model,
             detok,
             budget,
-            text_cos: dev_f32(&tc, &[rows, D_AXIS as i64], dev),
-            text_sin: dev_f32(&ts, &[rows, D_AXIS as i64], dev),
+            text_cos,
+            text_sin,
             gpu_lock: Mutex::new(()),
         })
     }
@@ -189,10 +215,11 @@ impl TorchHayai {
             }
         }
         let r = Arc::new(r);
-        self.pos_cache
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert((hp, wp), Arc::clone(&r));
+        let mut cache = self.pos_cache.lock().unwrap_or_else(|p| p.into_inner());
+        if cache.len() >= POS_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert((hp, wp), Arc::clone(&r));
         r
     }
 
@@ -211,7 +238,6 @@ impl TorchHayai {
         let mut pmask = vec![0f32; b * p];
         let mut pos = vec![0f32; b * p * pd];
         let mut shapes = vec![(0usize, 0usize); b];
-        let inv255 = (1.0f64 / 255.0) as f32;
         let tasks: Vec<_> = crops
             .iter()
             .zip(pv.chunks_mut(p * PATCH_DIM))
@@ -226,13 +252,13 @@ impl TorchHayai {
             for py in 0..hp {
                 for px in 0..wp {
                     let base = (py * wp + px) * PATCH_DIM;
+                    let dst_patch = &mut pv[base..base + PATCH_DIM];
                     for iy in 0..PATCH {
-                        for ix in 0..PATCH {
-                            let s = ((py * PATCH + iy) * tw + px * PATCH + ix) * 3;
-                            for c in 0..3 {
-                                let v = f32::from(img.data[s + c]);
-                                pv[base + (iy * PATCH + ix) * 3 + c] = (v * inv255 - 0.5) / 0.5;
-                            }
+                        let s0 = ((py * PATCH + iy) * tw + px * PATCH) * 3;
+                        let src_row = &img.data[s0..s0 + PATCH * 3];
+                        let dst_row = &mut dst_patch[iy * PATCH * 3..(iy + 1) * PATCH * 3];
+                        for (o, &v) in dst_row.iter_mut().zip(src_row) {
+                            *o = NORM_LUT[usize::from(v)];
                         }
                     }
                 }
@@ -285,21 +311,38 @@ impl TorchHayai {
         let f = freqs();
         let mut cos = vec![1f32; b * l0 * D_AXIS];
         let mut sin = vec![0f32; b * l0 * D_AXIS];
+        let mut y_cos = Vec::new();
+        let mut y_sin = Vec::new();
+        let mut x_cos = Vec::new();
+        let mut x_sin = Vec::new();
         for (i, &(_, _, ho, wo)) in outs.iter().enumerate() {
-            for t in 0..(ho * wo).min(m) {
-                let (y, xx) = ((t / wo) as f32, (t % wo) as f32);
-                let row = (i * l0 + t) * D_AXIS;
-                for (k, &fk) in f.iter().enumerate() {
-                    cos[row + k] = (y * fk).cos();
-                    sin[row + k] = (y * fk).sin();
-                    cos[row + 16 + k] = (xx * fk).cos();
-                    sin[row + 16 + k] = (xx * fk).sin();
+            y_cos.clear();
+            y_sin.clear();
+            for y in 0..ho {
+                let yf = y as f32;
+                for &fk in &f {
+                    let a = yf * fk;
+                    y_cos.push(a.cos());
+                    y_sin.push(a.sin());
                 }
             }
-            let row = (i * l0 + m) * D_AXIS;
-            for k in 0..D_AXIS {
-                cos[row + k] = 1.0; // text position 0
-                sin[row + k] = 0.0;
+            x_cos.clear();
+            x_sin.clear();
+            for x in 0..wo {
+                let xf = x as f32;
+                for &fk in &f {
+                    let a = xf * fk;
+                    x_cos.push(a.cos());
+                    x_sin.push(a.sin());
+                }
+            }
+            for t in 0..(ho * wo).min(m) {
+                let (y, x) = (t / wo, t % wo);
+                let row = (i * l0 + t) * D_AXIS;
+                cos[row..row + 16].copy_from_slice(&y_cos[y * 16..(y + 1) * 16]);
+                sin[row..row + 16].copy_from_slice(&y_sin[y * 16..(y + 1) * 16]);
+                cos[row + 16..row + 32].copy_from_slice(&x_cos[x * 16..(x + 1) * 16]);
+                sin[row + 16..row + 32].copy_from_slice(&x_sin[x * 16..(x + 1) * 16]);
             }
         }
 
@@ -328,11 +371,73 @@ impl TorchHayai {
             &dev_f32(&sin, &[bi, l0i, D_AXIS as i64], dev),
         ])?;
         let (first, mut live_t, mut past) = split_decoder_out(out, self.io)?;
-        let mut nxt = host_i64(&first)?;
         let mut seqlen = l0;
+        let kb = dev_f32(&key_bias, &[bi, mi], dev);
+        // Pre-allocate full step attention mask [b, l0 + MAX_NEW_TOKENS] once on device.
+        let step_mask = Tensor::zeros([bi, (l0 + MAX_NEW_TOKENS) as i64], (Kind::Float, dev));
+        step_mask.narrow(1, 0, mi).copy_(&kb);
+        drop(kb);
+
+        if self.io >= 2 {
+            // I/O v2: keep token ids and live mask on device throughout decode, polling
+            // `live.any()` every `SYNC_STRIDE` steps and doing one D2H transfer at the end.
+            let mut nxt_t = first;
+            let mut cols: Vec<Tensor> = Vec::with_capacity(MAX_NEW_TOKENS);
+            cols.push(nxt_t.shallow_clone());
+            for step in 1..MAX_NEW_TOKENS {
+                if crate::runtime::shutting_down() {
+                    return Err(TorchError::Run("the process is exiting".into()));
+                }
+                if (step == 1 || step % SYNC_STRIDE == 0)
+                    && let Some(l) = &live_t
+                    && !bool::try_from(&l.any()).unwrap_or(true)
+                {
+                    break;
+                }
+                let xs = self.emb.index_select(0, &nxt_t).view([bi, 1, dm]);
+                let ms = step_mask
+                    .narrow(1, 0, (seqlen + 1) as i64)
+                    .contiguous()
+                    .view([bi, 1, 1, (seqlen + 1) as i64]);
+                let cs = self.text_cos.get(step as i64).narrow(0, 0, bi);
+                let sn = self.text_sin.get(step as i64).narrow(0, 0, bi);
+                let mut ins: Vec<&Tensor> = Vec::with_capacity(5 + past.len());
+                ins.push(&xs);
+                ins.push(&ms);
+                ins.push(&cs);
+                ins.push(&sn);
+                if let Some(l) = &live_t {
+                    ins.push(l);
+                }
+                ins.extend(past.iter());
+                let out = self.step.run(&ins)?;
+                drop(ins);
+                let (got, lt, p) = split_decoder_out(out, self.io)?;
+                (live_t, past) = (lt, p);
+                seqlen += 1;
+                cols.push(got.shallow_clone());
+                nxt_t = got;
+            }
+            let n_steps = cols.len();
+            let flat = host_i64(&Tensor::stack(&cols, 1).reshape([-1]))?;
+            return Ok((0..b)
+                .map(|i| {
+                    let mut out = Vec::new();
+                    for &t in &flat[i * n_steps..(i + 1) * n_steps] {
+                        if t == EOS_I || t == PAD_I {
+                            break;
+                        }
+                        out.push(t as u32);
+                    }
+                    out
+                })
+                .collect());
+        }
+
+        // Legacy I/O v1 fallback (host-tracked live mask).
+        let mut nxt = host_i64(&first)?;
         let mut toks: Vec<Vec<u32>> = nxt.iter().map(|&t| vec![t as u32]).collect();
         let mut live: Vec<bool> = nxt.iter().map(|&t| t != EOS_I && t != PAD_I).collect();
-        let kb = dev_f32(&key_bias, &[bi, mi], dev);
         for step in 1..MAX_NEW_TOKENS {
             if crate::runtime::shutting_down() {
                 return Err(TorchError::Run("the process is exiting".into()));
@@ -342,31 +447,23 @@ impl TorchHayai {
             }
             let ids = dev_i64(&nxt, &[bi], dev);
             let xs = self.emb.index_select(0, &ids).view([bi, 1, dm]);
-            let tail = Tensor::zeros([bi, (seqlen + 1 - m) as i64], (Kind::Float, dev));
-            let ms = Tensor::cat(&[&kb, &tail], 1).view([bi, 1, 1, (seqlen + 1) as i64]);
-            let cs = self
-                .text_cos
-                .get(step as i64)
-                .view([1, 1, D_AXIS as i64])
-                .expand([bi, 1, D_AXIS as i64], false)
-                .contiguous();
-            let sn = self
-                .text_sin
-                .get(step as i64)
-                .view([1, 1, D_AXIS as i64])
-                .expand([bi, 1, D_AXIS as i64], false)
-                .contiguous();
-            let mut ins: Vec<&Tensor> = vec![&xs, &ms, &cs, &sn];
-            if let Some(l) = &live_t {
-                ins.push(l);
-            }
+            let ms = step_mask
+                .narrow(1, 0, (seqlen + 1) as i64)
+                .contiguous()
+                .view([bi, 1, 1, (seqlen + 1) as i64]);
+            let cs = self.text_cos.get(step as i64).narrow(0, 0, bi);
+            let sn = self.text_sin.get(step as i64).narrow(0, 0, bi);
+            let mut ins: Vec<&Tensor> = Vec::with_capacity(4 + past.len());
+            ins.push(&xs);
+            ins.push(&ms);
+            ins.push(&cs);
+            ins.push(&sn);
             ins.extend(past.iter());
             let out = self.step.run(&ins)?;
             drop(ins);
-            let (got, lt, p) = split_decoder_out(out, self.io)?;
-            (live_t, past) = (lt, p);
+            let (got, _lt, p) = split_decoder_out(out, self.io)?;
+            past = p;
             seqlen += 1;
-            // I/O v2 already masks finished rows to PAD; the host rule below is the same.
             let got = host_i64(&got)?;
             for i in 0..b {
                 nxt[i] = if live[i] { got[i] } else { PAD_I };

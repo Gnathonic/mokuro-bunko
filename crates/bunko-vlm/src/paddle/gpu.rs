@@ -46,9 +46,17 @@ pub(crate) fn prefill_chunk(rows: usize, keys: usize) -> usize {
     (ATTN_ELEMS / (rows * 16 * keys).max(1)).max(16)
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Slot {
+    Own(usize),
+    Weight(usize),
+}
+
 struct Graph {
     s: SharedSession,
-    ins: Vec<String>,
+    /// Pre-resolved input slots: 1 entry for shared graphs (`layer = None`), or `layers`
+    /// entries for per-layer graphs (zero `format!`/`HashMap` work per forward pass).
+    slots: Vec<Vec<Slot>>,
 }
 
 impl Graph {
@@ -57,17 +65,45 @@ impl Graph {
         dir: &Path,
         part: &str,
         opts: &SessionOptions,
+        own_names: &[&str],
+        weight_idx: &HashMap<String, usize>,
+        layers: Option<usize>,
     ) -> Result<Self, VlmError> {
         let s = factory.open(&dir.join(file(part)), opts)?;
-        let ins = s.input_names().map(str::to_owned).collect();
-        Ok(Self { s, ins })
+        let ins: Vec<String> = s.input_names().map(str::to_owned).collect();
+        let resolve_for = |layer: Option<usize>| -> Result<Vec<Slot>, VlmError> {
+            ins.iter()
+                .map(|n| {
+                    if let Some(pos) = own_names.iter().position(|&k| k == n) {
+                        Ok(Slot::Own(pos))
+                    } else if let Some(idx) =
+                        layer.and_then(|i| weight_idx.get(&format!("L{i}.{n}")).copied())
+                    {
+                        Ok(Slot::Weight(idx))
+                    } else if let Some(&idx) = weight_idx.get(n) {
+                        Ok(Slot::Weight(idx))
+                    } else {
+                        Err(VlmError::Asset(format!(
+                            "paddle vision ({part}): no value for input {n}"
+                        )))
+                    }
+                })
+                .collect()
+        };
+        let slots = match layers {
+            None => vec![resolve_for(None)?],
+            Some(n) => (0..n)
+                .map(|i| resolve_for(Some(i)))
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        Ok(Self { s, slots })
     }
 }
 
 /// The vision tower, layer by layer, its weights resident on the device.
 pub(crate) struct LayeredVision {
     // Field order matters: the weights drop before their allocator.
-    weights: HashMap<String, DynValue>,
+    weights: Vec<DynValue>,
     alloc: Mutex<Option<Allocator>>,
     embed: Graph,
     layer: Graph,
@@ -109,13 +145,12 @@ impl LayeredVision {
                 .ok_or_else(|| VlmError::Asset(format!("{META}: no {k}")))
         };
         let (layers, whole_max, chunk) = (num("layers")?, num("whole_max")?, num("chunk")?);
-        let g = |p| Graph::open(factory, dir, p, opts);
-        let embed = g("embed")?;
+        let embed_s = factory.open(&dir.join(file("embed")), opts)?;
         // upload: one run of the weights graph, every output preallocated on the device
         // from a long-lived session's allocator; the weights session (and its own copy of
         // the weights) is dropped right after
         let _g = WebGpuGuard::lock();
-        let alloc = embed.s.device_allocator()?;
+        let alloc = embed_s.device_allocator()?;
         let wg = factory.open(&dir.join(file("weights")), opts)?;
         let names: Vec<String> = wg.output_names().map(str::to_owned).collect();
         let slots = match &alloc {
@@ -134,55 +169,112 @@ impl LayeredVision {
                 .collect::<Result<Vec<_>, _>>()?,
             None => Vec::new(),
         };
-        let out = wg.run(&[], slots)?;
-        let weights = names.into_iter().zip(out).collect();
+        let weights = wg.run(&[], slots)?;
         drop(wg);
+        let weight_idx: HashMap<String, usize> = names
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| (n, i))
+            .collect();
+        let embed_own = ["pixel_values", "pos_idx", "pos_w"];
+        let embed_slots = embed_s
+            .input_names()
+            .map(|n| {
+                if let Some(pos) = embed_own.iter().position(|&k| k == n) {
+                    Ok(Slot::Own(pos))
+                } else if let Some(&idx) = weight_idx.get(n) {
+                    Ok(Slot::Weight(idx))
+                } else {
+                    Err(VlmError::Asset(format!(
+                        "paddle vision (embed): no value for input {n}"
+                    )))
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let embed = Graph {
+            s: embed_s,
+            slots: vec![embed_slots],
+        };
+        let layer = Graph::open(
+            factory,
+            dir,
+            "layer",
+            opts,
+            &["x", "cos", "sin"],
+            &weight_idx,
+            Some(layers),
+        )?;
+        let qkv = Graph::open(
+            factory,
+            dir,
+            "qkv",
+            opts,
+            &["x", "cos", "sin"],
+            &weight_idx,
+            Some(layers),
+        )?;
+        let attn = Graph::open(
+            factory,
+            dir,
+            "attn",
+            opts,
+            &["q", "kT", "v", "start", "end"],
+            &weight_idx,
+            None,
+        )?;
+        let post = Graph::open(
+            factory,
+            dir,
+            "post",
+            opts,
+            &["x", "o"],
+            &weight_idx,
+            Some(layers),
+        )?;
+        let tail = Graph::open(
+            factory,
+            dir,
+            "tail",
+            opts,
+            &["x", "merge_idx"],
+            &weight_idx,
+            None,
+        )?;
         Ok(Self {
             weights,
             alloc: Mutex::new(alloc),
             embed,
-            layer: g("layer")?,
-            qkv: g("qkv")?,
-            attn: g("attn")?,
-            post: g("post")?,
-            tail: g("tail")?,
+            layer,
+            qkv,
+            attn,
+            post,
+            tail,
             layers,
             whole_max,
             chunk,
         })
     }
 
-    /// Runs `g` with inputs looked up by name: `own` first, then layer `layer`'s weights
-    /// (`L<i>.<name>`), then the shared weights. Outputs: device tensors of the given
-    /// shapes (in output order), or host values where the shape is None.
+    /// Runs `g` using pre-resolved input slots for `layer` (0 when shared).
     fn run(
         &self,
         g: &Graph,
-        own: &[(&str, &DynValue)],
-        layer: Option<usize>,
-        out_shapes: &[Option<Vec<usize>>],
+        own: &[&DynValue],
+        layer: usize,
+        out_shapes: &[Option<&[usize]>],
     ) -> Result<Vec<DynValue>, VlmError> {
-        let feeds = g
-            .ins
+        let feeds: Vec<&DynValue> = g.slots[layer]
             .iter()
-            .map(|n| {
-                own.iter()
-                    .find(|(k, _)| k == n)
-                    .map(|(_, v)| *v)
-                    .or_else(|| layer.and_then(|i| self.weights.get(&format!("L{i}.{n}"))))
-                    .or_else(|| self.weights.get(n))
-                    .ok_or_else(|| VlmError::Runtime(format!("paddle vision: no value for {n}")))
+            .map(|&slot| match slot {
+                Slot::Own(i) => own[i],
+                Slot::Weight(i) => &self.weights[i],
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect();
         let a = self.alloc.lock().unwrap_or_else(|p| p.into_inner());
         let slots = match a.as_ref() {
             Some(a) => out_shapes
                 .iter()
-                .map(|s| {
-                    s.as_ref()
-                        .map(|s| tensor::alloc(a, FloatKind::F32, s))
-                        .transpose()
-                })
+                .map(|s| s.map(|s| tensor::alloc(a, FloatKind::F32, s)).transpose())
                 .collect::<Result<Vec<_>, _>>()?,
             None => Vec::new(),
         };
@@ -210,34 +302,27 @@ impl LayeredVision {
         let pw = floats(k, &[n, 4], pos_w)?;
         let cos = floats(k, &[n, 72], cos)?;
         let sin = floats(k, &[n, 72], sin)?;
-        let xs = Some(vec![n, D]);
+        let xs_shape = [n, D];
+        let xs = Some(xs_shape.as_slice());
         let mut x = self
-            .run(
-                &self.embed,
-                &[("pixel_values", &pv), ("pos_idx", &pi), ("pos_w", &pw)],
-                None,
-                std::slice::from_ref(&xs),
-            )?
+            .run(&self.embed, &[&pv, &pi, &pw], 0, std::slice::from_ref(&xs))?
             .remove(0);
         for i in 0..self.layers {
             x = if n <= self.whole_max {
-                self.run(
-                    &self.layer,
-                    &[("x", &x), ("cos", &cos), ("sin", &sin)],
-                    Some(i),
-                    std::slice::from_ref(&xs),
-                )?
-                .remove(0)
+                self.run(&self.layer, &[&x, &cos, &sin], i, std::slice::from_ref(&xs))?
+                    .remove(0)
             } else {
+                let q_shape = [16, n, 72];
+                let kt_shape = [16, 72, n];
                 let mut qkv = self
                     .run(
                         &self.qkv,
-                        &[("x", &x), ("cos", &cos), ("sin", &sin)],
-                        Some(i),
+                        &[&x, &cos, &sin],
+                        i,
                         &[
-                            Some(vec![16, n, 72]),
-                            Some(vec![16, 72, n]),
-                            Some(vec![16, n, 72]),
+                            Some(q_shape.as_slice()),
+                            Some(kt_shape.as_slice()),
+                            Some(q_shape.as_slice()),
                         ],
                     )?
                     .into_iter();
@@ -251,38 +336,17 @@ impl LayeredVision {
                 for a in (0..n).step_by(self.chunk) {
                     let s = i64s(&[1], vec![a as i64])?;
                     let e = i64s(&[1], vec![(a + self.chunk).min(n) as i64])?;
-                    let r = self.run(
-                        &self.attn,
-                        &[
-                            ("q", &q),
-                            ("kT", &kt),
-                            ("v", &v),
-                            ("start", &s),
-                            ("end", &e),
-                        ],
-                        None,
-                        &[None],
-                    )?;
+                    let r = self.run(&self.attn, &[&q, &kt, &v, &s, &e], 0, &[None])?;
                     o.extend(to_f32(&r[0])?);
                 }
                 drop((q, kt, v));
                 let o = floats(k, &[n, D], o)?;
-                self.run(
-                    &self.post,
-                    &[("x", &x), ("o", &o)],
-                    Some(i),
-                    std::slice::from_ref(&xs),
-                )?
-                .remove(0)
+                self.run(&self.post, &[&x, &o], i, std::slice::from_ref(&xs))?
+                    .remove(0)
             };
         }
         let merge = i64s(&[n], merge)?;
-        let out = self.run(
-            &self.tail,
-            &[("x", &x), ("merge_idx", &merge)],
-            None,
-            &[None],
-        )?;
+        let out = self.run(&self.tail, &[&x, &merge], 0, &[None])?;
         to_f32(&out[0])
     }
 }
