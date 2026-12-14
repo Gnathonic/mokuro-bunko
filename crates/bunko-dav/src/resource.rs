@@ -1135,9 +1135,14 @@ impl Roots {
             }
             let phys = entry.path();
             // Follow symlinks for the stat, as 0.5.2's DirEntry did; a dangling link is
-            // skipped (0.5.2 listed it with no properties). For non-symlinks, use the
-            // DirEntry's own metadata (zero extra lookup on remote stores / Windows).
-            let meta = if is_symlink {
+            // skipped (0.5.2 listed it with no properties). Otherwise the entry's own
+            // metadata saves a lookup (a remote store's listing carries it; on Unix it
+            // is the same `fstatat` a path stat does). Not on Windows: there it is the
+            // copy in the parent folder's index, which NTFS updates lazily, so a folder
+            // listed that way keeps its old mtime (and version) after a write inside it.
+            let meta = if is_symlink
+                || (cfg!(windows) && matches!(entry, bunko_store::DirEntry::Std(_)))
+            {
                 fs::metadata(&phys)
             } else {
                 entry.metadata()
