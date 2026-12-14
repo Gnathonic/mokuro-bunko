@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Fixed
+- **The admin panel shows an update under way instead of offering it again.** While
+  an automatic update waited for running OCR volumes, downloaded or restarted the
+  server, the Updates card on the Status tab still showed "Update and restart", and
+  a click answered with an error ("An update is already being applied") although
+  nothing was wrong. The card now reads the update's state again while the tab is
+  open and says how far it is: waiting for the running volumes (how many) to finish,
+  downloading and installing, restarting. The button is gone meanwhile, also when the
+  update was started from another tab. A click that comes just too late says the
+  update is already being installed. When the server is back, the page loads again
+  and shows the new version. The server log now notes each refused update request
+  and why.
+
 ## [0.8.0-beta.2] - 2026-12-14
 
 A small follow-up to beta.1: a fix for OCR on NVIDIA cards, a fix for updates on
