@@ -282,19 +282,13 @@ impl ZipArchive {
     /// refused before any of it is read: the CRC reader holds the output to the
     /// declared size, so this also bounds what a compressed entry can inflate to.
     pub fn read(&mut self, index: usize) -> Result<Vec<u8>> {
-        let Some(entry) = self.entries.get(index) else {
-            return Err(Error::Archive {
-                path: self.path.clone(),
-                msg: format!("entry {index} out of range"),
-            });
-        };
-        let size = entry.size;
+        let size = self.entries.get(index).map_or(0, |e| e.size);
         if size > MAX_MEMBER_BYTES {
             return Err(Error::Archive {
                 path: self.path.clone(),
                 msg: format!(
                     "{}: {size} bytes, more than the {} MiB a page may be",
-                    entry.name,
+                    self.entries[index].name,
                     MAX_MEMBER_BYTES >> 20
                 ),
             });
@@ -306,6 +300,9 @@ impl ZipArchive {
         // local header, a short read or a CRC mismatch goes the general way below,
         // which answers as it always did.
         'fast: {
+            let Some(entry) = self.entries.get(index) else {
+                break 'fast;
+            };
             if !(entry.method == 0 && entry.flags & 0x1 == 0 && entry.compressed_size == size) {
                 break 'fast;
             }
@@ -668,9 +665,59 @@ mod tests {
         assert_eq!(zip.read(1).unwrap(), b"two");
     }
 
+    /// The largest single allocation this thread asks for while `f` runs.
+    mod alloc_probe {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        thread_local! {
+            static ARMED: Cell<bool> = const { Cell::new(false) };
+            static LARGEST: Cell<usize> = const { Cell::new(0) };
+        }
+
+        fn note(size: usize) {
+            if ARMED.try_with(Cell::get).unwrap_or(false) {
+                let _ = LARGEST.try_with(|c| c.set(c.get().max(size)));
+            }
+        }
+
+        struct Probe;
+
+        // SAFETY: forwards to the system allocator unchanged.
+        unsafe impl GlobalAlloc for Probe {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                note(layout.size());
+                unsafe { System.alloc(layout) }
+            }
+            unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+                note(layout.size());
+                unsafe { System.alloc_zeroed(layout) }
+            }
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                note(new_size);
+                unsafe { System.realloc(ptr, layout, new_size) }
+            }
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                unsafe { System.dealloc(ptr, layout) }
+            }
+        }
+
+        #[global_allocator]
+        static GLOBAL: Probe = Probe;
+
+        pub(super) fn largest<T>(f: impl FnOnce() -> T) -> (T, usize) {
+            LARGEST.with(|c| c.set(0));
+            ARMED.with(|c| c.set(true));
+            let out = f();
+            ARMED.with(|c| c.set(false));
+            (out, LARGEST.with(Cell::get))
+        }
+    }
+
     /// A Stored entry whose directory claims 200 MiB in a file of a few bytes: the fast
-    /// path must not size a buffer from the claim, and the answer is the general
-    /// path's, as before the fast path (the same for a CRC mismatch).
+    /// path must not size a buffer from the claim (no request above the general
+    /// path's 16 MiB first capacity), and the answer is the general path's, as before
+    /// the fast path (the same for a CRC mismatch).
     #[test]
     fn a_stored_entry_larger_than_its_file_is_refused_as_before() {
         let mut bytes = stored_zip(&[("1.jpg", b"one", 3)]);
@@ -681,12 +728,13 @@ mod tests {
         let (_d, path) = write(&bytes);
         let mut zip = ZipArchive::open(&path).unwrap();
         assert_eq!(zip.entries()[0].size, 200 << 20);
-        let err = zip
-            .read(0)
-            .map(|b| b.len())
-            .expect_err("refused")
-            .to_string();
+        let (read, largest) = alloc_probe::largest(|| zip.read(0).map(|b| b.len()));
+        let err = read.expect_err("refused").to_string();
         assert!(err.contains("bad CRC-32 or size for '1.jpg'"), "{err}");
+        assert!(
+            largest <= 16 << 20,
+            "a {largest}-byte buffer for a 3-byte entry"
+        );
 
         let mut bytes = stored_zip(&[("1.jpg", b"one", 3)]);
         bytes[30 + 5] = b'O';
@@ -700,6 +748,18 @@ mod tests {
             err.to_string().contains("bad CRC-32 or size for '1.jpg'"),
             "{err}"
         );
+    }
+
+    /// An index past the directory gets the general reader's answer, as before the
+    /// fast path.
+    #[test]
+    fn an_entry_past_the_directory_is_refused_as_before() {
+        let (_d, path) = write(&stored_zip(&[("1.jpg", b"one", 3)]));
+        let err = ZipArchive::open(&path)
+            .unwrap()
+            .read(5)
+            .expect_err("refused");
+        assert!(err.to_string().contains("no entry #5"), "{err}");
     }
 
     /// Regression: the zip64 entry count went straight into `Vec::with_capacity`, so
