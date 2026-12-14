@@ -500,6 +500,10 @@ impl TorchBackend {
             return Ok(r);
         }
         let opts = textbox_load_options(files, threads, max_batch);
+        // The text-box graphs call cuDNN on an NVIDIA GPU (charspot-small's dense graph).
+        if device != "cpu" {
+            self.pack.prepare_cudnn()?;
+        }
         let handle = self
             .pack
             .load(engine, &files.package, precision.as_str(), device, &opts)?;
@@ -558,6 +562,10 @@ impl TorchBackend {
             return Ok(r);
         }
         let opts = detector_load_options(onnx, threads, unpack_cache);
+        // AnimeText is mostly convolutions: cuDNN on an NVIDIA GPU.
+        if device != "cpu" {
+            self.pack.prepare_cudnn()?;
+        }
         let handle = self
             .pack
             .load(engine, package, precision.as_str(), device, &opts)?;

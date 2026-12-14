@@ -7,7 +7,9 @@
   memory and speed pass over the PP-OCR, VLM, Torch and ncnn pipelines, WebDAV, the
   library index, the OCR queue, analytics and the catalog. It gives the same OCR
   output and the same answers as before. Backend packs keep the same interface, so
-  packs from 0.8.0-beta.1 still work.
+  an installed 0.8.0-beta.2 pack keeps working and an update downloads no new pack.
+  The speed-ups inside the pack (the libtorch and Vulkan recognizers) reach a pack
+  installed with this release: a new install, or `mokuro-bunko install-ocr --force`.
 - **The server's web pages and their scripts revalidate instead of downloading
   again.**
   - `/_static` and `/catalog` answer with an `ETag` and send 304 for a matching
@@ -23,9 +25,16 @@
 
 ## [0.8.0-beta.2] - 2026-12-14
 
-A small follow-up to beta.1: a fix for updates on Linux, the dependency updates
-that had been waiting, and the package Mokuro Reader's in-browser OCR is built
-from. An installed beta.1 OCR pack keeps working: updating downloads no new pack.
+A small follow-up to beta.1: a fix for OCR on NVIDIA cards, a fix for updates on
+Linux, the dependency updates that had been waiting, and the package Mokuro
+Reader's in-browser OCR is built from. Updating downloads this release's OCR pack
+once, whichever pack you use (CPU, NVIDIA, AMD or Vulkan): beta.1's NVIDIA pack lacks
+libraries its models need, and a release opens only the packs of the releases that
+build the same one. The NVIDIA pack takes about 0.45 GiB more disk space than
+beta.1's (2.96 GiB instead of 2.50 GiB on Linux, 2.28 GiB instead of 1.87 GiB on
+Windows); a new install downloads the same amount as before. Updating from beta.1's NVIDIA
+pack downloads the new pack and NVIDIA's cuDNN package again (about 0.7 GB together);
+the other NVIDIA libraries are taken from the installed pack.
 
 ### Added
 - **Mokuro Reader's in-browser OCR comes from bunko.** Every release carries
@@ -46,6 +55,15 @@ from. An installed beta.1 OCR pack keeps working: updating downloads no new pack
   folders, Google Drive, OneDrive, MEGA and rclone) now run against the released reader.
 
 ### Fixed
+- **OCR on a computer with an NVIDIA card no longer stops on the first page.** With
+  beta.1's NVIDIA OCR pack, the OCR layers that find text blocks with AnimeText
+  (charspot-small, nar-small, paddle-blocks) stopped the OCR worker on the first page
+  of every volume; on Windows the error was "this server's OCR worker stopped
+  unexpectedly (exit status -1073740791)". These models use NVIDIA's cuDNN libraries,
+  of which the pack carried only the first. The NVIDIA pack now carries all of them,
+  Bunko makes sure Windows finds them, and updating installs the new pack. A pack
+  that still lacks them reads those layers on the CPU instead of stopping. hayai-nova
+  and ppocr-manga were not affected.
 - **An update on Linux no longer fails now and then with "Text file busy".** The
   updater starts the program it has just written. If another part of Bunko started
   a process at that moment, Linux could refuse to run the new file, and the update
