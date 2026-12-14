@@ -200,8 +200,6 @@
     transition: transform var(--transition-fast);
     text-decoration: none;
     color: inherit;
-    content-visibility: auto;
-    contain-intrinsic-size: 200px 320px;
 }
 
 .volume-card:hover {

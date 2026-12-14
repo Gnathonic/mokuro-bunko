@@ -422,14 +422,13 @@ function startOcrStatusPolling() {
 function startEtaTicker() {
     if (ocrEtaTickTimer) clearInterval(ocrEtaTickTimer);
     ocrEtaTickTimer = setInterval(() => {
-        if (!document.hidden && currentView === 'series' && ocrStatus && ocrStatus.active) {
+        if (currentView === 'series' && ocrStatus && ocrStatus.active) {
             updateVolumeOcrBadges();
         }
     }, 1000);
 }
 
 async function refreshOcrStatus() {
-    if (document.hidden || currentView !== 'series') return;
     try {
         const response = await fetch(API_BASE + '/ocr-status');
         if (!response.ok) return;
@@ -523,7 +522,6 @@ async function openSeries(seriesName, fromPopState) {
         updateToolbarForView();
         window.scrollTo(0, 0);
         renderVolumes();
-        refreshOcrStatus();
 
         if (!fromPopState) {
             history.pushState({ series: seriesName }, '', window.location.pathname + window.location.search + '#' + encodeURIComponent(seriesName));
@@ -572,9 +570,7 @@ function renderSeriesCardHtml(s, chain) {
         '</div></div>';
 }
 
-// Render root (series grid). Every card goes into the page (find in page, a link
-// to any series and the scroll position kept across a series visit all need them);
-// `content-visibility: auto` on the cards keeps the off-screen ones from being painted.
+// Render root (series grid)
 function renderRoot() {
     if (filtered.length === 0) {
         grid.innerHTML = '';
