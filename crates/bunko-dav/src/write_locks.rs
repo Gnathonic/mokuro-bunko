@@ -38,14 +38,11 @@ impl Drop for WriteLockGuard {
     }
 }
 
-fn key_of_path(path: &Path) -> Key {
-    path.components()
+fn key_of(path: &Path) -> Key {
+    resolved(path)
+        .components()
         .map(|c| crate::fold_name(&c.as_os_str().to_string_lossy()))
         .collect()
-}
-
-fn key_of(path: &Path) -> Key {
-    key_of_path(&resolved(path))
 }
 
 /// `path` with its deepest existing ancestor resolved (symlinks, `/var` vs
@@ -91,21 +88,6 @@ impl PathWriteLocks {
     /// Acquire `path`, or `None` when it conflicts with a held lock.
     pub fn try_lock(&self, path: &Path) -> Option<WriteLockGuard> {
         self.try_lock_all(&[path])
-    }
-
-    /// Acquire a `path` whose ancestors are already canonical (e.g. resolved through
-    /// `Roots`), skipping the synchronous `fs::canonicalize` walk.
-    pub fn try_lock_resolved(&self, path: &Path) -> Option<WriteLockGuard> {
-        let key = key_of_path(path);
-        let mut held = self.held.lock();
-        if held.iter().any(|h| conflicts(h, &key)) {
-            return None;
-        }
-        held.push(key.clone());
-        Some(WriteLockGuard {
-            locks: self.clone(),
-            keys: vec![key],
-        })
     }
 
     /// Acquire every path or none (deterministic order, as 0.5.2 `_try_acquire_all`).

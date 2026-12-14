@@ -258,7 +258,7 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
     super::personal_grant_holds(req, kind)?;
     let personal = kind == Some(FileKind::Personal);
 
-    let Some(_guard) = inner.write_locks.try_lock_resolved(&dest) else {
+    let Some(_guard) = inner.write_locks.try_lock(&dest) else {
         return Err(write_lock_conflict(
             req,
             audit_target_of(inner, kind, &req.path, &dest),
@@ -317,14 +317,8 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
         Some(base) => Some(inner.history_writers.lock(base).await),
         None => None,
     };
-    let (before, existed_before) =
-        if res.is_some() && history.is_none() && !bunko_store::mount::is_remote(&dest) {
-            (None, true)
-        } else {
-            let b = bunko_store::afs::metadata(&dest).await.ok();
-            let ex = b.is_some();
-            (b, ex)
-        };
+    let before = bunko_store::afs::metadata(&dest).await.ok();
+    let existed_before = before.is_some();
     let expected = expected_size(req);
     // A history file's cap, and the room the account's history tree has left for it.
     let caps = match history {
@@ -335,14 +329,11 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
         None => None,
     };
     // A library store that cannot take a write now (a cloud library without its
-    // lease, §9.2) says so before the client sends the body. Local stores are always
-    // writable (no-op), so skip the blocking hop when no remote store covers `dest`.
-    if bunko_store::mount::is_remote(&dest) {
-        let dest2 = dest.clone();
-        super::blocking(move || bunko_store::fs::writable(&dest2))
-            .await?
-            .map_err(|e| Rejection::from_io(&e, "accepting the upload"))?;
-    }
+    // lease, §9.2) says so before the client sends the body.
+    let dest2 = dest.clone();
+    super::blocking(move || bunko_store::fs::writable(&dest2))
+        .await?
+        .map_err(|e| Rejection::from_io(&e, "accepting the upload"))?;
     let digest = upload::parse_content_digest(req.header("content-digest"));
     let mut staging = if kind == Some(FileKind::Library) {
         Staging::create_in_existing(&dest, expected, digest).await?
@@ -453,19 +444,19 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
     }
     let stored: Stored = staging.commit(&inner.damage, req.username()).await?;
 
-    // Committed: the rest reports it and never fails the request. Fetch the new ETag in
-    // the same blocking hop so we avoid an extra `spawn_blocking` roundtrip.
+    // Committed: the rest reports it and never fails the request.
     let (inner2, req2, dest2) = (inner.clone(), req.clone(), dest.clone());
     let unchanged = stored.unchanged;
-    let (follow_up, etag) = super::blocking(move || {
-        let follow = after_commit(&inner2, &req2, &dest2, kind, existed_before, unchanged);
-        let etag = bunko_store::fs::metadata(&dest2)
-            .map(|m| Stat::from_meta(&m).file_etag())
-            .ok();
-        (follow, etag)
+    let follow_up = super::blocking(move || {
+        after_commit(&inner2, &req2, &dest2, kind, existed_before, unchanged)
     })
     .await
-    .unwrap_or((None, None));
+    .unwrap_or(None);
+
+    let etag = bunko_store::afs::metadata(&dest)
+        .await
+        .map(|m| Stat::from_meta(&m).file_etag())
+        .ok();
     let mut resp = if existed_before {
         response::empty(StatusCode::NO_CONTENT)
     } else {
