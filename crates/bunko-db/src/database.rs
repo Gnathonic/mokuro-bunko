@@ -100,7 +100,6 @@ pub struct Database {
     retry_delay_bits: AtomicU64,
     pub(crate) bcrypt_cost: u32,
     pub(crate) users_version: AtomicU64,
-    pub(crate) catalog_version: AtomicU64,
     pub(crate) last_audit_prune: Mutex<Option<Instant>>,
     /// See `users.rs` `dummy_hash`: made on the first failed lookup.
     pub(crate) dummy_hash: std::sync::OnceLock<String>,
@@ -169,7 +168,6 @@ impl Database {
             ),
             bcrypt_cost: options.bcrypt_cost.clamp(4, 31),
             users_version: AtomicU64::new(0),
-            catalog_version: AtomicU64::new(0),
             last_audit_prune: Mutex::new(None),
             dummy_hash: std::sync::OnceLock::new(),
         };
@@ -196,16 +194,6 @@ impl Database {
         }
         *db.readers.lock() = readers;
         Ok(db)
-    }
-
-    /// Monotonic counter bumped whenever `catalog_folders`, `series_facts`, or
-    /// `community_details` is mutated through this handle.
-    pub fn catalog_version(&self) -> u64 {
-        self.catalog_version.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn bump_catalog_version(&self) {
-        self.catalog_version.fetch_add(1, Ordering::Release);
     }
 
     /// The database file.

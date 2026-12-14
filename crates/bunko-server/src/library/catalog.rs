@@ -9,7 +9,6 @@
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
@@ -98,7 +97,15 @@ async fn handle_api(
         return json_error(404, "Not found");
     }
     match path {
-        "/catalog/api/library" => serve_library(&deps, headers).await,
+        "/catalog/api/library" => {
+            let headers = headers.clone();
+            blocking(move || {
+                let body = list_library(&deps);
+                json_bytes(200, body.into_bytes(), Some(&headers), &[])
+            })
+            .await
+            .unwrap_or_else(internal_error)
+        }
         "/catalog/api/config" => {
             let reader_url = deps.core.config.read().catalog.reader_url.clone();
             json(200, &json!({ "reader_url": reader_url }))
@@ -264,108 +271,6 @@ fn write_community(out: &mut String, details: &bunko_db::CommunityDetails) {
     out.push_str(", \"source\": ");
     bunko_db::pyfmt::write_str(out, &details.source, true);
     out.push('}');
-}
-
-/// Cached serialized + pre-gzipped `/catalog/api/library` response.
-pub(crate) struct CachedLibrary {
-    key: LibraryCacheKey,
-    json: bytes::Bytes,
-    gzip: Option<bytes::Bytes>,
-}
-
-/// What the library answer was built from. The popularity counts are held, not just
-/// their address: a freed `Arc`'s address can be reused by the next counts.
-#[derive(Clone)]
-struct LibraryCacheKey {
-    catalog_ver: u64,
-    scan_gen: u64,
-    popular: Option<Arc<std::collections::HashMap<String, u64>>>,
-    analytics_on: bool,
-}
-
-impl PartialEq for LibraryCacheKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.catalog_ver == other.catalog_ver
-            && self.scan_gen == other.scan_gen
-            && self.analytics_on == other.analytics_on
-            && match (&self.popular, &other.popular) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            }
-    }
-}
-
-fn library_cache_key(deps: &LibraryDeps) -> LibraryCacheKey {
-    let analytics_on = deps.core.config.read().analytics.enabled;
-    let popular = if analytics_on {
-        deps.popular.as_ref().map(|p| p.counts())
-    } else {
-        None
-    };
-    LibraryCacheKey {
-        catalog_ver: deps.db.catalog_version(),
-        scan_gen: deps.runtime.index().scan_generation(),
-        popular,
-        analytics_on,
-    }
-}
-
-fn cached_library_response(cached: &CachedLibrary, headers: &HeaderMap) -> Response {
-    // The same headers `json_bytes` gives an uncached answer.
-    let (body, is_gz) = match (util::accepts_gzip(headers), &cached.gzip) {
-        (true, Some(gz)) => (gz.clone(), true),
-        _ => (cached.json.clone(), false),
-    };
-    let len = body.len();
-    let mut resp = Response::new(Body::from(body));
-    let h = resp.headers_mut();
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
-    if is_gz {
-        h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-        h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
-    }
-    resp
-}
-
-async fn serve_library(deps: &LibraryDeps, headers: &HeaderMap) -> Response {
-    let key = library_cache_key(deps);
-    if let Some(hit) = deps
-        .library_cache
-        .lock()
-        .as_ref()
-        .filter(|c| c.key == key)
-        .cloned()
-    {
-        return cached_library_response(&hit, headers);
-    }
-    let deps2 = deps.clone();
-    let built = blocking(move || {
-        let key_now = library_cache_key(&deps2);
-        let body = list_library(&deps2);
-        let raw = body.into_bytes();
-        let gzip = if raw.len() >= util::GZIP_MIN_BYTES {
-            util::gzip(&raw).map(bytes::Bytes::from)
-        } else {
-            None
-        };
-        let entry = Arc::new(CachedLibrary {
-            key: key_now,
-            json: bytes::Bytes::from(raw),
-            gzip,
-        });
-        *deps2.library_cache.lock() = Some(Arc::clone(&entry));
-        entry
-    })
-    .await;
-    match built {
-        Some(entry) => cached_library_response(&entry, headers),
-        None => internal_error(),
-    }
 }
 
 /// `_list_library`: the root view's one slim payload (Python `json.dumps` text), with

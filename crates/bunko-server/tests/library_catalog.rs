@@ -552,6 +552,28 @@ async fn a_per_user_named_folder_is_never_in_the_catalog() {
     assert!(!listing.text().contains("history"), "{}", listing.text());
 }
 
+/// The library answer is built per request: a write through another handle on the same
+/// database (another process, a CLI) shows in the next answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_library_answer_sees_a_write_from_another_handle() {
+    let env = catalog_env(|_| {}).await;
+    assert!(env.runtime.recompile_all_now().await > 0);
+    let before = env.send(get("/catalog/api/library")).await.text();
+    assert!(!before.contains("\"tag\": \"HD\""), "{before}");
+    let other = bunko_db::Database::open(env.db.path()).unwrap();
+    other
+        .put_series_facts(&bunko_db::SeriesFacts {
+            series_key: "dr stone".into(),
+            series_title: "Dr Stone".into(),
+            tag: Some("HD".into()),
+            facts_updated_at: "2026-08-18T19:36:24.324Z".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let after = env.send(get("/catalog/api/library")).await.text();
+    assert!(after.contains("\"tag\": \"HD\""), "{after}");
+}
+
 /// A hidden archive's own cover (`v.webp` beside the hidden `v.cbz`, where the disk
 /// keeps both spellings) is never served, through any spelling; a cover the listings
 /// reach is, in any spelling (`V.webp` beside `V.cbz` only).

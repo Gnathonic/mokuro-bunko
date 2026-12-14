@@ -254,7 +254,7 @@ impl Database {
             pyfmt::write_value(&mut synonyms, v, JsonStyle::DEFAULT_UNICODE);
         }
         synonyms.push(']');
-        let res = self.write(|conn| {
+        self.write(|conn| {
             conn.prepare_cached(
                 "INSERT INTO series_facts (series_key, series_title, external_ids, titles, \
                  synonyms, tag, unit, facts_updated_at, spine_offset, volume_offsets, \
@@ -287,11 +287,7 @@ impl Database {
                 row.updated_by,
             ])?;
             Ok(())
-        });
-        if res.is_ok() {
-            self.bump_catalog_version();
-        }
-        res
+        })
     }
 
     /// A previously compiled volume entry, if its sources' stat is unchanged (exact size,
@@ -419,7 +415,7 @@ impl Database {
     /// Insert or replace one series folder's catalog entry (`scanned_at` = now), keyed by
     /// `folder_name` (0.5.3 `catalog_folders`).
     pub fn upsert_catalog_series(&self, row: &CatalogSeries) -> Result<()> {
-        let res = self.write(|conn| {
+        self.write(|conn| {
             conn.prepare_cached(
                 "INSERT INTO catalog_folders (series_key, folder_name, cover_path, volume_count, \
                  latest_volume_modified, total_pages, total_chars, missing_pages, \
@@ -448,11 +444,7 @@ impl Database {
                 row.damaged_volumes
             ])?;
             Ok(())
-        });
-        if res.is_ok() {
-            self.bump_catalog_version();
-        }
-        res
+        })
     }
 
     /// Every catalog row, ordered by folder name.
@@ -483,11 +475,7 @@ impl Database {
 
     /// Drop catalog rows for folders whose name is not in `keep`; how many.
     pub fn prune_catalog_series(&self, keep: &HashSet<String>) -> Result<usize> {
-        let res = self.prune_keyed("catalog_folders", "folder_name", keep);
-        if matches!(res, Ok(n) if n > 0) {
-            self.bump_catalog_version();
-        }
-        res
+        self.prune_keyed("catalog_folders", "folder_name", keep)
     }
 
     fn prune_keyed(&self, table: &str, key: &str, keep: &HashSet<String>) -> Result<usize> {
@@ -524,7 +512,7 @@ impl Database {
 
     /// Insert or replace one series' community details.
     pub fn upsert_community_details(&self, row: &CommunityDetails) -> Result<()> {
-        let res = self.write(|conn| {
+        self.write(|conn| {
             conn.execute(
                 "INSERT INTO community_details (series_key, score, tags, genres, source, fetched_at) \
                  VALUES (?, ?, ?, ?, ?, ?) \
@@ -544,11 +532,7 @@ impl Database {
                 ],
             )?;
             Ok(())
-        });
-        if res.is_ok() {
-            self.bump_catalog_version();
-        }
-        res
+        })
     }
 
     /// Every community row.
