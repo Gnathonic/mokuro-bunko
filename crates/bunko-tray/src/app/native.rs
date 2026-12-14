@@ -80,7 +80,7 @@ fn build_menu(m: &MenuModel, autostart_on: bool) -> anyhow::Result<Items> {
     if m.processor_up {
         menu.append(&item(id::PROCESSOR, "Open processor", true))?;
     }
-    let library = item(id::LIBRARY, "Open library", m.library_url.is_some());
+    let library = item(id::LIBRARY, m.library_text(), m.library_url.is_some());
     menu.append(&library)?;
     if m.sign_in_url.is_some() {
         menu.append(&item(id::SIGN_IN, "Sign in again…", true))?;
@@ -143,6 +143,9 @@ impl Items {
             self.admin.set_text(m.admin_text());
         }
         self.library.set_enabled(m.library_url.is_some());
+        if self.library.text() != m.library_text() {
+            self.library.set_text(m.library_text());
+        }
         if self.quit.text() != m.quit_text {
             self.quit.set_text(&m.quit_text);
         }

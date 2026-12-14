@@ -23,11 +23,11 @@
                 </svg>
             </div>
             <h1 class="welcome-title">Welcome to Mokuro Bunko</h1>
-            <p class="welcome-text" id="welcome-text">What is this Bunko for?</p>
+            <p class="welcome-text" id="welcome-text">What would you like to do?</p>
             <div class="radio-cards" id="purpose-cards">
-                <label class="radio-card" id="purpose-simple-card"><input type="radio" name="purpose" value="simple"><div class="radio-card__content"><strong>Add OCR to my Mokuro Reader library</strong><span>The library stays where Mokuro Reader keeps it: Google Drive, OneDrive, MEGA, a WebDAV server or a folder. Bunko reads new volumes and saves their text there. <span>No accounts, and nothing is reachable from outside this computer.</span></span></div></label>
-                <label class="radio-card" id="purpose-host-card"><input type="radio" name="purpose" value="host"><div class="radio-card__content"><strong>Host a library for readers</strong><span>Readers connect to this Bunko with their own accounts, at home or away. You choose who may join and how they reach it.</span></div></label>
-                <label class="radio-card" id="purpose-processor-card"><input type="radio" name="purpose" value="processor"><div class="radio-card__content"><strong>Use this computer as a processor</strong><span>No library here: this computer reads the OCR for a Bunko on another machine.</span></div></label>
+                <label class="radio-card" id="purpose-simple-card"><input type="radio" name="purpose" value="simple"><div class="radio-card__content"><svg class="option-icon icon-simple" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8V3h5m8 0h5v5M3 16v5h5m8 0h5v-5M7 8h10m-5 0v9m-3 0h6"/></svg><strong>Add OCR to my manga <small>Recommended</small></strong><span>Recognize text automatically in your Mokuro Reader library.</span></div></label>
+                <label class="radio-card" id="purpose-host-card"><input type="radio" name="purpose" value="host"><div class="radio-card__content"><svg class="option-icon icon-host" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h7v16H3zM10 5h5v15h-5zM16 6l4-1 3 14-4 1zM5 8h3"/></svg><strong>Host a shared library</strong><span>Let other people browse and read your manga.</span></div></label>
+                <label class="radio-card" id="purpose-processor-card"><input type="radio" name="purpose" value="processor"><div class="radio-card__content"><svg class="option-icon icon-processor" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 4h20v13H2zM8 21h8m-4-4v4M7 8l3 3-3 3m5 0h5"/></svg><strong>Help another computer with OCR</strong><span>Process manga for an existing Bunko server.</span></div></label>
             </div>
             <!-- Only when Bunko's default folder cannot be written (a ~/.local owned by
                  root): where Bunko keeps its data instead. -->
@@ -38,6 +38,10 @@
                     <input class="form-input" id="storage" autocomplete="off">
                     <button type="button" class="btn btn--secondary" data-pick="storage" data-title="Choose Bunko's folder">Browse…</button>
                 </div>
+            </div>
+            <div id="login-choice" class="mt-4" hidden>
+                <label class="check"><input type="checkbox" id="start-at-login" aria-describedby="login-note"> Start Bunko at login</label>
+                <p class="form-hint" id="login-note">Run Bunko in the background when you sign in to this computer. You can change this in the tray menu.</p>
             </div>
             <div class="alert alert--error mt-4" id="home-error" hidden></div>
             <div class="welcome-actions">

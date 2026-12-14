@@ -161,6 +161,16 @@ async fn admins_only_and_absent_without_a_machine() {
             "/_admin/api/machine/ocr",
             Some(json!({"backend": "cpu"})),
         ),
+        (
+            "POST",
+            "/_admin/api/machine/processor/test",
+            Some(json!({})),
+        ),
+        (
+            "POST",
+            "/_admin/api/machine/processor/setup",
+            Some(json!({})),
+        ),
         ("POST", "/_admin/api/machine/install", Some(json!({}))),
         ("GET", "/_admin/api/machine/install", None),
         ("POST", "/_admin/api/machine/remove", Some(json!({}))),
@@ -195,6 +205,16 @@ async fn admins_only_and_absent_without_a_machine() {
     let v = r.json();
     assert_eq!(v["hardware"]["amd_gfx"][0], "gfx1201");
     assert_eq!(v["config"]["backend"], "auto");
+    assert_eq!(v["can_pair_processor"], false);
+    let r = h
+        .call(
+            "POST",
+            "/_admin/api/machine/processor/setup",
+            Some(&admin),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(r.status, 403);
 
     let none = Harness::with(Options::default());
     let admin = none.admin();

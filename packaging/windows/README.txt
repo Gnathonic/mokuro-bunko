@@ -10,16 +10,16 @@ GETTING STARTED
    may put it under the ^ arrow), and the first time the setup opens in
    Bunko's own window (in your browser where that window cannot open).
 2. Choose what this Bunko is for:
-   - "Add OCR to my Mokuro Reader library": Bunko reads the volumes where
+   - "Add OCR to my manga": Bunko reads the volumes where
      Mokuro Reader keeps them (Google Drive, OneDrive, MEGA, a WebDAV server
      or a folder) and saves their text there. No account to make, and
      nothing is reachable from other computers.
-   - "Host a library for readers": readers connect to this PC with their
+   - "Host a shared library": readers connect to this PC with their
      own accounts, so the setup has you make an admin account.
-   - "Use this computer as a processor": this PC reads the OCR for a library
+   - "Help another computer with OCR": this PC reads the OCR for a library
      on another machine; you pair it with that library.
-   A library set up the first way can host readers later: Open admin panel
-   in the tray menu, then "Let readers connect" on the Library tab.
+   To share a personal library later, choose Open settings in the tray menu,
+   then Setup wizard and "Host a shared library".
 3. The tray icon has the status, pause/resume, the admin panel, the library
    and "Start at login". Quit in its menu stops Bunko.
 Or double-click run.bat for the server in a console window instead.

@@ -87,10 +87,7 @@
   // shown the raw errors and hardware names, and only the server can decide
   // who that is.
   function getStatusHeaders() {
-    var headers = {};
-    var token = getSessionAuth();
-    if (token) headers.Authorization = "Bearer " + token;
-    return headers;
+    return window.mokuroAuth ? window.mokuroAuth.headers() : {};
   }
 
   // --- formatting -------------------------------------------------------
@@ -918,7 +915,7 @@
     setText(
       $processingHoldText,
       "No processor connected since " + clockTime(hold.since) + last +
-      ". The queue is holding until one logs in."
+      ". Processing will resume when a processor connects."
     );
     setHidden($processingHold, false);
   }
@@ -1060,7 +1057,7 @@
     var count = typeof data.pending_count === "number" ? data.pending_count : list.length;
     var compact = level === "minimal";
     setText($pendingOcrCount, String(count));
-    setHidden($pendingOcrEmpty, list.length > 0);
+    setHidden($pendingOcrEmpty, list.length > 0 || !!data.initial_scan);
     setHidden($pendingOcrList, !list.length);
     setHidden($pendingOcrOrder, compact || !list.length);
     setText($pendingOcrOrder, pendingOrderSentence(data.generations || [], data.queue_order));
@@ -1080,7 +1077,7 @@
   function renderQueueDone(doneAt) {
     var at = localClock(doneAt);
     setHidden($queueDone, !at);
-    setText($queueDone, at ? "everything done by " + at : "");
+    setText($queueDone, at ? "Estimated finish " + at : "");
   }
 
   function pendingOrderSentence(generations, order) {
@@ -1380,7 +1377,9 @@
 
   // --- one payload -------------------------------------------------------------
 
+  var initialScan = null;
   function render(data) {
+    initialScan = data.initial_scan || null;
     var newLevel = data.level || "normal";
     if (newLevel !== level) {
       // A level change re-draws from nothing: the shapes differ. It is the
@@ -1427,7 +1426,7 @@
     fetch("queue/api/status", { headers: headers, cache: "no-store" })
       .then(function (r) {
         if (r.status === 401) {
-          window.location.href = "login";
+          window.location.href = "login?next=queue";
           return null;
         }
         // The stored login no longer works (a changed password, a removed
@@ -1435,6 +1434,7 @@
         // so. Drop it, so the next poll does not send it again.
         if (r.headers.get("X-Queue-Auth") === "failed") forgetStoredLogin();
         if (r.status === 304) return null;
+        if (r.status === 503) throw new Error("unavailable");
         if (!r.ok) throw new Error("status " + r.status);
         etag = r.headers.get("ETag");
         return r.json();
@@ -1442,8 +1442,21 @@
       .then(function (data) {
         failures = 0;
         if (data) render(data);
+        var message = $("queue-message");
+        message.hidden = !initialScan;
+        if (initialScan) {
+          setText(message, initialScan.stage === "listing"
+            ? "Listing the library. OCR will start automatically once the file list is ready."
+            : "Checking for missing OCR" + (initialScan.total
+              ? " · " + initialScan.done.toLocaleString() + " of " + initialScan.total.toLocaleString() + " volumes"
+              : "…"));
+        }
       })
-      .catch(function () {
+      .catch(function (err) {
+        $("queue-message").hidden = false;
+        $("queue-message").textContent = err.message === "unavailable"
+          ? "OCR is not running. Bunko will check again automatically."
+          : "Couldn’t refresh the queue. Retrying automatically.";
         failures += 1;
       })
       .then(schedule);
@@ -1463,7 +1476,7 @@
       })
       .then(function () {
         if (!queueConfig.public_access && !getSessionAuth()) {
-          window.location.href = "login";
+          window.location.href = "login?next=queue";
           return;
         }
         poll();

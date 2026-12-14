@@ -138,7 +138,7 @@ fn preset<'a>(answer: &'a Value, id: &str) -> &'a Value {
 
 const MIB: u64 = 1024 * 1024;
 
-/// The step's presets: the admin panel's four (Custom left out), Default the
+/// The step's presets: the admin panel's, Essential the
 /// default, each with its layers, licences, downloads and sizes for this computer.
 #[tokio::test]
 async fn the_ocr_step_offers_the_presets_with_their_downloads() {
@@ -147,7 +147,7 @@ async fn the_ocr_step_offers_the_presets_with_their_downloads() {
     assert_eq!(r.status, 200, "{}", r.text());
     let a = r.json();
     assert_eq!(a["offered"], true);
-    assert_eq!(a["default"], "default");
+    assert_eq!(a["default"], "cpu-pair");
     assert_eq!(a["machine"]["uses"], "the CPU");
     let ids: Vec<&str> = a["presets"]
         .as_array()
@@ -155,10 +155,8 @@ async fn the_ocr_step_offers_the_presets_with_their_downloads() {
         .iter()
         .map(|p| p["id"].as_str().unwrap())
         .collect();
-    let expected: Vec<&str> = presets::PRESETS.iter().map(|p| p.id).collect();
-    assert_eq!(ids, expected);
-    assert!(!ids.contains(&"custom"));
-    let default = preset(&a, "default");
+    assert_eq!(ids, ["cpu-pair", "compare", "handwriting", "custom"]);
+    let default = preset(&a, "custom");
     assert_eq!(default["offered"], true);
     assert_eq!(default["layers"][0]["engine"], "hayai-nova");
     assert_eq!(default["layers"][0]["licences"], json!([]));
@@ -175,8 +173,21 @@ async fn the_ocr_step_offers_the_presets_with_their_downloads() {
     assert_eq!(default["models_bytes"], (614 + 23) * MIB);
     // The pack is copied from the install folder: nothing to download for it.
     assert_eq!(default["total_bytes"], (614 + 23) * MIB);
+    let pair = preset(&a, "cpu-pair");
+    assert_eq!(pair["layers"][0]["engine"], "ppocr-manga");
+    assert_eq!(pair["layers"][1]["engine"], "charspot-small");
+    assert_eq!(pair["downloads"].as_array().unwrap().len(), 3);
+    assert_eq!(pair["layers"].as_array().unwrap().len(), 2);
+    let handwriting = preset(&a, "handwriting");
+    assert_eq!(handwriting["layers"][4]["engine"], "paddle-manga");
+    assert_eq!(handwriting["layers"][4]["detector"], "animetext-blocks");
+    assert_eq!(handwriting["layers"][4]["licences"], json!(["GPL-3.0"]));
+    assert_eq!(handwriting["downloads"].as_array().unwrap().len(), 6);
+    let compare = preset(&a, "compare");
+    assert_eq!(compare["layers"].as_array().unwrap().len(), 4);
+    assert_eq!(compare["downloads"].as_array().unwrap().len(), 5);
     // Licences that are not Apache-2.0 are named on the layer.
-    let accurate = preset(&a, "default-then-accurate");
+    let accurate = preset(&a, "cpu-pair");
     assert_eq!(
         accurate["layers"][1]["licences"],
         json!(["CC-BY-NC-SA-4.0", "GPL-3.0"])
@@ -204,7 +215,7 @@ async fn the_download_counts_the_cuda_libraries_the_install_fetches() {
     let a = env.send(empty(req("GET", "/setup/api/ocr"))).await.json();
     assert_eq!(a["machine"]["pack"]["external_bytes"], 1429 * MIB);
     assert_eq!(
-        preset(&a, "default")["total_bytes"],
+        preset(&a, "custom")["total_bytes"],
         (614 + 23) * MIB + 1429 * MIB
     );
     let mut m = FakeMachine::new(ALL);
@@ -212,14 +223,14 @@ async fn the_download_counts_the_cuda_libraries_the_install_fetches() {
     let (env, _) = env_with(m);
     let a = env.send(empty(req("GET", "/setup/api/ocr"))).await.json();
     assert_eq!(a["machine"]["pack"]["external_bytes"], Value::Null);
-    assert_eq!(preset(&a, "default")["total_bytes"], (614 + 23) * MIB);
+    assert_eq!(preset(&a, "custom")["total_bytes"], (614 + 23) * MIB);
     // Downloaded with the release: the pack counts.
     let mut m = FakeMachine::new(ALL);
     m.pack_source = "release";
     let (env, _) = env_with(m);
     let a = env.send(empty(req("GET", "/setup/api/ocr"))).await.json();
     assert_eq!(
-        preset(&a, "default")["total_bytes"],
+        preset(&a, "custom")["total_bytes"],
         (614 + 23) * MIB + 79_400_091
     );
 }
@@ -235,18 +246,18 @@ async fn a_preset_this_build_cannot_run_is_shown_with_its_reason() {
     machine.present = vec!["ppocr-manga"];
     let (env, _) = env_with(machine);
     let a = env.send(empty(req("GET", "/setup/api/ocr"))).await.json();
-    let everything = preset(&a, "everything");
+    let everything = preset(&a, "handwriting");
     assert_eq!(everything["offered"], false);
     let why = everything["why_not"].as_str().unwrap();
     assert!(
         why.contains("nc-models") && why.contains("this build"),
         "{why}"
     );
-    assert_eq!(preset(&a, "default-then-accurate")["offered"], false);
-    assert_eq!(preset(&a, "open-licences")["offered"], true);
-    assert_eq!(preset(&a, "default")["offered"], true);
+    assert_eq!(preset(&a, "cpu-pair")["offered"], false);
+    assert_eq!(a["default"], "custom");
+    assert_eq!(preset(&a, "custom")["offered"], true);
     // paddle-manga wants 6 GB on the CPU; this computer has 4.
-    let warnings = preset(&a, "open-licences")["memory"].as_array().unwrap();
+    let warnings = everything["memory"].as_array().unwrap();
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(
         warnings[0]
@@ -256,20 +267,20 @@ async fn a_preset_this_build_cannot_run_is_shown_with_its_reason() {
         "{warnings:?}"
     );
     assert!(
-        preset(&a, "default")["memory"]
+        preset(&a, "custom")["memory"]
             .as_array()
             .unwrap()
             .is_empty()
     );
     // ppocr-manga is on disk already.
-    let default = preset(&a, "default");
+    let default = preset(&a, "custom");
     assert_eq!(default["downloads"][1]["present"], true);
     assert_eq!(default["models_bytes"], 614 * MIB);
     // Choosing it anyway is refused, and nothing is saved.
     let r = env
         .send(json_body(
             req("POST", "/setup/api/ocr"),
-            json!({"preset": "everything"}),
+            json!({"preset": "handwriting"}),
         ))
         .await;
     assert_eq!(r.status, 400, "{}", r.text());
@@ -286,56 +297,50 @@ async fn choosing_a_preset_saves_its_layers_and_starts_the_install() {
     let r = env
         .send(json_body(
             req("POST", "/setup/api/ocr"),
-            json!({"preset": "everything", "backend": "cpu"}),
+            json!({"preset": "handwriting", "backend": "cpu"}),
         ))
         .await;
     assert_eq!(r.status, 200, "{}", r.text());
     let a = r.json();
-    assert_eq!(a["preset"], "everything");
+    assert_eq!(a["preset"], "handwriting");
     assert_eq!(a["started"]["installing"], true);
     assert_eq!(a["status"], status());
     let expected = presets::apply_preset(
-        presets::preset("everything").unwrap(),
+        presets::preset("handwriting").unwrap(),
         &before,
         &std::collections::HashMap::new(),
     )
     .rows;
     let c = env.deps.core.config.read().clone();
     assert_eq!(c.ocr.generations, expected);
-    assert_eq!(c.ocr.preset, "everything");
+    assert_eq!(c.ocr.preset, "handwriting");
     assert!(c.ocr.local_processing);
     assert_eq!(c.ocr.backend, "cpu");
     assert_eq!(
         machine.installs.lock().as_slice(),
-        &[("everything".to_string(), true, "cpu".to_string())]
+        &[("handwriting".to_string(), true, "cpu".to_string())]
     );
     // Saved: the file reads the same.
     let saved = bunko_core::config::load_config(Some(&env.dir.path().join("config.yaml"))).unwrap();
     assert_eq!(saved.ocr.generations, expected);
-    assert_eq!(saved.ocr.preset, "everything");
-    // Back to Default: the extra layers are turned off, never removed.
+    assert_eq!(saved.ocr.preset, "handwriting");
+    // Custom preserves all current recipes, also when showing its install size.
+    let info = env.send(empty(req("GET", "/setup/api/ocr"))).await.json();
+    assert_eq!(
+        preset(&info, "custom")["downloads"],
+        preset(&info, "handwriting")["downloads"]
+    );
     let r = env
         .send(json_body(
             req("POST", "/setup/api/ocr"),
-            json!({"preset": "default"}),
+            json!({"preset":"custom"}),
         ))
         .await;
     assert_eq!(r.status, 200, "{}", r.text());
     let c = env.deps.core.config.read().clone();
-    assert_eq!(c.ocr.generations.len(), 5);
-    assert_eq!(
-        c.ocr
-            .generations
-            .iter()
-            .filter(|g| g.enabled)
-            .map(|g| g.engine.as_str())
-            .collect::<Vec<_>>(),
-        ["hayai-nova"]
-    );
-    assert_eq!(c.ocr.preset, "default");
-    // Custom is not a wizard choice, nor an unknown backend.
+    assert_eq!(c.ocr.generations, expected);
+    assert_eq!(c.ocr.preset, "custom");
     for body in [
-        json!({"preset": "custom"}),
         json!({"preset": "fastest"}),
         json!({"preset": "default", "backend": "opencl"}),
     ] {

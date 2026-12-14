@@ -13,8 +13,7 @@
 //!   nar-small by aligning its text with the line reader's ([`share_characters`],
 //!   [`share_text`]);
 //! * with a block detector, the detector's boxes as they are; the lines are the ones
-//!   the recognizer finds in each ([`lines_of`]; nar-small knows no positions, so its
-//!   block is one line).
+//!   found by charspot ([`lines_of`]) or estimated from whitespace for nar-small.
 //!
 //! Both read one upright crop of text and take no prompt and no decoder loop:
 //!
@@ -445,20 +444,6 @@ pub fn lines_of(read: &CharRead) -> Vec<LineRead> {
         .collect()
 }
 
-/// nar-small's text read from a whole crop: one line, the whole crop (it knows no
-/// positions); no line when it read nothing.
-fn whole_crop_line(text: String, crop: &Rgb) -> Vec<LineRead> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    vec![LineRead {
-        text,
-        bbox: [0.0, 0.0, crop.width as f32, crop.height as f32],
-        vertical: crop.height >= crop.width,
-        confs: Vec::new(),
-    }]
-}
-
 impl BlockReader for TextboxRecognizer {
     fn read_lines(&self, crops: &[Rgb]) -> Result<Vec<Vec<LineRead>>, VlmError> {
         #[cfg(feature = "torch")]
@@ -468,7 +453,7 @@ impl BlockReader for TextboxRecognizer {
                 .into_iter()
                 .zip(crops)
                 .map(|(read, crop)| match read.chars {
-                    None => whole_crop_line(read.text, crop),
+                    None => crate::block_layout::lines(read.text, crop),
                     Some(_) => lines_of(&char_read(&read)),
                 })
                 .collect());
@@ -478,7 +463,7 @@ impl BlockReader for TextboxRecognizer {
             .map(|crop| {
                 Ok(match &self.reader {
                     Reader::Charspot(m) => lines_of(&m.read(crop)?),
-                    Reader::Nar(m) => whole_crop_line(m.read(crop)?, crop),
+                    Reader::Nar(m) => crate::block_layout::lines(m.read(crop)?, crop),
                     #[cfg(feature = "torch")]
                     Reader::Torch(_) => unreachable!("read in one call above"),
                 })

@@ -65,6 +65,8 @@ pub struct MenuModel {
     pub setup_owed: bool,
     /// Nothing runs and the tray runs nothing: "Set up…" (the first screen).
     pub show_setup: bool,
+    /// Primary shortcut on a personal library after setup.
+    pub queue_url: Option<String>,
     pub library_url: Option<String>,
     /// The cloud library needs a new sign-in: "Sign in again…" opens the admin
     /// Storage panel (0.8).
@@ -73,10 +75,28 @@ pub struct MenuModel {
 }
 
 impl MenuModel {
-    /// The text of the menu item that opens [`MenuModel::admin_url`].
+    pub fn primary_url(&self) -> Option<&str> {
+        self.queue_url.as_deref().or(self.admin_url.as_deref())
+    }
+
+    pub fn library_text(&self) -> &'static str {
+        if self
+            .library_url
+            .as_deref()
+            .is_some_and(|url| url.ends_with("/_admin#overview"))
+        {
+            "Open settings"
+        } else {
+            "Open library"
+        }
+    }
+
+    /// The text of the menu item that opens [`MenuModel::primary_url`].
     pub fn admin_text(&self) -> &'static str {
         if self.setup_owed {
             "Finish setup…"
+        } else if self.queue_url.is_some() {
+            "Open OCR queue"
         } else {
             "Open admin panel"
         }
@@ -443,6 +463,7 @@ pub fn build(inp: &Inputs) -> MenuModel {
     let mut pausable_running = false; // can still be paused (not paused/pausing)
     let mut pausable_not_fully_paused = false; // pausing counts: "now" still helps
     let mut library_url = None;
+    let mut queue_url = None;
     let mut admin_url = None;
     let mut setup_owed = false;
     let mut sign_in_url = None;
@@ -480,15 +501,26 @@ pub fn build(inp: &Inputs) -> MenuModel {
                     .flatten()
                     .filter(|p| is_app_page(p))
                     .map(|p| format!("{}/", p.trim_end_matches('/')));
-                let admin_at = |tab: &str| match &app_admin {
-                    Some(p) => Some(format!("{p}_admin{tab}")),
-                    None => s
-                        .library_url()
-                        .map(|u| format!("{}/_admin{tab}", u.trim_end_matches('/'))),
+                let page = |path: &str| {
+                    app_admin
+                        .as_deref()
+                        .or_else(|| s.library_url())
+                        .map(|root| format!("{}/{path}", root.trim_end_matches('/')))
                 };
+                let admin_at = |tab: &str| page(&format!("_admin{tab}"));
                 if inst.role == "server" && admin_url.is_none() {
                     admin_url = admin_at("");
                     setup_owed = s.library.as_ref().and_then(|l| l.setup_owed) == Some(true);
+                    let personal = app_admin.is_some()
+                        || s.library
+                            .as_ref()
+                            .and_then(|l| l.storage.as_ref())
+                            .and_then(|st| st.serve_readers)
+                            == Some(false);
+                    if personal && !setup_owed {
+                        queue_url = page("queue");
+                        library_url = admin_at("#overview");
+                    }
                 }
                 let text = updating_line(s).unwrap_or_else(|| {
                     if s.state == "disconnected" && inst.role == "processor" && library_restarting {
@@ -547,7 +579,7 @@ pub fn build(inp: &Inputs) -> MenuModel {
                     }
                 }
                 // A cloud library (0.8): its line, a sign-in to redo, and with no
-                // readers "Open library" is the admin Storage panel.
+                // readers the settings item opens the overview.
                 let storage = s.library.as_ref().and_then(|l| l.storage.as_ref());
                 if inst.role == "server"
                     && let Some(st) = storage.filter(|st| st.is_cloud())
@@ -559,13 +591,13 @@ pub fn build(inp: &Inputs) -> MenuModel {
                         attention = true;
                     }
                     if st.needs_sign_in() && sign_in_url.is_none() {
-                        sign_in_url = admin_at("#storage");
+                        sign_in_url = admin_at("#overview");
                     }
                 }
                 if library_url.is_none() {
                     let no_readers = storage.is_some_and(|st| st.serve_readers == Some(false));
                     library_url = if no_readers || app_admin.is_some() {
-                        admin_at("#storage")
+                        admin_at("#overview")
                     } else {
                         s.library_url().map(str::to_string)
                     };
@@ -651,6 +683,7 @@ pub fn build(inp: &Inputs) -> MenuModel {
         admin_url,
         setup_owed,
         show_setup: inp.instances.iter().all(|i| i.role == "gui") && inp.supervised.is_empty(),
+        queue_url,
         library_url,
         sign_in_url,
         quit_text,
@@ -886,6 +919,7 @@ mod tests {
         let m = model(&[inst(owed, true)]);
         assert_eq!(m.status_lines, ["Library: setup not finished"]);
         assert_eq!(m.admin_url.as_deref(), Some("/app/library/_admin"));
+        assert_eq!(m.primary_url(), m.admin_url.as_deref());
         assert!(m.setup_owed);
         assert_eq!(m.admin_text(), "Finish setup…");
         let done = status(
@@ -1168,13 +1202,16 @@ mod tests {
         );
         let m = model(&[inst(s, true)]);
         assert_eq!(m.admin_url.as_deref(), Some("/app/library/_admin"));
+        assert_eq!(m.primary_url(), Some("/app/library/queue"));
+        assert_eq!(m.library_text(), "Open settings");
+        assert_eq!(m.admin_text(), "Open OCR queue");
         assert_eq!(
             m.library_url.as_deref(),
-            Some("/app/library/_admin#storage")
+            Some("/app/library/_admin#overview")
         );
         assert_eq!(
             m.sign_in_url.as_deref(),
-            Some("/app/library/_admin#storage")
+            Some("/app/library/_admin#overview")
         );
         assert!(is_app_page(m.admin_url.as_deref().unwrap()));
         // Hosting readers: the web pages, as before.
@@ -1183,6 +1220,7 @@ mod tests {
         );
         let m = model(&[inst(s, true)]);
         assert_eq!(m.admin_url.as_deref(), Some("http://localhost:8080/_admin"));
+        assert_eq!(m.primary_url(), m.admin_url.as_deref());
         assert_eq!(m.library_url.as_deref(), Some("http://localhost:8080"));
         assert!(!is_app_page(m.admin_url.as_deref().unwrap()));
         // A processor's `urls.admin` (none sends one) names no admin panel.
@@ -1214,8 +1252,10 @@ mod tests {
         );
         assert_eq!(
             m.library_url.as_deref(),
-            Some("http://localhost:8080/_admin#storage")
+            Some("http://localhost:8080/_admin#overview")
         );
+        assert_eq!(m.primary_url(), Some("http://localhost:8080/queue"));
+        assert_eq!(m.admin_text(), "Open OCR queue");
         assert!(m.sign_in_url.is_none());
         assert_eq!(m.icon, IconState::Idle);
 
@@ -1262,7 +1302,7 @@ mod tests {
         assert_eq!(m.icon, IconState::Attention);
         assert_eq!(
             m.sign_in_url.as_deref(),
-            Some("http://localhost:8080/_admin#storage")
+            Some("http://localhost:8080/_admin#overview")
         );
         // A local folder is kept like a cloud folder: its own line.
         let synced = now().timestamp() as f64 - 75.0;

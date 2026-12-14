@@ -51,6 +51,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
     const isInviter = getSessionRole() === 'inviter';
     if (isInviter) {
+        document.querySelector('.tabs').hidden = true;
         trimToInvitesOnly();
     }
     initTabs();
@@ -61,11 +62,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         revealPanel();
         return;
     }
-    // One request decides the tabs before any shows (and fills the footer).
+    // Resolve the mode before revealing the menu.
     await loadPanelMode();
     applyPanelMode();
     // A refresh on the Audit tab comes back to it, filters and all; the desktop
-    // app links straight to a tab (#storage, #server, #settings, ...).
+    // app links straight to a tab (#overview, #server, #settings, ...).
     openTab(tabForHash((window.location.hash || '').slice(1).split('?')[0]));
     revealPanel();
 });
@@ -73,20 +74,15 @@ document.addEventListener('DOMContentLoaded', async () => {
 // ============================================
 // Panel mode: does this Bunko host readers?
 //
-// Hosting (server.serve_readers on), the panel has every tab. Not hosting,
-// accounts, invites, the catalog and remote access do nothing, and it has four:
-// Library (the Storage tab), OCR (the Settings tab's OCR and Queue sections,
-// moved), This computer (the This server tab) and Status. "Let readers connect"
-// in Library switches between the two without a reload (setPanelMode).
-// ============================================
+// Keep the forms mounted while navigating between settings.
+const SETTINGS_VIEWS = {
+    settings: 'access', cors: 'cors', catalog: 'catalog',
+    ocr: 'ocr', queue: 'queue', processors: 'processors',
+};
+const OWN_TABS = ['overview', 'setup', 'ocr', 'queue', 'processors', 'server', 'status'];
+const HOSTING_TABS = [...OWN_TABS, 'users', 'invites', 'audit', 'settings', 'catalog', 'cors', 'analytics', 'connectivity'];
+const TAB_ALIASES = { sharing: 'connectivity', library: 'overview', storage: 'overview', access: 'settings' };
 
-const HOSTING_TABS = ['users', 'invites', 'audit', 'settings', 'storage', 'status', 'analytics', 'connectivity', 'server'];
-const OWN_TABS = ['storage', 'ocr', 'server', 'status'];
-// Other names a link may use for a tab.
-const TAB_ALIASES = { library: 'storage' };
-
-// `/status` → `panel`: {serve_readers, local_only, has_password}; null when the
-// server did not say (an older one), which shows every tab, as before.
 let panelMode = null;
 let hostingDataLoaded = false;
 
@@ -107,14 +103,16 @@ async function loadPanelMode() {
         panelMode = st.panel || null;
         showVersion(st);
     } catch (_) {
-        panelMode = null;
+        // Storage will reconcile the mode once it responds.
+        panelMode = { serve_readers: false, in_app: !!window.mokuroAuth.inApp };
     }
 }
 
-// Readers were switched on or off in Library: the tabs follow at once.
+// Keep the menu in sync if another admin changes the library mode.
 function setPanelMode(serveReaders, changes) {
     panelMode = Object.assign({}, panelMode || {}, changes || {}, { serve_readers: !!serveReaders });
     applyPanelMode();
+    window.renderMokuroHeaderNav('admin');
     const active = document.querySelector('.tab.active');
     if (!active || active.hidden) openTab(tabForHash(''));
 }
@@ -124,30 +122,39 @@ function applyPanelMode() {
     const shown = hosting ? HOSTING_TABS : OWN_TABS;
     const container = document.querySelector('.admin-container');
     if (container.dataset.mode !== 'pending') container.dataset.mode = hosting ? 'hosting' : 'own';
-    const nav = document.querySelector('.tabs');
-    document.querySelectorAll('.tab').forEach((t) => { t.hidden = !shown.includes(t.dataset.tab); });
-    shown.forEach((id) => {
-        const t = nav.querySelector(".tab[data-tab='" + id + "']");
-        if (t) nav.appendChild(t);
+    const picker = document.getElementById('menu-picker');
+    picker.replaceChildren();
+    document.querySelectorAll('.menu-group').forEach(group => {
+        const choices = document.createElement('optgroup');
+        choices.label = group.querySelector('h2').textContent;
+        group.querySelectorAll('.tab').forEach(tab => {
+            tab.hidden = !shown.includes(tab.dataset.tab);
+            if (!tab.hidden) {
+                const option = new Option(tab.textContent.trim(), tab.dataset.tab);
+                option.selected = tab.classList.contains('active');
+                choices.append(option);
+            }
+        });
+        if (choices.childElementCount) picker.append(choices);
     });
+    filterMenu();
     document.querySelectorAll('[data-label-own]').forEach((el) => {
         el.textContent = hosting ? el.dataset.labelHosting : el.dataset.labelOwn;
     });
-    // The OCR and Queue sections live in the Settings tab (in their old place,
-    // last) when hosting, and make up the OCR tab otherwise.
-    const ocr = document.getElementById('settings-ocr');
-    const queue = document.getElementById('settings-queue');
-    const home = hosting ? document.querySelector('#settings-tab .settings-body') : document.getElementById('ocr-tab');
-    if (hosting) home.append(queue, ocr);
-    else home.append(ocr, queue);
     // Not hosting: what only readers or a hosted server need stays out of sight.
     // The backend line repeats This computer's; the Users count is readers'.
+    document.title = (hosting ? 'Admin settings' : 'Settings') + ' - Mokuro Bunko';
+    document.getElementById('queue-visibility').hidden = !hosting;
     document.getElementById('ocr-env-field').hidden = !hosting;
     document.getElementById('status-users-card').hidden = !hosting;
+    document.getElementById('status-host').closest('.status-card').hidden = !hosting;
     // How to add a processor: in the desktop app there is no network port until
-    // readers connect; a web or CLI server says what to run.
+    // readers connect. Other servers can create the processor account here.
     const inApp = !!(panelMode && panelMode.in_app);
-    document.getElementById('processors-add').hidden = hosting || inApp;
+    document.getElementById('processors-add').hidden = inApp;
+    document.getElementById('processor-address').textContent = STORAGE_LOOPBACK
+        ? 'Use this computer’s network address on the other device. A localhost address only works on this computer.'
+        : 'Library address · ' + location.origin;
     document.getElementById('processors-add-app').hidden = hosting || !inApp;
     // Without readers, what is rarely needed folds away (closed when the mode is
     // entered; storage.js opens a Library card that needs attention). With
@@ -169,13 +176,10 @@ function revealPanel() {
     container.dataset.mode = getSessionRole() === 'inviter' ? 'hosting' : (hostsReaders() ? 'hosting' : 'own');
 }
 
-// The tab a link's hash names, in this mode: `#settings` is the OCR tab without
-// readers and `#ocr` the Settings tab with them; a tab this mode hides, or none,
-// is the first tab (Users hosting, Library otherwise).
 function tabForHash(name) {
     const hosting = hostsReaders();
-    let id = TAB_ALIASES[name] || name;
-    if (hosting && id === 'ocr') id = 'settings';
+    const key = name.replace(/^settings-/, '');
+    let id = TAB_ALIASES[key] || key;
     if (!hosting && id === 'settings') id = 'ocr';
     const shown = hosting ? HOSTING_TABS : OWN_TABS;
     return shown.includes(id) ? id : shown[0];
@@ -183,43 +187,165 @@ function tabForHash(name) {
 
 function openTab(id) {
     const tab = document.querySelector(".tab[data-tab='" + id + "']");
-    if (!tab) return;
-    tab.click();
-    // `#ocr` on a hosting panel: the Settings tab, at its OCR section.
-    if (id === 'settings' && /^#ocr\b/.test(window.location.hash || '')) {
-        const ocr = document.getElementById('settings-ocr');
-        if (ocr) ocr.scrollIntoView({ block: 'start' });
+    if (tab && !tab.hidden) tab.click();
+}
+
+// Use the queue for live work and generation statistics for the archive count.
+// /status counts series directories, including empty ones.
+let activityTimer;
+let lastActivity = '';
+let activityRevision = 0;
+function followActivity(tab) {
+    clearTimeout(activityTimer);
+    const revision = ++activityRevision;
+    const section = { overview: 'library', ocr: 'ocr', server: 'computer' }[tab];
+    if (!section) return;
+    const panel = document.getElementById(section + '-activity');
+    const summary = panel.querySelector('.activity-summary');
+    const progress = panel.querySelector('progress');
+    const job = panel.querySelector('.activity-job');
+    const recent = panel.querySelector('.activity-recent');
+    async function loadUtilization() {
+        try {
+            const data = await apiGet('/machine/utilization');
+            if (revision !== activityRevision) return;
+            const readings = [];
+            if (Number.isFinite(data.cpu_cores_busy)) readings.push(data.cpu_cores_busy.toFixed(1) + ' CPU cores busy');
+            if (Number.isFinite(data.gpu_busy_percent)) readings.push('GPU ' + Math.round(data.gpu_busy_percent) + '% busy');
+            summary.textContent = readings.join(' · ');
+            if (readings.length) panel.hidden = false;
+        } catch (_) { /* Not all builds report hardware utilization. */ }
+    }
+    async function tick() {
+        if (!document.hidden) {
+            if (section === 'computer') loadUtilization();
+            try {
+                const res = await fetch('queue/api/status', { headers: getAuthHeaders(), cache: 'no-store' });
+                if (!res.ok) throw new Error('Queue unavailable');
+                const q = await res.json();
+                if (revision !== activityRevision) return;
+                const jobs = (q.machines || []).flatMap((m) => m.jobs || []);
+                const count = q.pending_count ?? (q.pending || []).length;
+                const running = jobs[0];
+                progress.hidden = !running || !Number.isFinite(running.percent);
+                if (!progress.hidden) progress.value = running.percent;
+                if (running) {
+                    const name = [running.series, running.volume].filter(Boolean).join(' · ');
+                    if (name) lastActivity = name;
+                    job.textContent = 'Recognizing text' + (name ? ' in ' + name : '')
+                        + (progress.hidden ? '' : ' · ' + Math.round(running.percent) + '%');
+                } else {
+                    job.textContent = q.processing_hold ? 'OCR paused' : q.paused_for_benchmark
+                        ? 'Measuring recognition speed…' : count ? 'Waiting for a processor' : 'No active OCR jobs';
+                }
+                job.textContent += ' · ' + count + ' waiting' + (q.failed_count ? ' · ' + q.failed_count + ' failed' : '');
+                recent.textContent = !running && lastActivity ? 'Last seen in the queue · ' + lastActivity : '';
+                panel.hidden = false;
+            } catch (_) {
+                if (revision !== activityRevision) return;
+                job.textContent = 'Couldn’t refresh the OCR queue. Retrying…';
+                recent.textContent = '';
+                panel.hidden = false;
+                progress.hidden = true;
+            }
+        }
+        if (revision === activityRevision) activityTimer = setTimeout(tick, 5000);
+    }
+    tick();
+    if (section === 'library') {
+        summary.textContent = '';
+        apiGet('/ocr/generations/stats').then((data) => {
+            if (revision !== activityRevision) return;
+            const row = Object.values(data.generations || {}).find((r) => Number.isInteger(r.volumes_total));
+            if (!row || data.stats_pending) return;
+            const n = row.volumes_total;
+            summary.textContent = n ? n + (n === 1 ? ' volume' : ' volumes') : 'No volumes yet. Add a series folder containing a CBZ file.';
+            panel.hidden = false;
+        }).catch(() => { /* Queue status remains available independently. */ });
     }
 }
 
-// Tab switching
+function filterMenu() {
+    const query = document.getElementById('menu-search').value.trim().toLowerCase();
+    let matches = 0;
+    document.querySelectorAll('.menu-group').forEach(group => {
+        const title = group.querySelector('h2').textContent;
+        group.querySelectorAll('.tab').forEach(tab => {
+            const terms = [title, tab.textContent.trim(), tab.dataset.keywords].join(' ').toLowerCase();
+            tab.classList.toggle('filtered', !terms.includes(query));
+        });
+        group.hidden = !group.querySelector('.tab:not([hidden]):not(.filtered)');
+        if (!group.hidden) matches++;
+    });
+    document.getElementById('menu-empty').hidden = matches > 0;
+}
+
+function explainOrder() {
+    const order = document.getElementById('settings-ocr-queue-order').value;
+    document.getElementById('order-guide').textContent = {
+        auto: 'On MEGA, Bunko groups jobs by volume to save transfer quota. Elsewhere it runs one model across the library at a time.',
+        generation: 'Run one model across the library before starting the next. Each model downloads the archive separately from cloud storage.',
+        volume: 'Run all models on one volume before moving to the next. Each participating computer downloads the archive once.',
+    }[order] || '';
+}
+
 function initTabs() {
+    const picker = document.getElementById('menu-picker');
+    const search = document.getElementById('menu-search');
+    search.addEventListener('input', filterMenu);
+    search.addEventListener('keydown', event => {
+        if (event.key === 'Enter') document.querySelector('.tab:not([hidden]):not(.filtered)')?.click();
+    });
+    picker.addEventListener('change', () => openTab(picker.value));
+    document.querySelectorAll('[data-go]').forEach(button => {
+        button.addEventListener('click', () => openTab(button.dataset.go));
+    });
+    document.getElementById('users-search').addEventListener('input', renderUsers);
+    document.getElementById('invites-search').addEventListener('input', renderInvites);
+    document.getElementById('settings-ocr-queue-order').addEventListener('change', explainOrder);
     document.querySelectorAll('.tab').forEach(tab => {
         tab.addEventListener('click', () => {
             const tabId = tab.dataset.tab;
+            if (tabId === 'setup') {
+                const link = new URL('setup?reconfigure=1', document.baseURI);
+                if (location.hash === '#setup') location.replace(link);
+                else location.assign(link);
+                return;
+            }
 
-            // Update tab buttons
-            document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-            tab.classList.add('active');
-
-            // Update tab content
+            const settings = document.getElementById('settings-tab');
+            const wasSettings = settings.classList.contains('active');
+            const isSettings = Object.hasOwn(SETTINGS_VIEWS, tabId);
+            picker.value = tabId;
+            search.value = '';
+            filterMenu();
+            window.scrollTo(0, 0);
+            document.querySelectorAll('.tab').forEach(t => {
+                t.classList.toggle('active', t === tab);
+                if (t === tab) t.setAttribute('aria-current', 'page');
+                else t.removeAttribute('aria-current');
+            });
             document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
-            document.getElementById(`${tabId}-tab`).classList.add('active');
+            const panel = isSettings ? settings : document.getElementById(tabId + '-tab');
+            panel.classList.add('active');
 
-            // Lazy-load tab data
-            if (tabId === 'settings' || tabId === 'ocr') {
-                loadSettings();
-                if (tabId === 'settings') initSettingsRail();
-                startProcessorPolling();
+            if (isSettings) {
+                if (!wasSettings) {
+                    loadSettings();
+                    startProcessorPolling();
+                }
+                showSettingsSection('settings-' + SETTINGS_VIEWS[tabId]);
             } else {
+                followActivity(tabId);
                 stopProcessorPolling();
+                if (tabId !== 'audit') history.replaceState(null, '', location.pathname + location.search + '#' + tabId);
             }
             if (tabId === 'audit') {
                 loadAudit();
             } else if ((window.location.hash || '').startsWith('#audit')) {
                 try { history.replaceState(null, '', window.location.pathname + window.location.search); } catch (_) { /* ignore */ }
             }
-            if (tabId === 'storage') {
+            if (tabId === 'overview') {
                 loadStorage();
                 startStoragePolling();
             } else if (typeof stopStoragePolling === 'function') {
@@ -238,6 +364,7 @@ function initTabs() {
                 window.bunkoAnalytics.close();
             }
             if (tabId === 'connectivity') {
+                refreshNetwork();
                 loadTunnelStatus();
                 loadDynDNSStatus();
             }
@@ -251,39 +378,48 @@ function initTabs() {
     });
 }
 
-// Settings rail: highlight the section in view, smooth-scroll on click
-let settingsRailReady = false;
-function initSettingsRail() {
-    if (settingsRailReady) return;
-    settingsRailReady = true;
-    const links = Array.from(document.querySelectorAll('.settings-rail a'));
-    const sections = links
-        .map(a => document.querySelector(a.getAttribute('href')))
-        .filter(Boolean);
-    const setCurrent = (id) => links.forEach(a => a.classList.toggle('is-current', a.getAttribute('href') === '#' + id));
-    links.forEach(a => a.addEventListener('click', (e) => {
-        const target = document.querySelector(a.getAttribute('href'));
-        if (!target) return;
-        e.preventDefault();
-        target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        setCurrent(target.id);
-    }));
-    if ('IntersectionObserver' in window) {
-        const observer = new IntersectionObserver((entries) => {
-            const visible = entries.filter(en => en.isIntersecting).sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
-            if (visible.length) setCurrent(visible[0].target.id);
-        }, { rootMargin: '-20% 0px -60% 0px' });
-        sections.forEach(s => observer.observe(s));
-    }
-    if (sections.length) setCurrent(sections[0].id);
+// Switch views without reloading forms, so edits survive section changes.
+function showSettingsSection(id) {
+    const sections = Array.from(document.querySelectorAll('#settings-tab .settings-body > section'));
+    const current = sections.find(section => section.id === id) || sections[0];
+    sections.forEach(section => { section.hidden = section !== current; });
+    const name = current.id.slice('settings-'.length);
+    followActivity(name);
+    history.replaceState(null, '', location.pathname + location.search + '#' + (hostsReaders() ? current.id : name));
 }
 
 // Modal handling
+const roleDescriptions = {
+    registered: 'Read books and save personal reading progress.',
+    uploader: 'Read and upload books. Manage their own uploads and series.',
+    editor: 'Upload, edit and delete files throughout the library.',
+    inviter: 'Edit and delete library files, and manage invitations.',
+    admin: 'Manage all accounts, library files and server settings.',
+    processor: 'Read archives and run OCR jobs on another computer.',
+};
+
+function explainRole(select) {
+    document.getElementById(select.id + '-guide').textContent = roleDescriptions[select.value] || '';
+}
+
 function initModals() {
+    document.querySelectorAll('#settings-reg-role, .modal select[name="role"]').forEach(select => {
+        const hint = document.createElement('p');
+        hint.id = select.id + '-guide';
+        hint.className = 'form-hint';
+        select.setAttribute('aria-describedby', hint.id);
+        select.after(hint);
+        select.addEventListener('change', () => explainRole(select));
+        explainRole(select);
+    });
+    document.addEventListener('keydown', event => {
+        const modal = document.querySelector('.modal-overlay.open');
+        if (modal && event.key === 'Escape') closeModal(modal.id);
+    });
     // Close modal buttons
     document.querySelectorAll('[data-close-modal]').forEach(btn => {
         btn.addEventListener('click', () => {
-            btn.closest('.modal-overlay').classList.remove('open');
+            closeModal(btn.closest('.modal-overlay').id);
         });
     });
 
@@ -291,7 +427,7 @@ function initModals() {
     document.querySelectorAll('.modal-overlay').forEach(modal => {
         modal.addEventListener('click', (e) => {
             if (e.target === modal) {
-                modal.classList.remove('open');
+                closeModal(modal.id);
             }
         });
     });
@@ -307,6 +443,12 @@ function initModals() {
         openModal('generate-invite-modal');
     });
 
+    document.getElementById('create-processor').addEventListener('click', () => {
+        document.getElementById('add-user-form').reset();
+        document.getElementById('new-role').value = 'processor';
+        openModal('add-user-modal');
+    });
+
     // Copy invite code button
     document.getElementById('copy-invite-btn').addEventListener('click', () => {
         const input = document.getElementById('invite-code-value');
@@ -317,11 +459,25 @@ function initModals() {
 }
 
 function openModal(id) {
-    document.getElementById(id).classList.add('open');
+    const overlay = document.getElementById(id);
+    overlay.returnFocus = document.activeElement;
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-label', overlay.querySelector('.modal__title').textContent);
+    overlay.querySelectorAll('select[name="role"]').forEach(explainRole);
+    overlay.classList.add('open');
+    document.querySelector('.admin-container').inert = true;
+    document.querySelector('.mokuro-header').inert = true;
+    const field = overlay.querySelector('input:not([type="hidden"]), select, textarea, .modal__footer button');
+    field?.focus();
 }
 
 function closeModal(id) {
-    document.getElementById(id).classList.remove('open');
+    const overlay = document.getElementById(id);
+    overlay.classList.remove('open');
+    document.querySelector('.admin-container').inert = false;
+    document.querySelector('.mokuro-header').inert = false;
+    overlay.returnFocus?.focus();
 }
 
 // Form handling
@@ -333,7 +489,7 @@ function initForms() {
         const data = {
             username: form.username.value,
             password: form.password.value,
-            role: form.role.value,
+            role: form.elements.namedItem('role').value,
         };
 
         try {
@@ -351,7 +507,7 @@ function initForms() {
         e.preventDefault();
         const form = e.target;
         const data = {
-            role: form.role.value,
+            role: form.elements.namedItem('role').value,
             expires: form.expires.value,
         };
 
@@ -522,7 +678,7 @@ async function apiDelete(path) {
 async function loadUsers() {
     try {
         const data = await apiGet('/users');
-        users = data.users;
+        users = data.users || [];
         renderUsers();
     } catch (err) {
         usersBody.innerHTML = `<tr><td colspan="6" class="loading">Error: ${err.message}</td></tr>`;
@@ -531,17 +687,24 @@ async function loadUsers() {
 
 function renderUsers() {
     if (users.length === 0) {
-        usersBody.innerHTML = '<tr><td colspan="6" class="loading">No users found</td></tr>';
+        usersBody.innerHTML = '<tr><td colspan="6" class="loading">No accounts yet. Choose Add account to create one.</td></tr>';
         return;
     }
 
-    usersBody.innerHTML = users.map(user => `
+    const query = document.getElementById('users-search').value.toLowerCase().trim();
+    const results = users.filter(row => [row.username, row.role, row.status, row.notes]
+        .some(value => String(value || '').toLowerCase().includes(query)));
+    if (!results.length) {
+        usersBody.innerHTML = '<tr><td colspan="6" class="loading">No matches. Try a different search.</td></tr>';
+        return;
+    }
+    usersBody.innerHTML = results.map(user => `
         <tr>
-            <td>${escapeHtml(user.username)}</td>
-            <td>${escapeHtml(user.role)}</td>
-            <td><span class="badge ${getBadgeClass(user.status)}">${user.status}</span></td>
-            <td>${user.notes ? escapeHtml(truncate(user.notes, 60)) : '-'}</td>
-            <td>${formatDate(user.created_at)}</td>
+            <td data-label="Name">${escapeHtml(user.username)}</td>
+            <td data-label="Role">${escapeHtml(user.role)}</td>
+            <td data-label="Status"><span class="badge ${getBadgeClass(user.status)}">${user.status}</span></td>
+            <td data-label="Notes">${user.notes ? escapeHtml(truncate(user.notes, 60)) : '-'}</td>
+            <td data-label="Created">${formatDate(user.created_at)}</td>
             <td class="actions">
                 ${user.status !== 'deleted' ? `
                     <button class="btn btn--secondary btn--sm" onclick="showChangeRole('${escapeHtml(user.username)}', '${escapeHtml(user.role)}')">
@@ -560,7 +723,7 @@ function renderUsers() {
                             Disable
                         </button>
                     ` : ''}
-                    <button class="btn btn--danger btn--sm" onclick="confirmDeleteUser('${escapeHtml(user.username)}')">
+                    <button class="btn btn--ghost btn--sm remove-action" onclick="confirmDeleteUser('${escapeHtml(user.username)}')">
                         Delete
                     </button>
                 ` : `
@@ -577,7 +740,7 @@ function renderUsers() {
 async function loadInvites() {
     try {
         const data = await apiGet('/invites');
-        invites = data.invites;
+        invites = data.invites || [];
         renderInvites();
     } catch (err) {
         invitesBody.innerHTML = `<tr><td colspan="7" class="loading">Error: ${err.message}</td></tr>`;
@@ -586,25 +749,32 @@ async function loadInvites() {
 
 function renderInvites() {
     if (invites.length === 0) {
-        invitesBody.innerHTML = '<tr><td colspan="7" class="loading">No invites found</td></tr>';
+        invitesBody.innerHTML = '<tr><td colspan="7" class="loading">No invitations yet. Generate a code to invite someone.</td></tr>';
         return;
     }
 
-    invitesBody.innerHTML = invites.map(invite => `
+    const query = document.getElementById('invites-search').value.toLowerCase().trim();
+    const results = invites.filter(row => [row.code, row.role, row.status, row.used_by, row.invited_by]
+        .some(value => String(value || '').toLowerCase().includes(query)));
+    if (!results.length) {
+        invitesBody.innerHTML = '<tr><td colspan="7" class="loading">No matches. Try a different search.</td></tr>';
+        return;
+    }
+    invitesBody.innerHTML = results.map(invite => `
         <tr>
-            <td><code class="code">${escapeHtml(invite.code)}</code></td>
-            <td>${escapeHtml(invite.role)}</td>
-            <td><span class="badge ${getBadgeClass(invite.status)}">${invite.status}</span></td>
-            <td>${formatDate(invite.expires_at)}</td>
-            <td>${invite.used_by ? escapeHtml(invite.used_by) : '-'}</td>
-            <td>${invite.invited_by ? escapeHtml(invite.invited_by) : '-'}</td>
+            <td data-label="Code"><code class="code">${escapeHtml(invite.code)}</code></td>
+            <td data-label="Role">${escapeHtml(invite.role)}</td>
+            <td data-label="Status"><span class="badge ${getBadgeClass(invite.status)}">${invite.status}</span></td>
+            <td data-label="Expires">${formatDate(invite.expires_at)}</td>
+            <td data-label="Used by">${invite.used_by ? escapeHtml(invite.used_by) : '-'}</td>
+            <td data-label="Invited by">${invite.invited_by ? escapeHtml(invite.invited_by) : '-'}</td>
             <td class="actions">
                 ${invite.status === 'valid' ? `
-                    <button class="btn btn--secondary btn--sm" onclick="copyInviteCode('${escapeHtml(invite.code)}')">
+                    <button class="btn btn--primary btn--sm" onclick="copyInviteCode('${escapeHtml(invite.code)}')">
                         Copy
                     </button>
                 ` : ''}
-                <button class="btn btn--danger btn--sm" onclick="confirmDeleteInvite('${escapeHtml(invite.code)}')">
+                <button class="btn btn--ghost btn--sm remove-action" onclick="confirmDeleteInvite('${escapeHtml(invite.code)}')">
                     Delete
                 </button>
             </td>
@@ -725,13 +895,9 @@ function renderProcessors(data) {
     const remote = rows.filter((p) => !p.local).length;
     const last = data.last_disconnect;
     if (remote === 0 && !data.local_processing) {
-        hint.textContent = thisMachine(true) + ' does no OCR of its own; the queue holds until a processor logs in.';
+        hint.textContent = thisMachine(true) + ' has local OCR turned off. Jobs will wait until a processor connects.';
     } else if (remote === 0) {
-        // Without readers the Processors note below says how to add a machine.
-        hint.textContent = hostsReaders()
-            ? 'This server does its own OCR. Run `mokuro-bunko processor serve` on another ' +
-              'machine, logged in with an account whose role is Processor, to add one.'
-            : 'This computer does its own OCR.';
+        hint.textContent = thisMachine(true) + ' runs OCR locally.';
     } else {
         hint.textContent = remote + ' processor' + (remote === 1 ? '' : 's') + ' connected' +
             (data.local_processing ? ', beside ' + thisMachine() + '\'s own hardware.' : '.');
@@ -743,11 +909,11 @@ function renderProcessors(data) {
         hold.textContent = 'No processor connected since ' + processorClock(held.since, false) +
             (held.last ? ' — last: ' + held.last.name + ', disconnected ' +
                 processorClock(held.last.disconnected_at, false) : '') +
-            '. The queue is holding.';
+            '. The queue is waiting for a processor.';
     } else if (remote === 0 && !data.local_processing && last) {
         hold.hidden = false;
         hold.textContent = 'No processor connected — last: ' + last.name + ', disconnected ' +
-            processorClock(last.at, false) + '. The queue is holding.';
+            processorClock(last.at, false) + '. The queue is waiting for a processor.';
     } else {
         hold.hidden = true;
         hold.textContent = '';
@@ -952,7 +1118,7 @@ function processorHardware(host) {
 // its numbers); `machine` its entry in the speed list (null when it has none).
 function processorRowHtml(p, machine) {
     const local = p ? !!p.local : !!machine.local;
-    const name = p ? p.name : (local ? 'this server' : machine.name);
+    const name = p ? p.name : (local ? thisMachine() : machine.name);
     // The row of the machine Bunko runs on reads as the panel names it.
     const shown = local ? thisMachine() : name;
     const online = p ? true : !!machine.connected;
@@ -1041,11 +1207,13 @@ async function loadSettings() {
         // Registration
         document.getElementById('settings-reg-mode').value = data.registration?.mode || 'self';
         document.getElementById('settings-reg-role').value = data.registration?.default_role || 'registered';
+        explainRole(document.getElementById('settings-reg-role'));
         const allowAnonBrowse =
             data.registration?.allow_anonymous_browse ?? !(data.registration?.require_login ?? false);
         const allowAnonDownload =
             data.registration?.allow_anonymous_download ?? !(data.registration?.require_login ?? false);
-        document.getElementById('settings-anon-webdav').checked = !!(allowAnonBrowse && allowAnonDownload);
+        document.getElementById('settings-anon-browse').checked = allowAnonBrowse;
+        document.getElementById('settings-anon-download').checked = allowAnonDownload;
         // CORS
         document.getElementById('settings-cors-enabled').checked = data.cors?.enabled ?? true;
         corsOrigins = data.cors?.allowed_origins || [];
@@ -1081,8 +1249,6 @@ function renderOcrRuntimeStatus(runtime, ocrConfig) {
     setKvValue('ocr-engines-env', ocrEnginesEnvText(runtime), !!runtime.engines_env_path);
     const active = ocrActiveNames(runtime);
     setKvValue('ocr-active-engines', active.text, active.mono);
-    document.getElementById('ocr-cli-hint').innerHTML = codeSpansHtml(
-        runtime.cli_hint || 'To change the backend, restart the server with --ocr set to auto, cuda, rocm, cpu or skip.');
     document.getElementById('ocr-driver-hint').innerHTML = codeSpansHtml(runtime.driver_hint || '');
 }
 
@@ -1188,7 +1354,7 @@ function getReaderUrl() {
     const selected = document.querySelector('input[name="reader-url"]:checked');
     if (!selected) return 'https://reader.mokuro.app';
     if (selected.value === 'custom') {
-        return document.getElementById('reader-url-custom-input').value.trim() || 'https://reader.mokuro.app';
+        return document.getElementById('reader-url-custom-input').value.trim();
     }
     return selected.value;
 }
@@ -1196,6 +1362,9 @@ function getReaderUrl() {
 // Toggle custom URL input visibility
 document.addEventListener('DOMContentLoaded', () => {
     initGenerations();
+    document.getElementById('cors-new-origin').addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' && !event.isComposing) addCorsOrigin();
+    });
     document.querySelectorAll('input[name="reader-url"]').forEach(radio => {
         radio.addEventListener('change', () => {
             const customInput = document.getElementById('reader-url-custom-input');
@@ -1206,14 +1375,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
 async function saveRegistrationSettings() {
     try {
-        const allowAnonymousWebdav = document.getElementById('settings-anon-webdav').checked;
         await apiPut('/settings/registration', {
             mode: document.getElementById('settings-reg-mode').value,
             default_role: document.getElementById('settings-reg-role').value,
-            allow_anonymous_browse: allowAnonymousWebdav,
-            allow_anonymous_download: allowAnonymousWebdav,
+            allow_anonymous_browse: document.getElementById('settings-anon-browse').checked,
+            allow_anonymous_download: document.getElementById('settings-anon-download').checked,
         });
-        showToast('Registration settings saved', 'success');
+        showToast('Access settings saved', 'success');
     } catch (err) {
         showToast(err.message, 'error');
     }
@@ -1235,8 +1403,8 @@ function addCorsOrigin() {
     if (origin && !corsOrigins.includes(origin)) {
         corsOrigins.push(origin);
         renderCorsOrigins();
-        input.value = '';
     }
+    input.value = '';
 }
 
 function removeCorsOrigin(index) {
@@ -1246,17 +1414,23 @@ function removeCorsOrigin(index) {
 
 async function saveCorsSettings() {
     try {
+        addCorsOrigin();
         await apiPut('/settings/cors', {
             enabled: document.getElementById('settings-cors-enabled').checked,
             allowed_origins: corsOrigins,
         });
-        showToast('CORS settings saved', 'success');
+        showToast('Browser access saved', 'success');
     } catch (err) {
         showToast(err.message, 'error');
     }
 }
 
 async function saveCatalogSettings() {
+    const reader = document.getElementById('reader-url-custom-input');
+    if (document.getElementById('reader-url-custom').checked) {
+        reader.value = reader.value.trim();
+        if (!reader.reportValidity()) return;
+    }
     try {
         await apiPut('/settings/catalog', {
             enabled: document.getElementById('settings-catalog-enabled').checked,
@@ -1273,17 +1447,23 @@ async function saveCatalogSettings() {
 // to now (Automatic depends on the library's storage).
 function showQueueOrder(ocr) {
     document.getElementById('settings-ocr-queue-order').value = ocr.queue_order || 'auto';
-    const now = ocr.queue_order_effective === 'volume' ? 'by volume' : 'by generation';
-    document.getElementById('settings-ocr-queue-order-now').textContent = 'The queue takes work ' + now + ' now.';
+    explainOrder();
+    const current = document.getElementById('settings-ocr-queue-order-now');
+    current.textContent = {
+        volume: 'Currently processing all models per volume.',
+        generation: 'Currently processing one model at a time.',
+    }[ocr.queue_order_effective] || '';
 }
 
 // The queue order and the scan interval are what `PUT /settings/ocr` carries;
 // engines, detector and patch budget moved into the generation rows above.
 async function saveOcrSettings() {
+    const interval = document.getElementById('settings-ocr-interval');
+    if (!interval.reportValidity()) return;
     try {
         const result = await apiPut('/settings/ocr', {
             queue_order: document.getElementById('settings-ocr-queue-order').value,
-            poll_interval: parseInt(document.getElementById('settings-ocr-interval').value, 10),
+            poll_interval: interval.valueAsNumber,
         });
         if (result?.ocr) showQueueOrder(result.ocr);
         showToast(liveApplyMessage(result, 'Queue settings saved'), result?.restart_required ? 'warning' : 'success');
@@ -1310,11 +1490,13 @@ function liveApplyMessage(result, saved) {
 
 async function saveQueueSettings() {
     try {
-        await apiPut('/settings/queue', {
-            show_in_nav: document.getElementById('settings-queue-show-nav').checked,
-            public_access: document.getElementById('settings-queue-public').checked,
-            display: document.getElementById('settings-queue-display').value,
-        });
+        const changes = { display: document.getElementById('settings-queue-display').value };
+        if (hostsReaders()) {
+            changes.show_in_nav = document.getElementById('settings-queue-show-nav').checked;
+            changes.public_access = document.getElementById('settings-queue-public').checked;
+        }
+        await apiPut('/settings/queue', changes);
+        if (hostsReaders()) window.renderMokuroHeaderNav('admin');
         showToast('Queue settings saved', 'success');
     } catch (err) {
         showToast(err.message, 'error');
@@ -1336,7 +1518,6 @@ async function saveQueueSettings() {
 
 const GEN_NAME_PATTERN_FALLBACK = '^[a-z0-9][a-z0-9-]{0,31}$';
 const GEN_NAME_MAX = 32;
-const GEN_SAMPLE_VOLUME = 'Volume 01';
 
 // Why a generation steps over a volume, in the words the Queue page uses for
 // the same volumes: it is one fact with one fix, and it is not an error.
@@ -1499,6 +1680,9 @@ function adoptGenerations(data) {
         }
     });
     genRows = (data.generations || []).map((g) => genRowFromServer(g, open, machines));
+    const writer = genRows.find(row => row.enabled && row.primary && !row.retired);
+    document.getElementById('upgrade-model').textContent = writer ? 'results from ' + writer.name : 'updated OCR results';
+    if (!data.preset_catalog) document.getElementById('gen-custom').open = true;
     if (typeof presetsAdopt === 'function') presetsAdopt(data);
     // A name that already equals what engine+detector would derive keeps
     // following them; anything else is the user's and is left alone.
@@ -1893,7 +2077,7 @@ function genDefaultName(row) {
 // and uniqueness across ALL rows whether enabled or not.
 function genRowError(row) {
     const name = row.name.trim();
-    if (!name) return { field: 'name', message: 'Give this generation a name — it is the file name postfix.' };
+    if (!name) return { field: 'name', message: 'Give this model a name for its OCR file.' };
     if (!genNameRegExp().test(name)) {
         return {
             field: 'name',
@@ -1910,23 +2094,11 @@ function genRowError(row) {
     }
     const clash = genRows.findIndex((other) => other !== row && other.name.trim() === name);
     if (clash !== -1) {
-        return { field: 'name', message: 'Generation ' + (clash + 1) + ' already uses this name. Every file name postfix must be unique.' };
+        return { field: 'name', message: 'Model ' + (clash + 1) + ' already uses this name. Each model needs a unique name.' };
     }
     if (!row.engine) return { field: 'engine', message: 'Choose an engine.' };
     if (!genDetectorLocked(row) && !row.detector) return { field: 'detector', message: 'Choose a detector.' };
     return null;
-}
-
-// The one rule that is about the list rather than a row.
-function genListError() {
-    const enabled = genRows.filter((row) => row.enabled);
-    if (!enabled.length) return null;
-    const primaries = enabled.filter((row) => row.primary);
-    if (primaries.length === 1) return null;
-    if (!primaries.length) {
-        return 'No enabled generation is primary. Mark one — without it no volume gets the bare ' + GEN_SAMPLE_VOLUME + '.mokuro that readers open by default.';
-    }
-    return 'Only one enabled generation can be primary.';
 }
 
 // ---- rendering ----------------------------------------------------------
@@ -1934,14 +2106,13 @@ function genListError() {
 function renderGenerations(focus) {
     const list = document.getElementById('gen-list');
     if (!list) return;
-    const banner = document.getElementById('gen-banner');
     const empty = document.getElementById('gen-empty');
 
     if (genLoadError) {
         list.innerHTML = '';
         empty.hidden = false;
-        empty.textContent = 'Could not load generations: ' + genLoadError;
-        banner.hidden = true;
+        document.getElementById('gen-custom').open = true;
+        empty.textContent = 'Could not load models: ' + genLoadError;
         document.getElementById('gen-save-btn').disabled = true;
         return;
     }
@@ -1949,13 +2120,10 @@ function renderGenerations(focus) {
     list.innerHTML = genRows.map(genRowHtml).join('');
     if (typeof presetsRenderStatus === 'function') presetsRenderStatus();
     empty.hidden = genRows.length > 0;
-    empty.textContent = 'No generations yet. Add one — until you do, no volume is read.';
+    empty.textContent = 'Add a model to start recognizing text.';
 
-    const listError = genListError();
-    banner.hidden = !listError;
-    banner.textContent = listError || '';
 
-    const invalid = genRows.some((row) => genRowError(row)) || !!listError;
+    const invalid = genRows.some((row) => genRowError(row));
     const dirty = genIsDirty();
     document.getElementById('gen-save-btn').disabled = invalid;
     document.getElementById('gen-revert-btn').disabled = !dirty;
@@ -1980,7 +2148,7 @@ function genRowHtml(row, index) {
     if (shown) classes.push('gen--invalid');
     const locked = genDetectorLocked(row);
     const effective = genEffectiveDetector(row);
-    const label = row.name.trim() || 'generation ' + (index + 1);
+    const label = row.name.trim() || 'model ' + (index + 1);
 
     return (
         '<li class="' + classes.join(' ') + '" data-idx="' + index + '">' +
@@ -1992,9 +2160,6 @@ function genRowHtml(row, index) {
         '</span>' +
         '<label class="check gen__check"><input type="checkbox" data-act="enabled" data-idx="' + index + '"' +
         (row.enabled ? ' checked' : '') + '> Enabled</label>' +
-        '<label class="check gen__check" title="The primary generation writes the bare ' + GEN_SAMPLE_VOLUME + '.mokuro that readers open by default.">' +
-        '<input type="radio" name="gen-primary" data-act="primary" data-idx="' + index + '"' +
-        (row.primary ? ' checked' : '') + (row.enabled ? '' : ' disabled') + '> Primary</label>' +
         '<span class="gen__spacer"></span>' +
         genRemoveHtml(row, index) +
         '</div>' +
@@ -2041,7 +2206,7 @@ function genIconButton(act, index, glyph, label, disabled, tip) {
 function genRemoveHtml(row, index) {
     if (genConfirmRemove !== index) {
         return '<button type="button" class="btn btn--danger btn--sm" data-act="remove" data-idx="' + index +
-            '" aria-label="Remove ' + escapeHtml(row.name.trim() || 'generation ' + (index + 1)) + '">Remove</button>';
+            '" aria-label="Remove ' + escapeHtml(row.name.trim() || 'model ' + (index + 1)) + '">Remove</button>';
     }
     return (
         '<span class="gen__confirm" role="group" aria-label="Confirm removal">' +
@@ -2427,7 +2592,7 @@ function genMachineFieldHtml(row, index) {
     );
     const id = 'gen-machine-' + index;
     const desc = 'Whose numbers this card shows and whose pools it edits. All machines adds every ' +
-        'machine\'s numbers up, and benchmarks every machine that can run this generation.';
+        'machine\'s numbers up, and benchmarks every machine that can run this model.';
     return (
         '<div class="gen__field gen__field--machine">' +
         genLabelHtml(id, 'Machine', desc) +
@@ -2443,7 +2608,7 @@ function genMachineFieldHtml(row, index) {
 // the select's accessible description.
 const GEN_PRECISION_RULES =
     'One mode for this generation, on every machine. ' +
-    'Auto: accuracy (the default) picks what tested most accurate for each engine, and never fp16. ' +
+    'Auto: accuracy (the default) uses the tested format for each engine. On supported GPUs nar-small uses fp16 even in this mode. ' +
     'Auto: balanced gives up a little accuracy for a lot of speed; Auto: speed takes the fastest format ' +
     'each card runs well. For those two, each machine benchmarks this generation automatically before its ' +
     'first volume, and again when the mode changes, and keeps the fastest (within 5%, the more accurate ' +
@@ -2579,15 +2744,15 @@ function genPoolsHtml(row, index) {
     // The Machine select is on the card now, above everything it switches.
     const selector = '';
     if (row.stagesStale) {
-        return '<div class="pools pools--empty">' + selector + '<p>Working out this generation’s stages…</p></div>';
+        return '<div class="pools pools--empty">' + selector + '<p>Working out this model’s stages…</p></div>';
     }
     const stages = genActiveStages(row);
     if (stages === null) {
         return '<div class="pools pools--empty">' + selector +
-            '<p>Working out this generation’s stages on ' + escapeHtml(genMachineLabel(machine)) + '…</p></div>';
+            '<p>Working out this model’s stages on ' + escapeHtml(genMachineLabel(machine)) + '…</p></div>';
     }
     if (!stages.length) {
-        return '<div class="pools pools--empty">' + selector + '<p>The server has not reported stages for this generation yet.</p></div>';
+        return '<div class="pools pools--empty">' + selector + '<p>The server has not reported stages for this model yet.</p></div>';
     }
     const rows = stages.map((stage) => genPoolRowHtml(row, index, stage)).join('');
     const saveForMachine = machine === 'local' ? '' :
@@ -2857,22 +3022,8 @@ function onGenChange(event) {
         genRefreshValidation();
     } else if (act === 'enabled') {
         spot.row.enabled = target.checked;
-        if (!spot.row.enabled && spot.row.primary) genMovePrimaryOff(spot.row);
         renderGenerations('[data-act="enabled"][data-idx="' + spot.index + '"]');
-    } else if (act === 'primary') {
-        genRows.forEach((other) => { other.primary = other === spot.row; });
-        renderGenerations('[data-act="primary"][data-idx="' + spot.index + '"]');
     }
-}
-
-// Disabling the primary row would leave the list with no bare .mokuro, so the
-// flag moves to the first row still enabled and says where it went.
-function genMovePrimaryOff(row) {
-    const heir = genRows.find((other) => other !== row && other.enabled);
-    if (!heir) return;
-    row.primary = false;
-    heir.primary = true;
-    showToast('Primary moved to ' + (heir.name.trim() || 'generation ' + (genRows.indexOf(heir) + 1)), 'info');
 }
 
 // The stage keys belong to the server: after an engine or detector change we
@@ -2985,10 +3136,6 @@ function onGenClick(event) {
         benchForget(benchKeyFor(row));
         genRows.splice(index, 1);
         genConfirmRemove = -1;
-        if (!genRows.some((other) => other.primary && other.enabled)) {
-            const heir = genRows.find((other) => other.enabled);
-            if (heir) heir.primary = true;
-        }
         renderGenerations();
         document.getElementById('gen-add-btn').focus();
     } else if (act === 'reset-name') {
@@ -3014,7 +3161,7 @@ function addGeneration(template) {
         id: null,
         key: 'g' + (++genSeq),
         name: '',
-        primary: !genRows.some((other) => other.primary && other.enabled),
+        primary: false,
         enabled: true,
         engine: engine ? engine.id : '',
         detector: detector ? detector.id : null,
@@ -3073,12 +3220,8 @@ function genRefreshValidation() {
             else input.removeAttribute('aria-invalid');
         }
     });
-    const banner = document.getElementById('gen-banner');
-    const listError = genListError();
-    banner.hidden = !listError;
-    banner.textContent = listError || '';
     const dirty = genIsDirty();
-    document.getElementById('gen-save-btn').disabled = genRows.some((row) => genRowError(row)) || !!listError;
+    document.getElementById('gen-save-btn').disabled = genRows.some((row) => genRowError(row));
     document.getElementById('gen-revert-btn').disabled = !dirty;
     document.getElementById('gen-dirty').hidden = !dirty;
     // A benchmark measures the row exactly as shown, so an edit to anything
@@ -3092,11 +3235,15 @@ function genRefreshValidation() {
 // The stored fields only, in list order. `id` is left out of a new row for the
 // server to mint; `detector` is null where the engine brings its own.
 function genPutRows() {
+    // Older readers need one unsuffixed .mokuro. Keep its writer stable across
+    // reordering and temporary edits. Only choose a replacement when saving.
+    const enabled = genRows.filter(row => row.enabled && !row.retired);
+    const writer = enabled.find(row => row.primary) || enabled[0];
     return genRows.map((row) => {
         const body = Object.assign({}, genRowSpec(row));
         if (row.id) body.id = row.id;
         body.name = row.name.trim();
-        body.primary = !!row.primary;
+        body.primary = row === writer;
         body.enabled = !!row.enabled;
         return body;
     });
@@ -3216,7 +3363,7 @@ async function saveGenerations() {
     try {
         const result = await apiPut('/ocr/generations', { generations: genPutRows() });
         adoptGenerations(result);
-        const message = liveApplyMessage(result, 'Generations saved');
+        const message = liveApplyMessage(result, 'OCR models saved');
         note.textContent = message + '.';
         note.hidden = false;
         showToast(message, result?.restart_required ? 'warning' : 'success');
@@ -3563,7 +3710,7 @@ async function startBench(index) {
     delete genBenchNote[benchSlot(key, GEN_ALL)];
     if (!machines.length) {
         if (all) {
-            genBenchNote[benchSlot(key, GEN_ALL)] = 'No connected machine can run this generation.';
+            genBenchNote[benchSlot(key, GEN_ALL)] = 'No connected machine can run this model.';
             benchRefreshAll();
         }
         return;
@@ -4308,7 +4455,7 @@ function benchStoryHtml(result, row, index, applied) {
         gone +
         (canApply
             ? '<div class="bench-res__apply"><button type="button" class="btn btn--primary btn--sm" data-act="bench-apply" data-idx="' + index + '">Apply these settings</button>' +
-              '<span class="bench-res__apply-why">Sets this generation’s pools to ' + escapeHtml(benchBestLabel(best)) +
+              '<span class="bench-res__apply-why">Sets this model’s pools to ' + escapeHtml(benchBestLabel(best)) +
               ' in the editor below — applied to this row, save the list to use it.</span></div>'
             : '')
     );
@@ -4808,6 +4955,9 @@ async function loadDynDNSStatus() {
         // Also load DynDNS settings from main settings
         const settings = await apiGet('/settings');
         if (settings.dyndns) {
+            const startup = document.getElementById('dyndns-enabled');
+            startup.checked = !!settings.dyndns.enabled;
+            startup.disabled = false;
             document.getElementById('dyndns-provider').value = settings.dyndns.provider || 'duckdns';
             document.getElementById('dyndns-domain').value = settings.dyndns.domain || '';
             document.getElementById('dyndns-update-url').value = settings.dyndns.update_url || '';
@@ -5004,7 +5154,7 @@ function auditRowHtml(event) {
     const target = event.target_path || event.target_username || '';
     return `
         <tr data-id="${event.id}">
-            <td>${formatDate(event.created_at ? event.created_at.replace(' ', 'T') + 'Z' : '')}</td>
+            <td data-label="Details" data-label="Target" data-label="Action" data-label="Actor" data-label="Time">${formatDate(event.created_at ? event.created_at.replace(' ', 'T') + 'Z' : '')}</td>
             <td>${event.actor_username ? escapeHtml(event.actor_username) : '-'}</td>
             <td>${escapeHtml(event.action)}</td>
             <td>${target ? escapeHtml(target) : '-'}</td>
@@ -5044,6 +5194,8 @@ async function saveDynDNSSettings() {
         update_url: document.getElementById('dyndns-update-url').value,
         interval: parseInt(document.getElementById('dyndns-interval').value, 10),
     };
+    const startup = document.getElementById('dyndns-enabled');
+    if (!startup.disabled) data.enabled = startup.checked;
     // Only send token if user typed something
     if (tokenInput.value) {
         data.token = tokenInput.value;
@@ -5208,6 +5360,7 @@ function renderMachine(m) {
     const models = document.getElementById('machine-models');
     if (!m.ocr_build) {
         ocr.querySelectorAll('.check, .machine-backend, .connectivity-section__actions, #machine-install').forEach((el) => { el.hidden = true; });
+        document.getElementById('machine-readiness').textContent = 'External processors only';
         document.getElementById('machine-hw').textContent = '-';
         document.getElementById('machine-pack').textContent = 'This build runs no OCR of its own: processors read the volumes.';
         models.hidden = true;
@@ -5242,6 +5395,10 @@ function renderMachine(m) {
     if (b.need && b.need.state === 'off') parts.push('OCR here is off');
     if (b.need && b.need.extra) parts.push('Not installed: the optional ' + b.need.extra.variant + ' pack (' + b.need.extra.text + ')');
     if (!parts.length) parts.push(b.need ? b.need.text : '-');
+    document.getElementById('machine-readiness').textContent = !local.checked ? 'Off'
+        : m.install?.state === 'running' ? 'Installing' : m.install?.state === 'failed'
+            ? 'Installation failed' : b.loaded ? 'Running'
+        : b.need && b.need.state === 'install' ? 'Installation required' : 'Enabled';
     document.getElementById('machine-pack').textContent = parts.join(' · ');
     renderMachineVulkan(m.vulkan);
 

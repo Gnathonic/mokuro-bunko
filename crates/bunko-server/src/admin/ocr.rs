@@ -940,7 +940,7 @@ mod tests {
             .filter(|e| e["reads_blocks"] == json!(true))
             .map(|e| e["id"].as_str().unwrap())
             .collect();
-        assert_eq!(readers, ["charspot-small", "nar-small"]);
+        assert_eq!(readers, ["paddle-manga", "charspot-small", "nar-small"]);
         // Each entry says what its weights are licensed as: the default stack is
         // permissive, the text-box recognizers are non-commercial, ctd's weights GPL.
         for e in &c["engines"].as_array().unwrap()[..3] {

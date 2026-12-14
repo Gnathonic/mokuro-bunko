@@ -7,6 +7,9 @@ html {
     scrollbar-gutter: stable;
 }
 
+/* Wait for a successful poll before displaying counts and empty states. */
+body:not(.queue-ready) .queue-section { display: none; }
+
 .queue-page {
     max-width: 800px;
     margin: 0 auto;

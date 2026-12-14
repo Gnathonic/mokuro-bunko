@@ -437,6 +437,15 @@ impl OcrControl {
         actor::arrival_unsettled(&self.0.fresh, rel)
     }
 
+    /// Answer queue and settings requests during a cloud listing. The
+    /// scheduler gets LibraryReady once the feed has a complete index.
+    pub(crate) fn start_waiting_for_library(&self, stop: CancellationToken) {
+        if let Some((sched, _)) = self.0.pending.lock().as_mut() {
+            sched.waiting_for_library = true;
+        }
+        self.start(stop);
+    }
+
     /// Start the scheduler thread, the in-process processor (full build, local
     /// processing on) and the stop watcher. Must be called inside a tokio runtime.
     pub fn start(&self, stop: CancellationToken) {

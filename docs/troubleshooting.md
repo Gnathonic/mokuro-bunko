@@ -145,7 +145,7 @@ shows what it detects without installing anything.
 - **Installing in the background** (Docker, or any `serve` / `processor
   serve` whose enabled generations need a backend that is missing): the
   server serves meanwhile; the progress is in the log (`OCR install: ...`
-  lines), the admin panel (This server, and Settings → OCR → Processors), the
+  lines), the admin panel (OCR hardware and Processors), the
   dashboard and the tray. Nothing is installed when `MOKURO_OCR_AUTO_INSTALL=false`
   (the admin panel then offers Install), when local OCR is off
   (`MOKURO_OCR_BACKEND=skip`, `MOKURO_OCR_LOCAL_PROCESSING=false`), or on a new

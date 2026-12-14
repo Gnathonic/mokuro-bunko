@@ -85,6 +85,7 @@ cors:
   # Allowed origins (supports * wildcard for port)
   allowed_origins:
     - "https://reader.mokuro.app"
+    - "https://mokuro-reader-tan.vercel.app"
     - "http://localhost:5173"
     - "http://localhost:*"
     - "http://127.0.0.1:*"

@@ -85,6 +85,8 @@ pub fn rate_entry(id: &str, list: &[MachineRates]) -> Value {
         "text": label.text(),
         "rate": label.rate,
         "volumes": label.volumes,
+        // Do not combine different machines when estimating a volume on this host.
+        "local_pages_per_second": measured.iter().find(|(m, _)| m.local).map(|(_, r)| r),
         "pages_per_minute": label.pages_per_minute,
         "volumes_per_day": label.volumes_per_day,
         "basis": basis,
@@ -123,12 +125,12 @@ fn layer_value(
     let refusal = presets::class_refusal(layer, offered);
     json!({
         "layer": layer,
-        "engine": layer,
+        "engine": presets::layer_engine(layer),
         "detector": presets::layer_effective_detector(layer),
         "licences": presets::layer_licences(layer),
         "offered": refusal.is_none(),
         "why_not": refusal.map(|w| format!("{w}; no machine of this library runs one")),
-        "memory": memory_warnings(layer, machines),
+        "memory": memory_warnings(presets::layer_engine(layer), machines),
         "downloads": presets::layer_models(layer)
             .iter()
             .map(|m| json!({"model": m, "size": download_text(m)}))
@@ -202,6 +204,7 @@ pub fn merge_payload(body: &mut Map<String, Value>, ocr: &dyn OcrAdmin, config: 
             "templates": templates,
             "memory": memory,
             "volume_note": VOLUME_NOTE,
+            "volume_pages": presets::VOLUME_PAGES,
             "primary_first": presets::PRIMARY_FIRST,
         }),
     );
@@ -251,21 +254,19 @@ fn preview(
             .as_deref()
             .and_then(|f| before.iter().find(|r| r.id == f));
         let to = plan.rows.iter().find(|r| r.id == c.to);
-        let from_name = from.map_or_else(|| "no generation".to_string(), |r| format!("'{}'", r.name));
+        let from_name = from.map_or_else(|| "no model".to_string(), |r| format!("'{}'", r.name));
         let to_name = to.map_or_else(String::new, |r| r.name.clone());
+        let engine = to.map_or("", |r| r.engine.as_str());
         let mut text = format!(
-            "hayai-nova ('{to_name}') becomes the primary generation in place of {from_name}: new volumes get their \
-             <Volume>.mokuro from it. Volumes already read keep the <Volume>.mokuro {from_name} wrote; Upgrade old \
-             OCR (below) replaces them with hayai-nova's when you turn it on."
+            "{engine} ('{to_name}') will write <Volume>.mokuro for new volumes. Existing files stay in place unless you enable Upgrade old OCR."
         );
         if c.from_reads_again {
             text.push_str(&format!(
-                " {from_name} stays in this preset as a layer: from now on it writes <Volume>.{}.mokuro, so it reads \
-                 every volume again.",
+                " {from_name} will run again for every volume to write <Volume>.{}.mokuro.",
                 from.map_or("", |r| r.name.as_str())
             ));
         } else if from.is_some() {
-            text.push_str(&format!(" {from_name} is turned off; its files stay."));
+            text.push_str(&format!(" {from_name} will stop running. Its files stay available."));
         }
         json!({
             "from": from.map(|r| row_brief(r, rates, machines)),

@@ -73,8 +73,8 @@ pub(super) async fn folder(s: &AdminState, req: &ApiRequest) -> Response {
     } else {
         None
     };
-    // The admin panel hosts or keeps a library: a read-only one is allowed (warned).
-    match blocking(move || c.folder_field(path.as_deref(), origin, false)).await {
+    let ocr_only = super::query_one(&q, "purpose").as_deref() == Some("simple");
+    match blocking(move || c.folder_field(path.as_deref(), origin, ocr_only)).await {
         Ok(v) => ok(v),
         Err(r) => r,
     }
@@ -91,13 +91,13 @@ pub(super) async fn get(s: &AdminState) -> Response {
 
 /// `POST /api/storage/connect` `{provider, reader?, folder?, flow?, webdav?, mega?,
 /// use_this_account?}`: start a sign-in; the server restarts onto the library once it
-/// connected.
-pub(super) async fn connect(s: &AdminState, req: &ApiRequest) -> Response {
+/// connected. The wizard uses `/connect/preview` to check the source first.
+pub(super) async fn connect(s: &AdminState, req: &ApiRequest, preview: bool) -> Response {
     let body = match req.json() {
         Ok(b) => b,
         Err(r) => return r,
     };
-    let creq: ConnectRequest = match serde_json::from_value(Value::Object(body.clone())) {
+    let mut creq: ConnectRequest = match serde_json::from_value(Value::Object(body.clone())) {
         Ok(r) => r,
         Err(e) => return error(400, format!("Invalid connect request: {e}")),
     };
@@ -106,9 +106,28 @@ pub(super) async fn connect(s: &AdminState, req: &ApiRequest) -> Response {
         req.actor().unwrap_or_default(),
         creq.provider
     );
-    match control(s).connect(creq, origin(req), true) {
+    creq.preview = preview;
+    match control(s).connect(creq, origin(req), !preview) {
         Ok(st) => ok(st.as_json()),
         Err(e) => error(400, e),
+    }
+}
+
+/// Save the library reviewed by the administrator, then restart once.
+pub(super) async fn apply_preview(s: &AdminState, req: &ApiRequest) -> Response {
+    let body = match req.json() {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let Some(session) = body.get("session").and_then(Value::as_u64) else {
+        return error(400, "A checked library is required.");
+    };
+    let c = control(s);
+    // A tab closing during the drain must not interrupt a confirmed switch.
+    match tokio::spawn(async move { c.apply_preview(session).await }).await {
+        Ok(Ok(st)) => ok(st.as_json()),
+        Ok(Err(e)) => error(409, e),
+        Err(e) => error(500, e.to_string()),
     }
 }
 
@@ -117,9 +136,13 @@ pub(super) fn connect_status(s: &AdminState) -> Response {
     ok(control(s).connector().status().as_json())
 }
 
-pub(super) fn connect_cancel(s: &AdminState) -> Response {
+pub(super) fn connect_cancel(s: &AdminState, req: &ApiRequest) -> Response {
+    let session = match req.json() {
+        Ok(b) => b.get("session").and_then(Value::as_u64),
+        Err(r) => return r,
+    };
     let c = control(s);
-    c.connector().cancel();
+    c.connector().cancel_session(session);
     ok(c.connector().status().as_json())
 }
 
@@ -190,6 +213,33 @@ pub(super) async fn disconnect(s: &AdminState, req: &ApiRequest) -> Response {
         }
         Ok(Err(e)) => super::json_response(500, &e.as_json()),
         Err(r) => r,
+    }
+}
+
+/// Finish the active connection without discarding its upload queue.
+pub(super) async fn change_provider(s: &AdminState, req: &ApiRequest) -> Response {
+    let expected = match req.json() {
+        Ok(b) => b.get("store_id").and_then(Value::as_str).map(str::to_owned),
+        Err(r) => return r,
+    };
+    let c = control(s);
+    // Keep going if the browser is closed while waiting for the provider.
+    match tokio::spawn(async move {
+        let worker = c.clone();
+        let result = blocking(move || worker.change_provider(expected.as_deref())).await;
+        match result {
+            Ok(Ok(pending)) => {
+                let restarting = c.restart_pending() && c.restart_soon();
+                ok(json!({"pending": pending, "restarting": restarting}))
+            }
+            Ok(Err(e)) => error(409, e),
+            Err(r) => r,
+        }
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => error(500, e.to_string()),
     }
 }
 
@@ -282,7 +332,8 @@ pub(super) async fn resolve_conflict(s: &AdminState, req: &ApiRequest, id: &str)
 /// `PUT /api/storage/readers` `{serve_readers: bool, progress_user?: string|null,
 /// admin_password?: string, admin_username?: string}`: whether readers connect to this
 /// Bunko, and (bridge) whose progress files are the cloud root's. Read per request: no
-/// restart.
+/// restart. On conversion the admin's account takes the personal files. An
+/// existing hosted library can still change its legacy cloud-root link.
 ///
 /// Readers sign in with accounts, so turning them on needs an admin with a password:
 /// - an admin with no password (the passwordless admin of a server that listens on
@@ -409,6 +460,27 @@ pub(super) async fn readers(s: &AdminState, req: &ApiRequest) -> Response {
     } else {
         None
     };
+    // The admin router has already checked the role. A desktop owner has
+    // no username until this request creates or activates the admin account.
+    let converting = serve && !s.core().config.read().server.serve_readers;
+    let mut personal = if converting {
+        if progress_user.is_some() {
+            return error(400, "Conversion uses the administrator’s own account.");
+        }
+        let account = if req.ctx.identity.in_app {
+            password_for.as_ref().map(|(name, _)| name.clone())
+        } else {
+            req.actor()
+        };
+        let state = s.clone();
+        match blocking(move || super::reading_data::prepare(&state, account)).await {
+            Ok(Ok(plan)) => plan,
+            Ok(Err(e)) => return error(409, e.to_string()),
+            Err(r) => return r,
+        }
+    } else {
+        None
+    };
     let mut password_set = false;
     let mut admin_created = None;
     if let (Some((name, make)), Some(password)) = (password_for, password) {
@@ -448,16 +520,45 @@ pub(super) async fn readers(s: &AdminState, req: &ApiRequest) -> Response {
             password_set = true;
         }
     }
-    {
-        let _lock = s.config_lock.lock();
+    let state = s.clone();
+    let owner = progress_user.clone();
+    let saved = blocking(move || -> Result<(), Response> {
+        let _lock = state.config_lock.lock();
+        let core = state.core();
+        if converting != (serve && !core.config.read().server.serve_readers) {
+            return Err(error(
+                409,
+                "The library mode changed. Review your setup again.",
+            ));
+        }
+        // Verify the incoming files first. Wait until the configuration is
+        // saved before replacing a conflicting folder or removing originals.
+        if let Some(plan) = &mut personal {
+            plan.publish(&state)
+                .map_err(|e| error(409, e.to_string()))?;
+        }
+        let mut next = core.config.read().clone();
+        next.server.serve_readers = serve;
+        next.storage.library.progress_user = owner.clone();
+        if let Some(path) = core.config_path.as_deref() {
+            bunko_core::config::save_config(&next, Some(path))
+                .map_err(|e| super::internal("saving the config", e))?;
+        }
+        if let Some(personal) = personal
+            && let Err(e) = personal.finish(&state)
         {
-            let mut c = s.core().config.write();
-            c.server.serve_readers = serve;
-            c.storage.library.progress_user = progress_user.clone();
+            core.save_config()
+                .map_err(|err| super::internal("restoring the previous config", err))?;
+            return Err(error(409, e.to_string()));
         }
-        if let Err(e) = s.core().save_config() {
-            return super::internal("saving the config", e);
-        }
+        let mut c = core.config.write();
+        c.server.serve_readers = serve;
+        c.storage.library.progress_user = owner;
+        Ok(())
+    })
+    .await;
+    if let Err(r) = saved.and_then(|v| v) {
+        return r;
     }
     // Readers let others in: admins still without a password are signed out now.
     if serve
@@ -497,4 +598,65 @@ pub fn web_address(c: &bunko_core::Config) -> String {
         h => h.to_string(),
     };
     format!("{scheme}://{host}:{}", c.server.port)
+}
+
+// A local web admin can change the listener after enabling readers. Keep
+// custom interfaces, command-line overrides and desktop handoff intact.
+pub(super) fn network_options(s: &AdminState, req: &ApiRequest) -> Value {
+    let cfg = s.core().config.read();
+    let host = cfg.server.host.as_str();
+    let locked = crate::accounts::local::listen_pinned_by();
+    let editable = req.this_machine
+        && !req.ctx.identity.in_app
+        && cfg.server.serve_readers
+        && locked.is_none()
+        && matches!(host, "127.0.0.1" | "0.0.0.0");
+    json!({"editable": editable, "locked_by": locked, "local": crate::accounts::local::loopback_host(host)})
+}
+
+pub(super) async fn network(s: &AdminState, req: &ApiRequest) -> Response {
+    if !req.this_machine || req.ctx.identity.in_app {
+        return error(
+            403,
+            "Open Settings in a browser on the server computer to change network access.",
+        );
+    }
+    let body = match req.json() {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let Some(allow) = body.get("allow_network").and_then(Value::as_bool) else {
+        return error(400, "Choose whether other devices can connect.");
+    };
+    if network_options(s, req)["editable"] != true {
+        return error(
+            409,
+            "You can change the address here only for a hosted library using the default network settings.",
+        );
+    }
+    if allow && let Err(r) = super::opening(s, req, "Network access").await {
+        return r;
+    }
+    let target = if allow { "0.0.0.0" } else { "127.0.0.1" };
+    {
+        let _lock = s.config_lock.lock();
+        let mut cfg = s.core().config.write();
+        if !cfg.server.serve_readers || !matches!(cfg.server.host.as_str(), "127.0.0.1" | "0.0.0.0")
+        {
+            return error(409, "Hosting settings changed. Refresh the page.");
+        }
+        if cfg.server.host == target {
+            return ok(json!({"changed":false,"restarting":false}));
+        }
+        let mut next = cfg.clone();
+        next.server.host = target.into();
+        if let Some(path) = s.core().config_path.as_deref()
+            && let Err(e) = bunko_core::config::save_config(&next, Some(path))
+        {
+            return super::internal("saving the network setting", e);
+        }
+        *cfg = next;
+    }
+    let restarting = control(s).restart_soon();
+    ok(json!({"changed":true,"restarting":restarting}))
 }

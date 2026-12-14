@@ -199,6 +199,7 @@ impl Default for CorsConfig {
             enabled: true,
             allowed_origins: vec![
                 "https://reader.mokuro.app".into(),
+                "https://mokuro-reader-tan.vercel.app".into(),
                 "http://localhost:5173".into(),
                 "http://localhost:*".into(),
                 "http://127.0.0.1:*".into(),
@@ -622,6 +623,9 @@ pub struct OAuthOverrides {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LibraryConfig {
     pub backend: LibraryBackend,
+    /// The wizard signed out. Do not remount a saved path or external account
+    /// until the administrator explicitly connects a library.
+    pub disconnected: bool,
     /// The library folder in the cloud account.
     pub folder: String,
     pub webdav: WebDavLibraryConfig,
@@ -654,6 +658,7 @@ impl Default for LibraryConfig {
     fn default() -> Self {
         Self {
             backend: LibraryBackend::Local,
+            disconnected: false,
             folder: "mokuro-reader".into(),
             webdav: WebDavLibraryConfig::default(),
             path: None,
@@ -713,6 +718,7 @@ impl LibraryConfig {
             l.backend = parse_backend(&value_text(raw))?;
         }
         l.folder = get_str(&m, "folder", &d.folder);
+        l.disconnected = get_bool(&m, SEC, "disconnected", false)?;
         let webdav = section(&m, "webdav")?;
         if webdav.contains_key("password") {
             return Err(invalid(WEBDAV_PASSWORD_REFUSED));
@@ -767,6 +773,7 @@ impl LibraryConfig {
             m,
             &[
                 "backend",
+                "disconnected",
                 "folder",
                 "webdav",
                 "path",
@@ -912,7 +919,7 @@ impl LibraryConfig {
     }
 
     fn to_value(&self) -> Value {
-        json!({
+        let mut value = json!({
             "backend": self.backend.as_str(),
             "folder": self.folder,
             "webdav": {
@@ -946,7 +953,11 @@ impl LibraryConfig {
                 },
                 "microsoft": {"client_id": self.oauth.microsoft.client_id},
             },
-        })
+        });
+        if self.disconnected {
+            value["disconnected"] = json!(true);
+        }
+        value
     }
 
     /// One `storage.library.<field>` from its string form (`null` or empty clears an
@@ -1641,8 +1652,9 @@ impl Config {
                 .as_deref()
                 .and_then(|f| self.ocr.generations.iter().find(|g| g.id == f))
                 .map_or_else(|| "none".to_string(), |g| format!("'{}'", g.name));
+            let engine = p.layers[0];
             return Err(invalid(format!(
-                "ocr.preset {id} makes hayai-nova the primary generation in place of {from}; choose the preset \
+                "ocr.preset {id} makes {engine} the primary generation in place of {from}; choose the preset \
                  in the admin panel (OCR), which says what that changes and asks first"
             )));
         }
@@ -2406,6 +2418,19 @@ mod tests {
         assert_eq!(pinned.update.channel, "stable");
     }
 
+    #[test]
+    fn explicit_cors_origins_replace_the_reader_defaults() {
+        let c = Config::from_value(&yaml(
+            "cors: {allowed_origins: ['https://reader.mokuro.app']}",
+        ))
+        .unwrap();
+        assert!(c.cors.is_origin_allowed("https://reader.mokuro.app"));
+        assert!(
+            !c.cors
+                .is_origin_allowed("https://mokuro-reader-tan.vercel.app")
+        );
+    }
+
     /// `MOKURO_UPDATE_CHECK=false` stops automatic updates as the file's `check:
     /// false` does, unless `MOKURO_UPDATE_AUTO` sets them.
     #[test]
@@ -2662,6 +2687,8 @@ mod tests {
         assert_eq!(c.ocr.generations.len(), 5);
         assert_eq!(c.ocr.generations.iter().filter(|g| g.enabled).count(), 1);
         assert_eq!(c.to_value()["ocr"]["preset"], "default");
+        let err = c.set_by_dotted_key("ocr.preset", "cpu-single").unwrap_err();
+        assert!(err.to_string().contains("makes ppocr-manga the primary"));
         // Edited outside the panel: custom, with a warning.
         let mut v = c.to_value();
         v["ocr"]["generations"][1]["enabled"] = json!(true);

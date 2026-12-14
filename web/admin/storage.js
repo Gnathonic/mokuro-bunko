@@ -3,7 +3,7 @@
 // Actions: Connect (one button; the server picks the sign-in flow: the browser here,
 // a code, or for OneDrive elsewhere the address the browser ends on, pasted), the account
 // choice, "Create it?", Sign in again, Change pairing (a Disconnect, then a Connect
-// with the other reader), Disconnect (Wait / Export / Discard), Take over, readers,
+// with the other reader), Disconnect (Wait / Export / Discard), Take over,
 // "Keep this copy" / "Keep that copy" of a blocked case merge; "Recent merges".
 // A library in a folder you choose (Local folder) connects like a cloud one, through
 // the setup wizard's folder field (_static/folder-field.js): the system's folder dialog
@@ -15,7 +15,6 @@
 
 let storageTimer = null;
 let storageState = null;
-let storageUsersLoaded = false;
 
 const STORAGE_NAMES = {
     local: 'This computer', folder: 'Local folder', gdrive: 'Google Drive', onedrive: 'OneDrive', mega: 'MEGA', webdav: 'WebDAV server',
@@ -156,15 +155,21 @@ async function loadStorage() {
     const folder = st.backend === 'folder';
     stText('st-provider', STORAGE_NAMES[st.backend] || st.provider);
     // A library folder has no account: its path is the Folder row.
-    stEl('st-account-row').hidden = folder;
+    stEl('st-account-row').hidden = !cloud || folder;
+    stEl('st-sync').closest('div').hidden = !st.engine;
+    stEl('st-store-row').closest('details').hidden = !st.store_id;
     stText('st-account', cloud ? (st.account || 'not signed in') : '');
     stText('st-folder', folder ? (st.path || st.account) : st.folder);
     stEl('st-pairing-row').hidden = !st.pairing;
     stText('st-pairing', stPairing(st.pairing) + (st.pairing_change ? ' — configured ' + stPairing(st.pairing_change.configured) + ', connected ' + stPairing(st.pairing_change.connected) : ''));
-    stText('st-health', stHealth(st));
+    stText('st-health', (!cloud || folder) && st.health?.state === 'online' ? 'Ready' : stHealth(st));
     const sync = st.sync;
-    stText('st-sync', st.engine === 'steady' ? 'Up to date' + stPoll(st.poll) : st.engine === 'full-sync' && sync
-        ? 'First sync: ' + (sync.total ? sync.done + ' of ' + sync.total : sync.done + ' listed') : st.engine || '-');
+    const importing = st.engine === 'steady' && st.adopted === false;
+    const series = st.submissions;
+    const imported = series ? series.total - series.waiting : 0;
+    stText('st-sync', importing ? 'Importing series details' + (series?.total ? ' · ' + imported + ' of ' + series.total : '…')
+        : st.engine === 'full-sync' && sync ? 'Indexing library · ' + (sync.total ? sync.done + ' of ' + sync.total : sync.done + ' items listed')
+        : st.engine === 'steady' ? 'Up to date' + stPoll(st.poll) : st.engine || '-');
     stEl('st-store-row').hidden = !st.store_id;
     stText('st-store', st.store_id);
     const q = st.quota;
@@ -184,12 +189,11 @@ async function loadStorage() {
     stEl('st-reauth').hidden = !needsAuth || !!st.pairing_change;
     stEl('st-disconnect').hidden = !cloud;
     stEl('st-pairing-change').hidden = !(st.backend === 'gdrive' && st.pairing && !st.pairing.startsWith('custom'));
-    stEl('st-change').textContent = cloud ? 'Use another library…' : 'Keep the library in a folder or the cloud…';
+    stEl('st-change').textContent = cloud ? 'Switch library…' : 'Choose a folder or cloud service…';
     // Readers. The panel's tabs follow the server (a change made elsewhere too).
-    stEl('sr-serve').checked = !!st.serve_readers;
     if (typeof hostsReaders === 'function' && hostsReaders() !== !!st.serve_readers) setPanelMode(!!st.serve_readers);
-    stEl('sr-progress-row').hidden = !(cloud && st.serve_readers);
-    if (cloud && st.serve_readers) await loadStorageUsers(st.progress_user);
+    stEl('st-owner-row').hidden = !(cloud && st.serve_readers && st.progress_user);
+    stText('st-owner', st.progress_user);
     // Outbox, caches, conflicts.
     const ob = st.outbox;
     stEl('storage-outbox').hidden = !ob;
@@ -219,7 +223,8 @@ async function loadStorage() {
         stText('so-submissions', sub.waiting || 0);
         const conflicts = st.conflicts || [];
         stEl('so-conflicts-none').hidden = conflicts.length > 0;
-        stEl('so-conflicts-hint').hidden = conflicts.length === 0;
+        stEl('so-conflicts-hint').hidden = !conflicts.some(({ kind }) =>
+            ['dup-file', 'dup-recreated', 'case-merge-blocked'].includes(kind));
         stEl('so-conflicts').replaceChildren(...conflicts.map((k) => {
             const li = document.createElement('li');
             li.textContent = k.kind + ': ' + k.path + (k.detail ? ' — ' + k.detail : '');
@@ -293,161 +298,6 @@ function stFoldAttention(foldId, badgeId, needs) {
     badge.hidden = !needs;
     if (needs && fold.dataset.attention !== '1') fold.open = true;
     fold.dataset.attention = needs ? '1' : '';
-}
-
-async function loadStorageUsers(selected) {
-    const sel = stEl('sr-progress');
-    if (!storageUsersLoaded) {
-        try {
-            const data = await apiGet('/users');
-            const names = (data.users || []).filter((u) => u.status !== 'deleted' && u.role !== 'processor').map((u) => u.username);
-            sel.replaceChildren(new Option('(nobody)', ''), ...names.map((n) => new Option(n, n)));
-            storageUsersLoaded = true;
-        } catch (_) { /* leave it */ }
-    }
-    sel.value = selected || '';
-}
-
-async function saveStorageReaders() {
-    const serve = stEl('sr-serve').checked;
-    const user = stEl('sr-progress').value || null;
-    try {
-        await apiPut('/storage/readers', { serve_readers: serve, progress_user: serve ? user : null });
-        const cloud = storageState && storageState.backend !== 'local';
-        showToast(serve ? 'Readers connect to this Bunko.'
-            : cloud ? 'Readers keep reading from the cloud; this Bunko serves none.' : 'Readers no longer connect to this Bunko.', 'success');
-        setPanelMode(serve);
-        loadStorage();
-    } catch (err) {
-        if (serve && err.payload && err.payload.password_required) {
-            // The admin has no password after all: ask for one.
-            panelMode = Object.assign({}, panelMode || {}, { has_password: false });
-            stEl('sr-serve').checked = true;
-            storageReadersSwitch();
-            return;
-        }
-        showToast(err.message, 'error');
-    }
-}
-
-// "Let readers connect": off is immediate. On asks first when it needs to: an admin
-// with no password (a server set up to listen on this computer only) sets one in
-// the same request, and a server that listens on this computer only says that
-// readers elsewhere cannot reach it yet (the switch does not open it to the
-// network). Until the form is sent, the switch stays off.
-//
-// In the desktop app (panel.in_app) there is no admin account yet, and Bunko has no
-// network port: letting readers connect makes the account `admin` with the password
-// asked here (unless an admin with a password exists), opens the port, and the admin
-// page moves to the web, where that account signs in.
-function storageReadersSwitch() {
-    if (!stEl('sr-serve').checked) {
-        storageReadersCancel();
-        saveStorageReaders();
-        return;
-    }
-    const mode = panelMode || {};
-    const needPassword = mode.has_password === false;
-    const inApp = !!mode.in_app;
-    const local = !inApp && !!mode.local_only;
-    if (!needPassword && !local && !inApp) {
-        saveStorageReaders();
-        return;
-    }
-    stEl('sr-serve').checked = false;
-    if (inApp) {
-        stEl('sr-local').textContent = 'Bunko then opens its network port for readers, and its admin page moves from this window to the web, where you sign in as the admin.';
-        const hint = stEl('sr-password').querySelector('.form-hint');
-        if (hint) hint.textContent = 'Readers sign in with accounts, and so does the admin page on the web: the admin account "admin" is made now, with this password.';
-    }
-    stEl('sr-local').hidden = !local && !inApp;
-    stEl('sr-password').hidden = !needPassword;
-    stReadersError('');
-    stEl('sr-enable').hidden = false;
-    (needPassword ? stEl('sr-password-new') : stEl('sr-enable-btn')).focus();
-}
-
-function storageReadersCancel() {
-    stEl('sr-enable').hidden = true;
-    stEl('sr-password-new').value = '';
-    stEl('sr-password-again').value = '';
-    stReadersError('');
-}
-
-function stReadersError(msg) {
-    const el = stEl('sr-enable-error');
-    el.textContent = msg || '';
-    el.hidden = !msg;
-}
-
-async function storageReadersEnable() {
-    const needPassword = !stEl('sr-password').hidden;
-    const body = { serve_readers: true, progress_user: stEl('sr-progress').value || null };
-    const password = stEl('sr-password-new').value;
-    if (needPassword) {
-        if (password.length < 8) { stReadersError('The password needs at least 8 characters.'); return; }
-        if (password !== stEl('sr-password-again').value) { stReadersError('The two passwords are not the same.'); return; }
-        body.admin_password = password;
-    }
-    stReadersError('');
-    const btn = stEl('sr-enable-btn');
-    btn.disabled = true;
-    // A new password ends this tab's session: nothing polls with it meanwhile.
-    stopStoragePolling();
-    let r;
-    try {
-        r = await apiPut('/storage/readers', body);
-    } catch (err) {
-        if (err.payload && err.payload.password_required) stEl('sr-password').hidden = false;
-        stReadersError(err.message);
-        btn.disabled = false;
-        startStoragePolling();
-        return;
-    }
-    if (r.web_admin) {
-        // The desktop app's window: the admin page is on the web from now on.
-        storageMovedToWeb(r.web_admin, r.admin_created);
-        return;
-    }
-    if (r.password_set) {
-        // Sign in again with the password just set (the old session ended with it).
-        const user = JSON.parse(sessionStorage.getItem('mokuro_user') || '{}');
-        try {
-            await window.mokuroAuth.signIn(user.username, password);
-        } catch (_) {
-            window.mokuroAuth.clear();
-            window.location.href = 'login?next=' + encodeURIComponent('_admin#storage');
-            return;
-        }
-    }
-    btn.disabled = false;
-    storageReadersCancel();
-    setPanelMode(true, r.password_set ? { has_password: true } : null);
-    showToast(r.password_set ? 'Password set. Readers connect to this Bunko.' : 'Readers connect to this Bunko.', 'success');
-    loadStorage();
-    startStoragePolling();
-}
-
-// Readers connect, and the admin page left the desktop app for the web: say where
-// (the link opens in the browser), in place of the panel.
-function storageMovedToWeb(url, admin) {
-    const main = document.querySelector('.admin-main') || document.body;
-    const box = document.createElement('div');
-    box.className = 'card';
-    const h = document.createElement('h2');
-    h.textContent = 'Readers connect to this Bunko';
-    const p = document.createElement('p');
-    p.textContent = 'Its admin page is on the web now. Sign in there as '
-        + (admin || 'the admin') + ', with the password you set: ';
-    const a = document.createElement('a');
-    a.href = url;
-    a.target = '_blank';
-    a.rel = 'noopener';
-    a.textContent = url;
-    p.appendChild(a);
-    box.append(h, p);
-    main.replaceChildren(box);
-    document.querySelectorAll('.tabs').forEach((t) => { t.style.display = 'none'; });
 }
 
 // ---- Connect ------------------------------------------------------------------------
@@ -576,7 +426,7 @@ function renderStorageConnect(c, st) {
     const live = stEl('sc-live');
     // The paste field sits outside the live area, so a poll does not wipe it.
     stEl('sc-paste').hidden = !(c && c.state === 'paste');
-    if (!c || c.state === 'idle') { live.hidden = true; return; }
+    if (!c?.state || c.state === 'idle') { live.hidden = true; return; }
     stEl('storage-connect').hidden = false;
     live.hidden = false;
     live.replaceChildren();
@@ -709,8 +559,8 @@ async function storageDisconnect(mode, waitS) {
     let body = { mode: mode };
     if (mode === 'wait') {
         const what = st.backend === 'folder'
-            ? 'Bunko writes what it still owes first, then forgets its local index. Disconnect leaves every file in the folder where it is.'
-            : 'Bunko uploads what it still owes first, then forgets its sign-in and local index. Nothing in the cloud is deleted.';
+            ? 'Bunko saves pending changes and removes its local index. All files stay in the folder.'
+            : 'Bunko uploads pending changes, signs out and removes its local index. All files stay in the cloud.';
         if (waitS == null && !confirm('Disconnect the ' + stTheLibrary(st) + '? ' + what)) return false;
         body.wait_s = waitS || 20;
     } else if (mode === 'export') {
@@ -760,7 +610,7 @@ async function storageKeepCopy(k, choice) {
     if (!confirm('Keep ' + keep.join(', ') + '? ' + gone.join(', ') + ' goes to the provider\'s trash (restorable there).')) return;
     try {
         await apiPost('/storage/conflicts/' + encodeURIComponent(k.id) + '/resolve', { choice: choice });
-        showToast('The other copy goes to the trash; the merge finishes by itself.', 'success');
+        showToast('Bunko will move the other copy to the trash and finish merging.', 'success');
     } catch (err) {
         showToast(err.message, 'error');
     }

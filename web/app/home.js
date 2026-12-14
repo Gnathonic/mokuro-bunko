@@ -17,16 +17,23 @@
 
   async function getStarted() {
     const purpose = checked() || 'host';
-    if (purpose === 'processor') {
-      window.location.href = '/app/setup/processor';
-      return;
-    }
     const btn = $('start-btn');
     const status = $('start-status');
     showError($('home-error'), null);
     setBusy(btn, true, 'Starting…');
     status.textContent = 'Starting Bunko…';
     try {
+      const box = $('start-at-login');
+      if (i.autostart && box.checked !== i.autostart.on) {
+        box.disabled = true;
+        const saved = await post('/app/api/autostart', { on: box.checked });
+        i.autostart.on = saved.on;
+        if (saved.on !== box.checked) throw new Error('Could not change Start at login. You can also set it from the tray menu.');
+      }
+      if (purpose === 'processor') {
+        window.location.href = '/app/setup/processor';
+        return;
+      }
       const body = { purpose: purpose };
       // Bunko's folder only when the default cannot be written.
       if (!$('storage-group').hidden) body.storage = $('storage').value.trim();
@@ -41,6 +48,7 @@
       status.textContent = '';
       showError($('home-error'), e);
     } finally {
+      $('start-at-login').disabled = false;
       setBusy(btn, false);
     }
   }
@@ -53,10 +61,16 @@
     if (!simple && !processor) {
       // One choice only (a lite build): straight into hosting, as the wizard words it.
       $('purpose-cards').hidden = true;
-      $('welcome-text').textContent = 'Set up your library in a few steps: where it lives, who reads it, and its OCR.';
+      $('welcome-text').textContent = 'Choose a library folder, who can connect and how to process your manga.';
     }
     const def = document.querySelector('input[name="purpose"][value="' + (simple ? 'simple' : 'host') + '"]');
     if (def) def.checked = true;
+    if (i.autostart) {
+      $('login-choice').hidden = false;
+      $('start-at-login').checked = i.autostart.on;
+      if (i.autostart.other) $('login-note').textContent =
+        'Another copy of Bunko starts at login. Check this box to use this copy instead.';
+    }
     const check = i.server_storage_check;
     if (check && check.writable === false) {
       $('storage').value = i.server_storage;
@@ -71,10 +85,10 @@
     const have = [];
     if (i.config_exists) {
       have.push('<li><strong>Library</strong> · <a href="#" id="open-library">' +
-        (i.in_app ? 'open its admin panel' : 'open it') + '</a></li>');
+        (i.in_app ? 'Open settings' : 'Open admin panel') + '</a></li>');
     }
     if (i.processor_config_exists) {
-      have.push('<li><strong>Processor</strong> (OCR for a library on another machine) · <a href="/app/settings">its settings</a></li>');
+      have.push('<li><strong>Processor</strong> (OCR for a library on another machine) · <a href="/app/settings">Processor settings</a></li>');
     }
     $('setup-list').innerHTML = have.join('');
     const add = [];

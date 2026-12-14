@@ -784,7 +784,7 @@ async fn options(State(d): State<AccountsDeps>, client: Client, parts: Parts) ->
                 "folder": c.storage.library.folder,
                 // Local folder: the library folder on file.
                 "path": c.storage.library.path,
-                "local_folder": c.storage.layout().library(),
+                "local_folder": c.storage.layout().with_cloud_library(false).library(),
             }),
         )
     };

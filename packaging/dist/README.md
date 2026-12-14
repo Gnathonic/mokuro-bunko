@@ -36,7 +36,7 @@ Cinnamon, ...; GNOME with the AppIndicator extension); `install.sh` adds it to t
 applications menu. With nothing set up yet, the tray opens the setup in Bunko's own
 window (`mokuro-bunko-window`, beside the program; the browser where it cannot open).
 Its simple path adds OCR to your Mokuro Reader library with no account and no network
-port; "Let readers connect" in the admin panel hosts readers later.
+port. To start sharing later, choose **Settings → Setup wizard → Host a shared library**.
 
 ## Install, service, updates
 

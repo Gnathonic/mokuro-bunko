@@ -80,7 +80,12 @@ pub async fn robots() -> Response {
         .into_response()
 }
 
-/// `GET /_static/<file>` with `Cache-Control: public, max-age=3600`.
+/// Revalidate shared scripts and styles when a new build replaces the UI.
 pub async fn shared_static(axum::extract::Path(file): axum::extract::Path<String>) -> Response {
-    serve("_static", &file, Some("public, max-age=3600")).unwrap_or_else(not_found_text)
+    let cache = if file.ends_with(".js") || file.ends_with(".css") {
+        "no-cache"
+    } else {
+        "public, max-age=3600"
+    };
+    serve("_static", &file, Some(cache)).unwrap_or_else(not_found_text)
 }

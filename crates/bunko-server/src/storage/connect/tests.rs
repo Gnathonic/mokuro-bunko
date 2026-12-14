@@ -120,7 +120,7 @@ impl ProviderOps for FakeOps {
         folder: &'a str,
         create: bool,
         _scratch: &'a Path,
-        ours: &'a HashSet<String>,
+        ours: CheckContext<'a>,
     ) -> BoxFuture<'a, Result<(AccountInfo, CheckReport), BErr>> {
         Box::pin(async move {
             if let Auth::WebDav { password, .. } = auth
@@ -1456,4 +1456,36 @@ async fn a_folder_connects_by_its_path() {
         "Choose the library folder, or type its path."
     );
     assert_eq!(e.creds().store_ids().unwrap(), vec![id]);
+}
+
+#[tokio::test]
+async fn a_large_connection_check_reports_counts_before_it_finishes() {
+    let fake = FakeBackend::drive_like();
+    fake.reader_mkdir("mokuro-reader");
+    for j in 0..70 {
+        fake.reader_put(&format!("mokuro-reader/A/{j}.cbz"), b"PK");
+    }
+    let seen = Mutex::new(Vec::new());
+    let update = |p| seen.lock().push(p);
+    let (_, report) = check_backend(
+        &fake,
+        "mokuro-reader",
+        false,
+        CheckContext {
+            ours: &HashSet::new(),
+            progress: &update,
+        },
+    )
+    .await
+    .unwrap();
+    let seen = seen.lock();
+    assert_eq!(seen.first().unwrap().stage, "locating");
+    assert!(
+        seen.iter()
+            .any(|p| p.stage == "listing" && p.volumes > 0 && p.volumes < 70)
+    );
+    assert!(seen.windows(2).all(|w| w[0].entries <= w[1].entries));
+    let last = seen.last().unwrap();
+    assert_eq!(last.stage, "ownership");
+    assert_eq!((last.volumes, last.series), (report.volumes, report.series));
 }

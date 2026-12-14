@@ -67,7 +67,7 @@
     line-height: 1.4;
 }
 
-.preset-cards .chip {
+:is(.preset-cards, #ocr-model-info) .chip {
     font-size: 0.625rem;
     padding: 0 0.35rem;
     border-radius: 9999px;
@@ -76,7 +76,7 @@
     color: var(--accent-secondary);
 }
 
-.preset-cards .preset-card__layers {
+:is(.preset-cards, #ocr-model-info) .preset-card__layers {
     display: flex;
     flex-wrap: wrap;
     gap: 0.15rem 0.9rem;
@@ -88,7 +88,7 @@
 }
 
 /* The layers side by side, each with its licence badges. */
-.preset-cards .preset-layer {
+:is(.preset-cards, #ocr-model-info) .preset-layer {
     display: inline-flex;
     flex-wrap: wrap;
     gap: 0.3rem;
@@ -96,20 +96,20 @@
     min-width: 0;
 }
 
-.preset-cards .preset-layer__name {
+:is(.preset-cards, #ocr-model-info) .preset-layer__name {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
 }
 
-.preset-cards .preset-layer__size {
+:is(.preset-cards, #ocr-model-info) .preset-layer__size {
     justify-self: end;
     white-space: nowrap;
     color: var(--text-muted);
     font-family: var(--font-sans, inherit);
 }
 
-.preset-cards .preset-layer__chips {
+:is(.preset-cards, #ocr-model-info) .preset-layer__chips {
     display: inline-flex;
     flex-wrap: wrap;
     gap: 0.25rem;
@@ -134,18 +134,5 @@
 
 .preset-cards .preset-warn::before {
     content: "Memory: ";
-    font-weight: 600;
-}
-
-.preset-cards .preset-card__download {
-    display: block;
-    margin-top: 0.25rem;
-    font-size: 0.75rem;
-    line-height: 1.4;
-    color: var(--text-muted);
-}
-
-.preset-cards .preset-card__download strong {
-    color: var(--text-secondary);
     font-weight: 600;
 }

@@ -978,10 +978,9 @@ pub const CLOUD_ADOPTION_WAIT: Duration = Duration::from_secs(60 * 60);
 /// scheduler. The returned task ends with the cover loop (at `stop`).
 ///
 /// On a library on this disk they start at once, after 0.5.2's one-shot corrupt-sidecar
-/// sweep. On a cloud library they start once the store's change feed is STEADY (or after
-/// [`CLOUD_STEADY_WAIT`], with a warning), so the first metadata compile and the
-/// scheduler's first census see the whole library; admin, health and setup are served
-/// meanwhile. The sweep is skipped (D13: corrupt sidecars are report-only on remote)
+/// sweep. On a cloud library the queue answers immediately, and its first scan
+/// waits for the complete listing. The covers can start after [`CLOUD_STEADY_WAIT`]
+/// even with a partial listing. The sweep is skipped (D13: report-only on remote)
 /// and covers are made as archives arrive, not by a periodic walk.
 pub fn start_library_services(
     services: &Services,
@@ -1031,6 +1030,7 @@ pub fn start_library_services(
         services.ocr.clone(),
     );
     let corrections = CorrectionSweeper::of(services);
+    ocr.start_waiting_for_library(stop.child_token());
     let (db, owners_root) = (services.db.clone(), library_dir.clone());
     let adoption_waiver = services.adoption_waiver.clone();
     tokio::spawn(async move {
@@ -1072,6 +1072,9 @@ pub fn start_library_services(
                 storage.engine_state()
             );
         };
+        if steady {
+            ocr.send(crate::ocr::sched::Msg::LibraryReady);
+        }
         // Series folder owners are adopted from the whole listing only: on a store that
         // is not in sync yet, once it is (uploaders' additions wait until then). A
         // library that is not connected has nothing listed to adopt from, and no
@@ -1098,6 +1101,7 @@ pub fn start_library_services(
                             r = wait => if r.unwrap_or(false) { break },
                         }
                     }
+                    ocr.send(crate::ocr::sched::Msg::LibraryReady);
                 }
                 crate::library::adopt_series_folder_owners_until_done(
                     db,
@@ -1130,7 +1134,6 @@ pub fn start_library_services(
             });
         }
         let covers = thumbs.spawn_remote(library_dir, stop.child_token());
-        ocr.start(stop.child_token());
         // A metadata pass before first adoption would compile series whose series.json
         // is not read yet (each waits for its submission and is compiled again when it
         // is answered): adoption compiles every series it ingests, the startup pass
@@ -1271,6 +1274,7 @@ pub fn assemble_all(services: &Services, opts: &ServeOptions) -> Assembled {
     services.storage_control.set_restart(restart.clone());
     accounts.storage = Some(services.storage_control.clone());
     let admin = crate::admin::AdminDeps {
+        dav: services.dav.clone(),
         core: services.core.clone(),
         db: services.db.clone(),
         ocr: Arc::new(ocr.clone()),

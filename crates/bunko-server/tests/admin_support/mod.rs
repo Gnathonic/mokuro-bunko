@@ -95,6 +95,7 @@ impl Harness {
         let r2 = restarts.clone();
         let storage_control = opts.storage.map(|f| f(&core));
         let app = admin::router(AdminDeps {
+            dav: bunko_dav::Dav::new(&core.layout, Default::default()).unwrap(),
             storage_control,
             core: core.clone(),
             db: db.clone(),

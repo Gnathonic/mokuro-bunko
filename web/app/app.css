@@ -79,6 +79,9 @@ h2:focus { outline: none; }
 .welcome .radio-card__content span { display: block; }
 .welcome-actions { display: flex; justify-content: center; margin-top: 1.5rem; }
 .welcome-status { text-align: center; }
+.welcome #login-choice .check { font-size: .9375rem; color: var(--text-primary); }
+.welcome #login-note { font-size: .875rem; color: var(--text-secondary); line-height: 1.5; }
+.welcome #start-at-login { accent-color: var(--accent-primary); }
 .welcome [hidden], .mokuro-header[hidden] { display: none !important; }
 
 /* Wizard */

@@ -530,6 +530,17 @@ pub fn shape_status(
         .unwrap_or_default();
     let mut common = Map::new();
     common.insert("level".into(), json!(level));
+    if let Some(scan) = raw.get("initial_scan") {
+        // Public queues need the stage, only admins see library sizes.
+        common.insert(
+            "initial_scan".into(),
+            if admin {
+                scan.clone()
+            } else {
+                json!({"stage":scan["stage"]})
+            },
+        );
+    }
     common.insert(
         "queue_done_at".into(),
         raw.get("queue_done_at").cloned().unwrap_or(Value::Null),

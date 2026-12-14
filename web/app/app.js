@@ -74,7 +74,7 @@
     let library = '';
     if (i.in_app && i.config_exists) {
       // The library server's pages are the desktop app's (`admin.in_app`).
-      library = '<a href="' + esc(i.app_admin) + '" class="btn btn--ghost btn--sm">Admin panel</a>';
+      library = '<a href="' + esc(i.app_admin) + '" class="btn btn--ghost btn--sm">Settings</a>';
     } else if (i.library_url && i.config_exists) {
       library = '<a href="' + esc(i.library_url) + '/_admin" target="_blank" rel="noopener" class="btn btn--ghost btn--sm">Admin panel &#8599;</a>';
     }

@@ -23,6 +23,7 @@ type S = State<Arc<AppState>>;
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/app/api/info", get(info))
+        .route("/app/api/autostart", post(set_autostart))
         .route("/app/api/ping", get(|| async { Json(json!({"ok": true})) }))
         .route("/app/api/instances", get(instances))
         .route(
@@ -391,13 +392,42 @@ async fn wait_server_up(
     }
 }
 
+#[derive(Deserialize)]
+struct StartAtLogin {
+    on: bool,
+}
+
+async fn set_autostart(State(state): S, Json(choice): Json<StartAtLogin>) -> Response {
+    if state.role != Role::Gui || tray::headless() {
+        return fail(
+            StatusCode::NOT_FOUND,
+            "Start at login requires desktop setup",
+        );
+    }
+    match blocking(move || crate::server_machine::login_item(&state.exe, Some(choice.on))).await {
+        Some(Ok(Some(item))) => Json(json!({"on": item.ours})).into_response(),
+        Some(Err(e)) => fail(StatusCode::CONFLICT, e),
+        _ => fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Start at login is unavailable",
+        ),
+    }
+}
+
 async fn info(State(state): S) -> Response {
     let st = state.clone();
     let v = blocking(move || {
         let config_exists = st.config_path.is_file();
         let processor_exists = st.processor_config.is_file();
         let lib = library_url(&st);
+        let autostart = if st.role == Role::Gui && !tray::headless() {
+            crate::server_machine::login_item(&st.exe, None).ok().flatten()
+                .map(|a| json!({"on": a.ours, "other": a.on && !a.ours}))
+        } else {
+            None
+        };
         json!({
+            "autostart": autostart,
             "version": bunko_core::VERSION,
             "flavor": crate::FLAVOR,
             "target": bunko_update::TARGET,

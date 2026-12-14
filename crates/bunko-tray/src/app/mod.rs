@@ -1367,8 +1367,8 @@ impl App {
             })),
             id::RESUME => self.pause_all(None),
             id::ADMIN => {
-                if let Some(url) = self.model.as_ref().and_then(|m| m.admin_url.clone()) {
-                    self.open_link(&url);
+                if let Some(url) = self.model.as_ref().and_then(MenuModel::primary_url) {
+                    self.open_link(url);
                 }
             }
             id::PROCESSOR => self.open_processor(),

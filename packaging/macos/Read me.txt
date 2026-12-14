@@ -13,15 +13,14 @@ The setup makes this Mac a library, or a processor that does OCR for a library
 on another machine. A library can add OCR to your Mokuro Reader library where
 it already is (Google Drive, OneDrive, MEGA, a WebDAV server or a folder): no
 account to make, and nothing reachable from other computers. Or it hosts a
-library for readers, with an admin account. The first kind can host readers
-later: Open admin panel in the menu, then "Let readers connect" on the Library
-tab. The setup can also start everything when you log in.
+library for readers, with an admin account. To share a personal library later,
+choose Open settings, then Setup wizard and "Host a shared library". The setup can also start everything when you log in.
 @END@
 @IF_LITE@
 This is the lite build: a library without local OCR. The setup makes it (where
 the library is, and whether readers connect to it) and can start it when you
-log in; readers are switched on later with "Let readers connect" in the admin
-panel. OCR for its library comes from a processor on another machine (the full
+log in. To start sharing later, choose "Host a shared library" in the setup
+wizard. OCR for its library comes from a processor on another machine (the full
 build for Linux, Windows or a Mac with Apple silicon).
 @END@
 @IF_DOWNLOAD@

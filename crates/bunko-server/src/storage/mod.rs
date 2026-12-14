@@ -543,6 +543,7 @@ impl StoreHandle {
             "problem": self.problem,
             "health": health_json(&health),
             "engine": engine,
+            "adopted": self.adopted(),
             "sync": progress,
             "poll": poll,
             "synced_at": synced_at.map(unix_s),
@@ -1184,6 +1185,11 @@ fn plan(lib: &LibraryConfig, layout: &StorageLayout) -> io::Result<Plan> {
 }
 
 fn plan_inner(lib: &LibraryConfig, layout: &StorageLayout) -> io::Result<Plan> {
+    if lib.disconnected {
+        return Ok(Plan::Unconnected(
+            "Choose a library in the setup wizard.".into(),
+        ));
+    }
     let cloud = layout.cloud_dir();
     match lib.backend {
         LibraryBackend::Local => Err(io::Error::other("not a cloud library")),

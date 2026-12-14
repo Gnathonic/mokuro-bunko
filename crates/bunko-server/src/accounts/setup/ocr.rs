@@ -18,6 +18,7 @@
 use super::*;
 use crate::machine::Machine;
 use bunko_core::engines::{self, LicenseClass, MachineMemory};
+use bunko_core::generations::{Generation, enabled_generations};
 use bunko_core::presets;
 
 pub(super) fn routes() -> Router<AccountsDeps> {
@@ -107,9 +108,8 @@ fn model_bytes(model: &str, card: bool) -> Option<u64> {
     Some(u64::from(mb) * 1024 * 1024)
 }
 
-/// The presets as the wizard shows them (Custom left out: the admin panel edits the
-/// layers by hand later).
-pub(crate) fn preset_cards(facts: &Value) -> Vec<Value> {
+/// Custom keeps the current rows, including any nonstandard detector choices.
+fn preset_cards(facts: &Value, rows: &[Generation]) -> Vec<Value> {
     let offered = classes_of(facts);
     let memory = memory_of(facts);
     let card = facts["card"].as_bool().unwrap_or(false);
@@ -134,75 +134,85 @@ pub(crate) fn preset_cards(facts: &Value) -> Vec<Value> {
         };
         archive + pack["external_bytes"].as_u64().unwrap_or(0)
     };
-    presets::PRESETS
-        .iter()
-        .map(|p| {
-            let mut models: Vec<&str> = Vec::new();
-            let layers: Vec<Value> = p
-                .layers
-                .iter()
-                .map(|l| {
-                    for m in presets::layer_models(l) {
-                        if !models.contains(&m) {
-                            models.push(m);
-                        }
-                    }
-                    let refusal = presets::class_refusal(l, &offered);
-                    json!({
-                        "layer": l,
-                        "engine": l,
-                        "detector": presets::layer_effective_detector(l),
-                        "licences": presets::layer_licences(l),
-                        "offered": refusal.is_none(),
-                        "why_not": refusal,
-                        "memory": engines::memory_shortfall(l, &memory, "this computer")
-                            .map(|w| vec![format!("{l} {w}")])
-                            .unwrap_or_default(),
+    let mut cards = Vec::new();
+    for preset in presets::PRESETS.iter().map(Some).chain([None]) {
+        let (id, label, blurb, recipes): (_, _, _, Vec<(&str, &str)>) = match preset {
+            Some(p) => (
+                p.id,
+                p.label,
+                p.blurb,
+                p.layers
+                    .iter()
+                    .map(|l| {
+                        (
+                            presets::layer_engine(l),
+                            presets::layer_effective_detector(l),
+                        )
                     })
-                })
+                    .collect(),
+            ),
+            None => (
+                presets::CUSTOM,
+                presets::CUSTOM_LABEL,
+                "Keep your current models and edit them individually in the admin panel after setup.",
+                enabled_generations(rows)
+                    .map(|r| (r.engine.as_str(), r.effective_detector()))
+                    .collect(),
+            ),
+        };
+        let mut models = Vec::new();
+        let mut warnings = Vec::new();
+        let mut why_not = None;
+        let mut layers = Vec::new();
+        for (engine, detector) in recipes {
+            for model in [engine, detector] {
+                if !models.contains(&model) {
+                    models.push(model);
+                }
+            }
+            let refusal = presets::recipe_refusal(engine, detector, &offered);
+            if let Some(reason) = &refusal {
+                why_not.get_or_insert_with(|| format!("{reason}, which this build does not have"));
+            }
+            let memory: Vec<_> = engines::memory_shortfall(engine, &memory, "this computer")
+                .map(|w| format!("{engine} {w}"))
+                .into_iter()
                 .collect();
-            let downloads: Vec<Value> = models
-                .iter()
-                .map(|m| {
-                    let have = present.contains(m);
-                    json!({
-                        "model": m,
-                        "bytes": model_bytes(m, card),
-                        "present": have,
-                    })
+            warnings.extend(memory.iter().cloned());
+            layers.push(json!({
+                "layer":engine,"engine":engine,"detector":detector,
+                "licences":presets::recipe_licences(engine,detector),
+                "offered":refusal.is_none(),"why_not":refusal,"memory":memory,
+            }));
+        }
+        let downloads: Vec<Value> = models
+            .iter()
+            .map(|m| {
+                let have = present.contains(m);
+                json!({
+                    "model": m,
+                    "bytes": model_bytes(m, card),
+                    "present": have,
                 })
-                .collect();
-            let model_total: u64 = models
-                .iter()
-                .filter(|m| !present.contains(m))
-                .filter_map(|m| model_bytes(m, card))
-                .sum();
-            let why_not = p.layers.iter().find_map(|l| {
-                presets::class_refusal(l, &offered)
-                    .map(|w| format!("{w}, which this build does not have"))
-            });
-            let warnings: Vec<String> = p
-                .layers
-                .iter()
-                .filter_map(|l| {
-                    engines::memory_shortfall(l, &memory, "this computer")
-                        .map(|w| format!("{l} {w}"))
-                })
-                .collect();
-            json!({
-                "id": p.id,
-                "label": p.label,
-                "blurb": p.blurb,
-                "layers": layers,
-                "offered": why_not.is_none(),
-                "why_not": why_not,
-                "memory": warnings,
-                "downloads": downloads,
-                "models_bytes": model_total,
-                "total_bytes": model_total + pack_bytes,
             })
-        })
-        .collect()
+            .collect();
+        let model_total: u64 = models
+            .iter()
+            .filter(|m| !present.contains(m))
+            .filter_map(|m| model_bytes(m, card))
+            .sum();
+        cards.push(json!({
+            "id": id, "label": label, "blurb": blurb,
+            "layers": layers,
+            "offered": why_not.is_none(),
+            "why_not": why_not,
+            "memory": warnings,
+            "downloads": downloads,
+            "models_bytes": model_total,
+            "total_bytes": model_total + pack_bytes,
+        }));
+    }
+    cards
 }
 
 /// `GET /setup/api/ocr?backend=auto`.
@@ -227,15 +237,21 @@ async fn step(
     if facts.is_null() {
         return json_response(200, json!({"offered": false}));
     }
-    let current = d.core.config.read().ocr.preset.clone();
+    let config = d.core.config.read();
+    let current = &config.ocr.preset;
+    let cards = preset_cards(&facts, &config.ocr.generations);
+    let default = cards
+        .iter()
+        .find(|card| card["offered"] == true)
+        .map(|c| &c["id"]);
     json_response(
         200,
         json!({
             "offered": true,
             "machine": facts,
-            "presets": preset_cards(&facts),
-            "default": presets::DEFAULT_PRESET,
-            "current": current,
+            "presets": cards,
+            "default": default,
+            "current": if current == presets::DEFAULT_PRESET { current.as_str() } else { presets::displayed_preset(current) },
             "layers_pinned": layers_pinned(),
         }),
     )
@@ -264,20 +280,12 @@ async fn choose(
     let asked = body
         .get("preset")
         .and_then(Value::as_str)
-        .unwrap_or(presets::DEFAULT_PRESET);
-    let Some(preset) = presets::preset(asked.trim()) else {
-        return json_error(
-            400,
-            &format!(
-                "preset: one of {} (the layers can be edited by hand later, under OCR in the admin panel)",
-                presets::PRESETS
-                    .iter()
-                    .map(|p| p.id)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        );
-    };
+        .unwrap_or(presets::ESSENTIAL)
+        .trim();
+    let preset = presets::preset(asked);
+    if preset.is_none() && asked != presets::CUSTOM {
+        return json_error(400, "Unknown OCR preset");
+    }
     let backend = match body.get("backend") {
         None | Some(Value::Null) => None,
         Some(Value::String(b)) if b.is_empty() => None,
@@ -297,18 +305,16 @@ async fn choose(
         return json_error(404, "This build runs no OCR of its own");
     }
     let offered = classes_of(&facts);
-    if let Some(why) = preset
-        .layers
-        .iter()
-        .find_map(|l| presets::class_refusal(l, &offered))
-    {
-        return json_error(
-            400,
-            &format!(
-                "{} cannot run here: {why}, which this build does not have",
-                preset.label
-            ),
-        );
+    let refusal = match preset {
+        Some(p) => p
+            .layers
+            .iter()
+            .find_map(|l| presets::class_refusal(l, &offered)),
+        None => enabled_generations(&d.core.config.read().ocr.generations)
+            .find_map(|r| presets::recipe_refusal(&r.engine, r.effective_detector(), &offered)),
+    };
+    if let Some(reason) = refusal {
+        return json_error(400, &format!("{reason}, which this build does not have"));
     }
     let pinned = layers_pinned();
     let before = d.core.config.read().clone();
@@ -324,13 +330,15 @@ async fn choose(
             c.ocr.backend = b.clone();
         }
         if pinned.is_none() {
-            let plan = presets::apply_preset(
-                preset,
-                &c.ocr.generations,
-                &std::collections::HashMap::new(),
-            );
-            c.ocr.generations = plan.rows;
-            c.ocr.preset = preset.id.to_string();
+            if let Some(preset) = preset {
+                let plan = presets::apply_preset(
+                    preset,
+                    &c.ocr.generations,
+                    &std::collections::HashMap::new(),
+                );
+                c.ocr.generations = plan.rows;
+            }
+            c.ocr.preset = asked.to_string();
         }
         c.clone()
     };

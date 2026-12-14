@@ -3,7 +3,8 @@
 //! `library connect` / `library disconnect` (through the local control API) all go
 //! through one [`StorageControl`].
 //!
-//! A Connect writes the credentials and `storage.library` at once; the server opens
+//! A Connect writes the credentials and `storage.library` at once (the admin
+//! wizard's preview waits for Save changes). The server opens
 //! the new store when it restarts (the running one cannot be swapped under the library
 //! services). The setup wizard restarts at its finish, the admin panel and the CLI
 //! right after the sign-in. A Disconnect writes `released`, removes the credentials and
@@ -105,13 +106,7 @@ impl StorageControl {
             };
             c.disconnect_store(id, &DisconnectMode::Drain(super::disconnect::DEFAULT_DRAIN))
                 .map(|_| ())
-                .map_err(|e| match e {
-                    DisconnectError::Owed(o) => format!(
-                        "the other account's library still has {}: disconnect it first in Storage (wait, export or discard)",
-                        o.describe()
-                    ),
-                    DisconnectError::Failed(e) => e,
-                })
+                .map_err(switch_error)
         }));
         control
     }
@@ -201,6 +196,8 @@ impl StorageControl {
         v["connect"] = self.connector.status().as_json();
         v["restart_pending"] = json!(self.restart_pending());
         v["configured"] = configured_json(lib);
+        v["disconnected"] = json!(lib.disconnected);
+        v["local_folder"] = json!(config.storage.layout().with_cloud_library(false).library());
         v["serve_readers"] = json!(config.server.serve_readers);
         v["progress_user"] = json!(lib.progress_user);
         v
@@ -225,7 +222,11 @@ impl StorageControl {
             n => format!("{n} correction files have no owner"),
         };
         let hint = if cloud {
-            "Readers that read the cloud folder directly wrote them. Pick their account in Readers, \"Reading progress linked to the cloud\": the cloud folder's progress, reading history and OCR corrections are that account's."
+            if (self.read)().server.serve_readers {
+                "These corrections stay in the library folder. Readers who connect through Bunko save their own corrections separately."
+            } else {
+                "Mokuro Reader can use these corrections directly from the library folder."
+            }
         } else {
             "They are <volume>.edit.mokuro files in the library that no account wrote through this Bunko, so nobody sees them. To give one to an account, move it to users/<account>/edits/<the same library path>. This count is taken at start."
         };
@@ -293,6 +294,13 @@ impl StorageControl {
         Ok(status)
     }
 
+    pub async fn apply_preview(&self, session: u64) -> Result<ConnectStatus, String> {
+        let status = self.connector.apply_preview(session).await?;
+        self.restart_pending.store(true, Ordering::SeqCst);
+        self.restart_soon();
+        Ok(status)
+    }
+
     /// The account choice of `account-mismatch` (§7).
     pub async fn decide_account(
         self: &Arc<Self>,
@@ -324,6 +332,52 @@ impl StorageControl {
         });
     }
 
+    /// Change provider signs out immediately. Give active uploads a short head
+    /// start, then keep the durable outbox under its original store ID. Normal
+    /// Disconnect would mark the directory for deletion at the next startup.
+    pub fn change_provider(&self, expected: Option<&str>) -> Result<usize, String> {
+        let _one = self.busy.lock();
+        let active = self.handle.as_ref().and_then(|h| h.store_id.as_deref());
+        if expected != active
+            || self.restart_pending()
+            || self.connector.status().state == "applying"
+        {
+            return Err("The active library changed. Reopen setup to continue.".into());
+        }
+        self.connector.cancel();
+        let Some(handle) = &self.handle else {
+            return Ok(0);
+        };
+        let creds = CredentialStore::open(&self.cloud_dir).map_err(|e| e.to_string())?;
+        // An unreachable WebDAV server can have a saved sign-in but no mount.
+        let mut id = active.map(str::to_owned);
+        if id.is_none() {
+            for key in creds.store_ids().map_err(|e| e.to_string())? {
+                let entry = creds.get(&key).map_err(|e| e.to_string())?;
+                if entry.is_some_and(|c| c.provider == handle.backend.as_str()) {
+                    if id.is_some() {
+                        return Err("Bunko couldn’t identify which account to disconnect.".into());
+                    }
+                    id = Some(key);
+                }
+            }
+        }
+        // Persist the signed-out state first. A folder would otherwise mount
+        // itself again from its path after restart, even without a saved login.
+        (self.write)(&mut |c| c.storage.library.disconnected = true)?;
+        if let Some(store) = &handle.store {
+            store.wait_outbox_idle(Duration::from_secs(3));
+            if let Err(e) = store.release_lease(Duration::from_secs(3)) {
+                tracing::warn!("Provider unavailable during sign-out, the lease will expire: {e}");
+            }
+        }
+        if let Some(id) = id {
+            creds.remove(&id).map_err(|e| e.to_string())?;
+        }
+        self.restart_pending.store(true, Ordering::SeqCst);
+        Ok(handle.owed().total())
+    }
+
     /// The library on this disk again (`backend: local`). Refused while a cloud store
     /// that ran here still has its credentials: that needs its Disconnect.
     pub fn use_local(&self) -> Result<(), String> {
@@ -333,7 +387,10 @@ impl StorageControl {
             ));
         }
         let was_cloud = self.handle.is_some();
-        (self.write)(&mut |c: &mut Config| c.storage.library.backend = LibraryBackend::Local)?;
+        (self.write)(&mut |c: &mut Config| {
+            c.storage.library.backend = LibraryBackend::Local;
+            c.storage.library.disconnected = false;
+        })?;
         if was_cloud {
             self.restart_pending.store(true, Ordering::SeqCst);
         }
@@ -509,6 +566,16 @@ impl StorageControl {
                 "the library on file (store {id}) cannot be opened with this configuration to upload what it still owes: choose Discard to drop it, or restore its settings first"
             ))),
         }
+    }
+}
+
+fn switch_error(error: DisconnectError) -> String {
+    match error {
+        DisconnectError::Owed(o) => format!(
+            "The current library still has {}. Let it finish syncing, then try again.",
+            o.describe()
+        ),
+        DisconnectError::Failed(e) => e,
     }
 }
 

@@ -82,18 +82,6 @@
     margin-top: 2rem;
 }
 
-.setup-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--bg-tertiary);
-    transition: background var(--transition-fast);
-}
-
-.setup-dot.active {
-    background: var(--accent-primary);
-}
-
 /* Radio Cards */
 .radio-cards {
     display: flex;
@@ -278,7 +266,21 @@ details summary.form-label { display: list-item; }
     margin: 0.5rem 0 0.75rem;
 }
 
-.done-progress { margin-top: 1rem; text-align: center; }
+.done-progress { margin: 1rem 0; text-align: left; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.done-progress progress, .connect-live progress {
+    display: block; width: 100%; height: 0.65rem; accent-color: var(--accent-primary);
+    margin: 0.25rem 0 0.75rem;
+}
+.connect-live progress { margin: 0.65rem 0 0; }
+#done-sync, #done-scan { color: var(--text-primary); font-weight: 600; }
+#current-location[aria-busy=true]::before, #returning-message[aria-busy=true]::before {
+    content: ""; display: inline-block; width: 0.8rem; height: 0.8rem; margin-right: 0.5rem;
+    border: 2px solid var(--border-default); border-top-color: var(--accent-primary);
+    border-radius: 50%; animation: install-spin 0.9s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+    #current-location[aria-busy=true]::before, #returning-message[aria-busy=true]::before { animation: none; }
+}
 .done-line { margin: 0.35rem 0; color: var(--text-secondary); font-size: 0.9rem; }
 .done-progress .progress-bar { height: 6px; border-radius: 3px; background: var(--bg-tertiary); overflow: hidden; }
 .done-progress .progress-bar__fill { height: 100%; width: 0; background: var(--accent-primary); transition: width 0.4s; }
@@ -305,8 +307,6 @@ details summary.form-label { display: list-item; }
 .setup-card--wide .setup-progress { margin-top: 1.25rem; }
 .setup-card--wide .setup-actions { margin-top: 1rem; }
 .setup-card--wide .setup-lede { margin-bottom: 0.6rem; }
-.setup-card--wide .preset-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-@media (max-width: 640px) { .setup-card--wide .preset-cards { grid-template-columns: minmax(0, 1fr); } }
 .ocr-uses { font-size: 0.9375rem; color: var(--text-primary); margin: 0 0 0.25rem; }
 .ocr-uses strong { color: var(--accent-primary); }
 .ocr-backend { font-size: 0.8125rem; color: var(--text-muted); margin-bottom: 0.25rem; }
@@ -354,3 +354,36 @@ details summary.form-label { display: list-item; }
 .done-autostart input { accent-color: var(--accent-primary); }
 .done-later { list-style: none; margin: 1rem 0 0; padding: 0; text-align: center; color: var(--text-muted); font-size: 0.8125rem; }
 .done-later li + li { margin-top: 0.25rem; }
+
+.setup-card .form-hint, .setup-progress, .setup-card .done-later, .setup-card .ocr-elsewhere, .setup-card .done-line--quiet {
+    color: #b7c3c1;
+    font-size: .92rem;
+    line-height: 1.5;
+}
+.setup-card summary { color: #89d9c8; cursor: pointer; padding-block: .65rem; }
+#install-progress { width: 100%; accent-color: #82d8c3; margin: .75rem 0; }
+#ocr-model-info { display: grid; gap: .75rem; overflow-wrap: anywhere; }
+#ocr-presets .choice__desc { font-size: .94rem; color: #c4cbca; }
+#open-library { display: block; margin: 1rem auto; }
+@media (max-width: 640px) {
+    .setup-container .setup-card, .setup-container .setup-card.setup-card--wide { padding: 1.1rem; }
+    .setup-container { padding: .6rem; }
+    .setup-card .setup-actions { flex-wrap: wrap; }
+}
+
+/* Signed-in setup uses the original wizard card and its navigation. */
+#returning { margin-bottom: 1.35rem; }
+.returning-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: .75rem;
+}
+.returning-bar { font-weight: 600; margin-bottom: .8rem; }
+#review-exit { color: var(--accent-primary); }
+#where-local-folder, #current-library, #step-review, #returning-message, #done-text { overflow-wrap: anywhere; }
+#current-library, #review-list { margin: 1rem 0; }
+#review-list { padding-left: 1.2rem; line-height: 1.7; }
+#existing-access .form-label { display: block; margin: 1rem 0 .45rem; }
+.setup-card .check { display: flex; align-items: baseline; gap: .6rem; margin: .7rem 0; }
+.setup-card .check input { accent-color: var(--accent-primary); }

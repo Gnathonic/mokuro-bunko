@@ -330,9 +330,7 @@ impl ControlSetup {
         #[cfg(feature = "ocr")]
         if let Some(target) = &self.target {
             control.set_backend_pack(crate::control::pack_name(&target.backends_dirs()));
-            control.set_load_probe(std::sync::Arc::new(
-                bunko_processor::utilization::LiveLoad::new(std::time::Duration::from_secs(5)),
-            ));
+            control.set_load_probe(crate::server_machine::load_probe());
         }
         let storage = self.storage;
         #[cfg(feature = "ocr")]

@@ -23,6 +23,13 @@ use tower::ServiceExt;
 struct Machine;
 
 impl bunko_server::machine::Machine for Machine {
+    fn add_processor(&self, form: &Value) -> Result<Value, String> {
+        assert_eq!(form, &json!({"username":"helper"}));
+        Ok(json!({"stopping":false}))
+    }
+    fn open_library(&self) -> Result<(), String> {
+        Ok(())
+    }
     fn overview(&self) -> Value {
         json!({})
     }
@@ -204,6 +211,7 @@ async fn network_port_serves_nothing(s: &Server, who: Who<'_>) {
         "/login",
         "/login/api/me",
         "/api/health",
+        "/queue",
         "/queue/api/status",
         "/mokuro-reader/",
     ] {
@@ -320,6 +328,25 @@ async fn the_simple_setup_in_the_app_makes_no_admin_account() {
         r.json()["panel"],
         json!({"serve_readers": false, "local_only": false, "has_password": false, "in_app": true})
     );
+    let r = send(app, "GET", "/_admin/api/machine", APP, None).await;
+    assert_eq!(r.json()["can_pair_processor"], true);
+    let r = send(
+        app,
+        "POST",
+        "/_admin/api/machine/processor/setup",
+        APP,
+        Some(json!({"username":"helper","storage":"ignored"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["stopping"], false);
+    let folder = "/_admin/api/machine/open-library";
+    let r = send(app, "POST", folder, APP, Some(json!({}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = send(app, "POST", folder, NOBODY, Some(json!({}))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = send(app, "GET", "/_admin/api/machine/utilization", APP, None).await;
+    assert_eq!(r.status, StatusCode::OK);
     // Unmarked, still nothing.
     let r = send(app, "GET", "/_admin/api/status", NOBODY, None).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
@@ -367,6 +394,29 @@ async fn opening_bunko_from_the_app_needs_readers_with_an_admin_first() {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+}
+
+#[tokio::test]
+async fn conversion_moves_files_to_the_admin_created_by_the_desktop_app() {
+    let s = made_by_the_app();
+    let app = &s.routers.app;
+    send(app, "POST", "/setup/api/complete", APP, Some(simple())).await;
+    let layout = &s.services.core.layout;
+    let path = layout.library().join("goals.json");
+    std::fs::write(&path, b"reading goals").unwrap();
+    let readers = "/_admin/api/storage/readers";
+    let body =
+        json!({"serve_readers":true, "admin_password":"a long password", "admin_username":"nora"});
+    let result = send(app, "PUT", readers, APP, Some(body)).await;
+    assert_eq!(result.status, StatusCode::OK, "{}", result.text());
+    assert_eq!(result.json()["admin_created"], "nora");
+    assert!(!path.exists());
+    assert_eq!(
+        std::fs::read(layout.users().join("nora/goals.json")).unwrap(),
+        b"reading goals"
+    );
+    assert!(!layout.users().join("(desktop app)").exists());
+    assert!(s.services.core.config.read().server.serve_readers);
 }
 
 /// "Let readers connect" from the app, where no admin account exists: it asks for a
@@ -610,7 +660,45 @@ async fn presets_through_the_apps_pages() {
     );
     let r = send(app, "GET", &bench, NOBODY, None).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    let r = send(app, "GET", "/queue", APP, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.text().contains("mokuro-in-app"));
+    assert!(r.text().contains("queue/queue.js"));
     let r = send(app, "GET", "/queue/api/status", APP, None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     s.services.stop.cancel();
+}
+
+#[tokio::test]
+async fn desktop_conversion_uses_the_existing_admin_and_never_guesses_between_accounts() {
+    let s = made_by_the_app();
+    let app = &s.routers.app;
+    send(app, "POST", "/setup/api/complete", APP, Some(simple())).await;
+    let layout = &s.services.core.layout;
+    let path = layout.library().join("positions.json");
+    std::fs::write(&path, b"last page").unwrap();
+    for name in ["caro", "nora"] {
+        s.services
+            .db
+            .create_user(name, "a long password", Role::Admin, UserStatus::Active, "")
+            .unwrap();
+    }
+    let route = "/_admin/api/storage/readers";
+    let body = json!({"serve_readers":true,"admin_username":"nora"});
+    let result = send(app, "PUT", route, APP, Some(body.clone())).await;
+    assert_eq!(result.status, StatusCode::CONFLICT, "{}", result.text());
+    assert!(path.exists());
+    assert!(!s.services.core.config.read().server.serve_readers);
+    s.services
+        .db
+        .update_user_role("nora", Role::Registered)
+        .unwrap();
+    let result = send(app, "PUT", route, APP, Some(body)).await;
+    assert_eq!(result.status, StatusCode::OK, "{}", result.text());
+    assert!(!path.exists());
+    assert_eq!(
+        std::fs::read(layout.users().join("caro/positions.json")).unwrap(),
+        b"last page"
+    );
+    assert!(!layout.users().join("nora/positions.json").exists());
 }

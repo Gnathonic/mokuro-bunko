@@ -11,6 +11,13 @@
 <body>
     <div class="setup-container">
         <div class="setup-card card">
+            <div id="returning" hidden>
+                <div class="returning-bar">
+                    <span>Change setup</span>
+                    <a href="_admin#overview" id="review-exit">Cancel</a>
+                </div>
+                <p id="returning-message" role="status">Loading your current setup…</p>
+            </div>
             <!-- Welcome -->
             <div class="setup-step active" id="step-welcome">
                 <div class="setup-logo">
@@ -21,11 +28,16 @@
                     </svg>
                 </div>
                 <h1 class="setup-title">Welcome to Mokuro Bunko</h1>
-                <p class="setup-description" id="welcome-text">Set up your library in a few steps: where it lives, who reads it, and its OCR.</p>
+                <p class="setup-description" id="welcome-text">Choose a library folder, who can connect and how to process your manga.</p>
                 <div class="radio-cards" id="purpose-cards" hidden>
-                    <label class="radio-card" id="purpose-simple-card"><input type="radio" name="purpose" value="simple"><div class="radio-card__content"><strong>Add OCR to my Mokuro Reader library</strong><span>The library stays where Mokuro Reader keeps it: Google Drive, OneDrive, MEGA, a WebDAV server or a folder. Bunko reads new volumes and saves their text there. <span id="purpose-simple-access">No accounts, and nothing is reachable from outside this computer.</span></span></div></label>
-                    <label class="radio-card"><input type="radio" name="purpose" value="host"><div class="radio-card__content"><strong>Host a library for readers</strong><span>Readers connect to this Bunko with their own accounts, at home or away. You choose who may join and how they reach it.</span></div></label>
-                    <label class="radio-card" id="purpose-processor-card"><input type="radio" name="purpose" value="processor"><div class="radio-card__content"><strong>Use this computer as a processor</strong><span>No library here: this computer reads the OCR for a Bunko on another machine.</span></div></label>
+                    <label class="radio-card" id="purpose-simple-card"><input type="radio" name="purpose" value="simple"><div class="radio-card__content"><svg class="option-icon icon-simple" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8V3h5m8 0h5v5M3 16v5h5m8 0h5v-5M7 8h10m-5 0v9m-3 0h6"/></svg><strong>Add OCR to my manga <small>Recommended</small></strong><span>Recognize text automatically in your Mokuro Reader library.</span></div></label>
+                    <label class="radio-card"><input type="radio" name="purpose" value="host"><div class="radio-card__content"><svg class="option-icon icon-host" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h7v16H3zM10 5h5v15h-5zM16 6l4-1 3 14-4 1zM5 8h3"/></svg><strong>Host a shared library</strong><span>Let other people browse and read your manga.</span></div></label>
+                    <label class="radio-card" id="purpose-processor-card"><input type="radio" name="purpose" value="processor"><div class="radio-card__content"><svg class="option-icon icon-processor" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 4h20v13H2zM8 21h8m-4-4v4M7 8l3 3-3 3m5 0h5"/></svg><strong>Help another computer with OCR</strong><span>Process manga for an existing Bunko server.</span></div></label>
+                </div>
+                <div id="login-choice" hidden>
+                    <label class="done-autostart"><input type="checkbox" id="start-at-login"> Start Bunko at login</label>
+                    <p class="form-hint setup-center" id="login-note">Run Bunko in the background when you sign in to this computer.</p>
+                    <p class="form-error" role="alert" id="login-error" hidden></p>
                 </div>
                 <div class="setup-actions">
                     <button type="button" class="btn btn--primary btn--lg" id="start-btn">Get started</button>
@@ -35,22 +47,28 @@
             <!-- Where does your library live? (0.8) -->
             <div class="setup-step" id="step-where">
                 <h2 class="setup-step-title" id="where-title">Where does your library live?</h2>
-                <p class="setup-lede" id="where-lede">Bunko looks after the manga where they already are.</p>
+                <p class="setup-lede" id="where-lede">Choose where Bunko should find your manga and save OCR files.</p>
                 <p class="form-hint" id="where-pinned" hidden></p>
-                <div class="radio-cards" id="where-cards">
-                    <label class="radio-card" id="where-local-card"><input type="radio" name="where" value="local" checked><div class="radio-card__content"><strong>This computer</strong><span id="where-local-folder">The library folder on this machine.</span></div></label>
-                    <label class="radio-card"><input type="radio" name="where" value="folder"><div class="radio-card__content"><strong>Local folder</strong><span>A folder you choose: on this computer, a second disk or a mounted share. Pick the same folder as Mokuro Reader's Local Folder.</span></div></label>
-                    <label class="radio-card"><input type="radio" name="where" value="gdrive"><div class="radio-card__content"><strong>Google Drive</strong><span>The mokuro-reader folder Mokuro Reader keeps in your Drive.</span></div></label>
-                    <label class="radio-card"><input type="radio" name="where" value="onedrive"><div class="radio-card__content"><strong>OneDrive</strong><span>The mokuro-reader folder in your OneDrive.</span></div></label>
-                    <label class="radio-card"><input type="radio" name="where" value="mega"><div class="radio-card__content"><strong>MEGA</strong><span>The mokuro-reader folder in your MEGA account.</span></div></label>
-                    <label class="radio-card"><input type="radio" name="where" value="webdav"><div class="radio-card__content"><strong>A WebDAV server</strong><span>Nextcloud, ownCloud, a NAS, rclone serve… (https).</span></div></label>
+                <div id="current-library" hidden>
+                    <p id="current-location" role="status"></p>
+                    <button type="button" class="btn btn--secondary" id="change-provider">Change provider</button>
+                    <p class="form-hint" id="provider-note" hidden></p>
                 </div>
+                <div class="radio-cards" id="where-cards">
+                    <label class="radio-card" id="where-local-card"><input type="radio" name="where" value="local" checked><div class="radio-card__content"><svg class="option-icon icon-local" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v12H3zM12 16v4M7 20h10"/></svg><strong>This computer</strong><span id="where-local-folder">Use Bunko’s built-in library folder.</span></div></label>
+                    <label class="radio-card"><input type="radio" name="where" value="folder"><div class="radio-card__content"><svg class="option-icon icon-folder" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 6a1 1 0 0 1 1-1h6l2 2h10a1 1 0 0 1 1 1v11H2zM2 10h20"/></svg><strong>Local folder</strong><span>Choose a folder on this computer, an external disk or a mounted drive.</span></div></label>
+                    <label class="radio-card"><input type="radio" name="where" value="gdrive"><div class="radio-card__content"><svg class="option-icon icon-gdrive" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h8l7 13-4 6H5l-4-6zM8 3l11 19M16 3 5 22M1 16h22"/></svg><strong>Google Drive</strong><span>Use the mokuro-reader folder in your Drive.</span></div></label>
+                    <label class="radio-card"><input type="radio" name="where" value="onedrive"><div class="radio-card__content"><svg class="option-icon icon-onedrive" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 19h12a4 4 0 0 0 0-8 7 7 0 0 0-13-1 4.5 4.5 0 0 0 1 9ZM5 10c5-1 7 6 15 2"/></svg><strong>OneDrive</strong><span>The mokuro-reader folder in your OneDrive.</span></div></label>
+                    <label class="radio-card"><input type="radio" name="where" value="mega"><div class="radio-card__content"><svg class="option-icon icon-mega" viewBox="0 0 24 24" aria-hidden="true"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M7 16V8l5 5 5-5v8"/></svg><strong>MEGA</strong><span>The mokuro-reader folder in your MEGA account.</span></div></label>
+                    <label class="radio-card"><input type="radio" name="where" value="webdav"><div class="radio-card__content"><svg class="option-icon icon-webdav" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h18v7H3zM3 14h18v7H3zM6 6.5h1M6 17.5h1"/></svg><strong>WebDAV</strong><span>Nextcloud, ownCloud, a NAS, rclone serve… (https).</span></div></label>
+                </div>
+                <label class="check" id="host-option" hidden><input type="checkbox" id="host-readers" checked> Let readers connect through Bunko</label>
                 <div id="where-error" class="form-error" role="alert" hidden></div>
                 <div class="setup-actions">
                     <button type="button" class="btn btn--secondary" data-prev>Back</button>
                     <button type="button" class="btn btn--primary" id="where-next">Next</button>
                 </div>
-                <p class="setup-center mt-2"><a href="#" class="form-hint" id="where-change" hidden>Change what this Bunko is for</a></p>
+                <p class="setup-center mt-2"><a href="#" class="form-hint" id="where-change" hidden>Change setup type</a></p>
             </div>
 
             <!-- This computer reads OCR for another Bunko (full build) -->
@@ -102,7 +120,8 @@
                 <p class="setup-description" id="pa-done-text"></p>
                 <ul class="setup-notes" id="pa-done-notes"></ul>
                 <pre class="done-command" id="pa-done-output" hidden></pre>
-                <p class="form-hint setup-center">This setup page closes: it served a library that is not set up here.</p>
+                <a class="btn btn--primary" id="pa-settings" href="_admin#overview" hidden>Open settings</a>
+                <p id="pa-close" class="form-hint setup-center">Processor setup is complete. This window will close automatically.</p>
             </div>
 
             <!-- Connect: one button, the flow chosen by the server -->
@@ -146,7 +165,7 @@
                         <label class="form-label" for="dav-password">App password</label>
                         <input class="form-input" id="dav-password" type="password" autocomplete="new-password">
                     </div>
-                    <label class="toggle"><input type="checkbox" role="switch" id="dav-http"><span class="toggle__text"><strong>Allow http://</strong><span>Only for a server on your own network: the password travels unencrypted. A server on this computer (localhost, 127.0.0.1) needs no tick.</span></span></label>
+                    <label class="toggle"><input type="checkbox" role="switch" id="dav-http"><span class="toggle__text"><strong>Allow http://</strong><span>HTTP sends the password without encryption. Localhost and 127.0.0.1 already work.</span></span></label>
                 </div>
                 <div id="connect-folder" hidden>
                     <div class="form-group" id="folder-field"></div>
@@ -186,22 +205,6 @@
                 </div>
             </div>
 
-            <!-- Do readers connect to this Bunko? -->
-            <div class="setup-step" id="step-readers">
-                <h2 class="setup-step-title">Do readers connect to this Bunko?</h2>
-                <p class="setup-lede" id="readers-lede">Mokuro Reader can read from this Bunko, with an account for each reader.</p>
-                <p class="form-hint" id="readers-pinned" hidden></p>
-                <div class="radio-cards">
-                    <label class="radio-card"><input type="radio" name="readers" value="no"><div class="radio-card__content"><strong>No</strong><span id="readers-no-text">Mokuro Reader keeps reading from your cloud storage; Bunko adds OCR, covers and series info.</span></div></label>
-                    <label class="radio-card"><input type="radio" name="readers" value="yes"><div class="radio-card__content"><strong>Yes</strong><span>Readers sign in to this Bunko; you choose who may join next.</span></div></label>
-                </div>
-                <label class="toggle mt-3" id="readers-link-row" hidden><input type="checkbox" role="switch" id="readers-link"><span class="toggle__text"><strong>Link my reading progress to the cloud</strong><span>Your admin account reads and writes the progress files Mokuro Reader keeps in the cloud folder.</span></span></label>
-                <div class="setup-actions">
-                    <button type="button" class="btn btn--secondary" data-prev>Back</button>
-                    <button type="button" class="btn btn--primary" id="readers-next">Next</button>
-                </div>
-            </div>
-
             <!-- Admin account -->
             <div class="setup-step" id="step-admin">
                 <h2 class="setup-step-title" id="admin-title">Admin account</h2>
@@ -232,7 +235,7 @@
             <!-- Who may join -->
             <div class="setup-step" id="step-registration">
                 <h2 class="setup-step-title">Who may join</h2>
-                <p class="setup-lede">The admin panel can change it later.</p>
+                <p class="setup-lede">You can change this later in Settings.</p>
                 <p class="form-hint" id="reg-pinned" hidden></p>
                 <div class="radio-cards" id="reg-cards">
                     <label class="radio-card"><input type="radio" name="reg-mode" value="self" checked><div class="radio-card__content"><strong>Anyone</strong><span>Anyone who reaches the server can register.</span></div></label>
@@ -240,6 +243,17 @@
                     <label class="radio-card"><input type="radio" name="reg-mode" value="approval"><div class="radio-card__content"><strong>With approval</strong><span>Anyone can sign up; an admin approves them.</span></div></label>
                     <label class="radio-card"><input type="radio" name="reg-mode" value="disabled"><div class="radio-card__content"><strong>Nobody</strong><span>Only admins create accounts.</span></div></label>
                 </div>
+                <details class="mt-3" id="existing-access" hidden>
+                    <summary>Roles and guest access</summary>
+                    <label class="form-label" for="review-role">Role for new registrations</label>
+                    <select class="form-select" id="review-role">
+                        <option value="registered">Reader</option><option value="uploader">Uploader</option>
+                        <option value="editor">Editor</option><option value="inviter">Inviter</option>
+                    </select>
+                    <p id="review-role-guide" class="form-hint"></p>
+                    <label class="check"><input type="checkbox" id="review-browse"> Guests can browse over WebDAV</label>
+                    <label class="check"><input type="checkbox" id="review-download"> Guests can download files over WebDAV</label>
+                </details>
                 <div class="setup-actions">
                     <button type="button" class="btn btn--secondary" data-prev>Back</button>
                     <button type="button" class="btn btn--primary" data-next>Next</button>
@@ -297,7 +311,7 @@
                 <details class="mt-3">
                     <summary class="form-label">Other web apps (CORS)</summary>
                     <textarea class="form-input mt-2" id="cors" rows="2" placeholder="https://my-reader.example.com"></textarea>
-                    <p class="form-hint">One origin per line. Mokuro Reader is always allowed.</p>
+                    <p class="form-hint">Enter one website address per line. Bunko allows both the stable and beta versions of Mokuro Reader by default.</p>
                 </details>
                 <div id="remote-error" class="form-error" role="alert" hidden></div>
                 <div class="setup-actions">
@@ -308,23 +322,26 @@
 
             <!-- OCR: what this computer reads with, and a preset (0.8) -->
             <div class="setup-step" id="step-ocr">
-                <h2 class="setup-step-title">OCR: how Bunko reads the text</h2>
-                <p class="setup-lede" id="ocr-lede">Bunko reads the text of every volume and saves it beside the volume. Pick what it reads with.</p>
+                <h2 class="setup-step-title">Choose an OCR preset</h2>
+                <p class="setup-lede" id="ocr-lede">Essential uses two different OCR models for fast lookups and precise text placement. If one misses a word, switch to the other model’s result in Mokuro Reader.</p>
                 <div id="ocr-here">
-                    <p class="ocr-uses" id="ocr-uses">Checking this computer…</p>
                     <!-- The install folder lacks this computer's pack: said first, in view on a small window. -->
                     <div class="alert alert--warning" id="ocr-pack-missing" role="status" hidden></div>
-                    <details class="ocr-backend" id="ocr-backend-group">
-                        <summary>Use another backend</summary>
-                        <label class="form-label" for="ocr-backend">Run the OCR on</label>
-                        <select class="form-select" id="ocr-backend"></select>
-                        <p class="form-hint" id="ocr-backend-note" hidden></p>
-                    </details>
-                    <div class="preset-cards" id="ocr-presets" role="radiogroup" aria-label="OCR presets"></div>
-                    <p class="form-hint" id="ocr-presets-note">The layers can be edited one by one later, under OCR in the admin panel.</p>
+                    <div class="preset-cards preset-options" id="ocr-presets" role="radiogroup" aria-label="OCR presets"></div>
+                    <details id="ocr-info"><summary>Benchmark details, models and licenses</summary><div id="ocr-model-info"></div><p class="form-hint" id="ocr-presets-note">The layers can be edited one by one later, under OCR in the admin panel.</p></details>
+                    <details id="ocr-downloads"><summary>Download details</summary><div id="ocr-download-list"></div></details>
                 </div>
                 <p class="form-hint" id="ocr-note" hidden></p>
-                <label class="ocr-elsewhere"><input type="checkbox" id="ocr-elsewhere"> <span id="ocr-elsewhere-text">Another computer will read the OCR (a processor): install nothing here.</span></label>
+                <details id="ocr-advanced">
+                    <summary>Advanced settings</summary>
+                    <div class="ocr-backend" id="ocr-backend-group">
+                        <p class="ocr-uses" id="ocr-uses" hidden></p>
+                        <label class="form-label" for="ocr-backend">Run OCR on</label>
+                        <select class="form-select" id="ocr-backend"></select>
+                        <p class="form-hint" id="ocr-backend-note" hidden></p>
+                    </div>
+                    <label class="ocr-elsewhere"><input type="checkbox" id="ocr-elsewhere"> <span id="ocr-elsewhere-text">Use another computer for OCR.</span></label>
+                </details>
                 <!-- The OCR here, on or off (what Finish sends). -->
                 <input type="checkbox" id="ocr-on" hidden>
                 <div id="ocr-error" class="form-error" role="alert" hidden></div>
@@ -339,12 +356,17 @@
             <div class="setup-step" id="step-install">
                 <h2 class="setup-step-title" id="install-title">Installing OCR</h2>
                 <p class="setup-lede" id="install-lede"></p>
-                <ol class="install-parts" id="install-parts" aria-live="polite"></ol>
+                <p id="install-activity" role="status"></p>
+                <progress id="install-progress" aria-label="Installation steps completed"></progress>
+                <details id="install-details">
+                    <summary>Installation details</summary>
+                    <ol class="install-parts" id="install-parts"></ol>
+                </details>
                 <p class="form-hint install-overall" id="install-overall" role="status"></p>
                 <div id="install-error" class="form-error" role="alert" hidden></div>
                 <div class="setup-actions">
                     <button type="button" class="btn btn--secondary" id="install-back">Back</button>
-                    <button type="button" class="btn btn--secondary" id="install-background" hidden>Finish now, keep installing</button>
+                    <button type="button" class="btn btn--secondary" id="install-background" hidden>Continue in background</button>
                     <button type="button" class="btn btn--primary" id="install-finish">Finish</button>
                 </div>
                 <p class="form-hint setup-center" id="install-background-note" hidden>Bunko keeps installing after setup: the last page and the tray icon say when OCR is ready.</p>
@@ -353,7 +375,7 @@
             <!-- Lite build: connect a processor -->
             <div class="setup-step" id="step-processor">
                 <h2 class="setup-step-title">Connect a processor</h2>
-                <p class="setup-lede">This build reads no OCR itself: a processor on another machine (with a GPU, ideally) does.</p>
+                <p class="setup-lede">This build needs another computer to run OCR. Use a computer with a GPU if available.</p>
                 <label class="toggle"><input type="checkbox" role="switch" id="proc-create" checked><span class="toggle__text"><strong>Make a processor account</strong><span>The last page shows the address, user and password to pair the processor with.</span></span></label>
                 <div id="proc-error" class="form-error" role="alert" hidden></div>
                 <div class="setup-actions">
@@ -375,19 +397,24 @@
                 <ul class="setup-notes" id="done-notes"></ul>
                 <div class="done-progress" id="done-progress" role="status" aria-live="polite" hidden>
                     <p class="done-line" id="done-sync"></p>
-                    <div class="progress-bar" id="done-sync-bar" hidden><div class="progress-bar__fill" id="done-sync-fill"></div></div>
+                    <progress id="done-sync-bar" aria-labelledby="done-sync" hidden></progress>
+                    <p class="done-line" id="done-scan" hidden></p>
+                    <progress id="done-scan-bar" aria-labelledby="done-scan" hidden></progress>
                     <p class="done-line" id="done-install" hidden></p>
                     <div class="progress-bar" id="done-install-bar" hidden><div class="progress-bar__fill" id="done-install-fill"></div></div>
+                    <p class="done-line" id="done-empty" hidden>Add a series folder containing a CBZ file to your library to get started.</p>
+                    <p class="done-line" id="done-count"></p>
                     <p class="done-line" id="done-ocr"></p>
-                    <p class="done-line done-line--quiet" id="done-auto" hidden>New volumes are read by themselves as they arrive: nothing else to do.</p>
+                    <p class="done-line done-line--quiet" id="done-auto" hidden>Bunko automatically recognizes text in new volumes.</p>
                 </div>
-                <label class="done-autostart" id="done-autostart" hidden><input type="checkbox" id="done-autostart-on" checked> <span>Start Bunko when I sign in</span></label>
-                <p class="form-hint setup-center" id="done-autostart-other" hidden>Another copy of Bunko starts when you sign in; tick the box to start this one instead.</p>
+                <p class="form-hint setup-center" id="done-background" hidden>You can leave this page. Bunko will keep working in the background.</p>
+                <button type="button" class="btn btn--secondary" id="open-library" hidden>Open library folder</button>
+                <p class="form-error" role="alert" id="open-library-error" hidden></p>
                 <ul class="done-later" id="done-later" hidden></ul>
                 <div class="done-pairing" id="done-pairing" hidden>
                     <p class="form-label">Pair the processor</p>
-                    <p class="form-hint">On the processor machine open Mokuro Bunko and choose <strong>Processor</strong>, or run:</p>
-                    <pre class="done-command" id="done-pair-command"></pre>
+                    <p class="form-hint">On the other computer, open Bunko and choose <strong>Help another computer with OCR</strong>. Enter the details below.</p>
+                    <details><summary>Terminal setup</summary><pre class="done-command" id="done-pair-command"></pre></details>
                     <dl class="done-kv">
                         <dt>Address</dt><dd id="done-pair-url"></dd>
                         <dt>User</dt><dd id="done-pair-user"></dd>
@@ -396,16 +423,30 @@
                     <p class="form-hint">The password is shown only here. <span id="done-pair-wait">Waiting for a processor…</span></p>
                 </div>
                 <div class="setup-links">
+                    <a href="queue" class="btn btn--primary btn--lg" id="done-queue" hidden>Open OCR queue</a>
                     <a href="_admin#server" class="btn btn--primary btn--lg" id="done-admin">Open the admin panel</a>
                 </div>
             </div>
 
-            <div class="setup-progress" id="setup-progress" aria-hidden="true"></div>
+            <div class="setup-step" id="step-review">
+                <h2 class="setup-step-title">Review changes</h2>
+                <p class="setup-lede" id="review-description"></p>
+                <ul id="review-list"></ul>
+                <div id="review-preview"></div>
+                <p id="review-error" class="form-error" role="alert" hidden></p>
+                <div class="setup-actions">
+                    <button class="btn btn--secondary" data-prev>Back</button>
+                    <button class="btn btn--primary" id="review-next">Save changes</button>
+                </div>
+            </div>
+            <div class="setup-progress" id="setup-progress" role="status"></div>
         </div>
     </div>
 
     <script src="_static/preset-cards.js"></script>
     <script src="_static/folder-field.js"></script>
+    <script src="_static/nav.js?v=08-personal"></script>
+    <script src="setup/reconfigure.js"></script>
     <script src="setup/setup.js"></script>
 </body>
 </html>

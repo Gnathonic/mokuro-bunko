@@ -141,3 +141,11 @@ pub fn run(opts: Options, exe: PathBuf) -> Result<()> {
         lock,
     })
 }
+
+/// Show the library in the desktop file manager.
+pub fn open_library(path: &std::path::Path) -> std::result::Result<(), String> {
+    if !path.is_absolute() || !path.is_dir() {
+        return Err("The library folder is unavailable".into());
+    }
+    open::that_detached(path).map_err(|e| e.to_string())
+}

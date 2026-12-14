@@ -18,6 +18,7 @@ mod audit;
 mod machine;
 pub mod ocr;
 mod presets;
+mod reading_data;
 mod settings;
 mod status;
 mod storage;
@@ -57,6 +58,8 @@ pub type Restart = Arc<dyn Fn() + Send + Sync>;
 /// What the admin module needs.
 pub struct AdminDeps {
     pub core: Core,
+    /// The live resolver and path locks for conversions to hosted mode.
+    pub dav: bunko_dav::Dav,
     pub db: Arc<Database>,
     /// The OCR half of the panel ([`NoOcr`] when this process runs no OCR).
     pub ocr: Arc<dyn OcrAdmin>,
@@ -366,6 +369,8 @@ async fn dispatch(s: &AdminState, api_path: &str, req: ApiRequest) -> Response {
         ["audit"] if get => audit::list(s, &req).await,
 
         ["settings"] if get => settings::get(s).await,
+        ["settings", "network"] if get => ok(storage::network_options(s, &req)),
+        ["settings", "network"] if put => storage::network(s, &req).await,
         ["settings", "registration"] if put => settings::registration(s, &req).await,
         ["settings", "cors"] if put => settings::cors(s, &req).await,
         ["settings", "catalog"] if put => settings::catalog(s, &req).await,
@@ -406,10 +411,15 @@ async fn dispatch(s: &AdminState, api_path: &str, req: ApiRequest) -> Response {
         ["dyndns", "stop"] if post => status::dyndns_stop(s),
         ["dyndns", "test"] if post => status::dyndns_test(s).await,
 
-        ["machine"] if get => machine::overview(s).await,
+        ["machine"] if get => machine::overview(s, &req).await,
+        ["machine", "processor", op @ ("test" | "setup")] if post => {
+            machine::processor(s, &req, *op == "setup").await
+        }
         ["machine", "ocr"] if put => machine::ocr(s, &req).await,
         ["machine", "install"] if post => machine::install(s, &req).await,
         ["machine", "install"] if get => machine::install_status(s).await,
+        ["machine", "utilization"] if get => machine::utilization(s).await,
+        ["machine", "open-library"] if post => machine::open_library(s, &req).await,
         ["machine", "autostart"] if get || put => machine::autostart(s, &req).await,
         ["machine", "remove"] if post => machine::remove(s, &req).await,
         ["machine", "jobs"] if post => machine::start_job(s, &req).await,
@@ -417,13 +427,16 @@ async fn dispatch(s: &AdminState, api_path: &str, req: ApiRequest) -> Response {
         ["machine", "logs"] if get => machine::logs(s, &req).await,
 
         ["storage"] if get => storage::get(s).await,
-        ["storage", "connect"] if post => storage::connect(s, &req).await,
+        ["storage", "connect"] if post => storage::connect(s, &req, false).await,
+        ["storage", "connect", "preview"] if post => storage::connect(s, &req, true).await,
+        ["storage", "connect", "apply"] if post => storage::apply_preview(s, &req).await,
         ["storage", "connect"] if get => storage::connect_status(s),
-        ["storage", "connect", "cancel"] if post => storage::connect_cancel(s),
+        ["storage", "connect", "cancel"] if post => storage::connect_cancel(s, &req),
         ["storage", "connect", "account"] if post => storage::connect_account(s, &req).await,
         ["storage", "connect", "paste"] if post => storage::connect_paste(s, &req).await,
         ["storage", "connect", "create"] if post => storage::connect_create(s).await,
         ["storage", "disconnect"] if post => storage::disconnect(s, &req).await,
+        ["storage", "change-provider"] if post => storage::change_provider(s, &req).await,
         ["storage", "local"] if post => storage::local(s).await,
         ["storage", "lease", "take-over"] if post => storage::take_over(s, &req).await,
         ["storage", "lease", "leave"] if post => storage::leave_lease(s, &req).await,
@@ -483,7 +496,7 @@ pub(crate) async fn opening(s: &AdminState, req: &ApiRequest, what: &str) -> Res
         |msg: String| json_response(409, &json!({"error": msg, "password_required": true}));
     if req.ctx.identity.in_app {
         return Err(refuse(format!(
-            "{what} lets others reach Bunko: first let readers connect (Library), which makes the admin account with a password"
+            "{what} lets others reach Bunko: choose Host a shared library in the setup wizard to set an admin password first"
         )));
     }
     let actor = req.actor();

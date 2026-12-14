@@ -96,8 +96,8 @@ volume" and "now" (plus timed pauses); tray on Windows, macOS and Linux.
 - **The local pages** (`/app/...`, `crates/mokuro-bunko/src/gui/`), mounted on every
   control listener: the **first screen** (`/app/` with nothing set up: "Welcome to
   Mokuro Bunko / What is this Bunko for?", the library server's wizard's own three
-  purposes, asked once, no header bar). **Add OCR to my Mokuro Reader library** and
-  **Host a library for readers**: `POST /app/api/server/new {purpose}` writes a config
+  purposes, asked once, no header bar). **Add OCR to my manga** and
+  **Host a shared library**: `POST /app/api/server/new {purpose}` writes a config
   (Bunko's folder at its default; the screen asks for another only when the default
   cannot be written; port 8080 or the next free one, probed on loopback only;
   `admin.in_app`), the tray runs `serve`, and the page goes on, signed in, to the
@@ -282,7 +282,7 @@ automatic installs off.)
 
 Flows (the first screen asks the purpose once; a machine can be both):
 
-1. **Library server** (Add OCR to my Mokuro Reader library, or Host a library for
+1. **Library server** (Add OCR to my manga, or Host a library for
    readers): the first screen starts the server with Bunko's default folder (port 8080 or
    the next free one; the tray runs it from then on), and the page moves to the server's
    own wizard at the step after the purpose (§1): where the library lives, then for
@@ -349,7 +349,7 @@ missing OCR backend in the background (`crates/mokuro-bunko/src/ocr_install.rs`)
 dashboard's "OCR backend" panel shows the stage, a progress bar and the bytes while it
 runs, and on a failure (or `missing`: automatic installs off) the message with a Retry /
 Install button (`POST /control/ocr-install`); the admin panel shows the same in This
-server and in Settings → OCR → Processors. While it runs, an instance that would
+server and in Processors. While it runs, an instance that would
 otherwise be `idle` has `state: "installing"` (a connection problem, a pause or a
 running volume still win): the dashboard's state reads "Installing OCR backend", the
 tray's status line "Installing OCR backend: NN%" (under another state it is a line of
@@ -378,13 +378,12 @@ Menu (state-dependent), as built in `bunko-tray`'s `model.rs` and `app/{sni,nati
 - **Statistics ▸** today (volumes, pages), total, current rate, GPU busy, CPU, backend.
 - **Pause after this volume**, **Pause now**, **Pause for 1 hour**, **Pause until tomorrow
   08:00**, **Resume** (only the applicable ones enabled).
-- **Open admin panel** (`<library>/_admin`; the login page brings the admin back to it;
-  a server whose pages are the app's, §8: `/app/library/_admin` on its control host,
-  signed in with a single-use code, as **Open processor**; so are **Open library** and
-  **Sign in again…** then, at its Library tab),
-  **Open processor** (shown while a processor answers: its status page, signed in),
-  **Open library** (the server's URL), **Set up…** (only while nothing runs and the tray
-  runs nothing: the first screen, §1).
+- **Finish setup…** resumes an unfinished library. For personal libraries,
+  **Open OCR queue** opens the live queue and **Open settings** opens the
+  Overview page. Use **Setup wizard** to review an existing setup. The desktop app serves both through its control host.
+  Hosted libraries use **Open admin panel** and **Open library** for the
+  admin page and reader site. **Open processor** opens the processor status
+  page when a processor is running. **Set up…** opens setup when idle.
 - **Start at login** (checkbox), **Quit** (stops instances the tray started; a
   system-service instance keeps running and the item says so).
 Icon states: idle, working, paused, attention (problem).
@@ -429,7 +428,7 @@ instance when a service-managed one is running.
   that dies does not leave an unowned processor running.
 - Menu as above; a `fail` problem puts the first one on its own line ("✖ …") and turns the
   icon to attention. Pause items follow `can_pause`; the timed pauses send `mode: "now"` with
-  `until`. Open admin panel and Open library open the server's own URLs (the admin signs
+  `until`. Library and queue shortcuts open the server’s own URLs (the admin signs
   in there); for a server whose pages are the app's (`urls.admin`, §8) they and Sign in
   again… open those pages through its control host, signed in. Open processor opens the processor's `/app/dashboard` and Set up… the first
   screen `/app/`, each through an instance's control host (`POST /control/login-code`, then
@@ -529,16 +528,13 @@ redirect has its own listener (bunko-remote), the tray and the first screen use 
 listener (`/control/status` instead of `/api/health`), and a second machine as a
 processor belongs to hosting.
 
-**Setup in the app.** **Add OCR to my Mokuro Reader library** makes no admin account,
+**Setup in the app.** **Add OCR to my manga** makes no admin account,
 moves no listen address and restarts only for a cloud library (the control listener
 keeps its port and token across it, §2): readers off, registration disabled,
-`admin.in_app` set. **Host a library for readers** asks for the admin password (no
+`admin.in_app` set. **Host a shared library** asks for the admin password (no
 account without one is made through the app); with readers, the network port opens
 (bound before the account is made: a port in use changes nothing) and the page says the
-admin page is now `<web address>/_admin`. **Let readers connect** (Library tab) in the
-app: when no admin with a password exists it asks for one (the account `admin`), makes
-it, turns readers on and opens the port the same way (`web_admin` in the answer; the
-app's pages then show where the admin page went). What else would open Bunko
+admin page is now `<web address>/_admin`. When switching a personal library to **Host a shared library** in the setup wizard, the app asks for a password if needed, creates the `admin` account and opens the port the same way. The response includes `web_admin` so the wizard can link to the new admin page. What else would open Bunko
 (registration, Dynamic DNS, a tunnel) is refused to the app's owner until then.
 
 **The passwordless admin** stays only for a server run from a terminal on a machine
@@ -632,8 +628,7 @@ and exits 3); `--features webview` makes the real one (`xtask dist --window`).
   used) is the doc comment of `is_hand_over`.
 - The other hand-overs: the wizard's Finish keeps the page on its listener (a restart
   for a cloud library keeps the control port and token, `.control-resume.json`), so the
-  window stays on it. **Let readers connect** in the app replaces the panel with "Readers
-  connect to this Bunko" and a link to the web admin page, which opens in the browser
+  window stays on it. After a personal library starts hosting, the wizard shows a link to the web admin page, which opens in the browser
   (a new-window link); the window stays on that notice until the tray gives it another
   page or it is closed.
 - A script the window injects first in every page (`src/shim.js`) replaces

@@ -679,7 +679,7 @@ impl OcrAdmin for OcrControl {
     /// From the Processors card's speed list: per machine and row, its benchmark (pages
     /// a minute, made pages a second), else its recent volumes' real rate.
     fn layer_rates(&self, _config: &Config) -> Vec<MachineRates> {
-        let speed = ask(self, |s| s.admin_speed(None)).unwrap_or_default();
+        let speed = ask(self, |s| s.preset_speeds()).unwrap_or_default();
         speed
             .iter()
             .map(|entry| {

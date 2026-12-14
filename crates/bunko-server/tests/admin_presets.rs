@@ -156,15 +156,16 @@ async fn a_fresh_install_is_the_default_preset() {
         .iter()
         .map(|p| p["id"].as_str().unwrap())
         .collect();
+    assert_eq!(ids, ["cpu-pair", "compare", "handwriting", "custom"]);
+    let labels: Vec<_> = body["preset_catalog"]["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["label"].as_str().unwrap())
+        .collect();
     assert_eq!(
-        ids,
-        [
-            "default",
-            "default-then-accurate",
-            "everything",
-            "open-licences",
-            "custom"
-        ]
+        labels,
+        ["Essential", "Comprehensive", "Everything", "Custom"]
     );
     let everything = &body["preset_catalog"]["presets"][2];
     let nar = everything["layers"]
@@ -185,9 +186,10 @@ async fn a_fresh_install_is_the_default_preset() {
         templates,
         [
             "Balanced",
-            "Highest accuracy",
+            "Japanese text blocks",
             "Fast on CPU",
             "Lightest",
+            "Handwriting",
             "Display text and sound effects"
         ]
     );
@@ -200,6 +202,11 @@ async fn a_fresh_install_is_the_default_preset() {
 async fn each_preset_from_a_fresh_install() {
     for (id, engines) in [
         ("default", vec!["hayai-nova"]),
+        ("light-pair", vec!["hayai-nova", "ppocr-manga"]),
+        (
+            "compare",
+            vec!["hayai-nova", "ppocr-manga", "charspot-small", "nar-small"],
+        ),
         ("default-then-accurate", vec!["hayai-nova", "nar-small"]),
         (
             "everything",
@@ -361,10 +368,9 @@ async fn presets_follow_the_licence_classes_the_library_runs() {
     assert_eq!(
         offered,
         [
-            ("default".to_string(), true),
-            ("default-then-accurate".to_string(), false),
-            ("everything".to_string(), false),
-            ("open-licences".to_string(), true),
+            ("cpu-pair".to_string(), false),
+            ("compare".to_string(), false),
+            ("handwriting".to_string(), false),
             ("custom".to_string(), true),
         ]
     );
@@ -401,7 +407,7 @@ async fn preset_requests_are_validated() {
     let (status, err) = preset(&h, json!({"preset": "fastest"})).await;
     assert_eq!(status, 400);
     assert!(
-        err["error"].as_str().unwrap().contains("everything"),
+        err["error"].as_str().unwrap().contains("handwriting"),
         "{err}"
     );
     let (status, _) = preset(&h, json!({"preset": 3})).await;
@@ -526,6 +532,9 @@ async fn the_order_follows_measured_speed() {
         "combined over 2 machines"
     );
     assert_eq!(body["layer_rates"]["g-4"]["basis"], "on attic");
+    assert_eq!(body["layer_rates"]["g-2"]["local_pages_per_second"], 0.2);
+    assert!(body["layer_rates"]["g-4"]["local_pages_per_second"].is_null());
+    assert_eq!(body["preset_catalog"]["volume_pages"], 200.0);
     // The only hardware warning is memory: paddle-manga on a 4 GB computer.
     assert_eq!(
         body["preset_catalog"]["memory"]["paddle-manga"],
@@ -534,4 +543,20 @@ async fn the_order_follows_measured_speed() {
     assert_eq!(body["preset_catalog"]["memory"]["hayai-nova"], json!([]));
     // A warning never blocks: the preset applied.
     assert_eq!(h.saved_config().ocr.preset, "everything");
+}
+
+#[tokio::test]
+async fn starter_changes_primary_only_after_confirmation() {
+    let h = harness(Facts::default(), None);
+    let (status, body) = preset(&h, json!({"preset":"gpu-single"})).await;
+    assert_eq!(status, 409);
+    assert!(
+        body["preview"]["primary_change"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("nar-small")
+    );
+    let (status, body) = preset(&h, json!({"preset":"gpu-single","confirm_primary":true})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(enabled_engines(&body), ["nar-small"]);
 }

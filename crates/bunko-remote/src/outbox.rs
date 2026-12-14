@@ -310,6 +310,12 @@ impl Op {
             && self.durability == Durability::Deferred
             && matches!(self.origin, Origin::Compiler | Origin::Status)
     }
+
+    fn series_compile(&self) -> bool {
+        self.kind == OpKind::Put
+            && self.origin == Origin::Compiler
+            && crate::submissions::is_series_json(&self.dest)
+    }
 }
 
 /// What an admin (or a test) sees of one op.
@@ -914,7 +920,7 @@ impl<B: Backend> Core<B> {
         match (&op.origin, name) {
             // INGEST_FACTS first (§9.4): no compile write before the adoption.
             (Origin::Compiler, _) if !self.adopted() => false,
-            (Origin::Compiler, "series.json") => {
+            (Origin::Compiler, _) if op.series_compile() => {
                 let series = parent_of(&op.dest);
                 // §9.3: an unanswered submission for the series holds its compile.
                 !self.state.submission_unanswered(&op.dest.to_string())
@@ -924,7 +930,7 @@ impl<B: Backend> Core<B> {
                     })
             }
             (Origin::Compiler, "catalog.json") if op.dest.segments().len() == 1 => {
-                !others().any(|o| last_name(&o.dest) == "series.json")
+                !others().any(|o| crate::submissions::is_series_json(&o.dest))
             }
             (Origin::Status, _) if is_series_queue_op(op) => {
                 let series = parent_of(&op.dest);
@@ -1206,17 +1212,6 @@ impl<B: Backend> Core<B> {
                 self.finish(op, OpState::Conflict);
                 Some(Step::Done(Published::default()))
             }
-            (Origin::Compiler, Some(n))
-                if op.kind == OpKind::Put && last_name(&op.dest) == "series.json" =>
-            {
-                // D8: the foreign version is captured and merged before anything
-                // replaces it; the merge's recompile publishes on top of it.
-                self.capture_submission(&op.dest, n, &op.op_id()).await;
-                self.finish(op, OpState::Conflict);
-                Some(Step::Gave(conflict(format!(
-                    "{dest}: a foreign version was submitted ({why})"
-                ))))
-            }
             (Origin::Compiler | Origin::Status, Some(n))
                 if op.kind == OpKind::Put && op.overwrites < MAX_OVERWRITES =>
             {
@@ -1335,6 +1330,25 @@ impl<B: Backend> Core<B> {
         self.backend.trash(pid, if_cver).await.map(|_| false)
     }
 
+    /// A compile can replace its own base or a Bunko version. A baseless
+    /// compile may also have been held for this exact submission. After a
+    /// failed conditional write the previous lookup is stale, so defer to
+    /// the merge's recompile even if the feed has just applied it.
+    fn needs_series_merge(&self, op: &Op, dest: &RelPath, n: &RNode) -> bool {
+        if !op.series_compile() || self.state.is_own(&n.pid, &n.cver) {
+            return false;
+        }
+        match op.base() {
+            Some(base) => base != n.cver,
+            None => {
+                op.overwrites > 0
+                    || !self
+                        .state
+                        .submission_answered(&dest.to_string(), &n.pid, &n.cver)
+            }
+        }
+    }
+
     /// `Ok(None)`: ask again (an overwrite); otherwise how the run ended.
     async fn drive_put(self: &Arc<Self>, op: &mut Op) -> Result<Option<Step>, Crash> {
         let deferred = op.durability == Durability::Deferred;
@@ -1350,7 +1364,7 @@ impl<B: Backend> Core<B> {
             let _ = self.save_op(op);
             self.fail_at("PREFLIGHT")?;
         }
-        let dest = self.current_dest(op);
+        let mut dest = self.current_dest(op);
         let name = last_name(&dest).to_string();
         let Some(parent) = self.parent_pid_of(&dest) else {
             return Ok(self
@@ -1372,7 +1386,7 @@ impl<B: Backend> Core<B> {
         if !uncertain && let Some(step) = self.status_fast_put(op, &dest, &parent).await? {
             return Ok(step);
         }
-        let existing = match self.backend.find_named(&parent, &name).await {
+        let mut existing = match self.backend.find_named(&parent, &name).await {
             Ok((nodes, _)) => nodes,
             Err(BErr::NotFound) => {
                 return Ok(self
@@ -1381,6 +1395,31 @@ impl<B: Backend> Core<B> {
             }
             Err(e) => return Ok(self.on_error(op, e, None).await),
         };
+        // A create was rejected but the exact-name search still finds
+        // nothing. The search may lag, or OneDrive may be preserving the
+        // reader's capitalization. Only fall back to listing on this race.
+        if existing.is_empty() && op.overwrites > 0 && op.series_compile() {
+            let listed = self
+                .backend
+                .list_dir(&parent, &mut |n| {
+                    if bunko_core::names::is_fixed_name(&nfc(&n.name_raw), "series.json") {
+                        existing.push(n);
+                    }
+                })
+                .await;
+            if let Err(e) = listed {
+                return Ok(self.on_error(op, e, None).await);
+            }
+            if let [n] = existing.as_slice() {
+                // Record the submission under the name the compiler will see.
+                if let Some(actual) = parent_of(&dest).join(nfc(&n.name_raw)) {
+                    dest = actual;
+                }
+            } else {
+                // Leave genuinely ambiguous spellings to the case merger.
+                existing.retain(|n| nfc(&n.name_raw) == name);
+            }
+        }
         if existing.iter().any(|n| n.is_dir) {
             return Ok(self
                 .on_conflict(op, "a folder holds the name".into(), None)
@@ -1418,6 +1457,19 @@ impl<B: Backend> Core<B> {
                 } else {
                     return Ok(self.on_conflict(op, "the file is gone".into(), None).await);
                 }
+            }
+            (Some(n), _) if self.needs_series_merge(op, &dest, n) => {
+                if !self.capture_submission(&dest, n, &op.op_id()).await {
+                    return Ok(Some(self.retry(
+                        op,
+                        "could not record the series update".into(),
+                        None,
+                    )));
+                }
+                // The merge recompiles from both sets of facts. The old output
+                // is obsolete, even if the feed already handled this version.
+                self.finish(op, OpState::Superseded);
+                return Ok(Some(Step::Done(Published::default())));
             }
             (Some(n), Mode::CreateNew) => {
                 let n = n.clone();
@@ -1497,6 +1549,17 @@ impl<B: Backend> Core<B> {
                     self.supersede(op, old).await;
                 }
                 Ok(Some(step))
+            }
+            Err(e @ (BErr::NameConflict | BErr::PreconditionFailed)) if op.series_compile() => {
+                // A reader won the race after find_named. The old lookup is
+                // missing or stale: repeat it before deciding what to merge.
+                op.state = OpState::Preflight;
+                op.target_pid = None;
+                op.overwrites += 1;
+                if op.overwrites > MAX_OVERWRITES {
+                    return Ok(Some(self.retry(op, e.to_string(), None)));
+                }
+                Ok(None)
             }
             Err(e) => Ok(self.on_error(op, e, current).await),
         }
@@ -1756,6 +1819,9 @@ impl<B: Backend> Core<B> {
         });
         if is_series_queue_op(op) {
             self.series_queue_outcome(op.id, true);
+        }
+        if op.series_compile() {
+            self.state.resolve_series_create_races(&rel.to_string());
         }
         // Last: whoever waits for the op to stop being live sees all of the above.
         op.state = OpState::Committed;
@@ -2343,6 +2409,9 @@ impl<B: Backend> Core<B> {
             );
         }
         for mut op in ops {
+            if op.state == OpState::Conflict && op.series_compile() && op.target_pid.is_none() {
+                self.state.resolve_series_create_races(&op.dest.to_string());
+            }
             if is_root_queue_put(&op) {
                 // A pre-release's root queue file (queue file v2 §3): never sent. A
                 // live one's marker goes too, so the sink's leftover rule, which waits

@@ -87,26 +87,35 @@
       if (!response.ok) throw new Error('bad status');
       return await response.json();
     } catch (_) {
-      return {
-        home_enabled: true,
-        catalog_enabled: true,
-        queue_show_in_nav: false,
-        queue_public_access: true,
-        registration_enabled: true,
-      };
+      // A failed refresh must not turn a personal library into a hosted site.
+      return null;
     }
   }
 
   async function renderMokuroHeaderNav(currentKey) {
     const nav = document.getElementById('header-nav');
     if (!nav) return;
-    // In the desktop app the window is the app: no site links, no sign-out.
-    if (IN_APP) {
-      nav.innerHTML = '';
+    const config = IN_APP ? { serve_readers: false } : await fetchNavConfig();
+    if (!config) return;
+    const registration = document.getElementById('register-link');
+    if (registration) registration.hidden = config.serve_readers === false || !config.registration_enabled;
+    const brand = document.querySelector('.mokuro-header__brand');
+    const personal = config.serve_readers === false;
+    if (brand) {
+      brand.href = personal ? '_admin' : './';
+      const title = brand.querySelector('.mokuro-header__title');
+      if (title) title.textContent = personal ? 'Mokuro Bunko' : 'Mokuro';
+    }
+    if (personal) {
+      // The queue is always reachable from the library. Its public access
+      // setting still governs visitors on a web server.
+      nav.innerHTML = currentKey === 'admin'
+        ? '<a class="btn btn--primary btn--sm" href="queue">OCR queue</a>'
+        : link('Settings', '_admin', currentKey, 'admin') +
+          (currentKey === 'queue' ? '' : link('OCR queue', 'queue', currentKey, 'queue'));
       return;
     }
 
-    const config = await fetchNavConfig();
     const auth = getSessionAuth();
     const user = getSessionUser();
     const isAuthed = !!(auth && user);
@@ -128,9 +137,9 @@
         parts.push(link('Invites', '_admin', currentKey, 'admin'));
       }
       parts.push(link('Account', 'account', currentKey, 'account'));
-      parts.push('<button onclick="logout()" class="btn btn--secondary btn--sm">Logout</button>');
+      parts.push('<button onclick="logout()" class="btn btn--secondary btn--sm">Sign out</button>');
     } else {
-      parts.push(link('Login', 'login', currentKey, 'login'));
+      parts.push(link('Sign in', 'login', currentKey, 'login'));
       if (config.registration_enabled) {
         parts.push(link('Register', 'register', currentKey, 'register'));
       }

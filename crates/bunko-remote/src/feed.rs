@@ -2062,14 +2062,16 @@ impl<B: Backend> Engine<B> {
                 }
                 buf.push(n);
                 done += 1;
-                if buf.len() >= chunk {
-                    if let Err(e) = core.ingest(&mut buf, generation) {
-                        err = Some(e);
-                    }
-                    if show {
-                        core.state_tx
-                            .send_replace(EngineState::FullSync { done, total: None });
-                    }
+                if buf.len() >= chunk
+                    && let Err(e) = core.ingest(&mut buf, generation)
+                {
+                    err = Some(e);
+                }
+                // Listing can take minutes per index transaction. Publish the
+                // counts independently of the database batch size.
+                if show && (done == 1 || done.is_multiple_of(32) || buf.is_empty()) {
+                    core.state_tx
+                        .send_replace(EngineState::FullSync { done, total: None });
                 }
             };
             core.backend.list_all(&roots, &mut sink).await
@@ -2088,6 +2090,9 @@ impl<B: Backend> Engine<B> {
         }
         self.core.ingest(&mut buf, generation)?;
         self.sync_done = done;
+        if show {
+            self.publish_state();
+        }
 
         let fstate = self.core.fstate.clone();
         let (stale, visible, total) = {

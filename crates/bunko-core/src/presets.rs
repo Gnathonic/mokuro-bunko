@@ -7,7 +7,7 @@
 //! * a row whose recipe is a layer's keeps its id and name (a name is a file-name
 //!   postfix, so a renamed layer would be read again) and is enabled;
 //! * a row that is no layer of the preset is disabled, never removed: its files stay;
-//! * hayai-nova is the primary in every preset.
+//! * the first listed model is the preferred primary. Larger sets can keep a starter.
 //!
 //! The order of a preset's layers is queue priority, and it follows measured speed,
 //! fastest first ([`speed_order`]); before anything is measured it is
@@ -33,7 +33,7 @@ pub const NAR_SMALL_DETECTOR: &str = "animetext-blocks";
 /// detector it builds real lines from the characters it finds.
 pub const CHARSPOT_SMALL_DETECTOR: &str = "animetext-blocks";
 
-/// The layer every preset's primary is: today's default row.
+/// The default configuration's primary.
 pub const PRIMARY_LAYER: &str = engines::DEFAULT_ENGINE;
 
 /// The queue order of a preset's layers before any of them is measured: roughly
@@ -44,6 +44,7 @@ pub const STARTING_ORDER: &[&str] = &[
     "charspot-small",
     "nar-small",
     "paddle-manga",
+    "paddle-blocks",
 ];
 
 /// Whether the primary layer stays first in the queue whatever is measured. Every
@@ -57,27 +58,58 @@ pub struct Preset {
     pub label: &'static str,
     /// One plain line: what it is for.
     pub blurb: &'static str,
-    /// Its layers (engine ids), in [`STARTING_ORDER`].
+    /// Its layers (recipe ids), preferred primary first.
     pub layers: &'static [&'static str],
 }
 
+/// The three tiers offered by setup and admin. Keep the stored recipe IDs stable.
+pub const ESSENTIAL: &str = "cpu-pair";
 pub const PRESETS: &[Preset] = &[
     Preset {
+        id: ESSENTIAL,
+        label: "Essential",
+        blurb: "Two OCR models for fast word lookups and precise text placement.",
+        layers: &["ppocr-manga", "charspot-small"],
+    },
+    Preset {
+        id: "compare",
+        label: "Comprehensive",
+        blurb: "Two additional OCR models recognized about half the text boxes Essential missed in our test.",
+        layers: &["hayai-nova", "ppocr-manga", "charspot-small", "nar-small"],
+    },
+    Preset {
+        id: "handwriting",
+        label: "Everything",
+        blurb: "The fifth OCR model recognized 41 of the 246 boxes Comprehensive missed. Text may reflow on small screens.",
+        layers: &[
+            "hayai-nova",
+            "ppocr-manga",
+            "charspot-small",
+            "nar-small",
+            "paddle-blocks",
+        ],
+    },
+];
+
+/// Old config files and API clients may still name these exact recipes.
+/// In particular, the old "everything" used Paddle with a line detector.
+const LEGACY: &[Preset] = &[
+    Preset {
         id: "default",
-        label: "Default",
-        blurb: "hayai-nova alone: good text on a card or a CPU, Apache-licensed. What a new install runs.",
+        label: "Hayai only",
+        blurb: "The original single reading. Best suited to a graphics card.",
         layers: &["hayai-nova"],
     },
     Preset {
-        id: "default-then-accurate",
-        label: "Default, then accurate",
-        blurb: "Adds nar-small, the most accurate reader of ordinary manga text, as a second OCR file for every volume.",
-        layers: &["hayai-nova", "nar-small"],
+        id: "light-pair",
+        label: "Two line readers",
+        blurb: "Compare Hayai and PP-OCR line by line. Both use open licences.",
+        layers: &["hayai-nova", "ppocr-manga"],
     },
     Preset {
         id: "everything",
-        label: "Everything",
-        blurb: "Every engine Bunko has, each writing its own OCR file per volume, to compare in the reader. The slowest run last.",
+        label: "Five models with Paddle lines",
+        blurb: "Paddle adds 20 more boxes over four models at the highest time cost. Includes noncommercial Japanese models.",
         layers: &[
             "hayai-nova",
             "ppocr-manga",
@@ -87,19 +119,54 @@ pub const PRESETS: &[Preset] = &[
         ],
     },
     Preset {
+        id: "default-then-accurate",
+        label: "Line and block pair",
+        blurb: "Compare hayai-nova with nar-small on whole Japanese text blocks. Includes a noncommercial model.",
+        layers: &["hayai-nova", "nar-small"],
+    },
+    Preset {
         id: "open-licences",
         label: "Open licences only",
         blurb: "Only Apache-licensed models: hayai-nova, PP-OCR's line reader, and paddle-manga for display text and sound effects.",
         layers: &["hayai-nova", "ppocr-manga", "paddle-manga"],
     },
+    Preset {
+        id: "cpu-single",
+        label: "Quick CPU",
+        blurb: "PP-OCR alone. The fastest CPU option in our test.",
+        layers: &["ppocr-manga"],
+    },
+    Preset {
+        id: "gpu-single",
+        label: "Quick GPU",
+        blurb: "Fast Japanese OCR. Line positions are estimated, so text may reflow on small screens. Noncommercial.",
+        layers: &["nar-small"],
+    },
+    Preset {
+        id: "gpu-pair",
+        label: "GPU pair",
+        blurb: "PP-OCR places text by line for mobile reading. Switch to NAR-small for 605 more boxes. Japanese, noncommercial.",
+        layers: &["ppocr-manga", "nar-small"],
+    },
+    Preset {
+        id: "trio",
+        label: "Three complementary readings",
+        blurb: "Adds 196 boxes over the CPU pair or 60 over the GPU pair. Includes noncommercial Japanese models.",
+        layers: &["ppocr-manga", "charspot-small", "nar-small"],
+    },
 ];
+
+/// A saved combination outside the three tiers is edited through Custom.
+pub fn displayed_preset(id: &str) -> &'static str {
+    PRESETS.iter().find(|p| p.id == id).map_or(CUSTOM, |p| p.id)
+}
 
 /// What "Custom" says beside the presets.
 pub const CUSTOM_LABEL: &str = "Custom";
-pub const CUSTOM_BLURB: &str = "Your own list of generations, edited by hand below.";
+pub const CUSTOM_BLURB: &str = "Choose individual models and detectors in the editor below.";
 
 pub fn preset(id: &str) -> Option<&'static Preset> {
-    PRESETS.iter().find(|p| p.id == id)
+    PRESETS.iter().chain(LEGACY).find(|p| p.id == id)
 }
 
 /// A value of `ocr.preset`: a preset's id or `custom`.
@@ -118,12 +185,21 @@ pub fn parse_preset_id(value: &str) -> Result<&'static str, String> {
     })
 }
 
+/// Two Paddle recipes share weights but use different detectors and sidecars.
+pub fn layer_engine(layer: &str) -> &str {
+    match layer {
+        "paddle-blocks" => "paddle-manga",
+        _ => layer,
+    }
+}
+
 /// The detector a layer reads with: None for an engine that brings its own.
 pub fn layer_detector(layer: &str) -> Option<&'static str> {
     match layer {
+        "paddle-blocks" => Some("animetext-blocks"),
         "nar-small" => Some(NAR_SMALL_DETECTOR),
         "charspot-small" => Some(CHARSPOT_SMALL_DETECTOR),
-        _ if engines::engine(layer).is_some_and(|e| e.detector.is_some()) => None,
+        _ if engines::engine(layer_engine(layer)).is_some_and(|e| e.detector.is_some()) => None,
         _ => Some(engines::DEFAULT_DETECTOR),
     }
 }
@@ -131,14 +207,14 @@ pub fn layer_detector(layer: &str) -> Option<&'static str> {
 /// The detector a layer's pages are found with (its engine's own, for ppocr-manga).
 pub fn layer_effective_detector(layer: &str) -> &'static str {
     layer_detector(layer)
-        .or_else(|| engines::engine(layer).and_then(|e| e.detector))
+        .or_else(|| engines::engine(layer_engine(layer)).and_then(|e| e.detector))
         .unwrap_or(engines::DEFAULT_DETECTOR)
 }
 
 /// The models a layer runs (engine, then detector), each once.
 pub fn layer_models(layer: &str) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
-    if let Some(e) = engines::engine(layer) {
+    if let Some(e) = engines::engine(layer_engine(layer)) {
         out.push(e.id);
     }
     let d = layer_effective_detector(layer);
@@ -151,7 +227,7 @@ pub fn layer_models(layer: &str) -> Vec<&'static str> {
 /// The licence classes a layer's models need (permissive ones left out).
 pub fn layer_classes(layer: &str) -> Vec<LicenseClass> {
     let mut out = Vec::new();
-    let classes = engines::engine(layer)
+    let classes = engines::engine(layer_engine(layer))
         .map(|e| e.class)
         .into_iter()
         .chain(engines::detector(layer_effective_detector(layer)).map(|d| d.class));
@@ -166,12 +242,15 @@ pub fn layer_classes(layer: &str) -> Vec<LicenseClass> {
 /// The licences of a layer's models that are not permissive, as the generations editor
 /// labels them (`CC-BY-NC-SA-4.0`, `GPL-3.0`).
 pub fn layer_licences(layer: &str) -> Vec<&'static str> {
+    recipe_licences(layer_engine(layer), layer_effective_detector(layer))
+}
+
+pub fn recipe_licences(engine: &str, detector: &str) -> Vec<&'static str> {
     let mut out = Vec::new();
-    if let Some(e) = engines::engine(layer).filter(|e| e.class != LicenseClass::Permissive) {
+    if let Some(e) = engines::engine(engine).filter(|e| e.class != LicenseClass::Permissive) {
         out.push(e.license);
     }
-    if let Some(d) = engines::detector(layer_effective_detector(layer))
-        .filter(|d| d.class != LicenseClass::Permissive)
+    if let Some(d) = engines::detector(detector).filter(|d| d.class != LicenseClass::Permissive)
         && !out.contains(&d.license)
     {
         out.push(d.license);
@@ -195,14 +274,24 @@ pub fn preset_classes(p: &Preset) -> Vec<LicenseClass> {
 /// Why a layer cannot be offered when only `offered` classes run anywhere (the
 /// permissive class always does), or None.
 pub fn class_refusal(layer: &str, offered: &[LicenseClass]) -> Option<String> {
-    let missing: Vec<&str> = layer_classes(layer)
+    recipe_refusal(
+        layer_engine(layer),
+        layer_effective_detector(layer),
+        offered,
+    )
+}
+
+pub fn recipe_refusal(engine: &str, detector: &str, offered: &[LicenseClass]) -> Option<String> {
+    let missing: Vec<&str> = engines::engine(engine)
+        .map(|e| e.class)
         .into_iter()
+        .chain(engines::detector(detector).map(|d| d.class))
         .filter(|c| !offered.contains(c))
         .filter_map(LicenseClass::feature)
         .collect();
     (!missing.is_empty()).then(|| {
         format!(
-            "{layer} needs a build with the {} feature{}",
+            "{engine} needs a build with the {} feature{}",
             missing.join(" and "),
             if missing.len() > 1 { "s" } else { "" }
         )
@@ -214,7 +303,7 @@ pub fn class_refusal(layer: &str, offered: &[LicenseClass]) -> Option<String> {
 /// own business.
 pub fn layer_matches(layer: &str, row: &Generation) -> bool {
     row.retired.is_none()
-        && row.engine == layer
+        && row.engine == layer_engine(layer)
         && row.effective_detector() == layer_effective_detector(layer)
         && (!row.patch_budget_applies() || row.patch_budget == engines::DEFAULT_PATCH_BUDGET)
 }
@@ -231,17 +320,27 @@ pub fn row_layer(row: &Generation) -> Option<&'static str> {
 pub fn layer_row(layer: &str, id: &str, name: &str, primary: bool) -> Generation {
     let mut row = generations::default_generation(id);
     row.name = name.to_string();
-    row.engine = layer.to_string();
+    row.engine = layer_engine(layer).to_string();
     row.detector = layer_detector(layer).map(str::to_string);
     row.primary = primary;
     row
 }
 
-/// The list holds exactly `p`'s layers, enabled, with hayai-nova the primary (order
-/// aside).
+// Expanding a starter set should keep its main file and avoid a redundant pass.
+fn accepts_primary(p: &Preset, layer: &str) -> bool {
+    p.layers.first() == Some(&layer)
+        || (p.layers.contains(&"ppocr-manga")
+            && p.layers.contains(&"nar-small")
+            && matches!(layer, "ppocr-manga" | "nar-small"))
+}
+
+/// Check the enabled recipes and primary independently of queue order.
 pub fn list_matches(p: &Preset, rows: &[Generation]) -> bool {
     let enabled: Vec<&Generation> = generations::enabled_generations(rows).collect();
     if enabled.len() != p.layers.len() {
+        return false;
+    }
+    if enabled.iter().filter(|r| r.primary).count() != 1 {
         return false;
     }
     let mut used: BTreeSet<&str> = BTreeSet::new();
@@ -252,7 +351,7 @@ pub fn list_matches(p: &Preset, rows: &[Generation]) -> bool {
         else {
             return false;
         };
-        if (*layer == PRIMARY_LAYER) != row.primary {
+        if row.primary && !accepts_primary(p, layer) {
             return false;
         }
         used.insert(&row.id);
@@ -387,7 +486,7 @@ pub fn reorder_rows(
 pub struct PrimaryChange {
     /// The row that was the primary (None: no enabled primary).
     pub from: Option<String>,
-    /// The hayai-nova row that becomes it.
+    /// The row that becomes primary.
     pub to: String,
     /// The old primary stays as a layer of the preset: it writes
     /// `<Volume>.<name>.mokuro` from now on, so every volume is read by it again.
@@ -485,10 +584,13 @@ pub fn apply_preset(p: &Preset, rows: &[Generation], rates: &HashMap<String, f64
             }
         }
     }
-    let primary_id = out
+    let primary_id = claimed
         .iter()
-        .find(|r| claimed.contains(&r.id) && layer_matches(PRIMARY_LAYER, r))
-        .map(|r| r.id.clone());
+        .zip(p.layers)
+        .find(|(id, layer)| Some(*id) == old_primary.as_ref() && accepts_primary(p, layer))
+        .map(|(id, _)| id)
+        .or_else(|| claimed.first())
+        .cloned();
     for row in &mut out {
         let in_preset = claimed.contains(&row.id);
         if !in_preset && row.runnable() {
@@ -520,7 +622,7 @@ pub struct Template {
     pub id: &'static str,
     pub label: &'static str,
     pub blurb: &'static str,
-    /// The layer it is (engine id; its detector is [`layer_detector`]'s).
+    /// The layer it is (recipe id; its detector is [`layer_detector`]'s).
     pub layer: &'static str,
 }
 
@@ -533,8 +635,8 @@ pub const TEMPLATES: &[Template] = &[
     },
     Template {
         id: "accurate",
-        label: "Highest accuracy",
-        blurb: "nar-small reading whole text blocks: the most accurate on ordinary manga text. Japanese only.",
+        label: "Japanese text blocks",
+        blurb: "nar-small reads a whole Japanese text block at once, including multiple lines.",
         layer: "nar-small",
     },
     Template {
@@ -548,6 +650,12 @@ pub const TEMPLATES: &[Template] = &[
         label: "Lightest",
         blurb: "ppocr-manga alone: the smallest model, reads line by line on the CPU; also reads novels.",
         layer: "ppocr-manga",
+    },
+    Template {
+        id: "handwriting",
+        label: "Handwriting",
+        blurb: "Paddle reads each AnimeText block at once. Line positions are estimated and may reflow.",
+        layer: "paddle-blocks",
     },
     Template {
         id: "display-text",
@@ -649,22 +757,24 @@ mod tests {
     }
 
     #[test]
-    fn every_preset_has_hayai_nova_and_starting_order_layers() {
-        for p in PRESETS {
-            assert!(p.layers.contains(&PRIMARY_LAYER), "{}", p.id);
-            let order: Vec<&str> = STARTING_ORDER
-                .iter()
-                .copied()
-                .filter(|l| p.layers.contains(l))
-                .collect();
-            assert_eq!(order, p.layers, "{} is not in the starting order", p.id);
+    fn every_preset_has_distinct_valid_layers() {
+        for p in PRESETS.iter().chain(LEGACY) {
+            assert!(!p.layers.is_empty());
+            assert_eq!(
+                p.layers.iter().collect::<BTreeSet<_>>().len(),
+                p.layers.len()
+            );
+            assert!(p.layers.iter().all(|l| STARTING_ORDER.contains(l)));
             for l in p.layers {
-                assert!(engines::engine(l).is_some(), "{l}");
+                assert!(engines::engine(layer_engine(l)).is_some(), "{l}");
                 let d = layer_effective_detector(l);
                 assert!(engines::detector(d).is_some(), "{l}: {d}");
                 assert!(
-                    engines::mismatch(engines::engine(l).unwrap(), engines::detector(d).unwrap())
-                        .is_none()
+                    engines::mismatch(
+                        engines::engine(layer_engine(l)).unwrap(),
+                        engines::detector(d).unwrap()
+                    )
+                    .is_none()
                 );
             }
         }
@@ -673,6 +783,33 @@ mod tests {
             preset_classes(preset("everything").unwrap()),
             [LicenseClass::NonCommercial, LicenseClass::Gpl]
         );
+    }
+
+    #[test]
+    fn switching_paddle_detectors_keeps_separate_files() {
+        let empty = HashMap::new();
+        let lines = preset("everything").unwrap();
+        let blocks = preset("handwriting").unwrap();
+        let initial = apply_preset(lines, &generations::default_generations(), &empty);
+        let plan = apply_preset(blocks, &initial.rows, &empty);
+        assert!(list_matches(blocks, &plan.rows));
+        assert!(!list_matches(lines, &plan.rows));
+        assert_eq!(plan.turned_off.len(), 1);
+        let paddle = plan
+            .rows
+            .iter()
+            .find(|r| r.engine == "paddle-manga" && r.enabled)
+            .unwrap();
+        assert_eq!(paddle.name, "paddle-blocks");
+        assert_eq!(paddle.effective_detector(), "animetext-blocks");
+        assert_eq!(
+            layer_models("paddle-blocks"),
+            ["paddle-manga", "animetext-blocks"]
+        );
+        assert_eq!(layer_classes("paddle-blocks"), [LicenseClass::Gpl]);
+        let back = apply_preset(lines, &plan.rows, &empty);
+        assert_eq!(back.turned_on, plan.turned_off);
+        assert!(back.added.is_empty());
     }
 
     #[test]
@@ -712,22 +849,53 @@ mod tests {
         assert_eq!(infer_preset(&fp16), CUSTOM);
         assert_eq!(parse_preset_id(" everything ").unwrap(), "everything");
         assert_eq!(parse_preset_id("custom").unwrap(), CUSTOM);
-        assert!(
-            parse_preset_id("fastest")
-                .unwrap_err()
-                .contains("open-licences")
-        );
+        assert!(parse_preset_id("fastest").unwrap_err().contains(ESSENTIAL));
+    }
+
+    #[test]
+    fn new_gpu_pair_opens_on_lines_and_preserves_existing_block_primaries() {
+        let p = preset("gpu-pair").unwrap();
+        let fresh = generations::default_generations();
+        let rates = HashMap::new();
+        let plan = apply_preset(p, &fresh, &rates);
+        assert_eq!(enabled_engines(&plan.rows), ["ppocr-manga", "nar-small"]);
+        let old = apply_preset(preset("gpu-single").unwrap(), &fresh, &rates);
+        let kept = apply_preset(p, &old.rows, &rates);
+        assert!(kept.primary_change.is_none());
+        assert!(list_matches(p, &kept.rows));
+        assert_eq!(enabled_engines(&kept.rows)[0], "nar-small");
+    }
+
+    #[test]
+    fn expanding_a_stack_keeps_its_main_file() {
+        for pair in ["cpu-pair", "gpu-pair"] {
+            let mut rows = generations::default_generations();
+            for id in [pair, "trio", "compare", "everything"] {
+                let p = preset(id).unwrap();
+                let plan = apply_preset(p, &rows, &HashMap::new());
+                assert_eq!(plan.primary_change.is_some(), id == pair);
+                assert!(list_matches(p, &plan.rows));
+                rows = plan.rows;
+            }
+        }
     }
 
     #[test]
     fn each_preset_from_a_fresh_install() {
         let fresh = generations::default_generations();
-        for p in PRESETS {
+        for p in PRESETS.iter().chain(LEGACY) {
             let plan = apply_preset(p, &fresh, &HashMap::new());
-            assert_eq!(enabled_engines(&plan.rows), p.layers, "{}", p.id);
-            assert_eq!(plan.kept, ["g-1"], "{}", p.id);
-            assert_eq!(plan.added.len(), p.layers.len() - 1);
-            assert!(plan.turned_off.is_empty() && plan.primary_change.is_none());
+            assert_eq!(
+                enabled_engines(&plan.rows),
+                p.layers.iter().map(|l| layer_engine(l)).collect::<Vec<_>>(),
+                "{}",
+                p.id
+            );
+            let keeps_default = p.layers.contains(&PRIMARY_LAYER);
+            assert_eq!(plan.kept.len(), usize::from(keeps_default));
+            assert_eq!(plan.added.len(), p.layers.len() - plan.kept.len());
+            assert_eq!(plan.turned_off.is_empty(), keeps_default);
+            assert_eq!(plan.primary_change.is_none(), keeps_default);
             assert!(list_matches(p, &plan.rows), "{}", p.id);
             // The parse accepts it as a list, and it saves and loads the same.
             let saved: Vec<_> = plan.rows.iter().map(Generation::to_value).collect();
@@ -1032,7 +1200,7 @@ mod tests {
 
     #[test]
     fn templates_name_offered_layers() {
-        assert_eq!(TEMPLATES.len(), 5);
+        assert_eq!(TEMPLATES.len(), 6);
         for t in TEMPLATES {
             assert!(STARTING_ORDER.contains(&t.layer), "{}", t.id);
         }

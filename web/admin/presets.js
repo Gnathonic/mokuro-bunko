@@ -8,8 +8,8 @@
 // order keeps each layer's state, speed and Benchmark & tune at hand. The Add
 // generation button of the editor offers the server's recipes (templates).
 //
-// Every rate is pages a minute with "about N volumes a day"; the server words them
-// (`layer_rates`). The only hardware warning is memory (`preset_catalog.memory`).
+// Show individual model throughput in pages per minute. Only the preset
+// estimates use local speeds to calculate daily volume counts.
 // ============================================
 
 const PRESET_POLL_MS = 15000;
@@ -29,9 +29,11 @@ const presetState = {
 
 function presetsAdopt(data) {
     if (!data || !data.preset_catalog) return;
-    const changed = presetState.active !== (data.preset || 'custom');
-    presetState.active = data.preset || 'custom';
     presetState.catalog = data.preset_catalog;
+    // Retired combinations still have their original recipes on disk.
+    const active = presetById(data.preset) ? data.preset : 'custom';
+    const changed = presetState.active !== active;
+    presetState.active = active;
     presetState.rates = data.layer_rates || {};
     presetState.generations = data.generations || [];
     if (!presetState.selected || changed) {
@@ -59,8 +61,8 @@ function presetsSyncCustom() {
     if (!fold || !summary) return;
     const custom = presetState.active === 'custom';
     summary.textContent = custom
-        ? 'Custom: the generations, edited by hand'
-        : 'Edit the generations by hand (saving an edit makes the list Custom)';
+        ? 'Custom OCR settings'
+        : 'Customize models and processing order';
     if (presetState.shownActive !== presetState.active) {
         fold.open = custom;
         presetState.shownActive = presetState.active;
@@ -72,17 +74,27 @@ function presetsSyncCustom() {
 function presetsRender() {
     const mount = document.getElementById('ocr-preset-mount');
     if (!mount || !presetState.catalog) return;
-    const cards = presetsList().map(presetCardHtml).join('');
+    const estimates = presetsList().map(presetEstimate);
+    const cards = presetsList().map((p, i) => presetCardHtml(p, estimates[i])).join('');
+    const timing = estimates.some(Boolean)
+        ? '<p class="form-hint preset-timing">“This computer” uses your measured speeds. Daily totals assume continuous processing, one model at a time.</p>'
+        : '';
+    const expanded = mount.querySelector('.preset-details[open]');
+    const measuring = mount.querySelector('.preset-details details[open]');
+    const progress = mount.querySelector('.preset-status[open]');
+    const details = window.BunkoPresets.comparisonHtml(presetsList());
+    const panel = '<div class="presets__panel" id="preset-panel">' + presetPanelHtml() + '</div>';
+    const preview = presetState.selected !== presetState.active;
     mount.innerHTML =
         '<div class="presets">' +
-        '<div class="presets__intro">' +
-        '<h4 class="presets__title">OCR setup</h4>' +
-        '<p class="form-hint">Each layer writes one OCR file for every volume; the first is the main file readers open. ' +
-        'A preset\'s layers run fastest first, by what your machines measured.</p>' +
-        '</div>' +
-        '<div class="presets__cards" role="radiogroup" aria-label="OCR presets">' + cards + '</div>' +
-        '<div class="presets__panel" id="preset-panel">' + presetPanelHtml() + '</div>' +
+        '<div class="presets__cards preset-options" role="radiogroup" aria-label="OCR presets">' + window.BunkoPresets.choicesHtml(presetsList(), cards) + '</div>' +
+        timing + (preview ? panel : '') +
+        '<details class="preset-details"' + (expanded ? ' open' : '') + '><summary>Benchmark details, models and licenses</summary>' +
+        details + '</details>' +
+        (preview ? '' : panel) +
         '</div>';
+    if (progress && mount.querySelector('.preset-status')) mount.querySelector('.preset-status').open = true;
+    if (measuring && mount.querySelector('.preset-details details')) mount.querySelector('.preset-details details').open = true;
     mount.querySelectorAll('input[name="ocr-preset"]').forEach((input) => {
         input.addEventListener('change', () => presetSelect(input.value));
     });
@@ -97,7 +109,16 @@ function presetsRenderStatus() {
     const panel = document.getElementById('preset-panel');
     if (!panel || !presetState.catalog) return;
     if (presetState.selected !== presetState.active || presetState.active === 'custom') return;
+    const expanded = panel.querySelector('.preset-status')?.open;
+    const focus = panel.contains(document.activeElement) ? document.activeElement : null;
     panel.innerHTML = presetPanelHtml();
+    const status = panel.querySelector('.preset-status');
+    if (status && expanded) status.open = true;
+    if (status && focus) {
+        const action = focus.dataset.presetAct;
+        const target = action && status.querySelector('[data-preset-act="' + action + '"][data-idx="' + focus.dataset.idx + '"]');
+        (target || status.querySelector('summary')).focus({ preventScroll: true });
+    }
     panel.querySelectorAll('[data-preset-act]').forEach((el) => {
         el.addEventListener('click', onPresetAction);
     });
@@ -110,10 +131,13 @@ function presetLicenceChips(licences) {
 // The row of the list that reads as `layer` (engine, effective detector, and the
 // default patch budget where it applies), if there is one.
 function presetRowOf(layer) {
-    return presetState.generations.find((g) =>
+    // Match the server's preference for a runnable primary, then enabled rows.
+    const matches = presetState.generations.filter((g) =>
         !g.retired && g.engine === layer.engine &&
         (g.effective_detector || g.detector) === layer.detector &&
-        (!g.patch_budget_applies || g.patch_budget === 512)) || null;
+        (!g.patch_budget_applies || g.patch_budget === 512));
+    return matches.find((g) => g.primary && g.enabled) ||
+        matches.find((g) => g.enabled) || matches[0] || null;
 }
 
 function presetRateOf(id) {
@@ -126,36 +150,52 @@ function presetMemoryOf(engine) {
     return memory[engine] || [];
 }
 
-// A card (web/_static/preset-cards.js, shared with the setup wizard), with each layer's
-// measured rate, and for Custom the rows of the list.
-function presetCardHtml(p) {
-    const active = p.id === presetState.active;
-    const checked = p.id === presetState.selected;
-    let layers;
-    if (p.id === 'custom') {
-        const own = presetState.generations.filter((g) => g.enabled !== false && !g.retired).map((g) => g.name);
-        layers = active && own.length
-            ? '<span class="preset-card__layers">' + own.map((n) => '<span class="preset-layer">' + escapeHtml(n) + '</span>').join('') + '</span>'
-            : '';
+function presetDuration(seconds) {
+    const rounded = Math.max(1, Math.round(seconds));
+    if (rounded < 60) return rounded + ' s';
+    if (rounded < 600) return Math.floor(rounded / 60) + ' min' +
+        (rounded % 60 ? ' ' + (rounded % 60) + ' s' : '');
+    const minutes = Math.round(seconds / 60);
+    return minutes < 60 ? minutes + ' min' : Math.floor(minutes / 60) + ' h' +
+        (minutes % 60 ? ' ' + (minutes % 60) + ' min' : '');
+}
+
+// Include all passes, never mix measurements from different processors.
+// Only quote upgrade time when the current set is a strict subset.
+function presetEstimate(p) {
+    const current = presetState.generations.filter((g) => g.enabled !== false && !g.retired);
+    const rows = p.id === 'custom' ? current : p.layers.map(presetRowOf);
+    if (!rows.length || !p.offered) return '';
+    const pages = presetState.catalog.volume_pages || 200;
+    const seconds = rows.map((r) => {
+        const rate = r && presetRateOf(r.id).local_pages_per_second;
+        return Number.isFinite(rate) && rate > 0 ? pages / rate : NaN;
+    });
+    const total = seconds.reduce((a, b) => a + b, 0);
+    if (!Number.isFinite(total) || total <= 0) return '';
+    const daily = Number((86400 / total).toPrecision(2));
+    let text = 'About ' + presetDuration(total) + ' per ' + pages + ' pages · ' +
+        daily + (daily === 1 ? ' volume/day' : ' volumes/day');
+    if (current.length && current.length < rows.length && current.every((r) => rows.includes(r))) {
+        const extra = seconds.reduce((sum, time, i) => sum + (current.includes(rows[i]) ? 0 : time), 0);
+        text += ' · ' + presetDuration(extra) + ' extra per volume';
     }
+    return text;
+}
+
+function presetCardHtml(p, estimate) {
     const warnings = [];
-    (p.layers || []).forEach((l) => presetMemoryOf(l.engine).forEach((w) => {
+    const layers = p.id === 'custom'
+        ? presetState.generations.filter((g) => g.enabled !== false && !g.retired) : p.layers;
+    layers.forEach((l) => presetMemoryOf(l.engine).forEach((w) => {
         if (!warnings.includes(w)) warnings.push(w);
     }));
     return window.BunkoPresets.cardHtml(p, {
-        name: 'ocr-preset',
-        checked,
-        active,
-        layers,
-        warnings,
-        // Name and rate on one line, the licence badges on the next.
-        layerExtra: (l) => {
-            const row = presetRowOf(l);
-            const rate = presetRateOf(row && row.id);
-            return rate.measured ? '<span class="preset-layer__rate">' + escapeHtml(rate.rate) + '</span>' : '';
-        },
+        name: 'ocr-preset', checked: p.id === presetState.selected,
+        active: p.id === presetState.active, warnings, estimate,
     });
 }
+
 
 function presetPanelHtml() {
     const sel = presetState.selected;
@@ -167,7 +207,7 @@ function presetPanelHtml() {
         return '';
     }
     if (presetState.active === 'custom') {
-        return '<p class="form-hint">Custom: the generations are as edited below.</p>';
+        return '<p class="form-hint">Choose your models and processing order in Custom OCR settings.</p>';
     }
     return presetStatusHtml();
 }
@@ -175,8 +215,8 @@ function presetPanelHtml() {
 function presetCustomSwitchHtml() {
     return (
         '<div class="preset-preview">' +
-        '<p>Switch to <strong>Custom</strong>? The list stays exactly as it is; from then on you edit it by hand ' +
-        'below, and its order no longer follows measured speed.</p>' +
+        '<p>Keep these models and switch to <strong>Custom</strong>? You’ll control the processing order ' +
+        'instead of letting Bunko sort by measured speed.</p>' +
         '<div class="gen-actions">' +
         '<button type="button" class="btn btn--primary btn--sm" data-preset-act="apply"' + (presetState.applying ? ' disabled' : '') + '>Switch to Custom</button>' +
         '<button type="button" class="btn btn--secondary btn--sm" data-preset-act="cancel">Cancel</button>' +
@@ -191,23 +231,22 @@ function presetRowLineHtml(r, extra) {
         (r.engine !== r.name || r.detector !== r.engine ? ' <span class="preset-dim">(' + escapeHtml(r.engine +
             (r.detector && r.detector !== r.engine ? ' + ' + r.detector : '')) + ')</span>' : '') +
         presetLicenceChips(r.licences));
-    bits.push('<span class="preset-rate">' + escapeHtml(rate.text) +
+    bits.push('<span class="preset-rate">' + escapeHtml(rate.rate || rate.text) +
         (rate.basis ? ' <span class="preset-dim">' + escapeHtml(rate.basis) + '</span>' : '') + '</span>');
     if (extra) bits.push(extra);
     return '<li>' + bits.join(' · ') +
         (r.memory || []).map((w) => '<span class="preset-warn" role="note">' + escapeHtml(w) + '</span>').join('') + '</li>';
 }
 
-function presetPreviewHtml(pv) {
-    const p = presetById(pv.preset) || { label: pv.preset };
+function presetChangesHtml(pv, checkboxId) {
     const parts = [];
     const change = pv.primary_change;
     if (change) {
         parts.push(
             '<div class="alert alert--warning preset-preview__primary" role="alert">' +
-            '<p><strong>This changes the primary generation.</strong> ' + escapeHtml(change.text) + '</p>' +
-            '<label class="check"><input type="checkbox" id="preset-confirm-primary"> ' +
-            'Make hayai-nova the primary generation</label></div>');
+            '<p><strong>The file for new volumes will change.</strong> ' + escapeHtml(change.text) + '</p>' +
+            '<label class="check"><input type="checkbox" id="' + checkboxId + '"> ' +
+            'Confirm the change for new volumes</label></div>');
     }
     const section = (title, list, extra) => list && list.length
         ? '<h5 class="preset-preview__h">' + escapeHtml(title) + '</h5><ul class="preset-preview__list">' +
@@ -216,20 +255,25 @@ function presetPreviewHtml(pv) {
     parts.push(section('Added', pv.added));
     parts.push(section('Kept', pv.kept));
     parts.push(section('Turned on again', pv.turned_on, '<span class="preset-dim">its files stay; it reads only the volumes it has not read</span>'));
-    parts.push(section('Turned off', pv.turned_off, '<span class="preset-dim">not removed: its files stay, and turning it on again reads nothing twice</span>'));
+    parts.push(section('Turned off', pv.turned_off, '<span class="preset-dim">Bunko keeps the saved OCR results and can reuse them if you enable this model again.</span>'));
     if (pv.downloads && pv.downloads.length) {
-        parts.push('<p class="form-hint">Downloads, the first time a machine runs them (none where it already has them): ' +
-            pv.downloads.map((d) => escapeHtml(d.model + ' ' + d.size)).join(', ') + '.</p>');
+        parts.push('<details><summary>Download details</summary><p class="form-hint">Only missing files are downloaded. ' +
+            pv.downloads.map((d) => escapeHtml(d.model + ' ' + d.size)).join(', ') + '.</p></details>');
     }
     if (pv.order && pv.order.length) {
         parts.push('<p class="form-hint">Queue order: ' + escapeHtml(pv.order.join(' → ')) +
             ' (fastest first by measurement; a layer not measured yet keeps the starting order).</p>');
     }
     if (!pv.changes) parts.push('<p class="form-hint">The list already holds this preset; applying it only marks it active.</p>');
+    return parts.join('');
+}
+
+function presetPreviewHtml(pv) {
+    const p = presetById(pv.preset) || { label: pv.preset };
     return (
         '<div class="preset-preview" aria-live="polite">' +
         '<h4 class="presets__title">Apply “' + escapeHtml(p.label) + '”?</h4>' +
-        parts.join('') +
+        presetChangesHtml(pv, 'preset-confirm-primary') +
         '<div class="gen-actions">' +
         '<button type="button" class="btn btn--primary btn--sm" data-preset-act="apply"' + (presetState.applying ? ' disabled' : '') + '>Apply</button>' +
         '<button type="button" class="btn btn--secondary btn--sm" data-preset-act="cancel">Cancel</button>' +
@@ -242,6 +286,7 @@ function presetPreviewHtml(pv) {
 function presetStatusHtml() {
     const rows = (typeof genRows !== 'undefined' ? genRows : []).filter((r) => r.enabled && !r.retired && r.id);
     if (!rows.length) return '';
+    let running = false;
     const items = rows.map((row) => {
         const index = genRows.indexOf(row);
         const rate = presetRateOf(row.id);
@@ -250,10 +295,11 @@ function presetStatusHtml() {
             ? benchActiveMachines(row).length > 0 : benchIsActive(live);
         let state;
         if (row.precisionHold) state = 'on hold: ' + row.precisionHold;
-        else if (row.volumesTotal !== null && row.volumesTotal !== undefined) state = row.volumesDone + '/' + row.volumesTotal + ' volumes';
-        else state = genStatsPending ? 'counting volumes…' : 'waiting';
+        else if (row.volumesTotal !== null && row.volumesTotal !== undefined) state = (row.volumesDone || 0) + ' of ' + row.volumesTotal + ' volumes';
+        else state = genStatsPending ? 'Counting volumes…' : 'Progress unavailable';
         let bench;
         if (active) {
+            running = true;
             const where = live ? benchPhase(live) : { head: 'Benchmarking', time: '' };
             bench = '<span class="preset-bench" role="status"><span class="bench-run__spin" aria-hidden="true"></span>' +
                 escapeHtml(where.head + (where.time ? ' (' + where.time + ')' : '')) +
@@ -267,23 +313,21 @@ function presetStatusHtml() {
         return (
             '<li class="preset-status__item">' +
             '<span class="preset-status__name">' + escapeHtml(row.name) +
-            (row.primary ? ' <span class="chip chip--apache" title="writes the bare <Volume>.mokuro readers open">main file</span>' : '') +
             '</span>' +
             '<span class="preset-status__state">' + escapeHtml(state) + '</span>' +
-            '<span class="preset-rate">' + escapeHtml(rate.text) +
+            '<span class="preset-rate">' + escapeHtml(rate.rate || rate.text) +
             (rate.basis ? ' <span class="preset-dim">' + escapeHtml(rate.basis) + '</span>' : '') + '</span>' +
             '<span class="preset-status__bench">' + bench + '</span>' +
             presetMemoryOf(row.engine).map((w) => '<span class="preset-warn" role="note">' + escapeHtml(w) + '</span>').join('') +
             '</li>'
         );
     });
-    const note = presetState.catalog && presetState.catalog.volume_note;
     return (
-        '<div class="preset-status">' +
-        '<h5 class="preset-preview__h">Layers, in queue order</h5>' +
-        '<ol class="preset-status__list">' + items.join('') + '</ol>' +
-        (note ? '<p class="form-hint">' + escapeHtml(note) + '</p>' : '') +
-        '</div>'
+        '<details class="preset-status fold-tech"' + (running ? ' open' : '') + '>' +
+        '<summary>Model progress and benchmarks' + (running ? ' · Benchmark running' : '') + '</summary>' +
+        '<p class="form-hint">Models appear in processing order. When several processors have tested a model, its speed is their combined rate. ' +
+        'Benchmarking pauses the OCR queue while Bunko tests pages from your library.</p>' +
+        '<ol class="preset-status__list">' + items.join('') + '</ol></details>'
     );
 }
 
@@ -319,7 +363,7 @@ async function presetApply() {
     if (!id || presetState.applying) return;
     const confirm = document.getElementById('preset-confirm-primary');
     if (confirm && !confirm.checked) {
-        showToast('Tick "Make hayai-nova the primary generation" to apply this preset', 'warning');
+        showToast('Tick "Confirm the change for new volumes" to apply this preset', 'warning');
         confirm.focus();
         return;
     }
@@ -365,7 +409,7 @@ function onPresetAction(event) {
 function presetsRowRateHtml(row) {
     if (!row.id || !presetState.catalog) return '';
     const rate = presetRateOf(row.id);
-    return '<p class="gen__rate">Speed: ' + escapeHtml(rate.text) +
+    return '<p class="gen__rate">Speed: ' + escapeHtml(rate.rate || rate.text) +
         (rate.basis ? ' <span class="preset-dim">' + escapeHtml(rate.basis) + '</span>' : '') + '</p>';
 }
 

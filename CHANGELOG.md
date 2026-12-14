@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+## [0.8.0-beta.1] - 2026-12-13
+
+Bunko can now manage a library in a synced folder or directly on a cloud
+provider. The setup wizard guides you through connecting your library,
+choosing OCR models and setting up this computer. You can run it again
+from Settings to change providers or switch to hosting.
+
+- **Large libraries** show the number of items and volumes found during
+  setup. Once the file list is ready, OCR can start while Bunko imports
+  series details. The queue shows when Bunko is still checking volumes.
+- **OCR presets** compare the results of different models on the same
+  Japanese text samples. You can switch between their results in Mokuro
+  Reader when one model misses a word.
+- **Before upgrading**, back up your library and Bunko data. Review the
+  changes to file names below and the [known limits](#known-limits),
+  especially if your cloud folder contains duplicate names.
+- **Switching a personal library to hosting** moves personal reading data
+  to the administrator's account. If that data conflicts with existing
+  files in the administrator's user folder, Bunko replaces that folder.
+
 ### Breaking
 - **Library names are case-insensitive and case-preserving on every host, with no
   probing.** Linux (case-sensitive or casefold), macOS, Windows, SMB mounts and every
@@ -295,13 +315,13 @@
   change) and the next start takes it, so a page the app has open stays signed in.
 - **The setup wizard sets OCR up and installs it.** Its OCR step is a choice of
   preset: one line says what this computer reads with (the card found, or the CPU;
-  another backend stays one click away), then the admin panel's presets (Default,
-  preselected; Default, then accurate; Everything; Open licences only), each with its
+  another backend stays one click away), then a choice of how many OCR models to run.
+  Setup suggests Essential when supported. Each preset lists its
   layers, the licences that are not Apache-2.0, and what it downloads here: the backend
   pack for this hardware once, then each model, with sizes. A preset this build cannot
   run is shown, cannot be picked, and says why; a memory warning shows only where this
-  computer has less memory than a preset needs. Custom is not offered (the layers can
-  be edited later under OCR). Choosing saves the layers as the admin panel's preset
+  computer has less memory than a preset needs. Custom keeps the current layers for
+  editing later under OCR. Choosing saves the layers as the admin panel's preset
   does and starts the install (`/setup/api/ocr`). The next step shows the install part
   by part: the backend pack (downloading, unpacking and checking each file), each model
   (downloading, with its size), then a check that opens every layer's engine once; each
@@ -321,12 +341,11 @@
   library already connected, and at the OCR install while it runs (or once it ended).
   An install the wizard started and setup finished during goes on after the server's
   restart whatever `MOKURO_OCR_AUTO_INSTALL` says: it was asked for.
-- **"Start Bunko when I sign in"** on the simple setup's last page in the desktop app,
-  ticked: it sets the tray's own "Start at login" entry (through the server; never from
-  a page on the network port). The last page leads with what Bunko is doing now (the
-  library, OCR ready or installing, what it read or what waits) and says in two short
-  lines where the settings are and that readers can be let in later. After an install
-  the tray reads "OCR ready" until a first volume is read.
+- **Start Bunko at login** is available on the desktop welcome screen. Setup
+  preserves the existing preference until you change it.
+- **Open OCR queue** and **Open library** are separate tray shortcuts for
+  personal libraries. The queue is also accessible from setup and the
+  library header. Hosted visibility and permissions stay unchanged.
 - **`ocr.install_from` / `MOKURO_OCR_INSTALL_FROM`**: a folder every install without
   `--from` takes the backend pack from (the setup's, `install-ocr --if-needed`, the
   server's and a processor's background install), exactly as `install-ocr --from` does:
@@ -376,20 +395,20 @@
   own computer, when a page sends it there (`?next=`): `GET /login/api/local` names that
   account only to a request that could sign in as it (answered `no-store`).
 - **OCR presets** (`ocr.preset`): the admin panel's OCR section starts with ready-made
-  sets of layers beside the hand-made list. **Default** (hayai-nova), **Default, then
-  accurate** (hayai-nova, nar-small), **Everything** (hayai-nova, ppocr-manga,
-  charspot-small, nar-small, paddle-manga), **Open licences only** (hayai-nova,
-  ppocr-manga, paddle-manga) and **Custom** (the generations editor, folded away while
-  a preset is active). hayai-nova on `ppocr-manga` is the primary of every preset;
+  sets of layers beside the hand-made list. The cards show how many Japanese text
+  boxes have an exact reading in at least one layer and how long all passes took
+  per page on reference hardware. Essential runs CharSpot and PP-OCR on both
+  CPU and GPU. Comprehensive adds NAR-small and Hayai Nova. Everything adds
+  Paddle with AnimeText. Custom keeps the current layers. Previously saved
+  combinations still load with their original detectors.
   nar-small and charspot-small read with `animetext-blocks`. Choosing a preset shows
   the layers it adds, keeps, turns on again and turns off, and the downloads the new
   ones need, before Apply. A row that already reads as a layer keeps its id and name,
-  so switching presets reads nothing again; a row the preset does not hold is turned
-  off, never removed. A preset that would make hayai-nova the primary in place of
-  another row says what that changes and applies only once that is confirmed. Cards
+  and a row outside the preset is turned off. A change of primary requires
+  confirmation in the admin panel. Cards
   name each layer's licence when it is not Apache-2.0, and a preset whose models no
   machine of the library runs (no `gpl-models` or `nc-models` build) cannot be picked.
-  A fresh install is `default`; a config with a hand-made list is `custom`. `POST
+  Without the wizard, a fresh install is `default`; a config with a hand-made list is `custom`. `POST
   /_admin/api/ocr/generations/preset` (`dry_run`, `confirm_primary`) applies one, and
   `mokuro-bunko config set ocr.preset <name>` does from the command line.
 - **A preset's layers run fastest first, by measured speed.** Each layer's rate is its
@@ -408,9 +427,14 @@
   this computer has 4 GB"), its card's memory where it runs on a card. Processors
   report the machine's memory and the card's (`host.memory_mb`, `host.gpu_memory_mb`).
   A warning never blocks a preset.
+- **Everything** (`handwriting`) adds Paddle with AnimeText
+  to the four-model set. The earlier `everything` preset keeps Paddle with PP-OCR.
+  Paddle and NAR estimate line breaks from whitespace in AnimeText blocks.
+  When the spacing is unclear, Reader may reflow the text.
 - **Recipes for Add generation.** The Custom editor's Add generation offers Balanced
-  (hayai-nova on `ppocr-manga`), Highest accuracy (nar-small on `animetext-blocks`),
-  Fast on CPU (charspot-small on `animetext-blocks`), Lightest (ppocr-manga), Display
+  (hayai-nova on `ppocr-manga`), Japanese text blocks (nar-small on `animetext-blocks`),
+  Fast on CPU (charspot-small on `animetext-blocks`), Lightest (ppocr-manga),
+  Handwriting (paddle-manga on `animetext-blocks`), Display
   text and sound effects (paddle-manga on `ppocr-manga`), and an empty row, each with
   what it is for and its licence.
 - **A running benchmark says where it is.** The bench answer carries `phase`
@@ -560,7 +584,7 @@
   read, merged, laid out and ordered exactly like the default detector's.
   `animetext-blocks` is [AnimeText YOLO12-x](https://huggingface.co/deepghs/AnimeText_yolo),
   a block detector: it boxes whole pieces of text, for the engines that read blocks
-  (`charspot-small`, `nar-small`); a generation that pairs it with another engine is
+  (`charspot-small`, `nar-small`, `paddle-manga`). A generation that pairs it with another engine is
   refused with the reason. Its repository is gated, so its file is fetched from this
   project's `upstream-models-v1` release. Neither is the `ctd` or `animetext` detector
   of 0.5: a row that still names one of those keeps reading with `ppocr-manga`.
@@ -1202,14 +1226,10 @@
 - **The setup's install step keeps its parts** when the optional Vulkan pack is fetched
   after the backend's install: the pack is one more row, marked optional, and the
   status no longer drops to one row "already on this computer".
-- **"Start Bunko when I sign in" leaves another copy's login item alone.** The Done page
-  shows the box ticked for this program's item, unticked with a word for another
-  copy's (nothing is written until it is ticked), and ticks and writes it when there
-  is none.
 - **Bunko knows its own login item on Windows.** The Startup shortcut is read as the
   shortcut format lays it out (the working folder and the relative path the tray
   writes, a path relative to the shortcut's folder, or the local path Explorer and the
-  install script store, in the system code page), so "Start Bunko when I sign in"
+  install script store, in the system code page), so "Start Bunko at login"
   shows ticked for this program's item, also one made by 0.7, and unticking removes
   it. Before, the box showed unticked beside an item it had just written. The tray's
   "Start at login" agrees: ticked only for this program's item; beside another copy's

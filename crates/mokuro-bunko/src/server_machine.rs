@@ -11,6 +11,32 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+/// The desktop welcome page and the library panel share the tray's login item.
+pub(crate) fn login_item(
+    exe: &Path,
+    set: Option<bool>,
+) -> Result<Option<bunko_server::machine::Autostart>, String> {
+    #[cfg(feature = "tray")]
+    {
+        // The tray's own login item: the same entry its menu's "Start at login"
+        // makes, for this program.
+        let env = bunko_tray::paths::ProcessEnv;
+        if let Some(on) = set {
+            bunko_tray::autostart::set(&env, exe, on).map_err(|e| e.to_string())?;
+        }
+        let whose = bunko_tray::autostart::entry_is_for(&env, exe);
+        Ok(Some(bunko_server::machine::Autostart {
+            on: whose.is_some(),
+            ours: whose == Some(true),
+        }))
+    }
+    #[cfg(not(feature = "tray"))]
+    {
+        let _ = (exe, set);
+        Ok(None)
+    }
+}
+
 /// Job kinds the panel may start.
 const JOB_KINDS: [&str; 4] = ["doctor", "models-list", "models-download", "models-verify"];
 
@@ -97,7 +123,25 @@ impl ServerMachine {
     }
 }
 
+// The tray and admin panel share one sampler, started only on the first read.
+#[cfg(feature = "ocr")]
+pub(crate) fn load_probe() -> std::sync::Arc<bunko_processor::utilization::LiveLoad> {
+    static PROBE: std::sync::LazyLock<std::sync::Arc<bunko_processor::utilization::LiveLoad>> =
+        std::sync::LazyLock::new(|| {
+            std::sync::Arc::new(bunko_processor::utilization::LiveLoad::new(
+                std::time::Duration::from_secs(5),
+            ))
+        });
+    PROBE.clone()
+}
+
 impl Machine for ServerMachine {
+    #[cfg(feature = "ocr")]
+    fn utilization(&self) -> Value {
+        let (gpu, cpu) = load_probe().read();
+        json!({"gpu_busy_percent": gpu, "cpu_cores_busy": cpu})
+    }
+
     fn attach(&self, hooks: MachineHooks) {
         *self.hooks.lock() = Some(hooks);
     }
@@ -205,29 +249,23 @@ impl Machine for ServerMachine {
         Value::Null
     }
 
+    #[cfg(feature = "tray")]
+    fn open_library(&self) -> Result<(), String> {
+        use bunko_core::config::LibraryBackend;
+        let storage = self.config().storage;
+        let path = match storage.library.backend {
+            LibraryBackend::Local => storage.library_path(),
+            LibraryBackend::Folder => storage.library.path.ok_or("No library folder selected")?,
+            _ => return Err("This library is online".into()),
+        };
+        bunko_tray::open_library(&bunko_core::storage::expand_user(&path))
+    }
+
     fn autostart(
         &self,
         set: Option<bool>,
     ) -> Result<Option<bunko_server::machine::Autostart>, String> {
-        #[cfg(feature = "tray")]
-        {
-            // The tray's own login item: the same entry its menu's "Start at login"
-            // makes, for this program.
-            let env = bunko_tray::paths::ProcessEnv;
-            if let Some(on) = set {
-                bunko_tray::autostart::set(&env, &self.exe, on).map_err(|e| e.to_string())?;
-            }
-            let whose = bunko_tray::autostart::entry_is_for(&env, &self.exe);
-            Ok(Some(bunko_server::machine::Autostart {
-                on: whose.is_some(),
-                ours: whose == Some(true),
-            }))
-        }
-        #[cfg(not(feature = "tray"))]
-        {
-            let _ = set;
-            Ok(None)
-        }
+        login_item(&self.exe, set)
     }
 
     fn remove_refused(&self) -> Option<String> {
@@ -322,7 +360,12 @@ impl Machine for ServerMachine {
 
     #[cfg(feature = "ocr")]
     fn processor_setup(&self, form: &Value) -> Result<Value, String> {
-        full::processor_setup(self, processor_form(form)?)
+        full::processor_setup(self, processor_form(form)?, full::Pairing::FirstRun)
+    }
+
+    #[cfg(feature = "ocr")]
+    fn add_processor(&self, form: &Value) -> Result<Value, String> {
+        full::processor_setup(self, processor_form(form)?, full::Pairing::Alongside)
     }
 }
 
@@ -431,10 +474,15 @@ fn dir_size(dir: &Path) -> u64 {
 mod full {
     use super::*;
 
-    /// The setup's processor finish (see [`Machine::processor_setup`]).
+    pub(super) enum Pairing {
+        FirstRun,
+        Alongside,
+    }
+
     pub(super) fn processor_setup(
         m: &ServerMachine,
         mut form: crate::gui::setup::ProcessorForm,
+        pairing: Pairing,
     ) -> Result<Value, String> {
         let path = processor_config_beside(&m.config_path);
         let default = is_default_config(&m.config_path);
@@ -451,13 +499,19 @@ mod full {
         // The tray runs what the default config names: it takes the processor over and
         // stops running this server. A server with its own config is not the tray's.
         let tray_log = default.then(|| m.storage.join("logs").join("tray-start-console.log"));
-        if default {
+        let retire = matches!(pairing, Pairing::FirstRun);
+        if default && retire {
             drop_tray_server(&m.exe);
         }
         let started = block(crate::gui::api::start_processor(&m.exe, &path, tray_log))?;
-        let moved = move_config_aside(&m.config_path)
-            .map_err(|e| format!("could not move {} aside: {e}", m.config_path.display()))?;
-        stop_soon(m, "this computer now reads OCR for another library");
+        let moved = if retire {
+            let moved = move_config_aside(&m.config_path)
+                .map_err(|e| format!("could not move {} aside: {e}", m.config_path.display()))?;
+            stop_soon(m, "this computer now reads OCR for another library");
+            moved
+        } else {
+            None
+        };
         Ok(json!({
             "url": loaded.library.url,
             "username": loaded.library.username,
@@ -467,7 +521,7 @@ mod full {
             "warning": written["warning"],
             "start": started,
             "config_moved_to": moved,
-            "stopping": true,
+            "stopping": retire,
         }))
     }
 

@@ -33,6 +33,7 @@
 //! files, the raw dumps and `review.json` (0.5.2 artefacts read only by the runner's
 //! own tooling; the protocol carries progress).
 
+mod block_layout;
 pub mod models;
 pub mod page;
 pub mod plan;
@@ -1679,7 +1680,9 @@ impl EnginePipeline {
         detector: &str,
         asked: Option<&str>,
     ) -> Option<DetectorNeed> {
-        if !models::textbox_engine(engine) || !models::block_detector(detector) {
+        if !bunko_core::engines::engine(engine).is_some_and(|e| e.blocks)
+            || !models::block_detector(detector)
+        {
             return None;
         }
         // The engine's device (the CPU when it cannot place yet: its files are the
@@ -2173,7 +2176,7 @@ impl EnginePipeline {
         }
         // A block detector finds no lines: only an engine that reads blocks goes with it.
         let by_blocks = models::block_detector(detector);
-        if by_blocks && !models::textbox_engine(engine) {
+        if by_blocks && !bunko_core::engines::engine(engine).is_some_and(|e| e.blocks) {
             return Err(format!(
                 "the {detector} detector finds text blocks, and {engine} reads lines"
             ));

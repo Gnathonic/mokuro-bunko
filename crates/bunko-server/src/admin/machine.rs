@@ -45,7 +45,54 @@ fn result(r: Result<Value, String>) -> Response {
     }
 }
 
-pub(super) async fn overview(s: &AdminState) -> Response {
+fn can_pair(req: &ApiRequest) -> bool {
+    req.this_machine || req.ctx.identity.in_app
+}
+
+pub(super) async fn processor(s: &AdminState, req: &ApiRequest, finish: bool) -> Response {
+    if !can_pair(req) {
+        return error(403, "Open setup on this computer to pair a processor");
+    }
+    let m = match machine(s) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let mut data = match req.json() {
+        Ok(d) => d.clone(),
+        Err(r) => return r,
+    };
+    data.retain(|k, _| {
+        matches!(
+            k.as_str(),
+            "url" | "username" | "password" | "tls_verify" | "overwrite"
+        )
+    });
+    let form = Value::Object(data);
+    static PAIRING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let guard = if finish {
+        match PAIRING.try_lock() {
+            Ok(g) => Some(g),
+            Err(_) => return error(409, "Processor setup is already in progress"),
+        }
+    } else {
+        None
+    };
+    match blocking(move || {
+        let _guard = guard;
+        if finish {
+            m.add_processor(&form)
+        } else {
+            m.processor_test(&form)
+        }
+    })
+    .await
+    {
+        Ok(r) => result(r),
+        Err(r) => r,
+    }
+}
+
+pub(super) async fn overview(s: &AdminState, req: &ApiRequest) -> Response {
     let m = match machine(s) {
         Ok(m) => m,
         Err(r) => return r,
@@ -57,6 +104,7 @@ pub(super) async fn overview(s: &AdminState) -> Response {
     match blocking(move || m.overview()).await {
         Ok(mut v) => {
             if let Value::Object(o) = &mut v {
+                o.insert("can_pair_processor".into(), json!(can_pair(req)));
                 o.insert(
                     "config".into(),
                     json!({"local_processing": local, "backend": backend}),
@@ -357,4 +405,30 @@ pub(super) async fn logs(s: &AdminState, req: &ApiRequest) -> Response {
     blocking(move || ok(m.logs(lines)))
         .await
         .unwrap_or_else(|r| r)
+}
+
+pub(super) async fn utilization(s: &AdminState) -> Response {
+    let m = match machine(s) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    blocking(move || ok(m.utilization()))
+        .await
+        .unwrap_or_else(|r| r)
+}
+
+pub(super) async fn open_library(s: &AdminState, req: &ApiRequest) -> Response {
+    if !req.ctx.identity.in_app {
+        return error(404, "Open the folder from the desktop app");
+    }
+    let m = match machine(s) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    blocking(move || match m.open_library() {
+        Ok(()) => ok(json!({})),
+        Err(e) => error(409, e),
+    })
+    .await
+    .unwrap_or_else(|r| r)
 }

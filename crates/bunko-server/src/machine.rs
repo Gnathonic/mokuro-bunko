@@ -94,6 +94,16 @@ pub trait Machine: Send + Sync {
     /// (see the binary's machine).
     fn setup_done(&self) {}
 
+    /// Recent hardware utilization, when the build can sample it.
+    fn utilization(&self) -> Value {
+        Value::Object(Default::default())
+    }
+
+    /// Reveal only the configured library on the desktop.
+    fn open_library(&self) -> Result<(), String> {
+        Err("This build has no desktop integration".into())
+    }
+
     /// "Start Bunko when I sign in": the desktop tray's own login item (the entry its
     /// menu's "Start at login" makes and reads). `set`: turn it on (for this program)
     /// or off first. `Ok(None)`: this build has no tray, so there is nothing to start
@@ -126,6 +136,11 @@ pub trait Machine: Send + Sync {
     /// account in `form` (`url`, `username`, `password`, `tls_verify`) against that
     /// library; registers nothing. The library's answer, or why not.
     fn processor_test(&self, _form: &Value) -> Result<Value, String> {
+        Err(NO_PROCESSOR.into())
+    }
+
+    /// Pair a processor alongside a configured library. Never retire the server.
+    fn add_processor(&self, _form: &Value) -> Result<Value, String> {
         Err(NO_PROCESSOR.into())
     }
 

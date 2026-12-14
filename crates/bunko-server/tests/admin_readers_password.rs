@@ -171,3 +171,131 @@ async fn status_tells_the_panel_its_mode() {
         json!({"serve_readers": false, "local_only": true, "has_password": false, "in_app": false})
     );
 }
+
+#[tokio::test]
+async fn listener_choice_requires_local_admin_and_reader_access() {
+    let h = Harness::with(Options {
+        configure: Some(Box::new(|c| {
+            c.server.host = "127.0.0.1".into();
+            c.server.serve_readers = false;
+        })),
+        ..Options::default()
+    });
+    let admin = h.admin();
+    let network = "/_admin/api/settings/network";
+    let change = |allow: bool| {
+        let addr: std::net::SocketAddr = "127.0.0.1:4321".parse().unwrap();
+        h.send(
+            http::Request::builder()
+                .method("PUT")
+                .uri(network)
+                .extension(axum::extract::ConnectInfo(addr))
+                .header("host", "localhost:8080")
+                .header("authorization", format!("Bearer {admin}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({"allow_network":allow}).to_string(),
+                ))
+                .unwrap(),
+        )
+    };
+    assert_eq!(change(true).await.status, StatusCode::CONFLICT);
+    assert_eq!(
+        h.call(
+            "PUT",
+            READERS,
+            Some(&admin),
+            Some(json!({"serve_readers":true}))
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        h.call(
+            "PUT",
+            network,
+            Some(&admin),
+            Some(json!({"allow_network":true}))
+        )
+        .await
+        .status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(h.core.config.read().server.host, "127.0.0.1");
+    assert_eq!(change(true).await.status, StatusCode::OK);
+    assert_eq!(h.saved_config().server.host, "0.0.0.0");
+    assert_eq!(change(false).await.status, StatusCode::OK);
+    assert_eq!(h.saved_config().server.host, "127.0.0.1");
+}
+
+#[tokio::test]
+async fn conversion_requires_an_admin_and_uses_their_own_account() {
+    let (h, token) = passwordless();
+    let editor = h.login("editor", Role::Editor);
+    let source = h.core.layout.library().join("profiles.json");
+    bunko_store::fs::write(&source, b"preferences").unwrap();
+    let request = json!({"serve_readers":true, "admin_password":"a long password"});
+    let r = h
+        .call("PUT", READERS, Some(&editor), Some(request.clone()))
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(bunko_store::fs::exists(&source));
+    assert!(!h.core.config.read().server.serve_readers);
+    let r = h.call("PUT", READERS, Some(&token), Some(request)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(!bunko_store::fs::exists(&source));
+    assert_eq!(
+        bunko_store::fs::read(h.core.layout.users().join("owner/profiles.json")).unwrap(),
+        b"preferences"
+    );
+    assert!(h.saved_config().server.serve_readers);
+    assert!(h.saved_config().storage.library.progress_user.is_none());
+    let r = h
+        .call(
+            "PUT",
+            READERS,
+            Some(&editor),
+            Some(json!({"serve_readers":false})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(h.core.config.read().server.serve_readers);
+}
+
+#[tokio::test]
+async fn conversion_keeps_the_previous_admin_folder_if_config_cannot_be_saved() {
+    use bunko_store::fs;
+    let h = Harness::with(Options {
+        configure: Some(Box::new(|c| c.server.serve_readers = false)),
+        ..Options::default()
+    });
+    let admin = h.admin();
+    let users = h.core.layout.users();
+    let folder = users.join("boss");
+    let library = h.core.layout.library();
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("positions.json"), b"old").unwrap();
+    fs::write(folder.join("goals.json"), b"other").unwrap();
+    fs::write(library.join("positions.json"), b"new").unwrap();
+    fs::create_dir(&h.config_path).unwrap();
+    let response = h
+        .call(
+            "PUT",
+            READERS,
+            Some(&admin),
+            Some(json!({"serve_readers":true})),
+        )
+        .await;
+    assert_eq!(
+        response.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{}",
+        response.text()
+    );
+    assert!(!h.core.config.read().server.serve_readers);
+    assert_eq!(fs::read(folder.join("positions.json")).unwrap(), b"old");
+    assert_eq!(fs::read(folder.join("goals.json")).unwrap(), b"other");
+    assert_eq!(fs::read(library.join("positions.json")).unwrap(), b"new");
+    assert_eq!(fs::read_dir(users).unwrap().count(), 1);
+}

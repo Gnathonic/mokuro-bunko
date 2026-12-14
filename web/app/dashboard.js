@@ -166,8 +166,13 @@
     admin.hidden = !(appAdmin || (libUrl && s.role === 'server'));
     if (appAdmin) {
       admin.href = appAdmin;
+      admin.textContent = 'Open settings';
       admin.removeAttribute('target');
-    } else if (!admin.hidden) admin.href = libUrl.replace(/\/$/, '') + '/_admin';
+    } else if (!admin.hidden) {
+      admin.href = libUrl.replace(/\/$/, '') + '/_admin';
+      admin.textContent = 'Open the admin panel ↗';
+      admin.target = '_blank';
+    }
   }
 
   async function poll() {

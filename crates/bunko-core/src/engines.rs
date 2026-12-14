@@ -68,7 +68,7 @@ pub struct EngineSpec {
     /// modes do not apply. The auto modes resolve among these too.
     pub precision_formats: &'static [&'static str],
     /// The recognizer reads whole text blocks: it may be paired with a block detector
-    /// (it then finds the lines itself), as well as with a line detector.
+    /// (line positions may be estimated), as well as with a line detector.
     pub blocks: bool,
 }
 
@@ -156,7 +156,7 @@ pub const ENGINES: &[EngineSpec] = &[
         cpu_note: PADDLE_CPU_NOTE,
         precision: true,
         precision_formats: &["fp32", "bf16", "fp16"],
-        blocks: false,
+        blocks: true,
     },
     EngineSpec {
         id: "ppocr-manga",
@@ -311,8 +311,7 @@ pub const REMOVED_DETECTORS: &[(&str, &str)] = &[
 /// preset preview, its memory warnings and the docs' tables say the same.
 ///
 /// Sources: downloads, docs/configuration.md ("OCR engines", "Detectors") and
-/// docs/deployment.md; memory, the admin panel's reference table
-/// (web/admin/index.html "Minimum hardware") and docs/troubleshooting.md. A figure the
+/// docs/deployment.md; memory, docs/troubleshooting.md. A figure the
 /// project has not measured is None, and nothing is said about it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Footprint {

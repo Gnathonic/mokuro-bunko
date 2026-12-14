@@ -174,7 +174,7 @@ async fn guard(State(state): State<Arc<AppState>>, req: Request, next: Next) -> 
         }
         // A page whose sign-in ended (the instance started anew): how to get back.
         let why = if status == StatusCode::UNAUTHORIZED {
-            "This page needs a new sign-in: open it again from the tray icon (Open admin panel), or run <code>mokuro-bunko gui</code>"
+            "To sign in to this page, open it again from the tray menu"
         } else {
             why
         };
@@ -346,7 +346,7 @@ mod tests {
             assert!(app.contains(line) && wizard.contains(line), "{line}");
         }
         // The wizard's script puts the question in place.
-        let question = "What is this Bunko for?";
+        let question = "What would you like to do?";
         assert!(app.contains(question) && setup_js.contains(question));
         assert!(!app.contains("What should this machine do?"));
         assert!(app.contains("id=\"app-header\" data-current=\"home\" hidden"));
