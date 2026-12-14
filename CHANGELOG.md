@@ -22,6 +22,9 @@
 - **The main database's write-ahead log is held to 8 MiB** after each checkpoint,
   as the analytics database's already was, instead of keeping the largest size it
   ever reached.
+- **Dependencies are up to date.** bcrypt 0.19 (passwords set with any earlier
+  release, 0.5.x included, sign in as before) and nine smaller updates, plus the image
+  the libtorch packs are built in.
 
 ### Fixed
 - **The admin panel shows an update under way instead of offering it again.** While

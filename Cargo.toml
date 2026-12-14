@@ -47,7 +47,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-appender = "0.2"
 clap = { version = "4", features = ["derive", "env"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
-bcrypt = "0.17"
+bcrypt = "0.19"
 rand = "0.10"
 sha2 = "0.11"
 hex = "0.4"
@@ -72,7 +72,7 @@ quick-xml = "0.42"
 natord = "1"
 uuid = { version = "1", features = ["v4"] }
 semver = "1"
-ndarray = "0.16"
+ndarray = "0.17"
 ort = { version = "=2.0.0-rc.13", default-features = false }
 tempfile = "3"
 
