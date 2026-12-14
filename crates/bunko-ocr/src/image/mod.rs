@@ -10,6 +10,7 @@ mod warp;
 pub use decode::{decode_bgr, decode_size};
 pub use resize::resize_linear;
 pub(crate) use resize::resize_linear_rows;
+pub(crate) use warp::warp_perspective_cubic_ccw;
 // The cover thumbnail moved to `bunko-thumb` (no ONNX Runtime, so the lite server can
 // make covers); re-exported here so nothing that used it from this crate breaks.
 pub use bunko_thumb::{THUMBNAIL_BOX, THUMBNAIL_QUALITY, contain_size, resize_lanczos_rgb};
@@ -21,7 +22,6 @@ pub fn make_thumbnail(image_bytes: &[u8]) -> crate::Result<Vec<u8>> {
         bunko_thumb::ThumbError::Encode(m) => crate::Error::Encode(m),
     })
 }
-pub(crate) use warp::warp_perspective_cubic_ccw;
 pub use warp::{
     Matrix3, get_perspective_transform, rotate90_ccw, rotate90_cw, warp_perspective_cubic,
 };

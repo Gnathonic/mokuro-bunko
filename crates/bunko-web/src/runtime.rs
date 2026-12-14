@@ -114,10 +114,9 @@ impl Model {
         ))
     }
 
-    async fn call(&self, shape: &[usize], data: Vec<f32>) -> Result<JsValue> {
+    async fn call(&self, shape: &[usize], data: &[f32]) -> Result<JsValue> {
         let dims: Array = shape.iter().map(|&d| JsValue::from_f64(d as f64)).collect();
-        let input = Float32Array::from(&data[..]);
-        drop(data);
+        let input = Float32Array::from(data);
         let promise: Promise = self
             .run
             .call2(&JsValue::NULL, &dims, &input)
@@ -129,7 +128,8 @@ impl Model {
 
     /// Detector: `(output shape, output data)`.
     pub async fn run_f32(&self, shape: &[usize], data: Vec<f32>) -> Result<(Vec<usize>, Vec<f32>)> {
-        let out = self.call(shape, data).await?;
+        let out = self.call(shape, &data).await?;
+        drop(data);
         let data: Float32Array = field(&out, "data")?
             .dyn_into()
             .map_err(|_| Error::ModelOutput("detector data is not a Float32Array".into()))?;
@@ -143,7 +143,7 @@ impl Model {
     }
 
     /// Recognizer: `([n, T, classes], reduced steps)`.
-    pub async fn run_steps(&self, shape: &[usize], data: Vec<f32>) -> Result<(Vec<usize>, Steps)> {
+    pub async fn run_steps(&self, shape: &[usize], data: &[f32]) -> Result<(Vec<usize>, Steps)> {
         let out = self.call(shape, data).await?;
         let dims = dims_of(&out)?;
         let cls: Int32Array = field(&out, "cls")?
@@ -176,6 +176,28 @@ impl Model {
             blank: blank.to_vec(),
         };
         Ok((dims, steps))
+    }
+
+    /// [`Model::run_f32`] handed to `f`, as bunko-ocr's detector call is written.
+    pub async fn run_f32_with<R>(
+        &self,
+        shape: &[usize],
+        data: Vec<f32>,
+        f: impl FnOnce(&[usize], &[f32]) -> Result<R>,
+    ) -> Result<R> {
+        let (dims, prob) = self.run_f32(shape, data).await?;
+        f(&dims, &prob)
+    }
+
+    /// [`Model::run_steps`] handed to `f`, as bunko-ocr's recognizer call is written.
+    pub async fn run_steps_with<R>(
+        &self,
+        shape: &[usize],
+        data: &[f32],
+        f: impl FnOnce(&[usize], &Steps) -> Result<R>,
+    ) -> Result<R> {
+        let (dims, steps) = self.run_steps(shape, data).await?;
+        f(&dims, &steps)
     }
 }
 
