@@ -409,6 +409,9 @@ mod tests {
         };
         assert_eq!(pragma("synchronous"), 2);
         assert_eq!(pragma("temp_store"), 0);
+        // The `-wal` file is cut back to 8 MiB after a checkpoint, as analytics' is.
+        assert_eq!(pragma("journal_size_limit"), JOURNAL_SIZE_LIMIT);
+        assert_eq!(JOURNAL_SIZE_LIMIT, 8 * 1024 * 1024);
     }
 
     #[test]
