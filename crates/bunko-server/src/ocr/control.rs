@@ -199,6 +199,28 @@ pub struct OcrDeps {
     pub clock: Option<Arc<dyn Clock>>,
 }
 
+/// How long [`OcrControl::ask`] waits for the scheduler.
+pub const ASK_WAIT: Duration = Duration::from_secs(30);
+
+/// The scheduler waits that callers do not choose themselves. The defaults are the
+/// production ones; tests shorten them ([`OcrControl::set_waits`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Waits {
+    /// [`OcrControl::ask`]'s deadline.
+    pub ask: Duration,
+    /// How long a processor's socket waits for the scheduler before it opens.
+    pub socket_precheck: Duration,
+}
+
+impl Default for Waits {
+    fn default() -> Self {
+        Waits {
+            ask: ASK_WAIT,
+            socket_precheck: api::SOCKET_PRECHECK_WAIT,
+        }
+    }
+}
+
 struct Inner {
     core: Core,
     db: Option<Arc<Database>>,
@@ -225,6 +247,8 @@ struct Inner {
     local_retry: Mutex<Option<CancellationToken>>,
     /// [`LOCAL_RETRY_STEPS`] (tests shorten them).
     local_retry_steps: Mutex<Vec<Duration>>,
+    /// [`Waits::default`] (tests shorten them).
+    waits: Mutex<Waits>,
     /// Tests only: awaited by a start just before it takes its cancel token.
     local_start_gate: Mutex<Option<LocalStartGate>>,
     /// The server is stopping: no local processor starts any more.
@@ -356,6 +380,7 @@ impl OcrControl {
             local_failures: Mutex::new(0),
             local_retry: Mutex::new(None),
             local_retry_steps: Mutex::new(LOCAL_RETRY_STEPS.to_vec()),
+            waits: Mutex::new(Waits::default()),
             local_start_gate: Mutex::new(None),
             stopped: std::sync::atomic::AtomicBool::new(false),
             runtime: Mutex::new(None),
@@ -1020,14 +1045,24 @@ impl OcrControl {
         self.0.tx.send(msg).is_ok()
     }
 
-    /// Run `f` on the scheduler and await its answer (None: stopped or busy > 30 s).
+    /// The scheduler waits in use ([`Waits::default`] unless a test set them).
+    pub fn waits(&self) -> Waits {
+        *self.0.waits.lock()
+    }
+
+    /// Tests only: shorter scheduler waits than [`Waits::default`].
+    #[doc(hidden)]
+    pub fn set_waits(&self, w: Waits) {
+        *self.0.waits.lock() = w;
+    }
+
+    /// Run `f` on the scheduler and await its answer (None: stopped or busy longer
+    /// than [`Waits::ask`], 30 s).
     pub async fn ask<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Scheduler) -> T + Send + 'static,
     ) -> Option<T> {
-        self.ask_with_deadline(Duration::from_secs(30), f)
-            .await
-            .ok()
+        self.ask_with_deadline(self.waits().ask, f).await.ok()
     }
 
     /// [`Self::ask`] with its own deadline, saying why no answer came.
@@ -1350,6 +1385,17 @@ pub fn queue_router(ocr: OcrControl) -> axum::Router {
 mod tests {
     use super::*;
     use bunko_core::config::{LibraryBackend, QueueOrder};
+
+    #[test]
+    fn the_socket_precheck_outlasts_an_ask_and_ends_before_a_processor_gives_up() {
+        let w = Waits::default();
+        assert_eq!(
+            (w.ask, w.socket_precheck),
+            (Duration::from_secs(30), Duration::from_secs(85))
+        );
+        // A processor waits 90 s for its socket.
+        assert!(w.ask < w.socket_precheck && w.socket_precheck < Duration::from_secs(90));
+    }
 
     /// The live settings take work by volume on a MEGA library (its transfer quota
     /// counts every download) unless `ocr.queue_order` says otherwise.

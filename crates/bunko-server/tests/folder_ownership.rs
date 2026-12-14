@@ -89,6 +89,8 @@ impl Env {
         config.ocr.local_processing = false;
         let opts = ServeOptions::default();
         let services = Services::new(config, None, &opts).unwrap();
+        // As `serve` does: without the scheduler every archive PUT waits out a 1 s deadline.
+        services.ocr.start(services.stop.child_token());
         for (name, role) in [
             ("alice", Role::Uploader),
             ("bob", Role::Uploader),

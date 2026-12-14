@@ -25,6 +25,8 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
+mod library_support;
+
 const ROOT: &str = "mokuro-reader";
 
 /// Each account's events file, under a device folder named for it: a listing or a read
@@ -70,6 +72,22 @@ async fn env_tuned(
     fake: Option<Arc<FakeBackend>>,
     tune: bunko_server::storage::testing::Tune,
 ) -> Env {
+    env_with(backend, fake, tune, Some(library_support::fast_policy())).await
+}
+
+/// [`env`] with the library's production pass timings (a 10 s debounce), for a test
+/// whose checks need passes to stay away while it looks.
+async fn env_production_passes(backend: LibraryBackend, fake: Option<Arc<FakeBackend>>) -> Env {
+    env_with(backend, fake, tune, None).await
+}
+
+/// `library_policy`: None is the production policy.
+async fn env_with(
+    backend: LibraryBackend,
+    fake: Option<Arc<FakeBackend>>,
+    tune: bunko_server::storage::testing::Tune,
+    library_policy: Option<bunko_library::DebouncePolicy>,
+) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let storage = dir.path().join("storage");
     if let Some(fake) = &fake {
@@ -85,7 +103,13 @@ async fn env_tuned(
     config.server.serve_readers = true;
     config.ocr.autobench = false;
     config.catalog.enrich_community = false;
-    let opts = ServeOptions::default();
+    // Passwords hash at the lowest cost; the library's passes come after the debounce
+    // the caller chose (most take milliseconds, not 10 s).
+    let opts = ServeOptions {
+        bcrypt_cost: Some(4),
+        library_policy,
+        ..ServeOptions::default()
+    };
     let services = Services::new(config, None, &opts).unwrap();
     for (name, role) in [
         ("boss", Role::Admin),
@@ -266,7 +290,13 @@ fn library_fake() -> Arc<FakeBackend> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_progress_user_owns_the_cloud_roots_files() {
     let fake = library_fake();
-    let e = env(LibraryBackend::GDrive, Some(fake.clone())).await;
+    // The production debounce on purpose: the checks below see no pass scheduled while
+    // history is written. A cloud store's change feed reaches the library unfiltered
+    // (the disk watcher drops `series.json`, `catalog.json` and the series queue file),
+    // so the store's first series queue write, about 1 s in, schedules a recompile;
+    // with a short debounce that lands inside those checks, while with 10 s it falls
+    // into the startup passes' wait.
+    let e = env_production_passes(LibraryBackend::GDrive, Some(fake.clone())).await;
     let library = e.services.library.clone();
     // The startup pass and the one after it each wait out the 10 s debounce.
     eventually("the startup passes publish catalog.json", || {
@@ -441,7 +471,10 @@ async fn a_local_library_ignores_the_progress_user() {
 async fn an_archive_in_the_owners_history_is_no_volume() {
     let fake = Arc::new(FakeBackend::drive_like());
     fake.reader_put(&format!("{ROOT}/Series/Vol 1.cbz"), &cbz(2));
-    let e = env(LibraryBackend::GDrive, Some(fake.clone())).await;
+    // The production debounce on purpose: the shared listing cached below must stay
+    // cached while history is written, and a library pass (Vol 1's cover is a series
+    // change) refreshes it; with 10 s none runs in that time.
+    let e = env_production_passes(LibraryBackend::GDrive, Some(fake.clone())).await;
     let node = |rel: &str| fake.node_at(&format!("{ROOT}/{rel}"));
     eventually("the cover loop covers Vol 1", || {
         node("Series/Vol 1.webp").is_some()

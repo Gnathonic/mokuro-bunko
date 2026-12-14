@@ -108,7 +108,20 @@ fn json_of(path: &Path) -> Value {
 }
 
 impl Env {
+    /// The server as `serve` runs it: without the scheduler every archive PUT waits out
+    /// a 1 s deadline.
     fn new() -> Env {
+        Env::build(true)
+    }
+
+    /// The scheduler left unstarted, for tests that run the startup sweep
+    /// (`sweep_kept_from_audit`) themselves: a started scheduler runs that sweep in the
+    /// background and would race theirs.
+    fn without_scheduler() -> Env {
+        Env::build(false)
+    }
+
+    fn build(start_scheduler: bool) -> Env {
         let dir = tempfile::tempdir().unwrap();
         let storage = dir.path().join("storage");
         std::fs::create_dir_all(storage.join("library")).unwrap();
@@ -119,6 +132,9 @@ impl Env {
         config.ocr.upgrade.replace = vec!["mokuro-legacy".into(), "mokuro".into()];
         let opts = ServeOptions::default();
         let services = Services::new(config, None, &opts).unwrap();
+        if start_scheduler {
+            services.ocr.start(services.stop.child_token());
+        }
         services
             .db
             .create_user("admin", "pass1234", Role::Admin, UserStatus::Active, "")
@@ -736,7 +752,7 @@ fn beta3_upgrade_audit(env: &Env, bare: &str, kept: &str) {
 #[tokio::test]
 async fn layers_beta3_kept_are_removed_at_startup_and_nothing_else() {
     use sha2::Digest;
-    let env = Env::new();
+    let env = Env::without_scheduler();
     for folder in ["A", "B", "C"] {
         env.mkcol(folder);
         std::fs::write(env.lib(&format!("{folder}/V1.cbz")), cbz(3)).unwrap();
@@ -781,7 +797,7 @@ async fn layers_beta3_kept_are_removed_at_startup_and_nothing_else() {
 /// is a frozen group: nothing in it is removed.
 #[tokio::test]
 async fn layers_beta3_kept_are_found_by_the_listings() {
-    let env = Env::new();
+    let env = Env::without_scheduler();
     env.mkcol("D");
     std::fs::write(env.lib("D/V1.cbz"), cbz(3)).unwrap();
     std::fs::write(env.lib("D/V1.mokuro"), hayai()).unwrap();

@@ -167,6 +167,8 @@ pub fn run(args: ServeArgs, config: Config, config_path: PathBuf) -> anyhow::Res
                 #[cfg(not(feature = "ocr"))]
                 local: crate::local_ocr::factory(&config, control.clone()),
                 machine: Some(machine),
+                bcrypt_cost: None,
+                library_policy: None,
             };
             #[cfg_attr(not(feature = "ocr"), allow(unused_mut))]
             let mut control_setup = control

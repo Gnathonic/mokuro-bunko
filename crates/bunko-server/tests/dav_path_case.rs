@@ -63,6 +63,8 @@ impl Env {
         config.storage.base_path = storage.clone();
         let opts = ServeOptions::default();
         let services = Services::new(config, None, &opts).unwrap();
+        // As `serve` does: without the scheduler every archive PUT waits out a 1 s deadline.
+        services.ocr.start(services.stop.child_token());
         for (name, role) in [("uploader", Role::Uploader), ("admin", Role::Admin)] {
             services
                 .db
