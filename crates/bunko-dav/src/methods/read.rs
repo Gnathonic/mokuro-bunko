@@ -1,12 +1,11 @@
 //! OPTIONS, PROPFIND, GET and HEAD.
 
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 
 use axum::body::Body;
 use http::header::{
-    ACCEPT_RANGES, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
-    HeaderValue, LAST_MODIFIED, VARY,
+    ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, HeaderValue, LAST_MODIFIED,
 };
 use http::{Method, Response, StatusCode};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -20,7 +19,7 @@ use crate::resource::{FileKind, Resource, Stat, content_type};
 use crate::response::{self, DavError, DavResult, Resp};
 use crate::xml::{MULTISTATUS_CLOSE, MULTISTATUS_OPEN};
 use crate::{DavInfo, DavTarget, Inner, Served, paths};
-use bunko_core::{Perm, Role, has_perm};
+use bunko_core::{Perm, Role, has_perm, reader_tree};
 
 const ALLOW_COLLECTION: &str =
     "OPTIONS, HEAD, GET, PROPFIND, DELETE, COPY, MOVE, PROPPATCH, LOCK, UNLOCK";
@@ -110,164 +109,18 @@ pub(crate) async fn options(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
 }
 
 pub(crate) async fn propfind(inner: &Arc<Inner>, req: &Req, body: Body) -> DavResult<Resp> {
-    let raw_depth = req.header("depth");
-    let depth = match raw_depth {
-        None => None,
-        Some(d) if d.eq_ignore_ascii_case("infinity") => None,
+    let raw_depth = req.header("depth").map(str::to_ascii_lowercase);
+    let depth = match raw_depth.as_deref() {
+        None | Some("infinity") => None,
         Some("0") => Some(0),
         Some("1") => Some(1),
         Some(other) => {
             return Err(DavError::new(
                 StatusCode::BAD_REQUEST,
-                format!("Invalid Depth header: '{}'.", other.to_ascii_lowercase()),
+                format!("Invalid Depth header: '{other}'."),
             ));
         }
     };
-    let norm = paths::normalize(&req.path);
-    let gzip = req
-        .header("accept-encoding")
-        .is_some_and(|v| v.contains("gzip"));
-
-    // Depth: 1 on a non-virtual collection: combine `lookup` + `walk` into ONE blocking
-    // hop, and avoid the ~320 KiB SyncDeflate + inflate roundtrip for normal-sized folders
-    // (<= 256 KiB of XML); huge folders still spill into `cache.live()`.
-    if depth == Some(1)
-        && !matches!(
-            paths::classify(&norm),
-            Target::Root | Target::ReaderRoot | Target::Inbox | Target::Other
-        )
-    {
-        let body = read_body(body, XML_BODY_LIMIT).await?;
-        let mode =
-            propfind::parse_mode(&body).ok_or_else(|| DavError::status(StatusCode::BAD_REQUEST))?;
-        let inner2 = inner.clone();
-        let req2 = req.clone();
-        let norm2 = norm.clone();
-        enum Depth1 {
-            NotFound,
-            IfErr(DavError),
-            InlineFile(Vec<u8>),
-            InlineCollection {
-                bytes: Vec<u8>,
-                raw_len: u64,
-                gzip: bool,
-            },
-            Large(Resource),
-        }
-        const INLINE_CAP: usize = 256 * 1024;
-        let mode2 = mode.clone();
-        let out = blocking(move || -> Depth1 {
-            let verified = req2.path_case_verified && paths::normalize(&req2.path) == norm2;
-            let Some(res) = inner2.roots.lookup_checked(&norm2, req2.caller(), verified) else {
-                return Depth1::NotFound;
-            };
-            if let Err(e) = eval_if(&inner2, &req2, &res) {
-                return Depth1::IfErr(e);
-            }
-            let ctx = PropCtx {
-                caller: req2.caller(),
-                locks: Some(&inner2.locks),
-                dead: Some(&inner2.dead),
-                hidden_personal: None,
-            };
-            if !res.is_collection() {
-                let mut xml = String::with_capacity(512);
-                xml.push_str(MULTISTATUS_OPEN);
-                propfind::write_response(&mut xml, &res, &mode2, &ctx);
-                xml.push_str(MULTISTATUS_CLOSE);
-                return Depth1::InlineFile(xml.into_bytes());
-            }
-            let mut xml = String::with_capacity(4 * 1024);
-            xml.push_str(MULTISTATUS_OPEN);
-            let mut overflow = false;
-            propfind::walk(&inner2.roots, &res, Some(1), &mode2, &ctx, &mut |chunk| {
-                if !overflow {
-                    if xml.len() + chunk.len() > INLINE_CAP {
-                        overflow = true;
-                        xml = String::new();
-                    } else {
-                        xml.push_str(chunk);
-                    }
-                }
-            });
-            if overflow {
-                return Depth1::Large(res);
-            }
-            xml.push_str(MULTISTATUS_CLOSE);
-            let raw_len = xml.len() as u64;
-            if gzip {
-                let mut enc =
-                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-                if enc.write_all(xml.as_bytes()).is_ok()
-                    && let Ok(gz) = enc.finish()
-                {
-                    return Depth1::InlineCollection {
-                        bytes: gz,
-                        raw_len,
-                        gzip: true,
-                    };
-                }
-            }
-            Depth1::InlineCollection {
-                bytes: xml.into_bytes(),
-                raw_len,
-                gzip: false,
-            }
-        })
-        .await?;
-        match out {
-            Depth1::NotFound => return Err(DavError::new(StatusCode::NOT_FOUND, &req.path)),
-            Depth1::IfErr(e) => return Err(e),
-            Depth1::InlineFile(bytes) => {
-                return Ok(response::bytes_response(
-                    StatusCode::MULTI_STATUS,
-                    "application/xml; charset=utf-8",
-                    bytes,
-                ));
-            }
-            Depth1::InlineCollection {
-                bytes,
-                raw_len,
-                gzip: is_gz,
-            } => {
-                let mut resp = response::bytes_response(
-                    StatusCode::MULTI_STATUS,
-                    "application/xml; charset=utf-8",
-                    bytes,
-                );
-                if is_gz {
-                    resp.headers_mut()
-                        .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-                }
-                resp.headers_mut()
-                    .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
-                resp.extensions_mut().insert(crate::ListingInfo {
-                    raw_len,
-                    gzip: is_gz,
-                });
-                return Ok(resp);
-            }
-            Depth1::Large(res) => {
-                let inner2 = inner.clone();
-                let dctx = req.ctx.clone();
-                let hit = inner
-                    .cache
-                    .live(move |feed| {
-                        let ctx = PropCtx {
-                            caller: dctx.caller(),
-                            locks: Some(&inner2.locks),
-                            dead: Some(&inner2.dead),
-                            hidden_personal: None,
-                        };
-                        propfind::walk(&inner2.roots, &res, depth, &mode, &ctx, feed);
-                    })
-                    .await
-                    .ok_or_else(|| DavError::status(crate::SERVER_ERROR))?;
-                return Ok(crate::cache::respond(hit, "", gzip));
-            }
-        }
-    }
-
     let res = lookup(inner, &req.path, req)
         .await?
         .ok_or_else(|| DavError::new(StatusCode::NOT_FOUND, &req.path))?;
@@ -279,12 +132,17 @@ pub(crate) async fn propfind(inner: &Arc<Inner>, req: &Req, body: Body) -> DavRe
     // header-less PROPFINDs each build a whole-library listing (one per request, in RAM).
     // A file (one response, whatever the depth) is still answered live: caching each
     // file would only evict the listings worth keeping.
+    let norm = paths::normalize(&req.path);
+    let gzip = req
+        .header("accept-encoding")
+        .is_some_and(|v| v.contains("gzip"));
     if depth.is_none()
         && res.is_collection()
         && !matches!(paths::classify(&norm), paths::Target::Progress(_))
     {
         if let Some(hit) = inner.cache.get(&norm).await {
-            let tail = injected_tail(inner, req, &norm, &res, &hit).await?;
+            let mut tail = injected_progress(inner, req, &norm).await?;
+            tail.push_str(&injected_personal(inner, req, &res, &hit).await?);
             return Ok(crate::cache::respond(hit, &tail, gzip));
         }
         return Err(DavError::new(StatusCode::NOT_FOUND, &req.path));
@@ -292,30 +150,12 @@ pub(crate) async fn propfind(inner: &Arc<Inner>, req: &Req, body: Body) -> DavRe
 
     let mode =
         propfind::parse_mode(&body).ok_or_else(|| DavError::status(StatusCode::BAD_REQUEST))?;
-    // Depth: 0 (or any file): zero I/O, render directly on the async task without a
-    // blocking hop or a 64 KiB buffer.
-    if depth == Some(0) || !res.is_collection() {
-        let ctx = PropCtx {
-            caller: req.caller(),
-            locks: Some(&inner.locks),
-            dead: Some(&inner.dead),
-            hidden_personal: None,
-        };
-        let mut xml = String::with_capacity(512);
-        xml.push_str(MULTISTATUS_OPEN);
-        propfind::write_response(&mut xml, &res, &mode, &ctx);
-        xml.push_str(MULTISTATUS_CLOSE);
-        return Ok(response::bytes_response(
-            StatusCode::MULTI_STATUS,
-            "application/xml; charset=utf-8",
-            xml.into_bytes(),
-        ));
-    }
     let inner2 = inner.clone();
     let dctx = req.ctx.clone();
     if depth == Some(1) && res.is_collection() {
-        // A virtual root's Depth: 1 members: generated compressed in one of the cache's
-        // bounded generation slots and streamed out.
+        // A folder's members: generated compressed in one of the cache's bounded
+        // generation slots and streamed out, so a 30k-member folder costs its compressed
+        // size per request and at most a few are built at once.
         let hit = inner
             .cache
             .live(move |feed| {
@@ -353,53 +193,17 @@ pub(crate) async fn propfind(inner: &Arc<Inner>, req: &Req, body: Body) -> DavRe
     ))
 }
 
-/// Combined per-user progress + personal-overlay tail appended to a cached Depth: infinity
-/// listing in at most ONE blocking hop (zero blocking hops when anonymous, or when the
-/// cloud-root owner queries a subfolder).
-async fn injected_tail(
-    inner: &Arc<Inner>,
-    req: &Req,
-    norm: &str,
-    res: &Resource,
-    hit: &crate::cache::Hit,
-) -> DavResult<String> {
-    let Some(caller) = req.caller() else {
+/// The caller's own tree, appended to a shared `/` or `/mokuro-reader` listing (spec
+/// §10.1 item 4): its root files, then its whole `history/` (a Depth-infinity listing is
+/// allprop at every level). The cached shared body itself stays anonymous.
+async fn injected_progress(inner: &Arc<Inner>, req: &Req, norm: &str) -> DavResult<String> {
+    if req.caller().is_none() {
         return Ok(String::new());
-    };
-    let need_progress = matches!(
+    }
+    if !matches!(
         paths::classify(norm),
         paths::Target::Root | paths::Target::ReaderRoot
-    );
-    if caller.owns_cloud_root {
-        let owner_tail = hit.owner_tail();
-        if !need_progress {
-            return Ok(owner_tail.to_string());
-        }
-        let owner_tail = owner_tail.to_string();
-        let inner = inner.clone();
-        let dctx = req.ctx.clone();
-        return blocking(move || {
-            let mut out = String::new();
-            let ctx = PropCtx {
-                caller: dctx.caller(),
-                locks: None,
-                dead: None,
-                hidden_personal: None,
-            };
-            if let Some(c) = ctx.caller {
-                write_progress_root(&inner.roots, c, &ctx, &mut out);
-            }
-            out.push_str(&owner_tail);
-            out
-        })
-        .await;
-    }
-    let folder_rel = match res.phys() {
-        Some(phys) => inner.roots.library_rel(phys),
-        // `/` and `/mokuro-reader` list the whole library.
-        None => Some(String::new()),
-    };
-    if !need_progress && folder_rel.is_none() {
+    ) {
         return Ok(String::new());
     }
     let inner = inner.clone();
@@ -412,36 +216,73 @@ async fn injected_tail(
             dead: None,
             hidden_personal: None,
         };
-        if let Some(c) = ctx.caller {
-            if need_progress {
-                write_progress_root(&inner.roots, c, &ctx, &mut out);
+        for name in paths::PER_USER_FILES {
+            if let Some(res) = inner
+                .roots
+                .lookup(&format!("/{}/{name}", paths::READER_ROOT), ctx.caller)
+            {
+                propfind::write_response(&mut out, &res, &Mode::AllProp, &ctx);
             }
-            if let Some(rel) = folder_rel {
-                for overlay in inner.roots.overlays_under(c, &rel) {
-                    propfind::write_response(&mut out, &overlay, &Mode::AllProp, &ctx);
-                }
-            }
+        }
+        let history = format!("/{}/{}", paths::READER_ROOT, reader_tree::HISTORY_DIR);
+        if let Some(res) = inner.roots.lookup(&history, ctx.caller)
+            && res.is_collection()
+        {
+            propfind::walk(
+                &inner.roots,
+                &res,
+                None,
+                &Mode::AllProp,
+                &ctx,
+                &mut |chunk| out.push_str(chunk),
+            );
         }
         out
     })
     .await
 }
 
-fn write_progress_root(
-    roots: &crate::resource::Roots,
-    caller: crate::Caller<'_>,
-    ctx: &PropCtx<'_>,
-    out: &mut String,
-) {
-    let (files, history) = roots.progress_root_resources(caller);
-    for res in &files {
-        propfind::write_response(out, res, &Mode::AllProp, ctx);
+/// The caller's own corrections (D27) below a cached collection, appended to its
+/// shared listing: the cloud-root owner's physical ones the cache set aside, or anyone
+/// else's overlays, each beside its archive. Anonymous has none.
+async fn injected_personal(
+    inner: &Arc<Inner>,
+    req: &Req,
+    res: &Resource,
+    hit: &crate::cache::Hit,
+) -> DavResult<String> {
+    let Some(caller) = req.caller() else {
+        return Ok(String::new());
+    };
+    if caller.owns_cloud_root {
+        return Ok(hit.owner_tail().to_string());
     }
-    if let Some(hist) = history {
-        propfind::walk(roots, &hist, None, &Mode::AllProp, ctx, &mut |chunk| {
-            out.push_str(chunk)
-        });
-    }
+    let folder_rel = match res.phys() {
+        Some(phys) => match inner.roots.library_rel(phys) {
+            Some(rel) => rel,
+            None => return Ok(String::new()),
+        },
+        // `/` and `/mokuro-reader` list the whole library.
+        None => String::new(),
+    };
+    let inner = inner.clone();
+    let dctx = req.ctx.clone();
+    blocking(move || {
+        let ctx = PropCtx {
+            caller: dctx.caller(),
+            locks: None,
+            dead: None,
+            hidden_personal: None,
+        };
+        let mut out = String::new();
+        if let Some(caller) = ctx.caller {
+            for res in inner.roots.overlays_under(caller, &folder_rel) {
+                propfind::write_response(&mut out, &res, &Mode::AllProp, &ctx);
+            }
+        }
+        out
+    })
+    .await
 }
 
 /// A GET's failed open or first read: a gone (or locally unreadable) file is a 404, a

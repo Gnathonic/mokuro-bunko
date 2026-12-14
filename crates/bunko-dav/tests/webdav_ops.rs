@@ -181,6 +181,33 @@ async fn stray_per_user_file_in_the_library_is_not_listed() {
 }
 
 #[tokio::test]
+async fn a_bad_propfind_body_is_judged_after_the_path() {
+    let env = Env::new();
+    for depth in ["0", "1", "infinity"] {
+        let r = env
+            .req(
+                None,
+                "PROPFIND",
+                "/mokuro-reader/nope",
+                &[("depth", depth)],
+                b"<not xml",
+            )
+            .await;
+        assert_eq!(r.code(), 404, "depth {depth}: {}", r.text());
+    }
+    let r = env
+        .req(
+            None,
+            "PROPFIND",
+            "/mokuro-reader/series",
+            &[("depth", "1")],
+            b"<not xml",
+        )
+        .await;
+    assert_eq!(r.code(), 400, "{}", r.text());
+}
+
+#[tokio::test]
 async fn propfind_nested_inbox_and_bad_depth() {
     let env = Env::new();
     let r = env
