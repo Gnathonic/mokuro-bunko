@@ -746,7 +746,9 @@ mod full {
 
     /// [`external_fetch_bytes`] for the manifest `m`, as the install decides it: a
     /// wheel is local when its file name is in `wheels`; one is taken from an installed
-    /// pack of the same variant that lists the same wheel (same sha256).
+    /// pack of the same variant that lists the same wheel (same sha256) with every file
+    /// this pack takes from it (`reuse_external`: a 0.8.0-beta.1 cu130 pack has cuDNN's
+    /// dispatcher only, so the cuDNN wheel is downloaded again).
     pub fn external_to_fetch(
         m: &PackManifest,
         wheels: Option<&Path>,
@@ -759,9 +761,16 @@ mod full {
                 let local = wheels.is_some_and(|d| d.join(file).is_file());
                 let have = installed.iter().any(|(_, i)| {
                     i.variant == m.variant
-                        && i.external
-                            .iter()
-                            .any(|e| e.sha256.eq_ignore_ascii_case(&ext.sha256))
+                        && i.external.iter().any(|e| {
+                            e.sha256.eq_ignore_ascii_case(&ext.sha256)
+                                && ext.files.iter().all(|f| {
+                                    e.files.iter().any(|g| {
+                                        g.path == f.path
+                                            && g.size == f.size
+                                            && g.sha256.eq_ignore_ascii_case(&f.sha256)
+                                    })
+                                })
+                        })
                 });
                 !local && !have
             })
@@ -1909,6 +1918,25 @@ pub(crate) mod tests {
             manifest("rocm7.1", vec![ext("nvidia-cublas", "aa", 900 * mb)]),
         );
         assert_eq!(external_to_fetch(&m, None, &[rocm]), 1429 * mb);
+        // A pack that took fewer files from the same wheel (0.8.0-beta.1's cu130 pack:
+        // cuDNN's dispatcher alone) is no source for this pack's other files.
+        let file = |path: &str| {
+            serde_json::json!({"from": format!("nvidia/cudnn/lib/{path}"),
+                "path": format!("lib/{path}"), "sha256": "cc", "size": 1})
+        };
+        let with = |files: Vec<serde_json::Value>| {
+            let mut e = ext("nvidia-cudnn", "bb", 529 * mb);
+            e["files"] = files.into();
+            manifest("cu130", vec![e])
+        };
+        let new = with(vec![file("libcudnn.so.9"), file("libcudnn_cnn.so.9")]);
+        let beta1 = (
+            dir.path().join("torch-cu130-beta1"),
+            with(vec![file("libcudnn.so.9")]),
+        );
+        assert_eq!(external_to_fetch(&new, None, &[beta1]), 529 * mb);
+        let same = (dir.path().join("torch-cu130-same"), new.clone());
+        assert_eq!(external_to_fetch(&new, None, &[same]), 0);
         // The CPU pack fetches nothing.
         assert_eq!(external_to_fetch(&manifest("cpu", vec![]), None, &[]), 0);
     }
@@ -2146,9 +2174,10 @@ pub(crate) mod tests {
     }
 
     /// What the NEW binary's `update prefetch` decides (autoupdate.rs): an update to
-    /// 0.8 replaces every 0.7.x pack (O3, packs are tied to the release).
+    /// 0.8 replaces every 0.7.x pack (O3, packs are tied to the release), and every
+    /// 0.8.0-beta.1 pack (beta.1's NVIDIA pack lacks cuDNN's component libraries).
     #[test]
-    fn an_update_replaces_every_0_7_pack() {
+    fn an_update_replaces_every_0_7_and_beta_1_pack() {
         let dir = tempfile::tempdir().unwrap();
         let pack = dir.path().join("torch-cu130-2.13.0");
         std::fs::create_dir_all(pack.join("lib")).unwrap();
@@ -2165,7 +2194,8 @@ pub(crate) mod tests {
         for (v, kept) in [
             ("0.7.4", false),
             ("0.7.12", false),
-            ("0.8.0-beta.1", true),
+            ("0.8.0-beta.1", false),
+            ("0.8.0-beta.2", true),
             ("0.8.0", true),
             ("v0.8.0", true),
         ] {
@@ -2179,14 +2209,15 @@ pub(crate) mod tests {
         for (v, kept) in [
             ("0.7.4", false),
             ("0.7.12", false),
-            ("0.8.0-beta.1", true),
+            ("0.8.0-beta.1", false),
+            ("0.8.0-beta.2", true),
             ("0.8.0", false),
         ] {
             write(v);
             assert_eq!(
-                pack_this_release_keeps(&pack, "0.8.0-beta.1").is_some(),
+                pack_this_release_keeps(&pack, "0.8.0-beta.2").is_some(),
                 kept,
-                "{v} in 0.8.0-beta.1"
+                "{v} in 0.8.0-beta.2"
             );
         }
     }

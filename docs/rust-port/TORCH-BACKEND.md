@@ -524,9 +524,9 @@ The optional entry point `bt_read_chars(handle, crops, n, out_json, err_out)` re
 and the crops are split into batches of at most the handle's batch, in crop order. The
 ABI stays 1; the host looks the symbol up and a pack without it leaves the
 text-box engines on the CPU, with the reason logged once. 0.8.0 loads no 0.7.x pack
-(backend packs are tied to the release, `OLDEST_PACK_RELEASE` 0.8.0-beta.1, and
-`install-ocr` installs 0.8.0's own before OCR uses the backend), so only a development
-pack, or a local 0.8.0-beta.1 pack built before the symbol, can lack it. `bt_init` turns TF32 off for
+(backend packs are tied to the release, `OLDEST_PACK_RELEASE` 0.8.0-beta.2 since that
+release, and `install-ocr` installs 0.8.0's own before OCR uses the backend), so only a
+development pack can lack it. `bt_init` turns TF32 off for
 cuDNN and matmul on every pack, so fp32 is fp32 on Ampere and later.
 
 **Batch on small cards.** `LoadOptions.max_batch` caps the batch below the package's.
