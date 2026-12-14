@@ -29,7 +29,6 @@ fn quick() -> BenchConfig {
             ..WindowRules::default()
         },
         workers_budget: Some(3),
-        tune_widths: true,
         ..BenchConfig::default()
     }
 }
@@ -234,8 +233,8 @@ async fn the_width_search_widens_what_the_verdict_names_while_it_pays() {
     assert_eq!(first["stages"][0]["busy_pct"], 100);
     assert_eq!(first["queues"][0]["name"], "engine->out");
     assert!(
-        first["short_window"] == false && first["window_seconds"].as_f64().unwrap() >= 0.35,
-        "the sample is re-fed until the window converges: {first:?}"
+        first["window_seconds"].as_f64().unwrap() >= 0.6,
+        "the sample is re-fed until the window is long enough: {first:?}"
     );
     assert!(first["passes"].as_u64().unwrap() >= 1);
     // CPU busy (`/proc/stat`) and peak RSS (`getrusage`) are probed on Linux only.
@@ -937,41 +936,4 @@ async fn models_that_will_not_load_and_a_missing_sample_are_fatal() {
         "{seen:?}"
     );
     link.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn default_micro_probe_skips_offline_width_search() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = sample(dir.path(), 16);
-    let fake = FakePipeline::new(FakeConfig {
-        page_delay: Duration::from_millis(12),
-        useful_width: 2,
-        ..Default::default()
-    });
-    let mut cfg = quick();
-    cfg.tune_widths = false;
-    let mut link = LocalProcessor::spawn_with(
-        std::sync::Arc::new(fake.clone()),
-        LocalConfig {
-            results_dir: dir.path().join("results"),
-        },
-        cfg,
-    );
-    link.ops
-        .send(bench_op("bench-fast", row("fake"), &path, false))
-        .await
-        .unwrap();
-    let events = until_exit(&mut link.events, "bench-fast", 30).await;
-    link.shutdown().await;
-    let seen = sort(events, "bench-fast");
-    assert_eq!(seen.fatal, None);
-    assert_eq!(seen.exit, Some(Some(0)));
-    assert_eq!(seen.ready.as_ref().unwrap()["tunable"], false);
-    assert_eq!(
-        seen.trials.len(),
-        1,
-        "only baseline trial runs without offline width search"
-    );
-    assert_eq!(seen.trials[0]["note"], "auto");
-    assert_eq!(fake.opened(), 1);
 }

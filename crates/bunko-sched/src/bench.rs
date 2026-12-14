@@ -18,20 +18,19 @@ pub const BENCH_HOLD: f64 = 0.01;
 /// Width-search trials (the precision phase adds its own).
 pub const BENCH_MAX_TRIALS: usize = 8;
 /// The search's time budget; the library gives up `BENCH_SLACK_SECONDS` later.
-pub const BENCH_BUDGET_SECONDS: f64 = 180.0;
+pub const BENCH_BUDGET_SECONDS: f64 = 900.0;
 /// Pages of the sample thrown away before the first trial.
-pub const BENCH_WARMUP_PAGES: usize = 2;
+pub const BENCH_WARMUP_PAGES: usize = 4;
 /// `bench_progress` events are at least this far apart.
 pub const BENCH_PROGRESS_INTERVAL: f64 = 1.0;
-/// A trial re-feeds the sample until its measured window is this long (or converges earlier)...
-pub const BENCH_MIN_WINDOW_SECONDS: f64 = 8.0;
+/// A trial re-feeds the sample until its measured window is this long...
+pub const BENCH_MIN_WINDOW_SECONDS: f64 = 20.0;
 /// ... or this many feeds have run.
 pub const BENCH_MAX_PASSES: usize = 8;
 /// How many times one feed may repeat the sample. Only a guard against a nonsense
-/// rate: a feed stops by itself once its window is full (or converges), so a
-/// generous size costs nothing. (It was 64, which a fast card outran on a small
-/// sample: every feed came out short and the next grew by one, x64, x65, … at about
-/// 13 s each.)
+/// rate: a feed stops by itself once its window is full, so a generous size costs
+/// nothing. (It was 64, which a fast card outran on a small sample: every feed came
+/// out short and the next grew by one, x64, x65, … at about 13 s each.)
 pub const BENCH_MAX_REPEAT: usize = 4096;
 /// The window a feed is sized for, over the one it must reach: one more feed fills it
 /// even when the rate measured on a short feed was a little high.
@@ -43,15 +42,7 @@ pub const BENCH_FIRST_RUN_BUDGET_SECONDS: f64 = 120.0;
 /// A feed's own window is its steady-state rate only when it spans this much of it.
 pub const BENCH_WINDOW_IS_THE_FEED: f64 = 0.25;
 /// Under this the number is reported, flagged and never decided on.
-pub const BENCH_SHORT_WINDOW_SECONDS: f64 = 4.0;
-/// Minimum pages measured before early split-half convergence can stop a trial early.
-pub const BENCH_CONVERGE_MIN_PAGES: usize = 16;
-/// Maximum relative disagreement between first-half and second-half rates for early convergence.
-pub const BENCH_CONVERGE_TOLERANCE: f64 = 0.03;
-/// Minimum pages measured before an early futility abort can stop a clearly slower candidate.
-pub const BENCH_FUTILITY_MIN_PAGES: usize = 6;
-/// A candidate running more than this fraction below its winning threshold aborts early.
-pub const BENCH_FUTILITY_MARGIN: f64 = 0.15;
+pub const BENCH_SHORT_WINDOW_SECONDS: f64 = 10.0;
 
 /// `bench_fill(pages)`: emissions discarded as pipeline fill, `min(8, N/4)`, taken
 /// off the head of the first pass only.
@@ -179,56 +170,6 @@ pub fn sized_repeat(
     (was + 1).max(rules.max_repeat.min(needed))
 }
 
-/// Whether `emissions` after `fill` have reached a steady-state measurement: either the
-/// full `min_window_seconds` elapsed, or at least `max(0.6 * min_window_seconds,
-/// short_window_seconds)` elapsed with >= [`BENCH_CONVERGE_MIN_PAGES`] measured pages
-/// whose first-half and second-half rates agree within [`BENCH_CONVERGE_TOLERANCE`] (3%).
-pub fn window_converged(emissions: &[f64], fill: usize, rules: &WindowRules) -> bool {
-    let measured = emissions.get(fill..).unwrap_or(&[]);
-    if measured.len() < 2 {
-        return false;
-    }
-    let first = measured[0];
-    let last = *measured.last().unwrap();
-    let span = last - first;
-    if span >= rules.min_window_seconds {
-        return true;
-    }
-    let early_min = (rules.min_window_seconds * 0.6).max(rules.short_window_seconds);
-    if span < early_min || measured.len() < BENCH_CONVERGE_MIN_PAGES {
-        return false;
-    }
-    let mid = measured.len() / 2;
-    let dt1 = measured[mid] - first;
-    let dt2 = last - measured[mid];
-    if dt1 <= 0.0 || dt2 <= 0.0 {
-        return false;
-    }
-    let r1 = mid as f64 / dt1;
-    let r2 = (measured.len() - 1 - mid) as f64 / dt2;
-    let avg = (measured.len() - 1) as f64 / span;
-    avg > 0.0 && (r1 - r2).abs() / avg <= BENCH_CONVERGE_TOLERANCE
-}
-
-/// Early futility check: once at least `short_window_seconds` and
-/// [`BENCH_FUTILITY_MIN_PAGES`] have been measured, abort if the candidate is running
-/// more than [`BENCH_FUTILITY_MARGIN`] (15%) below `threshold_pps` (the bar it must beat).
-pub fn is_futile(emissions: &[f64], fill: usize, threshold_pps: f64, rules: &WindowRules) -> bool {
-    if threshold_pps <= 0.0 {
-        return false;
-    }
-    let measured = emissions.get(fill..).unwrap_or(&[]);
-    if measured.len() < BENCH_FUTILITY_MIN_PAGES {
-        return false;
-    }
-    let span = *measured.last().unwrap() - measured[0];
-    if span < rules.short_window_seconds || span <= 0.0 {
-        return false;
-    }
-    let rate = (measured.len() - 1) as f64 / span;
-    rate < threshold_pps * (1.0 - BENCH_FUTILITY_MARGIN)
-}
-
 /// `emission_window(emissions, passes)`: the library's copy of the window rule over
 /// UNSORTED instants (`{pages_per_second, window_seconds, pages_measured, passes,
 /// short_window, first_emission_at, last_emission_at}`; the instants are 0.0 when
@@ -292,14 +233,14 @@ mod tests {
     #[test]
     fn repeat_is_sized_to_fill_the_window() {
         let rules = WindowRules::default();
-        // 32 pages at 4 p/s over 8 s: wants 8 + (8 * 1.5 * 4) + 1 = 57 pages = 2 feeds.
+        // 32 pages at 4 p/s over 8 s: wants 8 + 120 + 1 = 129 pages = 5 feeds.
         let feed: Vec<f64> = (0..32).map(|i| f64::from(i) * 0.25).collect();
-        assert_eq!(sized_repeat(32, &feed, 8.0, 1, &rules), 2);
+        assert_eq!(sized_repeat(32, &feed, 8.0, 1, &rules), 5);
         // Nothing measured: double.
         assert_eq!(sized_repeat(32, &[], 0.0, 3, &rules), 6);
-        // A burst's window says nothing: the wall clock sizes it (3.2 p/s -> 8 + 38 + 1 = 47 -> 2).
+        // A burst's window says nothing: the wall clock sizes it (3.2 p/s -> 105 pages).
         let burst: Vec<f64> = (0..32).map(|i| f64::from(i) * 0.0001).collect();
-        assert_eq!(sized_repeat(32, &burst, 10.0, 1, &rules), 2);
+        assert_eq!(sized_repeat(32, &burst, 10.0, 1, &rules), 4);
         // Never less than one more.
         let slow: Vec<f64> = (0..32).map(|i| f64::from(i) * 100.0).collect();
         assert_eq!(sized_repeat(32, &slow, 3100.0, 5, &rules), 6);
@@ -309,12 +250,7 @@ mod tests {
     /// and fills the window in one step (with margin), never creeping by one.
     #[test]
     fn a_fast_card_on_a_small_sample_fills_the_window_in_one_more_feed() {
-        // A 20 s window (the default was 20 s when this was seen; the sizing rule is the
-        // same at any window).
-        let rules = WindowRules {
-            min_window_seconds: 20.0,
-            ..WindowRules::default()
-        };
+        let rules = WindowRules::default();
         // 3 pages fed 64 times at 15 pages/s: 192 pages over 12.8 s, a short window.
         let feed: Vec<f64> = (0..192).map(|i| f64::from(i) / 15.0).collect();
         let next = sized_repeat(3, &feed, 12.8, 64, &rules);
@@ -329,27 +265,6 @@ mod tests {
         // A nonsense rate stays bounded.
         let burst: Vec<f64> = (0..3).map(|i| f64::from(i) * 1e-9).collect();
         assert_eq!(sized_repeat(3, &burst, 1e-9, 1, &rules), BENCH_MAX_REPEAT);
-    }
-
-    #[test]
-    fn early_convergence_and_futility_stop_trials_fast() {
-        let rules = WindowRules::default();
-        // Steady 10 p/s over 5.0 s (51 pages): converges early before 8.0 s!
-        let steady: Vec<f64> = (0..51).map(|i| f64::from(i) * 0.1).collect();
-        assert!(window_converged(&steady, 0, &rules));
-        // Too short (3.0 s < 4.8 s): not converged yet.
-        assert!(!window_converged(&steady[..31], 0, &rules));
-        // Noisy rate (first half 10 p/s, second half 5 p/s) at 5.0 s: waits for full window.
-        let mut noisy: Vec<f64> = (0..26).map(|i| f64::from(i) * 0.1).collect();
-        for i in 1..=13 {
-            noisy.push(2.5 + f64::from(i) * 0.2);
-        }
-        assert!(!window_converged(&noisy, 0, &rules));
-        // Futility: candidate at 2 p/s over 4.5 s against a 10 p/s bar aborts early.
-        let slow: Vec<f64> = (0..10).map(|i| f64::from(i) * 0.5).collect();
-        assert!(is_futile(&slow, 0, 10.0, &rules));
-        // Close candidate (9.2 p/s against 10 p/s): never aborted as futile.
-        assert!(!is_futile(&steady[..45], 0, 10.0, &rules));
     }
 
     #[test]
