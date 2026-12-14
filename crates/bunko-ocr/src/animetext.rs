@@ -331,7 +331,8 @@ mod tests {
                     }
                 }
                 for c in 0..3 {
-                    out[(y * w + x) * 3 + c] = (sum[c] / weight.max(f64::MIN_POSITIVE)).round() as u8;
+                    out[(y * w + x) * 3 + c] =
+                        (sum[c] / weight.max(f64::MIN_POSITIVE)).round() as u8;
                 }
             }
         }
@@ -349,7 +350,11 @@ mod tests {
                 px.fill(if i < ones { 1 } else { 2 });
             }
             let block = BgrImage::from_raw(bw, bh, block).unwrap();
-            assert_eq!(reference_fit(&block, 1, 1).as_raw(), &[2, 2, 2], "{bw}x{bh}");
+            assert_eq!(
+                reference_fit(&block, 1, 1).as_raw(),
+                &[2, 2, 2],
+                "{bw}x{bh}"
+            );
             assert_eq!(fit(&block, 1, 1).as_raw(), &[2, 2, 2], "{bw}x{bh}");
         }
         // Noise at integer and fractional factors.

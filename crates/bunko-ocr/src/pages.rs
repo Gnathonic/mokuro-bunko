@@ -306,8 +306,7 @@ impl ZipArchive {
         // local header, a short read or a CRC mismatch goes the general way below,
         // which answers as it always did.
         'fast: {
-            if !(entry.method == 0 && entry.flags & 0x1 == 0 && entry.compressed_size == size)
-            {
+            if !(entry.method == 0 && entry.flags & 0x1 == 0 && entry.compressed_size == size) {
                 break 'fast;
             }
             let offset = entry.header_offset + self.concat;
@@ -688,8 +687,15 @@ mod tests {
         let mut bytes = stored_zip(&[("1.jpg", b"one", 3)]);
         bytes[30 + 5] = b'O';
         let (_d, path) = write(&bytes);
-        let err = ZipArchive::open(&path).unwrap().read(0).err().expect("refused");
-        assert!(err.to_string().contains("bad CRC-32 or size for '1.jpg'"), "{err}");
+        let err = ZipArchive::open(&path)
+            .unwrap()
+            .read(0)
+            .err()
+            .expect("refused");
+        assert!(
+            err.to_string().contains("bad CRC-32 or size for '1.jpg'"),
+            "{err}"
+        );
     }
 
     /// Regression: the zip64 entry count went straight into `Vec::with_capacity`, so

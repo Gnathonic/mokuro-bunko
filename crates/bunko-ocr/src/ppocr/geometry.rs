@@ -498,10 +498,23 @@ mod tests {
             ((seed >> 40) % 21) as f32 - 10.0
         };
         let bow_tie = [[0.0, 0.0], [10.0, 10.0], [10.0, 0.0], [0.0, 10.0]];
-        let mut cases = vec![(bow_tie, [[2.0, -5.0], [8.0, -5.0], [8.0, 15.0], [2.0, 15.0]])];
+        let mut cases = vec![(
+            bow_tie,
+            [[2.0, -5.0], [8.0, -5.0], [8.0, 15.0], [2.0, 15.0]],
+        )];
         for _ in 0..20_000 {
-            let a = [[coord(), coord()], [coord(), coord()], [coord(), coord()], [coord(), coord()]];
-            let b = [[coord(), coord()], [coord(), coord()], [coord(), coord()], [coord(), coord()]];
+            let a = [
+                [coord(), coord()],
+                [coord(), coord()],
+                [coord(), coord()],
+                [coord(), coord()],
+            ];
+            let b = [
+                [coord(), coord()],
+                [coord(), coord()],
+                [coord(), coord()],
+                [coord(), coord()],
+            ];
             cases.push((a, b));
         }
         for (a, b) in cases {
