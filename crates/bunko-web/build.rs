@@ -34,6 +34,13 @@ const ASYNC_FNS: &[&str] = &[
     "read_lines",
 ];
 
+/// What [`asyncify`] does to each file: `(file, functions made async, calls awaited)`.
+/// The edit is text, not syntax, so a bunko-ocr change it misreads (a call in a string
+/// or comment, a new caller, a renamed function) moves a count, and the build fails
+/// instead of shipping a reader that differs. After such a change, check the generated
+/// file in OUT_DIR and update the numbers.
+const EXPECTED_ASYNC: &[(&str, usize, usize)] = &[("ppocr/mod.rs", 11, 15), ("reader.rs", 1, 4)];
+
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let ocr = manifest
@@ -41,7 +48,12 @@ fn main() {
         .canonicalize()
         .expect("bunko-ocr sources");
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    for f in ["ppocr/mod.rs", "ppocr/reader.rs", "image/mod.rs"] {
+    for f in [
+        "ppocr/mod.rs",
+        "ppocr/reader.rs",
+        "image/mod.rs",
+        "models.rs",
+    ] {
         println!("cargo:rerun-if-changed={}", ocr.join(f).display());
     }
 
@@ -51,6 +63,32 @@ fn main() {
     std::fs::write(out.join("reader.rs"), strip_inner_docs(&reader)).unwrap();
     let image = gen_image(&read(&ocr.join("image/mod.rs")), &ocr);
     std::fs::write(out.join("image.rs"), image).unwrap();
+    let models = gen_models(&read(&ocr.join("models.rs")));
+    std::fs::write(out.join("models.rs"), models).unwrap();
+}
+
+/// The pinned PP-OCR source the reader code names (`crate::models::PPOCR_*`): bunko-ocr's
+/// own constants, so the two cannot differ.
+fn gen_models(src: &str) -> String {
+    let mut out = String::new();
+    for name in ["PPOCR_REPO", "PPOCR_REVISION"] {
+        let start = format!("pub const {name}: &str = ");
+        let lines: Vec<&str> = src
+            .lines()
+            .filter(|l| l.starts_with(&start) && l.ends_with("\";"))
+            .collect();
+        match lines.as_slice() {
+            [line] => {
+                out.push_str(line);
+                out.push('\n');
+            }
+            _ => panic!(
+                "bunko-web build.rs: expected one `{start}\"…\";` line in bunko-ocr's models.rs, found {}",
+                lines.len()
+            ),
+        }
+    }
+    out
 }
 
 fn read(p: &Path) -> String {
@@ -147,6 +185,7 @@ fn gen_ppocr(src: &str, ocr: &Path, out: &Path) -> String {
 /// and of the model's run functions.
 fn asyncify(src: &str, file: &str) -> String {
     let mut s = src.to_string();
+    let mut made_async = 0;
     for f in ASYNC_FNS {
         for prefix in ["pub fn ", "fn "] {
             let def = format!("{prefix}{f}(");
@@ -161,6 +200,7 @@ fn asyncify(src: &str, file: &str) -> String {
                         continue;
                     }
                     s.insert_str(i + prefix.len() - 3, "async ");
+                    made_async += 1;
                     from = i + d.len() + 6;
                 }
             }
@@ -183,9 +223,15 @@ fn asyncify(src: &str, file: &str) -> String {
             from = close + 1;
         }
     }
-    assert!(
-        awaited > 0,
-        "bunko-web build.rs: no model calls found in {file}"
+    let expected = EXPECTED_ASYNC
+        .iter()
+        .find(|(f, _, _)| *f == file)
+        .map(|&(_, a, w)| (a, w));
+    assert_eq!(
+        expected,
+        Some((made_async, awaited)),
+        "bunko-web build.rs: asyncify of {file} made {made_async} functions async and \
+         awaited {awaited} calls, EXPECTED_ASYNC says otherwise: check the generated file"
     );
     s
 }

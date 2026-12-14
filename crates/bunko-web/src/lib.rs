@@ -43,11 +43,11 @@ mod ppocr {
     include!(concat!(env!("OUT_DIR"), "/ppocr.rs"));
 }
 
-/// The pinned upstream revision the server's sidecars name (`bunko-ocr/src/models.rs`).
+/// The pinned upstream revision the server's sidecars name: bunko-ocr's
+/// `PPOCR_REPO` and `PPOCR_REVISION` (`bunko-ocr/src/models.rs`), copied by `build.rs`.
 #[allow(dead_code)]
 mod models {
-    pub const PPOCR_REPO: &str = "Kellenok/PP-OCRv6_manga";
-    pub const PPOCR_REVISION: &str = "d65838996a00ef6b1c73ca3a700d7a8c5fbbef8a";
+    include!(concat!(env!("OUT_DIR"), "/models.rs"));
 }
 
 pub use error::{Error, Result};
@@ -155,6 +155,32 @@ fn vocab_from_text(text: &str) -> Vec<String> {
 
 // -- the page reader ----------------------------------------------------------
 
+/// The longest page side read (a 600 dpi double-page spread is about 10000 px wide).
+const MAX_SIDE: usize = 1 << 15;
+/// The most pixels a page may have (its BGR bytes: 192 MiB).
+const MAX_PIXELS: usize = 1 << 26;
+
+/// A page of `width` x `height` with `len` BGR bytes: both sides positive and within
+/// [`MAX_SIDE`], at most [`MAX_PIXELS`], and `len == width * height * 3` (computed
+/// without overflow on wasm32's 32-bit `usize`).
+fn check_page(len: usize, width: usize, height: usize) -> std::result::Result<(), String> {
+    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
+        return Err(format!(
+            "page size {width} x {height}: each side must be 1 to {MAX_SIDE}"
+        ));
+    }
+    let pixels = width
+        .checked_mul(height)
+        .filter(|&p| p <= MAX_PIXELS)
+        .ok_or_else(|| format!("page size {width} x {height}: more than {MAX_PIXELS} pixels"))?;
+    match pixels.checked_mul(3) {
+        Some(n) if n == len => Ok(()),
+        _ => Err(format!(
+            "bgr has {len} bytes, a {width} x {height} page needs {pixels} x 3"
+        )),
+    }
+}
+
 /// bunko's PP-OCR page reader with JavaScript-run models.
 #[wasm_bindgen]
 pub struct PageReader {
@@ -198,6 +224,7 @@ impl PageReader {
     pub fn read_page(&self, bgr: Vec<u8>, width: usize, height: usize) -> js_sys::Promise {
         let reader = self.reader.clone();
         wasm_bindgen_futures::future_to_promise(async move {
+            check_page(bgr.len(), width, height).map_err(|e| JsValue::from_str(&e))?;
             let img = BgrImage::from_raw(width, height, bgr)
                 .ok_or_else(|| JsValue::from_str("bgr length is not width * height * 3"))?;
             let read = reader
@@ -223,7 +250,7 @@ impl PageReader {
 
 #[cfg(test)]
 mod tests {
-    /// The copy of the pinned revision follows bunko-ocr's.
+    /// The pinned revision is bunko-ocr's (build.rs copies it).
     #[test]
     fn pinned_models_match_bunko_ocr() {
         assert_eq!(super::models::PPOCR_REPO, bunko_ocr::models::PPOCR_REPO);
@@ -231,6 +258,20 @@ mod tests {
             super::models::PPOCR_REVISION,
             bunko_ocr::models::PPOCR_REVISION
         );
+    }
+
+    #[test]
+    fn page_sizes() {
+        use super::{MAX_PIXELS, MAX_SIDE, check_page};
+        check_page(128 * 128 * 3, 128, 128).unwrap();
+        check_page(MAX_SIDE * 2048 * 3, MAX_SIDE, 2048).unwrap();
+        assert!(check_page(1, 128, 128).is_err());
+        assert!(check_page(0, 0, 128).is_err());
+        assert!(check_page(0, 128, 0).is_err());
+        assert!(check_page(3 * MAX_SIDE + 3, MAX_SIDE + 1, 1).is_err());
+        assert!(check_page(MAX_PIXELS * 3 + 3, MAX_SIDE, MAX_SIDE).is_err());
+        // what would overflow a 32-bit width * height * 3
+        assert!(check_page(0, usize::MAX, usize::MAX).is_err());
     }
 
     #[test]
