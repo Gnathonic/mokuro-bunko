@@ -364,7 +364,11 @@ pub fn read_central_directory(file: &mut (impl Read + Seek)) -> Result<Vec<ZipEn
         buf.resize(len, 0);
         let mut filled = 0;
         while filled < len {
-            let n = r.read(&mut buf[filled..])?;
+            // `Interrupted` is retried, as `read_to_end` did.
+            let n = match r.read(&mut buf[filled..]) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                other => other?,
+            };
             if n == 0 {
                 buf.truncate(filled);
                 break;
@@ -377,7 +381,10 @@ pub fn read_central_directory(file: &mut (impl Read + Seek)) -> Result<Vec<ZipEn
         let mut centdir = [0u8; SIZE_CENTRAL_DIR];
         let mut filled = 0;
         while filled < SIZE_CENTRAL_DIR {
-            let n = reader.read(&mut centdir[filled..])?;
+            let n = match reader.read(&mut centdir[filled..]) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                other => other?,
+            };
             if n == 0 {
                 return Err(ZipError::bad("Truncated central directory"));
             }
@@ -551,4 +558,96 @@ pub fn open_member(path: &Path, entry: &ZipEntry) -> Result<MemberReader, ZipErr
         read: 0,
         done: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// A reader that answers every other read with `Interrupted` (a signal mid-read).
+    struct Interrupting<R> {
+        inner: R,
+        flip: bool,
+    }
+
+    impl<R: Read> Read for Interrupting<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.flip = !self.flip;
+            if self.flip {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            // A short read too, so every loop goes round.
+            let n = buf.len().min(7);
+            self.inner.read(&mut buf[..n])
+        }
+    }
+
+    impl<R: Seek> Seek for Interrupting<R> {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    fn stored_zip(entries: &[&str]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for name in entries {
+            let offset = out.len() as u32;
+            let n = name.len() as u16;
+            out.extend(b"PK\x03\x04");
+            for v in [20u16, 0, 0, 0, 0] {
+                out.extend(v.to_le_bytes());
+            }
+            for v in [0u32, 0, 0] {
+                out.extend(v.to_le_bytes());
+            }
+            out.extend(n.to_le_bytes());
+            out.extend(0u16.to_le_bytes());
+            out.extend(name.as_bytes());
+
+            central.extend(b"PK\x01\x02");
+            central.extend([20u8, 3, 20, 0]);
+            for v in [0u16, 0, 0, 0] {
+                central.extend(v.to_le_bytes());
+            }
+            for v in [0u32, 0, 0] {
+                central.extend(v.to_le_bytes());
+            }
+            for v in [n, 0, 0, 0, 0] {
+                central.extend(v.to_le_bytes());
+            }
+            central.extend(0u32.to_le_bytes());
+            central.extend(offset.to_le_bytes());
+            central.extend(name.as_bytes());
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        out.extend(central);
+        out.extend(b"PK\x05\x06");
+        let count = entries.len() as u16;
+        for v in [0u16, 0, count, count] {
+            out.extend(v.to_le_bytes());
+        }
+        out.extend(cd_size.to_le_bytes());
+        out.extend(cd_offset.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out
+    }
+
+    /// The central directory reads through `Interrupted` and short reads, as it did
+    /// through `read_to_end`.
+    #[test]
+    fn an_interrupted_read_of_the_central_directory_is_retried() {
+        let bytes = stored_zip(&["001.jpg", "002.jpg", "a/003.png"]);
+        let plain = read_central_directory(&mut Cursor::new(bytes.clone())).unwrap();
+        let mut flaky = Interrupting {
+            inner: Cursor::new(bytes),
+            flip: false,
+        };
+        let got = read_central_directory(&mut flaky).unwrap();
+        let names = |e: &[ZipEntry]| e.iter().map(|e| e.filename.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&got), names(&plain));
+        assert_eq!(names(&got), ["001.jpg", "002.jpg", "a/003.png"]);
+    }
 }
