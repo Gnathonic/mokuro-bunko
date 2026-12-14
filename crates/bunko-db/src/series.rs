@@ -124,35 +124,11 @@ fn numeric(row: &Row<'_>, idx: usize) -> rusqlite::Result<Option<Number>> {
     })
 }
 
-/// Parse a JSON object directly from SQLite's row buffer without an intermediate `String` copy.
-fn load_json_object_col(row: &Row<'_>, idx: usize) -> rusqlite::Result<Map<String, Value>> {
-    match row.get_ref(idx)? {
-        ValueRef::Text(b) | ValueRef::Blob(b) => {
-            if b == b"{}" || b.is_empty() {
-                return Ok(Map::new());
-            }
-            Ok(match serde_json::from_slice::<Value>(b) {
-                Ok(Value::Object(map)) => map,
-                _ => Map::new(),
-            })
-        }
-        _ => Ok(Map::new()),
-    }
-}
-
-/// Parse a JSON array directly from SQLite's row buffer without an intermediate `String` copy.
-fn load_json_array_col(row: &Row<'_>, idx: usize) -> rusqlite::Result<Vec<Value>> {
-    match row.get_ref(idx)? {
-        ValueRef::Text(b) | ValueRef::Blob(b) => {
-            if b == b"[]" || b.is_empty() {
-                return Ok(Vec::new());
-            }
-            Ok(match serde_json::from_slice::<Value>(b) {
-                Ok(Value::Array(items)) => items,
-                _ => Vec::new(),
-            })
-        }
-        _ => Ok(Vec::new()),
+/// `_load_json_object(raw, [])`.
+pub(crate) fn load_json_array(raw: Option<&str>) -> Vec<Value> {
+    match raw.map(serde_json::from_str::<Value>) {
+        Some(Ok(Value::Array(items))) => items,
+        _ => Vec::new(),
     }
 }
 
@@ -160,14 +136,14 @@ fn facts_from_row(r: &Row<'_>) -> rusqlite::Result<SeriesFacts> {
     Ok(SeriesFacts {
         series_key: text(r, 0)?,
         series_title: text(r, 1)?,
-        external_ids: load_json_object_col(r, 2)?,
-        titles: load_json_object_col(r, 3)?,
-        synonyms: load_json_array_col(r, 4)?,
+        external_ids: load_json_object(opt_text(r, 2)?.as_deref()),
+        titles: load_json_object(opt_text(r, 3)?.as_deref()),
+        synonyms: load_json_array(opt_text(r, 4)?.as_deref()),
         tag: opt_text(r, 5)?,
         unit: opt_text(r, 6)?,
         facts_updated_at: text(r, 7)?,
         spine_offset: numeric(r, 8)?,
-        volume_offsets: load_json_object_col(r, 9)?,
+        volume_offsets: load_json_object(opt_text(r, 9)?.as_deref()),
         updated_by: opt_text(r, 10)?,
         updated_at: text(r, 11)?,
     })
@@ -179,6 +155,10 @@ const SELECT_SERIES_FACTS_ONE: &str = "SELECT series_key, series_title, external
 const SELECT_SERIES_FACTS_ALL: &str = "SELECT series_key, series_title, external_ids, titles, \
     synonyms, tag, unit, facts_updated_at, spine_offset, volume_offsets, updated_by, updated_at \
     FROM series_facts";
+
+fn unicode_json(v: &Value) -> String {
+    pyfmt::dumps(v, JsonStyle::DEFAULT_UNICODE)
+}
 
 fn unicode_json_map(m: &Map<String, Value>) -> String {
     let mut out = String::from("{");
@@ -236,7 +216,7 @@ impl Database {
                 .query_map([], |r| {
                     Ok(SeriesDisplayFacts {
                         series_key: text(r, 0)?,
-                        titles: load_json_object_col(r, 1)?,
+                        titles: load_json_object(opt_text(r, 1)?.as_deref()),
                         tag: opt_text(r, 2)?,
                     })
                 })?
@@ -246,14 +226,7 @@ impl Database {
 
     /// Insert or replace one series' facts and shelf alignment (`updated_at` = now).
     pub fn put_series_facts(&self, row: &SeriesFacts) -> Result<()> {
-        let mut synonyms = String::from("[");
-        for (i, v) in row.synonyms.iter().enumerate() {
-            if i > 0 {
-                synonyms.push_str(", ");
-            }
-            pyfmt::write_value(&mut synonyms, v, JsonStyle::DEFAULT_UNICODE);
-        }
-        synonyms.push(']');
+        let synonyms = unicode_json(&Value::Array(row.synonyms.clone()));
         self.write(|conn| {
             conn.prepare_cached(
                 "INSERT INTO series_facts (series_key, series_title, external_ids, titles, \
@@ -546,8 +519,8 @@ impl Database {
                     Ok(CommunityDetails {
                         series_key: text(r, 0)?,
                         score: r.get(1)?,
-                        tags: load_json_array_col(r, 2)?,
-                        genres: load_json_array_col(r, 3)?,
+                        tags: load_json_array(opt_text(r, 2)?.as_deref()),
+                        genres: load_json_array(opt_text(r, 3)?.as_deref()),
                         source: text(r, 4)?,
                         fetched_at: text(r, 5)?,
                     })
@@ -562,6 +535,29 @@ mod tests {
     use super::*;
     use crate::testutil::temp_db;
     use serde_json::json;
+
+    /// A facts column holding bytes that are not UTF-8 reads as before: decoded with
+    /// U+FFFD in their place, then parsed (it never reads as an empty object or list).
+    #[test]
+    fn a_facts_column_that_is_not_utf8_reads_with_replacement_characters() {
+        let (_dir, db) = temp_db();
+        db.put_series_facts(&facts("k", None)).unwrap();
+        db.write(|c| {
+            // {"ja": "<FF>"} and ["<FF>"], as text and as a blob.
+            c.execute(
+                "UPDATE series_facts SET titles = CAST(X'7B226A61223A2022FF227D' AS TEXT), \
+                 synonyms = X'5B22FF225D'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let got = db.get_series_facts("k").unwrap().unwrap();
+        assert_eq!(got.titles["ja"], "\u{FFFD}");
+        assert_eq!(got.synonyms, vec![json!("\u{FFFD}")]);
+        let listed = db.list_series_facts().unwrap();
+        assert_eq!(listed[0].titles, got.titles);
+    }
 
     fn facts(key: &str, offset: Option<Number>) -> SeriesFacts {
         SeriesFacts {
