@@ -47,7 +47,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-appender = "0.2"
 clap = { version = "4", features = ["derive", "env"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
-bcrypt = "0.17"
+bcrypt = "0.19"
 rand = "0.10"
 sha2 = "0.11"
 hex = "0.4"
