@@ -134,39 +134,54 @@ pub fn serve_for(
     req_headers: Option<&HeaderMap>,
 ) -> Option<Response> {
     let f = asset(module, file)?;
-    let etag = asset_etag(&f);
-    if let Some(req_h) = req_headers
-        && etag_matches(req_h, &etag)
-    {
-        let mut resp = Response::new(Body::empty());
-        *resp.status_mut() = StatusCode::NOT_MODIFIED;
-        let h = resp.headers_mut();
-        if let Ok(v) = HeaderValue::from_str(&etag) {
-            h.insert(header::ETAG, v);
-        }
-        if let Some(cc) = cache_control {
-            h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
-        }
-        return Some(resp);
-    }
     let accepts_gzip = req_headers.is_some_and(|h| {
         h.get(header::ACCEPT_ENCODING)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.contains("gzip"))
     });
+    let compressible = is_gzip_compressible(file);
     let borrowed = matches!(f.data, std::borrow::Cow::Borrowed(_));
     let key = format!("{module}/{file}");
-    let (body, is_gz) = if accepts_gzip
-        && is_gzip_compressible(file)
-        && let Some(gz) = gzipped_asset(&key, &f.data, borrowed)
-    {
-        (Body::from(gz), true)
+    let gz = if accepts_gzip && compressible {
+        gzipped_asset(&key, &f.data, borrowed)
     } else {
-        let b = match f.data {
+        None
+    };
+    // A strong ETag names one representation: the gzip body has its own.
+    let etag = {
+        let plain = asset_etag(&f);
+        if gz.is_some() {
+            format!("\"{}-gz\"", plain.trim_matches('"'))
+        } else {
+            plain
+        }
+    };
+    let finish = |h: &mut HeaderMap| {
+        if let Ok(v) = HeaderValue::from_str(&etag) {
+            h.insert(header::ETAG, v);
+        }
+        if compressible {
+            h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        }
+        if let Some(cc) = cache_control {
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
+        }
+    };
+    if let Some(req_h) = req_headers
+        && etag_matches(req_h, &etag)
+    {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+        finish(resp.headers_mut());
+        return Some(resp);
+    }
+    let is_gz = gz.is_some();
+    let body = match gz {
+        Some(gz) => Body::from(gz),
+        None => match f.data {
             std::borrow::Cow::Borrowed(b) => Body::from(b),
             std::borrow::Cow::Owned(v) => Body::from(v),
-        };
-        (b, false)
+        },
     };
     let mut resp = Response::new(body);
     let h = resp.headers_mut();
@@ -174,16 +189,10 @@ pub fn serve_for(
         header::CONTENT_TYPE,
         HeaderValue::from_static(content_type(file)),
     );
-    if let Ok(v) = HeaderValue::from_str(&etag) {
-        h.insert(header::ETAG, v);
-    }
     if is_gz {
         h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-        h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
     }
-    if let Some(cc) = cache_control {
-        h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
-    }
+    finish(h);
     Some(resp)
 }
 
@@ -223,4 +232,50 @@ pub async fn shared_static(
         "public, max-age=3600"
     };
     serve_for("_static", &file, Some(cache), Some(&headers)).unwrap_or_else(not_found_text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn get(accept: Option<&str>, if_none_match: Option<&str>) -> Response {
+        let mut h = HeaderMap::new();
+        if let Some(a) = accept {
+            h.insert(header::ACCEPT_ENCODING, HeaderValue::from_str(a).unwrap());
+        }
+        if let Some(t) = if_none_match {
+            h.insert(header::IF_NONE_MATCH, HeaderValue::from_str(t).unwrap());
+        }
+        serve_for("catalog", "catalog.js", Some("no-cache"), Some(&h)).unwrap()
+    }
+
+    fn etag(r: &Response) -> String {
+        r.headers()[header::ETAG].to_str().unwrap().to_string()
+    }
+
+    /// The gzip and the identity body of one asset are two representations with two
+    /// strong ETags, and each revalidates only itself.
+    #[test]
+    fn gzip_and_identity_have_their_own_etags() {
+        let gz = get(Some("gzip, br"), None);
+        let plain = get(None, None);
+        assert_eq!(gz.headers()[header::CONTENT_ENCODING], "gzip");
+        assert!(plain.headers().get(header::CONTENT_ENCODING).is_none());
+        assert_ne!(etag(&gz), etag(&plain));
+        for r in [&gz, &plain] {
+            assert_eq!(r.headers()[header::VARY], "Accept-Encoding");
+        }
+        assert_eq!(get(None, Some(&etag(&gz))).status(), StatusCode::OK);
+        assert_eq!(
+            get(Some("gzip"), Some(&etag(&plain))).status(),
+            StatusCode::OK
+        );
+        let not_modified = get(Some("gzip"), Some(&etag(&gz)));
+        assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(etag(&not_modified), etag(&gz));
+        assert_eq!(
+            get(None, Some(&etag(&plain))).status(),
+            StatusCode::NOT_MODIFIED
+        );
+    }
 }
