@@ -133,13 +133,7 @@ pub(crate) fn run_suite(root: &Path, packages: &[String], mode: Mode) -> Result<
             ),
             Mode::Report => (None, None),
         };
-        let run = [
-            "run",
-            "--locked",
-            "--no-input-handler",
-            "-P",
-            mode.profile(),
-        ];
+        let run = ["run", "--locked", "-P", mode.profile()];
         let mut phases: Vec<(&'static str, Command, Option<Instant>)> = Vec::new();
         let mut main = nextest(&run);
         main.args(&scope);

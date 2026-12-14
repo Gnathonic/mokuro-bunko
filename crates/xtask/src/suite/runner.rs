@@ -126,12 +126,12 @@ pub struct Phase {
     pub took: Duration,
 }
 
-/// How long a phase ended at its deadline gets to stop after SIGTERM before SIGKILL.
+/// How long a phase ended at its deadline gets to stop after SIGTERM before it is killed.
 const GRACE: Duration = Duration::from_secs(10);
 
-/// Run `cmd` with its output inherited. At `deadline` the process is ended (on Unix its
-/// whole process group: a phase with a deadline is started as a group of its own) and
-/// the phase is `cut`; a deadline already past starts nothing.
+/// Run `cmd` with its output inherited. At `deadline` the process is ended and the
+/// phase is `cut`; a deadline already past starts nothing. The child stays in this
+/// process group, so a terminal's Ctrl-C reaches it and its tests together with xtask.
 pub fn run_phase(cmd: &mut Command, deadline: Option<Instant>) -> Result<Phase> {
     let start = Instant::now();
     if deadline.is_some_and(|d| d <= start) {
@@ -140,11 +140,6 @@ pub fn run_phase(cmd: &mut Command, deadline: Option<Instant>) -> Result<Phase> 
             cut: true,
             took: Duration::ZERO,
         });
-    }
-    #[cfg(unix)]
-    if deadline.is_some() {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
     }
     eprintln!("+ {cmd:?}");
     let mut child = cmd.spawn().with_context(|| format!("starting {cmd:?}"))?;
@@ -179,34 +174,29 @@ pub fn run_phase(cmd: &mut Command, deadline: Option<Instant>) -> Result<Phase> 
     }
 }
 
-/// End a phase at its deadline: SIGTERM to its process group, SIGKILL to what is left
-/// after [`GRACE`]. Elsewhere the process alone is killed.
+/// End a phase at its deadline. On Unix SIGTERM to the child, which then has [`GRACE`]
+/// to exit (cargo-nextest, the main phase's child, cancels its run, ends its tests and
+/// prints its summary); then, and elsewhere at once, it is killed. A grandchild of a
+/// later phase may outlive the cut by a moment.
 fn end(child: &mut Child) -> Result<()> {
     #[cfg(unix)]
-    {
-        let group = format!("-{}", child.id());
-        if signal_group("TERM", &group) {
-            let until = Instant::now() + GRACE;
-            while child.try_wait()?.is_none() && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(50));
-            }
+    if terminate(child.id()) {
+        let until = Instant::now() + GRACE;
+        while child.try_wait()?.is_none() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
         }
-        // The group outlives its leader while any member lives: end the stragglers too.
-        signal_group("KILL", &group);
     }
     let _ = child.kill();
     child.wait()?;
     Ok(())
 }
 
-/// `kill -<signal> -- -<pgid>`: whether it was sent. The group may already be gone,
-/// which is not an error.
+/// `kill -TERM <pid>`: whether it was sent.
 #[cfg(unix)]
-fn signal_group(signal: &str, group: &str) -> bool {
+fn terminate(pid: u32) -> bool {
     Command::new("kill")
-        .arg(format!("-{signal}"))
-        .arg("--")
-        .arg(group)
+        .arg("-TERM")
+        .arg(pid.to_string())
         .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
@@ -538,34 +528,6 @@ mod tests {
             "{:?}",
             p.took
         );
-    }
-
-    /// The cut ends the phase's whole process group: a child the phase started (as
-    /// nextest starts tests) does not outlive it.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_cut_phase_takes_its_children_with_it() {
-        let tmp = tempfile::tempdir().unwrap();
-        let pid_file = tmp.path().join("pid");
-        let mut c = Command::new("sh");
-        c.arg("-c")
-            .arg("sleep 30 & echo $! > \"$0\"; wait")
-            .arg(&pid_file);
-        let p = run_phase(&mut c, Some(Instant::now() + Duration::from_millis(300))).unwrap();
-        assert!(p.cut && !p.ok, "{:?}", p.took);
-        let pid = std::fs::read_to_string(&pid_file).unwrap();
-        // Gone, or a zombie waiting for its new parent to reap it.
-        let alive = |pid: &str| {
-            std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
-                .is_ok_and(|stat| !stat.rsplit(')').next().unwrap_or("").starts_with(" Z"))
-        };
-        for _ in 0..100 {
-            if !alive(&pid) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        panic!("the phase's child {} outlived the cut", pid.trim());
     }
 
     #[cfg(unix)]
