@@ -681,7 +681,11 @@ mod tests {
         let (_d, path) = write(&bytes);
         let mut zip = ZipArchive::open(&path).unwrap();
         assert_eq!(zip.entries()[0].size, 200 << 20);
-        let err = zip.read(0).err().expect("refused").to_string();
+        let err = zip
+            .read(0)
+            .map(|b| b.len())
+            .expect_err("refused")
+            .to_string();
         assert!(err.contains("bad CRC-32 or size for '1.jpg'"), "{err}");
 
         let mut bytes = stored_zip(&[("1.jpg", b"one", 3)]);
@@ -690,8 +694,8 @@ mod tests {
         let err = ZipArchive::open(&path)
             .unwrap()
             .read(0)
-            .err()
-            .expect("refused");
+            .map(|b| b.len())
+            .expect_err("refused");
         assert!(
             err.to_string().contains("bad CRC-32 or size for '1.jpg'"),
             "{err}"
