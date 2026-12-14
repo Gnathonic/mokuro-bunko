@@ -4,15 +4,15 @@
 //! callback when its end tag is seen, so a Depth: infinity listing of a large library
 //! never sits in memory whole.
 
-use quick_xml::events::Event;
+use quick_xml::events::{BytesRef, Event};
 use quick_xml::name::ResolveResult;
 use quick_xml::reader::NsReader;
 use tokio::io::AsyncBufRead;
 
 use crate::backend::HashKind;
 
-const DAV_NS: &[u8] = b"DAV:";
-const OC_NS: &[u8] = b"http://owncloud.org/ns";
+const DAV_NS: &str = "DAV:";
+const OC_NS: &str = "http://owncloud.org/ns";
 
 /// The properties every listing asks for.
 pub const PROPFIND_NODE: &str = concat!(
@@ -71,33 +71,33 @@ enum Tag {
     Other,
 }
 
-fn tag(ns: &ResolveResult, local: &[u8]) -> Tag {
+fn tag(ns: &ResolveResult, local: &str) -> Tag {
     let ns = match ns {
         ResolveResult::Bound(n) => n.as_ref(),
-        _ => b"",
+        _ => "",
     };
     if ns == DAV_NS {
         match local {
-            b"multistatus" => Tag::Multistatus,
-            b"response" => Tag::Response,
-            b"href" => Tag::Href,
-            b"propstat" => Tag::Propstat,
-            b"prop" => Tag::Prop,
-            b"status" => Tag::Status,
-            b"resourcetype" => Tag::ResourceType,
-            b"collection" => Tag::Collection,
-            b"getcontentlength" => Tag::ContentLength,
-            b"getlastmodified" => Tag::LastModified,
-            b"creationdate" => Tag::CreationDate,
-            b"getetag" => Tag::Etag,
-            b"quota-available-bytes" => Tag::QuotaAvailable,
-            b"quota-used-bytes" => Tag::QuotaUsed,
+            "multistatus" => Tag::Multistatus,
+            "response" => Tag::Response,
+            "href" => Tag::Href,
+            "propstat" => Tag::Propstat,
+            "prop" => Tag::Prop,
+            "status" => Tag::Status,
+            "resourcetype" => Tag::ResourceType,
+            "collection" => Tag::Collection,
+            "getcontentlength" => Tag::ContentLength,
+            "getlastmodified" => Tag::LastModified,
+            "creationdate" => Tag::CreationDate,
+            "getetag" => Tag::Etag,
+            "quota-available-bytes" => Tag::QuotaAvailable,
+            "quota-used-bytes" => Tag::QuotaUsed,
             _ => Tag::Other,
         }
     } else if ns == OC_NS {
         match local {
-            b"checksums" => Tag::Checksums,
-            b"checksum" => Tag::Checksum,
+            "checksums" => Tag::Checksums,
+            "checksum" => Tag::Checksum,
             _ => Tag::Other,
         }
     } else {
@@ -191,15 +191,26 @@ pub async fn parse_multistatus<R: AsyncBufRead + Unpin + Send>(
         let (ns, ev) = reader
             .read_resolved_event_into_async(&mut buf)
             .await
-            .map_err(|e| ParseError::malformed(e.to_string()))?;
+            .map_err(|e| {
+                // Past the root, whatever quick-xml cannot read (the text of a 500 with
+                // a bare `&` in it, say) is a body that goes on after the multistatus.
+                if closed {
+                    ParseError::cut_short(AFTER_ROOT)
+                } else {
+                    ParseError::malformed(e.to_string())
+                }
+            })?;
         match ev {
             Event::Start(_) | Event::Empty(_) | Event::CData(_) if closed => {
                 return Err(ParseError::cut_short(AFTER_ROOT));
             }
             Event::Text(t) if closed => {
-                if !t.iter().all(u8::is_ascii_whitespace) {
+                if !t.bytes().all(|b| b.is_ascii_whitespace()) {
                     return Err(ParseError::cut_short(AFTER_ROOT));
                 }
+            }
+            Event::GeneralRef(_) if closed => {
+                return Err(ParseError::cut_short(AFTER_ROOT));
             }
             Event::Start(s) => {
                 let t = tag(&ns, s.local_name().as_ref());
@@ -230,15 +241,10 @@ pub async fn parse_multistatus<R: AsyncBufRead + Unpin + Send>(
                 }
                 closed = stack.is_empty();
             }
-            Event::Text(t) => {
-                let s = t
-                    .unescape()
-                    .map_err(|e| ParseError::malformed(e.to_string()))?;
-                text.push_str(&s);
-            }
-            Event::CData(c) => {
-                text.push_str(&String::from_utf8_lossy(&c.into_inner()));
-            }
+            Event::Text(t) => text.push_str(&t),
+            // quick-xml reports `&amp;` and `&#38;` as events of their own.
+            Event::GeneralRef(r) => push_ref(&mut text, &r)?,
+            Event::CData(c) => text.push_str(&c),
             Event::End(_) => {
                 let Some(t) = stack.pop() else {
                     return Err(ParseError::malformed("unbalanced end tag"));
@@ -334,6 +340,24 @@ pub async fn parse_multistatus<R: AsyncBufRead + Unpin + Send>(
     Ok(())
 }
 
+/// A character reference or one of XML's five predefined entities. Any other entity is
+/// one a DTD would have to define, and DTDs are not read: a malformed answer.
+fn push_ref(text: &mut String, r: &BytesRef<'_>) -> Result<(), ParseError> {
+    if r.is_char_ref() {
+        let c = r
+            .resolve_char_ref()
+            .map_err(|e| ParseError::malformed(e.to_string()))?
+            .ok_or_else(|| ParseError::malformed("bad character reference"))?;
+        text.push(c);
+    } else {
+        let Some(s) = quick_xml::escape::resolve_xml_entity(r) else {
+            return Err(ParseError::malformed(format!("unknown entity &{};", &**r)));
+        };
+        text.push_str(s);
+    }
+    Ok(())
+}
+
 /// The best hash in an `oc:checksums` value (`SHA256:…` over `SHA1:…` over `MD5:…`).
 pub fn best_checksum(s: &str) -> Option<(HashKind, String)> {
     let mut best: Option<(u8, HashKind, String)> = None;
@@ -396,6 +420,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn references_are_resolved_in_values() {
+        let xml = r#"<D:multistatus xmlns:D="DAV:"><D:response><D:href> /a&amp;b/&#x41;&#66; c&lt;.cbz </D:href><D:propstat><D:prop><D:getetag>&quot;&#32;x&quot;</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
+        let v = parse(xml).await;
+        assert_eq!(v[0].href, "/a&b/AB c<.cbz");
+        assert_eq!(v[0].etag.as_deref(), Some("\" x\""));
+        for bad in ["&bogus;", "&#0;", "a & b"] {
+            let body = format!(
+                r#"<D:multistatus xmlns:D="DAV:"><D:response><D:href>{bad}</D:href></D:response></D:multistatus>"#
+            );
+            let r = parse_multistatus(body.as_bytes(), &mut |_| {}).await;
+            assert!(
+                matches!(
+                    r,
+                    Err(ParseError {
+                        cut_short: false,
+                        ..
+                    })
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn rejects_non_multistatus() {
         let mut n = 0;
         assert!(
@@ -431,6 +479,9 @@ mod tests {
         for tail in [
             "Internal Server Error",
             "\nInternal Server Error\n",
+            // quick-xml cannot read a bare `&`; it is still text after the root.
+            "Internal Server Error: a & b",
+            "&amp;",
             "<![CDATA[x]]>",
             "<D:response/>",
             r#"<D:multistatus xmlns:D="DAV:"></D:multistatus>"#,
