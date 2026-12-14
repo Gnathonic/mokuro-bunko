@@ -2,14 +2,6 @@
 
 ## [Unreleased]
 
-### Added
-- **Mokuro Reader's in-browser OCR comes from bunko.** Every release carries
-  `bunko-web-<version>.tar.gz`: Bunko's PP-OCR page reader and line layout compiled to
-  WebAssembly, which Mokuro Reader builds its in-browser OCR from (it is not a download
-  for people). The crate, `crates/bunko-web`, is brianhvo02's
-  ([#145](https://github.com/Gnathonic/mokuro-bunko/pull/145)); `cargo xtask web-pack`
-  builds the package, and CI builds it for every pull request.
-
 ### Changed
 - **OCR and the server use less memory, and some paths are faster.** This is a
   memory and speed pass over the PP-OCR, VLM, Torch and ncnn pipelines, WebDAV, the
@@ -28,6 +20,36 @@
 - **The main database's write-ahead log is held to 8 MiB** after each checkpoint,
   as the analytics database's already was, instead of keeping the largest size it
   ever reached.
+
+## [0.8.0-beta.2] - 2026-12-14
+
+A small follow-up to beta.1: a fix for updates on Linux, the dependency updates
+that had been waiting, and the package Mokuro Reader's in-browser OCR is built
+from. An installed beta.1 OCR pack keeps working: updating downloads no new pack.
+
+### Added
+- **Mokuro Reader's in-browser OCR comes from bunko.** Every release carries
+  `bunko-web-<version>.tar.gz`: Bunko's PP-OCR page reader and line layout compiled to
+  WebAssembly, which Mokuro Reader builds its in-browser OCR from (it is not a download
+  for people). The crate, `crates/bunko-web`, is brianhvo02's
+  ([#145](https://github.com/Gnathonic/mokuro-bunko/pull/145)); `cargo xtask web-pack`
+  builds the package, and CI builds it for every pull request.
+
+### Changed
+- **Dependencies are up to date.** The larger moves are quick-xml 0.42, sha2 0.11,
+  rand 0.10 and tokio-tungstenite 0.30 (for the processor's connection), with 17
+  smaller ones, plus the Android build tools and the image the libtorch packs are
+  built in. WebDAV answers are unchanged for well-formed requests. A request body
+  that is not valid UTF-8, or that declares more than 128 namespaces at once, is now
+  refused as malformed.
+- **Tested with Mokuro Reader 1.12.2.** The interoperability tests (local and synced
+  folders, Google Drive, OneDrive, MEGA and rclone) now run against the released reader.
+
+### Fixed
+- **An update on Linux no longer fails now and then with "Text file busy".** The
+  updater starts the program it has just written. If another part of Bunko started
+  a process at that moment, Linux could refuse to run the new file, and the update
+  failed until the next try. Bunko now starts it again for up to two seconds.
 
 ## [0.8.0-beta.1] - 2026-12-13
 

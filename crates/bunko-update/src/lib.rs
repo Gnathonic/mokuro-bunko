@@ -847,7 +847,8 @@ pub fn restart() -> std::io::Result<std::convert::Infallible> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        Err(std::process::Command::new(&exe).args(&args).exec())
+        // The update has just written it (`tools::retry_busy`).
+        tools::retry_busy(|| Err(std::process::Command::new(&exe).args(&args).exec()))
     }
     #[cfg(not(unix))]
     {

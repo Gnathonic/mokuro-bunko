@@ -1638,16 +1638,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn quit_stops_the_setup_apps_the_tray_started() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let cli = dir.path().join("mokuro-bunko");
         // A setup app that runs until stopped (and ignores SIGTERM in `stubborn`).
-        std::fs::write(
+        crate::test_exe::write_executable(
             &cli,
             "#!/bin/sh\n[ -n \"$STUBBORN\" ] && trap '' TERM\nwhile :; do sleep 0.1; done\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let helpers = Helpers::default();
         let start = |env: &[(String, OsString)]| {
             let r = spawn_setup_app(&cli, env, "/app/", true, |_| {}).unwrap();
@@ -1737,14 +1734,12 @@ mod tests {
     /// writes its arguments to `<dir>/args`.
     #[cfg(unix)]
     fn stand_in(path: &Path, version: &str) {
-        use std::os::unix::fs::PermissionsExt;
         let args = path.with_file_name("args");
         let script = format!(
             "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo '{version}'; exit 0; }}\necho \"$@\" > '{}.tmp' && mv '{0}.tmp' '{0}'\n",
             args.display()
         );
-        std::fs::write(path, script).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exe::write_executable(path, &script);
     }
 
     #[cfg(unix)]

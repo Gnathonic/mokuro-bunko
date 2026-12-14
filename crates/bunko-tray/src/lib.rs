@@ -22,6 +22,8 @@ pub mod selfupdate;
 pub mod session;
 pub mod status;
 pub mod supervise;
+#[cfg(all(test, unix))]
+mod test_exe;
 pub mod trayconf;
 pub mod window;
 

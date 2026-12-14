@@ -82,6 +82,10 @@ pub struct FakeConfig {
     /// A cancelled volume ends with `RunError::Fatal` instead of `Cancelled`, as a page
     /// pipeline whose feeder saw the cancel first may report it.
     pub fatal_on_cancel: bool,
+    /// `(n, pause)`: each runner pauses this long before its n-th page (counted from 1
+    /// across its volumes), as a host that stops the process for a moment does. The
+    /// pause is not made up afterwards ([`FakePipeline::worst_stall`] reports it).
+    pub stall: Option<(u64, Duration)>,
 }
 
 /// The fake engine. Cheap to clone (clones share their counters).
@@ -96,6 +100,8 @@ struct Inner {
     opened: AtomicU64,
     ended: AtomicU64,
     ran: Mutex<Vec<String>>,
+    /// See [`FakePipeline::worst_stall`].
+    worst_stall: Mutex<Duration>,
 }
 
 impl FakeConfig {
@@ -113,12 +119,24 @@ impl FakePipeline {
                 opened: AtomicU64::new(0),
                 ended: AtomicU64::new(0),
                 ran: Mutex::new(Vec::new()),
+                worst_stall: Mutex::new(Duration::ZERO),
             }),
         }
     }
 
     pub fn config(&self) -> &FakeConfig {
         &self.inner.config
+    }
+
+    /// The longest any runner's page came out later than one page time after the page
+    /// before it, over every runner so far: how long the host stalled the fake (or the
+    /// thread taking its pages) at worst. A runner's pages come out one page time apart
+    /// at most, across volume boundaries too, so anything past that is the host's
+    /// (waits for `hold` or `hold_file` aside). A
+    /// benchmark ends a trial at the first page that fills its window, so a stall
+    /// inside the window is never made up and shows as a slower device.
+    pub fn worst_stall(&self) -> Duration {
+        *self.inner.worst_stall.lock()
     }
 
     /// How many sessions were opened.
@@ -305,6 +323,7 @@ impl PagePipeline for FakePipeline {
             started: Instant::now(),
             items: AtomicU64::new(0),
             behind: Mutex::new(Duration::ZERO),
+            last_page: Mutex::new(None),
             device,
             detect,
             precision,
@@ -324,6 +343,8 @@ struct FakeRunner {
     items: AtomicU64,
     /// How far behind schedule the last volume ended, owed by the next ([`Pacer`]).
     behind: Mutex<Duration>,
+    /// When this runner's last page came out ([`FakePipeline::worst_stall`]).
+    last_page: Mutex<Option<Instant>>,
     device: String,
     /// The detect stage's device, when the fake reports one (`detect_cpu_page_delay`).
     detect: Option<String>,
@@ -332,6 +353,20 @@ struct FakeRunner {
 }
 
 impl FakeRunner {
+    /// A page comes out now: how late it is after the one before it goes into
+    /// [`FakePipeline::worst_stall`].
+    fn note_page(&self) {
+        let now = Instant::now();
+        let Some(before) = self.last_page.lock().replace(now) else {
+            return;
+        };
+        let late = now
+            .saturating_duration_since(before)
+            .saturating_sub(self.page_delay());
+        let mut worst = self.pipeline.worst_stall.lock();
+        *worst = (*worst).max(late);
+    }
+
     fn page_delay(&self) -> Duration {
         let config = &self.pipeline.config;
         let cpu = config.cpu_page_delay.filter(|_| self.device == "cpu");
@@ -470,6 +505,7 @@ impl FakeRunner {
             }
             // The page schedule starts after the wait, not before it.
             pacer = Pacer::start(Duration::ZERO);
+            *self.last_page.lock() = None;
         }
         let total = names.len() as u32;
         let mut out_pages = Vec::new();
@@ -479,6 +515,7 @@ impl FakeRunner {
             }
             if i + 1 == names.len()
                 && let Some(hold) = &config.hold
+                && hold.load(Ordering::SeqCst)
             {
                 while hold.load(Ordering::SeqCst) {
                     if cancel.is_cancelled() {
@@ -486,6 +523,13 @@ impl FakeRunner {
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
+                // A test's hold, not the host's stall.
+                *self.last_page.lock() = None;
+            }
+            if let Some((n, pause)) = config.stall
+                && self.items.load(Ordering::SeqCst) + 1 == n
+            {
+                std::thread::sleep(pause);
             }
             if config.fatal_volumes.contains(&meta.claim)
                 || config.fatal_volumes.contains(&meta.stem)
@@ -495,6 +539,7 @@ impl FakeRunner {
                 ));
             }
             self.items.fetch_add(1, Ordering::SeqCst);
+            self.note_page();
             let blocks = match &config.page_text {
                 Some(text) => json!([{
                     "box": [10, 10, 40, 110],
