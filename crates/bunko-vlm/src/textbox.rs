@@ -464,38 +464,23 @@ pub fn charspot_chain_strided(
     if n == 0 {
         return Vec::new();
     }
+    // The reference's walk, term for term (numpy `argmax` over the whole row with the
+    // used entries at -inf: a NaN wins at its first index, ties go to the first index).
+    let mut used = vec![false; n];
     let mut cur = argmax(start.iter().copied());
     let mut seq = Vec::with_capacity(n);
     seq.push(cur);
-    let mut unused: Vec<usize> = (0..n).filter(|&k| k != cur).collect();
-    while !unused.is_empty() {
+    used[cur] = true;
+    while seq.len() < n {
         let row = &pair[cur * stride..cur * stride + n];
-        let mut best_pos = 0usize;
-        let mut best_next = row[unused[0]];
-        for (pos, &k) in unused.iter().enumerate().skip(1) {
-            let v = row[k];
-            if v > best_next {
-                best_next = v;
-                best_pos = pos;
-            }
+        let next = |k: usize| if used[k] { f32::NEG_INFINITY } else { row[k] };
+        let mut j = argmax((0..n).map(next));
+        if end[cur] > next(j) {
+            let rest: Vec<usize> = (0..n).filter(|&k| !used[k]).collect();
+            j = rest[argmax(rest.iter().map(|&k| start[k]))];
         }
-        // Preserve numpy's `argmax` over the full row with used entries set to -inf:
-        // when every unused entry is <= -inf (or NaN), ties break to index 0 if unused,
-        // else first unused index — unless all entries are -inf, in which case `cur`
-        // might have been 0. Since unused is kept in ascending order, `unused[0]` is
-        // the smallest unused index (and `end[cur] > -inf` restarts on `start` anyway).
-        if end[cur] > best_next {
-            let mut best_start = start[unused[0]];
-            best_pos = 0;
-            for (pos, &k) in unused.iter().enumerate().skip(1) {
-                if start[k] > best_start {
-                    best_start = start[k];
-                    best_pos = pos;
-                }
-            }
-        }
-        let j = unused.remove(best_pos);
         seq.push(j);
+        used[j] = true;
         cur = j;
     }
     seq
@@ -1398,6 +1383,73 @@ mod tests {
             ),
             vec![0]
         );
+    }
+
+    /// The chain on strided rows is the reference's (kept verbatim here) on inputs
+    /// with NaN, -inf and ties, where a skip-the-NaN walk picked another successor.
+    #[test]
+    fn the_strided_chain_is_the_reference_with_nan_and_ties() {
+        fn reference(pair: &[f32], start: &[f32], end: &[f32]) -> Vec<usize> {
+            let n = start.len();
+            if n == 0 {
+                return Vec::new();
+            }
+            let mut used = vec![false; n];
+            let mut cur = argmax(start.iter().copied());
+            let mut seq = Vec::with_capacity(n);
+            seq.push(cur);
+            used[cur] = true;
+            while seq.len() < n {
+                let row = &pair[cur * n..(cur + 1) * n];
+                let next = |k: usize| if used[k] { f32::NEG_INFINITY } else { row[k] };
+                let mut j = argmax((0..n).map(next));
+                if end[cur] > next(j) {
+                    let rest: Vec<usize> = (0..n).filter(|&k| !used[k]).collect();
+                    j = rest[argmax(rest.iter().map(|&k| start[k]))];
+                }
+                seq.push(j);
+                used[j] = true;
+                cur = j;
+            }
+            seq
+        }
+        // A NaN successor wins at its index (numpy argmax), not the largest number.
+        let pair = [0.0, 0.9, f32::NAN, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let (start, end) = ([1.0, 0.0, 0.0], [0.0; 3]);
+        assert_eq!(charspot_chain_strided(&pair, 3, &start, &end), [0, 2, 1]);
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut pick = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            match seed % 9 {
+                0 => f32::NAN,
+                1 => f32::NEG_INFINITY,
+                2 => 0.5,
+                _ => (seed >> 40) as f32 / (1u64 << 24) as f32,
+            }
+        };
+        for n in 1..9usize {
+            for _ in 0..200 {
+                let stride = n + 3;
+                let mut strided = vec![0.0f32; n * stride];
+                let mut dense = vec![0.0f32; n * n];
+                for r in 0..n {
+                    for c in 0..n {
+                        let v = pick();
+                        strided[r * stride + c] = v;
+                        dense[r * n + c] = v;
+                    }
+                }
+                let start: Vec<f32> = (0..n).map(|_| pick()).collect();
+                let end: Vec<f32> = (0..n).map(|_| pick()).collect();
+                assert_eq!(
+                    charspot_chain_strided(&strided, stride, &start, &end),
+                    reference(&dense, &start, &end),
+                    "n={n}"
+                );
+            }
+        }
     }
 
     #[test]
