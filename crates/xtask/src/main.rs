@@ -17,6 +17,7 @@ mod manifest;
 mod names;
 mod notes;
 mod sign;
+mod suite;
 mod torch_pack;
 mod torch_specs;
 mod util;
@@ -64,6 +65,8 @@ enum Cmd {
     WebPack(web_pack::WebPackArgs),
     /// The cross-party test rig: performance and interop suites against a real server.
     Interop(interop::InteropArgs),
+    /// Run the test suite against its time limits (`suite install`, `suite setup`).
+    Suite(suite::SuiteArgs),
 }
 
 #[derive(clap::Args)]
@@ -102,6 +105,7 @@ fn main() -> Result<()> {
         Cmd::VulkanPack(a) => vulkan_pack::run(&a).map(drop),
         Cmd::WebPack(a) => web_pack::run(&a).map(drop),
         Cmd::Interop(a) => interop::run(&a),
+        Cmd::Suite(a) => suite::run(&a),
     }
 }
 
