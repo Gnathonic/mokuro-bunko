@@ -1306,7 +1306,7 @@ mod library_ocr_tests {
         );
         assert!(
             c.detail
-                .contains("which opens the packs of 0.8.0-beta.1 to"),
+                .contains("which opens the packs of 0.8.0-beta.2 to"),
             "{}",
             c.detail
         );

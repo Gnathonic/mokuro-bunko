@@ -273,7 +273,7 @@ The 0.5 `mokuro` engine and the `ctd`, `animetext` and `rtdetr` detectors of 0.5
 
 | Pack | For | Download | On disk |
 |---|---|---|---|
-| `cu130` | NVIDIA GPUs, Turing or newer, driver ≥ 580 (Linux, Windows) | ~350 MB from the release + ~1.6 GB of NVIDIA CUDA libraries from NVIDIA's packages on PyPI | 2.5 GB |
+| `cu130` | NVIDIA GPUs, Turing or newer, driver ≥ 580 (Linux, Windows) | ~350 MB from the release + ~1.6 GB of NVIDIA CUDA libraries from NVIDIA's packages on PyPI | 3.2 GB (Windows: 2.5 GB) |
 | `rocm7.1` | AMD Radeon RX 6000 (gfx1030; RX 6600/6700 too: `HSA_OVERRIDE_GFX_VERSION=10.3.0` is set automatically), RX 7000, RX 9000 (Linux) | ~3 GB | 6.8 GB |
 | `cpu` | everything else (Linux x86_64, Windows, macOS on Apple silicon) | ~80 MB | 0.4 GB |
 

@@ -84,6 +84,8 @@ pub struct Pack {
     /// (ROCm: an unusable temporary folder); [`Pack::devices`] reports them.
     pub warnings: Vec<String>,
     api: Api,
+    /// [`Pack::prepare_cudnn`]'s outcome, decided once per process.
+    cudnn: std::sync::OnceLock<Result<(), String>>,
     // Never dlclose'd: see the module docs.
     _lib: ManuallyDrop<libloading::Library>,
 }
@@ -241,7 +243,131 @@ fn cstring(s: &str, what: &str) -> Result<CString, String> {
     CString::new(s).map_err(|_| format!("{what} contains a NUL byte"))
 }
 
+/// cuDNN's component libraries, which its dispatcher (`libcudnn.so.9`, `cudnn64_9.dll`)
+/// loads by name on its first call, in dependency order (graph first). A CUDA graph with
+/// convolutions (the block detector, the text-box models) makes it load them; when one
+/// is missing the dispatcher ends the process, which nothing can catch.
+pub fn cudnn_components(windows: bool) -> Vec<String> {
+    const NAMES: [&str; 7] = [
+        "graph",
+        "ops",
+        "cnn",
+        "adv",
+        "heuristic",
+        "engines_precompiled",
+        "engines_runtime_compiled",
+    ];
+    NAMES
+        .iter()
+        .map(|c| {
+            if windows {
+                format!("cudnn_{c}64_9.dll")
+            } else {
+                format!("libcudnn_{c}.so.9")
+            }
+        })
+        .collect()
+}
+
+/// Other pack libraries cuDNN's components load by bare name at run time (Windows):
+/// preloaded with them when the pack has them, so those loads find them too.
+#[cfg(windows)]
+const CUDNN_WINDOWS_RUNTIME: &[&str] = &[
+    "cublasLt64_13.dll",
+    "nvrtc64_130_0.dll",
+    "nvrtc-builtins64_130.dll",
+];
+
+/// The cuDNN component libraries missing from `lib_dir`.
+pub fn missing_cudnn(lib_dir: &Path, windows: bool) -> Vec<String> {
+    cudnn_components(windows)
+        .into_iter()
+        .filter(|f| !lib_dir.join(f).is_file())
+        .collect()
+}
+
+/// Whether a pack of `variant` with libraries in `lib_dir` can give cuDNN its
+/// components: always for a pack that is not CUDA's, else when none is missing.
+pub fn check_cudnn(variant: &str, lib_dir: &Path, windows: bool) -> Result<(), String> {
+    if !variant.starts_with("cu") {
+        return Ok(());
+    }
+    let missing = missing_cudnn(lib_dir, windows);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "the backend pack lacks cuDNN's {} (in {}), which this model needs on the GPU; run 'mokuro-bunko install-ocr --force'",
+        missing.join(", "),
+        lib_dir.display()
+    ))
+}
+
 impl Pack {
+    /// Makes cuDNN usable before a graph that may call it goes onto an NVIDIA GPU (the
+    /// block detector, the text-box models); decided once per process, and an error
+    /// is that GPU route's load error (its caller falls back to the CPU).
+    ///
+    /// - Every pack: its `lib/` must hold all of cuDNN's component libraries
+    ///   ([`cudnn_components`]): a damaged or development pack without them would end
+    ///   the process at the first convolution.
+    /// - Windows: the dispatcher loads them with a bare-name `LoadLibrary`, which
+    ///   searches neither the pack's `lib/` (made known with `AddDllDirectory`, which
+    ///   only `LOAD_LIBRARY_SEARCH_*` loads use) nor, without PATH, anything else that
+    ///   holds them. So they are loaded here first, by full path: Windows resolves a
+    ///   bare-name load to a module of that name that is already loaded, whatever its
+    ///   directory (the "Dynamic-Link Library Search Order" rule PyTorch relies on when
+    ///   it preloads its `lib` folder). The process's search order stays as it was.
+    /// - Linux: nothing to load: the dispatcher's RUNPATH is `$ORIGIN`, and its
+    ///   `dlopen()` searches the caller's RUNPATH, the pack's flat `lib/`.
+    ///
+    /// Not a CUDA pack: nothing to do.
+    pub fn prepare_cudnn(&self) -> Result<(), String> {
+        self.cudnn
+            .get_or_init(|| {
+                if !self.manifest.variant.starts_with("cu") {
+                    return Ok(());
+                }
+                let lib_dir = self.dir.join(&self.manifest.lib_dir);
+                check_cudnn(&self.manifest.variant, &lib_dir, cfg!(windows))?;
+                #[cfg(windows)]
+                {
+                    use libloading::os::windows::{LOAD_WITH_ALTERED_SEARCH_PATH, Library};
+                    let mut names = cudnn_components(true);
+                    names.extend(
+                        CUDNN_WINDOWS_RUNTIME
+                            .iter()
+                            .filter(|f| lib_dir.join(f).is_file())
+                            .map(|f| f.to_string()),
+                    );
+                    for f in &names {
+                        let p = lib_dir.join(f);
+                        // SAFETY: NVIDIA's cuDNN/CUDA libraries from the pack; the
+                        // altered search path resolves their imports next to them.
+                        let lib =
+                            unsafe { Library::load_with_flags(&p, LOAD_WITH_ALTERED_SEARCH_PATH) }
+                                .map_err(|e| {
+                                    let m = abi::error_chain(&e);
+                                    format!(
+                                        "cannot load {}: {}",
+                                        p.display(),
+                                        abi::explain_load_error(&m).unwrap_or(m)
+                                    )
+                                })?;
+                        // Kept for the life of the process, as the pack's libtorch is.
+                        std::mem::forget(lib);
+                    }
+                    tracing::info!(
+                        "cuDNN: preloaded {} from {}",
+                        names.join(", "),
+                        lib_dir.display()
+                    );
+                }
+                Ok(())
+            })
+            .clone()
+    }
+
     /// Opens the pack in `dir`: manifest, library, ABI check, `bt_init`.
     pub fn open(dir: &Path, cpu_only: bool) -> Result<Pack, PackLoadError> {
         let manifest = read_manifest(dir)?;
@@ -320,6 +446,7 @@ impl Pack {
             env: rocm.set,
             warnings,
             api,
+            cudnn: std::sync::OnceLock::new(),
             _lib: ManuallyDrop::new(lib),
         };
         let cfg = InitConfig {
@@ -567,5 +694,36 @@ impl Loaded {
             ));
         }
         Ok(found)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A CUDA pack without cuDNN's components is refused for the routes that need
+    /// them (the caller then reads on the CPU) instead of reaching the dispatcher,
+    /// which would end the process; other packs need none.
+    #[test]
+    fn a_cuda_pack_without_cudnn_components_is_refused() {
+        for windows in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let names = cudnn_components(windows);
+            assert_eq!(names.len(), 7);
+            assert!(check_cudnn("cpu", dir.path(), windows).is_ok());
+            assert!(check_cudnn("rocm7.1", dir.path(), windows).is_ok());
+            let e = check_cudnn("cu130", dir.path(), windows).unwrap_err();
+            assert!(e.contains(&names[0]) && e.contains("install-ocr"), "{e}");
+            for n in &names[1..] {
+                std::fs::write(dir.path().join(n), b"x").unwrap();
+            }
+            assert_eq!(missing_cudnn(dir.path(), windows), vec![names[0].clone()]);
+            let e = check_cudnn("cu130", dir.path(), windows).unwrap_err();
+            assert!(e.contains(&names[0]) && !e.contains(&names[1]), "{e}");
+            std::fs::write(dir.path().join(&names[0]), b"x").unwrap();
+            assert!(check_cudnn("cu130", dir.path(), windows).is_ok());
+        }
+        assert_eq!(cudnn_components(true)[0], "cudnn_graph64_9.dll");
+        assert_eq!(cudnn_components(false)[0], "libcudnn_graph.so.9");
     }
 }
