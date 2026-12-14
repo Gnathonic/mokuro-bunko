@@ -72,7 +72,7 @@ quick-xml = "0.42"
 natord = "1"
 uuid = { version = "1", features = ["v4"] }
 semver = "1"
-ndarray = "0.16"
+ndarray = "0.17"
 ort = { version = "=2.0.0-rc.13", default-features = false }
 tempfile = "3"
 
