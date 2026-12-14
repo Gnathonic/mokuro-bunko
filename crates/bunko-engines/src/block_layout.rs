@@ -34,7 +34,7 @@ fn bands(crop: &Rgb, vertical: bool, pitch: f32) -> Vec<Band> {
     };
     let mut counts = vec![0; width];
     let mut extent = vec![(height, 0); width];
-    for (i, px) in crop.data.chunks_exact(3).enumerate() {
+    for (i, px) in crop.data.as_chunks::<3>().0.iter().enumerate() {
         // Green approximates luminance on monochrome manga. Ignore sparse noise below.
         if px[1] >= 145 {
             continue;
