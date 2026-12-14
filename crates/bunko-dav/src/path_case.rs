@@ -544,7 +544,8 @@ impl PathCase {
         let (canonical, verified) = if let Some(per_user) = per_user_rewrite(&path) {
             (per_user, false)
         } else if let Some(relative) = library_relative(&path) {
-            let (canon_rel, ok) = resolve_tracked(&self.canonicalizer.library, relative, None, true);
+            let (canon_rel, ok) =
+                resolve_tracked(&self.canonicalizer.library, relative, None, true);
             (format!("{LIBRARY_PREFIX}{canon_rel}"), ok)
         } else {
             (path.clone(), false)

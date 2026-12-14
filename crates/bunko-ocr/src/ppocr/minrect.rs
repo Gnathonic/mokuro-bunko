@@ -56,9 +56,12 @@ fn convex_hull_into(pts: &[[i32; 2]], scratch: &mut MinRectScratch) {
     scratch.idx.dedup_by(|a, b| pts[*a] == pts[*b]);
     scratch.hull.clear();
     if scratch.idx.len() <= 2 {
-        scratch
-            .hull
-            .extend(scratch.idx.iter().map(|&i| [pts[i][0] as f32, pts[i][1] as f32]));
+        scratch.hull.extend(
+            scratch
+                .idx
+                .iter()
+                .map(|&i| [pts[i][0] as f32, pts[i][1] as f32]),
+        );
         return;
     }
     let p = |i: usize| [pts[i][0] as i64, pts[i][1] as i64];
@@ -101,9 +104,12 @@ fn convex_hull_into(pts: &[[i32; 2]], scratch: &mut MinRectScratch) {
     {
         scratch.lower.rotate_left(start);
     }
-    scratch
-        .hull
-        .extend(scratch.lower.iter().map(|&i| [pts[i][0] as f32, pts[i][1] as f32]));
+    scratch.hull.extend(
+        scratch
+            .lower
+            .iter()
+            .map(|&i| [pts[i][0] as f32, pts[i][1] as f32]),
+    );
 }
 
 /// OpenCV `rotatingCalipers(..., CALIPERS_MINAREARECT)`: `[corner, side1, side2]`.

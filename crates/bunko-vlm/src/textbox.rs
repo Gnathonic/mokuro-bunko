@@ -855,8 +855,7 @@ pub fn charspot_part_chars(
             let n = det.boxes.len();
             let row = p * width;
             let sq = &pair[p * width * width..(p + 1) * width * width];
-            let seq =
-                charspot_chain_strided(sq, width, &start[row..row + n], &end[row..row + n]);
+            let seq = charspot_chain_strided(sq, width, &start[row..row + n], &end[row..row + n]);
             charspot_chars(&seq, &ids[row..row + n], det, classes, back)
         })
         .collect()

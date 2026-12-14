@@ -336,7 +336,9 @@ impl ZipArchive {
                     &self.path,
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
-                        format!("{name}: bad CRC-32 (got {got:#010x}, expected {expected_crc:#010x})"),
+                        format!(
+                            "{name}: bad CRC-32 (got {got:#010x}, expected {expected_crc:#010x})"
+                        ),
                     ),
                 ));
             }

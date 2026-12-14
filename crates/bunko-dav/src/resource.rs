@@ -452,7 +452,8 @@ impl Roots {
                     continue;
                 }
                 if matches.len() > 1
-                    && crate::path_case::on_disk_name(&base, canon, false).as_deref() != Some(*canon)
+                    && crate::path_case::on_disk_name(&base, canon, false).as_deref()
+                        != Some(*canon)
                 {
                     continue;
                 }

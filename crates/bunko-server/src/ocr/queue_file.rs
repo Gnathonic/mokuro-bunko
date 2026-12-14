@@ -200,10 +200,14 @@ pub fn etag(document: &Map<String, Value>) -> String {
         if i > 0 {
             text.push(',');
         }
-        let encoded_key = super::pyjson::dumps(&Value::String(k.clone()), super::pyjson::SORTED_COMPACT);
+        let encoded_key =
+            super::pyjson::dumps(&Value::String(k.clone()), super::pyjson::SORTED_COMPACT);
         text.push_str(&encoded_key);
         text.push(':');
-        text.push_str(&super::pyjson::dumps(&document[k], super::pyjson::SORTED_COMPACT));
+        text.push_str(&super::pyjson::dumps(
+            &document[k],
+            super::pyjson::SORTED_COMPACT,
+        ));
     }
     text.push('}');
     let digest = hex::encode(sha2::Sha256::digest(text.as_bytes()));

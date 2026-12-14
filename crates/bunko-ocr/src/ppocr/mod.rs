@@ -302,30 +302,31 @@ impl PpOcr {
             (h as f64 / size.1 as f64) as f32,
         );
         let (ox, oy) = (origin.0 as f32, origin.1 as f32);
-        self.det.run_f32_with(&[1, 3, size.1, size.0], tensor, |shape, prob| {
-            let (ph, pw) = match shape {
-                [_, _, ph, pw] => (*ph, *pw),
-                _ => {
-                    return Err(Error::ModelOutput(format!(
-                        "detector output shape {shape:?}"
-                    )));
-                }
-            };
-            Ok(
-                detect::db_postprocess_strided(&prob[..pw * ph], pw, pw, ph, &detect::PPOCR_DB)
-                    .into_iter()
-                    .map(|(q, score)| {
-                        let thickness = quad_thickness(&q);
-                        let mut page = q;
-                        for p in &mut page {
-                            p[0] = p[0] * sx + ox;
-                            p[1] = p[1] * sy + oy;
-                        }
-                        (page, score, thickness)
-                    })
-                    .collect(),
-            )
-        })
+        self.det
+            .run_f32_with(&[1, 3, size.1, size.0], tensor, |shape, prob| {
+                let (ph, pw) = match shape {
+                    [_, _, ph, pw] => (*ph, *pw),
+                    _ => {
+                        return Err(Error::ModelOutput(format!(
+                            "detector output shape {shape:?}"
+                        )));
+                    }
+                };
+                Ok(
+                    detect::db_postprocess_strided(&prob[..pw * ph], pw, pw, ph, &detect::PPOCR_DB)
+                        .into_iter()
+                        .map(|(q, score)| {
+                            let thickness = quad_thickness(&q);
+                            let mut page = q;
+                            for p in &mut page {
+                                p[0] = p[0] * sx + ox;
+                                p[1] = p[1] * sy + oy;
+                            }
+                            (page, score, thickness)
+                        })
+                        .collect(),
+                )
+            })
     }
 
     /// Detect at `scale` (page → detector) over overlapping tiles.

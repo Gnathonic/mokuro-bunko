@@ -15,7 +15,8 @@ const ALWAYS: &[(&str, &str)] = &[
 ];
 
 fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
-    s.len() >= suffix.len() && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
 fn is_no_cache_path(path: &str) -> bool {
@@ -25,8 +26,8 @@ fn is_no_cache_path(path: &str) -> bool {
 }
 
 pub async fn security_headers(req: Request, next: Next) -> Response {
-    let no_cache_path = matches!(*req.method(), Method::GET | Method::HEAD)
-        && is_no_cache_path(req.uri().path());
+    let no_cache_path =
+        matches!(*req.method(), Method::GET | Method::HEAD) && is_no_cache_path(req.uri().path());
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     for (name, value) in ALWAYS {

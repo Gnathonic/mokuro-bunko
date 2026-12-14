@@ -432,15 +432,17 @@ impl Database {
                 .execute(params![head, upper])?;
             let mut stale_keys = Vec::new();
             {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT volume_key FROM volume_uploads ORDER BY volume_key",
-                )?;
+                let mut stmt = conn
+                    .prepare_cached("SELECT volume_key FROM volume_uploads ORDER BY volume_key")?;
                 let mut rows = stmt.query([])?;
                 while let Some(row) = rows.next()? {
-                    let k = row
-                        .get_ref(0)?
-                        .as_str()
-                        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))?;
+                    let k = row.get_ref(0)?.as_str().map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?;
                     if bunko_core::sidecar_names::fold(k).starts_with(&folded_head)
                         && leads_nowhere(k)
                     {

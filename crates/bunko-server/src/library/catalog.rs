@@ -696,7 +696,12 @@ fn cover_headers(h: &mut HeaderMap, cover: &CoverFile) {
 /// Fast-check if `cover` (`<series>/<file>`) is an exact reachable cover already listed
 /// in the cached `LibrarySnapshot` (no `..`, no backslashes, no leading slash).
 fn cover_in_snapshot(deps: &LibraryDeps, cover: &str) -> bool {
-    if cover.starts_with('/') || cover.contains('\\') || cover.split('/').any(|s| s.is_empty() || s == "." || s == "..") {
+    if cover.starts_with('/')
+        || cover.contains('\\')
+        || cover
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == "..")
+    {
         return false;
     }
     let Some((series_name, _)) = cover.rsplit_once('/') else {
@@ -733,8 +738,7 @@ async fn serve_cover(deps: &LibraryDeps, cover: &str, headers: &HeaderMap) -> Re
             {
                 let name = candidate.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 let ext = pyunicode::lower(bunko_library::sidecar::py_suffix(name));
-                let content_type =
-                    image_type(&ext).ok_or_else(|| util::text(403, "Forbidden"))?;
+                let content_type = image_type(&ext).ok_or_else(|| util::text(403, "Forbidden"))?;
                 let (etag, last_modified) = cover_validators(&meta);
                 return Ok(CoverFile {
                     size: meta.len(),

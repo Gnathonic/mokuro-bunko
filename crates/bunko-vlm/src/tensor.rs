@@ -122,11 +122,7 @@ pub(crate) fn argmax_rows(v: &[f32], n: usize) -> Vec<u32> {
 
 /// Zero-copy argmax directly over an ORT `f32` or `f16` logits tensor `[b, vocab]`,
 /// avoiding per-step multi-megabyte `to_f32` copies in autoregressive decode loops.
-pub(crate) fn argmax_tensor(
-    v: &DynValue,
-    b: usize,
-    vocab: usize,
-) -> Result<Vec<u32>, VlmError> {
+pub(crate) fn argmax_tensor(v: &DynValue, b: usize, vocab: usize) -> Result<Vec<u32>, VlmError> {
     match v.dtype().tensor_type() {
         Some(TensorElementType::Float32) => {
             let slice = v.try_extract_tensor::<f32>().map_err(rt)?.1;
@@ -150,9 +146,7 @@ pub(crate) fn argmax_tensor(
                 .chunks_exact(vocab)
                 .map(|row| {
                     let mut best = 0usize;
-                    let mut best_val = row
-                        .first()
-                        .map_or(f32::NEG_INFINITY, |h| h.to_f32());
+                    let mut best_val = row.first().map_or(f32::NEG_INFINITY, |h| h.to_f32());
                     for (i, &h) in row.iter().enumerate().skip(1) {
                         let x = h.to_f32();
                         if x > best_val {

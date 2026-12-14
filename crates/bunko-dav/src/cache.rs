@@ -75,11 +75,7 @@ struct Entry {
 }
 
 impl Entry {
-    pub(super) fn from_prefix(
-        mut gz: Vec<u8>,
-        crc: crc32fast::Hasher,
-        raw_len: u64,
-    ) -> Self {
+    pub(super) fn from_prefix(mut gz: Vec<u8>, crc: crc32fast::Hasher, raw_len: u64) -> Self {
         let prefix_len = gz.len();
         let close_deflated = deflated_close();
         let mut final_crc = crc.clone();

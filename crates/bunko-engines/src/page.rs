@@ -591,7 +591,9 @@ impl Engines {
         } = match std::mem::replace(&mut work.state, State::Failed(String::new())) {
             State::Detected(d) => match *d {
                 Detected::Engine(first) => first,
-                Detected::Line(_) => return work.fail("engine got a page without first-read crops"),
+                Detected::Line(_) => {
+                    return work.fail("engine got a page without first-read crops");
+                }
             },
             State::Blocked(b) => return Self::read_blocks(work, *b, rec.as_ref()),
             _ => return work.fail("engine got a page that was not detected"),

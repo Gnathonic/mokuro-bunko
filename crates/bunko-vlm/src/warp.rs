@@ -255,11 +255,7 @@ fn warp_linear<const REPLICATE: bool, const SWAP_RB: bool>(
                     px[c] = sat(t + b * (u - t));
                 }
             }
-            *dpx = if SWAP_RB {
-                [px[2], px[1], px[0]]
-            } else {
-                px
-            };
+            *dpx = if SWAP_RB { [px[2], px[1], px[0]] } else { px };
         }
     }
 }

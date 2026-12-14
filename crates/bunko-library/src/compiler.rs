@@ -748,8 +748,9 @@ pub fn compile_series_volumes(
         // The cover stat is never cached: thumbnails appear on their own schedule.
         // Only a cover the folder lists for the volume (never a built name a host
         // might open in another spelling).
-        let cover = sidecar::listed_file_with_context(&cbz_path, ".webp", &listing, &losers, &folder)
-            .and_then(|path| fsutil::stat(&path));
+        let cover =
+            sidecar::listed_file_with_context(&cbz_path, ".webp", &listing, &losers, &folder)
+                .and_then(|path| fsutil::stat(&path));
         entry.cover_size = cover.as_ref().map(size_of);
         entry.cover_modified = cover.as_ref().map(py_mtime_int);
         entries.push(entry);

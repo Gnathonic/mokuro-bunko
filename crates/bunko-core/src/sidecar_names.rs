@@ -288,8 +288,8 @@ impl<'a> Folder<'a> {
                         }
                     }
                     map.entry(bf).or_default().push(idx);
-                } else if let Some(base) = strip_suffix_ci(name, ".webp")
-                    .or_else(|| strip_suffix_ci(name, ".nocover"))
+                } else if let Some(base) =
+                    strip_suffix_ci(name, ".webp").or_else(|| strip_suffix_ci(name, ".nocover"))
                 {
                     map.entry(stem_fold(base)).or_default().push(idx);
                 }

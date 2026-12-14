@@ -71,7 +71,10 @@ fn gzipped_asset(key: &str, raw: &[u8], borrowed: bool) -> Option<Bytes> {
 }
 
 fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
-    let Some(raw) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) else {
+    let Some(raw) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    else {
         return false;
     };
     let bare = etag.trim_matches('"');

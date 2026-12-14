@@ -967,7 +967,11 @@ async fn default_micro_probe_skips_offline_width_search() {
     assert_eq!(seen.fatal, None);
     assert_eq!(seen.exit, Some(Some(0)));
     assert_eq!(seen.ready.as_ref().unwrap()["tunable"], false);
-    assert_eq!(seen.trials.len(), 1, "only baseline trial runs without offline width search");
+    assert_eq!(
+        seen.trials.len(),
+        1,
+        "only baseline trial runs without offline width search"
+    );
     assert_eq!(seen.trials[0]["note"], "auto");
     assert_eq!(fake.opened(), 1);
 }

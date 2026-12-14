@@ -86,10 +86,7 @@ pub(super) async fn get(a: &Analytics, q: &ApiQuery) -> Response {
         let mut totals_map: HashMap<String, TrafficCounts> = HashMap::new();
         for r in &rows {
             *per_key.entry(r.key.clone()).or_default() += metric.of(&r.counts);
-            totals_map
-                .entry(r.key.clone())
-                .or_default()
-                .add(&r.counts);
+            totals_map.entry(r.key.clone()).or_default().add(&r.counts);
         }
         let (top, more) = top_with_other(per_key.into_iter().collect(), SERIES_TOP);
         let other_key = "(other)";

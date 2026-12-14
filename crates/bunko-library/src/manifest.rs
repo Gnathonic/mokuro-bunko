@@ -114,9 +114,7 @@ pub fn build_volume_manifest(
     let longer: Vec<String> = entries
         .keys()
         .filter(|name| {
-            crate::sidecar::is_cbz_name(name)
-                && name.starts_with(&prefix)
-                && **name != archive_name
+            crate::sidecar::is_cbz_name(name) && name.starts_with(&prefix) && **name != archive_name
         })
         .map(|name| format!("{}.", &name[..name.len() - 4]))
         .collect();
@@ -179,7 +177,9 @@ pub fn build_volume_manifest(
         let folder = bunko_core::sidecar_names::Folder::new(&names);
         if need_ocr {
             match folder.primary_of(&archive_name) {
-                Some(name) if name.len() >= 3 && name[name.len() - 3..].eq_ignore_ascii_case(".gz") => {
+                Some(name)
+                    if name.len() >= 3 && name[name.len() - 3..].eq_ignore_ascii_case(".gz") =>
+                {
                     gz_ocr = Some(name);
                 }
                 Some(name) => plain_ocr = Some(name),

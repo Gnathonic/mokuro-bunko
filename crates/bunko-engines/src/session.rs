@@ -128,7 +128,11 @@ impl EngineRunner {
                         })
                     }
                 };
-                let ceiling = ceilings.get(s.key).copied().unwrap_or(s.workers).max(s.workers);
+                let ceiling = ceilings
+                    .get(s.key)
+                    .copied()
+                    .unwrap_or(s.workers)
+                    .max(s.workers);
                 // Auto-tune CPU feeder stages on GPU pipelines to keep the GPU fed without
                 // disturbing all-CPU pipelines (where `plan()` already partitions cores and
                 // extra concurrent CPU models spike RSS).

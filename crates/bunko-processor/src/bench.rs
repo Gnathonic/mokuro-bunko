@@ -1223,10 +1223,7 @@ impl<'a> BenchRun<'a> {
             let rate = self.trials[t].pages_per_second();
             best_rate = best_rate.max(rate);
             measured.push((candidate.clone(), rate));
-            tracing::info!(
-                "benchmark {}: {candidate}: {rate:.3} pages/s",
-                self.op.bid,
-            );
+            tracing::info!("benchmark {}: {candidate}: {rate:.3} pages/s", self.op.bid,);
         }
         let Some((chosen, why)) = policy::pick_precision(&measured, usable) else {
             self.settle(&usable[0], widths)?;

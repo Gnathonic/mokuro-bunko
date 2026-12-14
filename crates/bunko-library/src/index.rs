@@ -434,11 +434,7 @@ impl LibraryIndexCache {
 
     /// Borrow a series directly from the cached snapshot without cloning `SeriesSnapshot`,
     /// or fall back to scanning just that one series before the first walk finishes.
-    pub fn with_series<R>(
-        &self,
-        name: &str,
-        f: impl FnOnce(&SeriesSnapshot) -> R,
-    ) -> Option<R> {
+    pub fn with_series<R>(&self, name: &str, f: impl FnOnce(&SeriesSnapshot) -> R) -> Option<R> {
         let walked = self.0.state.lock().last.is_some();
         if walked {
             let snap = self.get_snapshot();

@@ -6,9 +6,7 @@
 
 use crate::image::{Bgr, Rgb};
 use crate::pyfmt::round_half_even;
-use crate::warp::{
-    Border, Interp, perspective_transform, warp_perspective, warp_perspective_rgb,
-};
+use crate::warp::{Border, Interp, perspective_transform, warp_perspective, warp_perspective_rgb};
 
 /// A line quad: TL, TR, BR, BL, page pixels.
 pub type Quad = [[f64; 2]; 4];
@@ -179,15 +177,13 @@ pub fn chunk_cut_points(density: &[f64], width: usize, n: usize, window: usize) 
 
 #[inline]
 fn bgr_gray(p: &[u8; 3]) -> u8 {
-    let v =
-        u32::from(p[0]) * 3735 + u32::from(p[1]) * 19235 + u32::from(p[2]) * 9798 + 16384;
+    let v = u32::from(p[0]) * 3735 + u32::from(p[1]) * 19235 + u32::from(p[2]) * 9798 + 16384;
     (v >> 15) as u8
 }
 
 #[inline]
 fn rgb_gray(p: &[u8; 3]) -> u8 {
-    let v =
-        u32::from(p[2]) * 3735 + u32::from(p[1]) * 19235 + u32::from(p[0]) * 9798 + 16384;
+    let v = u32::from(p[2]) * 3735 + u32::from(p[1]) * 19235 + u32::from(p[0]) * 9798 + 16384;
     (v >> 15) as u8
 }
 

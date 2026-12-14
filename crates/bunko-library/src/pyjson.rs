@@ -533,7 +533,8 @@ impl Parser<'_> {
                                 }
                             }
                             out.push(
-                                combined.unwrap_or_else(|| char::from_u32(unit).unwrap_or('\u{fffd}')),
+                                combined
+                                    .unwrap_or_else(|| char::from_u32(unit).unwrap_or('\u{fffd}')),
                             );
                         }
                         _ => {

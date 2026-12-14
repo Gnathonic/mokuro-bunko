@@ -171,11 +171,8 @@ impl LayeredVision {
         };
         let weights = wg.run(&[], slots)?;
         drop(wg);
-        let weight_idx: HashMap<String, usize> = names
-            .into_iter()
-            .enumerate()
-            .map(|(i, n)| (n, i))
-            .collect();
+        let weight_idx: HashMap<String, usize> =
+            names.into_iter().enumerate().map(|(i, n)| (n, i)).collect();
         let embed_own = ["pixel_values", "pos_idx", "pos_w"];
         let embed_slots = embed_s
             .input_names()

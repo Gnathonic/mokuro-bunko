@@ -828,7 +828,8 @@ fn lacks_end_bracket(merged: &[String], theirs: &[String]) -> bool {
 fn adopt_dash_runs(vlm_text: &str, ctc_text: &str) -> (String, usize) {
     // Fast path: `adopt_dash_runs` only replaces when `theirs` has a run of >= 2 `DASH`
     // tokens (only `DASH` / `—` / `─` etc. fold to `DASH` in `tokens(..., true)`).
-    if !ctc_text.contains(DASH) && !ctc_text.chars().any(|c| matches!(c, '—' | '─' | '━' | '―')) {
+    if !ctc_text.contains(DASH) && !ctc_text.chars().any(|c| matches!(c, '—' | '─' | '━' | '―'))
+    {
         return (vlm_text.to_string(), 0);
     }
     let mine = tokens(&chars(vlm_text), false);

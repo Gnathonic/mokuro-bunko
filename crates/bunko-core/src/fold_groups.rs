@@ -102,7 +102,16 @@ impl FoldGroups {
                 // `first` came from an earlier entry in `entries`; find its `&str`?
                 // Even simpler: keep `&str` in `first` by storing `String` in `dups`
                 // only on collision, which is rare.
-                dups.insert(fold, vec![entries.iter().find(|(n, _)| *n == first).map_or(name, |(n, _)| *n), name]);
+                dups.insert(
+                    fold,
+                    vec![
+                        entries
+                            .iter()
+                            .find(|(n, _)| *n == first)
+                            .map_or(name, |(n, _)| *n),
+                        name,
+                    ],
+                );
             } else {
                 out.single.insert(fold, name.to_string());
             }

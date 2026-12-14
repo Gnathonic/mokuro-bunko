@@ -664,18 +664,20 @@ impl Model {
                 in_vals_vec.extend(values.iter().map(|v| v.ptr()));
                 (in_ptrs_vec.as_ptr(), in_vals_vec.as_ptr())
             };
-            let (out_ptrs_ptr, out_vals_slice): (*const *const std::ffi::c_char, &mut [*mut ort::sys::OrtValue]) =
-                if small_out {
-                    for i in 0..out_len {
-                        // SAFETY: `out_offs[i]` points to the NUL-terminated string inside `name_buf`.
-                        out_ptrs_arr[i] = unsafe { base.add(out_offs[i]) };
-                    }
-                    (out_ptrs_arr.as_ptr(), &mut out_vals_arr[..out_len])
-                } else {
-                    out_ptrs_vec.extend(out_offs_vec.iter().map(|&o| unsafe { base.add(o) }));
-                    out_vals_vec.resize(out_len, ptr::null_mut());
-                    (out_ptrs_vec.as_ptr(), out_vals_vec.as_mut_slice())
-                };
+            let (out_ptrs_ptr, out_vals_slice): (
+                *const *const std::ffi::c_char,
+                &mut [*mut ort::sys::OrtValue],
+            ) = if small_out {
+                for i in 0..out_len {
+                    // SAFETY: `out_offs[i]` points to the NUL-terminated string inside `name_buf`.
+                    out_ptrs_arr[i] = unsafe { base.add(out_offs[i]) };
+                }
+                (out_ptrs_arr.as_ptr(), &mut out_vals_arr[..out_len])
+            } else {
+                out_ptrs_vec.extend(out_offs_vec.iter().map(|&o| unsafe { base.add(o) }));
+                out_vals_vec.resize(out_len, ptr::null_mut());
+                (out_ptrs_vec.as_ptr(), out_vals_vec.as_mut_slice())
+            };
             // SAFETY: as in `run_f32`: the names and input values outlive the call, and
             // `out_vals_slice` has one (null) slot per requested output.
             let status = unsafe {
@@ -710,9 +712,8 @@ impl Model {
         drop(values);
         let mut present: Vec<DynValue> = Vec::with_capacity(owned.len());
         for (value, name) in owned.into_iter().zip(outputs) {
-            present.push(
-                value.ok_or_else(|| Error::ModelOutput(format!("run returned no {name}")))?,
-            );
+            present
+                .push(value.ok_or_else(|| Error::ModelOutput(format!("run returned no {name}")))?);
         }
         let mut views: Vec<TensorView<'_>> = Vec::with_capacity(present.len());
         for (value, name) in present.iter().zip(outputs) {
@@ -868,9 +869,8 @@ impl Model {
         drop(ref_vals);
         let mut present: Vec<DynValue> = Vec::with_capacity(owned.len());
         for (value, name) in owned.into_iter().zip(outputs) {
-            present.push(
-                value.ok_or_else(|| Error::ModelOutput(format!("run returned no {name}")))?,
-            );
+            present
+                .push(value.ok_or_else(|| Error::ModelOutput(format!("run returned no {name}")))?);
         }
         let mut views: Vec<TensorView<'_>> = Vec::with_capacity(present.len());
         for (value, name) in present.iter().zip(outputs) {

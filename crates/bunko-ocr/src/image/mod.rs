@@ -21,10 +21,10 @@ pub fn make_thumbnail(image_bytes: &[u8]) -> crate::Result<Vec<u8>> {
         bunko_thumb::ThumbError::Encode(m) => crate::Error::Encode(m),
     })
 }
+pub(crate) use warp::warp_perspective_cubic_ccw;
 pub use warp::{
     Matrix3, get_perspective_transform, rotate90_ccw, rotate90_cw, warp_perspective_cubic,
 };
-pub(crate) use warp::warp_perspective_cubic_ccw;
 
 /// An owned 8-bit BGR image.
 #[derive(Clone, PartialEq, Eq)]

@@ -71,16 +71,7 @@ pub(crate) fn find_contours_from_prob(
 fn find_contours_grid(f: &mut [i8], width: usize, height: usize) -> Vec<Contour> {
     let pw = width + 2;
     let pw_i = pw as isize;
-    let offsets: [isize; 8] = [
-        1,
-        -pw_i + 1,
-        -pw_i,
-        -pw_i - 1,
-        -1,
-        pw_i - 1,
-        pw_i,
-        pw_i + 1,
-    ];
+    let offsets: [isize; 8] = [1, -pw_i + 1, -pw_i, -pw_i - 1, -1, pw_i - 1, pw_i, pw_i + 1];
     let mut contours: Vec<Contour> = Vec::new();
     for i in 1..=height {
         let row_base = i * pw;

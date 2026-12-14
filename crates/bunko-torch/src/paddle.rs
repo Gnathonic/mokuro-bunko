@@ -429,12 +429,8 @@ impl TorchPaddle {
         // masked to `neg`, everything else 0).
         let max_total = (s + max_new) as i64;
         let k_full = Tensor::arange(max_total, (Kind::Int64, dev)).view([1, max_total]);
-        let step_bias = Tensor::where_self(
-            &k_full.ge_tensor(&pads_t.view([bi, 1])),
-            &zero,
-            &neg_t,
-        )
-        .contiguous();
+        let step_bias = Tensor::where_self(&k_full.ge_tensor(&pads_t.view([bi, 1])), &zero, &neg_t)
+            .contiguous();
 
         // Keep token ids and done mask on device throughout decode; poll `done.all()`
         // every `SYNC_STRIDE` steps and do one D2H transfer at the end.
@@ -474,10 +470,11 @@ impl TorchPaddle {
             total += 1;
             let c = dev_f32(&cs, &[bi, 1, T_HD as i64], dev).to_kind(kind);
             let sv = dev_f32(&sn, &[bi, 1, T_HD as i64], dev).to_kind(kind);
-            let bb = step_bias
-                .narrow(1, 0, total as i64)
-                .contiguous()
-                .view([bi, 1, 1, total as i64]);
+            let bb =
+                step_bias
+                    .narrow(1, 0, total as i64)
+                    .contiguous()
+                    .view([bi, 1, 1, total as i64]);
             let live_t = (self.io >= 2).then(|| done_t.logical_not());
             let mut ins: Vec<&Tensor> = Vec::with_capacity(5 + past.len());
             ins.push(&xs);

@@ -56,7 +56,11 @@ pub(crate) fn write_bytes(v: &Value, sink: &mut impl FnMut(&[u8])) -> Option<()>
             sink(b"]");
         }
         Value::Object(items) => {
-            write_object_entries(items.iter().map(|(k, v)| (k.as_str(), v)), items.len(), sink)?;
+            write_object_entries(
+                items.iter().map(|(k, v)| (k.as_str(), v)),
+                items.len(),
+                sink,
+            )?;
         }
     }
     Some(())

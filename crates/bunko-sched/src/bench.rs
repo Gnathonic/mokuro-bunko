@@ -213,12 +213,7 @@ pub fn window_converged(emissions: &[f64], fill: usize, rules: &WindowRules) -> 
 /// Early futility check: once at least `short_window_seconds` and
 /// [`BENCH_FUTILITY_MIN_PAGES`] have been measured, abort if the candidate is running
 /// more than [`BENCH_FUTILITY_MARGIN`] (15%) below `threshold_pps` (the bar it must beat).
-pub fn is_futile(
-    emissions: &[f64],
-    fill: usize,
-    threshold_pps: f64,
-    rules: &WindowRules,
-) -> bool {
+pub fn is_futile(emissions: &[f64], fill: usize, threshold_pps: f64, rules: &WindowRules) -> bool {
     if threshold_pps <= 0.0 {
         return false;
     }

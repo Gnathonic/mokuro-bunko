@@ -588,8 +588,8 @@ pub(crate) async fn get(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
                         Ok(RangeOutcome::Partial { start, end }) => end - start + 1,
                         Ok(RangeOutcome::Full) => stat.size,
                         Err(e) => {
-                            let mut r =
-                                DavError::new(StatusCode::RANGE_NOT_SATISFIABLE, "").into_response();
+                            let mut r = DavError::new(StatusCode::RANGE_NOT_SATISFIABLE, "")
+                                .into_response();
                             response::set_header(&mut r, "content-range", &e.context);
                             annotate(&mut r, None);
                             return Ok(Prepared::LocalDone(r));

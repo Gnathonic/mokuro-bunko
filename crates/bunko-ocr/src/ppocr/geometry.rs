@@ -227,7 +227,11 @@ pub fn convex_intersection_area(a: &[[f32; 2]], b: &[[f32; 2]]) -> f64 {
         for (dst, src) in clip.iter_mut().zip(b) {
             *dst = to64(src);
         }
-        let orient = if signed(&clip[..cn]) >= 0.0 { 1.0 } else { -1.0 };
+        let orient = if signed(&clip[..cn]) >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
         let mut use_a = true;
         for i in 0..cn {
             if len == 0 {
