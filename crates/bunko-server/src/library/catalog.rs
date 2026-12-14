@@ -266,10 +266,6 @@ fn write_community(out: &mut String, details: &bunko_db::CommunityDetails) {
     out.push('}');
 }
 
-/// `_list_library`: the root view's one slim payload (Python `json.dumps` text), with
-/// each series' `popular_rank` (1 = the most downloaded over the last 30 days) when
-/// analytics has one for it.
-///
 /// Cached serialized + pre-gzipped `/catalog/api/library` response.
 pub(crate) struct CachedLibrary {
     key: LibraryCacheKey,
@@ -277,37 +273,47 @@ pub(crate) struct CachedLibrary {
     gzip: Option<bytes::Bytes>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// What the library answer was built from. The popularity counts are held, not just
+/// their address: a freed `Arc`'s address can be reused by the next counts.
+#[derive(Clone)]
 struct LibraryCacheKey {
     catalog_ver: u64,
     scan_gen: u64,
-    popular_ptr: usize,
+    popular: Option<Arc<std::collections::HashMap<String, u64>>>,
     analytics_on: bool,
+}
+
+impl PartialEq for LibraryCacheKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.catalog_ver == other.catalog_ver
+            && self.scan_gen == other.scan_gen
+            && self.analytics_on == other.analytics_on
+            && match (&self.popular, &other.popular) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
 }
 
 fn library_cache_key(deps: &LibraryDeps) -> LibraryCacheKey {
     let analytics_on = deps.core.config.read().analytics.enabled;
-    let popular_ptr = if analytics_on {
-        deps.popular
-            .as_ref()
-            .map_or(0, |p| Arc::as_ptr(&p.counts()) as usize)
+    let popular = if analytics_on {
+        deps.popular.as_ref().map(|p| p.counts())
     } else {
-        0
+        None
     };
     LibraryCacheKey {
         catalog_ver: deps.db.catalog_version(),
         scan_gen: deps.runtime.index().scan_generation(),
-        popular_ptr,
+        popular,
         analytics_on,
     }
 }
 
 fn cached_library_response(cached: &CachedLibrary, headers: &HeaderMap) -> Response {
-    let accepts_gzip = headers
-        .get(header::ACCEPT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.contains("gzip"));
-    let (body, is_gz) = match (accepts_gzip, &cached.gzip) {
+    // The same headers `json_bytes` gives an uncached answer.
+    let (body, is_gz) = match (util::accepts_gzip(headers), &cached.gzip) {
         (true, Some(gz)) => (gz.clone(), true),
         _ => (cached.json.clone(), false),
     };
@@ -316,7 +322,7 @@ fn cached_library_response(cached: &CachedLibrary, headers: &HeaderMap) -> Respo
     let h = resp.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json; charset=utf-8"),
+        HeaderValue::from_static("application/json"),
     );
     h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     if is_gz {
@@ -339,17 +345,11 @@ async fn serve_library(deps: &LibraryDeps, headers: &HeaderMap) -> Response {
     }
     let deps2 = deps.clone();
     let built = blocking(move || {
-        use std::io::Write as _;
         let key_now = library_cache_key(&deps2);
         let body = list_library(&deps2);
         let raw = body.into_bytes();
-        let gzip = if raw.len() >= 1024 {
-            let mut enc =
-                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-            enc.write_all(&raw)
-                .ok()
-                .and_then(|()| enc.finish().ok())
-                .map(bytes::Bytes::from)
+        let gzip = if raw.len() >= util::GZIP_MIN_BYTES {
+            util::gzip(&raw).map(bytes::Bytes::from)
         } else {
             None
         };
@@ -368,6 +368,10 @@ async fn serve_library(deps: &LibraryDeps, headers: &HeaderMap) -> Response {
     }
 }
 
+/// `_list_library`: the root view's one slim payload (Python `json.dumps` text), with
+/// each series' `popular_rank` (1 = the most downloaded over the last 30 days) when
+/// analytics has one for it.
+///
 /// Written directly into one pre-sized buffer rather than through a `Vec<serde_json::Value>`
 /// of `Map`s: for a 1,100-series library that cuts per-request transient allocations from
 /// several MiB down to the rows and the output string itself, byte-identical to
