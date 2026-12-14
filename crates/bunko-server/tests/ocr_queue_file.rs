@@ -257,3 +257,43 @@ fn a_machine_held_on_its_own_takes_no_waiting_job_in_the_plan() {
     let (held, _, _) = h.s.queue_document();
     assert_eq!(held, None, "one machine held is no queue hold");
 }
+
+/// A volume's manifest ETA is priced on the same plan as the queue file: a job whose
+/// page count is unknown costs the median of the WHOLE queue's known counts, not of the
+/// jobs up to it.
+#[test]
+fn a_volume_eta_prices_an_unknown_count_at_the_whole_queues_median() {
+    let mut h = harness(vec![primary()]);
+    for v in ["A/V1.cbz", "B/V1.cbz"] {
+        h.add(v, 4);
+    }
+    let unknown = h.library().join("C/V1.cbz");
+    std::fs::create_dir_all(unknown.parent().unwrap()).unwrap();
+    std::fs::write(&unknown, b"not a zip").unwrap();
+    for v in ["D/V1.cbz", "E/V1.cbz", "F/V1.cbz"] {
+        h.add(v, 400);
+    }
+    h.at(0.0);
+    for _ in 0..3 {
+        h.s.rates()
+            .record_volume(&bunko_sched::rate::rate_key("g-1", "a"), 4.0, 40.0, false);
+    }
+    let mut p = h.connect("a", 1);
+    let ops = p.drain();
+    let sid = opened(&ops)[0].clone();
+    h.event(&p, ready(&sid));
+    h.at(1.0);
+    let (_, docs, _) = h.s.queue_document();
+    let pending = h.s.volume_pending("C/V1.cbz", None);
+    let queued = docs
+        .iter()
+        .find(|d| d["series"] == "C")
+        .map(|d| d["jobs"][0]["eta"].clone())
+        .expect("C is in the queue file");
+    assert!(queued.is_string(), "{queued}");
+    let main = pending
+        .iter()
+        .find(|e| e["kind"] == "ocr")
+        .expect("C owes OCR");
+    assert_eq!(main["eta"], queued);
+}
