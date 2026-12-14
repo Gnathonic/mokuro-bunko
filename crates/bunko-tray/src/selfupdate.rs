@@ -419,15 +419,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn query_version_runs_the_program() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let p = tmp.path().join("mokuro-bunko");
-        std::fs::write(
+        crate::test_exe::write_executable(
             &p,
             "#!/bin/sh\necho 'mokuro-bunko, version 9.9.9'\necho 'flavor: full'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         assert_eq!(
             query_version(&p, Duration::from_secs(10)).as_deref(),
             Some("9.9.9")

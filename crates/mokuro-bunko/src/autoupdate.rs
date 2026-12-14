@@ -205,7 +205,8 @@ impl Installer {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        let mut child = cmd.spawn().map_err(|e| {
+        // Just written by this process: see `retry_busy`.
+        let mut child = bunko_update::tools::retry_busy(|| cmd.spawn()).map_err(|e| {
             InstallFailure::retry(format!("could not run {}: {e}", binary.display()))
         })?;
         // Its progress ("pack.tar.zst [1/2]: 25% of 900 MB") goes to the log as it comes,

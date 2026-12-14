@@ -311,7 +311,6 @@ mod tests {
     /// counts how often it was asked in `dir/asked`).
     #[cfg(unix)]
     fn helper_answering(dir: &Path, line: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let p = dir.join(HELPER);
         let script = format!(
             "#!/bin/sh\necho x >> '{}'\n[ \"$1\" = --version ] && echo '{line}'\n",
@@ -320,8 +319,7 @@ mod tests {
         // Through a new file: a rewrite of the same file is a new file to the cache
         // only through its size or time, which a test cannot count on.
         let tmp = dir.join(".helper.new");
-        std::fs::write(&tmp, script).unwrap();
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_exe::write_executable(&tmp, &script);
         std::fs::rename(&tmp, &p).unwrap();
         p
     }
