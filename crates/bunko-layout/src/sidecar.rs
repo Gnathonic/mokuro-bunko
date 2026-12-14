@@ -437,6 +437,116 @@ pub fn write_sidecar(path: &Path, volume: &Value) -> Result<(), SidecarError> {
     write_atomic(path, &volume.dumps(Separators::Default))
 }
 
+/// Stream a volume sidecar directly from `(&VolumeHeader, &[(String, Page)])` to
+/// `<path>.tmp` and rename atomically — byte-identical to
+/// `write_sidecar(path, &build_volume(header, pages))`, without building an
+/// intermediate `Value` AST or whole-file `String`.
+pub fn write_volume_sidecar(
+    path: &Path,
+    header: &VolumeHeader,
+    pages: &[(String, Page)],
+) -> Result<(), SidecarError> {
+    use crate::json::{write_i64_io, write_string_io};
+    let io = |source| SidecarError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".tmp");
+    let tmp = path.with_file_name(name);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(io)?;
+    }
+    let file = fs::File::create(&tmp).map_err(io)?;
+    let mut w = std::io::BufWriter::with_capacity(64 * 1024, file);
+    (|| -> std::io::Result<()> {
+        w.write_all(b"{\"version\": ")?;
+        write_string_io(&mut w, &header.version)?;
+        w.write_all(b", \"title\": ")?;
+        write_string_io(&mut w, &header.title)?;
+        w.write_all(b", \"title_uuid\": ")?;
+        write_string_io(&mut w, &header.title_uuid)?;
+        w.write_all(b", \"volume\": ")?;
+        write_string_io(&mut w, &header.volume)?;
+        w.write_all(b", \"volume_uuid\": ")?;
+        write_string_io(&mut w, &header.volume_uuid)?;
+        if let Some(engine) = &header.ocr_engine {
+            w.write_all(b", \"ocr_engine\": ")?;
+            engine.write_io(&mut w, Separators::Default)?;
+        }
+        w.write_all(b", \"pages\": [")?;
+        for (pi, (img_path, page)) in pages.iter().enumerate() {
+            if pi > 0 {
+                w.write_all(b", ")?;
+            }
+            w.write_all(b"{\"version\": ")?;
+            write_string_io(&mut w, &page.version)?;
+            w.write_all(b", \"img_width\": ")?;
+            write_i64_io(&mut w, page.img_width)?;
+            w.write_all(b", \"img_height\": ")?;
+            write_i64_io(&mut w, page.img_height)?;
+            w.write_all(b", \"blocks\": [")?;
+            for (bi, block) in page.blocks.iter().enumerate() {
+                if bi > 0 {
+                    w.write_all(b", ")?;
+                }
+                w.write_all(b"{\"box\": [")?;
+                for (k, &v) in block.bbox.iter().enumerate() {
+                    if k > 0 {
+                        w.write_all(b", ")?;
+                    }
+                    write_i64_io(&mut w, v)?;
+                }
+                w.write_all(b"], \"vertical\": ")?;
+                w.write_all(if block.vertical { b"true" } else { b"false" })?;
+                w.write_all(b", \"font_size\": ")?;
+                write_i64_io(&mut w, block.font_size)?;
+                w.write_all(b", \"lines\": [")?;
+                for (li, line) in block.lines.iter().enumerate() {
+                    if li > 0 {
+                        w.write_all(b", ")?;
+                    }
+                    write_string_io(&mut w, line)?;
+                }
+                w.write_all(b"], \"lines_coords\": [")?;
+                for (qi, quad) in block.lines_coords.iter().enumerate() {
+                    if qi > 0 {
+                        w.write_all(b", ")?;
+                    }
+                    w.write_all(b"[")?;
+                    for (ci, pt) in quad.iter().enumerate() {
+                        if ci > 0 {
+                            w.write_all(b", ")?;
+                        }
+                        w.write_all(b"[")?;
+                        write_i64_io(&mut w, pt[0])?;
+                        w.write_all(b", ")?;
+                        write_i64_io(&mut w, pt[1])?;
+                        w.write_all(b"]")?;
+                    }
+                    w.write_all(b"]")?;
+                }
+                w.write_all(b"]}")?;
+            }
+            w.write_all(b"], \"img_path\": ")?;
+            if img_path.contains('\\') {
+                write_string_io(&mut w, &img_path.replace('\\', "/"))?;
+            } else {
+                write_string_io(&mut w, img_path)?;
+            }
+            w.write_all(b"}")?;
+        }
+        w.write_all(b"]}")?;
+        w.flush()
+    })()
+    .map_err(io)?;
+    drop(w);
+    fs::rename(&tmp, path).map_err(io)
+}
+
 /// The stamp a non-primary generation's sidecar gets (`_stamp_ocr_engine`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayerStamp {

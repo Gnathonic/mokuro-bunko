@@ -54,14 +54,21 @@ pub fn centre(pts: &[[f32; 2]]) -> [f32; 2] {
 /// start at the corner whose outgoing edge points most nearly along +x.
 pub fn order_quad(points: &Quad) -> Quad {
     let c = centre(points);
-    let angles: Vec<f32> = points
-        .iter()
-        .map(|p| (p[1] - c[1]).atan2(p[0] - c[0]))
-        .collect();
+    let angles: [f32; 4] = [
+        (points[0][1] - c[1]).atan2(points[0][0] - c[0]),
+        (points[1][1] - c[1]).atan2(points[1][0] - c[0]),
+        (points[2][1] - c[1]).atan2(points[2][0] - c[0]),
+        (points[3][1] - c[1]).atan2(points[3][0] - c[0]),
+    ];
     let mut order = [0usize, 1, 2, 3];
     // numpy argsort on 4 elements is an insertion sort: stable.
     order.sort_by(|&a, &b| angles[a].total_cmp(&angles[b]));
-    let pts: Vec<[f32; 2]> = order.iter().map(|&i| points[i]).collect();
+    let pts: [[f32; 2]; 4] = [
+        points[order[0]],
+        points[order[1]],
+        points[order[2]],
+        points[order[3]],
+    ];
     let mut best = 0;
     let mut best_dx = f64::NEG_INFINITY;
     for start in 0..4 {
@@ -198,9 +205,6 @@ pub fn polygon_area(pts: &[[f32; 2]]) -> f64 {
 /// `cv2.intersectConvexConvex` returns as its first value.
 pub fn convex_intersection_area(a: &[[f32; 2]], b: &[[f32; 2]]) -> f64 {
     let to64 = |p: &[f32; 2]| [p[0] as f64, p[1] as f64];
-    let mut poly: Vec<[f64; 2]> = a.iter().map(to64).collect();
-    let clip: Vec<[f64; 2]> = b.iter().map(to64).collect();
-    // Orientation of the clip polygon decides which side is "inside".
     let signed = |p: &[[f64; 2]]| {
         let n = p.len();
         let mut s = 0.0;
@@ -210,6 +214,63 @@ pub fn convex_intersection_area(a: &[[f32; 2]], b: &[[f32; 2]]) -> f64 {
         }
         s
     };
+    // Fast stack-allocated path for the standard quad-vs-quad case (at most 8 vertices).
+    if a.len() <= 4 && b.len() <= 4 {
+        let mut buf_a = [[0.0f64; 2]; 8];
+        let mut buf_b = [[0.0f64; 2]; 8];
+        let mut len = a.len();
+        for (dst, src) in buf_a.iter_mut().zip(a) {
+            *dst = to64(src);
+        }
+        let mut clip = [[0.0f64; 2]; 4];
+        let cn = b.len();
+        for (dst, src) in clip.iter_mut().zip(b) {
+            *dst = to64(src);
+        }
+        let orient = if signed(&clip[..cn]) >= 0.0 { 1.0 } else { -1.0 };
+        let mut use_a = true;
+        for i in 0..cn {
+            if len == 0 {
+                break;
+            }
+            let (c0, c1) = (clip[i], clip[(i + 1) % cn]);
+            let side = |p: [f64; 2]| {
+                orient * ((c1[0] - c0[0]) * (p[1] - c0[1]) - (c1[1] - c0[1]) * (p[0] - c0[0]))
+            };
+            let (input, output) = if use_a {
+                (&buf_a[..len], &mut buf_b)
+            } else {
+                (&buf_b[..len], &mut buf_a)
+            };
+            let m = input.len();
+            let mut out_len = 0usize;
+            for k in 0..m {
+                let cur = input[k];
+                let prev = input[(k + m - 1) % m];
+                let (sc, sp) = (side(cur), side(prev));
+                if sc >= 0.0 {
+                    if sp < 0.0 {
+                        output[out_len] = intersect(prev, cur, sp, sc);
+                        out_len += 1;
+                    }
+                    output[out_len] = cur;
+                    out_len += 1;
+                } else if sp >= 0.0 {
+                    output[out_len] = intersect(prev, cur, sp, sc);
+                    out_len += 1;
+                }
+            }
+            len = out_len;
+            use_a = !use_a;
+        }
+        if len < 3 {
+            return 0.0;
+        }
+        let poly = if use_a { &buf_a[..len] } else { &buf_b[..len] };
+        return (signed(poly) * 0.5).abs();
+    }
+    let mut poly: Vec<[f64; 2]> = a.iter().map(to64).collect();
+    let clip: Vec<[f64; 2]> = b.iter().map(to64).collect();
     let orient = if signed(&clip) >= 0.0 { 1.0 } else { -1.0 };
     let n = clip.len();
     for i in 0..n {
@@ -236,16 +297,10 @@ pub fn convex_intersection_area(a: &[[f32; 2]], b: &[[f32; 2]]) -> f64 {
             }
         }
     }
-    let n = poly.len();
-    if n < 3 {
+    if poly.len() < 3 {
         return 0.0;
     }
-    let mut s = 0.0;
-    for i in 0..n {
-        let (u, v) = (poly[i], poly[(i + 1) % n]);
-        s += u[0] * v[1] - u[1] * v[0];
-    }
-    (s * 0.5).abs()
+    (signed(&poly) * 0.5).abs()
 }
 
 fn intersect(p: [f64; 2], q: [f64; 2], sp: f64, sq: f64) -> [f64; 2] {

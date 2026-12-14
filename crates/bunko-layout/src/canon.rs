@@ -14,61 +14,89 @@
 //!
 //! NaN and the infinities have no JSON form, so a value holding one has no JCS.
 
-use crate::json::{Value, write_string};
+use crate::json::{Value, format_i64_buf, write_string_bytes};
 use crate::py::es_number;
 
 /// The JCS text of `v`, or `None` when it holds a NaN or an infinity.
 pub fn jcs(v: &Value) -> Option<String> {
-    let mut out = String::new();
-    write(v, &mut out)?;
-    Some(out)
+    let mut out = Vec::new();
+    write_bytes(v, &mut |b| out.extend_from_slice(b))?;
+    // SAFETY: JCS emits strictly valid UTF-8 bytes.
+    Some(unsafe { String::from_utf8_unchecked(out) })
 }
 
-fn write(v: &Value, out: &mut String) -> Option<()> {
+/// Stream the JCS bytes of `v` into `sink` without building an intermediate `String`.
+pub(crate) fn write_bytes(v: &Value, sink: &mut impl FnMut(&[u8])) -> Option<()> {
     match v {
-        Value::Null => out.push_str("null"),
-        Value::Bool(true) => out.push_str("true"),
-        Value::Bool(false) => out.push_str("false"),
-        // Integers are JSON numbers like any other: past 2^53 they are written as the
-        // double they round to, as JavaScript reads them.
-        Value::Int(i) => out.push_str(&es_number(*i as f64)?),
-        Value::BigInt(digits) => out.push_str(&es_number(digits.parse::<f64>().ok()?)?),
-        Value::Float(f) => out.push_str(&es_number(*f)?),
-        Value::Str(s) => write_string(out, s),
+        Value::Null => sink(b"null"),
+        Value::Bool(true) => sink(b"true"),
+        Value::Bool(false) => sink(b"false"),
+        // Integers up to 2^53 are represented exactly in f64, and ECMAScript's
+        // Number::toString formats every exact integer with |i| <= 2^53 (< 1e21) as
+        // plain decimal digits. Past 2^53, round to f64 and format via `es_number`.
+        Value::Int(i) => {
+            if i.unsigned_abs() <= (1u64 << 53) {
+                let mut buf = [0u8; 24];
+                sink(format_i64_buf(*i, &mut buf).as_bytes());
+            } else {
+                sink(es_number(*i as f64)?.as_bytes());
+            }
+        }
+        Value::BigInt(digits) => sink(es_number(digits.parse::<f64>().ok()?)?.as_bytes()),
+        Value::Float(f) => sink(es_number(*f)?.as_bytes()),
+        Value::Str(s) => write_string_bytes(s, sink),
         Value::Array(items) => {
-            out.push('[');
+            sink(b"[");
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    sink(b",");
                 }
-                write(item, out)?;
+                write_bytes(item, sink)?;
             }
-            out.push(']');
+            sink(b"]");
         }
         Value::Object(items) => {
-            // A parsed object has no duplicate keys (the last value won); one built in
-            // code might, and keeps the last value the same way.
-            let mut sorted: Vec<(Vec<u16>, &str, &Value)> = Vec::with_capacity(items.len());
-            for (k, val) in items {
-                let units: Vec<u16> = k.encode_utf16().collect();
-                match sorted.iter_mut().find(|(_, key, _)| *key == k.as_str()) {
-                    Some(slot) => slot.2 = val,
-                    None => sorted.push((units, k, val)),
-                }
-            }
-            sorted.sort_by(|a, b| a.0.cmp(&b.0));
-            out.push('{');
-            for (i, (_, k, val)) in sorted.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_string(out, k);
-                out.push(':');
-                write(val, out)?;
-            }
-            out.push('}');
+            write_object_entries(items.iter().map(|(k, v)| (k.as_str(), v)), items.len(), sink)?;
         }
     }
+    Some(())
+}
+
+/// Stream a JCS object from borrowed `(key, value)` pairs without cloning the values.
+pub(crate) fn write_object_entries<'a>(
+    entries: impl Iterator<Item = (&'a str, &'a Value)>,
+    cap: usize,
+    sink: &mut impl FnMut(&[u8]),
+) -> Option<()> {
+    // A parsed object has no duplicate keys (the last value won); one built in code
+    // might, and keeps the last value the same way.
+    let mut pairs: Vec<(&'a str, &'a Value)> = Vec::with_capacity(cap);
+    let mut all_ascii = true;
+    for (k, val) in entries {
+        if !k.is_ascii() {
+            all_ascii = false;
+        }
+        match pairs.iter_mut().find(|(key, _)| *key == k) {
+            Some(slot) => slot.1 = val,
+            None => pairs.push((k, val)),
+        }
+    }
+    if all_ascii {
+        // For pure-ASCII keys, UTF-8 byte order is identical to UTF-16 code-unit order.
+        pairs.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    } else {
+        pairs.sort_unstable_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+    }
+    sink(b"{");
+    for (i, (k, val)) in pairs.iter().enumerate() {
+        if i > 0 {
+            sink(b",");
+        }
+        write_string_bytes(k, sink);
+        sink(b":");
+        write_bytes(val, sink)?;
+    }
+    sink(b"}");
     Some(())
 }
 

@@ -39,19 +39,84 @@ pub struct Step {
     pub blank: f32,
 }
 
-/// Reduce `[T, classes]` probabilities to steps.
+/// SIMD-friendly argmax of a non-empty softmax probability row (`>= 0`, summing to `<= 1.0`,
+/// first maximum wins, NaNs skipped just like `if v > best_v`).
+///
+/// Since probabilities are non-negative and sum to at most 1.0, any class strictly above
+/// `0.5` is guaranteed to be the unique global maximum — enabling an exact early exit on
+/// the >95% of CTC timesteps dominated by blank (`row[0] > 0.5`) or a confident glyph.
+#[inline]
+fn argmax_softmax_row(row: &[f32]) -> (usize, f32) {
+    let best_v0 = row[0];
+    if best_v0 > 0.5 {
+        return (0, best_v0);
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support verified above.
+        return unsafe { argmax_softmax_row_avx2(row, best_v0) };
+    }
+    argmax_softmax_row_inner(row, best_v0)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn argmax_softmax_row_avx2(row: &[f32], best_v0: f32) -> (usize, f32) {
+    argmax_softmax_row_inner(row, best_v0)
+}
+
+#[inline(always)]
+fn argmax_softmax_row_inner(row: &[f32], mut best_v: f32) -> (usize, f32) {
+    let mut best = 0usize;
+    let mut offset = 1usize;
+    let rest = &row[1..];
+    // Scan in 64-element blocks with an 8-lane auto-vectorizable max reduction so
+    // LLVM emits `vmaxps` / `vmaxq_f32`; only drop into the scalar loop for the
+    // handful of blocks that actually beat `best_v`.
+    let (blocks, tail) = rest.as_chunks::<64>();
+    for block in blocks {
+        let mut lanes = [f32::NEG_INFINITY; 8];
+        for chunk in block.as_chunks::<8>().0 {
+            for k in 0..8 {
+                if chunk[k] > lanes[k] {
+                    lanes[k] = chunk[k];
+                }
+            }
+        }
+        let mut block_max = lanes[0];
+        for &lv in &lanes[1..] {
+            if lv > block_max {
+                block_max = lv;
+            }
+        }
+        if block_max > best_v {
+            for (j, &v) in block.iter().enumerate() {
+                if v > best_v {
+                    best = offset + j;
+                    best_v = v;
+                }
+            }
+            if best_v > 0.5 {
+                return (best, best_v);
+            }
+        }
+        offset += 64;
+    }
+    for (j, &v) in tail.iter().enumerate() {
+        if v > best_v {
+            best = offset + j;
+            best_v = v;
+        }
+    }
+    (best, best_v)
+}
+
+/// Reduce `[T, classes]` softmax probabilities to steps.
 pub fn reduce_rows(probs: &[f32], classes: usize) -> Vec<Step> {
     probs
         .chunks_exact(classes)
         .map(|row| {
-            let mut best = 0usize;
-            let mut best_v = row[0];
-            for (i, &v) in row.iter().enumerate().skip(1) {
-                if v > best_v {
-                    best = i;
-                    best_v = v;
-                }
-            }
+            let (best, best_v) = argmax_softmax_row(row);
             Step {
                 cls: best as u32,
                 conf: best_v,
@@ -299,20 +364,16 @@ fn choose_cut(left: &[Step], right: &[Step], lo: usize, hi: usize) -> usize {
         {
             continue;
         }
-        let before = |runs: &[(u32, usize, usize)]| {
-            runs.iter()
-                .filter(|r| r.2 < cut)
-                .map(|r| r.0)
-                .collect::<Vec<_>>()
-        };
-        let after = |runs: &[(u32, usize, usize)]| {
-            runs.iter()
+        let score = (runs_l
+            .iter()
+            .filter(|r| r.2 < cut)
+            .map(|r| r.0)
+            .eq(runs_r.iter().filter(|r| r.2 < cut).map(|r| r.0))) as i32
+            + (runs_l
+                .iter()
                 .filter(|r| r.1 >= cut)
                 .map(|r| r.0)
-                .collect::<Vec<_>>()
-        };
-        let score =
-            (before(&runs_l) == before(&runs_r)) as i32 + (after(&runs_l) == after(&runs_r)) as i32;
+                .eq(runs_r.iter().filter(|r| r.1 >= cut).map(|r| r.0))) as i32;
         let key = (score, -(cut as f64 - centre).abs());
         let better = match &best {
             None => true,

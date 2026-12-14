@@ -45,60 +45,132 @@ impl AnimeText {
     }
 }
 
+/// Separable area downscale of `bgr` (`sw > w && sh > h`) into `dst` (row stride
+/// `dst_stride` pixels). When `SWAP_RB` is true, writes RGB order; otherwise keeps BGR.
+fn area_shrink_into<const SWAP_RB: bool>(
+    bgr: &BgrImage,
+    w: usize,
+    h: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+) {
+    let (sw, sh) = (bgr.width(), bgr.height());
+    let (fx, fy) = (sw as f64 / w as f64, sh as f64 / h as f64);
+    let src = bgr.as_raw();
+    let spans = |n: usize, f: f64, limit: usize| -> Vec<(usize, usize, f64, f64, f64)> {
+        (0..n)
+            .map(|i| {
+                let (a, b) = (i as f64 * f, ((i + 1) as f64 * f).min(limit as f64));
+                let (i0, i1) = (a.floor() as usize, (b.ceil() as usize).min(limit).max(1));
+                let w0 = 1.0 - (a - i0 as f64);
+                let w1 = 1.0 - (i1 as f64 - b);
+                let wsum = if i1 <= i0 + 1 {
+                    w0
+                } else {
+                    w0 + (i1 - i0 - 2) as f64 + w1
+                };
+                (i0, i1, w0, w1, wsum)
+            })
+            .collect()
+    };
+    let (xs, ys) = (spans(w, fx, sw), spans(h, fy, sh));
+    let inv_wx: Vec<f64> = xs
+        .iter()
+        .map(|&(_, _, _, _, wx_sum)| 1.0 / wx_sum.max(f64::MIN_POSITIVE))
+        .collect();
+
+    // Horizontal pass over one source row, writing weighted channel sums into `hrow` (len `3 * w`).
+    let hpass = |sy: usize, hrow: &mut [f64]| {
+        let srow = src[sy * sw * 3..(sy + 1) * sw * 3].as_chunks::<3>().0;
+        for (dst_sum, &(x0, x1, wx0, wx1, _)) in hrow.as_chunks_mut::<3>().0.iter_mut().zip(&xs) {
+            let p0 = srow[x0];
+            let mut s0 = f64::from(p0[0]) * wx0;
+            let mut s1 = f64::from(p0[1]) * wx0;
+            let mut s2 = f64::from(p0[2]) * wx0;
+            if x1 > x0 + 2 {
+                let (mut i0, mut i1, mut i2) = (0u32, 0u32, 0u32);
+                for px in &srow[x0 + 1..x1 - 1] {
+                    i0 += u32::from(px[0]);
+                    i1 += u32::from(px[1]);
+                    i2 += u32::from(px[2]);
+                }
+                s0 += f64::from(i0);
+                s1 += f64::from(i1);
+                s2 += f64::from(i2);
+            }
+            if x1 > x0 + 1 {
+                let pe = srow[x1 - 1];
+                s0 += f64::from(pe[0]) * wx1;
+                s1 += f64::from(pe[1]) * wx1;
+                s2 += f64::from(pe[2]) * wx1;
+            }
+            *dst_sum = [s0, s1, s2];
+        }
+    };
+
+    // Adjacent output rows share at most one boundary source row (`y0 == prev y1 - 1`).
+    let mut cached_sy = usize::MAX;
+    let mut cached_h = vec![0.0f64; w * 3];
+    let mut scratch_h = vec![0.0f64; w * 3];
+    let mut vacc = vec![0.0f64; w * 3];
+
+    for (y, &(y0, y1, wy0, wy1, wy_sum)) in ys.iter().enumerate() {
+        vacc.fill(0.0);
+        for sy in y0..y1 {
+            let wy = if sy == y0 {
+                wy0
+            } else if sy + 1 == y1 {
+                wy1
+            } else {
+                1.0
+            };
+            let hrow: &[f64] = if sy == cached_sy {
+                &cached_h
+            } else if sy + 1 == y1 {
+                hpass(sy, &mut cached_h);
+                cached_sy = sy;
+                &cached_h
+            } else {
+                hpass(sy, &mut scratch_h);
+                &scratch_h
+            };
+            for (a, &h) in vacc.iter_mut().zip(hrow) {
+                *a += h * wy;
+            }
+        }
+        let inv_wy = 1.0 / wy_sum.max(f64::MIN_POSITIVE);
+        let drow = &mut dst[y * dst_stride * 3..y * dst_stride * 3 + w * 3];
+        for ((dpx, acc), &iwx) in drow
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(vacc.as_chunks::<3>().0)
+            .zip(&inv_wx)
+        {
+            let inv = iwx * inv_wy;
+            let c0 = (acc[0] * inv).round() as u8;
+            let c1 = (acc[1] * inv).round() as u8;
+            let c2 = (acc[2] * inv).round() as u8;
+            if SWAP_RB {
+                *dpx = [c2, c1, c0];
+            } else {
+                *dpx = [c0, c1, c2];
+            }
+        }
+    }
+}
+
 /// The page shrunk to `(w, h)` by averaging the pixels each new pixel covers (what a
 /// detector wants of a page four times its input), or stretched bilinearly when the
 /// page is the smaller one.
+#[cfg_attr(not(test), allow(dead_code))]
 fn fit(bgr: &BgrImage, w: usize, h: usize) -> BgrImage {
     let (sw, sh) = (bgr.width(), bgr.height());
     if w >= sw || h >= sh {
         return resize_linear(bgr.view(), w, h);
     }
-    let (fx, fy) = (sw as f64 / w as f64, sh as f64 / h as f64);
-    let src = bgr.as_raw();
     let mut out = vec![0u8; w * h * 3];
-    // Per axis: the source span of each destination pixel, with the share of its
-    // first and last source pixels.
-    let spans = |n: usize, f: f64, limit: usize| -> Vec<(usize, usize, f64, f64)> {
-        (0..n)
-            .map(|i| {
-                let (a, b) = (i as f64 * f, ((i + 1) as f64 * f).min(limit as f64));
-                let (i0, i1) = (a.floor() as usize, (b.ceil() as usize).min(limit).max(1));
-                (i0, i1, 1.0 - (a - i0 as f64), 1.0 - (i1 as f64 - b))
-            })
-            .collect()
-    };
-    let (xs, ys) = (spans(w, fx, sw), spans(h, fy, sh));
-    for (y, &(y0, y1, wy0, wy1)) in ys.iter().enumerate() {
-        for (x, &(x0, x1, wx0, wx1)) in xs.iter().enumerate() {
-            let (mut sum, mut weight) = ([0.0f64; 3], 0.0f64);
-            for sy in y0..y1 {
-                let wy = if sy == y0 {
-                    wy0
-                } else if sy + 1 == y1 {
-                    wy1
-                } else {
-                    1.0
-                };
-                for sx in x0..x1 {
-                    let wx = if sx == x0 {
-                        wx0
-                    } else if sx + 1 == x1 {
-                        wx1
-                    } else {
-                        1.0
-                    };
-                    let px = &src[(sy * sw + sx) * 3..][..3];
-                    for c in 0..3 {
-                        sum[c] += f64::from(px[c]) * wx * wy;
-                    }
-                    weight += wx * wy;
-                }
-            }
-            for c in 0..3 {
-                out[(y * w + x) * 3 + c] = (sum[c] / weight.max(f64::MIN_POSITIVE)).round() as u8;
-            }
-        }
-    }
+    area_shrink_into::<false>(bgr, w, h, &mut out, w);
     BgrImage::from_raw(w, h, out).unwrap_or_else(|| BgrImage::zeros(w, h))
 }
 
@@ -137,18 +209,21 @@ pub fn canvas(bgr: &BgrImage) -> Option<Canvas> {
         return None;
     }
     let (scale, w, h, cw, ch) = input_size(pw, ph);
-    let small = fit(bgr, w, h);
     let mut data = vec![PAD_BYTE; cw * ch * 3];
-    for (row, line) in small.as_raw().chunks_exact(w * 3).enumerate() {
-        let dst = &mut data[row * cw * 3..][..w * 3];
-        for (d, s) in dst
-            .as_chunks_mut::<3>()
-            .0
-            .iter_mut()
-            .zip(line.as_chunks::<3>().0)
-        {
-            *d = [s[2], s[1], s[0]];
-        }
+    if w < pw && h < ph {
+        area_shrink_into::<true>(bgr, w, h, &mut data, cw);
+    } else {
+        crate::image::resize_linear_rows(bgr.view(), w, h, |row, line| {
+            let dst = &mut data[row * cw * 3..][..w * 3];
+            for (d, s) in dst
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(line.as_chunks::<3>().0)
+            {
+                *d = [s[2], s[1], s[0]];
+            }
+        });
     }
     Some(Canvas {
         rgb: bunko_vlm::Rgb::from_raw(cw, ch, data)?,
@@ -224,23 +299,25 @@ impl BlockDetector for AnimeText {
         };
         let (cw, ch) = (c.rgb.width, c.rgb.height);
         let x = bunko_vlm::animetext::canvas_chw(&c.rgb);
-        let out = self.model.run_named(
+        let blocks = self.model.run_named_with(
             vec![("images", TensorBuf::f32(&[1, 3, ch, cw], x))],
             &["output0"],
+            |out| {
+                let (n, data) = out
+                    .first()
+                    .and_then(|t| match t.shape.as_slice() {
+                        [1, 5, n] => t.as_f32().map(|d| (*n, d)),
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        Error::ModelOutput(format!(
+                            "AnimeText output has shape {:?}",
+                            out.first().map(|t| t.shape.clone())
+                        ))
+                    })?;
+                Ok(blocks_from_output(data, n, c.scale, c.page))
+            },
         )?;
-        let (n, data) = out
-            .first()
-            .and_then(|t| match t.shape.as_slice() {
-                [1, 5, n] => t.as_f32().map(|d| (*n, d)),
-                _ => None,
-            })
-            .ok_or_else(|| {
-                Error::ModelOutput(format!(
-                    "AnimeText output has shape {:?}",
-                    out.first().map(|t| t.shape.clone())
-                ))
-            })?;
-        let blocks = blocks_from_output(data, n, c.scale, c.page);
         info.passes.push(DetectorPass {
             scale: py::round_to(c.scale, 4),
             tiles: 1,

@@ -282,16 +282,65 @@ impl ZipArchive {
     /// refused before any of it is read: the CRC reader holds the output to the
     /// declared size, so this also bounds what a compressed entry can inflate to.
     pub fn read(&mut self, index: usize) -> Result<Vec<u8>> {
-        let size = self.entries.get(index).map_or(0, |e| e.size);
+        let Some(entry) = self.entries.get(index) else {
+            return Err(Error::Archive {
+                path: self.path.clone(),
+                msg: format!("entry {index} out of range"),
+            });
+        };
+        let size = entry.size;
         if size > MAX_MEMBER_BYTES {
             return Err(Error::Archive {
                 path: self.path.clone(),
                 msg: format!(
                     "{}: {size} bytes, more than the {} MiB a page may be",
-                    self.entries[index].name,
+                    entry.name,
                     MAX_MEMBER_BYTES >> 20
                 ),
             });
+        }
+        // Fast path for Stored entries (method 0, unencrypted, standard CBZ layout for
+        // JPEG/WebP/PNG): one direct `read_exact` + SIMD `crc32fast::hash` without
+        // BufReader or dyn Read.
+        if entry.method == 0 && entry.flags & 0x1 == 0 && entry.compressed_size == size {
+            let offset = entry.header_offset + self.concat;
+            let expected_crc = entry.crc32;
+            let name = entry.name.clone();
+            let bad = |msg: String| Error::Archive {
+                path: self.path.clone(),
+                msg,
+            };
+            self.file
+                .seek(SeekFrom::Start(offset))
+                .map_err(|e| Error::io(&self.path, e))?;
+            let mut lh = [0u8; 30];
+            self.file
+                .read_exact(&mut lh)
+                .map_err(|e| Error::io(&self.path, e))?;
+            if &lh[0..4] != b"PK\x03\x04" {
+                return Err(bad(format!("{name}: bad local header")));
+            }
+            let skip = le16(&lh, 26) as i64 + le16(&lh, 28) as i64;
+            if skip != 0 {
+                self.file
+                    .seek(SeekFrom::Current(skip))
+                    .map_err(|e| Error::io(&self.path, e))?;
+            }
+            let mut out = vec![0u8; size as usize];
+            self.file
+                .read_exact(&mut out)
+                .map_err(|e| Error::io(&self.path, e))?;
+            let got = crc32fast::hash(&out);
+            if got != expected_crc {
+                return Err(Error::io(
+                    &self.path,
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("{name}: bad CRC-32 (got {got:#010x}, expected {expected_crc:#010x})"),
+                    ),
+                ));
+            }
+            return Ok(out);
         }
         let path = self.path.clone();
         let mut out = Vec::with_capacity(size.min(16 << 20) as usize);

@@ -61,12 +61,34 @@ pub fn fold(text: &str) -> String {
     nfkc(text).chars().filter(|c| !is_space(*c)).collect()
 }
 
-fn openers_folded() -> String {
-    fold(OPENERS)
+fn openers_folded() -> &'static str {
+    static CELL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| fold(OPENERS))
 }
 
-fn closers_folded() -> String {
-    fold(CLOSERS)
+fn closers_folded() -> &'static str {
+    static CELL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| fold(CLOSERS))
+}
+
+fn sure_brackets() -> &'static str {
+    static CELL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| {
+        format!("{OPENERS}{CLOSERS}")
+            .chars()
+            .filter(|c| *c != '。' && *c != '、')
+            .collect()
+    })
+}
+
+fn end_closers_folded() -> &'static str {
+    static CELL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| {
+        closers_folded()
+            .chars()
+            .filter(|c| *c != '。' && *c != '、')
+            .collect()
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -570,10 +592,10 @@ pub fn reconcile_line(
 
     let mine_values = token_values(&mine);
     let folded = dashes_folded(&mine_values);
-    let same_line = py::max2(
-        ratio(&folded, &core(&their_values)),
-        ratio(&folded, &their_values),
-    ) >= PATCH_MIN_AGREEMENT;
+    let their_core = core(&their_values);
+    let r_core = ratio(&folded, &their_core);
+    let same_line = r_core >= PATCH_MIN_AGREEMENT
+        || (their_core != their_values && ratio(&folded, &their_values) >= PATCH_MIN_AGREEMENT);
 
     let mut notes: Vec<String> = if dash_runs > 0 {
         vec!["dash".to_string()]
@@ -777,10 +799,7 @@ fn sure_text(source: &str, confs: &[f64], floor: f64) -> bool {
     if src.is_empty() || confs.len() != src.len() {
         return false;
     }
-    let brackets: String = format!("{OPENERS}{CLOSERS}")
-        .chars()
-        .filter(|c| *c != '。' && *c != '、')
-        .collect();
+    let brackets = sure_brackets();
     for (&ch, &conf) in src.iter().zip(confs) {
         if brackets.contains(ch) || BLANKS.contains(ch) {
             continue;
@@ -798,10 +817,7 @@ fn lacks_end_bracket(merged: &[String], theirs: &[String]) -> bool {
     if theirs.is_empty() {
         return false;
     }
-    let closers: String = closers_folded()
-        .chars()
-        .filter(|c| *c != '。' && *c != '、')
-        .collect();
+    let closers = end_closers_folded();
     let opens = openers_folded().contains(theirs[0].as_str()) && merged.first() != Some(&theirs[0]);
     let last = &theirs[theirs.len() - 1];
     let closes = closers.contains(last.as_str()) && merged.last() != Some(last);
@@ -810,6 +826,11 @@ fn lacks_end_bracket(merged: &[String], theirs: &[String]) -> bool {
 
 /// The engine's single dash swapped for the CTC read's RUN of dashes.
 fn adopt_dash_runs(vlm_text: &str, ctc_text: &str) -> (String, usize) {
+    // Fast path: `adopt_dash_runs` only replaces when `theirs` has a run of >= 2 `DASH`
+    // tokens (only `DASH` / `—` / `─` etc. fold to `DASH` in `tokens(..., true)`).
+    if !ctc_text.contains(DASH) && !ctc_text.chars().any(|c| matches!(c, '—' | '─' | '━' | '―')) {
+        return (vlm_text.to_string(), 0);
+    }
     let mine = tokens(&chars(vlm_text), false);
     let theirs = tokens(&chars(ctc_text), true);
     let mv = token_values(&mine);

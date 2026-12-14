@@ -33,55 +33,89 @@ fn cross(o: [i64; 2], a: [i64; 2], b: [i64; 2]) -> i64 {
     (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
 }
 
+/// Reusable scratch buffers for [`min_area_rect_with_scratch`].
+#[derive(Default)]
+pub(crate) struct MinRectScratch {
+    idx: Vec<usize>,
+    lower: Vec<usize>,
+    upper: Vec<usize>,
+    hull: Vec<[f32; 2]>,
+    inv_len: Vec<f32>,
+    vect: Vec<[f32; 2]>,
+}
+
 /// Strict convex hull (no collinear points), starting at the point that comes first
-/// in the input, like OpenCV's index-ordered output.
-fn convex_hull(pts: &[[i32; 2]]) -> Vec<[i32; 2]> {
-    let mut idx: Vec<usize> = (0..pts.len()).collect();
-    idx.sort_by(|&a, &b| pts[a].cmp(&pts[b]).then(a.cmp(&b)));
-    idx.dedup_by(|a, b| pts[*a] == pts[*b]);
-    if idx.len() <= 2 {
-        return idx.iter().map(|&i| pts[i]).collect();
+/// in the input, like OpenCV's index-ordered output; writes float32 vertices into
+/// `scratch.hull`.
+fn convex_hull_into(pts: &[[i32; 2]], scratch: &mut MinRectScratch) {
+    scratch.idx.clear();
+    scratch.idx.extend(0..pts.len());
+    scratch
+        .idx
+        .sort_by(|&a, &b| pts[a].cmp(&pts[b]).then(a.cmp(&b)));
+    scratch.idx.dedup_by(|a, b| pts[*a] == pts[*b]);
+    scratch.hull.clear();
+    if scratch.idx.len() <= 2 {
+        scratch
+            .hull
+            .extend(scratch.idx.iter().map(|&i| [pts[i][0] as f32, pts[i][1] as f32]));
+        return;
     }
     let p = |i: usize| [pts[i][0] as i64, pts[i][1] as i64];
-    let mut lower: Vec<usize> = Vec::new();
-    for &i in &idx {
-        while lower.len() >= 2
-            && cross(p(lower[lower.len() - 2]), p(lower[lower.len() - 1]), p(i)) <= 0
+    scratch.lower.clear();
+    for &i in &scratch.idx {
+        while scratch.lower.len() >= 2
+            && cross(
+                p(scratch.lower[scratch.lower.len() - 2]),
+                p(scratch.lower[scratch.lower.len() - 1]),
+                p(i),
+            ) <= 0
         {
-            lower.pop();
+            scratch.lower.pop();
         }
-        lower.push(i);
+        scratch.lower.push(i);
     }
-    let mut upper: Vec<usize> = Vec::new();
-    for &i in idx.iter().rev() {
-        while upper.len() >= 2
-            && cross(p(upper[upper.len() - 2]), p(upper[upper.len() - 1]), p(i)) <= 0
+    scratch.upper.clear();
+    for &i in scratch.idx.iter().rev() {
+        while scratch.upper.len() >= 2
+            && cross(
+                p(scratch.upper[scratch.upper.len() - 2]),
+                p(scratch.upper[scratch.upper.len() - 1]),
+                p(i),
+            ) <= 0
         {
-            upper.pop();
+            scratch.upper.pop();
         }
-        upper.push(i);
+        scratch.upper.push(i);
     }
-    lower.pop();
-    upper.pop();
-    lower.extend(upper);
+    scratch.lower.pop();
+    scratch.upper.pop();
+    scratch.lower.extend_from_slice(&scratch.upper);
     // Rotate so the hull starts at its smallest input index.
-    if let Some(start) = lower
+    if let Some(start) = scratch
+        .lower
         .iter()
         .enumerate()
         .min_by_key(|(_, i)| **i)
         .map(|(k, _)| k)
     {
-        lower.rotate_left(start);
+        scratch.lower.rotate_left(start);
     }
-    lower.iter().map(|&i| pts[i]).collect()
+    scratch
+        .hull
+        .extend(scratch.lower.iter().map(|&i| [pts[i][0] as f32, pts[i][1] as f32]));
 }
 
 /// OpenCV `rotatingCalipers(..., CALIPERS_MINAREARECT)`: `[corner, side1, side2]`.
-fn rotating_calipers(points: &[[f32; 2]]) -> [[f32; 2]; 3] {
+fn rotating_calipers(
+    points: &[[f32; 2]],
+    inv_len: &mut Vec<f32>,
+    vect: &mut Vec<[f32; 2]>,
+) -> [[f32; 2]; 3] {
     let n = points.len();
     let mut minarea = f32::MAX;
-    let mut inv_len = vec![0.0f32; n];
-    let mut vect = vec![[0.0f32; 2]; n];
+    inv_len.resize(n, 0.0f32);
+    vect.resize(n, [0.0f32; 2]);
     let (mut left, mut bottom, mut right, mut top) = (0usize, 0usize, 0usize, 0usize);
     let mut pt0 = points[0];
     let (mut left_x, mut right_x, mut top_y, mut bottom_y) = (pt0[0], pt0[0], pt0[1], pt0[1]);
@@ -114,7 +148,7 @@ fn rotating_calipers(points: &[[f32; 2]]) -> [[f32; 2]; 3] {
     {
         let mut ax = vect[n - 1][0] as f64;
         let mut ay = vect[n - 1][1] as f64;
-        for v in &vect {
+        for v in vect.iter() {
             let bx = v[0] as f64;
             let by = v[1] as f64;
             let convexity = ax * by - ay * bx;
@@ -199,12 +233,19 @@ fn rotating_calipers(points: &[[f32; 2]]) -> [[f32; 2]; 3] {
 }
 
 /// `cv2.minAreaRect(points)`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn min_area_rect(pts: &[[i32; 2]]) -> RotatedRect {
-    let hull: Vec<[f32; 2]> = convex_hull(pts)
-        .iter()
-        .map(|p| [p[0] as f32, p[1] as f32])
-        .collect();
-    let n = hull.len();
+    let mut scratch = MinRectScratch::default();
+    min_area_rect_with_scratch(pts, &mut scratch)
+}
+
+/// [`min_area_rect`] reusing scratch buffers across contours.
+pub(crate) fn min_area_rect_with_scratch(
+    pts: &[[i32; 2]],
+    scratch: &mut MinRectScratch,
+) -> RotatedRect {
+    convex_hull_into(pts, scratch);
+    let n = scratch.hull.len();
     let mut rect = RotatedRect {
         cx: 0.0,
         cy: 0.0,
@@ -214,24 +255,24 @@ pub fn min_area_rect(pts: &[[i32; 2]]) -> RotatedRect {
     };
 
     let angle_rad: f32 = if n > 2 {
-        let out = rotating_calipers(&hull);
+        let out = rotating_calipers(&scratch.hull, &mut scratch.inv_len, &mut scratch.vect);
         rect.cx = out[0][0] + (out[1][0] + out[2][0]) * 0.5;
         rect.cy = out[0][1] + (out[1][1] + out[2][1]) * 0.5;
         rect.w = ((out[1][0] as f64).powi(2) + (out[1][1] as f64).powi(2)).sqrt() as f32;
         rect.h = ((out[2][0] as f64).powi(2) + (out[2][1] as f64).powi(2)).sqrt() as f32;
         (out[1][1] as f64).atan2(out[1][0] as f64) as f32
     } else if n == 2 {
-        rect.cx = (hull[0][0] + hull[1][0]) * 0.5;
-        rect.cy = (hull[0][1] + hull[1][1]) * 0.5;
-        let dx = (hull[1][0] - hull[0][0]) as f64;
-        let dy = (hull[1][1] - hull[0][1]) as f64;
+        rect.cx = (scratch.hull[0][0] + scratch.hull[1][0]) * 0.5;
+        rect.cy = (scratch.hull[0][1] + scratch.hull[1][1]) * 0.5;
+        let dx = (scratch.hull[1][0] - scratch.hull[0][0]) as f64;
+        let dy = (scratch.hull[1][1] - scratch.hull[0][1]) as f64;
         rect.w = (dx * dx + dy * dy).sqrt() as f32;
         rect.h = 0.0;
         dy.atan2(dx) as f32
     } else {
         if n == 1 {
-            rect.cx = hull[0][0];
-            rect.cy = hull[0][1];
+            rect.cx = scratch.hull[0][0];
+            rect.cy = scratch.hull[0][1];
         }
         0.0
     };

@@ -41,25 +41,17 @@ pub const PITCH_MIN_LINES: usize = 3;
 pub const NEIGHBOUR_ANGLE: f64 = 15.0;
 pub const NEIGHBOUR_REACH: f64 = 3.0;
 
-fn pts(quad: &[[f64; 2]]) -> Vec<(f64, f64)> {
-    quad.iter().take(4).map(|p| (p[0], p[1])).collect()
-}
-
 /// `(main, cross)` extents of a line quad, the way the reader computes them
 /// (`(dx**2 + dy**2) ** 0.5`, i.e. libm `pow`, not `hypot`).
 pub fn quad_extents(quad: &[[f64; 2]], vertical: bool) -> (f64, f64) {
-    let p = pts(quad);
-    if p.len() < 4 {
+    if quad.len() < 4 {
         return (0.0, 0.0);
     }
-    let mid: Vec<(f64, f64)> = (0..4)
-        .map(|i| {
-            (
-                (p[i].0 + p[(i + 1) % 4].0) / 2.0,
-                (p[i].1 + p[(i + 1) % 4].1) / 2.0,
-            )
-        })
-        .collect();
+    let mid: [(f64, f64); 4] = std::array::from_fn(|i| {
+        let a = quad[i];
+        let b = quad[(i + 1) & 3];
+        ((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5)
+    });
     let vec_v = (mid[2].0 - mid[0].0, mid[2].1 - mid[0].1);
     let vec_h = (mid[1].0 - mid[3].0, mid[1].1 - mid[3].1);
     let len_v = py::pow(py::pow(vec_v.0, 2.0) + py::pow(vec_v.1, 2.0), 0.5);
@@ -100,12 +92,11 @@ pub fn parallel_neighbours(lines: &[RawLine]) -> Vec<usize> {
         .iter()
         .map(|l| {
             let thick = quad_extents(&l.quad, l.vertical).1;
-            let p = pts(&l.quad);
-            let count = p.len().max(1) as f64;
+            let count = l.quad.len().max(1) as f64;
             (
                 thick,
-                py::sum(p.iter().map(|q| q.0)) / count,
-                py::sum(p.iter().map(|q| q.1)) / count,
+                py::sum(l.quad.iter().map(|q| q[0])) / count,
+                py::sum(l.quad.iter().map(|q| q[1])) / count,
             )
         })
         .collect();
@@ -284,10 +275,10 @@ impl EngineRoad {
             let mut spans: Vec<(f64, f64, usize)> = group
                 .iter()
                 .map(|&i| {
-                    let q = pts(&lines[i].quad);
+                    let q = &lines[i].quad;
                     (
-                        py::min_of(q.iter().map(|p| if axis == 1 { p.1 } else { p.0 })),
-                        py::max_of(q.iter().map(|p| if axis == 1 { p.1 } else { p.0 })),
+                        py::min_of(q.iter().map(|p| p[axis])),
+                        py::max_of(q.iter().map(|p| p[axis])),
                         i,
                     )
                 })
