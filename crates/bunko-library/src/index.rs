@@ -106,7 +106,7 @@ fn scan_dir(
     dir: &Path,
     series_name: &str,
     snapshot: &mut LibrarySnapshot,
-) -> Vec<(String, PathBuf, bool)> {
+) -> Vec<(String, PathBuf)> {
     // `os.walk` skips directories it cannot list.
     let Ok(entries) = fsutil::list_dir_typed(dir) else {
         return Vec::new();
@@ -116,9 +116,9 @@ fn scan_dir(
     let losers = fsutil::case_losers(dir, entries.iter().map(|(n, ..)| n.as_str()));
     let mut subdirs = Vec::new();
     let mut filenames: HashSet<String> = HashSet::with_capacity(entries.len());
-    for (name, path, is_dir, is_symlink) in entries {
+    for (name, path, is_dir) in entries {
         if is_dir {
-            subdirs.push((name, path, is_symlink));
+            subdirs.push((name, path));
         } else {
             filenames.insert(name);
         }
@@ -271,11 +271,15 @@ pub fn scan_library(library_path: &Path) -> LibrarySnapshot {
     let mut stack: Vec<(PathBuf, String)> = vec![(library_path.to_path_buf(), ".".to_owned())];
     while let Some((dir, name)) = stack.pop() {
         let subdirs = scan_dir(&dir, &name, &mut snapshot);
-        for (child, path, is_symlink) in subdirs.into_iter().rev() {
+        for (child, path) in subdirs.into_iter().rev() {
             if name == "." && bunko_core::reader_tree::is_per_user_root_name(&child) {
                 continue;
             }
-            if is_symlink {
+            // Checked here, at descent, not taken from the listing: a folder replaced
+            // by a link since, or one the listing could not type, is never followed.
+            if bunko_store::fs::symlink_metadata(&path)
+                .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
                 continue;
             }
             let child_name = if name == "." {
@@ -587,6 +591,47 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The walk classifies every entry as `fsutil::is_dir` does (links followed) and
+    /// never descends into a linked folder: a linked series folder, a link inside a
+    /// series, a link to a file and a dangling link are listed, never walked.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_folder_is_listed_but_never_walked() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib");
+        let a = lib.join("A");
+        bunko_store::fs::create_dir_all(a.join("Inner")).unwrap();
+        bunko_store::fs::write(a.join("v1.cbz"), b"").unwrap();
+        bunko_store::fs::write(a.join("Inner").join("v2.cbz"), b"").unwrap();
+        let outside = dir.path().join("outside");
+        bunko_store::fs::create_dir_all(&outside).unwrap();
+        bunko_store::fs::write(outside.join("x.cbz"), b"").unwrap();
+        symlink(&a, lib.join("L")).unwrap();
+        symlink(&outside, a.join("Out")).unwrap();
+        symlink(a.join("v1.cbz"), a.join("v3.cbz")).unwrap();
+        symlink(lib.join("missing"), lib.join("Dangling")).unwrap();
+
+        for d in [&lib, &a] {
+            for (name, path, is_dir) in fsutil::list_dir_typed(d).unwrap() {
+                assert_eq!(is_dir, fsutil::is_dir(&path), "{name}");
+            }
+        }
+        let snapshot = scan_library(&lib);
+        let mut names: Vec<(&str, Vec<&str>)> = snapshot
+            .series
+            .iter()
+            .map(|s| {
+                (
+                    s.name.as_str(),
+                    s.volumes.iter().map(|v| v.name.as_str()).collect(),
+                )
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, [("A", vec!["v1", "v3"]), ("A/Inner", vec!["v2"])]);
+    }
 
     /// Sidecar names rule v1: a primary in another spelling of the stem (`V.MOKURO`,
     /// `v.mokuro.gz`) means the volume is not pending OCR. (Two archives whose stems fold

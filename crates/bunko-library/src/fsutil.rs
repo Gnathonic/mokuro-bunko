@@ -55,10 +55,12 @@ pub fn is_dir(path: &Path) -> bool {
     stat(path).is_some_and(|meta| meta.is_dir())
 }
 
-/// A directory listing as `(name, path, is_dir, is_symlink)`, using `entry.file_type()`
-/// so non-symlink entries avoid an extra `stat()` syscall (for symlinks, follows the link
-/// via [`is_dir`] to match `fsutil::is_dir`).
-pub(crate) fn list_dir_typed(dir: &Path) -> io::Result<Vec<(String, PathBuf, bool, bool)>> {
+/// A directory listing as `(name, path, is_dir)`: whether each entry is a folder as
+/// [`is_dir`] says (links followed), read from the listing's own entry type where that
+/// names a folder or a file, so those cost no `stat()`. A link or an entry of unknown
+/// type is stat'ed. Whether a folder may be descended into is not decided here: the
+/// walk checks that at descent.
+pub(crate) fn list_dir_typed(dir: &Path) -> io::Result<Vec<(String, PathBuf, bool)>> {
     let mut out = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -70,12 +72,12 @@ pub(crate) fn list_dir_typed(dir: &Path) -> io::Result<Vec<(String, PathBuf, boo
             }
         };
         let path = entry.path();
-        let (dir_flag, link_flag) = match entry.file_type() {
-            Ok(ft) if ft.is_symlink() => (is_dir(&path), true),
-            Ok(ft) => (ft.is_dir(), false),
-            Err(_) => (is_dir(&path), false),
+        let dir_flag = match entry.file_type() {
+            Ok(ft) if ft.is_dir() && !ft.is_symlink() => true,
+            Ok(ft) if ft.is_file() && !ft.is_symlink() => false,
+            _ => is_dir(&path),
         };
-        out.push((name, path, dir_flag, link_flag));
+        out.push((name, path, dir_flag));
     }
     Ok(out)
 }
