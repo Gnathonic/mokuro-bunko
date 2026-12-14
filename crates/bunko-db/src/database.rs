@@ -133,7 +133,6 @@ fn open_connection(path: &Path, busy_timeout_ms: u32, cache_kib: u32) -> Result<
     conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
     conn.busy_timeout(Duration::from_millis(u64::from(busy_timeout_ms)))?;
     conn.pragma_update(None, "cache_size", -i64::from(cache_kib))?;
-    conn.pragma_update(None, "temp_store", "MEMORY")?;
     Ok(conn)
 }
 
@@ -183,8 +182,6 @@ impl Database {
                     })
                     .map_err(DbError::from)
             })?;
-            // In WAL mode `synchronous=NORMAL` is crash-safe and avoids an fsync per commit.
-            writer.pragma_update(None, "synchronous", "NORMAL")?;
             writer.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT)?;
         }
         db.write(schema::init)?;
@@ -417,6 +414,13 @@ mod tests {
             .unwrap();
         assert_eq!(mode, "wal");
         assert_eq!(db.live_busy_timeout_ms().unwrap(), 5000);
+        // Every commit is synced (FULL, 2), and temp tables keep the default store.
+        let pragma = |name: &str| -> i64 {
+            db.with_writer_connection(|c| c.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0)))
+                .unwrap()
+        };
+        assert_eq!(pragma("synchronous"), 2);
+        assert_eq!(pragma("temp_store"), 0);
     }
 
     #[test]
