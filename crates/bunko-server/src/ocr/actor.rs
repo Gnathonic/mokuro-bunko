@@ -128,7 +128,7 @@ pub fn run(
             }
             Ok(msg) => {
                 let started = Instant::now();
-                let name = format!("{msg:?}");
+                let name = msg.kind_name();
                 sched.handle(msg);
                 let took = started.elapsed();
                 if took > Duration::from_millis(500) {

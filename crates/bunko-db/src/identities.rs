@@ -98,14 +98,16 @@ impl Database {
 
     /// Every archive under a folder (exact prefix).
     pub fn forget_volume_uuids_under_prefix(&self, library_prefix: &str) -> Result<usize> {
-        let Some((head, n)) = head(library_prefix) else {
+        let Some((head, _)) = head(library_prefix) else {
             return Ok(0);
         };
+        let upper = crate::uploads::slash_prefix_upper(&head);
         self.write(|conn| {
-            Ok(conn.execute(
-                "DELETE FROM volume_identities WHERE substr(volume_key, 1, ?) = ?",
-                params![n, head],
-            )?)
+            Ok(conn
+                .prepare_cached(
+                    "DELETE FROM volume_identities WHERE volume_key >= ? AND volume_key < ?",
+                )?
+                .execute(params![head, upper])?)
         })
     }
 
@@ -143,12 +145,14 @@ impl Database {
         if old_head == new_head {
             return Ok(0);
         }
+        let upper = crate::uploads::slash_prefix_upper(&old_head);
         self.write(|conn| {
-            Ok(conn.execute(
-                "UPDATE OR REPLACE volume_identities SET volume_key = ? || substr(volume_key, ?) \
-                 WHERE substr(volume_key, 1, ?) = ?",
-                params![new_head, n + 1, n, old_head],
-            )?)
+            Ok(conn
+                .prepare_cached(
+                    "UPDATE OR REPLACE volume_identities SET volume_key = ? || substr(volume_key, ?) \
+                     WHERE volume_key >= ? AND volume_key < ?",
+                )?
+                .execute(params![new_head, n + 1, old_head, upper])?)
         })
     }
 }

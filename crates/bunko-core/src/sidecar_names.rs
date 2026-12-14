@@ -44,6 +44,9 @@ pub use crate::names::fold_name as fold;
 /// Unicode lowercase. Only which archive a sidecar belongs to is decided with it; which
 /// names are one entry is [`fold`]'s.
 pub fn stem_fold(name: &str) -> String {
+    if name.is_ascii() {
+        return name.to_ascii_lowercase();
+    }
     name.nfc().collect::<String>().to_lowercase()
 }
 
@@ -241,6 +244,9 @@ pub struct Folder<'a> {
     /// The archive stems as a set, and folded with how many spellings fold to each:
     /// made on first use, so a folder without sidecars folds no archive name.
     stems: OnceLock<(HashSet<&'a str>, HashMap<String, usize>)>,
+    /// Lazy index from folded base/layer stem -> indices in `names` (in listing order),
+    /// turning `volume_files` from O(N) per archive into O(1) amortized.
+    by_stem_fold: OnceLock<HashMap<String, Vec<usize>>>,
 }
 
 impl<'a> Folder<'a> {
@@ -265,7 +271,31 @@ impl<'a> Folder<'a> {
             archive_stems,
             sidecar_folds,
             stems: OnceLock::new(),
+            by_stem_fold: OnceLock::new(),
         }
+    }
+
+    fn by_stem_fold(&self) -> &HashMap<String, Vec<usize>> {
+        self.by_stem_fold.get_or_init(|| {
+            let mut map: HashMap<String, Vec<usize>> = HashMap::new();
+            for (idx, &name) in self.names.iter().enumerate() {
+                if let Some((base, _)) = split_mokuro(name) {
+                    let bf = stem_fold(base);
+                    if let Some((stem, _, _)) = split_layer(name) {
+                        let sf = stem_fold(stem);
+                        if sf != bf {
+                            map.entry(sf).or_default().push(idx);
+                        }
+                    }
+                    map.entry(bf).or_default().push(idx);
+                } else if let Some(base) = strip_suffix_ci(name, ".webp")
+                    .or_else(|| strip_suffix_ci(name, ".nocover"))
+                {
+                    map.entry(stem_fold(base)).or_default().push(idx);
+                }
+            }
+            map
+        })
     }
 
     fn stems(&self) -> &(HashSet<&'a str>, HashMap<String, usize>) {
@@ -301,7 +331,11 @@ impl<'a> Folder<'a> {
             stem == anchor || (alone && !exact.contains(stem) && stem_fold(stem) == anchor_fold)
         };
         let mut out = Vec::new();
-        for &name in &self.names {
+        let Some(indices) = self.by_stem_fold().get(&anchor_fold) else {
+            return out;
+        };
+        for &idx in indices {
+            let name = self.names[idx];
             let (base, file) = if let Some((base, gz)) = split_mokuro(name) {
                 (base, VolumeFile::Primary { gz })
             } else if let Some(base) = strip_suffix_ci(name, ".webp") {

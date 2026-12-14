@@ -80,8 +80,45 @@ pub fn listed_file_in(cbz_path: &Path, suffix: &str, listed: &Listed) -> Option<
     listed_sibling_in(cbz_path, suffix, listed).filter(|p| {
         p.file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| listed.files.iter().any(|f| f == n))
+            .is_some_and(|n| listed.files.binary_search_by(|f| f.as_str().cmp(n)).is_ok()
+                || listed.files.iter().any(|f| f == n))
     })
+}
+
+/// Like [`listed_file_in`], reusing precomputed `losers` and `folder` across all volumes
+/// in a series directory to turn O(V²) folder compilation into O(V).
+pub fn listed_file_with_context(
+    cbz_path: &Path,
+    suffix: &str,
+    listed: &Listed,
+    losers: &std::collections::HashSet<String>,
+    folder: &sidecar_names::Folder<'_>,
+) -> Option<PathBuf> {
+    let name = cbz_path.file_name()?.to_str()?;
+    if losers.contains(name) {
+        return None;
+    }
+    let directory = cbz_path.parent().unwrap_or_else(|| Path::new(""));
+    let stem = py_stem(name);
+    let wanted = format!("{stem}{suffix}");
+    let fold = sidecar_names::fold(&wanted);
+    if listed
+        .dirs
+        .iter()
+        .any(|d| *d == wanted || sidecar_names::fold(d) == fold)
+    {
+        return None;
+    }
+    let own = folder.volume_files(name);
+    let ours: Vec<String> = own
+        .into_iter()
+        .filter(|&(n, _)| n == wanted || sidecar_names::fold(n) == fold)
+        .map(|(n, _)| n.to_string())
+        .collect();
+    if ours.is_empty() {
+        return None;
+    }
+    crate::fsutil::pick_winner(directory, &fold, ours).map(|c| directory.join(c))
 }
 
 /// One listing of a folder: the names of its files, sorted (what rule v1 and a

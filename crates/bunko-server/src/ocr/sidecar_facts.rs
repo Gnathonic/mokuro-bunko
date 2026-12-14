@@ -210,18 +210,377 @@ impl ObjectFacts {
     }
 }
 
-impl JsonFacts {
-    fn of(data: &Value) -> JsonFacts {
-        JsonFacts {
-            edited: data.get("edited").is_some(),
-            engine: super::upgrade::engine_of(data),
+fn value_is_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|x| x != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(m) => !m.is_empty(),
+    }
+}
+
+impl BlockFacts {
+    fn from_serde(block: &serde_json::Map<String, Value>) -> BlockFacts {
+        let text = |k: &str| block.get(k).and_then(Value::as_str).map(str::to_string);
+        BlockFacts {
+            id: text("id"),
+            detector: text("detector"),
+            patch_budget: block
+                .get("patch_budget")
+                .and_then(Value::as_f64)
+                .map(|n| n as u32),
+            revision: block
+                .get("revision")
+                .and_then(|v| {
+                    // Match `JsonNum::Int(i) if *i >= 0` (reject floats like `2.0`).
+                    if v.is_u64() {
+                        v.as_u64().map(|u| u32::try_from(u).unwrap_or(u32::MAX))
+                    } else if let Some(i) = v.as_i64() {
+                        (i >= 0).then(|| u32::try_from(i).unwrap_or(u32::MAX))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(1),
+            upgraded_from_primary: block
+                .get("upgraded_from_primary")
+                .is_some_and(value_is_truthy),
         }
+    }
+}
+
+/// Stream one `pages` array element: extracts `img_path` if the element is a JSON object
+/// with a string `"img_path"`, while discarding `blocks`/`lines_coords` with zero heap
+/// allocations via `IgnoredAny`.
+struct PageEntry(Option<String>);
+
+impl<'de> serde::Deserialize<'de> for PageEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = PageEntry;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(PageEntry(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(PageEntry(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(PageEntry(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(PageEntry(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(PageEntry(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(PageEntry(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(PageEntry(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut img_path: Option<String> = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "img_path" {
+                        // Accept any JSON value; only string counts as a named path (last wins).
+                        let v: Value = map.next_value()?;
+                        img_path = match v {
+                            Value::String(s) => Some(s),
+                            _ => None,
+                        };
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(PageEntry(img_path))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// Stream `"pages"` value: returns `Some(PageFacts)` if it is a JSON array, else `None`.
+struct MaybePages(Option<PageFacts>);
+
+impl<'de> serde::Deserialize<'de> for MaybePages {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = MaybePages;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(MaybePages(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(MaybePages(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(MaybePages(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(MaybePages(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(MaybePages(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(MaybePages(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(MaybePages(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut count = 0usize;
+                let mut all_named = true;
+                let mut distinct: BTreeSet<String> = BTreeSet::new();
+                while let Some(PageEntry(name)) = seq.next_element()? {
+                    count += 1;
+                    match name {
+                        Some(n) => {
+                            distinct.insert(n);
+                        }
+                        None => all_named = false,
+                    }
+                }
+                let distinct_len = distinct.len();
+                let digest = names_digest(distinct.iter().map(String::as_str));
+                let repeated = (distinct_len < count).then(|| distinct.into_iter().collect());
+                Ok(MaybePages(Some(PageFacts {
+                    count,
+                    all_named,
+                    distinct: distinct_len,
+                    digest,
+                    repeated,
+                })))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// Stream `"edited"` value: returns `true` iff it is a JSON object (without materializing it).
+struct IsJsonObject(bool);
+
+impl<'de> serde::Deserialize<'de> for IsJsonObject {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = IsJsonObject;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(IsJsonObject(false))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(IsJsonObject(false))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(IsJsonObject(false))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(IsJsonObject(false))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(IsJsonObject(false))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(IsJsonObject(false))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(IsJsonObject(false))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(IsJsonObject(true))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+struct StreamedFacts {
+    object: Option<ObjectFacts>,
+    json: JsonFacts,
+    has_seal: bool,
+}
+
+impl StreamedFacts {
+    /// Single-pass zero-DOM parse for valid standard JSON sidecars (99.99%+ of files),
+    /// extracting `ObjectFacts`, `JsonFacts`, and `has_seal` without materializing the
+    /// multi-megabyte `pages[*].blocks` tree.
+    fn parse(bytes: &[u8]) -> Option<StreamedFacts> {
+        struct TopLevelVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for TopLevelVisitor {
+            type Value = StreamedFacts;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(StreamedFacts {
+                    object: None,
+                    json: JsonFacts::default(),
+                    has_seal: false,
+                })
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(StreamedFacts {
+                    object: None,
+                    json: JsonFacts::default(),
+                    has_seal: false,
+                })
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(StreamedFacts {
+                    object: None,
+                    json: JsonFacts::default(),
+                    has_seal: false,
+                })
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(StreamedFacts {
+                    object: None,
+                    json: JsonFacts::default(),
+                    has_seal: false,
+                })
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(StreamedFacts {
+                    object: None,
+                    json: JsonFacts::default(),
+                    has_seal: false,
+                })
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StreamedFacts {
+                    object: None,
+                    json: JsonFacts::default(),
+                    has_seal: false,
+                })
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(StreamedFacts {
+                    object: None,
+                    json: JsonFacts::default(),
+                    has_seal: false,
+                })
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut edited_any = false;
+                let mut edited_obj = false;
+                let mut ocr_engine: Option<Value> = None;
+                let mut version = false;
+                let mut pages: Option<PageFacts> = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "edited" {
+                        edited_any = true;
+                        edited_obj = map.next_value::<IsJsonObject>()?.0;
+                    } else if key == "ocr_engine" {
+                        ocr_engine = Some(map.next_value::<Value>()?);
+                    } else if key == "version" {
+                        let v: Value = map.next_value()?;
+                        version = v.as_str().is_some_and(|s| !s.is_empty());
+                    } else if key == "pages" {
+                        pages = map.next_value::<MaybePages>()?.0;
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                let block_map = ocr_engine.as_ref().and_then(Value::as_object);
+                let has_seal = block_map
+                    .and_then(|b| b.get("seal"))
+                    .and_then(Value::as_str)
+                    .is_some();
+                let engine = block_map.and_then(|b| {
+                    let id = b
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())?
+                        .to_string();
+                    Some((id, super::upgrade::block_revision(b)))
+                });
+                let object = ObjectFacts {
+                    edited: edited_obj,
+                    block: block_map.map(BlockFacts::from_serde),
+                    version,
+                    pages,
+                };
+                Ok(StreamedFacts {
+                    object: Some(object),
+                    json: JsonFacts {
+                        edited: edited_any,
+                        engine,
+                    },
+                    has_seal,
+                })
+            }
+        }
+
+        let mut de = serde_json::Deserializer::from_slice(bytes);
+        let facts = serde::Deserializer::deserialize_any(&mut de, TopLevelVisitor).ok()?;
+        de.end().ok()?;
+        Some(facts)
     }
 }
 
 impl SidecarFacts {
     /// The facts of a sidecar's whole plain bytes (after gunzip).
     pub fn of(bytes: &[u8]) -> SidecarFacts {
+        if let Some(streamed) = StreamedFacts::parse(super::upgrade::strip_bom(bytes)) {
+            return SidecarFacts {
+                object: streamed.object,
+                json: Some(streamed.json),
+                sealed: streamed.has_seal && bunko_layout::seal::is_sealed(bytes),
+            };
+        }
+        // Fallback only for non-standard Python JSON (e.g. NaN/Infinity) or invalid JSON:
+        // `serde_json` already failed, so `json` is None and `is_sealed` is guaranteed false.
         let object = std::str::from_utf8(bytes)
             .ok()
             .and_then(|text| pyjson::parse(pyjson::strip_bom(text)).ok())
@@ -229,13 +588,10 @@ impl SidecarFacts {
                 JsonValue::Object(data) => Some(ObjectFacts::of(&data)),
                 _ => None,
             });
-        let json = serde_json::from_slice::<Value>(super::upgrade::strip_bom(bytes))
-            .ok()
-            .map(|d| JsonFacts::of(&d));
         SidecarFacts {
             object,
-            json,
-            sealed: bunko_layout::seal::is_sealed(bytes),
+            json: None,
+            sealed: false,
         }
     }
 

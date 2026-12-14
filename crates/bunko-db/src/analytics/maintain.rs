@@ -66,6 +66,17 @@ impl AnalyticsDb {
         if let Some(salt) = salt {
             self.set_salt(salt);
         }
+        // Release freed SQLite page-cache memory after periodic pruning/rollup.
+        if stats.pruned > 0 || stats.days_rolled > 0 {
+            let _ = self.write(|tx| {
+                let _ = tx.conn.execute_batch("PRAGMA shrink_memory;");
+                Ok(())
+            });
+            let _ = self.read(|c| {
+                let _ = c.execute_batch("PRAGMA shrink_memory;");
+                Ok(())
+            });
+        }
         Ok(stats)
     }
 }

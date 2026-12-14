@@ -213,14 +213,36 @@ impl Profiles {
     // unmounted: processor profiles are config under the storage dir, not the library.
     #[allow(clippy::disallowed_methods)]
     fn read(path: &Path) -> Map<String, Value> {
-        std::fs::read_to_string(path)
+        type Stamp = (u64, std::time::SystemTime);
+        type CacheMap = HashMap<PathBuf, (Stamp, Map<String, Value>)>;
+        static CACHE: std::sync::OnceLock<parking_lot::RwLock<CacheMap>> =
+            std::sync::OnceLock::new();
+        let stamp = std::fs::metadata(path)
+            .ok()
+            .and_then(|m| Some((m.len(), m.modified().ok()?)));
+        let Some(stamp) = stamp else {
+            return Map::new();
+        };
+        let cache = CACHE.get_or_init(|| parking_lot::RwLock::new(HashMap::new()));
+        if let Some((cached_stamp, map)) = cache.read().get(path)
+            && *cached_stamp == stamp
+        {
+            return map.clone();
+        }
+        let parsed = std::fs::read_to_string(path)
             .ok()
             .and_then(|t| serde_json::from_str::<Value>(&t).ok())
             .and_then(|v| match v {
                 Value::Object(m) => Some(m),
                 _ => None,
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let mut w = cache.write();
+        if w.len() >= 128 {
+            w.clear();
+        }
+        w.insert(path.to_path_buf(), (stamp, parsed.clone()));
+        parsed
     }
 
     pub fn load(&self, name: &str) -> Map<String, Value> {

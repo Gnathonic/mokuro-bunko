@@ -9,6 +9,7 @@
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
@@ -44,8 +45,13 @@ pub async fn catalog_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    let raw_path = req.uri().path();
+    // Fast path: non-catalog requests without percent-encoding skip unquote allocation.
+    if !raw_path.starts_with("/catalog") && !raw_path.contains('%') {
+        return next.run(req).await;
+    }
     // PATH_INFO: the percent-decoded path.
-    let path = unquote(req.uri().path());
+    let path = unquote(raw_path);
     let method = req.method().clone();
     if !path.starts_with("/catalog") || (path == MANIFEST_PATH && method == Method::GET) {
         return next.run(req).await;
@@ -54,7 +60,7 @@ pub async fn catalog_middleware(
         return next.run(req).await;
     }
     if path == "/catalog" || path == "/catalog/" {
-        return serve_static("index.html");
+        return serve_static("index.html", req.headers());
     }
     if let Some(rest) = path.strip_prefix("/catalog/api/") {
         let rest = rest.to_owned();
@@ -68,7 +74,7 @@ pub async fn catalog_middleware(
         .await;
     }
     if let Some(file) = path.strip_prefix("/catalog/") {
-        return serve_static(file);
+        return serve_static(file, req.headers());
     }
     next.run(req).await
 }
@@ -92,15 +98,7 @@ async fn handle_api(
         return json_error(404, "Not found");
     }
     match path {
-        "/catalog/api/library" => {
-            let headers = headers.clone();
-            blocking(move || {
-                let body = list_library(&deps);
-                json_bytes(200, body.into_bytes(), Some(&headers), &[])
-            })
-            .await
-            .unwrap_or_else(internal_error)
-        }
+        "/catalog/api/library" => serve_library(&deps, headers).await,
         "/catalog/api/config" => {
             let reader_url = deps.core.config.read().catalog.reader_url.clone();
             json(200, &json!({ "reader_url": reader_url }))
@@ -272,6 +270,104 @@ fn write_community(out: &mut String, details: &bunko_db::CommunityDetails) {
 /// each series' `popular_rank` (1 = the most downloaded over the last 30 days) when
 /// analytics has one for it.
 ///
+/// Cached serialized + pre-gzipped `/catalog/api/library` response.
+pub(crate) struct CachedLibrary {
+    key: LibraryCacheKey,
+    json: bytes::Bytes,
+    gzip: Option<bytes::Bytes>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LibraryCacheKey {
+    catalog_ver: u64,
+    scan_gen: u64,
+    popular_ptr: usize,
+    analytics_on: bool,
+}
+
+fn library_cache_key(deps: &LibraryDeps) -> LibraryCacheKey {
+    let analytics_on = deps.core.config.read().analytics.enabled;
+    let popular_ptr = if analytics_on {
+        deps.popular
+            .as_ref()
+            .map_or(0, |p| Arc::as_ptr(&p.counts()) as usize)
+    } else {
+        0
+    };
+    LibraryCacheKey {
+        catalog_ver: deps.db.catalog_version(),
+        scan_gen: deps.runtime.index().scan_generation(),
+        popular_ptr,
+        analytics_on,
+    }
+}
+
+fn cached_library_response(cached: &CachedLibrary, headers: &HeaderMap) -> Response {
+    let accepts_gzip = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("gzip"));
+    let (body, is_gz) = match (accepts_gzip, &cached.gzip) {
+        (true, Some(gz)) => (gz.clone(), true),
+        _ => (cached.json.clone(), false),
+    };
+    let len = body.len();
+    let mut resp = Response::new(Body::from(body));
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    if is_gz {
+        h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+    resp
+}
+
+async fn serve_library(deps: &LibraryDeps, headers: &HeaderMap) -> Response {
+    let key = library_cache_key(deps);
+    if let Some(hit) = deps
+        .library_cache
+        .lock()
+        .as_ref()
+        .filter(|c| c.key == key)
+        .cloned()
+    {
+        return cached_library_response(&hit, headers);
+    }
+    let deps2 = deps.clone();
+    let built = blocking(move || {
+        use std::io::Write as _;
+        let key_now = library_cache_key(&deps2);
+        let body = list_library(&deps2);
+        let raw = body.into_bytes();
+        let gzip = if raw.len() >= 1024 {
+            let mut enc =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(&raw)
+                .ok()
+                .and_then(|()| enc.finish().ok())
+                .map(bytes::Bytes::from)
+        } else {
+            None
+        };
+        let entry = Arc::new(CachedLibrary {
+            key: key_now,
+            json: bytes::Bytes::from(raw),
+            gzip,
+        });
+        *deps2.library_cache.lock() = Some(Arc::clone(&entry));
+        entry
+    })
+    .await;
+    match built {
+        Some(entry) => cached_library_response(&entry, headers),
+        None => internal_error(),
+    }
+}
+
 /// Written directly into one pre-sized buffer rather than through a `Vec<serde_json::Value>`
 /// of `Map`s: for a 1,100-series library that cuts per-request transient allocations from
 /// several MiB down to the rows and the output string itself, byte-identical to
@@ -374,25 +470,25 @@ fn active_progress(deps: &LibraryDeps) -> Option<Map<String, Value>> {
         .then_some(progress)
 }
 
-/// `_active_ocr_job`: the running job whose `relative_cbz` is this volume (casefolded).
-fn active_job<'a>(
-    progress: Option<&'a Map<String, Value>>,
-    series: &str,
-    volume: &str,
-) -> Option<&'a Map<String, Value>> {
-    let progress = progress?;
-    let expected = pyunicode::casefold(&format!("{series}/{volume}.cbz"));
-    let candidates: Vec<&Map<String, Value>> = match progress.get("jobs").and_then(Value::as_array)
-    {
+/// Pre-index running jobs by casefolded `relative_cbz` so `get_series` does O(J + V)
+/// lookups instead of O(J * V) casefolding per volume.
+fn active_jobs_by_rel(
+    progress: Option<&Map<String, Value>>,
+) -> std::collections::HashMap<String, &Map<String, Value>> {
+    let mut map = std::collections::HashMap::new();
+    let Some(progress) = progress else {
+        return map;
+    };
+    let iter_jobs: Vec<&Map<String, Value>> = match progress.get("jobs").and_then(Value::as_array) {
         Some(jobs) if !jobs.is_empty() => jobs.iter().filter_map(Value::as_object).collect(),
         _ => vec![progress],
     };
-    candidates.into_iter().find(|entry| {
-        entry
-            .get("relative_cbz")
-            .and_then(Value::as_str)
-            .is_some_and(|rel| pyunicode::casefold(rel) == expected)
-    })
+    for entry in iter_jobs {
+        if let Some(rel) = entry.get("relative_cbz").and_then(Value::as_str) {
+            map.entry(pyunicode::casefold(rel)).or_insert(entry);
+        }
+    }
+    map
 }
 
 fn volume_progress(job: &Map<String, Value>) -> Value {
@@ -460,53 +556,64 @@ fn get_series(deps: &LibraryDeps, name: &str) -> Response {
     if resolves_under_per_user_name(&series_dir, &base) {
         return json_error(404, "Series not found");
     }
-    let Some(series) = deps.runtime.index().series(name) else {
+    let Some(response) = deps.runtime.index().with_series(name, |series| {
+        let progress = active_progress(deps);
+        let active_jobs = active_jobs_by_rel(progress.as_ref());
+        let series_folded = (!active_jobs.is_empty()).then(|| pyunicode::casefold(name));
+        let damage = damage_by_volume_title(&series_dir);
+        let mut volumes: Vec<Value> = Vec::with_capacity(series.volumes.len());
+        let mut series_cover = Value::Null;
+        for volume in &series.volumes {
+            let mut info = Map::new();
+            let cover = volume.cover.clone().map_or(Value::Null, Value::String);
+            if series_cover.is_null() && !cover.is_null() {
+                series_cover = cover.clone();
+            }
+            info.insert("name".into(), Value::String(volume.name.clone()));
+            info.insert("cover".into(), cover);
+            let active = series_folded.as_deref().and_then(|sf| {
+                let mut key = String::with_capacity(sf.len() + 1 + volume.name.len() + 4);
+                key.push_str(sf);
+                key.push('/');
+                key.push_str(&pyunicode::casefold(&volume.name));
+                key.push_str(".cbz");
+                active_jobs.get(&key).copied()
+            });
+            let owed = volume.has_cbz && !volume.has_mokuro && !volume.has_mokuro_gz;
+            // Owed and failing (a live failure record): "OCR failed", with the failure's
+            // public text, instead of pending. The keys appear only then, so every other
+            // entry keeps the 0.5.2 shape.
+            let failure = (owed && active.is_none())
+                .then(|| {
+                    deps.ocr_status
+                        .as_ref()
+                        .and_then(|s| s.volume_failure(name, &volume.name))
+                })
+                .flatten();
+            info.insert("ocr_pending".into(), Value::Bool(owed && failure.is_none()));
+            info.insert("ocr_active".into(), Value::Bool(active.is_some()));
+            if let Some(text) = failure {
+                info.insert("ocr_failed".into(), Value::Bool(true));
+                info.insert("ocr_failure".into(), Value::String(text));
+            }
+            if let Some(job) = active {
+                info.insert("ocr_pending".into(), Value::Bool(false));
+                info.insert("ocr_progress".into(), volume_progress(job));
+            }
+            if let Some((pages, missing)) = damage.get(&volume.name) {
+                info.insert("page_count".into(), Value::from(*pages));
+                info.insert("missing_pages".into(), Value::from(*missing));
+            }
+            volumes.push(Value::Object(info));
+        }
+        json(
+            200,
+            &json!({ "name": name, "cover": series_cover, "volumes": volumes }),
+        )
+    }) else {
         return json_error(404, "Series not found");
     };
-    let progress = active_progress(deps);
-    let damage = damage_by_volume_title(&series_dir);
-    let mut volumes: Vec<Value> = Vec::with_capacity(series.volumes.len());
-    let mut series_cover = Value::Null;
-    for volume in &series.volumes {
-        let mut info = Map::new();
-        let cover = volume.cover.clone().map_or(Value::Null, Value::String);
-        if series_cover.is_null() && !cover.is_null() {
-            series_cover = cover.clone();
-        }
-        info.insert("name".into(), Value::String(volume.name.clone()));
-        info.insert("cover".into(), cover);
-        let active = active_job(progress.as_ref(), name, &volume.name);
-        let owed = volume.has_cbz && !volume.has_mokuro && !volume.has_mokuro_gz;
-        // Owed and failing (a live failure record): "OCR failed", with the failure's
-        // public text, instead of pending. The keys appear only then, so every other
-        // entry keeps the 0.5.2 shape.
-        let failure = (owed && active.is_none())
-            .then(|| {
-                deps.ocr_status
-                    .as_ref()
-                    .and_then(|s| s.volume_failure(name, &volume.name))
-            })
-            .flatten();
-        info.insert("ocr_pending".into(), Value::Bool(owed && failure.is_none()));
-        info.insert("ocr_active".into(), Value::Bool(active.is_some()));
-        if let Some(text) = failure {
-            info.insert("ocr_failed".into(), Value::Bool(true));
-            info.insert("ocr_failure".into(), Value::String(text));
-        }
-        if let Some(job) = active {
-            info.insert("ocr_pending".into(), Value::Bool(false));
-            info.insert("ocr_progress".into(), volume_progress(job));
-        }
-        if let Some((pages, missing)) = damage.get(&volume.name) {
-            info.insert("page_count".into(), Value::from(*pages));
-            info.insert("missing_pages".into(), Value::from(*missing));
-        }
-        volumes.push(Value::Object(info));
-    }
-    json(
-        200,
-        &json!({ "name": name, "cover": series_cover, "volumes": volumes }),
-    )
+    response
 }
 
 // ---------------------------------------------------------------------------
@@ -582,16 +689,59 @@ fn cover_headers(h: &mut HeaderMap, cover: &CoverFile) {
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
 }
 
+/// Fast-check if `cover` (`<series>/<file>`) is an exact reachable cover already listed
+/// in the cached `LibrarySnapshot` (no `..`, no backslashes, no leading slash).
+fn cover_in_snapshot(deps: &LibraryDeps, cover: &str) -> bool {
+    if cover.starts_with('/') || cover.contains('\\') || cover.split('/').any(|s| s.is_empty() || s == "." || s == "..") {
+        return false;
+    }
+    let Some((series_name, _)) = cover.rsplit_once('/') else {
+        return false;
+    };
+    let snap = deps.runtime.index().get_snapshot();
+    snap.series_by_name(series_name).is_some_and(|s| {
+        s.cover.as_deref() == Some(cover)
+            || s.volumes.iter().any(|v| v.cover.as_deref() == Some(cover))
+    })
+}
+
 /// `_serve_cover`: a library image, streamed (never buffered whole).
 async fn serve_cover(deps: &LibraryDeps, cover: &str, headers: &HeaderMap) -> Response {
     let library = deps.runtime.library_path().to_path_buf();
+    let base = deps.runtime.library_resolved();
+    let known_cover = cfg!(target_os = "linux")
+        && !under_per_user_name(cover)
+        && !bunko_store::mount::has_remote()
+        && cover_in_snapshot(deps, cover);
     let cover = cover.to_owned();
     let checked = blocking(move || -> Result<CoverFile, Response> {
         if under_per_user_name(&cover) {
             return Err(util::text(404, "Not found"));
         }
+        // Fast path on case-sensitive local Linux when the exact cover path is already
+        // present in the cached LibrarySnapshot: verify with a single `lstat` instead of
+        // scanning the entire library root directory twice per thumbnail.
+        if known_cover {
+            let candidate = base.join(&cover);
+            if let Ok(meta) = bunko_store::fs::symlink_metadata(&candidate)
+                && !meta.file_type().is_symlink()
+                && meta.is_file()
+            {
+                let name = candidate.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let ext = pyunicode::lower(bunko_library::sidecar::py_suffix(name));
+                let content_type =
+                    image_type(&ext).ok_or_else(|| util::text(403, "Forbidden"))?;
+                let (etag, last_modified) = cover_validators(&meta);
+                return Ok(CoverFile {
+                    size: meta.len(),
+                    file: candidate,
+                    content_type,
+                    etag,
+                    last_modified,
+                });
+            }
+        }
         let cover = library_spelling(&library, &cover);
-        let base = resolve(&library).unwrap_or_else(|| library.clone());
         let file = resolve(&library.join(&cover)).ok_or_else(|| util::text(400, "Invalid path"))?;
         if !is_within(&file, &base) {
             return Err(util::text(403, "Forbidden"));
@@ -649,7 +799,9 @@ async fn serve_cover(deps: &LibraryDeps, cover: &str, headers: &HeaderMap) -> Re
     };
     // A remote cover streams from the store; its length is the opened version's.
     let body = match handle {
-        bunko_store::afs::File::Tokio(f) => Body::from_stream(tokio_util::io::ReaderStream::new(f)),
+        bunko_store::afs::File::Tokio(f) => {
+            Body::from_stream(tokio_util::io::ReaderStream::with_capacity(f, 64 * 1024))
+        }
         remote => {
             let Ok(meta) = remote.metadata().await else {
                 return util::text(500, "Error");
@@ -675,22 +827,9 @@ async fn serve_cover(deps: &LibraryDeps, cover: &str, headers: &HeaderMap) -> Re
 // Static files
 // ---------------------------------------------------------------------------
 
-fn static_type(name: &str) -> &'static str {
-    match pyunicode::lower(bunko_library::sidecar::py_suffix(name)).as_str() {
-        ".html" => "text/html; charset=utf-8",
-        ".js" => "application/javascript; charset=utf-8",
-        ".css" => "text/css; charset=utf-8",
-        ".json" => "application/json",
-        ".png" => "image/png",
-        ".jpg" | ".jpeg" => "image/jpeg",
-        ".webp" => "image/webp",
-        _ => "application/octet-stream",
-    }
-}
-
 /// `_serve_static`: `web/catalog/<file>`, unknown files fall back to `index.html` (the
 /// SPA), a path escaping the directory is 403.
-fn serve_static(file: &str) -> Response {
+fn serve_static(file: &str, req_headers: &HeaderMap) -> Response {
     let file = if file.is_empty() || file == "/" {
         "index.html"
     } else {
@@ -712,24 +851,13 @@ fn serve_static(file: &str) -> Response {
         }
     }
     let wanted = parts.join("/");
-    let (name, asset) = match crate::http::static_files::asset("catalog", &wanted) {
-        Some(asset) => (wanted.as_str(), asset),
-        None => match crate::http::static_files::asset("catalog", "index.html") {
-            Some(asset) => ("index.html", asset),
-            None => return util::text(404, "Not found"),
-        },
+    let name = if crate::http::static_files::asset("catalog", &wanted).is_some() {
+        wanted.as_str()
+    } else {
+        "index.html"
     };
-    let body = asset.data.into_owned();
-    let length = body.len();
-    let mut resp = Response::new(Body::from(body));
-    let h = resp.headers_mut();
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(static_type(name)),
-    );
-    h.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    resp
+    crate::http::static_files::serve_for("catalog", name, Some("no-cache"), Some(req_headers))
+        .unwrap_or_else(|| util::text(404, "Not found"))
 }
 
 // ---------------------------------------------------------------------------

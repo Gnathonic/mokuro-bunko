@@ -28,21 +28,27 @@ pub fn is_dav_path(path: &str) -> bool {
 }
 
 pub async fn cors(State(state): State<Core>, req: Request, next: Next) -> Response {
+    // Fast path: without `Origin`, a request is neither a CORS preflight nor receives
+    // CORS response headers, so skip taking the config read lock.
+    let Some(origin_val) = req.headers().get(http::header::ORIGIN) else {
+        return next.run(req).await;
+    };
+    let origin_str = origin_val.to_str().ok();
     let (enabled, allowed, credentials) = {
         let cfg = state.config.read();
-        let origin = req
-            .headers()
-            .get(http::header::ORIGIN)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let allowed = origin.filter(|o| cfg.cors.is_origin_allowed(o));
-        (cfg.cors.enabled, allowed, cfg.cors.allow_credentials)
+        if !cfg.cors.enabled {
+            (false, None, false)
+        } else {
+            let allowed = origin_str
+                .filter(|o| cfg.cors.is_origin_allowed(o))
+                .map(str::to_string);
+            (true, allowed, cfg.cors.allow_credentials)
+        }
     };
     if !enabled {
         return next.run(req).await;
     }
     let preflight = req.method() == Method::OPTIONS
-        && req.headers().contains_key(http::header::ORIGIN)
         && req
             .headers()
             .contains_key(http::header::ACCESS_CONTROL_REQUEST_METHOD);

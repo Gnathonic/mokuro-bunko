@@ -704,22 +704,43 @@ impl Scheduler {
         if self.queue_hold().is_none() {
             let running = self.running_jobs();
             let pending = self.pending_jobs();
-            let items = Self::plan_items(&pending, &running);
-            let ours: Vec<usize> = items
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| {
-                    e.get("series").and_then(Value::as_str) == Some(series.as_str())
-                        && e.get("volume").and_then(Value::as_str) == Some(volume.as_str())
+            // Scan `pending` by reference (skipping running jobs) to find the last index
+            // for this volume before cloning anything: when the volume is already running
+            // or beyond `max_items`, we clone ZERO pending maps instead of the whole queue.
+            static NULL: Value = Value::Null;
+            let running_keys: Vec<(Value, Value, Value)> =
+                running.iter().map(job_identity).collect();
+            let is_running = |e: &Map<String, Value>| {
+                running_keys.iter().any(|(s, v, g)| {
+                    e.get("series").unwrap_or(&NULL) == s
+                        && e.get("volume").unwrap_or(&NULL) == v
+                        && e.get("generation_id").unwrap_or(&NULL) == g
                 })
-                .map(|(i, _)| i)
-                .collect();
-            let last = ours
-                .last()
-                .copied()
-                .filter(|l| max_items.is_none_or(|m| *l < m));
+            };
+            let mut filtered_idx = 0usize;
+            let mut last: Option<usize> = None;
+            for e in pending.iter() {
+                if is_running(e) {
+                    continue;
+                }
+                if e.get("series").and_then(Value::as_str) == Some(series.as_str())
+                    && e.get("volume").and_then(Value::as_str) == Some(volume.as_str())
+                {
+                    last = Some(filtered_idx);
+                }
+                filtered_idx += 1;
+            }
+            let last = last.filter(|l| max_items.is_none_or(|m| *l < m));
             let plan = match last {
-                Some(l) => self.queue_plan(&running, &items, Some(l as i64)),
+                Some(l) => {
+                    let prefix: Vec<Map<String, Value>> = pending
+                        .iter()
+                        .filter(|e| !is_running(e))
+                        .take(l + 1)
+                        .cloned()
+                        .collect();
+                    self.queue_plan(&running, &prefix, Some(l as i64))
+                }
                 None => self.queue_plan(&running, &[], None),
             };
             planned.extend(plan.running);

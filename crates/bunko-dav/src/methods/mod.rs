@@ -32,6 +32,9 @@ pub(crate) struct Req {
     pub uri: Uri,
     pub ctx: DavContext,
     pub if_header: Option<IfHeader>,
+    /// True when `PathCase::rewrite_request` already verified every segment of `path`
+    /// via `on_disk_name` on a read-only request.
+    pub path_case_verified: bool,
 }
 
 impl Req {
@@ -105,6 +108,15 @@ async fn dispatch_method(inner: Arc<Inner>, req: Request<Body>, ctx: DavContext)
         );
     };
     let if_header = IfHeader::parse(&parts.headers);
+    let read_only = matches!(
+        parts.method.as_str(),
+        "GET" | "HEAD" | "OPTIONS" | "PROPFIND"
+    );
+    let path_case_verified = read_only
+        && parts
+            .extensions
+            .get::<crate::path_case::PathCaseVerified>()
+            .is_some_and(|v| v.0 == path);
     let r = Req {
         method: parts.method,
         path,
@@ -112,6 +124,7 @@ async fn dispatch_method(inner: Arc<Inner>, req: Request<Body>, ctx: DavContext)
         uri: parts.uri,
         ctx,
         if_header,
+        path_case_verified,
     };
     if let Some(resp) = per_user_spelled_otherwise(&inner, &r).await {
         return resp;
@@ -214,16 +227,25 @@ pub(crate) async fn read_body(body: Body, limit: usize) -> DavResult<Bytes> {
     }
 }
 
-/// Resolve `path` for the requesting account. Blocking work, off the async workers.
+/// Resolve `path` for the requesting account. Blocking work, off the async workers,
+/// except virtual roots (`/` and `/mokuro-reader`) and unmapped targets which need no I/O.
 pub(crate) async fn lookup(
     inner: &Arc<Inner>,
     path: &str,
     req: &Req,
 ) -> DavResult<Option<Resource>> {
+    let norm = paths::normalize(path);
+    match paths::classify(&norm) {
+        paths::Target::Root | paths::Target::ReaderRoot => {
+            return Ok(Some(Resource::Virtual { path: norm }));
+        }
+        paths::Target::Inbox | paths::Target::Other => return Ok(None),
+        _ => {}
+    }
     let inner = inner.clone();
-    let path = path.to_string();
     let ctx = req.ctx.clone();
-    blocking(move || inner.roots.lookup(&path, ctx.caller())).await
+    let verified = req.path_case_verified && paths::normalize(&req.path) == norm;
+    blocking(move || inner.roots.lookup_checked(&norm, ctx.caller(), verified)).await
 }
 
 /// A write auth admitted only as the caller's own correction
@@ -502,18 +524,21 @@ async fn frozen_refusal(inner: &Arc<Inner>, r: &Req) -> Option<Resp> {
             if let Some(frozen) = crate::path_case::frozen(&library, &rel) {
                 return Some(frozen.describe());
             }
-            let Some(rel) = roots
+            let Some(resolved_rel) = roots
                 .library_member(&library, &rel)
                 .and_then(|phys| roots.library_rel(&phys))
             else {
                 continue;
             };
-            if let Some(frozen) = crate::path_case::frozen(&library, &rel) {
+            if resolved_rel != rel
+                && let Some(frozen) = crate::path_case::frozen(&library, &resolved_rel)
+            {
                 return Some(frozen.describe());
             }
             if whole
-                && crate::path_case::reachable_as_spelled(&library, &rel, true)
-                && let Some((dir, group)) = crate::path_case::frozen_inside(&library.join(&rel))
+                && crate::path_case::reachable_as_spelled(&library, &resolved_rel, true)
+                && let Some((dir, group)) =
+                    crate::path_case::frozen_inside(&library.join(&resolved_rel))
             {
                 let folder = paths::relative_posix(&dir, &library).unwrap_or_default();
                 return Some(bunko_core::fold_groups::Frozen::Group { folder, group }.describe());

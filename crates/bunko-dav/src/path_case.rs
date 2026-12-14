@@ -130,45 +130,52 @@ pub(crate) fn frozen(library: &Path, rel: &str) -> Option<Frozen> {
 /// `Goals.json`) is never a library entry.
 ///
 /// [`case_winner`]: bunko_store::LibraryStore::case_winner
+/// Whether `name` could ever be hidden by a shadowed archive's rule-v1 sidecar set
+/// (`.mokuro`, `.mokuro.gz`, `.webp`, `.nocover`). Folders, `.cbz` archives, and other
+/// files (`series.json`, etc.) can only be hidden if they themselves have a fold variant.
+#[inline]
+fn may_be_hidden_by_archive(name: &str) -> bool {
+    let b = name.as_bytes();
+    let ends = |suf: &[u8]| b.len() >= suf.len() && b[b.len() - suf.len()..].eq_ignore_ascii_case(suf);
+    ends(b".mokuro") || ends(b".mokuro.gz") || ends(b".webp") || ends(b".nocover")
+}
+
 pub(crate) fn on_disk_name(parent: &Path, name: &str, top: bool) -> Option<String> {
     if top && reader_tree::is_per_user_root_name(name) {
         return None;
     }
-    if top {
-        // The library root often holds thousands of series folders. Stream `read_dir`
-        // directly so a normal lookup (one matching directory, or no match) allocates no
-        // Vec of every folder name and no FoldGroups table.
-        let target = FoldKey::new(name);
-        let mut variants: Vec<(String, bool)> = Vec::new();
-        let mut saw_cbz = false;
-        for entry in fs::read_dir(parent).ok()?.flatten() {
-            let Ok(entry_name) = entry.file_name().into_string() else {
-                continue;
-            };
-            if reader_tree::is_per_user_root_name(&entry_name) {
-                continue;
-            }
-            if entry_name == name || FoldKey::new(&entry_name) == target {
-                let dir = entry.file_type().is_ok_and(|t| t.is_dir());
-                if !dir && bunko_core::sidecar_names::cbz_stem(&entry_name).is_some() {
-                    saw_cbz = true;
-                }
-                variants.push((entry_name, dir));
-            } else if !saw_cbz
-                && bunko_core::sidecar_names::cbz_stem(&entry_name).is_some()
-                && !entry.file_type().is_ok_and(|t| t.is_dir())
-            {
+    // Stream `read_dir` directly so normal lookups (one matching entry, or no match)
+    // allocate no Vec of the whole directory and no FoldGroups table.
+    let target = FoldKey::new(name);
+    let mut variants: Vec<(String, bool)> = Vec::new();
+    let mut saw_cbz = false;
+    let check_cbz = may_be_hidden_by_archive(name);
+    for entry in fs::read_dir(parent).ok()?.flatten() {
+        let Ok(entry_name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if top && reader_tree::is_per_user_root_name(&entry_name) {
+            continue;
+        }
+        if entry_name == name || FoldKey::new(&entry_name) == target {
+            let dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            if check_cbz && !dir && bunko_core::sidecar_names::cbz_stem(&entry_name).is_some() {
                 saw_cbz = true;
             }
+            variants.push((entry_name, dir));
+        } else if check_cbz
+            && !saw_cbz
+            && bunko_core::sidecar_names::cbz_stem(&entry_name).is_some()
+            && !entry.file_type().is_ok_and(|t| t.is_dir())
+        {
+            saw_cbz = true;
         }
-        if variants.is_empty() {
-            return None;
-        }
-        if variants.len() == 1 && (variants[0].1 || !saw_cbz) {
-            return variants.into_iter().next().map(|(n, _)| n);
-        }
-        let entries = listing(parent, top)?;
-        return reachable_in(parent, &entries, name);
+    }
+    if variants.is_empty() {
+        return None;
+    }
+    if variants.len() == 1 && (variants[0].1 || !check_cbz || !saw_cbz) {
+        return variants.into_iter().next().map(|(n, _)| n);
     }
     let entries = listing(parent, top)?;
     reachable_in(parent, &entries, name)
@@ -356,9 +363,21 @@ fn layer_spelled_otherwise(parent: &Path, requested: &str, listed: &str) -> bool
 }
 
 fn resolve(base: &Path, relative: &str, keep: Option<&str>, top_reserved: bool) -> String {
+    resolve_tracked(base, relative, keep, top_reserved).0
+}
+
+/// Like [`resolve`], also returning `true` when every named segment resolved to a
+/// reachable on-disk entry (allowing downstream read-only lookups to skip a duplicate
+/// `reachable_as_spelled` scan).
+fn resolve_tracked(
+    base: &Path,
+    relative: &str,
+    keep: Option<&str>,
+    top_reserved: bool,
+) -> (String, bool) {
     let mut parts: Vec<String> = relative.split('/').map(str::to_string).collect();
     if parts.iter().any(|p| p == "..") {
-        return relative.to_string();
+        return (relative.to_string(), false);
     }
     // A `.` segment stays in its folder, as every handler resolves it: carried through
     // untouched, the segments around it resolved as if it were not there.
@@ -368,13 +387,16 @@ fn resolve(base: &Path, relative: &str, keep: Option<&str>, top_reserved: bool) 
     let keep = keep.map(|k| k.trim_matches('/'));
     let mut parent = base.to_path_buf();
     let mut resolved: Vec<String> = Vec::new();
+    let mut all_matched = !named.is_empty();
     for (position, &index) in named.iter().enumerate() {
         let part = parts[index].clone();
         let Some(on_disk) = on_disk_name(&parent, &part, top_reserved && position == 0) else {
+            all_matched = false;
             break;
         };
         let is_last = position + 1 == named.len();
         if is_last && on_disk != part && layer_spelled_otherwise(&parent, &part, &on_disk) {
+            all_matched = false;
             break;
         }
         if is_last
@@ -388,13 +410,14 @@ fn resolve(base: &Path, relative: &str, keep: Option<&str>, top_reserved: bool) 
                 candidate == k
             })
         {
+            all_matched = false;
             break;
         }
         parent.push(&on_disk);
         parts[index] = on_disk.clone();
         resolved.push(on_disk);
     }
-    parts.join("/")
+    (parts.join("/"), all_matched)
 }
 
 /// Maps a library-relative path onto the spelling already in the library (0.5.3
@@ -464,6 +487,11 @@ pub struct PathCase {
     canonicalizer: LibraryPathCanonicalizer,
 }
 
+/// Request extension recording that [`PathCase::rewrite_request`] already verified
+/// every segment of this canonical decoded library path via [`on_disk_name`].
+#[derive(Debug, Clone)]
+pub(crate) struct PathCaseVerified(pub String);
+
 impl PathCase {
     pub fn new(canonicalizer: LibraryPathCanonicalizer) -> Self {
         Self { canonicalizer }
@@ -508,11 +536,21 @@ impl PathCase {
         let Some(path) = paths::decode_request_path(parts.uri.path()) else {
             return;
         };
-        let canonical = self.canonical_path(&path, None);
+        let (canonical, verified) = if let Some(per_user) = per_user_rewrite(&path) {
+            (per_user, false)
+        } else if let Some(relative) = library_relative(&path) {
+            let (canon_rel, ok) = resolve_tracked(&self.canonicalizer.library, relative, None, true);
+            (format!("{LIBRARY_PREFIX}{canon_rel}"), ok)
+        } else {
+            (path.clone(), false)
+        };
         if canonical != path
             && let Some(uri) = with_path(&parts.uri, &paths::quote_path(&canonical))
         {
             parts.uri = uri;
+        }
+        if verified {
+            parts.extensions.insert(PathCaseVerified(canonical.clone()));
         }
         if matches!(parts.method.as_str(), "MOVE" | "COPY") {
             let keep = if parts.method.as_str() == "MOVE" {

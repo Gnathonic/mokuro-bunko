@@ -242,9 +242,9 @@ pub enum Msg {
     Stop,
 }
 
-impl std::fmt::Debug for Msg {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let name = match self {
+impl Msg {
+    pub(crate) fn kind_name(&self) -> &'static str {
+        match self {
             Msg::Tick => "Tick",
             Msg::Walked { .. } => "Walked",
             Msg::WalkedPart { .. } => "WalkedPart",
@@ -270,8 +270,13 @@ impl std::fmt::Debug for Msg {
             Msg::Apply { .. } => "Apply",
             Msg::Query(_) => "Query",
             Msg::Stop => "Stop",
-        };
-        f.write_str(name)
+        }
+    }
+}
+
+impl std::fmt::Debug for Msg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.kind_name())
     }
 }
 

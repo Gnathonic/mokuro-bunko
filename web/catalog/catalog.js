@@ -18,6 +18,10 @@ let lastOcrStatusReceivedAtMs = 0;
 // Root-view state, preserved across a series visit and restored on the way back.
 let rootSearchQuery = '';
 let rootScrollY = 0;
+let searchDebounceTimer = null;
+let rootRenderedCount = 0;
+let rootSentinelObserver = null;
+const ROOT_BATCH_SIZE = 80;
 
 // DOM
 const grid = document.getElementById('catalog-grid');
@@ -48,12 +52,15 @@ document.addEventListener('DOMContentLoaded', () => {
     startOcrStatusPolling();
     startEtaTicker();
     search.addEventListener('input', () => {
-        const query = search.value.toLowerCase().trim();
-        if (currentView === 'root') {
-            filterSeries(query);
-        } else {
-            filterVolumes(query);
-        }
+        if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+        searchDebounceTimer = setTimeout(() => {
+            const query = search.value.toLowerCase().trim();
+            if (currentView === 'root') {
+                filterSeries(query);
+            } else {
+                filterVolumes(query);
+            }
+        }, 120);
     });
 
     // Handle browser back/forward
@@ -122,14 +129,17 @@ function withSeriesTag(base, tag) {
     return stripped ? base + ' (' + stripped + ')' : base;
 }
 
-function displayTitle(s) {
-    const chain = TITLE_PROGRESSIONS[getTitlePref()];
+function displayTitleWithChain(s, chain) {
     if (s.titles) {
         for (const lang of chain) {
             if (s.titles[lang]) return withSeriesTag(s.titles[lang], s.tag);
         }
     }
     return s.name;
+}
+
+function displayTitle(s) {
+    return displayTitleWithChain(s, TITLE_PROGRESSIONS[getTitlePref()]);
 }
 
 function displayTitleForName(name) {
@@ -292,7 +302,13 @@ function seriesDensity(s) {
 }
 
 function sortSeries() {
-    const byTitle = (a, b) => titleCollator.compare(displayTitle(a), displayTitle(b));
+    // Cache display titles once before sorting instead of reading localStorage inside O(N log N) comparisons.
+    const chain = TITLE_PROGRESSIONS[getTitlePref()];
+    const titleOf = new Map();
+    for (const s of series) {
+        titleOf.set(s, displayTitleWithChain(s, chain));
+    }
+    const byTitle = (a, b) => titleCollator.compare(titleOf.get(a), titleOf.get(b));
     const mode = sortMode();
     if (mode === 'popular') {
         // Ranked series first, by rank; equal ranks and the unranked by title.
@@ -413,20 +429,21 @@ function startOcrStatusPolling() {
 function startEtaTicker() {
     if (ocrEtaTickTimer) clearInterval(ocrEtaTickTimer);
     ocrEtaTickTimer = setInterval(() => {
-        if (currentView === 'series' && ocrStatus && ocrStatus.active) {
-            renderVolumes();
+        if (!document.hidden && currentView === 'series' && ocrStatus && ocrStatus.active) {
+            updateVolumeOcrBadges();
         }
     }, 1000);
 }
 
 async function refreshOcrStatus() {
+    if (document.hidden || currentView !== 'series') return;
     try {
         const response = await fetch(API_BASE + '/ocr-status');
         if (!response.ok) return;
         ocrStatus = await response.json();
         lastOcrStatusReceivedAtMs = Date.now();
         if (currentView === 'series') {
-            renderVolumes();
+            updateVolumeOcrBadges();
         }
     } catch (_) {
         // Ignore transient polling errors.
@@ -513,6 +530,7 @@ async function openSeries(seriesName, fromPopState) {
         updateToolbarForView();
         window.scrollTo(0, 0);
         renderVolumes();
+        refreshOcrStatus();
 
         if (!fromPopState) {
             history.pushState({ series: seriesName }, '', window.location.pathname + window.location.search + '#' + encodeURIComponent(seriesName));
@@ -535,40 +553,97 @@ function renderBreadcrumb() {
     }
 }
 
-// Render root (series grid)
+function renderSeriesCardHtml(s, chain) {
+    const volumeCount = s.volume_count || 0;
+    const hasMultiple = volumeCount > 1;
+    const coverUrl = s.cover ? (API_BASE + '/cover?path=' + encodeURIComponent(s.cover)) : null;
+    const stackedClass = hasMultiple ? 'volume-card__cover--stacked' : '';
+    const title = displayTitleWithChain(s, chain);
+    const score = (s.community && typeof s.community.score === 'number') ? s.community.score : null;
+    const scoreBadge = score !== null
+        ? ' · ★ ' + (Math.round(score) / 10).toFixed(1)
+        : '';
+    const damagedVolumes = seriesDamagedVolumes(s);
+    const damageBadge = damagedVolumes > 0
+        ? '<span class="volume-card__badge volume-card__badge--damage" title="'
+            + escapeAttr(plural(seriesMissingPages(s), 'page') + ' missing')
+            + '">\u26a0 ' + plural(damagedVolumes, 'volume') + ' incomplete</span>'
+        : '';
+
+    return '<div class="volume-card" data-series="' + escapeAttr(s.name) + '">' +
+        '<div class="volume-card__cover ' + stackedClass + '">' + coverImg(coverUrl, title) + '</div>' +
+        '<div class="volume-card__info">' +
+        '<div class="volume-card__title">' + escapeHtml(title) + '</div>' +
+        '<div class="volume-card__count">' + volumeCount + ' volume' + (volumeCount !== 1 ? 's' : '') + scoreBadge + '</div>' +
+        damageBadge +
+        '</div></div>';
+}
+
+function disconnectRootObserver() {
+    if (rootSentinelObserver) {
+        rootSentinelObserver.disconnect();
+        rootSentinelObserver = null;
+    }
+}
+
+function appendRootBatch(chain) {
+    if (currentView !== 'root' || rootRenderedCount >= filtered.length) {
+        disconnectRootObserver();
+        const old = document.getElementById('catalog-sentinel');
+        if (old) old.remove();
+        return;
+    }
+    const end = Math.min(rootRenderedCount + ROOT_BATCH_SIZE, filtered.length);
+    const parts = [];
+    for (let i = rootRenderedCount; i < end; i++) {
+        parts.push(renderSeriesCardHtml(filtered[i], chain));
+    }
+    rootRenderedCount = end;
+    const sentinel = document.getElementById('catalog-sentinel');
+    if (sentinel) {
+        sentinel.insertAdjacentHTML('beforebegin', parts.join(''));
+        if (rootRenderedCount >= filtered.length) {
+            disconnectRootObserver();
+            sentinel.remove();
+        }
+    } else {
+        grid.insertAdjacentHTML('beforeend', parts.join(''));
+    }
+}
+
+// Render root (series grid) progressively so huge libraries paint immediately.
 function renderRoot() {
+    disconnectRootObserver();
     if (filtered.length === 0) {
         grid.innerHTML = '';
+        rootRenderedCount = 0;
         empty.style.display = 'block';
         return;
     }
 
     empty.style.display = 'none';
-    grid.innerHTML = filtered.map(s => {
-        const volumeCount = s.volume_count || 0;
-        const hasMultiple = volumeCount > 1;
-        const coverUrl = s.cover ? (API_BASE + '/cover?path=' + encodeURIComponent(s.cover)) : null;
-        const stackedClass = hasMultiple ? 'volume-card__cover--stacked' : '';
-        const title = displayTitle(s);
-        const score = (s.community && typeof s.community.score === 'number') ? s.community.score : null;
-        const scoreBadge = score !== null
-            ? ' · ★ ' + (Math.round(score) / 10).toFixed(1)
-            : '';
-        const damagedVolumes = seriesDamagedVolumes(s);
-        const damageBadge = damagedVolumes > 0
-            ? '<span class="volume-card__badge volume-card__badge--damage" title="'
-                + escapeAttr(plural(seriesMissingPages(s), 'page') + ' missing')
-                + '">\u26a0 ' + plural(damagedVolumes, 'volume') + ' incomplete</span>'
-            : '';
-
-        return '<div class="volume-card" data-series="' + escapeAttr(s.name) + '">' +
-            '<div class="volume-card__cover ' + stackedClass + '">' + coverImg(coverUrl, title) + '</div>' +
-            '<div class="volume-card__info">' +
-            '<div class="volume-card__title">' + escapeHtml(title) + '</div>' +
-            '<div class="volume-card__count">' + volumeCount + ' volume' + (volumeCount !== 1 ? 's' : '') + scoreBadge + '</div>' +
-            damageBadge +
-            '</div></div>';
-    }).join('');
+    const chain = TITLE_PROGRESSIONS[getTitlePref()];
+    const initial = Math.min(ROOT_BATCH_SIZE, filtered.length);
+    const parts = [];
+    for (let i = 0; i < initial; i++) {
+        parts.push(renderSeriesCardHtml(filtered[i], chain));
+    }
+    rootRenderedCount = initial;
+    if (rootRenderedCount < filtered.length) {
+        parts.push('<div id="catalog-sentinel" style="height:1px"></div>');
+    }
+    grid.innerHTML = parts.join('');
+    if (rootRenderedCount < filtered.length && typeof IntersectionObserver !== 'undefined') {
+        const sentinel = document.getElementById('catalog-sentinel');
+        if (sentinel) {
+            rootSentinelObserver = new IntersectionObserver((entries) => {
+                if (entries.some(e => e.isIntersecting)) {
+                    appendRootBatch(chain);
+                }
+            }, { rootMargin: '600px' });
+            rootSentinelObserver.observe(sentinel);
+        }
+    }
 }
 
 // Open a volume in mokuro-reader
@@ -599,8 +674,67 @@ function openVolume(seriesName, volumeName, coverPath) {
     window.open(url, '_blank');
 }
 
+function renderVolumeBadgesHtml(v, seriesName) {
+    const isActiveVolume =
+        ocrStatus &&
+        ocrStatus.active &&
+        ocrStatus.series === seriesName &&
+        ocrStatus.volume === v.name;
+    const pendingBadge = (v.ocr_pending && !isActiveVolume)
+        ? '<span class="volume-card__badge">OCR pending</span>'
+        : '';
+    // OCR keeps failing: the server sends what kind of failure it is, in words fit
+    // for anyone, as the badge's hover text.
+    const failedBadge = (v.ocr_failed && !isActiveVolume)
+        ? '<span class="volume-card__badge volume-card__badge--failed" title="'
+            + escapeAttr(v.ocr_failure || 'OCR failed') + '">OCR failed</span>'
+        : '';
+    const missingPages = typeof v.missing_pages === 'number' ? v.missing_pages : 0;
+    const damageBadge = missingPages > 0
+        ? '<span class="volume-card__badge volume-card__badge--damage" title="'
+            + escapeAttr(missingPages + ' of ' + v.page_count
+                + ' pages referenced by the .mokuro are not in the archive')
+            + '">\u26a0 ' + plural(missingPages, 'page') + ' missing</span>'
+        : '';
+    const progressBadge = isActiveVolume
+        ? (() => {
+            const liveEta = getLiveEtaSeconds();
+            const etaText = liveEta === null ? 'estimating...' : formatEta(liveEta);
+            return '<span class="volume-card__badge volume-card__badge--progress">OCR '
+                + (typeof ocrStatus.percent === 'number' ? (ocrStatus.percent + '%') : 'running')
+                + ' ETA '
+                + etaText
+                + '</span>';
+        })()
+        : '';
+    return progressBadge + damageBadge + failedBadge + pendingBadge;
+}
+
+// Update only volume badge slots in place on 1s ETA ticks instead of destroying/rebuilding cover <img>s.
+function updateVolumeOcrBadges() {
+    if (!currentSeries || currentView !== 'series') return;
+    const seriesName = currentSeries.name;
+    const cards = grid.querySelectorAll('.volume-card[data-volume]');
+    if (cards.length !== filteredVolumes.length) {
+        renderVolumes();
+        return;
+    }
+    for (let i = 0; i < filteredVolumes.length; i++) {
+        const slot = cards[i].querySelector('.volume-card__badges');
+        if (!slot) {
+            renderVolumes();
+            return;
+        }
+        const nextHtml = renderVolumeBadgesHtml(filteredVolumes[i], seriesName);
+        if (slot.innerHTML !== nextHtml) {
+            slot.innerHTML = nextHtml;
+        }
+    }
+}
+
 // Render volumes (series detail)
 function renderVolumes() {
+    disconnectRootObserver();
     if (filteredVolumes.length === 0) {
         grid.innerHTML = '';
         empty.style.display = 'block';
@@ -612,45 +746,12 @@ function renderVolumes() {
     grid.innerHTML = filteredVolumes.map(v => {
         const coverUrl = v.cover ? (API_BASE + '/cover?path=' + encodeURIComponent(v.cover)) : null;
         const coverAttr = v.cover ? ' data-cover="' + escapeAttr(v.cover) + '"' : '';
-        const isActiveVolume =
-            ocrStatus &&
-            ocrStatus.active &&
-            ocrStatus.series === seriesName &&
-            ocrStatus.volume === v.name;
-        const pendingBadge = (v.ocr_pending && !isActiveVolume)
-            ? '<span class="volume-card__badge">OCR pending</span>'
-            : '';
-        // OCR keeps failing: the server sends what kind of failure it is, in words fit
-        // for anyone, as the badge's hover text.
-        const failedBadge = (v.ocr_failed && !isActiveVolume)
-            ? '<span class="volume-card__badge volume-card__badge--failed" title="'
-                + escapeAttr(v.ocr_failure || 'OCR failed') + '">OCR failed</span>'
-            : '';
-        const missingPages = typeof v.missing_pages === 'number' ? v.missing_pages : 0;
-        const damageBadge = missingPages > 0
-            ? '<span class="volume-card__badge volume-card__badge--damage" title="'
-                + escapeAttr(missingPages + ' of ' + v.page_count
-                    + ' pages referenced by the .mokuro are not in the archive')
-                + '">\u26a0 ' + plural(missingPages, 'page') + ' missing</span>'
-            : '';
-        const progressBadge = isActiveVolume
-            ? (() => {
-                const liveEta = getLiveEtaSeconds();
-                const etaText = liveEta === null ? 'estimating...' : formatEta(liveEta);
-                return '<span class="volume-card__badge volume-card__badge--progress">OCR '
-                    + (typeof ocrStatus.percent === 'number' ? (ocrStatus.percent + '%') : 'running')
-                    + ' ETA '
-                    + etaText
-                    + '</span>';
-            })()
-            : '';
-
         return '<div class="volume-card" data-series="' + escapeAttr(seriesName)
             + '" data-volume="' + escapeAttr(v.name) + '"' + coverAttr + '>' +
             '<div class="volume-card__cover">' + coverImg(coverUrl, v.name) + '</div>' +
             '<div class="volume-card__info">' +
             '<div class="volume-card__title">' + escapeHtml(v.name) + '</div>' +
-            progressBadge + damageBadge + failedBadge + pendingBadge +
+            '<div class="volume-card__badges">' + renderVolumeBadgesHtml(v, seriesName) + '</div>' +
             '</div></div>';
     }).join('');
 }

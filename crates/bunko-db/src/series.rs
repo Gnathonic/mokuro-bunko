@@ -102,14 +102,6 @@ pub(crate) fn load_json_object(raw: Option<&str>) -> Map<String, Value> {
     }
 }
 
-/// `_load_json_object(raw, [])`.
-pub(crate) fn load_json_array(raw: Option<&str>) -> Vec<Value> {
-    match raw.map(serde_json::from_str::<Value>) {
-        Some(Ok(Value::Array(items))) => items,
-        _ => Vec::new(),
-    }
-}
-
 /// `_bindable_offset`, applied to what JSON can carry.
 fn bindable_offset(n: &Option<Number>) -> rusqlite::types::Value {
     use rusqlite::types::Value as Sql;
@@ -132,29 +124,61 @@ fn numeric(row: &Row<'_>, idx: usize) -> rusqlite::Result<Option<Number>> {
     })
 }
 
+/// Parse a JSON object directly from SQLite's row buffer without an intermediate `String` copy.
+fn load_json_object_col(row: &Row<'_>, idx: usize) -> rusqlite::Result<Map<String, Value>> {
+    match row.get_ref(idx)? {
+        ValueRef::Text(b) | ValueRef::Blob(b) => {
+            if b == b"{}" || b.is_empty() {
+                return Ok(Map::new());
+            }
+            Ok(match serde_json::from_slice::<Value>(b) {
+                Ok(Value::Object(map)) => map,
+                _ => Map::new(),
+            })
+        }
+        _ => Ok(Map::new()),
+    }
+}
+
+/// Parse a JSON array directly from SQLite's row buffer without an intermediate `String` copy.
+fn load_json_array_col(row: &Row<'_>, idx: usize) -> rusqlite::Result<Vec<Value>> {
+    match row.get_ref(idx)? {
+        ValueRef::Text(b) | ValueRef::Blob(b) => {
+            if b == b"[]" || b.is_empty() {
+                return Ok(Vec::new());
+            }
+            Ok(match serde_json::from_slice::<Value>(b) {
+                Ok(Value::Array(items)) => items,
+                _ => Vec::new(),
+            })
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
 fn facts_from_row(r: &Row<'_>) -> rusqlite::Result<SeriesFacts> {
     Ok(SeriesFacts {
         series_key: text(r, 0)?,
         series_title: text(r, 1)?,
-        external_ids: load_json_object(opt_text(r, 2)?.as_deref()),
-        titles: load_json_object(opt_text(r, 3)?.as_deref()),
-        synonyms: load_json_array(opt_text(r, 4)?.as_deref()),
+        external_ids: load_json_object_col(r, 2)?,
+        titles: load_json_object_col(r, 3)?,
+        synonyms: load_json_array_col(r, 4)?,
         tag: opt_text(r, 5)?,
         unit: opt_text(r, 6)?,
         facts_updated_at: text(r, 7)?,
         spine_offset: numeric(r, 8)?,
-        volume_offsets: load_json_object(opt_text(r, 9)?.as_deref()),
+        volume_offsets: load_json_object_col(r, 9)?,
         updated_by: opt_text(r, 10)?,
         updated_at: text(r, 11)?,
     })
 }
 
-const FACTS_COLUMNS: &str = "series_key, series_title, external_ids, titles, synonyms, tag, unit, \
-    facts_updated_at, spine_offset, volume_offsets, updated_by, updated_at";
-
-fn unicode_json(v: &Value) -> String {
-    pyfmt::dumps(v, JsonStyle::DEFAULT_UNICODE)
-}
+const SELECT_SERIES_FACTS_ONE: &str = "SELECT series_key, series_title, external_ids, titles, \
+    synonyms, tag, unit, facts_updated_at, spine_offset, volume_offsets, updated_by, updated_at \
+    FROM series_facts WHERE series_key = ?";
+const SELECT_SERIES_FACTS_ALL: &str = "SELECT series_key, series_title, external_ids, titles, \
+    synonyms, tag, unit, facts_updated_at, spine_offset, volume_offsets, updated_by, updated_at \
+    FROM series_facts";
 
 fn unicode_json_map(m: &Map<String, Value>) -> String {
     let mut out = String::from("{");
@@ -187,9 +211,7 @@ impl Database {
     pub fn get_series_facts(&self, series_key: &str) -> Result<Option<SeriesFacts>> {
         self.read(|conn| {
             Ok(conn
-                .prepare_cached(&format!(
-                    "SELECT {FACTS_COLUMNS} FROM series_facts WHERE series_key = ?"
-                ))?
+                .prepare_cached(SELECT_SERIES_FACTS_ONE)?
                 .query_row([series_key], facts_from_row)
                 .optional()?)
         })
@@ -199,7 +221,7 @@ impl Database {
     pub fn list_series_facts(&self) -> Result<Vec<SeriesFacts>> {
         self.read(|conn| {
             Ok(conn
-                .prepare_cached(&format!("SELECT {FACTS_COLUMNS} FROM series_facts"))?
+                .prepare_cached(SELECT_SERIES_FACTS_ALL)?
                 .query_map([], facts_from_row)?
                 .collect::<rusqlite::Result<_>>()?)
         })
@@ -214,7 +236,7 @@ impl Database {
                 .query_map([], |r| {
                     Ok(SeriesDisplayFacts {
                         series_key: text(r, 0)?,
-                        titles: load_json_object(opt_text(r, 1)?.as_deref()),
+                        titles: load_json_object_col(r, 1)?,
                         tag: opt_text(r, 2)?,
                     })
                 })?
@@ -224,9 +246,16 @@ impl Database {
 
     /// Insert or replace one series' facts and shelf alignment (`updated_at` = now).
     pub fn put_series_facts(&self, row: &SeriesFacts) -> Result<()> {
-        let synonyms = unicode_json(&Value::Array(row.synonyms.clone()));
-        self.write(|conn| {
-            conn.execute(
+        let mut synonyms = String::from("[");
+        for (i, v) in row.synonyms.iter().enumerate() {
+            if i > 0 {
+                synonyms.push_str(", ");
+            }
+            pyfmt::write_value(&mut synonyms, v, JsonStyle::DEFAULT_UNICODE);
+        }
+        synonyms.push(']');
+        let res = self.write(|conn| {
+            conn.prepare_cached(
                 "INSERT INTO series_facts (series_key, series_title, external_ids, titles, \
                  synonyms, tag, unit, facts_updated_at, spine_offset, volume_offsets, \
                  updated_by, updated_at) \
@@ -243,22 +272,26 @@ impl Database {
                  volume_offsets = excluded.volume_offsets, \
                  updated_by = excluded.updated_by, \
                  updated_at = datetime('now')",
-                params![
-                    row.series_key,
-                    row.series_title,
-                    unicode_json_map(&row.external_ids),
-                    unicode_json_map(&row.titles),
-                    synonyms,
-                    row.tag,
-                    row.unit,
-                    row.facts_updated_at,
-                    bindable_offset(&row.spine_offset),
-                    unicode_json_map(&row.volume_offsets),
-                    row.updated_by,
-                ],
-            )?;
+            )?
+            .execute(params![
+                row.series_key,
+                row.series_title,
+                unicode_json_map(&row.external_ids),
+                unicode_json_map(&row.titles),
+                synonyms,
+                row.tag,
+                row.unit,
+                row.facts_updated_at,
+                bindable_offset(&row.spine_offset),
+                unicode_json_map(&row.volume_offsets),
+                row.updated_by,
+            ])?;
             Ok(())
-        })
+        });
+        if res.is_ok() {
+            self.bump_catalog_version();
+        }
+        res
     }
 
     /// A previously compiled volume entry, if its sources' stat is unchanged (exact size,
@@ -386,7 +419,7 @@ impl Database {
     /// Insert or replace one series folder's catalog entry (`scanned_at` = now), keyed by
     /// `folder_name` (0.5.3 `catalog_folders`).
     pub fn upsert_catalog_series(&self, row: &CatalogSeries) -> Result<()> {
-        self.write(|conn| {
+        let res = self.write(|conn| {
             conn.prepare_cached(
                 "INSERT INTO catalog_folders (series_key, folder_name, cover_path, volume_count, \
                  latest_volume_modified, total_pages, total_chars, missing_pages, \
@@ -415,7 +448,11 @@ impl Database {
                 row.damaged_volumes
             ])?;
             Ok(())
-        })
+        });
+        if res.is_ok() {
+            self.bump_catalog_version();
+        }
+        res
     }
 
     /// Every catalog row, ordered by folder name.
@@ -446,18 +483,37 @@ impl Database {
 
     /// Drop catalog rows for folders whose name is not in `keep`; how many.
     pub fn prune_catalog_series(&self, keep: &HashSet<String>) -> Result<usize> {
-        self.prune_keyed("catalog_folders", "folder_name", keep)
+        let res = self.prune_keyed("catalog_folders", "folder_name", keep);
+        if matches!(res, Ok(n) if n > 0) {
+            self.bump_catalog_version();
+        }
+        res
     }
 
     fn prune_keyed(&self, table: &str, key: &str, keep: &HashSet<String>) -> Result<usize> {
         self.write(|conn| {
-            let stale: Vec<String> = conn
-                .prepare(&format!("SELECT {key} FROM {table}"))?
-                .query_map([], |r| text(r, 0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-                .into_iter()
-                .filter(|k| !keep.contains(k))
-                .collect();
+            let mut stale = Vec::new();
+            {
+                let mut stmt = conn.prepare(&format!("SELECT {key} FROM {table}"))?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    if let ValueRef::Text(b) = r.get_ref(0)?
+                        && let Ok(s) = std::str::from_utf8(b)
+                    {
+                        if !keep.contains(s) {
+                            stale.push(s.to_string());
+                        }
+                    } else {
+                        let k = text(r, 0)?;
+                        if !keep.contains(&k) {
+                            stale.push(k);
+                        }
+                    }
+                }
+            }
+            if stale.is_empty() {
+                return Ok(0);
+            }
             let mut delete = conn.prepare(&format!("DELETE FROM {table} WHERE {key} = ?"))?;
             for k in &stale {
                 delete.execute([k])?;
@@ -468,7 +524,7 @@ impl Database {
 
     /// Insert or replace one series' community details.
     pub fn upsert_community_details(&self, row: &CommunityDetails) -> Result<()> {
-        self.write(|conn| {
+        let res = self.write(|conn| {
             conn.execute(
                 "INSERT INTO community_details (series_key, score, tags, genres, source, fetched_at) \
                  VALUES (?, ?, ?, ?, ?, ?) \
@@ -488,7 +544,11 @@ impl Database {
                 ],
             )?;
             Ok(())
-        })
+        });
+        if res.is_ok() {
+            self.bump_catalog_version();
+        }
+        res
     }
 
     /// Every community row.
@@ -502,8 +562,8 @@ impl Database {
                     Ok(CommunityDetails {
                         series_key: text(r, 0)?,
                         score: r.get(1)?,
-                        tags: load_json_array(opt_text(r, 2)?.as_deref()),
-                        genres: load_json_array(opt_text(r, 3)?.as_deref()),
+                        tags: load_json_array_col(r, 2)?,
+                        genres: load_json_array_col(r, 3)?,
                         source: text(r, 4)?,
                         fetched_at: text(r, 5)?,
                     })

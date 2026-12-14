@@ -266,9 +266,11 @@ fn sanitize_filename(name: &str) -> String {
     }
 }
 
-/// `ZipInfo._decodeExtra`.
-fn decode_extra(entry: &mut ZipEntry, extra: &[u8], filename_crc: u32) -> Result<(), ZipError> {
+/// `ZipInfo._decodeExtra`. Computes `crc32fast::hash(raw_name)` lazily only if extra
+/// field `0x7075` (Info-ZIP Unicode Path) is present.
+fn decode_extra(entry: &mut ZipEntry, extra: &[u8], raw_name: &[u8]) -> Result<(), ZipError> {
     let mut extra = extra;
+    let mut cached_crc: Option<u32> = None;
     while extra.len() >= 4 {
         let tp = u16_at(extra, 0);
         let ln = usize::from(u16_at(extra, 2));
@@ -305,6 +307,7 @@ fn decode_extra(entry: &mut ZipEntry, extra: &[u8], filename_crc: u32) -> Result
             }
             let version = data[0];
             let name_crc = u32_at(data, 1);
+            let filename_crc = *cached_crc.get_or_insert_with(|| crc32fast::hash(raw_name));
             if version == 1 && name_crc == filename_crc {
                 let name = std::str::from_utf8(&data[5..]).map_err(|_| {
                     ZipError::bad("Corrupt unicode path extra field (0x7075): invalid utf-8 bytes")
@@ -347,13 +350,39 @@ pub fn read_central_directory(file: &mut (impl Read + Seek)) -> Result<Vec<ZipEn
     let mut reader = BufReader::new(file.take(record.size_cd));
     let mut entries = Vec::new();
     let mut total: u64 = 0;
+    let mut raw_name = Vec::new();
+    let mut extra = Vec::new();
+    let mut comment = Vec::new();
+    let read_into = |r: &mut BufReader<std::io::Take<&mut _>>,
+                     buf: &mut Vec<u8>,
+                     len: usize|
+     -> io::Result<()> {
+        buf.clear();
+        if len == 0 {
+            return Ok(());
+        }
+        buf.resize(len, 0);
+        let mut filled = 0;
+        while filled < len {
+            let n = r.read(&mut buf[filled..])?;
+            if n == 0 {
+                buf.truncate(filled);
+                break;
+            }
+            filled += n;
+        }
+        Ok(())
+    };
     while total < record.size_cd {
         let mut centdir = [0u8; SIZE_CENTRAL_DIR];
-        let got = read_up_to(&mut reader, SIZE_CENTRAL_DIR)?;
-        if got.len() != SIZE_CENTRAL_DIR {
-            return Err(ZipError::bad("Truncated central directory"));
+        let mut filled = 0;
+        while filled < SIZE_CENTRAL_DIR {
+            let n = reader.read(&mut centdir[filled..])?;
+            if n == 0 {
+                return Err(ZipError::bad("Truncated central directory"));
+            }
+            filled += n;
         }
-        centdir.copy_from_slice(&got);
         if &centdir[0..4] != STRING_CENTRAL_DIR {
             return Err(ZipError::bad("Bad magic number for central directory"));
         }
@@ -367,11 +396,10 @@ pub fn read_central_directory(file: &mut (impl Read + Seek)) -> Result<Vec<ZipEn
         let extra_len = usize::from(u16_at(&centdir, 30));
         let comment_len = usize::from(u16_at(&centdir, 32));
         let header_offset = u64::from(u32_at(&centdir, 42));
-        let raw_name = read_up_to(&mut reader, name_len)?;
-        let filename_crc = crc32fast::hash(&raw_name);
+        read_into(&mut reader, &mut raw_name, name_len)?;
         let orig_filename = decode_name(&raw_name, flag_bits)?;
-        let extra = read_up_to(&mut reader, extra_len)?;
-        let _comment = read_up_to(&mut reader, comment_len)?;
+        read_into(&mut reader, &mut extra, extra_len)?;
+        read_into(&mut reader, &mut comment, comment_len)?;
         if extract_version > MAX_EXTRACT_VERSION {
             return Err(ZipError::Unsupported(format!(
                 "zip file version {:.1}",
@@ -389,7 +417,9 @@ pub fn read_central_directory(file: &mut (impl Read + Seek)) -> Result<Vec<ZipEn
             header_offset,
             end_offset: 0,
         };
-        decode_extra(&mut entry, &extra, filename_crc)?;
+        if !extra.is_empty() {
+            decode_extra(&mut entry, &extra, &raw_name)?;
+        }
         let offset = entry.header_offset as i128 + concat;
         if offset < 0 {
             return Err(ZipError::bad("Bad offset for local header"));

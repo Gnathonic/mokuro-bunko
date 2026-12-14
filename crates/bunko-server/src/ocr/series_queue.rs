@@ -75,12 +75,40 @@ impl Default for SeriesQueueHttp {
     }
 }
 
-/// `"` + the first 32 hex digits of sha256 over the compact body without `at` + `"`.
+/// Cap cached rendered series queue bodies between refreshes so a full library crawl
+/// cannot accumulate unbounded rendered JSON + gzip buffers.
+const MAX_CACHED_SERIES_BODIES: usize = 128;
+
+/// `"` + the first 32 hex digits of sha256 over the compact body without `at` + `"`,
+/// serialized directly without cloning the whole `Map`.
 pub fn etag(body: &serde_json::Map<String, Value>) -> String {
-    let mut stable = body.clone();
-    stable.remove("at");
-    let text = serde_json::to_vec(&Value::Object(stable)).unwrap_or_default();
-    let digest = hex::encode(sha2::Sha256::digest(&text));
+    struct WithoutAt<'a>(&'a serde_json::Map<String, Value>);
+    impl serde::Serialize for WithoutAt<'_> {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let len = self.0.len() - usize::from(self.0.contains_key("at"));
+            let mut map = s.serialize_map(Some(len))?;
+            for (k, v) in self.0 {
+                if k != "at" {
+                    map.serialize_entry(k, v)?;
+                }
+            }
+            map.end()
+        }
+    }
+    struct ShaWriter(sha2::Sha256);
+    impl std::io::Write for ShaWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.update(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut w = ShaWriter(sha2::Sha256::new());
+    let _ = serde_json::to_writer(&mut w, &WithoutAt(body));
+    let digest = hex::encode(w.0.finalize());
     format!("\"{}\"", &digest[..32])
 }
 
@@ -173,6 +201,9 @@ impl SeriesQueueHttp {
             etag: tag,
             packed,
         };
+        if st.bodies.len() >= MAX_CACHED_SERIES_BODIES {
+            st.bodies.clear();
+        }
         st.bodies.insert(fold.to_string(), out.clone());
         out
     }

@@ -686,10 +686,21 @@ pub fn compile_series_volumes(
         fsutil::listed_groups(root, true).is_some_and(|(_, groups)| groups.is_frozen(&series.title))
     });
     let groups = fsutil::fold_groups(&series.path, listing.entries());
-    for name in archive_names(&series.path) {
-        let cbz_path = series.path.join(&name);
-        let frozen = series_frozen || groups.is_frozen(&name);
-        let volume_title = py_stem(&name).to_owned();
+    let losers = fsutil::case_losers(&series.path, listing.files.iter().map(String::as_str));
+    let archives: Vec<&str> = listing
+        .files
+        .iter()
+        .map(String::as_str)
+        .filter(|name| {
+            !losers.contains(*name)
+                && sidecar::is_cbz_name(name)
+                && !crate::compat::is_system_file(name)
+        })
+        .collect();
+    for name in archives {
+        let cbz_path = series.path.join(name);
+        let frozen = series_frozen || groups.is_frozen(name);
+        let volume_title = py_stem(name).to_owned();
         let Some(stats) = volume_stats(&cbz_path, Some(&folder)) else {
             continue;
         };
@@ -737,7 +748,7 @@ pub fn compile_series_volumes(
         // The cover stat is never cached: thumbnails appear on their own schedule.
         // Only a cover the folder lists for the volume (never a built name a host
         // might open in another spelling).
-        let cover = sidecar::listed_file_in(&cbz_path, ".webp", &listing)
+        let cover = sidecar::listed_file_with_context(&cbz_path, ".webp", &listing, &losers, &folder)
             .and_then(|path| fsutil::stat(&path));
         entry.cover_size = cover.as_ref().map(size_of);
         entry.cover_modified = cover.as_ref().map(py_mtime_int);

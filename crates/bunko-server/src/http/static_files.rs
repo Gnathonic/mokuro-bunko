@@ -1,9 +1,15 @@
 //! The web UIs, embedded at build time (0.5.2 served each module's `web/` directory).
 
+use std::collections::HashMap;
+use std::io::Write;
+use std::sync::OnceLock;
+
 use axum::body::Body;
 use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
 pub use embedded::WebAssets;
-use http::{HeaderValue, StatusCode, header};
+use http::{HeaderMap, HeaderValue, StatusCode, header};
+use parking_lot::RwLock;
 
 // unmounted: the derive's impl reads the web UI from disk in debug builds, not the
 // library (a module, since the impl is generated beside the struct).
@@ -16,25 +22,96 @@ mod embedded {
     pub struct WebAssets;
 }
 
+/// Only pre-compress non-HTML text assets: HTML responses may be rewritten by `base_href`
+/// middleware downstream, so HTML stays uncompressed here.
+fn is_gzip_compressible(name: &str) -> bool {
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    ext.eq_ignore_ascii_case("js")
+        || ext.eq_ignore_ascii_case("css")
+        || ext.eq_ignore_ascii_case("svg")
+        || ext.eq_ignore_ascii_case("json")
+}
+
+/// Compile-time strong ETag for an embedded asset (first 16 bytes of SHA-256).
+pub fn asset_etag(f: &rust_embed::EmbeddedFile) -> String {
+    let hash = f.metadata.sha256_hash();
+    let mut out = String::with_capacity(34);
+    out.push('"');
+    for b in &hash[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out.push('"');
+    out
+}
+
+/// Lazily cached gzipped bytes for embedded static assets (only in release builds where
+/// `f.data` is `Cow::Borrowed`, so debug edits on disk are never stale).
+fn gzipped_asset(key: &str, raw: &[u8], borrowed: bool) -> Option<Bytes> {
+    if raw.len() < 512 {
+        return None;
+    }
+    static CACHE: OnceLock<RwLock<HashMap<String, Bytes>>> = OnceLock::new();
+    if borrowed {
+        let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        if let Some(hit) = cache.read().get(key) {
+            return Some(hit.clone());
+        }
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(raw).ok()?;
+        let gz = Bytes::from(enc.finish().ok()?);
+        cache.write().insert(key.to_string(), gz.clone());
+        return Some(gz);
+    }
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(raw).ok()?;
+    Some(Bytes::from(enc.finish().ok()?))
+}
+
+fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
+    let Some(raw) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let bare = etag.trim_matches('"');
+    raw.split(',').any(|part| {
+        let t = part.trim();
+        let t = t.strip_prefix("W/").unwrap_or(t).trim_matches('"');
+        t == "*" || t == bare
+    })
+}
+
 pub fn content_type(name: &str) -> &'static str {
-    let ext = name
-        .rsplit_once('.')
-        .map(|(_, e)| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    match ext.as_str() {
-        "html" => "text/html; charset=utf-8",
-        "js" => "application/javascript; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "json" => "application/json",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "ico" => "image/x-icon",
-        "svg" => "image/svg+xml",
-        "woff2" => "font/woff2",
-        "woff" => "font/woff",
-        "txt" => "text/plain; charset=utf-8",
-        _ => "application/octet-stream",
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return "application/octet-stream";
+    };
+    if ext.eq_ignore_ascii_case("html") {
+        "text/html; charset=utf-8"
+    } else if ext.eq_ignore_ascii_case("js") {
+        "application/javascript; charset=utf-8"
+    } else if ext.eq_ignore_ascii_case("css") {
+        "text/css; charset=utf-8"
+    } else if ext.eq_ignore_ascii_case("json") {
+        "application/json"
+    } else if ext.eq_ignore_ascii_case("png") {
+        "image/png"
+    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+        "image/jpeg"
+    } else if ext.eq_ignore_ascii_case("webp") {
+        "image/webp"
+    } else if ext.eq_ignore_ascii_case("ico") {
+        "image/x-icon"
+    } else if ext.eq_ignore_ascii_case("svg") {
+        "image/svg+xml"
+    } else if ext.eq_ignore_ascii_case("woff2") {
+        "font/woff2"
+    } else if ext.eq_ignore_ascii_case("woff") {
+        "font/woff"
+    } else if ext.eq_ignore_ascii_case("txt") {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
     }
 }
 
@@ -46,19 +123,70 @@ pub fn asset(module: &str, file: &str) -> Option<rust_embed::EmbeddedFile> {
     WebAssets::get(&format!("{module}/{file}"))
 }
 
-/// Serve an embedded asset with the given Cache-Control (None = no header).
-pub fn serve(module: &str, file: &str, cache_control: Option<&'static str>) -> Option<Response> {
+/// Serve an embedded asset with ETag/304 and lazy gzip compression for non-HTML text assets.
+pub fn serve_for(
+    module: &str,
+    file: &str,
+    cache_control: Option<&'static str>,
+    req_headers: Option<&HeaderMap>,
+) -> Option<Response> {
     let f = asset(module, file)?;
-    let mut resp = Response::new(Body::from(f.data.into_owned()));
+    let etag = asset_etag(&f);
+    if let Some(req_h) = req_headers
+        && etag_matches(req_h, &etag)
+    {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+        let h = resp.headers_mut();
+        if let Ok(v) = HeaderValue::from_str(&etag) {
+            h.insert(header::ETAG, v);
+        }
+        if let Some(cc) = cache_control {
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
+        }
+        return Some(resp);
+    }
+    let accepts_gzip = req_headers.is_some_and(|h| {
+        h.get(header::ACCEPT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("gzip"))
+    });
+    let borrowed = matches!(f.data, std::borrow::Cow::Borrowed(_));
+    let key = format!("{module}/{file}");
+    let (body, is_gz) = if accepts_gzip
+        && is_gzip_compressible(file)
+        && let Some(gz) = gzipped_asset(&key, &f.data, borrowed)
+    {
+        (Body::from(gz), true)
+    } else {
+        let b = match f.data {
+            std::borrow::Cow::Borrowed(b) => Body::from(b),
+            std::borrow::Cow::Owned(v) => Body::from(v),
+        };
+        (b, false)
+    };
+    let mut resp = Response::new(body);
     let h = resp.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static(content_type(file)),
     );
+    if let Ok(v) = HeaderValue::from_str(&etag) {
+        h.insert(header::ETAG, v);
+    }
+    if is_gz {
+        h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
     if let Some(cc) = cache_control {
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
     }
     Some(resp)
+}
+
+/// Serve an embedded asset with the given Cache-Control (None = no header).
+pub fn serve(module: &str, file: &str, cache_control: Option<&'static str>) -> Option<Response> {
+    serve_for(module, file, cache_control, None)
 }
 
 pub fn not_found_text() -> Response {
@@ -81,6 +209,10 @@ pub async fn robots() -> Response {
 }
 
 /// `GET /_static/<file>` with `Cache-Control: public, max-age=3600`.
-pub async fn shared_static(axum::extract::Path(file): axum::extract::Path<String>) -> Response {
-    serve("_static", &file, Some("public, max-age=3600")).unwrap_or_else(not_found_text)
+pub async fn shared_static(
+    headers: HeaderMap,
+    axum::extract::Path(file): axum::extract::Path<String>,
+) -> Response {
+    serve_for("_static", &file, Some("public, max-age=3600"), Some(&headers))
+        .unwrap_or_else(not_found_text)
 }

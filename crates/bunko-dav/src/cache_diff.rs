@@ -61,14 +61,7 @@ fn old_compress(level: Compression, body: impl FnOnce(&mut dyn FnMut(&str))) -> 
     let mut gz = Vec::with_capacity(GZIP_HEADER.len() + deflated.len());
     gz.extend_from_slice(&GZIP_HEADER);
     gz.extend_from_slice(&deflated);
-    Some(Entry {
-        gz_prefix: Bytes::from(gz),
-        crc,
-        raw_len,
-        owner_tail: Arc::from(""),
-        generated: Instant::now(),
-        last_used: 0,
-    })
+    Some(Entry::from_prefix(gz, crc, raw_len))
 }
 
 struct Seen {

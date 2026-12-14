@@ -55,6 +55,31 @@ pub fn is_dir(path: &Path) -> bool {
     stat(path).is_some_and(|meta| meta.is_dir())
 }
 
+/// A directory listing as `(name, path, is_dir, is_symlink)`, using `entry.file_type()`
+/// so non-symlink entries avoid an extra `stat()` syscall (for symlinks, follows the link
+/// via [`is_dir`] to match `fsutil::is_dir`).
+pub(crate) fn list_dir_typed(dir: &Path) -> io::Result<Vec<(String, PathBuf, bool, bool)>> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = match entry.file_name().into_string() {
+            Ok(name) => name,
+            Err(raw) => {
+                tracing::warn!(dir = %dir.display(), name = ?raw, "skipping a non-UTF-8 file name");
+                continue;
+            }
+        };
+        let path = entry.path();
+        let (dir_flag, link_flag) = match entry.file_type() {
+            Ok(ft) if ft.is_symlink() => (is_dir(&path), true),
+            Ok(ft) => (ft.is_dir(), false),
+            Err(_) => (is_dir(&path), false),
+        };
+        out.push((name, path, dir_flag, link_flag));
+    }
+    Ok(out)
+}
+
 /// A directory listing as `(name, path)`, names that are not valid UTF-8
 /// skipped with a warning (0.5.2 carried them as lone surrogates; a Rust
 /// `String` cannot, and such a name cannot be served over the UTF-8 WebDAV

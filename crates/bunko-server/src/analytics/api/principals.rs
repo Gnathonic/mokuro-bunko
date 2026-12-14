@@ -14,9 +14,9 @@ use super::{ApiQuery, answer, query};
 use crate::analytics::Analytics;
 use crate::analytics::principal::{PrincipalKind, label};
 use axum::response::Response;
-use bunko_db::analytics::AnalyticsDb;
 use bunko_db::analytics::traffic::{ANON_GROUP, AnonRows, PrincipalAgg};
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 
 const LIMIT_DEFAULT: usize = 50;
 const LIMIT_MAX: usize = 500;
@@ -74,9 +74,18 @@ pub(super) async fn get(a: &Analytics, q: &ApiQuery) -> Response {
     let body = query("analytics principals", move || {
         let (d0, d1) = range.days();
         let (users, anon, processor) = db.principal_kinds(d0, d1)?;
-        let mut rows = Vec::new();
-        for p in db.principals_with(d0, d1, limit, mode)? {
-            rows.push(row(&db, &p, anon, today - ip_days)?);
+        let principals = db.principals_with(d0, d1, limit, mode)?;
+        let anon_ids: Vec<&str> = principals
+            .iter()
+            .filter(|p| {
+                PrincipalKind::of(&p.principal) == PrincipalKind::Anon && p.principal != ANON_GROUP
+            })
+            .map(|p| p.principal.as_str())
+            .collect();
+        let mut ips_map = db.anon_ips_of_batch(&anon_ids, today - ip_days, IPS_MAX)?;
+        let mut rows = Vec::with_capacity(principals.len());
+        for p in &principals {
+            rows.push(row(p, anon, &mut ips_map));
         }
         Ok(json!({
             "anon": mode_name,
@@ -91,13 +100,8 @@ pub(super) async fn get(a: &Analytics, q: &ApiQuery) -> Response {
     }
 }
 
-fn row(db: &AnalyticsDb, p: &PrincipalAgg, anon: u64, ips_from: i64) -> bunko_db::Result<Value> {
-    let ips = if PrincipalKind::of(&p.principal) == PrincipalKind::Anon && p.principal != ANON_GROUP
-    {
-        db.anon_ips_of(&p.principal, ips_from, IPS_MAX)?
-    } else {
-        Vec::new()
-    };
+fn row(p: &PrincipalAgg, anon: u64, ips_map: &mut HashMap<String, Vec<String>>) -> Value {
+    let ips = ips_map.remove(&p.principal).unwrap_or_default();
     let by_category: Map<String, Value> = p
         .by_category
         .iter()
@@ -110,5 +114,5 @@ fn row(db: &AnalyticsDb, p: &PrincipalAgg, anon: u64, ips_from: i64) -> bunko_db
     m.insert("by_category".into(), Value::Object(by_category));
     m.insert("last_seen".into(), json!(p.last_seen));
     m.insert("ips".into(), json!(ips));
-    Ok(Value::Object(m))
+    Value::Object(m)
 }

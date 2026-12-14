@@ -55,7 +55,7 @@ pub(super) async fn list(s: &AdminState, req: &ApiRequest) -> Response {
     };
     let db = s.db();
     let result = blocking(move || -> Result<Value, DbError> {
-        let page = db.query_audit_events(&query)?;
+        let (page, facets) = db.query_audit_events_with_facets(&query, first_page)?;
         let mut body = Map::new();
         body.insert(
             "events".into(),
@@ -69,10 +69,10 @@ pub(super) async fn list(s: &AdminState, req: &ApiRequest) -> Response {
             "total".into(),
             serde_json::to_value(page.total).unwrap_or_default(),
         );
-        if first_page {
+        if let Some(facets) = facets {
             body.insert(
                 "facets".into(),
-                serde_json::to_value(db.audit_facets()?).unwrap_or_default(),
+                serde_json::to_value(facets).unwrap_or_default(),
             );
         }
         Ok(Value::Object(body))

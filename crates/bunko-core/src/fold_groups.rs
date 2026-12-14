@@ -87,18 +87,32 @@ impl FoldGroups {
         preferred: impl Fn(&str) -> Option<String>,
     ) -> Self {
         let entries: Vec<(&str, bool)> = entries.into_iter().collect();
-        let mut folds: HashMap<String, Vec<&str>> = HashMap::new();
-        for (name, _) in &entries {
-            folds.entry(fold_name(name)).or_default().push(name);
-        }
-        let mut out = FoldGroups::default();
-        let mut sorted: Vec<(String, Vec<&str>)> = folds.into_iter().collect();
-        sorted.sort();
-        for (fold, mut members) in sorted {
-            if members.len() < 2 {
-                out.single.insert(fold, members[0].to_string());
+        let mut out = FoldGroups {
+            single: HashMap::with_capacity(entries.len()),
+            ..FoldGroups::default()
+        };
+        let mut dups: HashMap<String, Vec<&str>> = HashMap::new();
+        for &(name, _) in &entries {
+            let fold = fold_name(name);
+            if let Some(members) = dups.get_mut(&fold) {
+                members.push(name);
                 continue;
             }
+            if let Some(first) = out.single.remove(&fold) {
+                // `first` came from an earlier entry in `entries`; find its `&str`?
+                // Even simpler: keep `&str` in `first` by storing `String` in `dups`
+                // only on collision, which is rare.
+                dups.insert(fold, vec![entries.iter().find(|(n, _)| *n == first).map_or(name, |(n, _)| *n), name]);
+            } else {
+                out.single.insert(fold, name.to_string());
+            }
+        }
+        if dups.is_empty() {
+            return out;
+        }
+        let mut sorted: Vec<(String, Vec<&str>)> = dups.into_iter().collect();
+        sorted.sort();
+        for (fold, mut members) in sorted {
             members.sort_unstable();
             members.dedup();
             let winner = preferred(&fold)
@@ -111,9 +125,6 @@ impl FoldGroups {
                 members: members.iter().map(|m| m.to_string()).collect(),
                 files: Vec::new(),
             });
-        }
-        if out.groups.is_empty() {
-            return out;
         }
         let mut files: Vec<&str> = entries
             .iter()

@@ -371,14 +371,115 @@ impl Roots {
         if base == self.library {
             return canonical.to_string();
         }
-        let Some((entries, _)) = crate::path_case::listed_groups(base, false) else {
-            return canonical.to_string();
+        self.per_user_name_and_listed(base, canonical).0
+    }
+
+    /// Resolve `canonical` under a non-library `base` in a SINGLE `read_dir` scan,
+    /// returning `(chosen_name, exists_in_listing)`.
+    fn per_user_name_and_listed(&self, base: &Path, canonical: &str) -> (String, bool) {
+        let Ok(entries) = fs::read_dir(base) else {
+            return (canonical.to_string(), false);
         };
-        if entries.iter().any(|(n, _)| n == canonical) {
-            return canonical.to_string();
+        let target = bunko_core::names::FoldKey::new(canonical);
+        let mut variants: Vec<String> = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name == canonical {
+                return (name, true);
+            }
+            if bunko_core::names::FoldKey::new(&name) == target {
+                variants.push(name);
+            }
         }
-        crate::path_case::on_disk_name(base, canonical, false)
-            .unwrap_or_else(|| canonical.to_string())
+        if variants.is_empty() {
+            return (canonical.to_string(), false);
+        }
+        if variants.len() == 1 {
+            return (variants.swap_remove(0), true);
+        }
+        // Multiple case-variants: pick the store's winner via `on_disk_name`.
+        match crate::path_case::on_disk_name(base, canonical, false) {
+            Some(chosen) => (chosen, true),
+            None => (canonical.to_string(), false),
+        }
+    }
+
+    /// Resolve all existing per-user root files (`PER_USER_FILES`) and the `history`
+    /// folder for `caller` in ONE `read_dir(base)` scan instead of 15 separate listings.
+    pub(crate) fn progress_root_resources(
+        &self,
+        caller: Caller<'_>,
+    ) -> (Vec<Resource>, Option<Resource>) {
+        let Some(base) = self.user_base(caller) else {
+            return (Vec::new(), None);
+        };
+        let Ok(entries) = fs::read_dir(&base) else {
+            return (Vec::new(), None);
+        };
+        let is_lib = base == self.library;
+        // Collect only entries whose name folds to a per-user root name.
+        let mut by_canonical: [Vec<String>; 5] = Default::default();
+        let canonicals = [
+            paths::PER_USER_FILES[0],
+            paths::PER_USER_FILES[1],
+            paths::PER_USER_FILES[2],
+            paths::PER_USER_FILES[3],
+            reader_tree::HISTORY_DIR,
+        ];
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if let Some(canon) = reader_tree::canonical_per_user_rel(&name) {
+                let canon = canon.trim_matches('/');
+                if let Some(idx) = canonicals.iter().position(|&c| c == canon) {
+                    by_canonical[idx].push(name);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        let mut history = None;
+        for (idx, canon) in canonicals.iter().enumerate() {
+            let matches = &by_canonical[idx];
+            if matches.is_empty() {
+                continue;
+            }
+            let chosen = if is_lib {
+                // Cloud-root owner: only exact canonical spelling if reachable.
+                if !matches.iter().any(|n| n == canon) {
+                    continue;
+                }
+                if matches.len() > 1
+                    && crate::path_case::on_disk_name(&base, canon, false).as_deref() != Some(*canon)
+                {
+                    continue;
+                }
+                (*canon).to_string()
+            } else if matches.iter().any(|n| n == canon) {
+                (*canon).to_string()
+            } else if matches.len() == 1 {
+                matches[0].clone()
+            } else {
+                let Some(c) = crate::path_case::on_disk_name(&base, canon, false) else {
+                    continue;
+                };
+                c
+            };
+            let phys = base.join(&chosen);
+            let Ok(meta) = fs::metadata(&phys) else {
+                continue;
+            };
+            let vpath = format!("/{}/{canon}", paths::READER_ROOT);
+            let res = Self::resource(vpath, phys, Stat::from_meta(&meta), FileKind::Progress);
+            if idx < 4 {
+                files.push(res);
+            } else if res.is_collection() {
+                history = Some(res);
+            }
+        }
+        (files, history)
     }
 
     /// Is the per-user path `phys` (below `caller`'s base) listed exactly as spelled:
@@ -401,11 +502,12 @@ impl Roots {
             return false;
         };
         let canonical = canonical.trim_matches('/');
-        if self.per_user_name(&base, canonical) != first
-            || !crate::path_case::listed_groups(&base, false)
-                .is_some_and(|(entries, _)| entries.iter().any(|(n, _)| n == first))
-        {
+        let (chosen, exists) = self.per_user_name_and_listed(&base, canonical);
+        if !exists || chosen != first {
             return false;
+        }
+        if rest.is_empty() {
+            return true;
         }
         crate::path_case::reachable_as_spelled(&base.join(first), rest, false)
     }
@@ -421,15 +523,67 @@ impl Roots {
 
     /// Resolve an existing resource (0.5.2 `get_resource_inst`). Blocking.
     pub fn lookup(&self, path: &str, caller: Option<Caller<'_>>) -> Option<Resource> {
+        self.lookup_checked(path, caller, false)
+    }
+
+    /// Like [`Self::lookup`], skipping the duplicate `listed_as_spelled` directory scan
+    /// when `verified_library` is true (set when `PathCase::rewrite_request` just
+    /// verified every segment of this exact library path and no symlink redirected it).
+    pub(crate) fn lookup_checked(
+        &self,
+        path: &str,
+        caller: Option<Caller<'_>>,
+        verified_library: bool,
+    ) -> Option<Resource> {
         let norm = paths::normalize(path);
         match paths::classify(&norm) {
             Target::Root | Target::ReaderRoot => Some(Resource::Virtual { path: norm }),
             Target::Progress(rel) => {
                 let caller = caller?;
-                let phys = self.user_path(caller, &rel)?;
-                if !self.per_user_listed(caller, &phys) {
-                    return None;
-                }
+                let base = self.user_base(caller)?;
+                let phys = match reader_tree::per_user(&rel)? {
+                    PerUser::File(name) => {
+                        if base == self.library {
+                            let p = base.join(name);
+                            if !crate::path_case::reachable_as_spelled(&base, name, false) {
+                                return None;
+                            }
+                            p
+                        } else {
+                            let (chosen, exists) = self.per_user_name_and_listed(&base, name);
+                            if !exists {
+                                return None;
+                            }
+                            base.join(chosen)
+                        }
+                    }
+                    PerUser::Dir(dir) => {
+                        let (chosen, exists) = if base == self.library {
+                            (
+                                dir.to_string(),
+                                crate::path_case::reachable_as_spelled(&base, dir, false),
+                            )
+                        } else {
+                            self.per_user_name_and_listed(&base, dir)
+                        };
+                        if !exists {
+                            return None;
+                        }
+                        let resolved = paths::resolve_under(&base, &chosen)?;
+                        if !resolved.starts_with(base.join(&chosen)) {
+                            return None;
+                        }
+                        resolved
+                    }
+                    PerUser::InDir { dir, rest } => {
+                        let phys = self.user_path(caller, &rel)?;
+                        if !self.per_user_listed(caller, &phys) {
+                            return None;
+                        }
+                        let _ = (dir, rest);
+                        phys
+                    }
+                };
                 let meta = fs::metadata(&phys).ok()?;
                 Some(Self::resource(
                     norm,
@@ -453,7 +607,10 @@ impl Roots {
                     ));
                 }
                 let phys = self.library_member(&self.library, &rel)?;
-                if !self.listed_as_spelled(&phys) {
+                let skip_listed = verified_library
+                    && paths::relative_posix(&phys, &self.library)
+                        .is_some_and(|actual| actual == rel.trim_matches('/'));
+                if !skip_listed && !self.listed_as_spelled(&phys) {
                     return None;
                 }
                 let meta = fs::metadata(&phys).ok()?;
@@ -781,8 +938,11 @@ impl Roots {
         if let Some(caller) = caller.filter(|c| !c.owns_cloud_root)
             && let Some(folder_rel) = self.library_rel(dir)
         {
-            out.extend(self.overlays_in(caller, &folder_rel, vpath, dir));
-            out.sort_by(|a, b| a.path().cmp(b.path()));
+            let overlays = self.overlays_in(caller, &folder_rel, vpath, dir);
+            if !overlays.is_empty() {
+                out.extend(overlays);
+                out.sort_by(|a, b| a.path().cmp(b.path()));
+            }
         }
         out
     }
@@ -920,7 +1080,7 @@ impl Roots {
         let Ok(entries) = fs::read_dir(dir) else {
             return Vec::new();
         };
-        let mut raw: Vec<(String, bool, bool, PathBuf)> = Vec::new();
+        let mut raw: Vec<(String, bool, bool, bool, bunko_store::DirEntry)> = Vec::new();
         for entry in entries.flatten() {
             let os_name = entry.file_name();
             let (name, utf8) = match os_name.into_string() {
@@ -933,21 +1093,23 @@ impl Roots {
             if reader_root && reader_tree::is_per_user_root_name(&name) {
                 continue;
             }
-            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-            raw.push((name, utf8, is_dir, entry.path()));
+            let ft = entry.file_type().ok();
+            let is_dir = ft.is_some_and(|t| t.is_dir());
+            let is_symlink = ft.is_none_or(|t| t.is_symlink());
+            raw.push((name, utf8, is_dir, is_symlink, entry));
         }
         // Another spelling of a listed name (only a case-sensitive disk or a remote
         // store holds one) is shadowed, and so are the files rule v1 gives to a
         // shadowed archive: no request reaches them, so they are not listed.
         let shadowed = if bunko_core::names::has_fold_collision(
             raw.iter()
-                .filter(|(_, utf8, _, _)| *utf8)
-                .map(|(n, _, _, _)| n.as_str()),
+                .filter(|(_, utf8, _, _, _)| *utf8)
+                .map(|(n, _, _, _, _)| n.as_str()),
         ) {
             let names: Vec<(String, bool)> = raw
                 .iter()
-                .filter(|(_, utf8, _, _)| *utf8)
-                .map(|(n, _, d, _)| (n.clone(), *d))
+                .filter(|(_, utf8, _, _, _)| *utf8)
+                .map(|(n, _, d, _, _)| (n.clone(), *d))
                 .collect();
             crate::path_case::hidden(dir, &names)
         } else {
@@ -955,7 +1117,7 @@ impl Roots {
         };
         let base_trimmed = vpath.trim_end_matches('/');
         let mut out: Vec<Resource> = Vec::with_capacity(raw.len());
-        for (name, _, is_dir, phys) in raw {
+        for (name, _, is_dir, is_symlink, entry) in raw {
             if !shadowed.is_empty() && shadowed.contains(&name) {
                 continue;
             }
@@ -971,9 +1133,16 @@ impl Roots {
             {
                 continue;
             }
+            let phys = entry.path();
             // Follow symlinks for the stat, as 0.5.2's DirEntry did; a dangling link is
-            // skipped (0.5.2 listed it with no properties).
-            let Ok(meta) = fs::metadata(&phys) else {
+            // skipped (0.5.2 listed it with no properties). For non-symlinks, use the
+            // DirEntry's own metadata (zero extra lookup on remote stores / Windows).
+            let meta = if is_symlink {
+                fs::metadata(&phys)
+            } else {
+                entry.metadata()
+            };
+            let Ok(meta) = meta else {
                 continue;
             };
             let trimmed_name = name.trim_start_matches('/');
