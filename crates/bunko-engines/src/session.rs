@@ -342,15 +342,10 @@ impl EngineRunner {
         if results.is_empty() {
             return Err(RunError::Volume("every page failed".into()));
         }
-        // Benchmark passes set `sidecar_name` empty to skip JSON serialization and
-        // temp-file writes/deletes while still measuring the full OCR pipeline.
-        if !meta.sidecar_name.is_empty() {
-            let header = self.header(meta);
-            write_volume_sidecar(out, &header, &results)
-                .map_err(|e| RunError::Volume(e.to_string()))?;
-        }
-        // The volume's buffers are gone: give the C heap's free pages and mimalloc
-        // thread cache back.
+        write_volume_sidecar(out, &self.header(meta), &results)
+            .map_err(|e| RunError::Volume(e.to_string()))?;
+        // The volume's buffers are gone: give the C heap's free pages back, and this
+        // thread's allocator cache.
         crate::runtime::trim_heap();
         bunko_core::mem::release_thread_cache();
         let stats = self.pipeline.report().since(mark.lock().as_ref());
