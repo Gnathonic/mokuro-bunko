@@ -686,21 +686,10 @@ pub fn compile_series_volumes(
         fsutil::listed_groups(root, true).is_some_and(|(_, groups)| groups.is_frozen(&series.title))
     });
     let groups = fsutil::fold_groups(&series.path, listing.entries());
-    let losers = fsutil::case_losers(&series.path, listing.files.iter().map(String::as_str));
-    let archives: Vec<&str> = listing
-        .files
-        .iter()
-        .map(String::as_str)
-        .filter(|name| {
-            !losers.contains(*name)
-                && sidecar::is_cbz_name(name)
-                && !crate::compat::is_system_file(name)
-        })
-        .collect();
-    for name in archives {
-        let cbz_path = series.path.join(name);
-        let frozen = series_frozen || groups.is_frozen(name);
-        let volume_title = py_stem(name).to_owned();
+    for name in archive_names(&series.path) {
+        let cbz_path = series.path.join(&name);
+        let frozen = series_frozen || groups.is_frozen(&name);
+        let volume_title = py_stem(&name).to_owned();
         let Some(stats) = volume_stats(&cbz_path, Some(&folder)) else {
             continue;
         };
@@ -748,9 +737,8 @@ pub fn compile_series_volumes(
         // The cover stat is never cached: thumbnails appear on their own schedule.
         // Only a cover the folder lists for the volume (never a built name a host
         // might open in another spelling).
-        let cover =
-            sidecar::listed_file_with_context(&cbz_path, ".webp", &listing, &losers, &folder)
-                .and_then(|path| fsutil::stat(&path));
+        let cover = sidecar::listed_file_in(&cbz_path, ".webp", &listing)
+            .and_then(|path| fsutil::stat(&path));
         entry.cover_size = cover.as_ref().map(size_of);
         entry.cover_modified = cover.as_ref().map(py_mtime_int);
         entries.push(entry);
@@ -1031,6 +1019,32 @@ mod tests {
                 ("V3".to_owned(), String::new()),
             ]
         );
+    }
+
+    /// The archives of a series are the ones its listing reaches as files: a system
+    /// file's name is still an archive here, and on a disk that holds both spellings a
+    /// file loses to a folder that folds like it, as the requests resolve them.
+    #[test]
+    fn a_series_pass_takes_the_archives_a_listing_reaches() {
+        let dir = tempfile::tempdir().unwrap();
+        let series = dir.path().join("S");
+        bunko_store::fs::create_dir(&series).unwrap();
+        for name in ["V1.cbz", "._V1.cbz", "Thumbs.cbz~"] {
+            bunko_store::fs::write(series.join(name), "x").unwrap();
+        }
+        bunko_store::fs::create_dir(series.join("V2.cbz")).unwrap();
+        // Only a case-sensitive disk takes the file beside the folder.
+        let _ = bunko_store::fs::write(series.join("v2.cbz"), "x");
+        let folder = SeriesFolder {
+            title: "S".into(),
+            path: series,
+        };
+        let titles: Vec<String> = compile_series_volumes(&folder, None, false)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.volume_title)
+            .collect();
+        assert_eq!(titles, ["._V1", "V1"]);
     }
 
     fn stored_zip(entries: &[&str]) -> Vec<u8> {
