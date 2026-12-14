@@ -130,12 +130,26 @@ fn digest(path: &Path) -> Result<Vec<u8>> {
     );
     let mut file = File::open(path)?;
     file.will_read(0, u64::MAX);
-    let mut hash = Sha256::new();
+    let mut hash = Hashing(Sha256::new());
     ensure!(
         io::copy(&mut file, &mut hash)? == meta.len(),
         "A file changed during conversion. Try again."
     );
-    Ok(hash.finalize().to_vec())
+    Ok(hash.0.finalize().to_vec())
+}
+
+/// digest 0.11 hashers are no `io::Write`: this feeds one from `io::copy`.
+struct Hashing(Sha256);
+
+impl io::Write for Hashing {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.0.update(b);
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 // Use only real directories within this account, including for new history
