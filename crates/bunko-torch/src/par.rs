@@ -1,145 +1,31 @@
-//! Host-side parallelism for per-crop preprocessing (resize, patchify, tables): a
-//! persistent worker pool with panic-safe scoped dispatch, avoiding OS thread spawn/join
-//! overhead on every batch while keeping results in the exact order of the serial loop.
+//! Host-side parallelism for per-crop preprocessing (resize, patchify, tables): scoped
+//! threads over contiguous groups, so results land exactly where the serial loop put
+//! them. Scoped threads (not a persistent pool) because the jobs borrow the caller's
+//! data: `std::thread::scope` joins every one before that data can go away, panic or
+//! not, and a spawn costs microseconds against a batch that takes far longer.
 
-use std::any::Any;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::mpsc;
 
 /// Threads at most for a batch's preprocessing (batches are 12-16 crops).
 const MAX_THREADS: usize = 8;
 
-type Job = Box<dyn FnOnce() + Send + 'static>;
-
-struct Pool {
-    queue: Mutex<VecDeque<Job>>,
-    cv: Condvar,
-    size: usize,
+fn threads_for(n: usize) -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |p| p.get())
+        .min(MAX_THREADS)
+        .min(n)
 }
 
-impl Pool {
-    fn global() -> &'static Self {
-        static POOL: OnceLock<Pool> = OnceLock::new();
-        POOL.get_or_init(|| {
-            let size = std::thread::available_parallelism()
-                .map_or(1, |p| p.get())
-                .min(MAX_THREADS);
-            Pool {
-                queue: Mutex::new(VecDeque::new()),
-                cv: Condvar::new(),
-                size,
-            }
-        })
-    }
-
-    fn ensure_started(&'static self) {
-        static STARTED: OnceLock<()> = OnceLock::new();
-        STARTED.get_or_init(|| {
-            for idx in 0..self.size {
-                let _ = std::thread::Builder::new()
-                    .name(format!("bunko-prep-{idx}"))
-                    .spawn(move || {
-                        loop {
-                            let job = {
-                                let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
-                                while q.is_empty() {
-                                    q = self.cv.wait(q).unwrap_or_else(|p| p.into_inner());
-                                }
-                                q.pop_front()
-                            };
-                            if let Some(job) = job {
-                                job();
-                            }
-                        }
-                    });
-            }
-        });
-    }
-
-    fn submit(&'static self, job: Job) {
-        self.ensure_started();
-        let mut q = self.queue.lock().unwrap_or_else(|p| p.into_inner());
-        q.push_back(job);
-        self.cv.notify_one();
-    }
-}
-
-/// Tracks in-flight scoped jobs on the global pool and blocks in `Drop` until every
-/// submitted job has completed, ensuring borrowed references remain valid even on panic.
-struct ScopeState {
-    remaining: AtomicUsize,
-    done_mu: Mutex<()>,
-    done_cv: Condvar,
-    panic: Mutex<Option<Box<dyn Any + Send>>>,
-}
-
-impl ScopeState {
-    fn new() -> Self {
-        Self {
-            remaining: AtomicUsize::new(0),
-            done_mu: Mutex::new(()),
-            done_cv: Condvar::new(),
-            panic: Mutex::new(None),
-        }
-    }
-
-    /// Submits a closure borrowing `'a` to the pool. Caller MUST keep `self` alive and
-    /// call `wait()` (or drop a `ScopeGuard` holding `&self`) before `'a` ends.
-    unsafe fn spawn<'a>(&'a self, f: impl FnOnce() + Send + 'a) {
-        self.remaining.fetch_add(1, Ordering::Relaxed);
-        let state_ptr = self as *const ScopeState as usize;
-        let boxed: Box<dyn FnOnce() + Send + 'a> = Box::new(move || {
-            let res = catch_unwind(AssertUnwindSafe(f));
-            // SAFETY: `ScopeGuard::drop` guarantees `self` stays alive until `remaining`
-            // reaches 0 and `done_cv.notify_one()` returns.
-            let state = unsafe { &*(state_ptr as *const ScopeState) };
-            if let Err(payload) = res {
-                let mut slot = state.panic.lock().unwrap_or_else(|p| p.into_inner());
-                if slot.is_none() {
-                    *slot = Some(payload);
-                }
-            }
-            if state.remaining.fetch_sub(1, Ordering::Release) == 1 {
-                let _g = state.done_mu.lock().unwrap_or_else(|p| p.into_inner());
-                state.done_cv.notify_one();
-            }
-        });
-        // SAFETY: `ScopeGuard::drop` waits until this job completes before `'a` expires.
-        let static_job: Job = unsafe { std::mem::transmute(boxed) };
-        Pool::global().submit(static_job);
-    }
-
-    fn wait(&self) {
-        if self.remaining.load(Ordering::Acquire) == 0 {
-            return;
-        }
-        let mut g = self.done_mu.lock().unwrap_or_else(|p| p.into_inner());
-        while self.remaining.load(Ordering::Acquire) != 0 {
-            g = self.done_cv.wait(g).unwrap_or_else(|p| p.into_inner());
-        }
-    }
-
-    fn take_panic(&self) -> Option<Box<dyn Any + Send>> {
-        self.panic.lock().unwrap_or_else(|p| p.into_inner()).take()
-    }
-}
-
-struct ScopeGuard<'a>(&'a ScopeState);
-
-impl Drop for ScopeGuard<'_> {
-    fn drop(&mut self) {
-        self.0.wait();
-    }
-}
-
-/// Runs `f` on every item, spread over up to [`MAX_THREADS`] persistent pool workers (the
-/// calling thread takes one group). Order of side effects between items is unspecified;
-/// each item must only write its own data.
+/// Runs `f` on every item, spread over up to [`MAX_THREADS`] scoped threads (the calling
+/// thread takes one group). Order of side effects between items is unspecified; each
+/// item must only write its own data.
 pub fn for_each<T: Send>(items: Vec<T>, f: impl Fn(T) + Sync) {
     let n = items.len();
-    let threads = Pool::global().size.min(n);
+    let threads = threads_for(n);
     if threads <= 1 {
         items.into_iter().for_each(f);
         return;
@@ -154,30 +40,25 @@ pub fn for_each<T: Send>(items: Vec<T>, f: impl Fn(T) + Sync) {
         }
         groups.push(g);
     }
-    let state = ScopeState::new();
-    let guard = ScopeGuard(&state);
-    let f_ref = &f;
-    let mut rest = groups.into_iter();
-    let first = rest.next();
-    for g in rest {
-        // SAFETY: `guard` waits for all jobs to finish before `state` and `f_ref` drop.
-        unsafe {
-            state.spawn(move || g.into_iter().for_each(f_ref));
+    let f = &f;
+    std::thread::scope(|scope| {
+        let mut rest = groups.into_iter();
+        let first = rest.next();
+        for g in rest {
+            scope.spawn(move || g.into_iter().for_each(f));
         }
-    }
-    if let Some(g) = first {
-        g.into_iter().for_each(f_ref);
-    }
-    drop(guard);
-    if let Some(payload) = state.take_panic() {
-        resume_unwind(payload);
-    }
+        if let Some(g) = first {
+            g.into_iter().for_each(f);
+        }
+    });
 }
 
-/// Maps `f` over `items` on up to `max_threads` persistent pool workers (and
-/// [`MAX_THREADS`]) with a bounded sliding window (at most `2 * workers` items in flight
-/// to cap host memory), handing results to `consume` in item order as soon as each is
-/// ready. Stops at the first error of `consume`.
+/// Maps `f` over `items` on up to `max_threads` helper threads (and [`MAX_THREADS`])
+/// and hands the results to `consume` in item order as soon as each is ready, so the
+/// consumer (device work) overlaps with the preparation of later items. At most
+/// `2 * workers` results are made and not yet consumed (host memory stays bounded).
+/// Stops at the first error of `consume`; a panic in `f` reaches the caller once every
+/// helper has stopped.
 pub fn map_ordered<T: Sync, R: Send, E>(
     items: &[T],
     max_threads: usize,
@@ -185,7 +66,7 @@ pub fn map_ordered<T: Sync, R: Send, E>(
     mut consume: impl FnMut(usize, R) -> Result<(), E>,
 ) -> Result<(), E> {
     let n = items.len();
-    let workers = Pool::global().size.min(max_threads).min(n);
+    let workers = threads_for(n).min(max_threads);
     if workers == 0 || n <= 1 {
         for (i, it) in items.iter().enumerate() {
             consume(i, f(it))?;
@@ -193,55 +74,67 @@ pub fn map_ordered<T: Sync, R: Send, E>(
         return Ok(());
     }
     let window = (workers * 2).min(n);
-    let (tx, rx) = std::sync::mpsc::channel::<(usize, R)>();
-    let state = ScopeState::new();
-    let guard = ScopeGuard(&state);
-    let f_ref = &f;
-    let submit_one = |i: usize| {
-        let tx = tx.clone();
-        // SAFETY: `guard` waits until every submitted job completes before `items` and
-        // `f_ref` go out of scope; `tx.send` never blocks (unbounded channel bounded by
-        // the caller's `window` admission control).
-        unsafe {
-            state.spawn(move || {
-                let r = f_ref(&items[i]);
-                let _ = tx.send((i, r));
+    let next = AtomicUsize::new(0);
+    let (tx, rx) = mpsc::channel::<(usize, std::thread::Result<R>)>();
+    // One permit per item made ahead of the consumer; it hands one back per item it
+    // takes. Dropping the sender stops the helpers.
+    let (permits, permit_rx) = mpsc::channel::<()>();
+    for _ in 0..window {
+        let _ = permits.send(());
+    }
+    let permit_rx = Mutex::new(permit_rx);
+    let (f, next, permit_rx) = (&f, &next, &permit_rx);
+    let mut panicked = None;
+    let result = std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let tx = tx.clone();
+            scope.spawn(move || {
+                loop {
+                    let permit = permit_rx.lock().unwrap_or_else(|p| p.into_inner()).recv();
+                    if permit.is_err() {
+                        break;
+                    }
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    let r = catch_unwind(AssertUnwindSafe(|| f(&items[i])));
+                    let failed = r.is_err();
+                    if tx.send((i, r)).is_err() || failed {
+                        break;
+                    }
+                }
             });
         }
-    };
-    let mut submitted = 0usize;
-    while submitted < window {
-        submit_one(submitted);
-        submitted += 1;
-    }
-    let mut held = BTreeMap::new();
-    let mut result = Ok(());
-    for want in 0..n {
-        while !held.contains_key(&want) {
-            match rx.recv() {
-                Ok((i, r)) => {
-                    held.insert(i, r);
+        drop(tx);
+        let mut held = BTreeMap::new();
+        let mut out = Ok(());
+        'items: for want in 0..n {
+            while !held.contains_key(&want) {
+                match rx.recv() {
+                    Ok((i, Ok(r))) => {
+                        held.insert(i, r);
+                    }
+                    Ok((_, Err(payload))) => {
+                        panicked = Some(payload);
+                        break 'items;
+                    }
+                    Err(_) => break 'items,
                 }
-                Err(_) => break,
+            }
+            let Some(r) = held.remove(&want) else { break };
+            let _ = permits.send(());
+            if let Err(e) = consume(want, r) {
+                out = Err(e);
+                break;
             }
         }
-        let Some(r) = held.remove(&want) else {
-            break;
-        };
-        // Admit the next item before consuming so pool workers overlap with device work.
-        if submitted < n {
-            submit_one(submitted);
-            submitted += 1;
-        }
-        if let Err(e) = consume(want, r) {
-            result = Err(e);
-            break;
-        }
-    }
-    drop(tx);
-    drop(rx);
-    drop(guard);
-    if let Some(payload) = state.take_panic() {
+        // Let the helpers stop at their current item.
+        next.store(n, Ordering::Relaxed);
+        drop(permits);
+        out
+    });
+    if let Some(payload) = panicked {
         resume_unwind(payload);
     }
     result
@@ -285,5 +178,78 @@ mod tests {
             super::for_each(items, |(i, o)| *o = i * 2 + 1);
             assert_eq!(out, (0..n).map(|i| i * 2 + 1).collect::<Vec<_>>());
         }
+    }
+
+    /// Runs `body` on its own thread; fails (instead of hanging the suite) when it has
+    /// not finished in 30 s. The panic payload's message, if it panicked.
+    fn within_30s(body: impl FnOnce() + Send + 'static) -> Option<String> {
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+            let _ = done.send(r.err().map(|p| {
+                p.downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| p.downcast_ref::<String>().cloned())
+                    .unwrap_or_default()
+            }));
+        });
+        wait.recv_timeout(std::time::Duration::from_secs(30))
+            .expect("hung: a panicking job must not leave the caller waiting")
+    }
+
+    /// 4 items on 2 helpers, item 0 panics: the caller gets the panic, no hang, and no
+    /// job is still running when it does (the scope joined them).
+    #[test]
+    fn a_panicking_item_reaches_the_caller() {
+        for bad in [0usize, 2, 3] {
+            let msg = within_30s(move || {
+                let items: Vec<usize> = (0..4).collect();
+                let running = std::sync::atomic::AtomicUsize::new(0);
+                let _ = super::map_ordered(
+                    &items,
+                    2,
+                    |i| {
+                        running.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        running.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        assert!(*i != bad, "item {bad} failed");
+                        *i
+                    },
+                    |_, _| -> Result<(), ()> { Ok(()) },
+                );
+                unreachable!("returned {}", running.into_inner());
+            });
+            assert_eq!(msg.as_deref(), Some(format!("item {bad} failed").as_str()));
+        }
+        let msg = within_30s(|| {
+            let items: Vec<usize> = (0..16).collect();
+            super::for_each(items, |i| assert!(i != 9, "item 9 failed"));
+        });
+        assert!(msg.is_some());
+    }
+
+    /// No more than `2 * workers` results are made ahead of the consumer.
+    #[test]
+    fn results_made_ahead_stay_bounded() {
+        let items: Vec<usize> = (0..64).collect();
+        let made = std::sync::atomic::AtomicUsize::new(0);
+        let mut most = 0;
+        super::map_ordered(
+            &items,
+            2,
+            |i| {
+                made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                *i
+            },
+            |k, _| -> Result<(), ()> {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                let ahead = made.load(std::sync::atomic::Ordering::SeqCst) - k;
+                most = most.max(ahead);
+                Ok(())
+            },
+        )
+        .unwrap();
+        // The consumer hands a permit back before it consumes: one more may be in flight.
+        assert!(most <= 2 * 2 + 1, "{most} made ahead");
     }
 }
