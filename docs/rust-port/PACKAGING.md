@@ -68,7 +68,9 @@ target, an unreleased flavor) keeps `mokuro-bunko-<ver>-<target>-<flavor>`.
 
 Every release's notes start with a two-column "Which file do I want?" table (system →
 its file, each linking `releases/download/<tag>/<file>`; Docker → the `docker pull`
-command), then "Other files install automatically." and the changelog link:
+command), then "Other files install automatically.", a line naming the browser OCR
+package (below) as what Mokuro Reader is built from (no row, no link: it is not a
+download), and the changelog link:
 `xtask release-notes --dir dist` writes it from the same names, and refuses a link to a
 file the release does not have; `scripts/release-links.sh <tag>` checks every link of
 the draft (and with `--public`, of the published release) answers 200/302.
@@ -77,6 +79,35 @@ Android (`aarch64-linux-android` + `x86_64-linux-android`, an APK
 `mokuro-bunko-<ver>-android.apk`, not in release.json) is not released in 0.7: the job
 `android` (cargo-ndk + Gradle, `packaging/android/build.sh`) runs only with
 `vars.BUILD_ANDROID == 'true'`; see MOBILE.md.
+
+### Browser OCR package (`bunko-web-<ver>.tar.gz`)
+
+Every release also carries `bunko-web-<ver>.tar.gz`: `crates/bunko-web`, bunko-ocr's
+PP-OCR page reader and bunko-layout compiled to wasm32 for Mokuro Reader's in-browser
+OCR (the browser runs the two models with onnxruntime-web). It is the reader's build
+input, not a download for people: the reader vendors its files from a bunko release.
+It is in `SHA256SUMS`, not in `release.json` (nothing here installs it). Layout 1,
+one top directory:
+
+| file | what |
+|---|---|
+| `bunko-web/SOURCE.json` | `about`, `layout` (1), `bunko_version`, `bunko_commit`, `rustc`, `wasm_bindgen`, `build` (the cargo command), `target_note`, `sha256` (the five other files) |
+| `bunko-web/bunko_web.js`, `bunko_web.d.ts`, `bunko_web_bg.wasm`, `bunko_web_bg.wasm.d.ts` | the wasm and wasm-bindgen's glue (`--target web`) |
+| `bunko-web/ctc-steps.onnx` | the graph the browser chains after the recognizer |
+
+`cargo xtask web-pack --out dist` builds it (needs the `wasm32-unknown-unknown` target
+and the `rust-src` component): std rebuilt and the crate compiled without reference
+types and multi-value (`-Zbuild-std`, `RUSTC_BOOTSTRAP=1`; WebKit on iOS crashes in
+externref table writes otherwise, and xtask refuses a wasm that has them), the
+wasm-bindgen CLI of exactly the version Cargo.lock pins (`cargo install --locked` into
+`target/wasm-bindgen-cli-<ver>/` when missing). It is reproducible wherever it is
+built: the checkout, cargo's home, the sysroot and cargo's target and build folders are
+remapped to fixed names in the wasm's source paths (`--remap-path-prefix`, recorded in
+`SOURCE.json`), and the archive has sorted entries, the commit time as every mtime,
+uid/gid 0 and no gzip timestamp. `web-pack --check <archive>` reads a package back. CI's `web` job builds it on
+every pull request (artifact `bunko-web`); that job is also what fails when a
+bunko-ocr change breaks the build-time rewrite of its reader (`crates/bunko-web/build.rs`).
+The release build's `web` job uploads it as `dist-bunko-web`.
 
 Dropped against the ONNX-only design: `full-cuda` (Linux, Windows), Linux arm64 full
 and the DirectML/CoreML defaults — there is no libtorch pack for Linux arm64 or Intel
@@ -171,7 +202,8 @@ Each archive has a top directory of its own name holding:
   `install.ps1` deletes `PORTABLE.txt`, so an installed copy uses
   `%LOCALAPPDATA%\mokuro-bunko`, where 0.5.2 kept its library.
 
-The release also carries `SHA256SUMS`, `release.json` and `release.json.sig`.
+The release also carries `SHA256SUMS`, `release.json`, `release.json.sig` and the
+browser OCR package `bunko-web-<ver>.tar.gz` (above).
 
 ### Desktop tray (`mokuro-bunko tray`, GUI.md §5–§6)
 
@@ -515,7 +547,7 @@ PowerShell has no ed25519); the in-app updater does check the signature.
    `BUNKO_SIGNING_KEY` exists; runs `release-build.yml` (tests, the archive matrix,
    the macOS disk image, the backend packs); writes, signs and verifies
    `release.json`; creates a **draft** release with all assets (archives, disk
-   image, packs, `release.json` + `.sig`, `SHA256SUMS`) and its notes (the
+   image, packs, the browser OCR package, `release.json` + `.sig`, `SHA256SUMS`) and its notes (the
    "Which file do I want?" table, `xtask release-notes`, and the changelog link since
    the previous `v*` tag), checks the notes' links name files of the draft
    (`scripts/release-links.sh`); and, through
@@ -543,13 +575,15 @@ assets (`--clobber`) and re-pushes the versioned images.
 
 The build half of a release is two reusable workflows (`on: workflow_call`):
 `release-build.yml` (test, every archive, the disk images, the Windows/macOS/Linux
-packs, the opt-in APK, uploaded as `dist-*` / `pack-*` artifacts) and
+packs, the browser OCR package, the opt-in APK, uploaded as `dist-*` / `pack-*` artifacts) and
 `release-docker.yml` (the lite and full images from this run's Linux binaries; pushes
 only with `push: true`). `release.yml` calls them for a tag and then signs, drafts and
 pushes. `release-check.yml` (manual, any branch) calls the same two on the branch's
 head without a tag, then writes the **unsigned** `release.json` and `SHA256SUMS` and
-checks the asset set the draft would get: the four downloads in `SHA256SUMS`, their four
-artifacts in `release.json` (the macOS one is the disk image), the 6 packs, and nothing
+checks the asset set the draft would get: the four downloads and the browser OCR
+package in `SHA256SUMS`, the four downloads' artifacts in `release.json` (the macOS one
+is the disk image; the browser OCR package is not there), the packs, the browser OCR
+package's layout, version and commit (`xtask web-pack --check`), and nothing
 else (no per-file `.sha256`, no lite Windows/macOS or Intel build). It cannot
 publish anything: the workflow has only `contents: read` (no `packages: write`, no
 `contents: write`), passes no secret (nothing is signed; the Android job is off), and
@@ -565,6 +599,7 @@ export CARGO_TARGET_DIR=target/release-local
 cargo run -p xtask -- dist --zig --target x86_64-unknown-linux-musl --flavor lite
 cargo run -p xtask -- dist --target x86_64-unknown-linux-gnu --flavor full
 cargo run -p xtask -- torch-pack --variant cpu --out dist          # + cu130, rocm7.1 (Linux)
+cargo run -p xtask -- web-pack --out dist                          # bunko-web-<ver>.tar.gz
 cargo run -p xtask -- manifest --version 0.7.0 --dir dist
 cargo run -p xtask -- sign dist/release.json --key ~/.config/mokuro-bunko-release/signing.key
 cargo run -p xtask -- verify dist/release.json --dir dist --require-all
