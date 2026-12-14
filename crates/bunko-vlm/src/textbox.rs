@@ -412,7 +412,6 @@ pub fn charspot_nms(boxes: &[[f32; 4]], scores: &[f32]) -> Vec<usize> {
         let area_a = areas[ki];
         let (acx, acy) = centres[ki];
         let (hx, hy) = ((a[2] - a[0]) * 0.25, (a[3] - a[1]) * 0.25);
-        let a_nan = a[0].is_nan() || a[1].is_nan() || a[2].is_nan() || a[3].is_nan();
         keep.push(ki);
         for (j, live) in alive.iter_mut().enumerate().skip(i + 1) {
             if !*live {
@@ -424,13 +423,6 @@ pub fn charspot_nms(boxes: &[[f32; 4]], scores: &[f32]) -> Vec<usize> {
             if (bcx - acx).abs() <= hx && (bcy - acy).abs() <= hy {
                 *live = false;
                 continue;
-            }
-            // Fast-skip non-overlapping non-NaN boxes to avoid float division.
-            if !a_nan && (a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1]) {
-                let b_nan = b[0].is_nan() || b[1].is_nan() || b[2].is_nan() || b[3].is_nan();
-                if !b_nan {
-                    continue;
-                }
             }
             let inter = clip_low(np_min(a[2], b[2]) - np_max(a[0], b[0]), 0.0)
                 * clip_low(np_min(a[3], b[3]) - np_max(a[1], b[1]), 0.0);
@@ -1383,6 +1375,99 @@ mod tests {
             ),
             vec![0]
         );
+    }
+
+    /// NMS is the reference's (kept verbatim here) on boxes with infinite, NaN and huge
+    /// coordinates, where two boxes apart in x can still meet with a NaN IoU (`0 * inf`)
+    /// and suppress, and on plain ones.
+    #[test]
+    fn nms_is_the_reference_on_infinite_and_huge_boxes() {
+        fn reference(boxes: &[[f32; 4]], scores: &[f32]) -> Vec<usize> {
+            let mut order: Vec<usize> = (0..boxes.len().min(scores.len())).collect();
+            order.sort_by(|&a, &b| {
+                let (x, y) = (-scores[a], -scores[b]);
+                match (x.is_nan(), y.is_nan()) {
+                    (false, false) => x.partial_cmp(&y).unwrap().then(a.cmp(&b)),
+                    (a_nan, b_nan) if a_nan != b_nan => a_nan.cmp(&b_nan),
+                    _ => a.cmp(&b),
+                }
+            });
+            let area = |b: &[f32; 4]| clip_low(b[2] - b[0], 0.0) * clip_low(b[3] - b[1], 0.0);
+            let suppresses = |a: &[f32; 4], b: &[f32; 4]| {
+                let inter = clip_low(np_min(a[2], b[2]) - np_max(a[0], b[0]), 0.0)
+                    * clip_low(np_min(a[3], b[3]) - np_max(a[1], b[1]), 0.0);
+                let iou = inter / (area(a) + area(b) - inter + 1e-6);
+                let (acx, acy) = ((a[0] + a[2]) / 2.0, (a[1] + a[3]) / 2.0);
+                let (bcx, bcy) = ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
+                let (hx, hy) = ((a[2] - a[0]) * 0.25, (a[3] - a[1]) * 0.25);
+                let inside = (bcx - acx).abs() <= hx && (bcy - acy).abs() <= hy;
+                iou >= CHARSPOT_NMS_IOU || iou.is_nan() || inside
+            };
+            let mut alive = vec![true; order.len()];
+            let mut keep = Vec::new();
+            for i in 0..order.len() {
+                if !alive[i] {
+                    continue;
+                }
+                let kept = &boxes[order[i]];
+                keep.push(order[i]);
+                for (j, live) in alive.iter_mut().enumerate().skip(i + 1) {
+                    if *live && suppresses(kept, &boxes[order[j]]) {
+                        *live = false;
+                    }
+                }
+            }
+            keep
+        }
+        let inf = f32::INFINITY;
+        // Apart in x, unbounded in y: the reference suppresses the second.
+        let tall = [[0.0, -inf, 1.0, inf], [5.0, -inf, 6.0, inf]];
+        assert_eq!(reference(&tall, &[0.9, 0.8]), [0]);
+        assert_eq!(charspot_nms(&tall, &[0.9, 0.8]), [0]);
+        // Apart in x, finite but overflowing in y.
+        let huge = [[0.0, -3e38, 1.0, 3e38], [5.0, -3e38, 6.0, 3e38]];
+        assert_eq!(
+            charspot_nms(&huge, &[0.9, 0.8]),
+            reference(&huge, &[0.9, 0.8])
+        );
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..3000 {
+            let n = (next() % 8) as usize;
+            let mut boxes = Vec::with_capacity(n);
+            let mut scores = Vec::with_capacity(n);
+            for _ in 0..n {
+                let coord = |r: u64| match r % 12 {
+                    0 => inf,
+                    1 => -inf,
+                    2 => f32::NAN,
+                    3 => 3e38,
+                    4 => -3e38,
+                    _ => ((r >> 8) % 64) as f32,
+                };
+                let (x0, y0) = (coord(next()), coord(next()));
+                let (w, h) = ((next() % 20) as f32, (next() % 20) as f32);
+                boxes.push(if next() % 3 == 0 {
+                    [x0, y0, coord(next()), coord(next())]
+                } else {
+                    [x0, y0, x0 + w, y0 + h]
+                });
+                scores.push(match next() % 10 {
+                    0 => f32::NAN,
+                    _ => (next() % 100) as f32 / 100.0,
+                });
+            }
+            assert_eq!(
+                charspot_nms(&boxes, &scores),
+                reference(&boxes, &scores),
+                "{boxes:?} {scores:?}"
+            );
+        }
     }
 
     /// The chain on strided rows is the reference's (kept verbatim here) on inputs
