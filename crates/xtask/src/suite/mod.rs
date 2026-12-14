@@ -62,6 +62,8 @@ pub fn run(a: &SuiteArgs) -> Result<()> {
 
 /// `git config --get <key>` in `root`; `None` when unset or when git fails.
 fn git_setting(root: &Path, key: &str) -> Option<String> {
+    // Deliberately the caller's environment, not the test homes: git must read the
+    // user's own configuration (its global file may live in their XDG config home).
     let out = Command::new("git")
         .current_dir(root)
         .args(["config", "--get", key])
@@ -93,7 +95,9 @@ const EXTRAS: [&[&str]; 3] = [
 pub(crate) fn run_suite(root: &Path, packages: &[String], mode: Mode) -> Result<(Times, Verdict)> {
     let runner_dir = runner::find(root)?;
     let homes = runner::Homes::create(root)?;
-    let (_lock, waited) = lock(&util::target_dir(root).join("suite"))?;
+    let (_lock, waited) = lock_with(&util::target_dir(root).join("suite"), || {
+        println!("suite: waiting for another run in this worktree")
+    })?;
     let full = packages.is_empty();
     let scope: Vec<&str> = if full {
         vec!["--workspace"]
@@ -120,7 +124,7 @@ pub(crate) fn run_suite(root: &Path, packages: &[String], mode: Mode) -> Result<
         times.build += phase.took;
     }
 
-    // The tests, one clock. A failed phase does not stop the later ones; a cut one does.
+    // The tests, one clock.
     let (mut ok, mut cut) = (built, None);
     if built {
         let started = Instant::now();
@@ -134,47 +138,68 @@ pub(crate) fn run_suite(root: &Path, packages: &[String], mode: Mode) -> Result<
             Mode::Report => (None, None),
         };
         let run = ["run", "--locked", "-P", mode.profile()];
-        let mut phases: Vec<(&'static str, Command, Option<Instant>)> = Vec::new();
+        let mut commands: Vec<(&'static str, Command, Option<Instant>)> = Vec::new();
         let mut main = nextest(&run);
         main.args(&scope);
-        phases.push((TESTS, main, main_deadline));
+        commands.push((TESTS, main, main_deadline));
         for args in extras {
             let mut cmd = nextest(&run);
             cmd.args(*args);
-            phases.push((EXTRA_RUNS, cmd, deadline));
+            commands.push((EXTRA_RUNS, cmd, deadline));
         }
         if full {
             let mut doc = util::cargo();
             homes.apply(&mut doc);
             doc.current_dir(root)
                 .args(["test", "--workspace", "--doc", "--locked"]);
-            phases.push((DOC_TESTS, doc, deadline));
+            commands.push((DOC_TESTS, doc, deadline));
         }
-        for (name, mut cmd, deadline) in phases {
-            let phase = runner::run_phase(&mut cmd, deadline)?;
-            ok &= phase.ok;
-            if phase.cut {
-                cut = Some(name);
-                break;
-            }
-        }
+        let phases = commands
+            .into_iter()
+            .map(|(name, mut cmd, deadline)| -> TestPhase {
+                (
+                    name,
+                    Box::new(move || runner::run_phase(&mut cmd, deadline)),
+                )
+            })
+            .collect();
+        (ok, cut) = run_tests(phases, mode)?;
         times.tests = started.elapsed();
     } else {
         eprintln!("suite: the build failed; no tests were run");
     }
 
     let verdict = clock::verdict(&times, ok, cut, mode);
-    let mut line = clock::summary(&times, &verdict, mode, clock::load());
-    if !full {
-        line.push_str(&format!(" [{}]", packages.join(", ")));
-    }
+    let line = clock::summary_for(&times, &verdict, mode, clock::load(), packages);
     println!("{line}");
     Ok((times, verdict))
 }
 
+/// A test phase: the name the summary prints, and the run of it (against its deadline).
+type TestPhase<'a> = (&'static str, Box<dyn FnMut() -> Result<runner::Phase> + 'a>);
+
+/// Run the test phases in order. A failed phase does not stop the later ones (the whole
+/// suite is reported); the run stops in a phase cut at its deadline, and, in enforce
+/// mode, in a phase that failed with the test clock (the phases' time) at [`FAIL`]:
+/// nextest's own `global-timeout` ended it, and the later phases have no time left.
+/// Returns whether every phase passed, and the phase the run stopped in.
+fn run_tests(phases: Vec<TestPhase>, mode: Mode) -> Result<(bool, Option<&'static str>)> {
+    let (mut ok, mut spent) = (true, Duration::ZERO);
+    for (name, mut run) in phases {
+        let phase = run()?;
+        ok &= phase.ok;
+        spent += phase.took;
+        if phase.cut || (mode == Mode::Enforce && !phase.ok && spent >= FAIL) {
+            return Ok((ok, Some(name)));
+        }
+    }
+    Ok((ok, None))
+}
+
 /// The worktree's run lock, `<dir>/lock` (`<target>/suite/lock`), held until the
-/// returned file is dropped, and how long it took to get it (another run held it).
-fn lock(dir: &Path) -> Result<(File, Duration)> {
+/// returned file is dropped, and how long it took to get it: when another run holds it,
+/// `on_wait` is called and the wait is timed from just before.
+fn lock_with(dir: &Path, on_wait: impl FnOnce()) -> Result<(File, Duration)> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join("lock");
     let file = File::options()
@@ -186,8 +211,8 @@ fn lock(dir: &Path) -> Result<(File, Duration)> {
     match file.try_lock() {
         Ok(()) => Ok((file, Duration::ZERO)),
         Err(TryLockError::WouldBlock) => {
-            println!("suite: waiting for another run in this worktree");
             let started = Instant::now();
+            on_wait();
             file.lock()
                 .with_context(|| format!("locking {}", path.display()))?;
             Ok((file, started.elapsed()))
@@ -205,14 +230,102 @@ mod tests {
     #[test]
     fn a_second_run_waits_for_the_first_and_counts_the_wait() {
         let tmp = tempfile::tempdir().unwrap();
-        let (first, waited) = lock(tmp.path()).unwrap();
+        let (first, waited) = lock_with(tmp.path(), || panic!("the first run waited")).unwrap();
         assert_eq!(waited, Duration::ZERO);
         let dir = tmp.path().to_path_buf();
-        let second = std::thread::spawn(move || lock(&dir).unwrap().1);
+        let (blocked, is_blocked) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || lock_with(&dir, || blocked.send(()).unwrap()));
+        // The second run found the lock taken: from here its wait is on the clock.
+        is_blocked.recv().unwrap();
         std::thread::sleep(Duration::from_millis(300));
         assert!(!second.is_finished(), "the second run did not wait");
         drop(first);
-        let waited = second.join().unwrap();
-        assert!(waited >= Duration::from_millis(250), "{waited:?}");
+        let waited = second.join().unwrap().unwrap().1;
+        assert!(waited >= Duration::from_millis(300), "{waited:?}");
+    }
+
+    /// A phase that records that it started and returns `phase`.
+    fn fake<'a>(
+        started: &'a std::cell::RefCell<Vec<&'static str>>,
+        name: &'static str,
+        ok: bool,
+        took: u64,
+    ) -> TestPhase<'a> {
+        let run = move || {
+            started.borrow_mut().push(name);
+            Ok(runner::Phase {
+                ok,
+                cut: false,
+                took: Duration::from_secs(took),
+            })
+        };
+        (name, Box::new(run))
+    }
+
+    #[test]
+    fn a_main_phase_ended_by_the_global_timeout_stops_the_run_in_tests() {
+        let started = std::cell::RefCell::new(Vec::new());
+        // A full run: nextest's own global timeout ended the main phase (not ok, at the
+        // limit, not cut by xtask).
+        let phases = || {
+            vec![
+                fake(&started, TESTS, false, 240),
+                fake(&started, EXTRA_RUNS, true, 5),
+                fake(&started, DOC_TESTS, true, 2),
+            ]
+        };
+        let (ok, cut) = run_tests(phases(), Mode::Enforce).unwrap();
+        assert_eq!((ok, cut), (false, Some(TESTS)));
+        assert_eq!(*started.borrow(), [TESTS], "a later phase was started");
+        let times = Times {
+            tests: Duration::from_secs(240),
+            ..Times::default()
+        };
+        assert_eq!(
+            clock::verdict(&times, ok, cut, Mode::Enforce),
+            Verdict::Stopped { phase: TESTS }
+        );
+
+        // Report mode enforces nothing: every phase runs and the failure is reported.
+        started.borrow_mut().clear();
+        let (ok, cut) = run_tests(phases(), Mode::Report).unwrap();
+        assert_eq!((ok, cut), (false, None));
+        assert_eq!(*started.borrow(), [TESTS, EXTRA_RUNS, DOC_TESTS]);
+
+        // A main phase that failed under the limit: the later phases still run.
+        started.borrow_mut().clear();
+        let phases = vec![
+            fake(&started, TESTS, false, 92),
+            fake(&started, EXTRA_RUNS, true, 5),
+            fake(&started, DOC_TESTS, true, 2),
+        ];
+        assert_eq!(run_tests(phases, Mode::Enforce).unwrap(), (false, None));
+        assert_eq!(*started.borrow(), [TESTS, EXTRA_RUNS, DOC_TESTS]);
+    }
+
+    #[test]
+    fn a_cut_phase_ends_the_run() {
+        let started = std::cell::RefCell::new(Vec::new());
+        let cut_extra: TestPhase = (
+            EXTRA_RUNS,
+            Box::new(|| {
+                started.borrow_mut().push(EXTRA_RUNS);
+                Ok(runner::Phase {
+                    ok: false,
+                    cut: true,
+                    took: Duration::from_secs(10),
+                })
+            }),
+        );
+        let phases = vec![
+            fake(&started, TESTS, true, 230),
+            cut_extra,
+            fake(&started, DOC_TESTS, true, 2),
+        ];
+        assert_eq!(
+            run_tests(phases, Mode::Enforce).unwrap(),
+            (false, Some(EXTRA_RUNS))
+        );
+        assert_eq!(*started.borrow(), [TESTS, EXTRA_RUNS]);
     }
 }

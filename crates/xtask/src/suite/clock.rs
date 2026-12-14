@@ -102,8 +102,23 @@ pub fn verdict(t: &Times, tests_ok: bool, cut: Option<&'static str>, mode: Mode)
     }
 }
 
-/// The one summary line. `load`: the machine's one-minute load, printed on a stop.
+/// The one summary line of a full run. `load`: the machine's one-minute load, printed
+/// on a stop.
+#[allow(dead_code)] // the plan's interface; the run itself calls `summary_for`
 pub fn summary(t: &Times, v: &Verdict, mode: Mode, load: Option<f32>) -> String {
+    summary_for(t, v, mode, load, &[])
+}
+
+/// [`summary`] for a run filtered to `filters` (the `-p` crates; empty: a full run),
+/// named in brackets after `[report-only]`; the report-mode over-limit clause still
+/// ends the line.
+pub fn summary_for(
+    t: &Times,
+    v: &Verdict,
+    mode: Mode,
+    load: Option<f32>,
+    filters: &[String],
+) -> String {
     let waited = if t.waited > Duration::ZERO {
         format!(", waited {} s for another run", secs(t.waited))
     } else {
@@ -118,7 +133,9 @@ pub fn summary(t: &Times, v: &Verdict, mode: Mode, load: Option<f32>) -> String 
     let mut line = match v {
         Verdict::Pass => format!("suite: PASS in {total} s {times}"),
         Verdict::SlowPass => format!(
-            "suite: PASS, SLOW: {total} s is over the {} s target {times}",
+            // Rounded up: 180.4 s is over the 180 s target, and says so.
+            "suite: PASS, SLOW: {} s is over the {} s target {times}",
+            (t.build + t.tests).as_secs_f64().ceil() as u64,
             secs(WARN)
         ),
         Verdict::Failed => format!("suite: FAILED in {total} s {times}"),
@@ -133,12 +150,15 @@ pub fn summary(t: &Times, v: &Verdict, mode: Mode, load: Option<f32>) -> String 
     };
     if mode == Mode::Report {
         line.push_str(" [report-only]");
-        if *v == Verdict::SlowPass && t.tests >= FAIL {
-            line.push_str(&format!(
-                "; over the {} s limit, not enforced here",
-                secs(FAIL)
-            ));
-        }
+    }
+    if !filters.is_empty() {
+        line.push_str(&format!(" [{}]", filters.join(", ")));
+    }
+    if mode == Mode::Report && *v == Verdict::SlowPass && t.tests >= FAIL {
+        line.push_str(&format!(
+            "; over the {} s limit, not enforced here",
+            secs(FAIL)
+        ));
     }
     line
 }
@@ -249,6 +269,40 @@ mod tests {
                 && s.contains("Load 14.2")
                 && s.ends_with("One retry is allowed."),
             "{s}"
+        );
+    }
+
+    #[test]
+    fn a_filtered_run_names_its_filters_before_the_unenforced_limit() {
+        let filters = ["bunko-dav".to_string()];
+        assert_eq!(
+            summary_for(&t(4, 92), &Verdict::Pass, Mode::Report, None, &filters),
+            "suite: PASS in 96 s (build 4 s, tests 92 s) [report-only] [bunko-dav]"
+        );
+        assert_eq!(
+            summary_for(&t(4, 900), &Verdict::SlowPass, Mode::Report, None, &filters),
+            "suite: PASS, SLOW: 904 s is over the 180 s target (build 4 s, tests 900 s) \
+             [report-only] [bunko-dav]; over the 240 s limit, not enforced here"
+        );
+        let two = ["bunko-dav".to_string(), "bunko-db".to_string()];
+        assert_eq!(
+            summary_for(&t(4, 92), &Verdict::Failed, Mode::Enforce, None, &two),
+            "suite: FAILED in 96 s (build 4 s, tests 92 s) [bunko-dav, bunko-db]"
+        );
+    }
+
+    #[test]
+    fn a_slow_total_is_never_printed_at_the_target() {
+        let times = Times {
+            build: Duration::from_millis(400),
+            tests: Duration::from_secs(180),
+            ..Times::default()
+        };
+        let v = verdict(&times, true, None, Mode::Enforce);
+        assert_eq!(v, Verdict::SlowPass);
+        assert_eq!(
+            summary(&times, &v, Mode::Enforce, None),
+            "suite: PASS, SLOW: 181 s is over the 180 s target (build 0 s, tests 180 s)"
         );
     }
 

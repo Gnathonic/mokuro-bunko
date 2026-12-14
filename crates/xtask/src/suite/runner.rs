@@ -127,6 +127,7 @@ pub struct Phase {
 }
 
 /// How long a phase ended at its deadline gets to stop after SIGTERM before it is killed.
+#[cfg(unix)]
 const GRACE: Duration = Duration::from_secs(10);
 
 /// Run `cmd` with its output inherited. At `deadline` the process is ended and the
@@ -182,12 +183,26 @@ fn end(child: &mut Child) -> Result<()> {
     #[cfg(unix)]
     if terminate(child.id()) {
         let until = Instant::now() + GRACE;
-        while child.try_wait()?.is_none() && Instant::now() < until {
+        loop {
+            if child.try_wait()?.is_some() {
+                return Ok(());
+            }
+            if Instant::now() >= until {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
     }
-    let _ = child.kill();
-    child.wait()?;
+    if let Err(e) = child.kill() {
+        // It may have exited since the last look; anything else is a child still running.
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        return Err(e).context("ending a phase at its deadline");
+    }
+    child
+        .wait()
+        .context("waiting for a phase ended at its deadline")?;
     Ok(())
 }
 
