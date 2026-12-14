@@ -180,10 +180,11 @@ fn hash_of(k: &FoldKey<'_>) -> u64 {
     h.finish()
 }
 
-#[test]
-fn fold_key_eq_and_hash_agree_with_fold_name() {
-    let cases = 400_000 * scale();
-    let mut rng = Rng::new(0x5EED_F01D);
+/// One part of the `FoldKey` comparison: `100_000 * scale()` pairs from `seed`. The four
+/// tests below run four seeds (400,000 pairs in all) so no single test runs long.
+fn fold_key_pairs(seed: u64) {
+    let cases = 100_000 * scale();
+    let mut rng = Rng::new(seed);
     let (mut equal, mut long_equal_mixed) = (0usize, 0usize);
     for case in 0..cases {
         let (a, b) = name_pair(&mut rng);
@@ -209,9 +210,29 @@ fn fold_key_eq_and_hash_agree_with_fold_name() {
     );
     assert!(equal > cases / 4, "generator too weak: {equal} equal pairs");
     assert!(
-        long_equal_mixed > 100,
+        long_equal_mixed > 25,
         "boundary cases too rare: {long_equal_mixed}"
     );
+}
+
+#[test]
+fn fold_key_eq_and_hash_agree_with_fold_name_1() {
+    fold_key_pairs(0x5EED_F01D);
+}
+
+#[test]
+fn fold_key_eq_and_hash_agree_with_fold_name_2() {
+    fold_key_pairs(0x5EED_F01E);
+}
+
+#[test]
+fn fold_key_eq_and_hash_agree_with_fold_name_3() {
+    fold_key_pairs(0x5EED_F01F);
+}
+
+#[test]
+fn fold_key_eq_and_hash_agree_with_fold_name_4() {
+    fold_key_pairs(0x5EED_F020);
 }
 
 #[test]
