@@ -36,7 +36,10 @@ const ASYNC_FNS: &[&str] = &[
 
 fn main() {
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    let ocr = manifest.join("../bunko-ocr/src").canonicalize().expect("bunko-ocr sources");
+    let ocr = manifest
+        .join("../bunko-ocr/src")
+        .canonicalize()
+        .expect("bunko-ocr sources");
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     for f in ["ppocr/mod.rs", "ppocr/reader.rs", "image/mod.rs"] {
         println!("cargo:rerun-if-changed={}", ocr.join(f).display());
@@ -65,20 +68,23 @@ fn strip_inner_docs(src: &str) -> String {
 fn replace_once(src: &str, from: &str, to: &str, what: &str) -> String {
     match src.matches(from).count() {
         1 => src.replacen(from, to, 1),
-        n => panic!("bunko-web build.rs: edit `{what}` expects exactly one match, found {n}:\n{from}"),
+        n => panic!(
+            "bunko-web build.rs: edit `{what}` expects exactly one match, found {n}:\n{from}"
+        ),
     }
 }
 
 fn gen_ppocr(src: &str, ocr: &Path, out: &Path) -> String {
     let mut s = strip_inner_docs(src);
     // submodules: bunko-ocr's files, except reader (generated) and the cfg(test) golden
-    for m in [
-        "contours", "ctc", "detect", "fillpoly", "marks", "minrect",
-    ] {
+    for m in ["contours", "ctc", "detect", "fillpoly", "marks", "minrect"] {
         s = replace_once(
             &s,
             &format!("\nmod {m};"),
-            &format!("\n#[path = {:?}]\nmod {m};", ocr.join(format!("ppocr/{m}.rs"))),
+            &format!(
+                "\n#[path = {:?}]\nmod {m};",
+                ocr.join(format!("ppocr/{m}.rs"))
+            ),
             &format!("mod {m}"),
         );
     }
@@ -86,7 +92,10 @@ fn gen_ppocr(src: &str, ocr: &Path, out: &Path) -> String {
         s = replace_once(
             &s,
             &format!("\npub mod {m};"),
-            &format!("\n#[path = {:?}]\npub mod {m};", ocr.join(format!("ppocr/{m}.rs"))),
+            &format!(
+                "\n#[path = {:?}]\npub mod {m};",
+                ocr.join(format!("ppocr/{m}.rs"))
+            ),
             &format!("pub mod {m}"),
         );
     }
@@ -111,7 +120,12 @@ fn gen_ppocr(src: &str, ocr: &Path, out: &Path) -> String {
         "reduce_rows",
     );
     // the comic-text-detector route is a server feature (GPL weights, its own session)
-    s = replace_once(&s, "#[cfg(feature = \"gpl-models\")]\npub mod ctd;\n", "", "drop ctd");
+    s = replace_once(
+        &s,
+        "#[cfg(feature = \"gpl-models\")]\npub mod ctd;\n",
+        "",
+        "drop ctd",
+    );
     let s = asyncify(&s, "ppocr/mod.rs");
     // `LineDetector::detect` shares a name with `PpOcr::detect` but runs no browser
     // model: nothing here sets one, and an async method would end `dyn LineDetector`
@@ -169,7 +183,10 @@ fn asyncify(src: &str, file: &str) -> String {
             from = close + 1;
         }
     }
-    assert!(awaited > 0, "bunko-web build.rs: no model calls found in {file}");
+    assert!(
+        awaited > 0,
+        "bunko-web build.rs: no model calls found in {file}"
+    );
     s
 }
 
@@ -197,13 +214,23 @@ fn gen_image(src: &str, ocr: &Path) -> String {
         s = replace_once(
             &s,
             &format!("mod {m};\n"),
-            &format!("#[path = {:?}]\nmod {m};\n", ocr.join(format!("image/{m}.rs"))),
+            &format!(
+                "#[path = {:?}]\nmod {m};\n",
+                ocr.join(format!("image/{m}.rs"))
+            ),
             &format!("image mod {m}"),
         );
     }
-    s = replace_once(&s, "pub use decode::{decode_bgr, decode_size};\n", "", "drop decode exports");
+    s = replace_once(
+        &s,
+        "pub use decode::{decode_bgr, decode_size};\n",
+        "",
+        "drop decode exports",
+    );
     // the cover thumbnail (bunko-thumb) is the server's business
-    let start = s.find("// The cover thumbnail moved").expect("thumbnail block");
+    let start = s
+        .find("// The cover thumbnail moved")
+        .expect("thumbnail block");
     let end = s.find("pub use warp::{").expect("warp exports");
     s.replace_range(start..end, "");
     // cfg(test) code reaches for decode and fixtures that are not here

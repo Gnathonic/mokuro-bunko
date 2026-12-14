@@ -49,7 +49,10 @@ fn dims_of(obj: &JsValue) -> Result<Vec<usize>> {
     let dims: Array = field(obj, "dims")?
         .dyn_into()
         .map_err(|_| Error::ModelOutput("dims is not an array".into()))?;
-    Ok(dims.iter().map(|d| d.as_f64().unwrap_or(0.0) as usize).collect())
+    Ok(dims
+        .iter()
+        .map(|d| d.as_f64().unwrap_or(0.0) as usize)
+        .collect())
 }
 
 impl Model {
@@ -58,7 +61,9 @@ impl Model {
     }
 
     pub fn load(_path: &Path, _opts: &RuntimeOptions) -> Result<Model> {
-        Err(Error::Invalid("bunko-web runs models in JavaScript; build PpOcr with from_models".into()))
+        Err(Error::Invalid(
+            "bunko-web runs models in JavaScript; build PpOcr with from_models".into(),
+        ))
     }
 
     async fn call(&self, shape: &[usize], data: Vec<f32>) -> Result<JsValue> {

@@ -31,7 +31,9 @@ mod lines;
 mod py;
 mod runtime;
 
-#[allow(dead_code, unused_imports)]
+// bunko-ocr's own code, linted there (where its `pub` API exempts it from lints private
+// code gets, such as `wrong_self_convention`)
+#[allow(dead_code, unused_imports, clippy::all)]
 mod image {
     include!(concat!(env!("OUT_DIR"), "/image.rs"));
 }
@@ -45,7 +47,7 @@ mod ppocr {
 #[allow(dead_code)]
 mod models {
     pub const PPOCR_REPO: &str = "Kellenok/PP-OCRv6_manga";
-    pub const PPOCR_REVISION: &str = "ba1d479e8a61a20e8318c9758c73fbbbd290b98d";
+    pub const PPOCR_REVISION: &str = "d65838996a00ef6b1c73ca3a700d7a8c5fbbef8a";
 }
 
 pub use error::{Error, Result};
@@ -165,7 +167,11 @@ impl PageReader {
     /// `detector` and `recognizer` are the model functions described in `runtime.rs`;
     /// `dictionary` is the recognizer's dictionary file (one symbol per line).
     #[wasm_bindgen(constructor)]
-    pub fn new(detector: js_sys::Function, recognizer: js_sys::Function, dictionary: &str) -> PageReader {
+    pub fn new(
+        detector: js_sys::Function,
+        recognizer: js_sys::Function,
+        dictionary: &str,
+    ) -> PageReader {
         let vocab = vocab_from_text(dictionary);
         let classes = vocab.len();
         let engine = PpOcr::from_models(
@@ -199,12 +205,37 @@ impl PageReader {
                 .await
                 .map_err(|e| JsValue::from_str(&e.to_string()))?;
             let lines: Vec<LayoutLine> = read.lines.iter().map(to_layout_line).collect();
-            let done = finish_page(&lines, width as i64, height as i64, None, MOKURO_FORMAT_VERSION);
+            let done = finish_page(
+                &lines,
+                width as i64,
+                height as i64,
+                None,
+                MOKURO_FORMAT_VERSION,
+            );
             let out = Value::Object(vec![
                 ("page".into(), done.page.to_value(None)),
                 ("raw".into(), done.raw),
             ]);
             Ok(JsValue::from_str(&out.dumps(Separators::Default)))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The copy of the pinned revision follows bunko-ocr's.
+    #[test]
+    fn pinned_models_match_bunko_ocr() {
+        assert_eq!(super::models::PPOCR_REPO, bunko_ocr::models::PPOCR_REPO);
+        assert_eq!(
+            super::models::PPOCR_REVISION,
+            bunko_ocr::models::PPOCR_REVISION
+        );
+    }
+
+    #[test]
+    fn vocab_has_blank_first_and_space_last() {
+        let v = super::vocab_from_text("a\r\nb\n");
+        assert_eq!(v, ["", "a", "b", " "]);
     }
 }

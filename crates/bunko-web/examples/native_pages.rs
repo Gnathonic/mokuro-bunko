@@ -41,7 +41,11 @@ impl LayoutHooks for LayoutBridge {
         column_pieces(&layout_lines(raw))
     }
     fn layout(&self, raw: &OcrRawPage) -> PageLayout {
-        layout_page(&RawPage::new(i64::from(raw.width), i64::from(raw.height), layout_lines(raw)))
+        layout_page(&RawPage::new(
+            i64::from(raw.width),
+            i64::from(raw.height),
+            layout_lines(raw),
+        ))
     }
     fn ruby_lines(&self, layout: &PageLayout) -> BTreeSet<usize> {
         layout.ruby_lines()
@@ -77,7 +81,12 @@ fn main() -> anyhow::Result<()> {
         Manifest::builtin(),
     );
     let files = store.ppocr()?;
-    let engine = PpOcr::load(&files.detector, &files.recognizer, &files.dictionary, &RuntimeOptions::default())?;
+    let engine = PpOcr::load(
+        &files.detector,
+        &files.recognizer,
+        &files.dictionary,
+        &RuntimeOptions::default(),
+    )?;
     let reader = PpocrPageReader::new(engine, true);
     for path in &args[3..] {
         let path = PathBuf::from(path);
@@ -85,11 +94,28 @@ fn main() -> anyhow::Result<()> {
         let t = std::time::Instant::now();
         let read = reader.read_lines(&img, &LayoutBridge)?;
         let lines: Vec<RawLine> = read.lines.iter().map(to_layout_line).collect();
-        let done = finish_page(&lines, img.width() as i64, img.height() as i64, None, MOKURO_FORMAT_VERSION);
-        let json = Value::Object(vec![("page".into(), done.page.to_value(None)), ("raw".into(), done.raw)]);
+        let done = finish_page(
+            &lines,
+            img.width() as i64,
+            img.height() as i64,
+            None,
+            MOKURO_FORMAT_VERSION,
+        );
+        let json = Value::Object(vec![
+            ("page".into(), done.page.to_value(None)),
+            ("raw".into(), done.raw),
+        ]);
         let name = path.file_stem().unwrap().to_string_lossy();
-        std::fs::write(out.join(format!("{name}.json")), json.dumps(Separators::Default))?;
-        eprintln!("{name}: {} lines, {} blocks, {:.0} ms", read.lines.len(), done.page.blocks.len(), t.elapsed().as_secs_f64() * 1e3);
+        std::fs::write(
+            out.join(format!("{name}.json")),
+            json.dumps(Separators::Default),
+        )?;
+        eprintln!(
+            "{name}: {} lines, {} blocks, {:.0} ms",
+            read.lines.len(),
+            done.page.blocks.len(),
+            t.elapsed().as_secs_f64() * 1e3
+        );
     }
     Ok(())
 }
