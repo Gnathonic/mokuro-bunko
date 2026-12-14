@@ -693,63 +693,16 @@ fn cover_headers(h: &mut HeaderMap, cover: &CoverFile) {
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
 }
 
-/// Fast-check if `cover` (`<series>/<file>`) is an exact reachable cover already listed
-/// in the cached `LibrarySnapshot` (no `..`, no backslashes, no leading slash).
-fn cover_in_snapshot(deps: &LibraryDeps, cover: &str) -> bool {
-    if cover.starts_with('/')
-        || cover.contains('\\')
-        || cover
-            .split('/')
-            .any(|s| s.is_empty() || s == "." || s == "..")
-    {
-        return false;
-    }
-    let Some((series_name, _)) = cover.rsplit_once('/') else {
-        return false;
-    };
-    let snap = deps.runtime.index().get_snapshot();
-    snap.series_by_name(series_name).is_some_and(|s| {
-        s.cover.as_deref() == Some(cover)
-            || s.volumes.iter().any(|v| v.cover.as_deref() == Some(cover))
-    })
-}
-
 /// `_serve_cover`: a library image, streamed (never buffered whole).
 async fn serve_cover(deps: &LibraryDeps, cover: &str, headers: &HeaderMap) -> Response {
     let library = deps.runtime.library_path().to_path_buf();
-    let base = deps.runtime.library_resolved();
-    let known_cover = cfg!(target_os = "linux")
-        && !under_per_user_name(cover)
-        && !bunko_store::mount::has_remote()
-        && cover_in_snapshot(deps, cover);
     let cover = cover.to_owned();
     let checked = blocking(move || -> Result<CoverFile, Response> {
         if under_per_user_name(&cover) {
             return Err(util::text(404, "Not found"));
         }
-        // Fast path on case-sensitive local Linux when the exact cover path is already
-        // present in the cached LibrarySnapshot: verify with a single `lstat` instead of
-        // scanning the entire library root directory twice per thumbnail.
-        if known_cover {
-            let candidate = base.join(&cover);
-            if let Ok(meta) = bunko_store::fs::symlink_metadata(&candidate)
-                && !meta.file_type().is_symlink()
-                && meta.is_file()
-            {
-                let name = candidate.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                let ext = pyunicode::lower(bunko_library::sidecar::py_suffix(name));
-                let content_type = image_type(&ext).ok_or_else(|| util::text(403, "Forbidden"))?;
-                let (etag, last_modified) = cover_validators(&meta);
-                return Ok(CoverFile {
-                    size: meta.len(),
-                    file: candidate,
-                    content_type,
-                    etag,
-                    last_modified,
-                });
-            }
-        }
         let cover = library_spelling(&library, &cover);
+        let base = resolve(&library).unwrap_or_else(|| library.clone());
         let file = resolve(&library.join(&cover)).ok_or_else(|| util::text(400, "Invalid path"))?;
         if !is_within(&file, &base) {
             return Err(util::text(403, "Forbidden"));

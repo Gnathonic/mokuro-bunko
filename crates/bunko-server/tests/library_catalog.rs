@@ -576,6 +576,47 @@ async fn a_hidden_archives_cover_is_never_served() {
     }
 }
 
+/// The same answers once the walk has listed the library: a cover the snapshot names is
+/// still checked the whole way. A hidden spelling's cover is 404, and a cover through a
+/// series folder that links out of the library is 403.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_walked_library_serves_covers_as_an_unwalked_one() {
+    let env = catalog_env(|_| {}).await;
+    let dir = env.series_dir("S");
+    write_cbz(&dir.join("V.cbz"), 1);
+    let two = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join("v.cbz"))
+        .is_ok();
+    std::fs::write(dir.join("v.webp"), b"RIFFwebp").unwrap();
+    let shown = env.series_dir("T");
+    write_cbz(&shown.join("T.cbz"), 1);
+    std::fs::write(shown.join("T.webp"), b"RIFFwebp").unwrap();
+    #[cfg(unix)]
+    let outside = {
+        let outside = tempfile::tempdir().unwrap();
+        write_cbz(&outside.path().join("O.cbz"), 1);
+        std::fs::write(outside.path().join("O.webp"), b"RIFFwebp").unwrap();
+        std::os::unix::fs::symlink(outside.path(), env.library.join("Linked")).unwrap();
+        outside
+    };
+    assert!(env.runtime.recompile_all_now().await > 0);
+    env.runtime.index().get_snapshot_fresh();
+    if two {
+        let r = env.send(get("/catalog/api/cover/S/v.webp")).await;
+        assert_eq!(r.status, 404, "{}", r.text());
+    }
+    let r = env.send(get("/catalog/api/cover/T/T.webp")).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    #[cfg(unix)]
+    {
+        let r = env.send(get("/catalog/api/cover/Linked/O.webp")).await;
+        assert_eq!(r.status, 403, "{}", r.text());
+        drop(outside);
+    }
+}
+
 /// Two folders that fold alike (only a case-sensitive disk holds both): the series view
 /// answers the winner, the byte-smallest, for either spelling, once the walk has listed
 /// the library as well as before. The exact spelling of the shadowed folder is never its
