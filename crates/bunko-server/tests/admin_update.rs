@@ -175,7 +175,10 @@ async fn apply_installs_audits_and_restarts() {
         .await;
     assert_eq!(
         (r.status.as_u16(), r.json()),
-        (409, json!({"error": "An update is already being applied"}))
+        (
+            409,
+            json!({"error": "An update is already being applied", "applying": true})
+        )
     );
 }
 

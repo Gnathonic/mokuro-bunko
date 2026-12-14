@@ -37,6 +37,9 @@ use tracing::{error, info, warn};
 
 /// Background check period, and the age after which a cached status is re-checked.
 pub const CHECK_EVERY: Duration = Duration::from_secs(12 * 3600);
+/// The refusal of an apply while another update (automatic or manual) is under way.
+/// The panel shows it as that update in progress, not as an error.
+pub const UNDER_WAY: &str = "An update is already being applied";
 /// Delay before the first background check (keeps it off the startup path).
 pub const FIRST_CHECK_AFTER: Duration = Duration::from_secs(60);
 /// How often a waiting automatic update looks for its quiet moment.
@@ -378,7 +381,7 @@ impl UpdateService {
     /// that follows; any other end lets both go (see [`Applying`]).
     pub async fn apply(&self) -> Result<(String, String), (u16, String)> {
         if self.inner.applying.swap(true, Ordering::SeqCst) {
-            return Err((409, "An update is already being applied".into()));
+            return Err((409, UNDER_WAY.into()));
         }
         let mut applying = Applying {
             inner: self.inner.clone(),
@@ -788,7 +791,7 @@ pub fn cannot_apply_reason(status: &UpdateStatus) -> String {
 pub(super) mod http {
     use super::UpdateStatus;
     use crate::admin::{
-        AdminState, ApiRequest, blocking, error, not_found, ok, parse_qs, query_one,
+        AdminState, ApiRequest, blocking, json_response, not_found, ok, parse_qs, query_one,
     };
     use axum::response::Response;
     use bunko_db::{AuditDetails, NewAuditEvent};
@@ -798,7 +801,7 @@ pub(super) mod http {
     /// How long the restart waits so the apply response reaches the browser first.
     const RESTART_DELAY: Duration = Duration::from_millis(750);
 
-    fn body(status: &UpdateStatus, updates: &super::UpdateService) -> Value {
+    pub(super) fn body(status: &UpdateStatus, updates: &super::UpdateService) -> Value {
         let mut v = serde_json::to_value(status).unwrap_or_else(|_| json!({}));
         if let Value::Object(m) = &mut v {
             m.insert("checks_enabled".into(), json!(updates.checks_enabled()));
@@ -875,13 +878,30 @@ pub(super) mod http {
         ok(json!({"success": true, "auto": auto, "check": check}))
     }
 
+    /// The body of a refused or failed apply: `{error}`, plus `applying: true` when the
+    /// refusal is an update already under way (the page shows that update's progress).
+    pub(super) fn refusal(msg: &str) -> Value {
+        if msg == super::UNDER_WAY {
+            json!({"error": msg, "applying": true})
+        } else {
+            json!({"error": msg})
+        }
+    }
+
     pub async fn apply(s: &AdminState, req: &ApiRequest) -> Response {
         let Some(updates) = &s.deps.updates else {
             return not_found();
         };
         let (from, version) = match updates.apply().await {
             Ok(v) => v,
-            Err((status, msg)) => return error(status, msg),
+            Err((status, msg)) => {
+                if status == 409 {
+                    tracing::info!("Update from the admin panel refused: {msg}");
+                } else {
+                    tracing::warn!("Update from the admin panel failed: {msg}");
+                }
+                return json_response(status, &refusal(&msg));
+            }
         };
         let db = s.db();
         let actor = req.actor();
@@ -1016,9 +1036,9 @@ mod tests {
                 self.busy.fetch_sub(1, Ordering::SeqCst);
                 self.log.push("busy");
             }
-            Box::pin(
-                async move { (left > 0).then(|| "1 OCR volume(s) in flight (tower)".to_string()) },
-            )
+            Box::pin(async move {
+                (left > 0).then(|| "1 OCR volume(s) in flight (this server)".to_string())
+            })
         }
     }
 
@@ -1111,6 +1131,52 @@ mod tests {
             "{states:?}"
         );
         assert!(svc.is_applying(), "no second attempt while restarting");
+    }
+
+    /// While the automatic update waits for running work, the page's status says so
+    /// (`applying`, state `waiting`, what it waits for), and a click on "Update and
+    /// restart" meanwhile is refused as that update under way (`applying: true` in the
+    /// answer, which the page shows as progress), not as a failure. Other refusals say
+    /// only why.
+    #[tokio::test(start_paused = true)]
+    async fn an_apply_during_the_automatic_update_is_refused_as_under_way() {
+        let (svc, log, _d) = service(true, self_managed(), false, usize::MAX);
+        let status = svc.check_now().await;
+        let auto = svc.clone();
+        let waiting = tokio::spawn(async move {
+            auto.try_auto(&status, &CancellationToken::new()).await;
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        let status = svc.status(false).await;
+        let body = http::body(&status, &svc);
+        assert_eq!(body["applying"], true);
+        assert_eq!(body["auto_state"]["state"], "waiting");
+        assert_eq!(body["auto_state"]["version"], "99.0.0");
+        assert_eq!(
+            body["auto_state"]["message"],
+            "waiting for 1 OCR volume(s) in flight (this server)"
+        );
+
+        let (code, message) = svc.apply().await.unwrap_err();
+        assert_eq!((code, message.as_str()), (409, UNDER_WAY));
+        assert_eq!(
+            http::refusal(&message),
+            serde_json::json!({"error": UNDER_WAY, "applying": true})
+        );
+        assert!(
+            svc.is_applying(),
+            "the refusal leaves the automatic update be"
+        );
+        assert!(!log.get().iter().any(|l| l.starts_with("install")));
+        waiting.abort();
+
+        let other = "No newer release is available";
+        assert_eq!(
+            http::refusal(other),
+            serde_json::json!({"error": other}),
+            "not under way"
+        );
     }
 
     /// "Update now" in the panel holds new OCR work (and benchmarks) before it installs,

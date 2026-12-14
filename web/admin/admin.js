@@ -4704,13 +4704,33 @@ async function loadStatus() {
             document.getElementById('status-disk-total').textContent = formatBytes(data.disk_total) + ' total';
         }
     } catch (err) {
-        showToast('Failed to load status: ' + err.message, 'error');
+        // Down for an update's restart: the Updates card says so.
+        if (!updateSeen.restarting) showToast('Failed to load status: ' + err.message, 'error');
     }
 }
 
 // Updates: the server checks for releases itself (every 12 h when update.check is
 // on); "Check now" asks again. A server without the endpoint (404) hides the card.
+// While the Status tab is open the card is read again (every 30 s, every 3 s while an
+// update is under way), so an automatic update shows as it goes, and the restart that
+// ends one shows as a restart, not as an error.
+const UPDATE_POLL_MS = 30000;
+const UPDATE_POLL_BUSY_MS = 3000;
+let updateTimer = null;
+// What the card last showed: the version this server runs, the newest release, and
+// the update under way (its target version), if any. `installed`: the version this
+// tab installed on a server that cannot restart itself (it waits for its owner).
+let updateSeen = { current: null, latest: null, underWay: null, restarting: false, installed: null };
+
 async function loadUpdate(refresh) {
+    try {
+        await readUpdate(refresh);
+    } finally {
+        if (statusRefreshTimer) scheduleUpdatePoll();
+    }
+}
+
+async function readUpdate(refresh) {
     const card = document.getElementById('update-card');
     let data;
     try {
@@ -4718,11 +4738,29 @@ async function loadUpdate(refresh) {
     } catch (err) {
         if (err.status === 404) {
             card.hidden = true;
+        } else if (updateSeen.underWay !== null && serverUnreachable(err)) {
+            // The update restarts the server: it answers again on the new version.
+            updateSeen.restarting = true;
+            showUpdateProgress(updateRestartingLine(updateSeen.underWay));
         } else {
             showToast('Update check failed: ' + err.message, 'error');
         }
         return;
     }
+    if (updateSeen.restarting && updateSeen.current && data.current !== updateSeen.current) {
+        // Back on the new version: load the page again for its new scripts.
+        window.location.reload();
+        return;
+    }
+    if (updateSeen.restarting && data.applying) {
+        // Installed, the restart not begun yet (it follows the answer by a moment).
+        card.hidden = false;
+        showUpdateProgress(updateRestartingLine(updateSeen.underWay));
+        return;
+    }
+    updateSeen.restarting = false;
+    updateSeen.current = data.current;
+    updateSeen.latest = data.latest || null;
     card.hidden = false;
     let summary = 'Running ' + data.current + '. ';
     if (data.error) {
@@ -4743,9 +4781,13 @@ async function loadUpdate(refresh) {
     const manual = data.auto_supported === false ? (data.manual_update || '') : '';
     hint.textContent = data.available && !data.can_apply && !manual ? (data.cannot_apply_reason || '') : '';
     hint.hidden = !hint.textContent;
+    // An update under way (automatic, or asked for here or in another tab) replaces
+    // the button with how far it is.
+    const progress = updateProgressLine(data);
+    updateSeen.underWay = progress ? (updateTarget(data) || '') : null;
     const apply = document.getElementById('update-apply-btn');
     // .btn sets display, which beats the hidden attribute.
-    apply.style.display = data.available && data.can_apply ? '' : 'none';
+    apply.style.display = data.available && data.can_apply && !progress ? '' : 'none';
     apply.disabled = !!data.applying;
     const notes = document.getElementById('update-notes');
     notes.style.display = data.notes_url ? '' : 'none';
@@ -4758,10 +4800,7 @@ async function loadUpdate(refresh) {
     const manualLine = document.getElementById('update-manual');
     manualLine.textContent = manual;
     manualLine.hidden = !manual;
-    const line = updateAutoLine(data.auto_state);
-    const state = document.getElementById('update-auto-state');
-    state.textContent = line;
-    state.hidden = !line;
+    showUpdateProgress(progress || updateAutoLine(data.auto_state));
     const problems = document.getElementById('update-problems');
     problems.replaceChildren();
     for (const p of data.problems || []) {
@@ -4772,15 +4811,65 @@ async function loadUpdate(refresh) {
     }
 }
 
-// One line for the automatic update's state (null: nothing to say).
+// The state line under the summary (null: hidden).
+function showUpdateProgress(line) {
+    const state = document.getElementById('update-auto-state');
+    state.textContent = line || '';
+    state.hidden = !line;
+    if (line && updateSeen.underWay !== null) {
+        document.getElementById('update-apply-btn').style.display = 'none';
+    }
+}
+
+// No answer at all (the server is down for its restart), or a proxy in front of it
+// saying so.
+function serverUnreachable(err) {
+    return !err.status || err.status === 502 || err.status === 503 || err.status === 504;
+}
+
+// The version an update under way installs.
+function updateTarget(data) {
+    const s = data.auto_state;
+    return (s && s.version) || data.latest || '';
+}
+
+function updateRestartingLine(version) {
+    return 'Updating' + (version ? ' to ' + version : '') +
+        ': restarting the server. This page picks up again when it is back.';
+}
+
+// The line for an update under way, or null when none is.
+function updateProgressLine(data) {
+    const s = data.auto_state;
+    const phase = s && data.applying ? s.state : null;
+    const to = 'Updating' + (updateTarget(data) ? ' to ' + updateTarget(data) : '');
+    switch (phase) {
+        case 'waiting': {
+            // The server says what it waits for ("waiting for 2 OCR volume(s) in flight
+            // (this server)"), or only that it waits.
+            const m = /^waiting for (.+)$/.exec((s.message || '').trim());
+            return to + ': waiting for ' + (m ? m[1] + ' to finish' : 'the running volumes and uploads to finish') +
+                '. New OCR work is on hold until then.';
+        }
+        case 'downloading': case 'installing':
+            return to + ': downloading and installing. This can take a few minutes; the server restarts when it is done.';
+        case 'restarting':
+            return updateRestartingLine(updateTarget(data));
+    }
+    if (data.applying) {
+        if (updateSeen.installed) return 'Installed ' + updateSeen.installed + '. Restart the server to finish.';
+        // "Update and restart", in this tab or another one.
+        return to + ': downloading and installing. This can take a few minutes; the server restarts when it is done.';
+    }
+    return null;
+}
+
+// One line for the automatic update's state when none is under way (null: nothing
+// to say).
 function updateAutoLine(s) {
     if (!s) return null;
     const version = s.version ? ' ' + s.version : '';
     switch (s.state) {
-        case 'waiting':
-            return 'Waiting: ' + (s.message || 'for a quiet moment (running volumes and uploads finish first)');
-        case 'downloading': case 'installing': case 'restarting':
-            return 'Updating to' + version + '\u2026' + (s.message ? ' ' + s.message : '');
         case 'updated':
             return 'Updated to' + version + (s.from ? ' (from ' + s.from + ')' : '');
         case 'failed':
@@ -4808,20 +4897,63 @@ async function applyUpdate() {
     if (!confirm('Download and install the update, then restart the server?')) return;
     const apply = document.getElementById('update-apply-btn');
     apply.disabled = true;
+    // The install takes a while (the release is a few GB with its OCR backend): the
+    // card says so meanwhile, and its polling follows the server's own account.
+    updateSeen.underWay = updateSeen.latest || '';
+    showUpdateProgress(updateProgressLine({ applying: true, latest: updateSeen.underWay }));
+    scheduleUpdatePoll();
     try {
         const result = await apiPost('/update/apply', {});
         showToast('Installed ' + result.version + (result.restarting
             ? '; the server is restarting.' : '. Restart the server to finish.'), 'success');
-        if (result.restarting) setTimeout(() => window.location.reload(), 8000);
+        if (result.restarting) {
+            updateSeen.underWay = result.version || '';
+            updateSeen.restarting = true;
+            showUpdateProgress(updateRestartingLine(updateSeen.underWay));
+        } else {
+            updateSeen.installed = result.version || '';
+            loadUpdate(false);
+        }
     } catch (err) {
-        showToast('Update failed: ' + err.message, 'error');
+        if (err.status === 409 && err.payload && err.payload.applying) {
+            // An automatic update (or a click in another tab) got there first.
+            showToast('The update is already being installed.', 'info');
+        } else if (serverUnreachable(err)) {
+            // The answer was lost (a proxy gave up on the long request): the server's
+            // status says how the update went.
+            showToast('Lost contact with the server; showing how the update stands.', 'info');
+        } else {
+            // The server's own words often begin "The update failed: ...".
+            showToast(/^the update failed/i.test(err.message) ? err.message
+                : 'Update failed: ' + err.message, 'error');
+            updateSeen.underWay = null;
+        }
         apply.disabled = false;
+        loadUpdate(false);
+    }
+}
+
+// The card's next read: soon while an update is under way, else at the usual pace.
+function scheduleUpdatePoll() {
+    if (updateTimer) clearTimeout(updateTimer);
+    const busy = updateSeen.underWay !== null || updateSeen.restarting;
+    updateTimer = setTimeout(() => {
+        updateTimer = null;
+        loadUpdate(false);
+    }, busy ? UPDATE_POLL_BUSY_MS : UPDATE_POLL_MS);
+}
+
+function stopUpdatePoll() {
+    if (updateTimer) {
+        clearTimeout(updateTimer);
+        updateTimer = null;
     }
 }
 
 function startStatusRefresh() {
     stopStatusRefresh();
     statusRefreshTimer = setInterval(loadStatus, 30000);
+    scheduleUpdatePoll();
 }
 
 function stopStatusRefresh() {
@@ -4829,6 +4961,7 @@ function stopStatusRefresh() {
         clearInterval(statusRefreshTimer);
         statusRefreshTimer = null;
     }
+    stopUpdatePoll();
 }
 
 function formatBytes(bytes) {
