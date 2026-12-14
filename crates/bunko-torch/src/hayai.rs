@@ -223,6 +223,24 @@ impl TorchHayai {
         r
     }
 
+    /// The text RoPE rows of decode `step` for a batch of `bi` crops, `[bi, 1, D_AXIS]`:
+    /// a view of the tables pre-expanded to [`BATCH`] rows, or the one row expanded
+    /// when a caller passes more crops than that (any batch the graph takes works, as
+    /// before the tables were pre-expanded).
+    fn text_rope(&self, step: usize, bi: i64) -> (Tensor, Tensor) {
+        let row = |t: &Tensor| {
+            let r = t.get(step as i64);
+            if bi <= BATCH as i64 {
+                r.narrow(0, 0, bi)
+            } else {
+                r.narrow(0, 0, 1)
+                    .expand([bi, 1, D_AXIS as i64], false)
+                    .contiguous()
+            }
+        };
+        (row(&self.text_cos), row(&self.text_sin))
+    }
+
     /// Returns generated token ids per crop (EOS_I/PAD_I removed).
     pub fn generate_ids(&self, crops: &[&Rgb]) -> Result<Vec<Vec<u32>>, TorchError> {
         let b = crops.len();
@@ -399,8 +417,7 @@ impl TorchHayai {
                     .narrow(1, 0, (seqlen + 1) as i64)
                     .contiguous()
                     .view([bi, 1, 1, (seqlen + 1) as i64]);
-                let cs = self.text_cos.get(step as i64).narrow(0, 0, bi);
-                let sn = self.text_sin.get(step as i64).narrow(0, 0, bi);
+                let (cs, sn) = self.text_rope(step, bi);
                 let mut ins: Vec<&Tensor> = Vec::with_capacity(5 + past.len());
                 ins.push(&xs);
                 ins.push(&ms);
@@ -451,8 +468,7 @@ impl TorchHayai {
                 .narrow(1, 0, (seqlen + 1) as i64)
                 .contiguous()
                 .view([bi, 1, 1, (seqlen + 1) as i64]);
-            let cs = self.text_cos.get(step as i64).narrow(0, 0, bi);
-            let sn = self.text_sin.get(step as i64).narrow(0, 0, bi);
+            let (cs, sn) = self.text_rope(step, bi);
             let mut ins: Vec<&Tensor> = Vec::with_capacity(4 + past.len());
             ins.push(&xs);
             ins.push(&ms);
