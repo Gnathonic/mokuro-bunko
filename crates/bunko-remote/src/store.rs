@@ -140,8 +140,9 @@ pub struct RemoteStoreConfig {
     pub per_user_files: Vec<String>,
     /// `ttl_s` of the marker; `None`: 900 s, 3600 s on MEGA-like providers.
     pub lease_ttl: Option<Duration>,
-    /// CLAIM_LEASE's settle wait; `None`: `max(60 s, 2 × poll_idle)` (tests shorten it).
-    pub lease_settle: Option<Duration>,
+    /// This computer's other store folders: the fresh markers they wrote are not
+    /// another Bunko's ([`crate::status::LeaseConfig::also_ours`]).
+    pub also_ours: Vec<crate::status::OtherStore>,
     /// The first retry delay of an outbox op (doubles per attempt, capped at 5 min).
     pub retry_base: Duration,
     /// The series queue files' batch window W (queue file v2 §6.4); `None`: per
@@ -223,7 +224,7 @@ impl RemoteStoreConfig {
             bunko_version: env!("CARGO_PKG_VERSION").into(),
             per_user_files: Vec::new(),
             lease_ttl: None,
-            lease_settle: None,
+            also_ours: Vec::new(),
             retry_base: Duration::from_secs(1),
             queue_floor: None,
             status_files: true,
@@ -885,6 +886,8 @@ impl<B: Backend> RemoteStore<B> {
         }
         let backend = Arc::new(Governed::new(backend, gov.clone()));
         let commit_gate = Arc::new(tokio::sync::RwLock::new(()));
+        // The marker lease, once it starts (after the first sync).
+        let lease: Arc<OnceLock<LeaseHandle>> = Arc::default();
         let feed = Feed::new(backend.clone(), index.clone(), cfg.feed_config())
             .with_hooks(hooks.clone() as Arc<dyn CloudHooks>)
             .with_commit_gate(commit_gate.clone())
@@ -896,6 +899,14 @@ impl<B: Backend> RemoteStore<B> {
             .on_foreign_json({
                 let json = json.clone();
                 Arc::new(move |rel: &RelPath, pid: &str, cver: &str| json.call(rel, pid, cver))
+            })
+            .on_foreign_marker({
+                let lease = lease.clone();
+                Arc::new(move || {
+                    if let Some(l) = lease.get() {
+                        l.check_now();
+                    }
+                })
             });
         {
             let (events, sinks) = (Arc::downgrade(&events), Arc::downgrade(&sinks));
@@ -997,7 +1008,6 @@ impl<B: Backend> RemoteStore<B> {
         if let Some(sink) = core.series_queue.clone() {
             handle.spawn(crate::series_queue::run(Arc::downgrade(&core), sink));
         }
-        let lease: Arc<OnceLock<LeaseHandle>> = Arc::default();
         if cfg.lease {
             handle.spawn(start_lease(core.clone(), cfg.clone(), lease.clone()));
         }
@@ -1159,19 +1169,45 @@ impl<B: Backend> RemoteStore<B> {
         Ok(written)
     }
 
-    /// Disconnect step 2 (§7): write `state: "released"` into this install's marker
-    /// and stop heartbeating. `Ok(false)` when no lease runs (off, or the first sync
-    /// never finished).
+    /// Quit, and Disconnect step 2 (§7): write `state: "released"` into this
+    /// install's marker and stop heartbeating. The fence shuts first and the op in
+    /// flight (if any) finishes, so nothing this Bunko writes lands after the marker
+    /// hands the library on; nothing is written from then on. `Ok(false)` when no
+    /// lease runs (off, or the first sync never finished).
     pub fn release_lease(&self, timeout: Duration) -> io::Result<bool> {
         let Some(lease) = self.lease.get() else {
             return Ok(false);
         };
+        let core = self.core.clone();
         self.block_on("release_lease", async {
-            tokio::time::timeout(timeout, lease.release()).await
+            tokio::time::timeout(timeout, async {
+                lease.fence().shut();
+                // The op barrier: an upload, move or merge step already running ends
+                // before the marker says the library is free.
+                drop(core.exec.lock().await);
+                lease.release().await
+            })
+            .await
         })
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "releasing the lease timed out"))?
         .map_err(|e| io::Error::other(e.to_string()))?;
         Ok(true)
+    }
+
+    /// The instance id the admin chose to leave the library to ("Leave it to …"), so
+    /// the question about it is not asked again. Kept in `state.sqlite`.
+    pub fn lease_left_to(&self) -> Option<String> {
+        self.core
+            .state
+            .meta_get("lease_left_to")
+            .filter(|v| !v.is_empty())
+    }
+
+    /// Remember (`Some`) or forget (`None`) the instance the admin left the library to.
+    pub fn set_lease_left_to(&self, instance_id: Option<&str>) -> io::Result<()> {
+        self.core
+            .state
+            .meta_set("lease_left_to", instance_id.unwrap_or(""))
     }
 
     /// The admin's [Take over] (§9.2): bump the epoch and hold the lease. Fails when no
@@ -1557,13 +1593,19 @@ async fn start_lease<B: Backend>(
     // anything of this run is written; the data folder ties that record to this copy.
     let home = std::fs::canonicalize(&cfg.dir).unwrap_or_else(|_| cfg.dir.clone());
     lc.home = Some(home.to_string_lossy().into_owned());
-    lc.claim_settle = cfg.lease_settle;
+    // Our own id is not "another store's": a fresh marker with it and an unknown boot
+    // id is a copied data folder, which waits as a standby.
+    lc.also_ours = cfg
+        .also_ours
+        .iter()
+        .filter(|o| o.instance_id != core.instance_id)
+        .cloned()
+        .collect();
     lc.per_user_files = cfg.per_user_files.clone();
     let mega = core.caps.push && !core.caps.atomic_replace;
     lc.ttl = cfg
         .lease_ttl
         .unwrap_or(if mega { MEGA_TTL } else { DEFAULT_TTL });
-    lc.feed_interval = cfg.poll_idle;
     lc.heartbeat_new_node = mega;
     lc.dedup = cfg.dedup && core.caps.duplicate_names;
     // The marker follows the canonical root: readers look in `roots()[0]`.
@@ -1582,11 +1624,42 @@ async fn start_lease<B: Backend>(
     let mut events = handle.subscribe();
     let _ = slot.set(handle);
     core.wake.notify_one();
+    // The other Bunko the log last named: one line per standby episode, not per retry.
+    let mut named: Option<String> = None;
     while events.changed().await.is_ok() {
-        let lost = matches!(
-            *events.borrow(),
-            LeaseEvent::Standby { .. } | LeaseEvent::Lost { .. }
-        );
+        let event = events.borrow().clone();
+        match &event {
+            LeaseEvent::Standby { holder } | LeaseEvent::Lost { holder } => {
+                if named.as_deref() != Some(holder.instance_id.as_str()) {
+                    named = Some(holder.instance_id.clone());
+                    tracing::warn!(
+                        "Another Bunko (\"{}\", last seen {}) is using this library; this one \
+                         writes nothing to it. To use this one instead: admin page → Storage → \
+                         Use this computer instead.",
+                        if holder.instance_name.is_empty() {
+                            &holder.instance_id
+                        } else {
+                            &holder.instance_name
+                        },
+                        holder.heartbeat_at
+                    );
+                }
+            }
+            LeaseEvent::Acquired => {
+                named = None;
+                // A choice to leave the library to another Bunko ends once this one
+                // holds it again.
+                if core
+                    .state
+                    .meta_get("lease_left_to")
+                    .is_some_and(|v| !v.is_empty())
+                {
+                    let _ = core.state.meta_set("lease_left_to", "");
+                }
+            }
+            _ => {}
+        }
+        let lost = matches!(event, LeaseEvent::Standby { .. } | LeaseEvent::Lost { .. });
         if lost {
             // Queued status-file ops are dropped on lease loss (§5.10).
             let status: Vec<Op> = core
@@ -1889,11 +1962,9 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
     }
 
     /// The fence is shut because this Bunko is still claiming the library (§9.2): its
-    /// first sync, the settle wait (with what is left), or confirming its claim.
-    fn claiming(&self) -> Option<bunko_store::Claiming> {
-        self.core
-            .claiming()
-            .map(|left| bunko_store::Claiming { left })
+    /// first sync, or the claim's marker write.
+    fn claiming(&self) -> bool {
+        self.core.claiming()
     }
 
     fn case_winner(&self, parent: &Path, fold: &str) -> Option<String> {

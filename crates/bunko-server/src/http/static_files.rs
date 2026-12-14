@@ -208,11 +208,16 @@ pub async fn robots() -> Response {
         .into_response()
 }
 
-/// `GET /_static/<file>` with `Cache-Control: public, max-age=3600`.
+/// `GET /_static/<file>`. Shared scripts and styles revalidate (`no-cache`, cheap 304s via
+/// the ETag) so a new build replaces the UI; everything else caches for an hour.
 pub async fn shared_static(
     headers: HeaderMap,
     axum::extract::Path(file): axum::extract::Path<String>,
 ) -> Response {
-    serve_for("_static", &file, Some("public, max-age=3600"), Some(&headers))
-        .unwrap_or_else(not_found_text)
+    let cache = if file.ends_with(".js") || file.ends_with(".css") {
+        "no-cache"
+    } else {
+        "public, max-age=3600"
+    };
+    serve_for("_static", &file, Some(cache), Some(&headers)).unwrap_or_else(not_found_text)
 }

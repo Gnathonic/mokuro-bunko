@@ -58,8 +58,8 @@ pub struct ProcessorSettings {
     /// RAM queued archives may use across all sessions; 0 = always disk.
     pub archive_memory_mb: u64,
     /// Follow the library: when it reports a newer version, finish the running volume,
-    /// install exactly that release (binary, backend pack, models) and restart. Opt-in;
-    /// never a downgrade.
+    /// install exactly that release (binary, backend pack, models) and restart. On by
+    /// default; never a downgrade.
     pub auto_update: bool,
 }
 
@@ -71,7 +71,7 @@ impl Default for ProcessorSettings {
             max_sessions: 1,
             storage: default_storage_path(),
             archive_memory_mb: DEFAULT_ARCHIVE_MEMORY_MB,
-            auto_update: false,
+            auto_update: true,
         }
     }
 }
@@ -276,7 +276,7 @@ pub fn parse_processor_config(raw: &str, origin: &Path) -> Result<ProcessorConfi
         ],
     )?;
     let auto_update = match get(processor, "auto_update") {
-        None => false,
+        None => true,
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(err("processor.auto_update: true or false")),
     };
@@ -487,7 +487,7 @@ mod tests {
         assert_eq!(ok.processor.archive_memory_mb, 0);
         assert_eq!(ok.processor.storage, PathBuf::from("/data/p"));
         assert_eq!(ok.processor.name, "tower");
-        assert!(!ok.processor.auto_update, "opt-in");
+        assert!(ok.processor.auto_update, "on unless the file says off");
         assert_eq!(ok.update, UpdateSettings::default());
     }
 
@@ -498,6 +498,14 @@ mod tests {
         ))
         .unwrap();
         assert!(c.processor.auto_update);
+        // Off is read back as off; a config with no such key is on.
+        assert!(
+            !parse(&format!("{MINIMAL}processor:\n  auto_update: false\n"))
+                .unwrap()
+                .processor
+                .auto_update
+        );
+        assert!(parse(MINIMAL).unwrap().processor.auto_update);
         assert_eq!(c.update.manifest_url, "http://127.0.0.1:8000/release.json");
         assert_eq!(c.update.public_key, "abc=");
         assert_eq!(

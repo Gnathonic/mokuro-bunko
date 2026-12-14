@@ -71,10 +71,9 @@ fn quick(c: &mut bunko_remote::RemoteStoreConfig) {
     c.retry_base = Duration::from_millis(50);
 }
 
-/// The lease on, with a short settle wait.
+/// The lease on.
 fn leased(c: &mut bunko_remote::RemoteStoreConfig) {
     c.lease = true;
-    c.lease_settle = Some(Duration::from_millis(300));
     c.queue_floor = Some(Duration::from_millis(200));
     c.retry_base = Duration::from_millis(50);
 }

@@ -21,40 +21,79 @@
             </div>
             <span class="mokuro-header__title">Mokuro</span>
         </a>
-        <nav class="mokuro-header__nav" id="header-nav" data-current="admin">
-            <a href="catalog" class="btn btn--ghost btn--sm">Catalog</a>
-            <a href="account" class="btn btn--ghost btn--sm">Account</a>
-            <button onclick="logout()" class="btn btn--secondary btn--sm">Logout</button>
-        </nav>
+        <nav class="mokuro-header__nav" id="header-nav" data-current="admin"></nav>
     </header>
 
-    <div class="admin-container">
-        <nav class="tabs">
-            <button class="tab active" data-tab="users">Users</button>
-            <button class="tab" data-tab="invites">Invites</button>
-            <button class="tab" data-tab="audit">Audit</button>
-            <button class="tab" data-tab="settings">Settings</button>
-            <button class="tab" data-tab="storage">Storage</button>
-            <button class="tab" data-tab="status">Status</button>
-            <button class="tab" data-tab="analytics">Analytics</button>
-            <button class="tab" data-tab="connectivity">Connectivity</button>
-            <button class="tab" data-tab="server">This server</button>
+    <!-- data-mode: "pending" until /status says whether this Bunko hosts readers
+         ("hosting": shared library) or not ("own": personal library);
+         admin.js applyPanelMode() filters the menu for this library. -->
+    <div class="admin-container" data-mode="pending">
+        <nav class="tabs" aria-label="Library settings">
+            <label class="menu-picker">Go to<select class="form-select" id="menu-picker"></select></label>
+            <div class="menu-list">
+                <input id="menu-search" type="search" class="form-input" placeholder="Find a setting" aria-label="Find a setting">
+                <p id="menu-empty" role="status" hidden>No matches. Try a shorter search.</p>
+                <div class="menu-group">
+                    <h2>Library</h2>
+                    <button class="tab" data-tab="overview" data-keywords="folder storage cloud sync conflicts connect drive mega ownership">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M3 4h4v16H3z M10 4h4v16h-4z M16 5l4-1 3 15-4 1z"/></svg>Overview</button>
+                    <button class="tab" data-tab="setup" data-keywords="rerun wizard onboarding startup login configure review sharing host webdav reader access password">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M3 7h9m4 0h5M3 17h3m4 0h11M12 4h4v6h-4zM6 14h4v6H6z"/></svg>Setup wizard</button>
+                    <button class="tab" data-tab="catalog" data-keywords="reader url link">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M3 4h8v7H3z M14 4h7v7h-7z M3 14h8v6H3z M14 14h7v6h-7z"/></svg>Catalog</button>
+                </div>
+                <div class="menu-group">
+                    <h2>Text recognition</h2>
+                    <button class="tab" data-tab="ocr" data-keywords="readings languages presets accuracy benchmark">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M3 8V3h5m8 0h5v5m0 8v5h-5m-8 0H3v-5 M8 8h8m-4 0v8m-2 0h4"/></svg>OCR models</button>
+                    <button class="tab" data-tab="queue" data-keywords="schedule retry failed jobs order interval display">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M8 6h13M8 12h13M8 18h13M3 6h1M3 12h1M3 18h1"/></svg>Queue &amp; scans</button>
+                    <button class="tab" data-tab="server" data-keywords="machine this computer server install gpu cpu diagnostics logs">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M3 4h18v13H3z M12 17v4m-5 0h10"/></svg>OCR hardware</button>
+                    <button class="tab" data-tab="processors" data-keywords="machines computers speed pages per minute">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M8 3h8v6H8z M12 9v4M5 16v-3h14v3M2 16h6v5H2z M16 16h6v5h-6z"/></svg>Processors</button>
+                </div>
+                <div class="menu-group">
+                    <h2>People</h2>
+                    <button class="tab" data-tab="users" data-keywords="users permissions roles approvals">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M9 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8 M2 21a7 7 0 0 1 14 0 M16 4q7 4 0 8m2 2q4 1 4 7"/></svg>Accounts</button>
+                    <button class="tab" data-tab="invites" data-keywords="codes invites">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M2 5h20v14H2z M3 6l9 7 9-7"/></svg>Invitations</button>
+                    <button class="tab" data-tab="settings" data-keywords="access registration anonymous visitors browse downloads">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M4 10h16v11H4z M7 10V7a5 5 0 0 1 10 0v3M12 14v3"/></svg>Sign-up &amp; guests</button>
+                </div>
+                <div class="menu-group">
+                    <h2>System</h2>
+                    <button class="tab" data-tab="status" data-keywords="version disk storage">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>Status &amp; updates</button>
+                    <button class="tab" data-tab="connectivity" data-keywords="remote access network cloudflare tunnel dynamic dns">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M21 12a9 9 0 1 0-18 0 9 9 0 1 0 18 0 M3 12h18 M12 3q-8 9 0 18 8-9 0-18"/></svg>Connectivity</button>
+                    <button class="tab" data-tab="cors" data-keywords="cors origins websites">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M3 4h18v16H3z M3 9h18 M6 6.5h1"/></svg>Browser apps</button>
+                    <button class="tab" data-tab="analytics" data-keywords="reports charts statistics usage">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M4 20V9m8 11V4m8 16v-7"/></svg>Analytics</button>
+                    <button class="tab" data-tab="audit" data-keywords="audit events history">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M5 3h14v18H5z M9 8h6m-6 4h6m-6 4h4"/></svg>Activity log</button>
+                </div>
+            </div>
         </nav>
 
         <main class="admin-main">
             <!-- Users Tab -->
-            <section id="users-tab" class="tab-content active">
+            <section id="users-tab" class="tab-content">
                 <div class="toolbar">
-                    <h2 class="toolbar__title">Users</h2>
+                    <h2 class="toolbar__title">Accounts</h2>
                     <button id="add-user-btn" class="btn btn--primary">
                         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                             <line x1="12" y1="5" x2="12" y2="19"/>
                             <line x1="5" y1="12" x2="19" y2="12"/>
                         </svg>
-                        Add User
+                        Add account
                     </button>
                 </div>
 
+                <p class="page-guide">Approve pending requests, assign roles or restore deleted accounts.</p>
+                <input class="form-input list-search" id="users-search" type="search" placeholder="Search names, roles, status or notes" aria-label="Search names, roles, status or notes">
                 <div class="table-container">
                     <table class="table" id="users-table">
                         <thead>
@@ -77,16 +116,18 @@
             <!-- Invites Tab -->
             <section id="invites-tab" class="tab-content">
                 <div class="toolbar">
-                    <h2 class="toolbar__title">Invite Codes</h2>
+                    <h2 class="toolbar__title">Invitations</h2>
                     <button id="generate-invite-btn" class="btn btn--primary">
                         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                             <line x1="12" y1="5" x2="12" y2="19"/>
                             <line x1="5" y1="12" x2="19" y2="12"/>
                         </svg>
-                        Generate Invite
+                        Create invitation
                     </button>
                 </div>
 
+                <p class="page-guide">Share a code with one person so they can create an account.</p>
+                <input class="form-input list-search" id="invites-search" type="search" placeholder="Search codes, names, roles or status" aria-label="Search codes, names, roles or status">
                 <div class="table-container">
                     <table class="table" id="invites-table">
                         <thead>
@@ -110,9 +151,10 @@
             <!-- Audit Tab -->
             <section id="audit-tab" class="tab-content">
                 <div class="toolbar">
-                    <h2 class="toolbar__title">Audit Log</h2>
+                    <h2 class="toolbar__title">Activity log</h2>
                     <button class="btn btn--secondary btn--sm" onclick="loadAudit()">Refresh</button>
                 </div>
+                <p class="page-guide">Review account and library changes. Filter by person or event to narrow the list.</p>
 
                 <div class="audit-filters" id="audit-filters">
                     <input type="search" id="audit-q" class="form-input audit-filters__search"
@@ -170,28 +212,20 @@
             <!-- Settings Tab -->
             <section id="settings-tab" class="tab-content">
                 <div class="settings-layout">
-                    <nav class="settings-rail" aria-label="Settings sections">
-                        <a href="#settings-access">Access</a>
-                        <a href="#settings-cors">CORS</a>
-                        <a href="#settings-catalog">Catalog</a>
-                        <a href="#settings-queue">Queue</a>
-                        <a href="#settings-ocr">OCR</a>
-                    </nav>
-
                     <div class="settings-body">
                         <section class="settings-section" id="settings-access">
                             <header class="settings-section__header">
-                                <h3>Access</h3>
-                                <p>Who can create an account, and what visitors without one can do.</p>
+                                <h3>Sign-up &amp; guests</h3>
+                                <p>Choose how people join the library and what they can do without signing in.</p>
                             </header>
                             <div class="field">
                                 <label class="field__label" for="settings-reg-mode">Registration</label>
                                 <div class="field__control">
                                     <select id="settings-reg-mode" class="form-select">
-                                        <option value="disabled">Disabled: admins create accounts</option>
-                                        <option value="self">Open: anyone can register</option>
+                                        <option value="disabled">Admins create accounts</option>
+                                        <option value="self">Anyone can register</option>
                                         <option value="invite">Invite codes only</option>
-                                        <option value="approval">Open, admin approves each account</option>
+                                        <option value="approval">Admin approval required</option>
                                     </select>
                                 </div>
                             </div>
@@ -204,13 +238,15 @@
                                         <option value="editor">Editor</option>
                                         <option value="inviter">Inviter</option>
                                     </select>
+                                    <p class="form-hint">Applies to open registration and approval requests. Invitation codes carry their own role.</p>
                                 </div>
                             </div>
                             <div class="field">
-                                <span class="field__label">Without an account</span>
+                                <span class="field__label">Guest access over WebDAV</span>
                                 <div class="field__control">
-                                    <label class="check"><input type="checkbox" id="settings-anon-webdav"> Allow browsing and downloading the library over WebDAV</label>
-                                    <p class="form-hint">When off, listing and downloads require a login.</p>
+                                    <label class="check"><input type="checkbox" id="settings-anon-browse"> Allow guests to browse the library</label>
+                                    <label class="check"><input type="checkbox" id="settings-anon-download"> Allow guests to download files</label>
+                                    <p class="form-hint">Leave both unchecked to require a login for browsing and downloading.</p>
                                 </div>
                             </div>
                             <footer class="settings-section__footer">
@@ -220,40 +256,40 @@
 
                         <section class="settings-section" id="settings-cors">
                             <header class="settings-section__header">
-                                <h3>CORS</h3>
-                                <p>Browser apps, like the reader, that may call this server from another origin.</p>
+                                <h3>Browser apps (CORS)</h3>
+                                <p>Choose which websites can connect to Bunko from a browser. Add the address of each web reader you use, including its port if needed.</p>
                             </header>
                             <div class="field">
-                                <span class="field__label">Cross-origin requests</span>
+                                <span class="field__label">Browser access</span>
                                 <div class="field__control">
-                                    <label class="check"><input type="checkbox" id="settings-cors-enabled"> Allow from the origins below</label>
+                                    <label class="check"><input type="checkbox" id="settings-cors-enabled"> Allow requests from the sites below</label>
                                 </div>
                             </div>
                             <div class="field">
-                                <span class="field__label">Allowed origins</span>
+                                <span class="field__label">Allowed websites</span>
                                 <div class="field__control">
                                     <div id="cors-origins-list" class="origin-list"></div>
                                     <div class="origin-add">
-                                        <input type="text" id="cors-new-origin" class="form-input" placeholder="https://example.com">
+                                        <input type="text" id="cors-new-origin" aria-label="New allowed origin" class="form-input" placeholder="https://example.com">
                                         <button class="btn btn--secondary btn--sm" onclick="addCorsOrigin()">Add</button>
                                     </div>
                                 </div>
                             </div>
                             <footer class="settings-section__footer">
-                                <button class="btn btn--primary" onclick="saveCorsSettings()">Save CORS settings</button>
+                                <button class="btn btn--primary" onclick="saveCorsSettings()">Save browser access</button>
                             </footer>
                         </section>
 
                         <section class="settings-section" id="settings-catalog">
                             <header class="settings-section__header">
                                 <h3>Catalog</h3>
-                                <p>The public web page of covers and titles, and where "Read" sends people.</p>
+                                <p>Choose whether to show a public catalog and which reader opens when someone clicks Read.</p>
                             </header>
                             <div class="field">
                                 <span class="field__label">Catalog page</span>
                                 <div class="field__control">
-                                    <label class="check"><input type="checkbox" id="settings-catalog-enabled"> Serve /catalog with volume covers and titles</label>
-                                    <label class="check"><input type="checkbox" id="settings-catalog-as-home"> Send browser visits to / straight to the catalog</label>
+                                    <label class="check"><input type="checkbox" id="settings-catalog-enabled"> Show covers and titles at /catalog</label>
+                                    <label class="check"><input type="checkbox" id="settings-catalog-as-home"> Use the catalog as the homepage</label>
                                     <p class="form-hint">Neither affects WebDAV access.</p>
                                 </div>
                             </div>
@@ -266,7 +302,7 @@
                                         <label class="radio-label"><input type="radio" name="reader-url" value="https://mokuro-reader-tan.vercel.app" id="reader-url-beta"> mokuro-reader-tan.vercel.app (beta)</label>
                                         <label class="radio-label"><input type="radio" name="reader-url" value="custom" id="reader-url-custom"> Custom</label>
                                     </div>
-                                    <input type="text" id="reader-url-custom-input" class="form-input mt-2" placeholder="https://my-reader.example.com" style="display:none">
+                                    <input type="text" id="reader-url-custom-input" aria-label="Custom reader address" required class="form-input mt-2" placeholder="https://my-reader.example.com" style="display:none">
                                 </div>
                             </div>
                             <footer class="settings-section__footer">
@@ -276,10 +312,10 @@
 
                         <section class="settings-section" id="settings-queue">
                             <header class="settings-section__header">
-                                <h3>Queue</h3>
-                                <p>The page that shows what OCR is working on and what is waiting.</p>
+                                <h3>Queue &amp; scans</h3>
+                                <p>Schedule library scans, retry failed volumes and choose what appears in the <a href="queue">OCR queue</a>.</p>
                             </header>
-                            <div class="field">
+                            <div class="field" id="queue-visibility">
                                 <span class="field__label">Visibility</span>
                                 <div class="field__control">
                                     <label class="check"><input type="checkbox" id="settings-queue-show-nav"> Show a Queue link in the top navigation</label>
@@ -288,54 +324,73 @@
                                 </div>
                             </div>
                             <div class="field">
-                                <label class="field__label" for="settings-queue-display">Detail</label>
+                                <label class="field__label" for="settings-queue-display">Queue detail</label>
                                 <div class="field__control">
                                     <select id="settings-queue-display" class="form-select">
-                                        <option value="minimal">Minimal — one line per working machine</option>
-                                        <option value="normal">Normal — a card per machine and the pending list</option>
-                                        <option value="detailed">Detailed — adds stage pipelines and rate details</option>
+                                        <option value="minimal">Compact progress</option>
+                                        <option value="normal">Progress and waiting volumes</option>
+                                        <option value="detailed">Processing stages and speed</option>
                                     </select>
-                                    <p class="form-hint">What every viewer of the queue page sees; applies at once. Error messages, log paths and hardware names are shown to admins only, at any level.</p>
+                                    <p class="form-hint" data-label-own="Save to update the queue view immediately." data-label-hosting="Changes apply to everyone. Only admins see errors, log paths and hardware names.">Changes apply to everyone. Only admins see errors, log paths and hardware names.</p>
                                 </div>
                             </div>
                             <footer class="settings-section__footer">
-                                <button class="btn btn--primary" onclick="saveQueueSettings()">Save queue settings</button>
+                                <button class="btn btn--primary" onclick="saveQueueSettings()">Save queue display</button>
                             </footer>
-                        </section>
-
-                        <section class="settings-section" id="settings-ocr">
-                            <header class="settings-section__header">
-                                <h3>OCR</h3>
-                                <p>The sidecar files this server generates for every volume, in the order it generates them.</p>
-                            </header>
-
+                            <h4 class="settings-subtitle">Processing schedule</h4>
                             <div class="field">
-                                <span class="field__label">Environment</span>
+                                <label class="field__label" for="settings-ocr-queue-order">Queue order</label>
                                 <div class="field__control">
-                                    <p class="ocr-env"><span class="ocr-env__label">Backend:</span> <span id="ocr-backend">-</span></p>
-                                    <details class="ocr-env__details" id="ocr-env-details">
-                                        <summary>Details</summary>
-                                        <dl class="kv">
-                                            <div><dt>Engines env</dt><dd class="mono" id="ocr-engines-env">-</dd></div>
-                                            <div><dt>Active this run</dt><dd class="mono" id="ocr-active-engines">-</dd></div>
-                                        </dl>
-                                        <p class="form-hint"><span id="ocr-cli-hint"></span> <span id="ocr-driver-hint"></span></p>
-                                    </details>
+                                    <select id="settings-ocr-queue-order" aria-describedby="order-guide" class="form-select">
+                                        <option value="auto">Automatic</option>
+                                        <option value="generation">One model at a time</option>
+                                        <option value="volume">All models per volume</option>
+                                    </select>
+                                    <p class="form-hint" id="order-guide"></p>
+                                    <p class="form-hint" id="settings-ocr-queue-order-now"></p>
                                 </div>
                             </div>
 
+                            <div class="field">
+                                <label class="field__label" for="settings-ocr-interval">Library scan</label>
+                                <div class="field__control field__control--short">
+                                    <div class="input-suffix"><input type="number" id="settings-ocr-interval" required step="1" class="form-input" min="1" value="30"><span>seconds between scans</span></div>
+                                </div>
+                            </div>
+
+                            <footer class="settings-section__footer">
+                                <button class="btn btn--primary" onclick="saveOcrSettings()">Save schedule</button>
+                            </footer>
+                            <details class="fold-tech"><summary>Retry failed volumes</summary>
                             <div class="field" id="ocr-failures-card">
                                 <span class="field__label">Failed volumes</span>
                                 <div class="field__control">
-                                    <p class="form-hint">A volume whose archive has no page that can be decoded, or does not open, is not retried on a timer: it waits for a new archive or a new release. After repairing an archive in place, retry them now.</p>
+                                    <p class="form-hint">If Bunko can’t open an archive or read any pages, it waits for a replacement archive or a new Bunko release. Retry here after repairing a file in place.</p>
                                     <button type="button" class="btn btn--small" id="ocr-failures-retry">Retry failed volumes</button>
                                 </div>
                             </div>
 
-                            <div class="field" id="processors-card">
-                                <span class="field__label">Processors</span>
+                            </details>
+                        </section>
+
+                        <section class="settings-section" id="settings-processors">
+                            <header class="settings-section__header">
+                                <h3>Processors</h3>
+                                <p>See which computers can run OCR and how fast they process pages.</p>
+                            </header>
+                            <div id="processors-card">
                                 <div class="field__control">
                                     <p class="form-hint" id="processors-hint"></p>
+                                    <details class="fold-tech" id="processors-add" hidden>
+                                        <summary>Connect another computer</summary>
+                                        <p class="form-hint">Create a processor account here. On the other computer, open Bunko, choose “Help another computer with OCR” and enter the library address and account.</p>
+                                        <p class="form-hint" id="processor-address"></p>
+                                        <div class="connectivity-section__actions">
+                                            <button class="btn btn--secondary" id="create-processor">Create processor account</button>
+                                            <button class="btn btn--secondary hosted-only" data-go="connectivity">Network access</button>
+                                        </div>
+                                    </details>
+                                    <p class="form-hint" id="processors-add-app" hidden>To share OCR work with another computer, open the <button class="inline-link" data-go="setup">setup wizard</button> and choose <strong>Host a shared library</strong>.</p>
                                     <div class="gen-banner" id="processors-install" role="status" hidden></div>
                                     <p class="gen-banner" id="processors-hold" role="status" hidden></p>
                                     <div class="table-container processors-box">
@@ -359,105 +414,128 @@
                                 </div>
                             </div>
 
-                            <div class="field" id="settings-ocr-generations-field">
-                                <span class="field__label">Generations</span>
+                        </section>
+
+                        <section class="settings-section" id="settings-ocr">
+                            <header class="settings-section__header">
+                                <h3>OCR models</h3>
+                                <p>Bunko runs different OCR models on the same pages and saves each result separately. If one model misses a word, switch to another in Mokuro Reader.</p>
+                            </header>
+
+                            <div class="library-activity" id="ocr-activity" hidden>
+                                <strong class="activity-summary"></strong>
+                                <div class="activity-job"></div>
+                                <progress class="activity-progress" max="100" aria-label="Current OCR progress" hidden></progress>
+                                <div class="activity-recent"></div>
+                            </div>
+                            <div id="ocr-preset-mount" class="ocr-preset-mount"></div>
+
+                            <div class="field" id="ocr-env-field">
+                                <span class="field__label">Environment</span>
                                 <div class="field__control">
-                                    <p class="form-hint">Each generation writes one sidecar per volume, top row first; readers open the primary by default.</p>
-                                    <p class="gen-banner" id="gen-banner" role="alert" hidden></p>
+                                    <p class="ocr-env"><span class="ocr-env__label">Backend:</span> <span id="ocr-backend">-</span></p>
+                                    <details class="ocr-env__details" id="ocr-env-details">
+                                        <summary>Details</summary>
+                                        <dl class="kv">
+                                            <div><dt>Engine overrides</dt><dd class="mono" id="ocr-engines-env">-</dd></div>
+                                            <div><dt>Active this run</dt><dd class="mono" id="ocr-active-engines">-</dd></div>
+                                        </dl>
+                                        <p class="form-hint"><button class="inline-link" data-go="server">Change OCR hardware</button> <span id="ocr-driver-hint"></span></p>
+                                    </details>
+                                </div>
+                            </div>
+
+                            <details class="gen-custom" id="gen-custom">
+                            <summary class="gen-custom__summary" id="gen-custom-summary">Custom OCR settings</summary>
+                            <div class="field" id="settings-ocr-generations-field">
+                                <span class="field__label">Model order</span>
+                                <div class="field__control">
+                                    <p class="form-hint">Move models up or down to change the order in which Bunko runs them.</p>
                                     <ol class="gen-list" id="gen-list"></ol>
-                                    <p class="gen-empty" id="gen-empty" hidden>No generations yet. Add one and no volume will be read until you do.</p>
+                                    <p class="gen-empty" id="gen-empty" hidden>Add an OCR model to start recognizing text.</p>
                                     <div class="gen-actions">
-                                        <button type="button" class="btn btn--secondary btn--sm" id="gen-add-btn">Add generation</button>
+                                        <span class="gen-add">
+                                            <button type="button" class="btn btn--secondary btn--sm" id="gen-add-btn" aria-haspopup="true" aria-expanded="false" aria-controls="gen-add-menu">Add model ▾</button>
+                                            <span class="gen-add__menu" id="gen-add-menu" role="menu" hidden></span>
+                                        </span>
                                         <span class="gen-dirty" id="gen-dirty" hidden>Unsaved changes</span>
                                         <button type="button" class="btn btn--secondary btn--sm" id="gen-revert-btn" disabled>Revert</button>
-                                        <button type="button" class="btn btn--primary btn--sm" id="gen-save-btn">Save generations</button>
+                                        <button type="button" class="btn btn--primary btn--sm" id="gen-save-btn">Save models</button>
                                     </div>
                                     <p class="form-hint" id="gen-save-note" hidden></p>
                                 </div>
                             </div>
+                            </details>
 
                             <div class="field" id="upgrade-field" hidden>
                                 <span class="field__label">Upgrade old OCR</span>
-                                <div class="field__control">
-                                    <p class="form-hint">Replace the bare <code>&lt;Volume&gt;.mokuro</code> files made by an older recipe with the primary generation's: copied in when a matching layer exists, generated otherwise. The old file is replaced outright, with no copy kept (on a cloud library it goes to the provider's trash), so a correction a reader saved into it is lost. A file a reader marked edited is never replaced: its new OCR goes beside it as a layer.</p>
+                                <details class="field__control own-fold" id="upgrade-fold">
+                                    <summary class="own-fold__summary">Replace older OCR files</summary>
+                                    <p class="form-hint"><strong>Unmarked corrections will be lost.</strong> Bunko replaces each selected <code>&lt;Volume&gt;.mokuro</code> file with <strong id="upgrade-model">updated OCR results</strong>, reusing a matching result when available. Bunko keeps no backup. Cloud providers move the old file to their trash. If a file is marked as edited, Bunko keeps it and saves the new OCR results alongside it.</p>
                                     <label class="check"><input type="checkbox" id="upgrade-enabled"> Upgrade volumes in the families checked below</label>
                                     <div class="upgrade-families" id="upgrade-families"></div>
                                     <p class="form-hint" id="upgrade-counts"></p>
                                     <div class="gen-actions">
                                         <button type="button" class="btn btn--primary btn--sm" id="upgrade-save-btn">Save upgrade settings</button>
                                     </div>
-                                </div>
+                                </details>
                             </div>
 
-                            <div class="field">
-                                <label class="field__label" for="settings-ocr-queue-order">Queue order</label>
-                                <div class="field__control">
-                                    <select id="settings-ocr-queue-order" class="form-select">
-                                        <option value="auto">Automatic</option>
-                                        <option value="generation">By generation</option>
-                                        <option value="volume">By volume</option>
-                                    </select>
-                                    <p class="form-hint">By generation runs each generation across the whole library in the order above, and downloads a volume's archive once for each of its jobs. By volume runs every generation of one volume back to back on one machine, so the archive is downloaded once; a job that machine cannot run goes to another machine, which downloads it too. Automatic is by volume on a MEGA library, whose transfer quota counts every download, and by generation otherwise.</p>
-                                    <p class="form-hint" id="settings-ocr-queue-order-now"></p>
-                                </div>
-                            </div>
-
-                            <div class="field">
-                                <label class="field__label" for="settings-ocr-interval">Library scan</label>
-                                <div class="field__control field__control--short">
-                                    <div class="input-suffix"><input type="number" id="settings-ocr-interval" class="form-input" min="1" value="30"><span>seconds between scans</span></div>
-                                </div>
-                            </div>
-
-                            <footer class="settings-section__footer">
-                                <button class="btn btn--primary" onclick="saveOcrSettings()">Save queue settings</button>
-                                <span class="form-hint">Generations have their own Save button above.</span>
-                            </footer>
-
-                            <details class="bench">
-                                <summary>Reference: quality and hardware of each setup</summary>
-                                <p class="form-hint">How the setups compare on quality, which no benchmark can measure. For the speed of any of them on <strong>your</strong> machine and your pages, use <strong>Benchmark &amp; tune</strong> on that generation's row above.</p>
-                                <div class="table-container">
-                                    <table class="bench__table">
-                                        <thead><tr><th>Setup</th><th>Quality</th><th>Minimum hardware</th></tr></thead>
-                                        <tbody>
-                                            <tr><td class="mono">hayai-nova + ppocr-manga</td><td>The default. Accurate on dialogue, reads covers and colored lettering. Its bf16 tested more accurate than fp32; fp16 is the one that loses.</td><td>any CPU, 2 GB RAM; on a card, bf16 needs about 0.9 GB of GPU memory</td></tr>
-                                            <tr><td class="mono">paddle-manga + ppocr-manga</td><td>Best on Japanese display text and sound effects. Most accurate in fp32, and much faster in bf16 on cards whose hardware runs bf16 natively.</td><td>6 GB RAM on the CPU, where it is slow (about 40 s a page on 16 threads); on a card, fp32 takes about 4.1 GB of GPU memory, bf16 about 2.2 GB</td></tr>
-                                            <tr><td class="mono">ppocr-manga</td><td>Line-level: rotated text, furigana removed; reads novels. Sets its own precision.</td><td>any CPU, 1 GB RAM (runs on the CPU only)</td></tr>
-                                            <tr><td class="mono">charspot-small + ppocr-manga or animetext-blocks</td><td>Finds and classifies each character of a text block; fast on a CPU, and it leaves furigana out by itself. Japanese only. Weights non-commercial (CC BY-NC-SA 4.0).</td><td>any CPU, as a pool over every core; on an NVIDIA or AMD card with the libtorch pack it reads in fp32 with the same text, from the authors' 44 MB weights (a card under 4 GB reads 8 blocks at a time)</td></tr>
-                                            <tr><td class="mono">nar-small + ppocr-manga or animetext-blocks</td><td>The most accurate on JMangaBench_Read. Reads a whole text block at once; Japanese only. Weights non-commercial (CC BY-NC-SA 4.0).</td><td>any CPU, as a pool over every core; on an NVIDIA or AMD card with the libtorch pack it reads at fp16 in every auto mode (at fp32, with the same text as the CPU, when the row says fp32; no bf16), at most about 0.2 GB of weights on the card and under 2.2 GB of GPU memory in testing (a card under 4 GB reads 8 blocks at a time)</td></tr>
-                                        </tbody>
-                                    </table>
-                                </div>
-                                <p class="form-hint">Detector: ppocr-manga (the default) finds the text lines every engine reads. ctd-lines takes the lines from comic-text-detector instead: it boxes dialogue tightly and leaves most sound effects and furigana out. animetext-blocks finds whole text blocks, not lines, and only goes with the engines that read blocks (charspot-small, nar-small), which then find the lines themselves; it is the one detector that also runs on an NVIDIA or AMD card with the libtorch pack (fp32, the same blocks as on the CPU, under 2 GB of GPU memory in testing; a card under 4 GB keeps it on the CPU). The weights of ctd-lines and animetext-blocks are GPL-3.0 and are downloaded only when a generation uses them; a build made without GPL models does not run them.</p>
-                                <p class="form-hint">Precision is one mode per generation, for every machine. <strong>Auto: accuracy</strong> (the default) picks what tested most accurate for each engine; <strong>Auto: balanced</strong> gives up a little accuracy for a lot of speed; <strong>Auto: speed</strong> takes the fastest format each card runs well. For balanced and speed, each machine benchmarks the generation automatically before its first volume, and again when the mode changes, and keeps the fastest format its card supports. <strong>fp32</strong>, <strong>bf16</strong> or <strong>fp16 only</strong> force that format, and a machine whose card cannot run it is skipped: it is never given that generation's volumes.</p>
-                            </details>
                         </section>
                     </div>
                 </div>
             </section>
 
-            <!-- Storage Tab (0.8): where the library lives -->
-            <section id="storage-tab" class="tab-content">
+            <!-- Overview -->
+            <section id="overview-tab" class="tab-content">
                 <div class="toolbar">
-                    <h2 class="toolbar__title">Storage</h2>
-                    <button class="btn btn--secondary btn--sm" onclick="loadStorage()">Refresh</button>
+                    <h2 class="toolbar__title">Overview</h2>
+                    <div class="toolbar__actions">
+                        <button class="btn btn--secondary btn--sm" data-go="setup">Run setup again</button>
+                        <button class="btn btn--ghost btn--sm" onclick="loadStorage()">Refresh</button>
+                    </div>
                 </div>
                 <div id="storage-problems"></div>
-                <div class="alert alert--info" id="storage-restart" role="status" hidden>The library changed: the server restarts to open it.</div>
+                <div class="alert alert--info" id="storage-restart" role="status" hidden>Bunko is restarting to open the new library.</div>
 
+                <div class="overview">
+                    <svg class="books" viewBox="0 0 160 110" aria-hidden="true">
+                        <path fill="#8dd5bd" d="M14 15h26v81H14z"/><path fill="#e9b776" d="M44 28h20v68H44z"/>
+                        <path fill="#e6e7cf" d="M68 8h24v88H68z"/><path fill="#66a6ae" d="M96 23l23-7 23 73-23 7z"/>
+                        <path stroke="#254749" stroke-width="3" fill="none" d="M14 24h26M14 29h26M44 84h20M68 21h24M68 81h24M80 30v31M108 30l23-7M115 84l23-7"/>
+                        <path stroke="#8dd5bd" stroke-width="3" d="M4 98h148"/>
+                    </svg>
+                    <h3>Library activity</h3>
+                    <div class="library-activity" id="library-activity" hidden>
+                        <strong class="activity-summary"></strong>
+                        <div class="activity-job"></div>
+                        <progress class="activity-progress" max="100" aria-label="Current OCR progress" hidden></progress>
+                        <div class="activity-recent"></div>
+                    </div>
+                    <a class="btn btn--primary" href="queue">Open OCR queue</a>
+                </div>
+                <div class="task-links">
+                    <button data-go="ocr">Choose OCR models</button>
+                    <button data-go="queue">Schedule scans</button>
+                    <button class="hosted-only" data-go="settings">Choose who can join</button>
+                    <button class="hosted-only" data-go="users">Manage accounts</button>
+                    <button class="hosted-only" data-go="invites">Create an invitation</button>
+                </div>
                 <div class="card" id="storage-summary">
-                    <h3 class="settings-section__title">Library</h3>
+                    <h3 class="settings-section__title">Library storage</h3>
                     <dl class="kv">
-                        <div><dt>Where</dt><dd id="st-provider">-</dd></div>
+                        <div><dt>Storage</dt><dd id="st-provider">-</dd></div>
                         <div id="st-account-row"><dt>Account</dt><dd id="st-account">-</dd></div>
                         <div><dt>Folder</dt><dd id="st-folder">-</dd></div>
+                        <div id="st-owner-row" hidden><dt>Reader using the folder’s personal files</dt><dd id="st-owner"></dd></div>
                         <div id="st-pairing-row" hidden><dt>Pairing</dt><dd id="st-pairing">-</dd></div>
-                        <div><dt>Health</dt><dd id="st-health">-</dd></div>
+                        <div><dt>Status</dt><dd id="st-health">-</dd></div>
                         <div><dt>Sync</dt><dd id="st-sync">-</dd></div>
-                        <div id="st-store-row" hidden><dt>Store</dt><dd id="st-store">-</dd></div>
                         <div id="st-quota-row" hidden><dt>Provider quota</dt><dd id="st-quota">-</dd></div>
                     </dl>
+                    <details class="fold-tech"><summary>Storage details</summary>
+                        <dl class="kv"><div id="st-store-row" hidden><dt>Store ID</dt><dd id="st-store">-</dd></div></dl>
+                    </details>
                     <div class="connectivity-section__actions">
                         <button class="btn btn--secondary btn--sm" id="st-reauth" onclick="storageShowConnect(true)" hidden>Sign in again…</button>
                         <button class="btn btn--secondary btn--sm" id="st-change" onclick="storageShowConnect(false)">Connect a library…</button>
@@ -473,7 +551,7 @@
                 </div>
 
                 <div class="card mt-4" id="storage-connect" hidden>
-                    <h3 class="settings-section__title">Connect</h3>
+                    <h3 class="settings-section__title">Connect a library</h3>
                     <div class="form-group">
                         <label class="form-label" for="sc-provider">Where does your library live?</label>
                         <select class="form-select" id="sc-provider" onchange="storageConnectForm()">
@@ -503,19 +581,10 @@
                         <div class="form-group"><label class="form-label" for="sc-dav-url">Server address</label><input class="form-input" id="sc-dav-url" placeholder="https://cloud.example.com/remote.php/dav/files/me" autocomplete="off"></div>
                         <div class="form-group"><label class="form-label" for="sc-dav-user">User</label><input class="form-input" id="sc-dav-user" autocomplete="off"></div>
                         <div class="form-group"><label class="form-label" for="sc-dav-password">App password</label><input class="form-input" id="sc-dav-password" type="password" autocomplete="off"></div>
-                        <label class="check"><input type="checkbox" id="sc-dav-http"> Allow http:// (a server on your own network; one on this computer, localhost or 127.0.0.1, needs no tick)</label>
+                        <label class="check"><input type="checkbox" id="sc-dav-http"> Allow unencrypted HTTP on my network. Localhost and 127.0.0.1 already work.</label>
                     </div>
                     <div id="sc-folder" hidden>
-                        <div class="form-group">
-                            <label class="form-label" for="sc-folder-path">The library folder</label>
-                            <div class="fs-row">
-                                <input class="form-input" id="sc-folder-path" placeholder="/srv/manga or D:\Manga" autocomplete="off" autocapitalize="off" spellcheck="false">
-                                <button type="button" class="btn btn--secondary btn--sm" id="sc-folder-browse" onclick="storageBrowse()" hidden>Browse…</button>
-                            </div>
-                            <p class="form-hint">The folder Mokuro Reader's Local Folder uses; Bunko reads and writes it in place. The full path as this server sees it. In Docker, mount the folder into the container first (for example <code>-v /srv/manga:/library</code>) and type <code>/library</code>.</p>
-                            <p class="form-hint" id="sc-folder-pinned" hidden>Set by MOKURO_LIBRARY_PATH.</p>
-                        </div>
-                        <div class="fs-picker" id="sc-folder-picker" hidden></div>
+                        <div class="form-group" id="sc-folder-field"></div>
                     </div>
                     <div class="connectivity-section__actions">
                         <button class="btn btn--primary btn--sm" id="sc-connect" onclick="storageConnect(null)">Connect</button>
@@ -533,60 +602,64 @@
                     </div>
                 </div>
 
-                <div class="card mt-4" id="storage-readers">
-                    <h3 class="settings-section__title">Readers</h3>
-                    <label class="check"><input type="checkbox" id="sr-serve" onchange="saveStorageReaders()"> Readers connect to this Bunko (its catalog and WebDAV)</label>
-                    <div class="form-group mt-2" id="sr-progress-row" hidden>
-                        <label class="form-label" for="sr-progress">Reading progress linked to the cloud</label>
-                        <select class="form-select" id="sr-progress" onchange="saveStorageReaders()"></select>
-                        <p class="form-hint">This Bunko user owns the reading progress, reading history and OCR corrections that Mokuro Reader keeps in the cloud folder.</p>
-                    </div>
-                </div>
-
                 <div class="card mt-4" id="storage-outbox" hidden>
-                    <h3 class="settings-section__title">Uploads, caches and conflicts</h3>
+                    <details class="card-fold own-fold" id="storage-outbox-fold">
+                    <summary class="card-fold__summary"><h3 class="settings-section__title">Sync details and conflicts</h3><span class="fold-badge" id="so-badge" hidden>Needs attention</span></summary>
                     <dl class="kv">
-                        <div><dt>Waiting to upload</dt><dd id="so-owed">-</dd></div>
-                        <div><dt>Oldest</dt><dd id="so-oldest">-</dd></div>
+                        <div><dt>Pending uploads</dt><dd id="so-owed">-</dd></div>
+                        <div><dt>Oldest pending file</dt><dd id="so-oldest">-</dd></div>
                         <div><dt>Last error</dt><dd id="so-error">-</dd></div>
                         <div><dt>Held / failed</dt><dd id="so-held">-</dd></div>
                         <div><dt>Series edits waiting</dt><dd id="so-submissions">-</dd></div>
                         <div><dt>Cache</dt><dd id="so-cache">-</dd></div>
-                        <div><dt>Spool</dt><dd id="so-spool">-</dd></div>
+                        <div><dt>Temporary files</dt><dd id="so-spool">-</dd></div>
                     </dl>
                     <p class="form-hint" id="so-held-why" hidden></p>
                     <ul class="storage-list" id="so-ops"></ul>
                     <h4 class="form-label mt-3">Conflicts</h4>
                     <p class="form-hint" id="so-conflicts-none">None.</p>
                     <ul class="storage-list" id="so-conflicts"></ul>
-                    <p class="form-hint" id="so-conflicts-hint" hidden>Resolve them in the cloud folder (keep one copy, or move the extra one aside); Bunko picks the change up by itself. Two copies a case merge could not join offer Keep this copy / Keep that copy: the other one goes to the provider's trash.</p>
+                    <p class="form-hint" id="so-conflicts-hint" hidden>Resolve duplicates in the library folder by moving one copy elsewhere. If Bunko offers two versions here, choose the one to keep. The other goes to the provider’s trash.</p>
                     <h4 class="form-label mt-3">Recent merges</h4>
-                    <p class="form-hint">Folders and volumes whose names differed only in case, joined into the oldest spelling.</p>
+                    <p class="form-hint">When names differ only in capitalization, Bunko merges the duplicates under the oldest name.</p>
                     <p class="form-hint" id="so-merges-none">None.</p>
                     <ul class="storage-list" id="so-merges"></ul>
+                    </details>
                 </div>
 
                 <div class="card mt-4" id="storage-lease" hidden>
-                    <h3 class="settings-section__title">Lease</h3>
-                    <p class="form-hint">Exactly one Bunko manages a cloud library.</p>
+                    <details class="card-fold own-fold" id="storage-lease-fold">
+                    <summary class="card-fold__summary"><h3 class="settings-section__title">Library ownership</h3><span class="fold-badge" id="sl-badge" hidden>Needs attention</span></summary>
+                    <p class="form-hint">Only one computer can write changes to this library at a time.</p>
+                    <div id="sl-ask" hidden>
+                        <h4 class="form-label" id="sl-ask-title">Another Bunko is using this library</h4>
+                        <p id="sl-ask-text"></p>
+                        <p class="form-hint" id="sl-ask-hint" hidden></p>
+                        <div class="connectivity-section__actions" id="sl-ask-actions">
+                            <button class="btn btn--secondary btn--sm" id="sl-use" onclick="storageTakeOver(true)">Use this computer instead</button>
+                            <button class="btn btn--secondary btn--sm" id="sl-leave" onclick="storageLeaveLease()">Leave it to the other Bunko</button>
+                        </div>
+                    </div>
+                    <p class="form-hint" id="sl-notice" hidden></p>
                     <dl class="kv">
                         <div><dt>State</dt><dd id="sl-state">-</dd></div>
-                        <div><dt>Holder</dt><dd id="sl-holder">-</dd></div>
-                        <div><dt>Epoch</dt><dd id="sl-epoch">-</dd></div>
+                        <div><dt>Managed by</dt><dd id="sl-holder">-</dd></div>
+                        <div><dt>Ownership revision</dt><dd id="sl-epoch">-</dd></div>
                         <div><dt>Last seen</dt><dd id="sl-seen">-</dd></div>
                     </dl>
                     <div class="connectivity-section__actions">
                         <button class="btn btn--danger btn--sm" id="sl-takeover" onclick="storageTakeOver()" hidden>Take over</button>
                     </div>
+                    </details>
                 </div>
             </section>
 
-            <!-- Status Tab -->
             <section id="status-tab" class="tab-content">
                 <div class="toolbar">
-                    <h2 class="toolbar__title">Server Status</h2>
+                    <h2 class="toolbar__title">Status &amp; updates</h2>
                     <button class="btn btn--secondary btn--sm" onclick="loadStatus()">Refresh</button>
                 </div>
+                <p class="page-guide">Check storage, server activity and the installed version of Bunko.</p>
 
                 <div class="status-grid">
                     <div class="status-card card">
@@ -597,12 +670,12 @@
                         <div class="status-card__label">Host</div>
                         <div class="status-card__value" id="status-host">-</div>
                     </div>
-                    <div class="status-card card">
+                    <div class="status-card card" id="status-users-card">
                         <div class="status-card__label">Users</div>
                         <div class="status-card__value" id="status-users">-</div>
                     </div>
                     <div class="status-card card">
-                        <div class="status-card__label">Volumes</div>
+                        <div class="status-card__label">Series folders</div>
                         <div class="status-card__value" id="status-volumes">-</div>
                     </div>
                 </div>
@@ -662,11 +735,20 @@
                 <div class="toolbar">
                     <h2 class="toolbar__title">Connectivity</h2>
                 </div>
+                <p class="page-guide">Choose which devices can connect to Bunko. For access away from home, use a temporary Cloudflare link or Dynamic DNS.</p>
+
+                <div class="card mt-4 hosted-only" id="network-card" hidden>
+                    <h3>Network access</h3>
+                    <p class="form-hint" id="network-state"></p>
+                    <p class="form-hint" id="network-lock"></p>
+                    <button id="network-change" class="btn btn--secondary mt-2" hidden></button>
+                    <p class="form-hint" id="network-result" role="status"></p>
+                </div>
 
                 <!-- Cloudflare Tunnel -->
-                <div class="connectivity-section card">
+                <div class="connectivity-section card mt-4">
                     <div class="connectivity-section__header">
-                        <h3 class="settings-section__title">Cloudflare Tunnel</h3>
+                        <h3 class="settings-section__title">Temporary public link</h3>
                         <span class="status-indicator" id="tunnel-status-dot"></span>
                     </div>
                     <p class="form-hint mb-3">Create a temporary public URL for your server using Cloudflare's quick tunnel.</p>
@@ -691,6 +773,8 @@
                         <span class="status-indicator" id="dyndns-status-dot"></span>
                     </div>
                     <p class="form-hint mb-3">Keep a DNS record updated with your public IP address.</p>
+                    <label class="check"><input type="checkbox" id="dyndns-enabled" disabled> Start Dynamic DNS when Bunko starts</label>
+                    <p class="form-hint mb-3">Save to keep this preference. Start and Stop control the current session.</p>
 
                     <div class="settings-grid">
                         <div>
@@ -738,25 +822,33 @@
                 </div>
             </section>
 
-            <!-- This server (0.7): the machine the server runs on -->
+            <!-- This server / This computer (0.7): the machine the server runs on -->
             <section id="server-tab" class="tab-content">
                 <div class="toolbar">
-                    <h2 class="toolbar__title">This server</h2>
+                    <h2 class="toolbar__title" data-label-hosting="This server" data-label-own="This computer">This server</h2>
                     <button class="btn btn--secondary btn--sm" onclick="loadMachine()">Refresh</button>
                 </div>
+                <p class="page-guide">Choose the hardware Bunko uses to recognize text and manage the models installed here.</p>
                 <div class="gen-banner gen-banner--info" id="machine-notes" role="status" hidden></div>
                 <p class="form-hint" id="machine-error" role="alert" hidden></p>
 
                 <div class="card machine-card" id="machine-ocr">
-                    <h3 class="settings-section__title">OCR</h3>
-                    <label class="check"><input type="checkbox" id="machine-local" onchange="saveMachineOcr()"> OCR on this machine</label>
+                    <h3 class="settings-section__title">Text recognition on this device</h3>
+                    <div class="library-activity" id="computer-activity" hidden>
+                        <strong class="activity-summary"></strong>
+                        <div class="activity-job"></div>
+                        <progress class="activity-progress" max="100" aria-label="Current OCR progress" hidden></progress>
+                        <div class="activity-recent"></div>
+                    </div>
+                    <label class="check"><input type="checkbox" id="machine-local" onchange="saveMachineOcr()"> Use this device to run OCR</label>
                     <dl class="kv machine-kv">
+                        <div><dt>OCR status</dt><dd id="machine-readiness">–</dd></div>
                         <div><dt>Hardware</dt><dd id="machine-hw">-</dd></div>
                         <div><dt>Backend</dt><dd id="machine-pack">-</dd></div>
                         <div id="machine-vulkan-row" hidden><dt>GPU runtimes</dt><dd id="machine-vulkan">-</dd></div>
                     </dl>
                     <div class="form-group machine-backend">
-                        <label class="form-label" for="machine-backend">Run it on</label>
+                        <label class="form-label" for="machine-backend">OCR hardware</label>
                         <div class="machine-row">
                             <select id="machine-backend" class="form-select"></select>
                             <button class="btn btn--primary btn--sm" id="machine-backend-save" onclick="saveMachineOcr(true)">Apply</button>
@@ -774,8 +866,8 @@
                     </div>
                 </div>
 
-                <div class="card machine-card mt-4" id="machine-models">
-                    <h3 class="settings-section__title">Engines and models</h3>
+                <details class="card machine-card mt-4 fold-tech" id="machine-models">
+                    <summary>Models on this computer</summary>
                     <div class="table-container">
                         <table class="table machine-table">
                             <thead><tr><th scope="col">Engine</th><th scope="col">Used</th><th scope="col">Files</th><th scope="col">On disk</th><th scope="col">Runs as</th></tr></thead>
@@ -786,11 +878,11 @@
                     <p class="form-hint" id="machine-models-dir"></p>
                     <p class="form-hint" id="machine-models-backend"></p>
                     <div class="connectivity-section__actions">
-                        <button class="btn btn--primary btn--sm" onclick="machineJob('models-download')">Download missing</button>
-                        <button class="btn btn--secondary btn--sm" onclick="machineJob('models-verify')">Verify</button>
+                        <button class="btn btn--primary btn--sm" onclick="machineJob('models-download')">Download missing models</button>
+                        <button class="btn btn--secondary btn--sm" onclick="machineJob('models-verify')">Verify models</button>
                         <button class="btn btn--secondary btn--sm" onclick="machineJob('models-list')">Details</button>
                     </div>
-                </div>
+                </details>
 
                 <div class="card machine-card mt-4">
                     <h3 class="settings-section__title">Diagnostics</h3>
@@ -805,14 +897,14 @@
                     <pre class="machine-pre" id="machine-job-output"></pre>
                 </div>
 
-                <div class="card machine-card mt-4">
+                <details class="card machine-card mt-4 fold-tech">
+                    <summary>Application log</summary>
                     <div class="connectivity-section__header">
-                        <h3 class="settings-section__title">Log</h3>
                         <button class="btn btn--secondary btn--sm" onclick="loadMachineLog()">Refresh</button>
                     </div>
                     <p class="form-hint mono" id="machine-log-path"></p>
                     <pre class="machine-pre" id="machine-log"></pre>
-                </div>
+                </details>
             </section>
 
         </main>
@@ -823,8 +915,8 @@
     <div id="add-user-modal" class="modal-overlay">
         <div class="modal">
             <div class="modal__header">
-                <h3 class="modal__title">Add User</h3>
-                <button type="button" class="modal__close" data-close-modal>
+                <h3 class="modal__title">Add account</h3>
+                <button type="button" class="modal__close" data-close-modal aria-label="Close">
                     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <line x1="18" y1="6" x2="6" y2="18"/>
                         <line x1="6" y1="6" x2="18" y2="18"/>
@@ -859,18 +951,18 @@
                 </div>
                 <div class="modal__footer">
                     <button type="button" class="btn btn--secondary" data-close-modal>Cancel</button>
-                    <button type="submit" class="btn btn--primary">Create User</button>
+                    <button type="submit" class="btn btn--primary">Create account</button>
                 </div>
             </form>
         </div>
     </div>
 
-    <!-- Generate Invite Modal -->
+    <!-- Create invitation Modal -->
     <div id="generate-invite-modal" class="modal-overlay">
         <div class="modal">
             <div class="modal__header">
-                <h3 class="modal__title">Generate Invite</h3>
-                <button type="button" class="modal__close" data-close-modal>
+                <h3 class="modal__title">Create invitation</h3>
+                <button type="button" class="modal__close" data-close-modal aria-label="Close">
                     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <line x1="18" y1="6" x2="6" y2="18"/>
                         <line x1="6" y1="6" x2="18" y2="18"/>
@@ -889,7 +981,7 @@
                         </select>
                     </div>
                     <div class="form-group">
-                        <label for="invite-expires" class="form-label">Expires In</label>
+                        <label for="invite-expires" class="form-label">Expires after</label>
                         <select id="invite-expires" name="expires" class="form-select">
                             <option value="1h">1 Hour</option>
                             <option value="1d">1 Day</option>
@@ -911,7 +1003,7 @@
         <div class="modal">
             <div class="modal__header">
                 <h3 class="modal__title">Invite Code Generated</h3>
-                <button type="button" class="modal__close" data-close-modal>
+                <button type="button" class="modal__close" data-close-modal aria-label="Close">
                     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <line x1="18" y1="6" x2="6" y2="18"/>
                         <line x1="6" y1="6" x2="18" y2="18"/>
@@ -936,7 +1028,7 @@
         <div class="modal">
             <div class="modal__header">
                 <h3 class="modal__title">Change Role</h3>
-                <button type="button" class="modal__close" data-close-modal>
+                <button type="button" class="modal__close" data-close-modal aria-label="Close">
                     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <line x1="18" y1="6" x2="6" y2="18"/>
                         <line x1="6" y1="6" x2="18" y2="18"/>
@@ -975,7 +1067,7 @@
         <div class="modal">
             <div class="modal__header">
                 <h3 class="modal__title">Restore User</h3>
-                <button type="button" class="modal__close" data-close-modal>
+                <button type="button" class="modal__close" data-close-modal aria-label="Close">
                     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <line x1="18" y1="6" x2="6" y2="18"/>
                         <line x1="6" y1="6" x2="18" y2="18"/>
@@ -1008,7 +1100,7 @@
         <div class="modal">
             <div class="modal__header">
                 <h3 class="modal__title">Edit User Notes</h3>
-                <button type="button" class="modal__close" data-close-modal>
+                <button type="button" class="modal__close" data-close-modal aria-label="Close">
                     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <line x1="18" y1="6" x2="6" y2="18"/>
                         <line x1="6" y1="6" x2="18" y2="18"/>
@@ -1040,7 +1132,7 @@
         <div class="modal">
             <div class="modal__header">
                 <h3 class="modal__title">Confirm Delete</h3>
-                <button type="button" class="modal__close" data-close-modal>
+                <button type="button" class="modal__close" data-close-modal aria-label="Close">
                     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <line x1="18" y1="6" x2="6" y2="18"/>
                         <line x1="6" y1="6" x2="18" y2="18"/>
@@ -1062,9 +1154,13 @@
         <div id="toast" class="toast"></div>
     </div>
 
-    <script src="_static/nav.js"></script>
+    <script src="_static/nav.js?v=08-personal"></script>
     <script src="_admin/admin.js"></script>
+    <script src="_static/folder-field.js"></script>
     <script src="_admin/storage.js"></script>
+    <script src="_static/preset-cards.js"></script>
+    <script src="_admin/presets.js"></script>
+    <script src="_admin/review.js"></script>
     <script src="_admin/analytics-charts.js"></script>
     <script src="_admin/analytics.js"></script>
 </body>

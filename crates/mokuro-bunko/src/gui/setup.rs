@@ -7,7 +7,7 @@
 use serde::Deserialize;
 
 /// The processor wizard's answers (and the processor settings page's).
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct ProcessorForm {
     pub url: String,
@@ -21,9 +21,27 @@ pub struct ProcessorForm {
     pub max_sessions: Option<u32>,
     pub storage: String,
     pub archive_memory_mb: Option<u64>,
-    /// `processor.auto_update`: install the library's updates (opt-in).
+    /// `processor.auto_update`: install the library's updates (on unless turned off).
     pub auto_update: bool,
     pub overwrite: bool,
+}
+
+impl Default for ProcessorForm {
+    fn default() -> Self {
+        ProcessorForm {
+            url: String::new(),
+            username: String::new(),
+            password: String::new(),
+            tls_verify: String::new(),
+            name: String::new(),
+            public_name: String::new(),
+            max_sessions: None,
+            storage: String::new(),
+            archive_memory_mb: None,
+            auto_update: true,
+            overwrite: false,
+        }
+    }
 }
 
 #[cfg(feature = "ocr")]
@@ -114,10 +132,11 @@ mod full {
                 p.remove("archive_memory_mb");
             }
         }
+        // On is the default, so it is left out; off is written.
         if form.auto_update {
-            p.insert("auto_update".into(), Yaml::Bool(true));
-        } else {
             p.remove("auto_update");
+        } else {
+            p.insert("auto_update".into(), Yaml::Bool(false));
         }
         if !p.is_empty() {
             data.insert("processor".into(), Yaml::Mapping(p));
@@ -152,7 +171,7 @@ mod full {
             None,
             &tls(&form.tls_verify)?,
             &default_name(),
-            false,
+            form.auto_update,
         );
         let mut data: Mapping = serde_yaml_ng::from_str(&text).map_err(|e| e.to_string())?;
         put_processor_keys(&mut data, form)?;
@@ -271,7 +290,7 @@ mod full {
                 max_sessions: Some(3),
                 storage: "/srv/p".into(),
                 archive_memory_mb: Some(512),
-                auto_update: true,
+                auto_update: false,
                 ..ProcessorForm::default()
             };
             put_processor_keys(&mut data, &form).unwrap();
@@ -282,7 +301,7 @@ mod full {
                 "max_sessions: 3",
                 "storage: /srv/p",
                 "archive_memory_mb: 512",
-                "auto_update: true",
+                "auto_update: false",
             ] {
                 assert!(text.contains(k), "{text}");
             }

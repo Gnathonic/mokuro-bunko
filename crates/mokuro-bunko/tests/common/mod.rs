@@ -50,6 +50,10 @@ impl Env {
             .env("XDG_DATA_HOME", self.root().join("data"))
             .env("MOKURO_CONFIG", self.config_path())
             .env("NO_COLOR", "1")
+            // No test process may update itself (or look for an update to install): it
+            // counts as a package-managed install, which never self-updates whatever
+            // the config says. A test about install kinds sets its own value later.
+            .env("MOKURO_INSTALL_KIND", "test-harness")
             .current_dir(self.root());
         if cfg!(windows) {
             // Windows' counterparts of HOME and XDG_DATA_HOME, and SYSTEMROOT, without

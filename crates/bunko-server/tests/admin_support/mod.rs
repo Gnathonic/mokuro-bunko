@@ -23,6 +23,7 @@ pub struct Harness {
     pub db: Arc<Database>,
     pub core: Core,
     pub app: Router,
+    _mount: Option<bunko_store::MountGuard>,
     pub config_path: PathBuf,
     pub dyndns: DynDnsService,
     pub dropped: Arc<Mutex<Vec<(String, String)>>>,
@@ -74,6 +75,14 @@ impl Harness {
         }
         let layout = config.storage.layout();
         layout.ensure_directories().expect("dirs");
+        // DAV resolves the library root on startup. A cloud root is a mount
+        // even before sign-in and has no corresponding directory on disk.
+        let mount = layout.cloud_library().then(|| {
+            bunko_store::mount(Arc::new(bunko_server::storage::UnconnectedStore::new(
+                layout.library(),
+                "test library",
+            )))
+        });
         let db = Arc::new(
             Database::open_with(
                 layout.database(),
@@ -95,6 +104,7 @@ impl Harness {
         let r2 = restarts.clone();
         let storage_control = opts.storage.map(|f| f(&core));
         let app = admin::router(AdminDeps {
+            dav: bunko_dav::Dav::new(&core.layout, Default::default()).unwrap(),
             storage_control,
             core: core.clone(),
             db: db.clone(),
@@ -119,6 +129,7 @@ impl Harness {
             db,
             core,
             app,
+            _mount: mount,
             config_path,
             dyndns,
             dropped,

@@ -9,7 +9,6 @@
 mod accounts_support;
 mod admin_support;
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -22,7 +21,7 @@ use bunko_remote::mega::{LoginError, SessionBlob};
 use bunko_remote::{AccountInfo, BErr};
 use bunko_server::storage::StorageControl;
 use bunko_server::storage::connect::{
-    Auth, CheckReport, Connector, ProviderOps, Tuning, check_backend,
+    Auth, CheckContext, CheckReport, Connector, ProviderOps, Tuning, check_backend,
 };
 use bunko_server::storage::disconnect::{DisconnectError, DisconnectMode};
 use bunko_store::{Durability, Mode, Origin, WriteIntent};
@@ -42,7 +41,7 @@ impl ProviderOps for FakeOps {
         folder: &'a str,
         create: bool,
         _scratch: &'a Path,
-        ours: &'a HashSet<String>,
+        ours: CheckContext<'a>,
     ) -> BoxFuture<'a, Result<(AccountInfo, CheckReport), BErr>> {
         Box::pin(async move {
             let (_, check) = check_backend(&*self.0, folder, create, ours).await?;
@@ -337,6 +336,62 @@ mod admin_panel {
     }
 
     #[tokio::test]
+    async fn wizard_checks_a_library_without_switching_until_save() {
+        let h = harness();
+        let t = h.admin();
+        let root = "/_admin/api/storage/connect";
+        let preview = async || {
+            let r = h
+                .call(
+                    "POST",
+                    &format!("{root}/preview"),
+                    Some(&t),
+                    Some(webdav_form("pw")),
+                )
+                .await;
+            assert_eq!(r.status, 200, "{}", r.text());
+            let session = r.json()["session"].clone();
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                let v = h.call("GET", root, Some(&t), None).await.json();
+                if v["state"] == "ready" {
+                    break;
+                }
+                assert!(v["state"] != "failed" && Instant::now() < until, "{v}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(h.restarts.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                h.core.config.read().storage.library.backend,
+                LibraryBackend::Local
+            );
+            session
+        };
+        let cancel = format!("{root}/cancel");
+        let apply = format!("{root}/apply");
+        let stale = json!({"session": preview().await});
+        let r = h.call("POST", &cancel, Some(&t), Some(stale.clone())).await;
+        assert_eq!(r.json()["state"], "cancelled");
+
+        let choice = json!({"session": preview().await});
+        let r = h.call("POST", &cancel, Some(&t), Some(stale.clone())).await;
+        assert_eq!(r.json()["state"], "ready");
+        let r = h.call("POST", &apply, Some(&t), Some(stale)).await;
+        assert_eq!(r.status, 409);
+        let r = h.call("POST", &apply, Some(&t), Some(choice)).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        assert_eq!(r.json()["state"], "connected");
+        assert_eq!(
+            h.saved_config().storage.library.backend,
+            LibraryBackend::WebDav
+        );
+        eventually("one restart", Duration::from_secs(5), || {
+            h.restarts.load(Ordering::SeqCst) == 1
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn the_storage_block_and_its_actions() {
         let h = harness();
         let t = h.admin();
@@ -433,11 +488,10 @@ mod admin_panel {
                 Some(json!({"serve_readers": true, "progress_user": "boss"})),
             )
             .await;
-        assert_eq!(r.status, 200);
-        assert_eq!(
-            h.saved_config().storage.library.progress_user.as_deref(),
-            Some("boss")
-        );
+        // A legacy cloud link cannot replace the admin transfer during conversion.
+        assert_eq!(r.status, 400);
+        assert!(!h.saved_config().server.serve_readers);
+        assert!(h.saved_config().storage.library.progress_user.is_none());
 
         // Take over needs a cloud store with a lease.
         let r = h
@@ -654,6 +708,62 @@ fn the_storage_block_of_a_cloud_store() {
     assert_eq!(v["provider"], "the WebDAV server");
 }
 
+#[test]
+fn wizard_signs_out_offline_and_resumes_only_on_the_original_library() {
+    let c = open_cloud();
+    let original = c.control.config();
+    let fake = c.fake.clone();
+    let id = c.handle.store_id.clone();
+    fake.throttle_for(Duration::from_secs(120));
+    c.publish("Series/Vol 1.mokuro", b"pending OCR");
+    assert!(c.control.change_provider(Some("stale")).is_err());
+    assert_eq!(c.creds_ids().len(), 1);
+    assert_eq!(c.control.change_provider(id.as_deref()).unwrap(), 1);
+    assert!(c.creds_ids().is_empty());
+    assert!(c.control.restart_pending());
+    assert!(!c.store_dir().join(".disconnected").exists());
+    let dir = c.close();
+
+    let mut other = original.clone();
+    let folder = dir.path().join("another");
+    std::fs::create_dir(&folder).unwrap();
+    other.storage.library.backend = LibraryBackend::Folder;
+    other.storage.library.path = Some(folder.clone());
+    {
+        let (_store, _guard, handle) =
+            bunko_server::storage::open_library_store(&other, &other.storage.layout())
+                .unwrap()
+                .unwrap();
+        assert_ne!(handle.store_id, id);
+        assert!(handle.wait_steady(Duration::from_secs(10)));
+        assert_eq!(handle.owed().total(), 0);
+        assert!(!folder.join("Series/Vol 1.mokuro").exists());
+    }
+    fake.throttle_for(Duration::ZERO);
+    bunko_server::storage::testing::register_tuned(
+        &original.storage.base_path,
+        fake.clone(),
+        Some(quick),
+    );
+    let (_store, _guard, handle) =
+        bunko_server::storage::open_library_store(&original, &original.storage.layout())
+            .unwrap()
+            .unwrap();
+    assert_eq!(handle.store_id, id);
+    let start = Instant::now();
+    let path = format!("{ROOT}/Series/Vol 1.mokuro");
+    while fake.node_at(&path).is_none() {
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "the original upload did not resume"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let node = fake.node_at(&path).unwrap();
+    assert_eq!(fake.content(&node.pid).unwrap(), b"pending OCR");
+    assert!(!folder.join("Series/Vol 1.mokuro").exists());
+}
+
 /// Wait: results still owed are counted and nothing happens; Export copies them into
 /// a new folder Bunko owns (`<base>/exports/<store-id>-<time>/`, flat safe names and
 /// an `index.json`) and goes on; the credentials go, the directory is removed at the
@@ -758,13 +868,27 @@ fn disconnect_waits_then_exports() {
     bunko_server::storage::disconnect::sweep_disconnected(&cloud);
     assert!(dir.join(".upgrade-originals/keep.mokuro").is_file());
     // The sweep runs at the next start, in a new process (`bunko_update::restart`). Here
-    // it runs in the same one, after dropping the store: on Windows a file still open in
-    // a winding-down thread cannot be removed (unlinked elsewhere), so the directory is
-    // only checked off Windows; a later sweep removes it.
+    // it runs in the same one, right after dropping the store, whose runtime shuts down
+    // without waiting (`shutdown_background`): a task still winding down can write into
+    // the store directory while the sweep empties it, and the sweep fails (about once
+    // in 40 runs of this file under load). The sweep then leaves the directory marked
+    // and a later one removes it, as the next start would. On Windows a file still open in a winding-down thread cannot be removed
+    // (unlinked elsewhere), so the directory is only checked off Windows.
     #[cfg(not(windows))]
     {
-        assert!(!dir.join("state.sqlite").exists());
-        assert!(!dir.join(".disconnected").exists());
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while dir.join("state.sqlite").exists() || dir.join(".disconnected").exists() {
+            assert!(
+                std::time::Instant::now() < until,
+                "the sweep left {:?}",
+                std::fs::read_dir(&dir)
+                    .map(|rd| rd.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
+                    .unwrap_or_default()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+            bunko_server::storage::disconnect::sweep_disconnected(&cloud);
+        }
+        assert!(dir.join(".upgrade-originals/keep.mokuro").is_file());
     }
 }
 
@@ -961,7 +1085,7 @@ mod folder_library {
             (base.join("cloud"), "part of Bunko's own folder"),
             (base.join("users/me"), "part of Bunko's own folder"),
             (dir.path().to_path_buf(), "holds Bunko's own folder"),
-            (PathBuf::from("manga"), "starts with / or a drive letter"),
+            (PathBuf::from("manga"), "a drive letter such as"),
             (dir.path().join("a-file"), "is a file, not a folder"),
             (dir.path().join("gone/manga"), "is missing too"),
         ] {
@@ -978,7 +1102,7 @@ mod folder_library {
         };
         assert_eq!(
             c.start(empty, RequestOrigin::cli()).unwrap_err(),
-            "Enter the folder's full path."
+            "Choose the library folder, or type its path."
         );
         assert_eq!(lib.lock().backend, LibraryBackend::Local);
         assert!(!base.join("cloud/credentials.json").exists());
@@ -1169,10 +1293,98 @@ mod folder_library {
         assert_eq!(s.check.unwrap().volumes, 1);
     }
 
-    /// The lease on, with a short settle wait.
+    #[test]
+    fn wizard_switches_from_a_running_provider_to_a_new_folder_then_local() {
+        let cloud = open_cloud();
+        let folder = cloud.dir.path().join("New library");
+        let shared = Arc::new(Mutex::new(cloud.control.config()));
+        let make_control = |handle| {
+            let (r, w) = (shared.clone(), shared.clone());
+            StorageControl::new(
+                shared.lock().storage.layout().cloud_dir(),
+                Some(handle),
+                Arc::new(move || r.lock().clone()),
+                Arc::new(move |f| {
+                    f(&mut w.lock());
+                    Ok(())
+                }),
+                None,
+            )
+        };
+        let control = make_control(cloud.handle.clone());
+        control
+            .change_provider(cloud.handle.store_id.as_deref())
+            .unwrap();
+        assert!(control.config().storage.library.disconnected);
+        assert!(control.restart_pending());
+        assert!(cloud.creds_ids().is_empty());
+        drop(control);
+        let layout = shared.lock().storage.layout();
+        let (_empty, _mount, offline) =
+            bunko_server::storage::open_library_store(&shared.lock(), &layout)
+                .unwrap()
+                .unwrap();
+        assert!(!offline.connected());
+        let control = make_control(offline);
+        assert_eq!(
+            control.status_json()["local_folder"],
+            shown(&cloud.base.join("library"))
+        );
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let mut req = folder_req(&folder);
+            req.preview = true;
+            let start = control.connect(req, RequestOrigin::cli(), false).unwrap();
+            let ready = settle(control.connector()).await;
+            assert_eq!(ready.state, "ready", "{ready:?}");
+            assert!(!folder.exists());
+            assert!(cloud.creds_ids().is_empty());
+            assert_eq!(
+                control.config().storage.library.backend,
+                LibraryBackend::WebDav
+            );
+            assert!(!control.restart_pending());
+            assert!(control.decide_account(true, true).await.is_err());
+            let saved = control.apply_preview(start.session).await.unwrap();
+            assert_eq!(saved.state, "connected");
+            assert_eq!(cloud.creds_ids(), vec![saved.store_id.unwrap()]);
+            assert!(control.restart_pending());
+            assert!(folder.is_dir());
+            assert_eq!(
+                control.config().storage.library.path.as_ref(),
+                Some(&folder)
+            );
+            assert_eq!(
+                control.config().storage.library.backend,
+                LibraryBackend::Folder
+            );
+            assert!(!control.config().storage.library.disconnected);
+        });
+        drop(control);
+        let dir = cloud.close();
+        let layout = shared.lock().storage.layout();
+        let (_store, _guard, handle) =
+            bunko_server::storage::open_library_store(&shared.lock(), &layout)
+                .unwrap()
+                .unwrap();
+        assert_eq!(handle.status_json()["path"], shown(&folder));
+        let control = make_control(handle.clone());
+        assert!(control.use_local().is_err());
+        control.change_provider(handle.store_id.as_deref()).unwrap();
+        assert!(control.config().storage.library.disconnected);
+        control.use_local().unwrap();
+        assert!(!control.config().storage.library.disconnected);
+        assert_eq!(
+            control.config().storage.library.backend,
+            LibraryBackend::Local
+        );
+        assert!(control.restart_pending());
+        assert!(dir.path().join("New library").is_dir());
+    }
+
+    /// The lease on.
     fn leased(c: &mut bunko_remote::RemoteStoreConfig) {
         c.lease = true;
-        c.lease_settle = Some(Duration::from_millis(300));
         c.retry_base = Duration::from_millis(20);
     }
 

@@ -1248,7 +1248,6 @@ fn duplicates_recreated_past_the_limit_stop_being_merged() {
 
 fn quick_lease(c: &mut RemoteStoreConfig) {
     c.lease = true;
-    c.lease_settle = Some(Duration::from_millis(100));
 }
 
 fn no_dedup_lease(c: &mut RemoteStoreConfig) {

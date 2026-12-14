@@ -555,15 +555,26 @@ async fn a_file_that_settled_before_the_wait_is_looked_for_at_once() {
         let lib = Lib::new();
         lib.put("S/Vol 1.cbz", b"zip");
         lib.put("S/Vol 2.cbz", b"");
-        lib.age("S/Vol 2.cbz", EMPTY_SETTLE - Duration::from_millis(500));
+        // It settles 3 s from now: time enough to open the store and start the cursor
+        // while it is still held back, also on a slow machine (with 500 ms a loaded
+        // Windows runner once got there too late, and then nothing was left to find).
+        let margin = Duration::from_secs(3);
+        lib.age("S/Vol 2.cbz", EMPTY_SETTLE - margin);
+        let aged = Instant::now();
         let b = if watching {
             lib.open_watching().await
         } else {
             lib.open().await
         };
         let c = b.start_cursor().await.unwrap();
+        assert!(
+            aged.elapsed() < margin,
+            "watching {watching}: opening the store took {:?}, so the file settled before \
+             the cursor: not the case under test",
+            aged.elapsed()
+        );
         // Settled (and its slack gone) before the wait begins.
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        tokio::time::sleep(margin.saturating_sub(aged.elapsed()) + Duration::from_secs(1)).await;
         let t0 = Instant::now();
         b.wait_change(&c, Duration::from_secs(120)).await.unwrap();
         let took = t0.elapsed();

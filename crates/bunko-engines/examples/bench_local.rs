@@ -77,6 +77,7 @@ fn main() -> Result<()> {
         sample: sample.to_string_lossy().into_owned(),
         pages,
         precision_only: false,
+        budget_seconds: None,
     };
     let workspace = tempfile::tempdir()?;
     let cancel = CancelToken::new();

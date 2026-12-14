@@ -339,6 +339,42 @@ impl Read for Concat<'_> {
     }
 }
 
+/// Read `pack.json` (the archive's first entry) from a pack archive, possibly split in
+/// `parts` (in order), without unpacking the rest: what an install from these files
+/// would fetch on top of them (its `external` NVIDIA wheels) is known before it starts.
+/// Only the archive's start is decompressed. Nothing is checked against a sha256 here.
+pub fn read_archive_manifest(parts: &[PathBuf]) -> Result<PackManifest> {
+    let mut reader: Box<dyn Read> = Box::new(std::io::empty());
+    for p in parts {
+        reader = Box::new(reader.chain(File::open(p)?));
+    }
+    manifest_from_tar(zstd::stream::read::Decoder::new(reader)?)
+}
+
+/// The most of an archive's decompressed start [`read_archive_manifest`] reads: tar
+/// headers, long names and pack.json (a few hundred kB) fit many times over.
+const MANIFEST_READ_LIMIT: u64 = 64 << 20;
+
+/// [`read_archive_manifest`] from the decompressed tar stream `tar`.
+fn manifest_from_tar(tar: impl Read) -> Result<PackManifest> {
+    // The tar reader reads a long-name or PAX record whole, as big as its header says:
+    // bounded here, the whole stream it sees.
+    let mut tar = tar::Archive::new(tar.take(MANIFEST_READ_LIMIT));
+    let mut entry = tar
+        .entries()?
+        .next()
+        .ok_or_else(|| PackError::Invalid("an empty pack archive".into()))??;
+    let path = entry.path()?.to_string_lossy().replace('\\', "/");
+    if !path.ends_with(&format!("/{PACK_JSON}")) {
+        return Err(PackError::Invalid(format!(
+            "the archive's first entry is {path}, not {PACK_JSON}"
+        )));
+    }
+    let mut bytes = Vec::new();
+    entry.read_to_end(&mut bytes)?;
+    PackManifest::parse(&bytes)
+}
+
 /// Unpack a pack archive (`.tar.zst`, possibly split in `parts`, in order) into
 /// `staging`, then verify the whole archive's sha256 (when given) and every file
 /// against `pack.json`. The archive has one top directory (the pack name); its
@@ -784,6 +820,55 @@ mod tests {
         out
     }
 
+    /// A reader of `len` bytes of 'a' after `head` that counts what was read from it.
+    struct Counted {
+        head: std::io::Cursor<Vec<u8>>,
+        left: u64,
+        read: std::rc::Rc<std::cell::Cell<u64>>,
+    }
+
+    impl Read for Counted {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = match self.head.read(buf)? {
+                0 => {
+                    let n = buf.len().min(self.left as usize);
+                    buf[..n].fill(b'a');
+                    self.left -= n as u64;
+                    n
+                }
+                n => n,
+            };
+            self.read.set(self.read.get() + n as u64);
+            Ok(n)
+        }
+    }
+
+    /// A first entry whose GNU long-name record claims a huge size (a file named like
+    /// the pack, in the install folder the setup page looks at) is refused after a
+    /// bounded read, never read whole into memory.
+    #[test]
+    fn a_huge_first_record_is_refused_after_a_bounded_read() {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::GNULongName);
+        h.set_size(1 << 40);
+        h.set_mode(0o644);
+        h.set_cksum();
+        let read = std::rc::Rc::new(std::cell::Cell::new(0));
+        let src = Counted {
+            head: std::io::Cursor::new(h.as_bytes().to_vec()),
+            left: 256 << 20,
+            read: read.clone(),
+        };
+        let t = std::time::Instant::now();
+        assert!(manifest_from_tar(src).is_err());
+        assert!(
+            read.get() <= MANIFEST_READ_LIMIT + 4096,
+            "read {} bytes",
+            read.get()
+        );
+        assert!(t.elapsed() < std::time::Duration::from_secs(20));
+    }
+
     #[test]
     fn unpack_and_verify_split_archive() {
         let tmp = tempfile::tempdir().unwrap();
@@ -806,6 +891,17 @@ mod tests {
         let staging = tmp.path().join("staging");
         let m = unpack_archive(&parts, Some((&whole_sha, whole_size)), &staging).unwrap();
         assert_eq!(m.name, "torch-cpu-2.13.0");
+        // A pack.json alone, from the parts or the whole archive, as unpacking reads it.
+        assert_eq!(read_archive_manifest(&parts).unwrap(), m);
+        assert_eq!(
+            read_archive_manifest(std::slice::from_ref(&archive)).unwrap(),
+            m
+        );
+        // A file that is no pack archive.
+        let junk = tmp.path().join("junk.tar.zst");
+        std::fs::write(&junk, b"not zstd").unwrap();
+        assert!(read_archive_manifest(&[junk]).is_err());
+        assert!(read_archive_manifest(&[]).is_err());
         // The loader's view (bunko_torch::abi::PackManifest) needs these keys.
         let v: serde_json::Value =
             serde_json::from_slice(&std::fs::read(staging.join(PACK_JSON)).unwrap()).unwrap();

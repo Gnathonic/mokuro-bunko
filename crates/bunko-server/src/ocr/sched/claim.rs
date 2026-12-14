@@ -829,24 +829,16 @@ impl Scheduler {
 
     /// Why the jobs that replace a file in place ([`Self::replaces_in_place`]: upgrades,
     /// and outdated layers written again) wait while the rest of the queue runs, or
-    /// None: on a cloud library this Bunko is still claiming (its first sync, the
-    /// settle wait, or confirming its claim, spec §9.2). Such a replace is a Sync write
-    /// checked against the cloud's current version, which only the Bunko holding the
-    /// library may make; a new OCR file is a Deferred write that waits in the outbox,
-    /// so other jobs run.
+    /// None: on a cloud library this Bunko is still claiming (its first sync, or the
+    /// claim's marker write, spec §9.2). Such a replace is a Sync write checked against
+    /// the cloud's current version, which only the Bunko holding the library may make;
+    /// a new OCR file is a Deferred write that waits in the outbox, so other jobs run.
     pub fn upgrade_hold(&self) -> Option<String> {
         let store = bunko_store::store_for(&self.library())?;
-        if !store.caps().remote {
+        if !store.caps().remote || !store.claiming() {
             return None;
         }
-        let claiming = store.claiming()?;
-        Some(match claiming.left {
-            Some(left) => format!(
-                "{UPGRADES_WAIT}; it is still claiming it (about {} left)",
-                bunko_remote::status::about(left)
-            ),
-            None => format!("{UPGRADES_WAIT}; it is still claiming it"),
-        })
+        Some(format!("{UPGRADES_WAIT}; it is still claiming it"))
     }
 
     /// Hold (or release) every machine for an update: no new claims and no new

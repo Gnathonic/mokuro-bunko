@@ -125,6 +125,13 @@ impl Database {
     /// The ACTIVE user a live token belongs to, or `None` (unknown, expired, or the account
     /// is not active). Writes `last_used_at` when the last write is a minute old or more.
     pub fn resolve_auth_token(&self, token: &str) -> Result<Option<User>> {
+        Ok(self.resolve_auth_token_detail(token)?.map(|(user, _)| user))
+    }
+
+    /// [`resolve_auth_token`](Self::resolve_auth_token), and whether the account has no
+    /// password (`true`: an admin made without one; the server honours such a token only
+    /// while its own rule for passwordless accounts holds).
+    pub fn resolve_auth_token_detail(&self, token: &str) -> Result<Option<(User, bool)>> {
         if token.is_empty() {
             return Ok(None);
         }
@@ -133,20 +140,21 @@ impl Database {
         let row = self.read(|conn| {
             Ok(conn
                 .prepare_cached(
-                    "SELECT t.expires_at, t.last_used_at, u.id, u.username, u.role, u.status, \
-                     u.notes, u.created_at FROM auth_tokens t JOIN users u \
+                    "SELECT t.expires_at, t.last_used_at, u.password_hash = '', u.id, u.username, \
+                     u.role, u.status, u.notes, u.created_at FROM auth_tokens t JOIN users u \
                      ON u.username = t.username WHERE t.token_hash = ?",
                 )?
                 .query_row([&digest], |r| {
                     Ok((
                         r.get::<_, f64>(0)?,
                         r.get::<_, f64>(1)?,
-                        RawUser::from_row(r, 2)?,
+                        r.get::<_, bool>(2)?,
+                        RawUser::from_row(r, 3)?,
                     ))
                 })
                 .optional()?)
         })?;
-        let Some((expires_at, last_used_at, raw)) = row else {
+        let Some((expires_at, last_used_at, passwordless, raw)) = row else {
             return Ok(None);
         };
         if expires_at <= now || raw.status != "active" {
@@ -164,7 +172,7 @@ impl Database {
                 Ok(())
             })?;
         }
-        Ok(Some(user))
+        Ok(Some((user, passwordless)))
     }
 
     /// Sign this one token out. `true` if it existed.

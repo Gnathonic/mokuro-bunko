@@ -113,6 +113,11 @@ pub struct Client {
     /// The connection's address was known (`ConnectInfo`); without it `peer` is a
     /// loopback placeholder, which the setup gate must not trust.
     pub peer_known: bool,
+    /// The connection is TLS: the request's own origin is `https://`.
+    pub https: bool,
+    /// The desktop app's control channel brought it ([`super::local::InApp`]): the
+    /// owner, on this computer.
+    pub in_app: bool,
 }
 
 impl Client {
@@ -128,6 +133,8 @@ impl Client {
             peer,
             ip,
             peer_known,
+            https: crate::serve::is_tls(&parts.extensions),
+            in_app: super::local::in_app(&parts.extensions),
         }
     }
 

@@ -622,6 +622,32 @@ impl StateDb {
             .sum()
     }
 
+    /// Older builds reported a lost write when a reader won a conditional
+    /// create. Require both an applied reader version and a later verified
+    /// write of that file in the same folder. Refusals and missing bytes
+    /// also use lost-write and must stay visible.
+    pub(crate) fn resolve_series_create_races(&self, path: &str) {
+        let _ = self.with("resolve_series_create_races", |c| {
+            c.execute(
+                "UPDATE conflict SET resolved = 1
+                 WHERE resolved = 0 AND kind = 'lost-write' AND path = ?1
+                 AND pid IS NULL AND detail = 'name already exists'
+                 AND EXISTS (
+                     SELECT 1 FROM outbox o
+                     JOIN submission s ON s.path = o.dest
+                     JOIN ledger l ON l.pid = s.pid AND l.parent_pid = o.parent_pid
+                     WHERE o.dest = ?1 AND o.kind = 'put' AND o.origin = 'compiler'
+                     AND o.state = 'CONFLICT' AND o.target_pid IS NULL
+                     AND s.state = 'applied' AND s.facts_only = 0 AND s.seen_at >= o.created_at
+                     AND l.name = 'series.json' AND l.sha256 IS NOT NULL
+                     AND l.trashed = 0 AND l.echo_only = 0
+                     AND l.at >= s.seen_at AND l.at > conflict.first_seen
+                 )",
+                [path],
+            )
+        });
+    }
+
     /// Mark a conflict resolved.
     pub fn conflict_resolve(&self, id: i64) {
         let _ = self.with("conflict_resolve", |c| {
@@ -790,6 +816,20 @@ impl StateDb {
         .ok()
         .flatten()
         .is_some()
+    }
+
+    /// A compile queued without a base can proceed after the feed has
+    /// finished handling this exact file version.
+    pub(crate) fn submission_answered(&self, path: &str, pid: &str, cver: &str) -> bool {
+        self.with("submission_answered", |c| {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM submission WHERE path = ?1 AND pid = ?2
+                 AND cver = ?3 AND state IN ('applied', 'refused') AND facts_only = 0)",
+                params![path, pid, cver],
+                |r| r.get(0),
+            )
+        })
+        .unwrap_or(false)
     }
 
     /// `cver` of `path` was captured as a submission (its bytes pinned, merged or

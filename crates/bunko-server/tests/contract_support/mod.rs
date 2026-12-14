@@ -513,9 +513,28 @@ impl Server {
     /// A cloud library on the in-memory `FakeBackend`, filled from the seed, after its
     /// first sync, with the library services running.
     pub async fn cloud(seed: &Seed, tune: bunko_server::storage::testing::Tune) -> Server {
+        Self::cloud_with(seed, tune, None).await
+    }
+
+    /// [`Server::cloud`] whose lease claim never lands while the returned hold lives
+    /// (the provider holds its marker write): the store stays "claiming".
+    pub async fn cloud_claiming(
+        seed: &Seed,
+        tune: bunko_server::storage::testing::Tune,
+    ) -> (Server, bunko_remote::fake::MarkerHold) {
+        let fake = Arc::new(FakeBackend::drive_like());
+        let hold = fake.hold_marker_writes();
+        (Self::cloud_with(seed, tune, Some(fake)).await, hold)
+    }
+
+    async fn cloud_with(
+        seed: &Seed,
+        tune: bunko_server::storage::testing::Tune,
+        fake: Option<Arc<FakeBackend>>,
+    ) -> Server {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join("storage");
-        let fake = Arc::new(FakeBackend::drive_like());
+        let fake = fake.unwrap_or_else(|| Arc::new(FakeBackend::drive_like()));
         for (rel, bytes) in seed.files() {
             fake.reader_put(&format!("{ROOT}/{rel}"), &bytes);
         }

@@ -11,6 +11,32 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+/// The desktop welcome page and the library panel share the tray's login item.
+pub(crate) fn login_item(
+    exe: &Path,
+    set: Option<bool>,
+) -> Result<Option<bunko_server::machine::Autostart>, String> {
+    #[cfg(feature = "tray")]
+    {
+        // The tray's own login item: the same entry its menu's "Start at login"
+        // makes, for this program.
+        let env = bunko_tray::paths::ProcessEnv;
+        if let Some(on) = set {
+            bunko_tray::autostart::set(&env, exe, on).map_err(|e| e.to_string())?;
+        }
+        let whose = bunko_tray::autostart::entry_is_for(&env, exe);
+        Ok(Some(bunko_server::machine::Autostart {
+            on: whose.is_some(),
+            ours: whose == Some(true),
+        }))
+    }
+    #[cfg(not(feature = "tray"))]
+    {
+        let _ = (exe, set);
+        Ok(None)
+    }
+}
+
 /// Job kinds the panel may start.
 const JOB_KINDS: [&str; 4] = ["doctor", "models-list", "models-download", "models-verify"];
 
@@ -97,7 +123,25 @@ impl ServerMachine {
     }
 }
 
+// The tray and admin panel share one sampler, started only on the first read.
+#[cfg(feature = "ocr")]
+pub(crate) fn load_probe() -> std::sync::Arc<bunko_processor::utilization::LiveLoad> {
+    static PROBE: std::sync::LazyLock<std::sync::Arc<bunko_processor::utilization::LiveLoad>> =
+        std::sync::LazyLock::new(|| {
+            std::sync::Arc::new(bunko_processor::utilization::LiveLoad::new(
+                std::time::Duration::from_secs(5),
+            ))
+        });
+    PROBE.clone()
+}
+
 impl Machine for ServerMachine {
+    #[cfg(feature = "ocr")]
+    fn utilization(&self) -> Value {
+        let (gpu, cpu) = load_probe().read();
+        json!({"gpu_busy_percent": gpu, "cpu_cores_busy": cpu})
+    }
+
     fn attach(&self, hooks: MachineHooks) {
         *self.hooks.lock() = Some(hooks);
     }
@@ -165,6 +209,63 @@ impl Machine for ServerMachine {
             let _ = reinstall;
             Err("This build runs no OCR of its own (lite build)".into())
         }
+    }
+
+    fn setup_ocr(&self, backend: &str) -> Value {
+        #[cfg(feature = "ocr")]
+        {
+            full::setup_ocr(self, backend)
+        }
+        #[cfg(not(feature = "ocr"))]
+        {
+            let _ = backend;
+            Value::Null
+        }
+    }
+
+    fn setup_install(&self, config: &Config) -> Result<Value, String> {
+        #[cfg(feature = "ocr")]
+        {
+            full::setup_install(self, config)
+        }
+        #[cfg(not(feature = "ocr"))]
+        {
+            let _ = config;
+            Err("This build runs no OCR of its own (lite build)".into())
+        }
+    }
+
+    fn setup_done(&self) {
+        #[cfg(feature = "ocr")]
+        full::setup_done(self);
+    }
+
+    fn install_status(&self) -> Value {
+        #[cfg(feature = "ocr")]
+        {
+            full::install_status(self)
+        }
+        #[cfg(not(feature = "ocr"))]
+        Value::Null
+    }
+
+    #[cfg(feature = "tray")]
+    fn open_library(&self) -> Result<(), String> {
+        use bunko_core::config::LibraryBackend;
+        let storage = self.config().storage;
+        let path = match storage.library.backend {
+            LibraryBackend::Local => storage.library_path(),
+            LibraryBackend::Folder => storage.library.path.ok_or("No library folder selected")?,
+            _ => return Err("This library is online".into()),
+        };
+        bunko_tray::open_library(&bunko_core::storage::expand_user(&path))
+    }
+
+    fn autostart(
+        &self,
+        set: Option<bool>,
+    ) -> Result<Option<bunko_server::machine::Autostart>, String> {
+        login_item(&self.exe, set)
     }
 
     fn remove_refused(&self) -> Option<String> {
@@ -259,7 +360,12 @@ impl Machine for ServerMachine {
 
     #[cfg(feature = "ocr")]
     fn processor_setup(&self, form: &Value) -> Result<Value, String> {
-        full::processor_setup(self, processor_form(form)?)
+        full::processor_setup(self, processor_form(form)?, full::Pairing::FirstRun)
+    }
+
+    #[cfg(feature = "ocr")]
+    fn add_processor(&self, form: &Value) -> Result<Value, String> {
+        full::processor_setup(self, processor_form(form)?, full::Pairing::Alongside)
     }
 }
 
@@ -325,6 +431,25 @@ fn engine_known(e: &str) -> bool {
     }
 }
 
+/// A card as a person names it: `NVIDIA GeForce RTX 3070` as it is (the name already
+/// starts with its vendor), `AMD card (gfx1201)` for a name that does not.
+#[cfg_attr(not(feature = "ocr"), allow(dead_code))]
+fn card_name(vendor: &str, name: &str) -> String {
+    let name = name.trim();
+    let starts = name
+        .get(..vendor.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(vendor))
+        && name[vendor.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+    if starts {
+        name.to_string()
+    } else {
+        format!("{vendor} card ({name})")
+    }
+}
+
 /// The installed size of a directory tree.
 #[cfg_attr(not(feature = "ocr"), allow(dead_code))]
 fn dir_size(dir: &Path) -> u64 {
@@ -349,10 +474,15 @@ fn dir_size(dir: &Path) -> u64 {
 mod full {
     use super::*;
 
-    /// The setup's processor finish (see [`Machine::processor_setup`]).
+    pub(super) enum Pairing {
+        FirstRun,
+        Alongside,
+    }
+
     pub(super) fn processor_setup(
         m: &ServerMachine,
         mut form: crate::gui::setup::ProcessorForm,
+        pairing: Pairing,
     ) -> Result<Value, String> {
         let path = processor_config_beside(&m.config_path);
         let default = is_default_config(&m.config_path);
@@ -369,13 +499,19 @@ mod full {
         // The tray runs what the default config names: it takes the processor over and
         // stops running this server. A server with its own config is not the tray's.
         let tray_log = default.then(|| m.storage.join("logs").join("tray-start-console.log"));
-        if default {
+        let retire = matches!(pairing, Pairing::FirstRun);
+        if default && retire {
             drop_tray_server(&m.exe);
         }
         let started = block(crate::gui::api::start_processor(&m.exe, &path, tray_log))?;
-        let moved = move_config_aside(&m.config_path)
-            .map_err(|e| format!("could not move {} aside: {e}", m.config_path.display()))?;
-        stop_soon(m, "this computer now reads OCR for another library");
+        let moved = if retire {
+            let moved = move_config_aside(&m.config_path)
+                .map_err(|e| format!("could not move {} aside: {e}", m.config_path.display()))?;
+            stop_soon(m, "this computer now reads OCR for another library");
+            moved
+        } else {
+            None
+        };
         Ok(json!({
             "url": loaded.library.url,
             "username": loaded.library.username,
@@ -385,7 +521,7 @@ mod full {
             "warning": written["warning"],
             "start": started,
             "config_moved_to": moved,
-            "stopping": true,
+            "stopping": retire,
         }))
     }
 
@@ -665,6 +801,292 @@ mod full {
         })
     }
 
+    /// The backend pack's download, roughly, when nothing better is known (the docs'
+    /// figures: the CPU pack about 80 MB; NVIDIA's about 2 GB with its CUDA libraries;
+    /// AMD's about 3 GB), in MB.
+    fn pack_about_mb(variant: &str) -> Option<u64> {
+        match variant {
+            "cpu" => Some(80),
+            "cu130" => Some(2048),
+            "rocm7.1" => Some(3072),
+            "vulkan" => Some(20),
+            _ => None,
+        }
+    }
+
+    /// What this computer reads with, in plain words.
+    fn uses_text(hw: &hwdetect::Hardware, variant: &str, vulkan: bool) -> String {
+        let named = |kind: &str, names: &[String]| match names.first() {
+            Some(n) => format!("your {}", super::card_name(kind, n)),
+            None => format!("your {kind} card"),
+        };
+        match variant {
+            "cu130" => named("NVIDIA", &hw.nvidia_gpus),
+            "rocm7.1" => named("AMD", &hw.amd_gfx),
+            _ if vulkan => {
+                let names: Vec<String> = hw
+                    .vulkan_gpus
+                    .iter()
+                    .map(hwdetect::Adapter::label)
+                    .collect();
+                match names.first() {
+                    Some(n) => format!("the CPU, and your card ({n}) through Vulkan"),
+                    None => "the CPU, and your card through Vulkan".into(),
+                }
+            }
+            _ => "the CPU".into(),
+        }
+    }
+
+    /// The settings `config` with OCR here on, preferring `backend`.
+    fn with_backend(config: &Config, backend: &str) -> Config {
+        let mut c = config.clone();
+        c.ocr.local_processing = true;
+        if !backend.trim().is_empty() {
+            c.ocr.backend = backend.trim().to_string();
+        }
+        c
+    }
+
+    /// The setup's answer when OCR was turned on with automatic installs off, as the
+    /// installer's start went (`started`: an install runs, the one the setup asked for).
+    pub(super) fn auto_off_answer(started: bool, tab: &str) -> Value {
+        if started {
+            return json!({"installing": true, "restarting": false,
+                "message": "Installing in the background."});
+        }
+        json!({"installing": false, "restarting": false,
+            "message": format!("Automatic OCR installs are off here: install the backend in the admin panel ({tab}).")})
+    }
+
+    pub(super) fn setup_ocr(m: &ServerMachine, backend: &str) -> Value {
+        let config = with_backend(&m.config(), backend);
+        let t = target(m, &config);
+        let hw = hwdetect::detect();
+        let root = t.backends_dir();
+        let choice = install_ocr::wanted_choice(&t, &hw, &root);
+        let variant = choice.variant;
+        let vulkan =
+            hwdetect::vulkan_wanted(&t.backend_preference(), &hw, bunko_update::TARGET).is_some();
+        let in_place = install_ocr::already_fits(&t.backends_dirs(), variant).is_some();
+        // The install folder (`ocr.install_from`) is the source when it is set, also when
+        // it lacks this variant's archive: the install takes nothing else then (it
+        // fails, naming the file), and this step says so before Install.
+        let folder = install_ocr::install_from_setting(&t);
+        let mut missing = None;
+        // A pack archive here: what its install fetches on top of it (NVIDIA's CUDA
+        // wheels from PyPI), read from its pack.json; None: not known.
+        let external_of = |dir: &Path| {
+            let parts =
+                install_ocr::local_parts(dir, bunko_update::TARGET, variant, bunko_core::VERSION);
+            install_ocr::external_fetch_bytes(&parts, Some(dir), &root)
+        };
+        // `external`: the bytes fetched on top of `bytes` (None: not known);
+        // `included`: `bytes` is the release's rough figure, CUDA libraries included.
+        let (bytes, about, source, external, from, included) =
+            match install_ocr::install_from_pack(&t, variant) {
+                Some((dir, size)) => (
+                    Some(size),
+                    false,
+                    "folder",
+                    external_of(&dir),
+                    Some(dir),
+                    false,
+                ),
+                None if folder.is_some() => {
+                    missing = Some(install_ocr::pack_file_name(
+                        bunko_update::TARGET,
+                        variant,
+                        bunko_core::VERSION,
+                    ));
+                    (None, false, "folder", Some(0), folder, false)
+                }
+                None => match install_ocr::bundled_offline_dir() {
+                    Some(dir) => {
+                        let parts = install_ocr::local_parts(
+                            &dir,
+                            bunko_update::TARGET,
+                            variant,
+                            bunko_core::VERSION,
+                        );
+                        let size: u64 = parts
+                            .iter()
+                            .filter_map(|p| std::fs::metadata(p).ok())
+                            .map(|m| m.len())
+                            .sum();
+                        let external = external_of(&dir);
+                        (
+                            (size > 0).then_some(size),
+                            false,
+                            "bundled",
+                            external,
+                            Some(dir),
+                            false,
+                        )
+                    }
+                    None => (
+                        pack_about_mb(variant).map(|mb| mb * 1024 * 1024),
+                        true,
+                        "release",
+                        Some(0),
+                        None,
+                        variant.starts_with("cu"),
+                    ),
+                },
+            };
+        // The models already on disk (a model whose files are all there downloads
+        // nothing).
+        let store = t.engine_config(bunko_engines::Backend::Auto).store();
+        // The files this machine reads a model with: an engine's download plan (its own
+        // files only), a detector's files.
+        let gpu = bunko_ocr::runtime::ep_compiled().len() > 1;
+        let present: Vec<&str> = bunko_core::engines::FOOTPRINTS
+            .iter()
+            .map(|f| f.id)
+            .filter(|id| {
+                let ids: Vec<&str> = if bunko_engines::models::ENGINES.contains(id) {
+                    bunko_engines::models::download_plan(Some(id), gpu)
+                        .into_iter()
+                        .filter(|f| {
+                            store
+                                .manifest()
+                                .get(f)
+                                .is_some_and(|m| m.engine.is_empty() || m.engine == *id)
+                        })
+                        .collect()
+                } else {
+                    bunko_engines::models::detector_ids(id)
+                };
+                !ids.is_empty() && ids.iter().all(|f| store.locate(f).is_some())
+            })
+            .collect();
+        let (auto, _) = install_ocr::auto_install_setting(|n| std::env::var(n).ok());
+        json!({
+            "backend": t.backend_preference(),
+            "backend_locked": m.backend_locked(),
+            "choices": choices(&hw, &config.ocr.backend),
+            "hardware": hardware_json(&hw),
+            "variant": variant,
+            "reason": choice.reason,
+            "uses": uses_text(&hw, variant, vulkan),
+            "card": variant != "cpu" || vulkan,
+            "pack": {
+                "variant": variant,
+                "bytes": bytes,
+                "about": about,
+                "in_place": in_place,
+                "source": source,
+                "from": from,
+                // Where `from` was set (the variable or the configuration key).
+                "from_set_by": (source == "folder")
+                    .then(|| install_ocr::install_from_named_by(|k| std::env::var(k).ok())),
+                // NVIDIA's CUDA libraries the install fetches from PyPI on top of
+                // `bytes` (0: none; null: not known before the install starts), and
+                // whether `bytes` (the release's rough figure) includes them already.
+                "external_bytes": if in_place { Some(0) } else { external },
+                "external_included": included,
+                // The archive the install folder lacks (the install would fail).
+                "missing": missing.filter(|_| !in_place),
+            },
+            "memory": {
+                "ram_mb": bunko_core::engines::system_memory_mb(),
+                "card_mb": null,
+                "has_card": variant != "cpu",
+            },
+            "models_present": present,
+            "licence_classes": crate::license_classes().iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+            "auto_install": auto,
+            "local_locked": std::env::var("MOKURO_OCR_LOCAL_PROCESSING").ok().filter(|v| !v.trim().is_empty()),
+        })
+    }
+
+    pub(super) fn setup_install(m: &ServerMachine, config: &Config) -> Result<Value, String> {
+        let installer = m
+            .installer
+            .clone()
+            .ok_or("This server installs no OCR backend")?;
+        // The scheduler takes the settings: OCR here on, with the chosen layers.
+        if let Some(h) = m.hooks() {
+            h.ocr.apply_config(config);
+        }
+        // Asked for: until it succeeds, a restart (the end of setup) finishes it; and
+        // the wizard resumes into it.
+        let backends = target(m, config).backends_dir();
+        InstallRequest {
+            asked: true,
+            asked_failures: 0,
+            ..InstallRequest::read(&backends).unwrap_or_default()
+        }
+        .write(&backends)
+        .map_err(|e| format!("{}: {e}", backends.display()))?;
+        let _ = std::fs::write(backends.join(crate::ocr_install::SETUP_INSTALL_FILE), "");
+        if installer.running() {
+            return Ok(json!({"installing": true, "message": ""}));
+        }
+        let running = installer.start_manual()?;
+        Ok(json!({
+            "installing": running,
+            "message": if running { "" } else { "Nothing to install: OCR here has what it needs." },
+        }))
+    }
+
+    /// Setup ended: the wizard's install is no longer something to resume into. What
+    /// it asked of the install stays only while that install has not succeeded (a
+    /// success removes the request, `asked` with it); one that keeps failing stops
+    /// running by itself after `ASKED_STARTS` failures.
+    pub(super) fn setup_done(m: &ServerMachine) {
+        let config = m.config();
+        let backends = target(m, &config).backends_dir();
+        let _ = std::fs::remove_file(backends.join(crate::ocr_install::SETUP_INSTALL_FILE));
+    }
+
+    pub(super) fn install_status(m: &ServerMachine) -> Value {
+        let Some(installer) = m.installer.as_ref() else {
+            return Value::Null;
+        };
+        let config = m.config();
+        let local = config.processes_locally(true);
+        let running = installer.running();
+        let ready = local && !running && installer.nothing_to_install().unwrap_or(false);
+        let (auto, _) = install_ocr::auto_install_setting(|n| std::env::var(n).ok());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        // This server's OCR scheduler answers (the queue's status does then): not while
+        // the server is still starting, after a restart.
+        let ocr_up = m.hooks().is_some_and(|h| {
+            h.ocr
+                .ask_blocking(std::time::Duration::from_millis(500), |_| ())
+                .is_some()
+        });
+        // The setup wizard asked for this install (what it resumes into).
+        let asked = target(m, &config)
+            .backends_dir()
+            .join(crate::ocr_install::SETUP_INSTALL_FILE)
+            .is_file();
+        json!({
+            "install": installer.view(),
+            "running": running,
+            "ready": ready,
+            "asked": asked,
+            "local": local,
+            "auto_install": auto,
+            "ocr_up": ocr_up,
+            "now": now,
+        })
+    }
+
+    /// The admin panel's tab for this machine: "This server" while readers connect,
+    /// "This computer" otherwise.
+    fn machine_tab(config: &Config) -> &'static str {
+        if config.server.serve_readers {
+            "This server"
+        } else {
+            "This computer"
+        }
+    }
+
     pub(super) fn ocr_changed(
         m: &ServerMachine,
         config: &Config,
@@ -679,10 +1101,20 @@ mod full {
         let hooks = m.hooks();
         if from_setup {
             if on && !auto {
-                // Automatic installs are off: say what is missing (an Install button).
-                installer.start_if_needed();
-                return json!({"installing": false, "restarting": false,
-                    "message": "Automatic OCR installs are off here: install the backend in This server."});
+                // The setup's own install step started it, or it is in place.
+                if installer.running() {
+                    return json!({"installing": true, "restarting": false,
+                        "message": "Installing in the background."});
+                }
+                if installer.nothing_to_install().unwrap_or(false) {
+                    if let Some(h) = &hooks {
+                        h.ocr.apply_config(config);
+                    }
+                    return json!({"installing": false, "restarting": false, "message": ""});
+                }
+                // Automatic installs are off: an install the setup asked for goes on
+                // all the same; otherwise say what is missing (an Install button).
+                return auto_off_answer(installer.start_if_needed(), machine_tab(config));
             }
             // The scheduler takes OCR on or off (turning it on starts the install).
             if let Some(h) = &hooks {
@@ -1385,6 +1817,149 @@ mod full {
             assert_eq!(engine(&v, "hayai-nova")["used"], false, "{v:#}");
         }
 
+        /// With automatic installs off, an install that started anyway (the one the
+        /// setup asked for) is said to run, never "installs are off".
+        #[test]
+        fn the_setup_says_an_install_it_started_runs() {
+            let v = auto_off_answer(true, "Machine");
+            assert_eq!(v["installing"], true);
+            assert!(!v["message"].as_str().unwrap().contains("off here"));
+            let v = auto_off_answer(false, "Machine");
+            assert_eq!(v["installing"], false);
+            assert!(
+                v["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Automatic OCR installs are off here")
+            );
+        }
+
+        /// An install folder without this computer's pack archive is the source all
+        /// the same (nothing falls back to the release), and the step names the file
+        /// it looked for.
+        #[test]
+        fn an_install_folder_without_the_pack_is_named_before_install() {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path().join("packs");
+            std::fs::create_dir_all(&folder).unwrap();
+            let storage = dir.path().join("storage");
+            let config = dir.path().join("config.yaml");
+            std::fs::write(
+                &config,
+                format!(
+                    "storage:\n  base_path: {:?}\nocr:\n  local_processing: true\n  backend: cpu\n  autobench: false\n  install_from: {:?}\n",
+                    storage.display().to_string(),
+                    folder.display().to_string()
+                ),
+            )
+            .unwrap();
+            let m = ServerMachine::new(config, storage, None, None, Default::default());
+            let v = setup_ocr(&m, "cpu");
+            let pack = &v["pack"];
+            assert_eq!(pack["source"], "folder", "{v:#}");
+            assert_eq!(pack["from"], json!(folder), "{v:#}");
+            assert_eq!(pack["bytes"], Value::Null);
+            // Set in the file here (the test's environment has no such variable).
+            if std::env::var_os(install_ocr::INSTALL_FROM_ENV).is_none() {
+                assert_eq!(pack["from_set_by"], "ocr.install_from", "{v:#}");
+            }
+            assert_eq!(
+                pack["missing"],
+                json!(install_ocr::pack_file_name(
+                    bunko_update::TARGET,
+                    "cpu",
+                    bunko_core::VERSION
+                )),
+                "{v:#}"
+            );
+        }
+
+        /// A pack archive in the install folder: its size, and what the install would
+        /// fetch on top of it read from its pack.json; an archive whose pack.json cannot
+        /// be read leaves that unknown (null), never 0.
+        #[test]
+        fn the_install_folders_pack_says_what_it_fetches_on_top() {
+            // The host's own install folder or backends folder would be used instead.
+            for var in [install_ocr::INSTALL_FROM_ENV, "MOKURO_BACKENDS_DIR"] {
+                if std::env::var_os(var).is_some_and(|v| !v.is_empty()) {
+                    eprintln!("skipped: {var} is set here");
+                    return;
+                }
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path().join("packs");
+            std::fs::create_dir_all(&folder).unwrap();
+            let name =
+                install_ocr::pack_file_name(bunko_update::TARGET, "cpu", bunko_core::VERSION);
+            std::fs::write(folder.join(&name), b"not a pack archive").unwrap();
+            let storage = dir.path().join("storage");
+            let config = dir.path().join("config.yaml");
+            std::fs::write(
+                &config,
+                format!(
+                    "storage:\n  base_path: {:?}\nocr:\n  local_processing: true\n  backend: cpu\n  autobench: false\n  install_from: {:?}\n",
+                    storage.display().to_string(),
+                    folder.display().to_string()
+                ),
+            )
+            .unwrap();
+            let m = ServerMachine::new(config, storage, None, None, Default::default());
+            let v = setup_ocr(&m, "cpu");
+            let pack = &v["pack"];
+            assert_eq!(pack["source"], "folder", "{v:#}");
+            assert_eq!(pack["bytes"], json!(18), "{v:#}");
+            // Said, and said to be unknown (not merely left out).
+            assert_eq!(pack.get("external_bytes"), Some(&Value::Null), "{v:#}");
+            assert_eq!(pack["external_included"], false, "{v:#}");
+        }
+
+        /// The install the setup asked for is the wizard's to resume into (`asked`)
+        /// until setup ends; an asked-for install that has not succeeded stays asked
+        /// for (its retries are capped by `ASKED_STARTS`).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_setups_install_is_its_own_until_setup_ends() {
+            let dir = tempfile::tempdir().unwrap();
+            let (_, worker, root) = server(dir.path());
+            let config_path = dir.path().join("config.yaml");
+            let installer = crate::ocr_install::Installer::with_exe(
+                crate::ocr_install::Who::Library {
+                    config_path: config_path.clone(),
+                    backend: None,
+                },
+                dir.path().join("no-such-program"),
+            )
+            .with_probe(|_| crate::ocr_install::Lack {
+                need: install_ocr::Need::Install {
+                    variant: "cpu".into(),
+                    reason: "no pack".into(),
+                },
+                models: false,
+                variant: "cpu".into(),
+            });
+            let m = ServerMachine::new(
+                config_path,
+                dir.path().join("storage"),
+                None,
+                Some(installer),
+                worker,
+            );
+            // Nothing asked: an install of this server is no step of the setup.
+            assert_eq!(install_status(&m)["asked"], false);
+            std::fs::create_dir_all(&root).unwrap();
+            InstallRequest {
+                asked: true,
+                asked_failures: 1,
+                ..InstallRequest::default()
+            }
+            .write(&root)
+            .unwrap();
+            std::fs::write(root.join(crate::ocr_install::SETUP_INSTALL_FILE), "").unwrap();
+            assert_eq!(install_status(&m)["asked"], true);
+            setup_done(&m);
+            assert_eq!(install_status(&m)["asked"], false);
+            assert!(InstallRequest::read(&root).is_some_and(|r| r.asked));
+        }
+
         /// Remove takes every pack of this server's storage out and says what it did;
         /// what the setup asked of the next install goes with them.
         #[test]
@@ -1423,6 +1998,29 @@ mod full {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vendor_the_card_name_carries_is_not_said_twice() {
+        assert_eq!(
+            card_name("NVIDIA", "NVIDIA GeForce RTX 3070"),
+            "NVIDIA GeForce RTX 3070"
+        );
+        assert_eq!(
+            card_name("NVIDIA", "nvidia GeForce GTX 1080"),
+            "nvidia GeForce GTX 1080"
+        );
+        assert_eq!(
+            card_name("NVIDIA", "GeForce RTX 3070"),
+            "NVIDIA card (GeForce RTX 3070)"
+        );
+        assert_eq!(card_name("AMD", "gfx1201"), "AMD card (gfx1201)");
+        assert_eq!(
+            card_name("AMD", "AMD Radeon RX 9070 XT"),
+            "AMD Radeon RX 9070 XT"
+        );
+        // A vendor that is only the start of a word is no vendor prefix.
+        assert_eq!(card_name("AMD", "AMDX 1"), "AMD card (AMDX 1)");
+    }
 
     #[test]
     fn jobs_are_a_fixed_list() {

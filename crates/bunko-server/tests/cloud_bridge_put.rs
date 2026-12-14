@@ -8,10 +8,9 @@
 //!   a stale `If-Match` is a 412 that changes nothing.
 //! - A reader's sidecar `.mokuro` PUT lands; re-sending it unchanged edits nothing.
 //! - A damaged body (bad `Content-Digest`) is refused and leaves nothing behind.
-//! - While this Bunko is still in its own first-claim settle wait, a PUT (and a MOVE)
-//!   is a clean 503 whose `Retry-After` is what is left of the wait, saying so, and
-//!   the admin storage status says the same; while another Bunko holds the lease it
-//!   is a 503 naming that.
+//! - While this Bunko is still claiming the library (its marker write), a PUT (and a
+//!   MOVE) is a clean 503 with a short `Retry-After`, saying so, and the admin storage
+//!   status says the same; while another Bunko holds the lease it is a 503 naming that.
 //! - No PUT, failed or not, leaves a staging file or a `state.sqlite` staging row.
 //! - A volume's MOVE answers with the cover Bunko made for it already moved along;
 //!   a cover Bunko made at the new name gives way to it (its node moves).
@@ -89,17 +88,9 @@ fn no_lease(c: &mut bunko_remote::RemoteStoreConfig) {
     c.retry_base = Duration::from_millis(50);
 }
 
-/// The lease runs, and its first claim waits an hour before it may hold the lease.
-fn slow_claim(c: &mut bunko_remote::RemoteStoreConfig) {
-    c.lease = true;
-    c.lease_settle = Some(Duration::from_secs(3600));
-    c.retry_base = Duration::from_millis(50);
-}
-
-/// The lease runs with a short settle wait (another Bunko's fresh marker wins anyway).
+/// The lease runs (a claim holds the library once its marker is written).
 fn quick_claim(c: &mut bunko_remote::RemoteStoreConfig) {
     c.lease = true;
-    c.lease_settle = Some(Duration::from_millis(100));
     c.retry_base = Duration::from_millis(50);
 }
 
@@ -680,18 +671,20 @@ async fn a_bridge_move_over_a_covered_volume_moves_bunkos_cover_node() {
     server.stop().await;
 }
 
-/// While this Bunko is still in its own first-claim settle wait (§9.2 step 1.2), a
-/// bridge PUT is a clean 503 — not a 500 — whose detail says this Bunko is still
-/// claiming the library and whose Retry-After is what is left of the wait; nothing
-/// reaches the cloud and nothing is left staged. A MOVE gets the same; reads work.
-/// The admin storage status shows the claim and the time left.
+/// While this Bunko is still claiming the library (its marker write, §9.2 step 1, held
+/// here by the fake provider), a bridge PUT is a clean 503 — not a 500 — whose detail
+/// says this Bunko is claiming the library, with a short Retry-After; nothing reaches
+/// the cloud and nothing is left staged. A MOVE gets the same; reads work. The admin
+/// storage status shows the claim. Once the marker is written, the PUT goes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_put_during_the_first_claim_is_a_503_with_the_time_left() {
+async fn a_put_during_the_claim_is_a_503_that_says_so() {
+    use bunko_remote::status::LeaseEvent;
     let fake = fake_library(FakeBackend::drive_like());
-    let server = Server::start(&fake, slow_claim).await;
+    let hold = fake.hold_marker_writes();
+    let server = Server::start(&fake, quick_claim).await;
     let store = server.store();
-    eventually("the settle wait", Duration::from_secs(20), || {
-        store.lease().and_then(|l| l.claiming_left()).is_some()
+    eventually("the claim", Duration::from_secs(20), || {
+        store.lease().map(|l| l.event()) == Some(LeaseEvent::Claiming)
     })
     .await;
 
@@ -701,16 +694,17 @@ async fn a_put_during_the_first_claim_is_a_503_with_the_time_left() {
         .await;
     assert_eq!(r.status, 503, "{}", r.text());
     let retry: u64 = r.header("retry-after").unwrap().parse().unwrap();
-    assert!((3000..=3600).contains(&retry), "Retry-After {retry}");
+    assert!((1..=30).contains(&retry), "Retry-After {retry}");
     let body = r.json();
     assert_eq!(body["ok"], false);
     assert_eq!(body["retry"], true);
     let detail = body["detail"].as_str().unwrap();
     assert!(
-        detail.contains("this Bunko is still claiming the library") && detail.contains("min left"),
+        detail.contains("this Bunko is claiming the library"),
         "{detail}"
     );
     assert!(!detail.contains("another Bunko"), "{detail}");
+    assert!(!detail.contains("left"), "no countdown: {detail}");
     assert!(fake.node_at(&format!("{ROOT}/Series/Vol 3.cbz")).is_none());
     server.assert_no_staging_leak().await;
     // The refused write left no op (the HELD ones are this server's own covers and
@@ -741,9 +735,7 @@ async fn a_put_during_the_first_claim_is_a_503_with_the_time_left() {
         )
         .await;
     assert_eq!(r.status, 503, "{}", r.text());
-    let retry: u64 = r.header("retry-after").unwrap().parse().unwrap();
-    assert!(retry >= 3000, "Retry-After {retry}");
-    assert!(r.text().contains("still claiming"), "{}", r.text());
+    assert!(r.text().contains("claiming the library"), "{}", r.text());
     // Reads keep working.
     let got = server
         .dav("GET", "/mokuro-reader/Series/Vol%201.cbz", &[], None)
@@ -751,27 +743,21 @@ async fn a_put_during_the_first_claim_is_a_503_with_the_time_left() {
     assert_eq!(got.status, 200);
     server.assert_no_staging_leak().await;
 
-    // The admin storage status says the same.
+    // The admin storage status says the same, with no countdown.
     let st = server.admin_storage().await;
     assert_eq!(st["lease"]["state"], "claiming", "{st}");
-    let left = st["lease"]["claiming_left_s"].as_u64().unwrap();
-    assert!((3000..=3600).contains(&left), "{left}");
-    assert!(
-        st["lease"]["detail"]
-            .as_str()
-            .unwrap()
-            .contains("still claiming the library"),
-        "{st}"
-    );
-    let problems = st["problems"].as_array().unwrap();
-    assert!(
-        problems.iter().any(|p| p["kind"] == "storage-lease"
-            && p["text"]
-                .as_str()
-                .unwrap()
-                .starts_with("This Bunko is still claiming the library: about")),
-        "{st}"
-    );
+    assert!(st["lease"].get("claiming_left_s").is_none(), "{st}");
+
+    // The marker lands: this Bunko holds the library and the PUT goes.
+    drop(hold);
+    eventually("the lease", Duration::from_secs(20), || {
+        store.lease().map(|l| l.event()) == Some(LeaseEvent::Acquired)
+    })
+    .await;
+    let r = server
+        .put("/mokuro-reader/Series/Vol%203.cbz", &vol, &[])
+        .await;
+    assert!(r.status < 300, "{} {}", r.status, r.text());
     server.stop().await;
 }
 

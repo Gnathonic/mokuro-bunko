@@ -625,6 +625,16 @@ impl Scheduler {
         raw.insert("speed".into(), Value::Array(self.speed(&plan.running)));
         raw.insert("orphans_unproven".into(), json!(self.orphans_unproven));
         raw.insert("walks".into(), json!(self.walks));
+        if self.waiting_for_library {
+            raw.insert("initial_scan".into(), json!({"stage":"listing"}));
+        } else if self.walks == 0 && self.remote_library() {
+            raw.insert(
+                "initial_scan".into(),
+                json!({
+                    "stage":"checking", "done":self.owed.checked, "total":self.owed.total
+                }),
+            );
+        }
         raw
     }
 
@@ -1075,12 +1085,22 @@ impl Scheduler {
     /// (real throughput) beside its own benchmark — this server first (while it does
     /// OCR), then every connected processor, then every remembered one.
     pub fn admin_speed(&self, local_host: Option<&Value>) -> Vec<Value> {
+        self.row_speeds(local_host, false)
+    }
+
+    /// An upgrade can re-enable a previously measured model. Keep those rates
+    /// available to the picker without adding disabled rows to activity reports.
+    pub(crate) fn preset_speeds(&self) -> Vec<Value> {
+        self.row_speeds(None, true)
+    }
+
+    fn row_speeds(&self, local_host: Option<&Value>, include_disabled: bool) -> Vec<Value> {
         use bunko_sched::throughput::{RECENT_VOLUMES, profile_throughput, records_throughput};
         let rows: Vec<Generation> = self
             .settings
             .rows
             .iter()
-            .filter(|r| r.enabled)
+            .filter(|r| r.enabled || (include_disabled && r.retired.is_none()))
             .cloned()
             .collect();
         if rows.is_empty() {

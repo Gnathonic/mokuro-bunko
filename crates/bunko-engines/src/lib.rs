@@ -33,6 +33,7 @@
 //! files, the raw dumps and `review.json` (0.5.2 artefacts read only by the runner's
 //! own tooling; the protocol carries progress).
 
+mod block_layout;
 pub mod models;
 pub mod page;
 pub mod plan;
@@ -1679,7 +1680,9 @@ impl EnginePipeline {
         detector: &str,
         asked: Option<&str>,
     ) -> Option<DetectorNeed> {
-        if !models::textbox_engine(engine) || !models::block_detector(detector) {
+        if !bunko_core::engines::engine(engine).is_some_and(|e| e.blocks)
+            || !models::block_detector(detector)
+        {
             return None;
         }
         // The engine's device (the CPU when it cannot place yet: its files are the
@@ -2173,7 +2176,7 @@ impl EnginePipeline {
         }
         // A block detector finds no lines: only an engine that reads blocks goes with it.
         let by_blocks = models::block_detector(detector);
-        if by_blocks && !models::textbox_engine(engine) {
+        if by_blocks && !bunko_core::engines::engine(engine).is_some_and(|e| e.blocks) {
             return Err(format!(
                 "the {detector} detector finds text blocks, and {engine} reads lines"
             ));
@@ -2526,8 +2529,19 @@ impl PagePipeline for EnginePipeline {
         };
         #[cfg(not(feature = "torch"))]
         let (torch, cpu): (Option<String>, Option<String>) = (None, None);
+        #[cfg_attr(not(feature = "torch"), allow(unused_mut))]
+        let mut host = runtime::host_info(&devices, torch.as_deref(), cpu.as_deref());
+        // The memory of the card `auto` takes: the first one that runs a model.
+        #[cfg(feature = "torch")]
+        if let Ok(tb) = self.torch() {
+            host.gpu_memory_mb = devices
+                .iter()
+                .find(|d| d.id != "cpu" && !d.formats.is_empty())
+                .and_then(|d| tb.device(&d.id))
+                .and_then(|d| d.vram_mb);
+        }
         MachineInfo {
-            host: runtime::host_info(&devices, torch.as_deref(), cpu.as_deref()),
+            host,
             catalog: Catalog {
                 engine_revisions: engines
                     .iter()

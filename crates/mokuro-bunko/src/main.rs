@@ -47,6 +47,21 @@ pub const FLAVOR: &str = if cfg!(feature = "cuda") {
     "lite"
 };
 
+/// The licence classes of the models this binary runs itself: the permissive one, and
+/// those of its `gpl-models` and `nc-models` features (a lite build runs none itself;
+/// its processors say what they run).
+pub fn license_classes() -> Vec<bunko_core::engines::LicenseClass> {
+    use bunko_core::engines::LicenseClass;
+    let mut out = vec![LicenseClass::Permissive];
+    if cfg!(feature = "gpl-models") {
+        out.push(LicenseClass::Gpl);
+    }
+    if cfg!(feature = "nc-models") {
+        out.push(LicenseClass::NonCommercial);
+    }
+    out
+}
+
 /// The flavor the updater looks up (`artifacts[target][flavor]`, `docker[flavor]`).
 /// `MOKURO_UPDATE_FLAVOR` overrides it (a container that should be told to pull another
 /// tag, e.g. `full-cuda` for `:<ver>-cuda`; the release images no longer set it: `-cuda`
@@ -60,6 +75,11 @@ pub fn update_flavor() -> &'static str {
 }
 
 fn main() {
+    // MOKURO_ADMIN_PASSWORD leaves the environment before anything is started, so no
+    // child (a processor, the OCR worker, a tunnel, a restart) inherits it; the setup
+    // keeps its value.
+    // SAFETY: the first thing `main` does: one thread, nothing reads the environment.
+    unsafe { bunko_server::accounts::take_admin_password_env() };
     // Old macOS versions pass -psn_… to apps the Finder starts.
     let args: Vec<std::ffi::OsString> = std::env::args_os()
         .enumerate()

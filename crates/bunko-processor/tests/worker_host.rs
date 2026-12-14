@@ -215,6 +215,7 @@ fn bench(bid: &str) -> Op {
         sample: "/samples/sample.cbz".into(),
         pages: 4,
         precision_only: false,
+        budget_seconds: None,
     })
 }
 

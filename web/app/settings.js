@@ -72,7 +72,7 @@
   function statusLine(s) {
     if (!s || !s.state) return 'Not run yet on this machine.';
     const when = s.updated_at ? new Date(s.updated_at * 1000).toLocaleString() : '';
-    return 'Last status: ' + s.state + (s.library ? ' to ' + s.library : '') + (s.sessions ? ', ' + s.sessions + ' session(s)' : '') + (when ? ' (' + when + ')' : '');
+    return 'Last status: ' + s.state + (s.library ? ' to ' + s.library : '') + (s.sessions ? ', ' + s.sessions + (s.sessions === 1 ? ' session' : ' sessions') : '') + (when ? ' (' + when + ')' : '');
   }
 
   async function loadProcessor() {
@@ -101,7 +101,12 @@
       '<ul class="notes">' + (c.notes || []).concat(warning ? [warning] : []).map((n) => '<li>' + esc(n) + '</li>').join('') + '</ul></div>';
   }
 
+  function clearConnectionResult() {
+    $('ptest').replaceChildren();
+  }
+
   async function testProcessor() {
+    clearConnectionResult();
     const btn = $('p-test');
     showError($('err-proc'), null);
     const f = procForm();
@@ -114,11 +119,15 @@
   }
 
   async function saveProcessor() {
+    clearConnectionResult();
+    if (!$('p-sessions').reportValidity() || !$('p-mem').reportValidity()) return;
     const btn = $('p-save');
     showError($('err-proc'), null);
     setBusy(btn, true, 'Saving…');
     try {
-      const r = await post('/app/api/processor/config', procForm());
+      const fields = procForm();
+      const r = await post('/app/api/processor/config', fields);
+      $('update-auto-proc').checked = fields.auto_update;
       $('ptest').innerHTML = r.connection ? connectionResult(r.connection, r.warning) : '';
       $('p-pass').value = '';
       toast('Saved. Restart the processor to apply.');
@@ -211,7 +220,7 @@
     await loadAutoUpdate();
   }
 
-  // The opt-in: the library server's update.auto and/or the processor's
+  // The switch: the library server's update.auto and/or the processor's
   // processor.auto_update, whichever this machine has.
   async function loadAutoUpdate() {
     showError($('err-update-auto'), null);
@@ -236,7 +245,7 @@
         public_name: p.public_name || '', max_sessions: p.max_sessions, storage: p.storage,
         archive_memory_mb: p.archive_memory_mb, auto_update: box.checked,
       });
-      loaded.processor = false;
+      $('p-auto').checked = box.checked;
       toast(box.checked ? 'Automatic updates on. Restart the processor to apply.' : 'Automatic updates off. Restart the processor to apply.');
     } catch (e) { box.checked = !box.checked; showError($('err-update-auto'), e); }
   }
@@ -244,6 +253,12 @@
   const LOADERS = { processor: loadProcessor, ocr: loadOcr, logs: loadLogs, doctor: () => {}, update: loadUpdate };
 
   document.addEventListener('DOMContentLoaded', async () => {
+    // No processor on this machine: its settings have nothing behind them; pairing does.
+    const here = await info().catch(() => null);
+    if (here && here.role !== 'processor' && !here.processor_config_exists) {
+      window.location.replace('/app/setup/processor');
+      return;
+    }
     wirePickers();
     wireJobs();
     document.querySelectorAll('.settings-rail a[data-section]').forEach((a) => {
@@ -254,6 +269,8 @@
       });
     });
     window.addEventListener('popstate', () => show(current() || 'processor', false));
+    $('pform').addEventListener('input', clearConnectionResult);
+    $('p-tls').addEventListener('change', clearConnectionResult);
     $('p-test').onclick = testProcessor;
     $('p-save').onclick = saveProcessor;
     $('p-start').onclick = startProcessor;

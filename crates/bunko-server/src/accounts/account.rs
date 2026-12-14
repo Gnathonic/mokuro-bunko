@@ -79,11 +79,14 @@ async fn authenticate(
     let refused = || json_error(401, "Authentication required");
     let db = d.db.clone();
     match auth_header(headers) {
-        AuthHeader::Bearer(token) => match blocking(move || db.resolve_auth_token(&token)).await? {
-            Ok(Some(user)) => Ok(user),
-            Ok(None) => Err(refused()),
-            Err(e) => Err(db_failed("token lookup", &e)),
-        },
+        AuthHeader::Bearer(token) => {
+            let (core, h) = (d.core.clone(), headers.clone());
+            match blocking(move || super::local::token_user(&core, &db, &token, &h)).await? {
+                Ok(Some(user)) => Ok(user),
+                Ok(None) => Err(refused()),
+                Err(e) => Err(db_failed("token lookup", &e)),
+            }
+        }
         AuthHeader::Basic(username, password) => {
             let key = client.limiter_key(&username);
             if let Err(retry) = d.core.login_limiter.allow(&key) {

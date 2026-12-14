@@ -13,6 +13,15 @@
 //!   and the bundle is sealed again (`codesign --force --deep -s -`), so
 //!   `codesign --verify` passes after the update as it did before.
 //! * **Linux**: just the executable.
+//! * **Every platform**: Bunko's window, [`WINDOW_HELPER`] beside the executable (on
+//!   macOS in the bundle's `Contents/MacOS`, beside the program), exactly as the new
+//!   release's download has it: installed or replaced when the download has one,
+//!   removed when it has none (a server or lite build, a release built without it), so
+//!   the install holds the files a fresh install of that release holds. The tray runs
+//!   it only when its `--version` is the tray's own (`bunko_tray::window`).
+//!
+//! Nothing else of the download is installed: licence files, `run.bat`, `share/` stay
+//! as the first install left them.
 //!
 //! A release download is unpacked into a staging folder next to the executable first
 //! ([`unpack`]); [`Plan::commit`] then puts the files in place, and [`Plan::seal`]
@@ -29,6 +38,23 @@ pub const WINDOWS_CLI_EXE: &str = "mokuro-bunko-cli.exe";
 /// `IMAGE_SUBSYSTEM_WINDOWS_GUI` / `_CUI` in a PE optional header.
 pub const PE_SUBSYSTEM_GUI: u16 = 2;
 pub const PE_SUBSYSTEM_CONSOLE: u16 = 3;
+
+/// Bunko's window (crates/bunko-window, docs/rust-port/GUI.md §8): its file name beside
+/// the program, where the tray looks for it (`bunko_tray::window::HELPER`).
+pub const WINDOW_HELPER: &str = if cfg!(windows) {
+    "mokuro-bunko-window.exe"
+} else {
+    "mokuro-bunko-window"
+};
+
+/// The window's file name in a download of kind `kind`: a Windows zip has the `.exe`.
+pub fn window_helper_in(kind: Kind) -> &'static str {
+    if kind == Kind::Zip {
+        "mokuro-bunko-window.exe"
+    } else {
+        "mokuro-bunko-window"
+    }
+}
 
 /// The PE header's subsystem field: its offset in `bytes` (an `.exe`).
 fn pe_subsystem_offset(bytes: &[u8]) -> Option<usize> {
@@ -104,6 +130,8 @@ pub struct Plan {
     pub gui_copies: Vec<PathBuf>,
     /// macOS app bundles of this install (refreshed and sealed again).
     pub bundles: Vec<PathBuf>,
+    /// Where Bunko's window goes: [`WINDOW_HELPER`] beside `exe` (there or not).
+    pub window: PathBuf,
 }
 
 impl Plan {
@@ -114,6 +142,7 @@ impl Plan {
             cli_copies: Vec::new(),
             gui_copies: Vec::new(),
             bundles: Vec::new(),
+            window: exe.with_file_name(WINDOW_HELPER),
         }
     }
 
@@ -163,9 +192,55 @@ impl Plan {
     }
 
     /// Put the unpacked release in place: the running executable first (its failure
-    /// changes nothing), then the other copies and the bundles' files, best effort.
-    /// Seal the bundles afterwards ([`Plan::seal`]), once the staging folder is gone.
+    /// changes nothing), then the other copies, Bunko's window and the bundles' files,
+    /// best effort. Seal the bundles afterwards ([`Plan::seal`]), once the staging
+    /// folder is gone.
     pub fn commit(&self, new: &Unpacked) -> Result<(), UpdateError> {
+        self.commit_with(new, |main| self_replace::self_replace(main))
+    }
+
+    /// [`Plan::commit`], with `replace_running` putting the new program in place of the
+    /// running one (`self_replace`; tests give an install in a folder of their own).
+    ///
+    /// Bunko's window is copied beside its place before the program changes (a copy
+    /// that cannot be written there fails the update with nothing changed), and renamed
+    /// into place once the program is (Windows: a running window's file is renamed
+    /// aside, which Windows allows; the open window keeps running the old file until
+    /// the tray, restarting into the update, closes it). A rename that fails takes the
+    /// old window away too, so the tray opens pages in the browser. A download without
+    /// a window removes the one an earlier release left.
+    pub fn commit_with(
+        &self,
+        new: &Unpacked,
+        replace_running: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> Result<(), UpdateError> {
+        let window_new = match &new.window {
+            Some(w) => Some(stage_beside(w, &self.window)?),
+            None => None,
+        };
+        let r = self.commit_programs(new, replace_running);
+        if r.is_err() {
+            if let Some(tmp) = &window_new {
+                let _ = std::fs::remove_file(tmp);
+            }
+            return r;
+        }
+        place_window(window_new.as_deref(), &self.window);
+        for b in &self.bundles {
+            if let Some(contents) = &new.app_contents
+                && let Err(e) = refresh_bundle(b, contents)
+            {
+                tracing::warn!("update: {} not refreshed: {e}", b.display());
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_programs(
+        &self,
+        new: &Unpacked,
+        replace_running: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> Result<(), UpdateError> {
         let want_gui = self.exe_is_gui || !self.gui_copies.is_empty();
         let gui_new = match &new.gui {
             Some(g) => Some(g.clone()),
@@ -180,7 +255,7 @@ impl Plan {
             (Some(g), true) => g.clone(),
             _ => new.cli.clone(),
         };
-        self_replace::self_replace(&main).map_err(UpdateError::Io)?;
+        replace_running(&main).map_err(UpdateError::Io)?;
         for copy in &self.cli_copies {
             if let Err(e) = install_copy(&new.cli, copy) {
                 tracing::warn!("update: {} not replaced: {e}", copy.display());
@@ -191,13 +266,6 @@ impl Plan {
                 if let Err(e) = install_copy(g, copy) {
                     tracing::warn!("update: {} not replaced: {e}", copy.display());
                 }
-            }
-        }
-        for b in &self.bundles {
-            if let Some(contents) = &new.app_contents
-                && let Err(e) = refresh_bundle(b, contents)
-            {
-                tracing::warn!("update: {} not refreshed: {e}", b.display());
             }
         }
         Ok(())
@@ -246,21 +314,108 @@ pub fn install_copy(src: &Path, dest: &Path) -> std::io::Result<()> {
 pub fn replace_file(new: &Path, target: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
-        if !target.exists() {
-            return std::fs::rename(new, target);
-        }
-        let old = target.with_extension("exe.old");
-        let _ = std::fs::remove_file(&old);
-        std::fs::rename(target, &old)?;
-        if let Err(e) = std::fs::rename(new, target) {
-            let _ = std::fs::rename(&old, target);
-            return Err(e);
-        }
-        let _ = std::fs::remove_file(&old);
-        Ok(())
+        replace_aside(new, target)
     }
     #[cfg(not(windows))]
     std::fs::rename(new, target)
+}
+
+/// `<target>.old`: where a running executable is moved aside (Windows).
+fn aside_path(target: &Path) -> PathBuf {
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    target.with_file_name(format!("{name}.old"))
+}
+
+/// The Windows way of [`replace_file`] (built everywhere, so it is tested everywhere):
+/// the old file is renamed aside first, then `new` is renamed into place; the old one
+/// is deleted when nothing runs it, else the next update deletes it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn replace_aside(new: &Path, target: &Path) -> std::io::Result<()> {
+    if !target.exists() {
+        return std::fs::rename(new, target);
+    }
+    let old = aside_path(target);
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(target, &old)?;
+    if let Err(e) = std::fs::rename(new, target) {
+        let _ = std::fs::rename(&old, target);
+        return Err(e);
+    }
+    let _ = std::fs::remove_file(&old);
+    Ok(())
+}
+
+/// Take the program at `path` away. A running one on Windows cannot be deleted but can
+/// be renamed: it moves aside (`<name>.old`, deleted once nothing runs it, at the latest
+/// by the next update). Ok when nothing is left at `path`.
+pub fn retire_file(path: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(path).is_err() {
+        return Ok(());
+    }
+    if std::fs::remove_file(path).is_ok() {
+        return Ok(());
+    }
+    let old = aside_path(path);
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(path, &old)?;
+    let _ = std::fs::remove_file(&old);
+    Ok(())
+}
+
+/// Copy `src` beside `dest` as `.<name>.new` (executable), ready to be renamed into place.
+fn stage_beside(src: &Path, dest: &Path) -> Result<PathBuf, UpdateError> {
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dest.with_file_name(format!(".{name}.new"));
+    let _ = std::fs::remove_file(&tmp);
+    let r = std::fs::copy(src, &tmp).and_then(|_| set_executable(&tmp));
+    if let Err(e) = r {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(UpdateError::Io(std::io::Error::new(
+            e.kind(),
+            format!("{}: {e}", tmp.display()),
+        )));
+    }
+    Ok(tmp)
+}
+
+/// Bunko's window after the program changed: `staged` (from [`stage_beside`]) renamed to
+/// `dest`, or, when the new release has none, the old one at `dest` taken away. A rename
+/// that fails takes the old one away too: no window of another release stays beside the
+/// program (the tray would refuse it anyway and use the browser).
+fn place_window(staged: Option<&Path>, dest: &Path) {
+    // A window an earlier update renamed aside while it ran (Windows) goes now.
+    let _ = std::fs::remove_file(aside_path(dest));
+    match staged {
+        Some(tmp) => match replace_file(tmp, dest) {
+            Ok(()) => tracing::info!("update: {} installed", dest.display()),
+            Err(e) => {
+                let _ = std::fs::remove_file(tmp);
+                tracing::warn!(
+                    "update: {} not replaced ({e}): pages open in the browser until the next update",
+                    dest.display()
+                );
+                if let Err(e) = retire_file(dest) {
+                    tracing::warn!("update: the old {} stays: {e}", dest.display());
+                }
+            }
+        },
+        None => {
+            if std::fs::symlink_metadata(dest).is_ok() {
+                match retire_file(dest) {
+                    Ok(()) => {
+                        tracing::info!("update: {} removed (this release has none)", dest.display())
+                    }
+                    Err(e) => tracing::warn!("update: the old {} stays: {e}", dest.display()),
+                }
+            }
+        }
+    }
 }
 
 pub fn set_executable(path: &Path) -> std::io::Result<()> {
@@ -347,6 +502,8 @@ pub struct Unpacked {
     pub gui: Option<PathBuf>,
     /// The new app bundle's `Contents` (macOS).
     pub app_contents: Option<PathBuf>,
+    /// The new release's window ([`WINDOW_HELPER`]), when the download has one.
+    pub window: Option<PathBuf>,
 }
 
 impl Unpacked {
@@ -382,7 +539,9 @@ impl Kind {
 
 /// Unpack the downloaded `archive` (kind `kind`) into the folder `out`: the program
 /// named `binary` (found by file name; in a Windows zip the console build
-/// `mokuro-bunko-cli.exe` and the app `binary`), and the macOS app's `Contents`.
+/// `mokuro-bunko-cli.exe` and the app `binary`), Bunko's window when the download has
+/// it ([`window_helper_in`], found by file name), and the macOS app's `Contents`.
+/// Nothing but these is taken from the download.
 pub fn unpack(
     archive: &Path,
     kind: Kind,
@@ -401,6 +560,7 @@ pub fn unpack(
         cli: cli.clone(),
         gui: None,
         app_contents: None,
+        window: None,
     };
     let r = match kind {
         Kind::TarGz => unpack_tar(archive, binary, &mut un),
@@ -410,7 +570,14 @@ pub fn unpack(
             .map(drop)
             .map_err(UpdateError::Io),
     };
-    if let Err(e) = r.and_then(|()| set_executable(&cli).map_err(UpdateError::Io)) {
+    let r = r.and_then(|()| {
+        set_executable(&cli)?;
+        if let Some(w) = &un.window {
+            set_executable(w)?;
+        }
+        Ok(())
+    });
+    if let Err(e) = r {
         un.remove();
         return Err(e);
     }
@@ -426,6 +593,7 @@ fn unpack_tar(archive: &Path, binary: &str, un: &mut Unpacked) -> Result<(), Upd
     let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(std::fs::File::open(archive)?));
     let mut found = false;
     let contents = un.dir.join("app").join("Contents");
+    let window = window_helper_in(Kind::TarGz);
     for entry in tar.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.to_path_buf();
@@ -440,6 +608,18 @@ fn unpack_tar(archive: &Path, binary: &str, un: &mut Unpacked) -> Result<(), Upd
             entry.read_to_end(&mut bytes)?;
             std::fs::write(&un.cli, bytes)?;
             found = true;
+            continue;
+        }
+        // Bunko's window, the same way (the bundle's copy is a hard link to it too).
+        if un.window.is_none()
+            && entry.header().entry_type().is_file()
+            && path.file_name().is_some_and(|n| n == window)
+        {
+            let out = un.dir.join(window);
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes)?;
+            std::fs::write(&out, bytes)?;
+            un.window = Some(out);
             continue;
         }
         // The app bundle's Contents, without its program (a link entry has no data).
@@ -513,6 +693,12 @@ fn unpack_zip(archive: &Path, binary: &str, un: &mut Unpacked) -> Result<(), Upd
             )));
         }
     }
+    let window = window_helper_in(Kind::Zip);
+    if let Some(name) = find(window) {
+        let out = un.dir.join(window);
+        read(&name, &out)?;
+        un.window = Some(out);
+    }
     Ok(())
 }
 
@@ -564,6 +750,13 @@ fn unpack_dmg(archive: &Path, binary: &str, un: &mut Unpacked) -> Result<(), Upd
             )));
         }
         std::fs::copy(&cli, &un.cli)?;
+        let window = window_helper_in(Kind::Dmg);
+        let in_app = contents.join("MacOS").join(window);
+        if in_app.is_file() {
+            let out = un.dir.join(window);
+            std::fs::copy(&in_app, &out)?;
+            un.window = Some(out);
+        }
         un.app_contents = Some(contents);
         Ok(())
     })();
@@ -779,6 +972,347 @@ mod tests {
             b"new-gui"
         );
         assert!(!dir.join(".mokuro-bunko.exe.new").exists());
+    }
+
+    /// The files directly in `dir` (names), sorted; folders end in `/`.
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                let n = e.file_name().to_string_lossy().into_owned();
+                if e.file_type().unwrap().is_dir() {
+                    n + "/"
+                } else {
+                    n
+                }
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[cfg(unix)]
+    fn is_exec(p: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o111 == 0o111
+    }
+
+    /// A Linux download (`xtask dist`): the program, licences and, when built with it,
+    /// Bunko's window, all at the top.
+    fn linux_download(path: &Path, version: &str, window: bool) {
+        let prog = format!("prog-{version}");
+        let win = format!("window-{version}");
+        let mut files: Vec<(&str, &[u8])> = vec![
+            ("top/LICENSE", b"licence"),
+            ("top/THIRD-PARTY-LICENSES.md", b"third"),
+            ("top/mokuro-bunko", prog.as_bytes()),
+        ];
+        if window {
+            files.push(("top/mokuro-bunko-window", win.as_bytes()));
+        }
+        tar_gz(path, &files, &[]);
+    }
+
+    /// An install updated in place (Linux layout): the folder `dir` with the program
+    /// and, when `window`, the window of `version`.
+    fn linux_install(dir: &Path, version: &str, window: bool) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let exe = dir.join("mokuro-bunko");
+        std::fs::write(&exe, format!("prog-{version}")).unwrap();
+        if window {
+            std::fs::write(dir.join("mokuro-bunko-window"), format!("window-{version}")).unwrap();
+        }
+        exe
+    }
+
+    /// The test's stand-in for `self_replace`: the new program over `exe`.
+    fn replace_at(exe: &Path) -> impl FnOnce(&Path) -> std::io::Result<()> + '_ {
+        move |new: &Path| install_copy(new, exe)
+    }
+
+    /// Unpack `download` beside (not in) the install and commit it to `plan`.
+    fn update(
+        d: &Path,
+        download: &Path,
+        kind: Kind,
+        binary: &str,
+        plan: &Plan,
+    ) -> Result<(), UpdateError> {
+        let un = unpack(download, kind, binary, &d.join("staging")).unwrap();
+        let r = plan.commit_with(&un, replace_at(&plan.exe));
+        un.remove();
+        r
+    }
+
+    #[test]
+    fn unpack_takes_the_window_when_the_download_has_it() {
+        use std::io::Write;
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("a.tar.gz");
+        linux_download(&a, "2", true);
+        let un = unpack(&a, Kind::TarGz, "mokuro-bunko", &d.path().join("s")).unwrap();
+        let w = un.window.clone().unwrap();
+        assert_eq!(std::fs::read(&w).unwrap(), b"window-2");
+        #[cfg(unix)]
+        assert!(is_exec(&w));
+        // Only the programs: no licence, nothing else of the download.
+        assert_eq!(
+            listing(&d.path().join("s")),
+            ["mokuro-bunko", "mokuro-bunko-window"]
+        );
+        let b = d.path().join("b.tar.gz");
+        linux_download(&b, "2", false);
+        let un = unpack(&b, Kind::TarGz, "mokuro-bunko", &d.path().join("t")).unwrap();
+        assert!(un.window.is_none());
+        // The Windows zip.
+        let z = d.path().join("w.zip");
+        {
+            let mut zw = zip::ZipWriter::new(std::fs::File::create(&z).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            for (n, body) in [
+                ("top/mokuro-bunko.exe", &b"gui"[..]),
+                ("top/mokuro-bunko-cli.exe", b"cli"),
+                ("top/mokuro-bunko-window.exe", b"win"),
+                ("top/run.bat", b"bat"),
+            ] {
+                zw.start_file(n, o).unwrap();
+                zw.write_all(body).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let un = unpack(&z, Kind::Zip, "mokuro-bunko.exe", &d.path().join("u")).unwrap();
+        assert_eq!(std::fs::read(un.window.unwrap()).unwrap(), b"win");
+        assert_eq!(std::fs::read(&un.cli).unwrap(), b"cli");
+    }
+
+    /// The macOS archive holds the window at the top and, hard-linked, in the bundle's
+    /// `Contents/MacOS`: the updater gets the real file.
+    #[test]
+    fn unpack_takes_the_window_of_a_macos_archive() {
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("m.tar.gz");
+        tar_gz(
+            &a,
+            &[
+                ("top/mokuro-bunko", b"cli-new"),
+                ("top/mokuro-bunko-window", b"window-new"),
+                ("top/mokuro-bunko.app/Contents/Info.plist", b"plist-new"),
+            ],
+            &[
+                (
+                    "top/mokuro-bunko.app/Contents/MacOS/mokuro-bunko",
+                    "top/mokuro-bunko",
+                ),
+                (
+                    "top/mokuro-bunko.app/Contents/MacOS/mokuro-bunko-window",
+                    "top/mokuro-bunko-window",
+                ),
+            ],
+        );
+        let un = unpack(&a, Kind::TarGz, "mokuro-bunko", &d.path().join("s")).unwrap();
+        assert_eq!(std::fs::read(un.window.unwrap()).unwrap(), b"window-new");
+        assert!(!un.app_contents.unwrap().join("MacOS").exists());
+    }
+
+    /// After an update the install has the programs a fresh install of the new release
+    /// has: the window appears (an update from a release without one), is replaced, or
+    /// goes (a download without one), whatever was there before.
+    #[test]
+    fn an_update_leaves_the_programs_of_a_fresh_install() {
+        for (had, gets) in [(false, true), (true, true), (true, false), (false, false)] {
+            let d = tempfile::tempdir().unwrap();
+            let exe = linux_install(&d.path().join("install"), "1", had);
+            // What an earlier update renamed aside while that window ran (Windows).
+            std::fs::write(exe.with_file_name("mokuro-bunko-window.old"), b"window-0").unwrap();
+            let a = d.path().join("a.tar.gz");
+            linux_download(&a, "2", gets);
+            let mut plan = Plan::empty(&exe);
+            plan.window = exe.with_file_name("mokuro-bunko-window");
+            update(d.path(), &a, Kind::TarGz, "mokuro-bunko", &plan).unwrap();
+            let dir = d.path().join("install");
+            let want: &[&str] = if gets {
+                &["mokuro-bunko", "mokuro-bunko-window"]
+            } else {
+                &["mokuro-bunko"]
+            };
+            assert_eq!(listing(&dir), want, "had {had}, gets {gets}");
+            assert_eq!(std::fs::read(&exe).unwrap(), b"prog-2");
+            if gets {
+                let w = dir.join("mokuro-bunko-window");
+                assert_eq!(std::fs::read(&w).unwrap(), b"window-2");
+                #[cfg(unix)]
+                assert!(is_exec(&w));
+            }
+        }
+    }
+
+    /// The Windows install (the pair and the window, `.exe`), updated from the zip.
+    #[test]
+    fn a_windows_update_replaces_the_pair_and_the_window() {
+        use std::io::Write;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("install");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut old_gui = fake_exe(PE_SUBSYSTEM_GUI);
+        old_gui.extend_from_slice(b"old");
+        std::fs::write(dir.join(WINDOWS_GUI_EXE), &old_gui).unwrap();
+        std::fs::write(dir.join(WINDOWS_CLI_EXE), fake_exe(PE_SUBSYSTEM_CONSOLE)).unwrap();
+        std::fs::write(dir.join("mokuro-bunko-window.exe"), b"window-1").unwrap();
+        std::fs::write(dir.join("run.bat"), b"bat-1").unwrap();
+        let z = d.path().join("w.zip");
+        let mut new_gui = fake_exe(PE_SUBSYSTEM_GUI);
+        new_gui.extend_from_slice(b"new");
+        let mut new_cli = fake_exe(PE_SUBSYSTEM_CONSOLE);
+        new_cli.extend_from_slice(b"new");
+        {
+            let mut zw = zip::ZipWriter::new(std::fs::File::create(&z).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            for (n, body) in [
+                ("top/mokuro-bunko.exe", &new_gui[..]),
+                ("top/mokuro-bunko-cli.exe", &new_cli[..]),
+                ("top/mokuro-bunko-window.exe", b"window-2"),
+                ("top/run.bat", b"bat-2"),
+            ] {
+                zw.start_file(n, o).unwrap();
+                zw.write_all(body).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        // The tray's server runs the app (GUI) build.
+        let mut plan = Plan::empty(&dir.join(WINDOWS_GUI_EXE));
+        plan.add_windows();
+        plan.window = dir.join("mokuro-bunko-window.exe");
+        update(d.path(), &z, Kind::Zip, WINDOWS_GUI_EXE, &plan).unwrap();
+        assert_eq!(
+            listing(&dir),
+            [
+                "mokuro-bunko-cli.exe",
+                "mokuro-bunko-window.exe",
+                "mokuro-bunko.exe",
+                "run.bat"
+            ]
+        );
+        assert_eq!(std::fs::read(dir.join(WINDOWS_GUI_EXE)).unwrap(), new_gui);
+        assert_eq!(std::fs::read(dir.join(WINDOWS_CLI_EXE)).unwrap(), new_cli);
+        assert_eq!(
+            std::fs::read(dir.join("mokuro-bunko-window.exe")).unwrap(),
+            b"window-2"
+        );
+        // Only the programs change: run.bat stays as the install had it.
+        assert_eq!(std::fs::read(dir.join("run.bat")).unwrap(), b"bat-1");
+    }
+
+    /// The macOS bundle: the window lands in `Contents/MacOS` beside the program (then
+    /// the bundle is sealed again, with it).
+    #[test]
+    fn a_macos_update_puts_the_window_in_the_bundle() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("Mokuro Bunko.app");
+        let macos = app.join("Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::write(macos.join("mokuro-bunko"), b"cli-old").unwrap();
+        std::fs::write(app.join("Contents/Info.plist"), b"plist-old").unwrap();
+        let a = d.path().join("m.tar.gz");
+        tar_gz(
+            &a,
+            &[
+                ("top/mokuro-bunko", b"cli-new"),
+                ("top/mokuro-bunko-window", b"window-new"),
+                ("top/mokuro-bunko.app/Contents/Info.plist", b"plist-new"),
+            ],
+            &[(
+                "top/mokuro-bunko.app/Contents/MacOS/mokuro-bunko-window",
+                "top/mokuro-bunko-window",
+            )],
+        );
+        let mut plan = Plan::empty(&macos.join("mokuro-bunko"));
+        plan.add_macos();
+        plan.window = macos.join("mokuro-bunko-window");
+        update(d.path(), &a, Kind::TarGz, "mokuro-bunko", &plan).unwrap();
+        assert_eq!(listing(&macos), ["mokuro-bunko", "mokuro-bunko-window"]);
+        assert_eq!(
+            std::fs::read(macos.join("mokuro-bunko-window")).unwrap(),
+            b"window-new"
+        );
+        assert_eq!(
+            std::fs::read(app.join("Contents/Info.plist")).unwrap(),
+            b"plist-new"
+        );
+    }
+
+    /// The program cannot be replaced: nothing changes, the window included, and
+    /// nothing is left beside it.
+    #[test]
+    fn a_failed_program_swap_changes_no_window() {
+        let d = tempfile::tempdir().unwrap();
+        let exe = linux_install(&d.path().join("install"), "1", true);
+        let a = d.path().join("a.tar.gz");
+        linux_download(&a, "2", true);
+        let mut plan = Plan::empty(&exe);
+        plan.window = exe.with_file_name("mokuro-bunko-window");
+        let un = unpack(&a, Kind::TarGz, "mokuro-bunko", &d.path().join("s")).unwrap();
+        let r = plan.commit_with(&un, |_| Err(std::io::Error::other("busy")));
+        assert!(r.is_err());
+        let dir = d.path().join("install");
+        assert_eq!(listing(&dir), ["mokuro-bunko", "mokuro-bunko-window"]);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"prog-1");
+        assert_eq!(
+            std::fs::read(dir.join("mokuro-bunko-window")).unwrap(),
+            b"window-1"
+        );
+        // The window's copy cannot even be written beside its place: the update fails
+        // before the program changes.
+        std::fs::create_dir_all(dir.join(".mokuro-bunko-window.new/x")).unwrap();
+        let r = plan.commit_with(&un, replace_at(&exe));
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"prog-1");
+    }
+
+    /// The program changed but the window cannot be put in its place (on Windows: a file
+    /// that can be neither renamed nor deleted; here a folder in its way): the update
+    /// stands, and no window of the old release stays where the tray would start it, so
+    /// pages open in the browser until the next update. (Unix: a rename onto a folder
+    /// fails; Windows would move the folder aside.)
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_window_swap_leaves_the_browser() {
+        let d = tempfile::tempdir().unwrap();
+        let exe = linux_install(&d.path().join("install"), "1", false);
+        let dir = d.path().join("install");
+        std::fs::create_dir_all(dir.join("mokuro-bunko-window/in-the-way")).unwrap();
+        let a = d.path().join("a.tar.gz");
+        linux_download(&a, "2", true);
+        let mut plan = Plan::empty(&exe);
+        plan.window = exe.with_file_name("mokuro-bunko-window");
+        update(d.path(), &a, Kind::TarGz, "mokuro-bunko", &plan).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"prog-2");
+        assert!(!dir.join("mokuro-bunko-window").is_file());
+        assert!(!dir.join(".mokuro-bunko-window.new").exists());
+    }
+
+    /// The Windows way of replacing a file (a running one is renamed aside, never
+    /// overwritten), and taking one away.
+    #[test]
+    fn replace_aside_and_retire() {
+        let d = tempfile::tempdir().unwrap();
+        let t = d.path().join("mokuro-bunko-window.exe");
+        let n = d.path().join(".mokuro-bunko-window.exe.new");
+        std::fs::write(&t, b"old").unwrap();
+        std::fs::write(&n, b"new").unwrap();
+        // An `.old` an earlier update could not delete (its window ran) goes now.
+        std::fs::write(d.path().join("mokuro-bunko-window.exe.old"), b"older").unwrap();
+        replace_aside(&n, &t).unwrap();
+        assert_eq!(std::fs::read(&t).unwrap(), b"new");
+        assert_eq!(listing(d.path()), ["mokuro-bunko-window.exe"]);
+        // Nothing there: just renamed in.
+        std::fs::write(&n, b"newer").unwrap();
+        std::fs::remove_file(&t).unwrap();
+        replace_aside(&n, &t).unwrap();
+        assert_eq!(std::fs::read(&t).unwrap(), b"newer");
+        retire_file(&t).unwrap();
+        assert!(listing(d.path()).is_empty());
+        retire_file(&t).unwrap();
     }
 
     #[test]

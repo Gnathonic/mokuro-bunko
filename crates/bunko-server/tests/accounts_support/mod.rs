@@ -73,7 +73,20 @@ impl Env {
         self.deps.core.config.write()
     }
 
-    pub async fn send(&self, req: Request<Body>) -> Resp {
+    /// Send `req`, naming this server as its host when it names none, as every
+    /// HTTP/1.1 client does.
+    pub async fn send(&self, mut req: Request<Body>) -> Resp {
+        if !req.headers().contains_key(http::header::HOST) {
+            req.headers_mut().insert(
+                http::header::HOST,
+                http::HeaderValue::from_static("localhost:18100"),
+            );
+        }
+        send(self.app(), req).await
+    }
+
+    /// Send `req` exactly as built (a request with no `Host`).
+    pub async fn send_as_is(&self, req: Request<Body>) -> Resp {
         send(self.app(), req).await
     }
 }

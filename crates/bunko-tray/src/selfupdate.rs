@@ -67,6 +67,12 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
 
 /// The version of the program at `exe` (`--version`, at most `timeout`).
 pub fn query_version(exe: &Path, timeout: Duration) -> Option<String> {
+    parse_version_output(&version_output(exe, timeout)?)
+}
+
+/// What `<exe> --version` writes on its standard output, when it answers within
+/// `timeout` (killed after it). No window on Windows.
+pub fn version_output(exe: &Path, timeout: Duration) -> Option<String> {
     let mut cmd = Command::new(exe);
     cmd.arg("--version")
         .stdin(Stdio::null())
@@ -92,7 +98,7 @@ pub fn query_version(exe: &Path, timeout: Duration) -> Option<String> {
     }
     let mut out = String::new();
     std::io::Read::read_to_string(&mut child.stdout.take()?, &mut out).ok()?;
-    parse_version_output(&out)
+    Some(out)
 }
 
 /// What an instance the tray runs is doing, as far as the restart is concerned.

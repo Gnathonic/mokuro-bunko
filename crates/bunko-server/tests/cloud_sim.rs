@@ -386,7 +386,7 @@ async fn the_connect_probe_checks_each_provider_on_cloudsim() {
             access_token: sim.token(p, ACCOUNT).access_token,
         };
         let (_, report) = ops
-            .inspect(backend, &auth, ROOT, false, scratch.path(), &ours)
+            .inspect(backend, &auth, ROOT, false, scratch.path(), (&ours).into())
             .await
             .unwrap_or_else(|e| panic!("{p:?}: {e}"));
         assert!(report.found, "{p:?}: {report:?}");
@@ -404,7 +404,7 @@ async fn the_connect_probe_checks_each_provider_on_cloudsim() {
             ROOT,
             false,
             scratch.path(),
-            &ours,
+            (&ours).into(),
         )
         .await
         .unwrap();

@@ -24,6 +24,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 use bunko_core::StorageLayout;
 use bunko_core::config::UpgradeConfig;
@@ -128,6 +129,8 @@ pub type Query = Box<dyn FnOnce(&mut Scheduler) + Send>;
 pub enum Msg {
     /// The 1 s timer.
     Tick,
+    /// A complete cloud listing is now available.
+    LibraryReady,
     /// A full library walk finished (`epoch` guards against a settings change during it).
     Walked {
         epoch: u64,
@@ -246,6 +249,7 @@ impl Msg {
     pub(crate) fn kind_name(&self) -> &'static str {
         match self {
             Msg::Tick => "Tick",
+            Msg::LibraryReady => "LibraryReady",
             Msg::Walked { .. } => "Walked",
             Msg::WalkedPart { .. } => "WalkedPart",
             Msg::DirectUpgraded { .. } => "DirectUpgraded",
@@ -351,7 +355,9 @@ pub struct Scheduler {
     pub failures: Map<String, Value>,
     pub owed: OwedIndex,
     pub walk_epoch: u64,
+    walk_cancel: CancellationToken,
     pub walking: bool,
+    pub waiting_for_library: bool,
     /// The paced direct-replace job is running.
     pub direct_running: bool,
     /// The paced `_n` sweep is running.
@@ -488,7 +494,9 @@ impl Scheduler {
             settings,
             owed: OwedIndex::default(),
             walk_epoch: 0,
+            walk_cancel: CancellationToken::new(),
             walking: false,
+            waiting_for_library: false,
             direct_running: false,
             orphan_sweeping: false,
             orphans_unproven: 0,
@@ -670,6 +678,13 @@ impl Scheduler {
     fn dispatch(&mut self, msg: Msg) {
         match msg {
             Msg::Tick => self.tick(),
+            Msg::LibraryReady => {
+                if self.waiting_for_library && !self.stopping {
+                    self.waiting_for_library = false;
+                    self.bump_page();
+                    self.start_walk();
+                }
+            }
             Msg::Walked { epoch, index } => self.walked(epoch, index),
             Msg::WalkedPart { epoch, part } => self.walked_part(epoch, part),
             Msg::DirectUpgraded { done, failed } => self.direct_upgraded(done, failed),
@@ -841,10 +856,14 @@ impl Scheduler {
 
     /// Start a full walk on a helper thread (single-flight).
     pub fn start_walk(&mut self) {
-        if self.walking {
+        if self.waiting_for_library || self.walking {
             return;
         }
         self.walking = true;
+        self.owed.checked = 0;
+        self.owed.total = 0;
+        self.walk_cancel = CancellationToken::new();
+        let cancel = self.walk_cancel.clone();
         let epoch = self.walk_epoch;
         let library = self.library();
         let rows = self.settings.rows.clone();
@@ -866,7 +885,7 @@ impl Scheduler {
         // and only from a settled index: an unsettled one may not list them yet).
         let prune = self.deps.upgrade.clone().filter(|_| self.store_settled());
         self.run_background(Box::new(move || {
-            let index = super::owed::walk_in_parts(
+            let index = super::owed::walk_with_progress(
                 &library,
                 &rows,
                 facts.as_ref(),
@@ -874,14 +893,19 @@ impl Scheduler {
                     .as_deref()
                     .map(|p| p as &dyn super::owed::UpgradeProbe),
                 &known,
-                super::owed::WALK_PART_EVERY,
-                &mut |part| {
-                    if let Some(tx) = &parts {
-                        let _ = tx.send(Msg::WalkedPart { epoch, part });
-                    }
+                super::owed::WalkProgress {
+                    every: super::owed::WALK_PART_EVERY,
+                    cancel: cancel.clone(),
+                    part: &mut |part| {
+                        if let Some(tx) = &parts {
+                            let _ = tx.send(Msg::WalkedPart { epoch, part });
+                        }
+                    },
                 },
             );
-            if let Some(up) = prune {
+            if !cancel.is_cancelled()
+                && let Some(up) = prune
+            {
                 up.sidecar_facts()
                     .prune_every(super::sidecar_facts::PRUNE_EVERY);
             }
@@ -895,6 +919,15 @@ impl Scheduler {
     /// waiting for all of it.
     fn walked_part(&mut self, epoch: u64, part: OwedIndex) {
         if !self.walking || epoch != self.walk_epoch {
+            return;
+        }
+        let work = !part.volumes.is_empty();
+        self.owed.checked = part.checked;
+        self.owed.total = part.total;
+        if !work {
+            if self.walks == 0 {
+                self.bump_page();
+            }
             return;
         }
         for (rel, mut v) in part.volumes {
@@ -917,7 +950,7 @@ impl Scheduler {
     fn walked(&mut self, epoch: u64, index: OwedIndex) {
         self.walking = false;
         if epoch != self.walk_epoch {
-            // Settings moved during the walk: walk again with the new rows.
+            // A cancelled walk is partial. Only the new settings can publish it.
             self.start_walk();
             return;
         }
@@ -1069,7 +1102,7 @@ impl Scheduler {
 
     /// The OCR loop's "scan": unless every machine is held or nothing can run.
     pub fn maybe_start_scan(&mut self) {
-        if self.scan_active || self.stopping {
+        if self.waiting_for_library || self.scan_active || self.stopping {
             return;
         }
         if self.processing_hold().is_some() {
@@ -1206,6 +1239,7 @@ impl Scheduler {
 
     fn stop(&mut self) {
         self.stopping = true;
+        self.walk_cancel.cancel();
         self.forget_volume_owners();
         // Everything in flight goes back untouched: a shutdown is nobody's failure.
         let sids: Vec<String> = self.sessions.keys().cloned().collect();
@@ -1268,6 +1302,7 @@ impl Scheduler {
             tracing::warn!("could not prune the congestion history: {e}");
         }
         self.walk_epoch += 1;
+        self.walk_cancel.cancel();
         self.prune_failures();
         self.start_walk();
         let order: Vec<String> = self.enabled_rows().iter().map(|r| r.name.clone()).collect();

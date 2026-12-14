@@ -740,10 +740,14 @@ pub struct ProcessorSetupArgs {
     #[arg(long)]
     pub force: bool,
     /// Update automatically to the library's version when it reports a newer one
-    /// (processor.auto_update: true): the running volume finishes first. Never a
-    /// downgrade.
-    #[arg(long)]
+    /// (processor.auto_update: true; the default): the running volume finishes first.
+    /// Never a downgrade.
+    #[arg(long, overrides_with = "no_auto_update")]
     pub auto_update: bool,
+    /// Do not update automatically (processor.auto_update: false): update this
+    /// machine yourself when the library updates.
+    #[arg(long, overrides_with = "auto_update")]
+    pub no_auto_update: bool,
 }
 
 #[cfg(test)]

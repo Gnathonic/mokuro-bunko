@@ -65,7 +65,7 @@ impl Server {
             let facts = self.facts.lock();
             serde_json::to_vec(&facts.get(series).cloned().unwrap_or_default()).unwrap()
         };
-        let dest = self.root.join(series).join("series.json");
+        let dest = bunko_library::fsutil::spelled(&self.root.join(series), "series.json");
         let base = fs::metadata(&dest).ok().and_then(|m| m.version().cloned());
         let tmp = self.scratch.join(format!(
             "compile-{}",
@@ -323,6 +323,141 @@ fn reader_series_write_between_preflight_and_commit_is_merged() {
     t.start(None);
     t.adopted();
     assert_eq!(t.server.calls().len(), 2);
+}
+
+// A reader can write just before the name lookup, or win a conditional create
+// or replace after it. No feed poll should be needed to get the merged file.
+fn race_reader_write(during: FakeOp, replacing: bool) {
+    let t = T::new(FakeBackend::onedrive_like(), &[("S/v.cbz", b"zip")]);
+    t.adopted();
+    if replacing {
+        t.server.compile("S");
+        t.idle();
+    }
+    t.server
+        .facts
+        .lock()
+        .entry("S".into())
+        .or_default()
+        .insert("tag".into(), json!("Bunko"));
+    let reader = series("2026-03-01T00:00:00.000Z", json!({"unit": "chapters"}));
+    let armed = Arc::new(AtomicBool::new(true));
+    {
+        let (fake, armed) = (Arc::downgrade(&t.fake), armed.clone());
+        t.fake.set_call_hook(Some(Arc::new(move |op| {
+            if op == during && armed.swap(false, Ordering::AcqRel) {
+                fake.upgrade()
+                    .unwrap()
+                    .reader_put(&format!("{FOLDER}/S/series.json"), &reader);
+            }
+        })));
+    }
+    t.server.compile("S");
+    t.idle();
+    assert!(!armed.load(Ordering::Acquire));
+    assert!(t.s().conflicts().is_empty(), "{:?}", t.s().conflicts());
+    assert_eq!(t.server.calls().len(), 1);
+    let remote = t.remote_json("S/series.json");
+    assert_eq!(remote["tag"], "Bunko");
+    assert_eq!(remote["unit"], "chapters");
+    assert!(t.s().outbox().iter().all(|o| o.state != "CONFLICT"));
+}
+
+#[test]
+fn first_compile_merges_a_reader_file_found_at_preflight() {
+    race_reader_write(FakeOp::FindNamed, false);
+}
+
+#[test]
+fn first_compile_merges_a_reader_file_created_during_upload() {
+    race_reader_write(FakeOp::Upload, false);
+}
+
+#[test]
+fn second_compile_merges_the_new_version_after_a_conditional_write_fails() {
+    race_reader_write(FakeOp::Upload, true);
+}
+
+fn merge_after_empty_search(name: &str) {
+    let t = T::new(FakeBackend::onedrive_like(), &[("S/v.cbz", b"zip")]);
+    t.adopted();
+    let reader = series("2026-03-01T00:00:00.000Z", json!({"unit": "chapters"}));
+    let file = t.fake.reader_put(&format!("{FOLDER}/S/{name}"), &reader);
+    if name == "series.json" {
+        t.fake.hide_from_search(&file.pid);
+    }
+    t.server
+        .facts
+        .lock()
+        .entry("S".into())
+        .or_default()
+        .insert("tag".into(), json!("Bunko"));
+    t.server.compile("S");
+    t.idle();
+    let remote = t.remote_json(&format!("S/{name}"));
+    assert_eq!(remote["unit"], "chapters");
+    assert_eq!(remote["tag"], "Bunko");
+    assert_eq!(t.server.calls().len(), 1);
+    assert!(t.s().conflicts().is_empty());
+}
+
+#[test]
+fn a_lagging_name_search_does_not_block_the_merge() {
+    merge_after_empty_search("series.json");
+}
+
+#[test]
+fn an_existing_file_with_different_capitalization_is_merged_in_place() {
+    merge_after_empty_search("Series.json");
+}
+
+#[test]
+fn old_create_warnings_clear_only_after_a_merge_and_a_later_write() {
+    let mut t = T::new(
+        FakeBackend::onedrive_like(),
+        &[("A/series.json", b"{}"), ("B/series.json", b"{}")],
+    );
+    t.adopted();
+    t.stop();
+    // Recreate two old conditional-create failures. Only A has since
+    // published its merge. The other error at A must survive the cleanup.
+    {
+        let db = rusqlite::Connection::open(t.tmp.path().join("cloud/s/state.sqlite")).unwrap();
+        for (seq, name) in [(100, "A"), (101, "B")] {
+            let parent = t.fake.node_at(&format!("{FOLDER}/{name}")).unwrap().pid;
+            let path = format!("{name}/series.json");
+            db.execute(
+                "INSERT INTO outbox (op_id, seq, kind, dest, mode, origin, durability, parent_pid, state, created_at, size)
+                 VALUES (?1, ?1, 'put', ?2, 'replace', 'compiler', 'deferred', ?3, 'CONFLICT', 1, 2)",
+                rusqlite::params![seq, path, parent],
+            ).unwrap();
+            db.execute(
+                "INSERT INTO conflict(kind,path,detail,first_seen)
+                 VALUES('lost-write', ?1, 'name already exists', 2)",
+                [&path],
+            )
+            .unwrap();
+            if name == "B" {
+                db.execute("UPDATE ledger SET at = 1 WHERE parent_pid = ?1", [&parent])
+                    .unwrap();
+            }
+        }
+        db.execute(
+            "INSERT INTO conflict(kind,path,detail,first_seen)
+             VALUES('lost-write', 'A/series.json', 'unreadable', 2)",
+            [],
+        )
+        .unwrap();
+    }
+    t.start(None);
+    t.adopted();
+    let remaining = t.s().conflicts();
+    assert_eq!(remaining.len(), 2, "{remaining:?}");
+    assert_eq!(remaining[0].1, "B/series.json");
+    assert_eq!(remaining[1].2, "unreadable");
+    t.server.compile("B");
+    t.idle();
+    assert_eq!(t.s().conflicts(), remaining[1..]);
 }
 
 #[test]

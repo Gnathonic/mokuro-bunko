@@ -152,6 +152,78 @@ fn install_ocr_lists_and_checks_its_sources() {
         );
 }
 
+/// `ocr.install_from` (or `MOKURO_OCR_INSTALL_FROM`) makes every install without
+/// `--from` take the backend pack from that folder, as `--from` does: the folder's
+/// archive is unpacked (never the release), with the same warning when no signed
+/// release.json lies beside it. A folder without the archive fails and names it.
+#[cfg(all(feature = "ocr", target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn the_install_source_setting_replaces_the_release() {
+    let folder = tempfile::tempdir().unwrap();
+    // Not a real archive: the install stops at unpacking, after taking it from there.
+    let version = env!("CARGO_PKG_VERSION");
+    std::fs::write(
+        folder.path().join(format!(
+            "mokuro-bunko-backend-{version}-linux-x64-cpu.tar.zst"
+        )),
+        b"not a pack",
+    )
+    .unwrap();
+    let run = |env: &Env, var: Option<&std::path::Path>| {
+        let mut cmd = env.std_cmd();
+        cmd.args(["install-ocr", "--variant", "cpu", "--no-models", "--dir"])
+            .arg(env.root().join("backends"))
+            // Anything reaching for the release would fail here, and say so.
+            .env("MOKURO_BACKEND_MANIFEST", "http://127.0.0.1:9/release.json");
+        if let Some(dir) = var {
+            cmd.env("MOKURO_OCR_INSTALL_FROM", dir);
+        }
+        let out = cmd.output().unwrap();
+        assert!(!out.status.success(), "a pack that is no archive");
+        (common::stdout(&out), common::stderr(&out))
+    };
+    // The config key.
+    let env = Env::new();
+    env.write_config(&format!(
+        "ocr:\n  install_from: {}\n",
+        folder.path().display()
+    ));
+    let (stdout, stderr) = run(&env, None);
+    assert!(
+        stdout.contains(&format!(
+            "Installing the backend pack from {}",
+            folder.path().display()
+        )),
+        "{stdout}{stderr}"
+    );
+    assert!(
+        stdout.contains("Warning: no signed release.json in"),
+        "{stdout}{stderr}"
+    );
+    assert!(!stdout.contains("Release manifest:"), "{stdout}");
+    // The variable, over a config that names nothing.
+    let env = Env::new();
+    env.write_config("");
+    let (stdout, stderr) = run(&env, Some(folder.path()));
+    assert!(
+        stdout.contains("Warning: no signed release.json in"),
+        "{stdout}{stderr}"
+    );
+    assert!(!stdout.contains("Release manifest:"), "{stdout}");
+    // A folder without this release's archive: the install fails and says what is missing.
+    let empty = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    env.write_config("");
+    let (stdout, stderr) = run(&env, Some(empty.path()));
+    assert!(
+        stderr.contains(&format!(
+            "linux-x64-cpu.tar.zst in {}",
+            empty.path().display()
+        )),
+        "{stdout}{stderr}"
+    );
+}
+
 #[cfg(not(feature = "ocr"))]
 #[test]
 fn install_ocr_on_lite_says_so() {

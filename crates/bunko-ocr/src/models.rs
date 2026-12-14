@@ -1164,12 +1164,15 @@ fn download_in_slices(
                 if last_report.elapsed() >= Duration::from_secs(5) {
                     last_report = Instant::now();
                     let secs = started.elapsed().as_secs_f64().max(0.001);
+                    // MB as the setup page counts them (1024 x 1024 bytes): the
+                    // installer reads this line back into the page's progress.
+                    const MIB: u64 = 1024 * 1024;
                     info!(
                         "downloading {name}: {} / {} MB ({:.0}%), {:.1} MB/s",
-                        got / 1_000_000,
-                        expected / 1_000_000,
+                        got / MIB,
+                        expected / MIB,
                         100.0 * got as f64 / expected.max(1) as f64,
-                        fetched as f64 / 1e6 / secs
+                        fetched as f64 / MIB as f64 / secs
                     );
                 }
             };
