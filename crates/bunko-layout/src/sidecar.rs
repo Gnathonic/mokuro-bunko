@@ -462,7 +462,7 @@ pub fn write_volume_sidecar(
     }
     let file = fs::File::create(&tmp).map_err(io)?;
     let mut w = std::io::BufWriter::with_capacity(64 * 1024, file);
-    (|| -> std::io::Result<()> {
+    let written = (|| -> std::io::Result<()> {
         w.write_all(b"{\"version\": ")?;
         write_string_io(&mut w, &header.version)?;
         w.write_all(b", \"title\": ")?;
@@ -541,10 +541,16 @@ pub fn write_volume_sidecar(
         }
         w.write_all(b"]}")?;
         w.flush()
-    })()
-    .map_err(io)?;
+    })();
     drop(w);
-    fs::rename(&tmp, path).map_err(io)
+    // A failed write or rename takes its partial `<path>.tmp` with it.
+    match written.and_then(|()| fs::rename(&tmp, path)) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(io(e))
+        }
+    }
 }
 
 /// The stamp a non-primary generation's sidecar gets (`_stamp_ocr_engine`).
@@ -693,6 +699,67 @@ pub fn deterministic_uuid(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn streamed_sample() -> (VolumeHeader, Vec<(String, Page)>) {
+        let header = VolumeHeader {
+            version: "0.2.4".into(),
+            title: "T \"q\" \\ \u{1F600} \u{7}".into(),
+            title_uuid: "u-1".into(),
+            volume: "第1巻\n".into(),
+            volume_uuid: "u-2".into(),
+            ocr_engine: Some(Value::Object(vec![
+                ("id".into(), Value::Str("x".into())),
+                ("revision".into(), Value::Int(3)),
+                ("score".into(), Value::Float(0.1)),
+            ])),
+        };
+        let block = |n: i64| Block {
+            bbox: [n, -n, i64::MAX, i64::MIN],
+            vertical: n % 2 == 0,
+            font_size: n,
+            lines: vec!["あ\u{3000}い".into(), String::new(), "\u{0}\t\"".into()],
+            lines_coords: vec![[[1, 2], [3, 4], [5, 6], [-7, 8]]; n as usize],
+        };
+        let page = |n: i64| Page {
+            version: "0.2.4".into(),
+            img_width: 100 * n,
+            img_height: -n,
+            blocks: (0..n).map(block).collect(),
+        };
+        let pages = vec![
+            ("a\\b\\001.jpg".to_string(), page(0)),
+            ("c/002.png".to_string(), page(3)),
+            ("ü.webp".to_string(), page(1)),
+        ];
+        (header, pages)
+    }
+
+    #[test]
+    fn the_streamed_sidecar_is_the_built_one_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut header, pages) = streamed_sample();
+        for engine in [header.ocr_engine.clone(), None] {
+            header.ocr_engine = engine;
+            for pages in [&pages[..], &[]] {
+                let (a, b) = (dir.path().join("a.mokuro"), dir.path().join("b.mokuro"));
+                write_sidecar(&a, &build_volume(&header, pages)).unwrap();
+                write_volume_sidecar(&b, &header, pages).unwrap();
+                assert_eq!(fs::read(&a).unwrap(), fs::read(&b).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_streamed_write_leaves_no_tmp_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let (header, pages) = streamed_sample();
+        // The target is a non-empty folder: the write succeeds, the rename fails.
+        let path = dir.path().join("v.mokuro");
+        fs::create_dir_all(path.join("x")).unwrap();
+        assert!(write_volume_sidecar(&path, &header, &pages).is_err());
+        assert!(!dir.path().join("v.mokuro.tmp").exists());
+        assert!(path.join("x").is_dir());
+    }
 
     #[test]
     fn uuid5_of_dns_namespace() {
