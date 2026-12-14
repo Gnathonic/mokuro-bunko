@@ -474,12 +474,8 @@ pub fn plan(
         .iter()
         .map(|d| stage_seconds(engine, d.0, d.4, d.2.starts_with("gpu")))
         .collect();
-    let share = host.share();
     let cap = if road == Road::Line {
-        // Bound concurrent ppocr-manga workers to half of physical cores (at least 1,
-        // at most LINE_WORKERS_MAX=4) so 6-core SMT hosts run 3 workers instead of 4
-        // (avoids ORT thread oversubscription and cuts peak RSS by ~25%).
-        (share / 2).clamp(1, LINE_WORKERS_MAX as usize) as u32
+        LINE_WORKERS_MAX
     } else {
         CPU_WORKERS_MAX
     };
@@ -494,6 +490,7 @@ pub fn plan(
             1
         }
     };
+    let share = host.share();
     // A text-box engine stage's default width: its part of the cores.
     // Beside a GPU detect stage the CPU pool gives up only the detect stage's host side.
     let detect_cost = if detect_gpu {
@@ -611,7 +608,7 @@ pub fn plan(
 pub fn width_ceilings(stages: &[StagePlan], host: &Host) -> BTreeMap<String, u32> {
     let line = !stages.iter().any(|s| s.key == STAGE_ENGINE);
     let cap = if line {
-        (host.share() / 2).clamp(1, LINE_WORKERS_MAX as usize) as u32
+        LINE_WORKERS_MAX
     } else {
         CPU_WORKERS_MAX
     };
@@ -846,6 +843,17 @@ mod tests {
         );
         let p = plan("ppocr-manga", Road::Line, "cpu", "cpu", &none, &big);
         assert_eq!(width_ceilings(&p, &big)["detect"], LINE_WORKERS_MAX);
+        // A 6-core SMT host: the line road still runs and may grow to LINE_WORKERS_MAX.
+        let six = Host {
+            budget: host_worker_budget(12, 1),
+            physical_cores: 6,
+            jobs: 1,
+            fast_gpu: false,
+        };
+        let p = plan("ppocr-manga", Road::Line, "cpu", "cpu", &none, &six);
+        let detect = p.iter().find(|s| s.key == STAGE_DETECT).unwrap();
+        assert_eq!(detect.workers, LINE_WORKERS_MAX);
+        assert_eq!(width_ceilings(&p, &six)["detect"], LINE_WORKERS_MAX);
         // a small host: never below what the plan already runs
         let small = Host {
             budget: 1,
