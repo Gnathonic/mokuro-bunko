@@ -16,9 +16,10 @@ use axum::middleware::Next;
 use axum::response::Response;
 use bunko_dav::{DavInfo, ListingInfo, Served};
 use http::{HeaderMap, header};
+use hyper::body::Body as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 /// Longest `User-Agent` / `Origin` / `Host` kept.
@@ -26,7 +27,14 @@ const HEADER_MAX: usize = 256;
 
 fn header_text(headers: &HeaderMap, name: header::HeaderName) -> Option<String> {
     let v = headers.get(name)?.to_str().ok()?.trim();
-    (!v.is_empty()).then(|| v.chars().take(HEADER_MAX).collect())
+    if v.is_empty() {
+        return None;
+    }
+    if v.len() <= HEADER_MAX {
+        Some(v.to_owned())
+    } else {
+        Some(v.chars().take(HEADER_MAX).collect())
+    }
 }
 
 /// A MOVE's `Destination` in the caller's own tree: its per-user-relative path.
@@ -46,9 +54,14 @@ pub async fn layer(State(a): State<Analytics>, mut req: Request, next: Next) -> 
     let started = Instant::now();
     let at_ms = super::now_ms();
     let method = classify::method_name(req.method().as_str());
-    let path = percent_encoding::percent_decode_str(req.uri().path())
-        .decode_utf8_lossy()
-        .into_owned();
+    let raw_path = req.uri().path();
+    let path = if raw_path.contains('%') {
+        percent_encoding::percent_decode_str(raw_path)
+            .decode_utf8_lossy()
+            .into_owned()
+    } else {
+        raw_path.to_owned()
+    };
     // Only the catalog's JSON names a series in its query.
     let query = req
         .uri()
@@ -88,8 +101,13 @@ pub async fn layer(State(a): State<Analytics>, mut req: Request, next: Next) -> 
     let ip_text = a.core().proxies.read().client_ip_text(peer, req.headers());
     let slot = AnalyticsSlot::default();
     req.extensions_mut().insert(slot.clone());
-    let bytes_in = Arc::new(AtomicU64::new(0));
-    let req = req.map(|b| Body::new(CountingReqBody::new(b, bytes_in.clone())));
+    let (req, bytes_in) = if req.body().is_end_stream() {
+        (req, None)
+    } else {
+        let b = Arc::new(AtomicU64::new(0));
+        let r = req.map(|body| Body::new(CountingReqBody::new(body, b.clone())));
+        (r, Some(b))
+    };
     let inflight = a.gauges().request();
 
     let mut resp = next.run(req).await;
@@ -128,7 +146,11 @@ pub async fn layer(State(a): State<Analytics>, mut req: Request, next: Next) -> 
             (None, Some(i)) => (i.username.as_deref(), i.role),
             (None, None) => (None, bunko_core::Role::Anonymous),
         };
-        principal::principal_of(username, role, &ip, &a.db().salt())
+        if username.is_some() {
+            principal::principal_of(username, role, &ip, &[0u8; 32])
+        } else {
+            principal::principal_of(None, role, &ip, &a.db().salt())
+        }
     });
     let class = classify::classify(&Input {
         method,
@@ -157,7 +179,7 @@ pub async fn layer(State(a): State<Analytics>, mut req: Request, next: Next) -> 
         0
     };
     let no_body = method == "HEAD" || matches!(status, 100..=199 | 204 | 304);
-    let record = RequestRecord {
+    let mut record = RequestRecord {
         at_ms,
         method,
         status,
@@ -181,6 +203,13 @@ pub async fn layer(State(a): State<Analytics>, mut req: Request, next: Next) -> 
         destination_rel,
     };
     let (parts, body) = resp.into_parts();
+    if body.is_end_stream() {
+        record.bytes_in = bytes_in.as_deref().map_or(0, |b| b.load(Ordering::Relaxed));
+        record.total_ms = started.elapsed().as_millis() as u64;
+        a.0.commit(record);
+        drop(inflight);
+        return Response::from_parts(parts, body);
+    }
     let pending = Pending {
         analytics: a.0.clone(),
         record,

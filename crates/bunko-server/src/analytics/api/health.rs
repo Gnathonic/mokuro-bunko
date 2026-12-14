@@ -26,6 +26,10 @@ pub(super) async fn get(a: &Analytics, q: &ApiQuery) -> Response {
         let none = TrafficFilter::default();
         let (h0, h1) = range.hours();
         let by_status = db.traffic(&range.span, Some(TrafficDim::StatusClass), true, &none)?;
+        let mut t = TrafficCounts::default();
+        for r in &by_status {
+            t.add(&r.counts);
+        }
         let order: Vec<(String, String)> = ["2", "3", "4", "5"]
             .iter()
             .map(|c| (c.to_string(), format!("{c}xx")))
@@ -99,12 +103,6 @@ pub(super) async fn get(a: &Analytics, q: &ApiQuery) -> Response {
             .into_iter()
             .map(|s| json!({"at": s.at, "method": s.method, "path": s.path, "status": s.status, "ms": s.ms, "principal": s.principal}))
             .collect();
-        let t: TrafficCounts = db
-            .traffic(&range.span, None, false, &none)?
-            .into_iter()
-            .next()
-            .map(|r| r.counts)
-            .unwrap_or_default();
         Ok(json!({
             "status": status,
             "errors": errors,

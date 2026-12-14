@@ -42,7 +42,7 @@ use std::sync::Arc;
 
 use bunko_layout::difflib::SequenceMatcher;
 use bunko_ocr::models::NAR_WEIGHTS_LOCATION;
-use bunko_ocr::runtime::{ExternalFile, Model, RuntimeOptions, TensorBuf};
+use bunko_ocr::runtime::{ExternalFile, Model, RuntimeOptions};
 #[cfg(feature = "torch")]
 use bunko_torch::abi::{CharEntry, CharsRead};
 use bunko_vlm::crop::paddle_quad_crop;
@@ -109,54 +109,75 @@ impl Charspot {
         if empty(crop) {
             return Ok(CharRead::default());
         }
-        let (canvas, (fx, fy)) = charspot_canvas(crop);
-        let (w, h) = (canvas.width, canvas.height);
-        // `[1, 3, H, W]`, red plane first, the bytes as they are (0..255).
-        let plane = w * h;
-        let mut x = vec![0.0f32; 3 * plane];
-        for (i, px) in canvas.data.as_chunks::<3>().0.iter().enumerate() {
-            for c in 0..3 {
-                x[c * plane + i] = f32::from(px[c]);
+        std::thread_local! {
+            static CHW_SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        CHW_SCRATCH.with(|cell| {
+            let mut x = cell.borrow_mut();
+            let ((w, h), (fx, fy)) = bunko_vlm::textbox::charspot_chw_into(crop, &mut x);
+            let run = |e: bunko_ocr::Error| VlmError::Runtime(format!("charspot: {e}"));
+            let mut bad_msg: Option<String> = None;
+            let input_view = bunko_ocr::runtime::TensorView {
+                shape: vec![1, 3, h, w],
+                data: bunko_ocr::runtime::ElementsRef::F32(&x[..3 * w * h]),
+            };
+            let chars = self
+                .model
+                .run_named_ref_with(
+                    &[("img", input_view)],
+                    &["boxes", "scores", "ids", "order"],
+                    |out| {
+                        let Some(boxes) = out[0].as_f32() else {
+                            bad_msg = Some("charspot returned tensors of another type".into());
+                            return Ok(Vec::new());
+                        };
+                        let Some(scores) = out[1].as_f32() else {
+                            bad_msg = Some("charspot returned tensors of another type".into());
+                            return Ok(Vec::new());
+                        };
+                        let Some(ids) = out[2].as_i64() else {
+                            bad_msg = Some("charspot returned tensors of another type".into());
+                            return Ok(Vec::new());
+                        };
+                        let Some(order) = out[3].as_i64() else {
+                            bad_msg = Some("charspot returned tensors of another type".into());
+                            return Ok(Vec::new());
+                        };
+                        let n = scores.len();
+                        if boxes.len() != 4 * n || ids.len() != n {
+                            bad_msg = Some(format!(
+                                "charspot returned {} box values and {} ids for {n} characters",
+                                boxes.len(),
+                                ids.len()
+                            ));
+                            return Ok(Vec::new());
+                        }
+                        let mut chars = Vec::with_capacity(order.len());
+                        for &k in order {
+                            let Some(k) = usize::try_from(k).ok().filter(|k| *k < n) else {
+                                bad_msg = Some(format!("charspot orders character {k} of {n}"));
+                                return Ok(Vec::new());
+                            };
+                            let b = &boxes[4 * k..4 * k + 4];
+                            chars.push(CharBox {
+                                text: usize::try_from(ids[k])
+                                    .ok()
+                                    .and_then(|id| self.classes.get(id))
+                                    .cloned()
+                                    .unwrap_or_default(),
+                                bbox: [b[0] * fx, b[1] * fy, b[2] * fx, b[3] * fy],
+                                score: scores[k],
+                            });
+                        }
+                        Ok(chars)
+                    },
+                )
+                .map_err(run)?;
+            if let Some(msg) = bad_msg {
+                return Err(VlmError::Runtime(msg));
             }
-        }
-        let run = |e: bunko_ocr::Error| VlmError::Runtime(format!("charspot: {e}"));
-        let out = self
-            .model
-            .run_named(
-                vec![("img", TensorBuf::f32(&[1, 3, h, w], x))],
-                &["boxes", "scores", "ids", "order"],
-            )
-            .map_err(run)?;
-        let bad = || VlmError::Runtime("charspot returned tensors of another type".into());
-        let boxes = out[0].as_f32().ok_or_else(bad)?;
-        let scores = out[1].as_f32().ok_or_else(bad)?;
-        let ids = out[2].as_i64().ok_or_else(bad)?;
-        let order = out[3].as_i64().ok_or_else(bad)?;
-        let n = scores.len();
-        if boxes.len() != 4 * n || ids.len() != n {
-            return Err(VlmError::Runtime(format!(
-                "charspot returned {} box values and {} ids for {n} characters",
-                boxes.len(),
-                ids.len()
-            )));
-        }
-        let mut chars = Vec::with_capacity(order.len());
-        for &k in order {
-            let k = usize::try_from(k).ok().filter(|k| *k < n).ok_or_else(|| {
-                VlmError::Runtime(format!("charspot orders character {k} of {n}"))
-            })?;
-            let b = &boxes[4 * k..4 * k + 4];
-            chars.push(CharBox {
-                text: usize::try_from(ids[k])
-                    .ok()
-                    .and_then(|id| self.classes.get(id))
-                    .cloned()
-                    .unwrap_or_default(),
-                bbox: [b[0] * fx, b[1] * fy, b[2] * fx, b[3] * fy],
-                score: scores[k],
-            });
-        }
-        Ok(CharRead { chars })
+            Ok(CharRead { chars })
+        })
     }
 }
 
@@ -208,38 +229,104 @@ impl NarSmall {
         if empty(crop) {
             return Ok(Vec::new());
         }
-        let input = nar_input(crop);
-        let feat = 3 * NAR_PATCH * NAR_PATCH;
-        let out = self
-            .model
-            .run_named(
-                vec![
-                    ("P", TensorBuf::f32(&[NAR_BUDGET, feat], input.patches)),
-                    ("V", TensorBuf::f32(&[NAR_BUDGET], input.valid)),
-                    ("R", TensorBuf::i32(&[NAR_BUDGET], input.rows)),
-                    ("C", TensorBuf::i32(&[NAR_BUDGET], input.cols)),
-                    ("H", TensorBuf::i32(&[1], vec![input.grid.0 as i32])),
-                    ("W", TensorBuf::i32(&[1], vec![input.grid.1 as i32])),
-                ],
-                &["ids"],
-            )
-            .map_err(|e| VlmError::Runtime(format!("nar-small: {e}")))?;
-        let ids: Vec<i64> = match &out[0].data {
-            bunko_ocr::runtime::Elements::I32(v) => v.iter().map(|&i| i64::from(i)).collect(),
-            bunko_ocr::runtime::Elements::I64(v) => v.clone(),
-            _ => {
-                return Err(VlmError::Runtime(
-                    "nar-small returned ids of another type".into(),
-                ));
-            }
-        };
-        if ids.len() != NAR_SLOTS {
-            return Err(VlmError::Runtime(format!(
-                "nar-small returned {} ids, not {NAR_SLOTS}: a graph of another revision",
-                ids.len()
-            )));
+        struct NarScratch {
+            patches: Vec<f32>,
+            valid: Vec<f32>,
+            rows: Vec<i32>,
+            cols: Vec<i32>,
         }
-        Ok(ids)
+        std::thread_local! {
+            static NAR_SCRATCH: std::cell::RefCell<NarScratch> = const {
+                std::cell::RefCell::new(NarScratch {
+                    patches: Vec::new(),
+                    valid: Vec::new(),
+                    rows: Vec::new(),
+                    cols: Vec::new(),
+                })
+            };
+        }
+        NAR_SCRATCH.with(|cell| {
+            let mut s = cell.borrow_mut();
+            let NarScratch {
+                patches,
+                valid,
+                rows,
+                cols,
+            } = &mut *s;
+            let (grid_h, grid_w) =
+                bunko_vlm::textbox::fill_nar_scratch(crop, patches, valid, rows, cols);
+            let feat = 3 * NAR_PATCH * NAR_PATCH;
+            let h_val = [grid_h as i32];
+            let w_val = [grid_w as i32];
+            let mut bad_msg: Option<String> = None;
+            let inputs = [
+                (
+                    "P",
+                    bunko_ocr::runtime::TensorView {
+                        shape: vec![NAR_BUDGET, feat],
+                        data: bunko_ocr::runtime::ElementsRef::F32(patches),
+                    },
+                ),
+                (
+                    "V",
+                    bunko_ocr::runtime::TensorView {
+                        shape: vec![NAR_BUDGET],
+                        data: bunko_ocr::runtime::ElementsRef::F32(valid),
+                    },
+                ),
+                (
+                    "R",
+                    bunko_ocr::runtime::TensorView {
+                        shape: vec![NAR_BUDGET],
+                        data: bunko_ocr::runtime::ElementsRef::I32(rows),
+                    },
+                ),
+                (
+                    "C",
+                    bunko_ocr::runtime::TensorView {
+                        shape: vec![NAR_BUDGET],
+                        data: bunko_ocr::runtime::ElementsRef::I32(cols),
+                    },
+                ),
+                (
+                    "H",
+                    bunko_ocr::runtime::TensorView {
+                        shape: vec![1],
+                        data: bunko_ocr::runtime::ElementsRef::I32(&h_val),
+                    },
+                ),
+                (
+                    "W",
+                    bunko_ocr::runtime::TensorView {
+                        shape: vec![1],
+                        data: bunko_ocr::runtime::ElementsRef::I32(&w_val),
+                    },
+                ),
+            ];
+            let ids = self
+                .model
+                .run_named_ref_with(&inputs, &["ids"], |out| match out[0].data {
+                    bunko_ocr::runtime::ElementsRef::I32(v) => {
+                        Ok(v.iter().map(|&i| i64::from(i)).collect())
+                    }
+                    bunko_ocr::runtime::ElementsRef::I64(v) => Ok(v.to_vec()),
+                    _ => {
+                        bad_msg = Some("nar-small returned ids of another type".into());
+                        Ok(Vec::new())
+                    }
+                })
+                .map_err(|e| VlmError::Runtime(format!("nar-small: {e}")))?;
+            if let Some(msg) = bad_msg {
+                return Err(VlmError::Runtime(msg));
+            }
+            if ids.len() != NAR_SLOTS {
+                return Err(VlmError::Runtime(format!(
+                    "nar-small returned {} ids, not {NAR_SLOTS}: a graph of another revision",
+                    ids.len()
+                )));
+            }
+            Ok(ids)
+        })
     }
 }
 
@@ -251,10 +338,13 @@ fn cross(o: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
 
 /// Whether `p` lies in the convex `quad` (its border included).
 fn inside(quad: &Quad, p: [f64; 2]) -> bool {
-    let turns: Vec<f64> = (0..4)
-        .map(|k| cross(quad[k], quad[(k + 1) % 4], p))
-        .collect();
-    turns.iter().all(|t| *t >= 0.0) || turns.iter().all(|t| *t <= 0.0)
+    let turns = [
+        cross(quad[0], quad[1], p),
+        cross(quad[1], quad[2], p),
+        cross(quad[2], quad[3], p),
+        cross(quad[3], quad[0], p),
+    ];
+    turns.iter().all(|&t| t >= 0.0) || turns.iter().all(|&t| t <= 0.0)
 }
 
 /// The distance from `p` to the border of `quad`.
@@ -327,17 +417,18 @@ pub fn share_text(text: &str, hints: &[String]) -> Vec<String> {
         return out;
     }
     // Matching runs `(start in text, start in hints, length)`, closed by an empty one
-    // at both ends.
+    // at both ends. Advance a single cursor across `blocks` (O(L + B) instead of O(L * B)).
     let blocks = SequenceMatcher::new(&a, &b).matching_blocks();
     let mut cuts = Vec::with_capacity(hints.len() + 1);
     cuts.push(0usize);
     let mut at = 0usize;
+    let mut bi = 0usize;
+    let (mut a_end, mut b_end) = (0usize, 0usize);
     for hint in &hints[..hints.len() - 1] {
         at += hint.chars().count();
-        // The run the break falls in, or the gap it falls in between two runs.
-        let (mut a_end, mut b_end) = (0usize, 0usize);
         let mut cut = None;
-        for m in &blocks {
+        while bi < blocks.len() {
+            let m = &blocks[bi];
             if at <= m.b {
                 let (a_gap, b_gap) = (m.a - a_end, m.b - b_end);
                 let share = if b_gap == 0 {
@@ -353,6 +444,7 @@ pub fn share_text(text: &str, hints: &[String]) -> Vec<String> {
                 break;
             }
             (a_end, b_end) = (m.a + m.size, m.b + m.size);
+            bi += 1;
         }
         let cut = cut.unwrap_or(a.len()).max(*cuts.last().unwrap_or(&0));
         cuts.push(cut.min(a.len()));
@@ -770,6 +862,26 @@ impl Recognizer for TextboxRecognizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A character whose centre lies exactly at the reach (`0.5` thicknesses from the
+    /// line, to the last bit) belongs to the line: distances and thicknesses compare
+    /// as lengths. Their squares round otherwise and left this one out.
+    #[test]
+    fn a_character_exactly_at_the_reach_joins_the_line() {
+        let quad: Quad = [[16.0, 20.0], [31.0, 29.0], [28.0, 34.0], [13.0, 25.0]];
+        let (x, y) = (f32::from_bits(0x41aa_45c4), f32::from_bits(0x419e_29dc));
+        let centre = [f64::from(x + x) / 2.0, f64::from(y + y) / 2.0];
+        assert!(!inside(&quad, centre));
+        assert_eq!(distance(&quad, centre), STRAY_REACH_EM * thickness(&quad));
+        let read = CharRead {
+            chars: vec![CharBox {
+                text: "x".into(),
+                bbox: [x, y, x, y],
+                score: 1.0,
+            }],
+        };
+        assert_eq!(share_characters(&read, &[quad]), ["x"]);
+    }
 
     fn ch(text: &str, x: f32, y: f32) -> CharBox {
         CharBox {

@@ -75,6 +75,10 @@ impl Default for SeriesQueueHttp {
     }
 }
 
+/// Cap cached rendered series queue bodies between refreshes so a full library crawl
+/// cannot accumulate unbounded rendered JSON + gzip buffers.
+const MAX_CACHED_SERIES_BODIES: usize = 128;
+
 /// `"` + the first 32 hex digits of sha256 over the compact body without `at` + `"`.
 pub fn etag(body: &serde_json::Map<String, Value>) -> String {
     let mut stable = body.clone();
@@ -173,6 +177,9 @@ impl SeriesQueueHttp {
             etag: tag,
             packed,
         };
+        if st.bodies.len() >= MAX_CACHED_SERIES_BODIES {
+            st.bodies.clear();
+        }
         st.bodies.insert(fold.to_string(), out.clone());
         out
     }
@@ -290,5 +297,22 @@ impl bunko_remote::SeriesQueueSource for StoreQueueSource {
     /// The storage status's `waiting_for_first_walk`.
     fn waiting_for(&self) -> Option<&'static str> {
         (!self.walked.load(std::sync::atomic::Ordering::Acquire)).then_some("first_walk")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The queue's ETag is the trunk's, byte for byte: sha256 of the body without `at`
+    /// as `Map::remove` leaves it (with `preserve_order`, the last key takes `at`'s
+    /// place), so a tag a client holds stays valid across the upgrade.
+    #[test]
+    fn the_queue_etag_is_the_trunks() {
+        let body: serde_json::Map<String, Value> = serde_json::from_str(
+            r#"{"series":"S","at":1700000000.5,"volumes":[{"name":"V1","state":"queued"}],"position":3,"total":9}"#,
+        )
+        .unwrap();
+        assert_eq!(etag(&body), "\"03f2011a63ade10aa9935d1de4a54e6b\"");
     }
 }

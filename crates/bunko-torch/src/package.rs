@@ -84,6 +84,7 @@ impl Weights {
     ) -> Result<Self, TorchError> {
         let mut tensors = HashMap::new();
         let mut aliases = HashMap::new();
+        let mut bytes: Vec<u8> = Vec::new();
         for path in files {
             let err = |m: String| TorchError::Load(format!("{}: {m}", path.display()));
             let mut f = std::fs::File::open(path).map_err(|e| err(e.to_string()))?;
@@ -173,17 +174,21 @@ impl Weights {
                     tensors.insert(name.clone(), t);
                     continue;
                 }
-                let mut bytes = vec![0u8; (b - a) as usize];
+                bytes.resize((b - a) as usize, 0);
                 f.seek(SeekFrom::Start(base + a))
                     .map_err(|e| err(e.to_string()))?;
                 f.read_exact(&mut bytes).map_err(|e| err(e.to_string()))?;
                 let mut t = Tensor::f_from_data_size(&bytes, &shape, kind)
-                    .map_err(|e| err(format!("{name}: {e}")))?
-                    .to_device(dev);
+                    .map_err(|e| err(format!("{name}: {e}")))?;
+                // Cast on the host before moving to GPU: halves PCIe upload bandwidth and
+                // avoids a temporary fp32 VRAM spike when loading fp16 packs.
                 if let Some(to) = cast.filter(|&to| to != kind && is_floating(kind)) {
                     t = t
                         .f_to_kind(to)
                         .map_err(|e| err(format!("{name} to {to:?}: {e}")))?;
+                }
+                if dev != tch::Device::Cpu {
+                    t = t.to_device(dev);
                 }
                 tensors.insert(name.clone(), t);
             }
@@ -215,8 +220,9 @@ impl Weights {
         let found = crate::onnx_weights::scan(&mut r, size, wanted).map_err(err)?;
         let mut f = r.into_inner();
         let mut tensors = HashMap::with_capacity(found.len());
+        let mut bytes: Vec<u8> = Vec::new();
         for (name, t) in found {
-            let mut bytes = vec![0u8; t.len as usize];
+            bytes.resize(t.len as usize, 0);
             f.seek(SeekFrom::Start(t.offset))
                 .map_err(|e| err(e.to_string()))?;
             f.read_exact(&mut bytes)

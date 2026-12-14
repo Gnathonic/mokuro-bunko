@@ -107,30 +107,43 @@ pub fn fold_series_title_key(title: &str) -> String {
 const VOLUME_UPLOADS_BY_SQL: &str = "SELECT volume_key FROM volume_uploads \
      WHERE uploader_username = ? COLLATE NOCASE ORDER BY volume_key";
 
+/// Upper exclusive bound for a `head` ending in `'/'` (`0x2F`): replaces the trailing
+/// `'/'` with `'0'` (`0x30`), making `col >= head AND col < upper` byte-identical to
+/// `substr(col, 1, len) = head` in SQLite BINARY collation while using the PK B-tree.
+pub(crate) fn slash_prefix_upper(head: &str) -> String {
+    debug_assert!(head.ends_with('/'));
+    let mut upper = String::with_capacity(head.len());
+    upper.push_str(&head[..head.len() - 1]);
+    upper.push('0');
+    upper
+}
+
 /// `(volume_key, uploader)` of every row other than `key` whose key folds like it
-/// ([`bunko_core::sidecar_names::fold`], the one filename fold), by key. Every row is
-/// read: no SQL comparison folds as the filename fold does (`Ära/` and `ära/`,
-/// `Straße/` and `STRASSE/` are one name), and the table holds one row per uploaded
-/// volume.
+/// ([`bunko_core::sidecar_names::fold`], the one filename fold), by key. Streams rows
+/// via `ValueRef` so heap `String`s are allocated only for matching rows (0-1 instead
+/// of the entire table).
 fn fold_rows(conn: &rusqlite::Connection, key: &str) -> rusqlite::Result<Vec<(String, String)>> {
     let want = bunko_core::sidecar_names::fold(key);
-    let rows: Vec<(String, String)> = conn
-        .prepare_cached(
-            "SELECT volume_key, uploader_username FROM volume_uploads ORDER BY volume_key",
-        )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(rows
-        .into_iter()
-        .filter(|(k, _)| k != key && bunko_core::sidecar_names::fold(k) == want)
-        .collect())
+    let mut stmt = conn.prepare_cached(
+        "SELECT volume_key, uploader_username FROM volume_uploads ORDER BY volume_key",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let k = row.get_ref(0)?.as_str()?;
+        if k != key && bunko_core::sidecar_names::fold(k) == want {
+            let uploader = row.get_ref(1)?.as_str()?;
+            out.push((k.to_string(), uploader.to_string()));
+        }
+    }
+    Ok(out)
 }
 
 impl Database {
     /// Record an upload/edit of a library file. An archive creates ownership (keeping the
     /// first uploader on conflict); a sidecar only stamps an existing row.
     pub fn record_volume_upload(&self, library_relative_path: &str, username: &str) -> Result<()> {
-        self.record_volume_upload_where(library_relative_path, username, |_| false)
+        self.record_volume_upload_inner(library_relative_path, username, None)
     }
 
     /// [`Self::record_volume_upload`], where a volume with no row under its own key but
@@ -144,41 +157,52 @@ impl Database {
         username: &str,
         same_volume: impl Fn(&str) -> bool,
     ) -> Result<()> {
+        self.record_volume_upload_inner(library_relative_path, username, Some(&same_volume))
+    }
+
+    fn record_volume_upload_inner(
+        &self,
+        library_relative_path: &str,
+        username: &str,
+        same_volume: Option<&dyn Fn(&str) -> bool>,
+    ) -> Result<()> {
         let Some(key) = normalize_volume_key(library_relative_path) else {
             return Ok(());
         };
         let is_archive = strip_suffix_ci(library_relative_path.trim_matches('/'), ".cbz").is_some();
         self.write(|conn| {
-            let own: bool = conn
-                .prepare_cached("SELECT 1 FROM volume_uploads WHERE volume_key = ?")?
-                .query_row([&key], |_| Ok(()))
-                .optional()?
-                .is_some();
-            if !own
-                && let Some((respelled, _)) = fold_rows(conn, &key)?
-                    .into_iter()
-                    .find(|(k, _)| same_volume(k))
-            {
-                conn.execute(
-                    "UPDATE volume_uploads SET volume_key = ? WHERE volume_key = ?",
-                    params![key, respelled],
-                )?;
+            if let Some(same_volume) = same_volume {
+                let own: bool = conn
+                    .prepare_cached("SELECT 1 FROM volume_uploads WHERE volume_key = ?")?
+                    .query_row([&key], |_| Ok(()))
+                    .optional()?
+                    .is_some();
+                if !own
+                    && let Some((respelled, _)) = fold_rows(conn, &key)?
+                        .into_iter()
+                        .find(|(k, _)| same_volume(k))
+                {
+                    conn.prepare_cached(
+                        "UPDATE volume_uploads SET volume_key = ? WHERE volume_key = ?",
+                    )?
+                    .execute(params![key, respelled])?;
+                }
             }
             if is_archive {
-                conn.execute(
+                conn.prepare_cached(
                     "INSERT INTO volume_uploads (volume_key, uploader_username, last_modified_by, \
                      last_modified_at) VALUES (?, ?, ?, datetime('now')) \
                      ON CONFLICT(volume_key) DO UPDATE SET \
                      last_modified_by = excluded.last_modified_by, \
                      last_modified_at = datetime('now')",
-                    params![key, username, username],
-                )?;
+                )?
+                .execute(params![key, username, username])?;
             } else {
-                conn.execute(
+                conn.prepare_cached(
                     "UPDATE volume_uploads SET last_modified_by = ?, \
                      last_modified_at = datetime('now') WHERE volume_key = ?",
-                    params![username, key],
-                )?;
+                )?
+                .execute(params![username, key])?;
             }
             Ok(())
         })
@@ -332,7 +356,14 @@ impl Database {
 
     /// Delete the ownership row of the volume this path belongs to.
     pub fn forget_volume_upload(&self, library_relative_path: &str) -> Result<()> {
-        self.forget_volume_upload_where(library_relative_path, |_| false)
+        let Some(key) = normalize_volume_key(library_relative_path) else {
+            return Ok(());
+        };
+        self.write(|conn| {
+            conn.prepare_cached("DELETE FROM volume_uploads WHERE volume_key = ?")?
+                .execute([&key])?;
+            Ok(())
+        })
     }
 
     /// [`Self::forget_volume_upload`], also deleting each row whose key folds like this
@@ -349,10 +380,12 @@ impl Database {
             return Ok(());
         };
         self.write(|conn| {
-            conn.execute("DELETE FROM volume_uploads WHERE volume_key = ?", [&key])?;
+            conn.prepare_cached("DELETE FROM volume_uploads WHERE volume_key = ?")?
+                .execute([&key])?;
             for (stale, _) in fold_rows(conn, &key)? {
                 if leads_nowhere(&stale) {
-                    conn.execute("DELETE FROM volume_uploads WHERE volume_key = ?", [&stale])?;
+                    conn.prepare_cached("DELETE FROM volume_uploads WHERE volume_key = ?")?
+                        .execute([&stale])?;
                 }
             }
             Ok(())
@@ -361,7 +394,19 @@ impl Database {
 
     /// Delete the ownership rows of every volume under a folder (exact prefix); how many.
     pub fn forget_volume_uploads_under_prefix(&self, library_prefix: &str) -> Result<usize> {
-        self.forget_volume_uploads_under_prefix_where(library_prefix, |_| false)
+        let prefix = library_prefix.trim_matches('/');
+        if prefix.is_empty() {
+            return Ok(0);
+        }
+        let head = format!("{prefix}/");
+        let upper = slash_prefix_upper(&head);
+        self.write(|conn| {
+            Ok(conn
+                .prepare_cached(
+                    "DELETE FROM volume_uploads WHERE volume_key >= ? AND volume_key < ?",
+                )?
+                .execute(params![head, upper])?)
+        })
     }
 
     /// [`Self::forget_volume_uploads_under_prefix`], also deleting each row under a
@@ -377,23 +422,38 @@ impl Database {
             return Ok(0);
         }
         let head = format!("{prefix}/");
+        let upper = slash_prefix_upper(&head);
         let folded_head = bunko_core::sidecar_names::fold(&head);
         self.write(|conn| {
-            let mut gone = conn.execute(
-                "DELETE FROM volume_uploads WHERE substr(volume_key, 1, ?) = ?",
-                params![head.chars().count() as i64, head],
-            )?;
-            let candidates: Vec<String> = conn
-                .prepare_cached("SELECT volume_key FROM volume_uploads ORDER BY volume_key")?
-                .query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            for stale in candidates {
-                if bunko_core::sidecar_names::fold(&stale).starts_with(&folded_head)
-                    && leads_nowhere(&stale)
-                {
-                    gone +=
-                        conn.execute("DELETE FROM volume_uploads WHERE volume_key = ?", [&stale])?;
+            let mut gone = conn
+                .prepare_cached(
+                    "DELETE FROM volume_uploads WHERE volume_key >= ? AND volume_key < ?",
+                )?
+                .execute(params![head, upper])?;
+            let mut stale_keys = Vec::new();
+            {
+                let mut stmt = conn
+                    .prepare_cached("SELECT volume_key FROM volume_uploads ORDER BY volume_key")?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let k = row.get_ref(0)?.as_str().map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?;
+                    if bunko_core::sidecar_names::fold(k).starts_with(&folded_head)
+                        && leads_nowhere(k)
+                    {
+                        stale_keys.push(k.to_string());
+                    }
                 }
+            }
+            for stale in stale_keys {
+                gone += conn
+                    .prepare_cached("DELETE FROM volume_uploads WHERE volume_key = ?")?
+                    .execute([&stale])?;
             }
             Ok(gone)
         })
@@ -405,7 +465,7 @@ impl Database {
         old_library_relative: &str,
         new_library_relative: &str,
     ) -> Result<()> {
-        self.rename_volume_upload_where(old_library_relative, new_library_relative, |_| false)
+        self.rename_volume_upload_inner(old_library_relative, new_library_relative, None)
     }
 
     /// [`Self::rename_volume_upload`], where the old row may also be one whose key folds
@@ -419,6 +479,19 @@ impl Database {
         new_library_relative: &str,
         leads_nowhere: impl Fn(&str) -> bool,
     ) -> Result<()> {
+        self.rename_volume_upload_inner(
+            old_library_relative,
+            new_library_relative,
+            Some(&leads_nowhere),
+        )
+    }
+
+    fn rename_volume_upload_inner(
+        &self,
+        old_library_relative: &str,
+        new_library_relative: &str,
+        leads_nowhere: Option<&dyn Fn(&str) -> bool>,
+    ) -> Result<()> {
         let (Some(old_key), Some(new_key)) = (
             normalize_volume_key(old_library_relative),
             normalize_volume_key(new_library_relative),
@@ -429,18 +502,20 @@ impl Database {
             return Ok(());
         }
         self.write(|conn| {
-            let stale: Vec<String> = fold_rows(conn, &old_key)?
-                .into_iter()
-                .map(|(k, _)| k)
-                .filter(|k| *k != new_key && leads_nowhere(k))
-                .collect();
+            let stale: Vec<String> = match leads_nowhere {
+                Some(pred) => fold_rows(conn, &old_key)?
+                    .into_iter()
+                    .map(|(k, _)| k)
+                    .filter(|k| *k != new_key && pred(k))
+                    .collect(),
+                None => Vec::new(),
+            };
             let row_of = |key: &str| -> rusqlite::Result<Option<(String, String, Option<String>)>> {
-                conn.query_row(
+                conn.prepare_cached(
                     "SELECT uploader_username, uploaded_at, last_modified_by FROM volume_uploads \
                      WHERE volume_key = ?",
-                    [key],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
+                )?
+                .query_row([key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                 .optional()
             };
             let mut row = row_of(&old_key)?;
@@ -450,12 +525,13 @@ impl Database {
                 row = row_of(first)?;
             }
             for key in &stale {
-                conn.execute("DELETE FROM volume_uploads WHERE volume_key = ?", [key])?;
+                conn.prepare_cached("DELETE FROM volume_uploads WHERE volume_key = ?")?
+                    .execute([key])?;
             }
             let Some((uploader, uploaded_at, last_by)) = row else {
                 return Ok(());
             };
-            conn.execute(
+            conn.prepare_cached(
                 "INSERT INTO volume_uploads (volume_key, uploader_username, uploaded_at, \
                  last_modified_by, last_modified_at) VALUES (?, ?, ?, ?, datetime('now')) \
                  ON CONFLICT(volume_key) DO UPDATE SET \
@@ -463,12 +539,10 @@ impl Database {
                  uploaded_at = excluded.uploaded_at, \
                  last_modified_by = excluded.last_modified_by, \
                  last_modified_at = datetime('now')",
-                params![new_key, uploader, uploaded_at, last_by],
-            )?;
-            conn.execute(
-                "DELETE FROM volume_uploads WHERE volume_key = ?",
-                [&old_key],
-            )?;
+            )?
+            .execute(params![new_key, uploader, uploaded_at, last_by])?;
+            conn.prepare_cached("DELETE FROM volume_uploads WHERE volume_key = ?")?
+                .execute([&old_key])?;
             Ok(())
         })
     }

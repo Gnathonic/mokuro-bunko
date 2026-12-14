@@ -118,12 +118,18 @@ pub(crate) fn is_busy(e: &rusqlite::Error) -> bool {
     matches!(e, rusqlite::Error::SqliteFailure(err, _) if err.code == ErrorCode::DatabaseBusy)
 }
 
+/// Cap `-wal` file growth after large writes/prunes (8 MiB, matching `analytics.sqlite`).
+const JOURNAL_SIZE_LIMIT: i64 = 8 * 1024 * 1024;
+/// Prepared statement cache per connection (default 16 thrashes on ~35+ distinct queries).
+const STMT_CACHE_CAPACITY: usize = 64;
+
 fn open_connection(path: &Path, busy_timeout_ms: u32, cache_kib: u32) -> Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_URI;
     let conn = Connection::open_with_flags(path, flags)?;
+    conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
     conn.busy_timeout(Duration::from_millis(u64::from(busy_timeout_ms)))?;
     conn.pragma_update(None, "cache_size", -i64::from(cache_kib))?;
     Ok(conn)
@@ -174,6 +180,7 @@ impl Database {
                     })
                     .map_err(DbError::from)
             })?;
+            writer.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT)?;
         }
         db.write(schema::init)?;
         let mut readers = Vec::with_capacity(options.read_connections);
@@ -231,15 +238,15 @@ impl Database {
     }
 
     pub fn busy_timeout_ms(&self) -> u32 {
-        self.busy_timeout_ms.load(Ordering::SeqCst)
+        self.busy_timeout_ms.load(Ordering::Relaxed)
     }
 
     pub fn lock_retries(&self) -> u32 {
-        self.lock_retries.load(Ordering::SeqCst)
+        self.lock_retries.load(Ordering::Relaxed)
     }
 
     pub fn retry_initial_delay_seconds(&self) -> f64 {
-        f64::from_bits(self.retry_delay_bits.load(Ordering::SeqCst))
+        f64::from_bits(self.retry_delay_bits.load(Ordering::Relaxed))
     }
 
     /// The busy timeout the writer connection actually has (`PRAGMA busy_timeout`).
@@ -253,17 +260,23 @@ impl Database {
     /// Run `op` up to `lock_retries` times while it fails with "database is locked",
     /// sleeping `delay`, `2*delay`, ... in between (0.5.2 `_RetryingConnection.execute`).
     pub(crate) fn retry<T>(&self, mut op: impl FnMut() -> Result<T>) -> Result<T> {
+        let err = match op() {
+            Err(e) if e.is_busy() => e,
+            other => return other,
+        };
         let attempts = self.lock_retries();
+        if attempts <= 1 {
+            return Err(err);
+        }
         let mut delay = self.retry_initial_delay_seconds();
         let mut attempt = 0;
         loop {
+            tracing::debug!(attempt, delay, "database is locked; retrying");
+            std::thread::sleep(Duration::from_secs_f64(delay));
+            delay *= 2.0;
+            attempt += 1;
             match op() {
-                Err(e) if e.is_busy() && attempt + 1 < attempts => {
-                    tracing::debug!(attempt, delay, "database is locked; retrying");
-                    std::thread::sleep(Duration::from_secs_f64(delay));
-                    delay *= 2.0;
-                    attempt += 1;
-                }
+                Err(e) if e.is_busy() && attempt + 1 < attempts => {}
                 other => return other,
             }
         }
@@ -389,6 +402,16 @@ mod tests {
             .unwrap();
         assert_eq!(mode, "wal");
         assert_eq!(db.live_busy_timeout_ms().unwrap(), 5000);
+        // Every commit is synced (FULL, 2), and temp tables keep the default store.
+        let pragma = |name: &str| -> i64 {
+            db.with_writer_connection(|c| c.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0)))
+                .unwrap()
+        };
+        assert_eq!(pragma("synchronous"), 2);
+        assert_eq!(pragma("temp_store"), 0);
+        // The `-wal` file is cut back to 8 MiB after a checkpoint, as analytics' is.
+        assert_eq!(pragma("journal_size_limit"), JOURNAL_SIZE_LIMIT);
+        assert_eq!(JOURNAL_SIZE_LIMIT, 8 * 1024 * 1024);
     }
 
     #[test]

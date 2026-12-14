@@ -840,6 +840,17 @@ mod tests {
         );
         let p = plan("ppocr-manga", Road::Line, "cpu", "cpu", &none, &big);
         assert_eq!(width_ceilings(&p, &big)["detect"], LINE_WORKERS_MAX);
+        // A 6-core SMT host: the line road still runs and may grow to LINE_WORKERS_MAX.
+        let six = Host {
+            budget: host_worker_budget(12, 1),
+            physical_cores: 6,
+            jobs: 1,
+            fast_gpu: false,
+        };
+        let p = plan("ppocr-manga", Road::Line, "cpu", "cpu", &none, &six);
+        let detect = p.iter().find(|s| s.key == STAGE_DETECT).unwrap();
+        assert_eq!(detect.workers, LINE_WORKERS_MAX);
+        assert_eq!(width_ceilings(&p, &six)["detect"], LINE_WORKERS_MAX);
         // a small host: never below what the plan already runs
         let small = Host {
             budget: 1,

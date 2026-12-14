@@ -8,23 +8,41 @@
 //! bias. Per call only the new tokens' embeddings, their RoPE tables and the biases go
 //! to the device, and only the next token ids come back.
 
-use std::collections::HashMap;
 use std::path::Path;
 
+use half::f16;
 use ort::memory::Allocator;
 use ort::value::DynValue;
 
 use crate::VlmError;
 use crate::runtime::{SessionFactory, SessionOptions, SharedSession};
-use crate::tensor::{self, FloatKind, floats, i64s};
+use crate::tensor::{self, FloatKind, floats, halfs, i64s};
 
-/// A layer's keys (transposed) and values of one region, by graph input name.
-pub(crate) type Kv = HashMap<String, DynValue>;
+/// A layer's keys (transposed) and values of one region, stored in the decoder's
+/// `outputs[1..]` order so `run()` and `into_ctx()` do zero `HashMap` lookups or
+/// `String` allocations.
+pub(crate) struct Kv {
+    tensors: Vec<DynValue>,
+    len: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum InSlot {
+    X,
+    Cos,
+    Sin,
+    Pos,
+    CtxBias,
+    GenBias,
+    CtxKv(usize),
+    GenKv(usize),
+}
 
 pub(crate) struct SharedDecoder {
     session: SharedSession,
-    inputs: Vec<String>,
-    outputs: Vec<String>,
+    in_slots: Vec<InSlot>,
+    /// For each entry in `outputs[1..]`: `true` for `gen_kT*`, `false` for `gen_v*`.
+    out_is_kt: Vec<bool>,
     kind: FloatKind,
     layers: usize,
     kv_heads: usize,
@@ -39,18 +57,43 @@ impl std::fmt::Debug for SharedDecoder {
     }
 }
 
-/// One call's inputs (row-major f32; `s` tokens per row).
+/// Embedding input to a decoder call: either `f32` (converted to `kind`) or pre-packed
+/// `f16` (used directly when the decoder is `f16`).
+pub(crate) enum XInput {
+    F32(Vec<f32>),
+    F16(Vec<f16>),
+}
+
+impl XInput {
+    fn len(&self) -> usize {
+        match self {
+            XInput::F32(v) => v.len(),
+            XInput::F16(v) => v.len(),
+        }
+    }
+}
+
+/// `ctx_bias` input: either host `f32` data (uploaded per call) or a pre-built tensor
+/// reused across every decode step.
+pub(crate) enum BiasInput<'a> {
+    Host(Vec<f32>),
+    Pre(&'a DynValue),
+}
+
+/// One call's inputs (`s` tokens per row).
 pub(crate) struct Call<'a> {
     pub b: usize,
     pub s: usize,
     /// (b, s, d) embeddings.
-    pub x: Vec<f32>,
+    pub x: XInput,
     /// (b, s, R) RoPE cos / sin, R = head_dim / 2.
     pub cos: Vec<f32>,
     pub sin: Vec<f32>,
+    /// Optional pre-built `(b, s)` position tensor (`0..b*s`) reused across decode steps.
+    pub pos: Option<&'a DynValue>,
     pub ctx: &'a Kv,
     /// (b, 1, s, C).
-    pub ctx_bias: Vec<f32>,
+    pub ctx_bias: BiasInput<'a>,
     pub grow: &'a Kv,
     /// (b, 1, s, t + s).
     pub gen_bias: Vec<f32>,
@@ -78,11 +121,65 @@ impl SharedDecoder {
                 path.display()
             )));
         }
+        let kv_names: Vec<&str> = outputs[1..]
+            .iter()
+            .map(|n| n.trim_end_matches("_o"))
+            .collect();
+        let mut out_is_kt = Vec::with_capacity(kv_names.len());
+        for n in &kv_names {
+            if n.starts_with("gen_kT") {
+                out_is_kt.push(true);
+            } else if n.starts_with("gen_v") {
+                out_is_kt.push(false);
+            } else {
+                return Err(VlmError::Asset(format!(
+                    "{}: unexpected decoder output {n}",
+                    path.display()
+                )));
+            }
+        }
+        let mut in_slots = Vec::with_capacity(inputs.len());
+        for n in &inputs {
+            let slot = match n.as_str() {
+                "x" => InSlot::X,
+                "cos" => InSlot::Cos,
+                "sin" => InSlot::Sin,
+                "pos" => InSlot::Pos,
+                "ctx_bias" => InSlot::CtxBias,
+                "gen_bias" => InSlot::GenBias,
+                other if other.starts_with("gen_") => {
+                    let idx = kv_names.iter().position(|&k| k == other).ok_or_else(|| {
+                        VlmError::Asset(format!("{}: no output for input {other}", path.display()))
+                    })?;
+                    InSlot::GenKv(idx)
+                }
+                other if other.starts_with("ctx_") => {
+                    let tail = &other[4..];
+                    let idx = kv_names
+                        .iter()
+                        .position(|&k| k.strip_prefix("gen_") == Some(tail))
+                        .ok_or_else(|| {
+                            VlmError::Asset(format!(
+                                "{}: no output for input {other}",
+                                path.display()
+                            ))
+                        })?;
+                    InSlot::CtxKv(idx)
+                }
+                other => {
+                    return Err(VlmError::Asset(format!(
+                        "{}: unknown decoder input {other}",
+                        path.display()
+                    )));
+                }
+            };
+            in_slots.push(slot);
+        }
         let kind = FloatKind::of(session.input_type(0), "decoder input")?;
         Ok(Self {
             session,
-            inputs,
-            outputs,
+            in_slots,
+            out_is_kt,
             kind,
             layers,
             kv_heads,
@@ -100,30 +197,41 @@ impl SharedDecoder {
         self.session.device_allocator()
     }
 
-    /// A region holding the masked one-key dummy (`prefix` = `ctx` or `gen`), in host
-    /// memory (ONNX Runtime uploads it).
-    pub(crate) fn dummy(&self, prefix: &str, b: usize) -> Result<Kv, VlmError> {
+    /// Pre-builds a `(b, 1, s, c)` bias tensor in the decoder's float format so it can be
+    /// reused across every decode step via [`BiasInput::Pre`].
+    pub(crate) fn make_bias(
+        &self,
+        b: usize,
+        s: usize,
+        c: usize,
+        data: Vec<f32>,
+    ) -> Result<DynValue, VlmError> {
+        floats(self.kind, &[b, 1, s, c], data)
+    }
+
+    /// Pre-builds the `(b, s)` position tensor (`0..b*s`) reused across decode steps.
+    pub(crate) fn make_pos(&self, b: usize, s: usize) -> Result<DynValue, VlmError> {
+        i64s(&[b, s], (0..(b * s) as i64).collect())
+    }
+
+    /// A region holding the masked one-key dummy, in host memory (ONNX Runtime uploads it).
+    pub(crate) fn dummy(&self, b: usize) -> Result<Kv, VlmError> {
         let (kh, hd) = (self.kv_heads, self.head_dim);
-        let mut kv = Kv::new();
-        for i in 0..self.layers {
-            kv.insert(
-                format!("{prefix}_kT{i}"),
-                floats(self.kind, &[b, kh, hd, 1], vec![0.0; b * kh * hd])?,
-            );
-            kv.insert(
-                format!("{prefix}_v{i}"),
-                floats(self.kind, &[b, kh, 1, hd], vec![0.0; b * kh * hd])?,
-            );
+        let mut tensors = Vec::with_capacity(self.out_is_kt.len());
+        for &is_kt in &self.out_is_kt {
+            let shape = if is_kt {
+                [b, kh, hd, 1]
+            } else {
+                [b, kh, 1, hd]
+            };
+            tensors.push(floats(self.kind, &shape, vec![0.0; b * kh * hd])?);
         }
-        Ok(kv)
+        Ok(Kv { tensors, len: 1 })
     }
 
     /// Length of a region (keys per row).
     pub(crate) fn len(kv: &Kv) -> usize {
-        kv.get("gen_v0")
-            .or_else(|| kv.get("ctx_v0"))
-            .and_then(|v| v.shape().get(2).copied())
-            .unwrap_or(0) as usize
+        kv.len
     }
 
     /// Runs one call; returns each row's next token and the grown `gen` region.
@@ -135,8 +243,8 @@ impl SharedDecoder {
     ) -> Result<(Vec<i64>, Kv), VlmError> {
         let (b, s, k) = (c.b, c.s, self.kind);
         let (kh, hd) = (self.kv_heads, self.head_dim);
-        let n_ctx = Self::len(c.ctx);
-        let t = Self::len(c.grow);
+        let n_ctx = c.ctx.len;
+        let t = c.grow.len;
         let check = |what: &str, got: usize, want: usize| {
             (got == want).then_some(()).ok_or_else(|| {
                 VlmError::Runtime(format!(
@@ -146,49 +254,67 @@ impl SharedDecoder {
         };
         check("x", c.x.len(), b * s * d_model)?;
         check("cos", c.cos.len(), b * s * hd / 2)?;
-        check("ctx_bias", c.ctx_bias.len(), b * s * n_ctx)?;
         check("gen_bias", c.gen_bias.len(), b * s * (t + s))?;
-        let own = [
-            ("x", floats(k, &[b, s, d_model], c.x)?),
-            ("cos", floats(k, &[b, s, hd / 2], c.cos)?),
-            ("sin", floats(k, &[b, s, hd / 2], c.sin)?),
-            ("pos", i64s(&[b, s], (0..(b * s) as i64).collect())?),
-            ("ctx_bias", floats(k, &[b, 1, s, n_ctx], c.ctx_bias)?),
-            ("gen_bias", floats(k, &[b, 1, s, t + s], c.gen_bias)?),
-        ];
-        let feeds = self
-            .inputs
+        let x_val = match (k, c.x) {
+            (FloatKind::F16, XInput::F16(h)) => halfs(&[b, s, d_model], h)?,
+            (FloatKind::F32, XInput::F16(h)) => {
+                floats(k, &[b, s, d_model], h.into_iter().map(f32::from).collect())?
+            }
+            (_, XInput::F32(v)) => floats(k, &[b, s, d_model], v)?,
+        };
+        let cos_val = floats(k, &[b, s, hd / 2], c.cos)?;
+        let sin_val = floats(k, &[b, s, hd / 2], c.sin)?;
+        let owned_pos = match c.pos {
+            Some(_) => None,
+            None => Some(self.make_pos(b, s)?),
+        };
+        let pos_val = c.pos.unwrap_or_else(|| owned_pos.as_ref().unwrap());
+        let owned_ctx_bias;
+        let ctx_bias_val = match c.ctx_bias {
+            BiasInput::Pre(v) => v,
+            BiasInput::Host(v) => {
+                check("ctx_bias", v.len(), b * s * n_ctx)?;
+                owned_ctx_bias = floats(k, &[b, 1, s, n_ctx], v)?;
+                &owned_ctx_bias
+            }
+        };
+        let gen_bias_val = floats(k, &[b, 1, s, t + s], c.gen_bias)?;
+
+        let feeds: Vec<&DynValue> = self
+            .in_slots
             .iter()
-            .map(|n| {
-                own.iter()
-                    .find(|(m, _)| m == n)
-                    .map(|(_, v)| v)
-                    .or_else(|| c.ctx.get(n))
-                    .or_else(|| c.grow.get(n))
-                    .ok_or_else(|| VlmError::Runtime(format!("decoder call: no value for {n}")))
+            .map(|&slot| match slot {
+                InSlot::X => &x_val,
+                InSlot::Cos => &cos_val,
+                InSlot::Sin => &sin_val,
+                InSlot::Pos => pos_val,
+                InSlot::CtxBias => ctx_bias_val,
+                InSlot::GenBias => &gen_bias_val,
+                InSlot::CtxKv(i) => &c.ctx.tensors[i],
+                InSlot::GenKv(i) => &c.grow.tensors[i],
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect();
         let slots: Vec<Option<DynValue>> = match alloc {
             None => Vec::new(),
-            Some(a) => self
-                .outputs
-                .iter()
-                .map(|n| {
-                    if n.starts_with("gen_kT") {
-                        tensor::alloc(a, k, &[b, kh, hd, t + s]).map(Some)
-                    } else if n.starts_with("gen_v") {
-                        tensor::alloc(a, k, &[b, kh, t + s, hd]).map(Some)
+            Some(a) => {
+                let mut v = Vec::with_capacity(1 + self.out_is_kt.len());
+                v.push(None);
+                for &is_kt in &self.out_is_kt {
+                    let shape = if is_kt {
+                        [b, kh, hd, t + s]
                     } else {
-                        Ok(None)
-                    }
-                })
-                .collect::<Result<_, _>>()?,
+                        [b, kh, t + s, hd]
+                    };
+                    v.push(Some(tensor::alloc(a, k, &shape)?));
+                }
+                v
+            }
         };
-        let out = self.session.run(&feeds, slots)?;
+        let mut out = self.session.run(&feeds, slots)?;
         drop(feeds);
-        let mut out = out.into_iter();
+        let tensors = out.split_off(1);
         let next = out
-            .next()
+            .pop()
             .ok_or_else(|| VlmError::Runtime("decoder returned nothing".into()))?;
         let next = next
             .try_extract_tensor::<i64>()
@@ -201,18 +327,17 @@ impl SharedDecoder {
                 next.len()
             )));
         }
-        let grow = self.outputs[1..]
-            .iter()
-            .map(|n| n.trim_end_matches("_o").to_owned())
-            .zip(out)
-            .collect();
-        Ok((next, grow))
+        Ok((
+            next,
+            Kv {
+                tensors,
+                len: t + s,
+            },
+        ))
     }
 
     /// The prefill's grown `gen` region becomes the batch's `ctx`.
     pub(crate) fn into_ctx(grow: Kv) -> Kv {
-        grow.into_iter()
-            .map(|(k, v)| (k.replacen("gen_", "ctx_", 1), v))
-            .collect()
+        grow
     }
 }

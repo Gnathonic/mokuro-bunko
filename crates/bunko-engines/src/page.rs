@@ -14,19 +14,27 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use bunko_layout::json::Value;
+/// Trim the C allocator periodically (every 8 pages) instead of never (ppocr-manga) or on
+/// every single page (textbox engines), keeping RSS bounded without cross-thread arena lock
+/// stalls on every page.
+fn maybe_trim_heap() {
+    static PAGES: AtomicUsize = AtomicUsize::new(0);
+    if PAGES.fetch_add(1, Ordering::Relaxed) & 7 == 7 {
+        crate::runtime::trim_heap();
+    }
+}
+
 use bunko_layout::layout::{PageLayout, column_pieces, layout_page};
-use bunko_layout::reconcile::Reconciled;
 use bunko_layout::records::{RawLine, RawPage};
 use bunko_layout::road::{EngineRoad, quad_extents};
 use bunko_layout::script::normalize_text;
-use bunko_layout::sidecar::{MOKURO_FORMAT_VERSION, Page, blocks_page, finish_page};
+use bunko_layout::sidecar::{MOKURO_FORMAT_VERSION, Page, blocks_page, layout_page_dict};
 use bunko_ocr::blocks::{BlockDetector, TextBlock};
 use bunko_ocr::image::{BgrImage, decode_bgr, decode_size};
-use bunko_ocr::lines::{DetectorInfo, RawPage as OcrRawPage};
-use bunko_ocr::ppocr::{LayoutHooks, Line, PpocrPageReader, ReadLines};
+use bunko_ocr::lines::RawPage as OcrRawPage;
+use bunko_ocr::ppocr::{LayoutHooks, Line, PpocrPageReader};
 use bunko_vlm::{Bgr, BlockCrop, CropSet, Recognizer, Rgb};
 use parking_lot::Mutex;
 
@@ -79,9 +87,11 @@ pub enum State {
 /// the queue in front of the engine holds several): the engine's first-read crops
 /// are cut here, and the image is kept only for a recognizer that may take a second
 /// read of doubted lines (paddle-manga).
-pub struct Detected {
-    read: ReadLines<PageLayout>,
-    first: Option<FirstRead>,
+pub enum Detected {
+    /// Line road: detected lines ready for `layout`.
+    Line(Vec<RawLine>),
+    /// Reconciled road: planned targets and first-read crops ready for `engine`.
+    Engine(FirstRead),
 }
 
 /// A page whose text blocks a block detector found.
@@ -120,9 +130,6 @@ pub struct FirstRead {
 
 pub struct Engined {
     lines: Vec<RawLine>,
-    settled: Vec<Reconciled>,
-    road: EngineRoad,
-    detector: Option<Value>,
 }
 
 impl Work {
@@ -212,12 +219,6 @@ pub fn to_layout_line(l: &Line) -> RawLine {
     }
 }
 
-fn detector_value(info: &DetectorInfo) -> Option<Value> {
-    serde_json::to_string(info)
-        .ok()
-        .and_then(|s| Value::parse(&s).ok())
-}
-
 fn quad_of(line: &RawLine) -> bunko_vlm::Quad {
     let mut q = [[0.0f64; 2]; 4];
     for (dst, src) in q.iter_mut().zip(&line.quad) {
@@ -303,15 +304,18 @@ fn cut_blocks(image: &BgrImage, blocks: &[TextBlock]) -> Blocked {
         let Some([x0, y0, x1, y1]) = block_crop(&block.bbox, w, h) else {
             continue;
         };
-        let mut data = Vec::with_capacity((x1 - x0) * (y1 - y0) * 3);
-        for y in y0..y1 {
-            for px in page[(y * w + x0) * 3..(y * w + x1) * 3].as_chunks::<3>().0 {
-                data.extend_from_slice(&[px[2], px[1], px[0]]);
+        let (cw, ch) = (x1 - x0, y1 - y0);
+        let mut data = vec![0u8; cw * ch * 3];
+        for (dy, y) in (y0..y1).enumerate() {
+            let src = page[(y * w + x0) * 3..(y * w + x1) * 3].as_chunks::<3>().0;
+            let dst = data[dy * cw * 3..(dy + 1) * cw * 3].as_chunks_mut::<3>().0;
+            for (d, s) in dst.iter_mut().zip(src) {
+                *d = [s[2], s[1], s[0]];
             }
         }
         crops.push(Rgb {
-            width: x1 - x0,
-            height: y1 - y0,
+            width: cw,
+            height: ch,
             data,
         });
         places.push((x0 as f64, y0 as f64, f64::from(block.score)));
@@ -354,11 +358,14 @@ fn cut_block(
     let (cx0, cx1) = span(x0 - pad, x1 + pad, page.width);
     let (cy0, cy1) = span(y0 - pad, y1 + pad, page.height);
     let (w, h) = (cx1 - cx0, cy1 - cy0);
-    let mut data = Vec::with_capacity(w * h * 3);
-    for y in cy0..cy1 {
-        let row = &page.data[(y * page.width + cx0) * 3..(y * page.width + cx1) * 3];
-        for px in row.as_chunks::<3>().0 {
-            data.extend_from_slice(&[px[2], px[1], px[0]]);
+    let mut data = vec![0u8; w * h * 3];
+    for (dy, y) in (cy0..cy1).enumerate() {
+        let src = page.data[(y * page.width + cx0) * 3..(y * page.width + cx1) * 3]
+            .as_chunks::<3>()
+            .0;
+        let dst = data[dy * w * 3..(dy + 1) * w * 3].as_chunks_mut::<3>().0;
+        for (d, s) in dst.iter_mut().zip(src) {
+            *d = [s[2], s[1], s[0]];
         }
     }
     let shifted = quads
@@ -426,34 +433,40 @@ impl Engines {
             Ok(read) => read,
             Err(e) => return work.fail(e.to_string()),
         };
-        let first = self.recognizer.as_ref().map(|rec| {
-            let lines: Vec<RawLine> = read.lines.iter().map(to_layout_line).collect();
-            let road = EngineRoad::plan(&lines, &read.first);
-            let (iw, ih) = (image.width(), image.height());
-            let page = Bgr {
-                width: iw,
-                height: ih,
-                data: image.into_raw(),
-            };
-            let (crops, blocks) = if rec.block_reader().is_some() {
-                (Vec::new(), block_plans(&page, &lines, &road, &read.first))
-            } else {
-                let crops: Vec<CropSet> = road
-                    .targets
-                    .iter()
-                    .map(|&i| rec.crop(&page, &quad_of(&lines[i]), lines[i].vertical))
-                    .collect();
-                (crops, Vec::new())
-            };
-            FirstRead {
-                lines,
-                road,
-                crops,
-                blocks,
-                page: rec.info().second_read.then_some(page),
+        let lines: Vec<RawLine> = read.lines.iter().map(to_layout_line).collect();
+        work.state = match self.recognizer.as_ref() {
+            Some(rec) => {
+                let road = EngineRoad::plan(&lines, &read.first);
+                let (iw, ih) = (image.width(), image.height());
+                let page = Bgr {
+                    width: iw,
+                    height: ih,
+                    data: image.into_raw(),
+                };
+                let (crops, blocks) = if rec.block_reader().is_some() {
+                    (Vec::new(), block_plans(&page, &lines, &road, &read.first))
+                } else {
+                    let crops: Vec<CropSet> = road
+                        .targets
+                        .iter()
+                        .map(|&i| rec.crop(&page, &quad_of(&lines[i]), lines[i].vertical))
+                        .collect();
+                    (crops, Vec::new())
+                };
+                let keep_page = rec.info().second_read && !road.targets.is_empty();
+                State::Detected(Box::new(Detected::Engine(FirstRead {
+                    lines,
+                    road,
+                    crops,
+                    blocks,
+                    page: keep_page.then_some(page),
+                })))
             }
-        });
-        work.state = State::Detected(Box::new(Detected { read, first }));
+            None => {
+                maybe_trim_heap();
+                State::Detected(Box::new(Detected::Line(lines)))
+            }
+        };
         work
     }
 
@@ -470,13 +483,16 @@ impl Engines {
 
     /// `engine` on a block detector's page: the block reader finds and reads the lines
     /// of every block; they come back in page pixels.
-    fn read_blocks(mut work: Work, page: Blocked, rec: &dyn Recognizer) -> Work {
+    fn read_blocks(mut work: Work, mut page: Blocked, rec: &dyn Recognizer) -> Work {
         let found = if let Some(reader) = rec.block_reader() {
             reader.read_lines(&page.crops)
         } else if rec.info().engine == crate::models::PADDLE {
             // AnimeText has already cropped the full upright block. Pass it once,
             // without line margins, rotation or a PP-OCR reconciliation pass.
-            let crops: Vec<_> = page.crops.into_iter().map(CropSet::one).collect();
+            let crops: Vec<_> = std::mem::take(&mut page.crops)
+                .into_iter()
+                .map(CropSet::one)
+                .collect();
             rec.read(&crops, None).map(|texts| {
                 texts
                     .into_iter()
@@ -495,6 +511,8 @@ impl Engines {
             Ok(_) => return work.fail("recognizer returned a different number of blocks"),
             Err(e) => return work.fail(format!("recognizer: {e}")),
         };
+        // The crops are read: free them before the lines are laid out.
+        drop(std::mem::take(&mut page.crops));
         let mut blocks = Vec::with_capacity(found.len());
         for (&(ox, oy, score), block) in page.places.iter().zip(found) {
             let mut lines = Vec::with_capacity(block.len());
@@ -529,7 +547,7 @@ impl Engines {
             blocks.push(lines);
         }
         if rec.info().device == bunko_vlm::Device::Cpu {
-            crate::runtime::trim_heap();
+            maybe_trim_heap();
         }
         work.state = State::BlockRead(Box::new(BlockRead { blocks }));
         work
@@ -542,19 +560,15 @@ impl Engines {
         }
         let (w, h) = work.size.unwrap_or((0, 0));
         match std::mem::replace(&mut work.state, State::Failed(String::new())) {
-            State::Detected(d) => {
-                let read = d.read;
-                let lines: Vec<RawLine> = read.lines.iter().map(to_layout_line).collect();
-                let done = finish_page(
-                    &lines,
-                    w,
-                    h,
-                    detector_value(&read.info),
-                    MOKURO_FORMAT_VERSION,
-                );
-                work.state = State::Done(done.page);
-                work
-            }
+            State::Detected(d) => match *d {
+                Detected::Line(lines) => {
+                    let raw = RawPage::new(w, h, lines).rounded();
+                    let (page, _) = layout_page_dict(&raw, MOKURO_FORMAT_VERSION);
+                    work.state = State::Done(page);
+                    work
+                }
+                Detected::Engine(_) => work.fail("layout got a reconciled page"),
+            },
             _ => work.fail("layout got a page that was not detected"),
         }
     }
@@ -568,20 +582,21 @@ impl Engines {
             return work.fail("this session has no recognizer");
         };
         let (w, h) = work.size.unwrap_or((0, 0));
-        let (read, first) = match std::mem::replace(&mut work.state, State::Failed(String::new())) {
-            State::Detected(d) => (d.read, d.first),
-            State::Blocked(b) => return Self::read_blocks(work, *b, rec.as_ref()),
-            _ => return work.fail("engine got a page that was not detected"),
-        };
-        let Some(FirstRead {
+        let FirstRead {
             mut lines,
             road,
             crops,
             blocks,
             page,
-        }) = first
-        else {
-            return work.fail("engine got a page without first-read crops");
+        } = match std::mem::replace(&mut work.state, State::Failed(String::new())) {
+            State::Detected(d) => match *d {
+                Detected::Engine(first) => first,
+                Detected::Line(_) => {
+                    return work.fail("engine got a page without first-read crops");
+                }
+            },
+            State::Blocked(b) => return Self::read_blocks(work, *b, rec.as_ref()),
+            _ => return work.fail("engine got a page that was not detected"),
         };
         let caps: Option<Vec<u32>> = rec.info().token_caps.then(|| {
             road.token_caps()
@@ -640,17 +655,18 @@ impl Engines {
         }
         drop(page);
         if rec.info().device == bunko_vlm::Device::Cpu {
-            // A CPU page takes seconds; a trim takes milliseconds and keeps what the
-            // recognizer and detector freed from piling up (−150 MB peak, hayai-nova).
-            crate::runtime::trim_heap();
+            if rec.block_reader().is_some() {
+                // Pooled CPU textbox engines run many concurrent workers: trim periodically
+                // (every 8 pages) instead of locking glibc arenas on every single page.
+                maybe_trim_heap();
+            } else {
+                // A single-worker CPU VLM page takes seconds; a trim takes milliseconds
+                // and keeps what the recognizer and detector freed from piling up.
+                crate::runtime::trim_heap();
+            }
         }
         road.apply(&mut lines, &mut settled, w, h);
-        work.state = State::Engined(Box::new(Engined {
-            lines,
-            settled,
-            road,
-            detector: detector_value(&read.info),
-        }));
+        work.state = State::Engined(Box::new(Engined { lines }));
         work
     }
 
@@ -662,15 +678,9 @@ impl Engines {
         let (w, h) = work.size.unwrap_or((0, 0));
         match std::mem::replace(&mut work.state, State::Failed(String::new())) {
             State::Engined(e) => {
-                let done = e.road.finish(
-                    &e.lines,
-                    &e.settled,
-                    w,
-                    h,
-                    e.detector,
-                    MOKURO_FORMAT_VERSION,
-                );
-                work.state = State::Done(done.page);
+                let raw = RawPage::new(w, h, e.lines).rounded();
+                let (page, _) = layout_page_dict(&raw, MOKURO_FORMAT_VERSION);
+                work.state = State::Done(page);
                 work
             }
             // A block detector's page: its blocks stand, the layout orders them.

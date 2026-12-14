@@ -1021,6 +1021,32 @@ mod tests {
         );
     }
 
+    /// The archives of a series are the ones its listing reaches as files: a system
+    /// file's name is still an archive here, and on a disk that holds both spellings a
+    /// file loses to a folder that folds like it, as the requests resolve them.
+    #[test]
+    fn a_series_pass_takes_the_archives_a_listing_reaches() {
+        let dir = tempfile::tempdir().unwrap();
+        let series = dir.path().join("S");
+        bunko_store::fs::create_dir(&series).unwrap();
+        for name in ["V1.cbz", "._V1.cbz", "Thumbs.cbz~"] {
+            bunko_store::fs::write(series.join(name), "x").unwrap();
+        }
+        bunko_store::fs::create_dir(series.join("V2.cbz")).unwrap();
+        // Only a case-sensitive disk takes the file beside the folder.
+        let _ = bunko_store::fs::write(series.join("v2.cbz"), "x");
+        let folder = SeriesFolder {
+            title: "S".into(),
+            path: series,
+        };
+        let titles: Vec<String> = compile_series_volumes(&folder, None, false)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.volume_title)
+            .collect();
+        assert_eq!(titles, ["._V1", "V1"]);
+    }
+
     fn stored_zip(entries: &[&str]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut central = Vec::new();

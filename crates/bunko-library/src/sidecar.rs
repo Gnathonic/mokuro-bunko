@@ -78,9 +78,10 @@ fn listed_own_file(cbz_path: &Path, suffix: &str) -> Option<PathBuf> {
 /// file exists, decided from the listing alone.
 pub fn listed_file_in(cbz_path: &Path, suffix: &str, listed: &Listed) -> Option<PathBuf> {
     listed_sibling_in(cbz_path, suffix, listed).filter(|p| {
-        p.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| listed.files.iter().any(|f| f == n))
+        p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            listed.files.binary_search_by(|f| f.as_str().cmp(n)).is_ok()
+                || listed.files.iter().any(|f| f == n)
+        })
     })
 }
 

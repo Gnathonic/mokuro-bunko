@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+### Changed
+- **OCR and the server use less memory, and some paths are faster.** This is a
+  memory and speed pass over the PP-OCR, VLM, Torch and ncnn pipelines, WebDAV, the
+  library index, the OCR queue, analytics and the catalog. It gives the same OCR
+  output and the same answers as before. Backend packs keep the same interface, so
+  an installed 0.8.0-beta.2 pack keeps working and an update downloads no new pack.
+  The speed-ups inside the pack (the libtorch and Vulkan recognizers) reach a pack
+  installed with this release: a new install, or `mokuro-bunko install-ocr --force`.
+- **The server's web pages and their scripts revalidate instead of downloading
+  again.**
+  - `/_static` and `/catalog` answer with an `ETag` and send 304 for a matching
+    `If-None-Match`. Their `.js`, `.css`, `.svg` and `.json` files go gzip-compressed
+    to clients whose `Accept-Encoding` takes gzip, and carry
+    `Vary: Accept-Encoding`.
+  - The admin, login and queue pages and the desktop app's pages now carry an `ETag`,
+    and `Vary: Accept-Encoding` on those four file types. They are still sent whole,
+    uncompressed and without 304.
+- **The main database's write-ahead log is held to 8 MiB** after each checkpoint,
+  as the analytics database's already was, instead of keeping the largest size it
+  ever reached.
+
 ## [0.8.0-beta.2] - 2026-12-14
 
 A small follow-up to beta.1: a fix for OCR on NVIDIA cards, a fix for updates on

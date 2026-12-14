@@ -116,6 +116,19 @@ pub(crate) fn frozen(library: &Path, rel: &str) -> Option<Frozen> {
     })
 }
 
+/// Whether the listed file `on_disk` could be hidden by a shadowed archive: rule v1
+/// gives an archive only `.mokuro`, `.mokuro.gz`, `.webp` and `.nocover` files, matched
+/// on the listed spelling (ASCII case only, as [`bunko_core::sidecar_names`] does). Asked
+/// of the listed name, never the requested one: a request may spell the suffix in
+/// characters the filename fold joins to it (`.mo\u{212A}uro`, a Kelvin sign) and still
+/// reach the sidecar.
+fn may_be_hidden_by_archive(on_disk: &str) -> bool {
+    use bunko_core::sidecar_names::{split_mokuro, strip_suffix_ci};
+    split_mokuro(on_disk).is_some()
+        || strip_suffix_ci(on_disk, ".webp").is_some()
+        || strip_suffix_ci(on_disk, ".nocover").is_some()
+}
+
 /// The one listed spelling `name` resolves to in `parent`, or `None` when nothing there
 /// that a request may reach folds like it.
 ///
@@ -134,41 +147,40 @@ pub(crate) fn on_disk_name(parent: &Path, name: &str, top: bool) -> Option<Strin
     if top && reader_tree::is_per_user_root_name(name) {
         return None;
     }
-    if top {
-        // The library root often holds thousands of series folders. Stream `read_dir`
-        // directly so a normal lookup (one matching directory, or no match) allocates no
-        // Vec of every folder name and no FoldGroups table.
-        let target = FoldKey::new(name);
-        let mut variants: Vec<(String, bool)> = Vec::new();
-        let mut saw_cbz = false;
-        for entry in fs::read_dir(parent).ok()?.flatten() {
-            let Ok(entry_name) = entry.file_name().into_string() else {
-                continue;
-            };
-            if reader_tree::is_per_user_root_name(&entry_name) {
-                continue;
-            }
-            if entry_name == name || FoldKey::new(&entry_name) == target {
-                let dir = entry.file_type().is_ok_and(|t| t.is_dir());
-                if !dir && bunko_core::sidecar_names::cbz_stem(&entry_name).is_some() {
-                    saw_cbz = true;
-                }
-                variants.push((entry_name, dir));
-            } else if !saw_cbz
-                && bunko_core::sidecar_names::cbz_stem(&entry_name).is_some()
-                && !entry.file_type().is_ok_and(|t| t.is_dir())
-            {
+    // Stream `read_dir` directly so normal lookups (one matching entry, or no match)
+    // allocate no Vec of the whole directory and no FoldGroups table.
+    let target = FoldKey::new(name);
+    let mut variants: Vec<(String, bool)> = Vec::new();
+    let mut saw_cbz = false;
+    for entry in fs::read_dir(parent).ok()?.flatten() {
+        let Ok(entry_name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if top && reader_tree::is_per_user_root_name(&entry_name) {
+            continue;
+        }
+        if entry_name == name || FoldKey::new(&entry_name) == target {
+            let dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            if !dir && bunko_core::sidecar_names::cbz_stem(&entry_name).is_some() {
                 saw_cbz = true;
             }
+            variants.push((entry_name, dir));
+        } else if !saw_cbz
+            && bunko_core::sidecar_names::cbz_stem(&entry_name).is_some()
+            && !entry.file_type().is_ok_and(|t| t.is_dir())
+        {
+            saw_cbz = true;
         }
-        if variants.is_empty() {
-            return None;
-        }
-        if variants.len() == 1 && (variants[0].1 || !saw_cbz) {
-            return variants.into_iter().next().map(|(n, _)| n);
-        }
-        let entries = listing(parent, top)?;
-        return reachable_in(parent, &entries, name);
+    }
+    if variants.is_empty() {
+        return None;
+    }
+    // One spelling, and nothing can hide it: a folder, a folder with no archive, or a
+    // file rule v1 gives no archive.
+    if variants.len() == 1
+        && (variants[0].1 || !saw_cbz || !may_be_hidden_by_archive(&variants[0].0))
+    {
+        return variants.into_iter().next().map(|(n, _)| n);
     }
     let entries = listing(parent, top)?;
     reachable_in(parent, &entries, name)

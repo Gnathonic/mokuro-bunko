@@ -371,14 +371,39 @@ impl Roots {
         if base == self.library {
             return canonical.to_string();
         }
-        let Some((entries, _)) = crate::path_case::listed_groups(base, false) else {
-            return canonical.to_string();
+        self.per_user_name_and_listed(base, canonical).0
+    }
+
+    /// Resolve `canonical` under a non-library `base` in a SINGLE `read_dir` scan,
+    /// returning `(chosen_name, exists_in_listing)`.
+    fn per_user_name_and_listed(&self, base: &Path, canonical: &str) -> (String, bool) {
+        let Ok(entries) = fs::read_dir(base) else {
+            return (canonical.to_string(), false);
         };
-        if entries.iter().any(|(n, _)| n == canonical) {
-            return canonical.to_string();
+        let target = bunko_core::names::FoldKey::new(canonical);
+        let mut variants: Vec<String> = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name == canonical {
+                return (name, true);
+            }
+            if bunko_core::names::FoldKey::new(&name) == target {
+                variants.push(name);
+            }
         }
-        crate::path_case::on_disk_name(base, canonical, false)
-            .unwrap_or_else(|| canonical.to_string())
+        if variants.is_empty() {
+            return (canonical.to_string(), false);
+        }
+        if variants.len() == 1 {
+            return (variants.swap_remove(0), true);
+        }
+        // Multiple case-variants: pick the store's winner via `on_disk_name`.
+        match crate::path_case::on_disk_name(base, canonical, false) {
+            Some(chosen) => (chosen, true),
+            None => (canonical.to_string(), false),
+        }
     }
 
     /// Is the per-user path `phys` (below `caller`'s base) listed exactly as spelled:
@@ -401,11 +426,12 @@ impl Roots {
             return false;
         };
         let canonical = canonical.trim_matches('/');
-        if self.per_user_name(&base, canonical) != first
-            || !crate::path_case::listed_groups(&base, false)
-                .is_some_and(|(entries, _)| entries.iter().any(|(n, _)| n == first))
-        {
+        let (chosen, exists) = self.per_user_name_and_listed(&base, canonical);
+        if !exists || chosen != first {
             return false;
+        }
+        if rest.is_empty() {
+            return true;
         }
         crate::path_case::reachable_as_spelled(&base.join(first), rest, false)
     }
@@ -426,10 +452,50 @@ impl Roots {
             Target::Root | Target::ReaderRoot => Some(Resource::Virtual { path: norm }),
             Target::Progress(rel) => {
                 let caller = caller?;
-                let phys = self.user_path(caller, &rel)?;
-                if !self.per_user_listed(caller, &phys) {
-                    return None;
-                }
+                let base = self.user_base(caller)?;
+                let phys = match reader_tree::per_user(&rel)? {
+                    PerUser::File(name) => {
+                        if base == self.library {
+                            let p = base.join(name);
+                            if !crate::path_case::reachable_as_spelled(&base, name, false) {
+                                return None;
+                            }
+                            p
+                        } else {
+                            let (chosen, exists) = self.per_user_name_and_listed(&base, name);
+                            if !exists {
+                                return None;
+                            }
+                            base.join(chosen)
+                        }
+                    }
+                    PerUser::Dir(dir) => {
+                        let (chosen, exists) = if base == self.library {
+                            (
+                                dir.to_string(),
+                                crate::path_case::reachable_as_spelled(&base, dir, false),
+                            )
+                        } else {
+                            self.per_user_name_and_listed(&base, dir)
+                        };
+                        if !exists {
+                            return None;
+                        }
+                        let resolved = paths::resolve_under(&base, &chosen)?;
+                        if !resolved.starts_with(base.join(&chosen)) {
+                            return None;
+                        }
+                        resolved
+                    }
+                    PerUser::InDir { dir, rest } => {
+                        let phys = self.user_path(caller, &rel)?;
+                        if !self.per_user_listed(caller, &phys) {
+                            return None;
+                        }
+                        let _ = (dir, rest);
+                        phys
+                    }
+                };
                 let meta = fs::metadata(&phys).ok()?;
                 Some(Self::resource(
                     norm,
@@ -781,8 +847,11 @@ impl Roots {
         if let Some(caller) = caller.filter(|c| !c.owns_cloud_root)
             && let Some(folder_rel) = self.library_rel(dir)
         {
-            out.extend(self.overlays_in(caller, &folder_rel, vpath, dir));
-            out.sort_by(|a, b| a.path().cmp(b.path()));
+            let overlays = self.overlays_in(caller, &folder_rel, vpath, dir);
+            if !overlays.is_empty() {
+                out.extend(overlays);
+                out.sort_by(|a, b| a.path().cmp(b.path()));
+            }
         }
         out
     }
@@ -920,7 +989,7 @@ impl Roots {
         let Ok(entries) = fs::read_dir(dir) else {
             return Vec::new();
         };
-        let mut raw: Vec<(String, bool, bool, PathBuf)> = Vec::new();
+        let mut raw: Vec<(String, bool, bool, bool, bunko_store::DirEntry)> = Vec::new();
         for entry in entries.flatten() {
             let os_name = entry.file_name();
             let (name, utf8) = match os_name.into_string() {
@@ -933,21 +1002,23 @@ impl Roots {
             if reader_root && reader_tree::is_per_user_root_name(&name) {
                 continue;
             }
-            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-            raw.push((name, utf8, is_dir, entry.path()));
+            let ft = entry.file_type().ok();
+            let is_dir = ft.is_some_and(|t| t.is_dir());
+            let is_symlink = ft.is_none_or(|t| t.is_symlink());
+            raw.push((name, utf8, is_dir, is_symlink, entry));
         }
         // Another spelling of a listed name (only a case-sensitive disk or a remote
         // store holds one) is shadowed, and so are the files rule v1 gives to a
         // shadowed archive: no request reaches them, so they are not listed.
         let shadowed = if bunko_core::names::has_fold_collision(
             raw.iter()
-                .filter(|(_, utf8, _, _)| *utf8)
-                .map(|(n, _, _, _)| n.as_str()),
+                .filter(|(_, utf8, _, _, _)| *utf8)
+                .map(|(n, _, _, _, _)| n.as_str()),
         ) {
             let names: Vec<(String, bool)> = raw
                 .iter()
-                .filter(|(_, utf8, _, _)| *utf8)
-                .map(|(n, _, d, _)| (n.clone(), *d))
+                .filter(|(_, utf8, _, _, _)| *utf8)
+                .map(|(n, _, d, _, _)| (n.clone(), *d))
                 .collect();
             crate::path_case::hidden(dir, &names)
         } else {
@@ -955,7 +1026,7 @@ impl Roots {
         };
         let base_trimmed = vpath.trim_end_matches('/');
         let mut out: Vec<Resource> = Vec::with_capacity(raw.len());
-        for (name, _, is_dir, phys) in raw {
+        for (name, _, is_dir, is_symlink, entry) in raw {
             if !shadowed.is_empty() && shadowed.contains(&name) {
                 continue;
             }
@@ -971,9 +1042,21 @@ impl Roots {
             {
                 continue;
             }
+            let phys = entry.path();
             // Follow symlinks for the stat, as 0.5.2's DirEntry did; a dangling link is
-            // skipped (0.5.2 listed it with no properties).
-            let Ok(meta) = fs::metadata(&phys) else {
+            // skipped (0.5.2 listed it with no properties). Otherwise the entry's own
+            // metadata saves a lookup (a remote store's listing carries it; on Unix it
+            // is the same `fstatat` a path stat does). Not on Windows: there it is the
+            // copy in the parent folder's index, which NTFS updates lazily, so a folder
+            // listed that way keeps its old mtime (and version) after a write inside it.
+            let meta = if is_symlink
+                || (cfg!(windows) && matches!(entry, bunko_store::DirEntry::Std(_)))
+            {
+                fs::metadata(&phys)
+            } else {
+                entry.metadata()
+            };
+            let Ok(meta) = meta else {
                 continue;
             };
             let trimmed_name = name.trim_start_matches('/');

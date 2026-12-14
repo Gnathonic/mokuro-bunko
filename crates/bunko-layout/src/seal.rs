@@ -22,7 +22,7 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use crate::canon::jcs;
+use crate::canon;
 use crate::json::{Separators, Value};
 use crate::sidecar::{SidecarError, write_atomic};
 
@@ -35,32 +35,42 @@ pub const LEGACY_SEAL_KEY: &str = "content_sha256";
 /// The version prefix of a seal's value.
 pub const SEAL_PREFIX: &str = "v1:";
 
-/// The canonical text the seal hashes: the JCS of `{ocr_engine: the block without
-/// [`SEAL_KEY`] and [`LEGACY_SEAL_KEY`], pages}`. `None` with no `ocr_engine` object, no
-/// `pages` array, or a NaN or infinity in either (no JSON form, so no seal).
-pub fn seal_input(data: &Value) -> Option<String> {
+fn write_seal_input(data: &Value, sink: &mut impl FnMut(&[u8])) -> Option<()> {
     let Some(Value::Object(block)) = data.get("ocr_engine") else {
         return None;
     };
     let pages = data.get("pages").filter(|p| p.as_array().is_some())?;
-    let block = block
-        .iter()
-        .filter(|(k, _)| k != SEAL_KEY && k != LEGACY_SEAL_KEY)
-        .cloned()
-        .collect();
-    jcs(&Value::Object(vec![
-        ("ocr_engine".to_string(), Value::Object(block)),
-        ("pages".to_string(), pages.clone()),
-    ]))
+    // Key order is fixed: `"ocr_engine"` < `"pages"` in UTF-16 code units.
+    sink(b"{\"ocr_engine\":");
+    canon::write_object_entries(
+        block
+            .iter()
+            .filter(|(k, _)| k != SEAL_KEY && k != LEGACY_SEAL_KEY)
+            .map(|(k, v)| (k.as_str(), v)),
+        block.len(),
+        sink,
+    )?;
+    sink(b",\"pages\":");
+    canon::write_bytes(pages, sink)?;
+    sink(b"}");
+    Some(())
+}
+
+/// The canonical text the seal hashes: the JCS of `{ocr_engine: the block without
+/// [`SEAL_KEY`] and [`LEGACY_SEAL_KEY`], pages}`. `None` with no `ocr_engine` object, no
+/// `pages` array, or a NaN or infinity in either (no JSON form, so no seal).
+pub fn seal_input(data: &Value) -> Option<String> {
+    let mut out = Vec::new();
+    write_seal_input(data, &mut |b| out.extend_from_slice(b))?;
+    // SAFETY: JCS emits strictly valid UTF-8 bytes.
+    Some(unsafe { String::from_utf8_unchecked(out) })
 }
 
 /// The seal `data` would carry (`"v1:<64 hex>"`), or `None` as for [`seal_input`].
 pub fn seal_of(data: &Value) -> Option<String> {
-    let input = seal_input(data)?;
-    Some(format!(
-        "{SEAL_PREFIX}{}",
-        hex::encode(Sha256::digest(input.as_bytes()))
-    ))
+    let mut hasher = Sha256::new();
+    write_seal_input(data, &mut |b| hasher.update(b))?;
+    Some(format!("{SEAL_PREFIX}{}", hex::encode(hasher.finalize())))
 }
 
 /// Seal `data` in place and return its compact text: the byte seal goes, the block's
