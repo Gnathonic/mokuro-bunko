@@ -347,8 +347,8 @@ fn inside(quad: &Quad, p: [f64; 2]) -> bool {
     turns.iter().all(|&t| t >= 0.0) || turns.iter().all(|&t| t <= 0.0)
 }
 
-/// The squared distance from `p` to the border of `quad`.
-fn distance_sq(quad: &Quad, p: [f64; 2]) -> f64 {
+/// The distance from `p` to the border of `quad`.
+fn distance(quad: &Quad, p: [f64; 2]) -> f64 {
     (0..4)
         .map(|k| {
             let (a, b) = (quad[k], quad[(k + 1) % 4]);
@@ -359,9 +359,7 @@ fn distance_sq(quad: &Quad, p: [f64; 2]) -> f64 {
             } else {
                 0.0
             };
-            let rx = p[0] - a[0] - t * dx;
-            let ry = p[1] - a[1] - t * dy;
-            rx * rx + ry * ry
+            ((p[0] - a[0] - t * dx).powi(2) + (p[1] - a[1] - t * dy).powi(2)).sqrt()
         })
         .fold(f64::INFINITY, f64::min)
 }
@@ -370,13 +368,10 @@ fn distance_sq(quad: &Quad, p: [f64; 2]) -> f64 {
 /// in line thicknesses: a mark the detector's box cut off, not the next block's text.
 pub const STRAY_REACH_EM: f64 = 0.5;
 
-/// Squared thickness of a line's quad: its shorter side squared.
-fn thickness_sq(quad: &Quad) -> f64 {
-    let side2 = |a: [f64; 2], b: [f64; 2]| {
-        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-        dx * dx + dy * dy
-    };
-    side2(quad[0], quad[1]).min(side2(quad[0], quad[3]))
+/// The thickness of a line's quad: its shorter side.
+fn thickness(quad: &Quad) -> f64 {
+    let side = |a: [f64; 2], b: [f64; 2]| ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+    side(quad[0], quad[1]).min(side(quad[0], quad[3]))
 }
 
 /// The characters of a block read, line by line: each character goes to the line whose
@@ -386,24 +381,17 @@ fn thickness_sq(quad: &Quad) -> f64 {
 /// overlap) and is left out. One string per quad.
 pub fn share_characters(read: &CharRead, lines: &[Quad]) -> Vec<String> {
     let mut out = vec![String::new(); lines.len()];
-    let reach2: Vec<f64> = lines
-        .iter()
-        .map(|q| (STRAY_REACH_EM * STRAY_REACH_EM) * thickness_sq(q))
-        .collect();
     for c in &read.chars {
         let centre = [
-            f64::from(c.bbox[0] + c.bbox[2]) * 0.5,
-            f64::from(c.bbox[1] + c.bbox[3]) * 0.5,
+            f64::from(c.bbox[0] + c.bbox[2]) / 2.0,
+            f64::from(c.bbox[1] + c.bbox[3]) / 2.0,
         ];
         let line = lines.iter().position(|q| inside(q, centre)).or_else(|| {
-            let mut best: Option<(usize, f64)> = None;
-            for (i, q) in lines.iter().enumerate() {
-                let d2 = distance_sq(q, centre);
-                if d2 <= reach2[i] && best.is_none_or(|(_, bd2)| d2 < bd2) {
-                    best = Some((i, d2));
-                }
-            }
-            best.map(|(i, _)| i)
+            (0..lines.len())
+                .map(|i| (i, distance(&lines[i], centre)))
+                .filter(|(i, d)| *d <= STRAY_REACH_EM * thickness(&lines[*i]))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(i, _)| i)
         });
         if let Some(line) = line {
             out[line].push_str(&c.text);
@@ -874,6 +862,26 @@ impl Recognizer for TextboxRecognizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A character whose centre lies exactly at the reach (`0.5` thicknesses from the
+    /// line, to the last bit) belongs to the line: distances and thicknesses compare
+    /// as lengths. Their squares round otherwise and left this one out.
+    #[test]
+    fn a_character_exactly_at_the_reach_joins_the_line() {
+        let quad: Quad = [[16.0, 20.0], [31.0, 29.0], [28.0, 34.0], [13.0, 25.0]];
+        let (x, y) = (f32::from_bits(0x41aa_45c4), f32::from_bits(0x419e_29dc));
+        let centre = [f64::from(x + x) / 2.0, f64::from(y + y) / 2.0];
+        assert!(!inside(&quad, centre));
+        assert_eq!(distance(&quad, centre), STRAY_REACH_EM * thickness(&quad));
+        let read = CharRead {
+            chars: vec![CharBox {
+                text: "x".into(),
+                bbox: [x, y, x, y],
+                score: 1.0,
+            }],
+        };
+        assert_eq!(share_characters(&read, &[quad]), ["x"]);
+    }
 
     fn ch(text: &str, x: f32, y: f32) -> CharBox {
         CharBox {
