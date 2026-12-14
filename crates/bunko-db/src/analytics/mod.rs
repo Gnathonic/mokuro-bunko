@@ -38,7 +38,7 @@ pub use maintain::{MaintainStats, Retention};
 
 use crate::error::{DbError, Result};
 use parking_lot::{Condvar, Mutex, RwLock};
-use rand::RngCore;
+use rand::Rng;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 use std::time::Duration;

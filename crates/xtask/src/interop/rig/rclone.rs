@@ -163,7 +163,7 @@ pub struct Rclone {
 impl Rclone {
     /// Serve `root` on a free port. `origin`: the reader's origin, allowed by CORS.
     pub fn start(bin: &Path, root: &Path, dir: &Path, origin: Option<&str>) -> Result<Rclone> {
-        use rand::RngCore as _;
+        use rand::Rng as _;
         std::fs::create_dir_all(root)?;
         std::fs::create_dir_all(dir)?;
         let port = std::net::TcpListener::bind("127.0.0.1:0")?

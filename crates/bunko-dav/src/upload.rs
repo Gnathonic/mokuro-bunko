@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use bunko_store::{Durability, Mode, Origin, WriteIntent, afs, fs};
 use parking_lot::Mutex;
-use rand::RngCore;
+use rand::Rng;
 use sha2::Digest;
 use tokio::io::AsyncWriteExt;
 
