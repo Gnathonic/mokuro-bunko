@@ -70,20 +70,22 @@ fn gzipped_asset(key: &str, raw: &[u8], borrowed: bool) -> Option<Bytes> {
     Some(Bytes::from(enc.finish().ok()?))
 }
 
-/// `If-None-Match` names `etag` (RFC 9110 §13.1.2): the field is `*` (unquoted, the
-/// whole field), or one of its entity tags equals `etag` under weak comparison.
+/// `If-None-Match` names `etag` (RFC 9110 §13.1.2): the field, all its lines combined,
+/// is `*` (unquoted, the whole value), or one of its entity tags equals `etag` under
+/// weak comparison.
 fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
-    headers
+    let parts: Vec<&str> = headers
         .get_all(header::IF_NONE_MATCH)
         .iter()
         .filter_map(|v| v.to_str().ok())
-        .any(|raw| {
-            raw.trim() == "*"
-                || raw.split(',').any(|part| {
-                    let tag = part.trim();
-                    tag.strip_prefix("W/").unwrap_or(tag) == etag
-                })
-        })
+        .flat_map(|line| line.split(','))
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    parts == ["*"]
+        || parts
+            .iter()
+            .any(|tag| tag.strip_prefix("W/").unwrap_or(tag) == etag)
 }
 
 pub fn content_type(name: &str) -> &'static str {
@@ -236,12 +238,17 @@ mod tests {
     use super::*;
 
     fn get(accept: Option<&str>, if_none_match: Option<&str>) -> Response {
+        get_lines(accept, if_none_match.as_slice())
+    }
+
+    /// One `If-None-Match` header line per entry.
+    fn get_lines(accept: Option<&str>, if_none_match: &[&str]) -> Response {
         let mut h = HeaderMap::new();
         if let Some(a) = accept {
             h.insert(header::ACCEPT_ENCODING, HeaderValue::from_str(a).unwrap());
         }
-        if let Some(t) = if_none_match {
-            h.insert(header::IF_NONE_MATCH, HeaderValue::from_str(t).unwrap());
+        for t in if_none_match {
+            h.append(header::IF_NONE_MATCH, HeaderValue::from_str(t).unwrap());
         }
         serve_for("catalog", "catalog.js", Some("no-cache"), Some(&h)).unwrap()
     }
@@ -303,6 +310,14 @@ mod tests {
         assert_eq!(status(&format!("W/{tag}")), StatusCode::NOT_MODIFIED);
         assert_eq!(status(&format!("\"x\", {tag}")), StatusCode::NOT_MODIFIED);
         assert_eq!(status(tag.trim_matches('"')), StatusCode::OK);
+        assert_eq!(status("\"a\", *"), StatusCode::OK);
+        // Header lines combine into one field: `"other", *` is not the wildcard, and
+        // empty list elements do not count.
+        let lines = |inm: &[&str]| get_lines(None, inm).status();
+        assert_eq!(lines(&["\"other\"", "*"]), StatusCode::OK);
+        assert_eq!(lines(&["*", "*"]), StatusCode::OK);
+        assert_eq!(lines(&["", "*"]), StatusCode::NOT_MODIFIED);
+        assert_eq!(lines(&["\"other\"", &tag]), StatusCode::NOT_MODIFIED);
     }
 
     /// The gzip and the identity body of one asset are two representations with two
