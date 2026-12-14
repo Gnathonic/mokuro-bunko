@@ -446,6 +446,15 @@ fn base_config(base: &Path) -> Config {
     c
 }
 
+/// The server's options: passwords hash at the lowest cost (12 in production), which
+/// no exported fixture shows.
+fn test_options() -> ServeOptions {
+    ServeOptions {
+        bcrypt_cost: Some(4),
+        ..ServeOptions::default()
+    }
+}
+
 fn add_users(services: &Services, seed: &Seed) {
     for u in &seed.users {
         services
@@ -489,7 +498,7 @@ impl Server {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, bytes).unwrap();
         }
-        let opts = ServeOptions::default();
+        let opts = test_options();
         let services = Services::new(base_config(&base), None, &opts).unwrap();
         add_users(&services, seed);
         let changed = services.library.recompile_all_now().await;
@@ -541,7 +550,7 @@ impl Server {
         bunko_server::storage::testing::register_tuned(&base, fake.clone(), Some(tune));
         let mut config = base_config(&base);
         config.storage.library.backend = LibraryBackend::GDrive;
-        let opts = ServeOptions::default();
+        let opts = test_options();
         let services = Services::new(config, None, &opts).unwrap();
         add_users(&services, seed);
         let storage = services.storage.clone().expect("a cloud library");

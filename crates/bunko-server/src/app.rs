@@ -33,6 +33,19 @@ pub struct ServeOptions {
     /// The machine this server runs on (the admin panel's "This server", the setup's
     /// OCR step); the binary supplies it.
     pub machine: Option<Arc<dyn crate::machine::Machine>>,
+    /// The password hash cost; None is the production cost (12). Tests lower it.
+    pub bcrypt_cost: Option<u32>,
+    /// The library's pass timings; None is the production policy. Tests shorten them.
+    pub library_policy: Option<bunko_library::DebouncePolicy>,
+}
+
+/// The database's options: the config's, with the hash cost a test set.
+fn db_options(config: &Config, opts: &ServeOptions) -> DbOptions {
+    let mut options = DbOptions::from(&config.database);
+    if let Some(cost) = opts.bcrypt_cost {
+        options.bcrypt_cost = cost;
+    }
+    options
 }
 
 /// 0.5.2 `_validate_startup_environment`: directories exist and are writable; TLS
@@ -230,7 +243,7 @@ impl Services {
         // PROPFIND cache's refreshes, the OCR control) belongs to the background runtime.
         let _background = crate::rt::enter();
         let flavor = opts.flavor;
-        let db_options = DbOptions::from(&config.database);
+        let db_options = db_options(&config, opts);
         let layout = config.storage.layout();
         // Before anything below touches the library: the cloud store (mounted at its
         // synthetic root, which every `layout.library()` below names), or the disk.
@@ -303,6 +316,9 @@ impl Services {
             deps.hooks.archive_events = Some(Arc::new(LateArchiveEvents(late_ocr.clone())));
             deps.locks = Arc::new(DavPathLocks(dav.write_locks().clone()));
             deps.hold_until_start = storage.is_some();
+            if let Some(policy) = opts.library_policy {
+                deps.policy = policy;
+            }
             let cache = dav.propfind_cache().clone();
             deps.hooks.propfind_refresh = Some(Arc::new(move || {
                 cache.schedule_refresh(Duration::from_secs(5))
@@ -1609,4 +1625,23 @@ pub fn not_found_json() -> Response {
         http::HeaderValue::from_static("application/json"),
     );
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_password_cost_is_the_production_one_unless_a_test_lowers_it() {
+        let config = Config::default();
+        assert_eq!(
+            db_options(&config, &ServeOptions::default()).bcrypt_cost,
+            12
+        );
+        let opts = ServeOptions {
+            bcrypt_cost: Some(4),
+            ..ServeOptions::default()
+        };
+        assert_eq!(db_options(&config, &opts).bcrypt_cost, 4);
+    }
 }
