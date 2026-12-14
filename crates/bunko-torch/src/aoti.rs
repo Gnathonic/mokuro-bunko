@@ -3,8 +3,6 @@
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::Path;
-use std::sync::RwLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use tch::{Device as TDev, Kind, Tensor};
 use torch_sys::C_tensor;
@@ -110,7 +108,6 @@ impl Aoti {
         }
         #[cfg(windows)]
         pin_msvc_openmp();
-        OMP_GEN.fetch_add(1, Ordering::Release);
         Ok(Self {
             h,
             name: path.display().to_string(),
@@ -388,38 +385,15 @@ fn loaded_omp_setters() -> Vec<OmpSetNumThreads> {
     out
 }
 
-/// Bumped whenever a new AOTI package loads (which may pull in an OpenMP runtime such as
-/// `vcomp140.dll`), so `set_omp_threads` refreshes its cached function pointers lazily
-/// without calling `dlopen(RTLD_NOLOAD)` on every inference call.
-static OMP_GEN: AtomicU64 = AtomicU64::new(1);
-static OMP_CACHE: RwLock<(u64, Vec<OmpSetNumThreads>)> = RwLock::new((0, Vec::new()));
-
 /// Sets the calling thread's OpenMP width in every loaded OpenMP runtime (the setting
-/// is per thread, and per runtime). Cheap: no libtorch cache is touched and `dlopen`
-/// runs only when a new package has loaded since the last call.
+/// is per thread, and per runtime). Cheap: no libtorch cache is touched.
 pub fn set_omp_threads(n: u32) {
     if n == 0 {
         return;
     }
-    let epoch = OMP_GEN.load(Ordering::Acquire);
-    {
-        let cache = OMP_CACHE.read().unwrap_or_else(|p| p.into_inner());
-        if cache.0 == epoch {
-            for &f in &cache.1 {
-                // SAFETY: a plain C call with an int.
-                unsafe { f(n as std::ffi::c_int) };
-            }
-            return;
-        }
-    }
-    let setters = loaded_omp_setters();
-    for &f in &setters {
+    for f in loaded_omp_setters() {
         // SAFETY: a plain C call with an int.
         unsafe { f(n as std::ffi::c_int) };
-    }
-    let mut cache = OMP_CACHE.write().unwrap_or_else(|p| p.into_inner());
-    if cache.0 < epoch {
-        *cache = (epoch, setters);
     }
 }
 
