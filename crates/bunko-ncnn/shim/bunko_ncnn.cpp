@@ -265,8 +265,6 @@ void main()
 )GLSL";
 
 // In-place softmax over each row (w) of a (c, h, w) blob, one 256-thread group per row.
-// Caches up to 4 exp() results per thread in registers (w <= 1024) to avoid a second exp()
-// and global read while preserving exact fp32 intermediates even under fp16 storage.
 const char* SOFTMAX_BODY = R"GLSL(
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(binding = 0) buffer X_blob { sfp x[]; };
@@ -278,45 +276,6 @@ void main()
     const int z = row / p.h, y = row % p.h;
     const int base = z * p.cstep + y * p.w;
     const int t = int(gl_LocalInvocationID.x);
-    if (p.w <= 1024)
-    {
-        float v[4];
-        float m = -3.402823466e+38;
-        for (int k = 0; k < 4; k++)
-        {
-            int i = t + k * 256;
-            if (i < p.w)
-            {
-                v[k] = float(buffer_ld1(x, base + i));
-                m = max(m, v[k]);
-            }
-        }
-        red[t] = m;
-        barrier();
-        for (int s = 128; s > 0; s >>= 1) { if (t < s) red[t] = max(red[t], red[t + s]); barrier(); }
-        m = red[0];
-        barrier();
-        float sum = 0.f;
-        for (int k = 0; k < 4; k++)
-        {
-            int i = t + k * 256;
-            if (i < p.w)
-            {
-                v[k] = exp(v[k] - m);
-                sum += v[k];
-            }
-        }
-        red[t] = sum;
-        barrier();
-        for (int s = 128; s > 0; s >>= 1) { if (t < s) red[t] += red[t + s]; barrier(); }
-        float inv = 1.f / red[0];
-        for (int k = 0; k < 4; k++)
-        {
-            int i = t + k * 256;
-            if (i < p.w) buffer_st1(x, base + i, afp(v[k] * inv));
-        }
-        return;
-    }
     float m = -3.402823466e+38;
     for (int i = t; i < p.w; i += 256) m = max(m, float(buffer_ld1(x, base + i)));
     red[t] = m;
@@ -329,112 +288,8 @@ void main()
     red[t] = sum;
     barrier();
     for (int s = 128; s > 0; s >>= 1) { if (t < s) red[t] += red[t + s]; barrier(); }
-    float inv = 1.f / red[0];
-    for (int i = t; i < p.w; i += 256) buffer_st1(x, base + i, afp(exp(float(buffer_ld1(x, base + i)) - m) * inv));
-}
-)GLSL";
-
-// Fused Mq == 1 decode attention: one 256-thread group per query head z, replacing three
-// dispatches (bmm_qk + softmax + bmm_sv) and the intermediate score VRAM round-trip.
-// K-dot uses 16x16 coalesced tiling (16 threads contiguous along D x 16 keys in flight)
-// so global K reads are 100% coalesced across wavefronts; V-sum uses 256/Dv stripes
-// contiguous along Dv. Valid for D <= 256, Dv <= 256, Lk <= 1024 (6 KB shared memory).
-const char* DECODE_ATTN_BODY = R"GLSL(
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-layout(binding = 0) readonly buffer Q_blob { sfp q[]; };
-layout(binding = 1) readonly buffer K_blob { sfp k[]; };
-layout(binding = 2) readonly buffer V_blob { sfp v[]; };
-layout(binding = 3) writeonly buffer O_blob { sfp o[]; };
-layout(binding = 4) readonly buffer M_blob { sfp mk[]; };
-layout(push_constant) uniform parameter {
-    int D; int Dv; int Lk; int qstep; int kstep; int vstep; int ostep;
-    float scale; int rep; int mstep; int mdiv;
-} p;
-shared float q_s[256];
-shared float sc_s[1024];
-shared float red[256];
-void main()
-{
-    const int z = int(gl_WorkGroupID.x);
-    const int t = int(gl_LocalInvocationID.x);
-    const int kvz = z / p.rep;
-    const int qo = z * p.qstep;
-    const int ko = kvz * p.kstep;
-    const int vo = kvz * p.vstep;
-    const int oo = z * p.ostep;
-#if HAS_MASK
-    const int mo = (z / p.mdiv) * p.mstep;
-#endif
-    if (t < p.D) q_s[t] = float(buffer_ld1(q, qo + t));
-    barrier();
-    // Coalesced K-dot: tx = 0..15 walks D contiguously, ty = 0..15 walks 16 keys at once.
-    const int tx = t & 15;
-    const int ty = t >> 4;
-    float m = -3.402823466e+38;
-    for (int j0 = 0; j0 < p.Lk; j0 += 16)
-    {
-        const int j = j0 + ty;
-        float dot = 0.f;
-        if (j < p.Lk)
-        {
-            const int kb = ko + j * p.D;
-            for (int d = tx; d < p.D; d += 16)
-                dot = fma(q_s[d], float(buffer_ld1(k, kb + d)), dot);
-        }
-        red[t] = dot;
-        barrier();
-        if (tx < 8) red[t] += red[t + 8];
-        barrier();
-        if (tx < 4) red[t] += red[t + 4];
-        barrier();
-        if (tx < 2) red[t] += red[t + 2];
-        barrier();
-        if (tx == 0 && j < p.Lk)
-        {
-            float s = (red[t] + red[t + 1]) * p.scale;
-#if HAS_MASK
-            s += float(buffer_ld1(mk, mo + j));
-#endif
-            sc_s[j] = s;
-            m = max(m, s);
-        }
-        barrier();
-    }
-    red[t] = m;
-    barrier();
-    for (int s = 128; s > 0; s >>= 1) { if (t < s) red[t] = max(red[t], red[t + s]); barrier(); }
-    m = red[0];
-    barrier();
-    float sum = 0.f;
-    for (int j = t; j < p.Lk; j += 256)
-    {
-        float e = exp(sc_s[j] - m);
-        sc_s[j] = e;
-        sum += e;
-    }
-    red[t] = sum;
-    barrier();
-    for (int s = 128; s > 0; s >>= 1) { if (t < s) red[t] += red[t + s]; barrier(); }
-    const float inv = 1.f / red[0];
-    barrier();
-    // All 256 threads cooperate across keys in `stripes = max(1, 256 / Dv)` stripes.
-    const int stripes = max(1, 256 / p.Dv);
-    if (t < stripes * p.Dv)
-    {
-        const int d = t % p.Dv;
-        const int stripe = t / p.Dv;
-        float acc = 0.f;
-        for (int j = stripe; j < p.Lk; j += stripes)
-            acc = fma(sc_s[j], float(buffer_ld1(v, vo + j * p.Dv + d)), acc);
-        red[t] = acc;
-    }
-    barrier();
-    if (t < p.Dv)
-    {
-        float total = 0.f;
-        for (int s = 0; s < stripes; s++) total += red[s * p.Dv + t];
-        buffer_st1(o, oo + t, afp(total * inv));
-    }
+    sum = red[0];
+    for (int i = t; i < p.w; i += 256) buffer_st1(x, base + i, afp(exp(float(buffer_ld1(x, base + i)) - m) / sum));
 }
 )GLSL";
 
@@ -813,8 +668,6 @@ public:
                           BMM_BODY, 16, 16);
         sv = get_pipeline(vkdev, opt, "bmm_sv", "#define TRANSB 0\n#define HAS_MASK 0\n", BMM_BODY, 16, 16);
         sm = get_pipeline(vkdev, opt, "softmax", "", SOFTMAX_BODY, 256, 1);
-        dec1 = get_pipeline(vkdev, opt, has_mask ? "dec_attn_mask" : "dec_attn",
-                            has_mask ? "#define HAS_MASK 1\n" : "#define HAS_MASK 0\n", DECODE_ATTN_BODY, 256, 1);
         return qk && sv && sm ? 0 : -1;
     }
     int destroy_pipeline(const ncnn::Option& opt) override {
@@ -855,20 +708,6 @@ public:
         ncnn::VkMat& o = out[0];
         o.create(Dv, Mq, Cq, es, 1, opt.blob_vkallocator);
         if (o.empty()) return -100;
-        // Fast fused Mq == 1 decode attention: 1 dispatch, 0 score VRAM traffic, 100% thread utilization.
-        if (Mq == 1 && dec1 && chunk_rows == 0 && D <= 256 && Dv <= 256 && Lk <= 1024) {
-            std::vector<ncnn::vk_constant_type> c(11);
-            c[0].i = D; c[1].i = Dv; c[2].i = Lk;
-            c[3].i = (int)q.cstep; c[4].i = (int)k.cstep; c[5].i = (int)v.cstep; c[6].i = (int)o.cstep;
-            c[7].f = scale; c[8].i = rep;
-            c[9].i = has_mask ? (int)mask.cstep : 0; c[10].i = mdiv;
-            ncnn::VkMat d;
-            d.w = Cq * 256;
-            d.h = 1;
-            d.c = 1;
-            cmd.record_pipeline(dec1, {q, k, v, o, has_mask ? mask : q}, c, d);
-            return 0;
-        }
         int rows = chunk_rows;
         if (rows <= 0) {
             static const double budget = [] {
@@ -950,7 +789,7 @@ public:
     int has_mask = 0, mdiv = 1;
     ncnn::Layer* stock = nullptr;
 #if NCNN_VULKAN
-    const ncnn::Pipeline *qk = nullptr, *sv = nullptr, *sm = nullptr, *dec1 = nullptr;
+    const ncnn::Pipeline *qk = nullptr, *sv = nullptr, *sm = nullptr;
 #endif
 };
 
@@ -1183,24 +1022,6 @@ void self_check(ncnn::VulkanDevice* dev, const ncnn::Option& base) {
                 if (!(d <= tol)) {
                     attn = 0;
                     log += "BnAttn: max diff " + std::to_string(d) + "\n";
-                }
-            }
-            if (attn && L.dec1) {  // also verify the fused Mq == 1 decode-attention kernel
-                ncnn::Mat q1 = rnd(64, 1, 4, rng), k1 = rnd(64, 317, 2, rng), v1 = rnd(64, 317, 2, rng),
-                          m1 = rnd(317, 1, 2, rng);
-                std::vector<ncnn::Mat> ref1(1);
-                L.forward({q1, k1, v1, m1}, ref1, cpu);
-                std::vector<ncnn::VkMat> vin1{gs.up(q1), gs.up(k1), gs.up(v1), gs.up(m1)}, vout1(1);
-                ncnn::VkCompute cmd1(dev);
-                if (L.run(vin1, vout1, cmd1, gs.opt, 0) != 0 || cmd1.submit_and_wait() != 0) {
-                    attn = 0;
-                    log += "BnAttn(dec1): run failed\n";
-                } else {
-                    const double d1 = maxdiff(gs.down(vout1[0]), ref1[0]);
-                    if (!(d1 <= tol)) {
-                        attn = 0;
-                        log += "BnAttn(dec1): max diff " + std::to_string(d1) + "\n";
-                    }
                 }
             }
         }
