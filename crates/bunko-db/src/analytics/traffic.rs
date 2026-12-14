@@ -1409,7 +1409,8 @@ impl AnalyticsDb {
         })
     }
 
-    /// Batched [`AnalyticsDb::anon_ips_of`] for many anonymous principals at once.
+    /// Batched [`AnalyticsDb::anon_ips_of`] for many anonymous principals at once. A
+    /// principal named twice is looked up once.
     pub fn anon_ips_of_batch(
         &self,
         principals: &[&str],
@@ -1420,6 +1421,7 @@ impl AnalyticsDb {
         if principals.is_empty() || limit == 0 {
             return Ok(out);
         }
+        let principals = crate::analytics::distinct(principals.iter().copied());
         self.read(|c| {
             for chunk in principals.chunks(200) {
                 let placeholders = vec!["?"; chunk.len()].join(",");
@@ -1959,5 +1961,24 @@ mod tests {
             many < few * 10 + std::time::Duration::from_millis(50),
             "500 principals took {many:?}, 5 took {few:?}"
         );
+    }
+
+    /// A principal named twice, in two different 200-key chunks, gets its addresses
+    /// once.
+    #[test]
+    fn a_repeated_principal_gets_its_ips_once() {
+        let (_d, db) = temp_db();
+        db.write(|tx| {
+            tx.add_anon_ip(5, "anon-a", "192.0.2.1", 3)?;
+            tx.add_anon_ip(5, "anon-a", "192.0.2.2", 1)
+        })
+        .unwrap();
+        let filler: Vec<String> = (0..250).map(|i| format!("nobody-{i:03}")).collect();
+        let mut keys: Vec<&str> = vec!["anon-a"];
+        keys.extend(filler.iter().map(String::as_str));
+        keys.push("anon-a");
+        let ips = db.anon_ips_of_batch(&keys, 0, 10).unwrap();
+        assert_eq!(ips.len(), 1);
+        assert_eq!(ips["anon-a"], ["192.0.2.1", "192.0.2.2"]);
     }
 }

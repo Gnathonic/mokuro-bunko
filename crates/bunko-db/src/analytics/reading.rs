@@ -1191,12 +1191,14 @@ impl AnalyticsDb {
         })
     }
 
-    /// Batched [`AnalyticsDb::devices_of`] for many usernames at once.
+    /// Batched [`AnalyticsDb::devices_of`] for many usernames at once. A username named
+    /// twice is looked up once.
     pub fn devices_of_batch(&self, usernames: &[&str]) -> Result<HashMap<String, Vec<DeviceRow>>> {
         let mut out: HashMap<String, Vec<DeviceRow>> = HashMap::new();
         if usernames.is_empty() {
             return Ok(out);
         }
+        let usernames = crate::analytics::distinct(usernames.iter().copied());
         self.read(|c| {
             for chunk in usernames.chunks(200) {
                 let placeholders = vec!["?"; chunk.len()].join(",");
@@ -1238,7 +1240,8 @@ impl AnalyticsDb {
         })
     }
 
-    /// Batched [`AnalyticsDb::apps_of`] for many principals at once.
+    /// Batched [`AnalyticsDb::apps_of`] for many principals at once. A principal named
+    /// twice is looked up once.
     pub fn apps_of_batch(
         &self,
         principals: &[String],
@@ -1249,6 +1252,7 @@ impl AnalyticsDb {
         if principals.is_empty() {
             return Ok(out);
         }
+        let principals = crate::analytics::distinct(principals.iter().map(String::as_str));
         self.read(|c| {
             for chunk in principals.chunks(200) {
                 let placeholders = vec!["?"; chunk.len()].join(",");
@@ -2060,5 +2064,42 @@ mod tests {
                 .unwrap(),
             [("S/v1.cbz".to_string(), 80), ("S/v2.cbz".to_string(), 120)]
         );
+    }
+
+    /// A username or principal named twice, in two different 200-key chunks, gets its
+    /// devices and apps once.
+    #[test]
+    fn a_repeated_key_gets_its_devices_and_apps_once() {
+        let (_d, db) = temp_db();
+        db.write(|tx| {
+            tx.conn.execute(
+                "INSERT INTO devices (username, device_id, label, first_seen, last_seen, source) \
+                 VALUES ('alice', 'dev-a', NULL, 1, 2, 'positions')",
+                [],
+            )?;
+            tx.add_client_principal(5, "Mokuro Reader", "user:alice")
+        })
+        .unwrap();
+        let filler: Vec<String> = (0..250).map(|i| format!("nobody-{i:03}")).collect();
+
+        let mut users: Vec<&str> = vec!["alice"];
+        users.extend(filler.iter().map(String::as_str));
+        users.push("alice");
+        let devices = db.devices_of_batch(&users).unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(
+            devices["alice"]
+                .iter()
+                .map(|d| d.device_id.as_str())
+                .collect::<Vec<_>>(),
+            ["dev-a"]
+        );
+
+        let mut principals = vec!["user:alice".to_string()];
+        principals.extend(filler.iter().cloned());
+        principals.push("user:alice".to_string());
+        let apps = db.apps_of_batch(&principals, 0, 10).unwrap();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps["user:alice"], ["Mokuro Reader"]);
     }
 }
