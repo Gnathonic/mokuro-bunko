@@ -837,9 +837,11 @@ bunko-torch, bunko-vlm, bunko-vulkan and bunko-ncnn, with what `torch_specs.rs`,
 is no part of a pack's cdylib (its code, page decoding included, runs in the host); it
 counts as a pack input for its model manifests: `torch_models.json`, which `xtask
 torch-pack` reads, and `vulkan_models.json`, which bunko-vulkan's tests check. 0.8 moved
-the floor to 0.8.0-beta.1, the workspace version of the commit that moved it (no pack of
-that version was ever published, so 0.8.0 in practice opens only its own packs): its packs
+the floor to 0.8.0-beta.1, the workspace version of the commit that moved it: its packs
 add the text-box and block-detector routes and hayai-nova at patch budgets below 512.
+0.8.0-beta.2 moved it to itself: beta.1's NVIDIA pack kept only cuDNN's dispatcher, and the
+0.8 CUDA graphs with convolutions (AnimeText, charspot-small's dense graph) need its
+component libraries (below), so every beta.1 pack is replaced on the update.
 Backend packs are tied to the release; a pack that does not match what the release
 expects is not loaded, and `install-ocr` (at start, `--if-needed`, or an update's
 prefetch) installs the release's own pack before OCR uses the backend. The optional
@@ -1000,11 +1002,29 @@ What each pack keeps (`crates/xtask/src/torch_specs.rs`) and how it was found:
 | variant | from libtorch `lib/` | from NVIDIA wheels | dropped (why) |
 |---|---|---|---|
 | `cpu` (Linux) | libc10, libtorch, libtorch_cpu, libgomp | — | test libs, libshm, global_deps, headers (LD_DEBUG: only these 4 load) |
-| `cu130` (Linux) | + libc10_cuda, libtorch_cuda, libtorch_nvshmem, libcaffe2_nvrtc; **generated stubs** for libcufile.so.0, libnvshmem_host.so.3, libnvJitLink.so.13 | cudart, cublas, cublasLt, nvrtc (+builtins), cupti, cufft, curand, cusparse, **cudnn (dispatcher only)**, cusparseLt, nccl | libtorch_cuda_linalg + cuSOLVER (only torch.linalg loads it), the 7 cuDNN sub-libraries (490 MB: LD_DEBUG on an RTX 4090, hayai-nova and paddle-manga bf16, loads none), nvperf/checkpoint, alt nvrtc, cufftw, nvblas |
+| `cu130` (Linux) | + libc10_cuda, libtorch_cuda, libtorch_nvshmem, libcaffe2_nvrtc; **generated stubs** for libcufile.so.0, libnvshmem_host.so.3, libnvJitLink.so.13 | cudart, cublas, cublasLt, nvrtc (+builtins), cupti, cufft, curand, cusparse, **cudnn (the dispatcher and its 7 component libraries, below)**, cusparseLt, nccl | libtorch_cuda_linalg + cuSOLVER (only torch.linalg loads it), nvperf/checkpoint, alt nvrtc, cufftw, nvblas |
 | `rocm7.1` (Linux) | libtorch_hip + every ROCm library it needs (HIP, HSA, comgr, rocBLAS, hipBLASLt, MIOpen, RCCL, rocSOLVER, rocSPARSE, rocRAND, rocFFT, roctracer/rocprofiler, aotriton, MAGMA, libdrm); kernel data for gfx1030/1100/1101/1102/1200/1201; `share/libdrm/amdgpu.ids` (below) | — | kernel data for gfx908/90a/942/950/1150/1151 (−3.7 GiB), libnuma/libelf/libdw (LGPL/GPL: taken from the host), libtinfo (unused) |
 | `cpu` (Windows) | c10, torch, torch_cpu, libiomp5md, uv | — | torch_python, global_deps, .lib |
-| `cu130` (Windows) | + c10_cuda, torch_cuda, caffe2_nvrtc | cudart **13.0.96** (the compiled model DLLs import `cudart64_13.dll`; torch_cuda.dll links it statically), cublas(Lt), nvrtc (+builtins), cupti **13.0.48** (torch_cpu.dll imports `cupti64_2025.3.0.dll`), cufft, cusolver, cusparse, nvJitLink, cudnn (dispatcher) | the CUDA DLLs the zip bundles (taken from NVIDIA's wheels instead) |
+| `cu130` (Windows) | + c10_cuda, torch_cuda, caffe2_nvrtc | cudart **13.0.96** (the compiled model DLLs import `cudart64_13.dll`; torch_cuda.dll links it statically), cublas(Lt), nvrtc (+builtins), cupti **13.0.48** (torch_cpu.dll imports `cupti64_2025.3.0.dll`), cufft, cusolver, cusparse, nvJitLink, **cudnn (the dispatcher and its 7 component DLLs, below)** | the CUDA DLLs the zip bundles (taken from NVIDIA's wheels instead) |
 | `cpu` (macOS arm64) | libc10, libtorch, libtorch_cpu, libomp | — | |
+
+**cuDNN comes whole.** `libcudnn.so.9` / `cudnn64_9.dll` is only a dispatcher: on first
+use it loads its component libraries (`graph`, `ops`, `cnn`, `adv`, `heuristic`,
+`engines_precompiled`, `engines_runtime_compiled`) **by name at run time**, so no import
+table names them and the closure check cannot see them missing. The 0.7 recognizers
+(hayai-nova, paddle-manga) call no cuDNN function (LD_DEBUG on an RTX 4090 loaded none of
+them), so 0.7 and 0.8.0-beta.1 kept the dispatcher alone (−490 MB). The 0.8 CUDA graphs with
+convolutions do call it: the AnimeText block detector (212 convolutions; charspot-small,
+nar-small, paddle-blocks) and charspot-small's dense graph (50). With the dispatcher
+alone the OCR worker died on the first page of every volume (Windows, RTX 3070: exit
+0xC0000409 in `cudnn64_9.dll` after "Cannot load symbol cudnnGetVersion"). Since
+0.8.0-beta.2 both cu130 packs carry all seven (+470 MiB installed on Linux, +418 MiB on
+Windows; the download is unchanged, the installer fetches the whole wheel either way), and
+xtask's `cudnn_libraries_come_together` test fails when a spec lists the dispatcher
+without them, or when CUDA packages of the detector or text-box manifests exist for a
+platform whose cu130 pack lacks them. The components import only each other, the base
+set and zlib (Windows: KERNEL32), carry their file name as SONAME (no links), and open
+libcublasLt, libnvrtc and the driver at run time (all in the pack or the system list).
 
 The Linux libtorch **cu130 zip does not bundle the CUDA libraries** (unlike Windows):
 its RUNPATH points at pip's `nvidia/*/lib`, i.e. it expects torch's PyPI dependencies,
@@ -1031,6 +1051,12 @@ libelf, libdw, libzstd, liblzma, libbz2, libatomic, zlib.
 | `cpu` macOS arm64¹ | — | 324.5 MiB | — | 324.5 MiB |
 
 ¹ staged without the cdylib (cannot be built on this Linux host); closure-checked only.
+
+Since 0.8.0-beta.2 the cu130 packs also carry cuDNN's seven component libraries (above):
++470.4 MiB from PyPI on Linux, +417.8 MiB on Windows (the wheel members' sizes). The
+download is unchanged (the wheel was fetched whole before too). Installed, from
+0.8.0-beta.1's published `release.json` plus those members: Linux 2.50 → 2.96 GiB,
+Windows 1.87 → 2.28 GiB.
 
 For comparison, 0.5.2 installed torch + its CUDA/ROCm wheels into a venv (~5 GB CUDA,
 ~13 GB ROCm). Further cuts, not done: fetch only the needed members of each wheel with
