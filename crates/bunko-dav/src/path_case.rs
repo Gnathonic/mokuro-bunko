@@ -116,6 +116,19 @@ pub(crate) fn frozen(library: &Path, rel: &str) -> Option<Frozen> {
     })
 }
 
+/// Whether the listed file `on_disk` could be hidden by a shadowed archive: rule v1
+/// gives an archive only `.mokuro`, `.mokuro.gz`, `.webp` and `.nocover` files, matched
+/// on the listed spelling (ASCII case only, as [`bunko_core::sidecar_names`] does). Asked
+/// of the listed name, never the requested one: a request may spell the suffix in
+/// characters the filename fold joins to it (`.mo\u{212A}uro`, a Kelvin sign) and still
+/// reach the sidecar.
+fn may_be_hidden_by_archive(on_disk: &str) -> bool {
+    use bunko_core::sidecar_names::{split_mokuro, strip_suffix_ci};
+    split_mokuro(on_disk).is_some()
+        || strip_suffix_ci(on_disk, ".webp").is_some()
+        || strip_suffix_ci(on_disk, ".nocover").is_some()
+}
+
 /// The one listed spelling `name` resolves to in `parent`, or `None` when nothing there
 /// that a request may reach folds like it.
 ///
@@ -130,16 +143,6 @@ pub(crate) fn frozen(library: &Path, rel: &str) -> Option<Frozen> {
 /// `Goals.json`) is never a library entry.
 ///
 /// [`case_winner`]: bunko_store::LibraryStore::case_winner
-/// Whether `name` could ever be hidden by a shadowed archive's rule-v1 sidecar set
-/// (`.mokuro`, `.mokuro.gz`, `.webp`, `.nocover`). Folders, `.cbz` archives, and other
-/// files (`series.json`, etc.) can only be hidden if they themselves have a fold variant.
-#[inline]
-fn may_be_hidden_by_archive(name: &str) -> bool {
-    let b = name.as_bytes();
-    let ends = |suf: &[u8]| b.len() >= suf.len() && b[b.len() - suf.len()..].eq_ignore_ascii_case(suf);
-    ends(b".mokuro") || ends(b".mokuro.gz") || ends(b".webp") || ends(b".nocover")
-}
-
 pub(crate) fn on_disk_name(parent: &Path, name: &str, top: bool) -> Option<String> {
     if top && reader_tree::is_per_user_root_name(name) {
         return None;
@@ -149,7 +152,6 @@ pub(crate) fn on_disk_name(parent: &Path, name: &str, top: bool) -> Option<Strin
     let target = FoldKey::new(name);
     let mut variants: Vec<(String, bool)> = Vec::new();
     let mut saw_cbz = false;
-    let check_cbz = may_be_hidden_by_archive(name);
     for entry in fs::read_dir(parent).ok()?.flatten() {
         let Ok(entry_name) = entry.file_name().into_string() else {
             continue;
@@ -159,12 +161,11 @@ pub(crate) fn on_disk_name(parent: &Path, name: &str, top: bool) -> Option<Strin
         }
         if entry_name == name || FoldKey::new(&entry_name) == target {
             let dir = entry.file_type().is_ok_and(|t| t.is_dir());
-            if check_cbz && !dir && bunko_core::sidecar_names::cbz_stem(&entry_name).is_some() {
+            if !dir && bunko_core::sidecar_names::cbz_stem(&entry_name).is_some() {
                 saw_cbz = true;
             }
             variants.push((entry_name, dir));
-        } else if check_cbz
-            && !saw_cbz
+        } else if !saw_cbz
             && bunko_core::sidecar_names::cbz_stem(&entry_name).is_some()
             && !entry.file_type().is_ok_and(|t| t.is_dir())
         {
@@ -174,7 +175,11 @@ pub(crate) fn on_disk_name(parent: &Path, name: &str, top: bool) -> Option<Strin
     if variants.is_empty() {
         return None;
     }
-    if variants.len() == 1 && (variants[0].1 || !check_cbz || !saw_cbz) {
+    // One spelling, and nothing can hide it: a folder, a folder with no archive, or a
+    // file rule v1 gives no archive.
+    if variants.len() == 1
+        && (variants[0].1 || !saw_cbz || !may_be_hidden_by_archive(&variants[0].0))
+    {
         return variants.into_iter().next().map(|(n, _)| n);
     }
     let entries = listing(parent, top)?;
