@@ -92,11 +92,13 @@ pub fn parallel_neighbours(lines: &[RawLine]) -> Vec<usize> {
         .iter()
         .map(|l| {
             let thick = quad_extents(&l.quad, l.vertical).1;
-            let count = l.quad.len().max(1) as f64;
+            // A quad's first four points only, as everywhere else in the road.
+            let q = &l.quad[..l.quad.len().min(4)];
+            let count = q.len().max(1) as f64;
             (
                 thick,
-                py::sum(l.quad.iter().map(|q| q[0])) / count,
-                py::sum(l.quad.iter().map(|q| q[1])) / count,
+                py::sum(q.iter().map(|q| q[0])) / count,
+                py::sum(q.iter().map(|q| q[1])) / count,
             )
         })
         .collect();
@@ -275,7 +277,7 @@ impl EngineRoad {
             let mut spans: Vec<(f64, f64, usize)> = group
                 .iter()
                 .map(|&i| {
-                    let q = &lines[i].quad;
+                    let q = &lines[i].quad[..lines[i].quad.len().min(4)];
                     (
                         py::min_of(q.iter().map(|p| p[axis])),
                         py::max_of(q.iter().map(|p| p[axis])),
@@ -376,4 +378,34 @@ pub fn doubtful_lines(raw: &Value) -> Vec<Value> {
         out.push(Value::Object(entry));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(quad: Vec<[f64; 2]>) -> RawLine {
+        RawLine {
+            quad,
+            score: 0.9,
+            text: "あ".into(),
+            conf: 0.9,
+            vertical: true,
+            angle: 0.0,
+            char_confs: Vec::new(),
+        }
+    }
+
+    /// A quad's points past the fourth are not the line's: they move neither its
+    /// centre nor its span.
+    #[test]
+    fn points_past_the_fourth_are_ignored() {
+        let a = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 100.0], [0.0, 100.0]];
+        let b = vec![[14.0, 0.0], [24.0, 0.0], [24.0, 100.0], [14.0, 100.0]];
+        let mut a5 = a.clone();
+        a5.push([5000.0, 5000.0]);
+        let four = parallel_neighbours(&[line(a.clone()), line(b.clone())]);
+        assert_eq!(four, vec![1, 1]);
+        assert_eq!(parallel_neighbours(&[line(a5), line(b)]), four);
+    }
 }
