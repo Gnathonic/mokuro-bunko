@@ -2269,6 +2269,58 @@ pub(crate) mod tests {
         }
     }
 
+    /// A 0.8.0-beta.1 pack in the folder this release's pack also uses
+    /// (`torch-<variant>-2.13.0`): not installed for start-up, `--if-needed` or an
+    /// update's prefetch, so it is replaced (beta.1's NVIDIA pack lacks cuDNN's
+    /// component libraries). This release's own pack in that folder is kept.
+    #[test]
+    fn a_beta_1_pack_in_the_same_folder_is_replaced() {
+        let hw = nvidia();
+        let gpu = crate::hwdetect::choose(&hw, bunko_update::TARGET).variant;
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.yaml");
+        std::fs::write(
+            &config,
+            format!("storage:\n  base_path: {}\n", dir.path().display()),
+        )
+        .unwrap();
+        let target = || crate::ocr_target::OcrTarget {
+            role: crate::ocr_target::Role::Library,
+            storage: dir.path().to_path_buf(),
+            processor_config: None,
+            library: Some(crate::cfgfile::load_effective_quiet(&config).unwrap()),
+            reason: String::new(),
+        };
+        let backends = target().backends_dir();
+        let name = format!("torch-{gpu}-2.13.0");
+        let pack = backends.join(&name);
+        std::fs::create_dir_all(pack.join("lib")).unwrap();
+        std::fs::write(pack.join("lib/libtorch.so"), b"1234").unwrap();
+        let write = |version: &str| {
+            let m = serde_json::json!({
+                "format": 1, "name": name, "variant": gpu, "torch": "2.13.0",
+                "target": bunko_update::TARGET, "os": "linux", "arch": "x86_64", "abi": 1,
+                "library": "", "bunko_version": version,
+                "files": [{"path": "lib/libtorch.so", "size": 4, "sha256": "00"}]
+            });
+            std::fs::write(pack.join("pack.json"), m.to_string()).unwrap();
+        };
+        let roots = vec![backends.clone()];
+        write("0.8.0-beta.1");
+        match need(&target(), &hw) {
+            Need::Install { variant, .. } => assert_eq!(variant, gpu),
+            other => panic!("a beta.1 pack must not count as installed: {other:?}"),
+        }
+        assert!(find_installed(&roots, gpu).is_none());
+        assert!(already_fits(&roots, gpu).is_none());
+        assert!(already_fits(&roots, "cpu").is_none(), "nor serve the CPU");
+        assert!(pack_this_release_keeps(&pack, bunko_core::VERSION).is_none());
+        write(bunko_core::VERSION);
+        assert!(!matches!(need(&target(), &hw), Need::Install { .. }));
+        assert!(find_installed(&roots, gpu).is_some());
+        assert!(pack_this_release_keeps(&pack, bunko_core::VERSION).is_some());
+    }
+
     /// An NVIDIA machine whose driver takes the cu130 pack.
     pub(crate) fn nvidia() -> crate::hwdetect::Hardware {
         crate::hwdetect::Hardware {
