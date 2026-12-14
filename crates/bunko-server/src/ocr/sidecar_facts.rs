@@ -438,12 +438,11 @@ impl<'de> serde::Deserialize<'de> for IsJsonObject {
 struct StreamedFacts {
     object: Option<ObjectFacts>,
     json: JsonFacts,
-    has_seal: bool,
 }
 
 impl StreamedFacts {
     /// Single-pass zero-DOM parse for valid standard JSON sidecars (99.99%+ of files),
-    /// extracting `ObjectFacts`, `JsonFacts`, and `has_seal` without materializing the
+    /// extracting `ObjectFacts` and `JsonFacts` without materializing the
     /// multi-megabyte `pages[*].blocks` tree.
     fn parse(bytes: &[u8]) -> Option<StreamedFacts> {
         struct TopLevelVisitor;
@@ -459,42 +458,36 @@ impl StreamedFacts {
                 Ok(StreamedFacts {
                     object: None,
                     json: JsonFacts::default(),
-                    has_seal: false,
                 })
             }
             fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
                 Ok(StreamedFacts {
                     object: None,
                     json: JsonFacts::default(),
-                    has_seal: false,
                 })
             }
             fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
                 Ok(StreamedFacts {
                     object: None,
                     json: JsonFacts::default(),
-                    has_seal: false,
                 })
             }
             fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
                 Ok(StreamedFacts {
                     object: None,
                     json: JsonFacts::default(),
-                    has_seal: false,
                 })
             }
             fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
                 Ok(StreamedFacts {
                     object: None,
                     json: JsonFacts::default(),
-                    has_seal: false,
                 })
             }
             fn visit_unit<E>(self) -> Result<Self::Value, E> {
                 Ok(StreamedFacts {
                     object: None,
                     json: JsonFacts::default(),
-                    has_seal: false,
                 })
             }
             fn visit_seq<A: serde::de::SeqAccess<'de>>(
@@ -505,7 +498,6 @@ impl StreamedFacts {
                 Ok(StreamedFacts {
                     object: None,
                     json: JsonFacts::default(),
-                    has_seal: false,
                 })
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(
@@ -533,10 +525,6 @@ impl StreamedFacts {
                     }
                 }
                 let block_map = ocr_engine.as_ref().and_then(Value::as_object);
-                let has_seal = block_map
-                    .and_then(|b| b.get("seal"))
-                    .and_then(Value::as_str)
-                    .is_some();
                 let engine = block_map.and_then(|b| {
                     let id = b
                         .get("id")
@@ -557,7 +545,6 @@ impl StreamedFacts {
                         edited: edited_any,
                         engine,
                     },
-                    has_seal,
                 })
             }
         }
@@ -576,11 +563,12 @@ impl SidecarFacts {
             return SidecarFacts {
                 object: streamed.object,
                 json: Some(streamed.json),
-                sealed: streamed.has_seal && bunko_layout::seal::is_sealed(bytes),
+                sealed: bunko_layout::seal::is_sealed(bytes),
             };
         }
-        // Fallback only for non-standard Python JSON (e.g. NaN/Infinity) or invalid JSON:
-        // `serde_json` already failed, so `json` is None and `is_sealed` is guaranteed false.
+        // Fallback for non-standard Python JSON (e.g. NaN/Infinity) or invalid JSON:
+        // `serde_json` already failed, so `json` is None. A seal covers only the block
+        // and the pages, so such a file can still be sealed: the seal is read as ever.
         let object = std::str::from_utf8(bytes)
             .ok()
             .and_then(|text| pyjson::parse(pyjson::strip_bom(text)).ok())
@@ -591,7 +579,7 @@ impl SidecarFacts {
         SidecarFacts {
             object,
             json: None,
-            sealed: false,
+            sealed: bunko_layout::seal::is_sealed(bytes),
         }
     }
 
@@ -1004,6 +992,27 @@ impl SidecarFactsCache {
 #[allow(clippy::disallowed_methods)] // fixtures are written with std::fs
 mod tests {
     use super::*;
+
+    /// A seal covers the block and the pages only: a sealed sidecar with a NaN beside
+    /// them (Python's JSON, not serde's) or a repeated block is sealed as the seal
+    /// reader says, whichever parser read the rest.
+    #[test]
+    fn a_seal_is_read_by_the_seal_reader_whatever_else_the_file_holds() {
+        let mut data = bunko_layout::json::Value::parse(
+            r#"{"version":"0.2.4","ocr_engine":{"id":"hayai-nova","revision":1},"pages":[]}"#,
+        )
+        .unwrap();
+        let sealed = bunko_layout::seal::seal(&mut data).unwrap();
+        assert!(SidecarFacts::of(sealed.as_bytes()).sealed);
+        let with_nan = sealed.replacen('{', r#"{"extra":NaN,"#, 1);
+        assert!(bunko_layout::seal::is_sealed(with_nan.as_bytes()));
+        assert!(SidecarFacts::of(with_nan.as_bytes()).sealed);
+        let twice = sealed.replacen('{', r#"{"ocr_engine":{"id":"x"},"#, 1);
+        assert_eq!(
+            SidecarFacts::of(twice.as_bytes()).sealed,
+            bunko_layout::seal::is_sealed(twice.as_bytes())
+        );
+    }
 
     fn pages(names: &[&str]) -> PageFacts {
         let text = format!(
