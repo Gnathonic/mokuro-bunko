@@ -18,7 +18,6 @@ let lastOcrStatusReceivedAtMs = 0;
 // Root-view state, preserved across a series visit and restored on the way back.
 let rootSearchQuery = '';
 let rootScrollY = 0;
-let searchDebounceTimer = null;
 
 // DOM
 const grid = document.getElementById('catalog-grid');
@@ -49,15 +48,12 @@ document.addEventListener('DOMContentLoaded', () => {
     startOcrStatusPolling();
     startEtaTicker();
     search.addEventListener('input', () => {
-        if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
-        searchDebounceTimer = setTimeout(() => {
-            const query = search.value.toLowerCase().trim();
-            if (currentView === 'root') {
-                filterSeries(query);
-            } else {
-                filterVolumes(query);
-            }
-        }, 120);
+        const query = search.value.toLowerCase().trim();
+        if (currentView === 'root') {
+            filterSeries(query);
+        } else {
+            filterVolumes(query);
+        }
     });
 
     // Handle browser back/forward
