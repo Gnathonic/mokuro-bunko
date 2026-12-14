@@ -647,9 +647,20 @@ impl Inner {
         let path = path.to_path_buf();
         let local = bunko_core::mem::spawn_blocking(move || -> std::io::Result<String> {
             use md5::Digest;
-            let mut h = md5::Md5::new();
+            // digest 0.11 hashers are no io::Write: feed it through a small writer.
+            struct Hashing(md5::Md5);
+            impl std::io::Write for Hashing {
+                fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                    self.0.update(b);
+                    Ok(b.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let mut h = Hashing(md5::Md5::new());
             std::io::copy(&mut File::open(path)?, &mut h)?;
-            Ok(hex::encode(h.finalize()))
+            Ok(hex::encode(h.0.finalize()))
         })
         .await
         .map_err(|e| BErr::Fatal(format!("drive: md5 task: {e}")))?
