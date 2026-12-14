@@ -19,9 +19,6 @@ let lastOcrStatusReceivedAtMs = 0;
 let rootSearchQuery = '';
 let rootScrollY = 0;
 let searchDebounceTimer = null;
-let rootRenderedCount = 0;
-let rootSentinelObserver = null;
-const ROOT_BATCH_SIZE = 80;
 
 // DOM
 const grid = document.getElementById('catalog-grid');
@@ -579,71 +576,19 @@ function renderSeriesCardHtml(s, chain) {
         '</div></div>';
 }
 
-function disconnectRootObserver() {
-    if (rootSentinelObserver) {
-        rootSentinelObserver.disconnect();
-        rootSentinelObserver = null;
-    }
-}
-
-function appendRootBatch(chain) {
-    if (currentView !== 'root' || rootRenderedCount >= filtered.length) {
-        disconnectRootObserver();
-        const old = document.getElementById('catalog-sentinel');
-        if (old) old.remove();
-        return;
-    }
-    const end = Math.min(rootRenderedCount + ROOT_BATCH_SIZE, filtered.length);
-    const parts = [];
-    for (let i = rootRenderedCount; i < end; i++) {
-        parts.push(renderSeriesCardHtml(filtered[i], chain));
-    }
-    rootRenderedCount = end;
-    const sentinel = document.getElementById('catalog-sentinel');
-    if (sentinel) {
-        sentinel.insertAdjacentHTML('beforebegin', parts.join(''));
-        if (rootRenderedCount >= filtered.length) {
-            disconnectRootObserver();
-            sentinel.remove();
-        }
-    } else {
-        grid.insertAdjacentHTML('beforeend', parts.join(''));
-    }
-}
-
-// Render root (series grid) progressively so huge libraries paint immediately.
+// Render root (series grid). Every card goes into the page (find in page, a link
+// to any series and the scroll position kept across a series visit all need them);
+// `content-visibility: auto` on the cards keeps the off-screen ones from being painted.
 function renderRoot() {
-    disconnectRootObserver();
     if (filtered.length === 0) {
         grid.innerHTML = '';
-        rootRenderedCount = 0;
         empty.style.display = 'block';
         return;
     }
 
     empty.style.display = 'none';
     const chain = TITLE_PROGRESSIONS[getTitlePref()];
-    const initial = Math.min(ROOT_BATCH_SIZE, filtered.length);
-    const parts = [];
-    for (let i = 0; i < initial; i++) {
-        parts.push(renderSeriesCardHtml(filtered[i], chain));
-    }
-    rootRenderedCount = initial;
-    if (rootRenderedCount < filtered.length) {
-        parts.push('<div id="catalog-sentinel" style="height:1px"></div>');
-    }
-    grid.innerHTML = parts.join('');
-    if (rootRenderedCount < filtered.length && typeof IntersectionObserver !== 'undefined') {
-        const sentinel = document.getElementById('catalog-sentinel');
-        if (sentinel) {
-            rootSentinelObserver = new IntersectionObserver((entries) => {
-                if (entries.some(e => e.isIntersecting)) {
-                    appendRootBatch(chain);
-                }
-            }, { rootMargin: '600px' });
-            rootSentinelObserver.observe(sentinel);
-        }
-    }
+    grid.innerHTML = filtered.map(s => renderSeriesCardHtml(s, chain)).join('');
 }
 
 // Open a volume in mokuro-reader
@@ -734,7 +679,6 @@ function updateVolumeOcrBadges() {
 
 // Render volumes (series detail)
 function renderVolumes() {
-    disconnectRootObserver();
     if (filteredVolumes.length === 0) {
         grid.innerHTML = '';
         empty.style.display = 'block';
