@@ -1,6 +1,7 @@
 //! The pinned test runner, cargo-nextest: installed by `cargo xtask suite install` into
 //! `target/tools` (works with a read-only home `.cargo`), found and version-checked
-//! before every run.
+//! before every run. Every child started here (the install, each version probe, the run)
+//! gets the same XDG homes under `target/xdg`, never the developer's own.
 
 use crate::util;
 use anyhow::{Context, Result, bail};
@@ -15,18 +16,68 @@ pub fn tools_dir(root: &Path) -> PathBuf {
     util::target_dir(root).join("tools")
 }
 
+/// The XDG config and data homes every child gets: `<target>/xdg/{config,data}`.
+pub struct Homes {
+    config: PathBuf,
+    data: PathBuf,
+}
+
+impl Homes {
+    fn under(target: &Path) -> Homes {
+        let xdg = target.join("xdg");
+        Homes {
+            config: xdg.join("config"),
+            data: xdg.join("data"),
+        }
+    }
+
+    /// The homes for `root`, created: call before starting any child.
+    pub fn create(root: &Path) -> Result<Homes> {
+        let homes = Homes::under(&util::target_dir(root));
+        for dir in [&homes.config, &homes.data] {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("creating the test home {}", dir.display()))?;
+        }
+        Ok(homes)
+    }
+
+    fn apply<'c>(&self, cmd: &'c mut Command) -> &'c mut Command {
+        cmd.env("XDG_CONFIG_HOME", &self.config)
+            .env("XDG_DATA_HOME", &self.data)
+    }
+}
+
 /// Compile and install the pinned cargo-nextest into [`tools_dir`], unless a runner of
 /// the right version is already there.
 pub fn install(root: &Path) -> Result<()> {
+    let homes = Homes::create(root)?;
     let tools = tools_dir(root);
     let bin = tools.join("bin");
-    if find_in(std::slice::from_ref(&bin)).is_err() {
+    let force = match probe(&homes, &bin.join(exe_name())) {
+        Probe::Pinned => None,
+        Probe::Missing => Some(false),
+        // A runner of another version, possibly one cargo did not record: replace it.
+        Probe::Other(_) => Some(true),
+        Probe::Broken(why) => bail!(
+            "{}: {why}; it is not a runner this command replaces: remove it and run \
+             \"cargo xtask suite install\" again",
+            bin.join(exe_name()).display()
+        ),
+    };
+    if let Some(force) = force {
         let target = util::target_dir(root);
         let mut cmd = util::cargo();
+        homes.apply(&mut cmd);
         cmd.current_dir(root)
-            .args(["install", "cargo-nextest", "--version", NEXTEST_VERSION])
-            // --force: replaces a runner of another version that cargo did not record.
-            .args(["--locked", "--force", "--root"])
+            .args([
+                "install",
+                "cargo-nextest",
+                "--version",
+                NEXTEST_VERSION,
+                "--locked",
+            ])
+            .args(force.then_some("--force"))
+            .arg("--root")
             .arg(&tools)
             .env("CARGO_TARGET_DIR", target.join("tools-build"));
         if !home_cargo_writable() {
@@ -38,48 +89,36 @@ pub fn install(root: &Path) -> Result<()> {
         }
         util::run(&mut cmd)?;
     }
-    let dir = find_in(std::slice::from_ref(&bin))?;
+    let dir = find_in(&homes, std::slice::from_ref(&bin))?;
     println!("cargo-nextest {NEXTEST_VERSION} is in {}", dir.display());
     Ok(())
 }
 
 /// The folder holding the pinned `cargo-nextest`: [`tools_dir`]`/bin` first, then `PATH`.
+/// Creates the XDG homes [`nextest`] points at.
 #[allow(dead_code)] // the timed run (`cargo xtask suite`) arrives with the next change
 pub fn find(root: &Path) -> Result<PathBuf> {
+    let homes = Homes::create(root)?;
     let mut dirs = vec![tools_dir(root).join("bin")];
     if let Some(path) = std::env::var_os("PATH") {
         dirs.extend(std::env::split_paths(&path));
     }
-    find_in(&dirs)
+    find_in(&homes, &dirs)
 }
 
-/// `cargo nextest` run from `root` with `runner_dir` first on `PATH`, and the XDG homes
-/// under `target/xdg` so tests never touch the developer's own configuration or data.
+/// The runner in `runner_dir` (from [`find`], which also creates the XDG homes) started
+/// directly as `cargo-nextest nextest`, so the binary that was checked is the one that
+/// runs; cwd `root`, the XDG homes under `target/xdg`.
 #[allow(dead_code)] // the timed run (`cargo xtask suite`) arrives with the next change
 pub fn nextest(root: &Path, runner_dir: &Path) -> Command {
-    let xdg = util::target_dir(root).join("xdg");
-    let (config, data) = (xdg.join("config"), xdg.join("data"));
-    for dir in [&config, &data] {
-        if let Err(e) = std::fs::create_dir_all(dir) {
-            eprintln!("warning: creating {}: {e}", dir.display());
-        }
-    }
-    let mut path = vec![runner_dir.to_path_buf()];
-    if let Some(p) = std::env::var_os("PATH") {
-        path.extend(std::env::split_paths(&p));
-    }
-    let mut cmd = util::cargo();
-    cmd.current_dir(root)
-        .arg("nextest")
-        .env("XDG_CONFIG_HOME", config)
-        .env("XDG_DATA_HOME", data);
-    match std::env::join_paths(path) {
-        Ok(p) => {
-            cmd.env("PATH", p);
-        }
-        Err(e) => eprintln!("warning: {} cannot go on PATH: {e}", runner_dir.display()),
-    }
+    let mut cmd = Command::new(runner_dir.join(exe_name()));
+    Homes::under(&util::target_dir(root)).apply(&mut cmd);
+    cmd.current_dir(root).arg("nextest");
     cmd
+}
+
+fn exe_name() -> String {
+    format!("cargo-nextest{}", std::env::consts::EXE_SUFFIX)
 }
 
 fn not_installed() -> String {
@@ -89,44 +128,91 @@ fn not_installed() -> String {
     )
 }
 
-/// The first of `dirs` holding a `cargo-nextest` of the pinned version.
-fn find_in(dirs: &[PathBuf]) -> Result<PathBuf> {
-    let exe = format!("cargo-nextest{}", std::env::consts::EXE_SUFFIX);
-    let mut wrong = None;
-    for dir in dirs {
-        let bin = dir.join(&exe);
-        if !bin.is_file() {
-            continue;
+/// What one `cargo-nextest` candidate turned out to be.
+#[derive(Debug, PartialEq)]
+enum Probe {
+    /// No file there.
+    Missing,
+    /// The pinned version.
+    Pinned,
+    /// cargo-nextest, another version (the message names it).
+    Other(String),
+    /// A file that does not run, fails, or does not print a cargo-nextest version.
+    Broken(String),
+}
+
+/// Run `bin nextest --version` (with the XDG homes) and classify it.
+fn probe(homes: &Homes, bin: &Path) -> Probe {
+    if !bin.is_file() {
+        return Probe::Missing;
+    }
+    let mut cmd = Command::new(bin);
+    homes.apply(&mut cmd).args(["nextest", "--version"]);
+    let out = match cmd.output() {
+        Ok(out) => out,
+        Err(e) => return Probe::Broken(format!("nextest --version did not start: {e}")),
+    };
+    if !out.status.success() {
+        return Probe::Broken(format!("nextest --version failed: {}", out.status));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let first = text.lines().next().unwrap_or_default();
+    match check_version(first) {
+        Ok(()) => Probe::Pinned,
+        Err(_) if parse_version(first).is_none() => {
+            Probe::Broken(format!("nextest --version printed {first:?}"))
         }
-        let out = Command::new(&bin)
-            .args(["nextest", "--version"])
-            .output()
-            .with_context(|| format!("running {} nextest --version", bin.display()))?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        match check_version(text.lines().next().unwrap_or_default()) {
-            Ok(()) => return Ok(dir.clone()),
-            Err(e) => {
-                wrong.get_or_insert_with(|| anyhow::anyhow!("{}: {e}", bin.display()));
+        Err(e) => Probe::Other(e.to_string()),
+    }
+}
+
+/// The version in `cargo-nextest <version> …`; `None` for anything else.
+fn parse_version(first_line: &str) -> Option<&str> {
+    let mut words = first_line.split_whitespace();
+    match (words.next(), words.next()) {
+        (Some("cargo-nextest"), Some(v)) => Some(v),
+        _ => None,
+    }
+}
+
+/// The first of `dirs` holding a working `cargo-nextest` of the pinned version; other
+/// versions and broken candidates are passed over, and named if nothing better is found.
+fn find_in(homes: &Homes, dirs: &[PathBuf]) -> Result<PathBuf> {
+    let (mut wrong, mut broken) = (None, None);
+    for dir in dirs {
+        let bin = dir.join(exe_name());
+        match probe(homes, &bin) {
+            Probe::Pinned => return Ok(dir.clone()),
+            Probe::Missing => {}
+            Probe::Other(msg) => {
+                wrong.get_or_insert_with(|| anyhow::anyhow!("{}: {msg}", bin.display()));
+            }
+            Probe::Broken(why) => {
+                broken.get_or_insert_with(|| {
+                    anyhow::anyhow!("{}: {why}; {}", bin.display(), not_installed())
+                });
             }
         }
     }
-    Err(wrong.unwrap_or_else(|| anyhow::anyhow!(not_installed())))
+    Err(wrong
+        .or(broken)
+        .unwrap_or_else(|| anyhow::anyhow!(not_installed())))
 }
 
-/// `cargo-nextest nextest --version`'s first line names the pinned version.
+/// `cargo-nextest nextest --version`'s first line names the pinned version: exactly
+/// `cargo-nextest 0.9.152` as its first two words.
 fn check_version(first_line: &str) -> Result<()> {
-    let mut words = first_line.split_whitespace();
-    let version = match (words.next(), words.next()) {
-        (Some("cargo-nextest"), Some(v)) => v,
-        _ => first_line.trim(),
-    };
-    if version != NEXTEST_VERSION {
-        bail!(
+    match parse_version(first_line) {
+        Some(v) if v == NEXTEST_VERSION => Ok(()),
+        Some(v) => bail!(
             "the test runner (cargo-nextest {NEXTEST_VERSION}) is not installed here, \
-             found {version}: run \"cargo xtask suite install\""
-        );
+             found {v}: run \"cargo xtask suite install\""
+        ),
+        None => bail!(
+            "not a cargo-nextest version line: {first_line:?}; {}",
+            not_installed()
+        ),
     }
-    Ok(())
 }
 
 /// Whether cargo can write to its home folder (`CARGO_HOME`, else `~/.cargo`).
@@ -142,9 +228,17 @@ fn home_cargo_writable() -> bool {
         return false;
     }
     let probe = home.join(format!(".xtask-write-probe-{}", std::process::id()));
-    let ok = std::fs::File::create(&probe).is_ok();
-    let _ = std::fs::remove_file(&probe);
-    ok
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 #[cfg(test)]
@@ -177,7 +271,8 @@ mod tests {
     #[test]
     fn a_missing_runner_names_the_install_command() {
         let empty = tempfile::tempdir().unwrap();
-        let e = find_in(&[empty.path().to_path_buf()])
+        let homes = Homes::under(empty.path());
+        let e = find_in(&homes, &[empty.path().to_path_buf()])
             .unwrap_err()
             .to_string();
         assert!(
@@ -196,5 +291,104 @@ mod tests {
             e.contains("found 0.9.99") && e.contains("cargo xtask suite install"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn a_line_that_is_not_a_version_is_refused() {
+        for line in ["0.9.152", "", "nextest 0.9.152", "cargo-nextest"] {
+            let e = check_version(line).unwrap_err().to_string();
+            assert!(e.contains("cargo xtask suite install"), "{line:?}: {e}");
+        }
+        assert!(check_version("cargo-nextest 0.9.1520").is_err());
+    }
+
+    #[test]
+    fn the_run_starts_the_checked_binary_with_the_test_homes() {
+        let root = Path::new("/the-root");
+        let cmd = nextest(root, Path::new("/runner"));
+        assert_eq!(
+            Path::new(cmd.get_program()),
+            Path::new("/runner").join(exe_name())
+        );
+        assert_eq!(cmd.get_args().next(), Some(std::ffi::OsStr::new("nextest")));
+        assert_eq!(cmd.get_current_dir(), Some(root));
+        let homes = Homes::under(&util::target_dir(root));
+        let env: Vec<_> = cmd.get_envs().collect();
+        assert!(env.contains(&(
+            std::ffi::OsStr::new("XDG_CONFIG_HOME"),
+            Some(homes.config.as_os_str())
+        )));
+        assert!(env.contains(&(
+            std::ffi::OsStr::new("XDG_DATA_HOME"),
+            Some(homes.data.as_os_str())
+        )));
+    }
+
+    /// A fake `cargo-nextest` in a fresh folder under `parent`, running `body` (sh).
+    #[cfg(unix)]
+    fn fake_runner(parent: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = parent.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join(exe_name());
+        std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broken_candidates_are_passed_over_for_a_working_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let homes = Homes::under(tmp.path());
+        let failing = fake_runner(
+            tmp.path(),
+            "failing",
+            "echo 'cargo-nextest 0.9.152 (fake)'; exit 1",
+        );
+        let garbled = fake_runner(tmp.path(), "garbled", "echo '0.9.152'");
+        let not_runnable = tmp.path().join("not-runnable");
+        std::fs::create_dir_all(&not_runnable).unwrap();
+        std::fs::write(not_runnable.join(exe_name()), "not a program").unwrap();
+        let older = fake_runner(tmp.path(), "older", "echo 'cargo-nextest 0.9.99 (fake)'");
+        let good = fake_runner(tmp.path(), "good", "echo 'cargo-nextest 0.9.152 (fake)'");
+
+        assert!(matches!(
+            probe(&homes, &failing.join(exe_name())),
+            Probe::Broken(_)
+        ));
+        assert!(matches!(
+            probe(&homes, &garbled.join(exe_name())),
+            Probe::Broken(_)
+        ));
+        assert!(matches!(
+            probe(&homes, &not_runnable.join(exe_name())),
+            Probe::Broken(_)
+        ));
+        let all = [&failing, &garbled, &not_runnable, &older, &good].map(|d| d.to_path_buf());
+        assert_eq!(find_in(&homes, &all).unwrap(), good);
+
+        let e = find_in(&homes, &all[..4]).unwrap_err().to_string();
+        assert!(e.contains("found 0.9.99"), "{e}");
+        let e = find_in(&homes, &all[..1]).unwrap_err().to_string();
+        assert!(
+            e.contains("failed") && e.contains("cargo xtask suite install"),
+            "{e}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_version_probe_gets_the_test_homes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let homes = Homes::under(tmp.path());
+        let body = format!(
+            "[ \"$XDG_CONFIG_HOME\" = '{}' ] && [ \"$XDG_DATA_HOME\" = '{}' ] || exit 3\n\
+             echo 'cargo-nextest 0.9.152 (fake)'",
+            homes.config.display(),
+            homes.data.display()
+        );
+        let dir = fake_runner(tmp.path(), "checks-homes", &body);
+        assert_eq!(probe(&homes, &dir.join(exe_name())), Probe::Pinned);
     }
 }
