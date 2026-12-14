@@ -6,7 +6,8 @@
 use crate::util;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
 
 /// The cargo-nextest version every machine and CI runs (`.config/nextest.toml` agrees).
 pub const NEXTEST_VERSION: &str = "0.9.152";
@@ -41,7 +42,8 @@ impl Homes {
         Ok(homes)
     }
 
-    fn apply<'c>(&self, cmd: &'c mut Command) -> &'c mut Command {
+    /// Point `cmd` at these homes.
+    pub(crate) fn apply<'c>(&self, cmd: &'c mut Command) -> &'c mut Command {
         cmd.env("XDG_CONFIG_HOME", &self.config)
             .env("XDG_DATA_HOME", &self.data)
     }
@@ -96,7 +98,6 @@ pub fn install(root: &Path) -> Result<()> {
 
 /// The folder holding the pinned `cargo-nextest`: [`tools_dir`]`/bin` first, then `PATH`.
 /// Creates the XDG homes [`nextest`] points at.
-#[allow(dead_code)] // the timed run (`cargo xtask suite`) arrives with the next change
 pub fn find(root: &Path) -> Result<PathBuf> {
     let homes = Homes::create(root)?;
     let mut dirs = vec![tools_dir(root).join("bin")];
@@ -109,12 +110,106 @@ pub fn find(root: &Path) -> Result<PathBuf> {
 /// The runner in `runner_dir` (from [`find`], which also creates the XDG homes) started
 /// directly as `cargo-nextest nextest`, so the binary that was checked is the one that
 /// runs; cwd `root`, the XDG homes under `target/xdg`.
-#[allow(dead_code)] // the timed run (`cargo xtask suite`) arrives with the next change
 pub fn nextest(root: &Path, runner_dir: &Path) -> Command {
     let mut cmd = Command::new(runner_dir.join(exe_name()));
     Homes::under(&util::target_dir(root)).apply(&mut cmd);
     cmd.current_dir(root).arg("nextest");
     cmd
+}
+
+/// How one phase of the run went.
+pub struct Phase {
+    /// It ran to the end and succeeded.
+    pub ok: bool,
+    /// It was ended at its deadline.
+    pub cut: bool,
+    pub took: Duration,
+}
+
+/// How long a phase ended at its deadline gets to stop after SIGTERM before SIGKILL.
+const GRACE: Duration = Duration::from_secs(10);
+
+/// Run `cmd` with its output inherited. At `deadline` the process is ended (on Unix its
+/// whole process group: a phase with a deadline is started as a group of its own) and
+/// the phase is `cut`; a deadline already past starts nothing.
+pub fn run_phase(cmd: &mut Command, deadline: Option<Instant>) -> Result<Phase> {
+    let start = Instant::now();
+    if deadline.is_some_and(|d| d <= start) {
+        return Ok(Phase {
+            ok: false,
+            cut: true,
+            took: Duration::ZERO,
+        });
+    }
+    #[cfg(unix)]
+    if deadline.is_some() {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    eprintln!("+ {cmd:?}");
+    let mut child = cmd.spawn().with_context(|| format!("starting {cmd:?}"))?;
+    let Some(deadline) = deadline else {
+        let status = child
+            .wait()
+            .with_context(|| format!("waiting for {cmd:?}"))?;
+        return Ok(Phase {
+            ok: status.success(),
+            cut: false,
+            took: start.elapsed(),
+        });
+    };
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Phase {
+                ok: status.success(),
+                cut: false,
+                took: start.elapsed(),
+            });
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            end(&mut child)?;
+            return Ok(Phase {
+                ok: false,
+                cut: true,
+                took: start.elapsed(),
+            });
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(50)));
+    }
+}
+
+/// End a phase at its deadline: SIGTERM to its process group, SIGKILL to what is left
+/// after [`GRACE`]. Elsewhere the process alone is killed.
+fn end(child: &mut Child) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let group = format!("-{}", child.id());
+        if signal_group("TERM", &group) {
+            let until = Instant::now() + GRACE;
+            while child.try_wait()?.is_none() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        // The group outlives its leader while any member lives: end the stragglers too.
+        signal_group("KILL", &group);
+    }
+    let _ = child.kill();
+    child.wait()?;
+    Ok(())
+}
+
+/// `kill -<signal> -- -<pgid>`: whether it was sent. The group may already be gone,
+/// which is not an error.
+#[cfg(unix)]
+fn signal_group(signal: &str, group: &str) -> bool {
+    Command::new("kill")
+        .arg(format!("-{signal}"))
+        .arg("--")
+        .arg(group)
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 fn exe_name() -> String {
@@ -259,6 +354,11 @@ mod tests {
         assert_eq!(cfg["nextest-version"].as_str(), Some(NEXTEST_VERSION));
         let enforce = &cfg["profile"]["enforce"];
         assert_eq!(enforce["global-timeout"].as_str(), Some("240s"));
+        let fail = crate::suite::clock::FAIL.as_secs();
+        assert_eq!(
+            enforce["global-timeout"].as_str(),
+            Some(&*format!("{fail}s"))
+        );
         assert_eq!(enforce["slow-timeout"]["period"].as_str(), Some("20s"));
         assert_eq!(
             enforce["slow-timeout"]["terminate-after"].as_integer(),
@@ -425,6 +525,47 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(!e.contains("found"), "{e}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_phase_past_its_deadline_is_cut() {
+        let mut c = Command::new("sleep");
+        c.arg("30");
+        let p = run_phase(&mut c, Some(Instant::now() + Duration::from_millis(300))).unwrap();
+        assert!(
+            p.cut && !p.ok && p.took < Duration::from_secs(5),
+            "{:?}",
+            p.took
+        );
+    }
+
+    /// The cut ends the phase's whole process group: a child the phase started (as
+    /// nextest starts tests) does not outlive it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cut_phase_takes_its_children_with_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("pid");
+        let mut c = Command::new("sh");
+        c.arg("-c")
+            .arg("sleep 30 & echo $! > \"$0\"; wait")
+            .arg(&pid_file);
+        let p = run_phase(&mut c, Some(Instant::now() + Duration::from_millis(300))).unwrap();
+        assert!(p.cut && !p.ok, "{:?}", p.took);
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        // Gone, or a zombie waiting for its new parent to reap it.
+        let alive = |pid: &str| {
+            std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
+                .is_ok_and(|stat| !stat.rsplit(')').next().unwrap_or("").starts_with(" Z"))
+        };
+        for _ in 0..100 {
+            if !alive(&pid) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("the phase's child {} outlived the cut", pid.trim());
     }
 
     #[cfg(unix)]
