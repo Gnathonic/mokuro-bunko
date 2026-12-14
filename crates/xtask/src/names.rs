@@ -249,6 +249,12 @@ pub fn archive_ext(target: &str) -> &'static str {
     }
 }
 
+/// The browser OCR package Mokuro Reader vendors (`xtask web-pack`): a release file,
+/// but not a download for people and not in release.json (only in SHA256SUMS).
+pub fn web_package_name(version: &str) -> String {
+    format!("bunko-web-{}.tar.gz", strip_v(version))
+}
+
 pub fn strip_v(version: &str) -> &str {
     version.strip_prefix('v').unwrap_or(version)
 }
