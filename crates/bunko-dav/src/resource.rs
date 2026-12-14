@@ -447,18 +447,6 @@ impl Roots {
 
     /// Resolve an existing resource (0.5.2 `get_resource_inst`). Blocking.
     pub fn lookup(&self, path: &str, caller: Option<Caller<'_>>) -> Option<Resource> {
-        self.lookup_checked(path, caller, false)
-    }
-
-    /// Like [`Self::lookup`], skipping the duplicate `listed_as_spelled` directory scan
-    /// when `verified_library` is true (set when `PathCase::rewrite_request` just
-    /// verified every segment of this exact library path and no symlink redirected it).
-    pub(crate) fn lookup_checked(
-        &self,
-        path: &str,
-        caller: Option<Caller<'_>>,
-        verified_library: bool,
-    ) -> Option<Resource> {
         let norm = paths::normalize(path);
         match paths::classify(&norm) {
             Target::Root | Target::ReaderRoot => Some(Resource::Virtual { path: norm }),
@@ -531,10 +519,7 @@ impl Roots {
                     ));
                 }
                 let phys = self.library_member(&self.library, &rel)?;
-                let skip_listed = verified_library
-                    && paths::relative_posix(&phys, &self.library)
-                        .is_some_and(|actual| actual == rel.trim_matches('/'));
-                if !skip_listed && !self.listed_as_spelled(&phys) {
+                if !self.listed_as_spelled(&phys) {
                     return None;
                 }
                 let meta = fs::metadata(&phys).ok()?;

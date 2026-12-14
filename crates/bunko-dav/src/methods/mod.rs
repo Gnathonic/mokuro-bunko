@@ -32,9 +32,6 @@ pub(crate) struct Req {
     pub uri: Uri,
     pub ctx: DavContext,
     pub if_header: Option<IfHeader>,
-    /// True when `PathCase::rewrite_request` already verified every segment of `path`
-    /// via `on_disk_name` on a read-only request.
-    pub path_case_verified: bool,
 }
 
 impl Req {
@@ -108,15 +105,6 @@ async fn dispatch_method(inner: Arc<Inner>, req: Request<Body>, ctx: DavContext)
         );
     };
     let if_header = IfHeader::parse(&parts.headers);
-    let read_only = matches!(
-        parts.method.as_str(),
-        "GET" | "HEAD" | "OPTIONS" | "PROPFIND"
-    );
-    let path_case_verified = read_only
-        && parts
-            .extensions
-            .get::<crate::path_case::PathCaseVerified>()
-            .is_some_and(|v| v.0 == path);
     let r = Req {
         method: parts.method,
         path,
@@ -124,7 +112,6 @@ async fn dispatch_method(inner: Arc<Inner>, req: Request<Body>, ctx: DavContext)
         uri: parts.uri,
         ctx,
         if_header,
-        path_case_verified,
     };
     if let Some(resp) = per_user_spelled_otherwise(&inner, &r).await {
         return resp;
@@ -244,8 +231,7 @@ pub(crate) async fn lookup(
     }
     let inner = inner.clone();
     let ctx = req.ctx.clone();
-    let verified = req.path_case_verified && paths::normalize(&req.path) == norm;
-    blocking(move || inner.roots.lookup_checked(&norm, ctx.caller(), verified)).await
+    blocking(move || inner.roots.lookup(&norm, ctx.caller())).await
 }
 
 /// A write auth admitted only as the caller's own correction

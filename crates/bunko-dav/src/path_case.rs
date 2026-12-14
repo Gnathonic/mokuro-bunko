@@ -368,21 +368,9 @@ fn layer_spelled_otherwise(parent: &Path, requested: &str, listed: &str) -> bool
 }
 
 fn resolve(base: &Path, relative: &str, keep: Option<&str>, top_reserved: bool) -> String {
-    resolve_tracked(base, relative, keep, top_reserved).0
-}
-
-/// Like [`resolve`], also returning `true` when every named segment resolved to a
-/// reachable on-disk entry (allowing downstream read-only lookups to skip a duplicate
-/// `reachable_as_spelled` scan).
-fn resolve_tracked(
-    base: &Path,
-    relative: &str,
-    keep: Option<&str>,
-    top_reserved: bool,
-) -> (String, bool) {
     let mut parts: Vec<String> = relative.split('/').map(str::to_string).collect();
     if parts.iter().any(|p| p == "..") {
-        return (relative.to_string(), false);
+        return relative.to_string();
     }
     // A `.` segment stays in its folder, as every handler resolves it: carried through
     // untouched, the segments around it resolved as if it were not there.
@@ -392,16 +380,13 @@ fn resolve_tracked(
     let keep = keep.map(|k| k.trim_matches('/'));
     let mut parent = base.to_path_buf();
     let mut resolved: Vec<String> = Vec::new();
-    let mut all_matched = !named.is_empty();
     for (position, &index) in named.iter().enumerate() {
         let part = parts[index].clone();
         let Some(on_disk) = on_disk_name(&parent, &part, top_reserved && position == 0) else {
-            all_matched = false;
             break;
         };
         let is_last = position + 1 == named.len();
         if is_last && on_disk != part && layer_spelled_otherwise(&parent, &part, &on_disk) {
-            all_matched = false;
             break;
         }
         if is_last
@@ -415,14 +400,13 @@ fn resolve_tracked(
                 candidate == k
             })
         {
-            all_matched = false;
             break;
         }
         parent.push(&on_disk);
         parts[index] = on_disk.clone();
         resolved.push(on_disk);
     }
-    (parts.join("/"), all_matched)
+    parts.join("/")
 }
 
 /// Maps a library-relative path onto the spelling already in the library (0.5.3
@@ -492,11 +476,6 @@ pub struct PathCase {
     canonicalizer: LibraryPathCanonicalizer,
 }
 
-/// Request extension recording that [`PathCase::rewrite_request`] already verified
-/// every segment of this canonical decoded library path via [`on_disk_name`].
-#[derive(Debug, Clone)]
-pub(crate) struct PathCaseVerified(pub String);
-
 impl PathCase {
     pub fn new(canonicalizer: LibraryPathCanonicalizer) -> Self {
         Self { canonicalizer }
@@ -541,22 +520,11 @@ impl PathCase {
         let Some(path) = paths::decode_request_path(parts.uri.path()) else {
             return;
         };
-        let (canonical, verified) = if let Some(per_user) = per_user_rewrite(&path) {
-            (per_user, false)
-        } else if let Some(relative) = library_relative(&path) {
-            let (canon_rel, ok) =
-                resolve_tracked(&self.canonicalizer.library, relative, None, true);
-            (format!("{LIBRARY_PREFIX}{canon_rel}"), ok)
-        } else {
-            (path.clone(), false)
-        };
+        let canonical = self.canonical_path(&path, None);
         if canonical != path
             && let Some(uri) = with_path(&parts.uri, &paths::quote_path(&canonical))
         {
             parts.uri = uri;
-        }
-        if verified {
-            parts.extensions.insert(PathCaseVerified(canonical.clone()));
         }
         if matches!(parts.method.as_str(), "MOVE" | "COPY") {
             let keep = if parts.method.as_str() == "MOVE" {

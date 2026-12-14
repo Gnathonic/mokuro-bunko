@@ -342,10 +342,9 @@ pub(crate) async fn get(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
     let req2 = req.clone();
     let norm2 = norm.clone();
     let prepared = blocking(move || -> DavResult<Prepared> {
-        let verified = req2.path_case_verified && paths::normalize(&req2.path) == norm2;
         let res = inner2
             .roots
-            .lookup_checked(&norm2, req2.caller(), verified)
+            .lookup(&norm2, req2.caller())
             .ok_or_else(|| DavError::new(StatusCode::NOT_FOUND, &req2.path))?;
         let Resource::File { phys, kind, .. } = &res else {
             return Err(DavError::new(
