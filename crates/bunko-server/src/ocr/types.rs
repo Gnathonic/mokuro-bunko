@@ -232,7 +232,7 @@ impl bunko_library::service::PathWriteLocks for DavLocks {
 
 /// Random lowercase hex of `bytes` bytes (`secrets.token_hex`).
 pub fn token_hex(bytes: usize) -> String {
-    use rand::RngCore;
+    use rand::Rng;
     let mut buf = vec![0u8; bytes];
     rand::rng().fill_bytes(&mut buf);
     hex::encode(buf)

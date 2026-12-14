@@ -56,7 +56,7 @@ pub struct StatusCache {
 impl Default for StatusCache {
     fn default() -> Self {
         let mut key = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut rand::rng(), &mut key);
+        rand::Rng::fill_bytes(&mut rand::rng(), &mut key);
         StatusCache {
             key,
             auth: Mutex::new(HashMap::new()),
