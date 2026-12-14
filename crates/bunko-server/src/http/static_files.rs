@@ -70,19 +70,20 @@ fn gzipped_asset(key: &str, raw: &[u8], borrowed: bool) -> Option<Bytes> {
     Some(Bytes::from(enc.finish().ok()?))
 }
 
+/// `If-None-Match` names `etag` (RFC 9110 §13.1.2): the field is `*` (unquoted, the
+/// whole field), or one of its entity tags equals `etag` under weak comparison.
 fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
-    let Some(raw) = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-    else {
-        return false;
-    };
-    let bare = etag.trim_matches('"');
-    raw.split(',').any(|part| {
-        let t = part.trim();
-        let t = t.strip_prefix("W/").unwrap_or(t).trim_matches('"');
-        t == "*" || t == bare
-    })
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|raw| {
+            raw.trim() == "*"
+                || raw.split(',').any(|part| {
+                    let tag = part.trim();
+                    tag.strip_prefix("W/").unwrap_or(tag) == etag
+                })
+        })
 }
 
 pub fn content_type(name: &str) -> &'static str {
@@ -134,11 +135,7 @@ pub fn serve_for(
     req_headers: Option<&HeaderMap>,
 ) -> Option<Response> {
     let f = asset(module, file)?;
-    let accepts_gzip = req_headers.is_some_and(|h| {
-        h.get(header::ACCEPT_ENCODING)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.contains("gzip"))
-    });
+    let accepts_gzip = req_headers.is_some_and(crate::library::util::accepts_gzip_coding);
     let compressible = is_gzip_compressible(file);
     let borrowed = matches!(f.data, std::borrow::Cow::Borrowed(_));
     let key = format!("{module}/{file}");
@@ -251,6 +248,61 @@ mod tests {
 
     fn etag(r: &Response) -> String {
         r.headers()[header::ETAG].to_str().unwrap().to_string()
+    }
+
+    /// Gzip is sent only where `Accept-Encoding` takes it: a weight of 0, a coding that
+    /// only contains the word, a bad weight or a refused `*` get identity.
+    #[test]
+    fn gzip_is_sent_only_where_accept_encoding_takes_it() {
+        let gz = |accept: &str| {
+            get(Some(accept), None)
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .is_some()
+        };
+        for yes in [
+            "gzip",
+            "GZIP",
+            "x-gzip",
+            "br, gzip;q=0.5",
+            "gzip;Q=0.001",
+            "*",
+            "br, *;q=0.5",
+            "gzip;q=1.000",
+        ] {
+            assert!(gz(yes), "{yes}");
+        }
+        for no in [
+            "gzip;q=0",
+            "gzip; q=0.000",
+            "xgzip",
+            "gzipx",
+            "br",
+            "identity",
+            "",
+            "*;q=0",
+            "gzip;q=0, *",
+            "gzip;q=1.5",
+            "gzip;q=abc",
+            "gzip;q=0.0001",
+        ] {
+            assert!(!gz(no), "{no}");
+        }
+    }
+
+    /// `If-None-Match: *` is the unquoted field; a quoted `"*"` is an entity tag like
+    /// any other. Tags compare quoted, weakly.
+    #[test]
+    fn only_an_unquoted_star_matches_any_tag() {
+        let tag = etag(&get(None, None));
+        let status = |inm: &str| get(None, Some(inm)).status();
+        assert_eq!(status("*"), StatusCode::NOT_MODIFIED);
+        assert_eq!(status(" * "), StatusCode::NOT_MODIFIED);
+        assert_eq!(status("\"*\""), StatusCode::OK);
+        assert_eq!(status("\"a\", \"*\""), StatusCode::OK);
+        assert_eq!(status(&format!("W/{tag}")), StatusCode::NOT_MODIFIED);
+        assert_eq!(status(&format!("\"x\", {tag}")), StatusCode::NOT_MODIFIED);
+        assert_eq!(status(tag.trim_matches('"')), StatusCode::OK);
     }
 
     /// The gzip and the identity body of one asset are two representations with two

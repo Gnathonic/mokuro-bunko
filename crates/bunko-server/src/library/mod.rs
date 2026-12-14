@@ -40,7 +40,7 @@ pub mod owners;
 mod runtime;
 mod series_put;
 mod store;
-mod util;
+pub(crate) mod util;
 mod watcher;
 
 pub use adopt::{CorrectionSweep, adopt_unowned_corrections};
