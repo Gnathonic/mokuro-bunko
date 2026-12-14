@@ -5,6 +5,7 @@
 //! cargo run -p xtask -- manifest --version 0.7.0 --dir dist
 //! cargo run -p xtask -- sign dist/release.json --key ~/.config/mokuro-bunko-release/signing.key
 //! cargo run -p xtask -- verify dist/release.json --dir dist
+//! cargo run -p xtask -- web-pack --out dist
 //! ```
 
 mod archive;
@@ -21,6 +22,7 @@ mod torch_specs;
 mod util;
 mod vcredist;
 mod vulkan_pack;
+mod web_pack;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -57,6 +59,9 @@ enum Cmd {
     TorchPack(torch_pack::TorchPackArgs),
     /// Build the Vulkan backend pack (ncnn + ONNX Runtime WebGPU, docs/rust-port/VULKAN.md).
     VulkanPack(vulkan_pack::VulkanPackArgs),
+    /// Build the browser OCR package Mokuro Reader vendors (crates/bunko-web):
+    /// `bunko-web-<ver>.tar.gz`.
+    WebPack(web_pack::WebPackArgs),
     /// The cross-party test rig: performance and interop suites against a real server.
     Interop(interop::InteropArgs),
 }
@@ -95,6 +100,7 @@ fn main() -> Result<()> {
         Cmd::DockerContext(a) => docker::run(&a),
         Cmd::TorchPack(a) => torch_pack::run(&a).map(drop),
         Cmd::VulkanPack(a) => vulkan_pack::run(&a).map(drop),
+        Cmd::WebPack(a) => web_pack::run(&a).map(drop),
         Cmd::Interop(a) => interop::run(&a),
     }
 }

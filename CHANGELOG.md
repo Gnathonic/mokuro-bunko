@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+- **Mokuro Reader's in-browser OCR comes from bunko.** Every release carries
+  `bunko-web-<version>.tar.gz`: Bunko's PP-OCR page reader and line layout compiled to
+  WebAssembly, which Mokuro Reader builds its in-browser OCR from (it is not a download
+  for people). The crate, `crates/bunko-web`, is brianhvo02's
+  ([#145](https://github.com/Gnathonic/mokuro-bunko/pull/145)); `cargo xtask web-pack`
+  builds the package, and CI builds it for every pull request.
+
 ## [0.8.0-beta.1] - 2026-12-13
 
 Bunko can now manage a library in a synced folder or directly on a cloud

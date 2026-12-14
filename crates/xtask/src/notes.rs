@@ -1,7 +1,8 @@
 //! `xtask release-notes`: the top of every release's notes, a two-column "Which file do
 //! I want?" table (system → its file, linked straight to
 //! `releases/download/<tag>/<file>`; Docker → the pull command), the line "Other files
-//! install automatically." and the changelog link.
+//! install automatically.", a line naming the browser OCR package Mokuro Reader is
+//! built from (no link: it is not a download) and the changelog link.
 //!
 //! The file names come from [`crate::names`], the same functions `xtask dist` and the
 //! disk image step name the files with, so a link cannot drift from its file; with
@@ -121,6 +122,13 @@ pub fn render(
         names::docker_tag(v, "full")
     ));
     out.push_str("\nOther files install automatically.\n");
+    // The browser OCR package: a release file, but no row and no link, so that nobody
+    // takes it for a download.
+    let web = names::web_package_name(v);
+    exists(&web)?;
+    out.push_str(&format!(
+        "\n`{web}` is not a download: Mokuro Reader builds its in-browser OCR from it.\n"
+    ));
     if let Some(link) = changelog
         .lines()
         .map(str::trim)
@@ -174,6 +182,7 @@ mod tests {
             vec![0u8; 2_500_000],
         )
         .unwrap();
+        std::fs::write(dir.join(names::web_package_name(version)), b"web").unwrap();
         for f in ["release.json", "release.json.sig", "SHA256SUMS"] {
             std::fs::write(dir.join(f), b"x").unwrap();
         }
@@ -226,9 +235,14 @@ mod tests {
              | Linux arm64 (server) | [mokuro-bunko-0.7.0-beta.3-linux-arm64-server.tar.gz](https://github.com/Gnathonic/mokuro-bunko/releases/download/v0.7.0-beta.3/mokuro-bunko-0.7.0-beta.3-linux-arm64-server.tar.gz) |\n\
              | Docker | `docker pull ghcr.io/gnathonic/mokuro-bunko:0.7.0-beta.3` |\n\
              \nOther files install automatically.\n\
+             \n`bunko-web-0.7.0-beta.3.tar.gz` is not a download: Mokuro Reader builds its in-browser OCR from it.\n\
              \n**Full Changelog**: https://x/compare/a...b\n"
         );
-        // A linked file that is not there stops the notes.
+        // A linked file that is not there stops the notes, and so does a missing
+        // browser OCR package.
+        std::fs::remove_file(dir.path().join("bunko-web-0.7.0-beta.3.tar.gz")).unwrap();
+        assert!(render(v, repo, "img", "", &exists_in(dir.path())).is_err());
+        std::fs::write(dir.path().join("bunko-web-0.7.0-beta.3.tar.gz"), b"web").unwrap();
         std::fs::remove_file(dir.path().join("mokuro-bunko-0.7.0-beta.3-macos.dmg")).unwrap();
         assert!(render(v, repo, "img", "", &exists_in(dir.path())).is_err());
         assert!(

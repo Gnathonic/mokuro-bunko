@@ -1,6 +1,6 @@
 # A release dry run on any branch, without a tag: the jobs of a release build
 # (release-build.yml: tests, the four downloads, the macOS update archive, Bunko's
-# window for Linux, the Windows/macOS/Linux backend packs) and the Docker images (release-docker.yml, built
+# window for Linux, the Windows/macOS/Linux backend packs, the browser OCR package) and the Docker images (release-docker.yml, built
 # but not pushed), then the unsigned release.json and the asset list the draft release
 # would get. Signs nothing, uses no secret, creates no tag or release and pushes no
 # image: the workflow has only `contents: read`. The outputs are workflow artifacts
@@ -74,6 +74,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
+      REF: ${{ needs.prepare.outputs.ref }}
       SOURCE_DATE_EPOCH: ${{ needs.prepare.outputs.epoch }}
     steps:
       - name: free disk space (all archives and packs, ~5 GB)
@@ -108,10 +109,11 @@ jobs:
         run: |
           set -eu
           v="$VERSION"
-          # What release.yml uploads: the four downloads, the packs (whole or in parts),
-          # release.json (+ .sig) and SHA256SUMS.
+          # What release.yml uploads: the four downloads, the browser OCR package, the
+          # packs (whole or in parts), release.json (+ .sig) and SHA256SUMS.
           want_files=("mokuro-bunko-$v-windows.zip" "mokuro-bunko-$v-macos.dmg"
-            "mokuro-bunko-$v-linux-x64.tar.gz" "mokuro-bunko-$v-linux-arm64-server.tar.gz")
+            "mokuro-bunko-$v-linux-x64.tar.gz" "mokuro-bunko-$v-linux-arm64-server.tar.gz"
+            "bunko-web-$v.tar.gz")
           want_archives=(aarch64-apple-darwin/full aarch64-unknown-linux-musl/lite
             x86_64-pc-windows-msvc/full x86_64-unknown-linux-gnu/full)
           want_packs=(x86_64-unknown-linux-gnu/cpu x86_64-unknown-linux-gnu/cu130 x86_64-unknown-linux-gnu/rocm7.1
@@ -145,6 +147,15 @@ jobs:
           tar -tzf "dist/mokuro-bunko-$v-linux-x64.tar.gz" | grep -qE '^[^/]+/mokuro-bunko-window$' || { echo "no window in the Linux download"; bad=1; }
           unzip -l "dist/mokuro-bunko-$v-windows.zip" | grep -qE '/mokuro-bunko-window\.exe$' || { echo "no window in the Windows download"; bad=1; }
           if tar -tzf "dist/mokuro-bunko-$v-linux-arm64-server.tar.gz" | grep -q mokuro-bunko-window; then echo "a window in the server download"; bad=1; fi
+          # The browser OCR package: layout 1 of this version and commit, iOS-safe, and
+          # not in release.json (nothing installs it).
+          if cargo run -q -p xtask --locked -- web-pack --check "dist/bunko-web-$v.tar.gz" > web-source.json; then
+            [ "$(jq -r .bunko_version web-source.json)" = "$v" ] || { echo "bunko-web: version"; bad=1; }
+            [ "$(jq -r .bunko_commit web-source.json)" = "$REF" ] || { echo "bunko-web: commit"; bad=1; }
+          else
+            echo "bunko-web-$v.tar.gz does not check out"; bad=1
+          fi
+          if grep -q bunko-web dist/release.json; then echo "bunko-web in release.json"; bad=1; fi
           # What release.yml's "draft GitHub release" step would upload (it also adds
           # release.json.sig, made by its signing step).
           files=(dist/*.tar.gz dist/*.zip dist/*.dmg dist/*.tar.zst* dist/release.json dist/SHA256SUMS)

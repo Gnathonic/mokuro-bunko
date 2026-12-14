@@ -1,6 +1,7 @@
 # Build a release from a `v*` tag: the four downloads (Windows zip, macOS disk image,
 # Linux x64, Linux arm64 server) and the macOS archive older updaters take, the backend
-# packs, the signed release.json, a DRAFT GitHub release whose notes start with a
+# packs, the browser OCR package Mokuro Reader is built from (bunko-web-<ver>.tar.gz:
+# in SHA256SUMS, not in release.json), the signed release.json, a DRAFT GitHub release whose notes start with a
 # "Which file do I want?" table, and versioned Docker images. Nothing here is visible
 # to the updater or to `:latest` users: the owner reviews the draft and then runs the
 # "Publish" workflow (publish.yml), which un-drafts the release and moves the `latest*`
@@ -148,8 +149,9 @@ jobs:
       - name: verify with the key compiled into bunko-update
         run: cargo run -q -p xtask --locked -- verify dist/release.json --dir dist --require-all
       # The notes: the "Which file do I want?" table (xtask release-notes: each row links
-      # to its file), "Other files install automatically.", and the changelog link
-      # since the previous v* tag.
+      # to its file), "Other files install automatically.", a line naming the browser OCR
+      # package as Mokuro Reader's build input (no link), and the changelog link since
+      # the previous v* tag.
       - name: release notes
         env:
           GH_TOKEN: ${{ github.token }}
@@ -181,7 +183,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eux
-          # Every file is in release.json and SHA256SUMS (no per-file .sha256).
+          # Every file is in SHA256SUMS (no per-file .sha256), and all but the browser
+          # OCR package (bunko-web-<ver>.tar.gz, one of the *.tar.gz) in release.json.
           files=(dist/*.tar.gz dist/*.zip dist/*.dmg dist/*.tar.zst* dist/release.json dist/release.json.sig dist/SHA256SUMS)
           if compgen -G 'dist-android/*.apk' > /dev/null; then
             files+=(dist-android/*.apk dist-android/*.apk.sha256)
