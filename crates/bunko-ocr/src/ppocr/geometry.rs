@@ -214,8 +214,14 @@ pub fn convex_intersection_area(a: &[[f32; 2]], b: &[[f32; 2]]) -> f64 {
         }
         s
     };
-    // Fast stack-allocated path for the standard quad-vs-quad case (at most 8 vertices).
-    if a.len() <= 4 && b.len() <= 4 {
+    // Fast stack-allocated path for the standard quad-vs-quad case: two convex quads
+    // never clip to more than 8 vertices. A pass that would write a ninth (a bow-tie
+    // or otherwise non-convex input) leaves this path for the Vec one below, which
+    // does the same arithmetic without the bound.
+    'stack: {
+        if !(a.len() <= 4 && b.len() <= 4) {
+            break 'stack;
+        }
         let mut buf_a = [[0.0f64; 2]; 8];
         let mut buf_b = [[0.0f64; 2]; 8];
         let mut len = a.len();
@@ -252,6 +258,9 @@ pub fn convex_intersection_area(a: &[[f32; 2]], b: &[[f32; 2]]) -> f64 {
                 let cur = input[k];
                 let prev = input[(k + m - 1) % m];
                 let (sc, sp) = (side(cur), side(prev));
+                if out_len + 2 > output.len() {
+                    break 'stack;
+                }
                 if sc >= 0.0 {
                     if sp < 0.0 {
                         output[out_len] = intersect(prev, cur, sp, sc);
@@ -475,6 +484,36 @@ pub fn project(q: &Quad, f: &Frame) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Quads of any shape (bow-ties, near-collinear points): no panic, and the same
+    /// area as the unbounded clip (the Vec path, called through a fifth vertex that
+    /// repeats the first so the quad path is not taken).
+    #[test]
+    fn any_quads_clip_without_a_bound() {
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let mut coord = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 40) % 21) as f32 - 10.0
+        };
+        let bow_tie = [[0.0, 0.0], [10.0, 10.0], [10.0, 0.0], [0.0, 10.0]];
+        let mut cases = vec![(bow_tie, [[2.0, -5.0], [8.0, -5.0], [8.0, 15.0], [2.0, 15.0]])];
+        for _ in 0..20_000 {
+            let a = [[coord(), coord()], [coord(), coord()], [coord(), coord()], [coord(), coord()]];
+            let b = [[coord(), coord()], [coord(), coord()], [coord(), coord()], [coord(), coord()]];
+            cases.push((a, b));
+        }
+        for (a, b) in cases {
+            let quad = convex_intersection_area(&a, &b);
+            let b5 = [b[0], b[1], b[2], b[3], b[0]];
+            let unbounded = convex_intersection_area(&a, &b5);
+            assert!(
+                quad == unbounded || (quad.is_nan() && unbounded.is_nan()),
+                "{a:?} {b:?}: {quad} vs {unbounded}"
+            );
+        }
+    }
 
     #[test]
     fn order_quad_starts_top_left() {
