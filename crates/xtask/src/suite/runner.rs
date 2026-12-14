@@ -166,20 +166,24 @@ fn probe(homes: &Homes, bin: &Path) -> Probe {
     }
 }
 
-/// The version in `cargo-nextest <version> …`; `None` for anything else.
+/// The version in `cargo-nextest <version> …` (a valid semver version); `None` for
+/// anything else.
 fn parse_version(first_line: &str) -> Option<&str> {
     let mut words = first_line.split_whitespace();
     match (words.next(), words.next()) {
-        (Some("cargo-nextest"), Some(v)) => Some(v),
+        (Some("cargo-nextest"), Some(v)) if semver::Version::parse(v).is_ok() => Some(v),
         _ => None,
     }
 }
 
 /// The first of `dirs` holding a working `cargo-nextest` of the pinned version; other
 /// versions and broken candidates are passed over, and named if nothing better is found.
+/// Relative and empty entries are skipped, so the folder returned is absolute.
 fn find_in(homes: &Homes, dirs: &[PathBuf]) -> Result<PathBuf> {
     let (mut wrong, mut broken) = (None, None);
-    for dir in dirs {
+    // Only absolute folders: a relative or empty `PATH` entry means a different file
+    // from each working directory (the probe's and the run's), so it is never used.
+    for dir in dirs.iter().filter(|d| d.is_absolute()) {
         let bin = dir.join(exe_name());
         match probe(homes, &bin) {
             Probe::Pinned => return Ok(dir.clone()),
@@ -333,6 +337,16 @@ mod tests {
         let bin = dir.join(exe_name());
         std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A process another test thread forked while the script was open for writing
+        // holds it until that process execs ("Text file busy"): wait until it runs.
+        for _ in 0..200 {
+            match Command::new(&bin).output() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                _ => break,
+            }
+        }
         dir
     }
 
@@ -382,13 +396,56 @@ mod tests {
     fn the_version_probe_gets_the_test_homes() {
         let tmp = tempfile::tempdir().unwrap();
         let homes = Homes::under(tmp.path());
-        let body = format!(
-            "[ \"$XDG_CONFIG_HOME\" = '{}' ] && [ \"$XDG_DATA_HOME\" = '{}' ] || exit 3\n\
-             echo 'cargo-nextest 0.9.152 (fake)'",
-            homes.config.display(),
-            homes.data.display()
-        );
-        let dir = fake_runner(tmp.path(), "checks-homes", &body);
-        assert_eq!(probe(&homes, &dir.join(exe_name())), Probe::Pinned);
+        // The fake records what it saw; no path goes into the script's text.
+        let body = "printf '%s\\n%s' \"$XDG_CONFIG_HOME\" \"$XDG_DATA_HOME\" > \"$0.seen\"\n\
+                    echo 'cargo-nextest 0.9.152 (fake)'";
+        let dir = fake_runner(tmp.path(), "checks-homes", body);
+        let bin = dir.join(exe_name());
+        assert_eq!(probe(&homes, &bin), Probe::Pinned);
+        let seen = std::fs::read_to_string(dir.join(format!("{}.seen", exe_name()))).unwrap();
+        let want = format!("{}\n{}", homes.config.display(), homes.data.display());
+        assert_eq!(seen, want);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_version_that_does_not_parse_never_authorizes_a_replacement() {
+        assert_eq!(parse_version("cargo-nextest garbage"), None);
+        assert_eq!(parse_version("cargo-nextest 0.9"), None);
+        assert_eq!(parse_version("cargo-nextest 0.9.99 (x)"), Some("0.9.99"));
+        let tmp = tempfile::tempdir().unwrap();
+        let homes = Homes::under(tmp.path());
+        let dir = fake_runner(tmp.path(), "garbage", "echo 'cargo-nextest garbage'");
+        // Broken, not Other: `install` refuses it instead of forcing a replacement.
+        assert!(matches!(
+            probe(&homes, &dir.join(exe_name())),
+            Probe::Broken(_)
+        ));
+        let e = check_version("cargo-nextest garbage")
+            .unwrap_err()
+            .to_string();
+        assert!(!e.contains("found"), "{e}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_and_empty_path_entries_are_never_probed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let homes = Homes::under(tmp.path());
+        let good = fake_runner(tmp.path(), "good", "echo 'cargo-nextest 0.9.152 (fake)'");
+        // The same good runner, named relative to this process's working directory.
+        let cwd = std::env::current_dir().unwrap();
+        let mut relative = PathBuf::new();
+        for _ in cwd.components().skip(1) {
+            relative.push("..");
+        }
+        relative.push(good.strip_prefix("/").unwrap());
+        assert!(relative.join(exe_name()).is_file() && relative.is_relative());
+
+        let e = find_in(&homes, &[PathBuf::new(), relative.clone()]).unwrap_err();
+        assert!(e.to_string().contains("cargo xtask suite install"), "{e}");
+        let found = find_in(&homes, &[PathBuf::new(), relative, good.clone()]).unwrap();
+        assert!(found.is_absolute());
+        assert_eq!(found, good);
     }
 }
