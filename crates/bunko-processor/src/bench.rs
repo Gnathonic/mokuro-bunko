@@ -49,7 +49,7 @@ use bunko_proto::{BenchOp, Catalog, Event, RowSpec};
 use bunko_sched::bench::{
     BENCH_BUDGET_SECONDS, BENCH_GAIN, BENCH_HOLD, BENCH_MAX_PASSES, BENCH_MAX_TRIALS,
     BENCH_PROGRESS_INTERVAL, BENCH_WARMUP_PAGES, BenchWindow, WindowRules, bench_fill,
-    bench_window, sized_repeat,
+    bench_window, is_futile, sized_repeat, window_converged,
 };
 use bunko_sched::congestion::{summarize, widen_target};
 use bunko_sched::precision as policy;
@@ -84,6 +84,9 @@ pub struct BenchConfig {
     pub jobs: usize,
     /// The host's worker budget as given (tests); None: from the cores and `jobs`.
     pub workers_budget: Option<u32>,
+    /// Run offline widen/narrow width-search trials. Disabled by default because the
+    /// live pipeline auto-tunes pooled stage widths online on real volumes.
+    pub tune_widths: bool,
 }
 
 impl Default for BenchConfig {
@@ -98,6 +101,7 @@ impl Default for BenchConfig {
             sample_interval: Duration::from_secs(1),
             jobs: 1,
             workers_budget: None,
+            tune_widths: false,
         }
     }
 }
@@ -254,6 +258,13 @@ fn detect_candidates(detector: &str, asked: Option<&str>, placed: &str) -> Vec<S
     } else {
         Vec::new()
     }
+}
+
+/// A narrowing step measured at `rate` against the `peak` so far: `Some(new peak)`
+/// when it holds (within [`BENCH_HOLD`] of the peak; a faster one raises it), `None`
+/// when it costs more than that.
+fn narrowing_holds(rate: f64, peak: f64) -> Option<f64> {
+    (rate >= peak * (1.0 - BENCH_HOLD)).then_some(rate.max(peak))
 }
 
 /// Whether the CPU trial of [`engine_candidates`] (or [`detect_candidates`]) wins: the GPU keeps a tie within
@@ -465,6 +476,8 @@ pub struct BenchRun<'a> {
     /// The detect stage's device likewise (the detect placement phase).
     detect_device: Option<String>,
     volumes: AtomicUsize,
+    /// Repeat count carried from the previous trial so subsequent trials finish in one feed.
+    carried: AtomicUsize,
 }
 
 impl<'a> BenchRun<'a> {
@@ -506,6 +519,7 @@ impl<'a> BenchRun<'a> {
             engine_device: None,
             detect_device: None,
             volumes: AtomicUsize::new(0),
+            carried: AtomicUsize::new(1),
         }
     }
 
@@ -635,6 +649,8 @@ impl<'a> BenchRun<'a> {
         fill: usize,
         pass_index: usize,
         widths: &[u32],
+        stop_early: bool,
+        futility_bar: Option<f64>,
     ) -> Result<(f64, Vec<f64>), BenchAbort> {
         let Some(loaded) = self.current.as_ref() else {
             return Err(BenchAbort::Fatal("no pipeline is loaded".into()));
@@ -650,10 +666,20 @@ impl<'a> BenchRun<'a> {
         let threads = runner.overlap().clamp(1, 2).min(repeat.max(1));
         let started = Instant::now();
         let stage_workers = self.map(widths);
+        let rules = &self.config.rules;
         let record = |_: ()| {
             let mut list = mine.lock();
             let now = Instant::now();
             list.push(now.duration_since(self.origin).as_secs_f64());
+            // Stop the feed the instant the statistical window converges or a clearly
+            // slower candidate trips early futility — avoids overshooting full passes.
+            if stop_early
+                && !run_cancel.is_cancelled()
+                && (window_converged(&list, fill, rules)
+                    || futility_bar.is_some_and(|bar| is_futile(&list, fill, bar, rules)))
+            {
+                run_cancel.cancel();
+            }
             if trial == 0 {
                 return;
             }
@@ -703,7 +729,9 @@ impl<'a> BenchRun<'a> {
                             title_uuid: None,
                             volume_uuid: None,
                             stem: "sample".into(),
-                            sidecar_name: name,
+                            // Empty sidecar_name tells EngineRunner to skip JSON
+                            // serialization and temp file I/O during benchmark passes.
+                            sidecar_name: String::new(),
                         };
                         let progress = |p: PageProgress| {
                             if let PageProgress::Page { .. } = p {
@@ -774,11 +802,12 @@ impl<'a> BenchRun<'a> {
         Ok((seconds, mine))
     }
 
-    /// `_measure`: feed the sample until the measured window is worth deciding on.
+    /// `_measure`: feed the sample until the measured window converges or is futile.
     fn measure(
         &self,
         widths: &[u32],
         trial: usize,
+        futility_bar: Option<f64>,
     ) -> Result<(f64, BenchWindow, PipelineReport), BenchAbort> {
         let rules = &self.config.rules;
         let fill = bench_fill(self.pages);
@@ -786,7 +815,7 @@ impl<'a> BenchRun<'a> {
         let mut per_feed: Vec<Vec<f64>> = Vec::new();
         let mut repeats: Vec<usize> = Vec::new();
         let mut seconds = 0.0;
-        let mut repeat = 1usize;
+        let mut repeat = self.carried.load(Ordering::SeqCst).max(1);
         let mut feeds = 0usize;
         while feeds < self.config.max_passes.max(1) {
             feeds += 1;
@@ -800,13 +829,18 @@ impl<'a> BenchRun<'a> {
                 fill,
                 feeds,
                 widths,
+                true,
+                futility_bar,
             )?;
             seconds += elapsed;
             let window = bench_window(&mine, fill, repeat, rules.short_window_seconds);
+            let converged = window_converged(&mine, fill, rules);
+            let futile = futility_bar.is_some_and(|bar| is_futile(&mine, fill, bar, rules));
             let grown = sized_repeat(self.pages, &mine, elapsed, repeat, rules);
             per_feed.push(mine);
             repeats.push(repeat);
-            if window.window_seconds >= rules.min_window_seconds {
+            self.carried.store(grown.max(repeat), Ordering::SeqCst);
+            if converged || futile {
                 break;
             }
             if Instant::now() >= self.deadline {
@@ -835,7 +869,10 @@ impl<'a> BenchRun<'a> {
             repeats.last().copied().unwrap_or(1),
             rules.short_window_seconds,
         );
-        if window.window_seconds < rules.min_window_seconds && per_feed.len() > 1 {
+        if !window_converged(&last, fill, rules)
+            && !futility_bar.is_some_and(|bar| is_futile(&last, fill, bar, rules))
+            && per_feed.len() > 1
+        {
             let all: Vec<f64> = per_feed.iter().flatten().copied().collect();
             window = bench_window(&all, fill, repeats.iter().sum(), rules.short_window_seconds);
         }
@@ -857,7 +894,12 @@ impl<'a> BenchRun<'a> {
     }
 
     /// `_trial`: one measured trial at `widths` (the current format). Its index.
-    fn trial(&mut self, widths: &[u32], note: &str) -> Result<usize, BenchAbort> {
+    fn trial(
+        &mut self,
+        widths: &[u32],
+        note: &str,
+        futility_bar: Option<f64>,
+    ) -> Result<usize, BenchAbort> {
         self.check()?;
         self.ensure(widths, None).map_err(BenchAbort::Fatal)?;
         let n = self.trials.len() + 1;
@@ -866,7 +908,7 @@ impl<'a> BenchRun<'a> {
             self.op.bid,
             self.map(widths)
         );
-        let (seconds, window, report) = self.measure(widths, n)?;
+        let (seconds, window, report) = self.measure(widths, n, futility_bar)?;
         let (stages, queues, reading) = bench_rows(&report);
         let (gpu, cpu) = self.sampler.as_ref().map_or((None, None), |s| {
             s.means(window.first_emission_at, window.last_emission_at)
@@ -988,7 +1030,7 @@ impl<'a> BenchRun<'a> {
         let baseline = match start {
             Some(s) => s,
             None => {
-                let t = self.trial(&widths, "auto")?;
+                let t = self.trial(&widths, "auto", None)?;
                 self.emit_trial(t, true)
             }
         };
@@ -1024,14 +1066,17 @@ impl<'a> BenchRun<'a> {
             if !seen.insert(candidate.clone()) {
                 break;
             }
-            let t = self.trial(&candidate, &format!("widen {name} to {}", candidate[index]))?;
+            let bar = self.trials[best].pages_per_second() * (1.0 + BENCH_GAIN);
+            let t = self.trial(
+                &candidate,
+                &format!("widen {name} to {}", candidate[index]),
+                Some(bar),
+            )?;
             if !self.decidable(t, best) {
                 self.emit_trial(t, false);
                 break;
             }
-            if self.trials[t].pages_per_second()
-                >= self.trials[best].pages_per_second() * (1.0 + BENCH_GAIN)
-            {
+            if self.trials[t].pages_per_second() >= bar {
                 self.emit_trial(t, true);
                 widths = candidate;
                 best = t;
@@ -1049,34 +1094,52 @@ impl<'a> BenchRun<'a> {
         }
 
         // 2. NARROW what is not being used, while throughput HOLDS (against the peak).
-        let peak = self.trials[best].pages_per_second();
-        let peak_trial = best;
+        // Skip stages that are already >= 75% busy: narrowing a saturated stage cannot hold.
+        let mut peak = self.trials[best].pages_per_second();
+        let mut peak_trial = best;
         let mut order: Vec<usize> = (0..widths.len()).collect();
         // `sorted(range(n), key=-widths[i])`: stable, widest first.
         order.sort_by_key(|i| std::cmp::Reverse(widths[*i]));
         for index in order {
             while widths[index] > 1 && !self.out_of_time() {
+                let stage_key = &self.keys[index];
+                let busy = self.trials[best]
+                    .stages
+                    .iter()
+                    .find(|s| s.get("key").and_then(Value::as_str) == Some(stage_key.as_str()))
+                    .and_then(|s| s.get("busy_pct"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                if busy >= 75.0 {
+                    break;
+                }
                 let mut candidate = widths.clone();
                 candidate[index] -= 1;
                 if !seen.insert(candidate.clone()) {
                     break;
                 }
                 let name = self.keys[index].clone();
+                let bar = peak * (1.0 - BENCH_HOLD);
                 let t = self.trial(
                     &candidate,
                     &format!("narrow {name} to {}", candidate[index]),
+                    Some(bar),
                 )?;
                 if !self.decidable(t, peak_trial) {
                     self.emit_trial(t, false);
                     break;
                 }
-                if self.trials[t].pages_per_second() < peak * (1.0 - BENCH_HOLD) {
+                let Some(raised) = narrowing_holds(self.trials[t].pages_per_second(), peak) else {
                     self.emit_trial(t, false);
                     break;
-                }
+                };
                 self.emit_trial(t, true);
                 widths = candidate;
                 best = t;
+                if raised > peak {
+                    peak = raised;
+                    peak_trial = t;
+                }
             }
         }
         Ok((baseline, best, widths))
@@ -1110,6 +1173,7 @@ impl<'a> BenchRun<'a> {
         self.candidates = usable.to_vec();
         let mut measured: Vec<(String, f64)> = Vec::new();
         let mut by_format: Vec<(String, usize)> = Vec::new();
+        let mut best_rate = 0.0f64;
         for candidate in usable {
             if !measured.is_empty() && Instant::now() >= self.deadline {
                 tracing::info!(
@@ -1128,15 +1192,19 @@ impl<'a> BenchRun<'a> {
                 continue;
             }
             self.precision = Some(candidate.clone());
-            let t = self.trial(widths, &format!("precision {candidate}"))?;
+            // Candidates are ordered most-accurate first, so a later candidate must beat
+            // the current leader by > PRECISION_TIE to win; clearly slower ones abort early.
+            let bar = (best_rate > 0.0).then_some(best_rate / (1.0 - policy::PRECISION_TIE));
+            let t = self.trial(widths, &format!("precision {candidate}"), bar)?;
             self.trials[t].precision = Some(candidate.clone());
             self.precision_trials.push(t + 1);
             by_format.push((candidate.clone(), t));
-            measured.push((candidate.clone(), self.trials[t].pages_per_second()));
+            let rate = self.trials[t].pages_per_second();
+            best_rate = best_rate.max(rate);
+            measured.push((candidate.clone(), rate));
             tracing::info!(
-                "benchmark {}: {candidate}: {:.3} pages/s",
+                "benchmark {}: {candidate}: {rate:.3} pages/s",
                 self.op.bid,
-                self.trials[t].pages_per_second()
             );
         }
         let Some((chosen, why)) = policy::pick_precision(&measured, usable) else {
@@ -1216,7 +1284,7 @@ impl<'a> BenchRun<'a> {
         );
         let gpu_trial = match measured {
             Some(t) => t,
-            None => self.trial(widths, &format!("engine on {gpu}"))?,
+            None => self.trial(widths, &format!("engine on {gpu}"), None)?,
         };
         // Say the GPU trial (unless the precision phase already said it) with its verdict.
         let keep_gpu = |run: &mut Self| {
@@ -1265,7 +1333,9 @@ impl<'a> BenchRun<'a> {
             self.precision = opened.ready.precision.clone();
         }
         let gpu_runner = self.current.replace(opened);
-        let cpu_trial = match self.trial(&derived, &format!("engine on {cpu}")) {
+        let gpu_pps = self.trials[gpu_trial].pages_per_second();
+        let cpu_bar = (gpu_pps > 0.0).then_some(gpu_pps / (1.0 - policy::PRECISION_TIE));
+        let cpu_trial = match self.trial(&derived, &format!("engine on {cpu}"), cpu_bar) {
             Ok(t) => t,
             Err(BenchAbort::Fatal(e)) => {
                 tracing::warn!(
@@ -1334,7 +1404,7 @@ impl<'a> BenchRun<'a> {
         let measure_here = |run: &mut Self, note: &str| -> Result<usize, BenchAbort> {
             match measured {
                 Some(t) => Ok(t),
-                None => run.trial(widths, note),
+                None => run.trial(widths, note, None),
             }
         };
         let Some(gpu) = gpu else {
@@ -1389,7 +1459,9 @@ impl<'a> BenchRun<'a> {
         let report = opened.runner.stats();
         let ceilings = self.ceilings_of(&*opened.runner, report.as_ref(), &derived);
         let gpu_runner = self.current.replace(opened);
-        let cpu_trial = match self.trial(&derived, &format!("detect on {cpu}")) {
+        let gpu_pps = self.trials[gpu_trial].pages_per_second();
+        let cpu_bar = (gpu_pps > 0.0).then_some(gpu_pps / (1.0 - policy::PRECISION_TIE));
+        let cpu_trial = match self.trial(&derived, &format!("detect on {cpu}"), cpu_bar) {
             Ok(t) => t,
             Err(BenchAbort::Fatal(e)) => {
                 tracing::warn!(
@@ -1501,14 +1573,24 @@ impl<'a> BenchRun<'a> {
         self.check()?;
 
         // A short discarded pass: the first trial does not pay for the first page.
-        let (_, warm_emissions) =
-            match self.feed(&warm, warm_pages.len(), 1, 0, &[], 0, 1, &derived) {
-                Ok(done) => done,
-                Err(BenchAbort::Fatal(e)) => {
-                    return Err(BenchAbort::Fatal(format!("the warm-up pass failed: {e}")));
-                }
-                Err(e) => return Err(e),
-            };
+        let (_, warm_emissions) = match self.feed(
+            &warm,
+            warm_pages.len(),
+            1,
+            0,
+            &[],
+            0,
+            1,
+            &derived,
+            false,
+            None,
+        ) {
+            Ok(done) => done,
+            Err(BenchAbort::Fatal(e)) => {
+                return Err(BenchAbort::Fatal(format!("the warm-up pass failed: {e}")));
+            }
+            Err(e) => return Err(e),
+        };
         let _ = std::fs::remove_file(&warm);
         let startup = warm_emissions
             .first()
@@ -1518,7 +1600,7 @@ impl<'a> BenchRun<'a> {
             "benchmark {}: first page after {startup:.1}s (of which {loaded:.1}s was loading the models)",
             self.op.bid
         );
-        let tunable = self.tunable(&derived) && !self.op.precision_only;
+        let tunable = self.config.tune_widths && self.tunable(&derived) && !self.op.precision_only;
         let usable = self.precision_candidates();
         let placements = if self.op.precision_only {
             Vec::new()
@@ -1590,7 +1672,7 @@ impl<'a> BenchRun<'a> {
             let (t, widths) = self.engine_phase(&derived, winner, &placements)?;
             winner = Some(t);
             derived = widths;
-            tunable = self.tunable(&derived);
+            tunable = self.config.tune_widths && self.tunable(&derived);
         }
         if !detects.is_empty() {
             // At the settled engine placement; when the CPU detects faster, the search
@@ -1598,7 +1680,7 @@ impl<'a> BenchRun<'a> {
             let (t, widths) = self.detect_phase(&derived, winner, &detects)?;
             winner = Some(t);
             derived = widths;
-            tunable = self.tunable(&derived);
+            tunable = self.config.tune_widths && self.tunable(&derived);
         }
         if let Some(p) = self
             .current
@@ -1617,6 +1699,8 @@ impl<'a> BenchRun<'a> {
                 self.op.bid,
                 if self.op.precision_only {
                     "precision only; the pools stay as given"
+                } else if !self.config.tune_widths {
+                    "widths auto-tune live; skipping offline width search"
                 } else {
                     "nothing on this road can be widened; one trial only"
                 }
@@ -1624,7 +1708,7 @@ impl<'a> BenchRun<'a> {
             let baseline = match winner {
                 Some(w) => w,
                 None => {
-                    let t = self.trial(&derived, "auto")?;
+                    let t = self.trial(&derived, "auto", None)?;
                     self.emit_trial(t, true)
                 }
             };

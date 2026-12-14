@@ -116,6 +116,8 @@ pub struct StagePlan {
     pub capacity: u32,
     /// Seconds a page costs here (sizing only).
     pub seconds: f64,
+    /// True when `pools.stage_workers` explicitly pinned this stage's width.
+    pub pinned: bool,
 }
 
 /// `ENGINE_STAGE_SECONDS` (GPU figures), the CPU engine figures, else the road's.
@@ -472,8 +474,12 @@ pub fn plan(
         .iter()
         .map(|d| stage_seconds(engine, d.0, d.4, d.2.starts_with("gpu")))
         .collect();
+    let share = host.share();
     let cap = if road == Road::Line {
-        LINE_WORKERS_MAX
+        // Bound concurrent ppocr-manga workers to half of physical cores (at least 1,
+        // at most LINE_WORKERS_MAX=4) so 6-core SMT hosts run 3 workers instead of 4
+        // (avoids ORT thread oversubscription and cuts peak RSS by ~25%).
+        (share / 2).clamp(1, LINE_WORKERS_MAX as usize) as u32
     } else {
         CPU_WORKERS_MAX
     };
@@ -488,7 +494,6 @@ pub fn plan(
             1
         }
     };
-    let share = host.share();
     // A text-box engine stage's default width: its part of the cores.
     // Beside a GPU detect stage the CPU pool gives up only the detect stage's host side.
     let detect_cost = if detect_gpu {
@@ -575,6 +580,7 @@ pub fn plan(
                 workers,
                 capacity: 1,
                 seconds: cost,
+                pinned: explicit.is_some(),
             }
         })
         .collect();
@@ -605,7 +611,7 @@ pub fn plan(
 pub fn width_ceilings(stages: &[StagePlan], host: &Host) -> BTreeMap<String, u32> {
     let line = !stages.iter().any(|s| s.key == STAGE_ENGINE);
     let cap = if line {
-        LINE_WORKERS_MAX
+        (host.share() / 2).clamp(1, LINE_WORKERS_MAX as usize) as u32
     } else {
         CPU_WORKERS_MAX
     };

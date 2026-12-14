@@ -15,8 +15,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use bunko_layout::json::Value;
-use bunko_layout::sidecar::{MOKURO_FORMAT_VERSION, OcrEngine, Page, VolumeHeader, build_volume};
+use bunko_layout::sidecar::{
+    MOKURO_FORMAT_VERSION, OcrEngine, Page, VolumeHeader, write_volume_sidecar,
+};
 use bunko_ocr::pages::ArchivePages;
 use bunko_processor::{
     CancelToken, PageProgress, PipelineReport, ReadyInfo, RunError, VolumeMeta, VolumeOutcome,
@@ -109,6 +110,7 @@ impl EngineRunner {
         source_capacity: u32,
         ceilings: BTreeMap<String, u32>,
     ) -> Result<EngineRunner, String> {
+        let has_gpu_stage = stages.iter().any(|s| s.device_bound);
         let defs: Vec<StageDef<Work>> = stages
             .iter()
             .map(|s| {
@@ -126,12 +128,20 @@ impl EngineRunner {
                         })
                     }
                 };
+                let ceiling = ceilings.get(s.key).copied().unwrap_or(s.workers).max(s.workers);
+                // Auto-tune CPU feeder stages on GPU pipelines to keep the GPU fed without
+                // disturbing all-CPU pipelines (where `plan()` already partitions cores and
+                // extra concurrent CPU models spike RSS).
+                let auto_tune =
+                    has_gpu_stage && !s.pinned && !s.device_bound && s.key == STAGE_DETECT;
                 StageDef {
                     key: s.key.to_string(),
                     name: s.name.to_string(),
                     device: s.device.clone(),
                     device_bound: s.device_bound,
                     workers: s.workers,
+                    ceiling,
+                    auto_tune,
                     capacity: s.capacity,
                     run,
                 }
@@ -154,6 +164,8 @@ impl EngineRunner {
                 })
                 .map_err(|e| format!("could not start the pipeline sink: {e}"))?
         };
+        // Release any model-loading scratch pages before the first volume starts.
+        crate::runtime::trim_heap();
         Ok(EngineRunner {
             info,
             pipeline,
@@ -165,7 +177,7 @@ impl EngineRunner {
         })
     }
 
-    fn sidecar(&self, meta: &VolumeMeta, pages: &[(String, Page)]) -> Value {
+    fn header(&self, meta: &VolumeMeta) -> VolumeHeader {
         let pick = |v: &str| {
             if v.trim().is_empty() {
                 meta.stem.clone()
@@ -191,15 +203,14 @@ impl EngineRunner {
             .into_iter()
             .map(|p| (p.role.into(), p.name.into(), p.version.into()))
             .collect();
-        let header = VolumeHeader {
+        VolumeHeader {
             version: MOKURO_FORMAT_VERSION.to_string(),
             title: pick(&meta.title),
             title_uuid: uuid(&meta.title_uuid),
             volume: pick(&meta.volume),
             volume_uuid: uuid(&meta.volume_uuid),
             ocr_engine: Some(engine.to_value()),
-        };
-        build_volume(&header, pages)
+        }
     }
 }
 
@@ -340,11 +351,17 @@ impl EngineRunner {
         if results.is_empty() {
             return Err(RunError::Volume("every page failed".into()));
         }
-        let volume = self.sidecar(meta, &results);
-        bunko_layout::sidecar::write_sidecar(out, &volume)
-            .map_err(|e| RunError::Volume(e.to_string()))?;
-        // The volume's buffers are gone: give the C heap's free pages back.
+        // Benchmark passes set `sidecar_name` empty to skip JSON serialization and
+        // temp-file writes/deletes while still measuring the full OCR pipeline.
+        if !meta.sidecar_name.is_empty() {
+            let header = self.header(meta);
+            write_volume_sidecar(out, &header, &results)
+                .map_err(|e| RunError::Volume(e.to_string()))?;
+        }
+        // The volume's buffers are gone: give the C heap's free pages and mimalloc
+        // thread cache back.
         crate::runtime::trim_heap();
+        bunko_core::mem::release_thread_cache();
         let stats = self.pipeline.report().since(mark.lock().as_ref());
         Ok(VolumeOutcome {
             pages: results.len() as u32,
