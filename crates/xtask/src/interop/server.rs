@@ -426,7 +426,7 @@ impl Server {
     }
 
     fn complete_setup(&mut self, readers: bool) -> Result<()> {
-        use rand::RngCore as _;
+        use rand::Rng as _;
         let mut bytes = [0u8; 18];
         rand::rng().fill_bytes(&mut bytes);
         let password = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);

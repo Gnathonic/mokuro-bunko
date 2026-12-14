@@ -2,10 +2,11 @@
 //! response writers use.
 //!
 //! Request bodies (PROPFIND, PROPPATCH, LOCK) are small; they are read whole (bounded by
-//! the caller) and parsed into [`Element`]s. quick-xml does not expand DTD entities, so a
-//! hostile body cannot blow up (0.5.2 used `defusedxml`).
+//! the caller) and parsed into [`Element`]s. DTD entities are not expanded (only XML's
+//! five predefined ones and character references are), so a hostile body cannot blow up
+//! (0.5.2 used `defusedxml`). A body that is not UTF-8 is refused.
 
-use quick_xml::events::Event;
+use quick_xml::events::{BytesRef, Event};
 use quick_xml::name::ResolveResult;
 use quick_xml::reader::NsReader;
 
@@ -70,14 +71,37 @@ pub const MAX_DEPTH: usize = 256;
 /// Parse a whole document into its root element. Deeper than [`MAX_DEPTH`] is an error.
 pub fn parse(body: &[u8]) -> Result<Element, XmlError> {
     let mut reader = NsReader::from_reader(body);
-    reader.config_mut().trim_text(true);
+    // quick-xml reports `&amp;` and `&#32;` as events of their own and would trim each
+    // piece of text around them; the run as a whole is trimmed instead ([`TextRun`]).
+    reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
     let mut stack: Vec<Element> = Vec::new();
     let mut root: Option<Element> = None;
+    let mut run = TextRun::default();
     loop {
         let (resolved, event) = reader
             .read_resolved_event_into(&mut buf)
             .map_err(|_| XmlError)?;
+        match event {
+            Event::Text(text) => {
+                run.push_raw(&text);
+                buf.clear();
+                continue;
+            }
+            Event::GeneralRef(r) => {
+                run.push_ref(&r)?;
+                buf.clear();
+                continue;
+            }
+            _ => {}
+        }
+        // Any other event ends a run of text.
+        let t = run.take();
+        if let Some(top) = stack.last_mut() {
+            top.text.push_str(&t);
+        } else if !t.trim().is_empty() {
+            return Err(XmlError);
+        }
         match event {
             Event::Start(_) | Event::Empty(_) if stack.len() >= MAX_DEPTH => {
                 return Err(XmlError);
@@ -94,20 +118,9 @@ pub fn parse(body: &[u8]) -> Result<Element, XmlError> {
                 let el = stack.pop().ok_or(XmlError)?;
                 attach(&mut stack, &mut root, el)?;
             }
-            Event::Text(text) => {
-                let t = text.unescape().map_err(|_| XmlError)?;
-                if let Some(top) = stack.last_mut() {
-                    top.text.push_str(&t);
-                } else if !t.trim().is_empty() {
-                    return Err(XmlError);
-                }
-            }
             Event::CData(data) => {
-                let t = std::str::from_utf8(&data)
-                    .map_err(|_| XmlError)?
-                    .to_string();
                 if let Some(top) = stack.last_mut() {
-                    top.text.push_str(&t);
+                    top.text.push_str(&data);
                 }
             }
             Event::Eof => break,
@@ -122,22 +135,64 @@ pub fn parse(body: &[u8]) -> Result<Element, XmlError> {
     root.ok_or(XmlError)
 }
 
-fn element_of(resolved: &ResolveResult<'_>, local: &[u8]) -> Result<Element, XmlError> {
-    let ns = match resolved {
-        ResolveResult::Bound(ns) => Some(
-            std::str::from_utf8(ns.as_ref())
+/// A run of text between two pieces of markup, as one text event held it before
+/// quick-xml 0.38: the raw text and its references, trimmed of XML white space at
+/// either end. A space written as a reference (`&#32;`) is content and stays.
+#[derive(Default)]
+struct TextRun {
+    text: String,
+    /// Where the first reference starts: leading white space is trimmed before it only.
+    first_ref: Option<usize>,
+    /// Where the last reference ends: trailing white space is trimmed after it only.
+    last_ref_end: usize,
+}
+
+impl TextRun {
+    fn push_raw(&mut self, s: &str) {
+        self.text.push_str(s);
+    }
+
+    /// A character reference or one of XML's five predefined entities. Any other
+    /// entity is one a DTD would have to define, and DTDs are not read: an error.
+    fn push_ref(&mut self, r: &BytesRef<'_>) -> Result<(), XmlError> {
+        self.first_ref.get_or_insert(self.text.len());
+        if r.is_char_ref() {
+            let c = r
+                .resolve_char_ref()
                 .map_err(|_| XmlError)?
-                .to_string(),
-        ),
+                .ok_or(XmlError)?;
+            self.text.push(c);
+        } else {
+            let s = quick_xml::escape::resolve_xml_entity(r).ok_or(XmlError)?;
+            self.text.push_str(s);
+        }
+        self.last_ref_end = self.text.len();
+        Ok(())
+    }
+
+    fn take(&mut self) -> String {
+        let ws = |c: char| matches!(c, ' ' | '\t' | '\r' | '\n');
+        let lead_limit = self.first_ref.unwrap_or(self.text.len());
+        let start = self.text[..lead_limit]
+            .find(|c| !ws(c))
+            .unwrap_or(lead_limit);
+        let end = self.last_ref_end.max(start);
+        let end = end + self.text[end..].trim_end_matches(ws).len();
+        let out = self.text[start..end].to_string();
+        *self = TextRun::default();
+        out
+    }
+}
+
+fn element_of(resolved: &ResolveResult<'_>, local: &str) -> Result<Element, XmlError> {
+    let ns = match resolved {
+        ResolveResult::Bound(ns) => Some(ns.as_ref().to_string()),
         ResolveResult::Unbound => None,
         ResolveResult::Unknown(_) => return Err(XmlError),
     };
-    let local = std::str::from_utf8(local)
-        .map_err(|_| XmlError)?
-        .to_string();
     Ok(Element {
         ns,
-        local,
+        local: local.to_string(),
         children: Vec::new(),
         text: String::new(),
     })
@@ -304,6 +359,32 @@ mod tests {
     fn entities_are_not_expanded() {
         let doc = br#"<!DOCTYPE a [<!ENTITY x "boom">]><a>&x;</a>"#;
         assert!(parse(doc).is_err());
+        let doc = br#"<!DOCTYPE a [<!ENTITY x "boom"><!ENTITY y "&x;&x;">]><a>&y;</a>"#;
+        assert!(parse(doc).is_err());
+        assert!(parse(b"<a>&nbsp;</a>").is_err());
+        assert!(parse(b"<a>a & b</a>").is_err());
+        assert!(parse(b"<a>&#0;</a>").is_err());
+    }
+
+    /// Text is trimmed at the ends of each run between two tags, the references in it
+    /// included: white space written as a reference is content.
+    #[test]
+    fn references_keep_the_text_around_them() {
+        let text = |doc: &str| parse(doc.as_bytes()).unwrap().text;
+        assert_eq!(text("<a> x &amp; y </a>"), "x & y");
+        assert_eq!(text("<a>\n &lt;&gt;&quot;&apos; </a>"), "<>\"'");
+        assert_eq!(text("<a> &#32;x&#x20; </a>"), " x ");
+        assert_eq!(text("<a>&#x41;&#66;\u{e9}</a>"), "AB\u{e9}");
+        assert_eq!(text("<a> x <!-- c --> y </a>"), "xy");
+        assert_eq!(text("<a> x <![CDATA[ c ]]> y </a>"), "x c y");
+        assert_eq!(text("<a>x\r\ny</a>"), "x\r\ny");
+    }
+
+    #[test]
+    fn a_body_that_is_not_utf8_is_refused() {
+        assert!(parse(b"<a>\xff</a>").is_err());
+        assert!(parse(b"<a><!-- \xff --></a>").is_err());
+        assert!(parse("<a>\u{e9}</a>".as_bytes()).is_ok());
     }
 
     #[test]

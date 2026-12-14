@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use rand::RngCore;
+use rand::Rng;
 
 pub const DEFAULT_TIMEOUT_SECS: i64 = 604_800;
 /// Above ~10 years a timeout counts as infinite (WsgiDAV `MAX_FINITE_TIMEOUT_LIMIT`).

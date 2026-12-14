@@ -509,7 +509,7 @@ impl SetupFlag {
     /// Make a new setup code (replacing any earlier one) and return it for display
     /// (`XXXXX-XXXXX`). Called once at startup while no admin exists.
     pub fn issue_code(&self) -> String {
-        use rand::RngCore as _;
+        use rand::Rng as _;
         let mut bytes = [0u8; CODE_LEN];
         rand::rng().fill_bytes(&mut bytes);
         let code: String = bytes
@@ -562,7 +562,7 @@ impl SetupFlag {
     /// Start a session (after a right code): its id, for the cookie.
     fn new_session(&self) -> String {
         use base64::Engine as _;
-        use rand::RngCore as _;
+        use rand::Rng as _;
         let mut bytes = [0u8; 32];
         rand::rng().fill_bytes(&mut bytes);
         let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
@@ -1724,7 +1724,7 @@ impl SetupPlan {
 /// (or `processor-2`, ...) with a random password, shown once in the wizard.
 fn create_processor_account(db: &Database) -> Result<(String, String), DbError> {
     use base64::Engine as _;
-    use rand::RngCore as _;
+    use rand::Rng as _;
     let mut bytes = [0u8; 18];
     rand::rng().fill_bytes(&mut bytes);
     let password = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);

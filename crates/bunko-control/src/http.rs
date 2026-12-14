@@ -48,7 +48,7 @@ pub const EVENTS_REFRESH: Duration = Duration::from_secs(5);
 
 /// A fresh control token: 32 random bytes, hex.
 pub fn new_token() -> String {
-    use rand::RngCore;
+    use rand::Rng;
     let mut bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut bytes);
     hex::encode(bytes)
@@ -68,7 +68,7 @@ pub struct LoginCodes(Arc<parking_lot::Mutex<Vec<(String, Instant)>>>);
 impl LoginCodes {
     /// A fresh code.
     pub fn mint(&self) -> String {
-        use rand::RngCore;
+        use rand::Rng;
         let mut bytes = [0u8; 16];
         rand::rng().fill_bytes(&mut bytes);
         let code = hex::encode(bytes);

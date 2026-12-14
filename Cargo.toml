@@ -48,8 +48,8 @@ tracing-appender = "0.2"
 clap = { version = "4", features = ["derive", "env"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 bcrypt = "0.17"
-rand = "0.9"
-sha2 = "0.10"
+rand = "0.10"
+sha2 = "0.11"
 hex = "0.4"
 base64 = "0.22"
 time = { version = "0.3", features = ["formatting", "parsing", "macros", "serde"] }
@@ -68,7 +68,7 @@ rcgen = "0.14"
 rust-embed = { version = "8", features = ["include-exclude"] }
 mime_guess = "2"
 percent-encoding = "2"
-quick-xml = "0.37"
+quick-xml = "0.42"
 natord = "1"
 uuid = { version = "1", features = ["v4"] }
 semver = "1"
