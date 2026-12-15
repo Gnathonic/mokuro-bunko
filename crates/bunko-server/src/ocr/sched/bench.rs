@@ -1688,6 +1688,7 @@ impl Scheduler {
             }
         }
         self.persist_profile(run);
+        self.run_order_changed();
     }
 
     /// `_persist_remote`: the bench summary into that machine's profile, and — for an

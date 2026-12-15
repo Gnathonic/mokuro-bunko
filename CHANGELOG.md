@@ -12,6 +12,26 @@
   leaves OCR to processors shows only the comparison. The paddle-manga CPU note and the
   Vulkan fallback reasons in the admin page and `doctor` state the rule without test
   figures.
+- **Once every model of a preset has a measured speed, the models run fastest
+  first.** The speeds are the ones the admin panel's presets section shows for each
+  model. Bunko adds up the speeds of all machines that have measured that model. A
+  machine's benchmark counts when it has one, its recent processing speed otherwise,
+  and a machine that is offline now still counts with its last known speed. Until
+  every model of the preset is measured, and always for Custom, the models run in the order of the list. Bunko
+  then keeps the current order until a model is about a tenth faster than the one
+  just ahead of it; then it sorts all models by speed again (equal speeds keep the
+  list's order).
+  - **Behaviour change:** a faster additional model can now run ahead of the main
+    one. A volume's main `.mokuro` file, and the character counts that come with
+    it, may then arrive after the faster model's file.
+  - The configuration is no longer rewritten when speeds change (it used to be
+    re-sorted every 20 seconds). File names, the reader's layer order and the
+    editor keep the order you set. A change of order cancels nothing that is
+    running.
+  - The admin panel's preset list and the queue page show the models in the order
+    they run and say why. An older preset of several models that the list still
+    holds is shown by its own name instead of as Custom, in the admin panel and in
+    setup; keeping it in setup keeps it.
 - **A machine starts OCR after a short first estimate instead of the full
   benchmark.** The first time a row runs on a processor of this release (or on
   this server), the machine takes one short measurement at the settings it

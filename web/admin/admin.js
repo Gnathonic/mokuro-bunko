@@ -1509,8 +1509,10 @@ async function saveQueueSettings() {
 // OCR generations
 //
 // A generation is one sidecar file per volume: a name, an engine, a detector,
-// and the pool widths the staged runner uses to produce it. The list IS the
-// run order, so reordering is a first-class edit and not a display option.
+// and the pool widths the staged runner uses to produce it. In Custom the list
+// IS the run order, so reordering is a first-class edit and not a display
+// option (a preset runs its models fastest first once each is measured; the
+// list, its files and the reader keep this order either way).
 //
 // Interaction model follows the CORS origins list above: a module-level array,
 // a render() that writes innerHTML, mutating helpers, one Save that PUTs the
@@ -1647,14 +1649,45 @@ async function saveUpgrade() {
     }
 }
 
+// Every request of this tab that reads or writes the saved list (a load, Save, a
+// preset applied, a processor's pools saved) takes the next number; an answer that
+// arrives after a later one started is dropped, so a slow reply never puts back an
+// older list. `genEpoch` moves when any of them starts or finishes and `genInFlight`
+// counts the ones still out: the presets' background refresh (presetsRefresh) drops
+// any answer one of them overtook, and asks nothing while one is out.
+let genLoadSeq = 0;
+let genEpoch = 0;
+let genInFlight = 0;
+// A benchmark's "Apply these settings" waiting for the server's confirmation: the
+// refresh asks nothing meanwhile and drops an answer that arrives then (its own
+// guard: it supersedes no load, Save or Apply). The confirmation finds its row again
+// by id, so a list taken whole around it is no harm either.
+let genBenchApplying = 0;
+
+function genRequestStart() {
+    genInFlight += 1;
+    genEpoch += 1;
+    return ++genLoadSeq;
+}
+
+function genRequestEnd() {
+    genInFlight -= 1;
+    genEpoch += 1;
+}
+
 async function loadGenerations() {
+    const seq = genRequestStart();
     try {
         const data = await apiGet('/ocr/generations');
+        if (seq !== genLoadSeq) return;
         genLoadError = null;
         adoptGenerations(data);
     } catch (err) {
+        if (seq !== genLoadSeq) return;
         genLoadError = err.message;
         renderGenerations();
+    } finally {
+        genRequestEnd();
     }
 }
 
@@ -1707,21 +1740,28 @@ function adoptGenerations(data) {
 let genStatsTimer = null;
 // True while the rows' volume counts are still being worked out.
 let genStatsPending = false;
+// Moves whenever a generations answer brings volume counts: a stats answer asked
+// before then is older than what is shown, and is dropped.
+let genCountsSeq = 0;
 
 // Fill in the rows' volume counts (done / total / skipped / by machine) once
 // the server has them. Only those fields are touched, so nothing being
 // edited is disturbed; asks again every few seconds while they are pending.
-async function loadGenerationStats(attempt) {
+// `background`: asked by the presets' refresh, which only shows: the status lines are
+// redrawn, not the editor.
+async function loadGenerationStats(attempt, background) {
     clearTimeout(genStatsTimer);
     const tries = attempt || 0;
+    const seq = genCountsSeq;
     let data;
     try {
         data = await apiGet('/ocr/generations/stats');
     } catch (err) {
         return;
     }
+    if (seq !== genCountsSeq) return;
     if (data.stats_pending) {
-        if (tries < 60) genStatsTimer = setTimeout(() => loadGenerationStats(tries + 1), 3000);
+        if (tries < 60) genStatsTimer = setTimeout(() => loadGenerationStats(tries + 1, background), 3000);
         return;
     }
     genStatsPending = false;
@@ -1734,7 +1774,9 @@ async function loadGenerationStats(attempt) {
         row.volumesSkipped = typeof stats.volumes_skipped === 'number' ? stats.volumes_skipped : 0;
         row.volumesByMachine = Object.assign({}, stats.volumes_by_machine);
     });
-    renderGenerations();
+    if (typeof presetsCounts === 'function') presetsCounts(byId);
+    if (background && typeof presetsRenderStatus === 'function') presetsRenderStatus();
+    else renderGenerations();
 }
 
 function genRowFromServer(g, openById, machineById) {
@@ -1818,6 +1860,21 @@ function genRowFromServer(g, openById, machineById) {
 // there is more than one machine to choose from, and only on a saved row (a
 // processor's pools are filed under the row's id).
 const GEN_ALL = 'all';
+const GEN_MACHINES_CHANGED = 'The machines changed since this list was loaded. Reload to benchmark.';
+// The targets each such refusal was about, by its note's slot.
+const genBenchGone = {};
+
+// A refusal whose machines are all listed again is withdrawn. Whether any was.
+function genBenchGoneRecheck() {
+    let cleared = false;
+    Object.keys(genBenchGone).forEach((slot) => {
+        if (presetsUnlisted(genBenchGone[slot]).length) return;
+        if (genBenchNote[slot] === GEN_MACHINES_CHANGED) delete genBenchNote[slot];
+        delete genBenchGone[slot];
+        cleared = true;
+    });
+    return cleared;
+}
 
 function genHasMachineChoice(row) {
     return genProcessors.length > 0 && !!(row && row.id);
@@ -2192,8 +2249,8 @@ function genRowHtml(row, index) {
 
 // What the order means, on the arrows that change it: the one-line intro
 // above the list leaves it to them.
-const GEN_ORDER_TIP = 'Generations run in list order: every volume gets the top row before any gets the next, ' +
-    'and the top row runs at full priority, the rest behind it.';
+const GEN_ORDER_TIP = 'In Custom, generations run in list order: among the jobs a machine can run, the top row\'s come first ' +
+    '(in volume order, within each volume), the rest behind it. Moving a row makes the list Custom.';
 
 function genIconButton(act, index, glyph, label, disabled, tip) {
     return (
@@ -3312,6 +3369,34 @@ function genIsDirty() {
     return JSON.stringify(genPutRows()) !== genSavedJson;
 }
 
+// A processor's pools edited and not saved yet (they are saved with their own button,
+// never with the list, so genIsDirty does not see them).
+function genProcessorDraftsDirty() {
+    const tables = (pools) => genStableJson({
+        stage_workers: genCleanPool((pools && pools.stage_workers) || {}),
+        queue_capacity: genCleanPool((pools && pools.queue_capacity) || {}),
+        stage_device: genCleanDevices((pools && pools.stage_device) || {}),
+    });
+    return genRows.some((row) => Object.keys(row.machinePools || {}).some((name) =>
+        tables(row.machinePools[name]) !== tables(poolsFor(row, name))));
+}
+
+// The list as saved when this tab last took it whole, for a saved model's actions:
+// its recipe as it was saved (null for a row not saved).
+function genSavedSpec(id) {
+    if (!genSavedJson || !id) return null;
+    return JSON.parse(genSavedJson).find((r) => r.id === id) || null;
+}
+
+// Whether the editor's row `id` would measure another recipe than the saved one.
+function genRecipeEdited(id) {
+    const saved = genSavedSpec(id);
+    const now = genPutRows().find((r) => r.id === id);
+    if (!saved || !now) return true;
+    return ['engine', 'detector', 'patch_budget', 'precision'].some((key) =>
+        genStableJson(saved[key] === undefined ? null : saved[key]) !== genStableJson(now[key] === undefined ? null : now[key]));
+}
+
 async function savePoolsFor(generationId, processorName, pools) {
     if (processorName === 'local') return saveGenerations();
     return apiPut('/ocr/generations/' + encodeURIComponent(generationId) + '/pools', {
@@ -3340,6 +3425,7 @@ async function saveMachinePools(index) {
         });
         return out;
     };
+    genRequestStart();
     try {
         const body = {
             stage_workers: said(genCleanPool, 'stage_workers'),
@@ -3349,24 +3435,37 @@ async function saveMachinePools(index) {
         const saved = await savePoolsFor(row.id, machine, body);
         row.processorPools[machine] = saved.pools || {};
         row.machinePools[machine] = genClonePools(saved.pools);
+        if (typeof presetsSavedPools === 'function') presetsSavedPools(row.id, machine, saved.pools || {});
         showToast('Pools saved for ' + genMachineLabel(machine) + '; its next session uses them', 'success');
         benchWatchPools(row, machine, saved.bench_finished);
         renderGenerations();
     } catch (err) {
         showToast(err.message, 'error');
+    } finally {
+        genRequestEnd();
     }
 }
 
 function revertGenerations() {
     genServerError = null;
+    // An explicit Revert also leaves the preset preview (an Apply this load overtakes
+    // would otherwise leave it open, and the refresh paused behind it): the picker
+    // shows the active preset again, whether or not the load succeeds.
+    if (typeof presetState !== 'undefined') {
+        presetState.selected = presetState.active;
+        presetState.preview = null;
+        presetState.previewError = null;
+        presetsRender();
+    }
     loadGenerations();
 }
 
 async function saveGenerations() {
     const note = document.getElementById('gen-save-note');
+    const seq = genRequestStart();
     try {
         const result = await apiPut('/ocr/generations', { generations: genPutRows() });
-        adoptGenerations(result);
+        if (seq === genLoadSeq) adoptGenerations(result);
         const message = liveApplyMessage(result, 'OCR models saved');
         note.textContent = message + '.';
         note.hidden = false;
@@ -3385,6 +3484,8 @@ async function saveGenerations() {
             }
         }
         showToast(err.message, 'error');
+    } finally {
+        genRequestEnd();
     }
 }
 
@@ -3806,9 +3907,19 @@ async function startBench(index) {
     // On the machine the card shows (spec section 5): this server's own
     // hardware or one connected processor -- or, in the All view, every
     // machine that can run the row, each in its own machine's line.
-    const machines = (all ? benchEligibleMachines(row) : [genPoolMachine(row)])
-        .filter((machine) => !benchIsActive(genBenchLive[benchSlot(key, machine)]));
+    const targets = all ? benchEligibleMachines(row) : [genPoolMachine(row)];
     delete genBenchNote[benchSlot(key, GEN_ALL)];
+    // A machine the server no longer lists is never asked (the list here is older than
+    // the server's last answer): reload first.
+    const gone = typeof presetsUnlisted === 'function' ? presetsUnlisted(targets) : [];
+    if (gone.length) {
+        const noteSlot = benchSlot(key, all ? GEN_ALL : targets[0]);
+        genBenchNote[noteSlot] = GEN_MACHINES_CHANGED;
+        genBenchGone[noteSlot] = targets;
+        benchRefreshAll();
+        return;
+    }
+    const machines = targets.filter((machine) => !benchIsActive(genBenchLive[benchSlot(key, machine)]));
     if (!machines.length) {
         if (all) {
             genBenchNote[benchSlot(key, GEN_ALL)] = 'No connected machine can run this model.';
@@ -3879,7 +3990,7 @@ async function cancelBench(index) {
 // saved, same as any other edit (ADDENDUM 5: "Apply never saves by itself
 // any more").
 async function applyBench(index) {
-    const row = genRows[index];
+    let row = genRows[index];
     if (!row) return;
     const shown = benchResult(row);
     if (!shown || !shown.best) return;
@@ -3894,11 +4005,23 @@ async function applyBench(index) {
     const key = benchKeyFor(row);
     const measured = benchMeasuredOn(shown);
     const slot = benchSlot(key, measured);
+    const asked = row;
     let result;
+    genBenchApplying += 1;
     try {
         result = await apiGet(benchPath(key, measured));
     } catch (err) {
         genBenchNote[slot] = 'Could not confirm these settings: ' + err.message;
+        benchRefreshAll();
+        return;
+    } finally {
+        genBenchApplying -= 1;
+    }
+    // The list may have been loaded again meanwhile: the row as it is now, by id (a
+    // row not saved yet only while it is still the same row), its recipe checked again.
+    row = asked.id ? genRows.find((r) => r.id === asked.id) : (genRows.indexOf(asked) >= 0 ? asked : null);
+    if (!row) {
+        genBenchNote[slot] = 'Not applied: the model is no longer in the list.';
         benchRefreshAll();
         return;
     }

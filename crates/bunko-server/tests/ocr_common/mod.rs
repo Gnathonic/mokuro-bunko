@@ -85,6 +85,7 @@ pub fn settings(rows: Vec<Generation>) -> Settings {
         autobench: false,
         upgrade: UpgradeConfig::default(),
         by_volume: false,
+        preset: bunko_core::presets::CUSTOM.into(),
     }
 }
 

@@ -336,6 +336,8 @@ impl Profiles {
         let mut paths: Vec<PathBuf> = rd
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|e| e == "json"))
+            // This server's own profile is never a processor: not even read.
+            .filter(|p| p.file_name().is_none_or(|f| f != LOCAL_PROFILE_FILENAME))
             .collect();
         paths.sort();
         let mut out = Vec::new();

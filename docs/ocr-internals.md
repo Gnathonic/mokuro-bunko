@@ -129,10 +129,39 @@ bare file has the primary's recipe.
 
 ## Queue order
 
-The queue ranks the enabled rows **in list order**: each lane takes the
-pending job from the highest row it can run, so the layer readers are waiting
-for comes first. There is no per-engine speed ranking: rearranging the rows
-is how priority is expressed. A lane still takes a lower row's job when it
+The queue ranks the enabled rows in the **run order**: each lane takes the
+pending job from the highest row it can run. The run order is the list order,
+except under an active named preset (`ocr.preset`, a legacy id included) whose
+list still holds it and whose every runnable layer has a measured rate: those
+layers rank fastest first by the library's combined rate, a tie keeping the list
+order, with no place kept for the primary (`ocr::sched::run_order`,
+`presets::effective_order_from`). A machine's rate of a row is the one the preset
+panel shows (`Scheduler::machine_speeds`, which `preset_speeds` renders): its
+positive benchmark where the profile still accepts it for the row's recipe and
+precision (`Profiles::row_for`), else its measured processing rate; on this server
+the congestion history and `.ocr-bench.json` come first, as they do for the panel.
+A processor that is not connected counts with what its profile last recorded.
+Rates are summed unrounded over machines in name order, each once.
+The scheduler keeps one snapshot of these rates, decides the order again at most once
+per message (after a kept benchmark, a finished volume (on this server, once its
+result is installed and its congestion record written), a processor change, a
+processor's placement saved or new settings) before lanes take work, and the admin
+panel reads the same snapshot and the order in force. An order in force is kept while
+no layer is more than a tenth faster than the one just ahead of it; only then are all
+of them sorted again, strictly fastest first (a tie keeping the list order), and so
+they are at startup and after a settings or preset change. A processor's placement
+saved only marks the order to be decided again, with the same tenth. A session on a
+row that an earlier one now outranks takes none of its own row's work from then on
+once the machine could take one of those earlier jobs now: one the claim would offer
+it (same eligibility as a claim: offered, not stopped or backing off, measured, not
+skipped, not handed back by this machine), that it may retry and whose pages it is
+known to read. Then it drains with what it holds; otherwise it carries on (a read
+still pending or unknown never holds it). Nothing in the configuration is rewritten. Files keep
+the list order: sidecar names, manifests, the volume id, the owed-rows views and
+the series queue put the primary first, then the list. A reorder offers
+different jobs next; it cancels nothing and keeps claims, volume owners, series
+cursors, attempts and backoffs. In Custom, rearranging the rows is how priority
+is expressed. A lane still takes a lower row's job when it
 cannot take the higher one there: that row is held, stopped, backed off,
 not yet benchmarked or not offered on the machine, its engine's device is
 already busy with another lane, or earliest-finish scheduling leaves the job
@@ -160,7 +189,9 @@ but not inside a word (`一番くじ`). A volume waiting out a failure backoff
 holds no turn. Archive dates play no part.
 
 The queue page lists pending work in exactly this order: it shows the
-scheduler's own queue rather than sorting the library a second time. The
+scheduler's own queue rather than sorting the library a second time. Its run
+order line names the generations in run order and says why (`run_order` of the
+status: `configured`, `waiting` for every layer to be measured, or `measured`). The
 scheduler keeps an in-memory index of what is owed: a full re-walk of the
 library every `poll_interval`, kept current in between by WebDAV
 arrival/removal hooks and the library watcher, and re-checked at every claim.

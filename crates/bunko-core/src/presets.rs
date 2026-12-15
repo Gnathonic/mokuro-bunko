@@ -9,10 +9,10 @@
 //! * a row that is no layer of the preset is disabled, never removed: its files stay;
 //! * the first listed model is the preferred primary. Larger sets can keep a starter.
 //!
-//! The order of a preset's layers is queue priority, and it follows measured speed,
-//! fastest first ([`speed_order`]); before anything is measured it is
-//! [`STARTING_ORDER`]. Reordering never renames a row or moves the primary, so it never
-//! makes anything be read again.
+//! Applying a preset saves its layers primary first, then in [`STARTING_ORDER`]
+//! ([`starting_rows`]); measured speed never rewrites the list. Once every layer of the
+//! active preset is measured, they *run* fastest first ([`effective_order`]); the
+//! configuration, the files and the reader keep the configured order.
 //!
 //! `custom` is the list as the admin edited it; nothing here touches it.
 
@@ -46,11 +46,6 @@ pub const STARTING_ORDER: &[&str] = &[
     "paddle-manga",
     "paddle-blocks",
 ];
-
-/// Whether the primary layer stays first in the queue whatever is measured. Every
-/// volume then gets its main `<Volume>.mokuro` (the file readers open) before any
-/// extra layer; false would let a faster extra layer run before it.
-pub const PRIMARY_FIRST: bool = true;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Preset {
@@ -162,6 +157,21 @@ const LEGACY: &[Preset] = &[
 pub fn displayed_preset(id: &str) -> &'static str {
     PRESETS.iter().find(|p| p.id == id).map_or(CUSTOM, |p| p.id)
 }
+
+/// The older preset `stored` names when the list still holds it and it has layers to
+/// order (a one-layer one, a fresh install's `default`, is shown as Custom): the admin
+/// panel and setup show it as itself, so keeping it keeps its order by measured speed.
+pub fn active_legacy(stored: &str, rows: &[Generation]) -> Option<&'static Preset> {
+    LEGACY
+        .iter()
+        .find(|p| p.id == stored)
+        .filter(|p| p.layers.len() > 1)
+        .filter(|p| list_matches(p, rows))
+}
+
+/// What an older preset's card says (in words: an older preset's own description
+/// compared models by figures this release no longer shows).
+pub const LEGACY_BLURB: &str = "The preset these models were set up with in an earlier release. Keep it to keep its models, run fastest first once each is measured; choose another preset or Custom to change them.";
 
 /// What "Custom" says beside the presets.
 pub const CUSTOM_LABEL: &str = "Custom";
@@ -419,66 +429,130 @@ pub fn hand_edited(before: &[Generation], after: &[Generation]) -> bool {
 
 // --- order -----------------------------------------------------------------------------
 
-/// The queue order of a preset's layers. `ids` are the rows in [`STARTING_ORDER`];
-/// `rates` each row's measured pages a second (absent or 0: not measured).
-///
-/// Measured rows come first, fastest first; a tie keeps the starting order. Rows not
-/// measured yet follow, in the starting order. With `primary_first` the primary leads
-/// whatever is measured ([`PRIMARY_FIRST`]).
-pub fn speed_order(
-    ids: &[String],
-    primary: Option<&str>,
-    rates: &HashMap<String, f64>,
-    primary_first: bool,
-) -> Vec<String> {
-    let rate = |id: &str| rates.get(id).copied().filter(|r| r.is_finite() && *r > 0.0);
-    let mut measured: Vec<(usize, &String, f64)> = ids
-        .iter()
-        .enumerate()
-        .filter_map(|(i, id)| rate(id).map(|r| (i, id, r)))
-        .collect();
-    measured.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
-    let mut out: Vec<String> = measured.into_iter().map(|(_, id, _)| id.clone()).collect();
-    out.extend(ids.iter().filter(|id| rate(id).is_none()).cloned());
-    if primary_first
-        && let Some(p) = primary
-        && let Some(pos) = out.iter().position(|id| id == p)
-    {
-        let id = out.remove(pos);
-        out.insert(0, id);
-    }
-    out
-}
-
-/// `rows` with the enabled rows of `p`'s layers in [`speed_order`], ahead of every other
-/// row (those keep their order). Only the order changes.
-pub fn reorder_rows(
-    p: &Preset,
-    rows: &[Generation],
-    rates: &HashMap<String, f64>,
-) -> Vec<Generation> {
-    let mut layered: Vec<(usize, &Generation)> = rows
+/// `rows` with the enabled rows of `p`'s layers first: the primary, then the others in
+/// [`STARTING_ORDER`]; every other row follows in its own order. Only the order changes.
+/// This is the order a preset is saved in when it is applied; measured speed never
+/// rewrites it ([`effective_order`] decides the run order from it).
+pub fn starting_rows(p: &Preset, rows: &[Generation]) -> Vec<Generation> {
+    let mut layered: Vec<(bool, usize, &Generation)> = rows
         .iter()
         .filter(|r| r.runnable())
         .filter_map(|r| {
             let layer = p.layers.iter().find(|l| layer_matches(l, r))?;
             let at = STARTING_ORDER.iter().position(|s| s == layer)?;
-            Some((at, r))
+            Some((!r.primary, at, r))
         })
         .collect();
-    layered.sort_by_key(|(at, _)| *at);
-    let ids: Vec<String> = layered.iter().map(|(_, r)| r.id.clone()).collect();
-    let primary = layered
-        .iter()
-        .find(|(_, r)| r.primary)
-        .map(|(_, r)| r.id.as_str());
-    let order = speed_order(&ids, primary, rates, PRIMARY_FIRST);
-    let mut out: Vec<Generation> = order
-        .iter()
-        .filter_map(|id| rows.iter().find(|r| &r.id == id).cloned())
-        .collect();
-    out.extend(rows.iter().filter(|r| !ids.contains(&r.id)).cloned());
+    layered.sort_by_key(|(not_primary, at, _)| (*not_primary, *at));
+    let ids: Vec<&str> = layered.iter().map(|(_, _, r)| r.id.as_str()).collect();
+    let mut out: Vec<Generation> = layered.iter().map(|(_, _, r)| (*r).clone()).collect();
+    out.extend(
+        rows.iter()
+            .filter(|r| !ids.contains(&r.id.as_str()))
+            .cloned(),
+    );
     out
+}
+
+/// Why the generations run in the order they do ([`effective_order`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOrderReason {
+    /// The list as configured: Custom, or a list that no longer holds its preset.
+    Configured,
+    /// A preset whose layers are not all measured yet: the list as configured until
+    /// every one of them is.
+    Waiting,
+    /// A preset whose every layer is measured: fastest first.
+    Measured,
+}
+
+impl RunOrderReason {
+    /// `configured`, `waiting`, `measured`: how the API says it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RunOrderReason::Configured => "configured",
+            RunOrderReason::Waiting => "waiting",
+            RunOrderReason::Measured => "measured",
+        }
+    }
+}
+
+/// The order the runnable rows run in, by id, and why.
+///
+/// `stored` is `ocr.preset` as saved (a legacy id counts as the preset it names);
+/// `rates` each row's combined measured rate in pages a second. When `stored` names a
+/// preset the list still holds ([`list_matches`]) and every runnable row has a finite
+/// rate above 0, the rows run fastest first, a tie keeping the configured order; the
+/// primary has no place of its own. Anything else (Custom, a list edited away from its
+/// preset, one row not measured) runs in the configured order. Nothing is renamed or
+/// rewritten: the configuration keeps its order, and so does everything that names
+/// files.
+pub fn effective_order(
+    stored: &str,
+    rows: &[Generation],
+    rates: &HashMap<String, f64>,
+) -> (Vec<String>, RunOrderReason) {
+    effective_order_from(stored, rows, rates, None)
+}
+
+/// How much faster a later layer must be before it overtakes the one ahead of it in an
+/// order already in force: a tenth. Measured speeds wander; two layers within a tenth
+/// of each other keep their places rather than swap at every finished volume.
+pub const OVERTAKE: f64 = 1.10;
+
+/// [`effective_order`], keeping `current` (the order in force, None at startup or after
+/// a settings or preset change) while it is still acceptable: the same rows, every one
+/// measured, and no row more than [`OVERTAKE`] times as fast as the one just ahead of
+/// it. Only when that fails is the order decided again, strictly fastest first.
+pub fn effective_order_from(
+    stored: &str,
+    rows: &[Generation],
+    rates: &HashMap<String, f64>,
+    current: Option<&[String]>,
+) -> (Vec<String>, RunOrderReason) {
+    let (ids, reason) = strict_order(stored, rows, rates);
+    if reason != RunOrderReason::Measured {
+        return (ids, reason);
+    }
+    let Some(current) = current else {
+        return (ids, reason);
+    };
+    let same_rows = current.len() == ids.len() && ids.iter().all(|id| current.contains(id));
+    let rate = |id: &str| rates.get(id).copied().unwrap_or(0.0);
+    let acceptable = same_rows
+        && current
+            .windows(2)
+            .all(|w| rate(&w[1]) <= rate(&w[0]) * OVERTAKE);
+    if acceptable {
+        (current.to_vec(), reason)
+    } else {
+        (ids, reason)
+    }
+}
+
+fn strict_order(
+    stored: &str,
+    rows: &[Generation],
+    rates: &HashMap<String, f64>,
+) -> (Vec<String>, RunOrderReason) {
+    let configured: Vec<&Generation> = generations::enabled_generations(rows).collect();
+    let ids = || configured.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+    if !preset(stored).is_some_and(|p| list_matches(p, rows)) {
+        return (ids(), RunOrderReason::Configured);
+    }
+    let rate = |id: &str| rates.get(id).copied().filter(|r| r.is_finite() && *r > 0.0);
+    let mut measured: Vec<(usize, &Generation, f64)> = Vec::with_capacity(configured.len());
+    for (i, r) in configured.iter().enumerate() {
+        match rate(&r.id) {
+            Some(v) => measured.push((i, r, v)),
+            None => return (ids(), RunOrderReason::Waiting),
+        }
+    }
+    measured.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
+    (
+        measured.into_iter().map(|(_, r, _)| r.id.clone()).collect(),
+        RunOrderReason::Measured,
+    )
 }
 
 // --- applying ------------------------------------------------------------------------------
@@ -537,10 +611,12 @@ impl PresetPlan {
     }
 }
 
-/// The list `rows` becomes under preset `p`, in queue order for `rates`
-/// ([`reorder_rows`]). Never fails: whether to go ahead (a primary change, licences)
-/// is the caller's to decide from the plan.
-pub fn apply_preset(p: &Preset, rows: &[Generation], rates: &HashMap<String, f64>) -> PresetPlan {
+/// The list `rows` becomes under preset `p`. A list that already holds `p` keeps its
+/// order; any other is put in [`starting_rows`] order. Measured speed plays no part:
+/// the run order is [`effective_order`]'s. Never fails: whether to go ahead (a primary
+/// change, licences) is the caller's to decide from the plan.
+pub fn apply_preset(p: &Preset, rows: &[Generation]) -> PresetPlan {
+    let already = list_matches(p, rows);
     let mut out: Vec<Generation> = rows.to_vec();
     let mut claimed: Vec<String> = Vec::new();
     let mut plan = PresetPlan {
@@ -612,7 +688,7 @@ pub fn apply_preset(p: &Preset, rows: &[Generation], rates: &HashMap<String, f64
             to: to.clone(),
         });
     }
-    plan.rows = reorder_rows(p, &out, rates);
+    plan.rows = if already { out } else { starting_rows(p, &out) };
     plan
 }
 
@@ -908,11 +984,10 @@ mod tests {
 
     #[test]
     fn switching_paddle_detectors_keeps_separate_files() {
-        let empty = HashMap::new();
         let lines = preset("everything").unwrap();
         let blocks = preset("handwriting").unwrap();
-        let initial = apply_preset(lines, &generations::default_generations(), &empty);
-        let plan = apply_preset(blocks, &initial.rows, &empty);
+        let initial = apply_preset(lines, &generations::default_generations());
+        let plan = apply_preset(blocks, &initial.rows);
         assert!(list_matches(blocks, &plan.rows));
         assert!(!list_matches(lines, &plan.rows));
         assert_eq!(plan.turned_off.len(), 1);
@@ -928,7 +1003,7 @@ mod tests {
             ["paddle-manga", "animetext-blocks"]
         );
         assert_eq!(layer_classes("paddle-blocks"), [LicenseClass::Gpl]);
-        let back = apply_preset(lines, &plan.rows, &empty);
+        let back = apply_preset(lines, &plan.rows);
         assert_eq!(back.turned_on, plan.turned_off);
         assert!(back.added.is_empty());
     }
@@ -977,11 +1052,10 @@ mod tests {
     fn new_gpu_pair_opens_on_lines_and_preserves_existing_block_primaries() {
         let p = preset("gpu-pair").unwrap();
         let fresh = generations::default_generations();
-        let rates = HashMap::new();
-        let plan = apply_preset(p, &fresh, &rates);
+        let plan = apply_preset(p, &fresh);
         assert_eq!(enabled_engines(&plan.rows), ["ppocr-manga", "nar-small"]);
-        let old = apply_preset(preset("gpu-single").unwrap(), &fresh, &rates);
-        let kept = apply_preset(p, &old.rows, &rates);
+        let old = apply_preset(preset("gpu-single").unwrap(), &fresh);
+        let kept = apply_preset(p, &old.rows);
         assert!(kept.primary_change.is_none());
         assert!(list_matches(p, &kept.rows));
         assert_eq!(enabled_engines(&kept.rows)[0], "nar-small");
@@ -993,7 +1067,7 @@ mod tests {
             let mut rows = generations::default_generations();
             for id in [pair, "trio", "compare", "everything"] {
                 let p = preset(id).unwrap();
-                let plan = apply_preset(p, &rows, &HashMap::new());
+                let plan = apply_preset(p, &rows);
                 assert_eq!(plan.primary_change.is_some(), id == pair);
                 assert!(list_matches(p, &plan.rows));
                 rows = plan.rows;
@@ -1005,7 +1079,7 @@ mod tests {
     fn each_preset_from_a_fresh_install() {
         let fresh = generations::default_generations();
         for p in PRESETS.iter().chain(LEGACY) {
-            let plan = apply_preset(p, &fresh, &HashMap::new());
+            let plan = apply_preset(p, &fresh);
             assert_eq!(
                 enabled_engines(&plan.rows),
                 p.layers.iter().map(|l| layer_engine(l)).collect::<Vec<_>>(),
@@ -1022,7 +1096,7 @@ mod tests {
             let saved: Vec<_> = plan.rows.iter().map(Generation::to_value).collect();
             assert_eq!(parsed(json!(saved)), plan.rows, "{}", p.id);
         }
-        let plan = apply_preset(preset("everything").unwrap(), &fresh, &HashMap::new());
+        let plan = apply_preset(preset("everything").unwrap(), &fresh);
         let names: Vec<&str> = plan.rows.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(
             names,
@@ -1048,7 +1122,7 @@ mod tests {
         );
         // Nothing to fetch for the Default preset.
         assert!(
-            apply_preset(preset("default").unwrap(), &fresh, &HashMap::new())
+            apply_preset(preset("default").unwrap(), &fresh)
                 .new_models(&fresh)
                 .is_empty()
         );
@@ -1058,9 +1132,8 @@ mod tests {
     /// holds is turned off, never removed, and comes back with its name.
     #[test]
     fn switching_presets_keeps_ids_and_names() {
-        let none = HashMap::new();
         let fresh = generations::default_generations();
-        let all = apply_preset(preset("everything").unwrap(), &fresh, &none).rows;
+        let all = apply_preset(preset("everything").unwrap(), &fresh).rows;
         let named = |rows: &[Generation]| -> Vec<(String, String, bool)> {
             let mut v: Vec<_> = rows
                 .iter()
@@ -1069,23 +1142,23 @@ mod tests {
             v.sort();
             v
         };
-        let open = apply_preset(preset("open-licences").unwrap(), &all, &none);
+        let open = apply_preset(preset("open-licences").unwrap(), &all);
         assert_eq!(open.rows.len(), 5, "nothing is removed");
         assert_eq!(open.turned_off.len(), 2);
         assert_eq!(
             enabled_engines(&open.rows),
             ["hayai-nova", "ppocr-manga", "paddle-manga"]
         );
-        let back = apply_preset(preset("everything").unwrap(), &open.rows, &none);
+        let back = apply_preset(preset("everything").unwrap(), &open.rows);
         assert!(back.added.is_empty());
         assert_eq!(back.turned_on.len(), 2);
         assert_eq!(named(&back.rows), named(&all));
-        let default = apply_preset(preset("default").unwrap(), &back.rows, &none);
+        let default = apply_preset(preset("default").unwrap(), &back.rows);
         assert_eq!(enabled_engines(&default.rows), ["hayai-nova"]);
         assert_eq!(default.rows.len(), 5);
         assert!(default.primary_change.is_none());
         // Applying the preset that is already active changes nothing.
-        let again = apply_preset(preset("default").unwrap(), &default.rows, &none);
+        let again = apply_preset(preset("default").unwrap(), &default.rows);
         assert_eq!(again.rows, default.rows);
         assert!(
             again.added.is_empty() && again.turned_on.is_empty() && again.turned_off.is_empty()
@@ -1101,11 +1174,7 @@ mod tests {
             {"id": "g-7", "name": "nar", "engine": "nar-small", "detector": "animetext-blocks"},
             {"id": "g-8", "name": "nar-small", "engine": "nar-small", "detector": "ppocr-manga"},
         ]));
-        let plan = apply_preset(
-            preset("default-then-accurate").unwrap(),
-            &rows,
-            &HashMap::new(),
-        );
+        let plan = apply_preset(preset("default-then-accurate").unwrap(), &rows);
         assert_eq!(plan.kept, ["g-1", "g-7"]);
         assert!(plan.added.is_empty());
         assert_eq!(plan.turned_off, ["g-8"]);
@@ -1114,7 +1183,7 @@ mod tests {
             (main.name.as_str(), main.precision.as_str()),
             ("main", "bf16")
         );
-        let plan = apply_preset(preset("everything").unwrap(), &rows, &HashMap::new());
+        let plan = apply_preset(preset("everything").unwrap(), &rows);
         let added: Vec<&str> = plan
             .added
             .iter()
@@ -1143,7 +1212,7 @@ mod tests {
         let rows = parsed(json!([
             {"id": "g-1", "name": "vl", "engine": "paddle-manga", "primary": true},
         ]));
-        let plan = apply_preset(preset("default").unwrap(), &rows, &HashMap::new());
+        let plan = apply_preset(preset("default").unwrap(), &rows);
         let change = plan.primary_change.clone().unwrap();
         assert_eq!(change.from.as_deref(), Some("g-1"));
         assert!(!change.from_reads_again);
@@ -1151,7 +1220,7 @@ mod tests {
         let new = plan.rows.iter().find(|r| r.id == change.to).unwrap();
         assert!(new.primary && new.engine == "hayai-nova");
         assert!(!plan.rows.iter().find(|r| r.id == "g-1").unwrap().primary);
-        let plan = apply_preset(preset("open-licences").unwrap(), &rows, &HashMap::new());
+        let plan = apply_preset(preset("open-licences").unwrap(), &rows);
         assert!(plan.primary_change.unwrap().from_reads_again);
         assert!(
             plan.rows
@@ -1160,7 +1229,7 @@ mod tests {
         );
         // A retired 0.5 primary keeps its row as loaded.
         let old = parsed(json!([{"name": "mokuro", "engine": "mokuro", "primary": true}]));
-        let plan = apply_preset(preset("everything").unwrap(), &old, &HashMap::new());
+        let plan = apply_preset(preset("everything").unwrap(), &old);
         assert!(plan.primary_change.is_none());
         assert!(plan.rows.iter().any(|r| r.retired.is_some()));
     }
@@ -1169,103 +1238,215 @@ mod tests {
         pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
     }
 
-    fn order(r: &HashMap<String, f64>, primary_first: bool) -> Vec<String> {
-        let ids: Vec<String> = ["a", "b", "c", "d", "e"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        speed_order(&ids, Some("a"), r, primary_first)
+    /// Essential from a fresh install: g-1 (hayai-nova) off, g-2 ppocr-manga primary,
+    /// g-3 charspot-small.
+    fn essential() -> Vec<Generation> {
+        let rows = apply_preset(
+            preset(ESSENTIAL).unwrap(),
+            &generations::default_generations(),
+        )
+        .rows;
+        assert_eq!(ids(&rows), ["g-2", "g-3", "g-1"]);
+        assert!(rows[0].primary && rows[0].runnable() && rows[1].runnable() && !rows[2].enabled);
+        rows
     }
 
+    fn run(stored: &str, rows: &[Generation], r: &[(&str, f64)]) -> (Vec<String>, &'static str) {
+        let (order, why) = effective_order(stored, rows, &rates(r));
+        (order, why.as_str())
+    }
+
+    /// The primary at 1 page a second, the other layer at 2: configured order until
+    /// both are measured, then fastest first with no place kept for the primary.
     #[test]
-    fn speed_order_with_no_results_is_the_starting_order() {
-        assert_eq!(order(&rates(&[]), true), ["a", "b", "c", "d", "e"]);
-        assert_eq!(order(&rates(&[]), false), ["a", "b", "c", "d", "e"]);
-        // A zero or broken rate is no result.
+    fn a_preset_runs_fastest_first_once_every_layer_is_measured() {
+        let rows = essential();
         assert_eq!(
-            order(&rates(&[("e", 0.0), ("d", f64::NAN)]), false),
-            ["a", "b", "c", "d", "e"]
+            run(ESSENTIAL, &rows, &[]),
+            (vec!["g-2".into(), "g-3".into()], "waiting")
+        );
+        assert_eq!(
+            run(ESSENTIAL, &rows, &[("g-3", 2.0)]),
+            (vec!["g-2".into(), "g-3".into()], "waiting")
+        );
+        assert_eq!(
+            run(ESSENTIAL, &rows, &[("g-2", 1.0), ("g-3", 2.0)]),
+            (vec!["g-3".into(), "g-2".into()], "measured")
+        );
+        // A second machine takes the primary's combined rate above 2.
+        assert_eq!(
+            run(ESSENTIAL, &rows, &[("g-2", 1.0 + 1.5), ("g-3", 2.0)]),
+            (vec!["g-2".into(), "g-3".into()], "measured")
+        );
+        // A tie keeps the configured order.
+        assert_eq!(
+            run(ESSENTIAL, &rows, &[("g-2", 2.0), ("g-3", 2.0)]),
+            (vec!["g-2".into(), "g-3".into()], "measured")
+        );
+        // A slow rate is a rate: one page an hour still counts as measured.
+        assert_eq!(
+            run(ESSENTIAL, &rows, &[("g-2", 1.0 / 3600.0), ("g-3", 2.0)]).1,
+            "measured"
+        );
+        // A rate of a disabled row counts for nothing and is not waited for.
+        assert_eq!(
+            run(
+                ESSENTIAL,
+                &rows,
+                &[("g-1", 9.0), ("g-2", 1.0), ("g-3", 2.0)]
+            ),
+            (vec!["g-3".into(), "g-2".into()], "measured")
         );
     }
 
-    #[test]
-    fn speed_order_puts_measured_rows_first_fastest_first() {
-        // Partial results: the measured rows lead, the rest keep the starting order.
-        let r = rates(&[("d", 2.0), ("b", 0.5)]);
-        assert_eq!(order(&r, false), ["d", "b", "a", "c", "e"]);
-        assert_eq!(order(&r, true), ["a", "d", "b", "c", "e"]);
-        // Everything measured: a slow row sorts last.
-        let r = rates(&[("a", 1.0), ("b", 3.0), ("c", 2.5), ("d", 0.9), ("e", 0.025)]);
-        assert_eq!(order(&r, false), ["b", "c", "a", "d", "e"]);
-        assert_eq!(order(&r, true), ["a", "b", "c", "d", "e"]);
+    fn kept(
+        rows: &[Generation],
+        r: &[(&str, f64)],
+        current: Option<&[&str]>,
+    ) -> (Vec<String>, &'static str) {
+        let current: Option<Vec<String>> =
+            current.map(|c| c.iter().map(|s| s.to_string()).collect());
+        let (order, why) = effective_order_from(ESSENTIAL, rows, &rates(r), current.as_deref());
+        (order, why.as_str())
     }
 
+    /// An order in force stays while no layer is more than a tenth faster than the one
+    /// just ahead of it; past that it is decided again, strictly. With no order in
+    /// force (startup, a settings or preset change) it is decided strictly at once.
     #[test]
-    fn speed_order_ties_keep_the_starting_order() {
-        let r = rates(&[("c", 1.0), ("b", 1.0), ("e", 1.0)]);
-        assert_eq!(order(&r, false), ["b", "c", "e", "a", "d"]);
+    fn layers_within_a_tenth_keep_their_order() {
+        let rows = essential();
+        let primary_first: &[&str] = &["g-2", "g-3"];
+        // ±5% around the same speed: the order in force stays, either way round.
+        for (a, b) in [(1.0, 1.05), (1.05, 1.0), (1.0, 0.95), (0.95, 1.0)] {
+            assert_eq!(
+                kept(&rows, &[("g-2", a), ("g-3", b)], Some(primary_first)),
+                (vec!["g-2".into(), "g-3".into()], "measured"),
+                "{a} {b}"
+            );
+            assert_eq!(
+                kept(&rows, &[("g-2", a), ("g-3", b)], Some(&["g-3", "g-2"])),
+                (vec!["g-3".into(), "g-2".into()], "measured"),
+                "{a} {b}"
+            );
+        }
+        // Exactly a tenth is still within it; a 15% lead is not.
+        assert_eq!(
+            kept(&rows, &[("g-2", 1.0), ("g-3", 1.10)], Some(primary_first)).0,
+            ["g-2", "g-3"]
+        );
+        assert_eq!(
+            kept(&rows, &[("g-2", 1.0), ("g-3", 1.15)], Some(primary_first)),
+            (vec!["g-3".into(), "g-2".into()], "measured")
+        );
+        // No order in force: strictly fastest first, however close.
+        assert_eq!(
+            kept(&rows, &[("g-2", 1.0), ("g-3", 1.05)], None).0,
+            ["g-3", "g-2"]
+        );
+        // An order in force that is not this list's (a row more or less) is no order.
+        assert_eq!(
+            kept(&rows, &[("g-2", 1.0), ("g-3", 1.05)], Some(&["g-2"])).0,
+            ["g-3", "g-2"]
+        );
+        // Waiting is waiting, whatever was in force.
+        assert_eq!(
+            kept(&rows, &[("g-3", 1.05)], Some(&["g-3", "g-2"])),
+            (vec!["g-2".into(), "g-3".into()], "waiting")
+        );
     }
 
-    /// Several machines: the caller adds up each machine's rate of a row (the
-    /// library's combined rate) before ordering; a machine that has not measured a row
-    /// adds nothing to it.
+    /// Zero, negative, infinite or broken rates are no measurement.
     #[test]
-    fn speed_order_of_several_machines_uses_the_combined_rate() {
-        let combine = |machines: &[&[(&str, f64)]]| {
-            let mut out: HashMap<String, f64> = HashMap::new();
-            for m in machines {
-                for (id, r) in m.iter() {
-                    *out.entry(id.to_string()).or_default() += r;
-                }
-            }
-            out
-        };
-        // A card: b fast; a CPU box: c fast. Combined, b leads.
-        let r = combine(&[&[("b", 3.0), ("c", 0.5)], &[("b", 0.2), ("c", 1.0)]]);
-        assert_eq!(order(&r, true), ["a", "b", "c", "d", "e"]);
-        let r = combine(&[
-            &[("b", 0.1), ("c", 0.5)],
-            &[("b", 0.2), ("c", 1.0), ("e", 0.01)],
-        ]);
-        assert_eq!(order(&r, true), ["a", "c", "b", "e", "d"]);
+    fn a_broken_rate_is_no_rate() {
+        let rows = essential();
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                run(ESSENTIAL, &rows, &[("g-2", bad), ("g-3", 2.0)]),
+                (vec!["g-2".into(), "g-3".into()], "waiting"),
+                "{bad}"
+            );
+        }
     }
 
-    /// Reordering a preset's rows changes the order only: ids, names, the primary and
-    /// the disabled rows (kept last) stay.
+    /// Custom, a list edited away from its preset, or an unknown id: configured order
+    /// whatever is measured.
     #[test]
-    fn reorder_rows_changes_only_the_order() {
+    fn custom_and_edited_lists_run_as_configured() {
+        let rows = essential();
+        let all = [("g-1", 9.0), ("g-2", 1.0), ("g-3", 2.0)];
+        let configured = (vec!["g-2".to_string(), "g-3".to_string()], "configured");
+        assert_eq!(run(CUSTOM, &rows, &all), configured);
+        assert_eq!(run("no-such-preset", &rows, &all), configured);
+        // Switching to Custom changes no row: the same list, its own order.
+        let mut edited = rows.clone();
+        edited[2].enabled = true;
+        assert_eq!(
+            run(ESSENTIAL, &edited, &all),
+            (vec!["g-2".into(), "g-3".into(), "g-1".into()], "configured")
+        );
+        // Moving a row by hand keeps both layers, so the list still holds the preset:
+        // the measured order wins over the move.
+        let moved = vec![rows[1].clone(), rows[0].clone(), rows[2].clone()];
+        assert_eq!(
+            run(ESSENTIAL, &moved, &[("g-2", 3.0), ("g-3", 2.0)]),
+            (vec!["g-2".into(), "g-3".into()], "measured")
+        );
+    }
+
+    /// A retired row is never run, so it is neither ordered nor waited for.
+    #[test]
+    fn a_retired_row_is_not_ordered() {
+        let old = parsed(json!([{"name": "mokuro", "engine": "mokuro", "primary": true}]));
+        let rows = apply_preset(preset("light-pair").unwrap(), &old).rows;
+        assert!(rows.iter().any(|r| r.retired.is_some()));
+        let live: Vec<&Generation> = rows.iter().filter(|r| r.runnable()).collect();
+        assert_eq!(live.len(), 2);
+        let (fast, slow) = (live[1].id.as_str(), live[0].id.as_str());
+        let (order, why) =
+            effective_order("light-pair", &rows, &rates(&[(fast, 3.0), (slow, 1.0)]));
+        assert_eq!(
+            (order, why),
+            (
+                vec![fast.to_string(), slow.to_string()],
+                RunOrderReason::Measured
+            )
+        );
+    }
+
+    /// A legacy id still saved in a configuration is the preset it names.
+    #[test]
+    fn a_legacy_preset_orders_like_any_other() {
+        let rows = apply_preset(
+            preset("light-pair").unwrap(),
+            &generations::default_generations(),
+        )
+        .rows;
+        assert_eq!(ids(&rows), ["g-1", "g-2"]);
+        assert_eq!(
+            run("light-pair", &rows, &[("g-1", 1.0), ("g-2", 2.0)]),
+            (vec!["g-2".into(), "g-1".into()], "measured")
+        );
+    }
+
+    /// Applying a preset saves the primary first, then the starting order; applying it
+    /// again keeps whatever order the list has.
+    #[test]
+    fn applying_a_preset_again_keeps_the_order() {
         let fresh = generations::default_generations();
-        let mut rows = apply_preset(preset("everything").unwrap(), &fresh, &HashMap::new()).rows;
-        rows.push(layer_row("hayai-nova", "g-9", "old", false));
-        rows.last_mut().unwrap().enabled = false;
-        let p = preset("everything").unwrap();
-        // On a CPU: ppocr-manga and charspot fastest, paddle-manga at 40 s a page.
-        let r = rates(&[
-            ("g-1", 0.5),
-            ("g-2", 4.0),
-            ("g-3", 2.0),
-            ("g-4", 0.4),
-            ("g-5", 0.025),
-        ]);
-        let sorted = reorder_rows(p, &rows, &r);
-        assert_eq!(ids(&sorted), ["g-1", "g-2", "g-3", "g-4", "g-5", "g-9"]);
-        let r = rates(&[
-            ("g-1", 0.5),
-            ("g-2", 4.0),
-            ("g-3", 2.0),
-            ("g-4", 0.6),
-            ("g-5", 0.025),
-        ]);
-        let sorted = reorder_rows(p, &rows, &r);
-        assert_eq!(ids(&sorted), ["g-1", "g-2", "g-3", "g-4", "g-5", "g-9"]);
-        let r = rates(&[("g-5", 9.0)]);
-        let sorted = reorder_rows(p, &rows, &r);
-        assert_eq!(ids(&sorted), ["g-1", "g-5", "g-2", "g-3", "g-4", "g-9"]);
-        let mut a = sorted.clone();
-        let mut b = rows.clone();
-        a.sort_by(|x, y| x.id.cmp(&y.id));
-        b.sort_by(|x, y| x.id.cmp(&y.id));
-        assert_eq!(a, b);
+        let rows = apply_preset(preset("everything").unwrap(), &fresh).rows;
+        assert_eq!(ids(&rows), ["g-1", "g-2", "g-3", "g-4", "g-5"]);
+        let moved = vec![
+            rows[0].clone(),
+            rows[4].clone(),
+            rows[2].clone(),
+            rows[1].clone(),
+            rows[3].clone(),
+        ];
+        let again = apply_preset(preset("everything").unwrap(), &moved);
+        assert_eq!(again.rows, moved);
+        assert!(again.added.is_empty() && again.turned_on.is_empty());
+        assert!(again.turned_off.is_empty() && again.primary_change.is_none());
     }
 
     #[test]
@@ -1302,7 +1483,6 @@ mod tests {
         let rows = apply_preset(
             preset("default-then-accurate").unwrap(),
             &generations::default_generations(),
-            &HashMap::new(),
         )
         .rows;
         let mut tuned = rows.clone();

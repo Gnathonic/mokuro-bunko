@@ -261,12 +261,13 @@ impl Scheduler {
         }
     }
 
-    /// The rank of every order group: enabled row i's missing files 2i, its upgrades
-    /// 2i+1. Each generation's upgrades run at its place in the run order, after its
-    /// missing files and before the next generation's.
+    /// The rank of every order group: row i of the run order ([`Self::run_rows`])
+    /// ranks its missing files 2i, its upgrades 2i+1. Each generation's upgrades run at
+    /// its place in the run order, after its missing files and before the next
+    /// generation's.
     pub fn order_rank(&self) -> HashMap<String, usize> {
         let mut rank = HashMap::new();
-        for (i, r) in self.enabled_rows().iter().enumerate() {
+        for (i, r) in self.run_rows().iter().enumerate() {
             rank.insert(r.id.clone(), 2 * i);
             rank.insert(format!("{}{UPGRADE_CLASS}", r.id), 2 * i + 1);
         }
@@ -1116,25 +1117,33 @@ impl Scheduler {
             && !by_volume
         {
             let mine = rank.get(g).copied().unwrap_or(rank.len());
-            let ranks: Vec<usize> = proposed
+            // The earlier jobs this machine would be given: ranked before this row, on
+            // a row not stopped, backed off or waiting for a measurement there, one it
+            // runs, not left to a faster lane and not one it gave back.
+            let earlier: Vec<Job> = proposed
                 .iter()
-                .map(|j| {
+                .filter(|j| {
                     rank.get(&self.job_key(j).generation_id)
                         .copied()
                         .unwrap_or(rank.len())
+                        < mine
+                        && !self.stopped.contains(&(j.gid.to_string(), mname.clone()))
+                        && !backed_off.contains(&*j.gid)
+                        && !unmeasured.contains(&*j.gid)
+                        && offered.get(&*j.gid) == Some(&true)
+                        && !eft.skip.contains(j)
+                        && !self.returned_by.get(j).is_some_and(|by| by.contains(&pid))
                 })
+                .cloned()
                 .collect();
-            preempt = proposed.iter().zip(ranks).any(|(j, r)| {
-                r < mine
-                    && !self.stopped.contains(&(j.gid.to_string(), mname.clone()))
-                    && !backed_off.contains(&*j.gid)
-                    && !unmeasured.contains(&*j.gid)
-                    && offered.get(&*j.gid) == Some(&true)
-                    // Not a job left to a faster lane or one this machine gave back:
-                    // the session would drain, reopen on its own row and drain again.
-                    && !eft.skip.contains(j)
-                    && !self.returned_by.get(j).is_some_and(|by| by.contains(&pid))
-            });
+            // The session takes no more of its own row and drains, for one of those
+            // same jobs that the machine may try and is known to read. One it may not
+            // retry, cannot read or whose pages are not known yet drains nothing (else
+            // each reopening would drain again): the session runs on, and a later claim
+            // drains once the job is known to be readable.
+            if self.earlier_ready(&pid, &earlier) {
+                return (None, true);
+            }
         }
         let mut ordered = proposed.clone();
         if gid.is_none() {
@@ -1254,6 +1263,30 @@ impl Scheduler {
                 (None, preempt)
             }
         }
+    }
+
+    /// Whether machine `pid` could start one of `jobs` now: it may try it again, its
+    /// release is known to read its pages, and the job is still owed (the claim's own
+    /// last check: one done meanwhile is forgotten and drains nothing).
+    fn earlier_ready(&mut self, pid: &str, jobs: &[Job]) -> bool {
+        let library = self.library();
+        for job in jobs {
+            if !self.may_retry_on(pid, job) || self.machine_reading(pid, job) != Some(true) {
+                continue;
+            }
+            let Some(row) = self.row(&job.gid).cloned() else {
+                continue;
+            };
+            let probe = self.upgrade_probe();
+            let probe = probe
+                .as_deref()
+                .map(|u| u as &dyn crate::ocr::owed::UpgradeProbe);
+            if crate::ocr::owed::still_owed_with(&library, &job.rel, &row, job.upgrade, probe) {
+                return true;
+            }
+            self.forget_candidate(job);
+        }
+        false
     }
 
     fn take(&mut self, lane: &Lane, machine: &str, job: &Job, row: Generation) {

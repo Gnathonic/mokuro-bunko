@@ -1139,7 +1139,7 @@ run on this machine.
 | `install_from` | string | empty | A folder every install without `--from` takes the backend pack from, exactly as `install-ocr --from` does (the setup's, `install-ocr --if-needed`, the background install): the pack archive of this release (or its parts), checked against `release.json` and `release.json.sig` when they lie beside it, else against the pack's own checksums with a warning. Model files there under their release names are used before the network; the rest download as usual. Empty: the published release. `MOKURO_OCR_INSTALL_FROM` sets it (also for a processor). | A host that cannot reach the release (see [A host without internet](troubleshooting.md)), or a build that is not published. |
 | `upgrade.enabled` | boolean | `false` | Replace old primary OCR with the current primary generation's (see [Replacing old OCR](#replacing-old-ocr)). | After moving from 0.5.x, when you want the whole library on the new engine. |
 | `upgrade.replace` | list | `[mokuro-legacy, mokuro]` | Which existing primary sidecars may be replaced: an engine id, or `mokuro-legacy` for files written by mokuro itself. | To also re-run when you change the primary's recipe, list the primary's own engine. |
-| `generations` | list | one `hayai-nova` row | The OCR recipes every volume gets a sidecar from, in the order the queue runs them. | To add OCR layers, change engines, or reorder. See below. |
+| `generations` | list | one `hayai-nova` row | The OCR recipes every volume gets a sidecar from, in their configured order (the queue's order unless a measured preset runs them fastest first). | To add OCR layers, change engines, or reorder. See below. |
 
 How it all works underneath (scheduling, pipeline stages, benchmarks,
 precision) is described in [OCR internals](ocr-internals.md). This page
@@ -1231,8 +1231,10 @@ noncommercial or GPL models can use Custom.
 | **Custom** | Choose individual engines and detectors in the admin panel | `custom` |
 
 The saved IDs keep earlier configurations working. In particular, the old
-`everything` ID pairs Paddle with PP-OCR. Older combinations outside the three
-tiers appear under Custom. Switching to the new Everything tier creates a
+`everything` ID pairs Paddle with PP-OCR. An older combination of several models
+that the list still holds is shown in the admin panel and in setup by its own name,
+marked as an older preset (keeping it in setup keeps it); any other older one
+appears under Custom. Switching to the new Everything tier creates a
 separate file for Paddle’s results and keeps the previous files.
 
 **What each tier adds.** More models give you more readings to choose from: if
@@ -1281,17 +1283,34 @@ again and turned off, and the downloads the new ones need. Then:
   the preset as a layer writes `<Volume>.<name>.mokuro` from then on, so it reads every
   volume again.
 
-**Order by measured speed.** A preset's layers run fastest first. Each layer's speed is
-its benchmark on each machine (Benchmark & tune, or the automatic benchmark before a
-machine's first volume), else the rate its recent volumes really ran at, added up over
-the machines that measured it: the library's combined rate. Measured layers run
-fastest first; a layer not measured yet runs after them, in the starting order
-hayai-nova, ppocr-manga, charspot-small, nar-small, paddle-manga. The primary stays
-first whatever is measured, so every volume gets its main file before any extra layer.
-The server checks the order every 20 s while a preset is active and saves a new one
-when results change. Only the order changes: no name, no primary, nothing read again.
-A slower model runs later once all speeds are measured: paddle-manga on a CPU, for
-example, runs last.
+**Order by measured speed.** Applying a preset saves its layers with the primary
+first, then in the starting order hayai-nova, ppocr-manga, charspot-small, nar-small,
+paddle-manga (Paddle with AnimeText last). Applying the preset the list already holds
+keeps the list's order. Measured speed never rewrites `ocr.generations`.
+
+Once **every** layer of the active preset has a measured speed, the layers *run*
+fastest first; until then they run in the order the list has. The speeds are the
+ones the admin panel's presets section (Model progress and benchmarks) shows for
+each model. Bunko adds up the speeds of all machines that have measured that model:
+the library's combined rate. A machine's benchmark counts when it has one, its recent processing speed
+otherwise, and a processor that is offline now still counts with its last known
+speed. The queue page's speed lines are a different figure (the live throughput of
+the work running now). The order then stays until a layer is
+about a tenth faster than the one just ahead of it; then all of them are sorted by
+speed again, equal speeds keeping the list's order. At startup and after a change of
+settings or preset they are always sorted afresh.
+
+The primary has no place of its own in that order: a faster additional layer can run
+ahead of it, so a volume's main `<Volume>.mokuro` (and with it the character counts
+readers show) may arrive after a faster layer's file. What changes is only which job
+is offered first: nothing running is stopped, nothing is renamed or read again, the
+file names, the reader's layer list and the order the editor shows stay as
+configured. The order is decided again when a benchmark is kept, a volume finishes, a
+processor connects or leaves, a processor's devices are saved, or the settings
+change. **Custom** (or a list edited
+away from its preset) always runs in the order you set. The admin panel and the queue
+page say which order is in force: fastest first, or the configured order until every
+layer is measured.
 
 **Estimating the time for a library.** Setup shows relative speeds. Expand
 the details for relative speeds, models, licences and downloads.
@@ -1314,8 +1333,8 @@ ppocr-manga) are compared with the machine's memory, or its card's when it has o
 warning never stops a preset from being applied.
 
 **Custom.** While a preset is active the generations editor is folded away under the
-presets, with a short list of the layers in queue order: each one's state, rate and its
-Benchmark & tune. Saving an edit in the editor (a row added, removed, renamed, moved,
+presets, with a short list of the layers in the order they run: each one's state, rate
+and its Benchmark & tune. Saving an edit in the editor (a row added, removed, renamed, moved,
 turned on or off, made primary, or given another recipe or precision) makes the list
 `custom`, and its order stays as you set it; a pools change does not. Choosing Custom
 keeps the list as it is.
@@ -1336,7 +1355,7 @@ choose it in the admin panel, which asks first). The admin API is
 `POST /_admin/api/ocr/generations/preset {"preset": "<name>", "dry_run": true}` for the
 preview and `{"preset": "<name>", "confirm_primary": true}` to apply.
 
-#### `ocr.generations`: the OCR recipes, in the order they run
+#### `ocr.generations`: the OCR recipes, in their configured order
 
 A **generation** is one named recipe: an engine, the detector that feeds it,
 the resolution it reads at, and how its pipeline is laid out on the hardware.
@@ -1372,10 +1391,12 @@ ocr:
 | `precision` | `auto-accuracy` | The row's [precision mode](#precision-modes), the same on every machine: `auto-accuracy`, `auto-balanced`, `auto-speed`, or `fp32` / `bf16` / `fp16` only. `nar-small` has no `bf16` (a row error). `ppocr-manga` fixes its own and ignores it. |
 | `pools` | `{}` (derive) | Where each stage of this row runs and how wide. See [Pools](#pools-stages-and-devices). |
 
-**The order is the setting.** The queue runs the rows top to bottom: every
-volume gets the first row's sidecar before any volume gets the second row's,
-so a fast layer reaches readers quickly while a slower one fills in behind
-it. The order is a priority, not a dependency: a layer never waits for
+**The order is the setting.** The queue runs the rows top to bottom (under a
+preset whose every layer is measured, fastest first instead: see
+[Order by measured speed](#presets-ready-made-sets-of-layers)): among the jobs a
+machine can run, the first row's come before the second row's (by volume order
+within each volume), so a fast layer usually reaches readers quickly while a
+slower one fills in behind it. The order is a priority, not a dependency: a layer never waits for
 its volume's primary `<Volume>.mokuro`, so machines with nothing earlier to
 do (or that finish it sooner) run a volume's other rows while its first one
 is still running. Within a row, series take turns and each series is read in
@@ -1444,7 +1465,8 @@ Existing `<Volume>.mokuro` files are untouched. See
 `ocr.queue_order` (Admin → OCR → Queue order) sets how the queue takes work:
 
 - **By generation** (`generation`): each generation runs across the whole
-  library in the order of `ocr.generations`, each generation's upgrades after
+  library in the run order (the order of `ocr.generations`, or fastest first under
+  a preset whose every layer is measured), each generation's upgrades after
   its missing files, series taking turns. Every job downloads the volume's
   archive again (a processor fetches it from the library; on a cloud library
   this server's own OCR fetches it from the provider, unless the spool still
