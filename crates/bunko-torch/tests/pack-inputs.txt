@@ -27,7 +27,7 @@ b19bcba28d90dcc9af9c72c3c00ac310922edebe4e902afe710f6e466b1dbfaa  crates/bunko-o
 6553af4fe782d27f828625eade191cbf2f4278f112f6d998bfef0ea8bf9016c2  crates/bunko-ocr/src/natsort_tables.rs
 a6a8497b61f07699464b9de9ef6f200aebb19cbd2a66d8b7a5656240e5a103f3  crates/bunko-ocr/src/pages.rs
 822e1716ceb3aa8601ab9d42b3fe6afb4c6f9c40d765d9338339c3cdc759b3c0  crates/bunko-ocr/src/ppocr/contours.rs
-d71e8970e55a6e6cc54469f226b4916cf12821d599a9fa595b43f52cebd0656d  crates/bunko-ocr/src/ppocr/ctc.rs
+a00b480b3cf86b64f13c8701b59d0150b47582eea37333486914e4c90dfc69c5  crates/bunko-ocr/src/ppocr/ctc.rs
 ea95d04509ae7c663dc021ee245d82e0eaf11bfc1e3dd4b197f3c91d70bd9167  crates/bunko-ocr/src/ppocr/ctd.rs
 195f73558cfaa5d0a7c40f44b5435e14908b9acc4779a05d3b684358be2bc21a  crates/bunko-ocr/src/ppocr/cv_golden.rs
 ad6081ebfca238d9cb879cb4f885b6f4cac492c5504fd37818aaefdb5a2da91d  crates/bunko-ocr/src/ppocr/detect.rs
