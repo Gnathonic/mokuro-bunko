@@ -31,6 +31,9 @@
   replacement for invalid bytes.
 - **Saving series facts formats synonyms directly from the borrowed slice**
   through the shared Python JSON array formatter without cloning the array.
+- **Repeated `/catalog/api/library` gzip responses reuse the last compressed
+  payload** when the freshly built JSON bytes match exactly, while still seeing
+  cross-process database writes and recovering immediately after database errors.
 - **Dependencies are up to date.** bcrypt 0.19 (passwords set with any earlier
   release, 0.5.x included, sign in as before) and nine smaller updates, plus the image
   the libtorch packs are built in.

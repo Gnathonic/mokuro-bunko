@@ -574,6 +574,155 @@ async fn the_library_answer_sees_a_write_from_another_handle() {
     assert!(after.contains("\"tag\": \"HD\""), "{after}");
 }
 
+/// S22: the gzip cache on `/catalog/api/library` serves identical headers and bytes,
+/// immediately sees cross-process writes, recovers immediately after errors in each of
+/// the three backing tables (`series_facts`, `catalog_folders`, `community_details`),
+/// and immediately tracks toggled popularity ranks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_library_gzip_cache_sees_cross_process_writes_errors_and_ranks() {
+    let mut env = catalog_env(|cfg| {
+        cfg.analytics.enabled = true;
+    })
+    .await;
+    // Pad the catalog past GZIP_MIN_BYTES (512 bytes).
+    for i in 0..4 {
+        let dir = env.series_dir(&format!("Series Padding {i:02}"));
+        write_cbz(&dir.join("Vol 01.cbz"), 1);
+    }
+    assert!(env.runtime.recompile_all_now().await > 0);
+    env.db
+        .put_series_facts(&bunko_db::SeriesFacts {
+            series_key: "dr stone".into(),
+            series_title: "Dr Stone".into(),
+            tag: Some("Initial".into()),
+            facts_updated_at: "2026-08-18T19:36:24.324Z".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    env.db
+        .upsert_community_details(&bunko_db::CommunityDetails {
+            series_key: "dr stone".into(),
+            score: Some(85.0),
+            tags: vec![json!("Science")],
+            genres: vec![json!("Adventure")],
+            source: "anilist".into(),
+            fetched_at: "2026-09-01T00:00:00Z".into(),
+        })
+        .unwrap();
+
+    async fn get_gz(env: &Env) -> (bytes::Bytes, String) {
+        let r = env
+            .send(
+                req("GET", "/catalog/api/library")
+                    .header("accept-encoding", "br, GzIp")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(r.status, 200);
+        assert_eq!(r.header("content-type"), Some("application/json"));
+        assert_eq!(r.header("content-encoding"), Some("gzip"));
+        assert_eq!(r.header("vary"), Some("Accept-Encoding"));
+        assert_eq!(
+            r.header("content-length"),
+            Some(r.body.len().to_string()).as_deref()
+        );
+        let mut plain = String::new();
+        flate2::read::GzDecoder::new(&r.body[..])
+            .read_to_string(&mut plain)
+            .unwrap();
+        (r.body, plain)
+    }
+
+    // Prime and hit the gzip cache.
+    let (gz1, plain1) = get_gz(&env).await;
+    let (gz2, plain2) = get_gz(&env).await;
+    assert_eq!(gz1, gz2);
+    assert_eq!(plain1, plain2);
+    assert!(plain1.contains("\"tag\": \"Initial\""), "{plain1}");
+    assert!(plain1.contains("\"source\": \"anilist\""), "{plain1}");
+    assert!(plain1.contains("\"total_pages\":"), "{plain1}");
+
+    // Cross-process write via a separate Database handle immediately invalidates the cache.
+    let other = bunko_db::Database::open(env.db.path()).unwrap();
+    other
+        .put_series_facts(&bunko_db::SeriesFacts {
+            series_key: "dr stone".into(),
+            series_title: "Dr Stone".into(),
+            tag: Some("Updated".into()),
+            facts_updated_at: "2026-08-19T00:00:00.000Z".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let (_, after_write) = get_gz(&env).await;
+    assert!(
+        after_write.contains("\"tag\": \"Updated\""),
+        "{after_write}"
+    );
+    assert!(
+        !after_write.contains("\"tag\": \"Initial\""),
+        "{after_write}"
+    );
+
+    // Inject errors in each of the three tables and verify immediate degradation + recovery.
+    for (table, needle) in [
+        ("series_facts", "\"tag\": \"Updated\""),
+        ("catalog_folders", "\"total_pages\":"),
+        ("community_details", "\"source\": \"anilist\""),
+    ] {
+        other
+            .with_writer_connection(|c| {
+                c.execute(&format!("ALTER TABLE {table} RENAME TO {table}_hidden"), [])
+            })
+            .unwrap();
+        let (_, degraded) = get_gz(&env).await;
+        assert!(
+            !degraded.contains(needle),
+            "{table} hidden should omit {needle}: {degraded}"
+        );
+        other
+            .with_writer_connection(|c| {
+                c.execute(&format!("ALTER TABLE {table}_hidden RENAME TO {table}"), [])
+            })
+            .unwrap();
+        let (_, recovered) = get_gz(&env).await;
+        assert!(
+            recovered.contains(needle),
+            "{table} restored should immediately recover {needle}: {recovered}"
+        );
+    }
+
+    // Toggle popularity ranks and verify immediate change in gzipped responses.
+    let analytics_db = bunko_db::analytics::AnalyticsDb::open_in_memory().unwrap();
+    let day = 20_000i64;
+    let now_s = day * 86_400 + 60;
+    analytics_db
+        .write(|tx| {
+            tx.add_download(&bunko_db::analytics::traffic::DownloadRow {
+                day,
+                principal: "u:a",
+                volume_key: "dr stone/volume 01.cbz",
+                series_key: "dr stone",
+                series_title: "Dr Stone",
+                bytes: 100,
+                size: 100,
+            })
+        })
+        .unwrap();
+    let pop = bunko_server::analytics::popular::Popularity::default();
+    pop.refresh(&analytics_db, now_s).unwrap();
+    env.deps.popular = Some(pop);
+
+    let (_, with_rank) = get_gz(&env).await;
+    assert!(with_rank.contains("\"popular_rank\": 1"), "{with_rank}");
+    env.core.config.write().analytics.enabled = false;
+    let (_, without_rank) = get_gz(&env).await;
+    assert!(
+        !without_rank.contains("\"popular_rank\":"),
+        "{without_rank}"
+    );
+}
+
 /// A hidden archive's own cover (`v.webp` beside the hidden `v.cbz`, where the disk
 /// keeps both spellings) is never served, through any spelling; a cover the listings
 /// reach is, in any spelling (`V.webp` beside `V.cbz` only).

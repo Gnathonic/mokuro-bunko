@@ -81,24 +81,24 @@ fn gzip(body: &[u8]) -> Option<Vec<u8>> {
     encoder.finish().ok()
 }
 
-/// `_json_response` with an already-serialised body. `gzip_from` = the request headers
-/// when the endpoint may gzip (0.5.2: `/library` and `/manifest` only).
-pub fn json_bytes(
+/// One bounded pre-compressed JSON payload, keyed by its exact uncompressed bytes.
+pub(crate) struct CachedGzip {
+    raw: bytes::Bytes,
+    gz: bytes::Bytes,
+}
+
+/// Cap on the uncompressed JSON size kept in a [`CachedGzip`] entry (16 MiB).
+const MAX_CACHED_GZIP_BYTES: usize = 16 * 1024 * 1024;
+
+/// Shared response assembly for [`json_bytes`] and [`json_bytes_cached_gzip`]: identical
+/// status, `Content-Type: application/json`, `Content-Length`, and gzip-only
+/// `Content-Encoding` + `Vary: Accept-Encoding`.
+fn build_json_response(
     code: u16,
-    body: Vec<u8>,
-    gzip_from: Option<&HeaderMap>,
+    body: bytes::Bytes,
+    encoded: bool,
     extra: &[(&'static str, &'static str)],
 ) -> Response {
-    let mut body = body;
-    let mut encoded = false;
-    if let Some(headers) = gzip_from
-        && body.len() >= GZIP_MIN_BYTES
-        && accepts_gzip(headers)
-        && let Some(compressed) = gzip(&body)
-    {
-        body = compressed;
-        encoded = true;
-    }
     let length = body.len();
     let mut resp = Response::new(Body::from(body));
     *resp.status_mut() = status(code);
@@ -116,6 +116,64 @@ pub fn json_bytes(
         h.insert(*name, HeaderValue::from_static(value));
     }
     resp
+}
+
+/// [`json_bytes`] with an optional single-entry gzip cache keyed by exact uncompressed
+/// bytes. When `cache` is `Some` and the caller negotiates gzip for a payload at least
+/// [`GZIP_MIN_BYTES`] (and at most [`MAX_CACHED_GZIP_BYTES`]), reuses the cached level-6
+/// gzip output on an exact byte match instead of compressing again. Pass `cache = None`
+/// for degraded or fallback payloads so they never populate or reuse the cache.
+pub(crate) fn json_bytes_cached_gzip(
+    code: u16,
+    body: Vec<u8>,
+    gzip_from: Option<&HeaderMap>,
+    extra: &[(&'static str, &'static str)],
+    cache: Option<&parking_lot::Mutex<Option<CachedGzip>>>,
+) -> Response {
+    let Some(headers) = gzip_from else {
+        return build_json_response(code, bytes::Bytes::from(body), false, extra);
+    };
+    if body.len() < GZIP_MIN_BYTES || !accepts_gzip(headers) {
+        return build_json_response(code, bytes::Bytes::from(body), false, extra);
+    }
+    if let Some(slot) = cache
+        && body.len() <= MAX_CACHED_GZIP_BYTES
+    {
+        if let Some(hit) = slot
+            .lock()
+            .as_ref()
+            .filter(|c| c.raw.as_ref() == body.as_slice())
+            .map(|c| c.gz.clone())
+        {
+            return build_json_response(code, hit, true, extra);
+        }
+        return match gzip(&body) {
+            Some(compressed) => {
+                let gz = bytes::Bytes::from(compressed);
+                *slot.lock() = Some(CachedGzip {
+                    raw: bytes::Bytes::from(body),
+                    gz: gz.clone(),
+                });
+                build_json_response(code, gz, true, extra)
+            }
+            None => build_json_response(code, bytes::Bytes::from(body), false, extra),
+        };
+    }
+    match gzip(&body) {
+        Some(compressed) => build_json_response(code, bytes::Bytes::from(compressed), true, extra),
+        None => build_json_response(code, bytes::Bytes::from(body), false, extra),
+    }
+}
+
+/// `_json_response` with an already-serialised body. `gzip_from` = the request headers
+/// when the endpoint may gzip (0.5.2: `/library` and `/manifest` only).
+pub fn json_bytes(
+    code: u16,
+    body: Vec<u8>,
+    gzip_from: Option<&HeaderMap>,
+    extra: &[(&'static str, &'static str)],
+) -> Response {
+    json_bytes_cached_gzip(code, body, gzip_from, extra, None)
 }
 
 /// `json.dumps(value)` (Python defaults) as a response.
@@ -256,5 +314,72 @@ mod tests {
     fn json_shapes() {
         let r = json(200, &serde_json::json!({"a": "日", "b": [1, 2.0]}));
         assert_eq!(r.headers()["content-type"], "application/json");
+    }
+
+    /// S22: `json_bytes_cached_gzip` produces byte-identical headers and bodies to
+    /// `json_bytes` across 511/512/1023-byte thresholds and mixed-case `Accept-Encoding`,
+    /// reuses cached gzip bytes on an exact match, and updates immediately on any change.
+    #[tokio::test]
+    async fn cached_gzip_matches_json_bytes_across_thresholds_and_updates() {
+        use http_body_util::BodyExt as _;
+
+        let cache = parking_lot::Mutex::new(None);
+        for len in [511usize, 512, 1023, 4096] {
+            let payload = format!(r#"{{"pad":"{}"}}"#, "a".repeat(len - 10)).into_bytes();
+            assert_eq!(payload.len(), len);
+            for ae in [None, Some("identity"), Some("br, GzIp"), Some("GZIP")] {
+                let mut headers = HeaderMap::new();
+                if let Some(v) = ae {
+                    headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_str(v).unwrap());
+                }
+                let expected = json_bytes(200, payload.clone(), Some(&headers), &[]);
+                let first =
+                    json_bytes_cached_gzip(200, payload.clone(), Some(&headers), &[], Some(&cache));
+                let second =
+                    json_bytes_cached_gzip(200, payload.clone(), Some(&headers), &[], Some(&cache));
+
+                for (label, got) in [("first", first), ("second", second)] {
+                    assert_eq!(got.status(), expected.status(), "{len} {ae:?} {label}");
+                    assert_eq!(
+                        got.headers(),
+                        expected.headers(),
+                        "headers mismatch {len} {ae:?} {label}"
+                    );
+                    let got_bytes = got.into_body().collect().await.unwrap().to_bytes();
+                    let exp_bytes = json_bytes(200, payload.clone(), Some(&headers), &[])
+                        .into_body()
+                        .collect()
+                        .await
+                        .unwrap()
+                        .to_bytes();
+                    assert_eq!(got_bytes, exp_bytes, "body mismatch {len} {ae:?} {label}");
+                }
+            }
+        }
+        // Mutating a single byte produces fresh compressed bytes immediately.
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("GzIp"));
+        let a = format!(r#"{{"pad":"{}"}}"#, "x".repeat(600)).into_bytes();
+        let b = format!(r#"{{"pad":"{}y"}}"#, "x".repeat(599)).into_bytes();
+        let ra = json_bytes_cached_gzip(200, a, Some(&headers), &[], Some(&cache))
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let rb = json_bytes_cached_gzip(200, b.clone(), Some(&headers), &[], Some(&cache))
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_ne!(ra, rb);
+        let exp_b = json_bytes(200, b, Some(&headers), &[])
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(rb, exp_b);
     }
 }
