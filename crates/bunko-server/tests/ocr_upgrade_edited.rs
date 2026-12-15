@@ -148,6 +148,31 @@ impl Env {
         }
     }
 
+    /// Wait until the started scheduler's first walk is over and nothing it started
+    /// after it (the paced direct upgrades, the `_n` sweep) still runs. Its first tick
+    /// (1 s after the start) walks the library, and the walk's end swaps in every layer
+    /// the census holds as ready, under the main sidecar's write lock. The next walk
+    /// comes `ocr.poll_interval` (30 s) after the first: until then the scheduler swaps
+    /// nothing a test did not ask for.
+    async fn scheduler_past_its_first_walk(&self) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let settled = self
+                .services
+                .ocr
+                .ask(|s| s.walks >= 1 && !s.walking && !s.direct_running && !s.orphan_sweeping)
+                .await;
+            if settled == Some(true) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "the scheduler finishes its first walk"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
     fn lib(&self, rel: &str) -> PathBuf {
         self.storage.join("library").join(rel)
     }
@@ -648,6 +673,11 @@ async fn an_unknown_main_sidecar_is_never_upgraded() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_put_during_an_upgrade_is_refused_as_locked_or_makes_the_swap_skip() {
     let env = Env::new();
+    // Every swap below is one this test makes at a moment it chose. A swap the
+    // scheduler makes after its first walk (each volume here is ready once its layer is
+    // written) would hold the main sidecar's write lock at a moment it did not: where
+    // the test ran past that walk (Windows CI), the PUT in 2. answered 423.
+    env.scheduler_past_its_first_walk().await;
     env.add_volume("A").await;
     env.bunko_layer("A/V1.hayai-nova.mokuro");
 

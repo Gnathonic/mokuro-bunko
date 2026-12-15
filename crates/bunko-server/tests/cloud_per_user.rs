@@ -481,10 +481,39 @@ async fn an_archive_in_the_owners_history_is_no_volume() {
     })
     .await;
 
-    // The shared whole-library listing, cached.
-    e.propfind("boss", "/mokuro-reader/", "infinity").await;
+    // The shared whole-library listing, cached once nothing announced can still drop
+    // it. The cover is at the provider before the store commits it, and the commit's
+    // change event (on the store's events thread) drops the shared listings and voids
+    // a fill in flight: seen right away, the PROPFIND can race it (Windows CI did).
+    // So: the store's outbox empty (the cover committed, its event posted), the
+    // library's metadata thread idle, then the fill, made again while an event still
+    // on its way voids it.
     let cache = e.services.dav.propfind_cache().clone();
-    let cached = cache.usage().0;
+    let store = e
+        .services
+        .storage
+        .as_ref()
+        .unwrap()
+        .fake_store()
+        .unwrap()
+        .clone();
+    let until = Instant::now() + Duration::from_secs(20);
+    let cached = loop {
+        let (store, library) = (store.clone(), e.services.library.clone());
+        let quiet = bunko_core::mem::spawn_blocking(move || {
+            store.wait_outbox_idle(Duration::from_secs(20))
+                && library.wait_idle(Duration::from_secs(20))
+        })
+        .await
+        .unwrap();
+        assert!(quiet, "the cover's write is committed and no pass runs");
+        e.propfind("boss", "/mokuro-reader/", "infinity").await;
+        let cached = cache.usage().0;
+        if cached >= 1 || Instant::now() >= until {
+            break cached;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
     assert!(cached >= 1);
 
     let archive = cbz(2);

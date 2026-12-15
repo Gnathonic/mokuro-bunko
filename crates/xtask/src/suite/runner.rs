@@ -583,21 +583,26 @@ mod tests {
         assert_eq!(names(Purpose::Run, Os::Other), xdg);
         assert_eq!(names(Purpose::Build, Os::Other), xdg);
 
-        // The commands carry exactly that, for this platform.
+        // The commands carry exactly that, for this platform. `get_envs` yields the
+        // variables in the key order of the command's environment map, not in the order
+        // they were set (a `BTreeMap`; on Windows its keys compare case-insensitively),
+        // so both sides are compared sorted by name.
         let root = Path::new("/the-root");
         let target = util::target_dir(root);
         let here = Homes::under(&target);
         for purpose in [Purpose::Build, Purpose::Run] {
             let cmd = nextest(root, Path::new("/runner"), purpose);
-            let set: Vec<_> = cmd
+            let mut set: Vec<_> = cmd
                 .get_envs()
                 .filter_map(|(n, v)| Some((n.to_str()?.to_string(), PathBuf::from(v?))))
                 .collect();
-            let want: Vec<_> = here
+            let mut want: Vec<_> = here
                 .vars(purpose, Os::this())
                 .into_iter()
                 .map(|(n, p)| (n.to_string(), p.to_path_buf()))
                 .collect();
+            set.sort();
+            want.sort();
             assert_eq!(set, want, "{purpose:?}");
         }
     }
