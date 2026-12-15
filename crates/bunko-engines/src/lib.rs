@@ -518,29 +518,22 @@ impl EnginePipeline {
     /// `(candidates, fallbacks)` of `engine` on a pairing, each in `ocr.vulkan_backends`
     /// order, by [`vulkan::standing`]; excluded runtimes and ones with a failed verdict or
     /// no files obtainable are in neither. Inside a [`RankingScope`] each (engine, GPU)
-    /// is ranked once and that ranking answers every later ask.
+    /// is ranked once, from one read of the verdict store, and that ranking answers every
+    /// later ask; outside one, every ask ranks afresh, each candidate's verdict read as
+    /// it is judged.
     #[cfg(feature = "torch")]
     fn vulkan_ranked(&self, engine: &str, p: &vulkan::Pairing) -> Ranked {
         let key = (engine.to_string(), p.entry.id.clone());
-        if let Some(r) = RANKINGS.with(|m| m.borrow().as_ref().and_then(|m| m.get(&key).cloned())) {
+        let (scoped, made) = RANKINGS.with(|m| {
+            let m = m.borrow();
+            (m.is_some(), m.as_ref().and_then(|m| m.get(&key).cloned()))
+        });
+        if let Some(r) = made {
             return r;
         }
-        let r = self.rank_vulkan(engine, p);
-        RANKINGS.with(|m| {
-            if let Some(m) = m.borrow_mut().as_mut() {
-                m.insert(key, r.clone());
-            }
-        });
-        r
-    }
-
-    /// [`Self::vulkan_ranked`], made now from one read of the verdict store.
-    #[cfg(feature = "torch")]
-    fn rank_vulkan(&self, engine: &str, p: &vulkan::Pairing) -> Ranked {
         let Ok(vb) = self.vulkan() else {
             return (Vec::new(), Vec::new());
         };
-        let verdicts = vb.store.all();
         let all = vb.candidates(
             &self.config.vulkan_backends,
             engine,
@@ -548,20 +541,19 @@ impl EnginePipeline {
             self.store.locate_vulkan_golden(engine).as_deref(),
             |rt| self.store.locate_vulkan(engine, rt),
         );
-        let usable = |c: &vulkan::Candidate| {
-            self.store.vulkan_obtainable(engine, &c.runtime)
-                && verdicts.get(&c.key).is_none_or(|v| v.pass)
-        };
-        let (mut ranked, mut fallback) = (Vec::new(), Vec::new());
-        for c in all {
-            match self.vulkan_standing(&c.runtime, engine, p) {
-                vulkan::Standing::Forced(_) if usable(&c) => return (vec![c], Vec::new()),
-                vulkan::Standing::Candidate if usable(&c) => ranked.push(c),
-                vulkan::Standing::FallbackOnly(_) if usable(&c) => fallback.push(c),
-                _ => {}
-            }
+        let standing = |c: &vulkan::Candidate| self.vulkan_standing(&c.runtime, engine, p);
+        let obtainable = |c: &vulkan::Candidate| self.store.vulkan_obtainable(engine, &c.runtime);
+        if !scoped {
+            return rank_candidates(all, standing, obtainable, |k| vb.store.verdict(k));
         }
-        (ranked, fallback)
+        let verdicts = vb.store.all();
+        let r = rank_candidates(all, standing, obtainable, |k| verdicts.get(k).cloned());
+        RANKINGS.with(|m| {
+            if let Some(m) = m.borrow_mut().as_mut() {
+                m.insert(key, r.clone());
+            }
+        });
+        r
     }
 
     /// A runtime's standing on a pairing ([`vulkan::EXCEPTIONS`]).
@@ -2569,6 +2561,29 @@ fn with_reading(v: Arc<vulkan::VulkanRecognizer>) -> (Arc<dyn Recognizer>, sessi
 #[cfg(feature = "torch")]
 type Ranked = (Vec<vulkan::Candidate>, Vec<vulkan::Candidate>);
 
+/// Rank `all` (in order) by `standing`: a candidate is usable when its files are
+/// `obtainable` and then, only then, when its `verdict` is not a failure; a forced
+/// one that is usable stands alone.
+#[cfg(feature = "torch")]
+fn rank_candidates(
+    all: Vec<vulkan::Candidate>,
+    standing: impl Fn(&vulkan::Candidate) -> vulkan::Standing,
+    obtainable: impl Fn(&vulkan::Candidate) -> bool,
+    verdict: impl Fn(&str) -> Option<vulkan::Verdict>,
+) -> Ranked {
+    let usable = |c: &vulkan::Candidate| obtainable(c) && verdict(&c.key).is_none_or(|v| v.pass);
+    let (mut ranked, mut fallback) = (Vec::new(), Vec::new());
+    for c in all {
+        match standing(&c) {
+            vulkan::Standing::Forced(_) if usable(&c) => return (vec![c], Vec::new()),
+            vulkan::Standing::Candidate if usable(&c) => ranked.push(c),
+            vulkan::Standing::FallbackOnly(_) if usable(&c) => fallback.push(c),
+            _ => {}
+        }
+    }
+    (ranked, fallback)
+}
+
 #[cfg(feature = "torch")]
 thread_local! {
     /// While this thread takes a benchmark's catalog ([`RankingScope`]): the Vulkan
@@ -2919,6 +2934,59 @@ static TEXTBOX_CPU_NOTED: std::sync::LazyLock<Mutex<std::collections::HashSet<St
 #[cfg(test)]
 mod backends_dirs_tests {
     use super::*;
+
+    /// An ordinary ranking (no benchmark's scope) judges each candidate in order and
+    /// reads its verdict only after its files were found obtainable, one read per
+    /// candidate judged, as trunk always did.
+    #[cfg(feature = "torch")]
+    #[test]
+    fn an_ordinary_ranking_reads_each_verdict_after_its_files() {
+        let cand = |rt: &str| vulkan::Candidate {
+            runtime: rt.into(),
+            model_dir: None,
+            key: format!("key-{rt}"),
+            pack: "pack".into(),
+        };
+        let log = std::cell::RefCell::new(Vec::<String>::new());
+        let (ranked, fallback) = rank_candidates(
+            vec![cand("ncnn"), cand("absent"), cand("failed"), cand("webgpu")],
+            |c| match c.runtime.as_str() {
+                "webgpu" => vulkan::Standing::FallbackOnly("fallback"),
+                _ => vulkan::Standing::Candidate,
+            },
+            |c| {
+                log.borrow_mut().push(format!("files {}", c.runtime));
+                c.runtime != "absent"
+            },
+            |key| {
+                log.borrow_mut().push(format!("verdict {key}"));
+                (key == "key-failed").then(|| vulkan::Verdict {
+                    pass: false,
+                    reason: "self-test failed".into(),
+                    runtime: "failed".into(),
+                    engine: "hayai-nova".into(),
+                    device: "gpu:0".into(),
+                    at: 0,
+                })
+            },
+        );
+        let names =
+            |v: &[vulkan::Candidate]| v.iter().map(|c| c.runtime.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&ranked), ["ncnn"]);
+        assert_eq!(names(&fallback), ["webgpu"]);
+        assert_eq!(
+            log.into_inner(),
+            [
+                "files ncnn",
+                "verdict key-ncnn",
+                "files absent",
+                "files failed",
+                "verdict key-failed",
+                "files webgpu",
+                "verdict key-webgpu",
+            ]
+        );
+    }
 
     /// The GPU's error leads; the CPU's refusal text survives for the scheduler.
     #[test]
