@@ -15,7 +15,7 @@ use std::collections::HashSet;
 
 use bunko_core::generations::Generation;
 use bunko_core::presets::{self, RunOrderReason};
-use bunko_proto::Op;
+use bunko_proto::{BenchOp, Event, Op};
 use bunko_server::admin::ocr::RateBasis;
 use bunko_server::ocr::profiles::profile_key;
 use bunko_server::ocr::sched::{Msg, Scheduler};
@@ -883,6 +883,8 @@ struct Worker {
     waiting: std::collections::VecDeque<bunko_proto::VolumeOp>,
     /// `(generation id, archive)` of every volume op, in the order it was sent.
     sent: Vec<(String, String)>,
+    /// The benchmark ops sent, not yet answered.
+    benches: Vec<BenchOp>,
 }
 
 impl Worker {
@@ -905,6 +907,7 @@ impl Worker {
                         self.waiting.push_back(v);
                     }
                     Op::CloseSession { sid } => h.event(p, exit(&sid, Some(0))),
+                    Op::Bench(b) => self.benches.push(b),
                     _ => {}
                 }
             }
@@ -1629,5 +1632,188 @@ fn upgrades_stay_behind_their_generations_missing_files_in_the_run_order() {
         offered(&mut h).is_empty(),
         "every job ran: {:?}",
         offered(&mut h)
+    );
+}
+
+// --- the quick first estimate (`ocr::sched::quick`) ------------------------------------
+
+/// A processor that runs the quick first estimate (it says so as it registers).
+fn connect_quick(h: &mut H, name: &str) -> Proc {
+    let host = json!({"cpu": "Test CPU (8 cores)", "backend": "cpu",
+        "version": env!("CARGO_PKG_VERSION"), "bench_modes": ["quick"]});
+    h.connect_host(name, 1, catalog(), host)
+}
+
+/// The processor answers a quick estimate: `pps` pages a second over a 5 s window.
+fn estimate(h: &mut H, p: &Proc, op: &BenchOp, pps: f64) {
+    assert_eq!(op.mode.as_deref(), Some("quick"), "{op:?}");
+    let detail = |v: Value| v.as_object().unwrap().clone();
+    h.event(
+        p,
+        Event::BenchReady {
+            bid: op.bid.clone(),
+            detail: detail(
+                json!({"startup_seconds": 1.0, "pages": 32, "tunable": false,
+                "stage_device": {"engine": "cpu"}, "stage_workers": {"engine": 1},
+                "mode": "quick"}),
+            ),
+        },
+    );
+    h.event(
+        p,
+        Event::BenchDone {
+            bid: op.bid.clone(),
+            detail: detail(json!({
+                "evidence": 1, "mode": "quick", "outcome": "estimate", "reason": null,
+                "estimate": {"pages_per_second": pps, "window_seconds": 5.0,
+                             "pages_measured": (pps * 5.0).round() as u64 + 1},
+                "precision": "fp32", "best": null, "baseline": null,
+                "request": {"bid": op.bid, "precision_only": false,
+                            "spec": serde_json::to_value(&op.spec).unwrap(), "mode": "quick"},
+            })),
+        },
+    );
+}
+
+/// The processor answers a full search of row `gid` with a result that is kept, at `pps`
+/// (its tables over the row's own stages).
+fn full_search(h: &mut H, p: &Proc, op: &BenchOp, gid: &str, pps: f64) {
+    assert_eq!(op.mode, None, "the full search: {op:?}");
+    let row = h.s.row(gid).unwrap().clone();
+    let on = |keys: &[&str], v: Value| -> Value {
+        Value::Object(keys.iter().map(|k| (k.to_string(), v.clone())).collect())
+    };
+    let mut said = Said::new(
+        on(row.device_stage_keys(), json!("cpu")),
+        on(row.stage_keys(), json!(1)),
+    );
+    let best = said.trial("auto", Some("fp32"), json!({}), json!({}), pps);
+    said.done(best, Some("fp32"), "auto-accuracy");
+    h.say(p, op, &said);
+}
+
+/// Finish volumes until a benchmark op is sent: the one sent.
+fn finish_until_bench(h: &mut H, p: &mut Proc, w: &mut Worker) -> BenchOp {
+    while w.benches.is_empty() {
+        w.finish_next(h, p, 1.0);
+    }
+    w.benches.remove(0)
+}
+
+/// Whether the oldest volume waiting is of row `gid`.
+fn next_is(w: &Worker, gid: &str) -> bool {
+    w.waiting.front().is_some_and(|v| w.row_of[&v.sid] == gid)
+}
+
+/// A quick first estimate is never a speed for the order. The machine has a finished
+/// benchmark of one layer and only an estimate of the other: the order waits for
+/// measurements, and the estimate is in no snapshot. Once the full search that follows
+/// it is kept, the layer is measured and the preset runs fastest first. (No volume of
+/// the estimated layer finishes meanwhile: its processing speed would count, as the
+/// panel's speeds do.)
+#[test]
+fn a_first_estimate_is_no_speed_for_the_order() {
+    let mut h = pair_harness();
+    h.s.settings.autobench = true;
+    for rel in ["A/V1.cbz", "B/V1.cbz"] {
+        h.add(rel, 2);
+    }
+    h.at(0.0);
+    // g-1's finished benchmark is in the machine's profile before it connects.
+    bench(&mut h, "box", "g-1", 1.0);
+    let mut p = connect_quick(&mut h, "box");
+    let mut w = Worker::default();
+    h.at(0.0);
+    w.take(&mut h, &mut p);
+    // g-1 runs (measured); g-2's estimate is asked for and waits for what is out.
+    let est = finish_until_bench(&mut h, &mut p, &mut w);
+    assert_eq!(est.spec.id, "g-2", "{est:?}");
+    // A volume arrives while it measures: g-1 has a job again, which the configured
+    // order runs before g-2's.
+    let arrived = h.add("E/V1.cbz", 2);
+    h.s.handle(Msg::ArchiveArrived(arrived));
+    w.take(&mut h, &mut p);
+    // Far faster than g-1's benchmark: were it a speed, g-2 would lead.
+    estimate(&mut h, &p, &est, 50.0);
+    w.take(&mut h, &mut p);
+    assert_eq!(
+        h.s.bench_get("g-2", "box")["quick_estimate"]["state"],
+        "estimate"
+    );
+    let view = h.s.run_order_view();
+    assert_eq!(view.reason, RunOrderReason::Waiting);
+    assert_eq!(rate_of(&h.s, "box", "g-2"), None, "an estimate is no rate");
+    assert_eq!(
+        rate_of(&h.s, "box", "g-1"),
+        Some((1.0, RateBasis::Benchmark))
+    );
+    assert_eq!(order(&h), (ids(&["g-1", "g-2"]), RunOrderReason::Waiting));
+    // Released: the configured order runs, g-1 first. Its volume finishing is the
+    // machine's first since the estimate: g-2's full search is asked for and waits for
+    // what is out.
+    assert!(next_is(&w, "g-1"), "{:?}", w.sent);
+    w.finish_next(&mut h, &mut p, 1.0);
+    let full = finish_until_bench(&mut h, &mut p, &mut w);
+    assert!(
+        w.sent.iter().all(|(g, _)| g == "g-1"),
+        "no g-2 volume was sent: {:?}",
+        w.sent
+    );
+    assert_eq!(
+        w.sent.last(),
+        Some(&("g-1".to_string(), "E/V1.cbz".to_string()))
+    );
+    assert_eq!(rate_of(&h.s, "box", "g-2"), None);
+    assert_eq!(order(&h).1, RunOrderReason::Waiting);
+    assert_eq!(full.spec.id, "g-2", "{full:?}");
+    full_search(&mut h, &p, &full, "g-2", 4.0);
+    let got = h.s.bench_get("g-2", "box");
+    assert_eq!(got["status"], "verified", "{got:#}");
+    assert_eq!(
+        rate_of(&h.s, "box", "g-2"),
+        Some((4.0, RateBasis::Benchmark)),
+        "the kept full search is the rate, not the estimate"
+    );
+    assert_eq!(order(&h), (ids(&["g-2", "g-1"]), RunOrderReason::Measured));
+}
+
+/// Where the run order and the configured order differ, a new machine's first estimates
+/// are asked as its lane walks the rows (the run order), and the full searches that
+/// follow them queue in the configured order of the rows (`follow_up_order`).
+#[test]
+fn full_searches_after_estimates_queue_in_the_configured_order() {
+    let mut h = pair_harness();
+    h.s.settings.autobench = true;
+    for rel in ["A/V1.cbz", "B/V1.cbz", "C/V1.cbz", "D/V1.cbz"] {
+        h.add(rel, 2);
+    }
+    h.at(0.0);
+    remember(&mut h, "fast");
+    bench(&mut h, "fast", "g-1", 1.0);
+    bench(&mut h, "fast", "g-2", 2.0);
+    h.at(0.0);
+    assert_eq!(order(&h), (ids(&["g-2", "g-1"]), RunOrderReason::Measured));
+    let mut p = connect_quick(&mut h, "box");
+    let mut w = Worker::default();
+    h.at(0.0);
+    w.take(&mut h, &mut p);
+    let mut asked = Vec::new();
+    while let Some(op) = w.benches.pop() {
+        asked.push(op.spec.id.clone());
+        estimate(&mut h, &p, &op, 3.0);
+        w.take(&mut h, &mut p);
+    }
+    assert_eq!(asked, ids(&["g-2", "g-1"]), "estimates in the run order");
+    assert_eq!(order(&h).1, RunOrderReason::Measured, "box adds nothing");
+    assert!(next_is(&w, "g-2"), "the run order: {:?}", w.sent);
+    w.finish_next(&mut h, &mut p, 1.0);
+    let lined: Vec<(String, bool)> = h.s.bench.lines["box"]
+        .iter()
+        .map(|r| (r.key.clone(), r.quick))
+        .collect();
+    assert_eq!(
+        lined,
+        vec![("g-1".to_string(), false), ("g-2".to_string(), false)],
+        "the full searches, in the configured order"
     );
 }
