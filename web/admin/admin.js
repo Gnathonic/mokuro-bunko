@@ -2726,6 +2726,7 @@ function genMachineNoteHtml(row, name) {
 function genBenchChangedNothing(row, name) {
     const result = benchResultFor(benchKeyFor(row), name);
     if (!result || result.tunable === false || !result.best) return false;
+    if (benchUnproven(result)) return false;
     if (benchShortWindow(result.best)) return false;
     return result.best.same_as_spec === true || !benchHasPools(result.best);
 }
@@ -4142,14 +4143,16 @@ function benchResultHtml(row, index) {
     // hiding it would leave the row looking as though nothing had run.
     if (!result || (!headline && !benchShortWindow(best))) return benchNoResultHtml(row);
 
-    const applied = result.tunable === false || benchAlreadyApplied(row, best, result.processor);
-    const tuned = result.tunable !== false && benchHasPools(best) &&
+    const unproven = benchUnproven(result);
+    const applied = result.tunable === false ||
+        (!unproven && benchAlreadyApplied(row, best, result.processor));
+    const tuned = !unproven && result.tunable !== false && benchHasPools(best) &&
         typeof best.speedup === 'number' && best.speedup > 1.005;
 
-    const perDay = benchVolumesPerDay(rate);
+    const perDay = unproven ? null : benchVolumesPerDay(rate);
     const sub = [];
     if (perDay) sub.push(perDay);
-    sub.push(tuned ? 'with the tuned settings below' : 'as measured');
+    sub.push(unproven ? benchUnprovenLabel(result) : (tuned ? 'with the tuned settings below' : 'as measured'));
     const busy = benchBusyText(best);
     if (busy) sub.push(busy);
 
@@ -4178,7 +4181,9 @@ function benchResultHtml(row, index) {
 function benchSummaryText(result) {
     const best = result.best || {};
     const bits = [];
-    if (benchShortWindow(best)) {
+    if (benchUnproven(result)) {
+        bits.push(benchUnprovenLabel(result));
+    } else if (benchShortWindow(best)) {
         bits.push('window too short to tune on');
     } else if (result.tunable !== false) {
         bits.push('best: ' + benchBestLabel(best));
@@ -4204,7 +4209,8 @@ function benchNoResultHtml(row) {
 // machine (its profile, or the Processors card's Benchmark number).
 function benchMachineRate(row, machine) {
     const result = benchResultFor(benchKeyFor(row), machine);
-    const pps = result ? benchHeadlineRate(result) : null;
+    // A search that did not finish (or could not be checked) is no machine's rate.
+    const pps = result && !benchUnproven(result) ? benchHeadlineRate(result) : null;
     if (pps) return { ppm: pps * 60, at: result.finished_at || result.started_at || null };
     const flat = machine === 'local' ? row.localBench : row.processorBench[machine];
     if (flat && typeof flat.pages_per_second === 'number' && flat.pages_per_second > 0) {
@@ -4442,12 +4448,15 @@ function benchStoryHtml(result, row, index, applied) {
     }
     const best = result.best || {};
     const trials = Array.isArray(result.trials) ? result.trials : [];
-    const worthApplying = benchHasPools(best) && !applied;
+    const worthApplying = !benchUnproven(result) && benchHasPools(best) && !applied;
     const canApply = worthApplying && benchCanApply(result);
-    const gone = worthApplying && !canApply
-        ? '<p class="bench-res__gone" role="note">Measured on ' + escapeHtml(benchMeasuredOn(result)) +
-          ', which is not connected: these settings are that machine’s, and can be applied to its pools once it is back.</p>'
-        : '';
+    const connected = benchMachineConnected(result);
+    let gone = '';
+    if (worthApplying && !canApply) {
+        gone = '<p class="bench-res__gone" role="note">' + escapeHtml(!connected
+            ? 'Measured on ' + benchMeasuredOn(result) + ', which is not connected: these settings are that machine’s, and can be applied to its pools once it is back.'
+            : 'These settings cannot be applied: ' + (result.cannot_apply || 'the server did not confirm them') + '.') + '</p>';
+    }
 
     return (
         (trials.length ? benchTrialsHtml(result, trials, row) : '') +
@@ -4510,6 +4519,13 @@ function benchTrialWindow(trial) {
 }
 
 function benchConclusion(result, applied) {
+    if (benchUnproven(result)) {
+        const why = benchUnprovenReason(result);
+        return (result.outcome === 'incomplete'
+            ? 'The search did not finish' + (why ? ' (' + why + ')' : '') + ': these are the numbers it measured, and none of its settings can be applied.'
+            : 'This result could not be checked' + (why ? ' (' + why + ')' : '') + ', so none of its settings can be applied.') +
+            ' Benchmark again to tune this row.';
+    }
     const best = result.best || {};
     if (benchShortWindow(best)) {
         return 'The pages came out in too short a window to compare settings — nothing was ' +
@@ -4547,12 +4563,43 @@ function benchMeasuredOn(result) {
     return result && result.processor && result.processor !== 'local' ? result.processor : 'local';
 }
 
-// A result may be applied to the machine that measured it, and only while
-// that machine has a table on this page: this server always, a processor
-// while it is connected.
+// A result may be applied only when the server says so (`can_apply`: its
+// search finished and every setting in it was proven by a recorded trial, of
+// the row's recipe as it is now, on the hardware the machine has now), to the
+// machine that measured it, and only while that machine has a table on this
+// page: this server always, a processor while it is connected.
 function benchCanApply(result) {
+    return !!result && result.can_apply === true && benchMachineConnected(result);
+}
+
+function benchMachineConnected(result) {
     const measured = benchMeasuredOn(result);
     return measured === 'local' || genProcessors.some((p) => p.name === measured);
+}
+
+// A finished benchmark whose search did not finish, or whose evidence the
+// server could not check: shown as measured, never applied, never a rate.
+function benchUnproven(result) {
+    return !!result && result.state === 'done' && result.outcome !== 'complete';
+}
+
+function benchUnprovenLabel(result) {
+    return result.outcome === 'incomplete' ? 'search did not finish' : 'not verified';
+}
+
+// The server's reason in words a person reads.
+function benchUnprovenReason(result) {
+    const words = {
+        deadline: 'it ran out of time',
+        short_window: 'a trial was too short to decide on',
+        failed_pages: 'a page failed during a trial',
+        no_rate: 'a trial measured no rate',
+        measurement_failed: 'a trial failed after it loaded',
+        unverified: 'the machine did not say what it ran',
+        not_reached: 'it stopped early',
+    };
+    const reason = result.reason || '';
+    return words[reason] || reason;
 }
 
 function benchHasPools(best) {

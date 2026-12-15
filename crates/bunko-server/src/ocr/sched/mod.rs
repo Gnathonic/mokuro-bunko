@@ -13,6 +13,7 @@
 
 mod availability;
 mod bench;
+pub mod bench_verify;
 mod by_volume;
 mod claim;
 mod registry;
@@ -46,7 +47,10 @@ use super::profiles::Profiles;
 use super::types::{Job, LibraryFacts, PathLocks};
 
 pub use availability::availability_of;
-pub use bench::{BENCH_PARK_SECONDS, BenchRequest, BenchState, Parked, cpu_label, physical_cores};
+pub use bench::{
+    BENCH_BUDGET_SECONDS, BENCH_PARK_SECONDS, BENCH_SLACK_SECONDS, BenchRequest, BenchState,
+    Parked, cpu_label, physical_cores,
+};
 pub use by_volume::{OWNER_PATIENCE_SECONDS, VolumeOwner};
 pub use claim::{SUFFIX_BATCH, catalog_can_run, supported_for};
 pub use registry::{
@@ -413,6 +417,10 @@ pub struct Scheduler {
     pub claim_seq: u64,
     pub autobench: AutobenchState,
     pub bench: BenchState,
+    /// The window every trial a kept benchmark result rests on must span
+    /// ([`bunko_sched::bench::BENCH_MIN_WINDOW_SECONDS`]); tests that run a real
+    /// processor on short windows lower it.
+    pub bench_min_window: f64,
     pub internal: VecDeque<Msg>,
     pub stopping: bool,
     pub pending_cache: PendingCache,
@@ -536,6 +544,7 @@ impl Scheduler {
             claim_seq: 0,
             autobench: AutobenchState::default(),
             bench: BenchState::default(),
+            bench_min_window: bunko_sched::bench::BENCH_MIN_WINDOW_SECONDS,
             internal: VecDeque::new(),
             stopping: false,
             pending_cache: None,

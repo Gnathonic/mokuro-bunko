@@ -353,6 +353,43 @@ no rate; they are reported once as "first page after X s". A volume estimate
 is reading time only (`200 / pages-per-second`), because a session loads once
 and then reads every queued volume of that generation.
 
+**Evidence.** A processor of this release ends every benchmark with its
+`outcome` (`complete` or `incomplete`), the `reason` a search stopped short
+(`deadline`, `short_window`, `failed_pages`, `no_rate`, `measurement_failed`,
+`unverified`), each trial's window, failed pages and whether the deadline cut
+it, and per phase what it had to try, measured and found unavailable
+(`coverage`). The search stops at the first trial that cannot decide: one cut
+by the deadline (checked before each load, after each load and before each
+trial or refill), one with a failed page, one with no rate or a window under
+20 s. The trial cap ends it whole. A format counts only when the runner says
+it ran that very format, backend included, on the baseline's device; a CPU
+placement that loads and then fails is a missing measurement, not an
+unavailable candidate. A cancel during the last load is a cancel. The phase
+reports (`loading`, `measuring`) are never dropped behind a slow library.
+
+The library checks a result before anything of it is kept
+(`sched/bench_verify.rs`). From the request it sent and the machine's catalog
+it derives what the search needed, recomputes the format pick and each
+placement decision from the recorded trials' rates (the same rounded numbers
+the processor decided on), counts a pool as searched only where two clean
+trials of one placement and format differ in its width alone, and builds the
+kept tables from that: a searched width that changed, a pin reset to auto only
+by its own pool's search, every queue pin kept, a device moved only by a
+placement trial. A precision-only result must show the machine's pinned
+widths, queues and devices in every trial. Only such a result is stored
+(`.ocr-bench.json`, the machine's profile) or answers the autobench. Whether it
+may be applied (`can_apply`) is decided each time it is read: complete, checked
+by these rules (`verified_by`), the row's recipe unchanged, the machine
+connected with the same devices. Apply then replaces the machine's whole pool
+table; an automatic benchmark writes pools only where the machine has none.
+
+**Mixed versions.** The bench op says whether the library checks this
+evidence (`evidence: 1`). To an older library a processor reports a search that
+did not finish as `fatal`, never as a result, so it keeps what it had. An
+older processor's `bench_done` carries no evidence: it is shown as unverified,
+never stored, and its autobench counts as failed (the row runs untuned there
+until the settings change).
+
 Benchmarks **queue**: each request is accepted with its position in its
 machine's line and they run one at a time per machine. A row that has never
 been saved is benchmarked under a `draft-*` key whose result lives in memory
@@ -369,7 +406,7 @@ volumes, and the widths found are stored in that machine's profile
 hardware), never in `config.yaml`. On the library's own hardware a row with
 hand-set pools is not width-tuned; it still gets a precision-only autobench
 when its mode needs a precision pick. A pair whose benchmark cannot be had
-runs untuned rather than never. Until a pair is measured, the machine's claims
+(failed, or a search that did not finish) runs untuned rather than never. Until a pair is measured, the machine's claims
 pass over that row's volumes without reading the library for them, so a
 processor waiting for its benchmarks costs a large queue nothing. A processor
 that drops off keeps its queued autobench runs for 10 minutes: back with the

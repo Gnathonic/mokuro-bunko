@@ -1833,15 +1833,23 @@ the result.
 - It then tries pool widths, following the pipeline's own bottleneck: it
   widens the stage the pipeline says is in the way while that gains at least
   3%, then gives back workers that are not needed while the speed stays within
-  1% of the best. The detector always runs on the CPU, so there is no
-  placement to search for it. At most 8 width trials (plus the format and
-  placement trials) and
-  15 minutes.
+  1% of the best. For an `animetext-blocks` detector the engines put on a card
+  without a pin, it measures detection on the card and on the CPU the same way.
+  At most 8 width trials (plus the format and placement trials) and 15 minutes.
 - Every speed is timed by when pages come out of the pipeline: each trial
   feeds the sample again until it has 20 seconds of output, or after 8 feeds
-  or at the 15-minute budget. A trial measured over less than 10 seconds is
-  shown but flagged and never decides a width (a short format trial still
-  picks the format).
+  or at the 15-minute budget. A trial that cannot decide stops the search: one
+  measured over less than 20 seconds, one in which a page failed, or one the
+  15-minute budget cut. The result then says the search did not finish.
+- The server checks a finished benchmark before it keeps it. From the row and the
+  machine's catalog it works out which formats and placements the search had to
+  measure, and keeps the result only when the trials it recorded show each one
+  measured over a full window (or unable to load there), and the settings found
+  are the ones a trial ran. A setting changes only where a trial compared it: a
+  width you pinned stays as you set it unless its own stage was searched. A
+  search that did not finish, or a result that could not be checked (a processor
+  older than this release says nothing of what it covered), is shown as measured
+  and labelled, never stored, and changes nothing.
 - While it runs, the row (and a preset's layer list) says where it is and for how
   long, so a slow one never looks stuck: queued, picking sample pages, getting the
   model ready (the machine downloads it if it has not got it, loads it and reads a few
@@ -1849,7 +1857,8 @@ the result.
   its kernels, and on an old CPU a single page can take a minute or more), then the
   trial, its pages and the rate so far, with how long since it last reported. Cancel
   works in every phase. The bench endpoint carries `phase` (`queued`, `sampling`,
-  `loading`, `measuring`, then `done`, `failed` or `cancelled`), `phase_seconds`,
+  `loading` (again while a later format or placement loads), `measuring`, then
+  `done`, `failed` or `cancelled`), `phase_seconds`,
   `elapsed_seconds`, `quiet_seconds` and `progress.rate_text`.
 - It reports pages a minute (every rate the panel shows is in pages a minute, slow or
   fast, with about how many volumes a day that is), what a 200-page volume would take, how long
@@ -1858,7 +1867,9 @@ the result.
   during each trial, the process's peak memory and how far the card's VRAM
   use rose. **Apply** writes the
   widths it found into the row you are editing (or into that processor's
-  settings); you still save.
+  settings); you still save. It is offered only for a checked, complete result
+  of the row's current recipe (engine, detector, patch budget, precision mode),
+  while its machine is connected with the hardware it was measured on.
 - Benchmarks queue: several can be requested at once and run one at a time
   per machine; different machines' benchmarks run side by side.
 
@@ -1879,13 +1890,12 @@ benchmark runs only for a row whose pools table is empty, though widths an
 earlier automatic benchmark saved (`@local.json`) keep precedence over the
 table until the row's recipe changes. In every case a balanced/speed row still
 gets its precision-only benchmark. A machine whose automatic benchmark fails
-runs the row untuned (and on its first supported format) rather than never.
+runs the row untuned (and on its first supported format) rather than never;
+so does one whose search did not finish, until the settings change.
 
-An automatic benchmark holds that machine's volumes until it ends, so it is
-bounded: no trial starts more than 120 seconds after it began, and the best
-setting measured by then is used (the trial running at that moment finishes,
-about 20 seconds more). A benchmark asked for by hand keeps the full budget
-(900 seconds). Each trial measures a window of at least 20 seconds; the sample
+An automatic benchmark is the same full search as one asked for by hand (up to
+900 seconds), and holds that machine's volumes until it ends. Each trial
+measures a window of at least 20 seconds; the sample
 is fed as one run sized from the rate measured so far (with a margin), the
 next trial starts at that size, and a run stops as soon as its window is full.
 

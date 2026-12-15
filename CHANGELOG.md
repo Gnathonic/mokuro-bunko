@@ -3,6 +3,10 @@
 ## [Unreleased]
 
 ### Changed
+- **A benchmark is kept only when its search finished.** The server checks each
+  finished benchmark against the trials it recorded before it stores it or offers
+  Apply. A search cut short, or a result from an older processor, is shown as
+  measured, labelled, and changes no setting; automatic benchmarks run the full search.
 - **OCR and the server use less memory, and some paths are faster.** This is a
   memory and speed pass over the PP-OCR, VLM, Torch and ncnn pipelines, WebDAV, the
   library index, the OCR queue, analytics and the catalog. It gives the same OCR

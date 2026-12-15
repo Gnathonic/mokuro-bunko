@@ -14,10 +14,12 @@ use bunko_sched::precision as policy;
 use bunko_sched::py::as_float;
 use serde_json::{Map, Value, json};
 
+use super::bench_verify;
 use super::claim::catalog_can_run;
 use super::{Msg, Scheduler};
 use crate::ocr::profiles::{POOL_AUTO, profile_key};
 use crate::ocr::types::{Job, LOCAL};
+use bunko_sched::bench::evidence;
 
 pub const BENCH_MAX_TRIALS: i64 = 8;
 pub const BENCH_BUDGET_SECONDS: f64 = 900.0;
@@ -63,6 +65,9 @@ pub struct BenchRun {
     pub sent: bool,
     /// The processor's `fatal`, said before its `exit`.
     pub fatal: Option<String>,
+    /// Its `bench_ready`, as said: where each stage came up, the stage keys, the trial
+    /// cap ([`super::bench_verify`] reads them).
+    pub ready: Option<Map<String, Value>>,
     /// When it was asked for, when it entered its `phase`, and when it last said
     /// anything (the scheduler's monotonic clock): what lets the panel show a slow
     /// benchmark is alive ([`BenchRun::clock`]).
@@ -422,41 +427,9 @@ fn int_of(v: &Value) -> Option<i64> {
     }
 }
 
-/// `_workers_to_apply` / `_capacity_to_apply`: the runner's table, then each width the
-/// spec pins and the search left alone — the pin when the winning trial ran at it,
-/// `"auto"` otherwise (a benchmark never persists what it did not measure).
-fn table_to_apply(
-    best: Option<&Value>,
-    pins: &std::collections::BTreeMap<String, u32>,
-    ran: Option<&Value>,
-) -> Map<String, Value> {
-    let mut table: Map<String, Value> = best
-        .and_then(Value::as_object)
-        .map(|t| {
-            t.iter()
-                .filter_map(|(k, v)| int_of(v).map(|n| (k.clone(), json!(n))))
-                .collect()
-        })
-        .unwrap_or_default();
-    for (key, pin) in pins {
-        if table.contains_key(key) {
-            continue;
-        }
-        let same = ran
-            .and_then(|r| r.get(key))
-            .and_then(int_of)
-            .is_some_and(|n| n == i64::from(*pin));
-        table.insert(
-            key.clone(),
-            if same { json!(pin) } else { json!(POOL_AUTO) },
-        );
-    }
-    table
-}
-
 /// `_placement_to_apply`: the spec's pins (a pin the run did not honour replaced by
 /// where it ran), then what the search moved.
-fn placement_to_apply(
+pub(super) fn placement_to_apply(
     pins: &std::collections::BTreeMap<String, String>,
     placed: Option<&Value>,
     moved: Option<&Value>,
@@ -756,6 +729,7 @@ impl Scheduler {
             built: None,
             sent: false,
             fatal: None,
+            ready: None,
             enqueued_mono: mono,
             phase_mono: mono,
             progress_mono: mono,
@@ -782,6 +756,7 @@ impl Scheduler {
                 data.insert("progress".into(), Value::Null);
             }
             data.extend(line[pos].clock(self.mono()));
+            data.insert("can_apply".into(), json!(false));
             data.insert("position".into(), json!(pos));
             data.insert("queue".into(), self.queue_value());
             return Value::Object(data);
@@ -816,6 +791,7 @@ impl Scheduler {
         let Some(mut data) = found else {
             return json!({"state": "idle", "generation": key, "key": key, "queue": self.queue_value()});
         };
+        self.bench_applicability(&mut data, key, machine);
         data.insert("position".into(), Value::Null);
         data.insert("queue".into(), self.queue_value());
         Value::Object(data)
@@ -1148,7 +1124,7 @@ impl Scheduler {
         };
         let Some(row) = self
             .head_mut(machine)
-            .map(|r| (r.row.clone(), r.precision_only, r.autobench))
+            .map(|r| (r.row.clone(), r.precision_only))
         else {
             return;
         };
@@ -1168,14 +1144,11 @@ impl Scheduler {
             sample,
             pages: pages as u32,
             precision_only: row.1,
-            // A benchmark the library asked for by itself holds the volumes that wait
-            // for its result: it is bounded, and the best measured by then is used.
-            budget_seconds: row
-                .2
-                .then_some(bunko_sched::bench::BENCH_FIRST_RUN_BUDGET_SECONDS),
-            // This library does not check a result's evidence yet: a search that did
-            // not finish is a failure, never a result.
-            evidence: 0,
+            // Every benchmark is a full search, the one asked for by the library itself
+            // too: a result is kept only when its search finished
+            // ([`super::bench_verify`]), and one cut by a shorter bound never would.
+            budget_seconds: None,
+            evidence: bunko_proto::BENCH_EVIDENCE,
         });
         let sent = self.machines.get(&target.0).is_some_and(|m| m.send(op));
         let mono = self.mono();
@@ -1232,7 +1205,11 @@ impl Scheduler {
         } else if state == "cancelled" {
             run.data.insert("error".into(), Value::Null);
         }
-        if state == "done" && !run.draft {
+        let proven = state == "done"
+            && run.data.get("outcome").and_then(Value::as_str) == Some(evidence::COMPLETE)
+            && run.data.get("verified_by").and_then(Value::as_u64)
+                == Some(bench_verify::VERIFIED_BY);
+        if proven && !run.draft {
             self.bench_store(&run);
         }
         self.bench
@@ -1255,19 +1232,35 @@ impl Scheduler {
             .data
             .get("error")
             .and_then(Value::as_str)
+            .or_else(|| {
+                (state == "done" && !proven)
+                    .then(|| run.data.get("reason").and_then(Value::as_str))
+                    .flatten()
+            })
             .map(|e| format!(" ({e})"))
             .unwrap_or_default();
+        let shown = match run.data.get("outcome").and_then(Value::as_str) {
+            Some(o) if state == "done" && !proven => o.to_string(),
+            _ => state.to_string(),
+        };
         let on = if machine == LOCAL {
             String::new()
         } else {
             format!(" on {machine}")
         };
         self.log(format!(
-            "Benchmark of {}{on}: {state}{error}",
+            "Benchmark of {}{on}: {shown}{error}",
             self.bench_display_name(&run.key)
         ));
         if run.autobench {
-            self.autobench_settled(machine, &run.row.id, state);
+            // An unproven result answers nothing: like a failure, it is not asked for
+            // again until the settings change.
+            let settled = if state == "done" && !proven {
+                "unproven"
+            } else {
+                state
+            };
+            self.autobench_settled(machine, &run.row.id, settled);
         }
         self.bump_page();
         if pos == 0 {
@@ -1453,11 +1446,20 @@ impl Scheduler {
             match event {
                 Event::BenchReady { detail, .. } => {
                     bench_ready(run, &detail);
+                    run.ready = Some(detail);
                     run.set_phase("measuring", now);
                 }
+                // After its first load a processor says each later one (`loading`, a
+                // format or placement opening) and each trial (`measuring`).
                 Event::BenchProgress { detail, .. } => {
-                    bench_progress(run, &detail);
-                    run.progress_mono = now;
+                    match detail.get("phase").and_then(Value::as_str) {
+                        Some(phase @ ("loading" | "measuring")) => run.set_phase(phase, now),
+                        Some(_) => run.progress_mono = now,
+                        None => {
+                            bench_progress(run, &detail);
+                            run.progress_mono = now;
+                        }
+                    }
                 }
                 Event::BenchTrial { detail, .. } => {
                     run.progress_mono = now;
@@ -1500,9 +1502,12 @@ impl Scheduler {
         }
     }
 
-    /// `bench_done`, completed: `best` as whole tables (applying it is `pools = best`),
-    /// the precision kept beside it (never in it), `same_as_spec`, the winning trial's
-    /// busy numbers, the estimates.
+    /// `bench_done`, completed: checked first ([`bench_verify::verify`]). A proven
+    /// result gets `best` as whole tables (applying it is `pools = best`, built from
+    /// the proven trials only), the precision kept beside it (never in it),
+    /// `same_as_spec`, the winning trial's busy numbers and the estimates. One that is
+    /// not proven keeps its measurements for the panel, its outcome and the reason,
+    /// and no table, pick or estimate: nothing of it is stored or applied.
     fn complete_done(
         &self,
         machine: &str,
@@ -1518,38 +1523,28 @@ impl Scheduler {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(Value::as_object).cloned().collect())
             .unwrap_or_default();
+        let devices = self
+            .machine_by_name(machine)
+            .map(|m| m.catalog.devices.clone())
+            .unwrap_or_default();
+        let verdict = bench_verify::verify(
+            &bench_verify::Asked {
+                row: &run.row,
+                precision_only: run.precision_only,
+                devices: &devices,
+                min_window: self.bench_min_window,
+            },
+            &bench_verify::Heard {
+                ready: run.ready.as_ref(),
+                trials: &trials,
+                done: event,
+            },
+        );
         let mut best = event
             .get("best")
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        let winner = trials
-            .iter()
-            .find(|t| t.get("n").is_some() && t.get("n") == best.get("trial"));
-        let pools = &run.row.pools;
-        let workers = table_to_apply(
-            best.get("stage_workers"),
-            &pools.stage_workers,
-            winner.and_then(|w| w.get("stage_workers")),
-        );
-        best.insert("stage_workers".into(), Value::Object(workers));
-        let placement = placement_to_apply(
-            &pools.stage_device,
-            run.data.get("host").and_then(|h| h.get("devices")),
-            best.get("stage_device"),
-        );
-        best.insert("stage_device".into(), Value::Object(placement));
-        let capacity = table_to_apply(
-            best.get("queue_capacity"),
-            &pools.queue_capacity,
-            winner.and_then(|w| w.get("queue_capacity")),
-        );
-        best.insert("queue_capacity".into(), Value::Object(capacity));
-        let ran = event
-            .get("precision")
-            .or_else(|| best.get("precision"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
         for stale in [
             "precision",
             "precision_auto",
@@ -1559,9 +1554,42 @@ impl Scheduler {
             best.remove(stale);
         }
         let mut out = Map::new();
-        if run.row.precision_applies()
-            && let Some(ran) = ran.filter(|r| policy::is_format(r))
-        {
+        for k in [
+            "coverage",
+            "target_window_seconds",
+            "measured_window_seconds",
+        ] {
+            out.insert(k.into(), event.get(k).cloned().unwrap_or(Value::Null));
+        }
+        let tried = match event.get("precision_trials") {
+            Some(Value::Array(tried)) if !tried.is_empty() => Some(Value::Array(
+                tried.iter().filter(|t| t.is_object()).cloned().collect(),
+            )),
+            _ => None,
+        };
+        let verified = match verdict {
+            bench_verify::Verdict::Complete(v) => v,
+            bench_verify::Verdict::Incomplete(reason) => {
+                return self.unproven(run, event, best, out, tried, "incomplete", reason);
+            }
+            bench_verify::Verdict::Unverified(why) => {
+                tracing::warn!(
+                    "benchmark {} on {machine}: its result is not kept: {why}",
+                    run.bid
+                );
+                return self.unproven(run, event, best, out, tried, "unverified", why);
+            }
+        };
+        let (workers, capacity, placement) = bench_verify::tables(
+            &run.row,
+            &verified,
+            &best,
+            run.data.get("host").and_then(|h| h.get("devices")),
+        );
+        best.insert("stage_workers".into(), Value::Object(workers));
+        best.insert("queue_capacity".into(), Value::Object(capacity));
+        best.insert("stage_device".into(), Value::Object(placement));
+        if let Some(ran) = verified.precision.filter(|r| policy::is_format(r)) {
             out.insert("precision".into(), json!(ran));
             if let Some(mode) = event
                 .get("precision_mode")
@@ -1570,13 +1598,8 @@ impl Scheduler {
             {
                 out.insert("precision_mode".into(), json!(mode));
             }
-            if let Some(Value::Array(tried)) = event.get("precision_trials")
-                && !tried.is_empty()
-            {
-                out.insert(
-                    "precision_trials".into(),
-                    Value::Array(tried.iter().filter(|t| t.is_object()).cloned().collect()),
-                );
+            if let Some(tried) = tried {
+                out.insert("precision_trials".into(), tried);
                 out.insert(
                     "precision_why".into(),
                     json!(
@@ -1589,13 +1612,67 @@ impl Scheduler {
             }
         }
         best.insert("same_as_spec".into(), json!(same_as_spec(&run.row, &best)));
-        if let Some(w) = winner {
-            for k in ["gpu_busy_pct", "cpu_busy_pct"] {
-                best.entry(k)
-                    .or_insert_with(|| w.get(k).cloned().unwrap_or(Value::Null));
-            }
+        for k in ["gpu_busy_pct", "cpu_busy_pct"] {
+            best.entry(k)
+                .or_insert_with(|| verified.winner.get(k).cloned().unwrap_or(Value::Null));
         }
         let pps = as_float(best.get("pages_per_second"));
+        out.insert("outcome".into(), json!(evidence::COMPLETE));
+        out.insert("reason".into(), Value::Null);
+        out.insert("verified_by".into(), json!(bench_verify::VERIFIED_BY));
+        out.insert("hardware".into(), self.bench_hardware(machine));
+        self.done_common(run, event, best, pps, out)
+    }
+
+    /// The panel's view of a result that is not proven: what it measured, its outcome
+    /// and why, and nothing anyone could apply.
+    #[allow(clippy::too_many_arguments)]
+    fn unproven(
+        &self,
+        run: &BenchRun,
+        event: &Map<String, Value>,
+        mut best: Map<String, Value>,
+        mut out: Map<String, Value>,
+        tried: Option<Value>,
+        outcome: &str,
+        reason: String,
+    ) -> Map<String, Value> {
+        for t in crate::ocr::profiles::POOL_TABLES {
+            best.insert(t.into(), json!({}));
+        }
+        best.insert("same_as_spec".into(), json!(false));
+        if let Some(tried) = tried {
+            // What each format measured, with nothing chosen.
+            let tried = match tried {
+                Value::Array(l) => Value::Array(
+                    l.into_iter()
+                        .map(|mut t| {
+                            if let Some(m) = t.as_object_mut() {
+                                m.insert("chosen".into(), json!(false));
+                            }
+                            t
+                        })
+                        .collect(),
+                ),
+                other => other,
+            };
+            out.insert("precision_trials".into(), tried);
+        }
+        out.insert("outcome".into(), json!(outcome));
+        out.insert("reason".into(), json!(reason));
+        let mut out = self.done_common(run, event, best, None, out);
+        out.insert("estimates".into(), Value::Null);
+        out
+    }
+
+    fn done_common(
+        &self,
+        run: &BenchRun,
+        event: &Map<String, Value>,
+        best: Map<String, Value>,
+        pps: Option<f64>,
+        mut out: Map<String, Value>,
+    ) -> Map<String, Value> {
         let baseline = event
             .get("baseline")
             .and_then(Value::as_object)
@@ -1605,7 +1682,14 @@ impl Scheduler {
             "baseline".into(),
             baseline.map_or(Value::Null, Value::Object),
         );
-        out.insert("best".into(), Value::Object(best));
+        out.insert(
+            "best".into(),
+            if best.is_empty() {
+                Value::Null
+            } else {
+                Value::Object(best)
+            },
+        );
         out.insert(
             "peak_rss_mb".into(),
             event.get("peak_rss_mb").cloned().unwrap_or(Value::Null),
@@ -1617,6 +1701,80 @@ impl Scheduler {
         out.insert("estimates".into(), self.bench_estimates(&run.row, pps));
         out.insert("progress".into(), Value::Null);
         out
+    }
+
+    /// The machine as a result is tied to: its devices and their formats as it
+    /// registered them (`null` when it is not connected).
+    fn bench_hardware(&self, machine: &str) -> Value {
+        self.machine_by_name(machine)
+            .and_then(|m| serde_json::to_value(&m.catalog.devices).ok())
+            .unwrap_or(Value::Null)
+    }
+
+    /// Whether a result on hand may be applied, decided each time it is read: proven by
+    /// these rules, complete, its row's recipe unchanged (a draft's is the editor's),
+    /// and its machine connected with the hardware it was measured on.
+    /// `can_apply` and, when not, `cannot_apply` (why).
+    pub fn bench_applicability(&self, data: &mut Map<String, Value>, key: &str, machine: &str) {
+        if data.get("state").and_then(Value::as_str) != Some("done") {
+            data.insert("can_apply".into(), json!(false));
+            return;
+        }
+        let outcome = data
+            .get("outcome")
+            .and_then(Value::as_str)
+            .unwrap_or("unverified")
+            .to_string();
+        let why: Option<String> = if data.get("verified_by").and_then(Value::as_u64)
+            != Some(bench_verify::VERIFIED_BY)
+            || outcome != evidence::COMPLETE
+        {
+            Some(match outcome.as_str() {
+                evidence::INCOMPLETE => {
+                    "the search did not finish, so nothing it measured is applied".into()
+                }
+                evidence::COMPLETE => {
+                    "measured before this version checked a search's evidence: benchmark again to apply".into()
+                }
+                _ => "its evidence was not proven, so nothing it measured is applied".into(),
+            })
+        } else if let Some(why) = self.recipe_changed(data, key) {
+            Some(why)
+        } else {
+            match self.bench_hardware(machine) {
+                Value::Null => Some(format!("{machine} is not connected")),
+                now if data.get("hardware") != Some(&now) => Some(format!(
+                    "{machine}'s hardware changed since it was measured: benchmark again"
+                )),
+                _ => None,
+            }
+        };
+        data.insert("outcome".into(), json!(outcome));
+        data.insert("can_apply".into(), json!(why.is_none()));
+        data.insert(
+            "cannot_apply".into(),
+            why.map_or(Value::Null, Value::String),
+        );
+    }
+
+    /// A saved row's result measured another recipe (engine, detector, patch budget or
+    /// precision mode) than the row has now.
+    fn recipe_changed(&self, data: &Map<String, Value>, key: &str) -> Option<String> {
+        if is_draft(key) {
+            return None;
+        }
+        let Some(row) = self.settings.rows.iter().find(|r| r.id == key) else {
+            return Some("its row is gone".into());
+        };
+        let Some(measured) = data.get("spec").and_then(|s| parse_bench_spec(s).ok()) else {
+            return Some("it does not say which recipe it measured".into());
+        };
+        let mode = |g: &Generation| {
+            g.precision_applies()
+                .then(|| policy::normalize_mode(Some(&g.precision)).unwrap_or(policy::DEFAULT_MODE))
+        };
+        (measured.output_affecting() != row.output_affecting() || mode(&measured) != mode(row))
+            .then(|| "the row's recipe changed since it was measured: benchmark again".into())
     }
 
     /// The look at running benchmarks: give up on a silent one.
@@ -2093,16 +2251,45 @@ mod tests {
 
     #[test]
     fn apply_tables_never_persist_an_unmeasured_pin() {
-        let pins = BTreeMap::from([("detect".to_string(), 3u32), ("post".to_string(), 2)]);
-        // The search moved nothing; detect ran at its pin, post did not.
-        let t = table_to_apply(
-            Some(&json!({})),
-            &pins,
-            Some(&json!({"detect": 3, "engine": 1, "post": 1})),
+        let mut row = bunko_core::generations::default_generation("g-1");
+        row.pools.stage_workers =
+            BTreeMap::from([("detect".to_string(), 3u32), ("post".to_string(), 2)]);
+        row.pools.queue_capacity = BTreeMap::from([("post".to_string(), 8u32)]);
+        let verified = |searched: &[&str]| bench_verify::Verified {
+            // Detect ran at its pin; post did not (a pin the runner would not take).
+            winner: json!({"stage_workers": {"detect": 3, "engine": 1, "post": 1}})
+                .as_object()
+                .cloned()
+                .unwrap(),
+            searched: searched.iter().map(|k| k.to_string()).collect(),
+            moved: BTreeMap::new(),
+            precision: None,
+        };
+        let best = json!({"stage_workers": {}, "stage_device": {}})
+            .as_object()
+            .cloned()
+            .unwrap();
+        // Nothing searched: every pin stays as the owner set it (finding 3, #163).
+        let (w, c, _) = bench_verify::tables(&row, &verified(&[]), &best, None);
+        assert_eq!(Value::Object(w), json!({"detect": 3, "post": 2}));
+        assert_eq!(
+            Value::Object(c),
+            json!({"post": 8}),
+            "a queue pin is never reset"
         );
-        assert_eq!(Value::Object(t), json!({"detect": 3, "post": "auto"}));
-        let t = table_to_apply(Some(&json!({"detect": 4})), &pins, None);
-        assert_eq!(Value::Object(t), json!({"detect": 4, "post": "auto"}));
+        // Another pool searched: post's pin still stays.
+        let (w, _, _) = bench_verify::tables(&row, &verified(&["detect"]), &best, None);
+        assert_eq!(Value::Object(w), json!({"detect": 3, "post": 2}));
+        // Post's own search measured its derivation best: post resets to auto.
+        let (w, _, _) = bench_verify::tables(&row, &verified(&["post"]), &best, None);
+        assert_eq!(Value::Object(w), json!({"detect": 3, "post": "auto"}));
+        // A searched width that changed is the best's.
+        let best = json!({"stage_workers": {"detect": 4}})
+            .as_object()
+            .cloned()
+            .unwrap();
+        let (w, _, _) = bench_verify::tables(&row, &verified(&["detect"]), &best, None);
+        assert_eq!(Value::Object(w), json!({"detect": 4, "post": 2}));
         let devices = BTreeMap::from([
             ("detect".to_string(), "cpu".to_string()),
             ("engine".to_string(), "gpu:1".to_string()),

@@ -346,6 +346,29 @@ impl OcrAdmin for OcrControl {
         let profiles = Profiles::new(&storage);
         let names = profiles.names();
         let saved = bunko_sched::bench_file::BenchFile::new(&storage).load();
+        // Each saved result as the bench endpoint reads it: whether it may be applied
+        // is decided now (`can_apply`), never taken from the file.
+        let checked: HashMap<String, Map<String, Value>> = {
+            let saved: Vec<(String, Map<String, Value>)> = rows
+                .iter()
+                .filter_map(|r| {
+                    saved
+                        .get(&r.id)
+                        .and_then(Value::as_object)
+                        .map(|b| (r.id.clone(), b.clone()))
+                })
+                .collect();
+            ask(self, move |s| {
+                saved
+                    .into_iter()
+                    .map(|(id, mut b)| {
+                        s.bench_applicability(&mut b, &id, super::types::LOCAL);
+                        (id, b)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+        };
         let history = bunko_sched::congestion::CongestionHistory::new(&storage);
         let stats = cached_stats(&stats_key(self, &rows)).map(|(_, v)| v);
         let mut entries = Vec::new();
@@ -365,7 +388,11 @@ impl OcrAdmin for OcrControl {
                 history.summary(&row.id).map_or(Value::Null, Value::Object),
             );
             if let Some(Value::Object(b)) = saved.get(&row.id) {
-                let mut b = b.clone();
+                let mut b = checked.get(&row.id).cloned().unwrap_or_else(|| {
+                    let mut b = b.clone();
+                    b.insert("can_apply".into(), json!(false));
+                    b
+                });
                 b.remove("trials");
                 b.insert("progress".into(), Value::Null);
                 e.insert("bench".into(), Value::Object(b));

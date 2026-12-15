@@ -47,10 +47,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bunko_proto::{BenchOp, Catalog, Event, RowSpec};
+use bunko_sched::bench::phases::{cpu_beats_gpu, detect_candidates, engine_candidates};
 use bunko_sched::bench::{
     BENCH_BUDGET_SECONDS, BENCH_GAIN, BENCH_HOLD, BENCH_MAX_PASSES, BENCH_MAX_TRIALS,
     BENCH_PROGRESS_INTERVAL, BENCH_WARMUP_PAGES, BenchWindow, WindowRules, bench_fill,
-    bench_window, evidence, sized_repeat,
+    bench_window, evidence, phases, sized_repeat,
 };
 use bunko_sched::congestion::{summarize, widen_target};
 use bunko_sched::precision as policy;
@@ -243,47 +244,11 @@ fn ceiling_on(
     ceiling.max(derived).max(1)
 }
 
-/// The engine-stage placements a benchmark tries for this row: `[placed, "cpu"]` for a
-/// text-box recognizer (charspot-small, nar-small) that the engines `placed` on a GPU
-/// while the row left its engine stage unpinned (`asked` None or `auto`: a benchmark
-/// keeps the row's device pins), else none. On the CPU a text-box recognizer is a pool
-/// over every core, so a weak card can be slower than the host it sits in.
-fn engine_candidates(engine: &str, asked: Option<&str>, placed: &str) -> Vec<String> {
-    let textbox = matches!(engine, "charspot-small" | "nar-small");
-    let unpinned = asked.is_none_or(|a| a.is_empty() || a == "auto");
-    if textbox && unpinned && placed.starts_with("gpu") {
-        vec![placed.to_string(), "cpu".to_string()]
-    } else {
-        Vec::new()
-    }
-}
-
-/// The detect-stage placements a benchmark tries for this row: `[placed, "cpu"]` for the
-/// AnimeText block detector (`animetext-blocks`) that the engines `placed` (the first
-/// load's `stage_device.detect`) on a GPU while the row left its detect stage unpinned
-/// (`asked` None or `auto`: a benchmark keeps the row's device pins), else none. A weak
-/// card beside a busy engine can detect slower than the host's cores.
-fn detect_candidates(detector: &str, asked: Option<&str>, placed: &str) -> Vec<String> {
-    let unpinned = asked.is_none_or(|a| a.is_empty() || a == "auto");
-    if detector == "animetext-blocks" && unpinned && placed.starts_with("gpu") {
-        vec![placed.to_string(), "cpu".to_string()]
-    } else {
-        Vec::new()
-    }
-}
-
-/// Whether the CPU trial of [`engine_candidates`] (or [`detect_candidates`]) wins: the GPU keeps a tie within
-/// [`policy::PRECISION_TIE`] (5%), as the more accurate format does in
-/// `pick_precision`.
 /// A narrowing step measured at `rate` against the `peak` so far: `Some(new peak)`
 /// when it holds (within [`BENCH_HOLD`] of the peak; a faster one raises it), `None`
 /// when it costs more than that.
 fn narrowing_holds(rate: f64, peak: f64) -> Option<f64> {
     (rate >= peak * (1.0 - BENCH_HOLD)).then_some(rate.max(peak))
-}
-
-fn cpu_beats_gpu(gpu_pps: f64, cpu_pps: f64) -> bool {
-    gpu_pps < cpu_pps * (1.0 - policy::PRECISION_TIE)
 }
 
 /// Logical CPUs (SMT threads included).
@@ -1585,7 +1550,11 @@ impl<'a> BenchRun<'a> {
                 break;
             }
             self.precision_cov.completed.push(candidate.clone());
-            measured.push((candidate.clone(), self.trials[t].pages_per_second()));
+            // Decided on the rate as reported, so the library reaches the same pick.
+            measured.push((
+                candidate.clone(),
+                phases::reported_rate(self.trials[t].pages_per_second()),
+            ));
         }
         let picked = policy::pick_precision(&measured, usable);
         let winner = picked
@@ -1806,8 +1775,8 @@ impl<'a> BenchRun<'a> {
         self.engine_cov.completed.push(cpu.clone());
         self.engine_cov.stop = evidence::DONE;
         let (g, c) = (
-            self.trials[gpu_trial].pages_per_second(),
-            self.trials[cpu_trial].pages_per_second(),
+            phases::reported_rate(self.trials[gpu_trial].pages_per_second()),
+            phases::reported_rate(self.trials[cpu_trial].pages_per_second()),
         );
         let cpu_wins = cpu_beats_gpu(g, c);
         if measured.is_none() {
@@ -1973,8 +1942,8 @@ impl<'a> BenchRun<'a> {
         self.detect_cov.completed.push(cpu.clone());
         self.detect_cov.stop = evidence::DONE;
         let (g, c) = (
-            self.trials[gpu_trial].pages_per_second(),
-            self.trials[cpu_trial].pages_per_second(),
+            phases::reported_rate(self.trials[gpu_trial].pages_per_second()),
+            phases::reported_rate(self.trials[cpu_trial].pages_per_second()),
         );
         let cpu_wins = cpu_beats_gpu(g, c);
         if measured.is_none() {
@@ -2443,46 +2412,23 @@ fn apply_format(spec: &mut RowSpec, fmt: &str) {
     }
 }
 
-/// The formats `device` (a catalog entry; None: a device the catalog does not list,
-/// fp32 only) runs a row of `engine` in precision `mode` at, as the machine reports it
-/// (`policy::device_formats`: bf16 only where native for the auto modes — the rule the
-/// engines resolve with and the library judges with; a format only some engines run
-/// there counts for those only).
-fn row_device_formats(
-    engine: &str,
-    mode: &str,
-    device: Option<&bunko_proto::Device>,
-) -> BTreeSet<String> {
-    match device {
-        Some(d) => policy::device_formats(
-            mode,
-            &policy::formats_for_engine(&d.formats, &d.format_engines, Some(engine)),
-            d.provider.as_deref().or(Some("cpu")),
-            d.arch.as_deref(),
-        ),
-        None => BTreeSet::from([policy::FP32.to_string()]),
+/// A catalog device as [`phases::row_precision_candidates`] reads it.
+fn device_formats(d: &bunko_proto::Device) -> phases::DeviceFormats<'_> {
+    phases::DeviceFormats {
+        formats: &d.formats,
+        format_engines: &d.format_engines,
+        provider: d.provider.as_deref(),
+        arch: d.arch.as_deref(),
     }
 }
 
-/// The precision candidates a row of `engine` in precision `mode` tries on `device`
-/// (empty: nothing to try): what its mode can resolve to there, when that needs a
-/// benchmark (balanced/speed with more than one, or another backend of the format).
+/// The precision candidates a row of `engine` in precision `mode` tries on `device`.
 fn row_precision_candidates(
     engine: &str,
     mode: &str,
     device: Option<&bunko_proto::Device>,
 ) -> Vec<String> {
-    if !policy::is_precision_engine(engine) {
-        return Vec::new();
-    }
-    let mode = policy::normalize_mode(Some(mode)).unwrap_or(policy::DEFAULT_MODE);
-    let formats = row_device_formats(engine, mode, device);
-    let usable = policy::resolve_mode(engine, mode, Some(&formats), None, "").usable;
-    if policy::needs_bench(mode, &usable) {
-        usable
-    } else {
-        Vec::new()
-    }
+    phases::row_precision_candidates(engine, mode, device.map(device_formats))
 }
 
 #[cfg(test)]
