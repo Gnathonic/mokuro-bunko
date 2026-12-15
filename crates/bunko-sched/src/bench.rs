@@ -188,12 +188,6 @@ pub mod phases {
     pub fn cpu_beats_gpu(gpu_pps: f64, cpu_pps: f64) -> bool {
         gpu_pps < cpu_pps * (1.0 - policy::PRECISION_TIE)
     }
-
-    /// A rate as a trial reports it (four decimals): the processor decides on this very
-    /// number, so the library that checks its decisions reads the same one.
-    pub fn reported_rate(pps: f64) -> f64 {
-        crate::py::round_to(pps, 4)
-    }
 }
 
 /// `bench_fill(pages)`: emissions discarded as pipeline fill, `min(8, N/4)`, taken

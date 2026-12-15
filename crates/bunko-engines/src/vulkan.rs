@@ -1768,6 +1768,67 @@ mod tests {
         assert_eq!(wg.loads.load(Ordering::SeqCst), 1);
     }
 
+    /// Processor finding #4: a benchmark tells formats apart by what reads. Asked for
+    /// `fp32@ncnn` when ncnn will not load, WebGPU serves, and the load says so; when
+    /// ncnn loads and later loses the device midway, what the runner reads at by then
+    /// says WebGPU too, so no rate is credited to ncnn that WebGPU earned.
+    #[test]
+    fn a_benchmark_hears_the_runtime_that_reads_not_the_one_asked() {
+        use crate::session::ran_format;
+        let start = |ncnn: Arc<Fake>, wg: Arc<Fake>, store: Arc<VerdictStore>, dir: &Path| {
+            let loader: Arc<dyn Loader> = Arc::new(Fakes(vec![("ncnn", ncnn), ("webgpu", wg)]));
+            VulkanRecognizer::start(
+                loader,
+                store,
+                "hayai-nova",
+                &dev(),
+                cands(dir),
+                LoadOptions::default(),
+                Some(golden("a")),
+                crate::torch::recognizer_info(
+                    "hayai-nova",
+                    bunko_vlm::Precision::Fp32,
+                    bunko_vlm::Device::Gpu(0),
+                    16,
+                    512,
+                ),
+                None,
+            )
+            .unwrap()
+        };
+        let asked = |r: &VulkanRecognizer| ran_format("fp32", Some("ncnn"), Some(&r.runtime()));
+        // At the load: ncnn will not start, WebGPU serves.
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(VerdictStore::new(tmp.path().join(STATE_FILE)));
+        let ncnn = Arc::new(Fake {
+            load_err: Some("no ncnn here".into()),
+            ..Arc::into_inner(Fake::new("a")).unwrap()
+        });
+        let r = start(ncnn, Fake::new("a"), store, tmp.path());
+        assert_eq!(asked(&r), "fp32@webgpu");
+
+        // Midway: ncnn reads, then loses the device.
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(VerdictStore::new(tmp.path().join(STATE_FILE)));
+        let ncnn = Arc::new(Fake {
+            read_err_after: Some(2),
+            ..Arc::into_inner(Fake::new("a")).unwrap()
+        });
+        let r = start(ncnn, Fake::new("a"), store, tmp.path());
+        assert_eq!(asked(&r), "fp32@ncnn");
+        let crop = Rgb::from_raw(2, 1, vec![0; 6]).unwrap();
+        let lines = vec![CropSet::one(crop.clone()), CropSet::one(crop)];
+        r.read(&lines, None).unwrap();
+        assert_eq!(asked(&r), "fp32@ncnn");
+        r.read(&lines, None).unwrap();
+        assert_eq!(asked(&r), "fp32@webgpu", "the runtime failed over");
+
+        // libtorch served after both (no runtime reads): the plain format; a format that
+        // named no runtime stays plain whatever reads it.
+        assert_eq!(ran_format("fp32", Some("ncnn"), None), "fp32");
+        assert_eq!(ran_format("fp16", None, Some("ncnn")), "fp16");
+    }
+
     #[test]
     fn the_three_standings_from_the_shipped_exceptions() {
         let st = |rt, e, v, beside| standing(EXCEPTIONS, rt, e, "linux", v, None, beside);

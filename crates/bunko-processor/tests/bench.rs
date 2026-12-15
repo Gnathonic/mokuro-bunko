@@ -352,44 +352,6 @@ async fn trials_reach_their_window_in_few_feeds() {
     }
 }
 
-/// A benchmark the library bounds starts no trial past its budget and reports the best
-/// measured so far, as a search that did not finish: the library keeps nothing of it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_bounded_benchmark_ends_with_the_best_so_far() {
-    let config = FakeConfig {
-        page_delay: Duration::from_millis(12),
-        useful_width: 2,
-        ..Default::default()
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let path = sample(dir.path(), 16);
-    let (mut link, _fake) = start(config, dir.path());
-    let mut op = bench_op("bench-1", spec("fake", "auto-accuracy", &[]), &path, false);
-    if let Op::Bench(b) = &mut op {
-        // Less than one trial's window: the baseline is all there is time for.
-        b.budget_seconds = Some(0.3);
-    }
-    link.ops.send(op).await.unwrap();
-    let events = until_exit(&mut link.events, "bench-1", 120).await;
-    link.shutdown().await;
-    let seen = sort(events, "bench-1");
-    assert_eq!(seen.fatal, None);
-    let notes: Vec<&str> = seen
-        .trials
-        .iter()
-        .map(|t| t["note"].as_str().unwrap())
-        .collect();
-    assert_eq!(notes, ["auto"], "{:#?}", seen.trials);
-    let done = seen.done.clone().expect("bench_done");
-    assert_eq!(done["best"]["trial"], 1);
-    assert!(f(&done["best"]["pages_per_second"]) > 0.0);
-    // The budget cut it: never a finished search, however good the best so far.
-    assert_eq!(done["outcome"], "incomplete", "{done:#?}");
-    assert_eq!(done["reason"], "deadline");
-    assert_eq!(done["coverage"]["width"]["stop"], "deadline");
-    assert_eq!(done["coverage"]["width"]["searched_keys"], json!([]));
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_engines_ceiling_bounds_the_search() {
     let config = FakeConfig {
@@ -1037,11 +999,24 @@ mod evidence {
         pub engine_device: String,
         pub detect_device: Option<String>,
         pub width: u32,
+        /// Whether its `ready` says the engine stage's width (a runner may not).
+        pub report_width: bool,
+    }
+
+    /// One volume a runner was fed: its first and last page index (the runner's own
+    /// count) and whether it ended cancelled.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct Vol {
+        pub first: usize,
+        pub last: usize,
+        pub cancelled: bool,
     }
 
     type PageTime = Arc<dyn Fn(&Key, usize) -> f64 + Send + Sync>;
     type PageTest = Arc<dyn Fn(&Key, usize) -> bool + Send + Sync>;
     type OpenHook = Arc<dyn Fn(&mut Key, usize) -> Result<f64, String> + Send + Sync>;
+    type StatsHook = Arc<dyn Fn(&Key, usize) -> f64 + Send + Sync>;
+    type Midway = Arc<dyn Fn(&Key, usize) -> Option<String> + Send + Sync>;
 
     /// A pipeline whose pages take `page_time(key, page index)` seconds of the manual
     /// clock. `on_open(key, open index)` may change what a runner really runs (a clamp,
@@ -1057,10 +1032,18 @@ mod evidence {
         pub fails: Option<PageTest>,
         pub fatal: Option<PageTest>,
         pub on_open: Option<OpenHook>,
+        /// `on_stats(key, call index)`: seconds a runner's `stats()` takes on the clock
+        /// (the snapshot a trial takes before its first feed).
+        pub on_stats: Option<StatsHook>,
+        /// `midway(key, pages read)`: the format the runner reads at by then, when it is
+        /// no longer the one it opened with (a GPU runtime that failed over).
+        pub midway: Option<Midway>,
         /// The open (by index) at which `cancel` is cancelled, as it returns.
         pub cancel_at_open: Option<(usize, CancelToken)>,
         pub opens: AtomicUsize,
         pub opened: Mutex<Vec<Key>>,
+        /// Every volume fed, by every runner, with the runner's key.
+        pub volumes: Arc<Mutex<Vec<(Key, Vol)>>>,
     }
 
     impl Scripted {
@@ -1076,9 +1059,12 @@ mod evidence {
                 fails: None,
                 fatal: None,
                 on_open: None,
+                on_stats: None,
+                midway: None,
                 cancel_at_open: None,
                 opens: AtomicUsize::new(0),
                 opened: Mutex::new(Vec::new()),
+                volumes: Arc::new(Mutex::new(Vec::new())),
             }
         }
     }
@@ -1090,6 +1076,10 @@ mod evidence {
         page_time: PageTime,
         fails: Option<PageTest>,
         fatal: Option<PageTest>,
+        on_stats: Option<StatsHook>,
+        midway: Option<Midway>,
+        stats_calls: AtomicUsize,
+        volumes: Arc<Mutex<Vec<(Key, Vol)>>>,
         pages: AtomicUsize,
         started: f64,
     }
@@ -1181,6 +1171,7 @@ mod evidence {
                 engine_device,
                 detect_device,
                 width,
+                report_width: true,
             };
             if let Some(hook) = &self.on_open {
                 let load = hook(&mut key, index)?;
@@ -1201,32 +1192,18 @@ mod evidence {
                 page_time: self.page_time.clone(),
                 fails: self.fails.clone(),
                 fatal: self.fatal.clone(),
+                on_stats: self.on_stats.clone(),
+                midway: self.midway.clone(),
+                stats_calls: AtomicUsize::new(0),
+                volumes: self.volumes.clone(),
                 pages: AtomicUsize::new(0),
                 started: self.clock.monotonic(),
             }))
         }
     }
 
-    impl VolumeRunner for Runner {
-        fn ready(&self) -> ReadyInfo {
-            let mut stage_device =
-                BTreeMap::from([("engine".to_string(), self.key.engine_device.clone())]);
-            if let Some(d) = &self.key.detect_device {
-                stage_device.insert("detect".into(), d.clone());
-            }
-            ReadyInfo {
-                stage_workers: BTreeMap::from([("engine".to_string(), self.key.width)]),
-                stage_device,
-                precision: self.key.precision.clone(),
-                ..Default::default()
-            }
-        }
-
-        fn width_ceilings(&self) -> BTreeMap<String, u32> {
-            BTreeMap::from([("engine".into(), self.ceiling)])
-        }
-
-        fn stats(&self) -> Option<PipelineReport> {
+    impl Runner {
+        fn report(&self) -> Option<PipelineReport> {
             // The engine is the bottleneck (busy all the time): the verdict names it.
             let elapsed = (self.clock.monotonic() - self.started).max(0.001);
             let items = self.pages.load(Ordering::SeqCst) as u64;
@@ -1252,6 +1229,47 @@ mod evidence {
                 }],
             })
         }
+    }
+
+    impl VolumeRunner for Runner {
+        fn ready(&self) -> ReadyInfo {
+            let mut stage_device =
+                BTreeMap::from([("engine".to_string(), self.key.engine_device.clone())]);
+            if let Some(d) = &self.key.detect_device {
+                stage_device.insert("detect".into(), d.clone());
+            }
+            let stage_workers = if self.key.report_width {
+                BTreeMap::from([("engine".to_string(), self.key.width)])
+            } else {
+                BTreeMap::new()
+            };
+            ReadyInfo {
+                stage_workers,
+                stage_device,
+                precision: self.key.precision.clone(),
+                ..Default::default()
+            }
+        }
+
+        fn width_ceilings(&self) -> BTreeMap<String, u32> {
+            BTreeMap::from([("engine".into(), self.ceiling)])
+        }
+
+        fn precision_now(&self) -> Option<String> {
+            let midway = self.midway.as_ref()?;
+            midway(&self.key, self.pages.load(Ordering::SeqCst))
+        }
+
+        fn stats(&self) -> Option<PipelineReport> {
+            let call = self.stats_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(hook) = &self.on_stats {
+                let took = hook(&self.key, call);
+                if took > 0.0 {
+                    self.clock.advance(took);
+                }
+            }
+            self.report()
+        }
 
         fn run_volume(
             &self,
@@ -1264,9 +1282,22 @@ mod evidence {
             let pages = bunko_processor::bench::sample_pages(archive).map_err(RunError::Volume)?;
             let total = pages.len() as u32;
             progress(PageProgress::Started { pages: total });
+            let first = self.pages.load(Ordering::SeqCst);
+            let fed = |cancelled: bool| {
+                let last = self.pages.load(Ordering::SeqCst).saturating_sub(1);
+                self.volumes.lock().push((
+                    self.key.clone(),
+                    Vol {
+                        first,
+                        last,
+                        cancelled,
+                    },
+                ));
+            };
             let mut failed = 0;
             for i in 0..pages.len() {
                 if cancel.is_cancelled() {
+                    fed(true);
                     return Err(RunError::Cancelled);
                 }
                 let index = self.pages.fetch_add(1, Ordering::SeqCst);
@@ -1283,10 +1314,11 @@ mod evidence {
                 }
             }
             let _ = std::fs::write(out, b"{}");
+            fed(false);
             Ok(VolumeOutcome {
                 pages: total - failed,
                 failed_pages: failed,
-                stats: self.stats(),
+                stats: self.report(),
             })
         }
     }
@@ -1478,8 +1510,7 @@ mod evidence {
 
     /// Spec B1: a deadline at every place a search can be cut leaves it incomplete: before
     /// the second format, before the CPU placement, before the detect placement, while
-    /// widening, while narrowing, and midway through a refill (a window that needed a
-    /// second feed).
+    /// widening and while narrowing.
     #[test]
     fn a_deadline_anywhere_leaves_the_search_incomplete() {
         // The second format.
@@ -1564,20 +1595,7 @@ mod evidence {
         assert_eq!(done["outcome"], "incomplete", "{done:#?}");
         assert_eq!(done["coverage"]["width"]["stop"], "deadline");
 
-        // A refill: the first feed of the first trial is short (one pass of the
-        // sample), and the deadline passes before the second.
-        let p = Scripted::new(|_, _| 0.1);
-        let seen = bench(&p, op(row_of("fake", "auto-accuracy")), &budget(&p, 3));
-        let done = seen.done.clone().expect("bench_done");
-        assert_eq!(notes(&seen), ["auto"]);
-        assert_eq!(
-            seen.trials[0]["cut_by_deadline"], true,
-            "{:#?}",
-            seen.trials
-        );
-        assert!(f(&seen.trials[0]["window_seconds"]) < 20.0);
-        assert_eq!(done["outcome"], "incomplete");
-        assert_eq!(done["reason"], "deadline");
+        // A refill the deadline prevented: `a_refill_the_deadline_prevented_leaves_the_trial_cut`.
     }
 
     /// Processor finding #2: the CPU side of a placement loads, then fails while it is
@@ -1734,8 +1752,9 @@ mod evidence {
         assert_eq!(done["coverage"]["precision"]["completed"], json!(["fp16"]));
     }
 
-    /// Processor finding #5: a cancel that arrives while the winning format is loaded
-    /// again (the precision phase's last step) is a cancel: no `bench_done` at all.
+    /// Processor finding #5: a cancel that arrives during the last model load (the
+    /// second format's; the winner is not loaded again for nothing) is a cancel: no
+    /// `bench_done` at all.
     #[test]
     fn a_cancel_during_the_last_load_never_finishes_the_benchmark() {
         let mut p = Scripted::new(|k: &Key, _| match k.precision.as_deref() {
@@ -1746,9 +1765,8 @@ mod evidence {
         p.gpu_formats = Some(vec!["fp32".into(), "fp16".into()]);
         p.width_ceiling = 1;
         let cancel = CancelToken::new();
-        // Opens: the first load (fp16, which its trial reuses), fp32, then fp16 again
-        // to settle on it.
-        p.cancel_at_open = Some((2, cancel.clone()));
+        // Opens: the first load (fp16, which its trial reuses), then fp32, the last.
+        p.cancel_at_open = Some((1, cancel.clone()));
         let (result, seen) = bench_with(
             &p,
             op(row_of("hayai-nova", "auto-speed")),
@@ -1756,7 +1774,7 @@ mod evidence {
             32,
             &cancel,
         );
-        assert_eq!(p.opens.load(Ordering::SeqCst), 3, "{:?}", p.opened.lock());
+        assert_eq!(p.opens.load(Ordering::SeqCst), 2, "{:?}", p.opened.lock());
         assert_eq!(result, Err(BenchAbort::Cancelled));
         assert!(seen.done.is_none(), "{:#?}", seen.done);
     }
@@ -1766,14 +1784,22 @@ mod evidence {
     #[test]
     fn a_failed_page_inside_a_window_leaves_the_search_incomplete() {
         let mut p = Scripted::new(|_, _| 0.1);
-        // One failure well inside the first trial's window, in a volume the full
-        // window cancels before it ends.
-        p.fails = Some(Arc::new(|_, i| i == 60));
+        // One failure inside the first trial's window, in the volume its full window
+        // cancels: that volume never returns its count, only the pages leaving say it.
+        p.fails = Some(Arc::new(|_, i| i == 230));
         let seen = bench(
             &p,
             op(row_of("fake", "auto-accuracy")),
             &production(&p.clock),
         );
+        {
+            let volumes = p.volumes.lock();
+            let (_, v) = volumes
+                .iter()
+                .find(|(k, v)| k.width == 1 && v.first <= 230 && 230 <= v.last)
+                .expect("a volume read page 230");
+            assert!(v.cancelled, "the window cancelled it: {volumes:?}");
+        }
         assert_eq!(seen.trials[0]["failed_pages"], 1, "{:#?}", seen.trials);
         let done = seen.done.clone().expect("bench_done");
         assert_eq!(done["outcome"], "incomplete");
@@ -1802,5 +1828,411 @@ mod evidence {
         let p = Scripted::new(useful(2));
         let seen = bench(&p, legacy, &production(&p.clock));
         assert_eq!(seen.done.expect("bench_done")["outcome"], "complete");
+    }
+
+    /// Processor finding #12: decisions are made on the measured rates; four decimals
+    /// are for display and the wire. A GPU at 0.94996 pages/s is more than 5% slower
+    /// than a CPU at 1.0, so the CPU wins (rounded first, 0.9500 would tie and keep the
+    /// GPU). At 0.95004 the GPU keeps the tie. The format phase likewise: fp16, tried
+    /// first, at 0.94996 against fp32 at 1.0 is no tie, and fp32 is picked.
+    #[test]
+    fn a_placement_is_decided_on_the_measured_rates() {
+        for (fp16_rate, picked) in [(0.94996, "fp32"), (0.95004, "fp16")] {
+            let mut p = Scripted::new(move |k: &Key, _| match k.precision.as_deref() {
+                Some("fp16") => 1.0 / fp16_rate,
+                _ => 1.0,
+            });
+            p.engines = vec!["hayai-nova".into()];
+            p.gpu_formats = Some(vec!["fp32".into(), "fp16".into()]);
+            p.width_ceiling = 1;
+            let seen = bench(
+                &p,
+                op(row_of("hayai-nova", "auto-speed")),
+                &production(&p.clock),
+            );
+            assert_eq!(notes(&seen)[0], "precision fp16");
+            let done = seen.done.clone().expect("bench_done");
+            assert_eq!(done["outcome"], "complete", "{done:#?}");
+            assert_eq!(done["precision"], picked, "{fp16_rate}: {:#?}", seen.trials);
+        }
+        for (gpu_rate, cpu_wins) in [(0.94996, true), (0.95004, false)] {
+            let mut p = Scripted::new(move |k: &Key, _| match k.engine_device.as_str() {
+                "cpu" => 1.0,
+                _ => 1.0 / gpu_rate,
+            });
+            p.engines = vec!["nar-small".into()];
+            p.gpu_formats = Some(vec!["fp32".into()]);
+            p.width_ceiling = 1;
+            let seen = bench(
+                &p,
+                op(row_of("nar-small", "auto-accuracy")),
+                &production(&p.clock),
+            );
+            let done = seen.done.clone().expect("bench_done");
+            assert_eq!(done["outcome"], "complete", "{done:#?}");
+            let moved = if cpu_wins {
+                json!({"engine": "cpu"})
+            } else {
+                json!({})
+            };
+            assert_eq!(
+                done["best"]["stage_device"], moved,
+                "{gpu_rate}: {:#?}",
+                seen.trials
+            );
+        }
+    }
+
+    /// Processor finding #11: a refill the deadline prevented leaves the trial cut, even
+    /// when its feeds together span a full window. Feed one reads 32 pages at 0.5 s (a
+    /// short window); feed two reads three passes at 0.125 s (short again, 10.9 s), and
+    /// the deadline passes during it, so the larger feed that would have followed never
+    /// runs. The two feeds together span 23.5 s, at a rate neither feed had.
+    #[test]
+    fn a_refill_the_deadline_prevented_leaves_the_trial_cut() {
+        let pipeline = || {
+            let mut p = Scripted::new(|_, i| if i < 36 { 0.5 } else { 0.125 });
+            p.width_ceiling = 1;
+            p
+        };
+        let p = pipeline();
+        let seen = bench(&p, op(row_of("fake", "auto-accuracy")), &budget(&p, 28));
+        let t = &seen.trials[0];
+        assert!(
+            t["passes"].as_u64().unwrap() > 1,
+            "the second feed ran: {t:#?}"
+        );
+        assert!(
+            f(&t["window_seconds"]) >= 20.0,
+            "together they span it: {t:#?}"
+        );
+        assert_eq!(t["cut_by_deadline"], true, "{t:#?}");
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "incomplete", "{done:#?}");
+        assert_eq!(done["reason"], "deadline");
+
+        // Unbounded, the next feed runs and the trial is whole.
+        let p = pipeline();
+        let seen = bench(
+            &p,
+            op(row_of("fake", "auto-accuracy")),
+            &production(&p.clock),
+        );
+        assert_eq!(
+            seen.trials[0]["cut_by_deadline"], false,
+            "{:#?}",
+            seen.trials
+        );
+        assert_eq!(seen.done.expect("bench_done")["outcome"], "complete");
+
+        // A library that checks no evidence hears the cut one as fatal.
+        let p = pipeline();
+        let mut legacy = op(row_of("fake", "auto-accuracy"));
+        legacy.evidence = 0;
+        let (result, seen) = bench_with(&p, legacy, &budget(&p, 28), 32, &CancelToken::new());
+        assert!(seen.done.is_none(), "{:#?}", seen.done);
+        assert!(
+            matches!(&result, Err(BenchAbort::Fatal(e)) if e.contains("(deadline)")),
+            "{result:?}"
+        );
+    }
+
+    /// Processor finding #1: the deadline passes while a width trial prepares (the
+    /// snapshot it takes before its first feed blocks). Nothing of that trial is fed:
+    /// the search stops short at the deadline rather than measuring past it.
+    #[test]
+    fn a_deadline_that_passes_while_a_trial_prepares_leaves_it_unfed() {
+        let mut p = Scripted::new(|_, _| 0.1);
+        p.on_stats = Some(Arc::new(|k: &Key, call| {
+            if k.width == 2 && call == 0 {
+                100.0
+            } else {
+                0.0
+            }
+        }));
+        let seen = bench(&p, op(row_of("fake", "auto-accuracy")), &budget(&p, 60));
+        assert_eq!(notes(&seen), ["auto"], "{:#?}", seen.trials);
+        let fed = p
+            .volumes
+            .lock()
+            .iter()
+            .filter(|(k, _)| k.width == 2)
+            .count();
+        assert_eq!(fed, 0, "width 2 was never fed");
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "incomplete", "{done:#?}");
+        assert_eq!(done["reason"], "deadline");
+        assert_eq!(done["coverage"]["width"]["stop"], "deadline");
+    }
+
+    /// Processor finding #1: the winning format is not loaded again when nothing
+    /// follows that needs it, and no load starts past the deadline.
+    #[test]
+    fn the_winning_format_is_never_loaded_again_for_nothing() {
+        let pipeline = |ceiling: u32| {
+            let mut p = Scripted::new(|k: &Key, _| match k.precision.as_deref() {
+                Some("fp16") => 0.05,
+                _ => 0.1,
+            });
+            p.engines = vec!["hayai-nova".into()];
+            p.gpu_formats = Some(vec!["fp32".into(), "fp16".into()]);
+            p.width_ceiling = ceiling;
+            p
+        };
+        // One width only: the format phase is the whole search.
+        let p = pipeline(1);
+        let seen = bench(
+            &p,
+            op(row_of("hayai-nova", "auto-speed")),
+            &production(&p.clock),
+        );
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "complete", "{done:#?}");
+        assert_eq!(done["precision"], "fp16");
+        assert_eq!(p.opens.load(Ordering::SeqCst), 2, "{:?}", p.opened.lock());
+
+        // Widths to search, but the deadline passed during the last format's trial:
+        // nothing is loaded after it.
+        let p = pipeline(4);
+        let seen = bench(&p, op(row_of("hayai-nova", "auto-speed")), &budget(&p, 40));
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "incomplete", "{done:#?}");
+        assert_eq!(done["reason"], "deadline");
+        assert_eq!(p.opens.load(Ordering::SeqCst), 2, "{:?}", p.opened.lock());
+    }
+
+    /// Processor finding #14: the winning format ran with its detect stage on the GPU,
+    /// and every later load detects on the CPU (the card has no room left). The other
+    /// format, which loaded that way, did not run here as asked; the detect placement
+    /// the winner owes is still measured, never skipped as not applicable.
+    #[test]
+    fn a_detector_fallback_on_a_later_load_never_skips_the_placement_owed() {
+        let mut p = Scripted::new(|k: &Key, _| {
+            match (k.precision.as_deref(), k.detect_device.as_deref()) {
+                (_, Some("cpu")) => 0.2,
+                (Some("fp16"), _) => 0.05,
+                _ => 0.1,
+            }
+        });
+        p.engines = vec!["hayai-nova".into()];
+        p.gpu_formats = Some(vec!["fp32".into(), "fp16".into()]);
+        p.detect_on_gpu = true;
+        p.width_ceiling = 1;
+        p.on_open = Some(Arc::new(|k: &mut Key, i| {
+            if i >= 1 {
+                k.detect_device = Some("cpu".into());
+            }
+            Ok(0.0)
+        }));
+        let mut row = row_of("hayai-nova", "auto-speed");
+        row.detector = Some("animetext-blocks".into());
+        let seen = bench(&p, op(row), &production(&p.clock));
+        let done = seen.done.clone().expect("bench_done");
+        let detect = &done["coverage"]["detect_placement"];
+        assert_eq!(detect["completed"], json!(["gpu:0", "cpu"]), "{done:#?}");
+        assert_eq!(detect["stop"], "done");
+        assert_eq!(done["outcome"], "complete");
+        assert_eq!(
+            done["coverage"]["precision"]["unavailable"],
+            json!(["fp32"]),
+            "fp32 loaded with its detect stage moved"
+        );
+        assert_eq!(done["precision"], "fp16");
+        assert_eq!(
+            done["best"]["stage_device"],
+            json!({}),
+            "the GPU detects faster"
+        );
+    }
+
+    /// Processor finding #9: a width counts as searched only between two trials whose
+    /// runners said every width, on the same devices and format, differing in that
+    /// width alone.
+    #[test]
+    fn a_width_is_searched_only_against_a_comparable_trial() {
+        let check = |p: &Scripted, case: &str, searched: Value| {
+            let seen = bench(
+                p,
+                op(row_of("fake", "auto-accuracy")),
+                &production(&p.clock),
+            );
+            let done = seen.done.clone().expect("bench_done");
+            assert_eq!(done["outcome"], "incomplete", "{case}: {done:#?}");
+            assert_eq!(done["reason"], "unverified", "{case}");
+            assert_eq!(
+                done["coverage"]["width"]["searched_keys"], searched,
+                "{case}"
+            );
+        };
+        // The first runner does not say its engine width (it runs 2): nothing can be
+        // compared with it.
+        let mut p = Scripted::new(|_, _| 0.1);
+        p.derived_width = 2;
+        p.on_open = Some(Arc::new(|k: &mut Key, i| {
+            if i == 0 {
+                k.report_width = false;
+            }
+            Ok(0.0)
+        }));
+        check(&p, "a width not said", json!([]));
+
+        // Width 2 opens on the CPU (the card would not take a second worker).
+        let mut p = Scripted::new(|k: &Key, _| match k.engine_device.as_str() {
+            "cpu" => 0.02,
+            _ => 0.1,
+        });
+        p.gpu_formats = Some(vec!["fp32".into()]);
+        p.on_open = Some(Arc::new(|k: &mut Key, _| {
+            if k.width == 2 {
+                k.engine_device = "cpu".into();
+            }
+            Ok(0.0)
+        }));
+        check(&p, "another device", json!([]));
+
+        // Width 2 opens at another format.
+        let mut p = Scripted::new(|k: &Key, _| match k.precision.as_deref() {
+            Some("fp16") => 0.02,
+            _ => 0.1,
+        });
+        p.gpu_formats = Some(vec!["fp32".into()]);
+        p.on_open = Some(Arc::new(|k: &mut Key, _| {
+            if k.width == 2 {
+                k.precision = Some("fp16".into());
+            }
+            Ok(0.0)
+        }));
+        check(&p, "another format", json!([]));
+
+        // Narrowing: widening the derived 2 to 3 does not pay, and width 1 opens on the
+        // CPU.
+        let mut p = Scripted::new(|k: &Key, _| match k.engine_device.as_str() {
+            "cpu" => 0.02,
+            _ => 0.1,
+        });
+        p.gpu_formats = Some(vec!["fp32".into()]);
+        p.derived_width = 2;
+        p.width_ceiling = 3;
+        p.on_open = Some(Arc::new(|k: &mut Key, _| {
+            if k.width == 1 {
+                k.engine_device = "cpu".into();
+            }
+            Ok(0.0)
+        }));
+        // Widening to 3 was a fair comparison; narrowing to 1 is none.
+        check(&p, "another device, narrowing", json!(["engine"]));
+    }
+
+    /// Processor finding #4: the runtime fails over to another midway through a format's
+    /// window (its first reads on one, the rest on the other). The rate belongs to
+    /// neither format: the format phase cannot finish.
+    #[test]
+    fn a_format_that_changes_midway_through_its_window_is_no_evidence() {
+        let mut p = Scripted::new(|_, _| 0.1);
+        p.engines = vec!["hayai-nova".into()];
+        p.gpu_formats = Some(vec!["fp32".into(), "fp16".into()]);
+        p.width_ceiling = 1;
+        p.midway = Some(Arc::new(|k: &Key, pages| {
+            (k.precision.as_deref() == Some("fp16") && pages >= 20).then(|| "fp32".to_string())
+        }));
+        let seen = bench(
+            &p,
+            op(row_of("hayai-nova", "auto-speed")),
+            &production(&p.clock),
+        );
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "incomplete", "{done:#?}");
+        assert_eq!(done["reason"], "unverified");
+        let completed = done["coverage"]["precision"]["completed"].clone();
+        assert!(
+            !completed.as_array().unwrap().contains(&json!("fp16")),
+            "{completed}"
+        );
+    }
+
+    /// A benchmark the library bounds (`budget_seconds`) starts no trial past it and
+    /// reports the best measured so far, as a search that did not finish.
+    #[test]
+    fn a_bounded_benchmark_ends_with_the_best_so_far() {
+        let mut p = Scripted::new(|_, _| 0.1);
+        // Opening width 2 takes the rest of the bound.
+        p.on_open = Some(Arc::new(|k: &mut Key, _| {
+            Ok(if k.width == 2 { 30.0 } else { 0.0 })
+        }));
+        let mut bounded = op(row_of("fake", "auto-accuracy"));
+        bounded.budget_seconds = Some(40.0);
+        let seen = bench(&p, bounded, &production(&p.clock));
+        assert_eq!(notes(&seen), ["auto"], "{:#?}", seen.trials);
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["best"]["trial"], 1);
+        assert!(f(&done["best"]["pages_per_second"]) > 0.0);
+        assert_eq!(done["outcome"], "incomplete", "{done:#?}");
+        assert_eq!(done["reason"], "deadline");
+        assert_eq!(done["coverage"]["width"]["stop"], "deadline");
+        assert_eq!(done["coverage"]["width"]["searched_keys"], json!([]));
+    }
+
+    /// Replays of ordinary searches: a width that measures slower over a full window is
+    /// turned down and the search still ends whole; a pool wider than it is useful is
+    /// narrowed back; a sample whose pages all leave at one instant measures no rate.
+    #[test]
+    fn ordinary_searches_end_whole_or_say_why() {
+        // Slower when widened: kept at 1, whole.
+        let p = Scripted::new(|k: &Key, _| 0.1 * f64::from(k.width));
+        let seen = bench(
+            &p,
+            op(row_of("fake", "auto-accuracy")),
+            &production(&p.clock),
+        );
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(notes(&seen), ["auto", "widen engine to 2"]);
+        assert_eq!(done["outcome"], "complete", "{done:#?}");
+        assert_eq!(done["best"]["stage_workers"], json!({}));
+        assert_eq!(
+            done["coverage"]["width"]["searched_keys"],
+            json!(["engine"])
+        );
+
+        // Derived 3, useful 1: narrowed to 1 while it holds.
+        let mut p = Scripted::new(useful(1));
+        p.derived_width = 3;
+        let seen = bench(
+            &p,
+            op(row_of("fake", "auto-accuracy")),
+            &production(&p.clock),
+        );
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "complete", "{done:#?}");
+        assert_eq!(done["best"]["stage_workers"], json!({"engine": 1}));
+
+        // No time passes between pages: there is no rate to decide on.
+        let p = Scripted::new(|_, _| 0.0);
+        let seen = bench(
+            &p,
+            op(row_of("fake", "auto-accuracy")),
+            &production(&p.clock),
+        );
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "incomplete", "{done:#?}");
+        assert_eq!(done["reason"], "no_rate");
+    }
+
+    /// A result echoes the request it answers: its benchmark id, whether only the
+    /// precision was measured, and the row exactly as it was sent.
+    #[test]
+    fn a_result_echoes_the_request_it_answers() {
+        let p = Scripted::new(useful(2));
+        let asked = op(row_of("fake", "auto-accuracy"));
+        let seen = bench(&p, asked.clone(), &production(&p.clock));
+        let done = seen.done.expect("bench_done");
+        assert_eq!(
+            done["request"],
+            json!({
+                "bid": "bench-1",
+                "precision_only": false,
+                "spec": serde_json::to_value(&asked.spec).unwrap(),
+            }),
+            "{done:#?}"
+        );
     }
 }

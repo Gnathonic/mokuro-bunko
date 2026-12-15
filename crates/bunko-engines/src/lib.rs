@@ -1856,24 +1856,27 @@ impl EnginePipeline {
     }
 
     /// Load `engine`'s recognizer on `placement` at `precision`: libtorch when a pack
-    /// is loaded, else the ONNX recognizers when built in.
+    /// is loaded, else the ONNX recognizers when built in. Beside it, what reads now
+    /// for one on the Vulkan runtimes (it may fail over to another mid-run).
     fn recognizer(
         &self,
         spec: &RowSpec,
         placement: &Placement,
         precision: Precision,
         backend: Option<&str>,
-    ) -> Result<Arc<dyn Recognizer>, String> {
+    ) -> Result<(Arc<dyn Recognizer>, session::Reading), String> {
         #[cfg(feature = "torch")]
         if placement.provider == "vulkan" {
-            return self.vulkan_recognizer(spec, placement, precision, backend);
+            return self
+                .vulkan_recognizer(spec, placement, precision, backend)
+                .map(with_reading);
         }
         // A libtorch GPU's format on one of the Vulkan runtimes (`fp32@ncnn`); when none
         // of them starts there, libtorch's own fp32 serves.
         #[cfg(feature = "torch")]
         if let Some(rt) = backend {
             match self.vulkan_recognizer(spec, placement, precision, Some(rt)) {
-                Ok(r) => return Ok(r),
+                Ok(r) => return Ok(with_reading(r)),
                 Err(e) => warn!(
                     "{} on {} with {rt}: {e}; libtorch serves",
                     spec.engine, placement.device
@@ -1897,14 +1900,15 @@ impl EnginePipeline {
                     spec.engine, placement.device
                 );
                 if let Ok(v) = self.vulkan_recognizer(spec, placement, precision, None) {
-                    return Ok(v);
+                    return Ok(with_reading(v));
                 }
             }
-            return r;
+            return r.map(|r| (r, None));
         }
         #[cfg(feature = "onnx-vlm")]
         {
             self.onnx_recognizer(spec, placement, precision)
+                .map(|r| (r, None))
         }
         #[cfg(not(feature = "onnx-vlm"))]
         {
@@ -1924,7 +1928,7 @@ impl EnginePipeline {
         placement: &Placement,
         precision: Precision,
         backend: Option<&str>,
-    ) -> Result<Arc<dyn Recognizer>, String> {
+    ) -> Result<Arc<vulkan::VulkanRecognizer>, String> {
         let engine: &'static str = match spec.engine.as_str() {
             models::HAYAI => models::HAYAI,
             models::PADDLE => models::PADDLE,
@@ -2144,6 +2148,7 @@ impl EnginePipeline {
             primary: true,
         };
         self.recognizer(&spec, &placement, precision, None)
+            .map(|(r, _)| r)
     }
 
     fn open_session(&self, spec: &RowSpec) -> Result<EngineRunner, String> {
@@ -2229,6 +2234,7 @@ impl EnginePipeline {
             fast_gpu: placement.is_gpu() && self.bf16_native(placement),
         };
         let mut recognizer = None;
+        let mut reading: session::Reading = None;
         // The export set of a text-box recognizer's files (provenance), when they are ours.
         #[allow(unused_mut)]
         let mut textbox_release: Option<String> = None;
@@ -2297,7 +2303,7 @@ impl EnginePipeline {
         }
         if let Some(r) = &resolved {
             match self.recognizer(spec, &placement, r.precision, r.backend.as_deref()) {
-                Ok(rec) => recognizer = Some(rec),
+                Ok((rec, now)) => (recognizer, reading) = (Some(rec), now),
                 // A pack that cannot read this patch budget: updating it is the fix, and
                 // the CPU reads with the same pack (no slow run that ends in the same
                 // refusal).
@@ -2325,7 +2331,8 @@ impl EnginePipeline {
                     .map_err(both)?;
                     resolved = again;
                     let p = resolved.as_ref().map_or(Precision::Fp32, |r| r.precision);
-                    recognizer = Some(self.recognizer(spec, &placement, p, None).map_err(both)?);
+                    let (rec, now) = self.recognizer(spec, &placement, p, None).map_err(both)?;
+                    (recognizer, reading) = (Some(rec), now);
                 }
                 Err(e) => return Err(e),
             }
@@ -2461,12 +2468,19 @@ impl EnginePipeline {
             .map(|r| r.precision.to_string())
             .or_else(|| fixed.clone());
         // What ran, backend included (`fp32@ncnn`): the benchmark tells its candidates
-        // apart by it. The sidecar keeps the plain precision.
+        // apart by it, so it names the runtime that loaded, never the one asked for (a
+        // runtime asked for may not have started, and another, or libtorch, serves). The
+        // sidecar keeps the plain precision.
+        let reading_now = reading.as_ref().map(|now| now());
+        let backend = resolved.as_ref().and_then(|r| r.backend.clone());
         let ran = resolved
             .as_ref()
-            .map(|r| match &r.backend {
-                Some(b) => format!("{}@{b}", r.precision),
-                None => r.precision.to_string(),
+            .map(|r| {
+                session::ran_format(
+                    &r.precision.to_string(),
+                    r.backend.as_deref(),
+                    reading_now.as_deref(),
+                )
             })
             .or(fixed);
         let ready = ReadyInfo {
@@ -2485,6 +2499,8 @@ impl EnginePipeline {
             weights,
             precision,
             ready,
+            backend,
+            reading,
         };
         let engines = Arc::new(Engines {
             reader,
@@ -2501,6 +2517,13 @@ impl EnginePipeline {
         );
         Ok(runner)
     }
+}
+
+/// A recognizer on the Vulkan runtimes, with what reads now beside it.
+#[cfg(feature = "torch")]
+fn with_reading(v: Arc<vulkan::VulkanRecognizer>) -> (Arc<dyn Recognizer>, session::Reading) {
+    let now = v.clone();
+    (v, Some(Arc::new(move || now.runtime())))
 }
 
 impl PagePipeline for EnginePipeline {

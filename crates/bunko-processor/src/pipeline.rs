@@ -103,6 +103,15 @@ pub trait VolumeRunner: Send + Sync {
     fn width_ceilings(&self) -> BTreeMap<String, u32> {
         BTreeMap::new()
     }
+
+    /// The format the recognizer reads at right now, said as `ready().precision` says
+    /// it (`fp32@ncnn`), for a runner that can change it mid-run (a GPU runtime that
+    /// fails over to another). None: it never changes, `ready().precision` stands. A
+    /// benchmark checks it after each window: a rate measured across a change belongs to
+    /// no one format.
+    fn precision_now(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Everything about a volume the sidecar needs besides its pages.

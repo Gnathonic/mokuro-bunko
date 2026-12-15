@@ -41,7 +41,17 @@ pub struct SessionInfo {
     pub weights: Vec<(String, String)>,
     pub precision: Option<String>,
     pub ready: ReadyInfo,
+    /// The GPU runtime the format was asked on (`fp32@ncnn` asks for ncnn), when one was:
+    /// [`EngineRunner::precision_now`] names what reads, as `ready.precision` named it at
+    /// the load.
+    pub backend: Option<String>,
+    /// The runtime the recognizer reads with now, for one that may fail over to another
+    /// mid-run (the Vulkan runtimes); None: it reads with what it loaded on.
+    pub reading: Reading,
 }
+
+/// What reads now, for a recognizer that can change GPU runtimes mid-run.
+pub type Reading = Option<Arc<dyn Fn() -> String + Send + Sync>>;
 
 /// Volumes take a ticket at arrival and feed in ticket order.
 #[derive(Default)]
@@ -229,6 +239,16 @@ impl VolumeRunner for EngineRunner {
 
     fn width_ceilings(&self) -> BTreeMap<String, u32> {
         self.ceilings.clone()
+    }
+
+    fn precision_now(&self) -> Option<String> {
+        let precision = self.info.precision.as_deref()?;
+        let reading = self.info.reading.as_ref().map(|now| now());
+        Some(ran_format(
+            precision,
+            self.info.backend.as_deref(),
+            reading.as_deref(),
+        ))
     }
 
     fn stats(&self) -> Option<PipelineReport> {
@@ -455,6 +475,18 @@ fn sink(
         }
     }
     Ok((results, failed))
+}
+
+/// What a recognizer asked for `precision` on `asked` (a GPU runtime, for a
+/// backend-qualified format) reads at, said as a benchmark tells its candidates apart:
+/// `fp32@<runtime>` for the runtime `reading` now, the plain precision when libtorch
+/// serves instead (no runtime reads), and the plain precision for a format that named no
+/// runtime.
+pub fn ran_format(precision: &str, asked: Option<&str>, reading: Option<&str>) -> String {
+    match (asked, reading) {
+        (Some(_), Some(rt)) => format!("{precision}@{rt}"),
+        _ => precision.to_string(),
+    }
 }
 
 /// `ready.stage_device`: the stages that hold a model.
