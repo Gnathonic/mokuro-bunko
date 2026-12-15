@@ -10,6 +10,24 @@
   an installed 0.8.0-beta.2 pack keeps working and an update downloads no new pack.
   The speed-ups inside the pack (the libtorch and Vulkan recognizers) reach a pack
   installed with this release: a new install, or `mokuro-bunko install-ocr --force`.
+  - WebDAV cached `Depth: infinity` listings build a signed-in account's progress and
+    personal correction tails in one blocking job, resolve unambiguous root progress
+    files in a single directory scan (keeping full containment checks on `history/`),
+    and reuse the owned tail buffer with a bounded pool of reset level-6 deflate
+    encoders for identical gzip output.
+  - WebDAV `PROPFIND` parses valid `Depth` headers without allocating, renders simple
+    single-resource (`Depth: 0` and single-file) probes inline without a blocking hop,
+    and serves small uncompressed `Depth: 1` listings in one bounded pass without a
+    deflate/reinflate round trip.
+  - WebDAV local `GET` and range responses right-size their streaming read buffers to
+    the requested length (up to 64 KiB) while keeping reads lazy after headers.
+  - WebDAV `PUT` skips the no-op writability dispatch on local-only deployments, fuses
+    post-lock existence and writability checks into one job when a remote store is
+    mounted, and computes local post-hook `ETag`s inside the follow-up job with
+    independent failure recovery.
+  - WebDAV reads and catalog cover lookups resolve unique folded names directly from a
+    remote library's live index and reuse pure Unicode fold maps over freshly verified
+    local listings, keeping every reachability, symlink and shadowing check live.
 - **The server's web pages and their scripts revalidate instead of downloading
   again.**
   - `/_static` and `/catalog` answer with an `ETag` and send 304 for a matching
