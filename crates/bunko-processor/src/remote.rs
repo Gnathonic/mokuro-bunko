@@ -524,11 +524,13 @@ async fn connect(options: &ServeOptions) -> Result<Connected, ClientError> {
         .map(|s| s.availability());
     let install = options.install.as_ref().and_then(|rx| rx.borrow().clone());
     let availability = crate::session::availability_for(pause, install.as_ref());
+    let mut host = info.host;
+    crate::bench::announce(&mut host);
     let request = RegisterRequest {
         protocol: PROTOCOL_VERSION,
         name: Some(config.processor.name.clone()),
         public_name: config.processor.public_name.clone(),
-        host: info.host,
+        host,
         catalog: info.catalog,
         max_sessions: config.processor.max_sessions,
         availability,

@@ -46,7 +46,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use bunko_proto::{BenchOp, Catalog, Event, RowSpec};
+use bunko_proto::{BENCH_QUICK, BenchOp, Catalog, Event, HostInfo, RowSpec};
 use bunko_sched::bench::phases::{cpu_beats_gpu, detect_candidates, engine_candidates};
 use bunko_sched::bench::{
     BENCH_BUDGET_SECONDS, BENCH_GAIN, BENCH_HOLD, BENCH_MAX_PASSES, BENCH_MAX_TRIALS,
@@ -56,6 +56,10 @@ use bunko_sched::bench::{
 use bunko_sched::congestion::{summarize, widen_target};
 use bunko_sched::precision as policy;
 use bunko_sched::py::{float_value, round_int, round_to};
+use bunko_sched::quick::{
+    ESTIMATE, QUICK_TARGET_SECONDS, QuickVerdict, quick_cutoff, quick_decided_len, quick_verdict,
+    reason as quick_reason,
+};
 use bunko_sched::rate::{Clock, SystemClock};
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
@@ -90,6 +94,14 @@ pub struct BenchConfig {
     /// What a benchmark reads the time off (page instants, the budget, progress
     /// pacing); None: the real monotonic clock. Tests drive it by hand.
     pub clock: Option<BenchClock>,
+    /// How often a quick window's watcher reads the clock while a feed runs; None: no
+    /// watcher (a test that must see the refill guard work alone).
+    #[doc(hidden)]
+    pub quick_watch: Option<Duration>,
+    /// Tests: in every feed with a quick window, the worker thread of this index
+    /// (0-based) fails to start, as on a host out of threads.
+    #[doc(hidden)]
+    pub fail_worker_spawn: Option<usize>,
 }
 
 /// The clock of [`BenchConfig::clock`].
@@ -115,6 +127,8 @@ impl Default for BenchConfig {
             jobs: 1,
             workers_budget: None,
             clock: None,
+            quick_watch: Some(QUICK_WATCH),
+            fail_worker_spawn: None,
         }
     }
 }
@@ -180,6 +194,15 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
         .map(|s| s.to_string())
         .or_else(|| payload.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "a panic".to_string())
+}
+
+/// Name the benchmark modes this build runs beside the full search in what it says
+/// about its host (`HostInfo.bench_modes`): a library asks for the quick first estimate
+/// only from a processor that names it.
+pub fn announce(host: &mut HostInfo) {
+    if !host.bench_modes.iter().any(|m| m == BENCH_QUICK) {
+        host.bench_modes.push(BENCH_QUICK.to_string());
+    }
 }
 
 fn r3(x: f64) -> Value {
@@ -544,11 +567,73 @@ struct Measured {
     cut_by_deadline: bool,
 }
 
-/// One feed: `(wall seconds, emissions, failed pages)`.
+/// Whether a feed has measured enough, judged on every page so far (its own and the
+/// earlier feeds' of the same window).
+type StopWhen<'a> = dyn Fn(&[f64]) -> bool + Sync + 'a;
+
+/// A feed's worker thread, counted while it runs (the quick window's watcher stops
+/// when none is left).
+struct Running<'a>(&'a AtomicUsize);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// How often the quick window's watcher reads the clock while a feed runs.
+const QUICK_WATCH: Duration = Duration::from_millis(10);
+
+/// One feed: `(wall seconds, emissions, failed pages)`, and the volume (sample pass)
+/// each emission came from.
 struct Fed {
     seconds: f64,
     emissions: Vec<f64>,
+    volumes: Vec<usize>,
     failed_pages: usize,
+    /// Volumes it started (none: stopped before any work, a refill past the limit).
+    started: usize,
+}
+
+/// A quick estimate as measured: the verdict, the feeds it took, and what the window
+/// held when it was decided ([`quick_measured`]), for the log and `bench_done`.
+struct QuickRun {
+    verdict: QuickVerdict,
+    feeds: usize,
+    measured: Map<String, Value>,
+}
+
+impl QuickRun {
+    /// Decided before anything was fed.
+    fn nothing(why: &'static str) -> QuickRun {
+        QuickRun {
+            verdict: QuickVerdict::NoEstimate(why),
+            feeds: 0,
+            measured: quick_measured(&[], &[], 0),
+        }
+    }
+}
+
+/// What a quick window held at its decision, whatever it was: its pages after the
+/// fill, its span by the clock, and the feed boundaries inside it (`marks`: indices of
+/// each later feed's first page) with their seconds.
+fn quick_measured(emissions: &[f64], marks: &[usize], fill: usize) -> Map<String, Value> {
+    let measured = emissions.get(fill..).unwrap_or(&[]);
+    let span = match (measured.first(), measured.last()) {
+        (Some(a), Some(b)) => b - a,
+        _ => 0.0,
+    };
+    let edges: Vec<f64> = marks
+        .iter()
+        .filter(|m| **m > fill && **m < emissions.len())
+        .map(|m| emissions[*m] - emissions[*m - 1])
+        .collect();
+    let mut m = Map::new();
+    m.insert("pages_measured".into(), json!(measured.len()));
+    m.insert("window_seconds".into(), r3(span));
+    m.insert("boundaries".into(), json!(edges.len()));
+    m.insert("boundary_seconds".into(), r3(edges.iter().sum()));
+    m
 }
 
 /// Everything one benchmark run needs.
@@ -696,6 +781,11 @@ impl<'a> BenchRun<'a> {
         self.op.bid.clone()
     }
 
+    /// The quick first estimate ([`bunko_sched::quick`]), not the full search.
+    fn quick(&self) -> bool {
+        self.op.mode.as_deref() == Some(BENCH_QUICK)
+    }
+
     fn since_origin(&self) -> f64 {
         self.clock.monotonic() - self.origin
     }
@@ -766,6 +856,10 @@ impl<'a> BenchRun<'a> {
 
     /// The row as one trial runs it.
     fn spec_for(&self, widths: Option<&[u32]>, precision: Option<&str>) -> RowSpec {
+        if self.quick() {
+            // The row as the machine runs it now: its pools, its devices and its pick.
+            return self.op.spec.clone();
+        }
         let mut spec = self.op.spec.clone();
         spec.precision_pick = None;
         spec.precision_why.clear();
@@ -898,6 +992,10 @@ impl<'a> BenchRun<'a> {
     /// everything that prepares it is done: that reading is both the deadline check and
     /// the feed's start. None: the deadline had passed by then, and nothing was fed.
     /// The warm-up (`trial` 0) is discarded, so the deadline never stops it.
+    ///
+    /// `quick_limit`: a quick window's limit. The feed is cancelled once that long has
+    /// passed since the first page after the fill (this feed's or an earlier one's),
+    /// whether or not another page comes.
     #[allow(clippy::too_many_arguments)]
     fn feed(
         &self,
@@ -910,6 +1008,8 @@ impl<'a> BenchRun<'a> {
         pass_index: usize,
         widths: &[u32],
         stop_at: Option<f64>,
+        stop_when: Option<&StopWhen<'_>>,
+        quick_limit: Option<f64>,
     ) -> Result<Option<Fed>, BenchAbort> {
         let Some(loaded) = self.current.as_ref() else {
             return Err(BenchAbort::Fatal("no pipeline is loaded".into()));
@@ -917,6 +1017,7 @@ impl<'a> BenchRun<'a> {
         let runner = loaded.runner.as_ref();
         let jobs = pages * repeat;
         let mine: Mutex<Vec<f64>> = Mutex::new(Vec::with_capacity(jobs));
+        let volumes: Mutex<Vec<usize>> = Mutex::new(Vec::with_capacity(jobs));
         let announced: Mutex<Option<f64>> = Mutex::new(None);
         let failure: Mutex<Option<BenchAbort>> = Mutex::new(None);
         // Failed pages as they left the pipeline, and as the volumes reported them (a
@@ -924,8 +1025,10 @@ impl<'a> BenchRun<'a> {
         let failed_at_sink = AtomicUsize::new(0);
         let failed_reported = AtomicUsize::new(0);
         let next = AtomicUsize::new(0);
+        let started_volumes = AtomicUsize::new(0);
         let run_cancel = self.cancel.child_token();
         let threads = runner.overlap().clamp(1, 2).min(repeat.max(1));
+        let running = AtomicUsize::new(threads);
         let now = self.clock.monotonic();
         if trial > 0 && now >= self.deadline {
             return Ok(None);
@@ -933,13 +1036,14 @@ impl<'a> BenchRun<'a> {
         let started = now - self.origin;
         let interval = self.config.progress_interval.as_secs_f64();
         let stage_workers = self.map(widths);
-        let record = |failed: bool| {
+        let record = |failed: bool, volume: usize| {
             if failed {
                 failed_at_sink.fetch_add(1, Ordering::SeqCst);
             }
             let mut list = mine.lock();
             let now = self.since_origin();
             list.push(now);
+            volumes.lock().push(volume);
             // The window is full: the rest of the feed is not needed.
             if let (Some(want), Some(first), Some(last)) = (stop_at, list.get(fill), list.last())
                 && last - first >= want
@@ -947,7 +1051,22 @@ impl<'a> BenchRun<'a> {
             {
                 run_cancel.cancel();
             }
+            // Decided on every page so far, this feed's and the earlier ones'.
+            if let Some(stop) = stop_when
+                && !run_cancel.is_cancelled()
+            {
+                let mut all = so_far.to_vec();
+                all.extend_from_slice(&list);
+                if stop(&all) {
+                    run_cancel.cancel();
+                }
+            }
             if trial == 0 {
+                return;
+            }
+            // A quick feed stopped (decided, or the watcher at the limit) says no more:
+            // a page let out after it is in no window, so in no progress either.
+            if quick_limit.is_some() && run_cancel.is_cancelled() {
                 return;
             }
             let mut last = announced.lock();
@@ -969,7 +1088,16 @@ impl<'a> BenchRun<'a> {
             detail.insert("pages_done".into(), json!(list.len()));
             detail.insert("pages".into(), json!(jobs));
             detail.insert("stage_workers".into(), Value::Object(stage_workers.clone()));
-            detail.insert("pages_per_second".into(), r4(running.pages_per_second));
+            // A quick window's rate is its in-feed rate, known at its verdict: none
+            // is said before it (this one would count the pauses between feeds).
+            detail.insert(
+                "pages_per_second".into(),
+                if quick_limit.is_some() {
+                    Value::Null
+                } else {
+                    r4(running.pages_per_second)
+                },
+            );
             detail.insert("window_seconds".into(), r3(running.window_seconds));
             detail.insert("pages_measured".into(), json!(running.pages_measured));
             drop(list);
@@ -978,15 +1106,54 @@ impl<'a> BenchRun<'a> {
                 detail,
             });
         };
+        // A quick estimate's limit runs from the first page after the fill, whether
+        // or not another page comes: past it, the feed stops (a refill that crossed
+        // it starts nothing).
+        let past_limit = |limit: f64| {
+            let first = match so_far.get(fill) {
+                Some(t) => Some(*t),
+                None => mine.lock().get(fill - so_far.len()).copied(),
+            };
+            first.is_some_and(|t| self.since_origin() >= t + limit)
+        };
+        if quick_limit.is_some_and(past_limit) {
+            run_cancel.cancel();
+        }
+        // A thread that cannot start (the host out of threads): the feed fails, and
+        // what did start is told to stop, so nothing waits on a thread that never ran.
+        let not_started = |e: std::io::Error, left: usize| {
+            running.fetch_sub(left, Ordering::SeqCst);
+            failure.lock().get_or_insert(BenchAbort::Fatal(format!(
+                "a benchmark thread could not start: {e}"
+            )));
+            run_cancel.cancel();
+        };
         std::thread::scope(|scope| {
-            for _ in 0..threads {
-                scope.spawn(|| {
+            if let (Some(limit), Some(every)) = (quick_limit, self.config.quick_watch) {
+                let (running, run_cancel, past_limit) = (&running, &run_cancel, &past_limit);
+                let watcher = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    while running.load(Ordering::SeqCst) > 0 && !run_cancel.is_cancelled() {
+                        if past_limit(limit) {
+                            run_cancel.cancel();
+                            return;
+                        }
+                        std::thread::sleep(every);
+                    }
+                });
+                if let Err(e) = watcher {
+                    not_started(e, 0);
+                }
+            }
+            for index in 0..threads {
+                let work = || {
+                    let _running = Running(&running);
                     loop {
                         let index = next.fetch_add(1, Ordering::SeqCst);
                         if index >= repeat || run_cancel.is_cancelled() {
                             return;
                         }
                         let seq = self.volumes.fetch_add(1, Ordering::SeqCst);
+                        started_volumes.fetch_add(1, Ordering::SeqCst);
                         let name = format!("bench-{seq}.mokuro");
                         let out = self.workspace.join(&name);
                         let meta = VolumeMeta {
@@ -999,8 +1166,8 @@ impl<'a> BenchRun<'a> {
                             sidecar_name: name,
                         };
                         let progress = |p: PageProgress| match p {
-                            PageProgress::Page { .. } => record(false),
-                            PageProgress::PageFailed { .. } => record(true),
+                            PageProgress::Page { .. } => record(false, seq),
+                            PageProgress::PageFailed { .. } => record(true, seq),
                             PageProgress::Started { .. } => {}
                         };
                         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -1041,7 +1208,20 @@ impl<'a> BenchRun<'a> {
                             }
                         }
                     }
-                });
+                };
+                let started =
+                    if quick_limit.is_some() && self.config.fail_worker_spawn == Some(index) {
+                        Err(std::io::Error::other("refused by the test"))
+                    } else {
+                        std::thread::Builder::new()
+                            .spawn_scoped(scope, work)
+                            .map(drop)
+                    };
+                if let Err(e) = started {
+                    // This thread and the ones after it never run.
+                    not_started(e, threads - index);
+                    break;
+                }
             }
         });
         if let Some(abort) = failure.into_inner() {
@@ -1063,7 +1243,9 @@ impl<'a> BenchRun<'a> {
         Ok(Some(Fed {
             seconds,
             emissions: mine,
+            volumes: volumes.into_inner(),
             failed_pages: failed,
+            started: started_volumes.into_inner(),
         }))
     }
 
@@ -1098,6 +1280,8 @@ impl<'a> BenchRun<'a> {
                 feeds + 1,
                 widths,
                 Some(rules.min_window_seconds),
+                None,
+                None,
             )?
             else {
                 if per_feed.is_empty() {
@@ -2280,14 +2464,25 @@ impl<'a> BenchRun<'a> {
         self.check()?;
 
         // A short discarded pass: the first trial does not pay for the first page.
-        let warm_emissions =
-            match self.feed(&warm, warm_pages.len(), 1, 0, &[], 0, 1, &derived, None) {
-                Ok(done) => done.map(|d| d.emissions).unwrap_or_default(),
-                Err(BenchAbort::Fatal(e)) => {
-                    return Err(BenchAbort::Fatal(format!("the warm-up pass failed: {e}")));
-                }
-                Err(e) => return Err(e),
-            };
+        let warm_emissions = match self.feed(
+            &warm,
+            warm_pages.len(),
+            1,
+            0,
+            &[],
+            0,
+            1,
+            &derived,
+            None,
+            None,
+            None,
+        ) {
+            Ok(done) => done.map(|d| d.emissions).unwrap_or_default(),
+            Err(BenchAbort::Fatal(e)) => {
+                return Err(BenchAbort::Fatal(format!("the warm-up pass failed: {e}")));
+            }
+            Err(e) => return Err(e),
+        };
         let _ = std::fs::remove_file(&warm);
         let startup = warm_emissions
             .first()
@@ -2297,9 +2492,14 @@ impl<'a> BenchRun<'a> {
             "benchmark {}: first page after {startup:.1}s (of which {loaded:.1}s was loading the models)",
             self.op.bid
         );
-        let tunable = self.tunable(&derived) && !self.op.precision_only;
-        let usable = self.precision_candidates();
-        let placements = if self.op.precision_only {
+        let quick = self.quick();
+        let tunable = self.tunable(&derived) && !self.op.precision_only && !quick;
+        let usable = if quick {
+            Vec::new()
+        } else {
+            self.precision_candidates()
+        };
+        let placements = if self.op.precision_only || quick {
             Vec::new()
         } else {
             engine_candidates(
@@ -2313,7 +2513,7 @@ impl<'a> BenchRun<'a> {
                 asked_devices.get("engine").map_or("", String::as_str),
             )
         };
-        let detects = if self.op.precision_only {
+        let detects = if self.op.precision_only || quick {
             Vec::new()
         } else {
             detect_candidates(
@@ -2367,12 +2567,19 @@ impl<'a> BenchRun<'a> {
         ready.insert("stage_workers".into(), json!(self.map(&derived)));
         // Later model loads are said as `loading`, each trial as `measuring`.
         ready.insert("reports_phases".into(), json!(true));
+        if quick {
+            ready.insert("mode".into(), json!(BENCH_QUICK));
+        }
         self.emit(Event::BenchReady {
             bid: self.bid(),
             detail: ready,
         });
         self.ready_said = true;
         *self.phase_said.lock() = "measuring";
+        if quick {
+            let run = self.quick_estimate(&derived)?;
+            return self.finish_quick(run, &derived, &asked_devices);
+        }
 
         let mut winner = if usable.is_empty() {
             None
@@ -2456,6 +2663,252 @@ impl<'a> BenchRun<'a> {
             self.search(&derived, winner)?
         };
         self.finish(&asked_devices, &derived, searched)
+    }
+
+    /// The quick first estimate: the sample fed at the row's own settings until one
+    /// window after the fill, carried across feeds, is decided ([`quick_verdict`]). It
+    /// is a baseline and nothing more: no other setting is tried.
+    ///
+    /// The first decision is final, with the pages it was made on: pages a runner
+    /// still lets out after it (the rest of a batch, another volume) change nothing,
+    /// though a failed page, a cancel or another runtime still means no estimate. The
+    /// window ends at its limit after its first page whether or not another page comes
+    /// ([`Self::feed`]'s `quick_limit`), and no feed starts past it.
+    fn quick_estimate(&mut self, widths: &[u32]) -> Result<QuickRun, BenchAbort> {
+        if self.current.as_ref().is_some_and(|l| l.renamed.is_some()) || self.runtime_changed() {
+            // Another runtime reads than the format names: no evidence of anything.
+            return Ok(QuickRun::nothing(quick_reason::UNVERIFIED));
+        }
+        let rules = self.config.rules.clone();
+        let fill = bench_fill(self.pages);
+        let limit = rules.min_window_seconds;
+        // Where each feed after the first began (an index into the emissions): the edge
+        // before it is a feed boundary, no part of the pipeline's rate.
+        let marks: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+        let frozen: Mutex<Option<(QuickVerdict, usize)>> = Mutex::new(None);
+        let stop = |all: &[f64]| {
+            let mut first = frozen.lock();
+            if first.is_some() {
+                return true;
+            }
+            match quick_verdict(all, &marks.lock(), fill, limit, false) {
+                QuickVerdict::Measuring => false,
+                decided => {
+                    *first = Some((decided, quick_decided_len(all, fill, limit)));
+                    true
+                }
+            }
+        };
+        let mut emissions: Vec<f64> = Vec::new();
+        let mut volumes: Vec<usize> = Vec::new();
+        let mut repeat = self.carried.load(Ordering::SeqCst).max(1);
+        let mut feeds = 0usize;
+        let past_cutoff = |emissions: &[f64], now: f64| {
+            quick_cutoff(emissions, fill, limit).is_some_and(|cut| now >= cut)
+        };
+        let (verdict, prefix) = loop {
+            if past_cutoff(&emissions, self.since_origin()) {
+                break (
+                    quick_verdict(&emissions, &marks.lock(), fill, limit, true),
+                    quick_decided_len(&emissions, fill, limit),
+                );
+            }
+            {
+                let mut marks = marks.lock();
+                if !emissions.is_empty() && marks.last() != Some(&emissions.len()) {
+                    marks.push(emissions.len());
+                }
+            }
+            let Some(fed) = self.feed(
+                &self.sample,
+                self.pages,
+                repeat,
+                1,
+                &emissions,
+                fill,
+                feeds + 1,
+                widths,
+                None,
+                Some(&stop),
+                Some(limit),
+            )?
+            else {
+                break (
+                    QuickVerdict::NoEstimate(evidence::DEADLINE),
+                    quick_decided_len(&emissions, fill, limit),
+                );
+            };
+            // Only a feed that started work is one (a refill stopped at its start is not).
+            if fed.started > 0 {
+                feeds += 1;
+            }
+            let grown = sized_repeat(self.pages, &fed.emissions, fed.seconds, repeat, &rules);
+            emissions.extend(fed.emissions);
+            volumes.extend(fed.volumes);
+            if fed.failed_pages > 0 {
+                tracing::warn!(
+                    "benchmark {}: {} sample page(s) failed; no estimate",
+                    self.op.bid,
+                    fed.failed_pages
+                );
+                // Said with the pages it was decided on, when it was (a page that
+                // failed as the feed drained after it still vetoes it).
+                let at = frozen
+                    .lock()
+                    .take()
+                    .map_or_else(|| quick_decided_len(&emissions, fill, limit), |(_, at)| at);
+                break (QuickVerdict::NoEstimate(quick_reason::FAILED_PAGES), at);
+            }
+            if let Some((decided, at)) = frozen.lock().take() {
+                break (decided, at);
+            }
+            let ended = fed.started == 0
+                || feeds >= self.config.max_passes.max(1)
+                || grown <= repeat
+                || past_cutoff(&emissions, self.since_origin());
+            match quick_verdict(&emissions, &marks.lock(), fill, limit, ended) {
+                QuickVerdict::Measuring => repeat = grown,
+                decided => break (decided, quick_decided_len(&emissions, fill, limit)),
+            }
+        };
+        let marks = marks.into_inner();
+        // The sample passes the decision rests on (a feed can run several).
+        let mut passes: Vec<usize> = volumes[..prefix.min(volumes.len())].to_vec();
+        passes.sort_unstable();
+        passes.dedup();
+        let verdict = match verdict {
+            QuickVerdict::Estimate(mut q) => {
+                q.window.passes = passes.len();
+                q.window.short_window = q.window.window_seconds < rules.short_window_seconds;
+                QuickVerdict::Estimate(q)
+            }
+            other => other,
+        };
+        Ok(QuickRun {
+            verdict,
+            feeds,
+            measured: quick_measured(&emissions[..prefix], &marks, fill),
+        })
+    }
+
+    /// The loaded runner reads at another format than it opened with (a GPU runtime
+    /// that failed over): nothing it measured is evidence for the format it names.
+    fn runtime_changed(&self) -> bool {
+        self.current.as_ref().is_some_and(|l| {
+            l.runner
+                .precision_now()
+                .is_some_and(|now| Some(&now) != l.ready.precision.as_ref())
+        })
+    }
+
+    /// Say the quick estimate's `bench_done`: `outcome` [`ESTIMATE`], with the rate
+    /// when the window was stable and the reason when it was not. It names no best, no
+    /// pick and no widths to keep: the library shows it and keeps none of it.
+    fn finish_quick(
+        &mut self,
+        run: QuickRun,
+        widths: &[u32],
+        asked_devices: &BTreeMap<String, String>,
+    ) -> Result<(), BenchAbort> {
+        // Whatever ended it (a decision, a failed page, the budget): a runner that reads
+        // at another format by now measured nothing that format can be named for.
+        let verdict = if self.runtime_changed() {
+            QuickVerdict::NoEstimate(quick_reason::UNVERIFIED)
+        } else {
+            run.verdict
+        };
+        let (estimate, reason) = match verdict {
+            QuickVerdict::Estimate(q) => {
+                let rate = q.window.pages_per_second;
+                let mut m = Map::new();
+                m.insert("pages_per_second".into(), r4(rate));
+                m.insert(
+                    "seconds_per_page".into(),
+                    if rate > 0.0 {
+                        r4(1.0 / rate)
+                    } else {
+                        Value::Null
+                    },
+                );
+                m.extend(q.to_map());
+                (Value::Object(m), None)
+            }
+            QuickVerdict::NoEstimate(why) => (Value::Null, Some(why)),
+            QuickVerdict::Measuring => (Value::Null, Some(evidence::NOT_REACHED)),
+        };
+        match reason {
+            None => tracing::info!(
+                "benchmark {}: a first estimate of {} pages/s; the full search follows",
+                self.op.bid,
+                estimate["pages_per_second"]
+            ),
+            Some(why) => tracing::info!(
+                "benchmark {}: no first estimate ({why}); the full search follows",
+                self.op.bid
+            ),
+        }
+        let m = &run.measured;
+        tracing::info!(
+            "benchmark {}: the first-estimate window held {} page(s) over {} s after the fill, in {} feed(s), with {} feed boundary(ies) left out ({} s)",
+            self.op.bid,
+            m["pages_measured"],
+            m["window_seconds"],
+            run.feeds,
+            m["boundaries"],
+            m["boundary_seconds"]
+        );
+        let mut done = Map::new();
+        done.insert("mode".into(), json!(BENCH_QUICK));
+        done.insert("feeds".into(), json!(run.feeds));
+        done.insert("measured".into(), Value::Object(run.measured));
+        done.insert("outcome".into(), json!(ESTIMATE));
+        done.insert("reason".into(), json!(reason));
+        done.insert("estimate".into(), estimate);
+        done.insert("baseline".into(), Value::Null);
+        done.insert("best".into(), Value::Null);
+        // A disputed format is not named: what ran is not known.
+        if let Some(p) = self
+            .current
+            .as_ref()
+            .and_then(|l| l.ready.precision.clone())
+            .filter(|_| reason != Some(quick_reason::UNVERIFIED))
+        {
+            done.insert("precision".into(), json!(p));
+            done.insert("precision_mode".into(), json!(self.mode));
+        }
+        // The runner goes before the machine hears the benchmark ended: the library
+        // releases the machine on `bench_done`, and its next session may need the
+        // card this runner holds.
+        self.current = None;
+        done.insert("stage_workers".into(), Value::Object(self.map(widths)));
+        done.insert("stage_device".into(), json!(asked_devices));
+        done.insert(
+            "target_window_seconds".into(),
+            float_value(QUICK_TARGET_SECONDS),
+        );
+        done.insert(
+            "limit_window_seconds".into(),
+            float_value(self.config.rules.min_window_seconds),
+        );
+        let (rss, vram) = self.peaks();
+        done.insert("peak_rss_mb".into(), rss);
+        done.insert("peak_vram_mb".into(), vram);
+        done.insert("evidence".into(), json!(bunko_proto::BENCH_EVIDENCE));
+        done.insert(
+            "request".into(),
+            json!({
+                "bid": self.op.bid,
+                "precision_only": self.op.precision_only,
+                "spec": self.op.spec,
+                "mode": BENCH_QUICK,
+            }),
+        );
+        self.check()?;
+        self.emit(Event::BenchDone {
+            bid: self.bid(),
+            detail: done,
+        });
+        Ok(())
     }
 
     /// Say `bench_done`: the result, what each phase covered and whether the search

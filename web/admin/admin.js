@@ -892,6 +892,8 @@ function renderProcessors(data) {
     body.innerHTML = processorRowsHtml(rows, procSpeed);
     // The cards' History lines add these numbers up: refreshed in place.
     if (genRows.length) benchRefreshAll();
+    // The machines' work changed: a slot whose pools were saved is read again.
+    benchWatchAll();
     const remote = rows.filter((p) => !p.local).length;
     const last = data.last_disconnect;
     if (remote === 0 && !data.local_processing) {
@@ -2747,7 +2749,7 @@ function genLocalNoteHtml(row) {
         // result above offers Apply). Either way it is not measured again.
         bits.push('Not configured by hand: this server runs the derived sizes (already measured, so it is not benchmarked again).');
     } else {
-        bits.push('Not configured by hand: this server benchmarks it before it runs it.');
+        bits.push('Not configured by hand: this server benchmarks it by itself when it first runs it.');
     }
     const pps = row.localBench && row.localBench.pages_per_second;
     if (typeof pps === 'number' && pps > 0) bits.push('Benchmark: ' + benchRatePerMinute(pps) + '.');
@@ -3435,6 +3437,7 @@ async function saveMachinePools(index) {
         row.machinePools[machine] = genClonePools(saved.pools);
         if (typeof presetsSavedPools === 'function') presetsSavedPools(row.id, machine, saved.pools || {});
         showToast('Pools saved for ' + genMachineLabel(machine) + '; its next session uses them', 'success');
+        benchWatchPools(row, machine, saved.bench_finished);
         renderGenerations();
     } catch (err) {
         showToast(err.message, 'error');
@@ -3504,6 +3507,10 @@ async function saveGenerations() {
 // ============================================
 
 const BENCH_POLL_MS = 2000;
+// A slot with a first estimate out (its full search still owed, queued or
+// running) is followed at a slower pace until the full result replaces it.
+const BENCH_ESTIMATE_POLL_MS = 10000;
+const BENCH_LOST = 'Lost track of the benchmark: ';
 const BENCH_VOLUME_PAGES = 200;
 // ADDENDUM 9. A rate read over a window shorter than this was not read over
 // enough of the machine to mean anything, and the server never decided
@@ -3521,7 +3528,11 @@ const BENCH_SHORT_WINDOW_SECONDS = 10;
 let genBenchLast = {};    // the last FINISHED result seen for this slot (from the list, or live)
 let genBenchLive = {};    // whatever the bench endpoint last said for this slot, any state
 let genBenchNote = {};    // a message about this slot's button (a refusal, a lost connection)
+let genBenchEstimate = {}; // the slot's quick first estimate (`quick_estimate`): never a result
 let genBenchTimers = {};  // the poll in flight for a slot
+let genBenchWatch = {};   // a slot whose pools were saved, followed until its new tuning has run (`benchWatchPools`)
+let genBenchSeq = {};     // a slot's newest read (`benchRead`): an answer to an older one is out of date
+let genBenchBusy = {};    // a slot whose newest read is on its way
 let genBenchOpen = {};    // has the reader folded this key's result away
 let genTrialsOpen = {};   // ... and its trials table
 let genDraftBenchIds = {}; // row.key -> the draft bench id minted for it
@@ -3608,7 +3619,7 @@ function adoptBenchSummaries(generations) {
     // A key that belongs to no current row -- a saved row that was removed,
     // or a draft row that was removed or saved (and so traded its draft key
     // for a real id) -- takes its benchmark tracking with it.
-    [genBenchLast, genBenchLive, genBenchNote].forEach((map) => {
+    [genBenchLast, genBenchLive, genBenchNote, genBenchWatch, genBenchBusy].forEach((map) => {
         Object.keys(map).forEach((slot) => { if (!present[benchSlotKey(slot)]) delete map[slot]; });
     });
     [genBenchOpen, genTrialsOpen].forEach((map) => {
@@ -3708,7 +3719,7 @@ function benchStop(slot) {
 // server; nothing here is left polling for it.
 function benchForget(key) {
     benchSlotsOf(key, genBenchTimers).forEach(benchStop);
-    [genBenchLive, genBenchLast, genBenchNote].forEach((map) => {
+    [genBenchLive, genBenchLast, genBenchNote, genBenchEstimate, genBenchWatch, genBenchBusy].forEach((map) => {
         benchSlotsOf(key, map).forEach((slot) => { delete map[slot]; });
     });
     delete genBenchOpen[key];
@@ -3717,33 +3728,71 @@ function benchForget(key) {
 
 function benchSchedule(slot) {
     benchStop(slot);
-    if (!benchIsActive(genBenchLive[slot])) return;
+    const active = benchIsActive(genBenchLive[slot]);
+    if (!active && !genBenchEstimate[slot]) return;
     if (document.hidden) return;
-    genBenchTimers[slot] = setTimeout(() => benchPoll(slot), BENCH_POLL_MS);
+    genBenchTimers[slot] = setTimeout(() => benchPoll(slot), active ? BENCH_POLL_MS : BENCH_ESTIMATE_POLL_MS);
+}
+
+// One read of a slot. Reads can overlap (a timer's, a pool save's, a
+// refresh's): only the newest one started answers for the slot, so an
+// answer taken before a save can never put back what the save retired.
+// Resolves to {data} or {err}, or null when a newer read has started.
+async function benchRead(slot) {
+    const seq = (genBenchSeq[slot] || 0) + 1;
+    genBenchSeq[slot] = seq;
+    genBenchBusy[slot] = true;
+    let got;
+    try {
+        got = { data: await apiGet(benchPath(benchSlotKey(slot), benchSlotMachine(slot))) };
+    } catch (err) {
+        got = { err };
+    }
+    if (genBenchSeq[slot] !== seq) return null;
+    delete genBenchBusy[slot];
+    return got;
 }
 
 async function benchPoll(slot) {
     delete genBenchTimers[slot];
     const key = benchSlotKey(slot);
     if (!genRows.some((row) => benchKeyFor(row) === key)) return;
-    try {
-        benchAdopt(slot, await apiGet(benchPath(key, benchSlotMachine(slot))));
-    } catch (err) {
+    const got = await benchRead(slot);
+    // A newer read answers for the slot, and follows it on.
+    if (!got) return;
+    if ('err' in got) {
+        const err = got.err;
         // A key this server no longer knows (a draft's result is memory-only
         // and does not survive a restart) reads as idle, quietly -- not as a
-        // benchmark that was lost.
+        // benchmark that was lost; nor is there an estimate of it any more.
         delete genBenchLive[slot];
-        if (!err || err.status !== 404) {
-            genBenchNote[slot] = 'Lost track of the benchmark: ' + err.message;
-        }
+        const missing = !!err && err.status === 404;
+        if (missing) delete genBenchEstimate[slot];
+        else genBenchNote[slot] = BENCH_LOST + ((err && err.message) || 'no answer');
         benchRefreshAll();
+        // A first estimate still shown is followed on: a read that failed (the
+        // server restarting, the network) is tried again at the slow pace.
+        if (!missing && genBenchEstimate[slot] && !document.hidden) {
+            genBenchTimers[slot] = setTimeout(() => benchPoll(slot), BENCH_ESTIMATE_POLL_MS);
+        }
         return;
+    }
+    benchAdopt(slot, got.data);
+    // Read again: a "lost track" note from a failed read is out of date.
+    if (String(genBenchNote[slot] || '').indexOf(BENCH_LOST) === 0) {
+        delete genBenchNote[slot];
+        benchRefreshAll();
     }
     benchSchedule(slot);
 }
 
 function benchAdopt(slot, data) {
     if (!data || typeof data !== 'object') return;
+    // The first estimate travels beside the slot's state, whatever that is.
+    if ('quick_estimate' in data) {
+        if (data.quick_estimate) genBenchEstimate[slot] = data.quick_estimate;
+        else delete genBenchEstimate[slot];
+    }
     if (data.state === 'idle') delete genBenchLive[slot];
     else genBenchLive[slot] = data;
     // Filed under the machine that measured it, which is the slot's own.
@@ -3752,7 +3801,54 @@ function benchAdopt(slot, data) {
     // queued", "lost track of it") was standing in for -- the progress UI
     // takes over and the note would only repeat itself beside it.
     if (data.state === 'queued' || data.state === 'running') delete genBenchNote[slot];
+    benchWatchSeen(slot, data);
     benchRefreshAll();
+}
+
+// Saving a machine's pools retires the slot's first estimate (the server hides
+// it at once: it was of the old settings) and can owe a new one and a full
+// search, which start only when that machine next claims a volume -- perhaps
+// after a read has found the slot idle and stopped following it. So the slot is
+// watched: read now, and again whenever the machines' work is refreshed, until
+// a finished run other than the one the slot had at the save is seen. The save
+// says which that was (`finished`: its start, null for none), whatever a read
+// shows meanwhile; a server that does not say it leaves it to the first read.
+// The read now replaces any read or timer from before the save.
+function benchWatchPools(row, machine, finished) {
+    const slot = benchSlot(benchKeyFor(row), machine);
+    delete genBenchEstimate[slot];
+    genBenchWatch[slot] = finished === undefined ? {} : { before: finished || null };
+    benchStop(slot);
+    benchRefreshAll();
+    benchWatchProbe(slot, true);
+}
+
+// Without the save's word, the first read after it notes the finished run the
+// slot already had, if any. A finished run that is not that one ends the watch.
+function benchWatchSeen(slot, data) {
+    const watch = genBenchWatch[slot];
+    if (!watch) return;
+    const run = data.state === 'done' ? (data.started_at || '') : null;
+    if (!('before' in watch)) watch.before = run;
+    else if (run !== null && run !== watch.before) delete genBenchWatch[slot];
+}
+
+// A watched slot with no read on its way or due is read now (`now`: whatever
+// is on its way, the save's own read).
+function benchWatchProbe(slot, now) {
+    if (genBenchUnsupported || !genBenchWatch[slot]) return;
+    if (!now && (genBenchTimers[slot] || genBenchBusy[slot])) return;
+    const key = benchSlotKey(slot);
+    if (!genRows.some((row) => benchKeyFor(row) === key)) return;
+    benchRead(slot).then((got) => {
+        if (!got || 'err' in got) return;
+        benchAdopt(slot, got.data);
+        benchSchedule(slot);
+    });
+}
+
+function benchWatchAll() {
+    Object.keys(genBenchWatch).forEach((slot) => benchWatchProbe(slot));
 }
 
 // Asks every row's key whether it has a benchmark going. This is what makes
@@ -3770,10 +3866,14 @@ function benchProbeRow(row) {
     const key = benchKeyFor(row);
     benchViewMachines(row).forEach((machine) => {
         const slot = benchSlot(key, machine);
-        apiGet(benchPath(key, machine)).then((data) => {
-            benchAdopt(slot, data);
-            benchSchedule(slot);
-        }).catch((err) => {
+        benchRead(slot).then((got) => {
+            if (!got) return;
+            if (!('err' in got)) {
+                benchAdopt(slot, got.data);
+                benchSchedule(slot);
+                return;
+            }
+            const err = got.err;
             if (!err || err.status !== 404) return;
             // A draft key legitimately 404s until it is ever posted; that is
             // not "this server has no benchmarks". Only a REAL id 404ing
@@ -3792,9 +3892,9 @@ function onBenchVisibility() {
         Object.keys(genBenchTimers).forEach(benchStop);
         return;
     }
-    Object.keys(genBenchLive).forEach((slot) => {
-        if (benchIsActive(genBenchLive[slot])) benchPoll(slot);
-    });
+    const slots = new Set(Object.keys(genBenchLive).filter((slot) => benchIsActive(genBenchLive[slot])));
+    Object.keys(genBenchEstimate).forEach((slot) => slots.add(slot));
+    slots.forEach((slot) => benchPoll(slot));
 }
 
 // ---- actions ------------------------------------------------------------
@@ -3874,6 +3974,9 @@ async function cancelBench(index) {
         benchStop(slot);
         try {
             benchAdopt(slot, await apiDelete(benchPath(key, machine)));
+            // Followed on as a read would be: a cancelled estimate leaves its
+            // outcome and the full search still to come.
+            benchSchedule(slot);
         } catch (err) {
             genBenchNote[slot] = 'Could not cancel: ' + err.message;
             benchRefreshAll();
@@ -4078,6 +4181,7 @@ function genBenchHtml(row, index) {
             : benchStartHtml(row, index)) +
         benchNoteHtml(row) +
         (active ? '' : benchOutcomeHtml(row)) +
+        (all ? '' : benchEstimateHtml(row)) +
         benchResultHtml(row, index) +
         '</div>'
     );
@@ -4168,9 +4272,11 @@ function benchProgressHtml(live, index) {
     const progress = live.progress || null;
     // The worker's own benchmark of a machine it has not measured yet: said,
     // so a Cancel here is a decision and not an accident.
-    const auto = live.autobench
-        ? 'Automatic benchmark on ' + genMachineLabel(benchMeasuredOn(live)) + ' — '
-        : '';
+    const auto = benchIsQuick(live)
+        ? 'First estimate on ' + genMachineLabel(benchMeasuredOn(live)) + ' — '
+        : live.autobench
+            ? 'Automatic benchmark on ' + genMachineLabel(benchMeasuredOn(live)) + ' — '
+            : '';
     const where = benchPhase(live);
     const head = auto + where.head;
 
@@ -4239,6 +4345,14 @@ function benchPhase(live) {
                 'and on an old CPU a single page can take a minute or more.',
         };
     }
+    if (benchIsQuick(live)) {
+        return {
+            head: 'Measuring',
+            time: 'measuring for ' + clock(live.phase_seconds),
+            note: 'One short measurement at the settings this machine runs with now. Its volumes start ' +
+                'right after it, and full tuning follows after the first one.',
+        };
+    }
     const trial = progress && typeof progress.trial === 'number' && progress.trial > 0
         ? 'Trial ' + progress.trial + ' of ' + (progress.max_trials || '?')
         : 'Measuring';
@@ -4252,6 +4366,52 @@ function benchPhase(live) {
         time: 'measuring for ' + clock(live.phase_seconds) + quiet,
         note: pagesDone ? '' : 'Reading the first pages of this trial; on a slow machine a page can take a minute or more.',
     };
+}
+
+// A quick first estimate rather than the full search (`mode`).
+function benchIsQuick(live) {
+    return !!live && live.mode === 'quick';
+}
+
+// The slot's first estimate, said as what it is: a rough rate from one short
+// measurement, never a result (nothing to apply), or plainly that OCR starts
+// and its speed is known after the first volume. Replaced by the full result.
+function benchEstimateText(estimate, machine) {
+    if (!estimate || estimate.state === 'measuring') return '';
+    const on = ' on ' + genMachineLabel(machine);
+    const after = estimate.full_search === 'running' || estimate.full_search === 'queued'
+        ? 'Full tuning is under way.'
+        : estimate.full_search === 'waiting'
+            ? 'Full tuning will be tried again later.'
+            : 'Full tuning follows after the first volume.';
+    if (estimate.state === 'estimate' && typeof estimate.pages_per_minute === 'number' && estimate.pages_per_minute > 0) {
+        const over = typeof estimate.pages_measured === 'number' && typeof estimate.window_seconds === 'number'
+            ? ' (' + benchThousands(estimate.pages_measured) + ' pages over ' + benchDuration(estimate.window_seconds) + ')'
+            : '';
+        return 'First estimate' + on + ': about ' + genPpmText(estimate.pages_per_minute) + ' pages a minute' + over + '. ' + after;
+    }
+    return 'No first estimate' + on + '; OCR runs at its current settings. ' + after;
+}
+
+// The All view's word on one machine's first estimate, beside "not
+// benchmarked": the rough rate or that there was none, and where full tuning is.
+function benchEstimateAside(estimate) {
+    if (!estimate || (estimate.state !== 'estimate' && estimate.state !== 'none')) return '';
+    const after = estimate.full_search === 'running' || estimate.full_search === 'queued'
+        ? 'full tuning under way'
+        : estimate.full_search === 'waiting'
+            ? 'full tuning to be tried again'
+            : 'full tuning after the first volume';
+    if (estimate.state === 'estimate' && estimate.pages_per_minute > 0) {
+        return ' (first estimate about ' + genPpmText(estimate.pages_per_minute) + ' pages/min; ' + after + ')';
+    }
+    return ' (no first estimate; ' + after + ')';
+}
+
+function benchEstimateHtml(row) {
+    const machine = genPoolMachine(row);
+    const text = benchEstimateText(genBenchEstimate[benchSlot(benchKeyFor(row), machine)], machine);
+    return text ? '<p class="bench-res bench-res--estimate">' + escapeHtml(text) + '</p>' : '';
 }
 
 // The All view's run: one line saying how many machines are being
@@ -4282,6 +4442,7 @@ function benchShortState(live) {
     if (live.state === 'done') return 'done';
     if (live.state === 'queued') return 'queued, ' + benchOrdinal(live.position || 1) + ' in line';
     const where = benchPhase(live);
+    if (benchIsQuick(live)) return 'measuring a first estimate (' + where.time + ')';
     return where.head.replace(/…$/, '').toLowerCase() + ' (' + where.time + ')';
 }
 
@@ -4392,16 +4553,32 @@ function benchAllResultHtml(row) {
     const key = benchKeyFor(row);
     const machines = genAllMachines().map((machine) => ({ machine: machine, rate: benchMachineRate(row, machine) }));
     const measured = machines.filter((entry) => entry.rate);
-    if (!measured.length) {
+    const ended = (state) => machines.some((entry) => {
+        const estimate = genBenchEstimate[benchSlot(key, entry.machine)];
+        return estimate && estimate.state === state;
+    });
+    const estimated = ended('estimate');
+    // A first estimate that gave none is an outcome too: the machine list says so.
+    if (!measured.length && !estimated && !ended('none')) {
         return '<p class="bench-res bench-res--none"><span class="bench-res__none">Benchmark results — none yet</span></p>';
     }
+    // Estimates are never added up: with none measured there is no total.
     const total = measured.reduce((sum, entry) => sum + entry.rate.ppm, 0);
-    const line = 'Benchmark results — ' + genPpmText(total) + ' pages/min' +
-        (measured.length > 1 ? ' combined' : '') + ' · ' + measured.length + ' of ' +
-        genCount(machines.length, 'machine');
+    const line = measured.length
+        ? 'Benchmark results — ' + genPpmText(total) + ' pages/min' +
+            (measured.length > 1 ? ' combined' : '') + ' · ' + measured.length + ' of ' +
+            genCount(machines.length, 'machine')
+        : estimated
+            ? 'Benchmark results — none yet; first estimates only'
+            : 'Benchmark results — none yet; no first estimate';
     const items = machines.map((entry) => {
         const label = '<span class="bench-res__machine">' + escapeHtml(genMachineLabel(entry.machine)) + '</span> ';
-        if (!entry.rate) return '<li data-machine="' + escapeHtml(entry.machine) + '">' + label + 'not benchmarked</li>';
+        if (!entry.rate) {
+            // An estimate is no benchmark: said beside the machine, never added up.
+            const estimate = genBenchEstimate[benchSlot(key, entry.machine)];
+            return '<li data-machine="' + escapeHtml(entry.machine) + '">' + label + 'not benchmarked' +
+                escapeHtml(benchEstimateAside(estimate)) + '</li>';
+        }
         const when = entry.rate.at && !isNaN(Date.parse(entry.rate.at))
             ? ' · ' + agoShort(Date.parse(entry.rate.at) / 1000) : '';
         return '<li data-machine="' + escapeHtml(entry.machine) + '">' + label + '<strong>' +

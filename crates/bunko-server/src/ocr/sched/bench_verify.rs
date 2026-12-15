@@ -35,6 +35,10 @@ pub const TRIAL_LIMIT: usize = 64;
 
 /// The largest trial, `bench_ready` or progress report the library holds, serialized. A
 /// real one is a few kilobytes.
+/// Half the last of the four decimals an estimate's rate is sent with (a float's own
+/// error on top is far below it at any rate a pipeline reaches).
+const RATE_ROUNDING: f64 = 0.5e-4 + 1e-9;
+
 pub const DETAIL_BYTES: usize = 16 * 1024;
 
 /// The largest `bench_done` the library reads, serialized.
@@ -159,9 +163,17 @@ fn check(asked: &Asked<'_>, heard: &Heard<'_>) -> Result<Option<Accepted>, Strin
         .get("request")
         .and_then(Value::as_object)
         .ok_or("the result does not say which request it answers")?;
+    // The full search is asked with no mode: an answer that names one (in its echo, its
+    // `bench_done` or its ready) answers another kind of benchmark.
+    let moded = |m: Option<&Map<String, Value>>| {
+        m.and_then(|m| m.get("mode")).is_some_and(|v| !v.is_null())
+    };
     if request.get("bid").and_then(Value::as_str) != Some(asked.bid)
         || request.get("precision_only").and_then(Value::as_bool) != Some(asked.precision_only)
         || request.get("spec") != Some(asked.spec)
+        || moded(Some(request))
+        || moded(Some(done))
+        || moded(heard.ready)
     {
         return Err("the result answers another request than the one sent".into());
     }
@@ -495,4 +507,167 @@ mod tests {
             assert!(!device(bad), "{bad}");
         }
     }
+}
+
+/// What a quick first estimate was asked as ([`verify_estimate`]).
+#[derive(Debug, Clone, Copy)]
+pub struct QuickAsked<'a> {
+    /// The id this attempt was sent with.
+    pub bid: &'a str,
+    /// The row exactly as sent: as the machine runs it now.
+    pub spec: &'a Value,
+}
+
+/// A quick first estimate's `bench_done`, checked: the estimate as the library keeps it
+/// in memory (its rate, its window, the pages it rests on and the format that ran), or
+/// why there is none, in plain words. An estimate is never a result: nothing of it is
+/// stored, applied or counted as the row's benchmark, whatever this says. The check is
+/// the same in kind as [`verify`]'s: the answer to this request, in bounds, and its
+/// numbers consistent with each other; then it is believed.
+pub fn verify_estimate(
+    asked: &QuickAsked<'_>,
+    done: &Map<String, Value>,
+    ready: Option<&Map<String, Value>>,
+    oversized: bool,
+) -> Result<Map<String, Value>, String> {
+    use bunko_sched::quick::{ESTIMATE, QUICK, QUICK_MIN_PAGES, QUICK_TARGET_SECONDS, reason};
+    if oversized || serialized_len(done) > DONE_BYTES {
+        return Err("the processor said more than a benchmark ever says".into());
+    }
+    if done.get("evidence").and_then(Value::as_u64) != Some(u64::from(bunko_proto::BENCH_EVIDENCE))
+    {
+        return Err(
+            "the processor did not say what it measured in a form this library reads".into(),
+        );
+    }
+    let request = done
+        .get("request")
+        .and_then(Value::as_object)
+        .ok_or("the result does not say which request it answers")?;
+    if request.get("bid").and_then(Value::as_str) != Some(asked.bid)
+        || request.get("precision_only").and_then(Value::as_bool) != Some(false)
+        || request.get("mode").and_then(Value::as_str) != Some(QUICK)
+        || done.get("mode").and_then(Value::as_str) != Some(QUICK)
+        || request.get("spec") != Some(asked.spec)
+    {
+        return Err("the result answers another request than the one sent".into());
+    }
+    if done.get("outcome").and_then(Value::as_str) != Some(ESTIMATE) {
+        return Err("the result is not a first estimate".into());
+    }
+    let Some(ready) = ready else {
+        return Err("the processor never said it was ready".into());
+    };
+    if ready.get("mode").is_some_and(|m| m.as_str() != Some(QUICK)) {
+        return Err("the processor said it was ready for another kind of benchmark".into());
+    }
+    let Some(estimate) = done.get("estimate").and_then(Value::as_object) else {
+        return Err(match done.get("reason").and_then(Value::as_str) {
+            Some(reason::UNSTABLE) => "its speed did not settle within the window",
+            Some(reason::SPARSE) => "too few pages came out within the window",
+            Some(reason::SHORT_WINDOW) => "the sample ran out before the window",
+            Some(reason::FAILED_PAGES) => "a page failed while it was measured",
+            Some(reason::UNVERIFIED) => "another runtime read than the one asked",
+            Some(evidence::DEADLINE) => "it ran out of time",
+            _ => "no estimate was measured",
+        }
+        .into());
+    };
+    let number = |key: &str| {
+        estimate
+            .get(key)
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+    };
+    let rate = number("pages_per_second").filter(|r| *r > 0.0);
+    let window = number("window_seconds");
+    let pages = estimate.get("pages_measured").and_then(Value::as_u64);
+    let (Some(rate), Some(window), Some(pages)) = (rate, window, pages) else {
+        return Err("the estimate is missing its rate, window or pages".into());
+    };
+    let limit = bunko_sched::bench::BENCH_MIN_WINDOW_SECONDS;
+    // Rounded on the wire to a millisecond.
+    if !(QUICK_TARGET_SECONDS - 1e-3..=limit + 1e-3).contains(&window)
+        || pages < QUICK_MIN_PAGES as u64
+    {
+        return Err("the estimate's window is not one a first estimate rests on".into());
+    }
+    // The pauses between passes over the sample (feed boundaries) are no part of the
+    // rate: it is the window's intervals inside feeds over their seconds. The two
+    // fields come together or not at all (an older processor: none); seconds with no
+    // boundary, or boundaries with no field for their seconds, are no summary.
+    let malformed = || Err("the estimate's feed boundaries are not its window's".to_string());
+    let (boundaries, boundary_seconds) =
+        match (estimate.get("boundaries"), estimate.get("boundary_seconds")) {
+            (None, None) => (0, 0.0),
+            (Some(b), Some(_)) => {
+                let b = b.as_u64().filter(|b| *b < pages - 1);
+                // Up to the whole window: both are rounded to a millisecond, so a
+                // window that is nearly all refill can read as equal to its boundaries.
+                let t = number("boundary_seconds").filter(|t| (0.0..=window).contains(t));
+                match (b, t) {
+                    (Some(0), Some(0.0)) => (0, 0.0),
+                    (Some(b), Some(t)) if b > 0 => (b, t),
+                    _ => return malformed(),
+                }
+            }
+            _ => return malformed(),
+        };
+    // Feeds: at least one, no more than a window may take, one more than its
+    // boundaries at least.
+    let feeds = match done.get("feeds") {
+        None => None,
+        Some(f) => match f.as_u64().filter(|f| {
+            (1..=bunko_sched::bench::BENCH_MAX_PASSES as u64).contains(f) && *f > boundaries
+        }) {
+            Some(f) => Some(f),
+            None => return malformed(),
+        },
+    };
+    let intervals = (pages - 1 - boundaries) as f64;
+    // The rate is the processor's own division, sent with four decimals: it is checked
+    // against that division to within the rounding of the figure as sent, and nothing
+    // wider.
+    let rate_lo = rate - RATE_ROUNDING;
+    let rate_hi = rate + RATE_ROUNDING;
+    let rested = window - boundary_seconds;
+    let consistent = match estimate.get("in_feed_seconds") {
+        // The seconds the processor divided by, as measured: the same division. They
+        // must be the window less its boundaries (both rounded to a millisecond).
+        Some(_) => match number("in_feed_seconds") {
+            Some(t) if t > 0.0 && (t - rested).abs() <= 0.0011 => {
+                (rate_lo..=rate_hi).contains(&(intervals / t))
+            }
+            _ => false,
+        },
+        // Older (round three) processors: the two durations are each rounded to a
+        // millisecond, so the in-feed seconds lie within a millisecond of their
+        // difference, either way, and are more than none. Some seconds in that range
+        // must give a rate that rounds to the one sent.
+        None => {
+            let t_hi = rested + 0.001;
+            let t_lo = (rested - 0.001).max(0.0);
+            // Seconds in (t_lo, t_hi] give rates from intervals / t_hi up (without
+            // bound when t_lo is none).
+            t_hi > 0.0
+                && intervals / t_hi <= rate_hi
+                && (t_lo <= 0.0 || intervals / t_lo >= rate_lo)
+        }
+    };
+    if !consistent {
+        return Err("the estimate's rate is not its window's".into());
+    }
+    let precision = done
+        .get("precision")
+        .and_then(Value::as_str)
+        .filter(|p| p.len() <= 64);
+    let mut kept = Map::new();
+    kept.insert("pages_per_second".into(), json!(rate));
+    kept.insert("window_seconds".into(), json!(window));
+    kept.insert("pages_measured".into(), json!(pages));
+    kept.insert("boundaries".into(), json!(boundaries));
+    kept.insert("boundary_seconds".into(), json!(boundary_seconds));
+    kept.insert("feeds".into(), json!(feeds));
+    kept.insert("precision".into(), json!(precision));
+    Ok(kept)
 }

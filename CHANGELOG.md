@@ -23,6 +23,21 @@
     they run and say why. An older preset of several models that the list still
     holds is shown by its own name instead of as Custom, in the admin panel and in
     setup; keeping it in setup keeps it.
+- **A machine starts OCR after a short first estimate instead of the full
+  benchmark.** The first time a row runs on a processor of this release (or on
+  this server), the machine takes one short measurement at the settings it
+  already has, shows it as "about N pages a minute" (an estimate, with nothing to
+  apply, stored nowhere), and starts the row's volumes. The full benchmark
+  follows after its first volume, or as soon as it has nothing else to do, and
+  replaces the estimate. The estimate is an average over a few seconds of real
+  work, so a pause during those seconds lowers it (the pause between two passes
+  over the sample is not part of the measurement). A pipeline too slow or too
+  uneven for one gets no estimate, and the pages say so and where full tuning
+  is. A benchmark by hand takes the estimate's place.
+  Behaviour change:
+  the machine drains once for that full benchmark after its first volume (the
+  volumes it has out finish, then the benchmark runs). A benchmark by hand, and
+  any processor of an earlier release, get the full benchmark first, as before.
 - **A benchmark is kept only when its search finished.** A processor says whether
   its search finished and which pools it searched; the server keeps a result only
   when it answers the benchmark it sent, carries the evidence version the server

@@ -1090,6 +1090,9 @@ impl Scheduler {
             if offered.get(g) == Some(&true)
                 && let Some(row) = self.row(g)
                 && self.autobench_kind(&pid, row).is_some()
+                // Its quick estimate ended: it runs with the settings it has while the
+                // full search is owed ([`super::quick`]).
+                && !self.quick_lets_run(&pid, row)
             {
                 unmeasured.insert(g.clone());
             }

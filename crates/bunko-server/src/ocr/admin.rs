@@ -605,7 +605,11 @@ impl OcrAdmin for OcrControl {
         // The run order is recomputed from the rates as they stand (a benchmark the
         // profile still accepts keeps counting), within the order's usual tenth.
         let _ = ask(self, |s| s.run_order_changed());
-        Ok(json!({"success": true, "pools": stored}))
+        // The pair's last finished benchmark as of now: the admin page follows the
+        // tuning these pools may owe until a finished run other than this one shows.
+        let (key, machine) = (row.id.clone(), processor.to_string());
+        let finished = ask(self, move |s| s.bench_finished(&key, &machine)).flatten();
+        Ok(json!({"success": true, "pools": stored, "bench_finished": finished}))
     }
 
     fn bench(
@@ -634,6 +638,8 @@ impl OcrAdmin for OcrControl {
                     processor,
                     autobench: false,
                     precision_only: false,
+                    // A benchmark asked for by hand is always the full search.
+                    quick: false,
                 };
                 match ask(self, move |s| s.bench_enqueue(req)) {
                     Some(Ok(v)) => Ok((202, v)),

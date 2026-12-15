@@ -217,6 +217,7 @@ fn bench(bid: &str) -> Op {
         precision_only: false,
         budget_seconds: None,
         evidence: bunko_proto::BENCH_EVIDENCE,
+        mode: None,
     })
 }
 
@@ -429,6 +430,57 @@ async fn while_paused_no_worker_starts_just_to_refuse_and_a_leaving_one_does_not
     child.hello().await;
     child.expect(ToWorker::Pause(None)).await;
     child.expect(ToWorker::Op(open("s2"))).await;
+}
+
+fn quick_bench(bid: &str) -> Op {
+    match bench(bid) {
+        Op::Bench(b) => Op::Bench(BenchOp {
+            mode: Some(bunko_proto::BENCH_QUICK.into()),
+            ..b
+        }),
+        _ => unreachable!(),
+    }
+}
+
+/// A child that says it runs the quick estimate gets one; the next child, a build at
+/// the same version that does not (the executable was replaced), never gets one: it
+/// would read it as the full search. The benchmark fails as one that could not start.
+#[tokio::test(start_paused = true)]
+async fn a_quick_benchmark_goes_only_to_a_child_that_runs_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spawner, mut children, _) = scripted();
+    let (options, _exits) = options(dir.path());
+    let starting = tokio::spawn(host::start(
+        spawner.clone(),
+        options,
+        CancellationToken::new(),
+    ));
+    let mut child = next_child(&mut children).await;
+    let mut capable = hello(bunko_processor::worker::VERSION);
+    capable.host.bench_modes = vec![bunko_proto::BENCH_QUICK.into()];
+    child.send(FromWorker::Hello(Box::new(capable))).await;
+    let mut link = starting.await.unwrap().unwrap();
+    assert!(matches!(child.recv().await, Some(ToWorker::Pause(_))));
+    link.ops.send(quick_bench("b0")).await.unwrap();
+    child.expect(ToWorker::Op(quick_bench("b0"))).await;
+    child.say(exit("b0", Some(0))).await;
+    assert_eq!(event(&mut link).await, exit("b0", Some(0)));
+    idle_out(&mut child).await;
+
+    // Down: the quick benchmark starts the next child, which does not run it.
+    link.ops.send(quick_bench("b1")).await.unwrap();
+    let mut child = next_child(&mut children).await;
+    child.hello().await;
+    assert!(is_fatal(
+        &event(&mut link).await,
+        "b1",
+        "does not run that benchmark"
+    ));
+    assert_eq!(event(&mut link).await, exit("b1", Some(1)));
+    child.expect(ToWorker::Pause(None)).await;
+    // The op never reached it; an ordinary benchmark still does.
+    link.ops.send(bench("b2")).await.unwrap();
+    child.expect(ToWorker::Op(bench("b2"))).await;
 }
 
 #[tokio::test(start_paused = true)]

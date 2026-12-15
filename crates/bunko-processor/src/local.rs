@@ -88,7 +88,9 @@ pub struct LocalProcessor;
 impl LocalProcessor {
     /// What this machine can run (the local entry's catalog).
     pub fn describe(pipeline: &dyn PagePipeline) -> MachineInfo {
-        pipeline.describe()
+        let mut info = pipeline.describe();
+        crate::bench::announce(&mut info.host);
+        info
     }
 
     /// Start it on the current tokio runtime.

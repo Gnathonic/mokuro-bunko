@@ -507,6 +507,98 @@ measured afresh. While a run waits for its machine, the benchmark API shows it
 as queued (`waiting_for_machine`) and cancels it, and a server that stops ends
 every such run and removes its sample.
 
+**First estimate.** A processor that lists `quick` in `HostInfo.bench_modes`
+(remote register, worker hello and this server's own OCR all carry it) gets the
+pair's first autobench as a quick run: `BenchOp.mode: "quick"` with the row as
+that machine runs it now (`row_spec`: its pools, devices and precision pick),
+not the saved row the full search starts from. The processor opens one runner
+with exactly that spec, runs the same sample, warm-up and fill discard as a
+trial, and measures one window across its feeds (`bunko_sched::quick`): an
+estimate once the window covers 5 s and 16 pages and its two halves' rates
+agree within 3%, else it keeps feeding up to the ordinary 20 s window, and past
+it there is none (`unstable`, `sparse`, `short_window`, `failed_pages`,
+`unverified`, `deadline`). The first estimate is an average over a few seconds
+of real work; a pause during those seconds lowers it; it is replaced by the full
+search's result after the first volume. It tends to read somewhat higher than
+the tuned result, and the very first volume of a model on a machine can run much
+slower than later ones while the GPU library chooses its algorithms. The estimate is the average in-feed
+rate over the window: in-feed intervals over in-feed seconds, with a pause
+inside a feed simply part of that average. The pause between two passes over
+the sample (the last page of one feed to the first of the next: a feed
+boundary) is no part of the measurement: it is left out of the time and
+interval count of its half in the stability test and out of the rate; only the
+clock limits (5 s, 20 s, the silence cutoff) count it. Archive edges inside one
+feed, where volumes overlap, are no boundary. Stability is the two halves
+agreeing within 3%, at least 16 pages after the fill, no failed page and the
+clock limits; there is no other test of the window's shape.
+The first verdict reached is final, with the pages it was made on: pages a
+runner still lets out as the feed stops cannot extend that prefix, though a
+failed page or a runtime change still means no estimate. Past the 20 s limit
+the verdict, and what `measured` reports, rest on the pages up to the last one
+inside the limit, whichever way the run stops (the watcher, a page past it, the
+feed's end), and so does the reason (their own span, not the limit's). A page a
+runner lets out after its feed was stopped is in no window and no progress. The 20 s limit runs
+from the first page after the fill whether or not another page comes: a watcher
+stops the feed at it, and a refill past it starts nothing. A runtime that fails
+over during the run, however the run ends, and a replacement worker that does
+not list `quick`, give no estimate (`unverified`, or the op is refused as a
+benchmark that could not start). A worker thread that cannot start fails the
+feed. The runner is released before `bench_done`. Its `bench_done` says
+`outcome: "estimate"`, the `estimate` (`pages_per_second`, `window_seconds`,
+`pages_measured`, `passes`: the sample passes its pages came from,
+`boundaries`, `boundary_seconds`, `in_feed_seconds`: the window less its
+boundaries, sent unrounded) or a `reason`, `feeds` (the feeds that started
+work), `measured` (what the window held at the decision, either way), and
+echoes the request with `mode`. While a quick run measures, its progress says
+pages done but no rate. The server checks it (`verify_estimate`: the echo and
+the `bench_done` naming `quick`, a ready that names no other mode, the window's
+bounds, `boundaries` and `boundary_seconds` both present or both absent, zero
+seconds with zero boundaries, fewer boundaries than intervals and fewer than
+`feeds`, boundary seconds no longer than the window (both are rounded to a
+millisecond, so a window that is nearly all refill can read as equal),
+`in_feed_seconds` positive and the window less `boundary_seconds`, and the rate
+being in-feed intervals over `in_feed_seconds` within the rounding of the rate
+as sent, four decimals, nothing wider; without `in_feed_seconds`, some
+positive in-feed time within a millisecond of the window less its boundaries
+must give the rate sent; a full answer that names any mode is refused the same
+way) and keeps it in memory only, per `(machine, row)`, with a
+signature of the row's spec there and the machine's catalog and host
+(`sched/quick.rs`). An ended estimate, with or without a number, lets the
+row's claims run on that machine although its profile still owes the full
+search (the claim gate's `quick_lets_run`). The full search is asked for, as
+an ordinary autobench, at the first of: a volume finished on that machine since
+the estimate ended, or the machine idle (not held, no line, no claim, every lane
+found nothing). It is asked for at the start of `pump`, before lanes are
+topped up, so it waits for what is out and no new volume starts first. Nothing
+of a quick run is stored, kept as a result (`bench.recent`), applied, or read
+by `machine_bench`, the presets' speeds, `.ocr-bench.json` or the profile; the
+full result removes it. Every way a quick run ends without an answer is no
+failure and starts no backoff: no estimate, a fatal, a cancel by hand, and the
+120 s limit after `bench_ready` (the run is cancelled) all leave "no
+estimate", and the volumes run. A machine that leaves while one is queued or
+running is not parked: the entry is forgotten and the next claim asks afresh.
+A row disabled, removed or changed drops its estimates (`apply_settings`), and
+an answer about a row no longer run that way is read as nothing. The follow-up
+runs on every message but reads only memory until a volume finished or the
+machine is idle; it asks nothing of a machine that is registered but not yet
+connected (a parked full search comes back with the socket). Its log line says
+it is the tuning that follows the first estimate, not a benchmark before the
+row runs there. An automatic
+estimate is admitted on the placement the machine runs (`machine_row_pools`),
+as claims are. A paused machine's unsent estimate is looked at
+on every message without reading a profile: only a row disabled or gone retires
+it then, and the rest is decided when the machine resumes. A benchmark by hand
+of the same row and machine replaces a queued or running estimate in place, in
+its line and the global order (the running one is cancelled, its answer
+ignored, the machine stays held); one asked for after the estimate ended is an
+ordinary benchmark by hand. A kept result by hand clears the pair's failure and
+estimate, and a full search by hand of the pair is the follow-up the estimate
+names (`full_search`). A
+failed full search afterwards keeps part A's backoff, and its retry is the full
+search. A benchmark by hand is never quick (`BenchRequest.quick` counts only on
+the scheduler's own automatic request). A processor without `bench_modes`, or
+a server that never sends `mode`, sees exactly the earlier protocol.
+
 ## Remote processors
 
 A processor is a client of the library, not a user: the `processor` role can
