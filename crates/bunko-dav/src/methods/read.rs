@@ -142,7 +142,7 @@ pub(crate) async fn propfind(inner: &Arc<Inner>, req: &Req, body: Body) -> DavRe
     {
         if let Some(hit) = inner.cache.get(&norm).await {
             let tail = injected_tail(inner, req, &norm, &res, &hit).await?;
-            return Ok(crate::cache::respond(hit, &tail, gzip));
+            return Ok(crate::cache::respond(hit, tail, gzip));
         }
         return Err(DavError::new(StatusCode::NOT_FOUND, &req.path));
     }
@@ -168,7 +168,7 @@ pub(crate) async fn propfind(inner: &Arc<Inner>, req: &Req, body: Body) -> DavRe
             })
             .await
             .ok_or_else(|| DavError::status(crate::SERVER_ERROR))?;
-        return Ok(crate::cache::respond(hit, "", gzip));
+        return Ok(crate::cache::respond(hit, String::new(), gzip));
     }
     let xml = blocking(move || {
         let ctx = PropCtx {

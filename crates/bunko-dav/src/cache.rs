@@ -524,8 +524,40 @@ fn deflated_close() -> Bytes {
         .clone()
 }
 
+/// Bounded pool of level-6 raw deflate encoders for per-user PROPFIND tails.
+///
+/// Initializing `DeflateEncoder::new(_, Compression::new(6))` allocates and zeroes a
+/// ~320 KiB compressor state; reusing up to `MAX_TAIL_ENCODERS` reset encoders avoids
+/// that per personalized cache hit while keeping peak retained memory bounded and
+/// producing byte-identical level-6 output. `reset(Vec::new())` swaps out the finished
+/// output buffer so an oversized tail never stays pinned in the pool.
+const MAX_TAIL_ENCODERS: usize = 4;
+
+fn tail_encoder_pool() -> &'static Mutex<Vec<DeflateEncoder<Vec<u8>>>> {
+    static POOL: std::sync::OnceLock<Mutex<Vec<DeflateEncoder<Vec<u8>>>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn deflate_tail_level6(input: &[u8]) -> Vec<u8> {
+    let mut enc = tail_encoder_pool()
+        .lock()
+        .pop()
+        .unwrap_or_else(|| DeflateEncoder::new(Vec::new(), Compression::new(6)));
+    match enc.write_all(input).and_then(|_| enc.reset(Vec::new())) {
+        Ok(out) => {
+            let mut pool = tail_encoder_pool().lock();
+            if pool.len() < MAX_TAIL_ENCODERS {
+                pool.push(enc);
+            }
+            out
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
 /// Build the 207 answer of a hit with `tail_xml` (injected responses) appended.
-pub(crate) fn respond(hit: Hit, tail_xml: &str, gzip: bool) -> Response<Body> {
+pub(crate) fn respond(hit: Hit, mut tail_xml: String, gzip: bool) -> Response<Body> {
     let total = hit.entry.raw_len + (tail_xml.len() + MULTISTATUS_CLOSE.len()) as u64;
     let mut resp = if gzip {
         if tail_xml.is_empty() {
@@ -537,26 +569,17 @@ pub(crate) fn respond(hit: Hit, tail_xml: &str, gzip: bool) -> Response<Body> {
                 .insert(CONTENT_LENGTH, HeaderValue::from(len));
             r
         } else {
-            let mut tail = String::with_capacity(tail_xml.len() + MULTISTATUS_CLOSE.len());
-            tail.push_str(tail_xml);
-            tail.push_str(MULTISTATUS_CLOSE);
-            let mut enc = DeflateEncoder::new(Vec::new(), Compression::new(6));
-            let tail_deflated = enc
-                .write_all(tail.as_bytes())
-                .and_then(|_| enc.finish())
-                .unwrap_or_default();
+            tail_xml.push_str(MULTISTATUS_CLOSE);
+            let mut tail_and_trailer = deflate_tail_level6(tail_xml.as_bytes());
             let mut crc = hit.entry.crc.clone();
-            crc.update(tail.as_bytes());
-            let mut trailer = Vec::with_capacity(8);
-            trailer.extend_from_slice(&crc.finalize().to_le_bytes());
-            trailer.extend_from_slice(&(total as u32).to_le_bytes());
+            crc.update(tail_xml.as_bytes());
+            tail_and_trailer.reserve(8);
+            tail_and_trailer.extend_from_slice(&crc.finalize().to_le_bytes());
+            tail_and_trailer.extend_from_slice(&(total as u32).to_le_bytes());
             let prefix = hit.entry.gz_prefix();
-            let len = prefix.len() + tail_deflated.len() + trailer.len();
-            let parts: Vec<Result<Bytes, std::io::Error>> = vec![
-                Ok(prefix),
-                Ok(Bytes::from(tail_deflated)),
-                Ok(Bytes::from(trailer)),
-            ];
+            let len = prefix.len() + tail_and_trailer.len();
+            let parts: [Result<Bytes, std::io::Error>; 2] =
+                [Ok(prefix), Ok(Bytes::from(tail_and_trailer))];
             let mut r = Response::new(Body::from_stream(stream::iter(parts)));
             r.headers_mut()
                 .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
@@ -568,10 +591,8 @@ pub(crate) fn respond(hit: Hit, tail_xml: &str, gzip: bool) -> Response<Body> {
         let tail = if tail_xml.is_empty() {
             Bytes::from_static(MULTISTATUS_CLOSE.as_bytes())
         } else {
-            let mut s = String::with_capacity(tail_xml.len() + MULTISTATUS_CLOSE.len());
-            s.push_str(tail_xml);
-            s.push_str(MULTISTATUS_CLOSE);
-            Bytes::from(s)
+            tail_xml.push_str(MULTISTATUS_CLOSE);
+            Bytes::from(tail_xml)
         };
         let body = inflate_stream(hit.entry.gz_prefix().slice(GZIP_HEADER.len()..), tail);
         let mut r = Response::new(body);
@@ -705,7 +726,7 @@ mod tests {
                 let hit = Hit {
                     entry: entry.clone(),
                 };
-                let (len, ident) = body_of(respond(hit, "", false)).await;
+                let (len, ident) = body_of(respond(hit, String::new(), false)).await;
                 assert_eq!(len, Some(want.len() as u64), "{case}");
                 if ident != want.as_bytes() {
                     wrong.push(format!(
@@ -715,7 +736,7 @@ mod tests {
                     ));
                 }
 
-                let (len, gz) = body_of(respond(Hit { entry }, "", true)).await;
+                let (len, gz) = body_of(respond(Hit { entry }, String::new(), true)).await;
                 assert_eq!(len, Some(gz.len() as u64), "{case}");
                 let mut unzipped = Vec::new();
                 let read = flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut unzipped);

@@ -235,7 +235,7 @@ async fn live_matches_the_old_live_path() {
                         })
                         .await
                         .unwrap();
-                    let new = seen(respond(hit, tail, gzip)).await;
+                    let new = seen(respond(hit, tail.to_string(), gzip)).await;
                     let label = format!(
                         "size={size} gzip={gzip} tail={} chunking={chunking:?}",
                         tail.len()
@@ -256,4 +256,64 @@ async fn live_matches_the_old_live_path() {
         }
     }
     eprintln!("live: {cases} responses identical (body, status, ListingInfo and header order)");
+}
+
+/// S8 proving test: totals across the 65,534–65,536 byte boundary (including
+/// `MULTISTATUS_CLOSE`) and alternating per-user tails on reused storage produce
+/// byte-identical gzip and identity responses, ordered headers and `ListingInfo`
+/// compared to the trunk's fresh level-6 `old_respond`, with no cross-user leakage.
+#[tokio::test]
+async fn tail_boundaries_and_alternating_users_match_old_respond_exactly() {
+    let body = "<D:response><D:href>/mokuro-reader/series/</D:href></D:response>";
+    let close_len = MULTISTATUS_CLOSE.len();
+    let make_tail = |tag: &str, total_with_close: usize| -> String {
+        let target = total_with_close - close_len;
+        let mut s = format!("<D:response><D:href>/mokuro-reader/{tag}/</D:href>");
+        while s.len() + 13 < target {
+            s.push_str("<D:p>0123456789abcdef</D:p>");
+        }
+        s.truncate(target.saturating_sub(13));
+        while s.len() + 13 < target {
+            s.push('x');
+        }
+        s.push_str("</D:response>");
+        assert_eq!(s.len() + close_len, total_with_close);
+        s
+    };
+
+    let tails = [
+        String::new(),
+        "<D:response><D:href>/mokuro-reader/alice/goals.json</D:href></D:response>".to_string(),
+        "<D:response><D:href>/mokuro-reader/bob/volume-data.json</D:href></D:response>".to_string(),
+        make_tail("user-a-65534", 65_534),
+        make_tail("user-b-65535", 65_535),
+        make_tail("user-c-65536", 65_536),
+        make_tail("user-d-big", 140_000),
+        "<D:response><D:href>/mokuro-reader/alice-again/goals.json</D:href></D:response>"
+            .to_string(),
+    ];
+
+    let entry = compress(Compression::new(6), |feed| feed(body)).unwrap();
+    let old_parts = old_compress(Compression::new(6), |feed| feed(body)).unwrap();
+
+    for (idx, tail) in tails.iter().enumerate() {
+        for gzip in [true, false] {
+            let old = seen(old_respond(old_parts.clone(), tail, gzip)).await;
+            let hit = Hit {
+                entry: entry.clone(),
+            };
+            let new = seen(respond(hit, tail.clone(), gzip)).await;
+            let label = format!("case={idx} total={} gzip={gzip}", tail.len() + close_len);
+            assert_eq!(new.status, old.status, "{label}");
+            assert_eq!(new.info, old.info, "{label}");
+            assert_eq!(new.headers, old.headers, "{label} (headers and order)");
+            assert_eq!(new.body, old.body, "{label} (wire bytes)");
+            let want = format!("{MULTISTATUS_OPEN}{body}{tail}{MULTISTATUS_CLOSE}");
+            if gzip {
+                assert_eq!(gunzip(&new.body), want.as_bytes(), "{label}");
+            } else {
+                assert_eq!(new.body, want.as_bytes(), "{label}");
+            }
+        }
+    }
 }
