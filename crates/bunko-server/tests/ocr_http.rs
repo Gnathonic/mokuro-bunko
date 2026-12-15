@@ -18,7 +18,7 @@ use bunko_server::backend::DbAuthBackend;
 use bunko_server::core::Core;
 use bunko_server::ocr::queue_file::{self, QueueFileState};
 use bunko_server::ocr::sched::{Msg, RegisterInput, RegisterOutcome};
-use bunko_server::ocr::{DavLocks, FileFacts, OcrControl, OcrDeps};
+use bunko_server::ocr::{DavLocks, FileFacts, OcrControl, OcrDeps, Waits};
 use futures_util::{SinkExt, StreamExt};
 use http::{Request, StatusCode, header};
 use parking_lot::RwLock;
@@ -2529,10 +2529,17 @@ async fn a_testing_build_counts_the_walks_for_its_admin() {
 /// queue answers late. The socket's opening asks the scheduler, and that ask gave up
 /// after 30 s and refused the socket with 503: the processor registered again, which
 /// only added to the scheduler's queue. A scheduler 35 s behind now still opens it.
+/// Here the waits are scaled down (an ask gives up after 300 ms, the socket's opening
+/// waits 2.5 s) and the scheduler is 800 ms behind; the production waits (30 s and
+/// 85 s) are pinned by `the_socket_precheck_outlasts_an_ask_and_ends_before_a_processor_gives_up`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_socket_opens_when_the_scheduler_answers_after_30_seconds() {
+async fn a_socket_opens_when_the_scheduler_answers_after_the_ask_deadline() {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let e = env(|_| {});
+    e.ocr.set_waits(Waits {
+        ask: Duration::from_millis(300),
+        socket_precheck: Duration::from_millis(2500),
+    });
     e.db.create_user(
         "tower-acct",
         "processor-pass-1",
@@ -2557,11 +2564,11 @@ async fn a_socket_opens_when_the_scheduler_answers_after_30_seconds() {
         .await
         .unwrap();
     let pid = reg["processor_id"].as_str().unwrap().to_string();
-    // The scheduler is busy for 35 s.
+    // The scheduler is busy for longer than an ask waits.
     assert!(
         e.ocr
             .send(bunko_server::ocr::sched::Msg::Query(Box::new(|_| {
-                std::thread::sleep(Duration::from_secs(35));
+                std::thread::sleep(Duration::from_millis(800));
             })))
     );
     let mut req = format!("ws://{addr}/_processor/{pid}/socket")
@@ -2571,18 +2578,18 @@ async fn a_socket_opens_when_the_scheduler_answers_after_30_seconds() {
         .insert("authorization", auth.parse().unwrap());
     let started = std::time::Instant::now();
     let opened = tokio::time::timeout(
-        Duration::from_secs(90),
+        Duration::from_secs(5),
         tokio_tungstenite::connect_async(req),
     )
     .await
-    .expect("the socket's opening took longer than the processor waits");
+    .expect("the socket's opening took longer than this test's 5 s timeout");
     assert!(
         opened.is_ok(),
         "refused after {:?}: {:?}",
         started.elapsed(),
         opened.err()
     );
-    assert!(started.elapsed() >= Duration::from_secs(30));
+    assert!(started.elapsed() >= Duration::from_millis(300));
 }
 
 // --- this server's OCR turned off mid-queue ------------------------------------------------

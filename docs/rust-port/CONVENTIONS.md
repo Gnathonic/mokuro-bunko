@@ -54,16 +54,38 @@ crate's** `Cargo.toml` with an explicit version; do not edit the root manifest (
 agents work in parallel — tell the orchestrator in your report instead). Licences must
 be MIT/Apache-2.0/BSD/ISC/Zlib/MPL-2.0/Unicode/IJG — no GPL/LGPL/AGPL.
 
-## Building in parallel
+## Building and testing
 
-Several agents build at once. Always use your own target dir to avoid lock contention:
+Each worker has its own worktree, and so its own build folder. Do not set a
+per-agent `CARGO_TARGET_DIR`.
 
-```
-CARGO_TARGET_DIR=target/agent-<crate> cargo test -p <crate>
-```
+- While editing, run what the change touches: `cargo xtask suite -p <crate>` (repeat
+  `-p` for more than one crate).
+- The whole suite is `cargo xtask suite`. The `pre-commit` hook runs it at commit.
+- `cargo xtask suite install` fetches the pinned runner (cargo-nextest) into
+  `target/tools`. `cargo xtask suite setup` turns the hook on in a clone.
 
-Never touch another crate's files except to read them. Do not commit; the orchestrator
-reviews and commits.
+The interface:
+
+- Four commands. `cargo xtask suite`: the whole suite (the workspace, the extra feature
+  runs, the doc tests). `cargo xtask suite install`: the pinned runner. `cargo xtask
+  suite setup [--enforce] [--wrapper <path>]`: turns the hook on in a clone; run it
+  outside any sandbox, it writes the clone's git configuration. `cargo xtask suite
+  hook`: what the hook runs.
+- The flags of a run. `-p <crate>` (repeatable) tests only those crates. `--enforce`
+  stops the run at 240 s of test time and fails a test at 60 s. `--report-only` reports
+  the limits without enforcing them. `--fresh` tests content that already passed again.
+- The mode, in this order: `--report-only`, `--enforce`, the `BUNKO_SUITE_ENFORCE`
+  environment variable, the clone's `bunko.suite.enforce` (git configuration);
+  report-only when none is set.
+- The wrapper: the clone's `bunko.suite.wrapper` (written by `setup --wrapper`), or
+  `BUNKO_SUITE_WRAPPER` for one command, which comes first. It is one executable path
+  (spaces allowed), not a command line, called as `<wrapper> <worktree> <command…>`: a
+  machine's own sandbox. Its value is local to a machine and never goes in the
+  repository.
+
+The time limits, the flags and the reasoning are in `docs/design/0.8.1-test-cycle.md`.
+The rules for contributors and agents are in `CLAUDE.md`.
 
 ## Tests and golden data
 

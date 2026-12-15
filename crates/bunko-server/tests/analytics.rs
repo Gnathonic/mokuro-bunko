@@ -86,6 +86,9 @@ impl Env {
         let config_path = dir.path().join("config.yaml");
         let opts = ServeOptions::default();
         let services = Services::new(config, Some(config_path), &opts).unwrap();
+        // As `serve` does: without the scheduler an archive PUT waits out a 1 s deadline
+        // and the settings page the OCR admin's 10 s one.
+        services.ocr.start(services.stop.child_token());
         for (name, role) in [
             ("reader", Role::Registered),
             ("uploader", Role::Uploader),

@@ -1,0 +1,3 @@
+# Documentation files that tests or builds read: a commit touching one runs the suite.
+# One path per line, relative to the repository root (docs/design/0.8.1-test-cycle.md).
+docs/rust-port/GUI-COVERAGE.md

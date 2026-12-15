@@ -108,7 +108,20 @@ fn json_of(path: &Path) -> Value {
 }
 
 impl Env {
+    /// The server as `serve` runs it: without the scheduler every archive PUT waits out
+    /// a 1 s deadline.
     fn new() -> Env {
+        Env::build(true)
+    }
+
+    /// The scheduler left unstarted, for tests that run the startup sweep
+    /// (`sweep_kept_from_audit`) themselves: a started scheduler runs that sweep in the
+    /// background and would race theirs.
+    fn without_scheduler() -> Env {
+        Env::build(false)
+    }
+
+    fn build(start_scheduler: bool) -> Env {
         let dir = tempfile::tempdir().unwrap();
         let storage = dir.path().join("storage");
         std::fs::create_dir_all(storage.join("library")).unwrap();
@@ -119,6 +132,9 @@ impl Env {
         config.ocr.upgrade.replace = vec!["mokuro-legacy".into(), "mokuro".into()];
         let opts = ServeOptions::default();
         let services = Services::new(config, None, &opts).unwrap();
+        if start_scheduler {
+            services.ocr.start(services.stop.child_token());
+        }
         services
             .db
             .create_user("admin", "pass1234", Role::Admin, UserStatus::Active, "")
@@ -129,6 +145,31 @@ impl Env {
             storage,
             services,
             app,
+        }
+    }
+
+    /// Wait until the started scheduler's first walk is over and nothing it started
+    /// after it (the paced direct upgrades, the `_n` sweep) still runs. Its first tick
+    /// (1 s after the start) walks the library, and the walk's end swaps in every layer
+    /// the census holds as ready, under the main sidecar's write lock. The next walk
+    /// comes `ocr.poll_interval` (30 s) after the first: until then the scheduler swaps
+    /// nothing a test did not ask for.
+    async fn scheduler_past_its_first_walk(&self) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let settled = self
+                .services
+                .ocr
+                .ask(|s| s.walks >= 1 && !s.walking && !s.direct_running && !s.orphan_sweeping)
+                .await;
+            if settled == Some(true) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "the scheduler finishes its first walk"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
 
@@ -632,6 +673,11 @@ async fn an_unknown_main_sidecar_is_never_upgraded() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_put_during_an_upgrade_is_refused_as_locked_or_makes_the_swap_skip() {
     let env = Env::new();
+    // Every swap below is one this test makes at a moment it chose. A swap the
+    // scheduler makes after its first walk (each volume here is ready once its layer is
+    // written) would hold the main sidecar's write lock at a moment it did not: where
+    // the test ran past that walk (Windows CI), the PUT in 2. answered 423.
+    env.scheduler_past_its_first_walk().await;
     env.add_volume("A").await;
     env.bunko_layer("A/V1.hayai-nova.mokuro");
 
@@ -736,7 +782,7 @@ fn beta3_upgrade_audit(env: &Env, bare: &str, kept: &str) {
 #[tokio::test]
 async fn layers_beta3_kept_are_removed_at_startup_and_nothing_else() {
     use sha2::Digest;
-    let env = Env::new();
+    let env = Env::without_scheduler();
     for folder in ["A", "B", "C"] {
         env.mkcol(folder);
         std::fs::write(env.lib(&format!("{folder}/V1.cbz")), cbz(3)).unwrap();
@@ -781,7 +827,7 @@ async fn layers_beta3_kept_are_removed_at_startup_and_nothing_else() {
 /// is a frozen group: nothing in it is removed.
 #[tokio::test]
 async fn layers_beta3_kept_are_found_by_the_listings() {
-    let env = Env::new();
+    let env = Env::without_scheduler();
     env.mkcol("D");
     std::fs::write(env.lib("D/V1.cbz"), cbz(3)).unwrap();
     std::fs::write(env.lib("D/V1.mokuro"), hayai()).unwrap();

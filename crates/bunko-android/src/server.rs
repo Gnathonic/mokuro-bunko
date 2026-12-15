@@ -89,6 +89,8 @@ fn start_locked(opts: &StartOptions) -> Result<Running, String> {
         flavor: crate::FLAVOR,
         local: None,
         machine: None,
+        bcrypt_cost: None,
+        library_policy: None,
     };
     let services = {
         let _guard = runtime.enter();
