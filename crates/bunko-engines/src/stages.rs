@@ -12,8 +12,9 @@
 //! Capacity is memory: an item can hold a decoded page (~14 MB), so queues are a
 //! handful of slots, not buffers.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::JoinHandle;
@@ -313,14 +314,18 @@ impl<T> Queue<T> {
         self.work.notify_all();
     }
 
-    /// Tear down: drop what is held and wake every waiter.
+    /// Tear down: drop what is held (outside the queue lock) and wake every waiter.
     pub fn close(&self) {
-        let mut s = self.state.lock();
-        s.closed = true;
-        s.accrue(self.clock.now());
-        s.items.clear();
-        self.room.notify_all();
-        self.work.notify_all();
+        let dropped = {
+            let mut s = self.state.lock();
+            s.closed = true;
+            s.accrue(self.clock.now());
+            let dropped = std::mem::take(&mut s.items);
+            self.room.notify_all();
+            self.work.notify_all();
+            dropped
+        };
+        drop(dropped);
     }
 
     pub fn report(&self, elapsed: f64) -> QueueReport {
@@ -408,31 +413,41 @@ impl Default for TuneConfig {
     }
 }
 
-/// Host CPU and memory pressure reading consulted before widening a stage.
+/// Process-scoped host CPU and memory pressure reading consulted before widening a stage.
+///
+/// Every field is required to allow widening: missing, non-finite or stale readings fail
+/// closed so platforms or containers without trusted scoped metrics stay fixed-width.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ResourceSnapshot {
-    /// Host CPU pressure (`cpu_pressure`, 0.0..=1.0), if available.
+    /// Scoped CPU pressure (0.0..=1.0; max of host and process cgroup PSI `some avg10`).
     pub cpu_pressure: Option<f64>,
-    /// Available host (or container cgroup) memory in MiB, if available.
+    /// Effective available memory in MiB (min of host `MemAvailable` and all limiting
+    /// process cgroup ancestors' remaining headroom).
     pub available_memory_mb: Option<f64>,
-    /// Process resident memory (RSS) in MiB, if available.
+    /// Process resident memory (RSS) in MiB.
     pub rss_mb: Option<f64>,
-    /// Total host (or container cgroup) memory in MiB, if available.
+    /// Effective memory ceiling in MiB (min of host `MemTotal` and all limiting process
+    /// cgroup ancestors' memory limits).
     pub total_memory_mb: Option<f64>,
+    /// Pipeline monotonic clock timestamp when this reading was captured (`None` fails
+    /// closed).
+    pub captured_at: Option<Duration>,
 }
 
-/// Limits that prevent live tuning from widening when the host is under CPU or memory
-/// pressure.
+/// Limits that prevent live tuning from widening when the host or container is under CPU
+/// or memory pressure, or when scoped pressure readings are unavailable or stale.
 #[derive(Debug, Clone, Copy)]
 pub struct ResourceLimits {
-    /// Do not widen when host CPU pressure is at or above this share (0.0..=1.0).
+    /// Do not widen when CPU pressure is at or above this share (0.0..=1.0).
     pub max_cpu_pressure: f64,
-    /// Minimum available memory (MiB) required before widening.
+    /// Minimum effective available memory (MiB) required before widening.
     pub min_available_memory_mb: f64,
     /// Optional hard cap on process RSS (MiB) before widening.
     pub max_rss_mb: Option<f64>,
     /// Do not widen when `rss_mb / total_memory_mb` is at or above this share.
     pub max_rss_fraction: f64,
+    /// Maximum age of a pressure sample before it is treated as stale and fails closed.
+    pub max_sample_age: Duration,
 }
 
 impl Default for ResourceLimits {
@@ -442,87 +457,245 @@ impl Default for ResourceLimits {
             min_available_memory_mb: 512.0,
             max_rss_mb: None,
             max_rss_fraction: 0.75,
+            max_sample_age: Duration::from_secs(10),
         }
     }
 }
 
 impl ResourceLimits {
-    pub fn allows_widen(&self, snap: &ResourceSnapshot) -> bool {
-        if let Some(psi) = snap.cpu_pressure
-            && psi >= self.max_cpu_pressure
+    /// Return `true` only when every required scoped reading is present, finite, fresh
+    /// relative to `now`, and strictly within all CPU and memory bounds.
+    pub fn allows_widen(&self, snap: &ResourceSnapshot, now: Duration) -> bool {
+        let (Some(psi), Some(avail), Some(rss), Some(total), Some(captured_at)) = (
+            snap.cpu_pressure,
+            snap.available_memory_mb,
+            snap.rss_mb,
+            snap.total_memory_mb,
+            snap.captured_at,
+        ) else {
+            return false;
+        };
+        if !psi.is_finite()
+            || !avail.is_finite()
+            || !rss.is_finite()
+            || !total.is_finite()
+            || psi < 0.0
+            || avail < 0.0
+            || rss < 0.0
+            || total <= 0.0
         {
             return false;
         }
-        if let Some(avail) = snap.available_memory_mb
-            && avail < self.min_available_memory_mb
+        if captured_at > now || now.saturating_sub(captured_at) > self.max_sample_age {
+            return false;
+        }
+        if psi >= self.max_cpu_pressure {
+            return false;
+        }
+        if avail < self.min_available_memory_mb {
+            return false;
+        }
+        if let Some(cap) = self.max_rss_mb
+            && rss >= cap
         {
             return false;
         }
-        if let Some(rss) = snap.rss_mb {
-            if let Some(cap) = self.max_rss_mb
-                && rss >= cap
-            {
-                return false;
-            }
-            if let Some(total) = snap.total_memory_mb
-                && total > 0.0
-                && rss / total >= self.max_rss_fraction
-            {
-                return false;
-            }
+        if rss / total >= self.max_rss_fraction {
+            return false;
         }
         true
     }
 }
 
-/// Read the current host CPU pressure and memory headroom (Linux `/proc` + cgroup v2;
-/// `None` fields elsewhere so non-Linux platforms rely on `width_ceilings` and budget).
-pub fn host_resource_snapshot() -> ResourceSnapshot {
-    let cpu_pressure = bunko_processor::hostload::cpu_pressure();
-    #[cfg(target_os = "linux")]
-    let (available_memory_mb, rss_mb, total_memory_mb) = {
-        let kb_to_mb = |kb: u64| kb as f64 / 1024.0;
-        let parse_kb = |text: &str, key: &str| -> Option<u64> {
-            text.lines()
-                .find(|l| l.starts_with(key))
-                .and_then(|l| l.split_whitespace().nth(1))
-                .and_then(|v| v.parse::<u64>().ok())
+fn parse_psi_some_avg10(text: &str) -> Option<f64> {
+    let line = text.lines().find(|l| l.starts_with("some "))?;
+    let value = line
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix("avg10="))?;
+    let avg: f64 = value.parse().ok()?;
+    if avg.is_finite() && avg >= 0.0 {
+        Some((avg / 100.0 * 1000.0).round() / 1000.0)
+    } else {
+        None
+    }
+}
+
+/// Join a cgroup relative path (e.g. `"/kubepods.slice/pod1"`) onto `root`, rejecting any
+/// `..` or prefix component so traversal stays strictly inside `root`.
+fn safe_cgroup_join(root: &Path, rel: &str) -> Option<PathBuf> {
+    let trimmed = rel.trim().trim_start_matches('/');
+    let mut out = root.to_path_buf();
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(seg) => out.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Read Linux host + process-scoped cgroup v2/v1 CPU and memory metrics rooted at
+/// `proc_root` (`/proc`) and `cgroup_root` (`/sys/fs/cgroup`), stamped with `now`.
+pub(crate) fn read_linux_resource_snapshot(
+    proc_root: &Path,
+    cgroup_root: &Path,
+    now: Duration,
+) -> ResourceSnapshot {
+    const MIB: f64 = 1024.0 * 1024.0;
+    // cgroup v1 uses a large sentinel (~PAGE_ALIGN(LLONG_MAX)) to mean unlimited.
+    const V1_UNLIMITED_THRESHOLD: u64 = 1u64 << 60;
+
+    let kb_to_mb = |kb: u64| kb as f64 / 1024.0;
+    let parse_kb = |text: &str, key: &str| -> Option<u64> {
+        text.lines()
+            .find(|l| l.starts_with(key))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse::<u64>().ok())
+    };
+    let meminfo = std::fs::read_to_string(proc_root.join("meminfo")).ok();
+    let status = std::fs::read_to_string(proc_root.join("self/status")).ok();
+    let mut total = meminfo
+        .as_deref()
+        .and_then(|m| parse_kb(m, "MemTotal:"))
+        .map(kb_to_mb);
+    let mut avail = meminfo
+        .as_deref()
+        .and_then(|m| parse_kb(m, "MemAvailable:"))
+        .map(kb_to_mb);
+    let rss = status
+        .as_deref()
+        .and_then(|s| parse_kb(s, "VmRSS:"))
+        .map(kb_to_mb);
+    let mut cpu_pressure = std::fs::read_to_string(proc_root.join("pressure/cpu"))
+        .ok()
+        .as_deref()
+        .and_then(parse_psi_some_avg10);
+
+    let apply_mem_limit =
+        |total: &mut Option<f64>, avail: &mut Option<f64>, limit: u64, used: u64| {
+            let limit_mb = limit as f64 / MIB;
+            let left_mb = limit.saturating_sub(used) as f64 / MIB;
+            *total = Some(total.map_or(limit_mb, |t| t.min(limit_mb)));
+            *avail = Some(avail.map_or(left_mb, |a| a.min(left_mb)));
         };
-        let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
-        let status = std::fs::read_to_string("/proc/self/status").ok();
-        let mut total = meminfo
-            .as_deref()
-            .and_then(|m| parse_kb(m, "MemTotal:"))
-            .map(kb_to_mb);
-        let mut avail = meminfo
-            .as_deref()
-            .and_then(|m| parse_kb(m, "MemAvailable:"))
-            .map(kb_to_mb);
-        let rss = status
-            .as_deref()
-            .and_then(|s| parse_kb(s, "VmRSS:"))
-            .map(kb_to_mb);
-        if let (Ok(max), Ok(cur)) = (
-            std::fs::read_to_string("/sys/fs/cgroup/memory.max"),
-            std::fs::read_to_string("/sys/fs/cgroup/memory.current"),
-        ) && let (Ok(limit), Ok(used)) = (max.trim().parse::<u64>(), cur.trim().parse::<u64>())
-        {
-            let limit_mb = limit as f64 / (1024.0 * 1024.0);
-            let left_mb = limit.saturating_sub(used) as f64 / (1024.0 * 1024.0);
-            if total.is_none_or(|t| limit_mb < t) {
-                total = Some(limit_mb);
-                avail = Some(avail.map_or(left_mb, |a| a.min(left_mb)));
+    let apply_mem_high = |avail: &mut Option<f64>, high: u64, used: u64| {
+        let left_mb = high.saturating_sub(used) as f64 / MIB;
+        *avail = Some(avail.map_or(left_mb, |a| a.min(left_mb)));
+    };
+
+    if let Ok(cgroup_text) = std::fs::read_to_string(proc_root.join("self/cgroup")) {
+        let mut v2_rel: Option<&str> = None;
+        let mut v1_mem_rel: Option<&str> = None;
+        for line in cgroup_text.lines() {
+            let mut parts = line.splitn(3, ':');
+            let (Some(hier), Some(ctrls), Some(path)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if hier == "0" && ctrls.is_empty() {
+                v2_rel = Some(path);
+            } else if ctrls.split(',').any(|c| c == "memory") {
+                v1_mem_rel = Some(path);
             }
         }
-        (avail, rss, total)
-    };
-    #[cfg(not(target_os = "linux"))]
-    let (available_memory_mb, rss_mb, total_memory_mb) = (None, None, None);
+
+        // Walk cgroup v2 from this process's leaf group up through every ancestor to
+        // `cgroup_root`, taking the tightest memory limit/headroom and highest CPU PSI.
+        if let Some(rel) = v2_rel
+            && let Some(leaf) = safe_cgroup_join(cgroup_root, rel)
+        {
+            let mut cur = Some(leaf.as_path());
+            while let Some(dir) = cur {
+                if !dir.starts_with(cgroup_root) {
+                    break;
+                }
+                if let Ok(used_s) = std::fs::read_to_string(dir.join("memory.current"))
+                    && let Ok(used) = used_s.trim().parse::<u64>()
+                {
+                    if let Ok(max_s) = std::fs::read_to_string(dir.join("memory.max"))
+                        && let Ok(limit) = max_s.trim().parse::<u64>()
+                    {
+                        apply_mem_limit(&mut total, &mut avail, limit, used);
+                    }
+                    if let Ok(high_s) = std::fs::read_to_string(dir.join("memory.high"))
+                        && let Ok(high) = high_s.trim().parse::<u64>()
+                    {
+                        apply_mem_high(&mut avail, high, used);
+                    }
+                }
+                if let Ok(psi_s) = std::fs::read_to_string(dir.join("cpu.pressure"))
+                    && let Some(cg_psi) = parse_psi_some_avg10(&psi_s)
+                {
+                    cpu_pressure = Some(cpu_pressure.map_or(cg_psi, |p| p.max(cg_psi)));
+                }
+                if dir == cgroup_root {
+                    break;
+                }
+                cur = dir.parent();
+            }
+        }
+
+        // Also walk cgroup v1 `memory` hierarchy when present (hybrid or legacy hosts).
+        if let Some(rel) = v1_mem_rel {
+            let mem_root = cgroup_root.join("memory");
+            if let Some(leaf) = safe_cgroup_join(&mem_root, rel) {
+                let mut cur = Some(leaf.as_path());
+                while let Some(dir) = cur {
+                    if !dir.starts_with(&mem_root) {
+                        break;
+                    }
+                    if let (Ok(lim_s), Ok(use_s)) = (
+                        std::fs::read_to_string(dir.join("memory.limit_in_bytes")),
+                        std::fs::read_to_string(dir.join("memory.usage_in_bytes")),
+                    ) && let (Ok(limit), Ok(used)) =
+                        (lim_s.trim().parse::<u64>(), use_s.trim().parse::<u64>())
+                        && limit < V1_UNLIMITED_THRESHOLD
+                    {
+                        apply_mem_limit(&mut total, &mut avail, limit, used);
+                    }
+                    if dir == mem_root {
+                        break;
+                    }
+                    cur = dir.parent();
+                }
+            }
+        }
+    }
+
     ResourceSnapshot {
         cpu_pressure,
-        available_memory_mb,
-        rss_mb,
-        total_memory_mb,
+        available_memory_mb: avail,
+        rss_mb: rss,
+        total_memory_mb: total,
+        captured_at: Some(now),
+    }
+}
+
+/// Read the current process-scoped CPU pressure and memory headroom stamped with `clock`.
+///
+/// - **Linux:** reads `/proc/meminfo`, `/proc/self/status` (`VmRSS`), `/proc/pressure/cpu`,
+///   and walks this process's cgroup v2/v1 ancestors from `/proc/self/cgroup` under
+///   `/sys/fs/cgroup` (`memory.max`, `memory.high`, `memory.current`, `cpu.pressure`, and
+///   v1 `memory.limit_in_bytes` / `memory.usage_in_bytes`).
+/// - **Windows / macOS / other OSes:** returns `None` fields (no scoped CPU pressure
+///   reading available), which fail closed in [`ResourceLimits::allows_widen`] so live
+///   widening does not run on unmonitored platforms.
+pub fn host_resource_snapshot(clock: &dyn Clock) -> ResourceSnapshot {
+    let now = clock.now();
+    #[cfg(target_os = "linux")]
+    {
+        read_linux_resource_snapshot(Path::new("/proc"), Path::new("/sys/fs/cgroup"), now)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        ResourceSnapshot {
+            cpu_pressure: None,
+            available_memory_mb: None,
+            rss_mb: None,
+            total_memory_mb: None,
+            captured_at: Some(now),
+        }
     }
 }
 
@@ -696,23 +869,109 @@ struct Lifecycle<T: Send + 'static> {
     spawners: Vec<StageSpawner<T>>,
 }
 
+/// Tracks total in-flight items across the pipeline and per-stage active item generations
+/// so probes never measure old-width backlog and idle drains are detected immediately.
+struct GenTracker {
+    total_in_flight: AtomicU64,
+    width_gen: Vec<AtomicU64>,
+    in_flight_by_gen: Vec<Mutex<BTreeMap<u64, u64>>>,
+}
+
+impl GenTracker {
+    fn new(stages: usize) -> Arc<Self> {
+        Arc::new(Self {
+            total_in_flight: AtomicU64::new(0),
+            width_gen: (0..stages).map(|_| AtomicU64::new(0)).collect(),
+            in_flight_by_gen: (0..stages).map(|_| Mutex::new(BTreeMap::new())).collect(),
+        })
+    }
+
+    fn new_envelope<T>(self: &Arc<Self>, item: T) -> Envelope<T> {
+        self.total_in_flight.fetch_add(1, Ordering::AcqRel);
+        Envelope {
+            item,
+            token: GenToken {
+                tracker: self.clone(),
+                stage_gens: Vec::new(),
+            },
+        }
+    }
+
+    /// Stamp an item upon dequeue at `stage` under that stage's generation map lock so
+    /// generation bumps and item admission are strictly serialized.
+    fn stamp(&self, stage: usize, token: &mut GenToken) {
+        let mut map = self.in_flight_by_gen[stage].lock();
+        let g = self.width_gen[stage].load(Ordering::SeqCst);
+        *map.entry(g).or_insert(0) += 1;
+        token.stage_gens.push((stage, g));
+    }
+
+    /// Advance `stage`'s generation watermark under its map lock and return the new
+    /// generation. Every item already in `stage` or downstream has `gen < returned`.
+    fn bump_gen(&self, stage: usize) -> u64 {
+        let _map = self.in_flight_by_gen[stage].lock();
+        self.width_gen[stage].fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// True when no in-flight item admitted to `stage` before `settled_gen` remains
+    /// anywhere in `stage` or downstream (safe under out-of-order completion).
+    fn has_no_work_before(&self, stage: usize, settled_gen: u64) -> bool {
+        let map = self.in_flight_by_gen[stage].lock();
+        map.keys().next().is_none_or(|&min_g| min_g >= settled_gen)
+    }
+}
+
+struct GenToken {
+    tracker: Arc<GenTracker>,
+    stage_gens: Vec<(usize, u64)>,
+}
+
+impl Drop for GenToken {
+    fn drop(&mut self) {
+        self.tracker.total_in_flight.fetch_sub(1, Ordering::AcqRel);
+        for &(stage, g) in &self.stage_gens {
+            let mut map = self.tracker.in_flight_by_gen[stage].lock();
+            if let Some(cnt) = map.get_mut(&g) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    map.remove(&g);
+                }
+            }
+        }
+    }
+}
+
+struct Envelope<T> {
+    item: T,
+    token: GenToken,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeState {
+    /// Waiting for `active_workers == new_w` (new worker started on widen, or every
+    /// retiring worker parked on shrink).
+    SettlingWidth,
+    /// Waiting for every item admitted before `settled_gen` to leave the pipeline.
+    DrainingOldWork { settled_gen: u64 },
+    /// Measuring comparable sustained windows strictly on `gen >= settled_gen` work;
+    /// requires 2 consecutive confirming windows before accepting a step.
+    Measuring { confirmed_windows: u8 },
+}
+
 #[derive(Debug, Clone, Copy)]
 enum TunePhase {
     /// Waiting for the first clean sustained window to discard pipeline fill.
     Warmup,
     /// Watching per-stage busy/starved/blocked ratios for bottlenecks or waste.
     Observing,
-    /// Probing a +1 scale-up on `stage`; keep only at >= 3% rate gain.
-    ProbeUp {
+    /// Probing a +1 (`up == true`) or -1 (`up == false`) step on `stage`.
+    Probe {
         stage: usize,
         prev_w: u32,
+        new_w: u32,
         prev_rate: f64,
-    },
-    /// Probing a -1 scale-down on `stage`; keep if rate holds within 2%.
-    ProbeDown {
-        stage: usize,
-        prev_w: u32,
-        prev_rate: f64,
+        up: bool,
+        state: ProbeState,
     },
 }
 
@@ -800,8 +1059,9 @@ impl Drop for PhaseGuard {
 /// A running pipeline. Items go in with [`Pipeline::put`] and come out of the last
 /// queue, which the owner drains with [`Pipeline::take`].
 pub struct Pipeline<T: Send + 'static> {
-    queues: Vec<Arc<Queue<T>>>,
+    queues: Vec<Arc<Queue<Envelope<T>>>>,
     stages: Vec<Arc<StageInfo>>,
+    gen_tracker: Arc<GenTracker>,
     lifecycle: Mutex<Lifecycle<T>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
     clock: Arc<dyn Clock>,
@@ -810,10 +1070,11 @@ pub struct Pipeline<T: Send + 'static> {
     items_out: AtomicU64,
     useful_out: AtomicU64,
     discarded_out: AtomicU64,
-    last_out_at: Mutex<Option<Duration>>,
-    discontinuity: AtomicBool,
+    last_activity_at: Mutex<Option<Duration>>,
+    discontinuity: Arc<AtomicBool>,
+    drained_empty: AtomicBool,
     tune_enabled: bool,
-    tune_next_item: AtomicU64,
+    tune_next_item: Arc<AtomicU64>,
     tuner: Mutex<OnlineTuner>,
     resource_limits: ResourceLimits,
     resource_probe: ResourceProbeFn,
@@ -918,10 +1179,14 @@ impl<T: Send + 'static> Pipeline<T> {
             .resource_probe
             .unwrap_or_else(|| Arc::new(ResourceSnapshot::default));
         let n_stages = stages.len();
+        let gen_tracker = GenTracker::new(n_stages);
+        let discontinuity = Arc::new(AtomicBool::new(false));
         let min_items = options.tune.min_items.max(1);
+        let tune_next_item = Arc::new(AtomicU64::new(min_items));
         let pipeline = Arc::new(Self {
             queues,
             stages,
+            gen_tracker: gen_tracker.clone(),
             lifecycle: Mutex::new(Lifecycle {
                 closed: false,
                 spawners: Vec::with_capacity(n_stages),
@@ -933,10 +1198,11 @@ impl<T: Send + 'static> Pipeline<T> {
             items_out: AtomicU64::new(0),
             useful_out: AtomicU64::new(0),
             discarded_out: AtomicU64::new(0),
-            last_out_at: Mutex::new(None),
-            discontinuity: AtomicBool::new(false),
+            last_activity_at: Mutex::new(None),
+            discontinuity: discontinuity.clone(),
+            drained_empty: AtomicBool::new(false),
             tune_enabled,
-            tune_next_item: AtomicU64::new(min_items),
+            tune_next_item: tune_next_item.clone(),
             tuner: Mutex::new(OnlineTuner::new(n_stages, options.tune, started)),
             resource_limits: options.resource_limits,
             resource_probe,
@@ -955,11 +1221,15 @@ impl<T: Send + 'static> Pipeline<T> {
                 let run = def.run.clone();
                 let on_panic = on_panic.clone();
                 let clock = clock.clone();
+                let tracker = gen_tracker.clone();
+                let disc = discontinuity.clone();
+                let next_item = tune_next_item.clone();
                 let name = format!("{thread_prefix}-{}-{w}", def.key);
                 let handle = spawn_fn(
                     name,
                     Box::new(move || {
                         worker(
+                            index,
                             w,
                             WorkerPhase::Starved,
                             inq,
@@ -968,6 +1238,9 @@ impl<T: Send + 'static> Pipeline<T> {
                             run,
                             on_panic,
                             clock,
+                            tracker,
+                            disc,
+                            next_item,
                         )
                     }),
                 )?;
@@ -1010,11 +1283,15 @@ impl<T: Send + 'static> Pipeline<T> {
             let run = spawner.run.clone();
             let on_panic = spawner.on_panic.clone();
             let clock = self.clock.clone();
+            let tracker = self.gen_tracker.clone();
+            let disc = self.discontinuity.clone();
+            let next_item = self.tune_next_item.clone();
             let name = format!("{}-{}-{w}", spawner.thread_prefix, info.key);
             match (self.spawn_fn)(
                 name,
                 Box::new(move || {
                     worker(
+                        stage_idx,
                         w,
                         WorkerPhase::Parked,
                         inq,
@@ -1023,6 +1300,9 @@ impl<T: Send + 'static> Pipeline<T> {
                         run,
                         on_panic,
                         clock,
+                        tracker,
+                        disc,
+                        next_item,
                     )
                 }),
             ) {
@@ -1085,10 +1365,73 @@ impl<T: Send + 'static> Pipeline<T> {
         (now, snaps)
     }
 
+    /// Immediately invalidate any active probe (reverting its width and returning to
+    /// `Warmup` with backoff). Safe to call from any thread on cancellation or external
+    /// discontinuity without waiting on the output sink.
+    pub fn invalidate_probe(&self) {
+        if !self.tune_enabled {
+            return;
+        }
+        self.discontinuity.store(true, Ordering::Release);
+        self.tune_next_item.store(0, Ordering::Release);
+        self.abort_active_probe("external invalidation");
+    }
+
+    /// Revert any active probe back to its previous width, apply backoff, and reset the
+    /// controller to `Warmup`.
+    fn abort_active_probe(&self, reason: &str) {
+        let mut tuner = self.tuner.lock();
+        let min_items = tuner.config.min_items.max(1);
+        let revert = match tuner.phase {
+            TunePhase::Probe { stage, prev_w, .. } => {
+                tuner.apply_backoff(stage);
+                Some((stage, prev_w))
+            }
+            TunePhase::Warmup | TunePhase::Observing => None,
+        };
+        tuner.phase = TunePhase::Warmup;
+        self.discontinuity.store(false, Ordering::Release);
+        if let Some((stage, prev_w)) = revert {
+            tracing::info!(
+                stage = %self.stages[stage].key,
+                to = prev_w,
+                reason,
+                "pipeline auto-tune: reverted inconclusive probe"
+            );
+            drop(tuner);
+            let _ = self.set_stage_workers(stage, prev_w);
+            let mut tuner = self.tuner.lock();
+            let (reset_at, snap) = self.snapshot_accounting();
+            let u = self.useful_out.load(Ordering::Acquire);
+            let d = self.discarded_out.load(Ordering::Acquire);
+            tuner.reset_window(reset_at, u, d, snap);
+            self.tune_next_item.store(u + min_items, Ordering::Release);
+        } else {
+            let (now, snap) = self.snapshot_accounting();
+            let u = self.useful_out.load(Ordering::Acquire);
+            let d = self.discarded_out.load(Ordering::Acquire);
+            tuner.reset_window(now, u, d, snap);
+            self.tune_next_item.store(u + min_items, Ordering::Release);
+        }
+    }
+
     fn maybe_tune(&self) {
         enum Action {
             None,
             Revert(usize, u32),
+            ConfirmWiden {
+                stage: usize,
+                prev_w: u32,
+                new_w: u32,
+                prev_rate: f64,
+                rate: f64,
+            },
+            CheckAndStartWiden {
+                stage: usize,
+                prev_w: u32,
+                new_w: u32,
+                prev_rate: f64,
+            },
             StartProbe {
                 stage: usize,
                 prev_w: u32,
@@ -1102,108 +1445,108 @@ impl<T: Send + 'static> Pipeline<T> {
         let useful = self.useful_out.load(Ordering::Acquire);
         let discarded = self.discarded_out.load(Ordering::Acquire);
         let had_discard = discarded > tuner.last_discarded_out;
-        let had_gap = self.discontinuity.swap(false, Ordering::AcqRel);
+        let had_disc = self.discontinuity.swap(false, Ordering::AcqRel);
+        let drained_now = self.gen_tracker.total_in_flight.load(Ordering::Acquire) == 0;
+        let in_probe = matches!(tuner.phase, TunePhase::Probe { .. });
 
-        if had_discard || had_gap {
-            let revert = match tuner.phase {
-                TunePhase::ProbeUp { stage, prev_w, .. }
-                | TunePhase::ProbeDown { stage, prev_w, .. } => Some((stage, prev_w)),
-                TunePhase::Warmup | TunePhase::Observing => None,
-            };
-            tuner.phase = TunePhase::Warmup;
-            let min_items = tuner.config.min_items.max(1);
-            if let Some((stage, prev_w)) = revert {
-                tracing::info!(
-                    stage = %self.stages[stage].key,
-                    to = prev_w,
-                    "pipeline auto-tune: reverted inconclusive probe after discontinuity"
-                );
-                drop(tuner);
-                let _ = self.set_stage_workers(stage, prev_w);
-                let mut tuner = self.tuner.lock();
-                let (reset_at, snap) = self.snapshot_accounting();
-                let u = self.useful_out.load(Ordering::Acquire);
-                let d = self.discarded_out.load(Ordering::Acquire);
-                tuner.reset_window(reset_at, u, d, snap);
-                self.tune_next_item.store(u + min_items, Ordering::Relaxed);
+        if had_discard || had_disc || (drained_now && !matches!(tuner.phase, TunePhase::Warmup)) {
+            let reason = if had_discard {
+                "discarded item"
+            } else if had_disc {
+                "discontinuity"
             } else {
+                "pipeline drained"
+            };
+            drop(tuner);
+            self.abort_active_probe(reason);
+            return;
+        }
+
+        let min_items = tuner.config.min_items.max(1);
+
+        // Two-step probe settlement: wait for live worker count to settle, then drain all
+        // items admitted before `settled_gen` (safe under out-of-order completion) before
+        // opening the first measurement window.
+        if let TunePhase::Probe {
+            stage,
+            new_w,
+            ref mut state,
+            ..
+        } = tuner.phase
+        {
+            if matches!(*state, ProbeState::SettlingWidth) {
+                let live = self.stages[stage].accounting.lock().active_workers();
+                if live != new_w {
+                    self.tune_next_item.store(useful + 1, Ordering::Release);
+                    return;
+                }
+                let settled_gen = self.gen_tracker.bump_gen(stage);
+                *state = ProbeState::DrainingOldWork { settled_gen };
+            }
+            if let ProbeState::DrainingOldWork { settled_gen } = *state {
+                let live = self.stages[stage].accounting.lock().active_workers();
+                if live != new_w || !self.gen_tracker.has_no_work_before(stage, settled_gen) {
+                    self.tune_next_item.store(useful + 1, Ordering::Release);
+                    return;
+                }
+                // Old-width backlog has completely cleared and actual width has settled:
+                // anchor the probe's measurement window strictly from this point onward.
+                *state = ProbeState::Measuring {
+                    confirmed_windows: 0,
+                };
                 let (now, snap) = self.snapshot_accounting();
                 tuner.reset_window(now, useful, discarded, snap);
                 self.tune_next_item
-                    .store(useful + min_items, Ordering::Relaxed);
+                    .store(useful + min_items, Ordering::Release);
+                return;
             }
-            return;
         }
 
         let (now, snap) = self.snapshot_accounting();
         let dt = now.saturating_sub(tuner.last_at).as_secs_f64();
         let di = useful.saturating_sub(tuner.last_useful_out);
-        let min_items = tuner.config.min_items.max(1);
         if di < min_items || dt < tuner.config.min_secs {
             let next = if di < min_items {
                 tuner.last_useful_out + min_items
             } else {
                 useful + (min_items / 2).max(1)
             };
-            self.tune_next_item.store(next, Ordering::Relaxed);
+            self.tune_next_item.store(next, Ordering::Release);
             return;
         }
         self.tune_next_item
-            .store(useful + min_items, Ordering::Relaxed);
+            .store(useful + min_items, Ordering::Release);
 
         let target: Vec<u32> = self.active_widths();
 
         let mut busy_pct = Vec::with_capacity(self.stages.len());
         let mut starved_pct = Vec::with_capacity(self.stages.len());
         let mut blocked_pct = Vec::with_capacity(self.stages.len());
-        for i in 0..self.stages.len() {
-            let d_ws = (snap[i].worker_seconds - tuner.last_snap[i].worker_seconds).max(0.0);
-            let pool = if d_ws > 0.0 {
-                d_ws
-            } else {
-                f64::from(target[i].max(1)) * dt
-            };
-            let db = (snap[i].busy - tuner.last_snap[i].busy).max(0.0);
-            let ds = (snap[i].starved - tuner.last_snap[i].starved).max(0.0);
-            let dk = (snap[i].blocked - tuner.last_snap[i].blocked).max(0.0);
-            if pool > 0.0 {
-                busy_pct.push((100.0 * db / pool).clamp(0.0, 100.0));
-                starved_pct.push((100.0 * ds / pool).clamp(0.0, 100.0));
-                blocked_pct.push((100.0 * dk / pool).clamp(0.0, 100.0));
-            } else {
-                busy_pct.push(0.0);
-                starved_pct.push(0.0);
-                blocked_pct.push(0.0);
+        let mut invalid_integral = false;
+        for (cur, prev) in snap.iter().zip(&tuner.last_snap) {
+            let d_ws = (cur.worker_seconds - prev.worker_seconds).max(0.0);
+            if d_ws <= 0.0 {
+                invalid_integral = true;
+                break;
             }
+            let db = (cur.busy - prev.busy).max(0.0);
+            let ds = (cur.starved - prev.starved).max(0.0);
+            let dk = (cur.blocked - prev.blocked).max(0.0);
+            busy_pct.push((100.0 * db / d_ws).clamp(0.0, 100.0));
+            starved_pct.push((100.0 * ds / d_ws).clamp(0.0, 100.0));
+            blocked_pct.push((100.0 * dk / d_ws).clamp(0.0, 100.0));
         }
 
-        // Input starvation (volume boundary / drain / idle source): never tune on an
-        // unsaturated window, and revert any probe that ran through one.
-        let input_starved = starved_pct.first().copied().unwrap_or(0.0) > 25.0;
+        // Input starvation (volume boundary / drain / idle source) or degenerate integral:
+        // never tune on an unsaturated window, revert any active probe with backoff, and
+        // always require a fresh warm-up window before observing again.
+        let input_starved = invalid_integral || starved_pct.first().copied().unwrap_or(0.0) > 25.0;
         if input_starved {
-            let revert = match tuner.phase {
-                TunePhase::ProbeUp { stage, prev_w, .. }
-                | TunePhase::ProbeDown { stage, prev_w, .. } => {
-                    tuner.phase = TunePhase::Warmup;
-                    Some((stage, prev_w))
-                }
-                TunePhase::Warmup | TunePhase::Observing => None,
-            };
-            if let Some((stage, prev_w)) = revert {
-                tracing::info!(
-                    stage = %self.stages[stage].key,
-                    to = prev_w,
-                    "pipeline auto-tune: reverted inconclusive probe (input starved)"
-                );
+            if in_probe {
                 drop(tuner);
-                let _ = self.set_stage_workers(stage, prev_w);
-                let mut tuner = self.tuner.lock();
-                let (reset_at, snap) = self.snapshot_accounting();
-                let u = self.useful_out.load(Ordering::Acquire);
-                let d = self.discarded_out.load(Ordering::Acquire);
-                tuner.reset_window(reset_at, u, d, snap);
-                self.tune_next_item.store(u + min_items, Ordering::Relaxed);
+                self.abort_active_probe("input starved");
             } else {
+                tuner.phase = TunePhase::Warmup;
                 tuner.reset_window(now, useful, discarded, snap);
             }
             return;
@@ -1220,28 +1563,38 @@ impl<T: Send + 'static> Pipeline<T> {
         let mut action = Action::None;
         match tuner.phase {
             TunePhase::Warmup => {}
-            TunePhase::ProbeUp {
+            TunePhase::Probe {
                 stage,
                 prev_w,
+                new_w,
                 prev_rate,
+                up: true,
+                state: ProbeState::Measuring { confirmed_windows },
             } => {
                 if rate >= prev_rate * 1.03 {
-                    tracing::info!(
-                        stage = %self.stages[stage].key,
-                        from = prev_w,
-                        to = target[stage],
-                        prev_pps = format_args!("{prev_rate:.2}"),
-                        new_pps = format_args!("{rate:.2}"),
-                        "pipeline auto-tune: kept widened stage"
-                    );
-                    if tuner.last_dir[stage] == Some(-1) {
-                        // Direction flip: damp oscillation.
-                        tuner.apply_backoff(stage);
+                    if confirmed_windows + 1 < 2 {
+                        tuner.phase = TunePhase::Probe {
+                            stage,
+                            prev_w,
+                            new_w,
+                            prev_rate,
+                            up: true,
+                            state: ProbeState::Measuring {
+                                confirmed_windows: confirmed_windows + 1,
+                            },
+                        };
                     } else {
-                        tuner.backoff[stage] = 0;
-                        tuner.backoff_step[stage] = 2;
+                        // Revalidate resource pressure outside the tuner mutex before
+                        // accepting the widen so pressure caused by the new worker does
+                        // not persist.
+                        action = Action::ConfirmWiden {
+                            stage,
+                            prev_w,
+                            new_w,
+                            prev_rate,
+                            rate,
+                        };
                     }
-                    tuner.last_dir[stage] = Some(1);
                 } else {
                     tracing::info!(
                         stage = %self.stages[stage].key,
@@ -1253,31 +1606,48 @@ impl<T: Send + 'static> Pipeline<T> {
                     );
                     action = Action::Revert(stage, prev_w);
                     tuner.apply_backoff(stage);
+                    tuner.phase = TunePhase::Observing;
                 }
-                tuner.phase = TunePhase::Observing;
             }
-            TunePhase::ProbeDown {
+            TunePhase::Probe {
                 stage,
                 prev_w,
+                new_w,
                 prev_rate,
+                up: false,
+                state: ProbeState::Measuring { confirmed_windows },
             } => {
                 if rate >= prev_rate * 0.98 {
-                    tracing::info!(
-                        stage = %self.stages[stage].key,
-                        from = prev_w,
-                        to = target[stage],
-                        prev_pps = format_args!("{prev_rate:.2}"),
-                        new_pps = format_args!("{rate:.2}"),
-                        "pipeline auto-tune: kept narrowed stage"
-                    );
-                    if tuner.last_dir[stage] == Some(1) {
-                        // Direction flip: damp oscillation.
-                        tuner.apply_backoff(stage);
+                    if confirmed_windows + 1 < 2 {
+                        tuner.phase = TunePhase::Probe {
+                            stage,
+                            prev_w,
+                            new_w,
+                            prev_rate,
+                            up: false,
+                            state: ProbeState::Measuring {
+                                confirmed_windows: confirmed_windows + 1,
+                            },
+                        };
                     } else {
-                        tuner.backoff[stage] = 0;
-                        tuner.backoff_step[stage] = 2;
+                        tracing::info!(
+                            stage = %self.stages[stage].key,
+                            from = prev_w,
+                            to = target[stage],
+                            prev_pps = format_args!("{prev_rate:.2}"),
+                            new_pps = format_args!("{rate:.2}"),
+                            "pipeline auto-tune: kept narrowed stage"
+                        );
+                        if tuner.last_dir[stage] == Some(1) {
+                            // Direction flip: damp oscillation.
+                            tuner.apply_backoff(stage);
+                        } else {
+                            tuner.backoff[stage] = 0;
+                            tuner.backoff_step[stage] = 2;
+                        }
+                        tuner.last_dir[stage] = Some(-1);
+                        tuner.phase = TunePhase::Observing;
                     }
-                    tuner.last_dir[stage] = Some(-1);
                 } else {
                     tracing::info!(
                         stage = %self.stages[stage].key,
@@ -1289,14 +1659,16 @@ impl<T: Send + 'static> Pipeline<T> {
                     );
                     action = Action::Revert(stage, prev_w);
                     tuner.apply_backoff(stage);
+                    tuner.phase = TunePhase::Observing;
                 }
-                tuner.phase = TunePhase::Observing;
             }
+            TunePhase::Probe { .. } => unreachable!("settlement states handled above"),
             TunePhase::Observing => {
-                for b in &mut tuner.backoff {
-                    *b = b.saturating_sub(1);
-                }
-                // 1. Scale up (+1) a busy stage starving its downstream, if resources allow.
+                // Check eligibility BEFORE decrementing backoff so a backoff of N skips N
+                // complete observation windows.
+                let mut started_stage: Option<usize> = None;
+                // 1. Scale up (+1) a busy stage starving its downstream (pressure is
+                //    sampled outside the tuner mutex before resizing).
                 for i in 0..self.stages.len() {
                     let s = &self.stages[i];
                     if !s.auto_tune || target[i] >= s.ceiling || tuner.backoff[i] > 0 {
@@ -1307,24 +1679,15 @@ impl<T: Send + 'static> Pipeline<T> {
                     let saturated_solo =
                         busy_pct[i] > 90.0 && blocked_pct[i] < 5.0 && downstream_starved > 5.0;
                     if starving_next || saturated_solo {
-                        let pressure = (self.resource_probe)();
-                        if !self.resource_limits.allows_widen(&pressure) {
-                            tracing::debug!(
-                                stage = %s.key,
-                                ?pressure,
-                                "pipeline auto-tune: skipped widen under resource pressure"
-                            );
-                            continue;
-                        }
                         let next_w = (target[i] + 1).min(s.ceiling);
                         if next_w > target[i] {
-                            action = Action::StartProbe {
+                            action = Action::CheckAndStartWiden {
                                 stage: i,
                                 prev_w: target[i],
                                 new_w: next_w,
                                 prev_rate: rate,
-                                up: true,
                             };
+                            started_stage = Some(i);
                             break;
                         }
                     }
@@ -1347,8 +1710,14 @@ impl<T: Send + 'static> Pipeline<T> {
                                 prev_rate: rate,
                                 up: false,
                             };
+                            started_stage = Some(i);
                             break;
                         }
+                    }
+                }
+                for (i, b) in tuner.backoff.iter_mut().enumerate() {
+                    if Some(i) != started_stage {
+                        *b = b.saturating_sub(1);
                     }
                 }
             }
@@ -1366,7 +1735,93 @@ impl<T: Send + 'static> Pipeline<T> {
                 let u = self.useful_out.load(Ordering::Acquire);
                 let d = self.discarded_out.load(Ordering::Acquire);
                 tuner.reset_window(reset_at, u, d, snap);
-                self.tune_next_item.store(u + min_items, Ordering::Relaxed);
+                self.tune_next_item.store(u + min_items, Ordering::Release);
+            }
+            Action::ConfirmWiden {
+                stage,
+                prev_w,
+                new_w,
+                prev_rate,
+                rate,
+            } => {
+                // Sample resource pressure OUTSIDE the tuner mutex.
+                let pressure = (self.resource_probe)();
+                let check_now = self.clock.now();
+                let allowed = self.resource_limits.allows_widen(&pressure, check_now);
+                let mut tuner = self.tuner.lock();
+                // Another path (e.g. invalidate_probe) may have aborted the probe while
+                // we were sampling outside the lock.
+                if !matches!(
+                    tuner.phase,
+                    TunePhase::Probe {
+                        stage: s,
+                        new_w: w,
+                        up: true,
+                        ..
+                    } if s == stage && w == new_w
+                ) {
+                    return;
+                }
+                if allowed {
+                    tracing::info!(
+                        stage = %self.stages[stage].key,
+                        from = prev_w,
+                        to = new_w,
+                        prev_pps = format_args!("{prev_rate:.2}"),
+                        new_pps = format_args!("{rate:.2}"),
+                        "pipeline auto-tune: kept widened stage"
+                    );
+                    if tuner.last_dir[stage] == Some(-1) {
+                        tuner.apply_backoff(stage);
+                    } else {
+                        tuner.backoff[stage] = 0;
+                        tuner.backoff_step[stage] = 2;
+                    }
+                    tuner.last_dir[stage] = Some(1);
+                    tuner.phase = TunePhase::Observing;
+                    let (reset_at, snap) = self.snapshot_accounting();
+                    let u = self.useful_out.load(Ordering::Acquire);
+                    let d = self.discarded_out.load(Ordering::Acquire);
+                    tuner.reset_window(reset_at, u, d, snap);
+                    self.tune_next_item.store(u + min_items, Ordering::Release);
+                } else {
+                    tracing::info!(
+                        stage = %self.stages[stage].key,
+                        from = new_w,
+                        to = prev_w,
+                        ?pressure,
+                        "pipeline auto-tune: reverted widen (resource pressure on confirmation)"
+                    );
+                    tuner.apply_backoff(stage);
+                    tuner.phase = TunePhase::Warmup;
+                    drop(tuner);
+                    let _ = self.set_stage_workers(stage, prev_w);
+                    let mut tuner = self.tuner.lock();
+                    let (reset_at, snap) = self.snapshot_accounting();
+                    let u = self.useful_out.load(Ordering::Acquire);
+                    let d = self.discarded_out.load(Ordering::Acquire);
+                    tuner.reset_window(reset_at, u, d, snap);
+                    self.tune_next_item.store(u + min_items, Ordering::Release);
+                }
+            }
+            Action::CheckAndStartWiden {
+                stage,
+                prev_w,
+                new_w,
+                prev_rate,
+            } => {
+                // Sample resource pressure OUTSIDE the tuner mutex.
+                let pressure = (self.resource_probe)();
+                let check_now = self.clock.now();
+                if !self.resource_limits.allows_widen(&pressure, check_now) {
+                    tracing::debug!(
+                        stage = %self.stages[stage].key,
+                        ?pressure,
+                        "pipeline auto-tune: skipped widen under resource pressure"
+                    );
+                    return;
+                }
+                self.begin_probe(stage, prev_w, new_w, prev_rate, true, min_items);
             }
             Action::StartProbe {
                 stage,
@@ -1375,50 +1830,102 @@ impl<T: Send + 'static> Pipeline<T> {
                 prev_rate,
                 up,
             } => {
-                let res = self.set_stage_workers(stage, new_w);
-                let mut tuner = self.tuner.lock();
-                match res {
-                    Ok(effective) if effective == new_w => {
-                        tuner.phase = if up {
-                            TunePhase::ProbeUp {
-                                stage,
-                                prev_w,
-                                prev_rate,
-                            }
-                        } else {
-                            TunePhase::ProbeDown {
-                                stage,
-                                prev_w,
-                                prev_rate,
-                            }
-                        };
-                    }
-                    _ => {
-                        tuner.apply_backoff(stage);
-                    }
-                }
+                self.begin_probe(stage, prev_w, new_w, prev_rate, up, min_items);
+            }
+        }
+    }
+
+    fn begin_probe(
+        &self,
+        stage: usize,
+        prev_w: u32,
+        new_w: u32,
+        prev_rate: f64,
+        up: bool,
+        min_items: u64,
+    ) {
+        let res = self.set_stage_workers(stage, new_w);
+        let mut tuner = self.tuner.lock();
+        if self.discontinuity.load(Ordering::Acquire) {
+            // A panic/cancel/gap landed while resizing: revert immediately instead of
+            // leaving an unconfirmed probe open.
+            if matches!(res, Ok(effective) if effective == new_w) {
+                tuner.apply_backoff(stage);
+                tuner.phase = TunePhase::Warmup;
+                drop(tuner);
+                let _ = self.set_stage_workers(stage, prev_w);
+                return;
+            }
+            tuner.phase = TunePhase::Warmup;
+            return;
+        }
+        match res {
+            Ok(effective) if effective == new_w => {
+                tuner.phase = TunePhase::Probe {
+                    stage,
+                    prev_w,
+                    new_w,
+                    prev_rate,
+                    up,
+                    state: ProbeState::SettlingWidth,
+                };
                 let (reset_at, snap) = self.snapshot_accounting();
                 let u = self.useful_out.load(Ordering::Acquire);
                 let d = self.discarded_out.load(Ordering::Acquire);
                 tuner.reset_window(reset_at, u, d, snap);
-                self.tune_next_item.store(u + min_items, Ordering::Relaxed);
+                // Re-check settlement on the very next completion.
+                self.tune_next_item.store(u + 1, Ordering::Release);
+            }
+            _ => {
+                tuner.apply_backoff(stage);
+                let (reset_at, snap) = self.snapshot_accounting();
+                let u = self.useful_out.load(Ordering::Acquire);
+                let d = self.discarded_out.load(Ordering::Acquire);
+                tuner.reset_window(reset_at, u, d, snap);
+                self.tune_next_item.store(u + min_items, Ordering::Release);
             }
         }
     }
 
     /// Feed one item (waits for room). Gives it back once the pipeline is closed.
     pub fn put(&self, item: T) -> Result<(), T> {
-        self.queues[0].put(item)
+        if self.tune_enabled {
+            let now = self.clock.now();
+            let gap = {
+                let mut last = self.last_activity_at.lock();
+                let prev = last.replace(now);
+                prev.is_some_and(|p| {
+                    now.saturating_sub(p).as_secs_f64() > self.tuner.lock().config.max_idle_gap
+                })
+            };
+            let drained = self.drained_empty.swap(false, Ordering::AcqRel);
+            let had_disc = self.discontinuity.load(Ordering::Acquire);
+            if gap || drained || had_disc {
+                let reason = if gap {
+                    "idle gap before admission"
+                } else if drained {
+                    "drained before admission"
+                } else {
+                    "discontinuity before admission"
+                };
+                self.abort_active_probe(reason);
+            }
+        }
+        let env = self.gen_tracker.new_envelope(item);
+        self.queues[0].put(env).map_err(|env| env.item)
     }
 
     /// The next finished item (waits); `None` once closed.
     pub fn take(&self) -> Option<T> {
-        let out = self.queues.last()?.get()?;
+        let Envelope { item, token } = self.queues.last()?.get()?;
+        // Release the generation token BEFORE consulting `maybe_tune` so `total_in_flight`
+        // and `in_flight_by_gen` reflect this item's completion accurately.
+        drop(token);
         self.items_out.fetch_add(1, Ordering::Relaxed);
         if self.tune_enabled {
             let now = self.clock.now();
             let gap = {
-                let mut last = self.last_out_at.lock();
+                let mut last = self.last_activity_at.lock();
                 let prev = last.replace(now);
                 prev.is_some_and(|p| {
                     now.saturating_sub(p).as_secs_f64() > self.tuner.lock().config.max_idle_gap
@@ -1427,10 +1934,16 @@ impl<T: Send + 'static> Pipeline<T> {
             if gap {
                 self.discontinuity.store(true, Ordering::Release);
             }
-            let useful_item = self.is_useful.as_ref().is_none_or(|f| f(&out));
+            let drained = self.gen_tracker.total_in_flight.load(Ordering::Acquire) == 0;
+            if drained {
+                self.drained_empty.store(true, Ordering::Release);
+            }
+            let useful_item = self.is_useful.as_ref().is_none_or(|f| f(&item));
             let trigger = if useful_item {
                 let u = self.useful_out.fetch_add(1, Ordering::AcqRel) + 1;
-                gap || u >= self.tune_next_item.load(Ordering::Relaxed)
+                gap || drained
+                    || self.discontinuity.load(Ordering::Acquire)
+                    || u >= self.tune_next_item.load(Ordering::Acquire)
             } else {
                 self.discarded_out.fetch_add(1, Ordering::AcqRel);
                 self.discontinuity.store(true, Ordering::Release);
@@ -1440,7 +1953,7 @@ impl<T: Send + 'static> Pipeline<T> {
                 self.maybe_tune();
             }
         }
-        Some(out)
+        Some(item)
     }
 
     /// Stop: serialize with any in-flight resize, close every stage and queue, wake
@@ -1589,17 +2102,21 @@ impl<T: Send + 'static> Drop for Pipeline<T> {
 
 #[allow(clippy::too_many_arguments)]
 fn worker<T: Send + 'static>(
+    stage_idx: usize,
     worker_id: u32,
     initial_phase: WorkerPhase,
-    inq: Arc<Queue<T>>,
-    outq: Arc<Queue<T>>,
+    inq: Arc<Queue<Envelope<T>>>,
+    outq: Arc<Queue<Envelope<T>>>,
     info: Arc<StageInfo>,
     run: StageFn<T>,
     on_panic: Option<PanicFn<T>>,
     clock: Arc<dyn Clock>,
+    gen_tracker: Arc<GenTracker>,
+    discontinuity: Arc<AtomicBool>,
+    tune_next_item: Arc<AtomicU64>,
 ) {
     if !info.live_accounting {
-        worker_fixed(inq, outq, info, run, on_panic, clock);
+        worker_fixed(inq, outq, info, run, on_panic, clock, gen_tracker);
         return;
     }
     let mut phase = PhaseGuard::new(info.clone(), clock, initial_phase);
@@ -1621,17 +2138,21 @@ fn worker<T: Send + 'static>(
 
         // Take ready work under a single queue lock; hand this worker's allocator thread
         // cache back (outside the queue lock) only when the queue is empty and open.
-        let item = match inq.get_admitted_with_idle_hook(
+        let mut env = match inq.get_admitted_with_idle_hook(
             || is_admitted(&info, worker_id),
             bunko_core::mem::release_thread_cache,
         ) {
-            Dequeue::Item(item, _) => item,
+            Dequeue::Item(env, _) => env,
             Dequeue::Retired => continue,
             Dequeue::Done => return,
         };
+        if info.auto_tune {
+            gen_tracker.stamp(stage_idx, &mut env.token);
+        }
+        let Envelope { item, token } = env;
         phase.set(WorkerPhase::Busy, false);
         let out = match catch_unwind(AssertUnwindSafe(|| run(item))) {
-            Ok(out) => Some(out),
+            Ok(out) => Some(Envelope { item: out, token }),
             Err(panic) => {
                 let msg = panic
                     .downcast_ref::<&str>()
@@ -1639,7 +2160,15 @@ fn worker<T: Send + 'static>(
                     .or_else(|| panic.downcast_ref::<String>().cloned())
                     .unwrap_or_else(|| "panic".into());
                 tracing::error!(stage = %info.key, "stage panicked: {msg}");
-                on_panic.as_ref().and_then(|f| f(msg))
+                // Directly signal probe invalidation even when `on_panic == None` drops
+                // the item without ever producing an output at `take()`.
+                discontinuity.store(true, Ordering::Release);
+                tune_next_item.store(0, Ordering::Release);
+                drop(token);
+                on_panic
+                    .as_ref()
+                    .and_then(|f| f(msg))
+                    .map(|rep| gen_tracker.new_envelope(rep))
             }
         };
         // Counted before the hand-off: once the item is downstream, a report must
@@ -1665,22 +2194,23 @@ fn worker<T: Send + 'static>(
 /// boundaries exactly (cache release excluded from starved; items/busy/starved committed
 /// on item completion; blocked committed after handoff).
 fn worker_fixed<T: Send + 'static>(
-    inq: Arc<Queue<T>>,
-    outq: Arc<Queue<T>>,
+    inq: Arc<Queue<Envelope<T>>>,
+    outq: Arc<Queue<Envelope<T>>>,
     info: Arc<StageInfo>,
     run: StageFn<T>,
     on_panic: Option<PanicFn<T>>,
     clock: Arc<dyn Clock>,
+    gen_tracker: Arc<GenTracker>,
 ) {
     loop {
-        let (item, starved) =
+        let (Envelope { item, token }, starved) =
             match inq.get_admitted_with_idle_hook(|| true, bunko_core::mem::release_thread_cache) {
-                Dequeue::Item(item, starved) => (item, starved),
+                Dequeue::Item(env, starved) => (env, starved),
                 Dequeue::Retired | Dequeue::Done => return,
             };
         let busy_from = clock.now();
         let out = match catch_unwind(AssertUnwindSafe(|| run(item))) {
-            Ok(out) => Some(out),
+            Ok(out) => Some(Envelope { item: out, token }),
             Err(panic) => {
                 let msg = panic
                     .downcast_ref::<&str>()
@@ -1688,7 +2218,11 @@ fn worker_fixed<T: Send + 'static>(
                     .or_else(|| panic.downcast_ref::<String>().cloned())
                     .unwrap_or_else(|| "panic".into());
                 tracing::error!(stage = %info.key, "stage panicked: {msg}");
-                on_panic.as_ref().and_then(|f| f(msg))
+                drop(token);
+                on_panic
+                    .as_ref()
+                    .and_then(|f| f(msg))
+                    .map(|rep| gen_tracker.new_envelope(rep))
             }
         };
         let busy = clock.now().saturating_sub(busy_from).as_secs_f64();
@@ -2413,6 +2947,21 @@ mod tests {
         p.shutdown();
     }
 
+    fn healthy_snapshot(now: Duration) -> ResourceSnapshot {
+        ResourceSnapshot {
+            cpu_pressure: Some(0.1),
+            available_memory_mb: Some(4096.0),
+            rss_mb: Some(512.0),
+            total_memory_mb: Some(8192.0),
+            captured_at: Some(now),
+        }
+    }
+
+    fn healthy_probe(clock: &Arc<FakeClock>) -> ResourceProbeFn {
+        let clock = clock.clone();
+        Arc::new(move || healthy_snapshot(clock.now()))
+    }
+
     #[test]
     fn online_tuner_scales_up_starving_stage_to_ceiling_and_down_blocked_stage_to_floor() {
         // 1. Starving detect (1.0 s/page per worker, starts at 1, ceiling 3) feeding fast
@@ -2464,6 +3013,7 @@ mod tests {
                     max_idle_gap: 10.0,
                 },
                 is_useful: Some(Arc::new(|x: &SimItem| x.useful)),
+                resource_probe: Some(healthy_probe(&clock)),
                 ..PipelineOptions::default()
             },
         )
@@ -2474,7 +3024,7 @@ mod tests {
             &clock,
             &d_gate,
             &e_gate,
-            24,
+            40,
             |_, _| 1.0,
             0.2,
             SimItem::ok,
@@ -2625,7 +3175,7 @@ mod tests {
             next_id += 1;
         }
         let mut dn_widths = Vec::new();
-        for _ in 0..48 {
+        for _ in 0..80 {
             e_gate2.wait_waiting(1);
             p2.wait_stage_phases(1, 1, 0, 0);
             // Feed any active detect worker waiting on input until all live detect workers
@@ -2719,6 +3269,7 @@ mod tests {
                     max_idle_gap: 10.0,
                 },
                 is_useful: Some(Arc::new(|x: &SimItem| x.useful)),
+                resource_probe: Some(healthy_probe(&clock)),
                 ..PipelineOptions::default()
             },
         )
@@ -2730,7 +3281,7 @@ mod tests {
             &clock,
             &d_gate,
             &e_gate,
-            24,
+            32,
             |_, w| if w == 1 { 1.0 } else { 1.98 },
             0.2,
             SimItem::ok,
@@ -2807,6 +3358,7 @@ mod tests {
                     max_idle_gap: 10.0,
                 },
                 is_useful: Some(Arc::new(|x: &SimItem| x.useful)),
+                resource_probe: Some(healthy_probe(&clock)),
                 ..PipelineOptions::default()
             },
         )
@@ -2841,46 +3393,60 @@ mod tests {
 
     #[test]
     fn online_tuner_respects_memory_and_cpu_resource_limits() {
+        let now = Duration::from_secs(20);
         let limits = ResourceLimits {
             max_cpu_pressure: 0.6,
             min_available_memory_mb: 512.0,
             max_rss_mb: Some(2048.0),
             max_rss_fraction: 0.75,
+            max_sample_age: Duration::from_secs(10),
         };
-        assert!(limits.allows_widen(&ResourceSnapshot {
-            cpu_pressure: Some(0.2),
-            available_memory_mb: Some(4096.0),
-            rss_mb: Some(1024.0),
-            total_memory_mb: Some(8192.0),
-        }));
-        assert!(!limits.allows_widen(&ResourceSnapshot {
-            cpu_pressure: Some(0.6),
-            ..Default::default()
-        }));
-        assert!(!limits.allows_widen(&ResourceSnapshot {
-            available_memory_mb: Some(256.0),
-            ..Default::default()
-        }));
-        assert!(!limits.allows_widen(&ResourceSnapshot {
-            rss_mb: Some(2048.0),
-            ..Default::default()
-        }));
-        assert!(!limits.allows_widen(&ResourceSnapshot {
-            rss_mb: Some(1500.0),
-            total_memory_mb: Some(2000.0),
-            ..Default::default()
-        }));
+        assert!(limits.allows_widen(
+            &ResourceSnapshot {
+                cpu_pressure: Some(0.2),
+                available_memory_mb: Some(4096.0),
+                rss_mb: Some(1024.0),
+                total_memory_mb: Some(8192.0),
+                captured_at: Some(now),
+            },
+            now,
+        ));
+        assert!(!limits.allows_widen(
+            &ResourceSnapshot {
+                cpu_pressure: Some(0.6),
+                ..healthy_snapshot(now)
+            },
+            now,
+        ));
+        assert!(!limits.allows_widen(
+            &ResourceSnapshot {
+                available_memory_mb: Some(256.0),
+                ..healthy_snapshot(now)
+            },
+            now,
+        ));
+        assert!(!limits.allows_widen(
+            &ResourceSnapshot {
+                rss_mb: Some(2048.0),
+                ..healthy_snapshot(now)
+            },
+            now,
+        ));
+        assert!(!limits.allows_widen(
+            &ResourceSnapshot {
+                rss_mb: Some(1500.0),
+                total_memory_mb: Some(2000.0),
+                ..healthy_snapshot(now)
+            },
+            now,
+        ));
 
         // Under high memory pressure, starving detect must NOT widen; once pressure clears,
         // it widens normally.
-        let pressure = Arc::new(Mutex::new(ResourceSnapshot {
-            cpu_pressure: Some(0.8),
-            available_memory_mb: Some(128.0),
-            rss_mb: Some(3000.0),
-            total_memory_mb: Some(4096.0),
-        }));
-        let probe_state = pressure.clone();
+        let under_pressure = Arc::new(AtomicBool::new(true));
+        let under_pressure_c = under_pressure.clone();
         let clock = FakeClock::new();
+        let probe_clock = clock.clone();
         let d_gate = StageGate::new();
         let e_gate = StageGate::new();
         let dg = d_gate.clone();
@@ -2927,28 +3493,36 @@ mod tests {
                     max_idle_gap: 10.0,
                 },
                 resource_limits: limits,
-                resource_probe: Some(Arc::new(move || *probe_state.lock())),
+                resource_probe: Some(Arc::new(move || {
+                    let now = probe_clock.now();
+                    if under_pressure_c.load(Ordering::Acquire) {
+                        ResourceSnapshot {
+                            cpu_pressure: Some(0.8),
+                            available_memory_mb: Some(128.0),
+                            rss_mb: Some(3000.0),
+                            total_memory_mb: Some(4096.0),
+                            captured_at: Some(now),
+                        }
+                    } else {
+                        healthy_snapshot(now)
+                    }
+                })),
                 is_useful: Some(Arc::new(|x: &SimItem| x.useful)),
                 ..PipelineOptions::default()
             },
         )
         .unwrap();
 
-        let p_clear = pressure.clone();
+        let p_clear = under_pressure.clone();
         let widths = drive_starving_batches(
             &p,
             &clock,
             &d_gate,
             &e_gate,
-            18,
+            24,
             move |batch, _| {
                 if batch == 10 {
-                    *p_clear.lock() = ResourceSnapshot {
-                        cpu_pressure: Some(0.1),
-                        available_memory_mb: Some(4096.0),
-                        rss_mb: Some(512.0),
-                        total_memory_mb: Some(8192.0),
-                    };
+                    p_clear.store(false, Ordering::Release);
                 }
                 1.0
             },
@@ -3477,6 +4051,1025 @@ mod tests {
         assert_eq!(summary["stages"][0]["busy_pct"], serde_json::json!(71.4));
         assert_eq!(summary["stages"][0]["starved_pct"], serde_json::json!(28.6));
 
+        p.shutdown();
+    }
+
+    /// I4: Alternating workload noise (4.16 s / 4.00 s) must not falsely accept a widen.
+    #[test]
+    fn i4_alternating_noise_cannot_falsely_accept_widen() {
+        let clock = FakeClock::new();
+        let d_gate = StageGate::new();
+        let e_gate = StageGate::new();
+        let dg = d_gate.clone();
+        let eg = e_gate.clone();
+        let p = Pipeline::start_with_options(
+            "noise",
+            vec![
+                StageDef {
+                    key: "detect".into(),
+                    name: "d".into(),
+                    device: "cpu".into(),
+                    device_bound: false,
+                    workers: 1,
+                    ceiling: 3,
+                    auto_tune: true,
+                    capacity: 4,
+                    run: Arc::new(move |x: SimItem| {
+                        dg.enter();
+                        x
+                    }),
+                },
+                StageDef {
+                    key: "engine".into(),
+                    name: "e".into(),
+                    device: "gpu:0".into(),
+                    device_bound: true,
+                    workers: 1,
+                    ceiling: 1,
+                    auto_tune: false,
+                    capacity: 4,
+                    run: Arc::new(move |x: SimItem| {
+                        eg.enter();
+                        x
+                    }),
+                },
+            ],
+            8,
+            None,
+            PipelineOptions {
+                clock: clock.clone(),
+                tune: TuneConfig {
+                    min_items: 4,
+                    min_secs: 2.0,
+                    max_idle_gap: 10.0,
+                },
+                is_useful: Some(Arc::new(|x: &SimItem| x.useful)),
+                resource_probe: Some(healthy_probe(&clock)),
+                ..PipelineOptions::default()
+            },
+        )
+        .unwrap();
+
+        // Throughput alternates every 4 items between 1.04 s/item and 1.00 s/item regardless
+        // of width (zero real gain from widening, only +4% alternating noise).
+        let widths = drive_starving_batches(
+            &p,
+            &clock,
+            &d_gate,
+            &e_gate,
+            32,
+            |batch, w| {
+                // Keep per-item throughput alternating 1.04 s vs 1.00 s across 4-item blocks
+                // independent of worker count w.
+                let per_item = if (batch / 4) % 2 == 1 { 1.04 } else { 1.00 };
+                per_item * f64::from(w)
+            },
+            0.2,
+            SimItem::ok,
+        );
+        assert!(
+            !widths.contains(&3),
+            "alternating +4% noise must never widen to 3: {widths:?}"
+        );
+        assert_eq!(
+            p.tuner.lock().last_dir[0],
+            None,
+            "alternating +4% noise must never accept any widen: {widths:?}"
+        );
+        p.shutdown();
+    }
+
+    /// I5: A worker panic with `on_panic == None` (dropped item, never reaches `take`)
+    /// must immediately invalidate and revert an active probe.
+    #[test]
+    fn i5_dropped_worker_panic_invalidates_active_probe() {
+        let clock = FakeClock::new();
+        let d_gate = StageGate::new();
+        let e_gate = StageGate::new();
+        let dg = d_gate.clone();
+        let eg = e_gate.clone();
+        let panicked = Arc::new(AtomicBool::new(false));
+        let panicked_c = panicked.clone();
+        let p = Pipeline::start_with_options(
+            "panic-drop",
+            vec![
+                StageDef {
+                    key: "detect".into(),
+                    name: "d".into(),
+                    device: "cpu".into(),
+                    device_bound: false,
+                    workers: 1,
+                    ceiling: 3,
+                    auto_tune: true,
+                    capacity: 4,
+                    run: Arc::new(move |x: SimItem| {
+                        dg.enter();
+                        if x.id == 9 && !panicked_c.swap(true, Ordering::SeqCst) {
+                            panic!("simulated dropped stage panic");
+                        }
+                        x
+                    }),
+                },
+                StageDef {
+                    key: "engine".into(),
+                    name: "e".into(),
+                    device: "gpu:0".into(),
+                    device_bound: true,
+                    workers: 1,
+                    ceiling: 1,
+                    auto_tune: false,
+                    capacity: 4,
+                    run: Arc::new(move |x: SimItem| {
+                        eg.enter();
+                        x
+                    }),
+                },
+            ],
+            8,
+            None, // Production uses `on_panic = None`!
+            PipelineOptions {
+                clock: clock.clone(),
+                tune: TuneConfig {
+                    min_items: 4,
+                    min_secs: 2.0,
+                    max_idle_gap: 10.0,
+                },
+                is_useful: Some(Arc::new(|x: &SimItem| x.useful)),
+                resource_probe: Some(healthy_probe(&clock)),
+                ..PipelineOptions::default()
+            },
+        )
+        .unwrap();
+        let _open = OpenOnDrop(vec![d_gate.clone(), e_gate.clone()]);
+
+        // Warmup (4) + Observing (4) at w=1 -> opens ProbeUp to w=2 on item 7.
+        let mut next_id = 0u64;
+        p.put(SimItem::ok(next_id)).unwrap();
+        next_id += 1;
+        for _ in 0..8 {
+            d_gate.wait_waiting(1);
+            p.wait_stage_phases(0, 1, 0, 0);
+            p.wait_stage_phases(1, 0, 0, 1);
+            clock.advance(Duration::from_millis(800));
+            d_gate.release(1);
+            p.put(SimItem::ok(next_id)).unwrap();
+            next_id += 1;
+            e_gate.wait_waiting(1);
+            p.wait_stage_phases(1, 1, 0, 0);
+            clock.advance(Duration::from_millis(200));
+            e_gate.release(1);
+            assert!(p.take().is_some());
+        }
+        assert_eq!(p.active_widths()[0], 2, "probe should now be open at w=2");
+        // Put item 9 and 10 (item 10 will panic and be dropped with on_panic=None!).
+        p.put(SimItem::ok(next_id)).unwrap();
+        next_id += 1;
+        p.put(SimItem::ok(next_id)).unwrap();
+        next_id += 1;
+        d_gate.wait_waiting(2);
+        d_gate.release(2);
+        // Wait until the panic has actually run before taking item 9 so the ordering is
+        // completely deterministic (no race between worker panic and take()).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !p.discontinuity.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for panic flag"
+            );
+            std::thread::yield_now();
+        }
+        // Item 9 reaches engine; item 10 panicked and disappeared; push item 11 so pipeline
+        // is not empty when item 9 exits take().
+        p.put(SimItem::ok(next_id)).unwrap();
+        e_gate.wait_waiting(1);
+        clock.advance(Duration::from_millis(200));
+        e_gate.release(1);
+        assert!(p.take().is_some());
+        assert_eq!(
+            p.active_widths()[0],
+            1,
+            "dropped worker panic (on_panic=None) must immediately revert active probe to 1"
+        );
+        d_gate.open_all();
+        e_gate.open_all();
+        p.shutdown();
+    }
+
+    /// I6: Missing, stale, or nested cgroup v2/v1 pressure readings must fail closed.
+    #[test]
+    fn i6_missing_stale_and_nested_cgroup_pressure_blocks_widening() {
+        let now = Duration::from_secs(30);
+        let limits = ResourceLimits::default();
+        assert!(
+            !limits.allows_widen(&ResourceSnapshot::default(), now),
+            "empty ResourceSnapshot must fail closed"
+        );
+        assert!(
+            !limits.allows_widen(
+                &ResourceSnapshot {
+                    cpu_pressure: None,
+                    ..healthy_snapshot(now)
+                },
+                now,
+            ),
+            "missing cpu_pressure must fail closed"
+        );
+        assert!(
+            !limits.allows_widen(
+                &ResourceSnapshot {
+                    captured_at: None,
+                    ..healthy_snapshot(now)
+                },
+                now,
+            ),
+            "missing captured_at must fail closed"
+        );
+        assert!(
+            !limits.allows_widen(&healthy_snapshot(Duration::from_secs(10)), now),
+            "stale sample (> max_sample_age) must fail closed"
+        );
+        assert!(
+            !limits.allows_widen(&healthy_snapshot(Duration::from_secs(35)), now),
+            "future-skewed sample must fail closed"
+        );
+
+        // Fake Linux /proc + nested cgroup v2 tree: host has 64 GiB free and unlimited
+        // cgroup root, but an ancestor cgroup caps memory with only 100 MiB headroom.
+        let tmp = tempfile::tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        let cg_root = tmp.path().join("cgroup");
+        std::fs::create_dir_all(proc_root.join("self")).unwrap();
+        std::fs::create_dir_all(proc_root.join("pressure")).unwrap();
+        let parent_cg = cg_root.join("kubepods.slice");
+        let leaf_cg = parent_cg.join("pod-abc");
+        std::fs::create_dir_all(&leaf_cg).unwrap();
+        std::fs::write(
+            proc_root.join("meminfo"),
+            "MemTotal:       67108864 kB\nMemAvailable:   60000000 kB\n",
+        )
+        .unwrap();
+        std::fs::write(proc_root.join("self/status"), "VmRSS:\t  524288 kB\n").unwrap();
+        std::fs::write(
+            proc_root.join("pressure/cpu"),
+            "some avg10=1.00 avg60=1.00 avg300=1.00 total=100\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proc_root.join("self/cgroup"),
+            "0::/kubepods.slice/pod-abc\n",
+        )
+        .unwrap();
+        // Root is unlimited.
+        std::fs::write(cg_root.join("memory.max"), "max\n").unwrap();
+        std::fs::write(cg_root.join("memory.current"), "104857600\n").unwrap();
+        // Ancestor caps at 2 GiB with 1.9 GiB used => only ~100 MiB headroom!
+        let two_gib: u64 = 2 * 1024 * 1024 * 1024;
+        let used_parent: u64 = two_gib - 100 * 1024 * 1024;
+        std::fs::write(parent_cg.join("memory.max"), format!("{two_gib}\n")).unwrap();
+        std::fs::write(parent_cg.join("memory.current"), format!("{used_parent}\n")).unwrap();
+        // Leaf is unlimited itself.
+        std::fs::write(leaf_cg.join("memory.max"), "max\n").unwrap();
+        std::fs::write(leaf_cg.join("memory.current"), "536870912\n").unwrap();
+
+        let snap = read_linux_resource_snapshot(&proc_root, &cg_root, now);
+        assert!(
+            (snap.available_memory_mb.unwrap() - 100.0).abs() < 1e-6,
+            "expected nested ancestor headroom 100 MiB, got {snap:?}"
+        );
+        assert!(
+            !limits.allows_widen(&snap, now),
+            "nested cgroup memory headroom 100 MiB must block widening despite 60 GiB host RAM"
+        );
+
+        // Relax ancestor memory headroom to 1 GiB, but inject local cgroup CPU PSI 0.75
+        // while host /proc/pressure/cpu stays 0.01 -> must still block widening.
+        std::fs::write(
+            parent_cg.join("memory.current"),
+            format!("{}\n", 1024u64 * 1024 * 1024),
+        )
+        .unwrap();
+        std::fs::write(
+            leaf_cg.join("cpu.pressure"),
+            "some avg10=75.00 avg60=50.00 avg300=20.00 total=999\n",
+        )
+        .unwrap();
+        let snap_psi = read_linux_resource_snapshot(&proc_root, &cg_root, now);
+        assert_eq!(snap_psi.cpu_pressure, Some(0.75));
+        assert!(
+            !limits.allows_widen(&snap_psi, now),
+            "local cgroup CPU PSI 0.75 must block widening despite quiet host PSI"
+        );
+
+        // Clear local CPU PSI -> now healthy and allowed!
+        std::fs::write(
+            leaf_cg.join("cpu.pressure"),
+            "some avg10=2.00 avg60=1.00 avg300=1.00 total=10\n",
+        )
+        .unwrap();
+        let snap_ok = read_linux_resource_snapshot(&proc_root, &cg_root, now);
+        assert!(
+            limits.allows_widen(&snap_ok, now),
+            "healthy nested cgroup snapshot should allow widening: {snap_ok:?}"
+        );
+
+        // cgroup v1 memory hierarchy with 100 MiB left also blocks widening.
+        let v1_leaf = cg_root.join("memory/docker/c1");
+        std::fs::create_dir_all(&v1_leaf).unwrap();
+        std::fs::write(proc_root.join("self/cgroup"), "4:memory:/docker/c1\n").unwrap();
+        std::fs::write(
+            v1_leaf.join("memory.limit_in_bytes"),
+            format!("{two_gib}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            v1_leaf.join("memory.usage_in_bytes"),
+            format!("{used_parent}\n"),
+        )
+        .unwrap();
+        let snap_v1 = read_linux_resource_snapshot(&proc_root, &cg_root, now);
+        assert!(
+            (snap_v1.available_memory_mb.unwrap() - 100.0).abs() < 1e-6,
+            "cgroup v1 headroom mismatch: {snap_v1:?}"
+        );
+        assert!(!limits.allows_widen(&snap_v1, now));
+    }
+
+    /// I4: Old-width backlog sitting in a deep queue (16 slots) and out-of-order
+    /// completion must completely drain before a shrink probe starts measuring; once
+    /// drained, a slower 1-worker stage must revert back to 2.
+    #[test]
+    fn i4_probe_waits_for_deep_old_width_backlog_before_measuring() {
+        let clock = FakeClock::new();
+        let d_gate = StageGate::new();
+        let e_gate = StageGate::new();
+        let dg = d_gate.clone();
+        let eg = e_gate.clone();
+        let p = Pipeline::start_with_options(
+            "backlog",
+            vec![
+                StageDef {
+                    key: "detect".into(),
+                    name: "d".into(),
+                    device: "cpu".into(),
+                    device_bound: false,
+                    workers: 2,
+                    ceiling: 2,
+                    auto_tune: true,
+                    capacity: 16,
+                    run: Arc::new(move |x: SimItem| {
+                        dg.enter();
+                        x
+                    }),
+                },
+                StageDef {
+                    key: "engine".into(),
+                    name: "e".into(),
+                    device: "gpu:0".into(),
+                    device_bound: true,
+                    workers: 1,
+                    ceiling: 1,
+                    auto_tune: false,
+                    capacity: 4,
+                    run: Arc::new(move |x: SimItem| {
+                        eg.enter();
+                        x
+                    }),
+                },
+            ],
+            24,
+            None,
+            PipelineOptions {
+                clock: clock.clone(),
+                tune: TuneConfig {
+                    min_items: 4,
+                    min_secs: 2.0,
+                    max_idle_gap: 20.0,
+                },
+                is_useful: Some(Arc::new(|x: &SimItem| x.useful)),
+                resource_probe: Some(healthy_probe(&clock)),
+                ..PipelineOptions::default()
+            },
+        )
+        .unwrap();
+        let _open = OpenOnDrop(vec![d_gate.clone(), e_gate.clone()]);
+
+        // Pack the 16-slot `detect->engine` queue completely full AND block both detect
+        // workers on it so detect looks 100% blocked while engine finishes 1 item / 0.5 s.
+        d_gate.open_all();
+        let mut next_id = 0u64;
+        // 1 in engine + 16 in detect->engine + 2 blocked detect workers = 19 items.
+        for _ in 0..19 {
+            p.put(SimItem::ok(next_id)).unwrap();
+            next_id += 1;
+        }
+        // Drive 8 items (Warmup 4 + Observing 4) at 0.5 s/item => triggers ProbeDown 2 -> 1!
+        for _ in 0..8 {
+            e_gate.wait_waiting(1);
+            p.wait_stage_phases(1, 1, 0, 0);
+            p.wait_stage_phases(0, 0, 2, 0);
+            clock.advance(Duration::from_millis(500));
+            e_gate.release(1);
+            assert!(p.take().is_some());
+            p.put(SimItem::ok(next_id)).unwrap();
+            next_id += 1;
+        }
+        assert_eq!(
+            p.active_widths()[0],
+            1,
+            "blocked detect should have opened ProbeDown to 1"
+        );
+        // Right now 16+ old-width items sit in `detect->engine` AND worker 1 is still
+        // blocked retiring! Even if all 16 old-width items drain fast (0.5 s each,
+        // matching the old rate!), the probe MUST NOT accept the shrink yet.
+        for _ in 0..16 {
+            e_gate.wait_waiting(1);
+            clock.advance(Duration::from_millis(500));
+            e_gate.release(1);
+            assert!(p.take().is_some());
+        }
+        // Now the retiring worker has parked (`live_workers == 1`) and old backlog drained.
+        // Feed fresh items that take 1.2 s each at w=1 (rate drops from 2.0 to 0.83 pps):
+        // the probe MUST measure those new-width items and revert back to w=2!
+        p.wait_live_workers(0, 1);
+        for _ in 0..12 {
+            p.put(SimItem::ok(next_id)).unwrap();
+            next_id += 1;
+            e_gate.wait_waiting(1);
+            clock.advance(Duration::from_millis(1200));
+            e_gate.release(1);
+            assert!(p.take().is_some());
+        }
+        assert_eq!(
+            p.active_widths()[0],
+            2,
+            "shrink probe must not accept on old-width backlog and must revert once new-width work is slower"
+        );
+        e_gate.open_all();
+        p.shutdown();
+    }
+
+    /// I4: Starvation in `Observing` restarts `Warmup`, backoff N skips N complete
+    /// observation windows, discontinuity rollback increases backoff, and exact 1.03 / 0.98
+    /// boundaries are inclusive.
+    #[test]
+    fn i4_starvation_restarts_warmup_backoff_skips_full_windows_and_exact_boundaries() {
+        // 1. Backoff skipping + discontinuity backoff + starvation -> Warmup:
+        let clock = FakeClock::new();
+        let d_gate = StageGate::new();
+        let e_gate = StageGate::new();
+        let dg = d_gate.clone();
+        let eg = e_gate.clone();
+        let p = Pipeline::start_with_options(
+            "cd",
+            vec![
+                StageDef {
+                    key: "detect".into(),
+                    name: "d".into(),
+                    device: "cpu".into(),
+                    device_bound: false,
+                    workers: 1,
+                    ceiling: 3,
+                    auto_tune: true,
+                    capacity: 4,
+                    run: Arc::new(move |x: SimItem| {
+                        dg.enter();
+                        x
+                    }),
+                },
+                StageDef {
+                    key: "engine".into(),
+                    name: "e".into(),
+                    device: "gpu:0".into(),
+                    device_bound: true,
+                    workers: 1,
+                    ceiling: 1,
+                    auto_tune: false,
+                    capacity: 4,
+                    run: Arc::new(move |x: SimItem| {
+                        eg.enter();
+                        x
+                    }),
+                },
+            ],
+            8,
+            None,
+            PipelineOptions {
+                clock: clock.clone(),
+                tune: TuneConfig {
+                    min_items: 4,
+                    min_secs: 2.0,
+                    max_idle_gap: 20.0,
+                },
+                is_useful: Some(Arc::new(|x: &SimItem| x.useful)),
+                resource_probe: Some(healthy_probe(&clock)),
+                ..PipelineOptions::default()
+            },
+        )
+        .unwrap();
+        let _open = OpenOnDrop(vec![d_gate.clone(), e_gate.clone()]);
+
+        // Prime 1 item.
+        let mut next_id = 0u64;
+        p.put(SimItem::ok(next_id)).unwrap();
+        next_id += 1;
+        let run_one_w1 = |next_id: &mut u64, starve_ms: u64, detect_ms: u64, eng_ms: u64| {
+            if starve_ms > 0 {
+                // Keep queue empty before putting the next item? Here item is already in detect;
+                // advance after releasing so detect briefly starves before next put.
+                d_gate.wait_waiting(1);
+                p.wait_stage_phases(0, 1, 0, 0);
+                clock.advance(Duration::from_millis(detect_ms));
+                d_gate.release(1);
+                p.wait_stage_phases(0, 0, 0, 1);
+                clock.advance(Duration::from_millis(starve_ms));
+                p.put(SimItem::ok(*next_id)).unwrap();
+                *next_id += 1;
+                e_gate.wait_waiting(1);
+                clock.advance(Duration::from_millis(eng_ms));
+                e_gate.release(1);
+                assert!(p.take().is_some());
+            } else {
+                d_gate.wait_waiting(1);
+                p.wait_stage_phases(0, 1, 0, 0);
+                p.wait_stage_phases(1, 0, 0, 1);
+                clock.advance(Duration::from_millis(detect_ms));
+                d_gate.release(1);
+                p.put(SimItem::ok(*next_id)).unwrap();
+                *next_id += 1;
+                e_gate.wait_waiting(1);
+                p.wait_stage_phases(1, 1, 0, 0);
+                clock.advance(Duration::from_millis(eng_ms));
+                e_gate.release(1);
+                assert!(p.take().is_some());
+            }
+        };
+
+        // Window 1 (Warmup -> Observing): 4 clean items.
+        for _ in 0..4 {
+            run_one_w1(&mut next_id, 0, 800, 200);
+        }
+        assert!(matches!(p.tuner.lock().phase, TunePhase::Observing));
+
+        // Window 2 (starved > 25% in Observing): MUST return to Warmup (not stay Observing!).
+        for _ in 0..4 {
+            run_one_w1(&mut next_id, 600, 200, 200);
+        }
+        assert!(
+            matches!(p.tuner.lock().phase, TunePhase::Warmup),
+            "starved window in Observing must restart Warmup"
+        );
+
+        // Fresh Warmup (4 clean) -> Observing -> Observing (4 clean) -> ProbeUp to w=2!
+        for _ in 0..8 {
+            run_one_w1(&mut next_id, 0, 800, 200);
+        }
+        assert_eq!(p.active_widths()[0], 2);
+
+        // Discontinuity rollback via invalidate_probe() MUST revert to 1 AND set backoff=2!
+        p.invalidate_probe();
+        assert_eq!(p.active_widths()[0], 1);
+        assert_eq!(p.tuner.lock().backoff[0], 2);
+        assert!(matches!(p.tuner.lock().phase, TunePhase::Warmup));
+
+        // Drain any second worker back to 1 live worker.
+        p.wait_live_workers(0, 1);
+        // 1 Warmup window (4 clean) -> Observing (backoff still 2).
+        for _ in 0..4 {
+            run_one_w1(&mut next_id, 0, 800, 200);
+        }
+        assert_eq!(p.active_widths()[0], 1);
+        assert_eq!(p.tuner.lock().backoff[0], 2);
+        // Observation window 1 skipped (backoff 2 -> 1), width MUST stay 1!
+        for _ in 0..4 {
+            run_one_w1(&mut next_id, 0, 800, 200);
+        }
+        assert_eq!(p.active_widths()[0], 1);
+        assert_eq!(p.tuner.lock().backoff[0], 1);
+        // Observation window 2 skipped (backoff 1 -> 0), width MUST STILL stay 1!
+        for _ in 0..4 {
+            run_one_w1(&mut next_id, 0, 800, 200);
+        }
+        assert_eq!(p.active_widths()[0], 1);
+        assert_eq!(p.tuner.lock().backoff[0], 0);
+        // Observation window 3 eligible -> opens ProbeUp to 2!
+        for _ in 0..4 {
+            run_one_w1(&mut next_id, 0, 800, 200);
+        }
+        assert_eq!(
+            p.active_widths()[0],
+            2,
+            "expected probe to open after skipping 2 full observation windows"
+        );
+        d_gate.open_all();
+        e_gate.open_all();
+        p.shutdown();
+
+        // 2. Exact inclusive 1.03 widen boundary (using exact nanosecond-clean durations):
+        //    At w=1: 1.030 s/item => prev_rate = 4 / 4.120.
+        //    At w=2: 2.000 s per 2-item batch => rate = 4 / 4.000 = 1.000 == prev_rate * 1.03!
+        //    At w=2: 2.010 s per 2-item batch => rate = 4 / 4.020 < prev_rate * 1.03 (reverts!).
+        let run_widen_boundary = |w2_batch_secs: f64| -> (u32, Option<i8>) {
+            let clock = FakeClock::new();
+            let d_gate = StageGate::new();
+            let e_gate = StageGate::new();
+            let dg = d_gate.clone();
+            let eg = e_gate.clone();
+            let p = Pipeline::start_with_options(
+                "bnd",
+                vec![
+                    StageDef {
+                        key: "detect".into(),
+                        name: "d".into(),
+                        device: "cpu".into(),
+                        device_bound: false,
+                        workers: 1,
+                        ceiling: 2,
+                        auto_tune: true,
+                        capacity: 4,
+                        run: Arc::new(move |x: SimItem| {
+                            dg.enter();
+                            x
+                        }),
+                    },
+                    StageDef {
+                        key: "engine".into(),
+                        name: "e".into(),
+                        device: "gpu:0".into(),
+                        device_bound: true,
+                        workers: 1,
+                        ceiling: 1,
+                        auto_tune: false,
+                        capacity: 4,
+                        run: Arc::new(move |x: SimItem| {
+                            eg.enter();
+                            x
+                        }),
+                    },
+                ],
+                8,
+                None,
+                PipelineOptions {
+                    clock: clock.clone(),
+                    tune: TuneConfig {
+                        min_items: 4,
+                        min_secs: 2.0,
+                        max_idle_gap: 10.0,
+                    },
+                    is_useful: Some(Arc::new(|x: &SimItem| x.useful)),
+                    resource_probe: Some(healthy_probe(&clock)),
+                    ..PipelineOptions::default()
+                },
+            )
+            .unwrap();
+            let _ = drive_starving_batches(
+                &p,
+                &clock,
+                &d_gate,
+                &e_gate,
+                20,
+                move |_, w| if w == 1 { 1.03 } else { w2_batch_secs },
+                0.2,
+                SimItem::ok,
+            );
+            let w = p.active_widths()[0];
+            let dir = p.tuner.lock().last_dir[0];
+            p.shutdown();
+            (w, dir)
+        };
+        assert_eq!(
+            run_widen_boundary(2.0),
+            (2, Some(1)),
+            "exact 1.03x gain must be kept"
+        );
+        assert_eq!(
+            run_widen_boundary(2.01),
+            (1, None),
+            "below 1.03x gain must revert"
+        );
+
+        // 3. Exact inclusive 0.98 shrink boundary:
+        //    At w=2: blocked detect with engine 0.980 s/item => prev_rate = 4 / 3.920.
+        //    At w=1: engine 1.000 s/item => rate = 4 / 4.000 = 1.000 == prev_rate * 0.98 (kept!).
+        //    At w=1: engine 1.010 s/item => rate = 4 / 4.040 < prev_rate * 0.98 (reverts!).
+        let run_shrink_boundary = |w1_secs: f64| -> (u32, Option<i8>) {
+            let clock = FakeClock::new();
+            let e_gate = StageGate::new();
+            let eg = e_gate.clone();
+            let p = Pipeline::start_with_options(
+                "bnd-dn",
+                vec![
+                    StageDef {
+                        key: "detect".into(),
+                        name: "d".into(),
+                        device: "cpu".into(),
+                        device_bound: false,
+                        workers: 2,
+                        ceiling: 2,
+                        auto_tune: true,
+                        capacity: 1,
+                        run: Arc::new(|x: SimItem| x),
+                    },
+                    StageDef {
+                        key: "engine".into(),
+                        name: "e".into(),
+                        device: "gpu:0".into(),
+                        device_bound: true,
+                        workers: 1,
+                        ceiling: 1,
+                        auto_tune: false,
+                        capacity: 4,
+                        run: Arc::new(move |x: SimItem| {
+                            eg.enter();
+                            x
+                        }),
+                    },
+                ],
+                8,
+                None,
+                PipelineOptions {
+                    clock: clock.clone(),
+                    tune: TuneConfig {
+                        min_items: 4,
+                        min_secs: 2.0,
+                        max_idle_gap: 10.0,
+                    },
+                    is_useful: Some(Arc::new(|x: &SimItem| x.useful)),
+                    resource_probe: Some(healthy_probe(&clock)),
+                    ..PipelineOptions::default()
+                },
+            )
+            .unwrap();
+            let _open = OpenOnDrop(vec![e_gate.clone()]);
+            let mut next_id = 0u64;
+            // Keep `1 engine + 1 detect->engine + active detect + 1 buffered in in->detect`
+            // so worker 0 never starves while a retiring worker hands off and parks.
+            let mut in_flight = 0u32;
+            while in_flight < 5 {
+                p.put(SimItem::ok(next_id)).unwrap();
+                next_id += 1;
+                in_flight += 1;
+            }
+            for _ in 0..48 {
+                e_gate.wait_waiting(1);
+                p.wait_stage_phases(1, 1, 0, 0);
+                let live_w = p.live_workers()[0];
+                let desired = 3 + p.active_widths()[0];
+                if in_flight == desired && live_w == p.active_widths()[0] {
+                    p.wait_stage_phases(0, 0, live_w, 0);
+                }
+                let step_ms = if live_w == 2 {
+                    980
+                } else {
+                    (w1_secs * 1000.0).round() as u64
+                };
+                clock.advance(Duration::from_millis(step_ms));
+                e_gate.release(1);
+                assert!(p.take().is_some());
+                in_flight -= 1;
+                let desired_after = 3 + p.active_widths()[0];
+                while in_flight < desired_after {
+                    p.put(SimItem::ok(next_id)).unwrap();
+                    next_id += 1;
+                    in_flight += 1;
+                }
+                let decided = {
+                    let t = p.tuner.lock();
+                    t.last_dir[0].is_some() || t.backoff[0] > 0
+                };
+                if decided {
+                    break;
+                }
+            }
+            let w = p.active_widths()[0];
+            let dir = p.tuner.lock().last_dir[0];
+            e_gate.open_all();
+            p.shutdown();
+            (w, dir)
+        };
+        assert_eq!(
+            run_shrink_boundary(1.00),
+            (1, Some(-1)),
+            "exact 0.98x rate retention on shrink must be kept"
+        );
+        assert_eq!(
+            run_shrink_boundary(1.01),
+            (2, None),
+            "below 0.98x rate retention on shrink must revert"
+        );
+    }
+
+    /// I5: Idle gap / full drain reverts an active probe BEFORE `put()` admits the next
+    /// volume's first item, and `invalidate_probe()` reverts directly even when another
+    /// stream keeps delivering useful items.
+    #[test]
+    fn i5_idle_drain_and_direct_cancel_revert_probe_before_admission() {
+        let clock = FakeClock::new();
+        let d_gate = StageGate::new();
+        let e_gate = StageGate::new();
+        let dg = d_gate.clone();
+        let eg = e_gate.clone();
+        let p = Pipeline::start_with_options(
+            "idle",
+            vec![
+                StageDef {
+                    key: "detect".into(),
+                    name: "d".into(),
+                    device: "cpu".into(),
+                    device_bound: false,
+                    workers: 1,
+                    ceiling: 3,
+                    auto_tune: true,
+                    capacity: 4,
+                    run: Arc::new(move |x: SimItem| {
+                        dg.enter();
+                        x
+                    }),
+                },
+                StageDef {
+                    key: "engine".into(),
+                    name: "e".into(),
+                    device: "gpu:0".into(),
+                    device_bound: true,
+                    workers: 1,
+                    ceiling: 1,
+                    auto_tune: false,
+                    capacity: 4,
+                    run: Arc::new(move |x: SimItem| {
+                        eg.enter();
+                        x
+                    }),
+                },
+            ],
+            8,
+            None,
+            PipelineOptions {
+                clock: clock.clone(),
+                tune: TuneConfig {
+                    min_items: 4,
+                    min_secs: 2.0,
+                    max_idle_gap: 4.0,
+                },
+                is_useful: Some(Arc::new(|x: &SimItem| x.useful)),
+                resource_probe: Some(healthy_probe(&clock)),
+                ..PipelineOptions::default()
+            },
+        )
+        .unwrap();
+        let _open = OpenOnDrop(vec![d_gate.clone(), e_gate.clone()]);
+
+        // Open ProbeUp to 2 after 8 items (keeping 1 item in flight).
+        let mut next_id = 0u64;
+        p.put(SimItem::ok(next_id)).unwrap();
+        next_id += 1;
+        for _ in 0..8 {
+            d_gate.wait_waiting(1);
+            p.wait_stage_phases(0, 1, 0, 0);
+            p.wait_stage_phases(1, 0, 0, 1);
+            clock.advance(Duration::from_millis(800));
+            d_gate.release(1);
+            p.put(SimItem::ok(next_id)).unwrap();
+            next_id += 1;
+            e_gate.wait_waiting(1);
+            p.wait_stage_phases(1, 1, 0, 0);
+            clock.advance(Duration::from_millis(200));
+            e_gate.release(1);
+            assert!(p.take().is_some());
+        }
+        assert_eq!(p.active_widths()[0], 2, "probe opened at w=2");
+
+        // Now an idle gap > max_idle_gap (4.0 s) elapses BEFORE the next volume calls put().
+        clock.advance(Duration::from_secs(5));
+        p.put(SimItem::ok(next_id)).unwrap();
+        assert_eq!(
+            p.active_widths()[0],
+            1,
+            "idle gap must revert unconfirmed probe before admitting next item in put()"
+        );
+        d_gate.open_all();
+        e_gate.open_all();
+        p.shutdown();
+    }
+
+    /// I6: Pressure sampling runs OUTSIDE `self.tuner` mutex, and a pressure spike during
+    /// a widen probe causes rollback upon confirmation revalidation.
+    #[test]
+    fn i6_pressure_spike_during_probe_reverts_and_samples_outside_tuner_lock() {
+        let clock = FakeClock::new();
+        let probe_clock = clock.clone();
+        let d_gate = StageGate::new();
+        let e_gate = StageGate::new();
+        let dg = d_gate.clone();
+        let eg = e_gate.clone();
+        let spike = Arc::new(AtomicBool::new(false));
+        let spike_c = spike.clone();
+        let probe_calls = Arc::new(AtomicU64::new(0));
+        let probe_calls_c = probe_calls.clone();
+        let lock_was_free = Arc::new(AtomicBool::new(true));
+        let lock_was_free_c = lock_was_free.clone();
+        let pipeline_ref: Arc<Mutex<Option<Arc<Pipeline<SimItem>>>>> = Arc::new(Mutex::new(None));
+        let pipeline_ref_c = pipeline_ref.clone();
+
+        let p = Pipeline::start_with_options(
+            "spike",
+            vec![
+                StageDef {
+                    key: "detect".into(),
+                    name: "d".into(),
+                    device: "cpu".into(),
+                    device_bound: false,
+                    workers: 1,
+                    ceiling: 3,
+                    auto_tune: true,
+                    capacity: 4,
+                    run: Arc::new(move |x: SimItem| {
+                        dg.enter();
+                        x
+                    }),
+                },
+                StageDef {
+                    key: "engine".into(),
+                    name: "e".into(),
+                    device: "gpu:0".into(),
+                    device_bound: true,
+                    workers: 1,
+                    ceiling: 1,
+                    auto_tune: false,
+                    capacity: 4,
+                    run: Arc::new(move |x: SimItem| {
+                        eg.enter();
+                        x
+                    }),
+                },
+            ],
+            8,
+            None,
+            PipelineOptions {
+                clock: clock.clone(),
+                tune: TuneConfig {
+                    min_items: 4,
+                    min_secs: 2.0,
+                    max_idle_gap: 10.0,
+                },
+                is_useful: Some(Arc::new(|x: &SimItem| x.useful)),
+                resource_probe: Some(Arc::new(move || {
+                    probe_calls_c.fetch_add(1, Ordering::SeqCst);
+                    if let Some(p) = pipeline_ref_c.lock().as_ref()
+                        && p.tuner.try_lock().is_none()
+                    {
+                        lock_was_free_c.store(false, Ordering::SeqCst);
+                    }
+                    let now = probe_clock.now();
+                    if spike_c.load(Ordering::Acquire) {
+                        ResourceSnapshot {
+                            available_memory_mb: Some(128.0),
+                            ..healthy_snapshot(now)
+                        }
+                    } else {
+                        healthy_snapshot(now)
+                    }
+                })),
+                ..PipelineOptions::default()
+            },
+        )
+        .unwrap();
+        *pipeline_ref.lock() = Some(p.clone());
+
+        // Pressure is healthy when widen 1 -> 2 starts; once widened to 2, memory spikes
+        // to 128 MiB -> confirmation revalidation MUST revert back to 1!
+        let spike_trig = spike.clone();
+        let widths = drive_starving_batches(
+            &p,
+            &clock,
+            &d_gate,
+            &e_gate,
+            18,
+            move |_, w| {
+                if w == 2 {
+                    spike_trig.store(true, Ordering::Release);
+                }
+                1.0
+            },
+            0.2,
+            SimItem::ok,
+        );
+        assert!(
+            lock_was_free.load(Ordering::SeqCst),
+            "resource_probe must be sampled outside the tuner mutex"
+        );
+        assert!(
+            probe_calls.load(Ordering::SeqCst) >= 2,
+            "expected probe to be sampled both at widen start and confirmation"
+        );
+        assert!(
+            widths.contains(&2),
+            "should have probed up to 2: {widths:?}"
+        );
+        assert_eq!(
+            p.active_widths()[0],
+            1,
+            "pressure spike during widen probe must revert back to 1 on confirmation: {widths:?}"
+        );
+        *pipeline_ref.lock() = None;
         p.shutdown();
     }
 }

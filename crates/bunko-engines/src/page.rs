@@ -35,6 +35,7 @@ use bunko_ocr::blocks::{BlockDetector, TextBlock};
 use bunko_ocr::image::{BgrImage, decode_bgr, decode_size};
 use bunko_ocr::lines::RawPage as OcrRawPage;
 use bunko_ocr::ppocr::{LayoutHooks, Line, PpocrPageReader};
+use bunko_processor::CancelToken;
 use bunko_vlm::{Bgr, BlockCrop, CropSet, Recognizer, Rgb};
 use parking_lot::Mutex;
 
@@ -42,6 +43,7 @@ use parking_lot::Mutex;
 pub struct VolumeCtx {
     pub claim: String,
     pub cancelled: AtomicBool,
+    pub cancel: CancelToken,
     pub results: Mutex<std::sync::mpsc::Sender<Finished>>,
 }
 

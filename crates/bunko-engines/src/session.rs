@@ -29,7 +29,7 @@ use tracing::{debug, error, info, warn};
 use crate::page::{Engines, Finished, State, VolumeCtx, Work};
 use crate::plan::{Road, STAGE_DETECT, STAGE_ENGINE, STAGE_LAYOUT, STAGE_POST, StagePlan};
 use crate::stages::{
-    PanicFn, Pipeline, PipelineOptions, StageDef, StageFn, host_resource_snapshot,
+    PanicFn, Pipeline, PipelineOptions, StageDef, StageFn, SystemClock, host_resource_snapshot,
 };
 
 /// Everything a session needs to write sidecars besides its pages.
@@ -188,11 +188,18 @@ impl EngineRunner {
         // page, so a panic is turned into nothing here and the sink times the page
         // out (see `run_volume`). Stage functions do not panic in practice.
         let on_panic: Option<PanicFn<Work>> = None;
+        let clock = SystemClock::new();
+        let probe_clock = clock.clone();
         let options = PipelineOptions {
+            clock,
             is_useful: Some(Arc::new(|w: &Work| {
-                matches!(w.state, State::Done(_)) && !w.vol.cancelled.load(Ordering::Relaxed)
+                matches!(w.state, State::Done(_))
+                    && !w.vol.cancelled.load(Ordering::Relaxed)
+                    && !w.vol.cancel.is_cancelled()
             })),
-            resource_probe: Some(Arc::new(host_resource_snapshot)),
+            resource_probe: Some(Arc::new(move || {
+                host_resource_snapshot(probe_clock.as_ref())
+            })),
             ..PipelineOptions::default()
         };
         let pipeline =
@@ -353,6 +360,7 @@ impl EngineRunner {
         let vol = Arc::new(VolumeCtx {
             claim: meta.claim.clone(),
             cancelled: AtomicBool::new(false),
+            cancel: cancel.clone(),
             results: Mutex::new(tx),
         });
         let mark: Mutex<Option<PipelineReport>> = Mutex::new(None);
@@ -361,6 +369,10 @@ impl EngineRunner {
         let outcome = std::thread::scope(|scope| {
             let feeder = scope.spawn(|| {
                 if !self.feed.wait(ticket, cancel) {
+                    if cancel.is_cancelled() {
+                        vol.cancelled.store(true, Ordering::SeqCst);
+                        self.pipeline.invalidate_probe();
+                    }
                     self.feed.done(ticket);
                     return;
                 }
@@ -368,6 +380,8 @@ impl EngineRunner {
                 *mark.lock() = Some(self.pipeline.report());
                 for (index, rel) in pages.iter().enumerate() {
                     if cancel.is_cancelled() || vol.cancelled.load(Ordering::Relaxed) {
+                        vol.cancelled.store(true, Ordering::SeqCst);
+                        self.pipeline.invalidate_probe();
                         break;
                     }
                     let bytes = archive_pages.read(rel).map_err(|e| e.to_string());
@@ -386,8 +400,9 @@ impl EngineRunner {
                 self.feed.done(ticket);
             });
             let result = sink(&vol, &rx, &pages, progress, cancel, &fed, &feeder);
-            if result.is_err() {
+            if result.is_err() || cancel.is_cancelled() {
                 vol.cancelled.store(true, Ordering::SeqCst);
+                self.pipeline.invalidate_probe();
             }
             let _ = feeder.join();
             result
@@ -626,13 +641,14 @@ mod tests {
     /// for a page: the feeder sees the cancel and ends without feeding the rest.
     fn stopped_while_waiting(cancel_it: bool) -> Result<(Vec<(String, Page)>, u32), RunError> {
         let (tx, rx) = std::sync::mpsc::channel::<Finished>();
+        let cancel = CancelToken::new();
         let vol = Arc::new(VolumeCtx {
             claim: "c1".into(),
             cancelled: AtomicBool::new(false),
+            cancel: cancel.clone(),
             results: Mutex::new(tx),
         });
         let pages = vec!["001.png".to_string(), "002.png".to_string()];
-        let cancel = CancelToken::new();
         let fed = AtomicU64::new(0);
         std::thread::scope(|scope| {
             let feeder = scope.spawn(|| {
