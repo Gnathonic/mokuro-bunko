@@ -602,8 +602,8 @@ impl OcrAdmin for OcrControl {
             false,
             false,
         );
-        // A rate measured at another placement no longer counts there: the run order
-        // is decided again.
+        // The run order is recomputed from the rates as they stand (a benchmark the
+        // profile still accepts keeps counting), within the order's usual tenth.
         let _ = ask(self, |s| s.run_order_changed());
         Ok(json!({"success": true, "pools": stored}))
     }

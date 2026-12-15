@@ -416,6 +416,143 @@ fn a_finished_volume_decides_the_order_again() {
     assert_eq!(order(&h), (ids(&["g-2", "g-1"]), RunOrderReason::Measured));
 }
 
+/// This server's OCR, connected as `local` (its processor's channel as a [`Proc`]).
+fn local_up(h: &mut H) -> Proc {
+    let (tx, ops) = tokio::sync::mpsc::unbounded_channel();
+    h.s.handle(Msg::LocalUp {
+        ops: tx,
+        catalog: serde_json::from_value(catalog()).unwrap(),
+        host: serde_json::from_value(host()).unwrap(),
+    });
+    Proc {
+        pid: "local".into(),
+        name: "local".into(),
+        ops,
+    }
+}
+
+/// This server's volume `claim` is answered done, with stage statistics (what its
+/// congestion history keeps), and its result is collected on a helper thread: the
+/// collection's answer is handed back, not handled.
+fn local_done_collected_later(
+    h: &mut H,
+    p: &Proc,
+    sid: &str,
+    claim: &str,
+    body: &[u8],
+    pages: u32,
+    seconds: f64,
+) -> Msg {
+    let dir = h.storage().join(".processing").join(sid).join(claim);
+    std::fs::create_dir_all(&dir).unwrap();
+    let stored = dir.join(bunko_proto::RESULT_FILE);
+    std::fs::write(&stored, body).unwrap();
+    let sha = bunko_server::ocr::collect::sha256_file(&stored).unwrap();
+    h.s.handle(Msg::ResultStored {
+        pid: p.pid.clone(),
+        sid: sid.into(),
+        claim: claim.into(),
+        name: "V1.mokuro".into(),
+        sha256: sha.clone(),
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.s.deps.exec = bunko_server::ocr::sched::Exec::Threads(tx);
+    h.event(
+        p,
+        bunko_proto::Event::VolumeDone {
+            sid: sid.into(),
+            id: claim.into(),
+            pages,
+            failed_pages: 0,
+            seconds,
+            stats: json!({"stages": [{"name": "rec", "busy_pct": 50.0}]}),
+            cpu_pressure: None,
+            other_cpu: None,
+            sidecar_sha256: Some(sha),
+        },
+    );
+    h.s.deps.exec = bunko_server::ocr::sched::Exec::Inline;
+    loop {
+        let msg = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the result is collected");
+        if matches!(msg, Msg::Collected(_)) {
+            return msg;
+        }
+        h.s.handle(msg);
+    }
+}
+
+/// The row the claim `claim` is for.
+fn claimed_row(h: &H, claim: &str) -> String {
+    h.s.claims
+        .values()
+        .find(|c| c.claim.as_deref() == Some(claim))
+        .map(|c| c.row.id.clone())
+        .unwrap()
+}
+
+/// This server's rate of a row comes from its volumes once they are installed, which a
+/// helper thread does after the volume's answer: the order is decided again when the
+/// installed volume's record lands, before the next completion, and the next job
+/// offered follows it. A volume that fails to install leaves no rate.
+#[test]
+fn this_servers_installed_volume_decides_the_order_again() {
+    for installs in [true, false] {
+        let mut h = pair_harness();
+        h.s.settings.local_processing = true;
+        for series in ["A", "B", "C", "D"] {
+            h.add(&format!("{series}/V1.cbz"), 2);
+        }
+        h.at(0.0);
+        // g-2 is measured here, g-1 (configured first) is not yet.
+        bench(&mut h, "local", "g-2", 2.0);
+        let mut p = local_up(&mut h);
+        assert_eq!(order(&h), (ids(&["g-1", "g-2"]), RunOrderReason::Waiting));
+        let ops = p.drain();
+        let sid = opened(&ops)[0].clone();
+        let (_, claim, _) = volumes(&ops)[0].clone();
+        assert_eq!(claimed_row(&h, &claim), "g-1");
+        h.event(&p, ready(&sid));
+        h.event(&p, started(&sid, &claim, 2));
+        let body: &[u8] = if installs {
+            br#"{"version":"0.2.5","title":"x","volume":"y","pages":[]}"#
+        } else {
+            b"not a sidecar"
+        };
+        // Two pages in two seconds: one a second, slower than g-2's benchmark.
+        let collected = local_done_collected_later(&mut h, &p, &sid, &claim, body, 2, 2.0);
+        assert_eq!(rate_of(&h.s, "local", "g-1"), None, "not installed yet");
+        assert_eq!(order(&h).1, RunOrderReason::Waiting);
+        // The next job offered (the claim's order) is still g-1's.
+        assert_eq!(queue(&mut h)[0].0, "g-1");
+        p.drain();
+        h.s.handle(collected);
+        let next = queue(&mut h)[0].0.clone();
+        if !installs {
+            assert_eq!(
+                h.s.failures.len(),
+                1,
+                "the install failed: {:?}",
+                h.s.failures
+            );
+            assert_eq!(rate_of(&h.s, "local", "g-1"), None, "nothing installed");
+            assert_eq!(order(&h), (ids(&["g-1", "g-2"]), RunOrderReason::Waiting));
+            assert_eq!(next, "g-1");
+            continue;
+        }
+        assert_eq!(
+            rate_of(&h.s, "local", "g-1"),
+            Some((1.0, RateBasis::Processing))
+        );
+        assert_eq!(order(&h), (ids(&["g-2", "g-1"]), RunOrderReason::Measured));
+        // The next job offered is g-2's, before any other volume finishes.
+        assert_eq!(next, "g-2");
+        // Nothing new went out for g-1 meanwhile.
+        assert!(volumes(&p.drain()).is_empty());
+    }
+}
+
 /// This server's own results count only while it runs OCR of its own.
 #[test]
 fn local_results_count_only_with_local_processing() {
@@ -789,11 +926,13 @@ impl Worker {
 /// By generation, one lane: the primary's first volume makes it measured and slower
 /// than the other layer. The warm session takes none of the primary's other volumes
 /// after that: it drains with what it holds, and the faster layer runs next. Through to
-/// the end every job runs once, in the run order, each generation's series in turn.
+/// the end every job runs once, in the run order, each generation's series in turn:
+/// the primary's turns go on from where the order turned (C before A), not from the
+/// start.
 #[test]
 fn a_warm_session_takes_no_slower_job_once_the_order_turns() {
     let mut h = pair_harness();
-    for rel in ["A/V1.cbz", "A/V2.cbz", "B/V1.cbz"] {
+    for rel in ["A/V1.cbz", "A/V2.cbz", "B/V1.cbz", "C/V1.cbz"] {
         h.add(rel, 2);
     }
     h.at(0.0);
@@ -833,13 +972,61 @@ fn a_warm_session_takes_no_slower_job_once_the_order_turns() {
             ("g-1", "B/V1.cbz"),
             ("g-2", "A/V1.cbz"),
             ("g-2", "B/V1.cbz"),
+            ("g-2", "C/V1.cbz"),
             ("g-2", "A/V2.cbz"),
+            ("g-1", "C/V1.cbz"),
             ("g-1", "A/V2.cbz"),
         ])
     );
     let unique: HashSet<&(String, String)> = w.sent.iter().collect();
     assert_eq!(unique.len(), w.sent.len(), "no job twice");
     assert!(queue(&mut h).is_empty(), "every job ran");
+}
+
+/// An earlier job done meanwhile drains nothing: the faster layer's last missing file
+/// lands (an owner's upload) after the walk and before the warm session's next refill.
+/// The order turns, but the session goes on with its own row instead of draining and
+/// reopening for a job that is no longer owed.
+#[test]
+fn an_earlier_job_done_meanwhile_drains_nothing() {
+    let mut h = pair_harness();
+    for rel in ["A/V1.cbz", "A/V2.cbz", "B/V1.cbz"] {
+        h.add(rel, 2);
+    }
+    // g-2's layer is there already for the A volumes: it owes only B/V1.
+    for rel in ["A/V1.ppocr-manga.mokuro", "A/V2.ppocr-manga.mokuro"] {
+        std::fs::write(
+            h.library().join(rel),
+            r#"{"version":"0.2.5","title":"x","volume":"y","pages":[]}"#,
+        )
+        .unwrap();
+    }
+    h.at(0.0);
+    let mut p = h.connect("box", 1);
+    bench(&mut h, "box", "g-2", 2.0);
+    let mut w = Worker::default();
+    w.take(&mut h, &mut p);
+    assert_eq!(w.sent, jobs(&[("g-1", "A/V1.cbz"), ("g-1", "B/V1.cbz")]));
+    assert!(queue(&mut h).contains(&("g-2".to_string(), "B/V1.cbz".to_string())));
+    // B/V1's g-2 layer arrives from elsewhere; the queue has not looked again.
+    std::fs::write(
+        h.library().join("B/V1.ppocr-manga.mokuro"),
+        r#"{"version":"0.2.5","title":"x","volume":"y","pages":[]}"#,
+    )
+    .unwrap();
+    // One a second, slower than g-2's 2: g-2 now runs first.
+    w.finish_next(&mut h, &mut p, 2.0);
+    assert_eq!(order(&h), (ids(&["g-2", "g-1"]), RunOrderReason::Measured));
+    let sid = w.waiting[0].sid.clone();
+    assert_eq!(h.s.sessions[&sid].draining, None, "nothing earlier is owed");
+    assert_eq!(
+        w.sent,
+        jobs(&[
+            ("g-1", "A/V1.cbz"),
+            ("g-1", "B/V1.cbz"),
+            ("g-1", "A/V2.cbz")
+        ])
+    );
 }
 
 /// Earlier jobs this machine cannot take drain nothing: one it cannot read (its release

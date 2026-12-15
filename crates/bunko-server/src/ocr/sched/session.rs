@@ -1026,9 +1026,10 @@ impl Scheduler {
                 contended,
                 now,
             );
+            // A processor's measured rate moved: the run order is decided again. This
+            // server's own rate moves when the volume is installed (`finish`).
+            self.run_order_changed();
         }
-        // A measured rate moved: the run order is decided again.
-        self.run_order_changed();
         // The local, uncontended record goes into this server's congestion history at
         // collection (it only counts if the volume is installed).
         let congestion = if local && !contended {

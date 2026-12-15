@@ -91,8 +91,10 @@ impl Scheduler {
             }
             if let Some(record) = congestion {
                 let ids: Vec<String> = self.settings.rows.iter().map(|r| r.id.clone()).collect();
-                if let Err(e) = self.congestion.record(&row.id, record, Some(&ids)) {
-                    tracing::warn!("could not record congestion: {e}");
+                match self.congestion.record(&row.id, record, Some(&ids)) {
+                    // This server's measured rate moved: the run order is decided again.
+                    Ok(_) => self.run_order_changed(),
+                    Err(e) => tracing::warn!("could not record congestion: {e}"),
                 }
             }
         } else if returned {

@@ -1262,11 +1262,28 @@ impl Scheduler {
         }
     }
 
-    /// Whether machine `pid` could start one of `jobs` now: it may try it again and its
-    /// release is known to read its pages.
+    /// Whether machine `pid` could start one of `jobs` now: it may try it again, its
+    /// release is known to read its pages, and the job is still owed (the claim's own
+    /// last check: one done meanwhile is forgotten and drains nothing).
     fn earlier_ready(&mut self, pid: &str, jobs: &[Job]) -> bool {
-        jobs.iter()
-            .any(|job| self.may_retry_on(pid, job) && self.machine_reading(pid, job) == Some(true))
+        let library = self.library();
+        for job in jobs {
+            if !self.may_retry_on(pid, job) || self.machine_reading(pid, job) != Some(true) {
+                continue;
+            }
+            let Some(row) = self.row(&job.gid).cloned() else {
+                continue;
+            };
+            let probe = self.upgrade_probe();
+            let probe = probe
+                .as_deref()
+                .map(|u| u as &dyn crate::ocr::owed::UpgradeProbe);
+            if crate::ocr::owed::still_owed_with(&library, &job.rel, &row, job.upgrade, probe) {
+                return true;
+            }
+            self.forget_candidate(job);
+        }
+        false
     }
 
     fn take(&mut self, lane: &Lane, machine: &str, job: &Job, row: Generation) {
