@@ -361,6 +361,7 @@ async fn a_bounded_benchmark_ends_with_the_best_so_far() {
     if let Op::Bench(b) = &mut op {
         // Less than one trial's window: the baseline is all there is time for.
         b.budget_seconds = Some(0.3);
+        b.mode = Some(bunko_proto::BenchMode::Full);
     }
     link.ops.send(op).await.unwrap();
     let events = until_exit(&mut link.events, "bench-1", 120).await;
@@ -1029,6 +1030,7 @@ mod b1_proving {
     type DelayFn = Arc<dyn Fn(&TrialKey, usize) -> f64 + Send + Sync>;
     type FailFn = Arc<dyn Fn(&TrialKey, usize) -> bool + Send + Sync>;
     type OpenAdvanceFn = Arc<dyn Fn(&TrialKey, usize) -> f64 + Send + Sync>;
+    type OpenOverrideFn = Arc<dyn Fn(&mut TrialKey, usize) + Send + Sync>;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct TrialKey {
@@ -1049,6 +1051,8 @@ mod b1_proving {
         reported_utilisation: f64,
         /// Optional hook advancing the clock on `open` (e.g. to force deadline expiry).
         open_advance: Option<OpenAdvanceFn>,
+        /// Optional hook mutating the resolved TrialKey on `open` (e.g. simulating GPU->CPU fallback).
+        open_override: Option<OpenOverrideFn>,
         delay_fn: DelayFn,
         fail_fn: Option<FailFn>,
         fatal_fn: Option<FailFn>,
@@ -1067,6 +1071,7 @@ mod b1_proving {
                 width_ceiling: 4,
                 reported_utilisation: 1.0,
                 open_advance: None,
+                open_override: None,
                 delay_fn,
                 fail_fn: None,
                 fatal_fn: None,
@@ -1180,12 +1185,15 @@ mod b1_proving {
                 .copied()
                 .unwrap_or(self.derived_width)
                 .max(1);
-            let key = TrialKey {
+            let mut key = TrialKey {
                 precision,
                 engine_device,
                 detect_device,
                 width,
             };
+            if let Some(hook) = &self.open_override {
+                hook(&mut key, open_index);
+            }
             if let Some(hook) = &self.open_advance {
                 let dt = hook(&key, open_index);
                 if dt > 0.0 {
@@ -1300,11 +1308,12 @@ mod b1_proving {
         }
     }
 
-    fn run_scripted(
+    fn run_scripted_with_cancel(
         pipeline: &ScriptedPipeline,
         op: BenchOp,
         config: BenchConfig,
         pages: usize,
+        cancel: &CancelToken,
     ) -> (Result<(), BenchAbort>, Seen) {
         let dir = tempfile::tempdir().unwrap();
         let sample_path = sample(dir.path(), pages);
@@ -1314,18 +1323,28 @@ mod b1_proving {
             ..op
         };
         let events: Mutex<Vec<Event>> = Mutex::new(Vec::new());
-        let cancel = CancelToken::new();
         let say = |e: Event| events.lock().push(e);
         let work = dir.path().join("work");
         std::fs::create_dir_all(&work).unwrap();
-        let res = BenchRun::new(pipeline, &op, sample_path, work, &config, &cancel, &say).run();
+        let res = BenchRun::new(pipeline, &op, sample_path, work, &config, cancel, &say).run();
         let seen = sort(events.into_inner(), &op.bid);
         (res, seen)
+    }
+
+    fn run_scripted(
+        pipeline: &ScriptedPipeline,
+        op: BenchOp,
+        config: BenchConfig,
+        pages: usize,
+    ) -> (Result<(), BenchAbort>, Seen) {
+        let cancel = CancelToken::new();
+        run_scripted_with_cancel(pipeline, op, config, pages, &cancel)
     }
 
     fn prod_config(clock: Arc<ManualClock>) -> BenchConfig {
         BenchConfig {
             clock: Some(clock),
+            server_supports_bench_modes: true,
             ..BenchConfig::default()
         }
     }
@@ -2085,6 +2104,283 @@ mod b1_proving {
                 "runtime measurement fatal must NOT be recorded as load_failed: {dp}"
             );
         }
+    }
+
+    #[test]
+    fn p3_quick_retains_stall_across_extension_and_enforces_max_window() {
+        // Subcase A: 64-page sample at 0.1 s/page with ONE single 0.7 s stall after fill
+        // (then steady 0.1 s/page thereafter). Extending to a second feed MUST NOT erase
+        // the stall from feed 1 and produce a confident estimate.
+        {
+            let clock = Arc::new(ManualClock::new(1000.0));
+            let pipe = ScriptedPipeline::new(
+                clock.clone(),
+                Arc::new(|_, idx| {
+                    // Warmup consumes 4 pages (0..4); feed 1 fill is 4 pages (4..8).
+                    // Inject exactly ONE 0.7 s stall inside feed 1's measured window.
+                    if idx == 20 { 0.7 } else { 0.1 }
+                }),
+            );
+            let op = BenchOp {
+                bid: "bench-p3-stall".into(),
+                spec: row("fake"),
+                sample: String::new(),
+                pages: 64,
+                precision_only: false,
+                budget_seconds: None,
+                mode: Some(BenchMode::Quick),
+            };
+            let (res, seen) = run_scripted(&pipe, op, prod_config(clock), 64);
+            res.expect("quick returns Ok");
+            let done = seen.done.expect("BenchDone");
+            assert_eq!(
+                done["outcome"], "incomplete",
+                "single stall in feed 1 must NOT be forgotten on extension: {done:#?}"
+            );
+            assert_eq!(done["reason"], "stall", "{done:#?}");
+            assert!(done["estimate"].is_null());
+        }
+
+        // Subcase B: slow runner at 1.4 s/page. Fill = 4 pages (5.6 s).
+        // 15th measured emission arrives at 19.6 s (< 16 min_pages);
+        // 16th measured emission arrives at 21.0 s (> 20.0 s max_window).
+        // Must NOT accept Stable past the 20 s limit!
+        {
+            let clock = Arc::new(ManualClock::new(1000.0));
+            let pipe = ScriptedPipeline::new(clock.clone(), Arc::new(|_, _| 1.4));
+            let op = BenchOp {
+                bid: "bench-p3-maxwin".into(),
+                spec: row("fake"),
+                sample: String::new(),
+                pages: 32,
+                precision_only: false,
+                budget_seconds: None,
+                mode: Some(BenchMode::Quick),
+            };
+            let (res, seen) = run_scripted(&pipe, op, prod_config(clock), 32);
+            res.expect("quick returns Ok");
+            let done = seen.done.expect("BenchDone");
+            assert_eq!(
+                done["outcome"], "incomplete",
+                "16th emission at 21 s > 20 s max_window must NOT be accepted as estimate: {done:#?}"
+            );
+            assert!(done["estimate"].is_null());
+        }
+    }
+
+    #[test]
+    fn p4_precision_fallback_not_credited_and_placement_comes_from_winner() {
+        // Subcase A: GPU precision candidate `fp32` silently falls back to CPU on open.
+        // Precision coverage must record `fp32` in `load_failed`, NOT `completed`.
+        {
+            let clock = Arc::new(ManualClock::new(1000.0));
+            let mut pipe = ScriptedPipeline::new(clock.clone(), Arc::new(|_, _| 0.5));
+            pipe.engines = vec!["hayai-nova".into()];
+            pipe.gpu_formats = Some(vec!["fp32".into(), "bf16".into()]);
+            pipe.width_ceiling = 1;
+            pipe.open_override = Some(Arc::new(|key, open_idx| {
+                // Open 0 is initial auto load (bf16 on gpu:0); when fp32 is requested,
+                // simulate an engine that silently falls back to CPU.
+                if open_idx > 0 && key.precision == "fp32" {
+                    key.engine_device = "cpu".into();
+                }
+            }));
+            let op = BenchOp {
+                bid: "bench-p4-fallback".into(),
+                spec: spec("hayai-nova", "auto-balanced", &[]),
+                sample: String::new(),
+                pages: 32,
+                precision_only: false,
+                budget_seconds: None,
+                mode: Some(BenchMode::Full),
+            };
+            let (res, seen) = run_scripted(&pipe, op, prod_config(clock), 32);
+            res.expect("complete with bf16 while fp32 marked load_failed");
+            let done = seen.done.expect("BenchDone");
+            let pc = &done["coverage"]["precision"];
+            assert!(
+                pc["load_failed"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v == "fp32")),
+                "CPU fallback must be recorded in load_failed, not completed: {pc}"
+            );
+            assert!(
+                !pc["completed"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v == "fp32")),
+                "CPU fallback must NOT be recorded in completed: {pc}"
+            );
+        }
+
+        // Subcase B: final `best.stage_device` delta comes from winning trial, NOT `self.current`
+        // (which may be a rejected width trial).
+        {
+            let clock = Arc::new(ManualClock::new(1000.0));
+            let mut pipe = ScriptedPipeline::new(
+                clock.clone(),
+                Arc::new(|key, _| if key.width == 1 { 0.5 } else { 1.0 }),
+            );
+            pipe.engines = vec!["fake".into()];
+            pipe.gpu_formats = Some(vec!["fp32".into()]);
+            pipe.width_ceiling = 2;
+            pipe.reported_utilisation = 0.95;
+            pipe.open_override = Some(Arc::new(|key, _| {
+                // Width 2 (which loses) reports engine on CPU; winning width 1 ran on gpu:0.
+                if key.width == 2 {
+                    key.engine_device = "cpu".into();
+                }
+            }));
+            let op = BenchOp {
+                bid: "bench-p4-winner-dev".into(),
+                spec: row("fake"),
+                sample: String::new(),
+                pages: 32,
+                precision_only: false,
+                budget_seconds: None,
+                mode: Some(BenchMode::Full),
+            };
+            let (res, seen) = run_scripted(&pipe, op, prod_config(clock), 32);
+            res.expect("complete");
+            let done = seen.done.expect("BenchDone");
+            assert_eq!(done["outcome"], "complete");
+            assert_eq!(
+                done["best"]["stage_device"],
+                json!({}),
+                "winning trial 1 stayed on gpu:0; rejected trial 2's cpu device must NOT leak into best: {done:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn p5_cancel_during_precision_settle_aborts_without_emitting_complete() {
+        let clock = Arc::new(ManualClock::new(1000.0));
+        let cancel = CancelToken::new();
+        let cancel_hook = cancel.clone();
+        let mut pipe = ScriptedPipeline::new(
+            clock.clone(),
+            Arc::new(|key, _| if key.precision == "bf16" { 0.5 } else { 1.0 }),
+        );
+        pipe.engines = vec!["hayai-nova".into()];
+        pipe.gpu_formats = Some(vec!["fp32".into(), "bf16".into()]);
+        pipe.width_ceiling = 1;
+        // Open 0: initial load (bf16). Open 1: fp32 trial (bf16 was already loaded for trial 1).
+        // Open 2: settle("bf16") reload after precision_phase picked bf16!
+        pipe.open_override = Some(Arc::new(move |key, open_idx| {
+            if open_idx == 2 && key.precision == "bf16" {
+                cancel_hook.cancel();
+            }
+        }));
+        let op = BenchOp {
+            bid: "bench-p5-settle-cancel".into(),
+            spec: spec("hayai-nova", "auto-balanced", &[]),
+            sample: String::new(),
+            pages: 32,
+            precision_only: true,
+            budget_seconds: None,
+            mode: Some(BenchMode::Full),
+        };
+        let (res, seen) =
+            run_scripted_with_cancel(&pipe, op, prod_config(clock), 32, &cancel);
+        assert_eq!(
+            res,
+            Err(BenchAbort::Cancelled),
+            "cancellation during settle() must abort cleanly, not succeed"
+        );
+        assert!(
+            seen.done.is_none(),
+            "cancelled run must NOT emit BenchDone: {:?}",
+            seen.done
+        );
+    }
+
+    #[tokio::test]
+    async fn p6_local_worker_refuses_incomplete_bench_done_on_legacy_mode_none_op() {
+        use bunko_processor::worker::child::{ChildOptions, serve_child};
+        use bunko_processor::worker::wire::{FromWorker, MAX_FRAME_BYTES, ToWorker, read_frame, write_frame};
+        use tokio::io::BufReader;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sample_path = sample(dir.path(), 16);
+        let fake = Arc::new(FakePipeline::new(FakeConfig {
+            page_delay: Duration::from_millis(12),
+            useful_width: 2,
+            ..Default::default()
+        }));
+        let machine = fake.describe();
+        let (server_io, child_io) = tokio::io::duplex(256 * 1024);
+        let (child_in, child_out) = tokio::io::split(child_io);
+        let (server_in, mut server_out) = tokio::io::split(server_io);
+        let child_task = tokio::spawn(serve_child(
+            fake,
+            ChildOptions {
+                results_dir: dir.path().join(".processing"),
+                machine,
+                report: serde_json::Value::Null,
+                bench: BenchConfig {
+                    rules: bunko_sched::bench::WindowRules {
+                        min_window_seconds: 0.3,
+                        short_window_seconds: 0.15,
+                        ..Default::default()
+                    },
+                    ..BenchConfig::default()
+                },
+            },
+            child_in,
+            child_out,
+        ));
+        let mut reader = BufReader::new(server_in);
+        let hello: FromWorker = read_frame(&mut reader, MAX_FRAME_BYTES)
+            .await
+            .unwrap()
+            .expect("hello");
+        assert!(matches!(hello, FromWorker::Hello(_)));
+
+        // Legacy host (same package version, protocol 1) sends mode: None with a tight budget
+        // that cuts the benchmark incomplete. Worker must NOT emit an incomplete BenchDone!
+        let legacy_op = Op::Bench(BenchOp {
+            bid: "bench-p6-legacy".into(),
+            spec: spec("fake", "auto-accuracy", &[]),
+            sample: sample_path.to_string_lossy().into_owned(),
+            pages: 16,
+            precision_only: false,
+            budget_seconds: Some(0.3),
+            mode: None,
+        });
+        write_frame(&mut server_out, &ToWorker::Op(legacy_op))
+            .await
+            .unwrap();
+
+        let mut events = Vec::new();
+        loop {
+            let Some(frame) = read_frame::<_, FromWorker>(&mut reader, MAX_FRAME_BYTES)
+                .await
+                .unwrap()
+            else {
+                break;
+            };
+            if let FromWorker::Event(ev) = frame {
+                let is_exit = matches!(&ev, Event::Exit { sid, .. } if sid == "bench-p6-legacy");
+                events.push(ev);
+                if is_exit {
+                    break;
+                }
+            }
+        }
+        write_frame(&mut server_out, &ToWorker::Leave { wait_ms: 1000 })
+            .await
+            .unwrap();
+        child_task.await.unwrap();
+
+        let seen = sort(events, "bench-p6-legacy");
+        assert!(
+            seen.done.is_none(),
+            "worker must NOT emit incomplete BenchDone to a legacy mode:None host: {:?}",
+            seen.done
+        );
+        assert!(
+            seen.fatal.is_some(),
+            "worker must report Fatal instead of incomplete BenchDone to legacy host"
+        );
     }
 }
 

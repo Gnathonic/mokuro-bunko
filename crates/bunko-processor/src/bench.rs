@@ -157,7 +157,7 @@ impl Default for BenchConfig {
             quick_budget: Duration::from_secs_f64(BENCH_QUICK_BUDGET_SECONDS),
             load_warmup_timeout: Duration::from_secs_f64(BENCH_LOAD_WARMUP_TIMEOUT_SECONDS),
             no_emission_timeout: Duration::from_secs_f64(BENCH_NO_EMISSION_TIMEOUT_SECONDS),
-            server_supports_bench_modes: true,
+            server_supports_bench_modes: false,
             clock: None,
         }
     }
@@ -956,12 +956,17 @@ impl<'a> BenchRun<'a> {
                     min_pages,
                     stability,
                 } => {
-                    let span_hit = matches!(
-                        (list.get(fill), list.last()),
-                        (Some(first), Some(last)) if last - first >= max_window
-                    );
+                    let mut all = Vec::with_capacity(so_far.len() + list.len());
+                    all.extend_from_slice(so_far);
+                    all.extend_from_slice(&list);
+                    let span = match (all.get(fill), all.last()) {
+                        (Some(first), Some(last)) => Some(last - first),
+                        _ => None,
+                    };
+                    let span_hit = span.is_some_and(|s| s >= max_window);
                     let stable_hit = failed_emissions.load(Ordering::SeqCst) == 0
-                        && evaluate_quick_window(&list, fill, min_window, min_pages, stability)
+                        && span.is_some_and(|s| s <= max_window + 1e-6)
+                        && evaluate_quick_window(&all, fill, min_window, min_pages, stability)
                             == QuickVerdict::Stable;
                     let budget_hit = now_mono >= self.deadline_mono;
                     span_hit || stable_hit || budget_hit
@@ -1318,8 +1323,9 @@ impl<'a> BenchRun<'a> {
         let stability = self.config.quick_stability;
         let fill = bench_fill(self.pages);
         let mark = self.current.as_ref().and_then(|l| l.runner.stats());
-        let mut per_feed: Vec<Vec<f64>> = Vec::new();
-        let mut repeats: Vec<usize> = Vec::new();
+        let mut all_emissions: Vec<f64> = Vec::new();
+        let mut total_repeats = 0usize;
+        let mut saw_stall = false;
         let mut seconds = 0.0;
         let mut failed_total = 0usize;
         let mut cut_by_deadline = false;
@@ -1338,13 +1344,12 @@ impl<'a> BenchRun<'a> {
                 break;
             }
             feeds += 1;
-            let so_far: Vec<f64> = per_feed.iter().flatten().copied().collect();
             let fed = self.feed(
                 &self.sample,
                 self.pages,
                 repeat,
                 trial,
-                &so_far,
+                &all_emissions,
                 fill,
                 feeds,
                 widths,
@@ -1360,15 +1365,30 @@ impl<'a> BenchRun<'a> {
             if let Some(why) = fed.timed_out {
                 timed_out = Some(why);
             }
-            let window = bench_window(&fed.emissions, fill, repeat, short_seconds);
+            let feed_fill = if feeds == 1 { fill } else { 0 };
+            let feed_verdict = evaluate_quick_window(
+                &fed.emissions,
+                feed_fill,
+                min_window,
+                min_pages,
+                stability,
+            );
+            all_emissions.extend_from_slice(&fed.emissions);
+            total_repeats += repeat;
+            let window = bench_window(&all_emissions, fill, total_repeats, short_seconds);
             let verdict =
-                evaluate_quick_window(&fed.emissions, fill, min_window, min_pages, stability);
-            per_feed.push(fed.emissions);
-            repeats.push(repeat);
-            if timed_out.is_some() || failed_total > 0 {
+                evaluate_quick_window(&all_emissions, fill, min_window, min_pages, stability);
+            if feed_verdict == QuickVerdict::Stall || verdict == QuickVerdict::Stall {
+                saw_stall = true;
+            }
+            if timed_out.is_some() || failed_total > 0 || verdict == QuickVerdict::ZeroSpan {
                 break;
             }
-            if verdict == QuickVerdict::Stable || window.window_seconds >= max_window {
+            if (!saw_stall
+                && verdict == QuickVerdict::Stable
+                && window.window_seconds <= max_window + 1e-6)
+                || window.window_seconds >= max_window
+            {
                 break;
             }
             if self.deadline_expired() {
@@ -1376,37 +1396,43 @@ impl<'a> BenchRun<'a> {
                 break;
             }
             // If the sample was noisy or sparse past `min_window`, size the next feed
-            // toward the ordinary `max_window` limit.
+            // toward the remaining room up to `max_window`.
             if window.window_seconds >= min_window {
-                target_rules.min_window_seconds = max_window;
+                target_rules.min_window_seconds = (max_window - window.window_seconds).max(1.0);
             }
-            let last_feed = per_feed.last().map(Vec::as_slice).unwrap_or(&[]);
-            let mut grown = sized_repeat(self.pages, last_feed, fed.seconds, repeat, &target_rules);
-            let needed_for_pages = (fill + min_pages).div_ceil(self.pages.max(1));
+            let mut grown =
+                sized_repeat(self.pages, &fed.emissions, fed.seconds, repeat, &target_rules);
+            let needed_for_pages = (fill + min_pages)
+                .saturating_sub(all_emissions.len())
+                .div_ceil(self.pages.max(1));
             grown = grown.max(needed_for_pages).min(target_rules.max_repeat);
-            if grown <= repeat {
+            if grown == 0 {
                 break;
             }
             repeat = grown;
         }
-        let last = per_feed.last().cloned().unwrap_or_default();
-        let mut chosen_emissions = last;
-        let mut window = bench_window(
-            &chosen_emissions,
-            fill,
-            repeats.last().copied().unwrap_or(1),
-            short_seconds,
-        );
+        let mut window = bench_window(&all_emissions, fill, total_repeats.max(1), short_seconds);
         let mut verdict =
-            evaluate_quick_window(&chosen_emissions, fill, min_window, min_pages, stability);
-        if verdict != QuickVerdict::Stable
-            && window.window_seconds < min_window
-            && per_feed.len() > 1
-        {
-            chosen_emissions = per_feed.iter().flatten().copied().collect();
-            window = bench_window(&chosen_emissions, fill, repeats.iter().sum(), short_seconds);
-            verdict =
-                evaluate_quick_window(&chosen_emissions, fill, min_window, min_pages, stability);
+            evaluate_quick_window(&all_emissions, fill, min_window, min_pages, stability);
+        if verdict == QuickVerdict::Stable && window.window_seconds > max_window + 1e-6 {
+            // Never accept stability whose required samples arrived only past `max_window`.
+            if let Some(&first) = all_emissions.get(fill) {
+                let bounded: Vec<f64> = all_emissions
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, t)| *i < fill || **t - first <= max_window + 1e-6)
+                    .map(|(_, t)| *t)
+                    .collect();
+                verdict = evaluate_quick_window(&bounded, fill, min_window, min_pages, stability);
+                if verdict == QuickVerdict::Stable {
+                    window = bench_window(&bounded, fill, total_repeats.max(1), short_seconds);
+                }
+            } else {
+                verdict = QuickVerdict::NeedMore;
+            }
+        }
+        if saw_stall && verdict == QuickVerdict::Stable {
+            verdict = QuickVerdict::Stall;
         }
         let report = self
             .current
@@ -1800,6 +1826,11 @@ impl<'a> BenchRun<'a> {
             expected: usable.to_vec(),
             ..Default::default()
         };
+        let intended_device = self
+            .current
+            .as_ref()
+            .and_then(|l| l.ready.stage_device.get("engine"))
+            .cloned();
         let mut measured: Vec<(String, f64)> = Vec::new();
         let mut by_format: Vec<(String, usize)> = Vec::new();
         let mut first_problem: Option<&'static str> = None;
@@ -1816,11 +1847,41 @@ impl<'a> BenchRun<'a> {
                 break;
             }
             self.check()?;
-            if let Err(e) = self.ensure(widths, Some(candidate)) {
+            let ensure_res = self.ensure(widths, Some(candidate));
+            self.check()?;
+            if let Err(e) = ensure_res {
                 tracing::warn!(
                     "benchmark {}: could not switch to {candidate}: {e}",
                     self.op.bid
                 );
+                self.unrunnable.push(candidate.clone());
+                self.precision_cov.load_failed.push(candidate.clone());
+                continue;
+            }
+            // Verify the loaded runner actually opened on the intended device and format
+            // rather than silently falling back (e.g. GPU -> CPU).
+            let actual_dev = self
+                .current
+                .as_ref()
+                .and_then(|l| l.ready.stage_device.get("engine"))
+                .map(String::as_str);
+            let actual_prec = self
+                .current
+                .as_ref()
+                .and_then(|l| l.ready.precision.as_deref());
+            let expected_base = policy::base_format(candidate);
+            let device_fell_back = intended_device
+                .as_deref()
+                .is_some_and(|d| d.starts_with("gpu"))
+                && actual_dev.is_some_and(|a| a != intended_device.as_deref().unwrap_or(""));
+            let prec_mismatch =
+                actual_prec.is_some_and(|ap| ap != candidate && ap != expected_base);
+            if device_fell_back || prec_mismatch {
+                tracing::warn!(
+                    "benchmark {}: {candidate} fell back to device={actual_dev:?} precision={actual_prec:?} (intended device={intended_device:?}); marking load_failed",
+                    self.op.bid
+                );
+                self.current = None;
                 self.unrunnable.push(candidate.clone());
                 self.precision_cov.load_failed.push(candidate.clone());
                 continue;
@@ -1906,6 +1967,7 @@ impl<'a> BenchRun<'a> {
             self.settle(&usable[0], widths)?;
             return Ok(None);
         };
+        self.check()?;
         for (fmt, t) in &by_format {
             self.emit_trial(*t, *fmt == chosen);
         }
@@ -2019,7 +2081,9 @@ impl<'a> BenchRun<'a> {
             run.current = gpu_runner;
             (run.settled, run.precision, run.engine_device) = held.clone();
         };
-        let opened = match self.open(None, None) {
+        let open_res = self.open(None, None);
+        self.check()?;
+        let opened = match open_res {
             Ok(l) => l,
             Err(e) => {
                 tracing::warn!(
@@ -2208,7 +2272,9 @@ impl<'a> BenchRun<'a> {
             run.detect_device = held.clone();
         };
         let settled = self.settled.clone();
-        let opened = match self.open(None, settled.as_deref()) {
+        let open_res = self.open(None, settled.as_deref());
+        self.check()?;
+        let opened = match open_res {
             Ok(l) => l,
             Err(e) => {
                 tracing::warn!(
@@ -2308,9 +2374,12 @@ impl<'a> BenchRun<'a> {
     /// `_settle_precision`: every later runner runs `chosen` (loaded again when the
     /// phase ended on another candidate).
     fn settle(&mut self, chosen: &str, widths: &[u32]) -> Result<(), BenchAbort> {
+        self.check()?;
         self.settled = Some(chosen.to_string());
         self.precision = Some(chosen.to_string());
-        self.ensure(widths, Some(chosen)).map_err(BenchAbort::Fatal)
+        self.ensure(widths, Some(chosen))
+            .map_err(BenchAbort::Fatal)?;
+        self.check()
     }
 
     /// `peak_rss_mb` / the card's VRAM rise.
@@ -2392,7 +2461,9 @@ impl<'a> BenchRun<'a> {
         self.check()?;
 
         // Load once, as a session would (or with actual machine settings for Quick).
-        let first = self.open(None, None).map_err(BenchAbort::Fatal)?;
+        let first_res = self.open(None, None);
+        self.check()?;
+        let first = first_res.map_err(BenchAbort::Fatal)?;
         let loaded = self.since_origin();
         let load_limit = self.config.load_warmup_timeout.as_secs_f64();
         if load_limit > 0.0 && loaded >= load_limit {
@@ -2587,6 +2658,7 @@ impl<'a> BenchRun<'a> {
         let (rss, vram) = self.peaks();
         done.insert("peak_rss_mb".into(), rss);
         done.insert("peak_vram_mb".into(), vram);
+        self.check()?;
         self.emit(Event::BenchDone {
             bid: self.bid(),
             detail: done,
@@ -2794,11 +2866,22 @@ impl<'a> BenchRun<'a> {
             self.search(&derived, winner)?
         };
 
-        let placed: BTreeMap<String, String> = self
-            .current
-            .as_ref()
-            .map(|l| l.ready.stage_device.clone())
-            .unwrap_or_default();
+        // Derive final placement from the winning trial rather than `self.current`,
+        // which may belong to a later rejected width trial.
+        let placed: BTreeMap<String, String> = best
+            .map(|wi| {
+                self.trials[wi]
+                    .stage_device
+                    .iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_else(|| {
+                self.current
+                    .as_ref()
+                    .map(|l| l.ready.stage_device.clone())
+                    .unwrap_or_default()
+            });
         let best_decidable = best.is_some_and(|i| self.trials[i].is_decidable(min_window));
         let complete = self.precision_cov.done
             && self.engine_cov.done
@@ -2947,6 +3030,7 @@ impl<'a> BenchRun<'a> {
         let (rss, vram) = self.peaks();
         done.insert("peak_rss_mb".into(), rss);
         done.insert("peak_vram_mb".into(), vram);
+        self.check()?;
         self.emit(Event::BenchDone {
             bid: self.bid(),
             detail: done,

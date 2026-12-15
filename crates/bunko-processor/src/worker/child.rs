@@ -71,8 +71,10 @@ pub(crate) async fn run<R, W>(
         results_dir,
         machine,
         report,
-        bench,
+        mut bench,
     } = options;
+    // Require explicit per-op mode negotiation on the local worker link.
+    bench.server_supports_bench_modes = false;
     let hello = FromWorker::Hello(Box::new(Hello {
         protocol: WORKER_PROTOCOL,
         version: super::VERSION.to_string(),

@@ -928,7 +928,13 @@ impl Hub {
     ) -> Result<(), BenchAbort> {
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let pipeline = self.pipeline.clone();
-        let config = self.bench_config.clone();
+        let mut config = self.bench_config.clone();
+        // On a local worker link, protocol v1 carries no separate server capability frame;
+        // negotiate modern bench-mode semantics explicitly from `op.mode.is_some()` so an
+        // older host sending `mode: None` never receives an incomplete `BenchDone`.
+        if matches!(*self.link, Link::Local(_)) {
+            config.server_supports_bench_modes = op.mode.is_some();
+        }
         let tx = self.tx.clone();
         let leaving = self.leaving.clone();
         let bid = op.bid.clone();
