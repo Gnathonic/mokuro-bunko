@@ -372,20 +372,25 @@ the search finished and which worker pools it compared. The library checks the
 request ID, mode, row, evidence version and result format. It relies on the
 processor for the measurements: the processor's tests prove it says `complete`
 only for the search it ran, and that it names the runtime that read, not the one
-asked for.
+asked for. A format's name means one runtime for the whole benchmark: the runtime
+a plain format names on each card is taken once, with the catalog, and a runner
+whose plain format names another one (a self-test that failed meanwhile, here or
+in another process) ends the benchmark unverified. So does a format contest in
+which no candidate ran.
 
 What the library checks (`sched/bench_verify.rs`):
 
 - The `request` echo: the benchmark id (with its attempt), mode and row it sent
   that machine.
 - The evidence version: exactly the one this library sent
-  (`bunko_proto::BENCH_EVIDENCE`). None, or another number, is an older or
-  unknown processor: shown as unverified, nothing kept.
+  (`bunko_proto::BENCH_EVIDENCE`). A missing or unsupported evidence version is
+  shown as unverified, nothing kept.
 - That the search is complete, and that every value it would write into a table
-  is one an owner's own edit may set: stage keys of the row, device ids `cpu` or
-  `gpu:<n>`, at most 64 workers a stage, a known precision mode. This holds for
+  has the shape of an owner's setting: a stage key of the row, a device id `cpu`
+  or `gpu:<n>`, 1 to 64 workers a stage, a known precision mode. This holds for
   the best trial's tables and for `bench_ready`'s placement, which replaces a
-  device pin the machine did not honour.
+  device pin the machine did not honour. These are the checks: the editor's other
+  rules (stages that run only on the CPU, for one) are not checked again.
 - Size: at most 64 trials, 16 KiB a `bench_ready`, trial or progress report (its
   size is read before anything it says), 64 KiB a `bench_done`, 16 entries a
   table that sets anything. The display-only parts of a report (coverage, window
@@ -405,12 +410,13 @@ autobench only while it is still relevant: the row's recipe is the saved one it
 measured, and the machine is the one it measured. The machine is its devices and
 its host (processor, card, backend, system, cores), compared when the benchmark is
 sent, when it finishes and whenever it is read; a new release on the same machine
-is the same machine. A result that measured an unsaved edit of a saved row, or
-whose row or machine changed while it ran, is **superseded**: shown, never stored,
-never applied, for good. Saving the edit afterwards, or the machine going back to
-what it was, does not revive it: benchmark again. A superseded automatic
-benchmark is neither kept nor failed: the next claim asks again for the row and
-machine as they are. Each send of a benchmark is an attempt with its own id
+is the same machine. A result that measured an unsaved edit of a saved row's
+recipe (engine, detector, patch budget, precision mode), or whose row's recipe or
+machine changed while it ran, is **superseded**: shown, never stored, never
+applied, for good; a save that leaves the recipe as it was supersedes nothing.
+Saving the edit afterwards, or the machine going back to what it was, does not
+revive it: benchmark again. A superseded automatic benchmark is neither kept nor
+failed: the next eligible claim asks again for the row and machine as they are. Each send of a benchmark is an attempt with its own id
 (`<bid>-a<n>` once sent again after its processor dropped off): a result counts
 only from the attempt that said `bench_ready`, and nothing after a `fatal`
 counts. Every read carries `status` (`verified`, `incomplete`, `unverified` or
@@ -428,10 +434,17 @@ stored, and its autobench counts as failed. A failed automatic benchmark is aske
 for again after 10 minutes, doubling with each failure in a row up to 6 hours, at
 once when the settings change or the processor comes back as another machine
 (another version or card); the row runs untuned there meanwhile, and the run
-statistics that leaves are no benchmark. A benchmark by hand always runs, and
-cancels the work running on its machine. An automatic benchmark (the first or a
-retry) never cancels anything: it stops new work from starting on its machine,
-waits for the volumes already out there to finish, then runs. The server's
+statistics that leaves are no benchmark. A benchmark by hand always runs when it
+reaches the front of its machine's line, and then cancels the work running there,
+also when an automatic one ahead of it was holding the machine (a line holds its
+machine once, however many benchmarks it runs). An automatic benchmark (the first
+or a retry) never cancels anything: it stops new work from starting on its
+machine, waits for the volumes already out there to finish, then runs. When that
+wait ends, and again before it is sent, it is decided afresh: a paused machine
+keeps it waiting until it resumes (nothing failed), and one a fresh decision
+would not ask for (the row disabled, automatic benchmarks off, nothing owed, or
+another kind or spec) is dropped as superseded, the line moves on, and the next
+eligible claim asks for what is owed. The server's
 watchdog cancels a benchmark 45 minutes after it was sent (each attempt has its
 own); the time spent packing the sample before that, or waiting for a machine's
 volumes, is not bounded by it.

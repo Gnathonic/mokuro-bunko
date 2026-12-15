@@ -3801,16 +3801,23 @@ async function applyBench(index) {
     }
     if (!benchSameRun(result, shown) || !benchCanApply(result) || !benchRecipeMatches(result, row)) {
         // What the server says now replaces what this page showed, in both places
-        // a result is shown from: the old approval (and its button) goes.
+        // a result is shown from: the old approval (and its button) goes. With no
+        // result in its place (idle, queued, running, failed, cancelled), the run
+        // shown stays shown, unapproved; a newer one a poll brought meanwhile stays.
+        const why = (result && result.cannot_apply) ||
+            'the result changed, or does not match this row as it is now';
         const live = genBenchLive[slot];
+        const last = genBenchLast[slot];
         if (result && result.state === 'done') {
             genBenchLast[slot] = result;
             if (live && live.state === 'done') genBenchLive[slot] = result;
-        } else if (live && live.state === 'done') {
-            delete genBenchLive[slot];
+        } else {
+            if (benchSameRun(live, shown)) delete genBenchLive[slot];
+            if (benchSameRun(last, shown)) {
+                genBenchLast[slot] = Object.assign({}, last, { can_apply: false, cannot_apply: why });
+            }
         }
-        genBenchNote[slot] = 'Not applied: ' + ((result && result.cannot_apply) ||
-            'the result changed, or does not match this row as it is now') + '.';
+        genBenchNote[slot] = 'Not applied: ' + why + '.';
         benchRefreshAll();
         return;
     }

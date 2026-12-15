@@ -5,15 +5,19 @@
 ### Changed
 - **A benchmark is kept only when its search finished.** A processor says whether
   its search finished and which pools it searched; the server keeps a result only
-  when it answers the benchmark it sent, is complete, holds only settings an owner
-  could set, and is still for the row's recipe and the machine (its devices and
-  host). A search cut short, a result from an older processor, or one for an edit
-  that was not saved when it was asked for is shown as measured, labelled, and
-  changes no setting, for good; a pin changes only where its own pool was searched.
-  Apply asks the server again when clicked. A failed automatic benchmark is asked
-  for again after a growing wait instead of never; an automatic benchmark waits for
-  the volumes a machine is reading instead of cancelling them; and a benchmark
-  waiting for its turn no longer holds an update.
+  when it answers the benchmark it sent, carries the evidence version the server
+  asked for, is complete, sets only stages of the row, `cpu` or `gpu:<n>` devices,
+  1 to 64 workers a stage and a known precision mode, and is still for the row's
+  recipe and the machine (its devices and host). A search cut short (or one whose
+  GPU runtime changed between trials), a result with a missing or unsupported
+  evidence version, or one for a recipe edit that was not saved when it was asked
+  for is shown as measured, labelled, and changes no setting, for good. A worker
+  pin changes only where its own pool was searched; a device pin is replaced only
+  where the machine could not run the stage there. Apply asks the server again
+  when clicked. A failed automatic benchmark is asked for again after a growing
+  wait instead of never; an automatic benchmark waits for the volumes a machine is
+  reading instead of cancelling them, and is decided again when that wait ends;
+  and a benchmark waiting for its turn no longer holds an update.
 - **OCR and the server use less memory, and some paths are faster.** This is a
   memory and speed pass over the PP-OCR, VLM, Torch and ncnn pipelines, WebDAV, the
   library index, the OCR queue, analytics and the catalog. It gives the same OCR

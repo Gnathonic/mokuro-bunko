@@ -3924,104 +3924,378 @@ fn a_failed_automatic_benchmark_is_asked_again_after_a_backoff() {
     assert_eq!(owed(&h, &p.pid), Some("full"));
 }
 
-/// R5: an automatic benchmark never cancels work in progress. A retry that comes due
-/// while volumes are out (the session asks for more after one finishes) stops new work
-/// from starting, lets the claims still out finish, then runs, once.
-#[test]
-fn an_automatic_benchmark_never_cancels_the_work_in_progress() {
-    let mut h = harness(vec![primary()]);
-    h.s.settings.autobench = true;
-    for rel in ["A/V1.cbz", "A/V2.cbz", "A/V3.cbz", "A/V4.cbz"] {
-        h.add(rel, 2);
+/// R5: a machine whose automatic retry came due while two volumes were out (the
+/// session asks for more after one finishes), its first volume finished: the retry
+/// waits for the second, which still reads (`claims`, `sid`, `v`); new work is held.
+struct Waiting {
+    h: H,
+    p: Proc,
+    sid: String,
+    v: Vec<(String, String, String)>,
+    now: f64,
+}
+
+impl Waiting {
+    /// This server's OCR (`local`) or a connected processor.
+    fn new(local: bool) -> Waiting {
+        Waiting::with(local, &["fp32"], &primary().precision)
     }
-    h.at(0.0);
-    let mut p = h.connect("box", 1);
-    h.at(0.0);
-    let op = bench_op(&p.drain()).expect("the first automatic benchmark");
-    // An older processor answers: its result is display-only, and the row runs untuned
-    // until the retry.
-    h.event(
-        &p,
-        Event::BenchDone {
-            bid: op.bid.clone(),
-            detail: detail(serde_json::json!({
-                "baseline": {"pages_per_second": 4.0},
-                "best": {"trial": 1, "stage_workers": {}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 4.0},
-            })),
-        },
-    );
-    assert_eq!(h.s.bench_get("g-1", "box")["outcome"], "unverified");
-    let ops = p.drain();
-    let sid = opened(&ops)[0].clone();
-    let v = volumes(&ops);
-    assert_eq!(v.len(), 2, "two volumes out: {ops:?}");
-    h.event(&p, ready(&sid));
-    h.event(&p, started(&sid, &v[0].1, 2));
-    // The processor stays connected throughout, its session reading (both say
-    // something every 30 s): a long volume, not a wedged one.
-    let mut now = 0.0;
-    let (read_sid, reading) = (sid.clone(), v[0].1.clone());
-    let mut until = |h: &mut H, p: &Proc, t: f64| {
-        while now < t {
-            now = (now + 30.0).min(t);
-            h.s.handle(Msg::Seen { pid: p.pid.clone() });
-            h.event(
-                p,
+
+    /// This server's OCR with a GPU in `formats` (or a connected processor), the row in
+    /// precision mode `mode`.
+    fn with(local: bool, formats: &[&str], mode: &str) -> Waiting {
+        let mut row = primary();
+        row.precision = mode.into();
+        let mut h = harness(vec![row]);
+        h.s.settings.autobench = true;
+        for rel in ["A/V1.cbz", "A/V2.cbz", "A/V3.cbz", "A/V4.cbz"] {
+            h.add(rel, 2);
+        }
+        h.at(0.0);
+        let (mut p, machine) = if local {
+            h.s.settings.local_processing = true;
+            let ops = local_up(&mut h, formats);
+            let p = Proc {
+                pid: "local".into(),
+                name: "local".into(),
+                ops,
+            };
+            (p, "local")
+        } else {
+            (h.connect("box", 1), "box")
+        };
+        h.at(0.0);
+        let op = bench_op(&p.drain()).expect("the first automatic benchmark");
+        // An older processor answers: its result is display-only, and the row runs
+        // untuned until the retry.
+        h.event(
+            &p,
+            Event::BenchDone {
+                bid: op.bid.clone(),
+                detail: detail(serde_json::json!({
+                    "baseline": {"pages_per_second": 4.0},
+                    "best": {"trial": 1, "stage_workers": {}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 4.0},
+                })),
+            },
+        );
+        assert_eq!(h.s.bench_get("g-1", machine)["outcome"], "unverified");
+        let ops = p.drain();
+        let sid = opened(&ops)[0].clone();
+        let v = volumes(&ops);
+        assert_eq!(v.len(), 2, "two volumes out: {ops:?}");
+        h.event(&p, ready(&sid));
+        h.event(&p, started(&sid, &v[0].1, 2));
+        let mut w = Waiting {
+            h,
+            p,
+            sid,
+            v,
+            now: 0.0,
+        };
+        w.until(bunko_server::ocr::sched::AUTOBENCH_RETRY_SECONDS + 1.0);
+        let waited = w.p.drain();
+        assert!(waited.is_empty(), "{waited:?}");
+        // The first volume finishes after the wait: the retry is due.
+        let (sid, first) = (w.sid.clone(), w.v[0].1.clone());
+        w.h.done(&w.p, &sid, &first, "V1.mokuro", 2, 1.0);
+        let ops = w.p.drain();
+        assert_eq!(cancels(&ops), 0, "nothing running was cancelled: {ops:?}");
+        assert_eq!(
+            benches(&ops),
+            0,
+            "it waits for the volume still out: {ops:?}"
+        );
+        assert!(
+            volumes(&ops).is_empty(),
+            "no new work starts meanwhile: {ops:?}"
+        );
+        assert_eq!(w.h.s.claims.len(), 1);
+        assert!(w.h.s.autobench_asked(machine, "g-1"));
+        assert_eq!(w.h.s.holds.get(machine), Some(&1));
+        let second = w.v[1].1.clone();
+        w.h.event(&w.p, started(&sid, &second, 2));
+        assert_eq!(w.failures(), 1, "the older processor's answer");
+        w
+    }
+
+    /// The row's automatic benchmark failures in a row on this machine.
+    fn failures(&self) -> u32 {
+        self.h.s.autobench.failed.values().map(|r| r.failures).sum()
+    }
+
+    /// The processor stays connected, its session reading (both say something every
+    /// 30 s): a long volume, not a wedged one.
+    fn until(&mut self, t: f64) {
+        while self.now < t {
+            self.now = (self.now + 30.0).min(t);
+            self.h.s.handle(Msg::Seen {
+                pid: self.p.pid.clone(),
+            });
+            self.h.event(
+                &self.p,
                 Event::Page {
-                    sid: read_sid.clone(),
-                    id: reading.clone(),
+                    sid: self.sid.clone(),
+                    id: self.v[1].1.clone(),
                     done: 1,
                     total: 2,
                 },
             );
-            h.at(now);
-            h.s.handle(Msg::Seen { pid: p.pid.clone() });
+            self.h.at(self.now);
+            self.h.s.handle(Msg::Seen {
+                pid: self.p.pid.clone(),
+            });
         }
-    };
-    until(
-        &mut h,
-        &p,
-        bunko_server::ocr::sched::AUTOBENCH_RETRY_SECONDS + 1.0,
-    );
-    let waited = p.drain();
-    assert!(waited.is_empty(), "{waited:?}");
-    let cancels = |ops: &[Op]| {
-        ops.iter()
-            .filter(|o| matches!(o, Op::Cancel { .. }))
-            .count()
-    };
-    let benches = |ops: &[Op]| ops.iter().filter(|o| matches!(o, Op::Bench(_))).count();
-    // The first volume finishes after the wait: the retry is due.
-    h.done(&p, &sid, &v[0].1, "V1.mokuro", 2, 1.0);
-    let ops = p.drain();
-    assert_eq!(cancels(&ops), 0, "nothing running was cancelled: {ops:?}");
-    assert_eq!(
-        benches(&ops),
-        0,
-        "it waits for the volume still out: {ops:?}"
-    );
-    assert!(
-        volumes(&ops).is_empty(),
-        "no new work starts meanwhile: {ops:?}"
-    );
-    assert_eq!(h.s.claims.len(), 1);
-    assert!(h.s.autobench_asked("box", "g-1"));
+    }
+
+    /// The second volume finishes.
+    fn second_done(&mut self) {
+        let (sid, second) = (self.sid.clone(), self.v[1].1.clone());
+        self.h.done(&self.p, &sid, &second, "V2.mokuro", 2, 1.0);
+    }
+}
+
+fn cancels(ops: &[Op]) -> usize {
+    ops.iter()
+        .filter(|o| matches!(o, Op::Cancel { .. }))
+        .count()
+}
+
+fn benches(ops: &[Op]) -> usize {
+    ops.iter().filter(|o| matches!(o, Op::Bench(_))).count()
+}
+
+/// R5: an automatic benchmark never cancels work in progress. A retry that comes due
+/// while volumes are out stops new work from starting, lets the claims still out
+/// finish, then runs, once.
+#[test]
+fn an_automatic_benchmark_never_cancels_the_work_in_progress() {
+    let mut w = Waiting::new(false);
     // The other volume finishes: the retry runs, once.
-    h.event(&p, started(&sid, &v[1].1, 2));
-    h.done(&p, &sid, &v[1].1, "V2.mokuro", 2, 1.0);
-    let ops = p.drain();
+    w.second_done();
+    let ops = w.p.drain();
     assert_eq!(cancels(&ops), 0, "{ops:?}");
     assert_eq!(benches(&ops), 1, "{ops:?}");
     assert!(volumes(&ops).is_empty(), "{ops:?}");
-    until(
-        &mut h,
-        &p,
-        bunko_server::ocr::sched::AUTOBENCH_RETRY_SECONDS + 61.0,
+    w.until(bunko_server::ocr::sched::AUTOBENCH_RETRY_SECONDS + 61.0);
+    assert_eq!(benches(&w.p.drain()), 0, "once");
+    assert!(w.h.library().join("A/V1.mokuro").is_file());
+    assert!(w.h.library().join("A/V2.mokuro").is_file());
+    assert!(w.h.s.failures.is_empty(), "{:?}", w.h.s.failures);
+}
+
+/// R5a: a benchmark asked for by hand, queued behind the waiting retry, starts when
+/// the retry is cancelled: it cancels the volume still out first (its line already
+/// held the machine), holds it once, and the hold ends with it.
+#[test]
+fn a_manual_benchmark_behind_a_waiting_retry_cancels_the_work_when_it_starts() {
+    let mut w = Waiting::new(false);
+    let req = bunko_server::ocr::sched::BenchRequest {
+        key: "draft-b".into(),
+        processor: "box".into(),
+        spec: Some(primary().to_value()),
+        ..Default::default()
+    };
+    w.h.run(move |s| {
+        s.bench_enqueue(req).expect("queued behind the retry");
+    });
+    let ops = w.p.drain();
+    assert_eq!((cancels(&ops), benches(&ops)), (0, 0), "{ops:?}");
+    w.h.run(|s| {
+        s.bench_cancel("g-1", "box")
+            .expect("the retry is cancelled");
+    });
+    let ops = w.p.drain();
+    let cancel = ops.iter().position(|o| matches!(o, Op::Cancel { .. }));
+    let bench = ops.iter().position(|o| matches!(o, Op::Bench(_)));
+    assert!(
+        cancel.is_some() && bench.is_some() && cancel < bench,
+        "the volume still out is cancelled before the benchmark starts: {ops:?}"
     );
-    assert_eq!(benches(&p.drain()), 0, "once");
-    assert!(h.library().join("A/V1.mokuro").is_file());
-    assert!(h.library().join("A/V2.mokuro").is_file());
-    assert!(h.s.failures.is_empty(), "{:?}", h.s.failures);
+    let b = bench_op(&ops).unwrap();
+    let got = w.h.s.bench_get("draft-b", "box");
+    assert_eq!(
+        got["preempted"].as_array().map(Vec::len),
+        Some(1),
+        "{got:#}"
+    );
+    assert_eq!(w.h.s.holds.get("box"), Some(&1), "held once");
+    w.h.event(
+        &w.p,
+        Event::Fatal {
+            sid: b.bid.clone(),
+            error: "stopped".into(),
+        },
+    );
+    w.h.event(&w.p, exit(&b.bid, Some(1)));
+    assert_eq!(w.h.s.bench_get("draft-b", "box")["state"], "failed");
+    assert_eq!(w.h.s.holds.get("box"), None, "the hold ended with the line");
+}
+
+/// R5b: the retry is decided again when its wait ends. This server's row gets a
+/// worker width saved while the retry waits: hand-set pools are not tuned, so a fresh
+/// decision measures nothing (one format), or only the precision (two formats, a
+/// speed mode). The full retry is retired with no failure and the hold ends: the work
+/// goes on, or the next claim asks for what is owed now.
+#[test]
+fn a_waiting_retry_that_is_no_longer_owed_is_retired_when_its_wait_ends() {
+    for (formats, mode, why, next) in [
+        (&["fp32"][..], primary().precision, "nothing is owed", false),
+        (
+            &["fp32", "bf16"][..],
+            "auto-speed".to_string(),
+            "a precision benchmark",
+            true,
+        ),
+    ] {
+        let mut w = Waiting::with(true, formats, &mode);
+        w.h.s.settings.rows[0]
+            .pools
+            .stage_workers
+            .insert("engine".into(), 2);
+        w.second_done();
+        let ops = w.p.drain();
+        assert_eq!(
+            benches(&ops),
+            0,
+            "nothing obsolete is sent ({mode}): {ops:?}"
+        );
+        let got = w.h.s.bench_get("g-1", "local");
+        assert!(
+            got["superseded"].as_str().is_some_and(|s| s.contains(why)),
+            "{mode}: {got:#}"
+        );
+        assert!(w.h.s.failures.is_empty(), "{:?}", w.h.s.failures);
+        assert_eq!(w.failures(), 1, "no new failure, no longer backoff");
+        assert_eq!(w.h.s.holds.get("local"), None, "the hold ended");
+        // The session of the old pools closes; the work goes on at the saved width.
+        assert!(
+            ops.iter()
+                .any(|o| matches!(o, Op::CloseSession { sid } if *sid == w.sid)),
+            "{ops:?}"
+        );
+        let sid = w.sid.clone();
+        w.h.event(&w.p, exit(&sid, Some(0)));
+        let now = w.now + 1.0;
+        w.h.at(now);
+        let ops = w.p.drain();
+        if next {
+            // What is owed now, at the width saved: the precision alone.
+            let op = bench_op(&ops).expect("the next claim asks for it");
+            assert!(op.precision_only, "{op:?}");
+            assert_eq!(op.spec.pools.stage_workers.get("engine"), Some(&2));
+            assert!(w.h.s.autobench_asked("local", "g-1"));
+        } else {
+            assert_eq!(benches(&ops), 0, "{ops:?}");
+            assert!(
+                !volumes(&ops).is_empty(),
+                "the work goes on ({mode}): {ops:?}"
+            );
+            assert!(!w.h.s.autobench_asked("local", "g-1"));
+        }
+        let stored =
+            w.h.s
+                .profiles
+                .row(bunko_server::ocr::profiles::LOCAL_PROFILE, "g-1", None);
+        assert!(
+            stored.is_none_or(|p| p.bench.is_none() && p.pools.is_empty()),
+            "nothing stored over the saved width"
+        );
+    }
+}
+
+/// R5b: a connected processor's retry is the whole search of the row as saved when it
+/// was asked for. A width saved on the row while it waits makes a fresh decision
+/// another spec: it is retired with no failure, and nothing of the old spec is sent.
+#[test]
+fn a_waiting_retry_of_settings_that_changed_is_retired_when_its_wait_ends() {
+    let mut w = Waiting::new(false);
+    w.h.s.settings.rows[0]
+        .pools
+        .stage_workers
+        .insert("engine".into(), 2);
+    w.second_done();
+    let ops = w.p.drain();
+    assert!(
+        ops.iter().all(|o| match o {
+            Op::Bench(b) => b.spec.pools.stage_workers.get("engine") == Some(&2),
+            _ => true,
+        }),
+        "nothing of the old spec is sent: {ops:?}"
+    );
+    let got = w.h.s.bench_get("g-1", "box");
+    let recent = &w.h.s.bench.recent[&("g-1".to_string(), "box".to_string())];
+    assert!(
+        recent["superseded"]
+            .as_str()
+            .is_some_and(|s| s.contains("settings")),
+        "{recent:#?} {got:#}"
+    );
+    assert!(w.h.s.failures.is_empty(), "{:?}", w.h.s.failures);
+    assert_eq!(w.failures(), 1, "no new failure, no longer backoff");
+}
+
+/// R5b: the processor pauses while its last volume drains, before the retry is
+/// packed, or while it is packed: the retry waits for it to resume (nothing failed,
+/// no backoff), then runs, once.
+#[test]
+fn a_waiting_retry_waits_for_a_paused_processor_to_resume() {
+    let paused = || {
+        Event::Availability(bunko_proto::Availability {
+            paused: true,
+            until: None,
+            reason: Some("user".into()),
+            install: None,
+        })
+    };
+    let resumed = || Event::Availability(bunko_proto::Availability::default());
+    for while_packing in [false, true] {
+        let mut w = Waiting::new(false);
+        let ops = if while_packing {
+            // Packed on a helper thread: the pause comes before its answer.
+            let (tx, rx) = std::sync::mpsc::channel();
+            w.h.s.deps.exec = bunko_server::ocr::sched::Exec::Threads(tx);
+            w.second_done();
+            let packed = loop {
+                let msg = rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("the sample is packed");
+                if matches!(msg, Msg::BenchSample { .. }) {
+                    break msg;
+                }
+                w.h.s.handle(msg);
+            };
+            w.h.s.deps.exec = bunko_server::ocr::sched::Exec::Inline;
+            w.h.event(&w.p, paused());
+            w.h.s.handle(packed);
+            w.p.drain()
+        } else {
+            w.h.event(&w.p, paused());
+            w.second_done();
+            w.p.drain()
+        };
+        assert_eq!(
+            benches(&ops),
+            0,
+            "not while paused ({while_packing}): {ops:?}"
+        );
+        if !while_packing {
+            // It never started: it shows as waiting, its sample not packed.
+            let got = w.h.s.bench_get("g-1", "box");
+            assert_eq!(got["state"], "queued", "{got:#}");
+        }
+        assert!(w.h.s.failures.is_empty(), "{:?}", w.h.s.failures);
+        assert_eq!(w.failures(), 1, "no new failure, no longer backoff");
+        assert!(w.h.s.autobench_asked("box", "g-1"));
+        w.h.event(&w.p, resumed());
+        let ops = w.p.drain();
+        assert_eq!(
+            benches(&ops),
+            1,
+            "it runs once resumed ({while_packing}): {ops:?}"
+        );
+        assert!(volumes(&ops).is_empty(), "{ops:?}");
+        assert_eq!(w.failures(), 1);
+    }
 }
 
 /// Finding 9: an update's drain holds a benchmark that was not sent yet, so that one

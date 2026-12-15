@@ -963,15 +963,8 @@ impl Scheduler {
         self.maybe_start_scan();
     }
 
-    /// `preempt_for_bench(machine)`: hold, and cancel everything running there now
-    /// (visible to other machines at once). `[{generation, volume}]` pre-empted.
-    pub fn preempt_for_bench(&mut self, machine: &str) -> Vec<Value> {
-        self.hold_queue(machine);
-        self.cancel_for_bench(machine)
-    }
-
-    /// Cancel every claim running on `machine` now and close its sessions: what was
-    /// cancelled, for the panel.
+    /// Cancel every claim running on `machine` now and close its sessions (visible to
+    /// other machines at once): `[{generation, volume}]` cancelled, for the panel.
     fn cancel_for_bench(&mut self, machine: &str) -> Vec<Value> {
         let mut jobs: Vec<(Job, String)> = self
             .claims
@@ -1050,32 +1043,40 @@ impl Scheduler {
         if self.update_drain && !run.sent && !run.building {
             return;
         }
-        // Held before anything else: a line back from parking may have its head's sample
-        // still being packed. A benchmark asked for by hand cancels what runs there; an
-        // automatic one (the first or a retry) only stops new work from starting.
-        if !self.bench.holding.contains_key(machine) {
+        // Held before anything else (once per line, however many heads it starts): a
+        // line back from parking may have its head's sample still being packed. A
+        // benchmark asked for by hand cancels what runs there as it starts, behind
+        // another head too (an automatic one cancelled while it waited for the work to
+        // drain); an automatic one (the first or a retry) only stops new work starting.
+        let holds = self.bench.holding.contains_key(machine);
+        if !holds {
+            self.hold_queue(machine);
+        }
+        let starts = !run.sent && !run.building;
+        if !holds || (!run.autobench && starts) {
             let preempted = if run.autobench {
-                self.hold_queue(machine);
                 Vec::new()
             } else {
-                self.preempt_for_bench(machine)
+                self.cancel_for_bench(machine)
             };
             self.bench
                 .holding
-                .insert(machine.to_string(), preempted.clone());
+                .entry(machine.to_string())
+                .or_default()
+                .extend(preempted.iter().cloned());
             if let Some(head) = self.head_mut(machine) {
                 head.data
                     .insert("preempted".into(), Value::Array(preempted));
             }
         }
-        if run.sent || run.building {
+        if !starts {
             return;
         }
         if run.autobench {
             // It never cancels a running job: it waits for the machine's claims to
             // finish ([`Self::bench_start_waiting`] starts it then), and closes only the
             // sessions left idle.
-            if self.bench_work_in_progress(machine) {
+            if self.bench_work_in_progress(machine) || !self.autobench_may_start(machine) {
                 return;
             }
             self.cancel_for_bench(machine);
@@ -1129,6 +1130,95 @@ impl Scheduler {
     /// waits for.
     fn bench_work_in_progress(&self, machine: &str) -> bool {
         self.claims.values().any(|c| c.machine == machine)
+    }
+
+    /// Whether the automatic benchmark at the head of `machine`'s line may start now: it
+    /// is decided again, since it may have waited a long time. Its machine paused: not
+    /// yet (it starts once the machine resumes, nothing failed). Not the benchmark a
+    /// fresh decision would ask for now (the row disabled or gone, automatic benchmarks
+    /// off, nothing owed, another kind or another spec): it is retired with no failure,
+    /// the line moves on, and the next claim of the row there asks for what is owed.
+    fn autobench_may_start(&mut self, machine: &str) -> bool {
+        let Some(run) = self
+            .bench
+            .lines
+            .get(machine)
+            .and_then(|l| l.front())
+            .filter(|r| r.autobench && !r.sent)
+            .cloned()
+        else {
+            return true;
+        };
+        let Some(pid) = self.machine_by_name(machine).map(|m| m.pid.clone()) else {
+            // Gone: sending says so.
+            return true;
+        };
+        if let Some(why) = self.autobench_obsolete(&pid, &run) {
+            self.log(format!(
+                "Benchmark of {}: not started ({why})",
+                self.bench_display_name(&run.key)
+            ));
+            if let Some(head) = self.head_mut(machine) {
+                head.data.insert("superseded".into(), json!(why));
+            }
+            self.bench_finish(machine, 0, "cancelled", Some(why));
+            return false;
+        }
+        !self.machine_paused(&pid)
+    }
+
+    /// Why an automatic benchmark that has not started is not the one a fresh decision
+    /// would ask for of `pid` now ([`Self::drain_autobench_requests`]); None: it is.
+    fn autobench_obsolete(&self, pid: &str, run: &BenchRun) -> Option<String> {
+        let Some(row) = self.row(&run.row.id) else {
+            return Some("its row is disabled or gone".into());
+        };
+        let Some(kind) = self.autobench_kind(pid, row) else {
+            return Some("nothing is owed there any more".into());
+        };
+        let precision_only = kind == "precision";
+        if precision_only != run.precision_only {
+            return Some(format!("a {kind} benchmark is owed there now"));
+        }
+        let machine = self.machines.get(pid).map(|m| m.name.clone())?;
+        let fresh = match self.autobench_spec(&machine, row, precision_only) {
+            None => row.clone(),
+            Some(spec) => parse_bench_spec(&spec).ok()?,
+        };
+        let same = |g: &Generation| RowSpec {
+            id: String::new(),
+            name: String::new(),
+            primary: false,
+            ..bench_spec(g)
+        };
+        (same(&fresh) != same(&run.row))
+            .then(|| "the row's settings there changed while it waited".into())
+    }
+
+    /// The spec an automatic benchmark of `row` on `machine` sends: a precision-only one
+    /// measures the machine's pools exactly as it runs them; a whole one (None) starts
+    /// from the saved row.
+    fn autobench_spec(
+        &self,
+        machine: &str,
+        row: &Generation,
+        precision_only: bool,
+    ) -> Option<Value> {
+        precision_only.then(|| {
+            let run = self.row_spec(machine, row);
+            let mut v = row.to_value();
+            if let Value::Object(m) = &mut v {
+                m.insert(
+                    "pools".into(),
+                    json!({
+                        "stage_workers": run.pools.stage_workers,
+                        "queue_capacity": run.pools.queue_capacity,
+                        "stage_device": run.pools.stage_device,
+                    }),
+                );
+            }
+            v
+        })
     }
 
     /// Start each automatic benchmark that waited for its machine's work, now that none
@@ -1205,6 +1295,14 @@ impl Scheduler {
             if let Some(head) = self.head_mut(machine) {
                 head.built = Some((pages, volumes));
             }
+            return;
+        }
+        // Packing takes a while: what an automatic one waited on may have changed again.
+        if self
+            .head_mut(machine)
+            .is_some_and(|r| r.autobench && !r.sent)
+            && !self.autobench_may_start(machine)
+        {
             return;
         }
         let Some(target) = self
@@ -2273,23 +2371,7 @@ impl Scheduler {
             } else {
                 format!("Benchmarking {} on {label} before it runs there", row.name)
             });
-            // A precision-only benchmark measures the machine's pools exactly as it
-            // runs them; a whole one starts from the row.
-            let spec = precision_only.then(|| {
-                let run = self.row_spec(&machine, &row);
-                let mut v = row.to_value();
-                if let Value::Object(m) = &mut v {
-                    m.insert(
-                        "pools".into(),
-                        json!({
-                            "stage_workers": run.pools.stage_workers,
-                            "queue_capacity": run.pools.queue_capacity,
-                            "stage_device": run.pools.stage_device,
-                        }),
-                    );
-                }
-                v
-            });
+            let spec = self.autobench_spec(&machine, &row, precision_only);
             let req = BenchRequest {
                 key: gid.clone(),
                 spec,
