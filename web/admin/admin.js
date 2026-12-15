@@ -2535,7 +2535,12 @@ function genStageRowHtml(stage, isBottleneck) {
     // is never allowed to be wider than itself.
     const blockedWidth = Math.min(blocked, 100 - busy);
     const starvedWidth = Math.min(starved, 100 - busy - blockedWidth);
-    const numbers = 'busy ' + busy + '%, blocked ' + blocked + '%, starved ' + starved + '%';
+    // A share no run measured (a fused stage's waits) is null: shown as a dash,
+    // never as 0%.
+    const share = (value, shown) => (typeof value === 'number' ? shown + '%' : '\u2014');
+    const numbers = 'busy ' + share(stage.busy_pct, busy) +
+        ', blocked ' + share(stage.blocked_pct, blocked) +
+        ', starved ' + share(stage.starved_pct, starved);
     return (
         '<li class="cong__stage' + (isBottleneck ? ' cong__stage--worst' : '') + '">' +
         '<span class="cong__stage-name">' + escapeHtml(stage.key) + '</span>' +

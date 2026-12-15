@@ -387,8 +387,11 @@ impl Trial {
 /// reads a run (`summarize`).
 fn bench_rows(report: &PipelineReport) -> (Vec<Value>, Vec<Value>, Option<Map<String, Value>>) {
     let summary = summarize(&report.to_value());
+    // A share the run did not measure (a fused stage's waits) stays null (M2).
     let pct = |row: &Map<String, Value>, key: &str| {
-        round_int(row.get(key).and_then(Value::as_f64).unwrap_or(0.0))
+        row.get(key)
+            .and_then(Value::as_f64)
+            .map_or(Value::Null, |v| Value::from(round_int(v)))
     };
     let stages = summary
         .as_ref()
@@ -1859,6 +1862,42 @@ mod tests {
     }
 
     use super::*;
+
+    /// A fused stage measures no waits of its own: a trial row keeps those shares
+    /// null instead of recording 0% (M2), and a measured share is still rounded.
+    #[test]
+    fn a_trial_row_keeps_unmeasured_shares_null() {
+        use crate::pipeline::{QueueReport, StageReport};
+        let stage = |key: &str, workers: u32| StageReport {
+            key: key.into(),
+            name: key.into(),
+            device: "cpu".into(),
+            workers,
+            items: 20,
+            busy_seconds: 4.0,
+            blocked_seconds: 1.0,
+            starved_seconds: 2.5,
+            utilisation: 0.4,
+            ..Default::default()
+        };
+        let report = PipelineReport {
+            elapsed_seconds: 10.0,
+            items: 20,
+            stages: vec![stage("detect", 1), stage("post", 0)],
+            queues: vec![QueueReport {
+                name: "detect->post".into(),
+                capacity: 4,
+                ..Default::default()
+            }],
+        };
+        let (stages, _, _) = bench_rows(&report);
+        assert_eq!(stages[0]["busy_pct"], json!(40));
+        assert_eq!(stages[0]["blocked_pct"], json!(10));
+        assert_eq!(stages[0]["starved_pct"], json!(25));
+        assert_eq!(stages[1]["busy_pct"], json!(40));
+        assert_eq!(stages[1]["blocked_pct"], Value::Null);
+        assert_eq!(stages[1]["starved_pct"], Value::Null);
+    }
 
     #[test]
     fn budget_and_ceilings_match_the_engines() {

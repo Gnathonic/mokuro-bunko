@@ -503,9 +503,31 @@ fn congestion_matches_python() {
         check(&format!("record[{i}]"), &Value::Object(got), &case["out"]);
     }
     for (i, case) in data["average"].as_array().unwrap().iter().enumerate() {
-        let got = congestion::average_runs(case["runs"].as_array().unwrap())
-            .map_or(Value::Null, Value::Object);
-        check(&format!("average[{i}]"), &got, &case["out"]);
+        let runs = case["runs"].as_array().unwrap();
+        let got = congestion::average_runs(runs).map_or(Value::Null, Value::Object);
+        // 0.8 keeps a share that no run measured as null where 0.5.2 averaged the
+        // empty list to 0 (a fused stage has no wait of its own). That is the one
+        // intended difference: it applies exactly where every run's row for the key
+        // has no number, and Python's value there must have been 0.
+        let mut want = case["out"].clone();
+        if let Some(Value::Array(rows)) = want.get_mut("stages") {
+            for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+                let key = row["key"].clone();
+                for share in ["busy_pct", "starved_pct", "blocked_pct"] {
+                    let measured = runs
+                        .iter()
+                        .filter_map(|r| r.get("stages").and_then(Value::as_array))
+                        .flatten()
+                        .filter(|s| s.get("key") == Some(&key))
+                        .any(|s| s.get(share).is_some_and(Value::is_number));
+                    if !measured {
+                        assert_eq!(row.get(share), Some(&Value::from(0)), "average[{i}]");
+                        row.insert(share.into(), Value::Null);
+                    }
+                }
+            }
+        }
+        check(&format!("average[{i}]"), &got, &want);
     }
 }
 

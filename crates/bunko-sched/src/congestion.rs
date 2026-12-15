@@ -602,7 +602,10 @@ pub fn average_runs(runs: &[Value]) -> Option<Object> {
                 Value::from("cpu")
             };
             acc.fused = truthy(stage.get("fused"));
-            acc.device_bound |= truthy(stage.get("device_bound"));
+            // Binding belongs to the placement it was measured on: it is taken from
+            // the same row as `device`, never OR-ed across runs (M2). A legacy row
+            // without the field reads unbound, as 0.5.2 did.
+            acc.device_bound = truthy(stage.get("device_bound"));
             collect(&mut acc.busy, stage.get("busy_pct"));
             collect(&mut acc.starved, stage.get("starved_pct"));
             collect(&mut acc.blocked, stage.get("blocked_pct"));
@@ -664,9 +667,18 @@ pub fn average_runs(runs: &[Value]) -> Option<Object> {
         let mut row = Map::new();
         row.insert("key".into(), Value::from(key.as_str()));
         row.insert("workers".into(), Value::from(avg_round(&acc.workers)));
-        row.insert("busy_pct".into(), Value::from(avg_round(&acc.busy)));
-        row.insert("starved_pct".into(), Value::from(avg_round(&acc.starved)));
-        row.insert("blocked_pct".into(), Value::from(avg_round(&acc.blocked)));
+        // A share no run measured (a fused stage has no wait of its own) stays
+        // null, as each run stored it; 0.5.2 averaged it to 0 (M2).
+        let pct = |v: &[f64]| {
+            if v.is_empty() {
+                Value::Null
+            } else {
+                Value::from(avg_round(v))
+            }
+        };
+        row.insert("busy_pct".into(), pct(&acc.busy));
+        row.insert("starved_pct".into(), pct(&acc.starved));
+        row.insert("blocked_pct".into(), pct(&acc.blocked));
         stages.push(Value::Object(row.clone()));
         let mut vrow = row;
         vrow.insert("name".into(), acc.name.clone());
@@ -1160,5 +1172,59 @@ mod tests {
         assert_eq!(fl["stages"][1]["busy_pct"], json!(25.0));
         assert_eq!(fl["stages"][1]["blocked_pct"], Value::Null);
         assert_eq!(fl["stages"][1]["starved_pct"], Value::Null);
+    }
+
+    fn stored(device: &str, bound: bool, busy: f64) -> Value {
+        let mut engine = json!({
+            "key": "engine", "name": "engine", "device": device, "workers": 1,
+            "items": 40, "busy_pct": busy, "starved_pct": 1.0, "blocked_pct": 0.0,
+        });
+        if bound {
+            engine["device_bound"] = json!(true);
+        }
+        json!({
+            "at": 1.0, "volume": "S/V.cbz", "elapsed": 10.0,
+            "stages": [
+                {"key": "detect", "name": "detect", "device": "cpu", "workers": 2,
+                 "items": 40, "busy_pct": 30.0, "starved_pct": 1.0, "blocked_pct": 60.0},
+                engine,
+                {"key": "post", "name": "post", "device": "cpu", "workers": 0, "fused": true,
+                 "items": 40, "busy_pct": 5.0, "starved_pct": null, "blocked_pct": null},
+            ],
+            "queues": [{"name": "detect->engine", "capacity": 4, "mean_depth": 3.5, "max_depth": 4}],
+        })
+    }
+
+    /// History verdicts (M2): an averaged device-bound GPU stage is never the stage
+    /// to widen; binding travels with the placement it was measured on, so a later
+    /// CPU run of the same key is not labelled bound by an earlier GPU run; and a
+    /// share no run measured stays null in the averaged rows.
+    #[test]
+    fn history_keeps_binding_with_its_placement_and_unmeasured_shares_null() {
+        let gpu =
+            average_runs(&[stored("gpu:0", true, 95.0), stored("gpu:0", true, 95.0)]).unwrap();
+        let verdict = gpu["verdict"].as_str().unwrap();
+        assert!(
+            verdict.contains("cannot be widened") && !verdict.contains("widen engine"),
+            "{verdict}"
+        );
+        assert_eq!(gpu["stages"][2]["starved_pct"], Value::Null);
+        assert_eq!(gpu["stages"][2]["blocked_pct"], Value::Null);
+        assert_eq!(gpu["stages"][2]["busy_pct"], json!(5));
+        assert_eq!(gpu["stages"][0]["blocked_pct"], json!(60));
+
+        // GPU run, then the same key pooled on the CPU: the last placement wins for
+        // both device and binding, so widening the CPU pool is allowed again.
+        let moved =
+            average_runs(&[stored("gpu:0", true, 95.0), stored("cpu", false, 95.0)]).unwrap();
+        assert_eq!(
+            moved["verdict"],
+            json!("detect blocked 60% waiting on engine+post — widen engine+post")
+        );
+        // And the other way round: a GPU run after a CPU one is bound.
+        let back =
+            average_runs(&[stored("cpu", false, 95.0), stored("gpu:0", true, 95.0)]).unwrap();
+        let verdict = back["verdict"].as_str().unwrap();
+        assert!(!verdict.contains("widen engine"), "{verdict}");
     }
 }
