@@ -1051,6 +1051,7 @@ mod b1_proving {
         open_advance: Option<OpenAdvanceFn>,
         delay_fn: DelayFn,
         fail_fn: Option<FailFn>,
+        fatal_fn: Option<FailFn>,
         purposes: Mutex<Vec<OpenPurpose>>,
         opens: AtomicUsize,
     }
@@ -1068,6 +1069,7 @@ mod b1_proving {
                 open_advance: None,
                 delay_fn,
                 fail_fn: None,
+                fatal_fn: None,
                 purposes: Mutex::new(Vec::new()),
                 opens: AtomicUsize::new(0),
             }
@@ -1081,6 +1083,7 @@ mod b1_proving {
         reported_utilisation: f64,
         delay_fn: DelayFn,
         fail_fn: Option<FailFn>,
+        fatal_fn: Option<FailFn>,
         pages_emitted: AtomicUsize,
         started_mono: f64,
     }
@@ -1196,6 +1199,7 @@ mod b1_proving {
                 reported_utilisation: self.reported_utilisation,
                 delay_fn: self.delay_fn.clone(),
                 fail_fn: self.fail_fn.clone(),
+                fatal_fn: self.fatal_fn.clone(),
                 pages_emitted: AtomicUsize::new(0),
                 started_mono: self.clock.monotonic(),
             }))
@@ -1266,6 +1270,9 @@ mod b1_proving {
                     return Err(RunError::Cancelled);
                 }
                 let idx = self.pages_emitted.fetch_add(1, Ordering::SeqCst);
+                if self.fatal_fn.as_ref().is_some_and(|f| f(&self.key, idx)) {
+                    return Err(RunError::Fatal("simulated measurement fatal".into()));
+                }
                 let dt = (self.delay_fn)(&self.key, idx);
                 if dt > 0.0 {
                     self.clock.advance(dt);
@@ -1924,6 +1931,160 @@ mod b1_proving {
         let seen = sort(events, "bench-hang");
         assert!(seen.fatal.is_some(), "expected timeout fatal: {seen:?}");
         assert!(seen.done.is_none());
+    }
+
+    #[test]
+    fn p1_width_trial_opening_past_deadline_never_measures_or_completes() {
+        let clock = Arc::new(ManualClock::new(0.0));
+        let width2_feeds = Arc::new(AtomicUsize::new(0));
+        let width2_feeds_c = width2_feeds.clone();
+        let mut pipe = ScriptedPipeline::new(
+            clock.clone(),
+            Arc::new(move |key, _idx| {
+                if key.width == 2 {
+                    width2_feeds_c.fetch_add(1, Ordering::SeqCst);
+                }
+                1.0
+            }),
+        );
+        pipe.width_ceiling = 4;
+        pipe.reported_utilisation = 0.95;
+        // Budget = 35s. Warmup takes 4s, baseline (20s window + 4 fill = 24s) finishes around 28s.
+        // Opening width=2 advances clock by 15s, pushing past the 35s deadline before feed 1.
+        pipe.open_advance = Some(Arc::new(|key, _| if key.width == 2 { 15.0 } else { 0.0 }));
+
+        let op = BenchOp {
+            bid: "bench-p1".into(),
+            spec: row("fake"),
+            sample: String::new(),
+            pages: 30,
+            precision_only: false,
+            budget_seconds: Some(35.0),
+            mode: Some(BenchMode::Full),
+        };
+        let cfg = BenchConfig {
+            clock: Some(clock as Arc<dyn Clock>),
+            server_supports_bench_modes: true,
+            ..Default::default()
+        };
+        let (res, events) = run_scripted(&pipe, op, cfg, 30);
+        res.expect("benchmark returns Ok with explicit incomplete outcome");
+        assert_eq!(
+            width2_feeds.load(Ordering::SeqCst),
+            0,
+            "trial 2 must NOT feed a single page once opening crossed the deadline"
+        );
+        let done = events.done.expect("BenchDone");
+        assert_eq!(done["outcome"], "incomplete");
+        assert_eq!(done["reason"], "deadline");
+        assert!(done["best"].is_null(), "deadline-cut run must not emit best");
+        assert_eq!(done["coverage"]["width_search"]["completed"], false);
+        assert_eq!(done["coverage"]["width_search"]["stop_reason"], "deadline");
+    }
+
+    #[test]
+    fn p2_engine_and_detect_cpu_measurement_fatal_never_certifies_gpu() {
+        // Subcase A: engine placement (charspot-small on GPU + CPU).
+        // CPU runner opens cleanly, then returns RunError::Fatal during measurement.
+        {
+            let clock = Arc::new(ManualClock::new(0.0));
+            let mut pipe = ScriptedPipeline::new(clock.clone(), Arc::new(|_, _| 1.0));
+            pipe.engines = vec!["charspot-small".into()];
+            pipe.gpu_formats = Some(vec!["fp32".into()]);
+            pipe.width_ceiling = 1;
+            pipe.fatal_fn = Some(Arc::new(|key, idx| {
+                key.engine_device == "cpu" && idx == 2
+            }));
+
+            let op = BenchOp {
+                bid: "bench-p2-engine".into(),
+                spec: row("charspot-small"),
+                sample: String::new(),
+                pages: 30,
+                precision_only: false,
+                budget_seconds: None,
+                mode: Some(BenchMode::Full),
+            };
+            let cfg = BenchConfig {
+                clock: Some(clock.clone() as Arc<dyn Clock>),
+                server_supports_bench_modes: true,
+                ..Default::default()
+            };
+            let (res, events) = run_scripted(&pipe, op.clone(), cfg, 30);
+            res.expect("modern server receives explicit incomplete BenchDone");
+            let done = events.done.expect("BenchDone");
+            assert_eq!(done["outcome"], "incomplete");
+            assert!(
+                done["best"].is_null(),
+                "must not certify GPU when CPU measurement crashed"
+            );
+            let ep = &done["coverage"]["engine_placement"];
+            assert_eq!(ep["done"], false);
+            assert_eq!(ep["stop_reason"], "measurement_failed");
+            assert!(
+                ep["load_failed"].as_array().is_some_and(|a| a.is_empty()),
+                "runtime measurement fatal must NOT be recorded as load_failed: {ep}"
+            );
+
+            // Legacy server must receive Fatal rather than an incomplete BenchDone.
+            let legacy_cfg = BenchConfig {
+                clock: Some(clock.clone() as Arc<dyn Clock>),
+                server_supports_bench_modes: false,
+                ..Default::default()
+            };
+            let (legacy_res, legacy_events) = run_scripted(&pipe, op, legacy_cfg, 30);
+            assert!(
+                matches!(legacy_res, Err(BenchAbort::Fatal(_))),
+                "legacy server must get Fatal, got {legacy_res:?}"
+            );
+            assert!(legacy_events.done.is_none());
+        }
+
+        // Subcase B: detect placement (manga-ocr + animetext-blocks with detect on GPU).
+        // CPU detect runner opens cleanly, then returns RunError::Fatal during measurement.
+        {
+            let clock = Arc::new(ManualClock::new(0.0));
+            let mut pipe = ScriptedPipeline::new(clock.clone(), Arc::new(|_, _| 1.0));
+            pipe.engines = vec!["manga-ocr".into()];
+            pipe.gpu_formats = Some(vec!["fp32".into()]);
+            pipe.detect_on_gpu = true;
+            pipe.width_ceiling = 1;
+            pipe.fatal_fn = Some(Arc::new(|key, idx| {
+                key.detect_device.as_deref() == Some("cpu") && idx == 2
+            }));
+
+            let mut spec = row("manga-ocr");
+            spec.detector = Some("animetext-blocks".into());
+            let op = BenchOp {
+                bid: "bench-p2-detect".into(),
+                spec,
+                sample: String::new(),
+                pages: 30,
+                precision_only: false,
+                budget_seconds: None,
+                mode: Some(BenchMode::Full),
+            };
+            let cfg = BenchConfig {
+                clock: Some(clock.clone() as Arc<dyn Clock>),
+                server_supports_bench_modes: true,
+                ..Default::default()
+            };
+            let (res, events) = run_scripted(&pipe, op, cfg, 30);
+            res.expect("modern server receives explicit incomplete BenchDone");
+            let done = events.done.expect("BenchDone");
+            assert_eq!(done["outcome"], "incomplete");
+            assert!(
+                done["best"].is_null(),
+                "must not certify GPU detect when CPU measurement crashed"
+            );
+            let dp = &done["coverage"]["detect_placement"];
+            assert_eq!(dp["done"], false);
+            assert_eq!(dp["stop_reason"], "measurement_failed");
+            assert!(
+                dp["load_failed"].as_array().is_some_and(|a| a.is_empty()),
+                "runtime measurement fatal must NOT be recorded as load_failed: {dp}"
+            );
+        }
     }
 }
 
