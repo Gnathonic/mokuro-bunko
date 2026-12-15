@@ -1069,8 +1069,20 @@ impl<'a> BenchRun<'a> {
                                 last_activity.store(self.now_mono().to_bits(), Ordering::SeqCst);
                             }
                         };
+                        let use_preview = self.bench_mode == BenchMode::Quick;
+                        let skip_cleanup = use_preview && runner.supports_preview_discard();
                         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                            runner.run_volume(archive, &meta, &out, &progress, &run_cancel)
+                            if use_preview {
+                                runner.run_volume_preview(
+                                    archive,
+                                    &meta,
+                                    &out,
+                                    &progress,
+                                    &run_cancel,
+                                )
+                            } else {
+                                runner.run_volume(archive, &meta, &out, &progress, &run_cancel)
+                            }
                         }))
                         .unwrap_or_else(|p| {
                             Err(RunError::Fatal(format!(
@@ -1078,8 +1090,10 @@ impl<'a> BenchRun<'a> {
                                 panic_text(&*p)
                             )))
                         });
-                        let _ = std::fs::remove_file(&out);
-                        let _ = std::fs::remove_file(out.with_extension("mokuro.tmp"));
+                        if !skip_cleanup {
+                            let _ = std::fs::remove_file(&out);
+                            let _ = std::fs::remove_file(out.with_extension("mokuro.tmp"));
+                        }
                         match result {
                             Ok(outcome) => {
                                 let reported = outcome.failed_pages as usize;

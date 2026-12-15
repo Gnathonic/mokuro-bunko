@@ -2146,7 +2146,11 @@ impl EnginePipeline {
         self.recognizer(&spec, &placement, precision, None)
     }
 
-    fn open_session(&self, spec: &RowSpec) -> Result<EngineRunner, String> {
+    fn open_session(
+        &self,
+        spec: &RowSpec,
+        purpose: bunko_processor::OpenPurpose,
+    ) -> Result<EngineRunner, String> {
         let started = Instant::now();
         let engine = spec.engine.as_str();
         let road = Road::of(engine).ok_or_else(|| {
@@ -2493,7 +2497,9 @@ impl EnginePipeline {
         });
         let source = detect_workers as u32 + SOURCE_EXTRA;
         let ceilings = plan::width_ceilings(&stages, &host);
-        let runner = EngineRunner::start(info, engines, road, &stages, source, ceilings)?;
+        // Hook for live width tuning (B2): keep tuning frozen whenever `purpose != OpenPurpose::Session`.
+        let runner =
+            EngineRunner::start_for(info, engines, road, &stages, source, ceilings, purpose)?;
         info!(
             "{} ({engine}) ready in {:.1}s: {pipeline}",
             spec.name,
@@ -2555,7 +2561,15 @@ impl PagePipeline for EnginePipeline {
     }
 
     fn open(&self, spec: &RowSpec) -> Result<Box<dyn VolumeRunner>, String> {
-        self.open_session(spec)
+        self.open_for(spec, bunko_processor::OpenPurpose::Session)
+    }
+
+    fn open_for(
+        &self,
+        spec: &RowSpec,
+        purpose: bunko_processor::OpenPurpose,
+    ) -> Result<Box<dyn VolumeRunner>, String> {
+        self.open_session(spec, purpose)
             .map(|r| Box::new(r) as Box<dyn VolumeRunner>)
     }
 

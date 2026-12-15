@@ -119,6 +119,29 @@ pub trait VolumeRunner: Send + Sync {
         cancel: &CancelToken,
     ) -> Result<VolumeOutcome, RunError>;
 
+    /// True when this runner was opened for a non-authoritative quick preview
+    /// (`OpenPurpose::BenchmarkQuick`) and [`Self::run_volume_preview`] discards
+    /// disposable sidecar output without creating files at `fallback_out`.
+    fn supports_preview_discard(&self) -> bool {
+        false
+    }
+
+    /// Run one disposable quick-preview pass, omitting final sidecar serialization and
+    /// file I/O when opened with [`OpenPurpose::BenchmarkQuick`].
+    ///
+    /// Normal OCR sessions and full benchmark trials MUST call [`Self::run_volume`],
+    /// which always writes the sidecar at `out` or reports the write error.
+    fn run_volume_preview(
+        &self,
+        archive: &Path,
+        meta: &VolumeMeta,
+        fallback_out: &Path,
+        progress: &dyn Fn(PageProgress),
+        cancel: &CancelToken,
+    ) -> Result<VolumeOutcome, RunError> {
+        self.run_volume(archive, meta, fallback_out, progress, cancel)
+    }
+
     /// The cumulative pipeline counters right now (spec ocr-scheduling §21.1), for the
     /// `stats` event the runtime sends at most every 2 s while pages flow.
     fn stats(&self) -> Option<PipelineReport> {

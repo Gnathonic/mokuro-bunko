@@ -1926,3 +1926,297 @@ mod b1_proving {
         assert!(seen.done.is_none());
     }
 }
+
+/// B3 proving test: Quick benchmarks use `run_volume_preview` with zero sidecar files
+/// written or removed in the workspace, while Full benchmarks keep calling `run_volume`
+/// and retain normal sidecar I/O and cleanup semantics.
+mod b3_proving {
+    use super::*;
+    use bunko_processor::bench::BenchRun;
+    use bunko_processor::pipeline::{
+        CancelToken, MachineInfo, OpenPurpose, PagePipeline, PageProgress, ReadyInfo, RunError,
+        VolumeMeta, VolumeOutcome, VolumeRunner,
+    };
+    use bunko_proto::{BenchMode, Catalog, Device, HostInfo};
+    use bunko_sched::rate::{Clock, ManualClock};
+    use parking_lot::Mutex;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct InstrumentedPipeline {
+        clock: Arc<ManualClock>,
+        full_calls: Arc<AtomicUsize>,
+        preview_calls: Arc<AtomicUsize>,
+        sidecars_written: Arc<AtomicUsize>,
+    }
+
+    struct InstrumentedRunner {
+        clock: Arc<ManualClock>,
+        purpose: OpenPurpose,
+        full_calls: Arc<AtomicUsize>,
+        preview_calls: Arc<AtomicUsize>,
+        sidecars_written: Arc<AtomicUsize>,
+    }
+
+    impl PagePipeline for InstrumentedPipeline {
+        fn describe(&self) -> MachineInfo {
+            MachineInfo {
+                host: HostInfo {
+                    cpu: "test".into(),
+                    ..Default::default()
+                },
+                catalog: Catalog {
+                    engines: vec!["fake".into()],
+                    devices: vec![Device {
+                        id: "cpu".into(),
+                        label: "CPU".into(),
+                        formats: vec!["fp32".into()],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            }
+        }
+
+        fn open(&self, spec: &RowSpec) -> Result<Box<dyn VolumeRunner>, String> {
+            self.open_for(spec, OpenPurpose::Session)
+        }
+
+        fn open_for(
+            &self,
+            _spec: &RowSpec,
+            purpose: OpenPurpose,
+        ) -> Result<Box<dyn VolumeRunner>, String> {
+            Ok(Box::new(InstrumentedRunner {
+                clock: self.clock.clone(),
+                purpose,
+                full_calls: self.full_calls.clone(),
+                preview_calls: self.preview_calls.clone(),
+                sidecars_written: self.sidecars_written.clone(),
+            }))
+        }
+    }
+
+    impl VolumeRunner for InstrumentedRunner {
+        fn ready(&self) -> ReadyInfo {
+            ReadyInfo {
+                stage_workers: BTreeMap::from([("detect".into(), 1)]),
+                stage_device: BTreeMap::from([("engine".into(), "cpu".into())]),
+                precision: Some("fp32".into()),
+                ..Default::default()
+            }
+        }
+
+        fn width_ceilings(&self) -> BTreeMap<String, u32> {
+            BTreeMap::from([("detect".into(), 1)])
+        }
+
+        fn supports_preview_discard(&self) -> bool {
+            self.purpose == OpenPurpose::BenchmarkQuick
+        }
+
+        fn run_volume(
+            &self,
+            archive: &Path,
+            _meta: &VolumeMeta,
+            out: &Path,
+            progress: &dyn Fn(PageProgress),
+            cancel: &CancelToken,
+        ) -> Result<VolumeOutcome, RunError> {
+            self.full_calls.fetch_add(1, Ordering::SeqCst);
+            let pages = count_zip_pages(archive);
+            progress(PageProgress::Started { pages });
+            for i in 1..=pages {
+                if cancel.is_cancelled() {
+                    return Err(RunError::Cancelled);
+                }
+                self.clock.advance(0.2);
+                progress(PageProgress::Page {
+                    done: i,
+                    total: pages,
+                });
+            }
+            std::fs::write(out, b"{}").map_err(|e| RunError::Volume(e.to_string()))?;
+            self.sidecars_written.fetch_add(1, Ordering::SeqCst);
+            Ok(VolumeOutcome {
+                pages,
+                failed_pages: 0,
+                stats: None,
+            })
+        }
+
+        fn run_volume_preview(
+            &self,
+            archive: &Path,
+            meta: &VolumeMeta,
+            fallback_out: &Path,
+            progress: &dyn Fn(PageProgress),
+            cancel: &CancelToken,
+        ) -> Result<VolumeOutcome, RunError> {
+            if self.purpose != OpenPurpose::BenchmarkQuick {
+                return self.run_volume(archive, meta, fallback_out, progress, cancel);
+            }
+            self.preview_calls.fetch_add(1, Ordering::SeqCst);
+            let pages = count_zip_pages(archive);
+            progress(PageProgress::Started { pages });
+            for i in 1..=pages {
+                if cancel.is_cancelled() {
+                    return Err(RunError::Cancelled);
+                }
+                self.clock.advance(0.2);
+                progress(PageProgress::Page {
+                    done: i,
+                    total: pages,
+                });
+            }
+            Ok(VolumeOutcome {
+                pages,
+                failed_pages: 0,
+                stats: None,
+            })
+        }
+    }
+
+    fn count_zip_pages(path: &Path) -> u32 {
+        let f = std::fs::File::open(path).unwrap();
+        let z = zip::ZipArchive::new(f).unwrap();
+        z.len() as u32
+    }
+
+    #[test]
+    fn quick_benchmark_uses_preview_without_sidecar_files_while_full_keeps_sidecar_io() {
+        let dir = tempfile::tempdir().unwrap();
+        let sample_path = sample(dir.path(), 32);
+
+        // 1. Quick mode: calls `run_volume_preview`, writes 0 sidecars, leaves workspace clean.
+        let clock = Arc::new(ManualClock::new(0.0));
+        let full_calls = Arc::new(AtomicUsize::new(0));
+        let preview_calls = Arc::new(AtomicUsize::new(0));
+        let sidecars_written = Arc::new(AtomicUsize::new(0));
+        let pipe = Arc::new(InstrumentedPipeline {
+            clock: clock.clone(),
+            full_calls: full_calls.clone(),
+            preview_calls: preview_calls.clone(),
+            sidecars_written: sidecars_written.clone(),
+        });
+        let work_q = dir.path().join("work-quick");
+        std::fs::create_dir_all(&work_q).unwrap();
+        let cfg = BenchConfig {
+            clock: Some(clock.clone() as Arc<dyn Clock>),
+            server_supports_bench_modes: true,
+            ..Default::default()
+        };
+        let op = BenchOp {
+            bid: "bench-b3-q".into(),
+            spec: row("fake"),
+            sample: sample_path.to_string_lossy().into_owned(),
+            pages: 32,
+            precision_only: false,
+            budget_seconds: None,
+            mode: Some(BenchMode::Quick),
+        };
+        let cancel = CancelToken::new();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let emit_buf = events.clone();
+        let say = move |e: Event| emit_buf.lock().push(e);
+        BenchRun::new(
+            pipe.as_ref(),
+            &op,
+            sample_path.clone(),
+            work_q.clone(),
+            &cfg,
+            &cancel,
+            &say,
+        )
+        .run()
+        .unwrap();
+        assert_eq!(
+            full_calls.load(Ordering::SeqCst),
+            0,
+            "quick must not call run_volume"
+        );
+        assert!(
+            preview_calls.load(Ordering::SeqCst) >= 1,
+            "quick must use run_volume_preview"
+        );
+        assert_eq!(
+            sidecars_written.load(Ordering::SeqCst),
+            0,
+            "quick must write 0 sidecars"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&work_q)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".mokuro"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no sidecars created in quick workspace"
+        );
+
+        // 2. Full mode: calls `run_volume` (NOT `run_volume_preview`), writes and cleans sidecars.
+        let clock = Arc::new(ManualClock::new(0.0));
+        let full_calls = Arc::new(AtomicUsize::new(0));
+        let preview_calls = Arc::new(AtomicUsize::new(0));
+        let sidecars_written = Arc::new(AtomicUsize::new(0));
+        let pipe = Arc::new(InstrumentedPipeline {
+            clock: clock.clone(),
+            full_calls: full_calls.clone(),
+            preview_calls: preview_calls.clone(),
+            sidecars_written: sidecars_written.clone(),
+        });
+        let work_f = dir.path().join("work-full");
+        std::fs::create_dir_all(&work_f).unwrap();
+        let cfg = BenchConfig {
+            clock: Some(clock.clone() as Arc<dyn Clock>),
+            server_supports_bench_modes: true,
+            ..Default::default()
+        };
+        let op = BenchOp {
+            bid: "bench-b3-f".into(),
+            spec: row("fake"),
+            sample: sample_path.to_string_lossy().into_owned(),
+            pages: 32,
+            precision_only: false,
+            budget_seconds: None,
+            mode: Some(BenchMode::Full),
+        };
+        let cancel = CancelToken::new();
+        let say = |_e: Event| {};
+        BenchRun::new(
+            pipe.as_ref(),
+            &op,
+            sample_path,
+            work_f.clone(),
+            &cfg,
+            &cancel,
+            &say,
+        )
+        .run()
+        .unwrap();
+        assert_eq!(
+            preview_calls.load(Ordering::SeqCst),
+            0,
+            "full must NEVER call run_volume_preview"
+        );
+        assert!(
+            full_calls.load(Ordering::SeqCst) >= 1,
+            "full must call run_volume"
+        );
+        assert!(
+            sidecars_written.load(Ordering::SeqCst) >= 1,
+            "full keeps normal sidecar writes"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&work_f)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".mokuro"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "full cleans up its disposable sidecars"
+        );
+    }
+}

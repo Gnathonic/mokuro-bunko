@@ -20,8 +20,8 @@ use bunko_layout::sidecar::{
 };
 use bunko_ocr::pages::ArchivePages;
 use bunko_processor::{
-    CancelToken, PageProgress, PipelineReport, ReadyInfo, RunError, VolumeMeta, VolumeOutcome,
-    VolumeRunner,
+    CancelToken, OpenPurpose, PageProgress, PipelineReport, ReadyInfo, RunError, VolumeMeta,
+    VolumeOutcome, VolumeRunner,
 };
 use parking_lot::{Condvar, Mutex};
 use tracing::{debug, error, info, warn};
@@ -88,6 +88,15 @@ impl Turnstile {
     }
 }
 
+/// Private output destination for [`EngineRunner::run`]. Spool and delivery APIs only
+/// call [`VolumeRunner::run_volume`], which unconditionally selects [`OutputTarget::Sidecar`];
+/// [`OutputTarget::DiscardPreview`] is reachable only via [`VolumeRunner::run_volume_preview`]
+/// on a runner opened with [`OpenPurpose::BenchmarkQuick`].
+enum OutputTarget<'a> {
+    Sidecar(&'a Path),
+    DiscardPreview,
+}
+
 /// A loaded session (what `PagePipeline::open` returns).
 pub struct EngineRunner {
     info: SessionInfo,
@@ -97,6 +106,8 @@ pub struct EngineRunner {
     broken: Mutex<Option<String>>,
     /// How wide a benchmark may make each stage (`plan::width_ceilings`).
     ceilings: BTreeMap<String, u32>,
+    /// True ONLY when opened with [`OpenPurpose::BenchmarkQuick`].
+    allow_preview: bool,
     // Keeps the models alive as long as the session.
     _engines: Arc<Engines>,
 }
@@ -109,6 +120,26 @@ impl EngineRunner {
         stages: &[StagePlan],
         source_capacity: u32,
         ceilings: BTreeMap<String, u32>,
+    ) -> Result<EngineRunner, String> {
+        Self::start_for(
+            info,
+            engines,
+            road,
+            stages,
+            source_capacity,
+            ceilings,
+            OpenPurpose::Session,
+        )
+    }
+
+    pub fn start_for(
+        info: SessionInfo,
+        engines: Arc<Engines>,
+        road: Road,
+        stages: &[StagePlan],
+        source_capacity: u32,
+        ceilings: BTreeMap<String, u32>,
+        purpose: OpenPurpose,
     ) -> Result<EngineRunner, String> {
         let defs: Vec<StageDef<Work>> = stages
             .iter()
@@ -164,6 +195,7 @@ impl EngineRunner {
             feed: Turnstile::default(),
             broken: Mutex::new(None),
             ceilings,
+            allow_preview: purpose == OpenPurpose::BenchmarkQuick,
             _engines: engines,
         })
     }
@@ -248,7 +280,14 @@ impl VolumeRunner for EngineRunner {
         }
         let ticket = self.feed.ticket();
         let started = Instant::now();
-        let result = self.run(archive, meta, out, progress, cancel, ticket);
+        let result = self.run(
+            archive,
+            meta,
+            OutputTarget::Sidecar(out),
+            progress,
+            cancel,
+            ticket,
+        );
         match &result {
             Ok(o) => info!(
                 claim = %meta.claim,
@@ -263,6 +302,48 @@ impl VolumeRunner for EngineRunner {
         }
         result
     }
+
+    fn supports_preview_discard(&self) -> bool {
+        self.allow_preview
+    }
+
+    fn run_volume_preview(
+        &self,
+        archive: &Path,
+        meta: &VolumeMeta,
+        fallback_out: &Path,
+        progress: &dyn Fn(PageProgress),
+        cancel: &CancelToken,
+    ) -> Result<VolumeOutcome, RunError> {
+        if !self.allow_preview {
+            return self.run_volume(archive, meta, fallback_out, progress, cancel);
+        }
+        if let Some(e) = self.broken.lock().clone() {
+            return Err(RunError::Fatal(e));
+        }
+        let ticket = self.feed.ticket();
+        let started = Instant::now();
+        let result = self.run(
+            archive,
+            meta,
+            OutputTarget::DiscardPreview,
+            progress,
+            cancel,
+            ticket,
+        );
+        match &result {
+            Ok(o) => info!(
+                claim = %meta.claim,
+                "preview pages={} failed_pages={} elapsed={:.1}s",
+                o.pages,
+                o.failed_pages,
+                started.elapsed().as_secs_f64()
+            ),
+            Err(RunError::Cancelled) => info!(claim = %meta.claim, "preview volume cancelled"),
+            Err(e) => warn!(claim = %meta.claim, "preview volume failed: {e}"),
+        }
+        result
+    }
 }
 
 impl EngineRunner {
@@ -270,7 +351,7 @@ impl EngineRunner {
         &self,
         archive: &Path,
         meta: &VolumeMeta,
-        out: &Path,
+        target: OutputTarget<'_>,
         progress: &dyn Fn(PageProgress),
         cancel: &CancelToken,
         ticket: u64,
@@ -342,8 +423,15 @@ impl EngineRunner {
         if results.is_empty() {
             return Err(RunError::Volume("every page failed".into()));
         }
-        write_volume_sidecar(out, &self.header(meta), &results)
-            .map_err(|e| RunError::Volume(e.to_string()))?;
+        match target {
+            OutputTarget::Sidecar(out) => {
+                write_volume_sidecar(out, &self.header(meta), &results)
+                    .map_err(|e| RunError::Volume(e.to_string()))?;
+            }
+            OutputTarget::DiscardPreview => {
+                // Non-authoritative quick preview: skip sidecar serialization and file I/O.
+            }
+        }
         // The volume's buffers are gone: give the C heap's free pages back, and this
         // thread's allocator cache.
         crate::runtime::trim_heap();
@@ -535,5 +623,440 @@ mod tests {
             }
             other => panic!("{:?}", other.err()),
         }
+    }
+
+    #[derive(Debug)]
+    struct MockBlockDetector {
+        /// Fail pages whose width matches this value (simulating a per-page stage failure
+        /// that produces a blank page from its image header).
+        fail_width: Option<u32>,
+        fail_all: bool,
+        delay: Duration,
+    }
+
+    impl bunko_ocr::blocks::BlockDetector for MockBlockDetector {
+        fn detect(
+            &self,
+            bgr: &bunko_ocr::image::BgrImage,
+        ) -> bunko_ocr::Result<(
+            Vec<bunko_ocr::blocks::TextBlock>,
+            bunko_ocr::lines::DetectorInfo,
+        )> {
+            if !self.delay.is_zero() {
+                std::thread::sleep(self.delay);
+            }
+            if self.fail_all || self.fail_width == Some(bgr.width() as u32) {
+                return Err(bunko_ocr::Error::Decode("injected detect failure".into()));
+            }
+            let block = bunko_ocr::blocks::TextBlock {
+                bbox: [
+                    1.0,
+                    1.0,
+                    (bgr.width().saturating_sub(1)) as f32,
+                    (bgr.height().saturating_sub(1)) as f32,
+                ],
+                score: 0.99,
+            };
+            let info = bunko_ocr::lines::DetectorInfo {
+                side: bgr.width().max(bgr.height()) as u32,
+                tile: "mock".into(),
+                passes: Vec::new(),
+                joined: None,
+                recovered_ends: None,
+                second_opinions: None,
+            };
+            Ok((vec![block], info))
+        }
+    }
+
+    struct MockRecognizer {
+        info: bunko_vlm::RecognizerInfo,
+    }
+
+    impl MockRecognizer {
+        fn new() -> Self {
+            MockRecognizer {
+                info: bunko_vlm::RecognizerInfo {
+                    engine: "hayai-nova",
+                    recognizer: "mock-recognizer",
+                    repos: vec![("mock/repo", "rev1")],
+                    precision: bunko_vlm::Precision::Fp32,
+                    device: bunko_vlm::Device::Cpu,
+                    token_caps: false,
+                    second_read: false,
+                    default_max_tokens: 64,
+                    batch: 1,
+                    patch_budget: Some(512),
+                },
+            }
+        }
+    }
+
+    impl bunko_vlm::BlockReader for MockRecognizer {
+        fn read_blocks(
+            &self,
+            blocks: &[bunko_vlm::BlockCrop],
+        ) -> Result<Vec<Vec<String>>, bunko_vlm::VlmError> {
+            Ok(blocks
+                .iter()
+                .map(|b| vec!["テスト".to_string(); b.lines.len().max(1)])
+                .collect())
+        }
+
+        fn read_lines(
+            &self,
+            crops: &[bunko_vlm::Rgb],
+        ) -> Result<Vec<Vec<bunko_vlm::LineRead>>, bunko_vlm::VlmError> {
+            Ok(crops
+                .iter()
+                .map(|c| {
+                    vec![bunko_vlm::LineRead {
+                        text: format!("line-{}x{}", c.width, c.height),
+                        bbox: [0.0, 0.0, c.width as f32, c.height as f32],
+                        vertical: false,
+                        confs: vec![0.99; 4],
+                    }]
+                })
+                .collect())
+        }
+    }
+
+    impl bunko_vlm::Recognizer for MockRecognizer {
+        fn info(&self) -> &bunko_vlm::RecognizerInfo {
+            &self.info
+        }
+
+        fn block_reader(&self) -> Option<&dyn bunko_vlm::BlockReader> {
+            Some(self)
+        }
+
+        fn crop(
+            &self,
+            _page: &bunko_vlm::Bgr,
+            _quad: &bunko_vlm::Quad,
+            _vertical: bool,
+        ) -> bunko_vlm::CropSet {
+            bunko_vlm::CropSet::one(bunko_vlm::Rgb {
+                width: 4,
+                height: 4,
+                data: vec![0; 4 * 4 * 3],
+            })
+        }
+
+        fn second_crop(
+            &self,
+            _page: &bunko_vlm::Bgr,
+            _quad: &bunko_vlm::Quad,
+            _vertical: bool,
+        ) -> Option<bunko_vlm::CropSet> {
+            None
+        }
+
+        fn read(
+            &self,
+            lines: &[bunko_vlm::CropSet],
+            _caps: Option<&[u32]>,
+        ) -> Result<Vec<String>, bunko_vlm::VlmError> {
+            Ok(vec!["テスト".to_string(); lines.len()])
+        }
+    }
+
+    fn write_tiny_cbz(path: &Path, dims: &[(u32, u32)]) {
+        use std::io::Write;
+        let file = std::fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (i, &(w, h)) in dims.iter().enumerate() {
+            let img = image::RgbImage::from_pixel(w, h, image::Rgb([120, 140, 160]));
+            let mut png = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            zip.start_file(format!("{:03}.png", i + 1), opts).unwrap();
+            zip.write_all(&png).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    fn mock_runner(purpose: OpenPurpose, detector: MockBlockDetector) -> EngineRunner {
+        let info = SessionInfo {
+            engine: "hayai-nova".into(),
+            detector: "mock-blocks".into(),
+            patch_budget: 512,
+            generator: "mokuro-bunko test".into(),
+            weights: vec![("mock/repo".into(), "rev1".into())],
+            precision: Some("fp32".into()),
+            ready: ReadyInfo::default(),
+        };
+        let engines = Arc::new(Engines {
+            reader: None,
+            blocks: Some(Arc::new(detector)),
+            recognizer: Some(Arc::new(MockRecognizer::new())),
+        });
+        let stages = vec![
+            StagePlan {
+                key: STAGE_DETECT,
+                name: "detect",
+                device: "cpu".into(),
+                device_bound: false,
+                workers: 1,
+                capacity: 2,
+                seconds: 0.01,
+            },
+            StagePlan {
+                key: STAGE_ENGINE,
+                name: "engine",
+                device: "cpu".into(),
+                device_bound: false,
+                workers: 1,
+                capacity: 2,
+                seconds: 0.01,
+            },
+            StagePlan {
+                key: STAGE_POST,
+                name: "post",
+                device: "cpu".into(),
+                device_bound: false,
+                workers: 1,
+                capacity: 2,
+                seconds: 0.01,
+            },
+        ];
+        EngineRunner::start_for(
+            info,
+            engines,
+            Road::Reconciled,
+            &stages,
+            4,
+            BTreeMap::new(),
+            purpose,
+        )
+        .unwrap()
+    }
+
+    fn fixed_meta(sidecar_name: &str) -> VolumeMeta {
+        VolumeMeta {
+            claim: "c1".into(),
+            title: "Series".into(),
+            volume: "Vol 1".into(),
+            title_uuid: Some("00000000-0000-4000-8000-000000000001".into()),
+            volume_uuid: Some("00000000-0000-4000-8000-000000000002".into()),
+            stem: "V1".into(),
+            sidecar_name: sidecar_name.into(),
+        }
+    }
+
+    /// B3 proving test: normal `run_volume` ALWAYS writes identical bytes at `out`
+    /// whether `sidecar_name` is ordinary or empty, reports write errors at invalid
+    /// destinations, and refuses to discard output when opened for Session or BenchmarkFull.
+    #[test]
+    fn normal_run_volume_writes_identical_bytes_even_with_empty_sidecar_name_and_reports_write_errors()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let cbz = dir.path().join("V1.cbz");
+        write_tiny_cbz(&cbz, &[(8, 8), (10, 8), (12, 8)]);
+
+        for purpose in [OpenPurpose::Session, OpenPurpose::BenchmarkFull] {
+            let runner = mock_runner(
+                purpose,
+                MockBlockDetector {
+                    fail_width: None,
+                    fail_all: false,
+                    delay: Duration::ZERO,
+                },
+            );
+            assert!(
+                !runner.supports_preview_discard(),
+                "{purpose:?} must never allow preview discard"
+            );
+            let out_named = dir.path().join(format!("{purpose:?}-named.mokuro"));
+            let out_empty = dir.path().join(format!("{purpose:?}-empty.mokuro"));
+            let out_preview_fallback = dir.path().join(format!("{purpose:?}-fallback.mokuro"));
+            let cancel = CancelToken::new();
+
+            let o1 = runner
+                .run_volume(&cbz, &fixed_meta("V1.mokuro"), &out_named, &|_| {}, &cancel)
+                .unwrap();
+            let o2 = runner
+                .run_volume(&cbz, &fixed_meta(""), &out_empty, &|_| {}, &cancel)
+                .unwrap();
+            // Even calling run_volume_preview on a Session/BenchmarkFull runner writes `out`.
+            let o3 = runner
+                .run_volume_preview(
+                    &cbz,
+                    &fixed_meta(""),
+                    &out_preview_fallback,
+                    &|_| {},
+                    &cancel,
+                )
+                .unwrap();
+            assert_eq!((o1.pages, o1.failed_pages), (3, 0));
+            assert_eq!((o2.pages, o2.failed_pages), (3, 0));
+            assert_eq!((o3.pages, o3.failed_pages), (3, 0));
+            let b1 = std::fs::read(&out_named).unwrap();
+            let b2 = std::fs::read(&out_empty).unwrap();
+            let b3 = std::fs::read(&out_preview_fallback).unwrap();
+            assert!(!b1.is_empty());
+            assert_eq!(
+                b1, b2,
+                "empty sidecar_name must produce identical sidecar bytes"
+            );
+            assert_eq!(
+                b1, b3,
+                "non-quick runner must still write identical sidecar bytes"
+            );
+
+            // Invalid destination (parent path is a regular file, not a directory) must
+            // report a write error even when `sidecar_name` is empty!
+            let blocker = dir.path().join(format!("{purpose:?}-not-a-dir"));
+            std::fs::write(&blocker, b"x").unwrap();
+            let bad = blocker.join("out.mokuro");
+            for meta in [fixed_meta("V1.mokuro"), fixed_meta("")] {
+                let err = runner
+                    .run_volume(&cbz, &meta, &bad, &|_| {}, &cancel)
+                    .unwrap_err();
+                assert!(
+                    matches!(err, RunError::Volume(_)),
+                    "expected write error for {meta:?}, got {err:?}"
+                );
+            }
+        }
+    }
+
+    /// B3 proving test: a `BenchmarkQuick` runner's `run_volume_preview` performs zero
+    /// sidecar opens/creates/removes while preserving exact page order, blanks, counts,
+    /// empty-result failures, and cancellation.
+    #[test]
+    fn quick_preview_skips_sidecar_io_while_preserving_order_blanks_counts_failures_and_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let cbz = dir.path().join("V1.cbz");
+        // Page 2 has width 9 -> MockBlockDetector injects a failure (producing a blank page).
+        write_tiny_cbz(&cbz, &[(8, 8), (9, 8), (10, 8), (12, 8)]);
+
+        let normal = mock_runner(
+            OpenPurpose::Session,
+            MockBlockDetector {
+                fail_width: Some(9),
+                fail_all: false,
+                delay: Duration::ZERO,
+            },
+        );
+        let preview = mock_runner(
+            OpenPurpose::BenchmarkQuick,
+            MockBlockDetector {
+                fail_width: Some(9),
+                fail_all: false,
+                delay: Duration::ZERO,
+            },
+        );
+        assert!(preview.supports_preview_discard());
+
+        let cancel = CancelToken::new();
+        let normal_events = Mutex::new(Vec::new());
+        let out_normal = dir.path().join("normal.mokuro");
+        let n_out = normal
+            .run_volume(
+                &cbz,
+                &fixed_meta("V1.mokuro"),
+                &out_normal,
+                &|p| normal_events.lock().push(p),
+                &cancel,
+            )
+            .unwrap();
+
+        // Point fallback_out inside a non-existent directory: any file open/create would fail.
+        let untouchable_dir = dir.path().join("never-created");
+        let fallback_out = untouchable_dir.join("preview.mokuro");
+        let preview_events = Mutex::new(Vec::new());
+        let p_out = preview
+            .run_volume_preview(
+                &cbz,
+                &fixed_meta("V1.mokuro"),
+                &fallback_out,
+                &|p| preview_events.lock().push(p),
+                &cancel,
+            )
+            .unwrap();
+
+        assert!(
+            !untouchable_dir.exists(),
+            "preview must not create output directory or file"
+        );
+        assert!(
+            !fallback_out.exists(),
+            "preview must not create sidecar file"
+        );
+        assert_eq!(
+            p_out.pages, n_out.pages,
+            "page count including blank must match"
+        );
+        assert_eq!(
+            p_out.failed_pages, n_out.failed_pages,
+            "failed_pages count must match"
+        );
+        assert_eq!(p_out.pages, 4);
+        assert_eq!(p_out.failed_pages, 1);
+        assert_eq!(
+            *preview_events.lock(),
+            *normal_events.lock(),
+            "exact page order and Page/PageFailed progress must match"
+        );
+        assert_eq!(
+            *preview_events.lock(),
+            vec![
+                PageProgress::Started { pages: 4 },
+                PageProgress::Page { done: 1, total: 4 },
+                PageProgress::PageFailed { done: 2, total: 4 },
+                PageProgress::Page { done: 3, total: 4 },
+                PageProgress::Page { done: 4, total: 4 },
+            ]
+        );
+
+        // `every page failed` still fails in preview mode (with corrupted/unreadable pages
+        // that have no image size header).
+        let bad_cbz = dir.path().join("bad.cbz");
+        {
+            use std::io::Write;
+            let mut z = zip::ZipWriter::new(std::fs::File::create(&bad_cbz).unwrap());
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            z.start_file("001.png", opts).unwrap();
+            z.write_all(b"not a png").unwrap();
+            z.finish().unwrap();
+        }
+        let all_fail = mock_runner(
+            OpenPurpose::BenchmarkQuick,
+            MockBlockDetector {
+                fail_width: None,
+                fail_all: true,
+                delay: Duration::ZERO,
+            },
+        );
+        let err = all_fail
+            .run_volume_preview(
+                &bad_cbz,
+                &fixed_meta("bad.mokuro"),
+                &fallback_out,
+                &|_| {},
+                &cancel,
+            )
+            .unwrap_err();
+        assert_eq!(err, RunError::Volume("every page failed".into()));
+
+        // Cancellation returns RunError::Cancelled in preview mode.
+        let slow = mock_runner(
+            OpenPurpose::BenchmarkQuick,
+            MockBlockDetector {
+                fail_width: None,
+                fail_all: false,
+                delay: Duration::from_millis(30),
+            },
+        );
+        let tok = CancelToken::new();
+        tok.cancel();
+        let err = slow
+            .run_volume_preview(&cbz, &fixed_meta("V1.mokuro"), &fallback_out, &|_| {}, &tok)
+            .unwrap_err();
+        assert_eq!(err, RunError::Cancelled);
     }
 }
