@@ -25,11 +25,13 @@
 - **A cloud library's cache budgets are sized to the disk.** `cache_mb`, `spool_gb`,
   `outbox_hold_mb` and `outbox_max_gb` are no longer fixed at 1 GiB, 4 GiB, 2 GiB and
   8 GiB when not set: each is a share of the disk Bunko's data is on, at most the old
-  value, so they fit a 10 GB disk. Bunko also keeps 5 % of that disk free (between
-  256 MiB and 2 GiB). Below that it deletes unused cached files first, then serves
-  without caching and refuses uploads with `507`. A value equal to the old default
-  counts as not set. `mokuro-bunko doctor` checks the disk. See "Disk space for a
-  cloud library" in `docs/configuration.md`.
+  value, so they fit a 10 GB disk (a disk whose size cannot be read keeps the old
+  values). Bunko also keeps 5 % of that disk free (between 256 MiB and 2 GiB): when
+  the store opens and before it writes, it deletes unused cached archives, then
+  cached small files; if that is not enough it serves without caching, holds new
+  OCR work and refuses uploads with `507`. A value equal to the old default counts
+  as not set, and `config set` says so. `mokuro-bunko doctor` checks the disk. See
+  "Disk space for a cloud library" in `docs/configuration.md`.
 - **Dependencies are up to date.** bcrypt 0.19 (passwords set with any earlier
   release, 0.5.x included, sign in as before) and nine smaller updates, plus the image
   the libtorch packs are built in.
@@ -41,16 +43,22 @@
     library this made the index grow to gigabytes. It now keeps only the
     directory. Rows written by earlier builds are trimmed in the background, in
     small steps that need almost no free space and resume after a restart. The file
-    then gives the space back once there is room to rewrite it; until then the
-    storage status says how much room that takes.
+    is then rewritten once to give the space back, when there is room for it; until
+    then the storage status says how much room that takes.
   - `outbox_hold_mb` and `outbox_max_gb` were ignored: the outbox always used
     2 GiB and 8 GiB. They now apply.
+  - New OCR work was never held while the outbox was over `outbox_hold_mb`, as the
+    documentation said it was. It now waits until the outbox drains, and also while
+    the disk is under the free space Bunko keeps; the queue says why
+    (`storage-outbox-full`, `storage-disk-low`).
 - **A full disk no longer turns into server errors.** When a write fails because
   the disk is full, Bunko frees cached files and tries once more. If there is
   still no room, reads go on without caching, OCR waits, and uploads are answered
-  with `507 Insufficient Storage` instead of `500`. Everything resumes by itself
-  once there is room, without a restart. The admin panel and
-  `mokuro-bunko library status` show the disk's state.
+  with `507 Insufficient Storage` instead of `500` (an upload that states its length
+  is refused before its body is sent, and the message says it is the server's disk,
+  not the library storage). Everything resumes by itself once there is room,
+  without a restart. The admin panel and `mokuro-bunko library status` show the
+  disk's state.
 - **The admin panel shows an update under way instead of offering it again.** While
   an automatic update waited for running OCR volumes, downloaded or restarted the
   server, the Updates card on the Status tab still showed "Update and restart", and

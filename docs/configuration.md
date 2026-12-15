@@ -189,39 +189,66 @@ A cloud library (any backend other than `local`) keeps a local copy of what it
 needs under `base_path/cloud/`: small files it has read, whole archives while they
 are OCR'd or read through, the archives' directories (so a listing or a page count
 does not download them again), the library index, and results waiting to upload.
-Each has a budget, and Bunko keeps part of the disk free on top of them.
+Each but the index has a budget, and Bunko keeps part of the disk free on top of
+them.
 
 - **Budgets.** The four settings above are sized to the disk Bunko's data is on
   when they are not set: the smaller of the share in the table and the former
-  default. The archive directories get 2 % of the disk, at most 256 MiB. On a disk
-  of 40 GB or more the budgets are the former defaults; on a small one they shrink
-  with it. A value equal to the former default (`cache_mb: 1024`, `spool_gb: 4`,
-  `outbox_hold_mb: 2048`, `outbox_max_gb: 8`) is treated as "not set"; write any
-  other number to pin it. Such a value is dropped from `config.yaml` the next time
-  Bunko saves it. A budget lowered below what is already stored takes effect at the
-  next start: the least recently used files go first.
+  default. They shrink with a small disk and reach the former defaults only at
+  about 57 GB (the outbox's 8 GiB is 15 % of 57.3 GB); at 40 GB, for example, the
+  outbox gets 6 GB and its hold 1.5 GB. When the disk's size cannot be read, the
+  budgets are the former defaults and no free space is kept (the status says the
+  disk could not be measured). A value equal to the former default
+  (`cache_mb: 1024`, `spool_gb: 4`, `outbox_hold_mb: 2048`, `outbox_max_gb: 8`) is
+  treated as "not set"; write any other number to pin it. Such a value is dropped
+  from `config.yaml` the next time Bunko saves it. A budget lowered below what is
+  already stored takes effect at the next start: the least recently used files go
+  first.
+- **Archive directories.** The archives' directories kept in the library index get
+  2 % of the disk, at most 256 MiB. That bounds those rows only: the index file
+  also holds the library's file list, which has no budget and grows with the
+  library. The first start after updating from an earlier 0.8 build trims the
+  directory rows those builds wrote, in the background, then rewrites the index
+  file once to give the space back, when there is room for the rewrite; the
+  storage status says how much room that needs meanwhile.
 - **Free space.** Bunko keeps 5 % of the disk free, at least 256 MiB and at most
-  2 GiB. When the free space falls below that, because the library grew or another
-  program filled the disk, Bunko first deletes cached archives that nothing is
-  using, then cached small files, least recently used first. An archive being read
-  or OCR'd is never deleted. If that does not make room, the library is served
-  without caching new files, OCR waits for room, and uploads are refused with
-  `507 Insufficient Storage` (the uploader keeps its file and can retry).
+  2 GiB. It looks when the store opens, and before it caches a file, spools an
+  archive, stores an archive's directory or takes in an upload; there is no
+  background pass. When the free space is below that, because the library grew
+  or another program filled the disk, it first deletes cached archives that nothing
+  is using, then cached small files, least recently used first. Archive directories
+  are not deleted for this (deleting index rows gives no disk space back), and an
+  archive being read or OCR'd is never deleted. If that does not make room, the
+  library is served without caching new files, new OCR work is held (the queue says
+  `storage-disk-low`), and uploads are refused with `507 Insufficient Storage` (the
+  uploader keeps its file and can retry). An upload that states its length is
+  refused before its body is sent. Writes that run at the same time are not
+  counted against each other, so together they can take the free space a little
+  under the floor for a moment.
+- **The outbox hold.** While more than `outbox_hold_mb` of results wait to upload,
+  new OCR work is held (the queue says `storage-outbox-full`); running work
+  finishes, and OCR resumes once the outbox drains.
 - **A full disk.** If a write fails because the disk is full anyway, Bunko frees
   what it can and tries once more. It does not stop: reads go on, uploads get
   `507`, and everything resumes by itself once there is room. No restart is needed.
+- **One filesystem.** The store's folder (`base_path/cloud/<store>/`, with its
+  spool, cached files, outbox and databases) must be on one filesystem: Bunko
+  measures only the disk the folder is on.
 - **Where to see it.** The admin panel's storage status and
   `mokuro-bunko library status` show the disk's free space, the space Bunko keeps
-  free, its state (`ok`, `low` or `full`) and each part's size against its budget.
-  `mokuro-bunko doctor` warns when the disk is under the floor, or when budgets set
-  in `config.yaml` add up to more than the disk.
+  free, its state (`ok`, `low`, `full`, or `unknown` when the disk cannot be
+  measured) and each part's size against its budget. `mokuro-bunko doctor` warns
+  when the disk is under the floor or cannot be measured, or when budgets set in
+  `config.yaml` add up to more than the disk.
 
 **A small server** (a VPS with a 10 to 20 GB disk) needs no settings: leave the four
 budgets out and Bunko sizes them to the disk. Set one only to pin it, for example a
 larger `spool_gb` on a server that OCRs big archives on a disk with room to spare.
-The index file can be larger than its contents after an upgrade from an earlier
-0.8 build. Bunko shrinks it in the background once there is room for the
-rewrite, and the storage status says how much room that needs meanwhile.
+
+**Going back to an earlier 0.8 build.** Earlier builds fill an unset
+`outbox_hold_mb` with 2048 and refuse a `config.yaml` whose hold exceeds
+`outbox_max_gb`: a file that sets only `outbox_max_gb: 1` does not load there.
+Before downgrading, set an explicit hold that fits, such as `outbox_hold_mb: 256`.
 
 **Changing the library source.** Open **Settings → Setup wizard**. On the **Library** step, choose **Change provider**. This signs out of the current provider immediately, even if you close setup. Bunko keeps unfinished uploads on this computer so it can resume them when you reconnect the same library. Your books stay in place. Select a new source or choose the same provider to sign in with a different account, then select **Save and switch library** after reviewing the new location.
 
