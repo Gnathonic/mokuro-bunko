@@ -26,11 +26,13 @@ use bunko_processor::{
 use parking_lot::{Condvar, Mutex};
 use tracing::{debug, error, info, warn};
 
+use bunko_processor::SessionPurpose;
+
+use crate::live::{FixedReason, LiveOptions, LiveSpec, StagePipeline, TuneConfig, WidthMode};
 use crate::page::{Engines, Finished, State, VolumeCtx, Work};
 use crate::plan::{Road, STAGE_DETECT, STAGE_ENGINE, STAGE_LAYOUT, STAGE_POST, StagePlan};
-use crate::stages::{
-    PanicFn, Pipeline, PipelineOptions, StageDef, StageFn, SystemClock, host_resource_snapshot,
-};
+use crate::pressure::{Limits, PRESSURE_READABLE, read_host};
+use crate::stages::{Clock, PanicFn, StageDef, StageFn, SystemClock};
 
 /// Everything a session needs to write sidecars besides its pages.
 pub struct SessionInfo {
@@ -93,7 +95,9 @@ impl Turnstile {
 /// A loaded session (what `PagePipeline::open` returns).
 pub struct EngineRunner {
     info: SessionInfo,
-    pipeline: Arc<Pipeline<Work>>,
+    pipeline: StagePipeline<Work>,
+    /// Fixed or live, and why: decided once, when the session opened.
+    mode: WidthMode,
     router: Mutex<Option<std::thread::JoinHandle<()>>>,
     feed: Turnstile,
     broken: Mutex<Option<String>>,
@@ -110,27 +114,70 @@ fn is_gpu_device(device: &str) -> bool {
         .is_some_and(|idx| !idx.is_empty() && idx.chars().all(|c| c.is_ascii_digit()))
 }
 
-/// The stages whose width the pipeline may tune live: only an unpinned CPU `detect`
-/// pool feeding a downstream `engine` stage that actually resolved onto a GPU
-/// (`gpu:<index>` after any fallback), and only when `live_tuning` is enabled (never
-/// during a benchmark). An all-CPU pipeline (including a device-bound CPU engine) or a
-/// GPU block detector (`detect` on `gpu:<n>`, even though `device_bound` is false) is
-/// never live-tuned.
-fn auto_tuned(stages: &[StagePlan], live_tuning: bool) -> Vec<&'static str> {
-    if !live_tuning {
-        return Vec::new();
+/// The one decision between fixed and live widths, taken when a session opens.
+///
+/// Live only for an ordinary volume session that asked for it
+/// ([`SessionPurpose::Volume`]: `ocr.live_tune` on and a library that sends it), whose
+/// plan has an unpinned, not device-bound CPU `detect` pool feeding, directly, an
+/// `engine` that resolved onto a GPU (`gpu:<index>`, after any fallback), and only
+/// when that pool has room to move: floor 1, ceiling from the host budget
+/// (`ceilings`), or the planned width where no pressure reading exists (it never
+/// grows past the plan there). Everything else is [`WidthMode::Fixed`], the trunk's
+/// pipeline and reports.
+pub fn width_mode(
+    purpose: SessionPurpose,
+    stages: &[StagePlan],
+    ceilings: &BTreeMap<String, u32>,
+) -> WidthMode {
+    match purpose {
+        SessionPurpose::Benchmark => return WidthMode::Fixed(FixedReason::Benchmark),
+        SessionPurpose::VolumeFixed => return WidthMode::Fixed(FixedReason::Off),
+        SessionPurpose::Volume => {}
     }
-    let has_gpu_engine = stages
+    let detect = stages
         .iter()
-        .any(|s| s.key == STAGE_ENGINE && is_gpu_device(&s.device));
-    if !has_gpu_engine {
-        return Vec::new();
+        .position(|s| s.key == STAGE_DETECT && s.device == "cpu" && !s.pinned && !s.device_bound);
+    let Some(index) = detect.filter(|i| {
+        stages
+            .get(i + 1)
+            .is_some_and(|e| e.key == STAGE_ENGINE && is_gpu_device(&e.device))
+    }) else {
+        return WidthMode::Fixed(FixedReason::Ineligible);
+    };
+    let planned = stages[index].workers.max(1);
+    let ceiling = if PRESSURE_READABLE {
+        ceilings
+            .get(STAGE_DETECT)
+            .copied()
+            .unwrap_or(planned)
+            .max(planned)
+    } else {
+        planned
+    };
+    if ceiling <= 1 {
+        return WidthMode::Fixed(FixedReason::NoRange);
     }
-    stages
-        .iter()
-        .filter(|s| s.key == STAGE_DETECT && s.device == "cpu" && !s.pinned && !s.device_bound)
-        .map(|s| s.key)
-        .collect()
+    WidthMode::Live(LiveSpec {
+        stage: index,
+        floor: 1,
+        planned,
+        ceiling,
+    })
+}
+
+/// How a live session reads the clock, judges a page and takes pressure readings.
+fn live_options(clock: Arc<dyn Clock>) -> LiveOptions<Work> {
+    LiveOptions {
+        clock,
+        is_useful: Arc::new(|w: &Work| {
+            matches!(w.state, State::Done(_))
+                && !w.vol.cancelled.load(Ordering::Relaxed)
+                && !w.vol.cancel.is_cancelled()
+        }),
+        probe: Arc::new(read_host),
+        tune: TuneConfig::default(),
+        limits: Limits::default(),
+    }
 }
 
 impl EngineRunner {
@@ -141,9 +188,9 @@ impl EngineRunner {
         stages: &[StagePlan],
         source_capacity: u32,
         ceilings: BTreeMap<String, u32>,
-        live_tuning: bool,
+        purpose: SessionPurpose,
     ) -> Result<EngineRunner, String> {
-        let tuned = auto_tuned(stages, live_tuning);
+        let mode = width_mode(purpose, stages, &ceilings);
         let defs: Vec<StageDef<Work>> = stages
             .iter()
             .map(|s| {
@@ -161,24 +208,12 @@ impl EngineRunner {
                         })
                     }
                 };
-                let auto_tune = tuned.contains(&s.key);
-                let ceiling = if auto_tune {
-                    ceilings
-                        .get(s.key)
-                        .copied()
-                        .unwrap_or(s.workers)
-                        .max(s.workers)
-                } else {
-                    s.workers
-                };
                 StageDef {
                     key: s.key.to_string(),
                     name: s.name.to_string(),
                     device: s.device.clone(),
                     device_bound: s.device_bound,
                     workers: s.workers,
-                    ceiling,
-                    auto_tune,
                     capacity: s.capacity,
                     run,
                 }
@@ -188,23 +223,16 @@ impl EngineRunner {
         // page, so a panic is turned into nothing here and the sink times the page
         // out (see `run_volume`). Stage functions do not panic in practice.
         let on_panic: Option<PanicFn<Work>> = None;
-        let clock = SystemClock::new();
-        let probe_clock = clock.clone();
-        let options = PipelineOptions {
-            clock,
-            is_useful: Some(Arc::new(|w: &Work| {
-                matches!(w.state, State::Done(_))
-                    && !w.vol.cancelled.load(Ordering::Relaxed)
-                    && !w.vol.cancel.is_cancelled()
-            })),
-            resource_probe: Some(Arc::new(move || {
-                host_resource_snapshot(probe_clock.as_ref())
-            })),
-            ..PipelineOptions::default()
-        };
-        let pipeline =
-            Pipeline::start_with_options("ocr", defs, source_capacity, on_panic, options)
-                .map_err(|e| format!("could not start the pipeline threads: {e}"))?;
+        let pipeline = StagePipeline::start(
+            "ocr",
+            defs,
+            source_capacity,
+            on_panic,
+            mode,
+            live_options(SystemClock::new()),
+        )
+        .map_err(|e| format!("could not start the pipeline threads: {e}"))?;
+        info!(?mode, live = pipeline.is_live(), "stage widths");
         let router = {
             let p = pipeline.clone();
             std::thread::Builder::new()
@@ -221,12 +249,18 @@ impl EngineRunner {
         Ok(EngineRunner {
             info,
             pipeline,
+            mode,
             router: Mutex::new(Some(router)),
             feed: Turnstile::default(),
             broken: Mutex::new(None),
             ceilings,
             _engines: engines,
         })
+    }
+
+    /// Fixed or live, and why (decided at open).
+    pub fn mode(&self) -> WidthMode {
+        self.mode
     }
 
     fn header(&self, meta: &VolumeMeta) -> VolumeHeader {
@@ -371,7 +405,7 @@ impl EngineRunner {
                 if !self.feed.wait(ticket, cancel) {
                     if cancel.is_cancelled() {
                         vol.cancelled.store(true, Ordering::SeqCst);
-                        self.pipeline.invalidate_probe();
+                        self.pipeline.invalidate();
                     }
                     self.feed.done(ticket);
                     return;
@@ -381,7 +415,7 @@ impl EngineRunner {
                 for (index, rel) in pages.iter().enumerate() {
                     if cancel.is_cancelled() || vol.cancelled.load(Ordering::Relaxed) {
                         vol.cancelled.store(true, Ordering::SeqCst);
-                        self.pipeline.invalidate_probe();
+                        self.pipeline.invalidate();
                         break;
                     }
                     let bytes = archive_pages.read(rel).map_err(|e| e.to_string());
@@ -402,7 +436,7 @@ impl EngineRunner {
             let result = sink(&vol, &rx, &pages, progress, cancel, &fed, &feeder);
             if result.is_err() || cancel.is_cancelled() {
                 vol.cancelled.store(true, Ordering::SeqCst);
-                self.pipeline.invalidate_probe();
+                self.pipeline.invalidate();
             }
             let _ = feeder.join();
             result
@@ -534,89 +568,262 @@ pub fn stage_devices(stages: &[StagePlan]) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::{Host, plan as make_plan};
+    use crate::live::LivePipeline;
+    use crate::plan::{Host, plan as make_plan, width_ceilings};
+    use crate::stages::Pipeline;
+    use crate::testkit::{FakeClock, Gate, OpenOnDrop, within};
     use bunko_proto::PoolsSpec;
 
-    fn stage(key: &'static str, device: &str, device_bound: bool, pinned: bool) -> StagePlan {
-        StagePlan {
-            key,
-            name: key,
-            device: device.into(),
-            device_bound,
-            workers: 1,
-            capacity: 1,
-            seconds: 0.1,
-            pinned,
-        }
-    }
-
-    #[test]
-    fn only_a_gpu_pipeline_tunes_its_detect_pool() {
-        let host = Host {
-            budget: 6,
+    fn host(budget: u32) -> Host {
+        Host {
+            budget,
             physical_cores: 8,
             jobs: 1,
             fast_gpu: false,
-        };
+        }
+    }
+
+    /// The mode a plan gets: `width_mode` over the plan and its real ceilings.
+    fn mode_of(purpose: SessionPurpose, stages: &[StagePlan], h: &Host) -> WidthMode {
+        width_mode(purpose, stages, &width_ceilings(stages, h))
+    }
+
+    /// A plan of each kind, with the reason it must stay fixed (`None`: live).
+    fn plans() -> Vec<(
+        &'static str,
+        SessionPurpose,
+        Vec<StagePlan>,
+        Option<FixedReason>,
+    )> {
         let none = PoolsSpec::default();
+        let h = host(6);
+        let gpu = || make_plan("hayai-nova", Road::Reconciled, "gpu:0", "cpu", &none, &h);
+        let mut pinned = PoolsSpec::default();
+        pinned.stage_workers.insert(STAGE_DETECT.into(), 2);
+        let mut bogus = gpu();
+        bogus[1].device = "gpu:".into();
+        use FixedReason::{Ineligible, Off};
+        use SessionPurpose::{Volume, VolumeFixed};
+        vec![
+            ("eligible", Volume, gpu(), None),
+            (
+                "benchmark",
+                SessionPurpose::Benchmark,
+                gpu(),
+                Some(FixedReason::Benchmark),
+            ),
+            (
+                "setting off or older library",
+                VolumeFixed,
+                gpu(),
+                Some(Off),
+            ),
+            (
+                "CPU device-bound engine",
+                Volume,
+                make_plan("hayai-nova", Road::Reconciled, "cpu", "cpu", &none, &h),
+                Some(Ineligible),
+            ),
+            (
+                "CPU pooled engine",
+                Volume,
+                make_plan("nar-small", Road::Reconciled, "cpu", "cpu", &none, &h),
+                Some(Ineligible),
+            ),
+            (
+                "line road",
+                Volume,
+                make_plan("ppocr-manga", Road::Line, "cpu", "cpu", &none, &h),
+                Some(Ineligible),
+            ),
+            (
+                "GPU block detector beside a GPU engine",
+                Volume,
+                make_plan("nar-small", Road::Reconciled, "gpu:0", "gpu:0", &none, &h),
+                Some(Ineligible),
+            ),
+            (
+                "GPU block detector beside a CPU engine",
+                Volume,
+                make_plan("nar-small", Road::Reconciled, "cpu", "gpu:0", &none, &h),
+                Some(Ineligible),
+            ),
+            (
+                "pinned detect width",
+                Volume,
+                make_plan("hayai-nova", Road::Reconciled, "gpu:0", "cpu", &pinned, &h),
+                Some(Ineligible),
+            ),
+            ("not a GPU index", Volume, bogus, Some(Ineligible)),
+        ]
+    }
 
-        // CPU device-bound singleton (hayai-nova on CPU / after GPU fallback): never tuned.
-        let cpu_bound = make_plan("hayai-nova", Road::Reconciled, "cpu", "cpu", &none, &host);
-        assert!(auto_tuned(&cpu_bound, true).is_empty());
-
-        // CPU pooled text-box engine (nar-small on CPU): never tuned.
-        let cpu_pool = make_plan("nar-small", Road::Reconciled, "cpu", "cpu", &none, &host);
-        assert!(auto_tuned(&cpu_pool, true).is_empty());
-
-        // Line road (ppocr-manga): no GPU engine, never tuned.
-        let line = make_plan("ppocr-manga", Road::Line, "cpu", "cpu", &none, &host);
-        assert!(auto_tuned(&line, true).is_empty());
-
-        // Real planned GPU block detector (device_bound == false, device == "gpu:0") beside
-        // a GPU engine: MUST NOT be tuned!
-        let gpu_detect = make_plan(
-            "nar-small",
-            Road::Reconciled,
-            "gpu:0",
-            "gpu:0",
-            &none,
-            &host,
-        );
-        assert!(!gpu_detect[0].device_bound);
-        assert_eq!(gpu_detect[0].device, "gpu:0");
-        assert!(auto_tuned(&gpu_detect, true).is_empty());
-
-        // Real planned GPU block detector beside a CPU engine: MUST NOT be tuned!
-        let gpu_detect_cpu_eng =
-            make_plan("nar-small", Road::Reconciled, "cpu", "gpu:0", &none, &host);
-        assert!(auto_tuned(&gpu_detect_cpu_eng, true).is_empty());
-
-        // Eligible GPU pipeline: unpinned CPU detect feeding GPU engine -> tuned for volumes,
-        // frozen for benchmarks (`live_tuning = false`).
-        let gpu = make_plan("hayai-nova", Road::Reconciled, "gpu:0", "cpu", &none, &host);
-        assert_eq!(auto_tuned(&gpu, true), vec![STAGE_DETECT]);
-        assert!(auto_tuned(&gpu, false).is_empty());
-
-        // Pinned detect width (local or saved remote/profile width): never tuned.
-        let mut pinned_pools = PoolsSpec::default();
-        pinned_pools.stage_workers.insert(STAGE_DETECT.into(), 2);
-        let pinned = make_plan(
+    /// Only an unpinned CPU detect pool feeding a GPU engine, in an ordinary session
+    /// that asked for it, is live; and only when it has room to move: a one-worker
+    /// ceiling (a small or busy host) stays fixed (N1).
+    #[test]
+    fn only_a_gpu_pipeline_tunes_its_detect_pool() {
+        let h = host(6);
+        for (name, purpose, stages, fixed) in plans() {
+            let mode = mode_of(purpose, &stages, &h);
+            match fixed {
+                Some(reason) => assert_eq!(mode, WidthMode::Fixed(reason), "{name}"),
+                None => assert!(matches!(mode, WidthMode::Live(_)), "{name}: {mode:?}"),
+            }
+        }
+        let gpu = make_plan(
             "hayai-nova",
             Road::Reconciled,
             "gpu:0",
             "cpu",
-            &pinned_pools,
-            &host,
+            &PoolsSpec::default(),
+            &h,
         );
-        assert!(pinned[0].pinned);
-        assert!(auto_tuned(&pinned, true).is_empty());
+        let WidthMode::Live(spec) = mode_of(SessionPurpose::Volume, &gpu, &h) else {
+            panic!()
+        };
+        assert_eq!((spec.stage, spec.floor), (0, 1));
+        assert_eq!(spec.planned, gpu[0].workers);
+        assert_eq!(
+            spec.ceiling,
+            if PRESSURE_READABLE { 6 } else { spec.planned }
+        );
+        let small = make_plan(
+            "hayai-nova",
+            Road::Reconciled,
+            "gpu:0",
+            "cpu",
+            &PoolsSpec::default(),
+            &host(1),
+        );
+        assert_eq!(small[0].workers, 1);
+        assert_eq!(
+            mode_of(SessionPurpose::Volume, &small, &host(1)),
+            WidthMode::Fixed(FixedReason::NoRange)
+        );
+    }
 
-        // Non-numeric / bogus GPU device label is not admitted as a GPU engine.
-        let bogus = [
-            stage(STAGE_DETECT, "cpu", false, false),
-            stage(STAGE_ENGINE, "gpu:", true, false),
-        ];
-        assert!(auto_tuned(&bogus, true).is_empty());
+    /// The stage functions of a test pipeline over `stages`: detect held at `gate`,
+    /// the rest pass through.
+    fn gated_defs(stages: &[StagePlan], gate: &Gate) -> Vec<StageDef<u64>> {
+        stages
+            .iter()
+            .map(|s| StageDef {
+                key: s.key.into(),
+                name: s.name.into(),
+                device: s.device.clone(),
+                device_bound: s.device_bound,
+                workers: s.workers,
+                capacity: s.capacity,
+                run: if s.key == STAGE_DETECT {
+                    gate.stage()
+                } else {
+                    Arc::new(|x| x)
+                },
+            })
+            .collect()
+    }
+
+    /// Idle 2 s, then 3 s into a 5 s page, then done; reports mid-page and after.
+    /// The taker is waiting before the page is released, so every wait is the same
+    /// in every run.
+    fn timeline(
+        clock: &FakeClock,
+        gate: &Gate,
+        p: &StagePipeline<u64>,
+    ) -> (PipelineReport, PipelineReport) {
+        within(|| p.all_waiting());
+        clock.secs(2.0);
+        p.put(7).unwrap();
+        gate.wait_entered(1);
+        clock.secs(3.0);
+        let mid = p.report();
+        clock.secs(2.0);
+        std::thread::scope(|sc| {
+            let taker = sc.spawn(|| p.take());
+            within(|| p.takers_waiting() == 1);
+            gate.release(1);
+            assert_eq!(taker.join().unwrap(), Some(7));
+        });
+        (mid, p.report())
+    }
+
+    /// Property 1: a session that does not tune is the trunk. For every reason a
+    /// session stays fixed, the pipeline it opens is the fixed-width one and its
+    /// reports equal, field for field and on the wire, those of the trunk's pipeline
+    /// on the same timeline, with the trunk's commit-on-completion figures (I1, N1).
+    #[test]
+    fn a_fixed_session_reports_exactly_what_the_trunk_pipeline_reports() {
+        let mut fixed_cases: Vec<(String, Vec<StagePlan>, WidthMode)> = plans()
+            .into_iter()
+            .filter(|c| c.3.is_some())
+            .map(|(name, purpose, stages, _)| {
+                let mode = mode_of(purpose, &stages, &host(6));
+                (name.to_string(), stages, mode)
+            })
+            .collect();
+        let small = make_plan(
+            "hayai-nova",
+            Road::Reconciled,
+            "gpu:0",
+            "cpu",
+            &PoolsSpec::default(),
+            &host(1),
+        );
+        let mode = mode_of(SessionPurpose::Volume, &small, &host(1));
+        fixed_cases.push(("one-worker ceiling".into(), small, mode));
+        for (name, stages, mode) in fixed_cases {
+            assert!(matches!(mode, WidthMode::Fixed(_)), "{name}");
+            let one: Vec<StagePlan> = stages
+                .iter()
+                .map(|s| StagePlan {
+                    workers: 1,
+                    ..s.clone()
+                })
+                .collect();
+            let run = |trunk: bool| {
+                let clock = FakeClock::new();
+                let gate = Gate::new();
+                let _open = OpenOnDrop(gate.clone());
+                let defs = gated_defs(&one, &gate);
+                let c: Arc<dyn Clock> = clock.clone();
+                let p = if trunk {
+                    StagePipeline::Fixed(Pipeline::start_with_clock("t", defs, 2, None, c).unwrap())
+                } else {
+                    let opts = LiveOptions {
+                        clock: c,
+                        is_useful: Arc::new(|_: &u64| true),
+                        probe: Arc::new(|| Err("none".into())),
+                        tune: TuneConfig::default(),
+                        limits: Limits::default(),
+                    };
+                    StagePipeline::start("t", defs, 2, None, mode, opts).unwrap()
+                };
+                assert!(!p.is_live(), "{name}");
+                let out = timeline(&clock, &gate, &p);
+                p.shutdown();
+                out
+            };
+            let (mid, end) = run(false);
+            let (trunk_mid, trunk_end) = run(true);
+            assert_eq!(mid, trunk_mid, "{name}");
+            assert_eq!(end, trunk_end, "{name}");
+            assert_eq!(mid.to_value(), trunk_mid.to_value(), "{name}");
+            assert_eq!(end.since(Some(&mid)), trunk_end.since(Some(&trunk_mid)));
+            // The trunk's figures: nothing committed mid-page; then 2 s starved, 5 s
+            // busy; no `worker_seconds` anywhere.
+            let d = &mid.stages[0];
+            assert_eq!(
+                (d.busy_seconds, d.starved_seconds, d.utilisation),
+                (0.0, 0.0, 0.0)
+            );
+            let d = &end.stages[0];
+            assert_eq!((d.busy_seconds, d.starved_seconds, d.items), (5.0, 2.0, 1));
+            assert_eq!(d.utilisation, 5.0 / 7.0);
+            assert!(end.stages.iter().all(|s| s.worker_seconds.is_none()));
+            let wire = end.to_value().to_string();
+            assert!(!wire.contains("worker_seconds"), "{wire}");
+        }
     }
 
     #[test]
@@ -682,7 +889,9 @@ mod tests {
         }
     }
 
-    fn write_test_cbz(path: &Path, count: usize) {
+    // --- volumes through the production sink ------------------------------------
+
+    fn write_cbz(path: &Path, count: usize) {
         use std::io::Write;
         let file = std::fs::File::create(path).unwrap();
         let mut zip = zip::ZipWriter::new(file);
@@ -690,13 +899,12 @@ mod tests {
             .compression_method(zip::CompressionMethod::Stored);
         for i in 0..count {
             zip.start_file(format!("{i:04}.png"), opts).unwrap();
-            // Distinct payload per page so stage functions can inspect page identity.
             zip.write_all(format!("page-{i}").as_bytes()).unwrap();
         }
         zip.finish().unwrap();
     }
 
-    fn test_session_info() -> SessionInfo {
+    fn session_info() -> SessionInfo {
         SessionInfo {
             engine: "hayai-nova".into(),
             detector: "ppocr-manga".into(),
@@ -708,7 +916,7 @@ mod tests {
         }
     }
 
-    fn test_page(claim: &str, index: usize, rel: &str) -> Page {
+    fn page_of(w: &Work) -> Page {
         Page {
             version: MOKURO_FORMAT_VERSION.to_string(),
             img_width: 800,
@@ -717,384 +925,68 @@ mod tests {
                 bbox: [10, 20, 100, 200],
                 vertical: true,
                 font_size: 24,
-                lines: vec![format!("{claim}:{index}:{rel}")],
+                lines: vec![format!("{}:{}:{}", w.vol.claim, w.index, w.rel)],
                 lines_coords: vec![[[10, 20], [100, 20], [100, 200], [10, 200]]],
             }],
         }
     }
 
-    /// I7: Two overlapping volumes running through the real `EngineRunner` (Turnstile,
-    /// `Pipeline<Work>`, `ocr-sink` router, per-volume `sink`, `write_volume_sidecar`)
-    /// with fixed UUIDs, a delayed early page forcing out-of-order completion, identifiable
-    /// failures (with and without header size), and forced successful live resizes
-    /// (`1 -> 3 -> 1 -> 2`) must produce byte-identical sidecars, identical page/failure
-    /// counts, and identical unsorted `PageProgress` sequences to a fixed-width run.
-    #[test]
-    fn i7_overlapping_volumes_under_live_resizing_match_fixed_sidecars_and_progress() {
-        let dir = tempfile::tempdir().unwrap();
-        let cbz_a = dir.path().join("vol_a.cbz");
-        let cbz_b = dir.path().join("vol_b.cbz");
-        write_test_cbz(&cbz_a, 12);
-        write_test_cbz(&cbz_b, 12);
-
-        struct CaseOut {
-            bytes_a: Vec<u8>,
-            bytes_b: Vec<u8>,
-            counts_a: (u32, u32),
-            counts_b: (u32, u32),
-            prog_a: Vec<PageProgress>,
-            prog_b: Vec<PageProgress>,
-        }
-        let run_case = |live_resize: bool| -> CaseOut {
-            let delay_p0 = Arc::new((Mutex::new(false), Condvar::new()));
-            let delay_p0_c = delay_p0.clone();
-            let delay_p0_router = delay_p0.clone();
-            let p0_entered = Arc::new((Mutex::new(false), Condvar::new()));
-            let p0_entered_c = p0_entered.clone();
-            let detect_done = Arc::new(AtomicU64::new(0));
-            let detect_done_c = detect_done.clone();
-
-            let detect_fn: StageFn<Work> = Arc::new(move |mut w: Work| {
-                // In the live-resizing run, hold volume A's page 0 (at width 3) until
-                // another worker completes page 1 so detect outputs genuinely finish out
-                // of order. Shrinks only begin after page 1 has released page 0.
-                if live_resize && w.vol.claim == "claim-a" && w.index == 0 {
-                    {
-                        let (emu, ecv) = &*p0_entered_c;
-                        *emu.lock() = true;
-                        ecv.notify_all();
-                    }
-                    let (mu, cv) = &*delay_p0_c;
-                    let mut ready = mu.lock();
-                    let deadline = Instant::now() + Duration::from_secs(5);
-                    while !*ready {
-                        assert!(
-                            Instant::now() < deadline,
-                            "timed out waiting for page 1 to overtake page 0"
-                        );
-                        cv.wait_for(&mut ready, Duration::from_millis(50));
-                    }
-                }
-                if w.index == 3 {
-                    // Failure with known image header size -> becomes a blank page in sidecar.
-                    w.size = Some((640, 480));
-                    w.state = State::Failed("simulated decode error with header".into());
-                } else if w.index == 7 {
-                    // Failure without image header size -> omitted from sidecar, counted failed.
-                    w.size = None;
-                    w.state = State::Failed("simulated unreadable header".into());
-                } else {
-                    w.state = State::Done(test_page(&w.vol.claim, w.index, &w.rel));
-                }
-                if live_resize && w.vol.claim == "claim-a" && w.index == 1 {
-                    let (mu, cv) = &*delay_p0_c;
-                    *mu.lock() = true;
-                    cv.notify_all();
-                }
-                detect_done_c.fetch_add(1, Ordering::SeqCst);
-                w
-            });
-            let engine_fn: StageFn<Work> = Arc::new(|w: Work| w);
-
-            let pipeline = Pipeline::start_with_options(
-                if live_resize { "i7-live" } else { "i7-fixed" },
-                vec![
-                    StageDef {
-                        key: STAGE_DETECT.into(),
-                        name: "detect".into(),
-                        device: "cpu".into(),
-                        device_bound: false,
-                        workers: 1,
-                        ceiling: 3,
-                        auto_tune: false,
-                        capacity: 3,
-                        run: detect_fn,
-                    },
-                    StageDef {
-                        key: STAGE_ENGINE.into(),
-                        name: "engine".into(),
-                        device: "gpu:0".into(),
-                        device_bound: true,
-                        workers: 1,
-                        ceiling: 1,
-                        auto_tune: false,
-                        capacity: 3,
-                        run: engine_fn,
-                    },
-                ],
-                4,
-                None,
-                PipelineOptions {
-                    live_widths: live_resize,
-                    ..PipelineOptions::default()
-                },
-            )
-            .unwrap();
-
-            let router_p = pipeline.clone();
-            let router = std::thread::Builder::new()
-                .name("i7-ocr-sink".into())
-                .spawn(move || {
-                    let mut seen_after_overtake = 0u64;
-                    while let Some(work) = router_p.take() {
-                        if live_resize && *delay_p0_router.0.lock() {
-                            seen_after_overtake += 1;
-                            match seen_after_overtake {
-                                2 => assert_eq!(router_p.set_stage_workers(0, 1).unwrap(), 1),
-                                8 => assert_eq!(router_p.set_stage_workers(0, 2).unwrap(), 2),
-                                _ => {}
-                            }
-                        }
-                        work.finish();
-                    }
-                })
-                .unwrap();
-
-            if live_resize {
-                // Widen 1 -> 3 immediately so worker 1 can overtake held page 0 on worker 0!
-                assert_eq!(pipeline.set_stage_workers(0, 3).unwrap(), 3);
-            }
-
-            let runner = Arc::new(EngineRunner {
-                info: test_session_info(),
-                pipeline,
-                router: Mutex::new(Some(router)),
-                feed: Turnstile::default(),
-                broken: Mutex::new(None),
-                ceilings: BTreeMap::new(),
-                _engines: Arc::new(Engines {
-                    reader: None,
-                    blocks: None,
-                    recognizer: None,
-                }),
-            });
-            // Unblock page 0 on unwind BEFORE `runner` drops so `EngineRunner::drop` never hangs.
-            struct UnlockOnDrop(Arc<(Mutex<bool>, Condvar)>);
-            impl Drop for UnlockOnDrop {
-                fn drop(&mut self) {
-                    *self.0.0.lock() = true;
-                    self.0.1.notify_all();
-                }
-            }
-            let _unlock_p0 = UnlockOnDrop(delay_p0.clone());
-
-            let out_a = dir.path().join(if live_resize {
-                "a-live.mokuro"
-            } else {
-                "a-fixed.mokuro"
-            });
-            let out_b = dir.path().join(if live_resize {
-                "b-live.mokuro"
-            } else {
-                "b-fixed.mokuro"
-            });
-            let meta_a = VolumeMeta {
-                claim: "claim-a".into(),
-                title: "Series".into(),
-                volume: "Vol 1".into(),
-                title_uuid: Some("00000000-0000-4000-8000-000000000001".into()),
-                volume_uuid: Some("00000000-0000-4000-8000-000000000011".into()),
-                stem: "vol_a".into(),
-                sidecar_name: "Vol 1.mokuro".into(),
-            };
-            let meta_b = VolumeMeta {
-                claim: "claim-b".into(),
-                title: "Series".into(),
-                volume: "Vol 2".into(),
-                title_uuid: Some("00000000-0000-4000-8000-000000000001".into()),
-                volume_uuid: Some("00000000-0000-4000-8000-000000000012".into()),
-                stem: "vol_b".into(),
-                sidecar_name: "Vol 2.mokuro".into(),
-            };
-
-            let prog_a: Arc<Mutex<Vec<PageProgress>>> = Arc::new(Mutex::new(Vec::new()));
-            let prog_b: Arc<Mutex<Vec<PageProgress>>> = Arc::new(Mutex::new(Vec::new()));
-            let (done_tx, done_rx) = std::sync::mpsc::channel();
-
-            let r_a = runner.clone();
-            let cbz_a_c = cbz_a.clone();
-            let out_a_c = out_a.clone();
-            let pa = prog_a.clone();
-            let tx_a = done_tx.clone();
-            let t_a = std::thread::spawn(move || {
-                let cancel = CancelToken::new();
-                let res = r_a
-                    .run_volume(&cbz_a_c, &meta_a, &out_a_c, &|p| pa.lock().push(p), &cancel)
-                    .unwrap();
-                let _ = tx_a.send(("a", res.pages, res.failed_pages));
-            });
-
-            if live_resize {
-                // Wait until Volume A has entered detect before launching Volume B so A
-                // always holds ticket 0 while overlapping with B in the pipeline.
-                let (emu, ecv) = &*p0_entered;
-                let mut entered = emu.lock();
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while !*entered {
-                    assert!(Instant::now() < deadline);
-                    ecv.wait_for(&mut entered, Duration::from_millis(50));
-                }
-            }
-
-            let r_b = runner.clone();
-            let cbz_b_c = cbz_b.clone();
-            let out_b_c = out_b.clone();
-            let pb = prog_b.clone();
-            let tx_b = done_tx;
-            let t_b = std::thread::spawn(move || {
-                let cancel = CancelToken::new();
-                let res = r_b
-                    .run_volume(&cbz_b_c, &meta_b, &out_b_c, &|p| pb.lock().push(p), &cancel)
-                    .unwrap();
-                let _ = tx_b.send(("b", res.pages, res.failed_pages));
-            });
-
-            let mut counts_a = (0, 0);
-            let mut counts_b = (0, 0);
-            for _ in 0..2 {
-                let (which, pages, failed) = done_rx
-                    .recv_timeout(Duration::from_secs(10))
-                    .expect("overlapping volume run timed out");
-                if which == "a" {
-                    counts_a = (pages, failed);
-                } else {
-                    counts_b = (pages, failed);
-                }
-            }
-            t_a.join().unwrap();
-            t_b.join().unwrap();
-            drop(runner);
-
-            let bytes_a = std::fs::read(&out_a).unwrap();
-            let bytes_b = std::fs::read(&out_b).unwrap();
-            let pa_out = prog_a.lock().clone();
-            let pb_out = prog_b.lock().clone();
-            CaseOut {
-                bytes_a,
-                bytes_b,
-                counts_a,
-                counts_b,
-                prog_a: pa_out,
-                prog_b: pb_out,
-            }
-        };
-
-        let fixed = run_case(false);
-        let live = run_case(true);
-
-        // 12 total pages: 10 succeeded + 1 blank (idx 3) = 11 written pages, 2 failed pages.
-        assert_eq!(fixed.counts_a, (11, 2));
-        assert_eq!(fixed.counts_b, (11, 2));
-        assert_eq!(live.counts_a, fixed.counts_a);
-        assert_eq!(live.counts_b, fixed.counts_b);
-        // Exact byte-for-byte sidecar identity!
-        assert_eq!(
-            live.bytes_a, fixed.bytes_a,
-            "volume A sidecar bytes differed under live resizing"
-        );
-        assert_eq!(
-            live.bytes_b, fixed.bytes_b,
-            "volume B sidecar bytes differed under live resizing"
-        );
-        // Exact UNSORTED per-volume progress sequence!
-        assert_eq!(
-            live.prog_a, fixed.prog_a,
-            "volume A progress order differed"
-        );
-        assert_eq!(
-            live.prog_b, fixed.prog_b,
-            "volume B progress order differed"
-        );
+    /// What every run of a volume must agree on.
+    #[derive(Debug, PartialEq)]
+    struct VolumeOut {
+        sidecar: Vec<u8>,
+        pages: u32,
+        failed: u32,
+        progress: Vec<PageProgress>,
     }
 
-    /// I5: Cancelling Volume A via its real `CancelToken` (even with zero discarded
-    /// output reaching `take`) immediately reverts an active probe on the shared pipeline
-    /// while overlapping Volume B continues completing.
-    #[test]
-    fn i5_volume_cancel_invalidates_active_probe_while_overlapping_volume_continues() {
-        let dir = tempfile::tempdir().unwrap();
-        let cbz_a = dir.path().join("cancel_a.cbz");
-        let cbz_b = dir.path().join("cont_b.cbz");
-        write_test_cbz(&cbz_a, 4);
-        write_test_cbz(&cbz_b, 4);
+    fn meta(claim: &str, n: u8) -> VolumeMeta {
+        VolumeMeta {
+            claim: claim.into(),
+            title: "Series".into(),
+            volume: format!("Vol {n}"),
+            title_uuid: Some("00000000-0000-4000-8000-000000000001".into()),
+            volume_uuid: Some(format!("00000000-0000-4000-8000-00000000001{n}")),
+            stem: format!("vol_{n}"),
+            sidecar_name: format!("Vol {n}.mokuro"),
+        }
+    }
 
-        let a_gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let a_gate_c = a_gate.clone();
-        let a_in_detect = Arc::new((Mutex::new(false), Condvar::new()));
-        let a_in_detect_c = a_in_detect.clone();
-
-        let detect_fn: StageFn<Work> = Arc::new(move |mut w: Work| {
-            if w.vol.claim == "cancel-a" && w.index == 0 {
-                let (mu, cv) = &*a_in_detect_c;
-                *mu.lock() = true;
-                cv.notify_all();
-                let (gmu, gcv) = &*a_gate_c;
-                let mut open = gmu.lock();
-                while !*open {
-                    gcv.wait(&mut open);
-                }
+    /// The page stage of these tests: page 3 of A fails with a known size (a blank
+    /// page), page 4 of B fails without one (omitted); the rest are done. `hold` is
+    /// the gate page A0 waits at.
+    fn page_stage(hold: Option<Gate>) -> StageFn<Work> {
+        Arc::new(move |mut w: Work| {
+            if let Some(g) = &hold
+                && w.vol.claim == "a"
+                && w.index == 0
+            {
+                g.pass();
             }
-            w.state = State::Done(test_page(&w.vol.claim, w.index, &w.rel));
-            w
-        });
-        let engine_fn: StageFn<Work> = Arc::new(|w: Work| w);
-
-        let pipeline = Pipeline::start_with_options(
-            "i5-cancel",
-            vec![
-                StageDef {
-                    key: STAGE_DETECT.into(),
-                    name: "detect".into(),
-                    device: "cpu".into(),
-                    device_bound: false,
-                    workers: 1,
-                    ceiling: 3,
-                    auto_tune: true,
-                    capacity: 4,
-                    run: detect_fn,
-                },
-                StageDef {
-                    key: STAGE_ENGINE.into(),
-                    name: "engine".into(),
-                    device: "gpu:0".into(),
-                    device_bound: true,
-                    workers: 1,
-                    ceiling: 1,
-                    auto_tune: false,
-                    capacity: 4,
-                    run: engine_fn,
-                },
-            ],
-            4,
-            None,
-            PipelineOptions {
-                is_useful: Some(Arc::new(|w: &Work| {
-                    matches!(w.state, State::Done(_))
-                        && !w.vol.cancelled.load(Ordering::Relaxed)
-                        && !w.vol.cancel.is_cancelled()
-                })),
-                ..PipelineOptions::default()
-            },
-        )
-        .unwrap();
-
-        // Install an active probe at width 2 (simulating an in-flight widen probe).
-        pipeline.force_active_probe_for_test(0, 1, 2);
-        assert_eq!(pipeline.active_widths()[0], 2);
-
-        let router_p = pipeline.clone();
-        let router = std::thread::Builder::new()
-            .name("i5-ocr-sink".into())
-            .spawn(move || {
-                while let Some(work) = router_p.take() {
-                    work.finish();
+            match (w.vol.claim.as_str(), w.index) {
+                ("a", 3) => {
+                    w.size = Some((640, 480));
+                    w.state = State::Failed("decode error".into());
                 }
-            })
-            .unwrap();
+                ("b", 4) => {
+                    w.size = None;
+                    w.state = State::Failed("unreadable".into());
+                }
+                _ => w.state = State::Done(page_of(&w)),
+            }
+            w
+        })
+    }
 
-        let runner = Arc::new(EngineRunner {
-            info: test_session_info(),
-            pipeline: pipeline.clone(),
+    fn runner_with(
+        pipeline: StagePipeline<Work>,
+        mode: WidthMode,
+        router: std::thread::JoinHandle<()>,
+    ) -> Arc<EngineRunner> {
+        Arc::new(EngineRunner {
+            info: session_info(),
+            pipeline,
+            mode,
             router: Mutex::new(Some(router)),
             feed: Turnstile::default(),
             broken: Mutex::new(None),
@@ -1104,79 +996,222 @@ mod tests {
                 blocks: None,
                 recognizer: None,
             }),
-        });
-        struct UnlockOnDrop(Arc<(Mutex<bool>, Condvar)>);
-        impl Drop for UnlockOnDrop {
-            fn drop(&mut self) {
-                *self.0.0.lock() = true;
-                self.0.1.notify_all();
-            }
-        }
-        let _unlock_a = UnlockOnDrop(a_gate.clone());
+        })
+    }
 
-        let cancel_a = CancelToken::new();
-        let cancel_a_c = cancel_a.clone();
-        let r_a = runner.clone();
-        let out_a = dir.path().join("cancel_a.mokuro");
-        let meta_a = VolumeMeta {
-            claim: "cancel-a".into(),
-            title: "S".into(),
-            volume: "A".into(),
-            title_uuid: None,
-            volume_uuid: None,
-            stem: "cancel_a".into(),
-            sidecar_name: "A.mokuro".into(),
-        };
-        let t_a = std::thread::spawn(move || {
-            r_a.run_volume(&cbz_a, &meta_a, &out_a, &|_| {}, &cancel_a_c)
-        });
+    fn defs(detect: StageFn<Work>, workers: u32) -> Vec<StageDef<Work>> {
+        vec![
+            StageDef {
+                key: STAGE_DETECT.into(),
+                name: "detect".into(),
+                device: "cpu".into(),
+                device_bound: false,
+                workers,
+                capacity: 3,
+                run: detect,
+            },
+            StageDef {
+                key: STAGE_ENGINE.into(),
+                name: "engine".into(),
+                device: "gpu:0".into(),
+                device_bound: true,
+                workers: 1,
+                capacity: 3,
+                run: Arc::new(|w| w),
+            },
+        ]
+    }
 
-        // Wait until Volume A's page 0 is inside detect (still held at `a_gate`, so ZERO
-        // outputs from Volume A reach `take()`!).
-        {
-            let (mu, cv) = &*a_in_detect;
-            let mut entered = mu.lock();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !*entered {
-                assert!(Instant::now() < deadline);
-                cv.wait_for(&mut entered, Duration::from_millis(50));
-            }
-        }
-
-        // Cancel Volume A while page 0 is still held -> `EngineRunner` must directly
-        // invalidate and revert the active probe back to width 1 without waiting for any
-        // output from Volume A!
-        cancel_a.cancel();
-        let res_a = t_a.join().unwrap();
-        assert!(matches!(res_a, Err(RunError::Cancelled)));
-        assert_eq!(
-            pipeline.active_widths()[0],
-            1,
-            "cancelling Volume A must immediately revert active probe to 1"
+    fn run_volume_on(
+        runner: &Arc<EngineRunner>,
+        dir: &Path,
+        claim: &'static str,
+        n: u8,
+    ) -> std::thread::JoinHandle<VolumeOut> {
+        let runner = runner.clone();
+        let (cbz, out) = (
+            dir.join(format!("{claim}.cbz")),
+            dir.join(format!("{claim}-{n}.mokuro")),
         );
+        std::thread::spawn(move || {
+            let progress = Mutex::new(Vec::new());
+            let done = runner
+                .run_volume(
+                    &cbz,
+                    &meta(claim, n),
+                    &out,
+                    &|p| progress.lock().push(p),
+                    &CancelToken::new(),
+                )
+                .unwrap();
+            VolumeOut {
+                sidecar: std::fs::read(&out).unwrap(),
+                pages: done.pages,
+                failed: done.failed_pages,
+                progress: progress.into_inner(),
+            }
+        })
+    }
 
-        // Release Volume A's held page 0 and run Volume B to completion cleanly.
-        {
-            let (gmu, gcv) = &*a_gate;
-            *gmu.lock() = true;
-            gcv.notify_all();
-        }
-        let meta_b = VolumeMeta {
-            claim: "cont-b".into(),
-            title: "S".into(),
-            volume: "B".into(),
-            title_uuid: None,
-            volume_uuid: None,
-            stem: "cont_b".into(),
-            sidecar_name: "B.mokuro".into(),
+    /// Property 5 (I7): two overlapping volumes through the production sink, with
+    /// pages finishing out of order and the width changing while both are in flight,
+    /// give byte-identical sidecars, the same counts and the same progress events as
+    /// a fixed one-worker run. The router acknowledges A1 and a page of B while A0 is
+    /// still held, so the inversion and the overlap are asserted, not hoped for.
+    #[test]
+    fn overlapping_volumes_under_live_widths_match_a_fixed_run() {
+        let dir = tempfile::tempdir().unwrap();
+        write_cbz(&dir.path().join("a.cbz"), 6);
+        write_cbz(&dir.path().join("b.cbz"), 6);
+
+        // The fixed reference: one detect worker, nothing held, one volume at a time.
+        let reference = {
+            let p = StagePipeline::Fixed(
+                Pipeline::start("ref", defs(page_stage(None), 1), 2, None).unwrap(),
+            );
+            let r = p.clone();
+            let router = std::thread::spawn(move || {
+                while let Some(w) = r.take() {
+                    w.finish();
+                }
+            });
+            let runner = runner_with(p, WidthMode::Fixed(FixedReason::Off), router);
+            let a = run_volume_on(&runner, dir.path(), "a", 1).join().unwrap();
+            let b = run_volume_on(&runner, dir.path(), "b", 2).join().unwrap();
+            (a, b)
         };
-        let out_b = dir.path().join("cont_b.mokuro");
-        let cancel_b = CancelToken::new();
-        let res_b = runner
-            .run_volume(&cbz_b, &meta_b, &out_b, &|_| {}, &cancel_b)
-            .unwrap();
-        assert_eq!(res_b.pages, 4);
-        assert_eq!(res_b.failed_pages, 0);
-        drop(runner);
+
+        let hold = Gate::new();
+        let _open = OpenOnDrop(hold.clone());
+        let clock = FakeClock::new();
+        let spec = LiveSpec {
+            stage: 0,
+            floor: 1,
+            planned: 1,
+            ceiling: 3,
+        };
+        let live = LivePipeline::start(
+            "live",
+            &defs(page_stage(Some(hold.clone())), 1),
+            2,
+            None,
+            spec,
+            live_options(clock.clone()),
+        )
+        .unwrap();
+        live.with_tuner(|t, _| ((), t.force_width(3)));
+        let order: Arc<Mutex<Vec<(String, usize)>>> = Arc::default();
+        let router = {
+            let (p, order, hold) = (live.clone(), order.clone(), hold.clone());
+            std::thread::spawn(move || {
+                let mut released = false;
+                while let Some(w) = p.take() {
+                    let mut seen = order.lock();
+                    seen.push((w.vol.claim.clone(), w.index));
+                    let a1 = seen.iter().any(|(c, i)| c == "a" && *i == 1);
+                    let b = seen.iter().any(|(c, _)| c == "b");
+                    drop(seen);
+                    if !released && a1 && b {
+                        released = true;
+                        p.with_tuner(|t, _| ((), t.force_width(1)));
+                        hold.release(1);
+                    }
+                    w.finish();
+                }
+            })
+        };
+        let runner = runner_with(
+            StagePipeline::Live(live.clone()),
+            WidthMode::Live(spec),
+            router,
+        );
+        let a = run_volume_on(&runner, dir.path(), "a", 1);
+        hold.wait_entered(1); // A holds the first ticket and is in flight
+        let b = run_volume_on(&runner, dir.path(), "b", 2);
+        let (a, b) = (a.join().unwrap(), b.join().unwrap());
+
+        let seen = order.lock().clone();
+        let at = |c: &str, i: usize| seen.iter().position(|(x, j)| x == c && *j == i).unwrap();
+        assert!(at("a", 1) < at("a", 0), "A1 came out before A0: {seen:?}");
+        assert!(
+            seen[..at("a", 0)].iter().any(|(c, _)| c == "b"),
+            "B was in flight before A finished: {seen:?}"
+        );
+        assert_eq!(live.width(), 1, "the width changed under both volumes");
+        assert_eq!((a.pages, a.failed, b.pages, b.failed), (6, 1, 5, 1));
+        assert_eq!(a, reference.0, "volume A");
+        assert_eq!(b, reference.1, "volume B");
+    }
+
+    /// A volume cancelled while none of its pages has come out, with the next volume
+    /// in flight, reverts a probe at once: the revert is seen before any page of the
+    /// cancelled volume reaches the router (I5).
+    #[test]
+    fn a_cancelled_volume_reverts_a_probe_before_any_of_its_pages_return() {
+        let dir = tempfile::tempdir().unwrap();
+        write_cbz(&dir.path().join("a.cbz"), 2);
+        write_cbz(&dir.path().join("b.cbz"), 3);
+        let hold_a = Gate::new();
+        let _open = OpenOnDrop(hold_a.clone());
+        let h = hold_a.clone();
+        let detect: StageFn<Work> = Arc::new(move |mut w: Work| {
+            if w.vol.claim == "a" {
+                h.pass();
+            }
+            w.state = State::Done(page_of(&w));
+            w
+        });
+        let clock = FakeClock::new();
+        let spec = LiveSpec {
+            stage: 0,
+            floor: 1,
+            planned: 3,
+            ceiling: 4,
+        };
+        let live = LivePipeline::start(
+            "cx",
+            &defs(detect, 3),
+            4,
+            None,
+            spec,
+            live_options(clock.clone()),
+        )
+        .unwrap();
+        let out_a = Arc::new(AtomicU64::new(0));
+        let router = {
+            let (p, out_a) = (live.clone(), out_a.clone());
+            std::thread::spawn(move || {
+                while let Some(w) = p.take() {
+                    if w.vol.claim == "a" {
+                        out_a.fetch_add(1, Ordering::SeqCst);
+                    }
+                    w.finish();
+                }
+            })
+        };
+        let runner = runner_with(
+            StagePipeline::Live(live.clone()),
+            WidthMode::Live(spec),
+            router,
+        );
+        let cancel = CancelToken::new();
+        let a = {
+            let (runner, cancel) = (runner.clone(), cancel.clone());
+            let (cbz, out) = (dir.path().join("a.cbz"), dir.path().join("a.mokuro"));
+            std::thread::spawn(move || {
+                runner.run_volume(&cbz, &meta("a", 1), &out, &|_| {}, &cancel)
+            })
+        };
+        hold_a.wait_entered(2); // all of A is held in detect; one worker is free
+        let b = run_volume_on(&runner, dir.path(), "b", 2);
+        let b = b.join().unwrap(); // B passed A while A was held
+        assert_eq!(b.pages, 3);
+        live.with_tuner(|t, now| ((), t.force_probe(now, crate::live::Dir::Up, 1.0)));
+        assert_eq!(live.width(), 4);
+        cancel.cancel();
+        within(|| live.width() == 3);
+        assert_eq!(out_a.load(Ordering::SeqCst), 0, "no page of A had come out");
+        hold_a.open();
+        assert!(matches!(a.join().unwrap(), Err(RunError::Cancelled)));
     }
 }

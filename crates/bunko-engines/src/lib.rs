@@ -34,13 +34,17 @@
 //! own tooling; the protocol carries progress).
 
 mod block_layout;
+pub mod live;
 pub mod models;
 pub mod page;
 pub mod plan;
 pub mod precision;
+pub mod pressure;
 pub mod runtime;
 pub mod session;
 pub mod stages;
+#[cfg(test)]
+mod testkit;
 #[cfg(feature = "nc-models")]
 pub mod textbox;
 #[cfg(feature = "torch")]
@@ -2497,9 +2501,7 @@ impl EnginePipeline {
         });
         let source = detect_workers as u32 + SOURCE_EXTRA;
         let ceilings = plan::width_ceilings(&stages, &host);
-        let live_tuning = purpose == SessionPurpose::Volume;
-        let runner =
-            EngineRunner::start(info, engines, road, &stages, source, ceilings, live_tuning)?;
+        let runner = EngineRunner::start(info, engines, road, &stages, source, ceilings, purpose)?;
         info!(
             "{} ({engine}) ready in {:.1}s: {pipeline}",
             spec.name,
@@ -2560,8 +2562,10 @@ impl PagePipeline for EnginePipeline {
         }
     }
 
+    /// Without a stated purpose a session runs at fixed widths: only a caller that
+    /// asks for live widths ([`SessionPurpose::Volume`]) can get them.
     fn open(&self, spec: &RowSpec) -> Result<Box<dyn VolumeRunner>, String> {
-        self.open_with_purpose(spec, SessionPurpose::Volume)
+        self.open_with_purpose(spec, SessionPurpose::VolumeFixed)
     }
 
     fn open_with_purpose(
