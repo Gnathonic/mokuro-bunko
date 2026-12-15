@@ -18,6 +18,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 /// A JSON number as Python holds it: `int` (arbitrary precision) or `float`.
@@ -304,6 +305,15 @@ pub fn strip_bom(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
+/// Streaming summary of a sidecar's `"pages"` array, accumulating page count, naming
+/// completeness, and distinct `img_path` strings directly without a per-page vector.
+#[derive(Debug, Clone)]
+pub struct SidecarPagesView {
+    pub count: usize,
+    pub all_named: bool,
+    pub distinct: BTreeSet<String>,
+}
+
 /// Fields extracted from a top-level sidecar JSON object by [`parse_sidecar_object`]
 /// without materializing `pages[*].blocks` or unrelated keys.
 #[derive(Debug, Clone)]
@@ -314,10 +324,8 @@ pub struct SidecarObjectView {
     pub ocr_engine: Option<JsonObject>,
     /// Whether the final top-level `"version"` value is a non-empty string.
     pub has_non_empty_version: bool,
-    /// When the final top-level `"pages"` value is a JSON array, each element's final
-    /// string `"img_path"` (or `None` if the element is not an object or has no string
-    /// `"img_path"`).
-    pub pages: Option<Vec<Option<String>>>,
+    /// When the final top-level `"pages"` value is a JSON array, its accumulated summary.
+    pub pages: Option<SidecarPagesView>,
 }
 
 /// Stream a Python-JSON document with the exact grammar of [`parse`], returning
@@ -854,15 +862,21 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn sidecar_pages_array(&mut self) -> Result<Vec<Option<String>>, JsonError> {
+    fn sidecar_pages_array(&mut self) -> Result<SidecarPagesView, JsonError> {
         self.enter()?;
         self.pos += 1; // '['
-        let mut pages = Vec::new();
+        let mut count = 0usize;
+        let mut all_named = true;
+        let mut distinct = BTreeSet::new();
         self.skip_ws();
         if self.bytes.get(self.pos) == Some(&b']') {
             self.pos += 1;
             self.depth -= 1;
-            return Ok(pages);
+            return Ok(SidecarPagesView {
+                count,
+                all_named,
+                distinct,
+            });
         }
         loop {
             let img_path = if self.bytes.get(self.pos) == Some(&b'{') {
@@ -871,7 +885,15 @@ impl<'a> Parser<'a> {
                 self.skip_value()?;
                 None
             };
-            pages.push(img_path);
+            count += 1;
+            match img_path {
+                Some(name) => {
+                    distinct.insert(name);
+                }
+                None => {
+                    all_named = false;
+                }
+            }
             self.skip_ws();
             match self.bytes.get(self.pos) {
                 Some(b',') => {
@@ -886,7 +908,11 @@ impl<'a> Parser<'a> {
             }
         }
         self.depth -= 1;
-        Ok(pages)
+        Ok(SidecarPagesView {
+            count,
+            all_named,
+            distinct,
+        })
     }
 
     fn sidecar_page_object(&mut self) -> Result<Option<String>, JsonError> {

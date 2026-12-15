@@ -41,7 +41,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bunko_db::{Database, SidecarFactsKey};
-use bunko_library::pyjson::{self, JsonNum, JsonObject, SidecarObjectView};
+use bunko_library::pyjson::{
+    self, JsonNum, JsonObject, JsonValue, SidecarObjectView, SidecarPagesView,
+};
 use bunko_store::{Meta, Version, fs};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -129,8 +131,7 @@ fn names_digest<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
 }
 
 impl PageFacts {
-    #[cfg(test)]
-    fn of(pages: &[bunko_library::pyjson::JsonValue]) -> PageFacts {
+    fn of(pages: &[JsonValue]) -> PageFacts {
         let named: Vec<Option<&str>> = pages
             .iter()
             .map(|p| {
@@ -139,23 +140,27 @@ impl PageFacts {
                     .and_then(|v| v.as_str())
             })
             .collect();
-        PageFacts::from_names(&named)
-    }
-
-    fn from_owned_names(pages: &[Option<String>]) -> PageFacts {
-        let named: Vec<Option<&str>> = pages.iter().map(Option::as_deref).collect();
-        PageFacts::from_names(&named)
-    }
-
-    fn from_names(named: &[Option<&str>]) -> PageFacts {
         let distinct: BTreeSet<&str> = named.iter().flatten().copied().collect();
         PageFacts {
-            count: named.len(),
+            count: pages.len(),
             all_named: named.iter().all(Option::is_some),
             distinct: distinct.len(),
             digest: names_digest(distinct.iter().copied()),
-            repeated: (distinct.len() < named.len())
+            repeated: (distinct.len() < pages.len())
                 .then(|| distinct.iter().map(|n| n.to_string()).collect()),
+        }
+    }
+
+    fn from_view(view: SidecarPagesView) -> PageFacts {
+        let distinct_len = view.distinct.len();
+        let digest = names_digest(view.distinct.iter().map(String::as_str));
+        let repeated = (distinct_len < view.count).then(|| view.distinct.into_iter().collect());
+        PageFacts {
+            count: view.count,
+            all_named: view.all_named,
+            distinct: distinct_len,
+            digest,
+            repeated,
         }
     }
 
@@ -201,7 +206,6 @@ impl BlockFacts {
 }
 
 impl ObjectFacts {
-    #[cfg(test)]
     pub fn of(data: &JsonObject) -> ObjectFacts {
         ObjectFacts {
             edited: data.get("edited").and_then(|v| v.as_object()).is_some(),
@@ -225,217 +229,36 @@ impl ObjectFacts {
             edited: view.edited_is_object,
             block: view.ocr_engine.as_ref().map(BlockFacts::of),
             version: view.has_non_empty_version,
-            pages: view.pages.as_deref().map(PageFacts::from_owned_names),
+            pages: view.pages.map(PageFacts::from_view),
         }
     }
 }
 
 impl JsonFacts {
-    #[cfg(test)]
     fn of(data: &Value) -> JsonFacts {
         JsonFacts {
             edited: data.get("edited").is_some(),
             engine: super::upgrade::engine_of(data),
         }
     }
-
-    /// Parse `JsonFacts` via `serde_json` without allocating a `Value` DOM for `pages`
-    /// or other discarded subtrees. Every skipped value is consumed through
-    /// `deserialize_any` (never `IgnoredAny`), preserving `serde_json::Value`'s exact
-    /// number range checks (`1e999`, `NaN`), string escapes, nesting limit (128), and
-    /// trailing-token checks.
-    fn parse_streamed(bytes: &[u8]) -> Option<JsonFacts> {
-        struct ValidatingKey;
-        impl<'de> serde::Deserialize<'de> for ValidatingKey {
-            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                struct KeyVisitor;
-                impl<'de> serde::de::Visitor<'de> for KeyVisitor {
-                    type Value = ValidatingKey;
-                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                        f.write_str("a JSON object key")
-                    }
-                    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-                        Ok(ValidatingKey)
-                    }
-                    fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
-                        Ok(ValidatingKey)
-                    }
-                }
-                d.deserialize_str(KeyVisitor)
-            }
-        }
-
-        struct ValidatingDiscard;
-        impl<'de> serde::Deserialize<'de> for ValidatingDiscard {
-            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                struct DiscardVisitor;
-                impl<'de> serde::de::Visitor<'de> for DiscardVisitor {
-                    type Value = ValidatingDiscard;
-                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                        f.write_str("any valid JSON value")
-                    }
-                    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                        Ok(ValidatingDiscard)
-                    }
-                    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                        Ok(ValidatingDiscard)
-                    }
-                    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                        Ok(ValidatingDiscard)
-                    }
-                    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                        Ok(ValidatingDiscard)
-                    }
-                    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-                        Ok(ValidatingDiscard)
-                    }
-                    fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
-                        Ok(ValidatingDiscard)
-                    }
-                    fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                        Ok(ValidatingDiscard)
-                    }
-                    fn visit_none<E>(self) -> Result<Self::Value, E> {
-                        Ok(ValidatingDiscard)
-                    }
-                    fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                        self,
-                        mut seq: A,
-                    ) -> Result<Self::Value, A::Error> {
-                        while seq.next_element::<ValidatingDiscard>()?.is_some() {}
-                        Ok(ValidatingDiscard)
-                    }
-                    fn visit_map<A: serde::de::MapAccess<'de>>(
-                        self,
-                        mut map: A,
-                    ) -> Result<Self::Value, A::Error> {
-                        while map
-                            .next_entry::<ValidatingKey, ValidatingDiscard>()?
-                            .is_some()
-                        {}
-                        Ok(ValidatingDiscard)
-                    }
-                }
-                d.deserialize_any(DiscardVisitor)
-            }
-        }
-
-        struct RootKey<'de>(std::borrow::Cow<'de, str>);
-        impl<'de> serde::Deserialize<'de> for RootKey<'de> {
-            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                struct RootKeyVisitor;
-                impl<'de> serde::de::Visitor<'de> for RootKeyVisitor {
-                    type Value = RootKey<'de>;
-                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                        f.write_str("a top-level JSON key")
-                    }
-                    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
-                        Ok(RootKey(std::borrow::Cow::Borrowed(v)))
-                    }
-                    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                        Ok(RootKey(std::borrow::Cow::Owned(v.to_owned())))
-                    }
-                    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
-                        Ok(RootKey(std::borrow::Cow::Owned(v)))
-                    }
-                }
-                d.deserialize_str(RootKeyVisitor)
-            }
-        }
-
-        struct StreamedJson(JsonFacts);
-        impl<'de> serde::Deserialize<'de> for StreamedJson {
-            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                struct RootVisitor;
-                impl<'de> serde::de::Visitor<'de> for RootVisitor {
-                    type Value = StreamedJson;
-                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                        f.write_str("any valid JSON value")
-                    }
-                    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                        Ok(StreamedJson(JsonFacts::default()))
-                    }
-                    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                        Ok(StreamedJson(JsonFacts::default()))
-                    }
-                    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                        Ok(StreamedJson(JsonFacts::default()))
-                    }
-                    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                        Ok(StreamedJson(JsonFacts::default()))
-                    }
-                    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-                        Ok(StreamedJson(JsonFacts::default()))
-                    }
-                    fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
-                        Ok(StreamedJson(JsonFacts::default()))
-                    }
-                    fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                        Ok(StreamedJson(JsonFacts::default()))
-                    }
-                    fn visit_none<E>(self) -> Result<Self::Value, E> {
-                        Ok(StreamedJson(JsonFacts::default()))
-                    }
-                    fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                        self,
-                        mut seq: A,
-                    ) -> Result<Self::Value, A::Error> {
-                        while seq.next_element::<ValidatingDiscard>()?.is_some() {}
-                        Ok(StreamedJson(JsonFacts::default()))
-                    }
-                    fn visit_map<A: serde::de::MapAccess<'de>>(
-                        self,
-                        mut map: A,
-                    ) -> Result<Self::Value, A::Error> {
-                        let mut edited = false;
-                        let mut ocr_engine: Option<Value> = None;
-                        while let Some(RootKey(key)) = map.next_key::<RootKey<'de>>()? {
-                            match key.as_ref() {
-                                "edited" => {
-                                    edited = true;
-                                    let _ = map.next_value::<ValidatingDiscard>()?;
-                                }
-                                "ocr_engine" => {
-                                    ocr_engine = Some(map.next_value::<Value>()?);
-                                }
-                                _ => {
-                                    let _ = map.next_value::<ValidatingDiscard>()?;
-                                }
-                            }
-                        }
-                        let engine = ocr_engine
-                            .as_ref()
-                            .and_then(Value::as_object)
-                            .and_then(|b| {
-                                let id = b
-                                    .get("id")
-                                    .and_then(Value::as_str)
-                                    .filter(|id| !id.is_empty())?
-                                    .to_string();
-                                Some((id, super::upgrade::block_revision(b)))
-                            });
-                        Ok(StreamedJson(JsonFacts { edited, engine }))
-                    }
-                }
-                d.deserialize_any(RootVisitor)
-            }
-        }
-
-        serde_json::from_slice::<StreamedJson>(super::upgrade::strip_bom(bytes))
-            .ok()
-            .map(|s| s.0)
-    }
 }
 
 impl SidecarFacts {
     /// The facts of a sidecar's whole plain bytes (after gunzip).
+    ///
+    /// The Python-JSON pass streams through `pyjson::parse_sidecar_object` without
+    /// building page block trees; the serde stamp pass keeps the full `serde_json::Value`
+    /// reader so feature-dependent `Value` semantics (such as `raw_value`, enabled via
+    /// axum) cannot diverge from the trunk; the seal reader runs independently.
     pub fn of(bytes: &[u8]) -> SidecarFacts {
         let object = std::str::from_utf8(bytes)
             .ok()
             .and_then(|text| pyjson::parse_sidecar_object(pyjson::strip_bom(text)).ok())
             .flatten()
             .map(ObjectFacts::from_view);
-        let json = JsonFacts::parse_streamed(bytes);
+        let json = serde_json::from_slice::<Value>(super::upgrade::strip_bom(bytes))
+            .ok()
+            .map(|d| JsonFacts::of(&d));
         SidecarFacts {
             object,
             json,
@@ -1104,7 +927,7 @@ mod tests {
             .ok()
             .and_then(|text| pyjson::parse(pyjson::strip_bom(text)).ok())
             .and_then(|v| match v {
-                bunko_library::pyjson::JsonValue::Object(data) => Some(ObjectFacts::of(&data)),
+                JsonValue::Object(data) => Some(ObjectFacts::of(&data)),
                 _ => None,
             });
         let json = serde_json::from_slice::<Value>(super::super::upgrade::strip_bom(bytes))
@@ -1196,6 +1019,21 @@ mod tests {
             (
                 "overflow_in_pages_blocks",
                 br#"{"version":"0.2.4","ocr_engine":{"id":"hayai-nova","revision":1},"pages":[{"img_path":"001.jpg","blocks":[{"font_size":1e999}]}]}"#.to_vec(),
+            ),
+            // C1: serde_json's `raw_value` feature (enabled by axum) treats an object's
+            // first key `$serde_json::private::RawValue` specially and rejects non-string
+            // values; the sealed file must NOT be treated as superseded.
+            (
+                "raw_value_magic_key_nested",
+                br#"{"ocr_engine":{"id":"hayai-nova","revision":1,"seal":"v1:d5aae4ccf3888ca9bf36a649bbee80a89c6103d8c0c0d16bdcf4e350cda8793b"},"pages":[],"extra":{"$serde_json::private::RawValue":0}}"#.to_vec(),
+            ),
+            (
+                "raw_value_magic_key_escaped",
+                br#"{"ocr_engine":{"id":"hayai-nova","revision":1,"seal":"v1:d5aae4ccf3888ca9bf36a649bbee80a89c6103d8c0c0d16bdcf4e350cda8793b"},"pages":[],"extra":{"\u0024serde_json::private::RawValue":0}}"#.to_vec(),
+            ),
+            (
+                "raw_value_magic_key_root",
+                br#"{"$serde_json::private::RawValue":0,"ocr_engine":{"id":"hayai-nova","revision":1},"pages":[]}"#.to_vec(),
             ),
             ("empty", b"".to_vec()),
             ("invalid_utf8", b"{\"version\":\"\xff\"}".to_vec()),
