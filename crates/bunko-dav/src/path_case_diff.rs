@@ -816,16 +816,19 @@ struct SingleDirHandleStore {
 
 #[cfg(target_os = "linux")]
 impl SingleDirHandleStore {
-    fn open_fds_for(dir: &Path) -> usize {
-        let Ok(target) = std::fs::canonicalize(dir) else {
-            return 0;
-        };
-        let Ok(fds) = std::fs::read_dir("/proc/self/fd") else {
-            return 0;
-        };
-        fds.flatten()
-            .filter(|e| std::fs::read_link(e.path()).ok().as_deref() == Some(target.as_path()))
-            .count()
+    fn open_fds_for(dir: &Path) -> std::io::Result<usize> {
+        let target = std::fs::canonicalize(dir)?;
+        let fds = std::fs::read_dir("/proc/self/fd")?;
+        let mut count = 0usize;
+        for entry in fds {
+            let entry = entry?;
+            if let Ok(link) = std::fs::read_link(entry.path())
+                && link == target
+            {
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 }
 
@@ -844,7 +847,10 @@ impl bunko_store::LibraryStore for SingleDirHandleStore {
         bunko_store::LocalStore::new(&self.root).symlink_metadata(p)
     }
     fn read_dir(&self, p: &Path) -> std::io::Result<bunko_store::fs::ReadDir> {
-        if Self::open_fds_for(p) > 0 {
+        let open = Self::open_fds_for(p).expect(
+            "SingleDirHandleStore requires readable /proc/self/fd to inject overlap EMFILE",
+        );
+        if open > 0 {
             self.emfile_hits
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return Err(std::io::Error::from_raw_os_error(24));
@@ -936,6 +942,35 @@ fn warm_local_lookup_drops_first_dir_handle_before_second_listing() {
     std::fs::write(cover_dir.join("v.cbz"), b"archive").unwrap();
     std::fs::write(cover_dir.join("v.webp"), b"cover").unwrap();
 
+    // Self-check the /proc/self/fd probe: holding a real ReadDir open on `cover_dir` must
+    // be detected and trigger the injected EMFILE, proving the test cannot pass silently.
+    {
+        let _held = std::fs::read_dir(&cover_dir).unwrap();
+        let open = SingleDirHandleStore::open_fds_for(&cover_dir)
+            .expect("/proc/self/fd must be readable to verify single-descriptor behavior");
+        assert!(
+            open >= 1,
+            "expected /proc/self/fd probe to detect held ReadDir on {}, got {open}",
+            cover_dir.display()
+        );
+        let injected = bunko_store::LibraryStore::read_dir(store.as_ref(), &cover_dir);
+        assert!(
+            injected.is_err(),
+            "expected SingleDirHandleStore to inject EMFILE while a ReadDir is held open"
+        );
+        assert_eq!(
+            store
+                .emfile_hits
+                .swap(0, std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+    assert_eq!(
+        SingleDirHandleStore::open_fds_for(&cover_dir).unwrap(),
+        0,
+        "dropped ReadDir handle must disappear from /proc/self/fd before testing lookups"
+    );
+
     // Cold (Miss) and Promote succeed with a single directory descriptor at a time.
     assert_eq!(
         on_disk_name(&cover_dir, "v.webp", false).as_deref(),
@@ -997,8 +1032,9 @@ fn warm_local_lookup_drops_first_dir_handle_before_second_listing() {
     }
 }
 
-/// M5: Looking up a large group of case variants on a Ready local directory must advance
-/// through the ascending index list in O(1) per entry rather than O(N^2) via `contains`.
+/// M5 / M7: Looking up a large group of case variants (with interleaved unrelated names)
+/// on a Ready local directory must advance through the ascending index list in O(1) per
+/// entry rather than O(N^2) via `contains`, verified by deterministic probe count.
 #[test]
 fn warm_local_many_variants_lookup_stays_linear_and_exact() {
     let _serial = TEST_MOUNT_LOCK.lock();
@@ -1006,10 +1042,13 @@ fn warm_local_many_variants_lookup_stays_linear_and_exact() {
         std::path::PathBuf::from("/unrelated-remote-m5"),
     )));
 
-    // 16,384 (2^14) case permutations of "漫abcdefghijklmn" as subdirectories.
-    let base_letters = b"abcdefghijklmn";
-    let mut scan: ScriptedScan = Vec::with_capacity(1 << base_letters.len());
-    for mask in 0u32..(1u32 << base_letters.len()) {
+    // 512 (2^9) case permutations of "漫abcdefghi" interleaved with 512 unrelated
+    // non-ASCII entries to exercise gaps in the ascending variant index list.
+    let base_letters = b"abcdefghi";
+    let variants_count = 1usize << base_letters.len();
+    let mut scan: ScriptedScan = Vec::with_capacity(variants_count * 2);
+    for mask in 0u32..(variants_count as u32) {
+        scan.push(Ok((format!("別_{mask:04}"), true)));
         let mut s = String::with_capacity(3 + base_letters.len());
         s.push('漫');
         for (bit, &ch) in base_letters.iter().enumerate() {
@@ -1022,45 +1061,46 @@ fn warm_local_many_variants_lookup_stays_linear_and_exact() {
         }
         scan.push(Ok((s, true)));
     }
+    let total_entries = scan.len();
 
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("many_variants");
     let store = std::sync::Arc::new(ScriptedLocalStore::new(dir.clone(), scan.clone()));
     let _local = bunko_store::mount(store.clone());
 
-    // Measure a cold (`Miss`) lookup on the same 16,384-variant directory as a
-    // machine-speed baseline, then promote to `Ready` and time the `Ready` lookup.
-    let t_cold = std::time::Instant::now();
-    assert_eq!(
-        on_disk_name(&dir, "漫abcdefghijklmn", false).as_deref(),
-        Some("漫ABCDEFGHIJKLMN")
-    );
-    let cold_elapsed = t_cold.elapsed();
-    // Second lookup promotes `Seen` -> `Ready`.
+    // Two lookups warm `Miss` -> `Seen` -> `Ready`.
+    assert_eq!(on_disk_name(&dir, "absent", false), None);
     assert_eq!(on_disk_name(&dir, "absent", false), None);
     assert!(matches!(
         super::lookup_fold_dir_cache(&dir, false),
         super::CacheLookup::Ready(_)
     ));
 
-    let t_ready = std::time::Instant::now();
-    let got = on_disk_name(&dir, "漫abcdefghijklmn", false);
-    let ready_elapsed = t_ready.elapsed();
-    assert_eq!(got.as_deref(), Some("漫ABCDEFGHIJKLMN"));
-    let budget = cold_elapsed.saturating_mul(3) + std::time::Duration::from_millis(250);
-    assert!(
-        ready_elapsed <= budget,
-        "Ready lookup over 16,384 case variants took {ready_elapsed:?} vs cold {cold_elapsed:?} (budget {budget:?})"
+    // On a Ready hit over `total_entries` interleaved names, the ascending-cursor check
+    // must do exactly one candidate-index probe per verified entry (never O(N^2)).
+    super::reset_variant_index_probes();
+    let got = on_disk_name(&dir, "漫abcdefghi", false);
+    let probes = super::variant_index_probes();
+    assert_eq!(got.as_deref(), Some("漫ABCDEFGHI"));
+    assert_eq!(
+        probes, total_entries,
+        "expected exactly 1 candidate-index probe per verified entry ({total_entries}), got {probes}"
     );
 
     // Also verify mid-stream divergence still carries forward matched `many_variants`
-    // accurately when an entry changes partway through the scan.
+    // accurately across interleaved gaps when an entry changes partway through the scan.
     let mut diverged = scan[..100].to_vec();
     diverged.push(Ok(("別フォルダ".into(), true)));
     store.push_scan(diverged.clone());
     store.push_scan(diverged);
+    super::reset_variant_index_probes();
     assert_eq!(
-        on_disk_name(&dir, "漫abcdefghijklmn", false).as_deref(),
-        Some("漫ABCDEFGHIJKLMN")
+        on_disk_name(&dir, "漫abcdefghi", false).as_deref(),
+        Some("漫ABCDEFGHI")
+    );
+    assert_eq!(
+        super::variant_index_probes(),
+        100,
+        "diverged prefix of 100 entries should perform exactly 100 probes"
     );
 }

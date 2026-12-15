@@ -132,6 +132,7 @@ fn may_be_hidden_by_archive(on_disk: &str) -> bool {
 #[cfg(test)]
 std::thread_local! {
     static FILE_TYPE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static VARIANT_INDEX_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -142,6 +143,23 @@ pub(crate) fn reset_file_type_calls() {
 #[cfg(test)]
 pub(crate) fn file_type_calls() -> usize {
     FILE_TYPE_CALLS.with(|c| c.get())
+}
+
+#[cfg(test)]
+pub(crate) fn reset_variant_index_probes() {
+    VARIANT_INDEX_PROBES.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn variant_index_probes() -> usize {
+    VARIANT_INDEX_PROBES.with(|c| c.get())
+}
+
+#[inline]
+fn many_slot_matches(indices: &[usize], next_pos: usize, matched: usize) -> bool {
+    #[cfg(test)]
+    VARIANT_INDEX_PROBES.with(|c| c.set(c.get() + 1));
+    indices.get(next_pos) == Some(&matched)
 }
 
 #[inline]
@@ -374,7 +392,7 @@ pub(crate) fn on_disk_name(parent: &Path, name: &str, top: bool) -> Option<Strin
                         // monotonically, so the next matching index is always at
                         // `many_variants.len()` (O(1) per entry instead of O(N^2)).
                         Some(FoldSlot::Many(indices)) => {
-                            indices.get(many_variants.len()) == Some(&matched)
+                            many_slot_matches(indices, many_variants.len(), matched)
                         }
                     };
                     if is_target {
