@@ -52,8 +52,9 @@ use std::thread::ThreadId;
 use std::time::{Duration, SystemTime};
 
 use bunko_store::{
-    Caps, DirEntry, File, Health, LibraryStore, LocalPath, Meta, OpenOptions, Published, ReadDir,
-    RemoteEntry, RemoteMeta, Version, WatchEvent, WatchGuard, WatchSink, WriteIntent,
+    Caps, DirEntry, File, FoldedChild, Health, LibraryStore, LocalPath, Meta, OpenOptions,
+    Published, ReadDir, RemoteEntry, RemoteMeta, Version, WatchEvent, WatchGuard, WatchSink,
+    WriteIntent,
 };
 use futures_util::StreamExt;
 use parking_lot::Mutex;
@@ -1975,6 +1976,47 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
             .into_iter()
             .next()
             .map(|v| v.name)
+    }
+
+    fn folded_child(&self, parent: &Path, fold: &str, top_reserved: bool) -> FoldedChild {
+        let Ok(rel) = self.rel(parent) else {
+            return FoldedChild::Fallback;
+        };
+        let is_root = rel.is_root();
+        if top_reserved && is_root && bunko_core::reader_tree::is_per_user_root_name(fold) {
+            return FoldedChild::Missing;
+        }
+        let idx = self.core.index.lock();
+        let Some(parent_eid) = idx.dir_eid(&rel) else {
+            return FoldedChild::Fallback;
+        };
+        let Some(mut rows) = idx.folded_children_limited(parent_eid, fold, 2) else {
+            return FoldedChild::Fallback;
+        };
+        if rows.len() > 1 {
+            return FoldedChild::Fallback;
+        }
+        // Check staging under the same index lock so staged files neither disappear nor
+        // mask a collision with an indexed entry.
+        let staging = self.core.staging.lock();
+        if !staging.is_empty() {
+            let parent_segs = rel.segments();
+            for r in staging.keys() {
+                let segs = r.segments();
+                if segs.len() == parent_segs.len() + 1 && segs.starts_with(parent_segs) {
+                    let stage_name = &segs[parent_segs.len()];
+                    if crate::names::fold(stage_name) == fold {
+                        return FoldedChild::Fallback;
+                    }
+                }
+            }
+        }
+        drop(staging);
+        drop(idx);
+        match rows.pop() {
+            None => FoldedChild::Missing,
+            Some((name, is_dir)) => FoldedChild::Unique { name, is_dir },
+        }
     }
 
     /// The change feed's poll cadence (§5.3): a bridge request, OCR work or a

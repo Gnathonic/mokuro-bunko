@@ -676,6 +676,50 @@ impl Index {
         v
     }
 
+    /// The `eid` of the directory at `rel`, or `None` when missing, not a directory, or
+    /// on a query error. Avoids `ENTRY_COLS` subqueries when only the folder id is needed.
+    pub fn dir_eid(&self, rel: &RelPath) -> Option<i64> {
+        let mut eid = ROOT_EID;
+        let mut kind = KIND_DIR;
+        for seg in &rel.0 {
+            if !is_safe_segment(seg) {
+                return None;
+            }
+            let row: (i64, i64) = self
+                .conn
+                .prepare_cached("SELECT eid, kind FROM entry WHERE parent_eid = ?1 AND name = ?2")
+                .ok()?
+                .query_row(params![eid, seg], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()
+                .ok()??;
+            eid = row.0;
+            kind = row.1;
+        }
+        (kind == KIND_DIR).then_some(eid)
+    }
+
+    /// Up to `limit` direct children of `parent_eid` whose stored `fold` equals `fold`,
+    /// returned as `(name, is_dir)` using the `entry_fold` index. `None` on SQLite error.
+    pub fn folded_children_limited(
+        &self,
+        parent_eid: i64,
+        fold: &str,
+        limit: usize,
+    ) -> Option<Vec<(String, bool)>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT name, kind FROM entry WHERE parent_eid = ?1 AND fold = ?2 LIMIT ?3",
+            )
+            .ok()?;
+        let rows = stmt
+            .query_map(params![parent_eid, fold, limit as i64], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? == KIND_DIR))
+            })
+            .ok()?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().ok()
+    }
+
     /// Every file one folder below the root whose name folds to `fold` (every spelling),
     /// with its path: the series' queue files (queue file v2), by path.
     pub fn series_level_files(&self, fold: &str) -> Vec<(RelPath, Entry)> {

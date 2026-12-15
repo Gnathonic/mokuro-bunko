@@ -658,6 +658,103 @@ async fn a_walked_library_serves_covers_as_an_unwalked_one() {
     }
 }
 
+/// S21 proving test: a stale matching `If-None-Match` validator never bypasses access
+/// checks after a folder swap to an outside symlink (403) or archive shadowing (404),
+/// still revalidates after a case-only rename, and stays live across non-ASCII bursts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cover_lookup_with_stale_etag_after_swap_rename_and_shadowing() {
+    let env = catalog_env(|_| {}).await;
+
+    // 1. Series with a valid cover: capture its ETag.
+    let t_dir = env.series_dir("CaseSeries");
+    write_cbz(&t_dir.join("Vol 1.cbz"), 1);
+    std::fs::write(t_dir.join("Vol 1.webp"), b"RIFFwebp-case").unwrap();
+    let initial = env
+        .send(get("/catalog/api/cover/CaseSeries/Vol%201.webp"))
+        .await;
+    assert_eq!(initial.status, 200);
+    let t_etag = initial.header("etag").expect("etag").to_string();
+
+    // Case-only rename of cover file: old validator still resolves case-insensitively -> 304.
+    bunko_store::fs::rename(t_dir.join("Vol 1.webp"), t_dir.join("vol 1.webp")).unwrap();
+    let req_inm = |uri: &str, etag: &str| {
+        http::Request::builder()
+            .uri(uri)
+            .header(http::header::IF_NONE_MATCH, etag)
+            .body(axum::body::Body::empty())
+            .unwrap()
+    };
+    let r304 = env
+        .send(req_inm(
+            "/catalog/api/cover/CaseSeries/Vol%201.webp",
+            &t_etag,
+        ))
+        .await;
+    assert_eq!(
+        r304.status, 304,
+        "case-only rename with matching etag -> 304"
+    );
+    let r200 = env
+        .send(get("/catalog/api/cover/CaseSeries/Vol%201.webp"))
+        .await;
+    assert_eq!(r200.status, 200);
+    assert_eq!(&r200.body[..], b"RIFFwebp-case");
+
+    // 2. Shadowed archive after initial 200: old matching ETag MUST answer 404, never 304.
+    let s_dir = env.series_dir("Shadow");
+    write_cbz(&s_dir.join("v.cbz"), 1);
+    std::fs::write(s_dir.join("v.webp"), b"RIFFwebp-shadow").unwrap();
+    let s_first = env.send(get("/catalog/api/cover/Shadow/v.webp")).await;
+    assert_eq!(s_first.status, 200);
+    let s_etag = s_first.header("etag").expect("etag").to_string();
+    let two = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(s_dir.join("V.cbz"))
+        .is_ok();
+    if two {
+        let shadowed = env
+            .send(req_inm("/catalog/api/cover/Shadow/v.webp", &s_etag))
+            .await;
+        assert_eq!(
+            shadowed.status, 404,
+            "shadowed cover with matching etag must be 404"
+        );
+    }
+
+    // 3. Non-ASCII burst + post-walk symlink swap with matching ETag -> 403, never 304.
+    #[cfg(unix)]
+    {
+        for i in 0..12 {
+            let d = env.series_dir(&format!("漫画シリーズ{i:02}"));
+            write_cbz(&d.join("巻01.cbz"), 1);
+            std::fs::write(d.join("巻01.webp"), format!("RIFFwebp-jp-{i}")).unwrap();
+        }
+        assert!(env.runtime.recompile_all_now().await > 0);
+        env.runtime.index().get_snapshot_fresh();
+        let target_url = "/catalog/api/cover/%E6%BC%AB%E7%94%BB%E3%82%B7%E3%83%AA%E3%83%BC%E3%82%BA05/%E5%B7%BB01.webp";
+        let jp_first = env.send(get(target_url)).await;
+        assert_eq!(jp_first.status, 200);
+        let jp_etag = jp_first.header("etag").expect("etag").to_string();
+        // Warm pure fold cache with a second burst read.
+        assert_eq!(env.send(req_inm(target_url, &jp_etag)).await.status, 304);
+
+        // Swap the non-ASCII series folder for an outside symlink.
+        let outside = tempfile::tempdir().unwrap();
+        write_cbz(&outside.path().join("巻01.cbz"), 1);
+        std::fs::write(outside.path().join("巻01.webp"), b"outside").unwrap();
+        let swapped = env.library.join("漫画シリーズ05");
+        std::fs::remove_dir_all(&swapped).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &swapped).unwrap();
+
+        let after_swap = env.send(req_inm(target_url, &jp_etag)).await;
+        assert_eq!(
+            after_swap.status, 403,
+            "swapped folder with old matching ETag must answer 403, not 304"
+        );
+    }
+}
+
 /// Two folders that fold alike (only a case-sensitive disk holds both): the series view
 /// answers the winner, the byte-smallest, for either spelling, once the walk has listed
 /// the library as well as before. The exact spelling of the shadowed folder is never its
