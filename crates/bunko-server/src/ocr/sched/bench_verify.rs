@@ -159,9 +159,17 @@ fn check(asked: &Asked<'_>, heard: &Heard<'_>) -> Result<Option<Accepted>, Strin
         .get("request")
         .and_then(Value::as_object)
         .ok_or("the result does not say which request it answers")?;
+    // The full search is asked with no mode: an answer that names one (in its echo, its
+    // `bench_done` or its ready) answers another kind of benchmark.
+    let moded = |m: Option<&Map<String, Value>>| {
+        m.and_then(|m| m.get("mode")).is_some_and(|v| !v.is_null())
+    };
     if request.get("bid").and_then(Value::as_str) != Some(asked.bid)
         || request.get("precision_only").and_then(Value::as_bool) != Some(asked.precision_only)
         || request.get("spec") != Some(asked.spec)
+        || moded(Some(request))
+        || moded(Some(done))
+        || moded(heard.ready)
     {
         return Err("the result answers another request than the one sent".into());
     }
@@ -515,7 +523,7 @@ pub struct QuickAsked<'a> {
 pub fn verify_estimate(
     asked: &QuickAsked<'_>,
     done: &Map<String, Value>,
-    ready_heard: bool,
+    ready: Option<&Map<String, Value>>,
     oversized: bool,
 ) -> Result<Map<String, Value>, String> {
     use bunko_sched::quick::{ESTIMATE, QUICK, QUICK_MIN_PAGES, QUICK_TARGET_SECONDS, reason};
@@ -535,6 +543,7 @@ pub fn verify_estimate(
     if request.get("bid").and_then(Value::as_str) != Some(asked.bid)
         || request.get("precision_only").and_then(Value::as_bool) != Some(false)
         || request.get("mode").and_then(Value::as_str) != Some(QUICK)
+        || done.get("mode").and_then(Value::as_str) != Some(QUICK)
         || request.get("spec") != Some(asked.spec)
     {
         return Err("the result answers another request than the one sent".into());
@@ -542,8 +551,11 @@ pub fn verify_estimate(
     if done.get("outcome").and_then(Value::as_str) != Some(ESTIMATE) {
         return Err("the result is not a first estimate".into());
     }
-    if !ready_heard {
+    let Some(ready) = ready else {
         return Err("the processor never said it was ready".into());
+    };
+    if ready.get("mode").is_some_and(|m| m.as_str() != Some(QUICK)) {
+        return Err("the processor said it was ready for another kind of benchmark".into());
     }
     let Some(estimate) = done.get("estimate").and_then(Value::as_object) else {
         return Err(match done.get("reason").and_then(Value::as_str) {
@@ -552,6 +564,7 @@ pub fn verify_estimate(
             Some(reason::SHORT_WINDOW) => "the sample ran out before the window",
             Some(reason::FAILED_PAGES) => "a page failed while it was measured",
             Some(reason::UNVERIFIED) => "another runtime read than the one asked",
+            Some(reason::STALLED) => "the pipeline stalled while it was measured",
             Some(evidence::DEADLINE) => "it ran out of time",
             _ => "no estimate was measured",
         }
@@ -572,7 +585,7 @@ pub fn verify_estimate(
     let limit = bunko_sched::bench::BENCH_MIN_WINDOW_SECONDS;
     // Rounded on the wire to a millisecond.
     if !(QUICK_TARGET_SECONDS - 1e-3..=limit + 1e-3).contains(&window)
-        || pages < (QUICK_MIN_PAGES + 1) as u64
+        || pages < QUICK_MIN_PAGES as u64
     {
         return Err("the estimate's window is not one a first estimate rests on".into());
     }

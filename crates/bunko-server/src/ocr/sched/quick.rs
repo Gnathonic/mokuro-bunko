@@ -164,7 +164,15 @@ impl Scheduler {
         error: Option<String>,
     ) {
         let gid = run.row.id.clone();
-        if run.data.contains_key("superseded") {
+        let key = Self::quick_key(machine, &gid);
+        // An answer about a row disabled, removed or run otherwise since, or one a
+        // benchmark by hand replaced, is of nothing the library runs now.
+        let current = self
+            .autobench
+            .quick
+            .get(&key)
+            .is_some_and(|q| q.ended.is_none() && self.quick_current(&key, &q.signature));
+        if run.data.contains_key("superseded") || !current {
             self.quick_forget(machine, &gid);
             return;
         }
@@ -245,6 +253,70 @@ impl Scheduler {
         self.quick_settled(machine, gid);
     }
 
+    /// The estimate `key` with `signature` is about the row as its machine runs it now
+    /// (the row enabled, the machine here).
+    fn quick_current(&self, key: &(String, String), signature: &str) -> bool {
+        let Some(pid) = self
+            .machine_by_name(&quick_machine(&key.0))
+            .map(|m| m.pid.clone())
+        else {
+            return false;
+        };
+        let Some(row) = self.row(&key.1) else {
+            return false;
+        };
+        self.quick_signature(&pid, row).as_deref() == Some(signature)
+    }
+
+    /// The settings changed: an estimate of a row now disabled or removed, or run
+    /// otherwise on a machine here, is of nothing the library runs; it goes (one still
+    /// running is read as nothing when it answers, [`Self::quick_finished`]).
+    pub(super) fn quick_settings_changed(&mut self) {
+        let stale: Vec<(String, String)> = self
+            .autobench
+            .quick
+            .iter()
+            .filter(|(k, q)| {
+                self.row(&k.1).is_none()
+                    || (self.machine_by_name(&quick_machine(&k.0)).is_some()
+                        && !self.quick_current(k, &q.signature))
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in stale {
+            self.autobench.quick.remove(&key);
+        }
+    }
+
+    /// A benchmark by hand of the same row took the place of the estimate at `pos` in
+    /// `machine`'s line: it is stopped and read as never asked, with no moment between
+    /// in which the row's volumes may start there (the line still holds the machine).
+    pub(super) fn quick_replaced(&mut self, machine: &str, pos: usize) {
+        let Some(run) = self
+            .bench
+            .lines
+            .get_mut(machine)
+            .and_then(|l| l.get_mut(pos))
+        else {
+            return;
+        };
+        run.data.insert(
+            "superseded".into(),
+            json!("a benchmark by hand took its place"),
+        );
+        if pos == 0 && run.sent {
+            let bid = run.wire_bid();
+            if let Some(m) = self.machine_by_name(machine) {
+                m.send(bunko_proto::Op::Cancel {
+                    sid: None,
+                    claim: None,
+                    bid: Some(bid),
+                });
+            }
+        }
+        self.bench_finish(machine, pos, "cancelled", None);
+    }
+
     /// The estimate was not asked for after all (its machine left, or the row or the
     /// machine changed before it ran): the next claim asks afresh.
     pub(super) fn quick_forget(&mut self, machine: &str, gid: &str) {
@@ -290,58 +362,61 @@ impl Scheduler {
     /// benchmarking there, no claim of its own, and every lane of it found nothing). It
     /// is an ordinary automatic benchmark from here: it waits for the volumes out there
     /// and holds new work. A row measured meanwhile (a benchmark by hand) needs none.
+    ///
+    /// Called on every message: until one of those two things happened it reads
+    /// nothing but memory (the profile is read once one did).
     pub(super) fn quick_follow_up(&mut self) {
-        if self.autobench.quick.is_empty() {
+        // Off: the estimates wait, unshown, for it to be on again.
+        if self.autobench.quick.is_empty() || !self.settings.autobench {
             return;
         }
-        let mut entries: Vec<((String, String), u64)> = self
+        let ended: Vec<((String, String), u64)> = self
             .autobench
             .quick
             .iter()
             .filter_map(|(k, q)| q.ended.as_ref().map(|e| (k.clone(), e.volumes_then)))
             .collect();
-        // Asked in the rows' order on each machine (a map has none of its own), so a
-        // preset's full searches queue as its rows are listed.
-        let position = |gid: &str| self.settings.rows.iter().position(|r| r.id == gid);
-        entries.sort_by(|((pa, ga), _), ((pb, gb), _)| {
-            (pa, position(ga), ga).cmp(&(pb, position(gb), gb))
-        });
-        for ((profile, gid), then) in entries {
-            let machine = if profile == crate::ocr::profiles::LOCAL_PROFILE {
-                LOCAL.to_string()
-            } else {
-                profile.clone()
-            };
-            let Some(pid) = self.machine_by_name(&machine).map(|m| m.pid.clone()) else {
-                continue;
-            };
-            let Some(row) = self.row(&gid).cloned() else {
+        let rows: Vec<&str> = self.settings.rows.iter().map(|r| r.id.as_str()).collect();
+        let order = follow_up_order(&rows, ended);
+        for ((profile, gid), then) in order {
+            let key = (profile.clone(), gid.clone());
+            let machine = quick_machine(&profile);
+            // A machine that is not connected is asked nothing: a run parked for it
+            // comes back with it ([`Self::bench_machine_back`]).
+            let Some(pid) = self
+                .machine_by_name(&machine)
+                .filter(|m| m.connected())
+                .map(|m| m.pid.clone())
+            else {
                 continue;
             };
             if self.autobench_asked(&machine, &gid) || self.machine_paused(&pid) {
                 continue;
             }
-            if self.autobench_kind(&pid, &row).is_none() {
-                if self
-                    .autobench
-                    .failed
-                    .contains_key(&(profile.clone(), gid.clone()))
-                {
-                    // Backing off after a failed full search: asked again after it.
-                    continue;
-                }
-                // Measured meanwhile, or nothing owed any more.
-                self.autobench.quick.remove(&(profile, gid));
-                continue;
-            }
-            if !self.quick_lets_run(&pid, &row) {
-                // Another signature: the next claim asks for a fresh estimate.
+            // Backing off after a failed full search: asked again after it.
+            if self
+                .autobench
+                .failed
+                .get(&key)
+                .is_some_and(|r| self.mono() < r.not_before)
+            {
                 continue;
             }
             let finished_one = self.quick_volumes(&machine) > then;
-            if finished_one || self.quick_machine_idle(&machine, &pid) {
-                self.want_autobench(&pid, &row);
+            if !finished_one && !self.quick_machine_idle(&machine, &pid) {
+                continue;
             }
+            let Some(row) = self.row(&gid).cloned() else {
+                self.autobench.quick.remove(&key);
+                continue;
+            };
+            if self.autobench_kind(&pid, &row).is_none() || !self.quick_lets_run(&pid, &row) {
+                // Measured meanwhile, nothing owed any more, or the row is run otherwise
+                // there now (the next claim asks for a fresh estimate).
+                self.autobench.quick.remove(&key);
+                continue;
+            }
+            self.want_autobench(&pid, &row);
         }
     }
 
@@ -365,6 +440,9 @@ impl Scheduler {
     /// for the row as the machine runs it now: `state` `estimate` (with its rate) or
     /// `none` (with the reason), and that the full search follows.
     pub fn quick_view(&self, gid: &str, machine: &str) -> Option<Value> {
+        if !self.settings.autobench {
+            return None;
+        }
         let q = self.autobench.quick.get(&Self::quick_key(machine, gid))?;
         let pid = self.machine_by_name(machine)?.pid.clone();
         let row = self.row(gid)?;
@@ -426,11 +504,7 @@ impl Scheduler {
     pub fn quick_views(&self) -> Vec<Value> {
         let mut out = Vec::new();
         for (profile, gid) in self.autobench.quick.keys() {
-            let machine = if profile == crate::ocr::profiles::LOCAL_PROFILE {
-                LOCAL.to_string()
-            } else {
-                profile.clone()
-            };
+            let machine = quick_machine(profile);
             if let Some(Value::Object(mut v)) = self.quick_view(gid, &machine) {
                 v.insert("generation".into(), json!(gid));
                 v.insert("name".into(), json!(self.row(gid).map(|r| r.name.clone())));
@@ -443,5 +517,66 @@ impl Scheduler {
                 .cmp(&(b["processor"].as_str(), b["generation"].as_str()))
         });
         out
+    }
+}
+
+/// The machine a profile key names.
+fn quick_machine(profile: &str) -> String {
+    if profile == crate::ocr::profiles::LOCAL_PROFILE {
+        LOCAL.to_string()
+    } else {
+        profile.to_string()
+    }
+}
+
+/// The ended estimates in the order their full searches are asked: machine by machine
+/// (by name), and on each as the rows are listed in the settings, so a preset's full
+/// searches queue as its rows are. Made from the two lists alone: the order the
+/// estimates are held in plays no part. An estimate of a row no longer listed is left
+/// out.
+pub(super) fn follow_up_order(
+    rows: &[&str],
+    ended: Vec<((String, String), u64)>,
+) -> Vec<((String, String), u64)> {
+    let by_key: std::collections::BTreeMap<(String, String), u64> = ended.into_iter().collect();
+    let machines: std::collections::BTreeSet<&String> = by_key.keys().map(|(p, _)| p).collect();
+    let mut out = Vec::new();
+    for profile in machines {
+        for gid in rows {
+            let key = (profile.clone(), gid.to_string());
+            if let Some(then) = by_key.get(&key) {
+                out.push((key, *then));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::follow_up_order;
+
+    fn key(p: &str, g: &str, n: u64) -> ((String, String), u64) {
+        ((p.to_string(), g.to_string()), n)
+    }
+
+    /// The rows' listed order on each machine, whatever order the estimates come in
+    /// and whatever their ids sort as.
+    #[test]
+    fn full_searches_follow_the_listed_rows_on_each_machine() {
+        let rows = ["zeta", "alpha", "mid"];
+        let want = vec![
+            key("a-box", "zeta", 1),
+            key("a-box", "alpha", 2),
+            key("a-box", "mid", 3),
+            key("b-box", "zeta", 4),
+            key("b-box", "mid", 5),
+        ];
+        let mut given = want.clone();
+        given.reverse();
+        assert_eq!(follow_up_order(&rows, given.clone()), want);
+        given.swap(0, 3);
+        given.push(key("a-box", "gone", 9));
+        assert_eq!(follow_up_order(&rows, given), want);
     }
 }

@@ -1320,6 +1320,7 @@ impl Scheduler {
         }
         self.autobench.asked.clear();
         self.autobench.failed.clear();
+        self.quick_settings_changed();
         self.bump();
         self.bump_page();
         // Cancel what a removed / disabled / recipe-changed row is running.

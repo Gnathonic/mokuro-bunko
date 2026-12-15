@@ -4779,6 +4779,11 @@ mod quick {
         assert_eq!(full.mode, None, "the full search");
         assert!(!full.precision_only);
         assert_eq!(cancels(&ops), 0, "it cancelled nothing: {ops:?}");
+        let got = h.s.bench_get("g-1", "box");
+        assert_eq!(
+            got["quick_estimate"]["full_search"], "running",
+            "said beside the full search as it runs: {got:#}"
+        );
         full_answer(&mut h, &p, &full);
         let stored = prof.row("box", "g-1", Some(&primary().output_affecting()));
         assert!(stored.is_some(), "the full search's result is kept");
@@ -4978,9 +4983,10 @@ mod quick {
             settings: Box::new(s),
             reply: None,
         });
+        // The old one is not shown: the fresh one is measuring already.
         assert_eq!(
             h.s.bench_get("g-1", "box")["quick_estimate"],
-            serde_json::Value::Null
+            json!({"state": "measuring"})
         );
         h.at(1.0);
         let ops = p.drain();
@@ -5162,7 +5168,12 @@ mod quick {
             let mut pending: std::collections::VecDeque<Op> =
                 first.take().unwrap_or_default().into();
             pending.extend(p.drain());
+            // A round serves what was sent, and what that caused, up to a bound (an op
+            // that keeps coming back at once would otherwise never end it).
+            let mut served = 0;
             while let Some(op) = pending.pop_front() {
+                served += 1;
+                assert!(served < 1000, "ops without end in one round: {log:#?}");
                 match op {
                     Op::Bench(b) => {
                         sent.push(b.clone());
@@ -5231,6 +5242,11 @@ mod quick {
                 "full g-3"
             ],
             "{log:#?}"
+        );
+        assert_eq!(
+            log.get(fulls[2] + 1).map(String::as_str),
+            Some("volume g-1 V3"),
+            "the volumes go on after the full searches: {log:#?}"
         );
         assert!(
             log[fulls[2] + 1..].iter().all(|l| l.starts_with("volume")),
@@ -5420,48 +5436,61 @@ mod quick {
                 "request": {"bid": "b-1", "precision_only": false, "spec": spec, "mode": "quick"},
             }))
         };
-        let kept = verify_estimate(&asked, &good(), true, false).expect("passes");
+        let ready = detail(json!({"mode": "quick"}));
+        let other_ready = detail(json!({"mode": "full"}));
+        let kept = verify_estimate(&asked, &good(), Some(&ready), false).expect("passes");
         assert_eq!(kept["pages_per_second"], 4.0);
         assert_eq!(kept["precision"], "fp16");
         type Change = Box<dyn Fn(&mut serde_json::Map<String, serde_json::Value>)>;
-        let bad: Vec<(&str, Change, bool)> = vec![
+        type Ready<'a> = Option<&'a serde_json::Map<String, serde_json::Value>>;
+        let bad: Vec<(&str, Change, Ready)> = vec![
             (
                 "another bid",
                 Box::new(|d| d["request"]["bid"] = json!("b-2")),
-                true,
+                Some(&ready),
             ),
             (
                 "the full search's echo",
                 Box::new(|d| {
                     d["request"].as_object_mut().unwrap().remove("mode");
                 }),
-                true,
+                Some(&ready),
             ),
             (
                 "precision only",
                 Box::new(|d| d["request"]["precision_only"] = json!(true)),
-                true,
+                Some(&ready),
             ),
             (
                 "another spec",
                 Box::new(|d| d["request"]["spec"]["engine"] = json!("x")),
-                true,
+                Some(&ready),
             ),
             (
                 "a full result",
                 Box::new(|d| d["outcome"] = json!("done")),
-                true,
+                Some(&ready),
             ),
             (
                 "older evidence",
                 Box::new(|d| d["evidence"] = json!(0)),
-                true,
+                Some(&ready),
             ),
-            ("never ready", Box::new(|_| {}), false),
+            ("never ready", Box::new(|_| {}), None),
+            (
+                "ready for another kind",
+                Box::new(|_| {}),
+                Some(&other_ready),
+            ),
+            (
+                "a bench_done of another kind",
+                Box::new(|d| d["mode"] = json!("full")),
+                Some(&ready),
+            ),
             (
                 "a rate not its window's",
                 Box::new(|d| d["estimate"]["pages_per_second"] = json!(4.5)),
-                true,
+                Some(&ready),
             ),
             (
                 "a window under five seconds",
@@ -5469,7 +5498,7 @@ mod quick {
                     d["estimate"]["window_seconds"] = json!(4.0);
                     d["estimate"]["pages_measured"] = json!(17);
                 }),
-                true,
+                Some(&ready),
             ),
             (
                 "a window past the limit",
@@ -5477,20 +5506,20 @@ mod quick {
                     d["estimate"]["window_seconds"] = json!(21.0);
                     d["estimate"]["pages_measured"] = json!(85);
                 }),
-                true,
+                Some(&ready),
             ),
             (
                 "too few pages",
                 Box::new(|d| {
-                    d["estimate"]["pages_per_second"] = json!(3.0);
-                    d["estimate"]["pages_measured"] = json!(16);
+                    d["estimate"]["pages_per_second"] = json!(2.8);
+                    d["estimate"]["pages_measured"] = json!(15);
                 }),
-                true,
+                Some(&ready),
             ),
             (
                 "no rate",
                 Box::new(|d| d["estimate"]["pages_per_second"] = json!(0.0)),
-                true,
+                Some(&ready),
             ),
             (
                 "no estimate",
@@ -5498,26 +5527,39 @@ mod quick {
                     d["estimate"] = serde_json::Value::Null;
                     d.insert("reason".into(), json!("unstable"));
                 }),
-                true,
+                Some(&ready),
             ),
         ];
-        for (what, change, ready_heard) in bad {
+        for (what, change, ready) in bad {
             let mut d = good();
             change(&mut d);
             assert!(
-                verify_estimate(&asked, &d, ready_heard, false).is_err(),
+                verify_estimate(&asked, &d, ready, false).is_err(),
                 "{what} passed"
             );
         }
         assert!(
-            verify_estimate(&asked, &good(), true, true).is_err(),
+            verify_estimate(&asked, &good(), Some(&ready), true).is_err(),
             "oversized"
         );
+        // Sixteen pages are enough; a ready that names no mode is no conflict.
+        let mut d = good();
+        d["estimate"]["pages_per_second"] = json!(3.0);
+        d["estimate"]["pages_measured"] = json!(16);
+        assert!(
+            verify_estimate(&asked, &d, Some(&detail(json!({}))), false).is_ok(),
+            "sixteen pages"
+        );
+        let mut d = good();
+        d["estimate"] = serde_json::Value::Null;
+        d.insert("reason".into(), json!("stalled"));
+        let why = verify_estimate(&asked, &d, Some(&ready), false).unwrap_err();
+        assert!(why.contains("stalled"), "{why}");
         let mut d = good();
         d["estimate"]["window_seconds"] = json!(20.0);
         d["estimate"]["pages_measured"] = json!(81);
         assert!(
-            verify_estimate(&asked, &d, true, false).is_ok(),
+            verify_estimate(&asked, &d, Some(&ready), false).is_ok(),
             "the full window passes"
         );
     }
@@ -5748,10 +5790,9 @@ mod quick {
             settings: Box::new(s),
             reply: None,
         });
-        assert_eq!(
-            h.s.autobench.quick.len(),
-            1,
-            "kept until asked again: {:?}",
+        assert!(
+            h.s.autobench.quick.is_empty(),
+            "dropped with the change: {:?}",
             h.s.autobench.quick
         );
         let got = h.s.bench_get("g-1", "box");
@@ -5826,5 +5867,537 @@ mod quick {
             h.s.bench_get("g-1", "box")["quick_estimate"]["state"],
             "none"
         );
+    }
+
+    /// The first use up to its full search: the estimate answered, the first volume
+    /// done; the full search's op, and the volumes' session.
+    fn to_the_full_search(h: &mut H, p: &mut Proc) -> bunko_proto::BenchOp {
+        h.at(0.0);
+        let op = bench_op(&p.drain()).expect("an estimate");
+        answer(h, p, &op, Some(4.0));
+        h.at(1.0);
+        let ops = p.drain();
+        let sid = opened(&ops)[0].clone();
+        let v = volumes(&ops);
+        h.event(p, ready(&sid));
+        let mut ops = finish_all(h, p, &sid, &v);
+        h.at(2.0);
+        ops.extend(p.drain());
+        let full = bench_op(&ops).expect("the full search");
+        assert_eq!(full.mode, None);
+        full
+    }
+
+    /// The full search is asked with no mode: an answer that names one (in its echo,
+    /// its `bench_done` or its ready) answers another kind of benchmark and is not
+    /// kept.
+    #[test]
+    fn a_full_answer_that_names_a_mode_is_not_kept() {
+        type Change = fn(&mut Said);
+        let changes: [(&str, Change); 3] = [
+            ("the echo", |s| {
+                s.done.insert("request".into(), json!({"mode": "quick"}));
+            }),
+            ("the bench_done", |s| {
+                s.done.insert("mode".into(), json!("quick"));
+            }),
+            ("the ready", |s| {
+                s.ready.insert("mode".into(), json!("quick"));
+            }),
+        ];
+        for (what, change) in changes {
+            let mut h = quick_harness(&["A/V1.cbz", "A/V2.cbz", "A/V3.cbz"]);
+            let mut p = connect_quick(&mut h, "box", 1);
+            let full = to_the_full_search(&mut h, &mut p);
+            let mut said = Said::new(
+                json!({"engine": "cpu"}),
+                json!({"detect": 1, "engine": 1, "post": 1}),
+            );
+            let best = said.trial("auto", Some("fp32"), json!({}), json!({}), 4.0);
+            said.done(best, Some("fp32"), "auto-accuracy");
+            change(&mut said);
+            if let Some(serde_json::Value::Object(r)) = said.done.get_mut("request") {
+                // The rest of the echo as sent: only the mode differs.
+                r.insert("bid".into(), json!(full.bid));
+                r.insert("precision_only".into(), json!(false));
+                r.insert("spec".into(), serde_json::to_value(&full.spec).unwrap());
+            }
+            h.say(&p, &full, &said);
+            let prof = bunko_server::ocr::profiles::Profiles::new(&h.storage());
+            assert!(
+                prof.row("box", "g-1", Some(&primary().output_affecting()))
+                    .and_then(|r| r.bench)
+                    .is_none(),
+                "{what}: kept"
+            );
+            let got = h.s.bench_get("g-1", "box");
+            assert_ne!(got["can_apply"], true, "{what}: {got:#}");
+        }
+    }
+
+    /// A machine that comes back in two steps (it registers, then opens its socket)
+    /// while its full search was out: nothing is asked of it between the two, nothing
+    /// failed, and the full search carries on once it is connected. The first
+    /// attempt's answer is read as nothing.
+    #[test]
+    fn a_machine_back_in_two_steps_carries_its_full_search_on() {
+        let mut h = quick_harness(&["A/V1.cbz", "A/V2.cbz", "A/V3.cbz"]);
+        let mut p = connect_quick(&mut h, "box", 1);
+        let full = to_the_full_search(&mut h, &mut p);
+        let catalog = h.s.machines[&p.pid].catalog_value.clone();
+        let host = h.s.machines[&p.pid].host_value.clone();
+        h.s.handle(Msg::Drop {
+            pid: p.pid.clone(),
+            reason: "the socket closed".into(),
+        });
+        let username = "acct-box".to_string();
+        let (reply, mut rx) = tokio::sync::oneshot::channel();
+        h.s.handle(Msg::Register {
+            input: bunko_server::ocr::sched::RegisterInput {
+                username: username.clone(),
+                body: json!({"protocol": 3, "name": "box", "host": host,
+                             "catalog": catalog, "max_sessions": 1}),
+                account_stamp: None,
+            },
+            reply,
+        });
+        let pid = match rx.try_recv().unwrap() {
+            bunko_server::ocr::sched::RegisterOutcome::Ok(r) => r.processor_id,
+            other => panic!("register refused: {other:?}"),
+        };
+        h.at(3.0);
+        assert!(
+            h.s.autobench.failed.is_empty(),
+            "nothing failed: {:?}",
+            h.s.autobench.failed
+        );
+        let (tx, ops) = tokio::sync::mpsc::unbounded_channel();
+        let (reply, mut rx) = tokio::sync::oneshot::channel();
+        h.s.handle(Msg::SocketOpen {
+            pid: pid.clone(),
+            username,
+            ops: tx,
+            reply,
+        });
+        rx.try_recv().unwrap().unwrap();
+        let mut p = Proc {
+            pid,
+            name: "box".into(),
+            ops,
+        };
+        h.at(4.0);
+        let again = bench_op(&p.drain()).expect("the full search carries on");
+        assert_eq!(again.mode, None);
+        assert_ne!(again.bid, full.bid);
+        // The first attempt's answer: read as nothing.
+        full_answer(&mut h, &p, &full);
+        let prof = bunko_server::ocr::profiles::Profiles::new(&h.storage());
+        let kept = || {
+            prof.row("box", "g-1", Some(&primary().output_affecting()))
+                .and_then(|r| r.bench)
+                .is_some()
+        };
+        assert!(!kept(), "the first attempt's answer was kept");
+        full_answer(&mut h, &p, &again);
+        assert!(kept(), "this attempt's answer is kept");
+        assert!(h.s.autobench.failed.is_empty());
+    }
+
+    /// An estimate that answers after its row was disabled is read as nothing: enabled
+    /// again, the row has no estimate and is asked for a fresh one.
+    #[test]
+    fn a_late_estimate_of_a_row_disabled_meanwhile_is_not_kept() {
+        let mut h = quick_harness(&["A/V1.cbz", "A/V2.cbz"]);
+        let mut p = connect_quick(&mut h, "box", 1);
+        h.at(0.0);
+        let op = bench_op(&p.drain()).expect("an estimate");
+        let apply = |h: &mut H, enabled: bool| {
+            let mut row = primary();
+            row.enabled = enabled;
+            let mut s = settings(vec![row]);
+            s.autobench = true;
+            h.s.handle(Msg::Apply {
+                settings: Box::new(s),
+                reply: None,
+            });
+        };
+        apply(&mut h, false);
+        answer(&mut h, &p, &op, Some(4.0));
+        assert!(h.s.autobench.quick.is_empty(), "{:?}", h.s.autobench.quick);
+        apply(&mut h, true);
+        // Not the late one: a fresh one, measuring.
+        assert_eq!(
+            h.s.bench_get("g-1", "box")["quick_estimate"],
+            json!({"state": "measuring"})
+        );
+        assert!(h.s.autobench.failed.is_empty());
+        let first = p.drain();
+        let (log, _) = run_machine_from(&mut h, &mut p, first, 10, Some(4.0));
+        assert_eq!(
+            log.first().map(String::as_str),
+            Some("quick g-1"),
+            "asked afresh: {log:#?}"
+        );
+    }
+
+    /// A row edited and put back: its estimate went with the edit (it was of another
+    /// recipe then), and is not revived by the revert; a fresh one is asked for.
+    #[test]
+    fn an_edit_and_its_revert_do_not_revive_an_estimate() {
+        let mut h = harness(vec![primary()]);
+        h.s.settings.autobench = true;
+        h.add("A/V1.cbz", 2);
+        h.at(0.0);
+        let mut p = connect_quick(&mut h, "box", 1);
+        h.at(0.0);
+        let op = bench_op(&p.drain()).expect("an estimate");
+        // Paused, so no claim asks afresh between the edit and the revert.
+        h.event(
+            &p,
+            Event::Availability(bunko_proto::Availability {
+                paused: true,
+                reason: Some("user".into()),
+                ..Default::default()
+            }),
+        );
+        let apply = |h: &mut H, budget: u32| {
+            let mut row = primary();
+            row.patch_budget = budget;
+            let mut s = settings(vec![row]);
+            s.autobench = true;
+            h.s.handle(Msg::Apply {
+                settings: Box::new(s),
+                reply: None,
+            });
+        };
+        let before = primary().patch_budget;
+        apply(&mut h, 256);
+        answer(&mut h, &p, &op, Some(4.0));
+        apply(&mut h, before);
+        assert!(h.s.autobench.quick.is_empty(), "{:?}", h.s.autobench.quick);
+        assert_eq!(
+            h.s.bench_get("g-1", "box")["quick_estimate"],
+            serde_json::Value::Null
+        );
+        h.event(
+            &p,
+            Event::Availability(bunko_proto::Availability::default()),
+        );
+        h.at(1.0);
+        let again = bench_op(&p.drain()).expect("asked afresh");
+        assert_eq!(again.mode.as_deref(), Some("quick"));
+    }
+
+    /// The row pins its detector to a GPU this machine does not have; the machine's
+    /// own profile runs it on the CPU. The estimate is judged, and sent, as the
+    /// machine runs the row, and the precision pick owed after it too.
+    #[test]
+    fn an_estimate_is_judged_on_the_placement_the_machine_runs() {
+        let mut row = primary();
+        row.engine = "hayai-nova".into();
+        row.precision = "auto-speed".into();
+        row.pools
+            .stage_device
+            .insert("detect".into(), "gpu:1".into());
+        let mut h = harness(vec![row.clone()]);
+        h.s.settings.autobench = true;
+        for v in 1..=3 {
+            h.add(&format!("A/V{v}.cbz"), 2);
+        }
+        h.at(0.0);
+        let prof = bunko_server::ocr::profiles::Profiles::new(&h.storage());
+        let mut pools = serde_json::Map::new();
+        pools.insert("stage_device".into(), json!({"detect": "cpu"}));
+        prof.set_pools(
+            "box",
+            "g-1",
+            &pools,
+            Some(&row.output_affecting()),
+            false,
+            false,
+        );
+        let catalog = json!({
+            "engines": ENGINES, "detectors": ["ppocr-manga"],
+            "devices": [{"id": "cpu", "label": "CPU"},
+                        {"id": "gpu:0", "label": "GPU 0", "formats": ["fp32", "fp16"], "provider": "cuda", "arch": "sm_89"}],
+            "engine_revisions": current_revisions(ENGINES)});
+        let host = json!({"cpu": "Test CPU (8 cores)", "gpu": "Test GPU", "backend": "cuda",
+            "version": env!("CARGO_PKG_VERSION"), "bench_modes": ["quick"]});
+        let mut p = h.connect_host("box", 1, catalog, host);
+        h.at(0.0);
+        let op = bench_op(&p.drain()).expect("an estimate is sent");
+        assert_eq!(op.mode.as_deref(), Some("quick"));
+        assert_eq!(
+            op.spec.pools.stage_device.get("detect").map(String::as_str),
+            Some("cpu"),
+            "{:?}",
+            op.spec
+        );
+        let (_, sent) = run_machine_from(&mut h, &mut p, vec![Op::Bench(op)], 10, Some(4.0));
+        let pick = sent
+            .iter()
+            .find(|b| b.mode.is_none())
+            .expect("the precision pick follows");
+        assert!(pick.precision_only, "{pick:?}");
+    }
+
+    /// While an ended estimate waits for its machine's first volume, the scheduler's
+    /// messages read no profile: the follow-up looks only at memory until a volume
+    /// finished or the machine has nothing to do.
+    #[test]
+    fn an_outstanding_estimate_reads_no_profile_per_message() {
+        let mut h = harness(vec![primary(), layer("g-2", "fast"), layer("g-3", "third")]);
+        h.s.settings.autobench = true;
+        for v in 1..=4 {
+            h.add(&format!("A/V{v}.cbz"), 2);
+        }
+        h.at(0.0);
+        let mut p = connect_quick(&mut h, "box", 1);
+        let mut ops = Vec::new();
+        // The three estimates, then the first volume starts and runs long.
+        for t in 0..6 {
+            h.at(f64::from(t));
+            for op in p.drain() {
+                match &op {
+                    Op::Bench(b) => answer(&mut h, &p, b, Some(4.0)),
+                    _ => ops.push(op),
+                }
+            }
+        }
+        assert_eq!(h.s.autobench.quick.len(), 3, "{:?}", h.s.autobench.quick);
+        let sid = opened(&ops)[0].clone();
+        let v = volumes(&ops);
+        assert!(!v.is_empty(), "{ops:?}");
+        h.event(&p, ready(&sid));
+        h.event(&p, started(&sid, &v[0].1, 2));
+        let before = h_reads(&h);
+        for _ in 0..50 {
+            h.s.handle(Msg::Seen { pid: p.pid.clone() });
+        }
+        assert_eq!(h_reads(&h) - before, 0, "profile reads in 50 messages");
+    }
+
+    fn h_reads(h: &H) -> u64 {
+        h.s.profiles
+            .reads
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A benchmark by hand of the row whose estimate runs there takes its place: the
+    /// estimate is stopped and dropped, its late answer is read as nothing, the
+    /// machine stays held, and the full search by hand runs and is kept.
+    #[test]
+    fn a_benchmark_by_hand_takes_the_place_of_a_running_estimate() {
+        let mut h = quick_harness(&["A/V1.cbz", "A/V2.cbz"]);
+        let mut p = connect_quick(&mut h, "box", 1);
+        h.at(0.0);
+        let quick = bench_op(&p.drain()).expect("an estimate");
+        let req = bunko_server::ocr::sched::BenchRequest {
+            key: "g-1".into(),
+            processor: "box".into(),
+            ..Default::default()
+        };
+        h.s.bench_enqueue(req)
+            .expect("the benchmark by hand is queued");
+        let mut ops = p.drain();
+        assert!(
+            ops.iter()
+                .any(|o| matches!(o, Op::Cancel { bid: Some(b), .. } if *b == quick.bid)),
+            "the estimate is stopped: {ops:?}"
+        );
+        assert!(h.s.autobench.quick.is_empty(), "{:?}", h.s.autobench.quick);
+        assert_eq!(h.s.holds.get("box"), Some(&1), "still held");
+        // Its answer comes anyway.
+        answer(&mut h, &p, &quick, Some(4.0));
+        assert!(h.s.autobench.quick.is_empty(), "{:?}", h.s.autobench.quick);
+        h.at(1.0);
+        ops.extend(p.drain());
+        assert!(volumes(&ops).is_empty(), "no volume before it: {ops:?}");
+        let manual = ops
+            .iter()
+            .find_map(|o| match o {
+                Op::Bench(b) if b.bid != quick.bid => Some(b.clone()),
+                _ => None,
+            })
+            .expect("the benchmark by hand is sent");
+        assert_eq!(manual.mode, None);
+        full_answer(&mut h, &p, &manual);
+        let prof = bunko_server::ocr::profiles::Profiles::new(&h.storage());
+        assert!(
+            prof.row("box", "g-1", Some(&primary().output_affecting()))
+                .and_then(|r| r.bench)
+                .is_some(),
+            "kept"
+        );
+        assert!(h.s.autobench.failed.is_empty());
+        h.at(2.0);
+        let ops = p.drain();
+        assert!(
+            !volumes(&ops).is_empty(),
+            "the volumes run after it: {ops:?}"
+        );
+        assert_eq!(benches(&ops), 0, "no estimate after it: {ops:?}");
+    }
+
+    /// The same with the estimate still queued (behind another row's): it is never
+    /// sent, and the benchmark by hand takes its turn.
+    #[test]
+    fn a_benchmark_by_hand_takes_the_place_of_a_queued_estimate() {
+        let mut h = harness(vec![primary(), layer("g-2", "fast")]);
+        h.s.settings.autobench = true;
+        h.add("A/V1.cbz", 2);
+        h.add("A/V2.cbz", 2);
+        h.at(0.0);
+        let mut p = connect_quick(&mut h, "box", 1);
+        h.at(0.0);
+        let first = bench_op(&p.drain()).expect("the first row's estimate");
+        assert_eq!(first.spec.id, "g-1");
+        assert!(
+            h.s.bench.lines["box"]
+                .iter()
+                .any(|r| r.key == "g-2" && r.quick && !r.sent),
+            "the second row's estimate waits"
+        );
+        let req = bunko_server::ocr::sched::BenchRequest {
+            key: "g-2".into(),
+            processor: "box".into(),
+            ..Default::default()
+        };
+        h.s.bench_enqueue(req)
+            .expect("the benchmark by hand is queued");
+        assert!(!h.s.autobench.quick.keys().any(|(_, g)| g == "g-2"));
+        answer(&mut h, &p, &first, Some(4.0));
+        h.at(1.0);
+        let ops = p.drain();
+        let next = bench_op(&ops).expect("the benchmark by hand");
+        assert_eq!(next.spec.id, "g-2");
+        assert_eq!(next.mode, None, "{ops:?}");
+    }
+
+    /// A full search that failed is backing off when the row is benchmarked by hand
+    /// and kept: the failure and the estimate are answered; nothing waits or shows,
+    /// before the backoff would have ended and after.
+    #[test]
+    fn a_benchmark_by_hand_kept_during_a_backoff_answers_it() {
+        let mut h = quick_harness(&["A/V1.cbz", "A/V2.cbz", "A/V3.cbz"]);
+        let mut p = connect_quick(&mut h, "box", 1);
+        let full = to_the_full_search(&mut h, &mut p);
+        h.event(
+            &p,
+            Event::Fatal {
+                sid: full.bid.clone(),
+                error: "gone".into(),
+            },
+        );
+        h.event(&p, exit(&full.bid, Some(1)));
+        assert_eq!(h.s.autobench.failed.len(), 1);
+        let req = bunko_server::ocr::sched::BenchRequest {
+            key: "g-1".into(),
+            processor: "box".into(),
+            ..Default::default()
+        };
+        h.s.bench_enqueue(req)
+            .expect("the benchmark by hand is queued");
+        // Serve the volumes out until it is sent.
+        let mut manual = None;
+        let mut pending: std::collections::VecDeque<Op> = p.drain().into();
+        for t in 3..40 {
+            h.at(f64::from(t));
+            pending.extend(p.drain());
+            while let Some(op) = pending.pop_front() {
+                match op {
+                    Op::Bench(b) => manual = Some(b),
+                    Op::OpenSession { sid, .. } => h.event(&p, ready(&sid)),
+                    Op::Volume(v) => {
+                        h.event(&p, started(&v.sid, &v.claim, 2));
+                        h.done(&p, &v.sid, &v.claim, &v.sidecar_name, 2, 1.0);
+                    }
+                    _ => {}
+                }
+                pending.extend(p.drain());
+            }
+            if manual.is_some() {
+                break;
+            }
+        }
+        let manual = manual.expect("the benchmark by hand is sent");
+        assert_eq!(manual.mode, None);
+        full_answer(&mut h, &p, &manual);
+        for at in [
+            100.0,
+            bunko_server::ocr::sched::AUTOBENCH_RETRY_SECONDS + 100.0,
+        ] {
+            h.at(at);
+            let ops = p.drain();
+            assert_eq!(benches(&ops), 0, "at {at}: {ops:?}");
+            assert!(h.s.autobench.failed.is_empty(), "at {at}");
+            assert!(h.s.autobench.quick.is_empty(), "at {at}");
+            assert_eq!(
+                h.s.bench_get("g-1", "box")["quick_estimate"],
+                serde_json::Value::Null,
+                "at {at}"
+            );
+        }
+    }
+
+    /// Automatic benchmarking turned off and on again while the first volume runs:
+    /// the estimate is hidden meanwhile, not forgotten, and none is asked again.
+    #[test]
+    fn automatic_benchmarking_off_and_on_keeps_the_estimate() {
+        let mut h = quick_harness(&["A/V1.cbz", "A/V2.cbz", "A/V3.cbz"]);
+        let mut p = connect_quick(&mut h, "box", 1);
+        h.at(0.0);
+        let op = bench_op(&p.drain()).expect("an estimate");
+        answer(&mut h, &p, &op, Some(4.0));
+        h.at(1.0);
+        let ops = p.drain();
+        let sid = opened(&ops)[0].clone();
+        let v = volumes(&ops);
+        h.event(&p, ready(&sid));
+        h.event(&p, started(&sid, &v[0].1, 2));
+        let apply = |h: &mut H, on: bool| {
+            let mut s = settings(vec![primary()]);
+            s.autobench = on;
+            h.s.handle(Msg::Apply {
+                settings: Box::new(s),
+                reply: None,
+            });
+        };
+        apply(&mut h, false);
+        h.at(2.0);
+        assert_eq!(
+            h.s.bench_get("g-1", "box")["quick_estimate"],
+            serde_json::Value::Null,
+            "hidden while off"
+        );
+        // Its volumes finish while it is off: nothing is asked, nothing forgotten.
+        let mut ops = p.drain();
+        ops.extend(finish_all(&mut h, &mut p, &sid, &v));
+        h.at(3.0);
+        ops.extend(p.drain());
+        assert_eq!(benches(&ops), 0, "nothing asked while off: {ops:?}");
+        apply(&mut h, true);
+        assert_eq!(
+            h.s.bench_get("g-1", "box")["quick_estimate"]["state"],
+            "estimate"
+        );
+        h.at(4.0);
+        ops.extend(p.drain());
+        // Asked as the full search: it waits for the volume handed out meanwhile.
+        assert!(
+            h.s.autobench_asked("box", "g-1"),
+            "{:?}",
+            h.s.autobench.quick
+        );
+        let rest = volumes(&ops);
+        let rest: Vec<_> = rest
+            .into_iter()
+            .filter(|(_, c, _)| !v.iter().any(|(_, d, _)| d == c))
+            .collect();
+        ops.extend(finish_all(&mut h, &mut p, &sid, &rest));
+        h.at(5.0);
+        ops.extend(p.drain());
+        let next = bench_op(&ops).expect("the full search");
+        assert_eq!(next.mode, None, "no second estimate: {ops:?}");
     }
 }

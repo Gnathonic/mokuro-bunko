@@ -651,8 +651,18 @@ impl Scheduler {
                 }
             },
         };
-        // Judged on the MEASURED row's own placement, against that machine's catalog.
-        let stage_device = stage_devices(&row);
+        // Judged on the MEASURED row's own placement, against that machine's catalog. An
+        // automatic estimate measures the row as the machine runs it (the placement its
+        // profile gives it there), and is judged on that.
+        let stage_device = if req.quick && req.autobench && req.spec.is_none() && !draft {
+            self.machine_row_pools(&machine, &row)
+                .get("stage_device")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            stage_devices(&row)
+        };
         if machine == LOCAL {
             if !self.settings.local_processing {
                 return Err(bench_error(
@@ -709,11 +719,20 @@ impl Scheduler {
         if !has_archive(&self.library()) {
             return Err(bench_error(400, EMPTY_LIBRARY));
         }
-        if self
+        // A benchmark by hand takes the place of the row's first estimate there (queued
+        // or running): the estimate goes as it is queued, and the machine stays held.
+        let replaces = self
             .bench
             .lines
             .get(&machine)
-            .is_some_and(|l| l.iter().any(|r| r.key == req.key))
+            .and_then(|l| l.iter().position(|r| r.key == req.key && r.quick))
+            .filter(|_| !req.autobench);
+        if replaces.is_none()
+            && self
+                .bench
+                .lines
+                .get(&machine)
+                .is_some_and(|l| l.iter().any(|r| r.key == req.key))
         {
             let on = if machine == LOCAL {
                 String::new()
@@ -811,6 +830,9 @@ impl Scheduler {
             .or_default()
             .push_back(run);
         self.bench.order.push((req.key.clone(), machine.clone()));
+        if let Some(pos) = replaces {
+            self.quick_replaced(&machine, pos);
+        }
         self.bump_page();
         self.bench_advance(&machine);
         Ok(self.bench_get(&req.key, &machine))
@@ -819,6 +841,9 @@ impl Scheduler {
     /// `get(key, processor)`: live → recent → saved (local, saved rows) → idle.
     pub fn bench_get(&self, key: &str, machine: &str) -> Value {
         let machine = if machine.is_empty() { LOCAL } else { machine };
+        // Said in every answer (null when there is none), so a page that follows the
+        // row sees it come and go whatever runs.
+        let quick = self.quick_view(key, machine).unwrap_or(Value::Null);
         if let Some(line) = self.bench.lines.get(machine)
             && let Some(pos) = line.iter().position(|r| r.key == key)
         {
@@ -830,6 +855,7 @@ impl Scheduler {
             data.insert("can_apply".into(), json!(false));
             data.insert("position".into(), json!(pos));
             data.insert("queue".into(), self.queue_value());
+            data.insert("quick_estimate".into(), quick);
             return Value::Object(data);
         }
         // Parked for its machine's return: queued, with no place in a line yet.
@@ -845,6 +871,7 @@ impl Scheduler {
             data.insert("waiting_for_machine".into(), json!(true));
             data.extend(run.clock(self.mono()));
             data.insert("queue".into(), self.queue_value());
+            data.insert("quick_estimate".into(), quick);
             return Value::Object(data);
         }
         let mut found = self
@@ -859,7 +886,6 @@ impl Scheduler {
                 .and_then(Value::as_object)
                 .cloned();
         }
-        let quick = self.quick_view(key, machine).unwrap_or(Value::Null);
         let Some(mut data) = found else {
             return json!({"state": "idle", "generation": key, "key": key, "queue": self.queue_value(), "quick_estimate": quick});
         };
@@ -1451,7 +1477,13 @@ impl Scheduler {
 
     /// `_finish`: settle the run at `pos` of a machine's line — persist it (if it is
     /// one to keep) BEFORE the state is visible, then the next run of the line.
-    fn bench_finish(&mut self, machine: &str, pos: usize, state: &str, error: Option<String>) {
+    pub(super) fn bench_finish(
+        &mut self,
+        machine: &str,
+        pos: usize,
+        state: &str,
+        error: Option<String>,
+    ) {
         let Some(mut run) = self
             .bench
             .lines
@@ -1509,7 +1541,16 @@ impl Scheduler {
                     ));
                     run.data.insert("superseded".into(), json!(why));
                 }
-                None => self.bench_store(&run),
+                None => {
+                    self.bench_store(&run);
+                    if !run.autobench {
+                        // Kept by hand: the pair's earlier automatic failure and its
+                        // estimate are answered too.
+                        let key = (profile_key(machine).to_string(), run.row.id.clone());
+                        self.autobench.failed.remove(&key);
+                        self.autobench.quick.remove(&key);
+                    }
+                }
             }
         }
         self.bench
@@ -1755,7 +1796,7 @@ impl Scheduler {
                         spec: &spec,
                     },
                     detail,
-                    run.ready.is_some(),
+                    run.ready.as_ref(),
                     run.oversized,
                 );
                 if let Some(run) = self
