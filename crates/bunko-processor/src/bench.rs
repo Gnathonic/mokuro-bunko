@@ -57,7 +57,7 @@ use bunko_sched::congestion::{summarize, widen_target};
 use bunko_sched::precision as policy;
 use bunko_sched::py::{float_value, round_int, round_to};
 use bunko_sched::quick::{
-    ESTIMATE, QUICK_TARGET_SECONDS, QuickVerdict, quick_cutoff, quick_verdict,
+    ESTIMATE, QUICK_TARGET_SECONDS, QuickVerdict, quick_cutoff, quick_decided_len, quick_verdict,
     reason as quick_reason,
 };
 use bunko_sched::rate::{Clock, SystemClock};
@@ -591,6 +591,8 @@ struct Fed {
     emissions: Vec<f64>,
     volumes: Vec<usize>,
     failed_pages: usize,
+    /// Volumes it started (none: stopped before any work, a refill past the limit).
+    started: usize,
 }
 
 /// A quick estimate as measured: the verdict, the feeds it took, and what the window
@@ -1023,6 +1025,7 @@ impl<'a> BenchRun<'a> {
         let failed_at_sink = AtomicUsize::new(0);
         let failed_reported = AtomicUsize::new(0);
         let next = AtomicUsize::new(0);
+        let started_volumes = AtomicUsize::new(0);
         let run_cancel = self.cancel.child_token();
         let threads = runner.overlap().clamp(1, 2).min(repeat.max(1));
         let running = AtomicUsize::new(threads);
@@ -1080,7 +1083,16 @@ impl<'a> BenchRun<'a> {
             detail.insert("pages_done".into(), json!(list.len()));
             detail.insert("pages".into(), json!(jobs));
             detail.insert("stage_workers".into(), Value::Object(stage_workers.clone()));
-            detail.insert("pages_per_second".into(), r4(running.pages_per_second));
+            // A quick window's rate is its in-feed rate, known at its verdict: none
+            // is said before it (this one would count the pauses between feeds).
+            detail.insert(
+                "pages_per_second".into(),
+                if quick_limit.is_some() {
+                    Value::Null
+                } else {
+                    r4(running.pages_per_second)
+                },
+            );
             detail.insert("window_seconds".into(), r3(running.window_seconds));
             detail.insert("pages_measured".into(), json!(running.pages_measured));
             drop(list);
@@ -1136,6 +1148,7 @@ impl<'a> BenchRun<'a> {
                             return;
                         }
                         let seq = self.volumes.fetch_add(1, Ordering::SeqCst);
+                        started_volumes.fetch_add(1, Ordering::SeqCst);
                         let name = format!("bench-{seq}.mokuro");
                         let out = self.workspace.join(&name);
                         let meta = VolumeMeta {
@@ -1227,6 +1240,7 @@ impl<'a> BenchRun<'a> {
             emissions: mine,
             volumes: volumes.into_inner(),
             failed_pages: failed,
+            started: started_volumes.into_inner(),
         }))
     }
 
@@ -2675,7 +2689,7 @@ impl<'a> BenchRun<'a> {
             match quick_verdict(all, &marks.lock(), fill, limit, false) {
                 QuickVerdict::Measuring => false,
                 decided => {
-                    *first = Some((decided, all.len()));
+                    *first = Some((decided, quick_decided_len(all, fill, limit)));
                     true
                 }
             }
@@ -2691,7 +2705,7 @@ impl<'a> BenchRun<'a> {
             if past_cutoff(&emissions, self.since_origin()) {
                 break (
                     quick_verdict(&emissions, &marks.lock(), fill, limit, true),
-                    emissions.len(),
+                    quick_decided_len(&emissions, fill, limit),
                 );
             }
             {
@@ -2716,10 +2730,13 @@ impl<'a> BenchRun<'a> {
             else {
                 break (
                     QuickVerdict::NoEstimate(evidence::DEADLINE),
-                    emissions.len(),
+                    quick_decided_len(&emissions, fill, limit),
                 );
             };
-            feeds += 1;
+            // Only a feed that started work is one (a refill stopped at its start is not).
+            if fed.started > 0 {
+                feeds += 1;
+            }
             let grown = sized_repeat(self.pages, &fed.emissions, fed.seconds, repeat, &rules);
             emissions.extend(fed.emissions);
             volumes.extend(fed.volumes);
@@ -2729,20 +2746,24 @@ impl<'a> BenchRun<'a> {
                     self.op.bid,
                     fed.failed_pages
                 );
-                break (
-                    QuickVerdict::NoEstimate(quick_reason::FAILED_PAGES),
-                    emissions.len(),
-                );
+                // Said with the pages it was decided on, when it was (a page that
+                // failed as the feed drained after it still vetoes it).
+                let at = frozen
+                    .lock()
+                    .take()
+                    .map_or_else(|| quick_decided_len(&emissions, fill, limit), |(_, at)| at);
+                break (QuickVerdict::NoEstimate(quick_reason::FAILED_PAGES), at);
             }
             if let Some((decided, at)) = frozen.lock().take() {
                 break (decided, at);
             }
-            let ended = feeds >= self.config.max_passes.max(1)
+            let ended = fed.started == 0
+                || feeds >= self.config.max_passes.max(1)
                 || grown <= repeat
                 || past_cutoff(&emissions, self.since_origin());
             match quick_verdict(&emissions, &marks.lock(), fill, limit, ended) {
                 QuickVerdict::Measuring => repeat = grown,
-                decided => break (decided, emissions.len()),
+                decided => break (decided, quick_decided_len(&emissions, fill, limit)),
             }
         };
         let marks = marks.into_inner();

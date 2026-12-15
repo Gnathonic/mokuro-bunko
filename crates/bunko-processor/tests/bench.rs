@@ -1131,6 +1131,9 @@ mod evidence {
         /// `(page index, seconds)`: before that page the clock moves on by `seconds`
         /// and the runner says nothing until it is cancelled (a silent engine).
         pub hang_at: Option<(usize, f64)>,
+        /// Cancelled in a hang, the runner still lets the hung page out (late, at the
+        /// clock the hang moved to) before it stops: a page in flight at a cancel.
+        pub hang_drains: bool,
         /// A hang was never cancelled (ten seconds of real time went by).
         pub hung_out: Arc<std::sync::atomic::AtomicBool>,
         /// A hang began.
@@ -1166,6 +1169,7 @@ mod evidence {
                 after_catalog: Mutex::new(None),
                 drain_batch: None,
                 hang_at: None,
+                hang_drains: false,
                 hung_out: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 hung: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 live: Arc::new(Mutex::new(Vec::new())),
@@ -1186,6 +1190,7 @@ mod evidence {
     struct Runner {
         drain_batch: Option<usize>,
         hang_at: Option<(usize, f64)>,
+        hang_drains: bool,
         hung_out: Arc<std::sync::atomic::AtomicBool>,
         hung: Arc<std::sync::atomic::AtomicBool>,
         clock: Arc<ManualClock>,
@@ -1410,6 +1415,7 @@ mod evidence {
                 default_runtime,
                 drain_batch: self.drain_batch,
                 hang_at: self.hang_at,
+                hang_drains: self.hang_drains,
                 hung_out: self.hung_out.clone(),
                 hung: self.hung.clone(),
             }))
@@ -1532,9 +1538,13 @@ mod evidence {
                         while done < total
                             && !self.pages.load(Ordering::SeqCst).is_multiple_of(batch)
                         {
-                            self.pages.fetch_add(1, Ordering::SeqCst);
+                            let index = self.pages.fetch_add(1, Ordering::SeqCst);
                             done += 1;
-                            progress(PageProgress::Page { done, total });
+                            if self.fails.as_ref().is_some_and(|f| f(&self.key, index)) {
+                                progress(PageProgress::PageFailed { done, total });
+                            } else {
+                                progress(PageProgress::Page { done, total });
+                            }
                         }
                     }
                     fed(true);
@@ -1554,6 +1564,13 @@ mod evidence {
                         std::thread::yield_now();
                     }
                     if cancel.is_cancelled() {
+                        if self.hang_drains {
+                            self.pages.fetch_add(1, Ordering::SeqCst);
+                            progress(PageProgress::Page {
+                                done: i as u32 + 1,
+                                total,
+                            });
+                        }
                         fed(true);
                         return Err(RunError::Cancelled);
                     }
@@ -3018,12 +3035,12 @@ mod quick {
         assert_eq!(seen.ready.as_ref().unwrap()["mode"], "quick");
     }
 
-    /// A 0.7 s stall inside the window's first feed, then steady pages: the gap is
-    /// longer than 0.5 s and than four times the usual gap, so the window is stalled
-    /// and there is no estimate. The verdict is the first one reached, so the steady
-    /// pages fed after it cannot wash it out.
+    /// Ruling D: a pause inside a feed is no reason of its own. A 0.8 s page inside
+    /// the window's first feed is part of the average: it keeps that half slower, and
+    /// the window runs on to its limit with no estimate (`unstable`), told with the
+    /// pages it was decided on.
     #[test]
-    fn a_stall_in_an_earlier_feed_is_never_forgotten() {
+    fn a_pause_inside_a_feed_is_part_of_the_average() {
         let p = Scripted::new(|_, i| if i == 30 { 0.8 } else { 0.1 });
         let seen = bench(
             &p,
@@ -3032,10 +3049,9 @@ mod quick {
         );
         let done = seen.done.clone().expect("bench_done");
         assert_eq!(done["outcome"], "estimate", "{done:#?}");
-        assert_eq!(done["reason"], "stalled", "{done:#?}");
-        assert_eq!(done["estimate"], Value::Null);
-        let feeds = p.volumes.lock().len();
-        assert!(feeds >= 2, "warm-up and the feed that stalled: {feeds}");
+        assert_eq!(done["reason"], "unstable", "{done:#?}");
+        let m = &done["measured"];
+        assert!(f(&m["window_seconds"]) <= 20.0, "{m}");
     }
 
     /// Too slow for sixteen pages inside the ordinary 20 s window: no estimate, and
@@ -3053,6 +3069,11 @@ mod quick {
         assert_eq!(done["outcome"], "estimate");
         assert_eq!(done["reason"], "sparse", "{done:#?}");
         assert_eq!(done["estimate"], Value::Null);
+        // Said with the pages it was decided on: the 15 inside the limit (0 to 19.6 s),
+        // not the sixteenth at 21 s that showed the limit had passed.
+        let m = &done["measured"];
+        assert_eq!(m["pages_measured"], 15, "{m}");
+        assert!((f(&m["window_seconds"]) - 19.6).abs() < 1e-6, "{m}");
     }
 
     /// A page that fails inside the window, in the volume the estimate cancels when
@@ -3160,10 +3181,11 @@ mod quick {
     /// Ruling A: the pause between two passes over the sample (one feed ending, the
     /// next starting) is no part of the pipeline's speed. A steady 0.1 s pipeline whose
     /// second feed starts 0.6 s late: the window still spans it by the clock, but the
-    /// edge is left out of the stall test, the halves and the rate. The same pause
-    /// inside a feed is a stall ([`a_stall_in_an_earlier_feed_is_never_forgotten`]).
+    /// edge is left out of the halves and the rate. The same pause inside a feed is
+    /// part of the average ([`a_pause_inside_a_feed_is_part_of_the_average`]). No rate
+    /// is said while it measures (one then would count the pause).
     #[test]
-    fn a_refill_pause_between_feeds_is_no_stall_and_no_part_of_the_rate() {
+    fn a_refill_pause_between_feeds_is_no_part_of_the_rate() {
         let mut p = Scripted::new(|_, _| 0.1);
         // The window's second feed (after the warm-up's and its first) starts late.
         p.on_overlap = Some(Arc::new(|_, call| if call == 2 { 0.6 } else { 0.0 }));
@@ -3187,6 +3209,17 @@ mod quick {
         assert_eq!(done["feeds"], 2, "{done:#?}");
         assert_eq!(done["measured"]["boundaries"], 1, "{done:#?}");
         assert_eq!(done["measured"]["pages_measured"], e["pages_measured"]);
+        // The rate is over exactly the seconds it says.
+        let n = e["pages_measured"].as_u64().unwrap() as f64 - 2.0;
+        assert!((f(&e["pages_per_second"]) - n / f(&e["in_feed_seconds"])).abs() < 1e-3);
+        let rates: Vec<&Value> = seen
+            .progress
+            .iter()
+            .filter(|d| d.contains_key("pages_done"))
+            .map(|d| &d["pages_per_second"])
+            .collect();
+        assert!(!rates.is_empty(), "no progress said");
+        assert!(rates.iter().all(|r| r.is_null()), "{rates:?}");
     }
 
     /// A worker thread that cannot start (the host out of threads) while the quick
@@ -3303,6 +3336,31 @@ mod quick {
         assert_eq!(done["feeds"], 2, "{done:#?}");
     }
 
+    /// The same drained batch with a page that fails in it, after the decision: the
+    /// failure vetoes the estimate, and the window is said as it was decided (71 pages
+    /// over 7.2 s), not with the drained pages.
+    #[test]
+    fn a_page_that_fails_as_the_batch_drains_is_said_with_the_decided_pages() {
+        let mut p = Scripted::new(|_, i| match i {
+            i if i >= 120 => 3.0,
+            i if i % 4 == 0 => 0.4,
+            _ => 0.0,
+        });
+        p.drain_batch = Some(4);
+        p.fails = Some(Arc::new(|_, i| i == 82));
+        let config = BenchConfig {
+            warmup_pages: 2,
+            ..production(&p.clock)
+        };
+        let seen = bench(&p, quick_op(row_of("fake", "auto-accuracy")), &config);
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["reason"], "failed_pages", "{done:#?}");
+        let m = &done["measured"];
+        assert_eq!(m["pages_measured"], 71, "{m}");
+        assert!((f(&m["window_seconds"]) - 7.2).abs() < 1e-6, "{m}");
+        assert_eq!(done["feeds"], 2, "{done:#?}");
+    }
+
     /// The runner is gone before the machine hears the estimate ended: the library
     /// may open the next session on that card as soon as it hears.
     #[test]
@@ -3358,6 +3416,36 @@ mod quick {
         assert_eq!(done["estimate"], Value::Null, "{done:#?}");
     }
 
+    /// The same, with the page in flight at the watcher's cancel let out late, past the
+    /// limit: no verdict was reached on it (the run was already cancelled), so the one
+    /// after the feed is, and it rests on the pages inside the limit, as `measured`
+    /// says. The late page changes nothing.
+    #[test]
+    fn a_page_let_out_after_the_limit_is_no_part_of_the_window() {
+        let run = |drains: bool| {
+            let mut p = Scripted::new(|_, i| 0.1 + 0.01 * i as f64);
+            p.hang_at = Some((40, 60.0));
+            p.hang_drains = drains;
+            let seen = bench(
+                &p,
+                quick_op(row_of("fake", "auto-accuracy")),
+                &production(&p.clock),
+            );
+            assert!(
+                p.hung.load(Ordering::SeqCst),
+                "the engine never went silent"
+            );
+            seen.done.clone().expect("bench_done")
+        };
+        let silent = run(false);
+        let late = run(true);
+        assert_eq!(late["estimate"], Value::Null, "{late:#?}");
+        assert_eq!(late["reason"], silent["reason"], "{late:#?}");
+        assert_eq!(late["measured"], silent["measured"], "{late:#?}");
+        let window = late["measured"]["window_seconds"].as_f64().unwrap();
+        assert!(window <= 20.0, "{late:#?}");
+    }
+
     /// A refill whose start carries the clock past the limit feeds nothing more.
     #[test]
     fn a_refill_past_the_limit_feeds_nothing() {
@@ -3384,6 +3472,9 @@ mod quick {
         let done = seen.done.clone().expect("bench_done");
         assert_eq!(done["estimate"], Value::Null, "{done:#?}");
         assert!(refilled.load(Ordering::SeqCst), "no refill started");
+        // The refill stopped at its start is no feed, and adds no boundary.
+        assert_eq!(done["feeds"], 1, "{done:#?}");
+        assert_eq!(done["measured"]["boundaries"], 0, "{done:#?}");
         let volumes = p.volumes.lock();
         assert_eq!(
             volumes.len(),

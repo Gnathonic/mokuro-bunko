@@ -9,17 +9,18 @@
 //! search's check never accepts, so it cannot be stored as a finished search even by
 //! mistake.
 //!
-//! The window is ONE measurement after the fill, carried across every feed it takes:
-//! a stall anywhere in it stays in it, and gives no estimate ([`stalled`]). It ends the
-//! first time it holds at least [`QUICK_MIN_PAGES`] pages over at least
+//! The window is ONE measurement after the fill, carried across every feed it takes.
+//! It ends the first time it holds at least [`QUICK_MIN_PAGES`] pages over at least
 //! [`QUICK_TARGET_SECONDS`] and its two halves agree within [`QUICK_STABILITY`]; or,
-//! failing that, when it passes the ordinary window (20 s) with no estimate.
+//! failing that, when it passes the ordinary window (20 s) with no estimate. The
+//! estimate is the average in-feed rate over the window: a pause inside a feed is
+//! part of that average (it lowers it), and the full search replaces it anyway.
 //!
 //! The pause between two passes over the sample (one feed ending, the next starting:
 //! the sidecar written, threads joined, the archive opened again, the first page
 //! through the pipeline) is no part of how fast the pipeline reads. Each such edge
 //! (the last page of one feed to the first of the next: `boundaries`) is left out of
-//! every statistic: the stall test, both halves of the stability test and the rate.
+//! every statistic: both halves of the stability test and the rate.
 //! Only the clock limits (the 5 s target, the 20 s limit) count it. Pages from two
 //! volumes overlapping inside one feed are no boundary.
 
@@ -37,18 +38,11 @@ pub const QUICK_TARGET_SECONDS: f64 = 5.0;
 pub const QUICK_MIN_PAGES: usize = 16;
 /// The most the window's two halves may differ in rate, against the faster.
 pub const QUICK_STABILITY: f64 = 0.03;
-/// A pause is a stall when it is longer than this...
-pub const QUICK_STALL_SECONDS: f64 = 0.5;
-/// ...and more than this many times the pipeline's ordinary long gaps (the third
-/// longest gap in the window, [`stalled`]).
-pub const QUICK_STALL_FACTOR: f64 = 4.0;
 
 /// Why a quick benchmark gave no estimate (`bench_done.reason`).
 pub mod reason {
     /// Its two halves never agreed before the window's limit.
     pub const UNSTABLE: &str = "unstable";
-    /// The pipeline stalled inside the window ([`super::stalled`]).
-    pub const STALLED: &str = "stalled";
     /// Too few pages left the pipeline before the window's limit.
     pub const SPARSE: &str = "sparse";
     /// The pages it fed ran out before the window was long enough.
@@ -69,16 +63,24 @@ pub struct QuickWindow {
     pub boundaries: usize,
     /// Their seconds, left out of the rate.
     pub boundary_seconds: f64,
+    /// The seconds the rate is over (the window's in-feed gaps), unrounded.
+    pub in_feed_seconds: f64,
 }
 
 impl QuickWindow {
-    /// The wire form: the window's fields, and `boundaries` / `boundary_seconds`.
+    /// The wire form: the window's fields, `boundaries` / `boundary_seconds` (a
+    /// millisecond, for display), and `in_feed_seconds` as measured, so the library
+    /// checks the rate on exactly what the processor divided by.
     pub fn to_map(&self) -> Map<String, Value> {
         let mut m = self.window.to_map();
         m.insert("boundaries".into(), Value::from(self.boundaries));
         m.insert(
             "boundary_seconds".into(),
             crate::py::float_value(crate::py::round_to(self.boundary_seconds, 3)),
+        );
+        m.insert(
+            "in_feed_seconds".into(),
+            crate::py::float_value(self.in_feed_seconds),
         );
         m
     }
@@ -121,22 +123,9 @@ pub fn quick_verdict(
     };
     if span > max_seconds {
         // Past the limit, whatever the latest page shows: the decision was owed at it,
-        // on the pages that had come by then.
-        let n = measured
-            .iter()
-            .take_while(|t| **t - measured[0] <= max_seconds)
-            .count();
-        if stalled(&measured[..n], &inside) {
-            return QuickVerdict::NoEstimate(reason::STALLED);
-        }
+        // on the pages that had come by then ([`quick_decided_len`]).
+        let n = quick_decided_len(emissions, fill, max_seconds) - start;
         return QuickVerdict::NoEstimate(why_not(n, max_seconds, max_seconds));
-    }
-    // The stall is judged from when the window can decide (its target span reached, or
-    // no more pages coming), and on every page from then on: before that a batched
-    // pipeline has fewer than three of its ordinary long gaps, so its first batch
-    // period would read as a pause. A stall from before then is still in the window.
-    if (span >= QUICK_TARGET_SECONDS || ended) && stalled(measured, &inside) {
-        return QuickVerdict::NoEstimate(reason::STALLED);
     }
     let gaps = gaps(measured, &inside);
     if span >= QUICK_TARGET_SECONDS && measured.len() >= QUICK_MIN_PAGES && halves_agree(&gaps) {
@@ -148,12 +137,28 @@ pub fn quick_verdict(
             window,
             boundaries: left_out.clone().count(),
             boundary_seconds: left_out.map(|(g, _)| g).sum(),
+            in_feed_seconds: time,
         });
     }
     if ended || span >= max_seconds {
         return QuickVerdict::NoEstimate(why_not(measured.len(), span, max_seconds));
     }
     QuickVerdict::Measuring
+}
+
+/// How many of `emissions` a verdict on them rests on: all of them, or past the limit
+/// only those inside it (the fill, and the pages within `max_seconds` of the first
+/// page after it). The pages a verdict is reported with are these.
+pub fn quick_decided_len(emissions: &[f64], fill: usize, max_seconds: f64) -> usize {
+    match emissions.get(fill) {
+        None => emissions.len(),
+        Some(first) => {
+            fill + emissions[fill..]
+                .iter()
+                .take_while(|t| **t - first <= max_seconds)
+                .count()
+        }
+    }
 }
 
 /// When the window that began at the first page after the fill ends however the pages
@@ -175,29 +180,6 @@ fn in_feed(gaps: &[(f64, bool)]) -> (usize, f64) {
     gaps.iter()
         .filter(|(_, b)| !b)
         .fold((0, 0.0), |(n, t), (g, _)| (n + 1, t + g))
-}
-
-/// The window stalled. Over the gaps between consecutive pages inside feeds (every
-/// page counts, pages leaving together included; feed boundaries left out), let G1
-/// be the longest gap and G3 the third longest: stalled when G1 is over
-/// [`QUICK_STALL_SECONDS`] and over [`QUICK_STALL_FACTOR`] times G3. In plain words,
-/// a pause is a stall when it is longer than half a second and more than four times
-/// the pipeline's ordinary long gaps. A batched pipeline has many gaps as long as its
-/// batch period, so its ordinary rhythm never qualifies. Halves that agree can hide a
-/// stall (held pages arriving together make up the time); this cannot.
-/// `boundaries`: indices into `measured` of each first page of a later feed.
-pub fn stalled(measured: &[f64], boundaries: &[usize]) -> bool {
-    let mut long: Vec<f64> = gaps(measured, boundaries)
-        .into_iter()
-        .filter(|(_, b)| !b)
-        .map(|(g, _)| g)
-        .collect();
-    if long.len() < 3 {
-        return false;
-    }
-    long.sort_by(|a, b| b.total_cmp(a));
-    let (g1, g3) = (long[0], long[2]);
-    g1 > QUICK_STALL_SECONDS && g1 > QUICK_STALL_FACTOR * g3
 }
 
 fn why_not(pages: usize, span: f64, max_seconds: f64) -> &'static str {
@@ -289,55 +271,43 @@ mod tests {
         assert_eq!(n, 16, "decided at the first page past 20 s (21 s): {n}");
     }
 
-    /// A 0.7 s stall right after the fill, then steady pages: the stall stays in the
-    /// one window, and there is no estimate (an estimate from a later steady stretch
-    /// alone would hide it).
+    /// A pause inside a feed is part of the average (ruling D):
+    /// 100 ms pages with a 0.8 s pause every twentieth gap read 20 intervals in 2.7 s,
+    /// steady over the window, so the estimate is about 7.4 pages/s, not 10.
     #[test]
-    fn a_stall_early_in_the_window_is_never_forgotten() {
-        let mut e = steady(0.1, 20);
-        let after = *e.last().unwrap() + 0.7;
-        e.extend((0..400).map(|i| after + i as f64 * 0.1));
-        let (v, _) = first_decision(&e, 8, 20.0);
-        assert_eq!(v, QuickVerdict::NoEstimate(reason::STALLED), "{v:?}");
-    }
-
-    /// The #163 round-two trace: after the fill and the first page, a 0.7 s stall,
-    /// 18 pages at 110 ms, 19 at 127 ms and one 400 ms gap. Its halves agree within
-    /// 0.3% at 5.493 s; the stall gives no estimate all the same.
-    #[test]
-    fn the_round_two_stall_gives_no_estimate() {
-        let mut e = steady(0.05, 8);
-        let mut t = *e.last().unwrap() + 0.05;
-        e.push(t);
-        let gaps = std::iter::once(0.7)
-            .chain(std::iter::repeat_n(0.110, 18))
-            .chain(std::iter::repeat_n(0.127, 19))
-            .chain(std::iter::once(0.4))
-            .chain(std::iter::repeat_n(0.12, 200));
-        for g in gaps {
-            t += g;
-            e.push(t);
+    fn a_pause_inside_a_feed_is_part_of_the_average() {
+        let mut e = vec![0.0];
+        for i in 1..600 {
+            e.push(e[i - 1] + if i % 20 == 0 { 0.8 } else { 0.1 });
         }
-        let (v, _) = first_decision(&e, 8, 20.0);
-        assert_eq!(v, QuickVerdict::NoEstimate(reason::STALLED), "{v:?}");
+        let (v, _) = first_decision(&e, 0, 20.0);
+        let QuickVerdict::Estimate(q) = v else {
+            panic!("{v:?}")
+        };
+        let average = 20.0 / 2.7;
+        assert!(
+            (q.window.pages_per_second - average).abs() < 0.03 * average,
+            "{q:?}"
+        );
+        assert_eq!(q.boundaries, 0);
+        // The rate is the window's in-feed intervals over in-feed seconds, exactly.
+        let n = q.window.pages_measured - 1;
+        assert!((q.window.pages_per_second - n as f64 / q.in_feed_seconds).abs() < 1e-9);
     }
 
-    /// 100 ms pages, a pause from 1.5 s to 2.2 s, the held pages arriving together at
-    /// 2.2 s, then 100 ms again: at 5 s both halves read exactly 10 pages/s. Stalled.
+    /// A verdict rests on the pages inside the limit only: past it, the pages that
+    /// came later are not its pages.
     #[test]
-    fn held_pages_arriving_together_do_not_hide_a_pause() {
-        let e: Vec<f64> = (0..400)
-            .map(|i| {
-                let t = i as f64 * 0.1;
-                if t > 1.5 + 1e-9 && t < 2.2 - 1e-9 {
-                    2.2
-                } else {
-                    t
-                }
-            })
-            .collect();
-        let (v, _) = first_decision(&e, 0, 20.0);
-        assert_eq!(v, QuickVerdict::NoEstimate(reason::STALLED), "{v:?}");
+    fn a_verdict_rests_on_the_pages_inside_the_limit() {
+        let e = steady(1.4, 30);
+        assert_eq!(quick_decided_len(&e, 0, 20.0), 15, "0 to 19.6 s");
+        assert_eq!(quick_decided_len(&e, 2, 20.0), 2 + 15);
+        assert_eq!(quick_decided_len(&e[..10], 0, 20.0), 10);
+        assert_eq!(
+            quick_decided_len(&e[..1], 4, 20.0),
+            1,
+            "no page after the fill"
+        );
     }
 
     #[test]
@@ -356,9 +326,7 @@ mod tests {
         assert_eq!(v, QuickVerdict::NoEstimate(reason::UNSTABLE), "{v:?}");
     }
 
-    /// Pages leaving in batches of four at once, steady on average: estimated (many
-    /// gaps are the batch period, 0.4 s, so the longest is no more than the third
-    /// longest: no stall).
+    /// Pages leaving in batches of four at once, steady on average: estimated.
     #[test]
     fn bursty_pages_that_are_steady_on_average_are_estimated() {
         let e: Vec<f64> = (0..800).map(|i| (i / 4) as f64 * 0.4).collect();
@@ -371,7 +339,7 @@ mod tests {
 
     /// A slow engine that hands its pages out four at a time, 0.8 s apart, each page
     /// of a batch at its own sub-millisecond time (the sink reads the clock per page):
-    /// its long gaps are all the batch period, so nothing stalled; an estimate.
+    /// an estimate.
     #[test]
     fn slow_batches_of_four_are_estimated() {
         let e: Vec<f64> = (0..400)
@@ -390,45 +358,13 @@ mod tests {
         ));
     }
 
-    /// The round-two review's vector: three pages every 200 ms (at 0, 0.2 and 0.4 ms
-    /// into each batch), the nine due at 1.2, 1.4 and 1.6 s held and released at
-    /// 1.7000..1.7008 s, 0.1 ms apart, then on from 1.8 s. The 0.6996 s pause is 3.5
-    /// batch periods: under four times the third longest gap (0.1996 s), so by this
-    /// rule's own 4x threshold it is NOT a stall. That is the rule as set, not an
-    /// oversight: a pause must be more than four of the pipeline's ordinary long gaps.
-    #[test]
-    fn a_pause_of_three_and_a_half_batch_periods_is_not_a_stall() {
-        let mut e = Vec::new();
-        for batch in 0..60 {
-            for k in 0..3 {
-                e.push(match batch {
-                    // Held: released together, 0.1 ms apart, from 1.7 s.
-                    6..=8 => 1.7 + 0.0001 * ((batch - 6) * 3 + k) as f64,
-                    _ => batch as f64 * 0.2 + k as f64 * 0.0002,
-                });
-            }
-        }
-        // Longest gap 0.6996 s; third longest 0.1996 s (the ordinary rhythm); four
-        // times that is 0.7984 s, more than the pause. Not a stall, by design.
-        assert!(
-            !stalled(&e, &[]),
-            "3.5 batch periods is under the 4x threshold"
-        );
-        // At 4.5 batch periods (the pause 0.2 s longer) it is one.
-        let longer: Vec<f64> = e
-            .iter()
-            .map(|t| if *t >= 1.7 - 1e-9 { t + 0.2 } else { *t })
-            .collect();
-        assert!(stalled(&longer, &[]));
-    }
-
     /// A steady 5 ms pipeline whose second feed starts 600 ms after its first ended
     /// (the sample written, threads joined, the archive opened again): the edge is a
     /// feed boundary, left out of everything but the clock, and the estimate is the
     /// in-feed rate. The same 600 ms one page to either side of the boundary is inside
-    /// a feed: a stall.
+    /// a feed and part of the average: it keeps the halves apart (unstable).
     #[test]
-    fn a_refill_pause_at_a_feed_boundary_is_no_stall_and_no_part_of_the_rate() {
+    fn a_refill_pause_at_a_feed_boundary_is_no_part_of_the_rate() {
         let at = 300;
         let build = |pause_at: usize| -> Vec<f64> {
             let mut e = vec![0.0];
@@ -447,12 +383,13 @@ mod tests {
         assert_eq!(q.boundaries, 1);
         assert!((q.boundary_seconds - 0.6).abs() < 1e-9, "{q:?}");
         assert!(q.window.window_seconds >= 5.0, "the clock counts it: {q:?}");
+        assert!((q.in_feed_seconds - (q.window.window_seconds - 0.6)).abs() < 1e-9);
         for inside in [at - 1, at + 1] {
             let e = build(inside);
             let (v, _) = first_decision_at(&e, &[at], 8, 20.0);
             assert_eq!(
                 v,
-                QuickVerdict::NoEstimate(reason::STALLED),
+                QuickVerdict::NoEstimate(reason::UNSTABLE),
                 "pause at {inside}"
             );
         }
@@ -468,9 +405,9 @@ mod tests {
         }
         let (v, _) = first_decision_at(&e, &[20], 0, 20.0);
         assert!(matches!(v, QuickVerdict::Estimate(_)), "{v:?}");
-        // Without the mark it is a stall.
+        // Without the mark the pause is in the first half's time: unstable.
         let (v, _) = first_decision(&e, 0, 20.0);
-        assert_eq!(v, QuickVerdict::NoEstimate(reason::STALLED));
+        assert_eq!(v, QuickVerdict::NoEstimate(reason::UNSTABLE));
     }
 
     /// A rate that swings slowly (a 4 s cycle, 30% either way): five seconds hold
