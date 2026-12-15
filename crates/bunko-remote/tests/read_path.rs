@@ -92,12 +92,26 @@ fn start(
     let mut cfg = config(&tmp);
     tune(&mut cfg);
     let root = cfg.root.clone();
+    let upkeep = cfg.upkeep;
     let store = RemoteStore::open(cfg, fake).unwrap();
     assert!(store.wait_steady(WAIT), "{:?}", store.engine_state());
     // The engine reports Steady before its first poll and before the first adoption.
     // A change made now could still be in that poll's page, and health is Syncing
     // while the adoption runs: wait until that page is cut and the adoption is done.
     wait_until(|| store.backend().change_pages() >= 1 && store.adopted());
+    // The index upkeep runs in the background from open and ends with a truncating
+    // checkpoint that shrinks the store's folder. The fake disks measure free space
+    // by that folder's size, so a test starts once the upkeep has stopped: a
+    // checkpoint after `set_free` would lift a disk set just under the floor above it.
+    if upkeep {
+        use bunko_remote::upkeep::IndexUpkeep;
+        wait_until(|| {
+            matches!(
+                store.index_stats().upkeep,
+                IndexUpkeep::Done | IndexUpkeep::WaitingForRoom { .. } | IndexUpkeep::Retrying
+            )
+        });
+    }
     let mount = bunko_store::mount(store.clone() as Arc<dyn LibraryStore>);
     T {
         _tmp: tmp,

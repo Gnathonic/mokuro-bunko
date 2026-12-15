@@ -763,6 +763,11 @@ impl<B: Backend> Core<B> {
         match r {
             Ok(sha) => {
                 let _ = e.sha256.set(sha);
+                // The download's own pin goes before the file is announced: a reader
+                // that waited for it and then let go of its pin finds it evictable,
+                // not still pinned by a download that is over. Unfinished, nothing
+                // evicts it meanwhile; `complete` wakes those waiting for room.
+                drop(entry);
                 self.spool.complete(&e);
             }
             Err(err) => {
@@ -771,9 +776,9 @@ impl<B: Backend> Core<B> {
                     self.feed.poll_now();
                 }
                 self.spool.fail(&e, err);
+                drop(entry);
             }
         }
-        drop(entry);
     }
 
     async fn download_inner(

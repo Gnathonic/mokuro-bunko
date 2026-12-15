@@ -1274,6 +1274,8 @@ impl Spool {
             f.filled = e.size;
             f.done = Some(Ok(()));
         });
+        // Complete and unpinned, it can be evicted now: wake those waiting for room.
+        self.freed.notify_waiters();
     }
 
     /// The download of `e` failed: forget it (a later reader starts over).
