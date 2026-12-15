@@ -236,9 +236,11 @@ ocr:
   # machine has more than one format to choose from. Off means "run with
   # the derived settings and benchmark by hand". At startup.
   autobench: true
-  # Let a GPU session adjust its CPU detector pool one worker at a time,
-  # keeping a change only when pages come out faster. Off: every session runs
-  # at its planned widths. Benchmarks always do. Applies from the next session.
+  # Let a GPU session give back CPU detector workers one at a time while the
+  # detector waits on the GPU, and take them back (never past the plan) when the
+  # GPU waits for it. A step down is kept if pages come out no more than 2%
+  # slower, a step back up if at least 3% faster. Off: every session runs at its
+  # planned widths. Benchmarks always do. Applies from the next session.
   live_tune: false
 
   # How the queue takes work. generation: each generation runs across the

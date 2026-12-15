@@ -1,38 +1,53 @@
-//! Live width for the GPU feeder: one CPU stage (detect) whose worker count follows
-//! what the GPU stage after it can take, within a floor and a ceiling.
+//! Live width for the GPU feeder: one CPU stage (detect) whose worker count may come
+//! down from its planned width while the GPU stage after it is the bottleneck, and go
+//! back up toward the plan when the GPU starves. It never goes above the planned
+//! width.
 //!
 //! # Fixed or live is decided once, at open
 //!
 //! [`WidthMode`] is chosen when the session opens. [`WidthMode::Fixed`] runs the
 //! trunk's [`Pipeline`] and reports its accounting, unchanged; only
 //! [`WidthMode::Live`] runs [`LivePipeline`]. In a live pipeline only the tuned stage
-//! is live: every other stage runs the fixed-width worker and reports through the
-//! same fixed-width code, and the tuned stage's row adds `worker_seconds`, the
-//! integral of its active workers over time, which readers divide by.
+//! is live: every other stage runs the fixed-width worker, and the tuned stage's row
+//! adds `worker_seconds`, the integral of its active workers over time, which readers
+//! divide by.
+//!
+//! # Never above the plan
+//!
+//! The planned width is the most the tuned stage ever runs: it is what a fixed
+//! session runs, so no resource reading is needed to allow it, and none is taken.
+//! Every width the tuner publishes, a step down, a step back up, or a rollback, goes
+//! through one gate ([`Shared::publish`]) that keeps it within `floor..=planned`.
 //!
 //! # The tuner
 //!
 //! [`Tuner`] is a state machine with no threads and no locks of its own. The
 //! pipeline feeds it every event under one mutex and publishes any width it returns
 //! before that mutex is released, so a decision and its publication are one step
-//! that no other event can interleave with. Pressure readings are taken before the
-//! lock and handed in as data ([`Tuner::sampled`]).
+//! that no other event can interleave with.
 //!
-//! Events: an item admitted ([`Tuner::admit`]), an item out of the last queue
-//! ([`Tuner::output`], useful or not), an item lost inside the pipeline (a stage
-//! panic or a shutdown: its token was dropped, [`Tuner::lost`]), a cancellation
-//! ([`Tuner::invalidate`]), a pressure sample, and stop.
+//! Events: an item admitted ([`Tuner::admit`], before it is queued), an item out of
+//! the last queue ([`Tuner::output`], counted inside that queue's lock as the item
+//! leaves, and judged useful or not inside the tuner's lock), an item lost inside the
+//! pipeline (a stage panic or a shutdown dropped its ticket, [`Tuner::lost`]), a
+//! cancellation ([`Tuner::invalidate`]), a tuned-stage worker becoming active or
+//! parking ([`Tuner::worker_active`], [`Tuner::worker_parked`]), and stop.
 //!
 //! Bookkeeping, all under the mutex: `outstanding` items (admitted and not yet out or
-//! lost) and `old_outstanding`, those admitted before the last width change. A
-//! measurement *window* opens only when no old item is left and the pipeline is not
-//! empty, so it measures only work admitted at the current width. A window closes
-//! after `min_items` useful outputs and `min_secs` (warm-up: at least a pipeline's
-//! worth of items).
+//! lost) and `old_outstanding`, those admitted before the last *settle*. After a
+//! width change the stage is *settled* once the workers actually active equal the
+//! width (each worker reports itself), and everything admitted up to that moment is
+//! old. A measurement *window* opens only when the stage is settled, no old item is
+//! left and the pipeline is not empty, so it measures only work admitted while the
+//! requested workers were all running. A window closes after `min_items` useful
+//! outputs and `min_secs` (warm-up: at least a pipeline's worth of items).
 //!
-//! A *discontinuity* is a failed or cancelled output, a lost item, a cancellation, or
-//! the pipeline draining empty (`outstanding` reaching zero, which the same mutex
-//! orders against the next admission). It drops the open window and the baseline.
+//! A *discontinuity* is a failed or cancelled output, a lost item, a cancellation,
+//! the pipeline draining empty (`outstanding` reaching zero as the last item leaves
+//! the last queue; an admission is counted under that queue's lock too, so the two
+//! reach the tuner in the order they happened), or a stall (no admission and no
+//! output, while work is inside, for longer than `max_gap_secs` or four times the
+//! mean gap between outputs so far). It drops the open window and the baseline.
 //!
 //! | State | Event | Guard | Next |
 //! |---|---|---|---|
@@ -41,32 +56,25 @@
 //! | `Probing` | discontinuity | | revert to `from`, back off, `Warmup` |
 //! | `Warmup`, `Observing` | discontinuity | | `Warmup` |
 //! | `Warmup` | window closes | | `Observing` |
-//! | `Observing` | window closes, input-starved | | `Observing` (window discarded) |
-//! | `Observing` | window closes | width > planned, pressure not `Good` | width − 1, `Warmup` (relief) |
+//! | `Observing` | window closes, invalid (input-starved, no worker time) | | `Observing` (window discarded, baseline cleared) |
 //! | `Observing` | window closes | backing off | `Observing`, one window less to wait |
-//! | `Observing` | window closes | 2 baseline windows, detect busy, GPU starved, width < ceiling, growing past planned only on `Good` | width + 1, `Probing(Up)` |
+//! | `Observing` | window closes | 2 baseline windows, detect busy, GPU starved, width < planned | width + 1, `Probing(Up)` |
 //! | `Observing` | window closes | 2 baseline windows, detect blocked, width > floor | width − 1, `Probing(Down)` |
-//! | `Probing(Up)` | window closes | rate ≥ 1.03 × baseline, and past planned a `Good` sample taken since the probe began | one window confirmed |
-//! | `Probing(Down)` | window closes | rate ≥ 0.98 × baseline | one window confirmed |
-//! | `Probing` | window closes | otherwise (slower, input-starved, pressure) | revert to `from`, back off, `Warmup` |
+//! | `Probing(Up)` | window closes | rate ≥ 1.03 × baseline | one window confirmed |
+//! | `Probing(Down)` | window closes | rate ≥ 0.98 × baseline (a narrower pool may lose up to 2%) | one window confirmed |
+//! | `Probing` | window closes | otherwise (slower, invalid) | revert to `from`, back off, `Warmup` |
 //! | `Probing` | second window confirmed | | `Observing` at the new width |
-//! | `Probing(Up)` past planned | sample `Bad` | | revert to `from`, back off, `Warmup` |
-//! | `Warmup`, `Observing` | sample not `Good` | width > planned | width − 1, `Warmup` (relief) |
 //!
 //! Bounds: `Probing` ends by its deadline, set when it starts: the time to clear the
 //! old backlog at the baseline rate (at least `min_settle_secs`) plus two window
-//! budgets. Every event checks it first, and an admission checks it before its item
-//! is queued, so an unconfirmed width never takes new work past its deadline. With no
-//! events at all no work enters, and the next event (the next admission at the
-//! latest) reverts it. `Warmup` and `Observing` hold a confirmed width and need no
+//! budgets, the wait for the new workers to start included. Every event checks it
+//! first, and an admission checks it before its item is queued, so an unconfirmed
+//! width never takes new work past its deadline; with no events at all no work
+//! enters. `Warmup` and `Observing` hold a width that is at most the plan and need no
 //! bound. Back-off after a revert or a change of direction is 2, 4, ... 32 windows.
-//!
-//! Pressure ([`crate::pressure`]) fails closed: past the planned width the pool grows
-//! and stays only on `Good` readings; at or below it, pressure is not consulted, and
-//! narrowing is always allowed.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -74,10 +82,9 @@ use std::time::Duration;
 use bunko_processor::{PipelineReport, StageReport};
 use parking_lot::{Condvar, Mutex};
 
-use crate::pressure::{Limits, Pressure, Reading, Sample};
 use crate::stages::{
     Clock, Dequeue, PanicFn, Pipeline, Queue, StageDef, StageFn, StageInfo, make_queues,
-    panic_text, secs_between, worker,
+    panic_text, secs_between, spawn_thread, worker,
 };
 
 /// Why a session runs at fixed widths.
@@ -89,20 +96,20 @@ pub enum FixedReason {
     Off,
     /// The plan has no unpinned CPU detect pool feeding a GPU engine.
     Ineligible,
-    /// The detect pool has nowhere to move (its floor is its ceiling).
+    /// The detect pool has nowhere to move (planned at one worker).
     NoRange,
+    /// The live pipeline's threads could not be started; the fixed one runs.
+    StartFailed,
 }
 
-/// The tuned stage and the widths it may take.
+/// The tuned stage and the widths it may take: `floor..=planned`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LiveSpec {
     /// Index of the tuned stage.
     pub stage: usize,
     pub floor: u32,
-    /// The plan's width: where the stage starts, and the most it takes without a
-    /// `Good` pressure reading.
+    /// The plan's width: where the stage starts, and the most it ever runs.
     pub planned: u32,
-    pub ceiling: u32,
 }
 
 /// Fixed widths, or one live stage. Chosen once, when the session opens.
@@ -131,7 +138,8 @@ pub struct TuneConfig {
     /// Least time a probe allows its old backlog to clear.
     pub min_settle_secs: f64,
     /// Detect busy at least this share, blocked under `widen_blocked_max`, and the
-    /// GPU stage starved at least `widen_down_starved`: try one more worker.
+    /// GPU stage starved at least `widen_down_starved`: try one more worker (never
+    /// past the plan).
     pub widen_busy: f64,
     pub widen_blocked_max: f64,
     pub widen_down_starved: f64,
@@ -139,8 +147,9 @@ pub struct TuneConfig {
     pub narrow_blocked: f64,
     pub backoff_min: u32,
     pub backoff_max: u32,
-    /// How often the pipeline takes a pressure sample while outputs flow.
-    pub sample_every: Duration,
+    /// No admission and no output for this long, or for four times the mean gap
+    /// between outputs so far if that is longer, while work is inside: a stall.
+    pub max_gap_secs: f64,
 }
 
 impl Default for TuneConfig {
@@ -159,7 +168,7 @@ impl Default for TuneConfig {
             narrow_blocked: 0.20,
             backoff_min: 2,
             backoff_max: 32,
-            sample_every: Duration::from_secs(1),
+            max_gap_secs: 4.0,
         }
     }
 }
@@ -188,7 +197,6 @@ pub(crate) struct Probe {
     pub from: u32,
     pub to: u32,
     pub baseline: f64,
-    pub started: Duration,
     pub deadline: Duration,
     pub rates: Vec<f64>,
 }
@@ -209,15 +217,16 @@ pub(crate) enum Why {
     Lost,
     Cancelled,
     Drained,
+    Stalled,
     InputStarved,
     NoWorkerTime,
     Slower,
-    Pressure,
 }
 
 /// What the tuner did, for tests and logs.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Step {
+    Settled { width: u32 },
     WarmedUp,
     Observed { rate: f64 },
     Discarded(Why),
@@ -225,7 +234,6 @@ pub(crate) enum Step {
     Passed { rate: f64 },
     Confirmed { width: u32 },
     Reverted { to: u32, why: Why },
-    Relief { to: u32 },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -245,8 +253,8 @@ struct Stats {
 }
 
 impl Stats {
-    fn of(w: &Window, end: &Obs, now: Duration, cfg: &TuneConfig) -> Stats {
-        let dt = secs_between(w.start, now);
+    fn of(w: &Window, end: &Obs, at: Duration, cfg: &TuneConfig) -> Stats {
+        let dt = secs_between(w.start, at);
         let ws = end.worker_seconds - w.obs.worker_seconds;
         let share = |a: f64, b: f64| if ws > 0.0 { (a - b).max(0.0) / ws } else { 0.0 };
         let starved = share(end.starved, w.obs.starved);
@@ -272,53 +280,66 @@ impl Stats {
     }
 }
 
+/// Counters for a window edge, read with the time they were read at.
+pub(crate) type ObsFn<'a> = &'a mut dyn FnMut() -> (Duration, Obs);
+
 /// The tuner's state machine (see the module docs). Pure: every method takes the
 /// time and the counters it needs and returns the width to publish, if any.
 pub(crate) struct Tuner {
     cfg: TuneConfig,
-    limits: Limits,
     spec: LiveSpec,
     /// Items the pipeline can hold at once: a warm-up window covers at least this
     /// many, and the backlog after a change is at most this many.
     in_flight: u64,
     pub(crate) state: State,
     pub(crate) width: u32,
+    /// Workers that reported themselves active.
+    pub(crate) active: u32,
+    /// The active workers have equalled the width since the last change.
+    pub(crate) settled: bool,
     seq: u64,
     pub(crate) outstanding: u64,
     old_bound: u64,
     pub(crate) old_outstanding: u64,
+    /// The last admission or output.
+    last_flow: Option<Duration>,
+    /// The first and last useful-or-not output, and how many: the pace a stall is
+    /// judged against.
+    first_output: Option<Duration>,
+    last_output: Option<Duration>,
+    outputs: u64,
     window: Option<Window>,
     baseline: Vec<f64>,
     pub(crate) backoff: u32,
     backoff_next: u32,
     last_confirmed: Option<Dir>,
-    sample: Option<Sample>,
     #[cfg(test)]
     pub(crate) steps: Vec<Step>,
 }
 
-/// Lazily read counters for a window edge.
-pub(crate) type ObsFn<'a> = &'a mut dyn FnMut() -> Obs;
-
 impl Tuner {
-    pub(crate) fn new(cfg: TuneConfig, limits: Limits, spec: LiveSpec, in_flight: u64) -> Self {
+    pub(crate) fn new(cfg: TuneConfig, spec: LiveSpec, in_flight: u64) -> Self {
         Self {
             cfg,
-            limits,
             spec,
             in_flight: in_flight.max(1),
             state: State::Warmup,
             width: spec.planned,
+            active: 0,
+            settled: false,
             seq: 0,
             outstanding: 0,
             old_bound: 0,
             old_outstanding: 0,
+            last_flow: None,
+            first_output: None,
+            last_output: None,
+            outputs: 0,
             window: None,
             baseline: Vec::new(),
             backoff: 0,
             backoff_next: cfg.backoff_min,
             last_confirmed: None,
-            sample: None,
             #[cfg(test)]
             steps: Vec::new(),
         }
@@ -330,15 +351,6 @@ impl Tuner {
         self.steps.push(step);
     }
 
-    fn pressure(&self, now: Duration, after: Option<Duration>) -> Pressure {
-        self.limits.classify(self.sample.as_ref(), now, after)
-    }
-
-    /// Whether growing to `to` is allowed by pressure (a reading taken after `after`).
-    fn may_grow_to(&self, to: u32, now: Duration, after: Option<Duration>) -> bool {
-        to <= self.spec.planned || self.pressure(now, after) == Pressure::Good
-    }
-
     /// Whether a probe window at `rate` keeps the step, against `baseline`. The
     /// bounds are inclusive.
     pub(crate) fn keeps(&self, dir: Dir, rate: f64, baseline: f64) -> bool {
@@ -348,16 +360,34 @@ impl Tuner {
         }
     }
 
+    /// The only place a width is chosen. It is kept within `floor..=planned`.
     fn set_width(&mut self, to: u32) -> Option<u32> {
+        let to = to.clamp(self.spec.floor, self.spec.planned);
         self.window = None;
         if to == self.width {
             return None;
         }
         self.width = to;
+        self.settled = false;
         // Everything admitted so far is old work from now on.
+        self.mark_old();
+        // A change undone before any worker moved (a worker still finishing its item
+        // over the lower width is still active): the requested workers are running.
+        if self.active == to {
+            self.settle();
+        }
+        Some(to)
+    }
+
+    fn settle(&mut self) {
+        self.settled = true;
+        self.mark_old();
+        self.step(Step::Settled { width: self.width });
+    }
+
+    fn mark_old(&mut self) {
         self.old_bound = self.seq;
         self.old_outstanding = self.outstanding;
-        Some(to)
     }
 
     fn back_off(&mut self) {
@@ -375,14 +405,6 @@ impl Tuner {
         self.back_off();
         self.step(Step::Reverted { to: from, why });
         self.set_width(from)
-    }
-
-    fn relief(&mut self) -> Option<u32> {
-        let to = self.width - 1;
-        self.state = State::Warmup;
-        self.baseline.clear();
-        self.step(Step::Relief { to });
-        self.set_width(to)
     }
 
     fn discontinuity(&mut self, why: Why) -> Option<u32> {
@@ -404,16 +426,44 @@ impl Tuner {
         }
     }
 
-    fn maybe_open(&mut self, now: Duration, obs: ObsFn) {
+    /// The longest quiet stretch that is not a stall: `max_gap_secs`, or four mean
+    /// output gaps so far if longer (a slow host's pace is not a stall).
+    pub(crate) fn gap_limit(&self) -> f64 {
+        let pace = match (self.first_output, self.last_output) {
+            (Some(a), Some(b)) if self.outputs >= 2 => {
+                secs_between(a, b) / (self.outputs - 1) as f64
+            }
+            _ => 0.0,
+        };
+        self.cfg.max_gap_secs.max(4.0 * pace)
+    }
+
+    /// Nothing came in or out for too long while work was inside.
+    fn stalled(&self, now: Duration) -> bool {
+        self.outstanding > 0
+            && self
+                .last_flow
+                .is_some_and(|t| secs_between(t, now) > self.gap_limit())
+    }
+
+    fn count_output(&mut self, now: Duration) {
+        self.first_output.get_or_insert(now);
+        self.last_output = Some(now);
+        self.outputs += 1;
+    }
+
+    fn maybe_open(&mut self, obs: ObsFn) {
         if self.window.is_none()
+            && self.settled
             && self.old_outstanding == 0
             && self.outstanding > 0
             && self.state != State::Stopped
         {
+            let (start, obs) = obs();
             self.window = Some(Window {
-                start: now,
+                start,
                 items: 0,
-                obs: obs(),
+                obs,
             });
         }
     }
@@ -426,20 +476,31 @@ impl Tuner {
         }
     }
 
+    /// The first checks of every flow event: the deadline, then a stall.
+    fn flow_checks(&mut self, now: Duration) -> Option<Option<u32>> {
+        if let Some(change) = self.overdue(now) {
+            return Some(change);
+        }
+        if self.stalled(now) {
+            return Some(self.discontinuity(Why::Stalled));
+        }
+        None
+    }
+
     /// An item is about to be queued; returns its sequence number. A width this
-    /// returns is published before the item is queued.
+    /// returns is published before the item is queued, and the item counts as
+    /// admitted at that width.
     pub(crate) fn admit(&mut self, now: Duration, obs: ObsFn) -> (u64, Option<u32>) {
+        let change = if self.state == State::Stopped {
+            None
+        } else {
+            self.flow_checks(now).flatten()
+        };
+        self.last_flow = Some(now);
         self.seq += 1;
         self.outstanding += 1;
-        let seq = self.seq;
-        if self.state == State::Stopped {
-            return (seq, None);
-        }
-        if let Some(change) = self.overdue(now) {
-            return (seq, change);
-        }
-        self.maybe_open(now, obs);
-        (seq, None)
+        self.maybe_open(obs);
+        (self.seq, change)
     }
 
     /// An item came out of the pipeline. `seq` is `None` for an item the pipeline
@@ -451,13 +512,19 @@ impl Tuner {
         useful: bool,
         obs: ObsFn,
     ) -> Option<u32> {
+        if self.state == State::Stopped {
+            if let Some(seq) = seq {
+                self.leave(seq);
+            }
+            return None;
+        }
+        let checked = self.flow_checks(now);
+        self.last_flow = Some(now);
+        self.count_output(now);
         if let Some(seq) = seq {
             self.leave(seq);
         }
-        if self.state == State::Stopped {
-            return None;
-        }
-        if let Some(change) = self.overdue(now) {
+        if let Some(change) = checked {
             return change;
         }
         if !useful {
@@ -469,7 +536,7 @@ impl Tuner {
         match &mut self.window {
             Some(w) => w.items += 1,
             None => {
-                self.maybe_open(now, obs);
+                self.maybe_open(obs);
                 return None;
             }
         }
@@ -499,29 +566,36 @@ impl Tuner {
         self.discontinuity(Why::Cancelled)
     }
 
-    /// A pressure sample (taken before the lock; it is only data here).
-    pub(crate) fn sampled(&mut self, sample: Sample, now: Duration) -> Option<u32> {
-        self.sample = Some(sample);
+    /// A tuned-stage worker started taking work.
+    pub(crate) fn worker_active(&mut self, now: Duration, obs: ObsFn) -> Option<u32> {
+        self.active += 1;
+        self.worker_changed(now, obs)
+    }
+
+    /// A tuned-stage worker parked (it is over the width) or left.
+    pub(crate) fn worker_parked(&mut self, now: Duration, obs: ObsFn) -> Option<u32> {
+        self.active = self.active.saturating_sub(1);
+        self.worker_changed(now, obs)
+    }
+
+    fn worker_changed(&mut self, now: Duration, obs: ObsFn) -> Option<u32> {
         if self.state == State::Stopped {
             return None;
         }
         if let Some(change) = self.overdue(now) {
             return change;
         }
-        if self.width <= self.spec.planned {
-            return None;
+        if !self.settled && self.active == self.width {
+            // The requested workers are all running: what was admitted before is
+            // old, measured or not.
+            self.settle();
+            self.maybe_open(obs);
+        } else if self.settled && self.active != self.width {
+            // A worker left without a width change (a shutdown): nothing measures.
+            self.settled = false;
+            self.window = None;
         }
-        match &self.state {
-            State::Probing(p) if p.dir == Dir::Up => {
-                if self.pressure(now, None) == Pressure::Bad {
-                    return self.revert(Why::Pressure);
-                }
-                None
-            }
-            State::Probing(_) => None,
-            _ if self.pressure(now, None) != Pressure::Good => self.relief(),
-            _ => None,
-        }
+        None
     }
 
     pub(crate) fn stop(&mut self) {
@@ -539,10 +613,10 @@ impl Tuner {
         if w.items < need || secs_between(w.start, now) < self.cfg.min_secs {
             return None;
         }
-        let end = obs();
-        let stats = Stats::of(&w, &end, now, &self.cfg);
+        let (at, end) = obs();
+        let stats = Stats::of(&w, &end, at, &self.cfg);
         self.window = Some(Window {
-            start: now,
+            start: at,
             items: 0,
             obs: end,
         });
@@ -553,7 +627,7 @@ impl Tuner {
                 None
             }
             State::Observing => self.observed(now, stats),
-            State::Probing(_) => self.probed(now, stats),
+            State::Probing(_) => self.probed(stats),
             State::Stopped => None,
         }
     }
@@ -569,9 +643,6 @@ impl Tuner {
         if self.baseline.len() > 2 {
             self.baseline.remove(0);
         }
-        if self.width > self.spec.planned && self.pressure(now, None) != Pressure::Good {
-            return self.relief();
-        }
         if self.backoff > 0 {
             self.backoff -= 1;
             return None;
@@ -584,7 +655,7 @@ impl Tuner {
         let widen = s.busy >= cfg.widen_busy
             && s.blocked < cfg.widen_blocked_max
             && s.down_starved >= cfg.widen_down_starved;
-        if widen && self.width < self.spec.ceiling && self.may_grow_to(self.width + 1, now, None) {
+        if widen && self.width < self.spec.planned {
             return self.begin(now, Dir::Up, base);
         }
         if s.blocked >= cfg.narrow_blocked && self.width > self.spec.floor {
@@ -610,7 +681,6 @@ impl Tuner {
             from,
             to,
             baseline,
-            started: now,
             deadline: now + Duration::from_secs_f64(budget),
             rates: Vec::new(),
         });
@@ -618,19 +688,16 @@ impl Tuner {
         self.set_width(to)
     }
 
-    fn probed(&mut self, now: Duration, s: Stats) -> Option<u32> {
+    fn probed(&mut self, s: Stats) -> Option<u32> {
         let State::Probing(p) = &self.state else {
             return None;
         };
         if let Some(why) = s.invalid {
             return self.revert(why);
         }
-        let (dir, to, started, baseline) = (p.dir, p.to, p.started, p.baseline);
+        let (dir, to, baseline) = (p.dir, p.to, p.baseline);
         if !self.keeps(dir, s.rate, baseline) {
             return self.revert(Why::Slower);
-        }
-        if dir == Dir::Up && !self.may_grow_to(to, now, Some(started)) {
-            return self.revert(Why::Pressure);
         }
         self.step(Step::Passed { rate: s.rate });
         let State::Probing(p) = &mut self.state else {
@@ -667,11 +734,6 @@ impl Tuner {
 
     pub(crate) fn force_probe(&mut self, now: Duration, dir: Dir, baseline: f64) -> Option<u32> {
         self.begin(now, dir, baseline)
-    }
-
-    pub(crate) fn force_observing(&mut self, baseline: Vec<f64>) {
-        self.state = State::Observing;
-        self.baseline = baseline;
     }
 
     pub(crate) fn window_open(&self) -> bool {
@@ -729,19 +791,35 @@ impl Acct {
     }
 }
 
+/// A test hook run with a worker's id.
+#[cfg(test)]
+pub(crate) type WorkerHook = Mutex<Option<Arc<dyn Fn(u32) + Send + Sync>>>;
+
+/// Test hooks on a tuned-stage worker's way into and out of the active set.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct WorkerHooks {
+    /// Runs with the worker's id after it is woken and before it reports active.
+    pub(crate) before_active: WorkerHook,
+    /// Runs with the worker's id after it is retired and before it reports parked.
+    pub(crate) before_parked: WorkerHook,
+}
+
 struct LiveStage {
     key: String,
     name: String,
     device: String,
     device_bound: bool,
     /// Workers `0..target` are admitted. Written only under the stage's input queue
-    /// lock (see [`Shared::apply`]).
+    /// lock (see [`Shared::publish`]).
     target: AtomicU32,
     closed: AtomicBool,
     park: Mutex<()>,
     park_cv: Condvar,
     acct: Mutex<Acct>,
     clock: Arc<dyn Clock>,
+    #[cfg(test)]
+    hooks: WorkerHooks,
 }
 
 impl LiveStage {
@@ -847,46 +925,44 @@ impl<T> Envelope<T> {
 /// Whether an output item is a completed, wanted page.
 pub type UsefulFn<T> = Arc<dyn Fn(&T) -> bool + Send + Sync>;
 
-/// Takes a pressure reading (see [`crate::pressure::read_host`]).
-pub type ProbeFn = Arc<dyn Fn() -> Result<Reading, String> + Send + Sync>;
-
 /// What a live pipeline needs beyond its stages.
 pub struct LiveOptions<T> {
     pub clock: Arc<dyn Clock>,
     pub is_useful: UsefulFn<T>,
-    pub probe: ProbeFn,
     pub tune: TuneConfig,
-    pub limits: Limits,
 }
 
+/// What the tuner's events share. Lock order, everywhere: the last queue, then the
+/// tuner, then the tuned stage's accounting and the fixed stages' counters, then the
+/// tuned stage's input queue, then the park lock. A report takes the queues from the
+/// last to the first, then the accounting and the counters, and never the tuner.
 struct Shared<T> {
     tuner: Mutex<Tuner>,
     stage: Arc<LiveStage>,
+    spec: LiveSpec,
     input: Arc<Queue<Envelope<T>>>,
     down: Option<Arc<StageInfo>>,
     clock: Arc<dyn Clock>,
-    probe: ProbeFn,
-    /// Whether pressure can matter (the ceiling is above the planned width).
-    samples: bool,
-    sample_every: Duration,
-    last_sample: AtomicU64,
 }
 
 impl<T: Send + 'static> Shared<T> {
-    fn obs(&self) -> Obs {
-        let (_, a) = self.stage.snapshot();
+    fn obs(&self) -> (Duration, Obs) {
+        let (at, a) = self.stage.snapshot();
         let (down_starved, down_workers) = match &self.down {
             Some(d) => (d.counters.lock().starved, d.workers),
             None => (0.0, 0),
         };
-        Obs {
-            busy: a.secs[1],
-            blocked: a.secs[2],
-            starved: a.secs[0],
-            worker_seconds: a.worker_seconds,
-            down_starved,
-            down_workers,
-        }
+        (
+            at,
+            Obs {
+                busy: a.secs[1],
+                blocked: a.secs[2],
+                starved: a.secs[0],
+                worker_seconds: a.worker_seconds,
+                down_starved,
+                down_workers,
+            },
+        )
     }
 
     /// Run one tuner event and publish its width, all under the tuner's lock.
@@ -895,33 +971,22 @@ impl<T: Send + 'static> Shared<T> {
         let now = self.clock.now();
         let (r, change) = f(&mut t, now, &mut || self.obs());
         if let Some(width) = change {
-            // Published under the input queue's lock: a worker checks its admission
-            // under that lock as it takes an item, so no retired worker takes another.
-            self.input
-                .locked(|| self.stage.target.store(width, Ordering::SeqCst));
-            let _g = self.stage.park.lock();
-            self.stage.park_cv.notify_all();
-            tracing::info!(stage = %self.stage.key, width, "live width");
+            self.publish(width);
         }
         r
     }
 
-    /// A pressure sample if one is due, taken with no lock held.
-    fn maybe_sample(&self) -> Option<Sample> {
-        if !self.samples {
-            return None;
-        }
-        let now = self.clock.now();
-        let last = Duration::from_nanos(self.last_sample.load(Ordering::SeqCst));
-        if last != Duration::ZERO && now.saturating_sub(last) < self.sample_every {
-            return None;
-        }
-        self.last_sample
-            .store(now.as_nanos().max(1) as u64, Ordering::SeqCst);
-        Some(Sample {
-            at: now,
-            reading: (self.probe)(),
-        })
+    /// The one gate every width passes: kept within `floor..=planned`, published
+    /// under the input queue's lock (a worker checks its admission under that lock as
+    /// it takes an item, so no retired worker takes another), then parked workers are
+    /// woken to look.
+    fn publish(&self, width: u32) {
+        let width = width.clamp(self.spec.floor, self.spec.planned);
+        self.input
+            .locked(|| self.stage.target.store(width, Ordering::SeqCst));
+        let _g = self.stage.park.lock();
+        self.stage.park_cv.notify_all();
+        tracing::info!(stage = %self.stage.key, width, "live width");
     }
 }
 
@@ -936,16 +1001,23 @@ pub struct LivePipeline<T: Send + 'static> {
     queues: Vec<Arc<Queue<Envelope<T>>>>,
     /// Per stage: the fixed-width stages' info (`None` at the tuned stage).
     fixed: Vec<Option<Arc<StageInfo>>>,
-    index: usize,
     shared: Arc<Shared<T>>,
     lost_sink: Weak<dyn LostSink>,
     threads: Mutex<Vec<JoinHandle<()>>>,
     started: Duration,
     items_out: Mutex<u64>,
     is_useful: UsefulFn<T>,
+    /// Runs inside a report's cut, with every lock held, before the clock is read.
+    #[cfg(test)]
+    pub(crate) in_cut: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Runs as an item leaves the last queue (its lock held), before the tuner hears.
+    #[cfg(test)]
+    pub(crate) at_output: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl<T: Send + 'static> LivePipeline<T> {
+    /// Start every worker; if one cannot be started, the ones running are stopped and
+    /// joined before the error comes back.
     pub fn start(
         thread_prefix: &str,
         defs: &[StageDef<T>],
@@ -957,9 +1029,7 @@ impl<T: Send + 'static> LivePipeline<T> {
         let LiveOptions {
             clock,
             is_useful,
-            probe,
             tune,
-            limits,
         } = opts;
         let index = spec.stage;
         let tuned = &defs[index];
@@ -975,7 +1045,7 @@ impl<T: Send + 'static> LivePipeline<T> {
                 .enumerate()
                 .map(|(i, d)| {
                     let w = if i == index {
-                        spec.ceiling
+                        spec.planned
                     } else {
                         d.workers.max(1)
                     };
@@ -993,34 +1063,35 @@ impl<T: Send + 'static> LivePipeline<T> {
             park: Mutex::new(()),
             park_cv: Condvar::new(),
             acct: Mutex::new(Acct {
-                n: [spec.planned, 0, 0],
                 last: started,
                 ..Acct::default()
             }),
             clock: clock.clone(),
+            #[cfg(test)]
+            hooks: WorkerHooks::default(),
         });
         let shared = Arc::new(Shared {
-            tuner: Mutex::new(Tuner::new(tune, limits, spec, in_flight)),
+            tuner: Mutex::new(Tuner::new(tune, spec, in_flight)),
             stage,
+            spec,
             input: queues[index].clone(),
             down: fixed.get(index + 1).cloned().flatten(),
             clock: clock.clone(),
-            probe,
-            samples: spec.ceiling > spec.planned,
-            sample_every: tune.sample_every,
-            last_sample: AtomicU64::new(0),
         });
         let as_sink: Arc<dyn LostSink> = shared.clone();
         let pipeline = Arc::new(Self {
             queues,
             fixed,
-            index,
             lost_sink: Arc::downgrade(&as_sink),
             shared,
             threads: Mutex::new(Vec::new()),
             started,
             items_out: Mutex::new(0),
             is_useful,
+            #[cfg(test)]
+            in_cut: Mutex::new(None),
+            #[cfg(test)]
+            at_output: Mutex::new(None),
         });
         if let Err(e) = pipeline.spawn_all(thread_prefix, defs, on_panic, spec, &clock) {
             pipeline.shutdown();
@@ -1030,7 +1101,7 @@ impl<T: Send + 'static> LivePipeline<T> {
     }
 
     fn spawn_all(
-        self: &Arc<Self>,
+        &self,
         thread_prefix: &str,
         defs: &[StageDef<T>],
         on_panic: Option<PanicFn<T>>,
@@ -1043,20 +1114,16 @@ impl<T: Send + 'static> LivePipeline<T> {
         for (i, def) in defs.iter().enumerate() {
             let inq = self.queues[i].clone();
             let outq = self.queues[i + 1].clone();
-            if i == self.index {
-                for id in 0..spec.ceiling {
+            if i == spec.stage {
+                for id in 0..spec.planned {
                     let (inq, outq) = (inq.clone(), outq.clone());
-                    let stage = self.shared.stage.clone();
+                    let shared = self.shared.clone();
                     let run = def.run.clone();
                     let on_panic = on_panic.clone();
-                    let phase = if id < spec.planned {
-                        Phase::Starved
-                    } else {
-                        Phase::Parked
-                    };
-                    let handle = std::thread::Builder::new()
-                        .name(format!("{thread_prefix}-{}-{id}", def.key))
-                        .spawn(move || live_worker(id, inq, outq, stage, run, on_panic, phase))?;
+                    let handle =
+                        spawn_thread(format!("{thread_prefix}-{}-{id}", def.key), move || {
+                            live_worker(id, inq, outq, shared, run, on_panic)
+                        })?;
                     self.threads.lock().push(handle);
                 }
                 continue;
@@ -1074,9 +1141,9 @@ impl<T: Send + 'static> LivePipeline<T> {
             for w in 0..def.workers.max(1) {
                 let (inq, outq, info, run) = (inq.clone(), outq.clone(), info.clone(), run.clone());
                 let (on_panic, clock) = (wrapped_panic.clone(), clock.clone());
-                let handle = std::thread::Builder::new()
-                    .name(format!("{thread_prefix}-{}-{w}", def.key))
-                    .spawn(move || worker(inq, outq, info, run, on_panic, clock))?;
+                let handle = spawn_thread(format!("{thread_prefix}-{}-{w}", def.key), move || {
+                    worker(inq, outq, info, run, on_panic, clock)
+                })?;
                 self.threads.lock().push(handle);
             }
         }
@@ -1084,8 +1151,15 @@ impl<T: Send + 'static> LivePipeline<T> {
     }
 
     /// Feed one item (waits for room). Gives it back once the pipeline is closed.
+    ///
+    /// The admission is counted under the last queue's lock, the lock an item leaves
+    /// under: admissions and outputs reach the tuner in the order they happened, so a
+    /// refill cannot be counted before the output that emptied the pipeline.
     pub fn put(&self, item: T) -> Result<(), T> {
-        let seq = self.shared.event(|t, now, obs| t.admit(now, obs));
+        let seq = {
+            let _order = self.queues.last().map(|q| q.lock_state());
+            self.shared.event(|t, now, obs| t.admit(now, obs))
+        };
         let env = Envelope {
             item,
             token: Token {
@@ -1096,18 +1170,24 @@ impl<T: Send + 'static> LivePipeline<T> {
         self.queues[0].put(env).map_err(|e| e.item)
     }
 
-    /// The next finished item (waits); `None` once closed.
+    /// The next finished item (waits); `None` once closed. The item leaves the last
+    /// queue and the tuner counts it, judging it useful or not, in one step: no
+    /// admission and no cancellation can fall between the two.
     pub fn take(&self) -> Option<T> {
-        let env = self.queues.last()?.get()?;
-        *self.items_out.lock() += 1;
-        let useful = (self.is_useful)(&env.item);
-        if let Some(sample) = self.shared.maybe_sample() {
-            self.shared.event(|t, now, _| ((), t.sampled(sample, now)));
-        }
+        let (env, ()) = self.queues.last()?.get_then(|env| {
+            *self.items_out.lock() += 1;
+            #[cfg(test)]
+            if let Some(hook) = self.at_output.lock().clone() {
+                hook();
+            }
+            let seq = env.token.seq;
+            self.shared.event(|t, now, obs| {
+                let useful = (self.is_useful)(&env.item);
+                ((), t.output(now, seq, useful, obs))
+            });
+        })?;
         let Envelope { item, mut token } = env;
-        let seq = token.consume();
-        self.shared
-            .event(|t, now, obs| ((), t.output(now, seq, useful, obs)));
+        token.consume();
         Some(item)
     }
 
@@ -1117,12 +1197,12 @@ impl<T: Send + 'static> LivePipeline<T> {
     }
 
     /// Stop: the tuner stops deciding, every queue is closed, held items dropped,
-    /// threads (parked ones too) joined.
+    /// threads (parked ones too) joined. Safe to call more than once.
     pub fn shutdown(&self) {
         self.shared.tuner.lock().stop();
         self.shared.stage.close();
         for q in &self.queues {
-            q.close();
+            q.close_detached();
         }
         let threads = std::mem::take(&mut *self.threads.lock());
         for t in threads {
@@ -1135,24 +1215,46 @@ impl<T: Send + 'static> LivePipeline<T> {
         self.shared.stage.target()
     }
 
-    /// Cumulative counters since the pipeline started, cut at one instant for the
-    /// tuned stage; the other stages report as fixed-width stages do.
+    /// Cumulative counters since the pipeline started, all cut at one instant: every
+    /// queue, the tuned stage's accounting and every fixed stage's counters are held
+    /// while the clock is read.
     pub fn report(&self) -> PipelineReport {
-        let (now, acct) = self.shared.stage.snapshot();
+        let mut queues: Vec<_> = self.queues.iter().rev().map(|q| q.lock_state()).collect();
+        queues.reverse();
+        let mut acct = self.shared.stage.acct.lock();
+        let counters: Vec<_> = self
+            .fixed
+            .iter()
+            .map(|s| s.as_ref().map(|i| i.counters.lock()))
+            .collect();
+        let items = *self.items_out.lock();
+        #[cfg(test)]
+        if let Some(hook) = self.in_cut.lock().clone() {
+            hook();
+        }
+        let now = self.shared.clock.now();
+        acct.accrue(now);
         let elapsed = secs_between(self.started, now);
         let stages = self
             .fixed
             .iter()
-            .map(|s| match s {
-                Some(info) => info.report(elapsed),
-                None => self.shared.stage.row(&acct),
+            .zip(&counters)
+            .map(|(s, c)| match (s, c) {
+                (Some(info), Some(c)) => info.row(c, elapsed),
+                _ => self.shared.stage.row(&acct),
             })
+            .collect();
+        let queues = self
+            .queues
+            .iter()
+            .zip(queues.iter_mut())
+            .map(|(q, s)| q.row_at(s, now, elapsed))
             .collect();
         PipelineReport {
             elapsed_seconds: elapsed,
-            items: *self.items_out.lock(),
+            items,
             stages,
-            queues: self.queues.iter().map(|q| q.report(elapsed)).collect(),
+            queues,
         }
     }
 
@@ -1162,6 +1264,11 @@ impl<T: Send + 'static> LivePipeline<T> {
         f: impl FnOnce(&mut Tuner, Duration) -> (R, Option<u32>),
     ) -> R {
         self.shared.event(|t, now, _| f(t, now))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hooks(&self) -> &WorkerHooks {
+        &self.shared.stage.hooks
     }
 
     /// Every admitted worker is waiting for work (so a test may move the clock).
@@ -1181,26 +1288,25 @@ impl<T: Send + 'static> LivePipeline<T> {
 }
 
 impl<T: Send + 'static> Drop for LivePipeline<T> {
+    /// The owner's last reference: stop and join every worker.
     fn drop(&mut self) {
-        self.shared.tuner.lock().stop();
-        self.shared.stage.close();
-        for q in &self.queues {
-            q.close();
-        }
+        self.shutdown();
     }
 }
 
 /// A worker of the tuned stage. Workers `0..target` take work; the rest park. A
-/// worker over the target finishes the item it holds, hands it on, and parks.
+/// worker over the target finishes the item it holds, hands it on, and parks. Each
+/// worker tells the tuner when it becomes active and when it parks or leaves.
 fn live_worker<T: Send + 'static>(
     id: u32,
     inq: Arc<Queue<Envelope<T>>>,
     outq: Arc<Queue<Envelope<T>>>,
-    stage: Arc<LiveStage>,
+    shared: Arc<Shared<T>>,
     run: StageFn<T>,
     on_panic: Option<PanicFn<T>>,
-    mut phase: Phase,
 ) {
+    let stage = shared.stage.clone();
+    let mut phase = Phase::Parked;
     loop {
         if phase == Phase::Parked {
             {
@@ -1213,7 +1319,12 @@ fn live_worker<T: Send + 'static>(
                 stage.set(&mut phase, Phase::Gone, false);
                 return;
             }
+            #[cfg(test)]
+            if let Some(hook) = stage.hooks.before_active.lock().clone() {
+                hook(id);
+            }
             stage.set(&mut phase, Phase::Starved, false);
+            shared.event(|t, now, obs| ((), t.worker_active(now, obs)));
         }
         let env = match inq.get_admitted(
             || id < stage.target(),
@@ -1222,11 +1333,17 @@ fn live_worker<T: Send + 'static>(
             Dequeue::Item(env) => env,
             Dequeue::Retired => {
                 bunko_core::mem::release_thread_cache();
+                #[cfg(test)]
+                if let Some(hook) = stage.hooks.before_parked.lock().clone() {
+                    hook(id);
+                }
                 stage.set(&mut phase, Phase::Parked, false);
+                shared.event(|t, now, obs| ((), t.worker_parked(now, obs)));
                 continue;
             }
             Dequeue::Done => {
                 stage.set(&mut phase, Phase::Gone, false);
+                shared.event(|t, now, obs| ((), t.worker_parked(now, obs)));
                 return;
             }
         };
@@ -1250,6 +1367,7 @@ fn live_worker<T: Send + 'static>(
         let closed = out.is_some_and(|e| outq.put(e).is_err());
         if closed {
             stage.set(&mut phase, Phase::Gone, false);
+            shared.event(|t, now, obs| ((), t.worker_parked(now, obs)));
             return;
         }
         stage.set(&mut phase, Phase::Starved, false);
@@ -1274,8 +1392,9 @@ impl<T: Send + 'static> Clone for StagePipeline<T> {
 }
 
 impl<T: Send + 'static> StagePipeline<T> {
-    /// Start the pipeline `mode` names. A live pipeline that cannot start its threads
-    /// is replaced by the fixed one (its parked workers are the extra threads).
+    /// Start the pipeline `mode` names, and say which mode runs: a live pipeline that
+    /// cannot start its threads (they are joined) is replaced by the fixed one, as
+    /// [`FixedReason::StartFailed`].
     pub fn start(
         thread_prefix: &str,
         defs: Vec<StageDef<T>>,
@@ -1283,8 +1402,9 @@ impl<T: Send + 'static> StagePipeline<T> {
         on_panic: Option<PanicFn<T>>,
         mode: WidthMode,
         opts: LiveOptions<T>,
-    ) -> std::io::Result<Self> {
+    ) -> std::io::Result<(Self, WidthMode)> {
         let clock = opts.clock.clone();
+        let mut running = mode;
         if let WidthMode::Live(spec) = mode {
             match LivePipeline::start(
                 thread_prefix,
@@ -1294,12 +1414,15 @@ impl<T: Send + 'static> StagePipeline<T> {
                 spec,
                 opts,
             ) {
-                Ok(p) => return Ok(Self::Live(p)),
-                Err(e) => tracing::warn!("live widths unavailable, running fixed: {e}"),
+                Ok(p) => return Ok((Self::Live(p), mode)),
+                Err(e) => {
+                    tracing::warn!("live widths unavailable, running fixed: {e}");
+                    running = WidthMode::Fixed(FixedReason::StartFailed);
+                }
             }
         }
         Pipeline::start_with_clock(thread_prefix, defs, source_capacity, on_panic, clock)
-            .map(Self::Fixed)
+            .map(|p| (Self::Fixed(p), running))
     }
 
     pub fn put(&self, item: T) -> Result<(), T> {

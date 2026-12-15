@@ -39,16 +39,24 @@ pub mod models;
 pub mod page;
 pub mod plan;
 pub mod precision;
-pub mod pressure;
 pub mod runtime;
 pub mod session;
 pub mod stages;
 #[cfg(test)]
 mod testkit;
+// The trunk's `stages.rs`, verbatim but for four marked lines, compiled only to be
+// compared against (`trunk_equivalence`).
+#[cfg(test)]
+#[rustfmt::skip]
+#[allow(dead_code, unused, clippy::all)]
+#[path = "trunk_fixture.rs"]
+mod trunk_fixture;
 #[cfg(feature = "nc-models")]
 pub mod textbox;
 #[cfg(feature = "torch")]
 pub mod torch;
+#[cfg(all(test, target_os = "linux"))]
+mod trunk_equivalence;
 #[cfg(feature = "torch")]
 pub mod vulkan;
 

@@ -31,8 +31,7 @@ use bunko_processor::SessionPurpose;
 use crate::live::{FixedReason, LiveOptions, LiveSpec, StagePipeline, TuneConfig, WidthMode};
 use crate::page::{Engines, Finished, State, VolumeCtx, Work};
 use crate::plan::{Road, STAGE_DETECT, STAGE_ENGINE, STAGE_LAYOUT, STAGE_POST, StagePlan};
-use crate::pressure::{Limits, PRESSURE_READABLE, read_host};
-use crate::stages::{Clock, PanicFn, StageDef, StageFn, SystemClock};
+use crate::stages::{Clock, PanicFn, StageDef, StageFn, SystemClock, spawn_thread};
 
 /// Everything a session needs to write sidecars besides its pages.
 pub struct SessionInfo {
@@ -120,15 +119,10 @@ fn is_gpu_device(device: &str) -> bool {
 /// ([`SessionPurpose::Volume`]: `ocr.live_tune` on and a library that sends it), whose
 /// plan has an unpinned, not device-bound CPU `detect` pool feeding, directly, an
 /// `engine` that resolved onto a GPU (`gpu:<index>`, after any fallback), and only
-/// when that pool has room to move: floor 1, ceiling from the host budget
-/// (`ceilings`), or the planned width where no pressure reading exists (it never
-/// grows past the plan there). Everything else is [`WidthMode::Fixed`], the trunk's
-/// pipeline and reports.
-pub fn width_mode(
-    purpose: SessionPurpose,
-    stages: &[StagePlan],
-    ceilings: &BTreeMap<String, u32>,
-) -> WidthMode {
+/// when that pool has room to move: from its planned width down to one worker. The
+/// planned width is also the most it ever runs. Everything else is
+/// [`WidthMode::Fixed`], the trunk's pipeline and reports.
+pub fn width_mode(purpose: SessionPurpose, stages: &[StagePlan]) -> WidthMode {
     match purpose {
         SessionPurpose::Benchmark => return WidthMode::Fixed(FixedReason::Benchmark),
         SessionPurpose::VolumeFixed => return WidthMode::Fixed(FixedReason::Off),
@@ -145,27 +139,17 @@ pub fn width_mode(
         return WidthMode::Fixed(FixedReason::Ineligible);
     };
     let planned = stages[index].workers.max(1);
-    let ceiling = if PRESSURE_READABLE {
-        ceilings
-            .get(STAGE_DETECT)
-            .copied()
-            .unwrap_or(planned)
-            .max(planned)
-    } else {
-        planned
-    };
-    if ceiling <= 1 {
+    if planned <= 1 {
         return WidthMode::Fixed(FixedReason::NoRange);
     }
     WidthMode::Live(LiveSpec {
         stage: index,
         floor: 1,
         planned,
-        ceiling,
     })
 }
 
-/// How a live session reads the clock, judges a page and takes pressure readings.
+/// How a live session reads the clock and judges a page.
 fn live_options(clock: Arc<dyn Clock>) -> LiveOptions<Work> {
     LiveOptions {
         clock,
@@ -174,9 +158,7 @@ fn live_options(clock: Arc<dyn Clock>) -> LiveOptions<Work> {
                 && !w.vol.cancelled.load(Ordering::Relaxed)
                 && !w.vol.cancel.is_cancelled()
         }),
-        probe: Arc::new(read_host),
         tune: TuneConfig::default(),
-        limits: Limits::default(),
     }
 }
 
@@ -190,7 +172,7 @@ impl EngineRunner {
         ceilings: BTreeMap<String, u32>,
         purpose: SessionPurpose,
     ) -> Result<EngineRunner, String> {
-        let mode = width_mode(purpose, stages, &ceilings);
+        let mode = width_mode(purpose, stages);
         let defs: Vec<StageDef<Work>> = stages
             .iter()
             .map(|s| {
@@ -223,7 +205,7 @@ impl EngineRunner {
         // page, so a panic is turned into nothing here and the sink times the page
         // out (see `run_volume`). Stage functions do not panic in practice.
         let on_panic: Option<PanicFn<Work>> = None;
-        let pipeline = StagePipeline::start(
+        let (pipeline, mode) = StagePipeline::start(
             "ocr",
             defs,
             source_capacity,
@@ -235,14 +217,19 @@ impl EngineRunner {
         info!(?mode, live = pipeline.is_live(), "stage widths");
         let router = {
             let p = pipeline.clone();
-            std::thread::Builder::new()
-                .name("ocr-sink".into())
-                .spawn(move || {
-                    while let Some(work) = p.take() {
-                        work.finish();
-                    }
-                })
-                .map_err(|e| format!("could not start the pipeline sink: {e}"))?
+            let spawned = spawn_thread("ocr-sink".into(), move || {
+                while let Some(work) = p.take() {
+                    work.finish();
+                }
+            });
+            match spawned {
+                Ok(router) => router,
+                Err(e) => {
+                    // The pipeline's workers are stopped and joined before the error.
+                    pipeline.shutdown();
+                    return Err(format!("could not start the pipeline sink: {e}"));
+                }
+            }
         };
         // Release any model-loading scratch pages before the first volume starts.
         crate::runtime::trim_heap();
@@ -569,8 +556,10 @@ pub fn stage_devices(stages: &[StagePlan]) -> BTreeMap<String, String> {
 mod tests {
     use super::*;
     use crate::live::LivePipeline;
-    use crate::plan::{Host, plan as make_plan, width_ceilings};
+    use crate::plan::{Host, plan as make_plan};
     use crate::stages::Pipeline;
+    #[cfg(target_os = "linux")]
+    use crate::testkit::spawns;
     use crate::testkit::{FakeClock, Gate, OpenOnDrop, within};
     use bunko_proto::PoolsSpec;
 
@@ -583,9 +572,9 @@ mod tests {
         }
     }
 
-    /// The mode a plan gets: `width_mode` over the plan and its real ceilings.
-    fn mode_of(purpose: SessionPurpose, stages: &[StagePlan], h: &Host) -> WidthMode {
-        width_mode(purpose, stages, &width_ceilings(stages, h))
+    /// The mode a plan gets (the host only shaped the plan).
+    fn mode_of(purpose: SessionPurpose, stages: &[StagePlan], _h: &Host) -> WidthMode {
+        width_mode(purpose, stages)
     }
 
     /// A plan of each kind, with the reason it must stay fixed (`None`: live).
@@ -659,8 +648,9 @@ mod tests {
     }
 
     /// Only an unpinned CPU detect pool feeding a GPU engine, in an ordinary session
-    /// that asked for it, is live; and only when it has room to move: a one-worker
-    /// ceiling (a small or busy host) stays fixed (N1).
+    /// that asked for it, is live; and only when it has room to move: its range is
+    /// one worker up to the planned width, so a one-worker plan (a small or busy host)
+    /// stays fixed (N1).
     #[test]
     fn only_a_gpu_pipeline_tunes_its_detect_pool() {
         let h = host(6);
@@ -684,10 +674,7 @@ mod tests {
         };
         assert_eq!((spec.stage, spec.floor), (0, 1));
         assert_eq!(spec.planned, gpu[0].workers);
-        assert_eq!(
-            spec.ceiling,
-            if PRESSURE_READABLE { 6 } else { spec.planned }
-        );
+        assert!(spec.planned > 1);
         let small = make_plan(
             "hayai-nova",
             Road::Reconciled,
@@ -748,12 +735,13 @@ mod tests {
         (mid, p.report())
     }
 
-    /// Property 1: a session that does not tune is the trunk. For every reason a
-    /// session stays fixed, the pipeline it opens is the fixed-width one and its
-    /// reports equal, field for field and on the wire, those of the trunk's pipeline
-    /// on the same timeline, with the trunk's commit-on-completion figures (I1, N1).
+    /// Property 1, the routing half: for every reason a session stays fixed, the
+    /// pipeline it opens is the fixed-width one, and its reports are that
+    /// pipeline's, field for field and on the wire, with the trunk's
+    /// commit-on-completion figures and no `worker_seconds` (N1). That this pipeline
+    /// reports what the trunk's own file reports is `trunk_equivalence`.
     #[test]
-    fn a_fixed_session_reports_exactly_what_the_trunk_pipeline_reports() {
+    fn a_fixed_session_opens_the_fixed_pipeline_and_reports_as_it_does() {
         let mut fixed_cases: Vec<(String, Vec<StagePlan>, WidthMode)> = plans()
             .into_iter()
             .filter(|c| c.3.is_some())
@@ -771,7 +759,7 @@ mod tests {
             &host(1),
         );
         let mode = mode_of(SessionPurpose::Volume, &small, &host(1));
-        fixed_cases.push(("one-worker ceiling".into(), small, mode));
+        fixed_cases.push(("one-worker plan".into(), small, mode));
         for (name, stages, mode) in fixed_cases {
             assert!(matches!(mode, WidthMode::Fixed(_)), "{name}");
             let one: Vec<StagePlan> = stages
@@ -793,11 +781,12 @@ mod tests {
                     let opts = LiveOptions {
                         clock: c,
                         is_useful: Arc::new(|_: &u64| true),
-                        probe: Arc::new(|| Err("none".into())),
                         tune: TuneConfig::default(),
-                        limits: Limits::default(),
                     };
-                    StagePipeline::start("t", defs, 2, None, mode, opts).unwrap()
+                    let (p, running) =
+                        StagePipeline::start("t", defs, 2, None, mode, opts).unwrap();
+                    assert_eq!(running, mode, "{name}");
+                    p
                 };
                 assert!(!p.is_live(), "{name}");
                 let out = timeline(&clock, &gate, &p);
@@ -824,6 +813,65 @@ mod tests {
             let wire = end.to_value().to_string();
             assert!(!wire.contains("worker_seconds"), "{wire}");
         }
+    }
+
+    /// R5: a session whose sink thread cannot start stops and joins the pipeline it
+    /// had started before the error comes back. A live start that cannot start its
+    /// threads runs the fixed pipeline, and the session reports the mode that runs
+    /// (`StartFailed`), not the one it asked for.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_start_leaves_no_thread_and_reports_the_mode_that_runs() {
+        let plan = make_plan(
+            "hayai-nova",
+            Road::Reconciled,
+            "gpu:0",
+            "cpu",
+            &PoolsSpec::default(),
+            &host(6),
+        );
+        let stages = plan.clone();
+        let engines = || {
+            Arc::new(Engines {
+                reader: None,
+                blocks: None,
+                recognizer: None,
+            })
+        };
+        let open = move |purpose| {
+            EngineRunner::start(
+                session_info(),
+                engines(),
+                Road::Reconciled,
+                &stages,
+                2,
+                BTreeMap::new(),
+                purpose,
+            )
+        };
+        let workers: usize = plan.iter().map(|s| s.workers.max(1) as usize).sum();
+        // The sink is the thread started after every worker.
+        let threads = Arc::new(spawns::Threads::default());
+        let (t, o) = (threads.clone(), open.clone());
+        let r = spawns::joins("r5-sink", &threads, workers, move || {
+            spawns::track_into(t, Some(workers), || {
+                o(SessionPurpose::VolumeFixed).map(|_| ())
+            })
+        });
+        assert!(r.is_err());
+        assert_eq!(threads.started(), workers);
+        assert_eq!(threads.running(), 0, "the pipeline was joined");
+
+        assert!(matches!(
+            width_mode(SessionPurpose::Volume, &plan),
+            WidthMode::Live(_)
+        ));
+        let (r, threads) = spawns::track(Some(0), || open(SessionPurpose::Volume));
+        let runner = r.unwrap();
+        assert_eq!(runner.mode(), WidthMode::Fixed(FixedReason::StartFailed));
+        assert!(!runner.pipeline.is_live());
+        assert_eq!(threads.running(), workers + 1);
+        spawns::joins("r5-rdrop", &threads, workers + 1, move || drop(runner));
     }
 
     #[test]
@@ -1084,11 +1132,12 @@ mod tests {
         let hold = Gate::new();
         let _open = OpenOnDrop(hold.clone());
         let clock = FakeClock::new();
+        // Live at three detect workers, narrowed to one while both volumes are in
+        // flight.
         let spec = LiveSpec {
             stage: 0,
             floor: 1,
-            planned: 1,
-            ceiling: 3,
+            planned: 3,
         };
         let live = LivePipeline::start(
             "live",
@@ -1099,7 +1148,7 @@ mod tests {
             live_options(clock.clone()),
         )
         .unwrap();
-        live.with_tuner(|t, _| ((), t.force_width(3)));
+        assert_eq!(live.width(), 3);
         let order: Arc<Mutex<Vec<(String, usize)>>> = Arc::default();
         let router = {
             let (p, order, hold) = (live.clone(), order.clone(), hold.clone());
@@ -1145,7 +1194,8 @@ mod tests {
 
     /// A volume cancelled while none of its pages has come out, with the next volume
     /// in flight, reverts a probe at once: the revert is seen before any page of the
-    /// cancelled volume reaches the router (I5).
+    /// cancelled volume reaches the router (I5). The probe narrows; the revert
+    /// returns to the plan.
     #[test]
     fn a_cancelled_volume_reverts_a_probe_before_any_of_its_pages_return() {
         let dir = tempfile::tempdir().unwrap();
@@ -1166,7 +1216,6 @@ mod tests {
             stage: 0,
             floor: 1,
             planned: 3,
-            ceiling: 4,
         };
         let live = LivePipeline::start(
             "cx",
@@ -1206,12 +1255,87 @@ mod tests {
         let b = run_volume_on(&runner, dir.path(), "b", 2);
         let b = b.join().unwrap(); // B passed A while A was held
         assert_eq!(b.pages, 3);
-        live.with_tuner(|t, now| ((), t.force_probe(now, crate::live::Dir::Up, 1.0)));
-        assert_eq!(live.width(), 4);
+        live.with_tuner(|t, now| ((), t.force_probe(now, crate::live::Dir::Down, 1.0)));
+        assert_eq!(live.width(), 2);
         cancel.cancel();
         within(|| live.width() == 3);
         assert_eq!(out_a.load(Ordering::SeqCst), 0, "no page of A had come out");
         hold_a.open();
         assert!(matches!(a.join().unwrap(), Err(RunError::Cancelled)));
+    }
+
+    /// R3 with the production judgement of a page: a page of volume A has left the
+    /// last queue and the router is held before the tuner hears of it; A's own
+    /// cancel token is cancelled. The tuner judges the page as it counts it, so it
+    /// sees a cancelled page (a `Failed` step), whatever A's sink does meanwhile,
+    /// and the probe is not confirmed.
+    #[test]
+    fn the_production_judgement_reads_the_volume_token_at_the_output() {
+        use crate::live::{Step, Why};
+        let dir = tempfile::tempdir().unwrap();
+        write_cbz(&dir.path().join("a.cbz"), 1);
+        let clock = FakeClock::new();
+        let spec = LiveSpec {
+            stage: 0,
+            floor: 1,
+            planned: 3,
+        };
+        let detect: StageFn<Work> = Arc::new(|mut w: Work| {
+            w.state = State::Done(page_of(&w));
+            w
+        });
+        let live = LivePipeline::start(
+            "pj",
+            &defs(detect, 3),
+            4,
+            None,
+            spec,
+            live_options(clock.clone()),
+        )
+        .unwrap();
+        live.with_tuner(|t, now| ((), t.force_probe(now, crate::live::Dir::Down, 1.0)));
+        let out = Gate::new();
+        let _open = OpenOnDrop(out.clone());
+        let g = out.clone();
+        *live.at_output.lock() = Some(Arc::new(move || g.pass()));
+        let router = {
+            let p = live.clone();
+            std::thread::spawn(move || {
+                while let Some(w) = p.take() {
+                    w.finish();
+                }
+            })
+        };
+        let runner = runner_with(
+            StagePipeline::Live(live.clone()),
+            WidthMode::Live(spec),
+            router,
+        );
+        let cancel = CancelToken::new();
+        let a = {
+            let (runner, cancel) = (runner.clone(), cancel.clone());
+            let (cbz, out) = (dir.path().join("a.cbz"), dir.path().join("a.mokuro"));
+            std::thread::spawn(move || {
+                runner.run_volume(&cbz, &meta("a", 1), &out, &|_| {}, &cancel)
+            })
+        };
+        out.wait_entered(1); // A's page is out of the pipeline; the tuner has not heard
+        cancel.cancel();
+        out.open();
+        let _ = a.join().unwrap();
+        let steps = live.with_tuner(|t, _| (t.steps.clone(), None));
+        assert!(
+            steps.iter().any(|s| matches!(
+                s,
+                Step::Reverted {
+                    why: Why::Failed,
+                    ..
+                } | Step::Discarded(Why::Failed)
+            )),
+            "{steps:?}"
+        );
+        assert!(!steps.iter().any(|s| matches!(s, Step::Confirmed { .. })));
+        assert_eq!(live.width(), 3);
+        *live.at_output.lock() = None;
     }
 }

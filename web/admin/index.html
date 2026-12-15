@@ -362,7 +362,7 @@
                                 <span class="field__label">Detector width</span>
                                 <div class="field__control">
                                     <label class="check"><input type="checkbox" id="settings-ocr-live-tune"> Adjust the CPU detector pool while a GPU reads</label>
-                                    <p class="form-hint">Tries one detector worker more or fewer during a session and keeps the change only when pages come out faster. Applies from the next session. Benchmarks always keep their widths.</p>
+                                    <p class="form-hint">Gives back one detector worker at a time while the GPU is the bottleneck (kept if pages come out no more than 2% slower) and takes it back when the GPU waits (kept if at least 3% faster). Never more workers than planned. Applies from the next session. Benchmarks always keep their widths.</p>
                                 </div>
                             </div>
 
