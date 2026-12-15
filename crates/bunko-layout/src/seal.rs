@@ -102,11 +102,45 @@ pub fn seal_sidecar_file(path: &Path) -> Result<bool, SidecarError> {
     Ok(true)
 }
 
+/// Necessary lexical condition for [`Value::parse`] to decode a JSON string key equal
+/// to [`SEAL_KEY`] (`"seal"`).
+///
+/// In `crate::json`, string contents copy raw bytes verbatim except for `\` escapes,
+/// and only `\u00XX` can produce `'s'` (`0x73`), `'e'` (`0x65`), `'a'` (`0x61`), or
+/// `'l'` (`0x6c`). Therefore a document carrying a `"seal"` key must contain either the
+/// literal `"seal"` or one of `\u0073`, `\u0065`, `\u0061`, `\u006c`, `\u006C`.
+/// Returning `false` proves `is_sealed` must be `false` without parsing the JSON tree,
+/// even on legacy unsealed sidecars whose manga text contains `\"`, `\n`, or `\u3042`.
+fn may_contain_seal_key(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    if len < 6 {
+        return false;
+    }
+    let limit = len - 5;
+    let mut i = 0;
+    while i < limit {
+        match bytes[i] {
+            b'"' if bytes[i + 1..i + 6] == *b"seal\"" => return true,
+            b'\\' if bytes[i + 1..i + 4] == *b"u00" => {
+                if matches!(&bytes[i + 4..i + 6], b"73" | b"65" | b"61" | b"6c" | b"6C") {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Whether `bytes` (a sidecar, a UTF-8 BOM allowed) carry a valid seal: an
 /// `ocr_engine.seal` of the form `v1:<64 lowercase hex>` equal to the one its content
 /// gives.
 pub fn is_sealed(bytes: &[u8]) -> bool {
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    if !may_contain_seal_key(bytes) {
+        return false;
+    }
     let Some(data) = std::str::from_utf8(bytes)
         .ok()
         .and_then(|t| Value::parse(t).ok())
@@ -408,5 +442,80 @@ mod tests {
         fs::write(&q, &plain).unwrap();
         assert!(!seal_sidecar_file(&q).unwrap());
         assert_eq!(fs::read_to_string(&q).unwrap(), plain, "left untouched");
+    }
+
+    fn reference_is_sealed_ungated(bytes: &[u8]) -> bool {
+        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+        let Some(data) = std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|t| Value::parse(t).ok())
+        else {
+            return false;
+        };
+        let Some(stamp) = data
+            .get("ocr_engine")
+            .and_then(|e| e.get(SEAL_KEY))
+            .and_then(Value::as_str)
+        else {
+            return false;
+        };
+        let well_formed = stamp.strip_prefix(SEAL_PREFIX).is_some_and(|d| {
+            d.len() == 64
+                && d.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        });
+        well_formed && seal_of(&data).as_deref() == Some(stamp)
+    }
+
+    /// S23: lexical pre-scan skips unsealed files (including those with unrelated
+    /// escapes like `\"`, `\n`, `\u3042`) while matching the ungated seal reader on
+    /// every Unicode-escaped `seal` key spelling, BOM, NaN, and repeated `ocr_engine`
+    /// blocks in both orders.
+    #[test]
+    fn lexical_prescan_matches_ungated_seal_reader() {
+        let sealed = sealed_text();
+        for escaped in [
+            r#""\u0073eal""#,
+            r#""s\u0065al""#,
+            r#""se\u0061l""#,
+            r#""sea\u006c""#,
+            r#""sea\u006C""#,
+            r#""\u0073\u0065\u0061\u006C""#,
+        ] {
+            let text = sealed.replacen(r#""seal""#, escaped, 1);
+            assert_ne!(text, sealed, "{escaped}");
+            assert!(may_contain_seal_key(text.as_bytes()), "{escaped}");
+            assert!(is_sealed(text.as_bytes()), "{escaped}");
+            assert_eq!(
+                is_sealed(text.as_bytes()),
+                reference_is_sealed_ungated(text.as_bytes()),
+                "{escaped}"
+            );
+        }
+        // Repeated ocr_engine blocks in both orders + NaN + BOM.
+        let unsealed_then_sealed = sealed.replacen('{', r#"{"ocr_engine":{"id":"x"},"#, 1);
+        let sealed_then_unsealed = format!(
+            "{},\"ocr_engine\":{{\"id\":\"hayai-nova\",\"revision\":2}}}}",
+            &sealed[..sealed.len() - 1]
+        );
+        let with_nan = sealed.replacen('{', r#"{"extra":NaN,"#, 1);
+        let with_bom = format!("\u{feff}{sealed}");
+        for (label, text) in [
+            ("unsealed_then_sealed", unsealed_then_sealed),
+            ("sealed_then_unsealed", sealed_then_unsealed),
+            ("with_nan", with_nan),
+            ("with_bom", with_bom),
+        ] {
+            assert_eq!(
+                is_sealed(text.as_bytes()),
+                reference_is_sealed_ungated(text.as_bytes()),
+                "{label}"
+            );
+        }
+        // Unsealed document with unrelated escapes (`\"`, `\n`, `\u3042`) takes fast skip.
+        let legacy_escaped = DOC.replace("橋を渡ろう", r#"\"橋\"\n\u3042"#);
+        assert!(!may_contain_seal_key(legacy_escaped.as_bytes()));
+        assert!(!is_sealed(legacy_escaped.as_bytes()));
+        assert!(!reference_is_sealed_ungated(legacy_escaped.as_bytes()));
     }
 }
