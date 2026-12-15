@@ -896,6 +896,7 @@ pub(crate) fn disk_json(d: &bunko_remote::room::DiskReport) -> Value {
         "total_bytes": d.total,
         "free_bytes": d.available,
         "floor_bytes": d.floor,
+        "sized_to_bytes": d.sized_to,
         "state": d.state.as_str(),
         "detail": detail,
         "parts": {

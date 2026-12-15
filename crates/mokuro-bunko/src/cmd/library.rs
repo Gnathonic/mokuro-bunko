@@ -64,7 +64,7 @@ pub fn control_status_url(file: &bunko_control::ControlFile) -> String {
 
 /// `status.library.storage` of the running instance (`None`: it reports none, e.g. a
 /// processor or an older version). Errors never carry the token.
-fn ask_control(file: &bunko_control::ControlFile) -> Result<Option<Value>, String> {
+pub(crate) fn ask_control(file: &bunko_control::ControlFile) -> Result<Option<Value>, String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .no_proxy()

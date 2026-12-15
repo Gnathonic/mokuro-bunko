@@ -946,8 +946,13 @@ fn check_failures(storage: &Path) -> Check {
 /// Where the library lives (0.8): the store, the Google pairing (D25), the spool and
 /// how the credentials file is protected.
 fn storage_checks(config: &Config) -> Vec<Check> {
-    use bunko_server::storage::doctor::Verdict;
-    bunko_server::storage::doctor::checks(config)
+    use bunko_server::storage::doctor::{Sizing, Verdict};
+    // A server running on this storage: its budgets were sized when it started, and
+    // the disk rows judge by them.
+    let live = bunko_control::file::live_instance(&config.storage.base_path)
+        .and_then(|f| super::library::ask_control(&f).ok().flatten())
+        .and_then(|s| Sizing::from_status(&s));
+    bunko_server::storage::doctor::checks_with(config, live.as_ref())
         .into_iter()
         .map(|r| match r.verdict {
             Verdict::Pass => Check::pass(r.label, r.detail),

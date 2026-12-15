@@ -230,18 +230,19 @@ impl BlobCache {
         }
     }
 
-    /// Drop the blob `sha`: its file and its rows. `false`: no row went (a full disk
-    /// can refuse a DELETE, so it is still counted; or it was gone already).
-    fn forget(&self, sha: &[u8; 32]) -> bool {
+    /// Drop the blob `sha`: its file and its rows.
+    fn forget(&self, sha: &[u8; 32]) -> Forgot {
         let h = hex::encode(sha);
         let _ = std::fs::remove_file(self.path(sha));
         self.room.pause_point("blob delete");
-        self.db
-            .with("forget", |c| {
-                c.execute("DELETE FROM cached WHERE sha256 = ?1", [&h])?;
-                c.execute("DELETE FROM blob WHERE sha256 = ?1", [&h])
-            })
-            .is_some_and(|n| n > 0)
+        match self.db.with("forget", |c| {
+            c.execute("DELETE FROM cached WHERE sha256 = ?1", [&h])?;
+            c.execute("DELETE FROM blob WHERE sha256 = ?1", [&h])
+        }) {
+            Some(0) => Forgot::Absent,
+            Some(_) => Forgot::Gone,
+            None => Forgot::Failed,
+        }
     }
 
     /// Store `data` (whose sha256 is `sha`) as the bytes of `(pid, cver)`; older
@@ -328,7 +329,8 @@ impl BlobCache {
             .and_then(|v| hex::decode(v).ok())
             .and_then(|b| <[u8; 32]>::try_from(b).ok())
         {
-            Some(sha) => self.forget(&sha),
+            // Gone, or gone already (another pass took it): the next pick differs.
+            Some(sha) => self.forget(&sha) != Forgot::Failed,
             None => false,
         }
     }
@@ -367,9 +369,10 @@ impl BlobCache {
             if let Some(sha) = hex::decode(&v)
                 .ok()
                 .and_then(|b| <[u8; 32]>::try_from(b).ok())
-                && !self.forget(&sha)
+                && self.forget(&sha) == Forgot::Failed
             {
-                // A refused delete: the next ones would most likely be refused too.
+                // A refused delete: the next ones would most likely be refused too. A
+                // victim another pass took already is skipped.
                 break;
             }
         }
@@ -387,6 +390,17 @@ impl BlobCache {
             })
             .unwrap_or((0, 0))
     }
+}
+
+/// What [`BlobCache::forget`] did to the blob's row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Forgot {
+    /// It went.
+    Gone,
+    /// It was gone already (another pass deleted it): nothing to do.
+    Absent,
+    /// The delete failed (a full disk can refuse it): the blob is still counted.
+    Failed,
 }
 
 // ---- archive tails ----------------------------------------------------------------
@@ -1599,6 +1613,60 @@ mod tests {
             .unwrap();
         put("p4", &[4; 10]);
         assert!(blobs.stats().1 <= 300, "{:?}", blobs.stats());
+    }
+
+    /// A victim another pass deleted between this pass's choice and its delete is
+    /// skipped, not taken for a refused delete: the pass goes on and the cache ends
+    /// within its budget.
+    #[test]
+    fn a_victim_already_gone_is_skipped_and_the_pass_goes_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("index.sqlite");
+        drop(crate::index::Index::open(&path).unwrap());
+        let db = Arc::new(CacheDb::open(&path).unwrap());
+        let room = Arc::new(Room::new(
+            crate::disk::DiskProbe::new(Free(Arc::new(std::sync::atomic::AtomicU64::new(
+                u64::MAX / 4,
+            )))),
+            tmp.path().to_path_buf(),
+            0,
+            true,
+        ));
+        let blobs =
+            BlobCache::open(tmp.path().join("blobs"), db.clone(), 300, room.clone()).unwrap();
+        let put = |pid: &str, data: &[u8]| {
+            let sha: [u8; 32] = Sha256::digest(data).into();
+            blobs.insert(pid, "c", data, sha).unwrap();
+            hex::encode(sha)
+        };
+        let shas: Vec<String> = (0..3u8).map(|i| put(&format!("p{i}"), &[i; 100])).collect();
+        // A, then B, then C, least recently used first.
+        for (i, sha) in shas.iter().enumerate() {
+            db.with("age", |c| {
+                c.execute(
+                    "UPDATE blob SET last_access = ?1 WHERE sha256 = ?2",
+                    params![i as i64 + 1, sha],
+                )
+            })
+            .unwrap();
+        }
+        // Another pass deletes A right after this one chose A and B.
+        let other = std::sync::Mutex::new(Connection::open(&path).unwrap());
+        let a = shas[0].clone();
+        let first = AtomicUsize::new(0);
+        room.set_fault(Some(Arc::new(move |what| {
+            if what == "blob delete" && first.fetch_add(1, Ordering::SeqCst) == 0 {
+                let c = other.lock().unwrap();
+                c.execute("DELETE FROM cached WHERE sha256 = ?1", [&a])
+                    .unwrap();
+                c.execute("DELETE FROM blob WHERE sha256 = ?1", [&a])
+                    .unwrap();
+            }
+            false
+        })));
+        // Over by 200: A and B go.
+        put("p3", &[3; 200]);
+        assert_eq!(blobs.stats(), (2, 300), "C and the new blob");
     }
 
     /// The statements [`trace`] saw.
