@@ -235,7 +235,7 @@ async fn live_matches_the_old_live_path() {
                         })
                         .await
                         .unwrap();
-                    let new = seen(respond(hit, tail, gzip)).await;
+                    let new = seen(respond(hit, tail.to_string(), gzip)).await;
                     let label = format!(
                         "size={size} gzip={gzip} tail={} chunking={chunking:?}",
                         tail.len()
@@ -256,4 +256,397 @@ async fn live_matches_the_old_live_path() {
         }
     }
     eprintln!("live: {cases} responses identical (body, status, ListingInfo and header order)");
+}
+
+/// S8 proving test: totals across the 65,534–65,536 byte boundary (including
+/// `MULTISTATUS_CLOSE`) and alternating per-user tails on reused storage produce
+/// byte-identical gzip and identity responses, ordered headers and `ListingInfo`
+/// compared to the trunk's fresh level-6 `old_respond`, with no cross-user leakage.
+#[tokio::test]
+async fn tail_boundaries_and_alternating_users_match_old_respond_exactly() {
+    let body = "<D:response><D:href>/mokuro-reader/series/</D:href></D:response>";
+    let close_len = MULTISTATUS_CLOSE.len();
+    let make_tail = |tag: &str, total_with_close: usize| -> String {
+        let target = total_with_close - close_len;
+        let mut s = format!("<D:response><D:href>/mokuro-reader/{tag}/</D:href>");
+        while s.len() + 13 < target {
+            s.push_str("<D:p>0123456789abcdef</D:p>");
+        }
+        s.truncate(target.saturating_sub(13));
+        while s.len() + 13 < target {
+            s.push('x');
+        }
+        s.push_str("</D:response>");
+        assert_eq!(s.len() + close_len, total_with_close);
+        s
+    };
+
+    let tails = [
+        String::new(),
+        "<D:response><D:href>/mokuro-reader/alice/goals.json</D:href></D:response>".to_string(),
+        "<D:response><D:href>/mokuro-reader/bob/volume-data.json</D:href></D:response>".to_string(),
+        make_tail("user-a-65534", 65_534),
+        make_tail("user-b-65535", 65_535),
+        make_tail("user-c-65536", 65_536),
+        make_tail("user-d-big", 140_000),
+        "<D:response><D:href>/mokuro-reader/alice-again/goals.json</D:href></D:response>"
+            .to_string(),
+    ];
+
+    let entry = compress(Compression::new(6), |feed| feed(body)).unwrap();
+    let old_parts = old_compress(Compression::new(6), |feed| feed(body)).unwrap();
+
+    for (idx, tail) in tails.iter().enumerate() {
+        for gzip in [true, false] {
+            let old = seen(old_respond(old_parts.clone(), tail, gzip)).await;
+            let hit = Hit {
+                entry: entry.clone(),
+            };
+            let new = seen(respond(hit, tail.clone(), gzip)).await;
+            let label = format!("case={idx} total={} gzip={gzip}", tail.len() + close_len);
+            assert_eq!(new.status, old.status, "{label}");
+            assert_eq!(new.info, old.info, "{label}");
+            assert_eq!(new.headers, old.headers, "{label} (headers and order)");
+            assert_eq!(new.body, old.body, "{label} (wire bytes)");
+            let want = format!("{MULTISTATUS_OPEN}{body}{tail}{MULTISTATUS_CLOSE}");
+            if gzip {
+                assert_eq!(gunzip(&new.body), want.as_bytes(), "{label}");
+            } else {
+                assert_eq!(new.body, want.as_bytes(), "{label}");
+            }
+        }
+    }
+}
+
+/// S5 proving test: `live_respond` across the 256 KiB ±1 cap boundary, both encodings,
+/// multiple chunkings, single-walk verification, and bounded concurrent generation permits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_respond_matches_old_across_cap_boundaries_and_concurrent_permits() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let roots = Roots {
+        library: dir.path().to_path_buf(),
+        users: dir.path().to_path_buf(),
+        history: Default::default(),
+    };
+    let cache = PropfindCache::new(CacheConfig::default(), roots);
+    let mut rng = Rng::new(0x5555);
+    let overhead = MULTISTATUS_OPEN.len() + MULTISTATUS_CLOSE.len();
+    let body_sizes = [
+        0usize,
+        1,
+        1024,
+        LIVE_IDENTITY_CAP - overhead - 1,
+        LIVE_IDENTITY_CAP - overhead,
+        LIVE_IDENTITY_CAP - overhead + 1,
+        LIVE_IDENTITY_CAP + 40_000,
+    ];
+    for &size in &body_sizes {
+        let body = payload(&mut rng, size);
+        for chunk_len in [usize::MAX, 64 * 1024, 4096] {
+            let pieces: Vec<String> = if body.is_empty() {
+                Vec::new()
+            } else {
+                let mut out = Vec::new();
+                let mut rest = body.as_str();
+                while !rest.is_empty() {
+                    let n = chunk_len.min(rest.len());
+                    out.push(rest[..n].to_string());
+                    rest = &rest[n..];
+                }
+                out
+            };
+            for gzip in [false, true] {
+                let p_old = pieces.clone();
+                let parts = old_compress(Compression::fast(), move |feed| {
+                    for p in &p_old {
+                        feed(p);
+                    }
+                })
+                .unwrap();
+                let old = seen(old_respond(parts, "", gzip)).await;
+
+                let walks = Arc::new(AtomicUsize::new(0));
+                let walks2 = Arc::clone(&walks);
+                let p_new = pieces.clone();
+                let resp = cache
+                    .live_respond(gzip, move |feed| {
+                        walks2.fetch_add(1, Ordering::SeqCst);
+                        for p in &p_new {
+                            feed(p);
+                        }
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(walks.load(Ordering::SeqCst), 1, "must walk exactly once");
+                let new = seen(resp).await;
+                let label = format!("size={size} chunk={chunk_len} gzip={gzip}");
+                assert_eq!(new.status, old.status, "{label}");
+                assert_eq!(new.info, old.info, "{label}");
+                assert_eq!(new.headers, old.headers, "{label} (headers and order)");
+                assert_eq!(new.body, old.body, "{label}");
+            }
+        }
+    }
+    assert_eq!(cache.usage().0, 0, "live_respond must never populate cache");
+
+    // M9: Simultaneous identity requests saturate and respect GENERATION_SLOTS.
+    // Hold GENERATION_SLOTS workers at a drop-released gate while extra callers wait,
+    // deterministically observing 0 available permits and peak == GENERATION_SLOTS.
+    {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let total_requests = GENERATION_SLOTS + 4;
+        let (gate, gate_guard) = Gate::new();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let total_walks = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::with_capacity(total_requests);
+        for _ in 0..total_requests {
+            let cache = Arc::clone(&cache);
+            let gate = Arc::clone(&gate);
+            let tx = entered_tx.clone();
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            let total_walks = Arc::clone(&total_walks);
+            handles.push(tokio::spawn(async move {
+                let resp = cache
+                    .live_respond(false, move |feed| {
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        total_walks.fetch_add(1, Ordering::SeqCst);
+                        let _ = tx.send(());
+                        gate.wait();
+                        feed("<D:response><D:href>/x</D:href></D:response>");
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::MULTI_STATUS);
+            }));
+        }
+
+        // Wait (bounded) until all GENERATION_SLOTS permits are occupied inside the walks.
+        let entered_rx = bunko_core::mem::spawn_blocking(move || {
+            for i in 0..GENERATION_SLOTS {
+                entered_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap_or_else(|e| panic!("worker {i} did not enter within 5s: {e}"));
+            }
+            entered_rx
+        })
+        .await
+        .unwrap();
+
+        let permits_while_held = cache.slots.available_permits();
+        let active_while_held = active.load(Ordering::SeqCst);
+        let extra_entered = entered_rx.try_recv().is_ok();
+
+        // Always release the gate before asserting so blocked workers exit cleanly.
+        gate_guard.release();
+        for h in handles {
+            tokio::time::timeout(Duration::from_secs(5), h)
+                .await
+                .expect("live_respond task timed out after gate release")
+                .unwrap();
+        }
+
+        assert_eq!(
+            permits_while_held, 0,
+            "expected 0 available permits while {GENERATION_SLOTS} walks were held"
+        );
+        assert_eq!(
+            active_while_held, GENERATION_SLOTS,
+            "expected exactly {GENERATION_SLOTS} active walks while gate was held"
+        );
+        assert!(
+            !extra_entered,
+            "more than {GENERATION_SLOTS} workers entered while gate was held"
+        );
+        assert_eq!(total_walks.load(Ordering::SeqCst), total_requests);
+        assert_eq!(peak.load(Ordering::SeqCst), GENERATION_SLOTS);
+        assert_eq!(cache.slots.available_permits(), GENERATION_SLOTS);
+        assert_eq!(cache.usage().0, 0);
+    }
+}
+
+/// One-shot release gate whose guard opens it on drop so no detached blocking worker
+/// can hang Tokio runtime shutdown if a setup timeout or assertion unwinds.
+struct Gate {
+    open: parking_lot::Mutex<bool>,
+    cv: parking_lot::Condvar,
+}
+
+impl Gate {
+    fn new() -> (Arc<Self>, GateGuard) {
+        let gate = Arc::new(Self {
+            open: parking_lot::Mutex::new(false),
+            cv: parking_lot::Condvar::new(),
+        });
+        let guard = GateGuard(Arc::clone(&gate));
+        (gate, guard)
+    }
+
+    fn wait(&self) {
+        let mut open = self.open.lock();
+        while !*open {
+            self.cv.wait(&mut open);
+        }
+    }
+
+    fn release(&self) {
+        let mut open = self.open.lock();
+        *open = true;
+        self.cv.notify_all();
+    }
+}
+
+struct GateGuard(Arc<Gate>);
+
+impl GateGuard {
+    fn release(&self) {
+        self.0.release();
+    }
+}
+
+impl Drop for GateGuard {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// I3 / M9 / M10: Dropping/cancelling `GENERATION_SLOTS` awaiting `live_respond` futures
+/// (both identity and gzip) while their blocking walks are still running must NOT release
+/// the generation permits until those blocking workers exit. Uses a drop-released gate
+/// and direct permit inspection (zero sleeps, bounded waits, never hangs on unwind).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_live_requests_hold_generation_permits_until_workers_exit() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let roots = Roots {
+        library: tmp.path().to_path_buf(),
+        users: tmp.path().to_path_buf(),
+        history: Default::default(),
+    };
+    let cache = PropfindCache::new(CacheConfig::default(), roots);
+
+    for gzip in [false, true] {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (exited_tx, exited_rx) = mpsc::channel();
+        let (gate, gate_guard) = Gate::new();
+
+        let mut tasks = Vec::new();
+        for _ in 0..GENERATION_SLOTS {
+            let cache = Arc::clone(&cache);
+            let tx = entered_tx.clone();
+            let done_tx = exited_tx.clone();
+            let gate = Arc::clone(&gate);
+            tasks.push(tokio::spawn(async move {
+                let _ = cache
+                    .live_respond(gzip, move |feed| {
+                        struct NotifyExit(mpsc::Sender<()>);
+                        impl Drop for NotifyExit {
+                            fn drop(&mut self) {
+                                let _ = self.0.send(());
+                            }
+                        }
+                        let _exit = NotifyExit(done_tx);
+                        let _ = tx.send(());
+                        gate.wait();
+                        feed("<D:response><D:href>/slow</D:href></D:response>");
+                    })
+                    .await;
+            }));
+        }
+
+        // Wait (bounded) until all GENERATION_SLOTS blocking workers are inside their walks.
+        // If any worker fails to enter, `gate_guard` drops on unwind and releases the rest.
+        bunko_core::mem::spawn_blocking(move || {
+            for i in 0..GENERATION_SLOTS {
+                entered_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap_or_else(|e| panic!("gzip={gzip}: worker {i} did not enter: {e}"));
+            }
+        })
+        .await
+        .unwrap();
+
+        let permits_before_cancel = cache.slots.available_permits();
+
+        // Cancel and join every awaiting request future while the blocking workers stay
+        // held at `gate`.
+        for t in &tasks {
+            t.abort();
+        }
+        for t in tasks {
+            let _ = tokio::time::timeout(Duration::from_secs(5), t)
+                .await
+                .expect("aborted waiter did not finish within 5s");
+        }
+
+        // Deterministically inspect available permits and try_acquire right after all
+        // cancelled waiters have exited (no sleep needed).
+        let permits_after_cancel = cache.slots.available_permits();
+        let try_acquire_blocked = cache.slots.clone().try_acquire_owned().is_err();
+
+        // Release the gate before asserting and wait (bounded) for detached workers to exit.
+        gate_guard.release();
+        bunko_core::mem::spawn_blocking(move || {
+            for i in 0..GENERATION_SLOTS {
+                exited_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap_or_else(|e| panic!("gzip={gzip}: worker {i} did not exit: {e}"));
+            }
+        })
+        .await
+        .unwrap();
+
+        // Wait until all GENERATION_SLOTS detached closures have finished and dropped
+        // their owned permits (NotifyExit fires when `body` returns, slightly before
+        // `compress`/`compress_identity` finishes and drops `_slot`).
+        let all = tokio::time::timeout(
+            Duration::from_secs(5),
+            cache.slots.acquire_many(GENERATION_SLOTS as u32),
+        )
+        .await
+        .expect("all generation permits did not return within 5s after gate release")
+        .unwrap();
+        drop(all);
+
+        assert_eq!(
+            permits_before_cancel, 0,
+            "gzip={gzip}: permits must be 0 while {GENERATION_SLOTS} walks are active"
+        );
+        assert_eq!(
+            permits_after_cancel, 0,
+            "gzip={gzip}: cancelling waiters must not release permits before workers exit"
+        );
+        assert!(
+            try_acquire_blocked,
+            "gzip={gzip}: semaphore must not admit a fifth worker before cancelled walks exit"
+        );
+
+        // Once the cancelled workers exit, a subsequent request must make progress cleanly.
+        let fifth_entered = Arc::new(AtomicUsize::new(0));
+        let fifth_entered2 = Arc::clone(&fifth_entered);
+        let resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            cache.live_respond(gzip, move |feed| {
+                fifth_entered2.fetch_add(1, Ordering::SeqCst);
+                feed("<D:response><D:href>/fifth</D:href></D:response>");
+            }),
+        )
+        .await
+        .expect("subsequent live_respond timed out after permits returned")
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::MULTI_STATUS);
+        assert_eq!(fifth_entered.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.slots.available_permits(), GENERATION_SLOTS);
+    }
 }

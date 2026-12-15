@@ -163,6 +163,19 @@ pub struct WatchGuard(pub Box<dyn Send>);
 
 pub type WatchSink = Arc<dyn Fn(WatchEvent) + Send + Sync>;
 
+/// Result of a store's live folded-name query for one direct child of a directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FoldedChild {
+    /// Definitively no entry (indexed or staged) in `parent` folds to `fold`.
+    Missing,
+    /// Definitively one ordinary entry (never a symlink) in `parent` folds to `fold`,
+    /// with its listed name and whether it is a directory.
+    Unique { name: String, is_dir: bool },
+    /// Unsupported, uncertain, colliding (2+ variants), symlinked, staged, or error:
+    /// caller must fall back to a full `read_dir` scan.
+    Fallback,
+}
+
 /// The storage seam. Synchronous: bunko-library is synchronous by design, and async
 /// callers already run filesystem work on the blocking pool.
 pub trait LibraryStore: Send + Sync + 'static {
@@ -211,6 +224,15 @@ pub trait LibraryStore: Send + Sync + 'static {
     /// takes the byte-smallest.
     fn case_winner(&self, _parent: &Path, _fold: &str) -> Option<String> {
         None
+    }
+    /// Live query for a single folded child name (`bunko_core::names::fold_name`) directly
+    /// under `parent`, skipping reserved per-user root names when `top_reserved` is true.
+    ///
+    /// Return [`FoldedChild::Missing`] or [`FoldedChild::Unique`] only when live index and
+    /// staging state definitively prove the answer (never for symlinks, collisions, or
+    /// uncertain/error states). Default: [`FoldedChild::Fallback`].
+    fn folded_child(&self, _parent: &Path, _fold: &str, _top_reserved: bool) -> FoldedChild {
+        FoldedChild::Fallback
     }
     /// A case merge (spec §5.9) is open on `p` or a folder above it: the OCR scheduler
     /// claims nothing there and the upgrade census skips it until the merge ends.
