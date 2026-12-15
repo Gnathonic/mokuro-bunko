@@ -460,19 +460,43 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
     }
     let stored: Stored = staging.commit(&inner.damage, req.username()).await?;
 
-    // Committed: the rest reports it and never fails the request.
+    // Committed: the rest reports it and never fails the request. On plain local paths,
+    // compute the post-hook ETag in the same blocking job with independent failure
+    // boundaries: a missing stat never drops follow_up, and a failed follow-up job falls
+    // back to `afs::metadata` alone without re-running hooks.
     let (inner2, req2, dest2) = (inner.clone(), req.clone(), dest.clone());
     let unchanged = stored.unchanged;
-    let follow_up = super::blocking(move || {
-        after_commit(&inner2, &req2, &dest2, kind, existed_before, unchanged)
+    let is_local = !bunko_store::mount::is_remote(&dest);
+    let (follow_up, etag) = match super::blocking(move || {
+        let follow = after_commit(&inner2, &req2, &dest2, kind, existed_before, unchanged);
+        let etag = if is_local {
+            #[allow(clippy::disallowed_methods)]
+            std::fs::metadata(&dest2)
+                .map(|m| Stat::from_meta(&bunko_store::Meta::Std(m)).file_etag())
+                .ok()
+        } else {
+            None
+        };
+        (follow, etag)
     })
     .await
-    .unwrap_or(None);
-
-    let etag = bunko_store::afs::metadata(&dest)
-        .await
-        .map(|m| Stat::from_meta(&m).file_etag())
-        .ok();
+    {
+        Ok((follow, etag)) if is_local => (follow, etag),
+        Ok((follow, _)) => {
+            let etag = bunko_store::afs::metadata(&dest)
+                .await
+                .map(|m| Stat::from_meta(&m).file_etag())
+                .ok();
+            (follow, etag)
+        }
+        Err(_) => {
+            let etag = bunko_store::afs::metadata(&dest)
+                .await
+                .map(|m| Stat::from_meta(&m).file_etag())
+                .ok();
+            (None, etag)
+        }
+    };
     let mut resp = if existed_before {
         response::empty(StatusCode::NO_CONTENT)
     } else {
