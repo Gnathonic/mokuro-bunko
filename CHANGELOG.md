@@ -9,11 +9,11 @@
   already has, shows it as "about N pages a minute" (an estimate, with nothing to
   apply, stored nowhere), and starts the row's volumes. The full benchmark
   follows after its first volume, or as soon as it has nothing else to do, and
-  replaces the estimate. A pipeline too slow, too uneven or stalling while it is
-  measured gets no estimate (a pause longer than half a second and more than
-  four times the pipeline's ordinary long gaps is a stall; the pause between two
-  passes over the sample is not part of the measurement), and the pages say so
-  and where full tuning is. A benchmark by hand takes the estimate's place.
+  replaces the estimate. The estimate is an average over a few seconds of real
+  work, so a pause during those seconds lowers it (the pause between two passes
+  over the sample is not part of the measurement). A pipeline too slow or too
+  uneven for one gets no estimate, and the pages say so and where full tuning
+  is. A benchmark by hand takes the estimate's place.
   Behaviour change:
   the machine drains once for that full benchmark after its first volume (the
   volumes it has out finish, then the benchmark runs). A benchmark by hand, and

@@ -486,22 +486,24 @@ trial, and measures one window across its feeds (`bunko_sched::quick`): an
 estimate once the window covers 5 s and 16 pages and its two halves' rates
 agree within 3%, else it keeps feeding up to the ordinary 20 s window, and past
 it there is none (`unstable`, `sparse`, `short_window`, `failed_pages`,
-`unverified`, `stalled`, `deadline`). The pause between two passes over the
-sample (the last page of one feed to the first of the next: a feed boundary)
-is no part of the measurement: it is left out of the stall test, out of the
-time and interval count of its half in the stability test, and out of the rate
-(in-feed intervals over in-feed seconds); only the clock limits (5 s, 20 s, the
-silence cutoff) count it. Archive edges inside one feed, where volumes overlap,
-are no boundary. The stall test takes the gaps between consecutive pages inside
-feeds, every page counted: with G1 the longest and G3 the third longest, the
-window stalled when G1 is over 0.5 s and over four times G3. A pause is a stall
-when it is longer than half a second and more than four times the pipeline's
-ordinary long gaps; batched pipelines have many gaps as long as their batch
-period, so their ordinary rhythm never qualifies. It is judged from when the
-window can decide (5 s, or the pages run out), and a stall gives no estimate.
+`unverified`, `deadline`). The first estimate is an average over a few seconds
+of real work; a pause during those seconds lowers it; it is replaced by the full
+search's result after the first volume. The estimate is the average in-feed
+rate over the window: in-feed intervals over in-feed seconds, with a pause
+inside a feed simply part of that average. The pause between two passes over
+the sample (the last page of one feed to the first of the next: a feed
+boundary) is no part of the measurement: it is left out of the time and
+interval count of its half in the stability test and out of the rate; only the
+clock limits (5 s, 20 s, the silence cutoff) count it. Archive edges inside one
+feed, where volumes overlap, are no boundary. Stability is the two halves
+agreeing within 3%, at least 16 pages after the fill, no failed page and the
+clock limits; there is no other test of the window's shape.
 The first verdict reached is final, with the pages it was made on: pages a
 runner still lets out as the feed stops cannot extend that prefix, though a
-failed page or a runtime change still means no estimate. The 20 s limit runs
+failed page or a runtime change still means no estimate. Past the 20 s limit
+the verdict, and what `measured` reports, rest on the pages up to the last one
+inside the limit, whichever way the run stops (the watcher, a page past it, the
+feed's end). The 20 s limit runs
 from the first page after the fill whether or not another page comes: a watcher
 stops the feed at it, and a refill past it starts nothing. A runtime that fails
 over during the run, however the run ends, and a replacement worker that does
@@ -510,12 +512,17 @@ benchmark that could not start). A worker thread that cannot start fails the
 feed. The runner is released before `bench_done`. Its `bench_done` says
 `outcome: "estimate"`, the `estimate` (`pages_per_second`, `window_seconds`,
 `pages_measured`, `passes`: the sample passes its pages came from,
-`boundaries`, `boundary_seconds`) or a `reason`, `feeds`, `measured` (what the
-window held at the decision, either way), and echoes the request with `mode`.
-The server checks it (`verify_estimate`: the echo and the `bench_done` naming
-`quick`, a ready that names no other mode, the window's bounds and the rate
-being its window's in-feed rate; a full answer that names any mode is refused
-the same way) and keeps it in memory only, per `(machine, row)`, with a
+`boundaries`, `boundary_seconds`, `in_feed_seconds`: the window less its
+boundaries, sent unrounded) or a `reason`, `feeds` (the feeds that started
+work), `measured` (what the window held at the decision, either way), and
+echoes the request with `mode`. While a quick run measures, its progress says
+pages done but no rate. The server checks it (`verify_estimate`: the echo and
+the `bench_done` naming `quick`, a ready that names no other mode, the window's
+bounds, `boundaries` and `boundary_seconds` both present or both absent, zero
+seconds with zero boundaries, fewer boundaries than intervals and fewer than
+`feeds`, `in_feed_seconds` the window less `boundary_seconds`, and the rate
+being in-feed intervals over `in_feed_seconds` to its four decimals; a full answer that names any
+mode is refused the same way) and keeps it in memory only, per `(machine, row)`, with a
 signature of the row's spec there and the machine's catalog and host
 (`sched/quick.rs`). An ended estimate, with or without a number, lets the
 row's claims run on that machine although its profile still owes the full

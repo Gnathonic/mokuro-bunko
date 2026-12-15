@@ -892,6 +892,8 @@ function renderProcessors(data) {
     body.innerHTML = processorRowsHtml(rows, procSpeed);
     // The cards' History lines add these numbers up: refreshed in place.
     if (genRows.length) benchRefreshAll();
+    // The machines' work changed: a slot whose pools were saved is read again.
+    benchWatchAll();
     const remote = rows.filter((p) => !p.local).length;
     const last = data.last_disconnect;
     if (remote === 0 && !data.local_processing) {
@@ -3348,6 +3350,7 @@ async function saveMachinePools(index) {
         row.processorPools[machine] = saved.pools || {};
         row.machinePools[machine] = genClonePools(saved.pools);
         showToast('Pools saved for ' + genMachineLabel(machine) + '; its next session uses them', 'success');
+        benchWatchPools(row, machine);
         renderGenerations();
     } catch (err) {
         showToast(err.message, 'error');
@@ -3426,6 +3429,7 @@ let genBenchLive = {};    // whatever the bench endpoint last said for this slot
 let genBenchNote = {};    // a message about this slot's button (a refusal, a lost connection)
 let genBenchEstimate = {}; // the slot's quick first estimate (`quick_estimate`): never a result
 let genBenchTimers = {};  // the poll in flight for a slot
+let genBenchWatch = {};   // a slot whose pools were saved, followed until its new tuning has run (`benchWatchPools`)
 let genBenchOpen = {};    // has the reader folded this key's result away
 let genTrialsOpen = {};   // ... and its trials table
 let genDraftBenchIds = {}; // row.key -> the draft bench id minted for it
@@ -3512,7 +3516,7 @@ function adoptBenchSummaries(generations) {
     // A key that belongs to no current row -- a saved row that was removed,
     // or a draft row that was removed or saved (and so traded its draft key
     // for a real id) -- takes its benchmark tracking with it.
-    [genBenchLast, genBenchLive, genBenchNote].forEach((map) => {
+    [genBenchLast, genBenchLive, genBenchNote, genBenchWatch].forEach((map) => {
         Object.keys(map).forEach((slot) => { if (!present[benchSlotKey(slot)]) delete map[slot]; });
     });
     [genBenchOpen, genTrialsOpen].forEach((map) => {
@@ -3612,7 +3616,7 @@ function benchStop(slot) {
 // server; nothing here is left polling for it.
 function benchForget(key) {
     benchSlotsOf(key, genBenchTimers).forEach(benchStop);
-    [genBenchLive, genBenchLast, genBenchNote, genBenchEstimate].forEach((map) => {
+    [genBenchLive, genBenchLast, genBenchNote, genBenchEstimate, genBenchWatch].forEach((map) => {
         benchSlotsOf(key, map).forEach((slot) => { delete map[slot]; });
     });
     delete genBenchOpen[key];
@@ -3672,7 +3676,47 @@ function benchAdopt(slot, data) {
     // queued", "lost track of it") was standing in for -- the progress UI
     // takes over and the note would only repeat itself beside it.
     if (data.state === 'queued' || data.state === 'running') delete genBenchNote[slot];
+    benchWatchSeen(slot, data);
     benchRefreshAll();
+}
+
+// Saving a machine's pools retires the slot's first estimate (the server hides
+// it at once: it was of the old settings) and can owe a new one and a full
+// search, which start only when that machine next claims a volume -- perhaps
+// after a read has found the slot idle and stopped following it. So the slot is
+// watched: read now, and again whenever the machines' work is refreshed, until
+// a full search finished after the save has been seen.
+function benchWatchPools(row, machine) {
+    const slot = benchSlot(benchKeyFor(row), machine);
+    delete genBenchEstimate[slot];
+    genBenchWatch[slot] = {};
+    benchRefreshAll();
+    benchWatchProbe(slot);
+}
+
+// The first read after the save notes the finished run the slot already had,
+// if any; a finished run that is not that one ends the watch.
+function benchWatchSeen(slot, data) {
+    const watch = genBenchWatch[slot];
+    if (!watch) return;
+    const run = data.state === 'done' ? (data.started_at || '') : null;
+    if (!('before' in watch)) watch.before = run;
+    else if (run !== null && run !== watch.before) delete genBenchWatch[slot];
+}
+
+// A watched slot with no read already on its way is read now.
+function benchWatchProbe(slot) {
+    if (genBenchUnsupported || !genBenchWatch[slot] || genBenchTimers[slot]) return;
+    const key = benchSlotKey(slot);
+    if (!genRows.some((row) => benchKeyFor(row) === key)) return;
+    apiGet(benchPath(key, benchSlotMachine(slot))).then((data) => {
+        benchAdopt(slot, data);
+        benchSchedule(slot);
+    }).catch(() => {});
+}
+
+function benchWatchAll() {
+    Object.keys(genBenchWatch).forEach(benchWatchProbe);
 }
 
 // Asks every row's key whether it has a benchmark going. This is what makes
