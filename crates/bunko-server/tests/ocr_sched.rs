@@ -5792,4 +5792,39 @@ mod quick {
         let admin = shape_status(&raw, "normal", true, &mut Default::default());
         assert_eq!(admin["paused_for_benchmark"]["quick"], false);
     }
+
+    /// Paused while it measures: whatever the processor does with the run then (here
+    /// it ends it), there is no estimate and no failure; back, the volumes run and no
+    /// second estimate is asked.
+    #[test]
+    fn a_pause_while_measuring_ends_it_with_no_estimate() {
+        let mut h = quick_harness(&["A/V1.cbz"]);
+        let mut p = connect_quick(&mut h, "box", 1);
+        h.at(0.0);
+        let op = bench_op(&p.drain()).unwrap();
+        h.event(
+            &p,
+            Event::Availability(bunko_proto::Availability {
+                paused: true,
+                reason: Some("user".into()),
+                ..Default::default()
+            }),
+        );
+        h.event(&p, exit(&op.bid, Some(1)));
+        assert!(h.s.autobench.failed.is_empty());
+        h.at(1.0);
+        assert!(volumes(&p.drain()).is_empty(), "nothing while paused");
+        h.event(
+            &p,
+            Event::Availability(bunko_proto::Availability::default()),
+        );
+        h.at(2.0);
+        let ops = p.drain();
+        assert!(!volumes(&ops).is_empty(), "{ops:?}");
+        assert_eq!(benches(&ops), 0, "{ops:?}");
+        assert_eq!(
+            h.s.bench_get("g-1", "box")["quick_estimate"]["state"],
+            "none"
+        );
+    }
 }
