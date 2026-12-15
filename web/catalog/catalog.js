@@ -28,6 +28,8 @@ let volumeSearchNames = new Map();
 // Retained root series card nodes, bounded to the current series list and title preference.
 let rootCardCache = new Map();
 let rootCardCachePref = null;
+// Failed cover <img> nodes on cached root cards so reuse retries broken covers without touching healthy ones.
+const failedCoverImages = new WeakSet();
 
 // DOM
 const grid = document.getElementById('catalog-grid');
@@ -44,6 +46,13 @@ grid.addEventListener('click', (event) => {
         openSeries(series);
     }
 });
+// Capturing listener because <img> error events do not bubble.
+grid.addEventListener('error', (event) => {
+    const target = event.target;
+    if (target && target.tagName === 'IMG' && target.closest('.volume-card__cover')) {
+        failedCoverImages.add(target);
+    }
+}, true);
 const empty = document.getElementById('catalog-empty');
 const search = document.getElementById('search');
 const breadcrumb = document.getElementById('breadcrumb');
@@ -766,6 +775,19 @@ function reconcileRootGrid(nextNodes, nextSet) {
     }
 }
 
+function retryFailedCoverImage(card) {
+    const img = card.querySelector('.volume-card__cover img');
+    if (!img || !failedCoverImages.has(img)) return;
+    failedCoverImages.delete(img);
+    const fresh = document.createElement('img');
+    const src = img.getAttribute('src');
+    if (src !== null) fresh.setAttribute('src', src);
+    fresh.setAttribute('alt', img.getAttribute('alt') || '');
+    const loading = img.getAttribute('loading');
+    if (loading !== null) fresh.setAttribute('loading', loading);
+    img.replaceWith(fresh);
+}
+
 // Render root (series grid)
 function renderRoot() {
     if (filtered.length === 0) {
@@ -845,6 +867,7 @@ function renderRoot() {
             && cached.score === score
             && cached.damagedVolumes === damagedVolumes
             && cached.missingPages === missingPages) {
+            retryFailedCoverImage(cached.node);
             nextNodes[i] = cached.node;
             usedNodes.add(cached.node);
         } else {

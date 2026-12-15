@@ -43,13 +43,15 @@ export function buildStubLibrary(count = 2000) {
         const hasScore = (i % 4 !== 0);
         const damaged = (i % 29 === 0) ? (1 + (i % 3)) : 0;
         const missingPages = damaged ? damaged * 4 : 0;
-        const titles = (i % 6 === 0)
-            ? null
-            : {
-                native: i === 77 ? 'ユニーク検索テスト' : `漫画タイトル ${idx}${longSuffix ? ' 長い副題の物語' : ''}`,
-                romaji: `Manga Taitoru ${idx}`,
-                english: i === 42 ? 'Alpha Title' : `English Edition ${idx}${longSuffix}`,
-            };
+        const titles = i === 42
+            ? { english: 'Alpha Title' }
+            : (i % 6 === 0)
+                ? null
+                : {
+                    native: i === 77 ? 'ユニーク検索テスト' : `漫画タイトル ${idx}${longSuffix ? ' 長い副題の物語' : ''}`,
+                    romaji: `Manga Taitoru ${idx}`,
+                    english: `English Edition ${idx}${longSuffix}`,
+                };
         series.push({
             name,
             volume_count: volumeCount,
@@ -96,6 +98,7 @@ export async function createStubContext(browser, webRoot, options = {}) {
         initialOcrStatus = { active: false },
         seriesHandler = null,
         ocrHandler = null,
+        coverHandler = null,
         volumeCount = 24,
     } = options;
 
@@ -116,9 +119,11 @@ export async function createStubContext(browser, webRoot, options = {}) {
     }
 
     const state = {
+        seriesList,
         ocrStatus: initialOcrStatus,
         ocrRequests: 0,
         seriesRequests: 0,
+        coverRequests: 0,
     };
 
     const fileCache = new Map();
@@ -142,7 +147,7 @@ export async function createStubContext(browser, webRoot, options = {}) {
             return route.fulfill({ json: { reader_url: 'https://reader.mokuro.app' } });
         }
         if (pathname === '/catalog/api/library') {
-            return route.fulfill({ json: { series: seriesList } });
+            return route.fulfill({ json: { series: state.seriesList } });
         }
         if (pathname === '/catalog/api/ocr-status') {
             state.ocrRequests++;
@@ -156,6 +161,9 @@ export async function createStubContext(browser, webRoot, options = {}) {
             return route.fulfill({ json: { name, volumes: buildStubVolumes(name, volumeCount) } });
         }
         if (pathname === '/catalog/api/cover') {
+            state.coverRequests++;
+            const coverPath = url.searchParams.get('path') || '';
+            if (coverHandler) return coverHandler(route, coverPath, state);
             return route.fulfill({ contentType: 'image/png', body: TINY_PNG });
         }
 
@@ -278,7 +286,34 @@ function oracleFilterAndSort(seriesList, { query = '', pref = 'native', sort = '
         if (genre && !(s.community?.genres || []).includes(genre)) return false;
         if (damagedOnly && !(typeof s.damaged_volumes === 'number' && s.damaged_volumes > 0)) return false;
         return true;
-    }).map((s) => ({ series: s.name, title: titleOf.get(s) }));
+    }).map((s) => {
+        const title = titleOf.get(s);
+        const volumeCount = s.volume_count || 0;
+        const score = (s.community && typeof s.community.score === 'number') ? s.community.score : null;
+        const scoreBadge = score !== null ? ` · ★ ${(Math.round(score) / 10).toFixed(1)}` : '';
+        const damaged = typeof s.damaged_volumes === 'number' ? s.damaged_volumes : 0;
+        const missing = typeof s.missing_pages === 'number' ? s.missing_pages : 0;
+        const plural = (n, noun) => `${n} ${noun}${n === 1 ? '' : 's'}`;
+        return {
+            series: s.name,
+            volume: null,
+            coverData: null,
+            stacked: volumeCount > 1,
+            imgSrc: s.cover ? `catalog/api/cover?path=${encodeURIComponent(s.cover)}` : null,
+            imgAlt: s.cover ? title : null,
+            imgLoading: s.cover ? 'lazy' : null,
+            hasPlaceholder: !s.cover,
+            title,
+            count: `${volumeCount} volume${volumeCount !== 1 ? 's' : ''}${scoreBadge}`,
+            badges: damaged > 0
+                ? [{
+                    className: 'volume-card__badge volume-card__badge--damage',
+                    text: `\u26a0 ${plural(damaged, 'volume')} incomplete`,
+                    title: `${plural(missing, 'page')} missing`,
+                }]
+                : [],
+        };
+    });
 }
 
 async function runTests() {
@@ -303,9 +338,9 @@ async function runTests() {
             assert.equal(initial.count, 2000, `all 2000 cards must exist immediately (disableObserver=${disableObserver})`);
             const expectedInitial = oracleFilterAndSort(largeLibrary, {});
             assert.deepEqual(
-                initial.cards.map((c) => ({ series: c.series, title: c.title })),
+                initial.cards,
                 expectedInitial,
-                'initial 2000-card order and titles must match reference',
+                'initial 2000-card DOM fields must match reference',
             );
 
             // Last card exists in DOM without prior scroll and opens its series when clicked.
@@ -359,15 +394,17 @@ async function runTests() {
 
         // --- S26 + S28: Per-keystroke synchronous search, filters, sorts, title-lang invalidation, cross-field non-match ---
         {
-            const { context, page, errors } = await createStubContext(browser, REPO_WEB, {
+            const { context, page, errors, state } = await createStubContext(browser, REPO_WEB, {
                 seriesList: largeLibrary,
             });
             let compareCtx = null;
             let comparePage = null;
+            let compareState = null;
             if (COMPARE_WEB) {
                 const c = await createStubContext(browser, COMPARE_WEB, { seriesList: largeLibrary });
                 compareCtx = c.context;
                 comparePage = c.page;
+                compareState = c.state;
                 await comparePage.goto('http://localhost/catalog');
                 await comparePage.waitForSelector('.volume-card[data-series]');
             }
@@ -375,15 +412,11 @@ async function runTests() {
             await page.goto('http://localhost/catalog');
             await page.waitForSelector('.volume-card[data-series]');
 
-            async function assertMatches(label, oracleOpts) {
+            async function assertMatches(label, oracleOpts, list = state.seriesList) {
                 const snap = await snapshotGrid(page);
-                const expected = oracleFilterAndSort(largeLibrary, oracleOpts);
+                const expected = oracleFilterAndSort(list, oracleOpts);
                 assert.equal(snap.count, expected.length, `${label}: count mismatch`);
-                assert.deepEqual(
-                    snap.cards.map((c) => ({ series: c.series, title: c.title })),
-                    expected,
-                    `${label}: order/titles mismatch`,
-                );
+                assert.deepEqual(snap.cards, expected, `${label}: card DOM mismatch against oracle`);
                 if (comparePage) {
                     const refSnap = await snapshotGrid(comparePage);
                     assert.deepEqual(snap, refSnap, `${label}: DOM snapshot differs from trunk`);
@@ -392,15 +425,21 @@ async function runTests() {
 
             await assertMatches('initial', {});
 
-            // Type query keystroke by keystroke; assert IMMEDIATELY after every keystroke.
+            // Type query keystroke by keystroke; assert count, order and focus synchronously inside the same evaluate.
             await page.focus('#search');
             if (comparePage) await comparePage.focus('#search');
             const typedSteps = ['m', 'my', 'mys', 'myst', 'myste', 'myster', 'mystery', 'myste', 'm', ''];
             for (const q of typedSteps) {
-                await page.evaluate((val) => {
+                const syncCheck = await page.evaluate((val) => {
                     const el = document.getElementById('search');
                     el.value = val;
                     el.dispatchEvent(new Event('input', { bubbles: true }));
+                    const cards = [...document.querySelectorAll('#catalog-grid .volume-card')];
+                    return {
+                        activeId: document.activeElement?.id ?? null,
+                        count: cards.length,
+                        order: cards.map((c) => c.dataset.series),
+                    };
                 }, q);
                 if (comparePage) {
                     await comparePage.evaluate((val) => {
@@ -409,16 +448,51 @@ async function runTests() {
                         el.dispatchEvent(new Event('input', { bubbles: true }));
                     }, q);
                 }
-                // Check synchronously without any wait.
-                const activeId = await page.evaluate(() => document.activeElement?.id);
-                assert.equal(activeId, 'search', `focus must remain on #search after "${q}"`);
+                const expected = oracleFilterAndSort(state.seriesList, { query: q });
+                assert.equal(syncCheck.activeId, 'search', `focus must remain on #search after "${q}"`);
+                assert.equal(syncCheck.count, expected.length, `sync count mismatch immediately after input "${q}"`);
+                assert.deepEqual(
+                    syncCheck.order,
+                    expected.map((c) => c.series),
+                    `sync order mismatch immediately after input "${q}"`,
+                );
                 await assertMatches(`search "${q}"`, { query: q });
             }
 
-            // Cross-field query must NOT match ("CrossFieldFoo" + tag "BarTag" != "foobar").
-            for (const q of ['foobar', 'foo', 'bartag', 'ユニーク', 'alpha title', 'high-nonexistent-xyz']) {
+            // Verify repeated root queries reuse precomputed lowercase fields without calling toLowerCase per series.
+            const rootLowerCalls = await page.evaluate(() => {
+                const orig = String.prototype.toLowerCase;
+                let calls = 0;
+                String.prototype.toLowerCase = function () {
+                    calls++;
+                    return orig.call(this);
+                };
+                try {
+                    filterSeries('mystery');
+                    filterSeries('chronicles');
+                } finally {
+                    String.prototype.toLowerCase = orig;
+                }
+                return calls;
+            });
+            assert.equal(rootLowerCalls, 0, 'repeated root filterSeries calls must reuse precomputed lowercase fields');
+            await page.evaluate(() => { filterSeries(''); });
+
+            // Cross-field query must NOT match ("CrossFieldFoo" + tag "BarTag" != "foobar"),
+            // and English-only title ("Alpha Title" on CrossFieldFoo) must match exactly 1 series.
+            const specialQueries = [
+                ['foobar', 0],
+                ['foo', 1],
+                ['bartag', 1],
+                ['ユニーク', 1],
+                ['alpha title', 1],
+                ['high-nonexistent-xyz', 0],
+            ];
+            for (const [q, expectedCount] of specialQueries) {
                 await page.fill('#search', q);
                 if (comparePage) await comparePage.fill('#search', q);
+                const expected = oracleFilterAndSort(state.seriesList, { query: q });
+                assert.equal(expected.length, expectedCount, `fixture sanity for "${q}"`);
                 await assertMatches(`special query "${q}"`, { query: q });
             }
             await page.fill('#search', '');
@@ -510,28 +584,209 @@ async function runTests() {
             }
             await assertMatches('partial-cache lang switch then clear', { sort: 'newest', pref: 'native' });
 
+            // Volume filtering: exercise non-empty volume queries synchronously and verify prepared field reuse.
+            await page.click('.volume-card[data-series="UniqueRootMatchSeries"]');
+            await page.waitForSelector('.volume-card[data-volume]');
+            const volFilterResult = await page.evaluate(() => {
+                const el = document.getElementById('search');
+                el.value = 'volume 1';
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                const first = [...document.querySelectorAll('#catalog-grid .volume-card[data-volume]')].map((c) => c.dataset.volume);
+                const orig = String.prototype.toLowerCase;
+                let lowerCalls = 0;
+                String.prototype.toLowerCase = function () {
+                    lowerCalls++;
+                    return orig.call(this);
+                };
+                try {
+                    filterVolumes('volume 2');
+                } finally {
+                    String.prototype.toLowerCase = orig;
+                }
+                const second = [...document.querySelectorAll('#catalog-grid .volume-card[data-volume]')].map((c) => c.dataset.volume);
+                filterVolumes('');
+                return { first, second, lowerCalls };
+            });
+            assert.deepEqual(
+                volFilterResult.first,
+                ['Volume 10', 'Volume 11', 'Volume 12', 'Volume 13', 'Volume 14', 'Volume 15', 'Volume 16', 'Volume 17', 'Volume 18', 'Volume 19'],
+                'volume search must filter synchronously on input',
+            );
+            assert.deepEqual(
+                volFilterResult.second,
+                ['Volume 20', 'Volume 21', 'Volume 22', 'Volume 23', 'Volume 24'],
+                'repeated volume search must match accurately',
+            );
+            assert.equal(volFilterResult.lowerCalls, 0, 'repeated volume search must reuse precomputed lowercase names');
+            await page.goBack();
+            await page.waitForSelector('.volume-card[data-series]:not([data-volume])');
+
+            // Reload a smaller, modified library and verify removed entries drop and changed fields update.
+            const smallerLibrary = largeLibrary.slice(0, 12).map((s, idx) => (idx === 0
+                ? {
+                    ...s,
+                    volume_count: 1,
+                    cover: `${s.name}/Volume 99.webp`,
+                    titles: { native: '更新されたタイトル', english: 'Updated English Title' },
+                    damaged_volumes: 2,
+                    missing_pages: 7,
+                    community: { score: 91, genres: ['Action'] },
+                }
+                : s));
+            state.seriesList = smallerLibrary;
+            if (compareState) compareState.seriesList = smallerLibrary;
+            await page.evaluate(() => loadCatalog());
+            if (comparePage) await comparePage.evaluate(() => loadCatalog());
+            await assertMatches('reloaded smaller changed library', { sort: 'newest', pref: 'native' }, smallerLibrary);
+            assert.equal(
+                await page.evaluate(() => rootCardCache.size),
+                smallerLibrary.length,
+                'rootCardCache must drop removed entries on library reload',
+            );
+
             assert.deepEqual(errors, [], 'no page errors');
             await context.close();
             if (compareCtx) await compareCtx.close();
         }
 
+        // --- S26 Fix #1: Failed cover image retries on reuse without touching healthy or still-loading images ---
+        {
+            const smallLib = buildStubLibrary(12).map((s, i) => ({
+                ...s,
+                cover: `${s.name}/Volume 01.webp`,
+                titles: { native: `Cover Series ${String(i).padStart(2, '0')}` },
+            }));
+            const failCoverPath = smallLib[0].cover;
+            const healthyCoverPath = smallLib[1].cover;
+            const loadingCoverPath = smallLib[2].cover;
+            const failOutInPath = smallLib[3].cover;
+            const failBackPath = smallLib[4].cover;
+            const coverAttempts = new Map();
+            let failCovers = new Set([failCoverPath, failOutInPath, failBackPath]);
+            let releaseLoadingCover = null;
+            const loadingCoverPromise = new Promise((r) => { releaseLoadingCover = r; });
+
+            const { context, page, errors } = await createStubContext(browser, REPO_WEB, {
+                seriesList: smallLib,
+                coverHandler: async (route, coverPath) => {
+                    coverAttempts.set(coverPath, (coverAttempts.get(coverPath) || 0) + 1);
+                    if (failCovers.has(coverPath)) {
+                        return route.fulfill({ status: 503, headers: { 'cache-control': 'no-store' }, body: '' });
+                    }
+                    if (coverPath === loadingCoverPath) {
+                        await loadingCoverPromise;
+                    }
+                    return route.fulfill({ contentType: 'image/png', headers: { 'cache-control': 'no-store' }, body: TINY_PNG });
+                },
+            });
+
+            await page.goto('http://localhost/catalog');
+            await page.waitForSelector('.volume-card[data-series]');
+            const failSelector = `.volume-card[data-series="${smallLib[0].name.replace(/"/g, '\\"')}"]`;
+            const healthySelector = `.volume-card[data-series="${smallLib[1].name.replace(/"/g, '\\"')}"]`;
+            const loadingSelector = `.volume-card[data-series="${smallLib[2].name.replace(/"/g, '\\"')}"]`;
+            const failOutInSelector = `.volume-card[data-series="${smallLib[3].name.replace(/"/g, '\\"')}"]`;
+            const failBackSelector = `.volume-card[data-series="${smallLib[4].name.replace(/"/g, '\\"')}"]`;
+
+            // Wait for failing covers to settle broken (naturalWidth === 0) and healthy cover to decode.
+            await page.waitForFunction(([s0, s1, s3, s4]) => {
+                const i0 = document.querySelector(`${s0} .volume-card__cover img`);
+                const i1 = document.querySelector(`${s1} .volume-card__cover img`);
+                const i3 = document.querySelector(`${s3} .volume-card__cover img`);
+                const i4 = document.querySelector(`${s4} .volume-card__cover img`);
+                return i0 && i0.complete && i0.naturalWidth === 0
+                    && i3 && i3.complete && i3.naturalWidth === 0
+                    && i4 && i4.complete && i4.naturalWidth === 0
+                    && i1 && i1.complete && i1.naturalWidth > 0;
+            }, [failSelector, healthySelector, failOutInSelector, failBackSelector]);
+
+            // Track card/img identity for healthy and still-loading covers.
+            await page.evaluate(([s0, s1, s2]) => {
+                window.__card0 = document.querySelector(s0);
+                window.__healthyImg = document.querySelector(`${s1} .volume-card__cover img`);
+                window.__loadingImg = document.querySelector(`${s2} .volume-card__cover img`);
+            }, [failSelector, healthySelector, loadingSelector]);
+            const healthyAttemptsBefore = coverAttempts.get(healthyCoverPath) || 0;
+
+            // (a) Restore card 0's cover, then trigger reuse via matching search (card stays in grid).
+            failCovers.delete(failCoverPath);
+            await page.fill('#search', 'Cover Series');
+            await page.waitForFunction((s0) => {
+                const img = document.querySelector(`${s0} .volume-card__cover img`);
+                return img && img.complete && img.naturalWidth > 0;
+            }, failSelector);
+            assert.equal(
+                await page.evaluate((s0) => document.querySelector(s0) === window.__card0, failSelector),
+                true,
+                'reused card element stays intact while retrying failed cover',
+            );
+            assert.equal(
+                await page.evaluate((s1) => document.querySelector(`${s1} .volume-card__cover img`) === window.__healthyImg, healthySelector),
+                true,
+                'healthy cover <img> must not be replaced on reuse',
+            );
+            assert.equal(
+                coverAttempts.get(healthyCoverPath),
+                healthyAttemptsBefore,
+                'healthy cover must not be re-requested on reuse',
+            );
+            assert.equal(
+                await page.evaluate((s2) => document.querySelector(`${s2} .volume-card__cover img`) === window.__loadingImg, loadingSelector),
+                true,
+                'still-loading cover <img> must not be replaced on reuse',
+            );
+
+            releaseLoadingCover();
+            await page.fill('#search', '');
+            await page.waitForFunction((s2) => {
+                const img = document.querySelector(`${s2} .volume-card__cover img`);
+                return img && img.complete && img.naturalWidth > 0;
+            }, loadingSelector);
+
+            // (b) Restore card 3's cover, then filter it out and back in.
+            failCovers.delete(failOutInPath);
+            await page.fill('#search', 'Cover Series 01');
+            await page.fill('#search', '');
+            await page.waitForFunction((s3) => {
+                const img = document.querySelector(`${s3} .volume-card__cover img`);
+                return img && img.complete && img.naturalWidth > 0;
+            }, failOutInSelector);
+
+            // (c) Restore card 4's cover, then open a series and go Back.
+            failCovers.delete(failBackPath);
+            await page.click(failBackSelector);
+            await page.waitForSelector('.volume-card[data-volume]');
+            await page.goBack();
+            await page.waitForSelector(`${failBackSelector}:not([data-volume])`);
+            await page.waitForFunction((s4) => {
+                const img = document.querySelector(`${s4} .volume-card__cover img`);
+                return img && img.complete && img.naturalWidth > 0;
+            }, failBackSelector);
+
+            assert.deepEqual(errors, [], 'no page errors');
+            await context.close();
+        }
+
         // --- S28 old debounce defect repro: root query -> immediate series click -> advance > 120ms ---
         {
+            const baseNowMs = 1_700_000_000_000;
             const { context, page, errors } = await createStubContext(browser, REPO_WEB, {
                 seriesList: largeLibrary,
                 volumeCount: 15,
             });
-            await page.clock.install();
+            await page.clock.install({ time: baseNowMs - 100 });
+            await page.clock.pauseAt(baseNowMs);
             await page.goto('http://localhost/catalog');
             await page.waitForSelector('.volume-card[data-series]');
 
-            // Type a root-only match, then immediately click the card (0ms elapsed).
-            await page.evaluate(() => {
+            // Type a root-only match, assert synchronously in the same evaluate, then immediately click the card (0ms elapsed).
+            const syncCount = await page.evaluate(() => {
                 const el = document.getElementById('search');
                 el.value = 'UniqueRootMatchSeries';
                 el.dispatchEvent(new Event('input', { bubbles: true }));
+                return document.querySelectorAll('.volume-card[data-series]').length;
             });
-            assert.equal(await page.locator('.volume-card[data-series]').count(), 1, 'root query filters synchronously');
+            assert.equal(syncCount, 1, 'root query filters synchronously');
             await page.click('.volume-card[data-series="UniqueRootMatchSeries"]');
             await page.waitForSelector('.volume-card[data-volume]');
 
@@ -549,13 +804,14 @@ async function runTests() {
             assert.equal(await page.inputValue('#search'), 'UniqueRootMatchSeries');
             assert.equal(await page.locator('.volume-card[data-series]').count(), 1);
 
-            // Clearing restores all 2000 cards immediately.
-            await page.evaluate(() => {
+            // Clearing restores all 2000 cards synchronously.
+            const restoredCount = await page.evaluate(() => {
                 const el = document.getElementById('search');
                 el.value = '';
                 el.dispatchEvent(new Event('input', { bubbles: true }));
+                return document.querySelectorAll('.volume-card[data-series]').length;
             });
-            assert.equal(await page.locator('.volume-card[data-series]').count(), 2000);
+            assert.equal(restoredCount, 2000);
 
             assert.deepEqual(errors, [], 'no page errors');
             await context.close();
@@ -582,7 +838,8 @@ async function runTests() {
                     return route.fulfill({ json: st.ocrStatus });
                 },
             });
-            await page.clock.install({ time: baseNowMs });
+            await page.clock.install({ time: baseNowMs - 100 });
+            await page.clock.pauseAt(baseNowMs);
             await page.addInitScript(() => {
                 let hidden = false;
                 Object.defineProperty(document, 'hidden', {
@@ -607,34 +864,37 @@ async function runTests() {
                 'OCR 42% ETA 0:2:00',
             );
 
-            // Track cover <img> identity and badge DOM mutations while hidden.
+            // Track cover <img> identity and actual calls to updateVolumeOcrBadges (not just DOM mutations).
             await page.evaluate(() => {
                 window.__coverImg = document.querySelector('.volume-card[data-volume="Volume 02"] .volume-card__cover img');
-                window.__badgeMutations = 0;
-                const slot = document.querySelector('.volume-card[data-volume="Volume 02"] .volume-card__badges');
-                window.__badgeObserver = new MutationObserver(() => { window.__badgeMutations++; });
-                window.__badgeObserver.observe(slot, { childList: true, subtree: true, characterData: true });
+                window.__badgeUpdateCalls = 0;
+                const origUpdate = window.updateVolumeOcrBadges;
+                window.updateVolumeOcrBadges = function (...args) {
+                    window.__badgeUpdateCalls++;
+                    return origUpdate.apply(this, args);
+                };
             });
 
-            // Hide tab and drain the hide-transition mutation record (S29 clears pre-pause live badges),
-            // then advance 25s while hidden to verify zero hidden ETA writes.
+            // Hide tab, reset counter after the hide transition clears pre-pause live badges,
+            // then advance 25s while hidden: expect zero updateVolumeOcrBadges calls.
             failStatus = true;
             await page.evaluate(() => {
                 window.__setHidden(true);
-                window.__badgeObserver.takeRecords();
-                window.__badgeMutations = 0;
+                window.__badgeUpdateCalls = 0;
             });
             await page.clock.runFor(25_000);
             assert.equal(
-                await page.evaluate(() => window.__badgeMutations),
+                await page.evaluate(() => window.__badgeUpdateCalls),
                 0,
-                'hidden tab must not run ETA badge writes',
+                'hidden tab must not call updateVolumeOcrBadges',
             );
 
             // Reveal tab: once status loads (with same updated_at from 25s ago), first visible ETA
-            // must reflect 25s elapsed wall time (120 - 25 = 95s = 0:1:35) and cover <img> stays untouched.
+            // must reflect exact 25s elapsed wall time (120 - 25 = 95s = 0:1:35) and cover <img> stays untouched.
             failStatus = false;
+            const revealResp = page.waitForResponse((r) => r.url().includes('/catalog/api/ocr-status'));
             await page.evaluate(() => window.__setHidden(false));
+            await revealResp;
             await page.waitForSelector('.volume-card[data-volume="Volume 02"] .volume-card__badge--progress');
             assert.equal(
                 await page.textContent('.volume-card[data-volume="Volume 02"] .volume-card__badge--progress'),
@@ -647,8 +907,15 @@ async function runTests() {
                 'cover <img> node must remain unchanged across hide/reveal',
             );
 
-            // Visible tick continues every second with no drift or duplicate timers.
+            // Advance 1s isolated from status polls (next 2s poll is at +2000ms):
+            // expect exactly one updateVolumeOcrBadges call and ETA decremented by 1s.
+            await page.evaluate(() => { window.__badgeUpdateCalls = 0; });
             await page.clock.runFor(1000);
+            assert.equal(
+                await page.evaluate(() => window.__badgeUpdateCalls),
+                1,
+                'one visible 1s tick must call updateVolumeOcrBadges exactly once',
+            );
             assert.equal(
                 await page.textContent('.volume-card[data-volume="Volume 02"] .volume-card__badge--progress'),
                 'OCR 42% ETA 0:1:34',
