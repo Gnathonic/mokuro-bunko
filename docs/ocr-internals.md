@@ -373,10 +373,11 @@ request ID, mode, row, evidence version and result format. It relies on the
 processor for the measurements: the processor's tests prove it says `complete`
 only for the search it ran, and that it names the runtime that read, not the one
 asked for. A format's name means one runtime for the whole benchmark: the runtime
-a plain format names on each card is taken once, with the catalog, and a runner
-whose plain format names another one (a self-test that failed meanwhile, here or
-in another process) ends the benchmark unverified. So does a format contest in
-which no candidate ran.
+a plain format names on each card is taken once, from the same ranking as the
+catalog's formats, and a runner whose plain format names another one (a self-test
+that failed meanwhile, here or in another process) ends the search short: the
+result is `incomplete` with reason `unverified`, and is not kept. So does a format
+contest in which no candidate ran.
 
 What the library checks (`sched/bench_verify.rs`):
 

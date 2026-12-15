@@ -221,6 +221,15 @@ fn spec_payload(row: &Generation) -> Value {
 
 /// The measured row as the `bench` op carries it: its own pools (the processor strips
 /// the widths and capacities unless the run is precision-only), no pick.
+/// A row's device pins, as [`catalog_can_run`] reads them.
+fn stage_devices(row: &Generation) -> Map<String, Value> {
+    row.pools
+        .stage_device
+        .iter()
+        .map(|(k, v)| (k.clone(), json!(v)))
+        .collect()
+}
+
 fn bench_spec(row: &Generation) -> RowSpec {
     RowSpec {
         id: row.id.clone(),
@@ -632,12 +641,7 @@ impl Scheduler {
             },
         };
         // Judged on the MEASURED row's own placement, against that machine's catalog.
-        let stage_device: Map<String, Value> = row
-            .pools
-            .stage_device
-            .iter()
-            .map(|(k, v)| (k.clone(), json!(v)))
-            .collect();
+        let stage_device = stage_devices(&row);
         if machine == LOCAL {
             if !self.settings.local_processing {
                 return Err(bench_error(
@@ -1064,9 +1068,16 @@ impl Scheduler {
                 .entry(machine.to_string())
                 .or_default()
                 .extend(preempted.iter().cloned());
+            // Added to what it cancelled before (a start held back by an update's
+            // drain starts again, with nothing left to cancel).
             if let Some(head) = self.head_mut(machine) {
-                head.data
-                    .insert("preempted".into(), Value::Array(preempted));
+                match head.data.get_mut("preempted") {
+                    Some(Value::Array(before)) => before.extend(preempted),
+                    _ => {
+                        head.data
+                            .insert("preempted".into(), Value::Array(preempted));
+                    }
+                }
             }
         }
         if !starts {
@@ -1185,6 +1196,15 @@ impl Scheduler {
             None => row.clone(),
             Some(spec) => parse_bench_spec(&spec).ok()?,
         };
+        // What a fresh request would be refused for: a device it pins that the machine's
+        // catalog no longer has, an engine it no longer offers.
+        let refused = self
+            .machines
+            .get(pid)
+            .and_then(|m| catalog_can_run(&m.catalog, &fresh, &stage_devices(&fresh)));
+        if let Some(refusal) = refused {
+            return Some(format!("{machine} cannot run it now: {refusal}"));
+        }
         let same = |g: &Generation| RowSpec {
             id: String::new(),
             name: String::new(),

@@ -3932,20 +3932,28 @@ struct Waiting {
     p: Proc,
     sid: String,
     v: Vec<(String, String, String)>,
+    /// The volume reading now, which reports a page while the clock runs.
+    reading: Option<String>,
     now: f64,
 }
 
 impl Waiting {
     /// This server's OCR (`local`) or a connected processor.
     fn new(local: bool) -> Waiting {
-        Waiting::with(local, &["fp32"], &primary().precision)
+        Waiting::with(local, &["fp32"], &primary().precision, None)
     }
 
-    /// This server's OCR with a GPU in `formats` (or a connected processor), the row in
-    /// precision mode `mode`.
-    fn with(local: bool, formats: &[&str], mode: &str) -> Waiting {
+    /// This server's OCR with a GPU in `formats` (or a connected processor; with a GPU
+    /// in `formats` when the row's engine is pinned to `pin`), the row in precision
+    /// mode `mode`.
+    fn with(local: bool, formats: &[&str], mode: &str, pin: Option<&str>) -> Waiting {
         let mut row = primary();
         row.precision = mode.into();
+        if let Some(device) = pin {
+            row.pools
+                .stage_device
+                .insert("engine".into(), device.into());
+        }
         let mut h = harness(vec![row]);
         h.s.settings.autobench = true;
         for rel in ["A/V1.cbz", "A/V2.cbz", "A/V3.cbz", "A/V4.cbz"] {
@@ -3961,6 +3969,8 @@ impl Waiting {
                 ops,
             };
             (p, "local")
+        } else if pin.is_some() {
+            (h.connect_gpu("box", formats), "box")
         } else {
             (h.connect("box", 1), "box")
         };
@@ -3985,11 +3995,13 @@ impl Waiting {
         assert_eq!(v.len(), 2, "two volumes out: {ops:?}");
         h.event(&p, ready(&sid));
         h.event(&p, started(&sid, &v[0].1, 2));
+        let first = v[0].1.clone();
         let mut w = Waiting {
             h,
             p,
             sid,
             v,
+            reading: Some(first),
             now: 0.0,
         };
         w.until(bunko_server::ocr::sched::AUTOBENCH_RETRY_SECONDS + 1.0);
@@ -4014,6 +4026,7 @@ impl Waiting {
         assert_eq!(w.h.s.holds.get(machine), Some(&1));
         let second = w.v[1].1.clone();
         w.h.event(&w.p, started(&sid, &second, 2));
+        w.reading = Some(second);
         assert_eq!(w.failures(), 1, "the older processor's answer");
         w
     }
@@ -4023,23 +4036,26 @@ impl Waiting {
         self.h.s.autobench.failed.values().map(|r| r.failures).sum()
     }
 
-    /// The processor stays connected, its session reading (both say something every
-    /// 30 s): a long volume, not a wedged one.
+    /// The processor stays connected, the volume its session reads reporting (both say
+    /// something every 30 s): a long volume, not a wedged one. With none reading, the
+    /// machine's heartbeats alone.
     fn until(&mut self, t: f64) {
         while self.now < t {
             self.now = (self.now + 30.0).min(t);
             self.h.s.handle(Msg::Seen {
                 pid: self.p.pid.clone(),
             });
-            self.h.event(
-                &self.p,
-                Event::Page {
-                    sid: self.sid.clone(),
-                    id: self.v[1].1.clone(),
-                    done: 1,
-                    total: 2,
-                },
-            );
+            if let Some(id) = self.reading.clone() {
+                self.h.event(
+                    &self.p,
+                    Event::Page {
+                        sid: self.sid.clone(),
+                        id,
+                        done: 1,
+                        total: 2,
+                    },
+                );
+            }
             self.h.at(self.now);
             self.h.s.handle(Msg::Seen {
                 pid: self.p.pid.clone(),
@@ -4051,6 +4067,7 @@ impl Waiting {
     fn second_done(&mut self) {
         let (sid, second) = (self.sid.clone(), self.v[1].1.clone());
         self.h.done(&self.p, &sid, &second, "V2.mokuro", 2, 1.0);
+        self.reading = None;
     }
 }
 
@@ -4085,50 +4102,107 @@ fn an_automatic_benchmark_never_cancels_the_work_in_progress() {
 
 /// R5a: a benchmark asked for by hand, queued behind the waiting retry, starts when
 /// the retry is cancelled: it cancels the volume still out first (its line already
-/// held the machine), holds it once, and the hold ends with it.
+/// held the machine), holds it once, and the hold ends with it. Its record of what it
+/// cancelled survives an update's drain that held it back after its sample was
+/// packed: it starts again then, with nothing left to cancel.
 #[test]
 fn a_manual_benchmark_behind_a_waiting_retry_cancels_the_work_when_it_starts() {
-    let mut w = Waiting::new(false);
-    let req = bunko_server::ocr::sched::BenchRequest {
-        key: "draft-b".into(),
-        processor: "box".into(),
-        spec: Some(primary().to_value()),
-        ..Default::default()
-    };
-    w.h.run(move |s| {
-        s.bench_enqueue(req).expect("queued behind the retry");
-    });
+    for through_drain in [false, true] {
+        let mut w = Waiting::new(false);
+        let req = bunko_server::ocr::sched::BenchRequest {
+            key: "draft-b".into(),
+            processor: "box".into(),
+            spec: Some(primary().to_value()),
+            ..Default::default()
+        };
+        w.h.run(move |s| {
+            s.bench_enqueue(req).expect("queued behind the retry");
+        });
+        let ops = w.p.drain();
+        assert_eq!((cancels(&ops), benches(&ops)), (0, 0), "{ops:?}");
+        let helpers = through_drain.then(|| {
+            // Packed on a helper thread: the drain begins before its answer.
+            let (tx, rx) = std::sync::mpsc::channel();
+            w.h.s.deps.exec = bunko_server::ocr::sched::Exec::Threads(tx);
+            rx
+        });
+        w.h.run(|s| {
+            s.bench_cancel("g-1", "box")
+                .expect("the retry is cancelled");
+        });
+        let mut ops = w.p.drain();
+        if let Some(rx) = helpers {
+            let packed = loop {
+                let msg = rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("the sample is packed");
+                if matches!(msg, Msg::BenchSample { .. }) {
+                    break msg;
+                }
+                w.h.s.handle(msg);
+            };
+            w.h.s.deps.exec = bunko_server::ocr::sched::Exec::Inline;
+            w.h.run(|s| s.set_update_drain(true));
+            w.h.s.handle(packed);
+            ops.extend(w.p.drain());
+            assert_eq!(benches(&ops), 0, "held by the drain: {ops:?}");
+            w.h.run(|s| s.set_update_drain(false));
+            ops.extend(w.p.drain());
+        }
+        let cancel = ops.iter().position(|o| matches!(o, Op::Cancel { .. }));
+        let bench = ops.iter().position(|o| matches!(o, Op::Bench(_)));
+        assert!(
+            cancel.is_some() && bench.is_some() && cancel < bench,
+            "the volume still out is cancelled before the benchmark starts ({through_drain}): {ops:?}"
+        );
+        assert_eq!(cancels(&ops), 1, "{ops:?}");
+        let b = bench_op(&ops).unwrap();
+        let got = w.h.s.bench_get("draft-b", "box");
+        assert_eq!(
+            got["preempted"],
+            serde_json::json!([{"generation": "hayai-nova", "volume": "V2"}]),
+            "the volume it cancelled, once ({through_drain}): {got:#}"
+        );
+        assert_eq!(w.h.s.holds.get("box"), Some(&1), "held once");
+        w.h.event(
+            &w.p,
+            Event::Fatal {
+                sid: b.bid.clone(),
+                error: "stopped".into(),
+            },
+        );
+        w.h.event(&w.p, exit(&b.bid, Some(1)));
+        assert_eq!(w.h.s.bench_get("draft-b", "box")["state"], "failed");
+        assert_eq!(w.h.s.holds.get("box"), None, "the hold ended with the line");
+    }
+}
+
+/// R5b: a connected processor's retry of a row pinned to its card waits for its last
+/// volume; meanwhile the card leaves the machine's catalog. A fresh request would be
+/// refused there: the retry is retired with no failure, and nothing is sent.
+#[test]
+fn a_waiting_retry_whose_device_left_is_retired_when_its_wait_ends() {
+    let mut w = Waiting::with(false, &["fp32"], &primary().precision, Some("gpu:0"));
+    let catalog: bunko_proto::Catalog = serde_json::from_value(serde_json::json!({
+        "engines": ENGINES, "detectors": ["ppocr-manga"],
+        "devices": [{"id": "cpu", "label": "CPU"}],
+        "engine_revisions": current_revisions(ENGINES),
+    }))
+    .unwrap();
+    w.h.event(&w.p, Event::Catalog { catalog });
+    w.second_done();
     let ops = w.p.drain();
-    assert_eq!((cancels(&ops), benches(&ops)), (0, 0), "{ops:?}");
-    w.h.run(|s| {
-        s.bench_cancel("g-1", "box")
-            .expect("the retry is cancelled");
-    });
-    let ops = w.p.drain();
-    let cancel = ops.iter().position(|o| matches!(o, Op::Cancel { .. }));
-    let bench = ops.iter().position(|o| matches!(o, Op::Bench(_)));
+    assert_eq!(benches(&ops), 0, "nothing is sent: {ops:?}");
+    let recent = &w.h.s.bench.recent[&("g-1".to_string(), "box".to_string())];
     assert!(
-        cancel.is_some() && bench.is_some() && cancel < bench,
-        "the volume still out is cancelled before the benchmark starts: {ops:?}"
+        recent["superseded"]
+            .as_str()
+            .is_some_and(|s| s.contains("cannot run it now")),
+        "{recent:#?}"
     );
-    let b = bench_op(&ops).unwrap();
-    let got = w.h.s.bench_get("draft-b", "box");
-    assert_eq!(
-        got["preempted"].as_array().map(Vec::len),
-        Some(1),
-        "{got:#}"
-    );
-    assert_eq!(w.h.s.holds.get("box"), Some(&1), "held once");
-    w.h.event(
-        &w.p,
-        Event::Fatal {
-            sid: b.bid.clone(),
-            error: "stopped".into(),
-        },
-    );
-    w.h.event(&w.p, exit(&b.bid, Some(1)));
-    assert_eq!(w.h.s.bench_get("draft-b", "box")["state"], "failed");
-    assert_eq!(w.h.s.holds.get("box"), None, "the hold ended with the line");
+    assert!(w.h.s.failures.is_empty(), "{:?}", w.h.s.failures);
+    assert_eq!(w.failures(), 1, "no new failure, no longer backoff");
+    assert_eq!(w.h.s.holds.get("box"), None, "the hold ended");
 }
 
 /// R5b: the retry is decided again when its wait ends. This server's row gets a
@@ -4147,7 +4221,7 @@ fn a_waiting_retry_that_is_no_longer_owed_is_retired_when_its_wait_ends() {
             true,
         ),
     ] {
-        let mut w = Waiting::with(true, formats, &mode);
+        let mut w = Waiting::with(true, formats, &mode, None);
         w.h.s.settings.rows[0]
             .pools
             .stage_workers
