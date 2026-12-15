@@ -1139,7 +1139,7 @@ run on this machine.
 | `install_from` | string | empty | A folder every install without `--from` takes the backend pack from, exactly as `install-ocr --from` does (the setup's, `install-ocr --if-needed`, the background install): the pack archive of this release (or its parts), checked against `release.json` and `release.json.sig` when they lie beside it, else against the pack's own checksums with a warning. Model files there under their release names are used before the network; the rest download as usual. Empty: the published release. `MOKURO_OCR_INSTALL_FROM` sets it (also for a processor). | A host that cannot reach the release (see [A host without internet](troubleshooting.md)), or a build that is not published. |
 | `upgrade.enabled` | boolean | `false` | Replace old primary OCR with the current primary generation's (see [Replacing old OCR](#replacing-old-ocr)). | After moving from 0.5.x, when you want the whole library on the new engine. |
 | `upgrade.replace` | list | `[mokuro-legacy, mokuro]` | Which existing primary sidecars may be replaced: an engine id, or `mokuro-legacy` for files written by mokuro itself. | To also re-run when you change the primary's recipe, list the primary's own engine. |
-| `generations` | list | one `hayai-nova` row | The OCR recipes every volume gets a sidecar from, in the order the queue runs them. | To add OCR layers, change engines, or reorder. See below. |
+| `generations` | list | one `hayai-nova` row | The OCR recipes every volume gets a sidecar from, in their configured order (the queue's order unless a measured preset runs them fastest first). | To add OCR layers, change engines, or reorder. See below. |
 
 How it all works underneath (scheduling, pipeline stages, benchmarks,
 precision) is described in [OCR internals](ocr-internals.md). This page
@@ -1231,8 +1231,10 @@ noncommercial or GPL models can use Custom.
 | **Custom** | Choose individual engines and detectors in the admin panel | `custom` |
 
 The saved IDs keep earlier configurations working. In particular, the old
-`everything` ID pairs Paddle with PP-OCR. Older combinations outside the three
-tiers appear under Custom. Switching to the new Everything tier creates a
+`everything` ID pairs Paddle with PP-OCR. An older combination of several models
+that the list still holds is shown in the admin panel and in setup by its own name,
+marked as an older preset (keeping it in setup keeps it); any other older one
+appears under Custom. Switching to the new Everything tier creates a
 separate file for Paddle’s results and keeps the previous files.
 
 **How often does another model help?** Each box counts once if at least one
@@ -1312,12 +1314,24 @@ fastest first; until then they run in the order the list has. A layer's speed is
 confirmed benchmark on each machine (Benchmark & tune, or the automatic benchmark
 before a machine's first volume), else the rate its recent volumes really ran at,
 added up over the machines that measured it: the library's combined rate. A
-confirmed benchmark is one this version checked and kept as complete, for the row's
-current recipe and precision mode, on the machine's current hardware (a processor
-that is not connected counts with what it measured last). A search cut short, an
-older release's result or a result shown as not kept counts for nothing. This
-server's own results count only while it does OCR of its own. A tie keeps the list's
-order.
+confirmed benchmark is one this version checked and kept as complete. Either kind
+counts only when it describes how the machine runs the row now: the row's recipe,
+its precision mode (for the engines that have one), the machine's hardware and the
+devices the row runs on there. A connected processor is judged by what it registered
+now, one that is not connected by what it registered last; one whose hardware was
+never recorded counts for nothing. A search cut short, a result shown as not kept, or
+a speed measured with other settings, other hardware or other devices counts for
+nothing. This server's own results count only while it does OCR of its own. A tie
+keeps the list's order, and layers whose measured speeds are within about a tenth of
+each other keep their current order.
+
+**After upgrading, the order becomes "measured" once each layer has been
+benchmarked again or has processed volumes on this version.** Benchmarks and volume
+speeds kept by earlier versions do not say what they measured, so they do not count
+for the order (they still feed the queue's time estimates). This server's own
+complete benchmark results from the previous version are the exception: they record
+what they measured and count when that is how the row runs now. To get there sooner,
+run Benchmark & tune on each model.
 
 The primary has no place of its own in that order: a faster additional layer can run
 ahead of it, so a volume's main `<Volume>.mokuro` (and with it the character counts
@@ -1325,7 +1339,8 @@ readers show) may arrive after a faster layer's file. What changes is only which
 is offered first: nothing running is stopped, nothing is renamed or read again, the
 file names, the reader's layer list and the order the editor shows stay as
 configured. The order is decided again when a benchmark is kept, a volume finishes, a
-processor connects or leaves, or the settings change. **Custom** (or a list edited
+processor connects or leaves, a processor's devices are saved, or the settings
+change. **Custom** (or a list edited
 away from its preset) always runs in the order you set. The admin panel and the queue
 page say which order is in force: fastest first, or the configured order until every
 layer is measured.
@@ -1373,7 +1388,7 @@ choose it in the admin panel, which asks first). The admin API is
 `POST /_admin/api/ocr/generations/preset {"preset": "<name>", "dry_run": true}` for the
 preview and `{"preset": "<name>", "confirm_primary": true}` to apply.
 
-#### `ocr.generations`: the OCR recipes, in the order they run
+#### `ocr.generations`: the OCR recipes, in their configured order
 
 A **generation** is one named recipe: an engine, the detector that feeds it,
 the resolution it reads at, and how its pipeline is laid out on the hardware.
@@ -1411,10 +1426,10 @@ ocr:
 
 **The order is the setting.** The queue runs the rows top to bottom (under a
 preset whose every layer is measured, fastest first instead: see
-[Order by measured speed](#presets-ready-made-sets-of-layers)): every
-volume gets the first row's sidecar before any volume gets the second row's,
-so a fast layer reaches readers quickly while a slower one fills in behind
-it. The order is a priority, not a dependency: a layer never waits for
+[Order by measured speed](#presets-ready-made-sets-of-layers)): among the jobs a
+machine can run, the first row's come before the second row's (by volume order
+within each volume), so a fast layer usually reaches readers quickly while a
+slower one fills in behind it. The order is a priority, not a dependency: a layer never waits for
 its volume's primary `<Volume>.mokuro`, so machines with nothing earlier to
 do (or that finish it sooner) run a volume's other rows while its first one
 is still running. Within a row, series take turns and each series is read in

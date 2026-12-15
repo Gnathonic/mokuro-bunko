@@ -4,11 +4,19 @@
 
 ### Changed
 - **Once every model of a preset has a measured speed, the models run fastest
-  first.** The speed is each machine's benchmark (only one this version kept as
-  complete, for the model's current settings and the machine's current hardware),
-  else how fast its recent volumes ran, added up over the machines. Until every
-  model of the preset is measured, and always for Custom, the models run in the
-  order of the list.
+  first.** The speed is each machine's benchmark, else how fast its recent volumes
+  ran, added up over the machines. Either counts only when it describes how the
+  machine runs the model now: the model's settings and precision mode, the
+  machine's hardware and the devices the model runs on there (a processor that is
+  not connected is judged by what it last registered). Until every model of the
+  preset is measured, and always for Custom, the models run in the order of the
+  list. Models whose measured speeds are within about a tenth of each other keep
+  their current order.
+  - **After upgrading, the order becomes "measured" once each layer has been
+    benchmarked again or has processed volumes on this version.** Benchmarks and
+    volume speeds from earlier versions do not count for the order (this server's
+    own complete benchmark results from the previous version count when they show
+    what they measured). Run Benchmark & tune on each model, or let the queue run.
   - **Behaviour change:** a faster additional model can now run ahead of the main
     one. A volume's main `.mokuro` file, and the character counts that come with
     it, may then arrive after the faster model's file.
@@ -17,8 +25,9 @@
     editor keep the order you set. A change of order cancels nothing that is
     running.
   - The admin panel's preset list and the queue page show the models in the order
-    they run and say why. An older preset still in use is shown by its own name
-    instead of as Custom.
+    they run and say why. An older preset of several models that the list still
+    holds is shown by its own name instead of as Custom, in the admin panel and in
+    setup; keeping it in setup keeps it.
 - **A benchmark is kept only when its search finished.** A processor says whether
   its search finished and which pools it searched; the server keeps a result only
   when it answers the benchmark it sent, carries the evidence version the server
