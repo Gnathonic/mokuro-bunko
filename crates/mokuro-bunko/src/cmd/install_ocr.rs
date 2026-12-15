@@ -1624,8 +1624,13 @@ mod full {
         std::fs::create_dir_all(root).map_err(io)?;
         let downloads = root.join(".download");
         std::fs::create_dir_all(&downloads).map_err(io)?;
+        // A stalled connection fails (and `pack::download` tries again) instead of
+        // hanging. The read timeout is per read: no `.timeout()`, which would cap the
+        // whole multi-gigabyte transfer.
         let client = reqwest::Client::builder()
             .user_agent(format!("mokuro-bunko/{}", bunko_core::VERSION))
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(60))
             .build()
             .map_err(PackFailure::retry)?;
         let hw = hwdetect::detect();

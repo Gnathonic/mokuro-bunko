@@ -31,8 +31,10 @@ pub const PACK_JSON: &str = "pack.json";
 pub enum PackError {
     #[error("{0}")]
     Io(#[from] std::io::Error),
-    #[error("download failed: {0}")]
-    Http(#[from] reqwest::Error),
+    /// The transfer failed: reqwest's message followed by its causes (its own text
+    /// stops at "error sending request for url (…)"), after `attempts` attempts.
+    #[error("download failed: {message} ({})", attempts_text(.attempts))]
+    Http { message: String, attempts: u32 },
     #[error("{what}: sha256 is {got}, expected {want}")]
     Checksum {
         what: String,
@@ -46,6 +48,13 @@ pub enum PackError {
 }
 
 pub type Result<T, E = PackError> = std::result::Result<T, E>;
+
+fn attempts_text(n: &u32) -> String {
+    match n {
+        1 => "1 attempt".into(),
+        n => format!("{n} attempts"),
+    }
+}
 
 /// One file of a pack, relative to the pack directory (`/`-separated).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -616,13 +625,38 @@ pub fn installed(root: &Path) -> Vec<(PathBuf, PackManifest)> {
 
 /// Download `url` into `dest`, resuming a partial file, and check size + sha256.
 /// `file://` URLs and plain paths are copied (offline installs, tests).
+///
+/// A transient failure (the connection, the body, a timeout, HTTP 408/429/500/502/503/
+/// 504) is tried again after each of [`RETRY_WAITS`], from where the `.part` file
+/// ends: one dropped connection must not end a multi-gigabyte install. Each retry is
+/// logged as a warning.
 pub async fn download(
     client: &reqwest::Client,
     url: &str,
     dest: &Path,
     sha256: &str,
     size: u64,
+    progress: impl FnMut(u64, u64),
+) -> Result<()> {
+    download_with_waits(client, url, dest, sha256, size, progress, &RETRY_WAITS).await
+}
+
+/// The waits between the attempts of a [`download`]: four attempts in all.
+pub const RETRY_WAITS: [std::time::Duration; 3] = [
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(3),
+    std::time::Duration::from_secs(9),
+];
+
+/// [`download`] with the waits between attempts given (none in tests).
+async fn download_with_waits(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    sha256: &str,
+    size: u64,
     mut progress: impl FnMut(u64, u64),
+    waits: &[std::time::Duration],
 ) -> Result<()> {
     if dest.is_file()
         && let Ok(got) = sha256_file(dest)
@@ -650,33 +684,28 @@ pub async fn download(
             .map(|e| format!("{}.", e.to_string_lossy()))
             .unwrap_or_default()
     ));
-    let mut have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-    if have > size {
-        std::fs::remove_file(&part)?;
-        have = 0;
+    let total = waits.len() as u32 + 1;
+    let mut attempts = 0u32;
+    loop {
+        attempts += 1;
+        let e = match fetch_part(client, url, &part, size, &mut progress).await {
+            Ok(()) => break,
+            Err(Attempt::Local(e)) => return Err(e),
+            Err(Attempt::Http(e)) => e,
+        };
+        let message = with_causes(&e);
+        let Some(wait) = waits
+            .get(attempts as usize - 1)
+            .filter(|_| is_transient(&e))
+        else {
+            return Err(PackError::Http { message, attempts });
+        };
+        tracing::warn!(
+            "download attempt {attempts} of {total} failed: {message}; trying again in {} s",
+            wait.as_secs()
+        );
+        tokio::time::sleep(*wait).await;
     }
-    let mut req = client.get(url);
-    if have > 0 {
-        req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
-    }
-    let mut resp = req.send().await?.error_for_status()?;
-    let resumed = have > 0 && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(resumed)
-        .write(true)
-        .truncate(!resumed)
-        .open(&part)?;
-    let mut done = if resumed { have } else { 0 };
-    let mut out = BufWriter::with_capacity(1 << 20, &mut file);
-    while let Some(chunk) = resp.chunk().await? {
-        out.write_all(&chunk)?;
-        done += chunk.len() as u64;
-        progress(done, size);
-    }
-    out.flush()?;
-    drop(out);
-    drop(file);
     let got = sha256_file(&part)?;
     if let Err(e) = check(url, got, sha256, size) {
         let _ = std::fs::remove_file(&part);
@@ -684,6 +713,96 @@ pub async fn download(
     }
     std::fs::rename(&part, dest)?;
     Ok(())
+}
+
+/// Why one attempt of a download ended early.
+enum Attempt {
+    /// A local file error: never tried again.
+    Local(PackError),
+    /// The request or the transfer failed.
+    Http(reqwest::Error),
+}
+
+impl From<std::io::Error> for Attempt {
+    fn from(e: std::io::Error) -> Self {
+        Attempt::Local(e.into())
+    }
+}
+
+/// One request for `url`: continues `part` with a `Range` request when it holds a
+/// beginning (starts over when the server answers 200 instead of 206). The bytes that
+/// arrived before a failure stay in `part` for the next attempt.
+async fn fetch_part(
+    client: &reqwest::Client,
+    url: &str,
+    part: &Path,
+    size: u64,
+    progress: &mut impl FnMut(u64, u64),
+) -> std::result::Result<(), Attempt> {
+    let mut have = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+    if have > size {
+        std::fs::remove_file(part)?;
+        have = 0;
+    }
+    let mut req = client.get(url);
+    if have > 0 {
+        req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
+    }
+    let mut resp = req
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(Attempt::Http)?;
+    let resumed = have > 0 && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(resumed)
+        .write(true)
+        .truncate(!resumed)
+        .open(part)?;
+    let mut done = if resumed { have } else { 0 };
+    let mut out = BufWriter::with_capacity(1 << 20, &mut file);
+    let read = loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                out.write_all(&chunk)?;
+                done += chunk.len() as u64;
+                progress(done, size);
+            }
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(Attempt::Http(e)),
+        }
+    };
+    // Also after a failure: what arrived is where the next attempt continues.
+    out.flush()?;
+    read
+}
+
+/// Whether another attempt may succeed: a failed connection, request, body or
+/// timeout, or a status that says "later" (408, 429, 500, 502, 503, 504). Not another
+/// 4xx (a missing asset stays missing), nor a bad URL or redirect loop.
+fn is_transient(e: &reqwest::Error) -> bool {
+    if let Some(status) = e.status() {
+        return matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504);
+    }
+    !e.is_builder()
+        && !e.is_redirect()
+        && (e.is_connect() || e.is_request() || e.is_body() || e.is_decode() || e.is_timeout())
+}
+
+/// `e` and its sources, `: `-separated (a source a level already prints is skipped).
+fn with_causes(e: &dyn std::error::Error) -> String {
+    let mut text = e.to_string();
+    let mut next = e.source();
+    while let Some(cause) = next {
+        let t = cause.to_string();
+        if !t.is_empty() && !text.contains(&t) {
+            text.push_str(": ");
+            text.push_str(&t);
+        }
+        next = cause.source();
+    }
+    text
 }
 
 /// Swap a verified staging directory into place as `<root>/<name>`.
@@ -713,6 +832,9 @@ fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
     let _ = (path, mode);
     Ok(())
 }
+
+#[cfg(test)]
+mod download_tests;
 
 #[cfg(test)]
 mod tests {
