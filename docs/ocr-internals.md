@@ -129,10 +129,25 @@ bare file has the primary's recipe.
 
 ## Queue order
 
-The queue ranks the enabled rows **in list order**: each lane takes the
-pending job from the highest row it can run, so the layer readers are waiting
-for comes first. There is no per-engine speed ranking: rearranging the rows
-is how priority is expressed. A lane still takes a lower row's job when it
+The queue ranks the enabled rows in the **run order**: each lane takes the
+pending job from the highest row it can run. The run order is the list order,
+except under an active named preset (`ocr.preset`, a legacy id included) whose
+list still holds it and whose every runnable layer has a measured rate: those
+layers rank fastest first by the library's combined rate, a tie keeping the list
+order, with no place kept for the primary (`ocr::sched::run_order`,
+`presets::effective_order`). A rate is a machine's confirmed benchmark of the row
+(stored by this version as proven and complete, for the row's recipe and mode,
+on the hardware a connected machine has now), else its recent volumes' real
+rate, summed over machines, each once; this server counts only with local
+processing on. The scheduler keeps one snapshot of these rates, decides the
+order again at most once per message (after a kept benchmark, a finished volume,
+a processor change or new settings) before lanes take work, and the admin panel
+reads the same snapshot. Nothing in the configuration is rewritten. Files keep
+the list order: sidecar names, manifests, the volume id, the owed-rows views and
+the series queue put the primary first, then the list. A reorder offers
+different jobs next; it cancels nothing and keeps claims, volume owners, series
+cursors, attempts and backoffs. In Custom, rearranging the rows is how priority
+is expressed. A lane still takes a lower row's job when it
 cannot take the higher one there: that row is held, stopped, backed off,
 not yet benchmarked or not offered on the machine, its engine's device is
 already busy with another lane, or earliest-finish scheduling leaves the job
@@ -160,7 +175,9 @@ but not inside a word (`一番くじ`). A volume waiting out a failure backoff
 holds no turn. Archive dates play no part.
 
 The queue page lists pending work in exactly this order: it shows the
-scheduler's own queue rather than sorting the library a second time. The
+scheduler's own queue rather than sorting the library a second time. Its run
+order line names the generations in run order and says why (`run_order` of the
+status: `configured`, `waiting` for every layer to be measured, or `measured`). The
 scheduler keeps an in-memory index of what is owed: a full re-walk of the
 library every `poll_interval`, kept current in between by WebDAV
 arrival/removal hooks and the library watcher, and re-checked at every claim.

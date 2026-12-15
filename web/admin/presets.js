@@ -499,7 +499,8 @@ document.addEventListener('keydown', (event) => {
 });
 
 // While a preset is active and the section is on screen, the list is read again
-// now and then: the server re-sorts a preset's layers as measurements arrive.
+// now and then: the rates and the run order change as measurements arrive (the
+// list itself does not; an editor with unsaved edits is left alone).
 window.setInterval(() => {
     if (document.hidden || !presetState.active || presetState.active === 'custom') return;
     const mount = document.getElementById('ocr-preset-mount');

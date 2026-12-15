@@ -1302,16 +1302,33 @@ again and turned off, and the downloads the new ones need. Then:
   the preset as a layer writes `<Volume>.<name>.mokuro` from then on, so it reads every
   volume again.
 
-**Order by measured speed.** A preset's layers run fastest first. Each layer's speed is
-its benchmark on each machine (Benchmark & tune, or the automatic benchmark before a
-machine's first volume), else the rate its recent volumes really ran at, added up over
-the machines that measured it: the library's combined rate. Measured layers run
-fastest first; a layer not measured yet runs after them, in the starting order
-hayai-nova, ppocr-manga, charspot-small, nar-small, paddle-manga. The primary stays
-first whatever is measured, so every volume gets its main file before any extra layer.
-The server checks the order every 20 s while a preset is active and saves a new one
-when results change. Only the order changes: no name, no primary, nothing read again.
-A slow layer, such as paddle-manga at about 40 s a page on a CPU, simply runs last.
+**Order by measured speed.** Applying a preset saves its layers with the primary
+first, then in the starting order hayai-nova, ppocr-manga, charspot-small, nar-small,
+paddle-manga (Paddle with AnimeText last). Applying the preset the list already holds
+keeps the list's order. Measured speed never rewrites `ocr.generations`.
+
+Once **every** layer of the active preset has a measured speed, the layers *run*
+fastest first; until then they run in the order the list has. A layer's speed is its
+confirmed benchmark on each machine (Benchmark & tune, or the automatic benchmark
+before a machine's first volume), else the rate its recent volumes really ran at,
+added up over the machines that measured it: the library's combined rate. A
+confirmed benchmark is one this version checked and kept as complete, for the row's
+current recipe and precision mode, on the machine's current hardware (a processor
+that is not connected counts with what it measured last). A search cut short, an
+older release's result or a result shown as not kept counts for nothing. This
+server's own results count only while it does OCR of its own. A tie keeps the list's
+order.
+
+The primary has no place of its own in that order: a faster additional layer can run
+ahead of it, so a volume's main `<Volume>.mokuro` (and with it the character counts
+readers show) may arrive after a faster layer's file. What changes is only which job
+is offered first: nothing running is stopped, nothing is renamed or read again, the
+file names, the reader's layer list and the order the editor shows stay as
+configured. The order is decided again when a benchmark is kept, a volume finishes, a
+processor connects or leaves, or the settings change. **Custom** (or a list edited
+away from its preset) always runs in the order you set. The admin panel and the queue
+page say which order is in force: fastest first, or the configured order until every
+layer is measured.
 
 **Estimating the time for a library.** Setup shows relative speeds. Expand
 the details for model names, licences, reference benchmarks and download sizes.
@@ -1334,8 +1351,8 @@ ppocr-manga) are compared with the machine's memory, or its card's when it has o
 warning never stops a preset from being applied.
 
 **Custom.** While a preset is active the generations editor is folded away under the
-presets, with a short list of the layers in queue order: each one's state, rate and its
-Benchmark & tune. Saving an edit in the editor (a row added, removed, renamed, moved,
+presets, with a short list of the layers in the order they run: each one's state, rate
+and its Benchmark & tune. Saving an edit in the editor (a row added, removed, renamed, moved,
 turned on or off, made primary, or given another recipe or precision) makes the list
 `custom`, and its order stays as you set it; a pools change does not. Choosing Custom
 keeps the list as it is.
@@ -1392,7 +1409,9 @@ ocr:
 | `precision` | `auto-accuracy` | The row's [precision mode](#precision-modes), the same on every machine: `auto-accuracy`, `auto-balanced`, `auto-speed`, or `fp32` / `bf16` / `fp16` only. `nar-small` has no `bf16` (a row error). `ppocr-manga` fixes its own and ignores it. |
 | `pools` | `{}` (derive) | Where each stage of this row runs and how wide. See [Pools](#pools-stages-and-devices). |
 
-**The order is the setting.** The queue runs the rows top to bottom: every
+**The order is the setting.** The queue runs the rows top to bottom (under a
+preset whose every layer is measured, fastest first instead: see
+[Order by measured speed](#presets-ready-made-sets-of-layers)): every
 volume gets the first row's sidecar before any volume gets the second row's,
 so a fast layer reaches readers quickly while a slower one fills in behind
 it. The order is a priority, not a dependency: a layer never waits for
@@ -1464,7 +1483,8 @@ Existing `<Volume>.mokuro` files are untouched. See
 `ocr.queue_order` (Admin → OCR → Queue order) sets how the queue takes work:
 
 - **By generation** (`generation`): each generation runs across the whole
-  library in the order of `ocr.generations`, each generation's upgrades after
+  library in the run order (the order of `ocr.generations`, or fastest first under
+  a preset whose every layer is measured), each generation's upgrades after
   its missing files, series taking turns. Every job downloads the volume's
   archive again (a processor fetches it from the library; on a cloud library
   this server's own OCR fetches it from the provider, unless the spool still

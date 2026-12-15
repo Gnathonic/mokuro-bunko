@@ -3,6 +3,22 @@
 ## [Unreleased]
 
 ### Changed
+- **Once every model of a preset has a measured speed, the models run fastest
+  first.** The speed is each machine's benchmark (only one this version kept as
+  complete, for the model's current settings and the machine's current hardware),
+  else how fast its recent volumes ran, added up over the machines. Until every
+  model of the preset is measured, and always for Custom, the models run in the
+  order of the list.
+  - **Behaviour change:** a faster additional model can now run ahead of the main
+    one. A volume's main `.mokuro` file, and the character counts that come with
+    it, may then arrive after the faster model's file.
+  - The configuration is no longer rewritten when speeds change (it used to be
+    re-sorted every 20 seconds). File names, the reader's layer order and the
+    editor keep the order you set. A change of order cancels nothing that is
+    running.
+  - The admin panel's preset list and the queue page show the models in the order
+    they run and say why. An older preset still in use is shown by its own name
+    instead of as Custom.
 - **A benchmark is kept only when its search finished.** A processor says whether
   its search finished and which pools it searched; the server keeps a result only
   when it answers the benchmark it sent, carries the evidence version the server
