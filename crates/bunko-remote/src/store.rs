@@ -52,9 +52,8 @@ use std::thread::ThreadId;
 use std::time::{Duration, SystemTime};
 
 use bunko_store::{
-    Caps, DirEntry, File, Health, LibraryStore, ListingStamp, LocalPath, Meta, OpenOptions,
-    Published, ReadDir, RemoteEntry, RemoteMeta, Version, WatchEvent, WatchGuard, WatchSink,
-    WriteIntent,
+    Caps, DirEntry, File, Health, LibraryStore, LocalPath, Meta, OpenOptions, Published, ReadDir,
+    RemoteEntry, RemoteMeta, Version, WatchEvent, WatchGuard, WatchSink, WriteIntent,
 };
 use futures_util::StreamExt;
 use parking_lot::Mutex;
@@ -496,29 +495,6 @@ impl CloudHooks for HookSlot {
 
 // ---- the shared core ----------------------------------------------------------------
 
-/// Local staging files and a monotonic revision bumped on every mutation, held under
-/// one lock so `listing_generation` never observes a map change without its revision.
-#[derive(Default)]
-pub(crate) struct Staging {
-    pub files: HashMap<RelPath, PathBuf>,
-    pub rev: u64,
-}
-
-impl Staging {
-    pub(crate) fn insert(&mut self, rel: RelPath, path: PathBuf) -> Option<PathBuf> {
-        self.rev = self.rev.wrapping_add(1);
-        self.files.insert(rel, path)
-    }
-
-    pub(crate) fn remove(&mut self, rel: &RelPath) -> Option<PathBuf> {
-        let removed = self.files.remove(rel);
-        if removed.is_some() {
-            self.rev = self.rev.wrapping_add(1);
-        }
-        removed
-    }
-}
-
 /// What the store, its open files and its download tasks share. Holds no runtime, so a
 /// task that owns the last reference never drops the runtime it runs on.
 pub(crate) struct Core<B: Backend> {
@@ -571,8 +547,8 @@ pub(crate) struct Core<B: Backend> {
     pub queue_floor: Duration,
     /// The series queue files' sink (queue file v2), unless `status_files` is off.
     pub series_queue: Option<Arc<SeriesQueueSink>>,
-    /// Staging files by library path and their mutation revision (never published on drop).
-    pub staging: Mutex<Staging>,
+    /// Staging files by library path (never published on drop).
+    pub staging: Mutex<HashMap<RelPath, PathBuf>>,
     // ---- submissions and adoption (submissions.rs) ----
     /// First adoption is done: Compiler ops may leave HELD, the lease may claim.
     pub adopted: AtomicBool,
@@ -1006,7 +982,7 @@ impl<B: Backend> RemoteStore<B> {
             instance_id,
             queue_floor,
             series_queue,
-            staging: Mutex::new(Staging::default()),
+            staging: Mutex::new(HashMap::new()),
             adopted: AtomicBool::new(false),
             adopted_tx: tokio::sync::watch::channel(false).0,
             adopting: AtomicBool::new(false),
@@ -1796,7 +1772,7 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
                     format!("{} is not a directory", p.display()),
                 ));
             }
-            idx.try_children(e.eid).map_err(io::Error::other)?
+            idx.children(e.eid)
         };
         let mut out: Vec<io::Result<DirEntry>> = children
             .iter()
@@ -1814,7 +1790,6 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
             .core
             .staging
             .lock()
-            .files
             .iter()
             .filter(|(r, _)| {
                 r.segments().len() == rel.segments().len() + 1
@@ -2006,25 +1981,5 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
     /// reader's direct write keeps it at the active interval for five minutes.
     fn note_activity(&self, why: bunko_store::Activity) {
         self.core.feed.note_activity(why);
-    }
-
-    /// Monotonic stamp covering `index` (both own writes and commits from other
-    /// connections/processes), case winners, and `staging`. Returns `None` while any
-    /// file is staged or if `PRAGMA data_version` cannot be queried.
-    fn listing_generation(&self, dir: &Path) -> Option<ListingStamp> {
-        self.rel(dir).ok()?;
-        let staging_gen = {
-            let staging = self.core.staging.lock();
-            if !staging.files.is_empty() {
-                return None;
-            }
-            staging.rev
-        };
-        let (data_version, own_changes) = self.core.index.lock().change_stamp()?;
-        Some(ListingStamp {
-            data_version,
-            own_changes,
-            staging_gen,
-        })
     }
 }

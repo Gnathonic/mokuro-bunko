@@ -36,10 +36,6 @@
   payload** when the freshly built JSON bytes match exactly and the combined key and
   compressed entry stays within its memory cap, while still seeing cross-process
   database writes and recovering immediately after database errors.
-- **Compiling a series on a remote library reuses its single complete directory
-  listing for archive selection** when the remote index (including commits from other
-  connections), case winners, and staging state stay unchanged through archive
-  selection; local folders keep the second scan.
 - **Qualifying unsealed sidecars skip full seal JSON parsing** via a lexical pre-scan
   derived from the seal reader's own escape grammar, preserving exact handling of
   Unicode-escaped keys (including signed escapes), BOMs, non-standard JSON numbers,

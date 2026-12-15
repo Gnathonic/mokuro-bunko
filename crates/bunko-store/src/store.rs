@@ -235,22 +235,6 @@ pub trait LibraryStore: Send + Sync + 'static {
     /// last such note (0.8 design §5.3). Called on request paths, so it must stay
     /// cheap (no locks). Default: ignored (a local store has a filesystem watcher).
     fn note_activity(&self, _why: Activity) {}
-    /// Monotonic stamp covering this store's directory listings, staging overlay,
-    /// and case winners (`None` when the store cannot certify listing stability across
-    /// calls, as on a plain local filesystem with external writers).
-    fn listing_generation(&self, _dir: &Path) -> Option<ListingStamp> {
-        None
-    }
-}
-
-/// Snapshot identity returned by [`LibraryStore::listing_generation`]. All components
-/// are compared independently so external SQLite commits, own-connection writes, and
-/// staging churn cannot mask each other.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ListingStamp {
-    pub data_version: i64,
-    pub own_changes: u64,
-    pub staging_gen: u64,
 }
 
 /// What makes a library active for the poll cadence (0.8 design §5.3).

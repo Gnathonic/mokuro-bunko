@@ -79,13 +79,13 @@ fn is_temp_name(rel: &RelPath) -> bool {
 /// the orphans of writes a crash or kill cut short (temporary names, §5.10).
 pub(crate) fn load_staging<B: Backend>(core: &Core<B>) {
     let dir = core.dir.join("staging");
-    let mut staging = core.staging.lock();
+    let mut map = core.staging.lock();
     for (path, file) in core.state.local_rows("staging") {
         let local = dir.join(&file);
         let plain = Path::new(&file).file_name() == Some(std::ffi::OsStr::new(&file));
         match RelPath::parse(&path) {
             Some(rel) if plain && local.is_file() && !is_temp_name(&rel) => {
-                staging.insert(rel, local);
+                map.insert(rel, local);
             }
             Some(rel) if plain && local.is_file() => {
                 tracing::info!(path = %rel, "staging: removing an unpublished temporary file");
@@ -96,7 +96,7 @@ pub(crate) fn load_staging<B: Backend>(core: &Core<B>) {
     }
     if let Ok(rd) = std::fs::read_dir(&dir) {
         for f in rd.flatten() {
-            if !staging.files.values().any(|l| *l == f.path()) {
+            if !map.values().any(|l| *l == f.path()) {
                 let _ = std::fs::remove_file(f.path());
             }
         }
@@ -206,7 +206,7 @@ impl<B: Backend> RemoteStore<B> {
 impl<B: Backend> RemoteStore<B> {
     pub(crate) fn staging_file(&self, p: &Path) -> Option<PathBuf> {
         let rel = self.rel(p).ok()?;
-        self.core.staging.lock().files.get(&rel).cloned()
+        self.core.staging.lock().get(&rel).cloned()
     }
 
     /// Who may change what (authorization of every mutation through the shim):
@@ -373,7 +373,7 @@ impl<B: Backend> RemoteStore<B> {
         if indexed.as_ref().is_some_and(|e| e.is_dir) {
             return Err(kind_err(io::ErrorKind::IsADirectory, p, "a folder"));
         }
-        let staged = self.core.staging.lock().files.get(&rel).cloned();
+        let staged = self.core.staging.lock().get(&rel).cloned();
         let exists = indexed.is_some() || staged.is_some();
         if o.create_new && exists {
             return Err(kind_err(io::ErrorKind::AlreadyExists, p, "exists"));
@@ -444,17 +444,15 @@ impl<B: Backend> RemoteStore<B> {
             .starts_with(&self.cfg.root)
             .then(|| self.rel(staged))
             .transpose()?;
-        let src = match &staging_rel {
-            Some(srel) => self
-                .core
-                .staging
-                .lock()
-                .files
-                .get(srel)
-                .cloned()
-                .ok_or_else(|| kind_err(io::ErrorKind::NotFound, staged, "no staged file"))?,
-            None => staged.to_path_buf(),
-        };
+        let src =
+            match &staging_rel {
+                Some(srel) => {
+                    self.core.staging.lock().get(srel).cloned().ok_or_else(|| {
+                        kind_err(io::ErrorKind::NotFound, staged, "no staged file")
+                    })?
+                }
+                None => staged.to_path_buf(),
+            };
         if !src.is_file() {
             return Err(kind_err(io::ErrorKind::NotFound, staged, "no such file"));
         }
@@ -560,7 +558,7 @@ impl<B: Backend> RemoteStore<B> {
         if frel == trel {
             return Ok(());
         }
-        if self.core.staging.lock().files.contains_key(&frel) {
+        if self.core.staging.lock().contains_key(&frel) {
             return self
                 .publish_impl(from, to, &WriteIntent::default_publish())
                 .map(|_| ());
@@ -670,7 +668,7 @@ impl<B: Backend> RemoteStore<B> {
         self.alive()?;
         let rel = self.rel(p)?;
         self.check_target(&rel, p, None)?;
-        let staged = self.core.staging.lock().files.get(&rel).cloned();
+        let staged = self.core.staging.lock().get(&rel).cloned();
         let indexed = self.core.index.lock().lookup(&rel);
         let Some(e) = indexed else {
             if let Some(local) = staged
