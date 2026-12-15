@@ -78,18 +78,24 @@ function presetsRender() {
     if (!mount || !presetState.catalog) return;
     const estimates = presetsList().map(presetEstimate);
     const cards = presetsList().map((p, i) => presetCardHtml(p, estimates[i])).join('');
-    // Concrete times come only from this computer's own measurements.
-    const howTo = 'Times appear once every model of a preset has been benchmarked on this computer: ' +
-        'automatically before its first volume, or with Benchmark &amp; tune under Model progress and benchmarks.';
-    const untimed = presetsList().some((p, i) => !estimates[i] && presetTimeable(p));
+    // Concrete times come only from this computer's own measurements, so the cards
+    // speak of them only where this server does OCR itself; a server that leaves OCR
+    // to processors never has them. A fold is named only when it is on the page.
+    const local = presetLocal();
+    const panelHtml = presetPanelHtml();
+    const where = panelHtml.includes('preset-status') ? ' under Model progress and benchmarks'
+        : presetState.active === 'custom' && presetState.selected === 'custom' ? ' in Custom OCR settings' : '';
+    const howTo = 'Local estimates appear after this computer has measured every model in the preset.' +
+        (where ? ' To measure a model now, use Benchmark &amp; tune' + where + '.' : '');
+    const untimed = local && presetsList().some((p, i) => !estimates[i] && presetTimeable(p));
     const timing = estimates.some(Boolean)
         ? '<p class="form-hint preset-timing">“This computer” uses your measured speeds. Daily totals assume continuous processing, one model at a time.' +
           (untimed ? ' ' + howTo : '') + '</p>'
-        : '<p class="form-hint preset-timing">No times from this computer yet. ' + howTo + '</p>';
+        : local ? '<p class="form-hint preset-timing">' + howTo + '</p>' : '';
     const expanded = mount.querySelector('.preset-details[open]');
     const progress = mount.querySelector('.preset-status[open]');
     const details = window.BunkoPresets.comparisonHtml(presetsList());
-    const panel = '<div class="presets__panel" id="preset-panel">' + presetPanelHtml() + '</div>';
+    const panel = '<div class="presets__panel" id="preset-panel">' + panelHtml + '</div>';
     const preview = presetState.selected !== presetState.active;
     mount.innerHTML =
         '<div class="presets">' +
@@ -188,6 +194,12 @@ function presetEstimate(p) {
     return text;
 }
 
+// Whether this server does OCR itself (`local_processing`, admin.js): only then can
+// it measure anything, and only then do the cards speak of its times.
+function presetLocal() {
+    return typeof genLocalProcessing === 'undefined' || genLocalProcessing;
+}
+
 // A card that could show a time for this computer: offered, and with models to time.
 function presetTimeable(p) {
     if (!p.offered) return false;
@@ -204,7 +216,7 @@ function presetCardHtml(p, estimate) {
     return window.BunkoPresets.cardHtml(p, {
         name: 'ocr-preset', checked: p.id === presetState.selected,
         active: p.id === presetState.active, warnings, estimate,
-        untimed: !estimate && presetTimeable(p) ? 'not timed yet' : '',
+        untimed: !estimate && presetLocal() && presetTimeable(p) ? 'not timed yet' : '',
     });
 }
 

@@ -1108,7 +1108,7 @@
                 '</summary><ul>' + parts.map(part => '<li>' + P().esc(part) + '</li>').join('') + '</ul></details>');
         });
         $('ocr-presets').innerHTML = P().choicesHtml(d.presets, cards.join(''),
-            'After setup, Bunko benchmarks each model on this computer. The OCR section of the admin page then shows how long a volume takes here.');
+            'Once this computer has measured every model in a preset, the OCR section of the admin page shows how long a volume takes here.');
         $('ocr-model-info').innerHTML = P().comparisonHtml(d.presets);
         $('ocr-download-list').innerHTML = downloads.join('');
         $('ocr-downloads').hidden = !!d.layers_pinned;

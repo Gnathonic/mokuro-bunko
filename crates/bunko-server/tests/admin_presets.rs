@@ -562,10 +562,11 @@ async fn starter_changes_primary_only_after_confirmation() {
 }
 
 /// Figures and test machines the preset picker used to show (the project's own
-/// benchmark: matches out of 7,789 text boxes, minutes per 200 pages, the desktop they
-/// were timed on). The picker compares presets in words and steps; its only times are
-/// the user's own computer's.
+/// benchmark: matches out of 7,789 text boxes, times per 200 pages on the desktop they
+/// were measured on), and phrases that report a measurement. The picker compares
+/// presets in words and steps; its only times are the user's own computer's.
 const REMOVED_FIGURES: &[&str] = &[
+    // Scores and counts.
     "7,789",
     "7789",
     "7,299",
@@ -578,24 +579,35 @@ const REMOVED_FIGURES: &[&str] = &[
     "93.71",
     "96.84",
     "97.37",
+    "+244",
+    "+41",
+    "41 of the 246",
+    "605 more",
+    "196 boxes",
+    // Times per 200 pages (CPU, GPU, and Paddle's own share).
     "1 min 26 s",
+    "56 s",
     "1 min 54 s",
     "26 min",
     "58 min",
     "14 min",
     "32 min",
     "12 min",
-    "+244",
-    "+41",
+    // The test devices.
     "Ryzen",
     "7950X",
     "9070",
+    "RTX 4060",
+    "RTX 3070",
+    // Measurement phrases.
     "JMangaBench",
     "Test hardware",
     "How we measured",
     "Exact matches",
     "Extra matches",
     "in our test",
+    "We tested",
+    "Time estimates use",
 ];
 
 /// The picker's own files: the shared cards, the admin panel's presets, both setups.
@@ -638,10 +650,6 @@ async fn the_picker_shows_no_project_measurements() {
         for figure in REMOVED_FIGURES {
             assert!(!text.contains(figure), "{name} shows {figure:?}");
         }
-    }
-    for p in body["preset_catalog"]["presets"].as_array().unwrap() {
-        let blurb = p["blurb"].as_str().unwrap();
-        assert!(!blurb.chars().any(|c| c.is_ascii_digit()), "{blurb}");
     }
     let cards = PICKER_FILES[0].1;
     // Its code without comments and licence names (`GPL-3.0`) or the `&#39;` entity.

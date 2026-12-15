@@ -108,7 +108,7 @@ try {
     // The picker compares presets in words and steps. The project's own benchmark
     // figures and test machines never show; the only times are this computer's
     // (`.preset-cost`, admin only).
-    const projectFigures = /7,?789|7,?299|7,?543|7,?584|1,847|93\.71|96\.84|97\.37|Ryzen|7950X|9070|JMangaBench|Test hardware|Exact matches|Extra matches|%/;
+    const projectFigures = /7,?789|7,?299|7,?543|7,?584|1,847|93\.71|96\.84|97\.37|Ryzen|7950X|9070|JMangaBench|Test hardware|Exact matches|Extra matches|\b56 s\b|RTX [0-9]/;
     const timeUnits = /\d+ (min|s|h)\b|per 200 pages|pages\/min|pages per/;
     const textWithout = (locator, drop) => locator.evaluate((el, drop) => {
         const copy = el.cloneNode(true);
@@ -145,7 +145,7 @@ try {
     };
     assert.match(await page.innerText('#ocr-lede'), /two different OCR models/);
     await checkOptions(page.locator('#ocr-presets'));
-    assert.match(await cardText(), /After setup, Bunko benchmarks each model on this computer/);
+    assert.match(await cardText(), /Once this computer has measured every model in a preset, the OCR section of the admin page shows how long a volume takes here/);
     assert.doesNotMatch(await cardText(), /hayai-nova|MB|GB|% covered|s.page|This computer ·/);
     assert(await page.isHidden('#ocr-model-info'));
     assert.equal(await page.innerText('#ocr-info > summary'), 'Compare models and licenses');
@@ -295,7 +295,10 @@ try {
     assert(await page.isChecked('#ocr-presets input[value="compare"]'));
     await page.click('#ocr-presets input[value="cpu-pair"]');
     await page.click('#ocr-advanced summary');
+    // Local times are promised only while this computer runs OCR.
+    assert(await page.isVisible('#ocr-presets .preset-context__note'));
     await page.check('#ocr-elsewhere');
+    assert(await page.isHidden('#ocr-presets .preset-context__note'));
     await page.click('#ocr-next');
     await fits('Review changes');
     await page.click('#review-next');
@@ -551,7 +554,8 @@ try {
         'This computer · not timed yet',
         'This computer · About 3 min 20 s per 200 pages · 430 volumes/day',
     ]);
-    assert.match(await page.innerText('.preset-timing'), /uses your measured speeds.*Benchmark & tune/s);
+    assert.match(await page.innerText('.preset-timing'), /uses your measured speeds.*Local estimates appear after this computer has measured every model in the preset\. To measure a model now, use Benchmark & tune under Model progress and benchmarks\./s);
+    await noFigures(page.locator('.preset-timing'), 'timing line');
     assert.match(await page.innerText('#settings-ocr .settings-section__header'), /saves each result separately/);
     await checkOptions(cards);
     assert.doesNotMatch(await cards.innerText(), /ppocr-manga|attic|6000/);
@@ -599,7 +603,36 @@ try {
     });
     // No local rate: no time on any card, and the line says how to get one.
     assert.deepEqual(await costs(), Array(4).fill('This computer · not timed yet'));
-    assert.match(await page.innerText('.preset-timing'), /No times from this computer yet.*Benchmark & tune/s);
+    assert.equal(await page.innerText('.preset-timing'), 'Local estimates appear after this computer has measured every model in the preset. To measure a model now, use Benchmark & tune under Model progress and benchmarks.');
+    await noFigures(page.locator('.preset-timing'), 'timing line');
+    // Another preset previewed: the progress fold is not on the page, so it is not named.
+    await page.evaluate(() => {
+        presetState.selected = 'compare';
+        presetState.preview = null;
+        presetsRender();
+    });
+    assert.equal(await page.locator('.preset-status').count(), 0);
+    assert.equal(await page.innerText('.preset-timing'), 'Local estimates appear after this computer has measured every model in the preset.');
+    // Custom active: Benchmark & tune is in the editor.
+    await page.evaluate(() => {
+        presetState.active = presetState.selected = 'custom';
+        presetsRender();
+    });
+    assert.match(await page.innerText('.preset-timing'), /use Benchmark & tune in Custom OCR settings\.$/);
+    // A server that leaves OCR to processors never times anything here: no placeholder,
+    // no promise, only the relative comparison.
+    await page.evaluate(() => {
+        genLocalProcessing = false;
+        presetState.active = presetState.selected = 'cpu-pair';
+        presetsRender();
+    });
+    assert.deepEqual(await costs(), Array(4).fill(''));
+    assert.equal(await page.locator('.preset-timing').count(), 0);
+    await checkOptions(cards);
+    await page.evaluate(() => {
+        genLocalProcessing = true;
+        presetsRender();
+    });
     await page.click('[data-tab="queue"]');
     assert(await page.isHidden('#settings-ocr'));
     assert(await page.isVisible('#settings-ocr-interval'));

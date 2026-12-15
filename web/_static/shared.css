@@ -1204,7 +1204,6 @@ body.ff-sheet-open { overflow: hidden; }
     .preset-options .preset-card .choice__body > * { order: 2; }
     .preset-options .preset-card .choice__title { order: 0; }
     .preset-options .preset-metric:has(.preset-best) { grid-column: 1 / -1; order: 1; }
-    .preset-options .preset-metric:has(.preset-best) .preset-metric__label { position: absolute; clip-path: inset(50%); }
 }
 
 /* Relative processing time: five steps, filled up to the preset's step. The word

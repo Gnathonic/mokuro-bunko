@@ -136,6 +136,8 @@ window.bunkoReconfigure = function (wizard) {
         wizard.choose(checked('where'), checked('purpose'));
         showSource();
         $('ocr-backend').disabled = $('ocr-elsewhere').checked || !!machine?.backend?.locked;
+        // Local times only where this computer runs OCR (web/_static/preset-cards.js).
+        document.querySelectorAll('#ocr-presets .preset-context__note').forEach(n => { n.hidden = $('ocr-elsewhere').checked; });
         $('dyndns-fields').hidden = checked('access') !== 'dyndns';
         $('dd-url-group').hidden = $('dd-provider').value !== 'generic';
         $('review-role-guide').textContent = {
@@ -518,7 +520,7 @@ window.bunkoReconfigure = function (wizard) {
                 name:'return-preset', active:p.id === active, checked:p.id === active,
             })).join('');
             $('ocr-presets').innerHTML = window.BunkoPresets.choicesHtml(presets, cards,
-                'Bunko benchmarks new models on this computer. The OCR section of the admin page shows how long a volume takes here.');
+                'Once this computer has measured every model in a preset, the OCR section of the admin page shows how long a volume takes here.');
             $('ocr-model-info').innerHTML = window.BunkoPresets.comparisonHtml(presets);
             bind();
             notice('');

@@ -1246,10 +1246,11 @@ tier includes the models of the tiers before it.
 | Everything | Paddle with AnimeText offers another reading for difficult handwriting: a smaller additional gain. | the longest | considerably longer |
 
 The times compare the tiers with each other. How long a volume takes depends on your
-hardware and the amount of text, so the picker shows no times of its own: once this
-computer has benchmarked every model of a tier (automatically before its first
-volume, or with Benchmark & tune), the admin page's card shows the time for this
-computer. Different models can miss different words, and page layout matters too.
+hardware and the amount of text, so the picker shows no times of its own. On a
+server that does OCR itself (`ocr.local_processing`), local estimates appear on the
+admin page's cards after this computer has measured every model in the preset: with
+`ocr.autobench` on, before a model's first volume here, or when you run Benchmark &
+tune. A server that leaves OCR to processors shows no local estimate. Different models can miss different words, and page layout matters too.
 Paddle and NAR-small may reflow text on narrow screens when line spacing is unclear.
 The engineering notes keep the benchmark these comparisons come from
 ([MODELS.md](rust-port/MODELS.md#complementary-readings-and-nar-small-crops)).

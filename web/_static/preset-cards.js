@@ -108,7 +108,8 @@
         return '<div class="preset-heading" aria-hidden="true"><span>Preset</span>' +
             labels.map(label => '<span>' + label + '</span>').join('') + '</div>' + cards +
             '<div class="preset-context">If one model misses a word, switch readings in Mokuro Reader. More models take longer. ' +
-            'Times compare the presets with each other.' + (note ? ' ' + esc(note) : '') + '</div>' +
+            'Times compare the presets with each other.' +
+            (note ? ' <span class="preset-context__note">' + esc(note) + '</span>' : '') + '</div>' +
             (licence ? '<div class="preset-context">' + licence + '</div>' : '');
     }
 

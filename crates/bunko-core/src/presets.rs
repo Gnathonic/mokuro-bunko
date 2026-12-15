@@ -758,11 +758,32 @@ mod tests {
             .collect()
     }
 
-    /// What a card says about a preset or a recipe compares in words: no count, score
-    /// or time from the project's own benchmarks (the picker's only times are the
-    /// user's own computer's), in the three tiers, the old presets and the recipes.
+    /// What a card says about a preset or a recipe compares in words: none of the
+    /// counts the old blurbs quoted from the project's own benchmark, and no phrase that
+    /// reports a measurement, in the three tiers, the old presets and the recipes.
+    /// (Plain numbers stay allowed: a model's version is no measurement.)
     #[test]
     fn blurbs_carry_no_project_measurements() {
+        const REMOVED: &[&str] = &[
+            "about half the text boxes",
+            "41 of the 246",
+            "20 more boxes",
+            "605 more boxes",
+            "196 boxes",
+            "60 over the GPU pair",
+            "fastest CPU option",
+        ];
+        const MEASUREMENT: &[&str] = &[
+            "in our test",
+            "we tested",
+            "we measured",
+            "more boxes",
+            "boxes over",
+            "per 200 pages",
+            "s a page",
+            "pages/s",
+            "p/s",
+        ];
         let blurbs = PRESETS
             .iter()
             .chain(LEGACY)
@@ -770,9 +791,9 @@ mod tests {
             .chain(TEMPLATES.iter().map(|t| (t.id, t.blurb)))
             .chain([(CUSTOM, CUSTOM_BLURB)]);
         for (id, blurb) in blurbs {
-            assert!(!blurb.chars().any(|c| c.is_ascii_digit()), "{id}: {blurb}");
-            for phrase in ["our test", "boxes", "missed", "%"] {
-                assert!(!blurb.contains(phrase), "{id}: {blurb}");
+            let lower = blurb.to_lowercase();
+            for phrase in REMOVED.iter().chain(MEASUREMENT) {
+                assert!(!lower.contains(&phrase.to_lowercase()), "{id}: {blurb}");
             }
         }
     }

@@ -1802,6 +1802,18 @@ mod tests {
             st("webgpu", "paddle-manga", INTEL, false),
             Standing::Candidate
         );
+        // The AMD paddle row keeps its memory figures with its speeds.
+        let amd_paddle = EXCEPTIONS
+            .iter()
+            .find(|e| {
+                e.runtime == "webgpu" && e.engine == Some("paddle-manga") && e.vendor == Some(AMD)
+            })
+            .unwrap();
+        assert!(
+            amd_paddle.evidence.contains("7 GB") && amd_paddle.evidence.contains("4.6"),
+            "{}",
+            amd_paddle.evidence
+        );
         // Every row carries its evidence, and the reason people see carries none of it:
         // no figure, no test card.
         for e in EXCEPTIONS {
