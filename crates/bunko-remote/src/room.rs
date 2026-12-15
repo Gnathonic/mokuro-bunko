@@ -352,6 +352,29 @@ impl Room {
         }
     }
 
+    /// Whether the floor is free now, or would be once every unpinned complete spool
+    /// file and every blob were evicted. Evicts nothing: the floor acts when the store
+    /// writes. `true` when the disk is not measured.
+    pub(crate) fn could_clear_floor(&self) -> bool {
+        let Some(a) = self.available() else {
+            return true;
+        };
+        if a >= self.floor {
+            return true;
+        }
+        let spool = self
+            .spool
+            .get()
+            .and_then(Weak::upgrade)
+            .map_or(0, |s| s.evictable_bytes());
+        let blobs = self
+            .blobs
+            .get()
+            .and_then(Weak::upgrade)
+            .map_or(0, |b| b.stats().1);
+        a.saturating_add(spool).saturating_add(blobs) >= self.floor
+    }
+
     /// Whether the free space was under the floor at the last look.
     pub(crate) fn low(&self) -> bool {
         self.low.load(Ordering::Relaxed)

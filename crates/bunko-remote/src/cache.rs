@@ -1170,6 +1170,15 @@ impl Spool {
         true
     }
 
+    /// Bytes of the unpinned complete entries (what eviction could free).
+    pub(crate) fn evictable_bytes(&self) -> u64 {
+        self.entries
+            .lock()
+            .values()
+            .filter(|e| e.pins.load(Ordering::Acquire) == 0 && e.done_ok())
+            .fold(0u64, |a, e| a.saturating_add(e.size))
+    }
+
     /// [`Spool::evict_lru_in`] on the entries.
     pub(crate) fn evict_lru(&self) -> bool {
         self.evict_lru_in(&mut self.entries.lock())
@@ -1375,11 +1384,9 @@ mod tests {
         assert!(z.get("p2", "c", row).is_some());
         let stamp: i64 = db
             .with("stamp", |c| {
-                c.query_row(
-                    "SELECT last_access FROM zipdir WHERE pid = 'p2'",
-                    [],
-                    |r| r.get(0),
-                )
+                c.query_row("SELECT last_access FROM zipdir WHERE pid = 'p2'", [], |r| {
+                    r.get(0)
+                })
             })
             .unwrap();
         assert_eq!(stamp, recent, "not rewritten within the hour");

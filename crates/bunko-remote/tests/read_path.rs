@@ -1912,6 +1912,33 @@ fn under_the_floor_archives_stream_and_local_path_waits_for_room() {
     assert_eq!(std::fs::read(held.path()).unwrap(), a);
 }
 
+/// Under the floor, claims are held only when evicting every unpinned spool file and
+/// blob could not lift it; asking evicts nothing (the claim's own spool would).
+#[test]
+fn claims_are_held_under_the_floor_only_when_eviction_could_not_lift_it() {
+    let (a, _) = archive(3, 2 << 20, 190);
+    let disk = FakeDisk::new(10 * GB);
+    let floor = 10 * GB / 100 * 5;
+    let d = disk.clone();
+    let t = start(FakeBackend::drive_like(), &[("S/a.cbz", &a)], move |c| {
+        c.disk = bunko_remote::disk::DiskProbe::new(DiskOf(d));
+    });
+    drop(t.store.local_path(&t.abs("S/a.cbz"), None).unwrap());
+    assert_eq!(t.store.cache_stats().spools, 1);
+    assert_eq!(t.store.claims_held(), None);
+    // Short by less than the spooled archive: eviction could make it, so no hold, and
+    // the spool file is still there.
+    disk.set_free(&store_dir(&t), floor - (1 << 20));
+    assert_eq!(t.store.claims_held(), None);
+    assert_eq!(t.store.cache_stats().spools, 1, "asking evicts nothing");
+    // Short by more than everything evictable: held.
+    disk.set_free(&store_dir(&t), floor - (64 << 20));
+    assert_eq!(t.store.claims_held(), Some("storage-disk-low"));
+    assert_eq!(t.store.cache_stats().spools, 1, "asking evicts nothing");
+    disk.roomy();
+    assert_eq!(t.store.claims_held(), None);
+}
+
 /// A `local_path` waiting for room goes on once room is made: the waiter looks at the
 /// free space again on its own timer (short here), with nothing in the store waking it.
 #[test]

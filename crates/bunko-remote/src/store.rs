@@ -842,10 +842,7 @@ type Databases = (Arc<StateDb>, Arc<Mutex<Index>>, Arc<CacheDb>);
 
 /// Open the store's databases: `state.sqlite`, then `index.sqlite` (the index and the
 /// cache tables' connection). `SQLITE_FULL` is `StorageFull`.
-fn open_databases(
-    dir: &Path,
-    fault: Option<&crate::index::IndexFault>,
-) -> io::Result<Databases> {
+fn open_databases(dir: &Path, fault: Option<&crate::index::IndexFault>) -> io::Result<Databases> {
     let state = Arc::new(StateDb::open(&dir.join("state.sqlite"))?);
     let index_path = dir.join("index.sqlite");
     let index = Index::open_with(&index_path, fault).map_err(crate::disk::sql_io)?;
@@ -1496,11 +1493,12 @@ impl<B: Backend> RemoteStore<B> {
 
     /// Why new OCR work waits though the store is reachable (the scheduler's hold
     /// reason): the disk is under the free-space floor and evicting the spool and the
-    /// blobs did not lift it (`storage-disk-low`), or Deferred writes waiting in the
-    /// outbox exceed `outbox_hold_mb` (`storage-outbox-full`). Checked on every
+    /// blobs could not lift it (`storage-disk-low`), or Deferred writes waiting in the
+    /// outbox exceed `outbox_hold_mb` (`storage-outbox-full`). Evicts nothing (the
+    /// floor acts when the store writes: a claim's spool does). Checked on every
     /// scheduler tick, so claims resume within a second of space returning.
     pub fn claims_held(&self) -> Option<&'static str> {
-        if !self.core.room.make(0, None) {
+        if !self.core.room.could_clear_floor() {
             Some("storage-disk-low")
         } else if self.outbox_bytes() > self.core.budgets.outbox_hold {
             Some("storage-outbox-full")
