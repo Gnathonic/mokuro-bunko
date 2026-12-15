@@ -48,6 +48,11 @@ fn db_options(config: &Config, opts: &ServeOptions) -> DbOptions {
     options
 }
 
+/// The library's pass timings: the production policy, or the shorter one a test set.
+fn library_policy(opts: &ServeOptions) -> bunko_library::DebouncePolicy {
+    opts.library_policy.unwrap_or_default()
+}
+
 /// 0.5.2 `_validate_startup_environment`: directories exist and are writable; TLS
 /// material is present and valid. The message is printed as
 /// `Startup validation failed: <msg>` and the process exits 2.
@@ -316,9 +321,7 @@ impl Services {
             deps.hooks.archive_events = Some(Arc::new(LateArchiveEvents(late_ocr.clone())));
             deps.locks = Arc::new(DavPathLocks(dav.write_locks().clone()));
             deps.hold_until_start = storage.is_some();
-            if let Some(policy) = opts.library_policy {
-                deps.policy = policy;
-            }
+            deps.policy = library_policy(opts);
             let cache = dav.propfind_cache().clone();
             deps.hooks.propfind_refresh = Some(Arc::new(move || {
                 cache.schedule_refresh(Duration::from_secs(5))
@@ -1643,5 +1646,24 @@ mod tests {
             ..ServeOptions::default()
         };
         assert_eq!(db_options(&config, &opts).bcrypt_cost, 4);
+    }
+
+    #[test]
+    fn the_library_timings_are_the_production_ones_unless_a_test_shortens_them() {
+        use bunko_library::DebouncePolicy;
+        assert_eq!(
+            library_policy(&ServeOptions::default()),
+            DebouncePolicy::default()
+        );
+        let short = DebouncePolicy {
+            debounce: Duration::from_millis(50),
+            startup_delay: Duration::from_millis(10),
+            ..DebouncePolicy::default()
+        };
+        let opts = ServeOptions {
+            library_policy: Some(short),
+            ..ServeOptions::default()
+        };
+        assert_eq!(library_policy(&opts), short);
     }
 }

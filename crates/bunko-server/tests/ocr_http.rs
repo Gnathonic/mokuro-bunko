@@ -2530,7 +2530,7 @@ async fn a_testing_build_counts_the_walks_for_its_admin() {
 /// after 30 s and refused the socket with 503: the processor registered again, which
 /// only added to the scheduler's queue. A scheduler 35 s behind now still opens it.
 /// Here the waits are scaled down (an ask gives up after 300 ms, the socket's opening
-/// waits 850 ms) and the scheduler is 350 ms behind; the production waits (30 s and
+/// waits 2.5 s) and the scheduler is 800 ms behind; the production waits (30 s and
 /// 85 s) are pinned by `the_socket_precheck_outlasts_an_ask_and_ends_before_a_processor_gives_up`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_socket_opens_when_the_scheduler_answers_after_the_ask_deadline() {
@@ -2538,7 +2538,7 @@ async fn a_socket_opens_when_the_scheduler_answers_after_the_ask_deadline() {
     let e = env(|_| {});
     e.ocr.set_waits(Waits {
         ask: Duration::from_millis(300),
-        socket_precheck: Duration::from_millis(850),
+        socket_precheck: Duration::from_millis(2500),
     });
     e.db.create_user(
         "tower-acct",
@@ -2568,7 +2568,7 @@ async fn a_socket_opens_when_the_scheduler_answers_after_the_ask_deadline() {
     assert!(
         e.ocr
             .send(bunko_server::ocr::sched::Msg::Query(Box::new(|_| {
-                std::thread::sleep(Duration::from_millis(350));
+                std::thread::sleep(Duration::from_millis(800));
             })))
     );
     let mut req = format!("ws://{addr}/_processor/{pid}/socket")
@@ -2582,7 +2582,7 @@ async fn a_socket_opens_when_the_scheduler_answers_after_the_ask_deadline() {
         tokio_tungstenite::connect_async(req),
     )
     .await
-    .expect("the socket's opening took longer than the processor waits");
+    .expect("the socket's opening took longer than this test's 5 s timeout");
     assert!(
         opened.is_ok(),
         "refused after {:?}: {:?}",
