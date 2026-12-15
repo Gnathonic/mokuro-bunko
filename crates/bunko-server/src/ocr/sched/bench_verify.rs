@@ -35,6 +35,10 @@ pub const TRIAL_LIMIT: usize = 64;
 
 /// The largest trial, `bench_ready` or progress report the library holds, serialized. A
 /// real one is a few kilobytes.
+/// Half the last of the four decimals an estimate's rate is sent with (a float's own
+/// error on top is far below it at any rate a pipeline reaches).
+const RATE_ROUNDING: f64 = 0.5e-4 + 1e-9;
+
 pub const DETAIL_BYTES: usize = 16 * 1024;
 
 /// The largest `bench_done` the library reads, serialized.
@@ -598,7 +602,9 @@ pub fn verify_estimate(
             (None, None) => (0, 0.0),
             (Some(b), Some(_)) => {
                 let b = b.as_u64().filter(|b| *b < pages - 1);
-                let t = number("boundary_seconds").filter(|t| (0.0..window).contains(t));
+                // Up to the whole window: both are rounded to a millisecond, so a
+                // window that is nearly all refill can read as equal to its boundaries.
+                let t = number("boundary_seconds").filter(|t| (0.0..=window).contains(t));
                 match (b, t) {
                     (Some(0), Some(0.0)) => (0, 0.0),
                     (Some(b), Some(t)) if b > 0 => (b, t),
@@ -619,23 +625,33 @@ pub fn verify_estimate(
         },
     };
     let intervals = (pages - 1 - boundaries) as f64;
-    // Four decimals on the wire for the rate.
-    let agrees = |lo: f64, hi: f64| rate >= lo * 0.99 - 1e-4 && rate <= hi * 1.01 + 1e-4;
+    // The rate is the processor's own division, sent with four decimals: it is checked
+    // against that division to within the rounding of the figure as sent, and nothing
+    // wider.
+    let rate_lo = rate - RATE_ROUNDING;
+    let rate_hi = rate + RATE_ROUNDING;
     let rested = window - boundary_seconds;
     let consistent = match estimate.get("in_feed_seconds") {
-        // The seconds the processor divided by, as measured: the check is the same
-        // division, exact but for the rate's four decimals on the wire. They must be
-        // the window less its boundaries (both rounded to a millisecond).
+        // The seconds the processor divided by, as measured: the same division. They
+        // must be the window less its boundaries (both rounded to a millisecond).
         Some(_) => match number("in_feed_seconds") {
             Some(t) if t > 0.0 && (t - rested).abs() <= 0.0011 => {
-                (rate - intervals / t).abs() <= 1e-4
+                (rate_lo..=rate_hi).contains(&(intervals / t))
             }
             _ => false,
         },
-        // Older (round three) processors: both seconds rounded to a millisecond, so
-        // the in-feed time is the difference within a millisecond either way.
+        // Older (round three) processors: the two durations are each rounded to a
+        // millisecond, so the in-feed seconds lie within a millisecond of their
+        // difference, either way, and are more than none. Some seconds in that range
+        // must give a rate that rounds to the one sent.
         None => {
-            rested > 0.001 && agrees(intervals / (rested + 0.001), intervals / (rested - 0.001))
+            let t_hi = rested + 0.001;
+            let t_lo = (rested - 0.001).max(0.0);
+            // Seconds in (t_lo, t_hi] give rates from intervals / t_hi up (without
+            // bound when t_lo is none).
+            t_hi > 0.0
+                && intervals / t_hi <= rate_hi
+                && (t_lo <= 0.0 || intervals / t_lo >= rate_lo)
         }
     };
     if !consistent {

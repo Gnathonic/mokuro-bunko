@@ -598,7 +598,11 @@ impl OcrAdmin for OcrControl {
             false,
             false,
         );
-        Ok(json!({"success": true, "pools": stored}))
+        // The pair's last finished benchmark as of now: the admin page follows the
+        // tuning these pools may owe until a finished run other than this one shows.
+        let (key, machine) = (row.id.clone(), processor.to_string());
+        let finished = ask(self, move |s| s.bench_finished(&key, &machine)).flatten();
+        Ok(json!({"success": true, "pools": stored, "bench_finished": finished}))
     }
 
     fn bench(

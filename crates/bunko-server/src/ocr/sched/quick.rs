@@ -495,6 +495,16 @@ impl Scheduler {
     /// Where the full search after an estimate is: `queued` or `running` in the line
     /// (the automatic one, or one started by hand), `waiting` for a backoff after it
     /// failed, else `after_first_volume`.
+    /// Whether an automatic benchmark of `gid` on `machine` now is the full search that
+    /// follows its first estimate (an ended one is kept until that search is stored),
+    /// not a benchmark before the row runs there.
+    pub(super) fn quick_follows(&self, machine: &str, gid: &str) -> bool {
+        self.autobench
+            .quick
+            .get(&Self::quick_key(machine, gid))
+            .is_some_and(|q| q.ended.is_some())
+    }
+
     fn quick_full_state(&self, gid: &str, machine: &str) -> &'static str {
         if let Some(line) = self.bench.lines.get(machine)
             && let Some(run) = line.iter().find(|r| r.key == gid && !r.quick)

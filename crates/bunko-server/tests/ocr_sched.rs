@@ -4784,9 +4784,24 @@ mod quick {
             got["quick_estimate"]["full_search"], "running",
             "said beside the full search as it runs: {got:#}"
         );
+        assert_eq!(
+            h.s.bench_finished("g-1", "box"),
+            None,
+            "nothing finished yet"
+        );
         full_answer(&mut h, &p, &full);
         let stored = prof.row("box", "g-1", Some(&primary().output_affecting()));
         assert!(stored.is_some(), "the full search's result is kept");
+        // What a pool save answers with (the admin page's baseline): the run a read
+        // shows when nothing runs.
+        let got = h.s.bench_get("g-1", "box");
+        assert_eq!(got["state"], "done", "{got:#}");
+        assert_eq!(
+            h.s.bench_finished("g-1", "box").as_deref(),
+            got["started_at"].as_str(),
+            "{got:#}"
+        );
+        assert!(got["started_at"].is_string(), "{got:#}");
         let got = h.s.bench_get("g-1", "box");
         assert_eq!(
             got["quick_estimate"],
@@ -4794,6 +4809,91 @@ mod quick {
             "replaced: {got:#}"
         );
         assert!(h.s.autobench.quick.is_empty());
+    }
+
+    /// The scheduler's log lines (`info!` messages) written while `f` runs on this
+    /// thread.
+    fn logged<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        use std::sync::Mutex;
+        use tracing::field::{Field, Visit};
+        struct Lines(Arc<Mutex<Vec<String>>>);
+        struct Message<'a>(&'a mut String);
+        impl Visit for Message<'_> {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    *self.0 = format!("{value:?}");
+                }
+            }
+        }
+        impl tracing::Subscriber for Lines {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut line = String::new();
+                event.record(&mut Message(&mut line));
+                self.0.lock().unwrap().push(line);
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let out = tracing::subscriber::with_default(Lines(lines.clone()), f);
+        let lines = lines.lock().unwrap().clone();
+        (out, lines)
+    }
+
+    /// The full search after a first estimate is said as what it is, the tuning of a
+    /// row that has already run there (or found nothing to do), not as a benchmark
+    /// "before it runs there"; a first benchmark with no estimate still says that.
+    #[test]
+    fn the_full_search_after_an_estimate_is_said_as_tuning() {
+        let mut h = quick_harness(&["A/V1.cbz", "A/V2.cbz"]);
+        let mut p = connect_quick(&mut h, "box", 1);
+        h.at(0.0);
+        let op = bench_op(&p.drain()).expect("an estimate");
+        answer(&mut h, &p, &op, Some(4.0));
+        h.at(1.0);
+        let ops = p.drain();
+        let sid = opened(&ops)[0].clone();
+        let v = volumes(&ops);
+        let (_, lines) = logged(|| {
+            h.event(&p, ready(&sid));
+            finish_all(&mut h, &mut p, &sid, &v);
+            h.at(2.0);
+            p.drain()
+        });
+        let name = primary().name;
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with(&format!("Now tuning {name} on box"))
+                    && l.ends_with(": the full search that follows its first estimate")),
+            "{lines:#?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("before it runs there")),
+            "{lines:#?}"
+        );
+        // No estimate first (an older processor): before it runs there, as before.
+        let mut h = quick_harness(&["A/V1.cbz"]);
+        let (_, lines) = logged(|| {
+            let mut p = h.connect("box", 1);
+            h.at(0.0);
+            p.drain()
+        });
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with(&format!("Benchmarking {name} on box"))
+                    && l.ends_with(" before it runs there")),
+            "{lines:#?}"
+        );
     }
 
     /// A processor that names no quick mode (an older one) gets today's first
@@ -5493,6 +5593,12 @@ mod quick {
                 Some(&ready),
             ),
             (
+                // 20 intervals in 5.000 s rounded: 3.9992 to 4.0008 pages/s, never 4.03.
+                "a rate no rounding of its window explains",
+                Box::new(|d| d["estimate"]["pages_per_second"] = json!(4.03)),
+                Some(&ready),
+            ),
+            (
                 "a window under five seconds",
                 Box::new(|d| {
                     d["estimate"]["window_seconds"] = json!(4.0);
@@ -5677,7 +5783,7 @@ mod quick {
         assert!(verify_estimate(&asked, &d, Some(&ready), false).is_ok());
     }
 
-    /// Reviews #15 and B1: a window that is mostly a refill, through the processor's
+    /// Reviews #15 and B1, and both final checks: a window that is mostly a refill, through the processor's
     /// own arithmetic (`bunko_sched::quick`) and wire form, then the check. Rounded
     /// separately, the clock span and the boundary seconds once put the rate outside
     /// the check's 1%; the in-feed seconds as measured make the check exact (to the
@@ -5695,7 +5801,17 @@ mod quick {
         let ready = detail(json!({"mode": "quick"}));
         // (gap inside a feed, the refill edge after the 12th measured page), four fill
         // pages first.
-        for (gap, refill) in [(0.00506, 4.9406), (0.0698 / 14.0, 4.9306)] {
+        // Then the final checks' cases, where the in-feed seconds are well under a
+        // millisecond and both durations round to the same 5.000 s (or, rounded, differ
+        // by a float a hair under a millisecond): 25 us gaps (40000 pages/s), gaps of
+        // 1/32768 s (32768 pages/s, exact), and 50 us gaps with a 5.001 s refill.
+        for (gap, refill) in [
+            (0.00506, 4.9406),
+            (0.0698 / 14.0, 4.9306),
+            (25e-6, 5.0),
+            (1.0 / 32768.0, 5.0),
+            (50e-6, 5.001),
+        ] {
             let mut e = vec![0.0, 0.001, 0.002, 0.003];
             let mut t = 0.004;
             for i in 0..15 {

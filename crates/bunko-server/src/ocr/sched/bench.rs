@@ -906,6 +906,29 @@ impl Scheduler {
         Value::Object(data)
     }
 
+    /// When the last finished benchmark of `key` on `machine` (the one its bench read
+    /// shows when nothing runs) started: what a page that follows the pair after a pool
+    /// save compares a finished run with, whatever runs meanwhile.
+    pub fn bench_finished(&self, key: &str, machine: &str) -> Option<String> {
+        let machine = if machine.is_empty() { LOCAL } else { machine };
+        let mut found = self
+            .bench
+            .recent
+            .get(&(key.to_string(), machine.to_string()))
+            .cloned();
+        if found.is_none() && machine == LOCAL && !is_draft(key) {
+            found = bunko_sched::bench_file::BenchFile::new(&self.storage())
+                .load()
+                .get(key)
+                .and_then(Value::as_object)
+                .cloned();
+        }
+        found?
+            .get("started_at")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    }
+
     /// `cancel(key, processor)`: a queued run leaves at once; the running one is told
     /// to stop and settles as cancelled (nothing it says afterwards is read).
     pub fn bench_cancel(&mut self, key: &str, machine: &str) -> Result<Value, (u16, Value)> {
@@ -2562,13 +2585,25 @@ impl Scheduler {
                 .get(&pid)
                 .map(|m| m.label())
                 .unwrap_or_default();
-            self.log(if precision_only {
-                format!(
+            // After a first estimate the row has already run there (or the machine
+            // had nothing else to do): this is its tuning, not a benchmark before it.
+            let follows = self.quick_follows(&machine, &gid);
+            self.log(match (follows, precision_only) {
+                (true, true) => format!(
+                    "Now tuning {}'s precision ({}) on {label}: the full search that follows its first estimate; its pools stay as set",
+                    row.name, row.precision
+                ),
+                (true, false) => format!(
+                    "Now tuning {} on {label}: the full search that follows its first estimate",
+                    row.name
+                ),
+                (false, true) => format!(
                     "Benchmarking {}'s precision ({}) on {label} before it runs there; its pools stay as set",
                     row.name, row.precision
-                )
-            } else {
-                format!("Benchmarking {} on {label} before it runs there", row.name)
+                ),
+                (false, false) => {
+                    format!("Benchmarking {} on {label} before it runs there", row.name)
+                }
             });
             let spec = self.autobench_spec(&machine, &row, precision_only);
             let req = BenchRequest {
