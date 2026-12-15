@@ -321,27 +321,42 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
     // Fresh post-lock existence observation and store writable check before staging or
     // polling the body. History keeps its cap check ahead of writable; non-history skips
     // the no-op writable dispatch when no remote store is mounted, or fuses both into one
-    // interactive blocking job when a remote store is mounted.
+    // interactive blocking job when a remote store is mounted (isolating only a metadata
+    // panic so writable still runs as on trunk). Any remote mount arriving while awaiting
+    // local metadata is observed immediately after the stat before staging begins.
     let (before, caps) = if history.is_some() {
         let before = bunko_store::afs::metadata(&dest).await.ok();
         let replaced = before.as_ref().map_or(0, |m| m.len());
         let caps = history_caps(inner, req, expected, replaced).await?;
-        bunko_store::afs::writable(&dest)
-            .await
-            .map_err(|e| Rejection::from_io(&e, "accepting the upload"))?;
+        if bunko_store::mount::has_remote() {
+            let dest2 = dest.clone();
+            super::blocking(move || bunko_store::fs::writable(&dest2))
+                .await?
+                .map_err(|e| Rejection::from_io(&e, "accepting the upload"))?;
+        }
         (before, Some(caps))
     } else if !bunko_store::mount::has_remote() {
         let before = bunko_store::afs::metadata(&dest).await.ok();
+        if bunko_store::mount::has_remote() {
+            let dest2 = dest.clone();
+            super::blocking(move || bunko_store::fs::writable(&dest2))
+                .await?
+                .map_err(|e| Rejection::from_io(&e, "accepting the upload"))?;
+        }
         (before, None)
     } else {
         let dest2 = dest.clone();
         let (before, writable) = super::blocking(move || {
-            let before = if bunko_store::mount::is_remote(&dest2) {
-                bunko_store::fs::metadata(&dest2).ok()
-            } else {
-                #[allow(clippy::disallowed_methods)]
-                std::fs::metadata(&dest2).ok().map(bunko_store::Meta::Std)
-            };
+            let before = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if bunko_store::mount::is_remote(&dest2) {
+                    bunko_store::fs::metadata(&dest2).ok()
+                } else {
+                    #[allow(clippy::disallowed_methods)]
+                    std::fs::metadata(&dest2).ok().map(bunko_store::Meta::Std)
+                }
+            }))
+            .ok()
+            .flatten();
             let writable = bunko_store::fs::writable(&dest2);
             (before, writable)
         })
@@ -460,29 +475,34 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
     }
     let stored: Stored = staging.commit(&inner.damage, req.username()).await?;
 
-    // Committed: the rest reports it and never fails the request. On plain local paths,
-    // compute the post-hook ETag in the same blocking job with independent failure
-    // boundaries: a missing stat never drops follow_up, and a failed follow-up job falls
-    // back to `afs::metadata` alone without re-running hooks.
+    // Committed: the rest reports it and never fails the request. Decide the ETag
+    // backend after `after_commit` runs: if still local, compute the post-hook ETag in
+    // the same blocking job with independent failure boundaries; if covered by a remote
+    // mount (including one installed by the hook), fall through to `afs::metadata`; and
+    // if the follow-up job panics, recover only `afs::metadata` without re-running hooks.
+    enum PostHookEtag {
+        Local(Option<String>),
+        NeedsRemoteStat,
+    }
     let (inner2, req2, dest2) = (inner.clone(), req.clone(), dest.clone());
     let unchanged = stored.unchanged;
-    let is_local = !bunko_store::mount::is_remote(&dest);
     let (follow_up, etag) = match super::blocking(move || {
         let follow = after_commit(&inner2, &req2, &dest2, kind, existed_before, unchanged);
-        let etag = if is_local {
+        let etag = if !bunko_store::mount::is_remote(&dest2) {
             #[allow(clippy::disallowed_methods)]
-            std::fs::metadata(&dest2)
+            let local = std::fs::metadata(&dest2)
                 .map(|m| Stat::from_meta(&bunko_store::Meta::Std(m)).file_etag())
-                .ok()
+                .ok();
+            PostHookEtag::Local(local)
         } else {
-            None
+            PostHookEtag::NeedsRemoteStat
         };
         (follow, etag)
     })
     .await
     {
-        Ok((follow, etag)) if is_local => (follow, etag),
-        Ok((follow, _)) => {
+        Ok((follow, PostHookEtag::Local(etag))) => (follow, etag),
+        Ok((follow, PostHookEtag::NeedsRemoteStat)) => {
             let etag = bunko_store::afs::metadata(&dest)
                 .await
                 .map(|m| Stat::from_meta(&m).file_etag())
