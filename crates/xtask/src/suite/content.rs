@@ -7,10 +7,9 @@
 //! scrubbed ([`super::runner::scrub_git_env`]).
 
 use super::clock::Verdict;
-use crate::util;
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 
@@ -197,19 +196,28 @@ pub fn unstaged_tested(root: &Path, read_by_tests: &[String]) -> Result<Vec<GitN
         .collect())
 }
 
-/// The fingerprint of the content a run tests (hex SHA-256): the salt; every index entry
-/// that is not documentation (mode, blob id, path); then, sorted, every path that is not
-/// documentation and differs from the index or is untracked (not ignored), each with the
-/// SHA-256 of its content or `missing`. A name that is not UTF-8 is an error: its lossy
-/// form could stand for another file, so there is no faithful fingerprint.
+/// The fingerprint of the content a run tests (hex SHA-256): the salt, then the working
+/// tree as the run sees it, one entry per path that is not documentation, sorted by path:
+/// the path, its mode (`100644`, `100755` for an executable file, `120000` for a
+/// symlink, `160000` for a submodule, `dir` for an untracked folder git lists whole) and
+/// the identity of its content, git's blob id. Staging and committing change nothing:
+/// only what is in the working tree counts.
+///
+/// A file git reports unchanged against the index has the index's mode and blob id. A
+/// changed or untracked one is read: a regular file through `git hash-object
+/// --stdin-paths` (git's clean filters applied, no object written), a symlink by its
+/// target's text (never followed); a tracked file missing from the working tree has no
+/// entry, staged deletion or not. Anything else (a FIFO, a socket), a read error other
+/// than "not found", and a name that is not UTF-8 (its lossy form could stand for
+/// another file) leave no fingerprint: an error saying why.
 pub fn fingerprint(root: &Path, salt: &str) -> Result<String> {
     let ex = read_exceptions(root)?;
-    let mut h = Sha256::new();
-    h.update(salt.as_bytes());
-    h.update(b"\0");
 
-    let index = git(root, &["ls-files", "-s", "-z"])?;
-    for entry in index.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+    // The index: each tested path's mode and blob id (stage 0; a conflicted path is
+    // listed by `git status` as changed and read from the working tree).
+    let mut index: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let listed = git(root, &["ls-files", "-s", "-z"])?;
+    for entry in listed.split(|b| *b == 0).filter(|e| !e.is_empty()) {
         // `<mode> <blob> <stage>\t<path>`
         let tab = entry
             .iter()
@@ -222,38 +230,193 @@ pub fn fingerprint(root: &Path, salt: &str) -> Result<String> {
         }
         let meta = String::from_utf8_lossy(&entry[..tab]);
         let mut fields = meta.split_whitespace();
-        let (Some(mode), Some(blob)) = (fields.next(), fields.next()) else {
+        let (Some(mode), Some(blob), Some(stage)) = (fields.next(), fields.next(), fields.next())
+        else {
             bail!("git ls-files -s: {:?}", String::from_utf8_lossy(entry));
         };
-        for part in [mode, blob, path] {
-            h.update(part.as_bytes());
-            h.update(b"\0");
+        if stage == "0" {
+            index.insert(path.to_string(), (mode.to_string(), blob.to_string()));
         }
     }
 
-    let mut changed = BTreeSet::new();
+    // The paths whose working-tree content differs from the index, or untracked ones.
     let tree = worktree(root)?;
-    // A staged-only change is in the index entries above (a deletion, by its absence);
-    // its name must still be exact.
+    // A staged-only change is the index's entry (a deletion, its absence); its name
+    // must still be exact.
     for name in &tree.staged_only {
         name.exact()?;
     }
+    let mut changed = BTreeSet::new();
     for name in tree.unstaged.iter().chain(&tree.untracked) {
         let path = name.exact()?;
         if !is_docs(path, &ex) {
             changed.insert(path.to_string());
         }
     }
-    for path in changed {
-        let content = util::sha256_file(&root.join(&path))
-            .map(|(sha, _)| sha)
-            .unwrap_or_else(|_| "missing".to_string());
-        h.update(path.as_bytes());
-        h.update(b"\0");
-        h.update(content.as_bytes());
+
+    // Each entry: (mode, blob id).
+    let mut entries: BTreeMap<String, (String, String)> = index
+        .iter()
+        .filter(|(path, _)| !changed.contains(*path))
+        .map(|(path, entry)| (path.clone(), entry.clone()))
+        .collect();
+    let mut files = Vec::new();
+    for path in &changed {
+        let full = root.join(path);
+        let meta = match std::fs::symlink_metadata(&full) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("reading {path}")),
+            Ok(meta) => meta,
+        };
+        let kind = meta.file_type();
+        if kind.is_symlink() {
+            let target =
+                std::fs::read_link(&full).with_context(|| format!("reading the link {path}"))?;
+            let id = blob_id(root, &link_text(&target))?;
+            entries.insert(path.clone(), ("120000".to_string(), id));
+        } else if kind.is_file() {
+            let index_mode = index.get(path).map(|(mode, _)| mode.as_str());
+            let mode = if executable(&meta, index_mode) {
+                "100755"
+            } else {
+                "100644"
+            };
+            files.push((path.clone(), mode));
+        } else if kind.is_dir() {
+            entries.insert(path.clone(), ("dir".to_string(), String::new()));
+        } else {
+            bail!("{path} is neither a file, a symlink nor a folder");
+        }
+    }
+    let ids = blob_ids(root, files.iter().map(|(path, _)| path.as_str()))?;
+    for ((path, mode), id) in files.into_iter().zip(ids) {
+        entries.insert(path, (mode.to_string(), id));
+    }
+
+    let mut h = Sha256::new();
+    h.update(salt.as_bytes());
+    h.update(b"\0");
+    for (path, (mode, id)) in &entries {
+        for part in [path, mode] {
+            h.update(part.as_bytes());
+            h.update(b"\0");
+        }
+        h.update(id.as_bytes());
         h.update(b"\n");
     }
     Ok(hex::encode(h.finalize()))
+}
+
+/// Whether a changed regular file counts as executable: its user execute bit; where the
+/// file system has none (Windows), the index's mode when it is tracked.
+fn executable(meta: &std::fs::Metadata, index_mode: Option<&str>) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = index_mode;
+        meta.permissions().mode() & 0o100 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        index_mode == Some("100755")
+    }
+}
+
+/// A symlink's target as git stores it: the link's text.
+fn link_text(target: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        target.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        target.to_string_lossy().replace('\\', "/").into_bytes()
+    }
+}
+
+/// Git's blob id of `bytes` (`git hash-object --stdin`: no filter, nothing written).
+fn blob_id(root: &Path, bytes: &[u8]) -> Result<String> {
+    let ids = hash_object(root, &["hash-object", "--stdin"], bytes.to_vec())?;
+    match ids.as_slice() {
+        [id] => Ok(id.clone()),
+        _ => bail!("git hash-object --stdin printed {ids:?}"),
+    }
+}
+
+/// Git's blob ids of the files at `paths` (relative to `root`), in order: `git
+/// hash-object --stdin-paths`, which applies the paths' clean filters as `git add`
+/// would and writes nothing. A name starting with `"` or holding a line break is
+/// written C-quoted, as git reads it.
+fn blob_ids<'p>(root: &Path, paths: impl Iterator<Item = &'p str>) -> Result<Vec<String>> {
+    let mut input = Vec::new();
+    let mut count = 0;
+    for path in paths {
+        if path.starts_with('"') || path.contains(['\n', '\r']) {
+            input.push(b'"');
+            for c in path.chars() {
+                match c {
+                    '"' => input.extend_from_slice(b"\\\""),
+                    '\\' => input.extend_from_slice(b"\\\\"),
+                    '\n' => input.extend_from_slice(b"\\n"),
+                    '\r' => input.extend_from_slice(b"\\r"),
+                    c => input.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+                }
+            }
+            input.push(b'"');
+        } else {
+            input.extend_from_slice(path.as_bytes());
+        }
+        input.push(b'\n');
+        count += 1;
+    }
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let ids = hash_object(root, &["hash-object", "--stdin-paths"], input)?;
+    if ids.len() != count {
+        bail!(
+            "git hash-object --stdin-paths printed {} ids for {count} files",
+            ids.len()
+        );
+    }
+    Ok(ids)
+}
+
+/// `git <args>` ([`read_git`]) fed `input`; its output's lines.
+fn hash_object(root: &Path, args: &[&str], input: Vec<u8>) -> Result<Vec<String>> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = read_git(root)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("starting git {}", args.join(" ")))?;
+    let mut stdin = child.stdin.take().context("git's input")?;
+    // Written from another thread: git answers as it reads, and a long list would fill
+    // both pipes.
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let out = child
+        .wait_with_output()
+        .with_context(|| format!("waiting for git {}", args.join(" ")))?;
+    let written = writer
+        .join()
+        .map_err(|_| anyhow::anyhow!("writing to git"))?;
+    if !out.status.success() {
+        bail!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    written.with_context(|| format!("writing to git {}", args.join(" ")))?;
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect())
 }
 
 /// When the content with fingerprint `fp` passed (the newest such line), if recorded.
@@ -272,21 +435,50 @@ pub fn record(record: &Path, fp: &str, verdict: &Verdict, when: &str) -> Result<
     if !verdict.passed() {
         return Ok(());
     }
-    let old = match std::fs::read_to_string(record) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", record.display())),
-    };
+    let old = read_record(record)?;
     let mut lines: Vec<&str> = old.lines().filter(|l| !l.trim().is_empty()).collect();
     let new = format!("{fp} {when}");
     lines.push(&new);
-    let keep = &lines[lines.len().saturating_sub(KEEP)..];
+    write_record(record, &lines[lines.len().saturating_sub(KEEP)..])
+}
+
+/// Remove every pass of `fp` from the record (nothing is written when it has none): a
+/// run of that content has started.
+pub fn forget(record: &Path, fp: &str) -> Result<()> {
+    let old = read_record(record)?;
+    let lines: Vec<&str> = old.lines().filter(|l| !l.trim().is_empty()).collect();
+    let keep: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| l.split_once(' ').is_none_or(|(f, _)| f != fp))
+        .collect();
+    if keep.len() == lines.len() {
+        return Ok(());
+    }
+    write_record(record, &keep)
+        .context("an earlier pass of this content could not be withdrawn before the run")
+}
+
+/// The record's text; empty when there is none.
+fn read_record(record: &Path) -> Result<String> {
+    match std::fs::read_to_string(record) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", record.display())),
+    }
+}
+
+/// Write `lines` as the record: whole, then renamed over it, so a reader never sees half.
+fn write_record(record: &Path, lines: &[&str]) -> Result<()> {
     let dir = record.parent().context("the record has no folder")?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    // Written whole, then renamed over the record: a reader never sees half of it.
     let tmp = record.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&tmp, keep.join("\n") + "\n")
-        .with_context(|| format!("writing {}", tmp.display()))?;
+    let text = if lines.is_empty() {
+        String::new()
+    } else {
+        lines.join("\n") + "\n"
+    };
+    std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, record).with_context(|| format!("writing {}", record.display()))
 }
 
@@ -549,6 +741,224 @@ mod tests {
         assert_ne!(after.unwrap(), before);
     }
 
+    /// `git <args>` in the scratch repository, which must succeed.
+    fn sgit(repo: &Path, args: &[&str]) {
+        let out = super::testing::scratch_git(repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Commit what is staged.
+    fn commit(repo: &Path) {
+        sgit(
+            repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "c",
+            ],
+        );
+    }
+
+    #[test]
+    fn staging_and_committing_tested_changes_keeps_the_fingerprint() {
+        if !have_git() {
+            return;
+        }
+        let s = scratch(&[("a.rs", "fn a() {}\n"), ("b.rs", "fn b() {}\n")]);
+        commit(s.repo());
+        let fp = || fingerprint(s.repo(), "salt").unwrap();
+        let committed = fp();
+        // Two edits, tested once: each step of committing them describes the same files.
+        write(s.repo(), "a.rs", "fn a2() {}\n");
+        write(s.repo(), "b.rs", "fn b2() {}\n");
+        let edited = fp();
+        assert_ne!(edited, committed);
+        sgit(s.repo(), &["add", "a.rs"]);
+        assert_eq!(fp(), edited, "staging a.rs");
+        commit(s.repo());
+        assert_eq!(fp(), edited, "committing a.rs");
+        sgit(s.repo(), &["add", "b.rs"]);
+        assert_eq!(fp(), edited, "staging b.rs");
+        commit(s.repo());
+        assert_eq!(fp(), edited, "committing b.rs");
+        // An untracked file, then staged: the same file either way.
+        write(s.repo(), "c.rs", "fn c() {}\n");
+        let untracked = fp();
+        assert_ne!(untracked, edited);
+        sgit(s.repo(), &["add", "c.rs"]);
+        assert_eq!(fp(), untracked, "staging an untracked file");
+        // An edit to either file changes it.
+        write(s.repo(), "a.rs", "fn a3() {}\n");
+        let a3 = fp();
+        assert_ne!(a3, untracked);
+        write(s.repo(), "a.rs", "fn a2() {}\n");
+        assert_eq!(fp(), untracked, "a.rs back as it was");
+        write(s.repo(), "b.rs", "fn b3() {}\n");
+        assert_ne!(fp(), untracked);
+    }
+
+    #[test]
+    fn a_staged_and_an_unstaged_deletion_have_the_same_fingerprint() {
+        if !have_git() {
+            return;
+        }
+        let s = scratch(&[("a.rs", "fn a() {}\n"), ("b.rs", "fn b() {}\n")]);
+        commit(s.repo());
+        let before = fingerprint(s.repo(), "salt").unwrap();
+        std::fs::remove_file(s.repo().join("a.rs")).unwrap();
+        let unstaged = fingerprint(s.repo(), "salt").unwrap();
+        assert_ne!(unstaged, before);
+        sgit(s.repo(), &["rm", "-q", "--cached", "a.rs"]);
+        assert_eq!(fingerprint(s.repo(), "salt").unwrap(), unstaged);
+    }
+
+    #[test]
+    fn a_name_with_a_line_break_is_fingerprinted_alike_staged_or_not() {
+        if !have_git() {
+            return;
+        }
+        let s = scratch(&[("a.rs", "fn a() {}\n")]);
+        commit(s.repo());
+        let odd = "two\nlines.rs";
+        if std::fs::write(s.repo().join(odd), "fn b() {}\n").is_err() {
+            eprintln!("skipped: this file system refuses a line break in a name");
+            return;
+        }
+        write(s.repo(), "\"quoted\".rs", "fn c() {}\n");
+        let untracked = fingerprint(s.repo(), "salt").unwrap();
+        sgit(s.repo(), &["add", "-A"]);
+        assert_eq!(fingerprint(s.repo(), "salt").unwrap(), untracked);
+        write(s.repo(), odd, "fn b2() {}\n");
+        assert_ne!(fingerprint(s.repo(), "salt").unwrap(), untracked);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn making_a_file_executable_changes_the_fingerprint() {
+        use std::os::unix::fs::PermissionsExt;
+        if !have_git() {
+            return;
+        }
+        let s = scratch(&[("run.sh", "echo hi\n")]);
+        commit(s.repo());
+        let before = fingerprint(s.repo(), "salt").unwrap();
+        let path = s.repo().join("run.sh");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let executable = fingerprint(s.repo(), "salt").unwrap();
+        assert_ne!(executable, before);
+        sgit(s.repo(), &["add", "run.sh"]);
+        assert_eq!(fingerprint(s.repo(), "salt").unwrap(), executable);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_is_fingerprinted_by_its_target_text_never_its_target() {
+        if !have_git() {
+            return;
+        }
+        let s = scratch(&[("a.rs", "fn a() {}\n")]);
+        commit(s.repo());
+        // A file outside the repository, linked from inside it (untracked).
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("big");
+        std::fs::write(&target, "outside\n").unwrap();
+        std::os::unix::fs::symlink(&target, s.repo().join("link")).unwrap();
+        let linked = fingerprint(s.repo(), "salt").unwrap();
+        std::fs::write(&target, "outside, changed\n").unwrap();
+        assert_eq!(
+            fingerprint(s.repo(), "salt").unwrap(),
+            linked,
+            "the link's target was read"
+        );
+        // Staged, the link is the same entry.
+        sgit(s.repo(), &["add", "link"]);
+        assert_eq!(fingerprint(s.repo(), "salt").unwrap(), linked);
+        commit(s.repo());
+        assert_eq!(fingerprint(s.repo(), "salt").unwrap(), linked);
+        // Pointed elsewhere, it changes.
+        std::fs::remove_file(s.repo().join("link")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("other"), s.repo().join("link")).unwrap();
+        assert_ne!(fingerprint(s.repo(), "salt").unwrap(), linked);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_file_leaves_no_fingerprint() {
+        use std::os::unix::fs::PermissionsExt;
+        if !have_git() {
+            return;
+        }
+        let s = scratch(&[("a.rs", "fn a() {}\n")]);
+        commit(s.repo());
+        let path = s.repo().join("secret.rs");
+        std::fs::write(&path, "fn s() {}\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&path).is_ok() {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            eprintln!("skipped: an unreadable file is readable here (root)");
+            return;
+        }
+        let r = fingerprint(s.repo(), "salt");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(r.is_err(), "an unreadable file was fingerprinted: {r:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_leaves_no_fingerprint_and_a_link_to_one_is_not_opened() {
+        if !have_git() {
+            return;
+        }
+        let s = scratch(&[("a.rs", "fn a() {}\n")]);
+        commit(s.repo());
+        // A link to a FIFO outside: never opened, so nothing blocks.
+        let outside = tempfile::tempdir().unwrap();
+        let fifo = outside.path().join("fifo");
+        if !Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            eprintln!("skipped: mkfifo did not run");
+            return;
+        }
+        std::os::unix::fs::symlink(&fifo, s.repo().join("pipe-link")).unwrap();
+        let linked = fingerprint(s.repo(), "salt").unwrap();
+        // An untracked FIFO: git lists no such file, so it is not tested content.
+        assert!(
+            Command::new("mkfifo")
+                .arg(s.repo().join("pipe"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(fingerprint(s.repo(), "salt").unwrap(), linked);
+        // A tracked file replaced by a FIFO (git: modified): no fingerprint.
+        std::fs::remove_file(s.repo().join("a.rs")).unwrap();
+        assert!(
+            Command::new("mkfifo")
+                .arg(s.repo().join("a.rs"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let e = fingerprint(s.repo(), "salt").unwrap_err().to_string();
+        assert!(e.contains("a.rs") && e.contains("neither"), "{e}");
+    }
+
     #[test]
     fn unstaged_tested_content_is_noted() {
         if !have_git() {
@@ -603,6 +1013,23 @@ mod tests {
         assert_eq!(passed(&rec, &format!("{:064}", 24)).as_deref(), Some("t"));
         assert_eq!(passed(&rec, &format!("{:064}", 5)).as_deref(), Some("t"));
         assert_eq!(passed(&rec, &format!("{:064}", 4)), None);
+    }
+
+    #[test]
+    fn forgetting_a_pass_keeps_the_others() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rec = tmp.path().join("suite").join("passed");
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        forget(&rec, &a).unwrap();
+        assert!(!rec.exists(), "no record: nothing written");
+        record(&rec, &a, &Verdict::Pass, "t1").unwrap();
+        record(&rec, &b, &Verdict::Pass, "t2").unwrap();
+        record(&rec, &a, &Verdict::Pass, "t3").unwrap();
+        forget(&rec, &a).unwrap();
+        assert_eq!(passed(&rec, &a), None);
+        assert_eq!(passed(&rec, &b).as_deref(), Some("t2"));
+        forget(&rec, &b).unwrap();
+        assert_eq!(std::fs::read_to_string(&rec).unwrap(), "");
     }
 
     #[cfg(unix)]

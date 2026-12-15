@@ -131,9 +131,13 @@ fn skip_reason(staged: &[GitName], read_by_tests: &[String]) -> Option<&'static 
 
 /// `cargo xtask suite hook`. Whether it passed.
 fn hook(root: &Path) -> Result<bool> {
-    hook_in(root, &suite_dir(root), waiting_line, |mode, waited| {
-        Ok(run_locked(root, &[], mode, waited)?.1)
-    })
+    hook_in(
+        root,
+        &suite_dir(root),
+        waiting_line,
+        || runner::find(root).map(drop),
+        |mode, waited| Ok(run_locked(root, &[], mode, waited)?.1),
+    )
 }
 
 /// [`hook`] with the worktree's suite folder `dir` (lock and record), the wait notice
@@ -143,6 +147,7 @@ fn hook_in(
     root: &Path,
     dir: &Path,
     on_wait: impl FnOnce(),
+    check_runner: impl FnOnce() -> Result<()>,
     run: impl FnOnce(Mode, Duration) -> Result<Verdict>,
 ) -> Result<bool> {
     let read_by_tests = content::read_exceptions(root)?;
@@ -166,6 +171,7 @@ fn hook_in(
         dir,
         false,
         on_wait,
+        check_runner,
         || fingerprint(root, mode),
         |waited| run(mode, waited),
     )
@@ -322,22 +328,28 @@ fn run_full(root: &Path, mode: Mode, fresh: bool) -> Result<bool> {
         &suite_dir(root),
         fresh,
         waiting_line,
+        || runner::find(root).map(drop),
         || fingerprint(root, mode),
         |waited| Ok(run_locked(root, &[], mode, waited)?.1),
     )
 }
 
-/// Under the lock in `dir` (`<target>/suite`), the content's `fingerprint` is taken; a
-/// content that already passed (the record, `<dir>/passed`) is not tested again unless
-/// `fresh`; otherwise `run` (told the wait) runs it and a pass is recorded.
+/// Under the lock in `dir` (`<target>/suite`): the runner is checked (`check_runner`),
+/// the content's `fingerprint` is taken, and a content that already passed (the record,
+/// `<dir>/passed`) is not tested again unless `fresh`. Otherwise its record is withdrawn,
+/// `run` (told the wait) runs it, and a pass is recorded if the fingerprint, taken
+/// again, is unchanged.
 fn run_full_in(
     dir: &Path,
     fresh: bool,
     on_wait: impl FnOnce(),
-    fingerprint: impl FnOnce() -> Option<String>,
+    check_runner: impl FnOnce() -> Result<()>,
+    fingerprint: impl Fn() -> Option<String>,
     run: impl FnOnce(Duration) -> Result<Verdict>,
 ) -> Result<bool> {
     let (_lock, waited) = lock_with(dir, on_wait)?;
+    // A pass is reused only where the suite could run: the pinned runner is in place.
+    check_runner()?;
     let fp = fingerprint();
     let record = dir.join("passed");
     if let Some(fp) = fp.as_deref().filter(|_| !fresh)
@@ -346,14 +358,32 @@ fn run_full_in(
         println!("suite: PASS (reused: this content passed at {when})");
         return Ok(true);
     }
-    let verdict = run(waited)?;
+    // A run starts: an earlier pass of this content stands again only if this run passes
+    // (a forced rerun that fails, stops or is interrupted withdraws it).
     if let Some(fp) = &fp {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        if let Err(e) = content::record(&record, fp, &verdict, &util::iso_utc(now)) {
-            eprintln!("suite: note: the pass was not recorded: {e:#}");
+        content::forget(&record, fp)?;
+    }
+    let verdict = run(waited)?;
+    if let Some(fp) = &fp
+        && verdict.passed()
+    {
+        // The content may have changed while it was built and tested (an editor, another
+        // worker): the pass is recorded only for the content still there.
+        match fingerprint() {
+            Some(now) if now == *fp => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if let Err(e) = content::record(&record, fp, &verdict, &util::iso_utc(now)) {
+                    eprintln!("suite: note: the pass was not recorded: {e:#}");
+                }
+            }
+            Some(_) => println!(
+                "suite: note: the working tree changed during the run; this pass is not recorded"
+            ),
+            // `fingerprint` said why.
+            None => {}
         }
     }
     Ok(verdict.passed())
@@ -636,6 +666,7 @@ mod tests {
                     s.repo(),
                     &dir,
                     move || waiting.send(()).unwrap(),
+                    || Ok(()),
                     |_, _| {
                         ran.store(true, std::sync::atomic::Ordering::SeqCst);
                         Ok(Verdict::Pass)
@@ -868,6 +899,100 @@ mod tests {
         assert!(!installed);
         assert_eq!(setting(&s, "core.hooksPath"), None);
         assert_eq!(setting(&s, "bunko.suite.enforce").as_deref(), Some("false"));
+    }
+
+    /// [`run_full_in`] on the suite folder `dir`, the content's fingerprint `fp`, the
+    /// runner's check `check` and the run `run`.
+    fn full_in(
+        dir: &Path,
+        fresh: bool,
+        check: Result<()>,
+        fp: impl Fn() -> Option<String>,
+        run: impl FnOnce(Duration) -> Result<Verdict>,
+    ) -> Result<bool> {
+        run_full_in(dir, fresh, || {}, || check, fp, run)
+    }
+
+    #[test]
+    fn a_forced_rerun_that_does_not_pass_withdraws_the_earlier_pass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("suite");
+        let record = dir.join("passed");
+        let fp = "f".repeat(64);
+        let same = || Some(fp.clone());
+        type Outcome = fn() -> Result<Verdict>;
+        let outcomes: [(&str, Outcome); 3] = [
+            ("a failure", || Ok(Verdict::Failed)),
+            ("a stop", || Ok(Verdict::Stopped { phase: TESTS })),
+            ("an interruption", || bail!("interrupted")),
+        ];
+        for (what, outcome) in outcomes {
+            assert!(full_in(&dir, false, Ok(()), same, |_| Ok(Verdict::Pass)).unwrap());
+            assert!(content::passed(&record, &fp).is_some());
+            let forced = full_in(&dir, true, Ok(()), same, |_| outcome());
+            assert!(!forced.is_ok_and(|passed| passed), "{what}");
+            assert_eq!(
+                content::passed(&record, &fp),
+                None,
+                "{what}: still recorded"
+            );
+            // The next ordinary run tests again.
+            let ran = std::cell::Cell::new(false);
+            let passed = full_in(&dir, false, Ok(()), same, |_| {
+                ran.set(true);
+                Ok(Verdict::Pass)
+            });
+            assert!(
+                passed.unwrap() && ran.get(),
+                "{what}: the earlier pass was reused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pass_is_not_recorded_when_the_content_changed_during_the_run() {
+        if !have_git() {
+            return;
+        }
+        let s = scratch(&[("src.rs", "fn a() {}\n")]);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("suite");
+        let fp = || content::fingerprint(s.repo(), "salt").ok();
+        let before = fp().unwrap();
+        let passed = full_in(&dir, false, Ok(()), fp, |_| {
+            // An editor saves while the suite runs.
+            content::testing::write(s.repo(), "src.rs", "fn b() {}\n");
+            Ok(Verdict::Pass)
+        });
+        assert!(passed.unwrap(), "the run itself passed");
+        let after = fp().unwrap();
+        assert_ne!(after, before);
+        let record = dir.join("passed");
+        assert_eq!(
+            content::passed(&record, &before),
+            None,
+            "the content before"
+        );
+        assert_eq!(content::passed(&record, &after), None, "the content after");
+        // Unchanged during the run, it is recorded.
+        assert!(full_in(&dir, false, Ok(()), fp, |_| Ok(Verdict::Pass)).unwrap());
+        assert!(content::passed(&record, &after).is_some());
+    }
+
+    #[test]
+    fn a_pass_is_reused_only_with_the_pinned_runner_in_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("suite");
+        let fp = "f".repeat(64);
+        let same = || Some(fp.clone());
+        assert!(full_in(&dir, false, Ok(()), same, |_| Ok(Verdict::Pass)).unwrap());
+        let missing = || Err(anyhow::anyhow!("the test runner is not installed here"));
+        let r = full_in(&dir, false, missing(), same, |_| Ok(Verdict::Pass));
+        let e = r.expect_err("a pass was reused without the runner");
+        assert!(e.to_string().contains("not installed"), "{e}");
+        // With the runner, it is reused.
+        let r = full_in(&dir, false, Ok(()), same, |_| panic!("ran again"));
+        assert!(r.unwrap());
     }
 
     #[test]
