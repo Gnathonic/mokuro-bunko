@@ -5,10 +5,10 @@
 ### Changed
 - **Once every model of a preset has a measured speed, the models run fastest
   first.** The speeds are the ones the admin panel's presets section shows for each
-  model on each machine, added up over the machines. A machine's benchmark counts
-  when it has one, its recent processing speed otherwise, and a machine that is
-  offline now still counts with its last known speed. Until every model of the preset is
-  measured, and always for Custom, the models run in the order of the list. Bunko
+  model. Bunko adds up the speeds of all machines that have measured that model. A
+  machine's benchmark counts when it has one, its recent processing speed otherwise,
+  and a machine that is offline now still counts with its last known speed. Until
+  every model of the preset is measured, and always for Custom, the models run in the order of the list. Bunko
   then keeps the current order until a model is about a tenth faster than the one
   just ahead of it; then it sorts all models by speed again (equal speeds keep the
   list's order).

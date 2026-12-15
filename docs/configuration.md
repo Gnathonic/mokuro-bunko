@@ -1312,8 +1312,8 @@ keeps the list's order. Measured speed never rewrites `ocr.generations`.
 Once **every** layer of the active preset has a measured speed, the layers *run*
 fastest first; until then they run in the order the list has. The speeds are the
 ones the admin panel's presets section (Model progress and benchmarks) shows for
-each model on each machine, added up over the machines: the library's combined
-rate. A machine's benchmark counts when it has one, its recent processing speed
+each model. Bunko adds up the speeds of all machines that have measured that model:
+the library's combined rate. A machine's benchmark counts when it has one, its recent processing speed
 otherwise, and a processor that is offline now still counts with its last known
 speed. The queue page's speed lines are a different figure (the live throughput of
 the work running now). The order then stays until a layer is
