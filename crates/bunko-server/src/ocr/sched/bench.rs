@@ -76,6 +76,10 @@ pub struct BenchRun {
     /// [`super::bench_verify::TRIAL_LIMIT`]): nothing of it was held, and its result is
     /// not kept.
     pub oversized: bool,
+    /// Why its result can never be kept, decided when it was asked for: it measures an
+    /// unsaved edit of a saved row (a save later does not make it the saved row's
+    /// answer: that is benchmarked again).
+    pub unsaved: Option<String>,
     /// When it was asked for, when it entered its `phase`, and when it last said
     /// anything (the scheduler's monotonic clock): what lets the panel show a slow
     /// benchmark is alive ([`BenchRun::clock`]).
@@ -161,6 +165,16 @@ fn bench_error(status: u16, message: impl Into<String>) -> (u16, Value) {
         status,
         json!({"error": message.into(), "row": null, "field": null}),
     )
+}
+
+/// Whether two rows are different recipes: engine, detector, patch budget or (where
+/// it applies) precision mode.
+fn recipe_differs(a: &Generation, b: &Generation) -> bool {
+    let mode = |g: &Generation| {
+        g.precision_applies()
+            .then(|| policy::normalize_mode(Some(&g.precision)).unwrap_or(policy::DEFAULT_MODE))
+    };
+    a.output_affecting() != b.output_affecting() || mode(a) != mode(b)
 }
 
 /// `DRAFT_KEY_RE`: `^draft-[a-z0-9-]{1,24}\Z`.
@@ -582,6 +596,9 @@ impl Scheduler {
                 ),
             ));
         }
+        // An unsaved edit of a saved row is measured, never kept: decided now, so a save
+        // later never makes it the saved row's answer.
+        let saved_recipe = saved.clone();
         let row = match &req.spec {
             Some(spec) => match parse_bench_spec(spec) {
                 Ok(mut r) => {
@@ -696,6 +713,11 @@ impl Scheduler {
                 ),
             ));
         }
+        let unsaved = saved_recipe
+            .filter(|s| !draft && recipe_differs(&row, s))
+            .map(|_| {
+                "it measured an unsaved edit of the row: save it, then benchmark again".into()
+            });
         let bid = format!("bench-{}", crate::ocr::types::token_hex(6));
         let mono = self.mono();
         let mut data = Map::new();
@@ -751,6 +773,7 @@ impl Scheduler {
             ready: None,
             attempt: 0,
             oversized: false,
+            unsaved,
             enqueued_mono: mono,
             phase_mono: mono,
             progress_mono: mono,
@@ -944,6 +967,12 @@ impl Scheduler {
     /// (visible to other machines at once). `[{generation, volume}]` pre-empted.
     pub fn preempt_for_bench(&mut self, machine: &str) -> Vec<Value> {
         self.hold_queue(machine);
+        self.cancel_for_bench(machine)
+    }
+
+    /// Cancel every claim running on `machine` now and close its sessions: what was
+    /// cancelled, for the panel.
+    fn cancel_for_bench(&mut self, machine: &str) -> Vec<Value> {
         let mut jobs: Vec<(Job, String)> = self
             .claims
             .iter()
@@ -1022,9 +1051,15 @@ impl Scheduler {
             return;
         }
         // Held before anything else: a line back from parking may have its head's sample
-        // still being packed.
+        // still being packed. A benchmark asked for by hand cancels what runs there; an
+        // automatic one (the first or a retry) only stops new work from starting.
         if !self.bench.holding.contains_key(machine) {
-            let preempted = self.preempt_for_bench(machine);
+            let preempted = if run.autobench {
+                self.hold_queue(machine);
+                Vec::new()
+            } else {
+                self.preempt_for_bench(machine)
+            };
             self.bench
                 .holding
                 .insert(machine.to_string(), preempted.clone());
@@ -1035,6 +1070,15 @@ impl Scheduler {
         }
         if run.sent || run.building {
             return;
+        }
+        if run.autobench {
+            // It never cancels a running job: it waits for the machine's claims to
+            // finish ([`Self::bench_start_waiting`] starts it then), and closes only the
+            // sessions left idle.
+            if self.bench_work_in_progress(machine) {
+                return;
+            }
+            self.cancel_for_bench(machine);
         }
         let host = self.bench_host(machine);
         let packed = run
@@ -1079,6 +1123,32 @@ impl Scheduler {
                 result,
             }
         }));
+    }
+
+    /// Claims `machine` holds, settling ones included: work an automatic benchmark
+    /// waits for.
+    fn bench_work_in_progress(&self, machine: &str) -> bool {
+        self.claims.values().any(|c| c.machine == machine)
+    }
+
+    /// Start each automatic benchmark that waited for its machine's work, now that none
+    /// is left there (after every message: claims end in many ways).
+    pub fn bench_start_waiting(&mut self) {
+        let ready: Vec<String> = self
+            .bench
+            .lines
+            .iter()
+            .filter(|(m, l)| {
+                l.front()
+                    .is_some_and(|r| r.autobench && !r.sent && !r.building)
+                    && self.bench.holding.contains_key(*m)
+                    && !self.bench_work_in_progress(m)
+            })
+            .map(|(m, _)| m.clone())
+            .collect();
+        for machine in ready {
+            self.bench_advance(&machine);
+        }
     }
 
     /// The sample of a line's head is packed: hand the benchmark to its machine.
@@ -1241,7 +1311,7 @@ impl Scheduler {
             && run.data.get("verified_by").and_then(Value::as_u64)
                 == Some(bench_verify::VERIFIED_BY);
         if proven && !run.draft {
-            match self.bench_superseded(&run) {
+            match run.unsaved.clone().or_else(|| self.bench_superseded(&run)) {
                 // Answered a question nobody asks any more: shown, never stored over
                 // what the row and the machine have now.
                 Some(why) => {
@@ -1295,10 +1365,13 @@ impl Scheduler {
             self.bench_display_name(&run.key)
         ));
         if run.autobench {
-            // An unproven result answers nothing: like a failure, it is not asked for
-            // again until the settings change.
+            // An unproven result answers nothing: like a failure, it is asked for again
+            // after a backoff. A superseded one answered a question nobody asks any
+            // more: the current row and machine are judged afresh.
             let settled = if state == "done" && !proven {
                 "unproven"
+            } else if run.data.contains_key("superseded") {
+                "superseded"
             } else {
                 state
             };
@@ -1312,8 +1385,9 @@ impl Scheduler {
 
     /// Why a proven result of a saved row is no longer the answer to keep: the row's
     /// recipe (engine, detector, patch budget, precision mode) is not the one measured
-    /// (an unsaved edit benchmarked under the saved id, or a save while it ran), or the
-    /// machine's hardware changed while it was measured. None: it is kept.
+    /// (a save while it ran), or the machine's hardware changed while it was measured.
+    /// None: it is kept. Superseded is for good: the result is shown, never applied, even
+    /// once the row or the machine is back to what it measured.
     fn bench_superseded(&self, run: &BenchRun) -> Option<String> {
         if let Some(why) = self.recipe_changed(&run.data, &run.key) {
             return Some(why);
@@ -1520,16 +1594,19 @@ impl Scheduler {
                 // After its first load a processor says each later one (`loading`, a
                 // format or placement opening) and each trial (`measuring`).
                 Event::BenchProgress { detail, .. } => {
-                    match detail.get("phase").and_then(Value::as_str) {
-                        Some(phase @ ("loading" | "measuring")) => run.set_phase(phase, now),
-                        Some(_) => run.progress_mono = now,
-                        None if oversized(&detail) => {
-                            run.oversized = true;
-                            run.progress_mono = now;
-                        }
-                        None => {
-                            bench_progress(run, &detail);
-                            run.progress_mono = now;
+                    // Its size first, whatever it says: one over the bound is never
+                    // read, and its run's result is not kept.
+                    if oversized(&detail) {
+                        run.oversized = true;
+                        run.progress_mono = now;
+                    } else {
+                        match detail.get("phase").and_then(Value::as_str) {
+                            Some(phase @ ("loading" | "measuring")) => run.set_phase(phase, now),
+                            Some(_) => run.progress_mono = now,
+                            None => {
+                                bench_progress(run, &detail);
+                                run.progress_mono = now;
+                            }
                         }
                     }
                 }
@@ -1610,7 +1687,7 @@ impl Scheduler {
             },
             &bench_verify::Heard {
                 done: event,
-                ready: run.ready.is_some(),
+                ready: run.ready.as_ref(),
                 oversized: run.oversized,
             },
         );
@@ -1639,11 +1716,7 @@ impl Scheduler {
                 return self.unproven(run, event, shown, out, "unverified", why);
             }
         };
-        let (workers, capacity, placement) = bench_verify::tables(
-            &run.row,
-            &accepted,
-            run.data.get("host").and_then(|h| h.get("devices")),
-        );
+        let (workers, capacity, placement) = bench_verify::tables(&run.row, &accepted);
         let mut best = accepted.best.clone();
         best.insert("stage_workers".into(), Value::Object(workers));
         best.insert("queue_capacity".into(), Value::Object(capacity));
@@ -1757,12 +1830,27 @@ impl Scheduler {
         out
     }
 
-    /// The machine as a result is tied to: its devices and their formats as it
-    /// registered them (`null` when it is not connected).
+    /// The machine as a result is tied to: its devices and their formats, and its host,
+    /// as it registered them (`null` when it is not connected). Compared when a run is
+    /// sent, when it finishes and whenever its result is read.
     fn bench_hardware(&self, machine: &str) -> Value {
         self.machine_by_name(machine)
             .filter(|m| m.connected())
-            .and_then(|m| serde_json::to_value(&m.catalog.devices).ok())
+            .map(|m| {
+                // What the machine is, not which release runs on it: its devices and
+                // the host's processor, card, backend, system and cores.
+                let h = &m.host;
+                json!({
+                    "devices": m.catalog.devices,
+                    "host": {
+                        "cpu": h.cpu,
+                        "gpu": h.gpu,
+                        "backend": h.backend,
+                        "os": h.os,
+                        "cores": h.cores,
+                    },
+                })
+            })
             .unwrap_or(Value::Null)
     }
 
@@ -1773,6 +1861,7 @@ impl Scheduler {
     pub fn bench_applicability(&self, data: &mut Map<String, Value>, key: &str, machine: &str) {
         if data.get("state").and_then(Value::as_str) != Some("done") {
             data.insert("can_apply".into(), json!(false));
+            data.insert("status".into(), Value::Null);
             return;
         }
         let outcome = data
@@ -1780,6 +1869,10 @@ impl Scheduler {
             .and_then(Value::as_str)
             .unwrap_or("unverified")
             .to_string();
+        let superseded = data
+            .get("superseded")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let why: Option<String> = if data.get("verified_by").and_then(Value::as_u64)
             != Some(bench_verify::VERIFIED_BY)
             || outcome != evidence::COMPLETE
@@ -1793,6 +1886,8 @@ impl Scheduler {
                 }
                 _ => "its evidence was not proven, so nothing it measured is applied".into(),
             })
+        } else if let Some(why) = superseded {
+            Some(format!("not kept when it finished: {why}"))
         } else if data.get("precision_only").and_then(Value::as_bool) == Some(true) {
             Some("it measured the precision only, at the machine's pools as they are".into())
         } else if let Some(why) = self.recipe_changed(data, key) {
@@ -1806,6 +1901,20 @@ impl Scheduler {
                 _ => None,
             }
         };
+        // What the result is, whatever may be done with it now: the panel labels it by
+        // this, never by its own reading of the fields.
+        let status = if data.contains_key("superseded") {
+            "superseded"
+        } else if outcome == evidence::INCOMPLETE {
+            "incomplete"
+        } else if outcome == evidence::COMPLETE
+            && data.get("verified_by").and_then(Value::as_u64) == Some(bench_verify::VERIFIED_BY)
+        {
+            "verified"
+        } else {
+            "unverified"
+        };
+        data.insert("status".into(), json!(status));
         data.insert("outcome".into(), json!(outcome));
         data.insert("can_apply".into(), json!(why.is_none()));
         data.insert(
@@ -1826,11 +1935,7 @@ impl Scheduler {
         let Some(measured) = data.get("spec").and_then(|s| parse_bench_spec(s).ok()) else {
             return Some("it does not say which recipe it measured".into());
         };
-        let mode = |g: &Generation| {
-            g.precision_applies()
-                .then(|| policy::normalize_mode(Some(&g.precision)).unwrap_or(policy::DEFAULT_MODE))
-        };
-        (measured.output_affecting() != row.output_affecting() || mode(&measured) != mode(row))
+        recipe_differs(&measured, row)
             .then(|| "the row's recipe changed since it was measured: benchmark again".into())
     }
 
@@ -2104,6 +2209,10 @@ impl Scheduler {
         self.autobench.inflight.remove(&key);
         if state == "done" {
             self.autobench.failed.remove(&key);
+        } else if state == "superseded" {
+            // Nothing failed, and nothing was kept: the next claim asks again for what
+            // the row and the machine are now.
+            self.autobench.asked.remove(&key);
         } else {
             let left = machine != LOCAL && self.machine_by_name(machine).is_none();
             if left {

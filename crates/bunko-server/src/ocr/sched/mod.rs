@@ -1231,6 +1231,7 @@ impl Scheduler {
         }
         self.prune_volume_owners();
         self.drain_autobench_requests();
+        self.bench_start_waiting();
         let lane_ids: Vec<u64> = self.lanes.iter().map(|l| l.id).collect();
         for id in lane_ids {
             let Some(lane) = self.lanes.iter().find(|l| l.id == id).cloned() else {

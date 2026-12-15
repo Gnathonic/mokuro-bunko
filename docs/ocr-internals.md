@@ -367,42 +367,74 @@ placement that loads and then fails is a missing measurement, not an
 unavailable candidate. A cancel during the last load is a cancel. The phase
 reports (`loading`, `measuring`) are never dropped behind a slow library.
 
-**Trust model.** A processor is the owner's own machine running this release with
-the processor role, so the library does not audit its search: the processor is
-where that honesty lives, and its tests prove it says `complete` only for the
-search it ran and names what it searched and what ran. The library
-(`sched/bench_verify.rs`) checks that a result answers the request it sent that
-machine (the `request` echo: benchmark id, mode and row), that the processor
-negotiated the evidence and says the search is complete, and that every field
-it stores is there, well-formed and within fixed bounds (64 trials, 16 KiB a
-report, 64 KiB a `bench_done`, 16 entries a table); then it believes the
-result. A pool changes only where the result names it as searched; every other
-pin and every queue pin stays as set.
+**Trust model.** The processor runs on a machine you control. It reports whether
+the search finished and which worker pools it compared. The library checks the
+request ID, mode, row, evidence version and result format. It relies on the
+processor for the measurements: the processor's tests prove it says `complete`
+only for the search it ran, and that it names the runtime that read, not the one
+asked for.
+
+What the library checks (`sched/bench_verify.rs`):
+
+- The `request` echo: the benchmark id (with its attempt), mode and row it sent
+  that machine.
+- The evidence version: exactly the one this library sent
+  (`bunko_proto::BENCH_EVIDENCE`). None, or another number, is an older or
+  unknown processor: shown as unverified, nothing kept.
+- That the search is complete, and that every value it would write into a table
+  is one an owner's own edit may set: stage keys of the row, device ids `cpu` or
+  `gpu:<n>`, at most 64 workers a stage, a known precision mode. This holds for
+  the best trial's tables and for `bench_ready`'s placement, which replaces a
+  device pin the machine did not honour.
+- Size: at most 64 trials, 16 KiB a `bench_ready`, trial or progress report (its
+  size is read before anything it says), 64 KiB a `bench_done`, 16 entries a
+  table that sets anything. The display-only parts of a report (coverage, window
+  figures, the host's device list) are held to those byte limits only.
+
+Then it believes the result. What changes:
+
+- **Worker pins.** A pool changes only where the result names it as searched: to
+  the width measured best, or back to `auto` where the derivation won. Every
+  other worker pin and every queue pin stays as set.
+- **Device fallback.** A device pin is separate: where the machine ran a stage
+  elsewhere than pinned (the card had no room), the table takes where it ran,
+  with or without a width search, and then the stages the result moved.
 
 A result is stored (`.ocr-bench.json`, the machine's profile) or answers the
-autobench only when it passes, and only while it is still relevant: the saved
-row's recipe is the one measured and the machine's hardware is what it was
-when the benchmark was sent. Anything else is shown as incomplete, unverified
-or superseded, never stored, never applied. Each send of a benchmark is an
-attempt with its own id (`<bid>-a<n>` once sent again after its processor
-dropped off): a result counts only from the attempt that said `bench_ready`,
-and nothing after a `fatal` counts. Whether a result may be applied
-(`can_apply`) is decided each time it is read: complete, checked by these rules
-(`verified_by`), not precision-only, the row's recipe unchanged, the machine
-connected with the same devices; the admin page asks the server again when
-Apply is clicked. Apply then replaces the machine's whole pool table; an
-automatic benchmark writes pools only where the machine has none.
+autobench only while it is still relevant: the row's recipe is the saved one it
+measured, and the machine is the one it measured. The machine is its devices and
+its host (processor, card, backend, system, cores), compared when the benchmark is
+sent, when it finishes and whenever it is read; a new release on the same machine
+is the same machine. A result that measured an unsaved edit of a saved row, or
+whose row or machine changed while it ran, is **superseded**: shown, never stored,
+never applied, for good. Saving the edit afterwards, or the machine going back to
+what it was, does not revive it: benchmark again. A superseded automatic
+benchmark is neither kept nor failed: the next claim asks again for the row and
+machine as they are. Each send of a benchmark is an attempt with its own id
+(`<bid>-a<n>` once sent again after its processor dropped off): a result counts
+only from the attempt that said `bench_ready`, and nothing after a `fatal`
+counts. Every read carries `status` (`verified`, `incomplete`, `unverified` or
+`superseded`), which the admin page labels by, and `can_apply`, decided then:
+verified, not precision-only, the row's recipe unchanged, the machine connected
+and the same; the admin page asks the server again when Apply is clicked. Apply
+then replaces the machine's whole pool table; an automatic benchmark writes pools
+only where the machine has none.
 
-**Mixed versions.** The bench op says whether the library checks this
-evidence (`evidence: 1`). To an older library a processor reports a search that
-did not finish as `fatal`, never as a result, so it keeps what it had. An
-older processor's `bench_done` carries no evidence: it is shown as unverified,
-never stored, and its autobench counts as failed. A failed automatic benchmark
-is asked for again after 10 minutes, doubling with each failure in a row up to
-6 hours, at once when the settings change or the processor comes back as
-another machine (another version or card); the row runs untuned there
-meanwhile, and the run statistics that leaves are no benchmark. A benchmark by
-hand always runs.
+**Mixed versions.** The bench op says which evidence the library checks
+(`evidence: 1`). To an older library a processor reports a search that did not
+finish as `fatal`, never as a result, so it keeps what it had. An older
+processor's `bench_done` carries no evidence: it is shown as unverified, never
+stored, and its autobench counts as failed. A failed automatic benchmark is asked
+for again after 10 minutes, doubling with each failure in a row up to 6 hours, at
+once when the settings change or the processor comes back as another machine
+(another version or card); the row runs untuned there meanwhile, and the run
+statistics that leaves are no benchmark. A benchmark by hand always runs, and
+cancels the work running on its machine. An automatic benchmark (the first or a
+retry) never cancels anything: it stops new work from starting on its machine,
+waits for the volumes already out there to finish, then runs. The server's
+watchdog cancels a benchmark 45 minutes after it was sent (each attempt has its
+own); the time spent packing the sample before that, or waiting for a machine's
+volumes, is not bounded by it.
 
 Benchmarks **queue**: each request is accepted with its position in its
 machine's line and they run one at a time per machine. A row that has never

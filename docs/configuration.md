@@ -1844,14 +1844,21 @@ the result.
   15-minute budget cut. The result then says the search did not finish.
 - The server checks a finished benchmark before it keeps it: that it answers the
   benchmark the server sent that machine, that the machine says its search
-  finished, and that it is well-formed and of a sane size. It does not re-check
-  the search itself: a processor is your own machine running this release, and
-  says a search finished only when it did. A width you pinned stays as you set it
-  unless the result says its own stage was searched. A search that did not
-  finish, or a result that could not be checked (a processor older than this
-  release does not say what it covered), is shown as measured and labelled,
-  never stored, and changes nothing. So is a result for a recipe the row no
-  longer has (an edit benchmarked before it was saved, or a save while it ran).
+  finished (with the evidence version this release reads), and that every setting
+  in it is one you could set yourself (known stages and devices, at most 64
+  workers, a known precision mode) and of a sane size. It does not re-check the
+  search itself: a processor is your own machine running this release, and says a
+  search finished only when it did. A width you pinned stays as you set it unless
+  the result says its own stage was searched; a device you pinned is replaced only
+  where the machine could not run the stage there. A search that did not finish,
+  or a result that could not be checked (a processor older or newer than this
+  release does not say what it covered in a way this release reads), is shown as
+  measured and labelled, never stored, and changes nothing.
+- A result measured for something that is no longer so is **superseded**, for
+  good: an edit benchmarked before it was saved, a save while it ran, or a machine
+  whose devices or host changed while it ran. It is shown and labelled, never
+  stored or applied, even after you save that edit or the machine goes back to
+  what it was. Save first, then benchmark again.
 - While it runs, the row (and a preset's layer list) says where it is and for how
   long, so a slow one never looks stuck: queued, picking sample pages, getting the
   model ready (the machine downloads it if it has not got it, loads it and reads a few
@@ -1871,8 +1878,10 @@ the result.
   widths it found into the row you are editing (or into that processor's
   settings); you still save. It is offered only for a checked, complete, full
   (not precision-only) result of the row's recipe as you are editing it (engine,
-  detector, patch budget, precision mode), while its machine is connected with
-  the hardware it was measured on; clicking it asks the server again.
+  detector, patch budget, precision mode), while its machine is connected and is
+  the machine it was measured on (the same devices and the same processor, card
+  and system; a new release of Bunko on it is the same machine); clicking it asks
+  the server again.
 - Benchmarks queue: several can be requested at once and run one at a time
   per machine; different machines' benchmarks run side by side.
 
@@ -1897,10 +1906,16 @@ or whose search did not finish, runs the row untuned (and on its first
 supported format) rather than never, and is asked again after 10 minutes, then
 20, doubling up to 6 hours; at once when the settings change or the processor
 comes back as another machine (another version or card). A benchmark by hand
-always runs.
+always runs. A superseded automatic benchmark (the row saved, or the machine
+changed, while it ran) is neither kept nor counted as a failure: it is asked for
+again at once for the row and machine as they are now.
 
 An automatic benchmark is the same full search as one asked for by hand (up to
-900 seconds), and holds that machine's volumes until it ends. Each trial
+900 seconds), and holds that machine's volumes until it ends. It never cancels a
+volume: when it comes due while the machine has volumes out, no new volume starts
+there, the ones out finish, and then it runs. A benchmark asked for by hand
+starts at once and cancels what the machine is running (those volumes go back to
+the queue). Each trial
 measures a window of at least 20 seconds; the sample
 is fed as one run sized from the rate measured so far (with a margin), the
 next trial starts at that size, and a run stops as soon as its window is full.

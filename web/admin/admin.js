@@ -3800,7 +3800,15 @@ async function applyBench(index) {
         return;
     }
     if (!benchSameRun(result, shown) || !benchCanApply(result) || !benchRecipeMatches(result, row)) {
-        if (result && result.state === 'done') genBenchLast[slot] = result;
+        // What the server says now replaces what this page showed, in both places
+        // a result is shown from: the old approval (and its button) goes.
+        const live = genBenchLive[slot];
+        if (result && result.state === 'done') {
+            genBenchLast[slot] = result;
+            if (live && live.state === 'done') genBenchLive[slot] = result;
+        } else if (live && live.state === 'done') {
+            delete genBenchLive[slot];
+        }
         genBenchNote[slot] = 'Not applied: ' + ((result && result.cannot_apply) ||
             'the result changed, or does not match this row as it is now') + '.';
         benchRefreshAll();
@@ -4165,8 +4173,8 @@ function benchResultHtml(row, index) {
     if (!result || (!headline && !benchShortWindow(best) && !benchUnproven(result))) return benchNoResultHtml(row);
 
     const unproven = benchUnproven(result);
-    const applied = result.tunable === false || benchPrecisionOnly(result) ||
-        (!unproven && benchAlreadyApplied(row, best, result.processor));
+    const applied = !unproven && (result.tunable === false || benchPrecisionOnly(result) ||
+        benchAlreadyApplied(row, best, result.processor));
     const tuned = !unproven && result.tunable !== false && benchHasPools(best) &&
         typeof best.speedup === 'number' && best.speedup > 1.005;
 
@@ -4467,7 +4475,9 @@ function benchHostHtml(result) {
 
 // The tuning story: what was tried, what each trial showed, what was kept.
 function benchStoryHtml(result, row, index, applied) {
-    if (benchPrecisionOnly(result)) {
+    // What the result is comes first: an unfinished, unchecked or superseded run
+    // says so, whatever kind of run it was.
+    if (benchPrecisionOnly(result) || benchUnproven(result)) {
         return '<p class="bench-res__conclusion">' + escapeHtml(benchConclusion(result, applied)) + '</p>';
     }
     if (result.tunable === false) {
@@ -4550,8 +4560,13 @@ function benchTrialWindow(trial) {
 
 function benchConclusion(result, applied) {
     if (benchUnproven(result)) {
+        const status = benchStatus(result);
+        if (status === 'superseded') {
+            return 'This result was not kept: ' + (result.superseded || 'the row or the machine changed while it ran') +
+                '. These are the numbers it measured; none of its settings can be applied, even if the row or the machine goes back to what it measured.';
+        }
         const why = benchUnprovenReason(result);
-        return (result.outcome === 'incomplete'
+        return (status === 'incomplete'
             ? 'The search did not finish' + (why ? ' (' + why + ')' : '') + ': these are the numbers it measured, and none of its settings can be applied.'
             : 'This result could not be checked' + (why ? ' (' + why + ')' : '') + ', so none of its settings can be applied.') +
             ' Benchmark again to tune this row.';
@@ -4611,16 +4626,26 @@ function benchMachineConnected(result) {
     return measured === 'local' || genProcessors.some((p) => p.name === measured);
 }
 
-// A finished benchmark whose search did not finish, or whose evidence the
-// server could not check: shown as measured, never applied, never a rate.
+// A finished benchmark whose search did not finish, whose evidence the server
+// could not check, or that was superseded before it finished: shown as
+// measured, never applied, never a rate (nor part of the All view's total).
 function benchUnproven(result) {
     return !!result && result.state === 'done' && !benchVerified(result);
 }
 
-// Complete, and checked by the server's current rules (`verified_by`): what
-// an older release stored, or a result the server did not accept, is neither.
+// What a finished result is, as the server says it (`status`): `verified`,
+// `incomplete`, `unverified` or `superseded`. A result without one (an older
+// server) is taken as no better than unverified.
+function benchStatus(result) {
+    if (!result || result.state !== 'done') return null;
+    if (typeof result.status === 'string') return result.status;
+    return result.outcome === 'incomplete' ? 'incomplete' : 'unverified';
+}
+
+// Complete, and checked by the server's current rules: what an older release
+// stored, a result the server did not accept, or one it did not keep is not.
 function benchVerified(result) {
-    return !!result && result.outcome === 'complete' && typeof result.verified_by === 'number';
+    return benchStatus(result) === 'verified';
 }
 
 // A benchmark that measured the precision only, at the machine's pools as
@@ -4651,7 +4676,9 @@ function benchRecipeMatches(result, row) {
 }
 
 function benchUnprovenLabel(result) {
-    return result.outcome === 'incomplete' ? 'search did not finish' : 'not verified';
+    const status = benchStatus(result);
+    if (status === 'superseded') return 'not kept: measured for a recipe or machine that changed';
+    return status === 'incomplete' ? 'search did not finish' : 'not verified';
 }
 
 // The server's reason in words a person reads.

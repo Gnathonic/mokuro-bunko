@@ -47,8 +47,8 @@ pub const LIST_LIMIT: usize = 16;
 /// The longest name (a stage key, a device, a format, a reason) a result may use.
 pub const NAME_LIMIT: usize = 64;
 
-/// The widest pool a result may set.
-pub const WIDTH_LIMIT: u64 = 256;
+/// The widest pool a result may set: the most workers an owner may give a stage.
+pub const WIDTH_LIMIT: u64 = bunko_core::generations::MAX_STAGE_WORKERS as u64;
 
 /// The longest explanation of a format pick kept.
 const WHY_LIMIT: usize = 512;
@@ -77,11 +77,12 @@ pub struct Asked<'a> {
     pub row: &'a Generation,
 }
 
-/// What the processor said: its `bench_done`, whether this attempt said `bench_ready`
-/// first, and whether anything it said was over the bounds (then never stored).
+/// What the processor said: its `bench_done`, this attempt's `bench_ready` (where the
+/// row's stages run), and whether anything it said was over the bounds (then never
+/// stored).
 pub struct Heard<'a> {
     pub done: &'a Map<String, Value>,
-    pub ready: bool,
+    pub ready: Option<&'a Map<String, Value>>,
     pub oversized: bool,
 }
 
@@ -106,6 +107,9 @@ pub struct Accepted {
     pub widths: Map<String, Value>,
     /// The stages it moved, and where.
     pub moved: Map<String, Value>,
+    /// Where the row's stages ran (`bench_ready`): a device pin the machine did not
+    /// honour is replaced by it ([`tables`]).
+    pub placed: Map<String, Value>,
     /// The pools the result names as searched: only those may change.
     pub searched: BTreeSet<String>,
     /// The precision the search settled on (rows with a precision only), its mode, the
@@ -136,11 +140,20 @@ fn check(asked: &Asked<'_>, heard: &Heard<'_>) -> Result<Option<Accepted>, Strin
             "the processor said more than a benchmark ever says, so none of it is kept".into(),
         );
     }
-    if done.get("evidence").and_then(Value::as_u64).unwrap_or(0) < 1 {
-        return Err(
-            "the processor does not say what its search covered (an older version): the numbers are shown, nothing is kept"
-                .into(),
-        );
+    match done.get("evidence").and_then(Value::as_u64).unwrap_or(0) {
+        v if v == u64::from(bunko_proto::BENCH_EVIDENCE) => {}
+        0 => {
+            return Err(
+                "the processor does not say what its search covered (an older version): the numbers are shown, nothing is kept"
+                    .into(),
+            );
+        }
+        _ => {
+            return Err(
+                "the processor's evidence is a version this library does not know: the numbers are shown, nothing is kept"
+                    .into(),
+            );
+        }
     }
     let request = done
         .get("request")
@@ -157,9 +170,9 @@ fn check(asked: &Asked<'_>, heard: &Heard<'_>) -> Result<Option<Accepted>, Strin
         Some(evidence::INCOMPLETE) => return Ok(None),
         _ => return Err("the result does not say whether its search finished".into()),
     }
-    if !heard.ready {
+    let Some(ready) = heard.ready else {
         return Err("the processor never said it was ready for this benchmark".into());
-    }
+    };
     let row = asked.row;
     let best = done
         .get("best")
@@ -191,14 +204,29 @@ fn check(asked: &Asked<'_>, heard: &Heard<'_>) -> Result<Option<Accepted>, Strin
     {
         return Err("the best trial has no rate".into());
     }
-    let widths = table(best, "stage_workers", row.stage_keys(), |v| {
-        v.as_u64()
-            .filter(|w| (1..=WIDTH_LIMIT).contains(w))
-            .map(Value::from)
-    })?;
-    let moved = table(best, "stage_device", row.device_stage_keys(), |v| {
-        v.as_str().filter(|d| device(d)).map(Value::from)
-    })?;
+    let device_id = |v: &Value| v.as_str().filter(|d| device(d)).map(Value::from);
+    let widths = table(
+        best.get("stage_workers"),
+        "the best trial's stage_workers",
+        row.stage_keys(),
+        |v| {
+            v.as_u64()
+                .filter(|w| (1..=WIDTH_LIMIT).contains(w))
+                .map(Value::from)
+        },
+    )?;
+    let moved = table(
+        best.get("stage_device"),
+        "the best trial's stage_device",
+        row.device_stage_keys(),
+        device_id,
+    )?;
+    let placed = table(
+        ready.get("stage_device"),
+        "bench_ready's stage_device",
+        row.device_stage_keys(),
+        device_id,
+    )?;
     let searched: BTreeSet<String> = if asked.precision_only {
         BTreeSet::new()
     } else {
@@ -233,9 +261,15 @@ fn check(asked: &Asked<'_>, heard: &Heard<'_>) -> Result<Option<Accepted>, Strin
             .filter(|p| policy::is_format(p))
             .ok_or("the result does not say which precision it settled on")?;
         precision = Some(p.to_string());
-        precision_mode = name(done.get("precision_mode"))
-            .and_then(|m| policy::normalize_mode(Some(m)))
-            .map(str::to_string);
+        precision_mode = match done.get("precision_mode") {
+            None | Some(Value::Null) => None,
+            Some(m) => Some(
+                name(Some(m))
+                    .and_then(|m| policy::normalize_mode(Some(m)))
+                    .ok_or("the result's precision mode is not one the library knows")?
+                    .to_string(),
+            ),
+        };
         if let Some(tried) = done.get("precision_trials") {
             precision_trials = Some(
                 format_contest(tried, true)
@@ -254,6 +288,7 @@ fn check(asked: &Asked<'_>, heard: &Heard<'_>) -> Result<Option<Accepted>, Strin
         best: numbers,
         widths,
         moved,
+        placed,
         searched,
         precision,
         precision_mode,
@@ -275,28 +310,27 @@ fn device(d: &str) -> bool {
             .is_some_and(|n| !n.is_empty() && n.len() <= 4 && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// `best[key]`: a table over `keys` (the row's stages) whose every value `value` reads.
+/// A table (`what`, absent: empty) over `keys` (the row's stages) whose every value
+/// `value` reads.
 fn table(
-    best: &Map<String, Value>,
-    key: &str,
+    t: Option<&Value>,
+    what: &str,
     keys: &[&str],
     value: impl Fn(&Value) -> Option<Value>,
 ) -> Result<Map<String, Value>, String> {
-    let Some(t) = best.get(key) else {
+    let Some(t) = t else {
         return Ok(Map::new());
     };
     let t = t
         .as_object()
         .filter(|t| t.len() <= LIST_LIMIT)
-        .ok_or_else(|| format!("the best trial's {key} is not a table the library reads"))?;
+        .ok_or_else(|| format!("{what} is not a table the library reads"))?;
     let mut out = Map::new();
     for (k, v) in t {
         if !keys.contains(&k.as_str()) {
-            return Err(format!(
-                "the best trial's {key} names a stage {k} this row does not have"
-            ));
+            return Err(format!("{what} names a stage {k} this row does not have"));
         }
-        let v = value(v).ok_or_else(|| format!("the best trial's {key} of {k} is {v}"))?;
+        let v = value(v).ok_or_else(|| format!("{what} of {k} is {v}"))?;
         out.insert(k.clone(), v);
     }
     Ok(out)
@@ -364,11 +398,10 @@ pub fn serialized_len(v: &impl serde::Serialize) -> usize {
 /// names it as searched: to the width it measured best, or back to `auto` when the
 /// derivation won. Every pool it does not name keeps what the row has (a pin, or
 /// nothing). Every queue pin is kept. The device pins (an unhonoured one replaced by
-/// where the row ran, `placed`), then the stages the result moved.
+/// where the row ran, [`Accepted::placed`]), then the stages the result moved.
 pub fn tables(
     row: &Generation,
     accepted: &Accepted,
-    placed: Option<&Value>,
 ) -> (Map<String, Value>, Map<String, Value>, Map<String, Value>) {
     let auto = crate::ocr::profiles::POOL_AUTO;
     let mut workers: Map<String, Value> = row
@@ -396,7 +429,9 @@ pub fn tables(
         .map(|(k, v)| (k.clone(), Value::from(*v)))
         .collect();
     let moved = Value::Object(accepted.moved.clone());
-    let devices = super::bench::placement_to_apply(&row.pools.stage_device, placed, Some(&moved));
+    let placed = Value::Object(accepted.placed.clone());
+    let devices =
+        super::bench::placement_to_apply(&row.pools.stage_device, Some(&placed), Some(&moved));
     (workers, capacity, devices)
 }
 
@@ -416,6 +451,7 @@ mod tests {
             best: Map::new(),
             widths: widths.as_object().cloned().unwrap(),
             moved: Map::new(),
+            placed: Map::new(),
             searched: searched.iter().map(|s| s.to_string()).collect(),
             precision: None,
             precision_mode: None,
@@ -438,7 +474,6 @@ mod tests {
         let (workers, capacity, _) = tables(
             &r,
             &accepted(&["detect", "engine"], json!({"detect": 4, "post": 1})),
-            None,
         );
         assert_eq!(
             Value::Object(workers),
@@ -447,7 +482,7 @@ mod tests {
         assert_eq!(Value::Object(capacity), json!({"post": 8}));
 
         // Nothing pinned, the derivation won: nothing written.
-        let (workers, _, _) = tables(&row(), &accepted(&["engine"], json!({})), None);
+        let (workers, _, _) = tables(&row(), &accepted(&["engine"], json!({})));
         assert!(workers.is_empty(), "{workers:?}");
     }
 
