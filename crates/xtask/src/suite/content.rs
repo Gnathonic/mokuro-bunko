@@ -199,17 +199,21 @@ pub fn unstaged_tested(root: &Path, read_by_tests: &[String]) -> Result<Vec<GitN
 /// The fingerprint of the content a run tests (hex SHA-256): the salt, then the working
 /// tree as the run sees it, one entry per path that is not documentation, sorted by path:
 /// the path, its mode (`100644`, `100755` for an executable file, `120000` for a
-/// symlink, `160000` for a submodule, `dir` for an untracked folder git lists whole) and
-/// the identity of its content, git's blob id. Staging and committing change nothing:
-/// only what is in the working tree counts.
+/// symlink, `160000` for an unchanged submodule) and the identity of its content, git's
+/// blob id. Staging and committing change nothing: only what is in the working tree
+/// counts.
 ///
 /// A file git reports unchanged against the index has the index's mode and blob id. A
 /// changed or untracked one is read: a regular file through `git hash-object
 /// --stdin-paths` (git's clean filters applied, no object written), a symlink by its
-/// target's text (never followed); a tracked file missing from the working tree has no
-/// entry, staged deletion or not. Anything else (a FIFO, a socket), a read error other
-/// than "not found", and a name that is not UTF-8 (its lossy form could stand for
-/// another file) leave no fingerprint: an error saying why.
+/// target's text (never followed); a tracked file missing from the working tree, or
+/// replaced by a folder (git lists the files in it), has no entry, staged deletion or
+/// not. Anything else leaves no fingerprint, with an error saying why: a changed path
+/// below a folder that is a symlink (never looked at), a changed entry that is itself a
+/// folder (a nested repository or a submodule, which git lists as one entry), a FIFO or
+/// a socket, a read error other than "not found", and a name that is not UTF-8 (its
+/// lossy form could stand for another file). In a clone with `core.fileMode=false` a
+/// change of a file's mode alone is not seen: git does not list the file.
 pub fn fingerprint(root: &Path, salt: &str) -> Result<String> {
     let ex = read_exceptions(root)?;
 
@@ -262,6 +266,11 @@ pub fn fingerprint(root: &Path, salt: &str) -> Result<String> {
         .collect();
     let mut files = Vec::new();
     for path in &changed {
+        // Below a folder that is a symlink, the path names a file outside (the folder
+        // a tracked one replaced): never looked at.
+        if let Some(link) = symlinked_ancestor(root, path)? {
+            bail!("{path} is below {link}, a symlink to a folder: its content has no fingerprint");
+        }
         let full = root.join(path);
         let meta = match std::fs::symlink_metadata(&full) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -283,7 +292,17 @@ pub fn fingerprint(root: &Path, salt: &str) -> Result<String> {
             };
             files.push((path.clone(), mode));
         } else if kind.is_dir() {
-            entries.insert(path.clone(), ("dir".to_string(), String::new()));
+            // A tracked file a folder replaced: git lists it as deleted and lists the
+            // files in the folder, which are hashed as files.
+            let tracked_file = index.get(path).is_some_and(|(mode, _)| mode != "160000");
+            if tracked_file {
+                continue;
+            }
+            // An entry git lists whole (a nested repository, a submodule): no identity
+            // of its content is read.
+            bail!(
+                "{path} is a folder git lists as one entry (a nested repository or a submodule): its content has no fingerprint"
+            );
         } else {
             bail!("{path} is neither a file, a symlink nor a folder");
         }
@@ -305,6 +324,27 @@ pub fn fingerprint(root: &Path, salt: &str) -> Result<String> {
         h.update(b"\n");
     }
     Ok(hex::encode(h.finalize()))
+}
+
+/// The first folder above `path` (relative, `/`-separated) inside `root` that is a
+/// symlink, if any; `None` too when a folder above it is gone.
+fn symlinked_ancestor(root: &Path, path: &str) -> Result<Option<String>> {
+    let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+    let mut above = std::path::PathBuf::from(root);
+    for (i, part) in parts[..parts.len().saturating_sub(1)].iter().enumerate() {
+        above.push(part);
+        match std::fs::symlink_metadata(&above) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Ok(Some(parts[..=i].join("/")));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(e).with_context(|| format!("reading {}", parts[..=i].join("/")));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Whether a changed regular file counts as executable: its user execute bit; where the
@@ -957,6 +997,76 @@ mod tests {
         );
         let e = fingerprint(s.repo(), "salt").unwrap_err().to_string();
         assert!(e.contains("a.rs") && e.contains("neither"), "{e}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_parent_directory_never_exposes_its_external_children() {
+        if !have_git() {
+            return;
+        }
+        let s = scratch(&[("a.rs", "fn a() {}\n"), ("assets/input", "inside\n")]);
+        commit(s.repo());
+        // `assets` replaced by a symlink to a folder outside that holds an `input`.
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("input"), "outside\n").unwrap();
+        std::fs::remove_dir_all(s.repo().join("assets")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), s.repo().join("assets")).unwrap();
+        let e = fingerprint(s.repo(), "salt").unwrap_err().to_string();
+        assert!(e.contains("assets") && e.contains("symlink"), "{e}");
+        // Never opened, nor its type read: the external `input` a FIFO, which an open
+        // for reading would block on.
+        std::fs::remove_file(outside.path().join("input")).unwrap();
+        if !Command::new("mkfifo")
+            .arg(outside.path().join("input"))
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            eprintln!("skipped: mkfifo did not run");
+            return;
+        }
+        let e = fingerprint(s.repo(), "salt").unwrap_err().to_string();
+        assert!(e.contains("symlink") && !e.contains("neither"), "{e}");
+    }
+
+    #[test]
+    fn two_different_dirty_directory_states_cannot_reuse_a_pass() {
+        if !have_git() {
+            return;
+        }
+        let s = scratch(&[("a.rs", "fn a() {}\n")]);
+        commit(s.repo());
+        // A nested repository: git lists it as one entry, `nested/`.
+        std::fs::create_dir_all(s.repo().join("nested")).unwrap();
+        sgit(&s.repo().join("nested"), &["init", "-q"]);
+        for text in ["fn x() {}\n", "fn y() {}\n"] {
+            write(s.repo(), "nested/x.rs", text);
+            let e = fingerprint(s.repo(), "salt").unwrap_err().to_string();
+            assert!(e.contains("nested") && e.contains("folder"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_directory_replacing_a_file_keeps_its_fingerprint_when_staged() {
+        if !have_git() {
+            return;
+        }
+        let s = scratch(&[("a.rs", "fn a() {}\n"), ("b.rs", "fn b() {}\n")]);
+        commit(s.repo());
+        // The tracked file `b.rs` replaced by a folder of ordinary files.
+        std::fs::remove_file(s.repo().join("b.rs")).unwrap();
+        write(s.repo(), "b.rs/inner.rs", "fn inner() {}\n");
+        let unstaged = fingerprint(s.repo(), "salt").ok();
+        sgit(s.repo(), &["add", "-A"]);
+        let staged = fingerprint(s.repo(), "salt").ok();
+        assert_eq!(unstaged, staged, "staged and not, never two fingerprints");
+        commit(s.repo());
+        assert_eq!(fingerprint(s.repo(), "salt").ok(), staged);
+        // The folder's content counts.
+        assert!(staged.is_some());
+        write(s.repo(), "b.rs/inner.rs", "fn inner2() {}\n");
+        let edited = fingerprint(s.repo(), "salt").ok();
+        assert!(edited.is_some() && edited != staged);
     }
 
     #[test]

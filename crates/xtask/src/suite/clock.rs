@@ -167,10 +167,13 @@ pub fn summary_for(
             let limit = secs(FAIL);
             let retry = format!("{load} One retry is allowed.");
             match how {
-                // Only nextest's own timeout names the tests it ended.
+                // Only nextest's own timeout names the tests it ended. xtask infers this
+                // stop from a failure past the limit, which an ordinary late failure also
+                // is: the SIGTERM lines are named only as what they would be.
                 Stop::Timeout => format!(
                     "suite: STOPPED at {limit} s of test time in {phase} (limit {limit} s{waited}). \
-                     The tests still running are the SIGTERM lines above.{retry}"
+                     If the runner stopped the run, the tests still running are the SIGTERM \
+                     lines above.{retry}"
                 ),
                 Stop::Ended => format!(
                     "suite: STOPPED at {limit} s of test time in {phase} (limit {limit} s{waited}): \
@@ -321,6 +324,36 @@ mod tests {
     }
 
     #[test]
+    fn an_ordinary_failure_at_the_clock_boundary_does_not_claim_sigterm() {
+        // The main phase failed after 240 s of xtask's time: nextest may have stopped it
+        // or a test may simply have failed late. xtask cannot tell which.
+        let times = t(4, 241);
+        let v = verdict(&times, false, None, Mode::Enforce);
+        assert!(
+            matches!(
+                v,
+                Verdict::Stopped {
+                    phase: TESTS,
+                    how: Stop::Timeout
+                }
+            ),
+            "{v:?}"
+        );
+        let s = summary(&times, &v, Mode::Enforce, Some(2.0));
+        assert!(
+            !s.contains("(limit 240 s). The tests still running are the SIGTERM lines above."),
+            "{s}"
+        );
+        assert!(
+            s.contains(
+                "(limit 240 s). If the runner stopped the run, the tests still running are \
+                 the SIGTERM lines above. Load 2. One retry is allowed."
+            ),
+            "{s}"
+        );
+    }
+
+    #[test]
     fn only_nextests_own_timeout_points_at_the_sigterm_lines() {
         let stopped = |phase, how| Verdict::Stopped { phase, how };
         assert_eq!(
@@ -330,8 +363,9 @@ mod tests {
                 Mode::Enforce,
                 Some(3.5)
             ),
-            "suite: STOPPED at 240 s of test time in tests (limit 240 s). The tests still \
-             running are the SIGTERM lines above. Load 3.5. One retry is allowed."
+            "suite: STOPPED at 240 s of test time in tests (limit 240 s). If the runner \
+             stopped the run, the tests still running are the SIGTERM lines above. Load 3.5. \
+             One retry is allowed."
         );
         assert_eq!(
             summary(

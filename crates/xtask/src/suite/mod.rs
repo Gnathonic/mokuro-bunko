@@ -961,7 +961,12 @@ mod tests {
         for _ in 0..200 {
             let mut probe = Command::new(&fake);
             runner::scrub_git_env(&mut probe);
-            match probe.env("SEEN", tmp.path().join("probe")).output() {
+            // Both files the script appends to are this test's own: a `CALLS` the caller
+            // exported is never written.
+            probe
+                .env("SEEN", tmp.path().join("probe"))
+                .env("CALLS", tmp.path().join("probe-calls"));
+            match probe.output() {
                 Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
                     std::thread::sleep(Duration::from_millis(10))
                 }
