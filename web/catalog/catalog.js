@@ -53,6 +53,11 @@ document.addEventListener('DOMContentLoaded', () => {
     loadCatalog();
     startOcrStatusPolling();
     startEtaTicker();
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && currentView === 'series' && ocrStatus && ocrStatus.active) {
+            updateVolumeOcrBadges();
+        }
+    });
     search.addEventListener('input', () => {
         const query = search.value.toLowerCase().trim();
         if (currentView === 'root') {
@@ -430,7 +435,7 @@ function startOcrStatusPolling() {
 function startEtaTicker() {
     if (ocrEtaTickTimer) clearInterval(ocrEtaTickTimer);
     ocrEtaTickTimer = setInterval(() => {
-        if (currentView === 'series' && ocrStatus && ocrStatus.active) {
+        if (!document.hidden && currentView === 'series' && ocrStatus && ocrStatus.active) {
             updateVolumeOcrBadges();
         }
     }, 1000);

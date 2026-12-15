@@ -560,6 +560,96 @@ async function runTests() {
             await context.close();
         }
 
+        // --- S30: Hidden-tab ETA ticks skipped while hidden, immediate recompute on reveal ---
+        {
+            const baseNowMs = 1_700_000_000_000;
+            const baseNowSec = Math.floor(baseNowMs / 1000);
+            let failStatus = false;
+            const { context, page, errors } = await createStubContext(browser, REPO_WEB, {
+                seriesList: largeLibrary.slice(0, 20),
+                volumeCount: 40,
+                initialOcrStatus: {
+                    active: true,
+                    series: 'Series 0000 & <"Vols"> — The Remarkably Long Chronicle of Everyday Adventures Across Distant Mountain Towns',
+                    volume: 'Volume 02',
+                    percent: 42,
+                    eta_seconds: 120,
+                    updated_at: baseNowSec,
+                },
+                ocrHandler: async (route, st) => {
+                    if (failStatus) return route.fulfill({ status: 503, body: '' });
+                    return route.fulfill({ json: st.ocrStatus });
+                },
+            });
+            await page.clock.install({ time: baseNowMs });
+            await page.addInitScript(() => {
+                let hidden = false;
+                Object.defineProperty(document, 'hidden', {
+                    get: () => hidden,
+                    configurable: true,
+                });
+                Object.defineProperty(document, 'visibilityState', {
+                    get: () => (hidden ? 'hidden' : 'visible'),
+                    configurable: true,
+                });
+                window.__setHidden = (next) => {
+                    hidden = next;
+                    document.dispatchEvent(new Event('visibilitychange'));
+                };
+            });
+
+            const activeSeries = 'Series 0000 & <"Vols"> — The Remarkably Long Chronicle of Everyday Adventures Across Distant Mountain Towns';
+            await page.goto('http://localhost/catalog/#' + encodeURIComponent(activeSeries));
+            await page.waitForSelector('.volume-card[data-volume="Volume 02"] .volume-card__badge--progress');
+            assert.equal(
+                await page.textContent('.volume-card[data-volume="Volume 02"] .volume-card__badge--progress'),
+                'OCR 42% ETA 0:2:00',
+            );
+
+            // Track cover <img> identity and badge DOM mutations while hidden.
+            await page.evaluate(() => {
+                window.__coverImg = document.querySelector('.volume-card[data-volume="Volume 02"] .volume-card__cover img');
+                window.__badgeMutations = 0;
+                const slot = document.querySelector('.volume-card[data-volume="Volume 02"] .volume-card__badges');
+                window.__badgeObserver = new MutationObserver(() => { window.__badgeMutations++; });
+                window.__badgeObserver.observe(slot, { childList: true, subtree: true, characterData: true });
+            });
+
+            // Hide tab and hold polling failures so only the 1s ETA ticker could mutate badges.
+            failStatus = true;
+            await page.evaluate(() => window.__setHidden(true));
+            await page.clock.runFor(25_000);
+            assert.equal(
+                await page.evaluate(() => window.__badgeMutations),
+                0,
+                'hidden tab must not run ETA badge writes',
+            );
+
+            // Reveal tab: first visible ETA must immediately reflect 25s elapsed wall time (120 - 25 = 95s = 0:1:35)
+            // without waiting for the next 1s interval, and cover <img> node must be untouched.
+            await page.evaluate(() => window.__setHidden(false));
+            assert.equal(
+                await page.textContent('.volume-card[data-volume="Volume 02"] .volume-card__badge--progress'),
+                'OCR 42% ETA 0:1:35',
+                'revealed tab must immediately recompute live ETA from elapsed wall time',
+            );
+            assert.equal(
+                await page.evaluate(() => document.querySelector('.volume-card[data-volume="Volume 02"] .volume-card__cover img') === window.__coverImg),
+                true,
+                'cover <img> node must remain unchanged across hide/reveal',
+            );
+
+            // Visible tick continues every second with no drift or duplicate timers.
+            await page.clock.runFor(1000);
+            assert.equal(
+                await page.textContent('.volume-card[data-volume="Volume 02"] .volume-card__badge--progress'),
+                'OCR 42% ETA 0:1:34',
+            );
+
+            assert.deepEqual(errors, [], 'no page errors');
+            await context.close();
+        }
+
         console.log('catalog.mjs: all tests passed');
     } finally {
         await browser.close();
