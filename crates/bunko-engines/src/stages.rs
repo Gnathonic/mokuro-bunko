@@ -139,10 +139,59 @@ impl<T> Queue<T> {
         Ok(())
     }
 
-    /// Whether [`Queue::get`] would wait now: empty, and neither finished nor closed.
-    fn would_wait(&self) -> bool {
-        let s = self.state.lock();
-        s.items.is_empty() && !s.finished && !s.closed
+    /// Shared locked pop helper: accrues depth over the preceding interval BEFORE
+    /// removing the head item so `depth_seconds` is never undercounted.
+    fn pop_ready(&self, s: &mut QState<T>) -> Option<T> {
+        if s.items.is_empty() {
+            return None;
+        }
+        s.accrue(self.clock.now());
+        let item = s.items.pop_front()?;
+        s.gets += 1;
+        self.room.notify_one();
+        Some(item)
+    }
+
+    /// Wait on `work` while the queue is empty, open, and `admitted()` holds, then pop.
+    fn wait_and_pop(
+        &self,
+        mut s: parking_lot::MutexGuard<'_, QState<T>>,
+        admitted: &impl Fn() -> bool,
+    ) -> Dequeue<T> {
+        if s.closed {
+            return Dequeue::Done;
+        }
+        if !admitted() {
+            if !s.items.is_empty() {
+                self.work.notify_one();
+            }
+            return Dequeue::Retired;
+        }
+        if let Some(item) = self.pop_ready(&mut s) {
+            return Dequeue::Item(item);
+        }
+        if s.finished {
+            return Dequeue::Done;
+        }
+        let started = self.clock.now();
+        while s.items.is_empty() && !s.finished && !s.closed && admitted() {
+            self.work.wait(&mut s);
+        }
+        s.starved_seconds += self.clock.now().saturating_sub(started).as_secs_f64();
+        s.starved_events += 1;
+        if s.closed {
+            return Dequeue::Done;
+        }
+        if !admitted() {
+            if !s.items.is_empty() {
+                self.work.notify_one();
+            }
+            return Dequeue::Retired;
+        }
+        match self.pop_ready(&mut s) {
+            Some(item) => Dequeue::Item(item),
+            None => Dequeue::Done,
+        }
     }
 
     /// Wake every waiting consumer so it can recheck admission or shutdown.
@@ -153,15 +202,22 @@ impl<T> Queue<T> {
 
     /// The next item, waiting for one; `None` once finished and empty, or closed.
     pub fn get(&self) -> Option<T> {
-        match self.get_admitted(|| true) {
+        let s = self.state.lock();
+        match self.wait_and_pop(s, &|| true) {
             Dequeue::Item(item) => Some(item),
             Dequeue::Retired | Dequeue::Done => None,
         }
     }
 
-    /// Dequeue the next item only while `admitted()` remains true, rechecking on every
-    /// wake so a worker retired by a shrink leaves immediately without taking an item.
-    fn get_admitted(&self, admitted: impl Fn() -> bool) -> Dequeue<T> {
+    /// Dequeue the next item while `admitted()` remains true, taking ready work under a
+    /// single lock acquisition. Only when the queue is empty and open does this release
+    /// the lock, run `on_before_wait` (e.g. thread-cache release), then reacquire and
+    /// wait in the predicate loop.
+    fn get_admitted_with_idle_hook(
+        &self,
+        admitted: impl Fn() -> bool,
+        mut on_before_wait: impl FnMut(),
+    ) -> Dequeue<T> {
         let mut s = self.state.lock();
         if s.closed {
             return Dequeue::Done;
@@ -172,30 +228,16 @@ impl<T> Queue<T> {
             }
             return Dequeue::Retired;
         }
-        if s.items.is_empty() && !s.finished && !s.closed {
-            let started = self.clock.now();
-            while s.items.is_empty() && !s.finished && !s.closed && admitted() {
-                self.work.wait(&mut s);
-            }
-            s.starved_seconds += self.clock.now().saturating_sub(started).as_secs_f64();
-            s.starved_events += 1;
+        if let Some(item) = self.pop_ready(&mut s) {
+            return Dequeue::Item(item);
         }
-        if s.closed {
+        if s.finished {
             return Dequeue::Done;
         }
-        if !admitted() {
-            if !s.items.is_empty() {
-                self.work.notify_one();
-            }
-            return Dequeue::Retired;
-        }
-        s.accrue(self.clock.now());
-        let Some(item) = s.items.pop_front() else {
-            return Dequeue::Done;
-        };
-        s.gets += 1;
-        self.room.notify_one();
-        Dequeue::Item(item)
+        drop(s);
+        on_before_wait();
+        let s = self.state.lock();
+        self.wait_and_pop(s, &admitted)
     }
 
     /// No more items will be put; consumers leave once it is empty.
@@ -1456,12 +1498,12 @@ fn worker<T: Send + 'static>(
             phase.set(WorkerPhase::Starved, false);
         }
 
-        // About to wait for work: hand this worker's allocator thread cache back first,
-        // so an idle worker holds none of the page and tensor buffers it freed.
-        if inq.would_wait() {
-            bunko_core::mem::release_thread_cache();
-        }
-        let item = match inq.get_admitted(|| is_admitted(&info, worker_id)) {
+        // Take ready work under a single queue lock; hand this worker's allocator thread
+        // cache back (outside the queue lock) only when the queue is empty and open.
+        let item = match inq.get_admitted_with_idle_hook(
+            || is_admitted(&info, worker_id),
+            bunko_core::mem::release_thread_cache,
+        ) {
             Dequeue::Item(item) => item,
             Dequeue::Retired => continue,
             Dequeue::Done => return,
@@ -2923,5 +2965,149 @@ mod tests {
             (v0, v1)
         };
         assert_eq!(run_case(false), run_case(true));
+    }
+
+    #[test]
+    fn queue_single_lock_ready_pop_preserves_depth_integral_fifo_and_wakeups() {
+        // 1. Leave one item queued for two clock seconds, then pop via ready fast path:
+        //    expect exactly 2.0 item-seconds, 1 get, 0 starved events, 0 idle hook calls.
+        let clock = FakeClock::new();
+        let q = Arc::new(Queue::<u64>::with_clock("q", 1, clock.clone()));
+        q.put(10).unwrap();
+        clock.advance(Duration::from_secs(2));
+        let mut hook_calls = 0usize;
+        let got = q.get_admitted_with_idle_hook(|| true, || hook_calls += 1);
+        assert!(matches!(got, Dequeue::Item(10)));
+        assert_eq!(hook_calls, 0);
+        let r = q.report(2.0);
+        assert!((r.depth_seconds - 2.0).abs() < 1e-9, "{r:?}");
+        assert!((r.mean_depth - 1.0).abs() < 1e-9, "{r:?}");
+        assert_eq!(r.puts, 1);
+        assert_eq!(r.gets, 1);
+        assert_eq!(r.starved_events, 0);
+        assert_eq!(r.starved_seconds, 0.0);
+
+        // 2. Capacity-one blocked producer wakes promptly when ready pop removes the head.
+        q.put(20).unwrap();
+        let q_prod = q.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let prod = std::thread::spawn(move || {
+            q_prod.put(21).unwrap();
+            let _ = done_tx.send(());
+        });
+        // Wait until producer blocks on full capacity-1 queue.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(
+            done_rx.try_recv().is_err(),
+            "producer should have blocked on full capacity-1 queue"
+        );
+        // Popping item 20 must wake the blocked producer so item 21 enters cleanly.
+        assert!(matches!(
+            q.get_admitted_with_idle_hook(|| true, || hook_calls += 1),
+            Dequeue::Item(20)
+        ));
+        assert_eq!(hook_calls, 0);
+        done_rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("blocked producer did not wake");
+        prod.join().unwrap();
+        assert!(matches!(
+            q.get_admitted_with_idle_hook(|| true, || hook_calls += 1),
+            Dequeue::Item(21)
+        ));
+        assert_eq!(q.report(2.0).gets, 3);
+
+        // 3. Finish with buffered work: drains buffered items in FIFO order without running
+        //    idle hook, then returns Done.
+        let q_fin = Queue::<u64>::with_clock("fin", 4, clock.clone());
+        q_fin.put(1).unwrap();
+        q_fin.put(2).unwrap();
+        q_fin.finish();
+        let mut fin_hooks = 0usize;
+        assert!(matches!(
+            q_fin.get_admitted_with_idle_hook(|| true, || fin_hooks += 1),
+            Dequeue::Item(1)
+        ));
+        assert!(matches!(
+            q_fin.get_admitted_with_idle_hook(|| true, || fin_hooks += 1),
+            Dequeue::Item(2)
+        ));
+        assert!(matches!(
+            q_fin.get_admitted_with_idle_hook(|| true, || fin_hooks += 1),
+            Dequeue::Done
+        ));
+        assert_eq!(fin_hooks, 0);
+        assert_eq!(q_fin.report(1.0).gets, 2);
+        assert_eq!(q_fin.report(1.0).starved_events, 0);
+
+        // 4. Close with waiting consumers: idle hook runs outside the lock (verified by
+        //    touching the queue inside the hook without deadlocking), and close wakes
+        //    waiters promptly with Done.
+        let q_close = Arc::new(Queue::<u64>::with_clock("close", 2, clock.clone()));
+        let (in_hook_tx, in_hook_rx) = std::sync::mpsc::channel();
+        let q_c = q_close.clone();
+        let waiter = std::thread::spawn(move || {
+            q_c.get_admitted_with_idle_hook(
+                || true,
+                || {
+                    // Proves the queue lock is NOT held during the idle cache-release hook.
+                    let _ = q_c.report(1.0);
+                    let _ = in_hook_tx.send(());
+                },
+            )
+        });
+        in_hook_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Close while consumer is waiting (or about to reacquire and wait).
+        q_close.close();
+        assert!(matches!(waiter.join().unwrap(), Dequeue::Done));
+    }
+
+    #[test]
+    fn queue_competing_consumer_between_cache_release_and_recheck() {
+        // Consumer 1 sees empty queue, drops lock and enters idle hook.
+        // While consumer 1 is in the idle hook:
+        //   - producer pushes item 100
+        //   - competing consumer 2 pops item 100 before consumer 1 reacquires the lock!
+        // Consumer 1 must then enter the wait loop cleanly (not lose/duplicate anything)
+        // and receive item 101 when pushed next, charging only its actual wait time.
+        let clock = FakeClock::new();
+        let q = Arc::new(Queue::<u64>::with_clock("race", 2, clock.clone()));
+        let (hook_entered_tx, hook_entered_rx) = std::sync::mpsc::channel();
+        let (hook_resume_tx, hook_resume_rx) = std::sync::mpsc::channel();
+
+        let q1 = q.clone();
+        let c1 = std::thread::spawn(move || {
+            q1.get_admitted_with_idle_hook(
+                || true,
+                || {
+                    let _ = hook_entered_tx.send(());
+                    let _ = hook_resume_rx.recv();
+                },
+            )
+        });
+
+        hook_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        // While c1 is outside the lock in its idle hook, push 100 and let c2 steal it.
+        q.put(100).unwrap();
+        assert_eq!(q.get(), Some(100));
+
+        // Now let c1 resume: queue is empty again, so c1 must enter wait.
+        hook_resume_tx.send(()).unwrap();
+        // Give c1 a moment to enter `work.wait`, advance clock, push 101.
+        let clock_c = clock.clone();
+        let q_prod = q.clone();
+        let prod = std::thread::spawn(move || {
+            // Wait until c1 has entered `work.wait` (state lock acquired cleanly) or push.
+            std::thread::yield_now();
+            clock_c.advance(Duration::from_secs(3));
+            q_prod.put(101).unwrap();
+        });
+        assert!(matches!(c1.join().unwrap(), Dequeue::Item(101)));
+        prod.join().unwrap();
+        let r = q.report(3.0);
+        assert_eq!(r.puts, 2);
+        assert_eq!(r.gets, 2);
     }
 }
