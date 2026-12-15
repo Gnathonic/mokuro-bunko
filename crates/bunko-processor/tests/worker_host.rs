@@ -205,6 +205,7 @@ fn open(sid: &str) -> Op {
     Op::OpenSession {
         sid: sid.into(),
         generation: row("fake"),
+        live_tune: false,
     }
 }
 

@@ -3,13 +3,15 @@
 ## [Unreleased]
 
 ### Changed
-- **GPU OCR sessions adapt their CPU detector pool width live.** When a session
-  reads on a GPU with an unpinned CPU detector pool, the pipeline widens the
-  detector by one worker at a time when it starves the GPU and narrows it back
-  when it stays blocked or idle, within the host budget, resource limits and
-  stage ceilings, while keeping benchmark trials fixed-width. Utilisation,
-  congestion readouts and stored history now count each width for the time it
-  ran.
+- **GPU OCR sessions adapt their CPU detector pool width live (`ocr.live_tune`,
+  on by default).** When a session reads on a GPU with an unpinned CPU detector
+  pool and the server enables `ocr.live_tune` (set `ocr.live_tune: false` or
+  `MOKURO_OCR_LIVE_TUNE=false` to keep every session fixed-width), the pipeline
+  widens the detector by one worker at a time when it starves the GPU and narrows
+  it back when it stays blocked or idle, within the host budget, resource limits
+  and stage ceilings, while keeping benchmark trials and sessions opened by older
+  servers fixed-width. Utilisation, congestion readouts and stored history now
+  count each width for the time it ran.
 - **Stage workers dequeue ready items under a single queue lock**, releasing
   their allocator thread cache outside the lock only before actually waiting on
   an empty open queue.

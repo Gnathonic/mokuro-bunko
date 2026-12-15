@@ -227,6 +227,7 @@ async fn drive(mut ws: WebSocket, lib: Shared, n: u32) {
         ws.send(op(&Op::OpenSession {
             sid: "s1".into(),
             generation: common::row("fake"),
+            live_tune: false,
         }))
         .await
         .unwrap();
@@ -280,6 +281,7 @@ async fn drive(mut ws: WebSocket, lib: Shared, n: u32) {
                     ws.send(op(&Op::OpenSession {
                         sid: "s2".into(),
                         generation: common::row("fake"),
+                        live_tune: false,
                     }))
                     .await
                     .unwrap();

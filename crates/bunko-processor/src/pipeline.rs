@@ -30,13 +30,17 @@ pub struct MachineInfo {
 /// Why a session is being opened.
 ///
 /// Benchmarks measure fixed stage widths, so live feeder tuning is frozen for
-/// [`SessionPurpose::Benchmark`] and enabled (when the plan is eligible) for
-/// [`SessionPurpose::Volume`].
+/// [`SessionPurpose::Benchmark`]; ordinary volume sessions enable live tuning
+/// (when the plan is eligible) for [`SessionPurpose::Volume`] and stay fixed-width
+/// for [`SessionPurpose::VolumeFixed`] (when `ocr.live_tune` is false or an older
+/// server did not opt in).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SessionPurpose {
-    /// An ordinary volume-processing session (live tuning allowed when eligible).
+    /// An ordinary volume-processing session with live tuning allowed (when eligible).
     #[default]
     Volume,
+    /// An ordinary volume-processing session with live tuning disabled.
+    VolumeFixed,
     /// A benchmark trial (all stage widths stay fixed for the life of the session).
     Benchmark,
 }

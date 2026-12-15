@@ -1111,6 +1111,7 @@ ocr:
   concurrency: 1
   local_processing: true
   autobench: true
+  live_tune: true
   # queue_order: volume   # unset: volume on a MEGA library, generation otherwise
   # preset: default       # written only when it is not what the list implies
   upgrade:
@@ -1134,6 +1135,7 @@ run on this machine.
 | `sessions` | boolean | `true` | Accepted so old files load, and ignored: models always stay loaded between volumes. | Never. |
 | `local_processing` | boolean | `true` | Whether the machine serving the library runs OCR at all. A file edit applies at the next start; the admin panel's Machine card applies it at once (refused when `MOKURO_OCR_LOCAL_PROCESSING` sets it). | `false` on a small always-on server that leaves OCR to [remote processors](#remote-ocr-processors). |
 | `autobench` | boolean | `true` | Benchmark a generation on a machine the first time it is seen there, and apply the widths found, before offering it volumes. At startup. | `false` if you prefer to run the derived settings and benchmark by hand. |
+| `live_tune` | boolean | `true` | Adapt an unpinned CPU detector pool's width live during eligible GPU OCR sessions (`MOKURO_OCR_LIVE_TUNE`). Benchmarks always stay fixed-width, and sessions opened by an older server that does not opt in stay fixed-width. Applies to new sessions (Admin → Settings / `PUT /api/settings/ocr`). | `false` to keep every session strictly fixed at its planned or benchmarked widths. |
 | `queue_order` | string | unset | How the queue takes work: `generation` or `volume` (see [Queue order](#queue-order-by-generation-or-by-volume)). Unset (or `auto`): `volume` on a MEGA library, `generation` otherwise. Live (Admin → OCR). | `volume` to download each archive once (any cloud library with a transfer quota); `generation` for the first generation across the whole library soonest. |
 | `preset` | string | `default` | The [preset](#presets-ready-made-sets-of-layers) the generations list was made from. Setup offers `cpu-pair`, `compare`, `handwriting` and `custom`. Older IDs still load. `config set ocr.preset <name>` (and `MOKURO_OCR_PRESET`) applies that preset to the list. A config without the key is `default` when its list is exactly the default row, else `custom`; one whose list no longer holds its preset's layers loads as `custom`, with a warning. | To switch presets without the admin panel. |
 | `install_from` | string | empty | A folder every install without `--from` takes the backend pack from, exactly as `install-ocr --from` does (the setup's, `install-ocr --if-needed`, the background install): the pack archive of this release (or its parts), checked against `release.json` and `release.json.sig` when they lie beside it, else against the pack's own checksums with a warning. Model files there under their release names are used before the network; the rest download as usual. Empty: the published release. `MOKURO_OCR_INSTALL_FROM` sets it (also for a processor). | A host that cannot reach the release (see [A host without internet](troubleshooting.md)), or a build that is not published. |

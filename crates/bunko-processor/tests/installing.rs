@@ -71,6 +71,7 @@ async fn drive(mut ws: WebSocket, lib: Shared) {
     let open = Op::OpenSession {
         sid: format!("s{}", lib.0.lock().registrations.len()),
         generation: common::row("fake"),
+        live_tune: false,
     };
     ws.send(Message::Text(serde_json::to_string(&open).unwrap().into()))
         .await

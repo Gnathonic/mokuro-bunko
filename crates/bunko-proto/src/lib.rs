@@ -545,6 +545,13 @@ pub enum Op {
     OpenSession {
         sid: String,
         generation: RowSpec,
+        /// Whether this library understands per-width `worker_seconds` reports and
+        /// wants the processor to live-tune an eligible CPU detector pool feeding a
+        /// GPU engine (`ocr.live_tune`). Absent (older library) defaults to `false`
+        /// so an older server never receives varying-width stats it would misread.
+        /// Older processors ignore this field and run fixed-width.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        live_tune: bool,
     },
     Volume(VolumeOp),
     /// Cancel a claim (nothing is recorded for it) or, with no claim, the whole session.
@@ -1016,5 +1023,40 @@ mod tests {
                 .unwrap()
                 .contains("engine_revisions")
         );
+    }
+
+    /// `open_session.live_tune` defaults to false when absent (older server) and is
+    /// omitted on the wire when false.
+    #[test]
+    fn open_session_live_tune_is_optional_and_defaults_false() {
+        let legacy = r#"{"op":"open_session","sid":"s1","generation":{"id":"g-1","name":"nova","engine":"hayai-nova"}}"#;
+        let parsed: Op = serde_json::from_str(legacy).unwrap();
+        match &parsed {
+            Op::OpenSession { sid, live_tune, .. } => {
+                assert_eq!(sid, "s1");
+                assert!(!live_tune, "absent live_tune must default to false");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let wire_off = serde_json::to_string(&parsed).unwrap();
+        assert!(
+            !wire_off.contains("live_tune"),
+            "live_tune=false should be omitted from wire JSON: {wire_off}"
+        );
+
+        let Op::OpenSession {
+            sid, generation, ..
+        } = parsed
+        else {
+            unreachable!()
+        };
+        let enabled = Op::OpenSession {
+            sid,
+            generation,
+            live_tune: true,
+        };
+        let wire_on = serde_json::to_string(&enabled).unwrap();
+        assert!(wire_on.contains(r#""live_tune":true"#), "{wire_on}");
+        assert_eq!(serde_json::from_str::<Op>(&wire_on).unwrap(), enabled);
     }
 }

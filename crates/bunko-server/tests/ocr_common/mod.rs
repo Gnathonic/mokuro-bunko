@@ -83,6 +83,7 @@ pub fn settings(rows: Vec<Generation>) -> Settings {
         local_processing: false,
         concurrency: 1,
         autobench: false,
+        live_tune: true,
         upgrade: UpgradeConfig::default(),
         by_volume: false,
     }

@@ -106,6 +106,7 @@ async fn open(ws: &mut WebSocket) {
     ws.send(op(&Op::OpenSession {
         sid: "s1".into(),
         generation: common::row("fake"),
+        live_tune: false,
     }))
     .await
     .unwrap();

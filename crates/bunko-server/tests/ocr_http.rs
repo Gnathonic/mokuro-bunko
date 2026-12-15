@@ -809,7 +809,10 @@ async fn remote_round_trip_over_a_websocket() {
     let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
     let (mut tx, mut rx) = ws.split();
 
-    let Op::OpenSession { sid, generation } = next_op(&mut rx).await else {
+    let Op::OpenSession {
+        sid, generation, ..
+    } = next_op(&mut rx).await
+    else {
         panic!("expected open_session")
     };
     assert_eq!(generation.engine, "hayai-nova");

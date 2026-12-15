@@ -352,6 +352,14 @@ pub(super) async fn ocr(s: &AdminState, req: &ApiRequest) -> Response {
                     Err(()) => return error(400, "queue_order must be auto, generation or volume"),
                 }
             }
+            if let Some(v) = data.get("live_tune") {
+                let Some(enabled) = v.as_bool() else {
+                    return error(400, "live_tune must be a boolean");
+                };
+                let mut cfg = s2.core().config.write();
+                changed |= cfg.ocr.live_tune != enabled;
+                cfg.ocr.live_tune = enabled;
+            }
             if let Err(r) = save_config(&s2) {
                 return r;
             }
@@ -375,6 +383,11 @@ pub(super) async fn ocr(s: &AdminState, req: &ApiRequest) -> Response {
             && let Some(Value::Object(o)) = body.get_mut("ocr")
         {
             insert_queue_order(o, &snapshot);
+        }
+        if data.contains_key("live_tune")
+            && let Some(Value::Object(o)) = body.get_mut("ocr")
+        {
+            o.insert("live_tune".into(), json!(snapshot.ocr.live_tune));
         }
         merge(&mut body, outcome);
         body.insert("ocr_runtime".into(), ocr.runtime_status(&snapshot));

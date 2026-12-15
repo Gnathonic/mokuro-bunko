@@ -2632,3 +2632,38 @@ fn ended_sessions_keep_at_most_the_newest_few_thousand() {
             .contains_key(&format!("s{}", ENDED_SESSIONS_MAX + extra - 1))
     );
 }
+
+#[test]
+fn open_session_sends_live_tune_flag_according_to_settings() {
+    let mut h = harness(vec![primary()]);
+    h.add("Series/Vol 1.cbz", 4);
+    h.s.settings.live_tune = true;
+    h.at(0.0);
+    let mut p1 = h.connect("box-on", 1);
+    let ops1 = p1.drain();
+    let open1 = ops1.iter().find_map(|o| match o {
+        Op::OpenSession { live_tune, .. } => Some(*live_tune),
+        _ => None,
+    });
+    assert_eq!(
+        open1,
+        Some(true),
+        "live_tune=true must be sent when enabled"
+    );
+
+    let mut h2 = harness(vec![primary()]);
+    h2.add("Series/Vol 1.cbz", 4);
+    h2.s.settings.live_tune = false;
+    h2.at(0.0);
+    let mut p2 = h2.connect("box-off", 1);
+    let ops2 = p2.drain();
+    let open2 = ops2.iter().find_map(|o| match o {
+        Op::OpenSession { live_tune, .. } => Some(*live_tune),
+        _ => None,
+    });
+    assert_eq!(
+        open2,
+        Some(false),
+        "live_tune=false must be sent when disabled"
+    );
+}

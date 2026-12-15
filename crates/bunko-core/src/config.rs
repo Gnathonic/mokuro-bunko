@@ -390,6 +390,10 @@ pub struct OcrConfig {
     pub sessions: bool,
     pub local_processing: bool,
     pub autobench: bool,
+    /// `ocr.live_tune` (`MOKURO_OCR_LIVE_TUNE`): adapt an unpinned CPU detector pool
+    /// width live during eligible GPU OCR sessions (default `true`; benchmarks stay
+    /// fixed-width).
+    pub live_tune: bool,
     pub generations: Vec<Generation>,
     pub upgrade: UpgradeConfig,
     /// The Vulkan pack's runtimes in order of preference (docs/rust-port/VULKAN.md).
@@ -416,6 +420,7 @@ impl Default for OcrConfig {
             sessions: true,
             local_processing: true,
             autobench: true,
+            live_tune: true,
             generations: generations::default_generations(),
             upgrade: UpgradeConfig::default(),
             vulkan_backends: VULKAN_RUNTIMES.iter().map(|s| s.to_string()).collect(),
@@ -1492,6 +1497,7 @@ impl Config {
         c.ocr.sessions = get_bool(&s, "ocr", "sessions", true)?;
         c.ocr.local_processing = get_bool(&s, "ocr", "local_processing", true)?;
         c.ocr.autobench = get_bool(&s, "ocr", "autobench", true)?;
+        c.ocr.live_tune = get_bool(&s, "ocr", "live_tune", true)?;
         let parsed =
             generations::parse_generation_list(s.get("generations").unwrap_or(&Value::Null))?;
         c.apply_parsed_generations(parsed);
@@ -1539,6 +1545,7 @@ impl Config {
                 "sessions",
                 "local_processing",
                 "autobench",
+                "live_tune",
                 "generations",
                 "upgrade",
                 "vulkan_backends",
@@ -1792,6 +1799,7 @@ impl Config {
             "sessions": self.ocr.sessions,
             "local_processing": self.ocr.local_processing,
             "autobench": self.ocr.autobench,
+            "live_tune": self.ocr.live_tune,
             "generations": self.ocr.generations.iter().map(Generation::to_value).collect::<Vec<_>>(),
         });
         if self.ocr.vulkan_backends != OcrConfig::default().vulkan_backends {
@@ -1980,6 +1988,7 @@ impl Config {
             "ocr.sessions" => self.ocr.sessions = b()?,
             "ocr.local_processing" => self.ocr.local_processing = b()?,
             "ocr.autobench" => self.ocr.autobench = b()?,
+            "ocr.live_tune" => self.ocr.live_tune = b()?,
             "ocr.vulkan_backends" => {
                 let list = split_list(value);
                 validate_vulkan_backends(&list)?;
@@ -2073,6 +2082,7 @@ impl Config {
         "ocr.sessions",
         "ocr.local_processing",
         "ocr.autobench",
+        "ocr.live_tune",
         "ocr.vulkan_backends",
         "ocr.queue_order",
         "ocr.generations",
@@ -3268,5 +3278,37 @@ mod tests {
             .unwrap();
         assert!(c.storage.library.folder_roots.is_empty());
         assert!(LibraryConfig::KEYS.contains(&"folder_roots"));
+    }
+
+    #[test]
+    fn ocr_live_tune_defaults_on_and_round_trips() {
+        assert!(Config::default().ocr.live_tune);
+        assert!(Config::KEYS.contains(&"ocr.live_tune"));
+
+        let c = Config::from_value(&yaml("ocr:\n  live_tune: false\n")).unwrap();
+        assert!(!c.ocr.live_tune);
+        let v = c.to_value();
+        assert_eq!(v["ocr"]["live_tune"], json!(false));
+        assert!(!Config::from_value(&v).unwrap().ocr.live_tune);
+
+        let c_default = Config::from_value(&yaml("ocr: {}\n")).unwrap();
+        assert!(c_default.ocr.live_tune);
+        assert_eq!(c_default.to_value()["ocr"]["live_tune"], json!(true));
+
+        assert!(
+            Config::from_value(&yaml("ocr:\n  live_tune: sometimes\n")).is_err(),
+            "non-boolean ocr.live_tune must be rejected"
+        );
+
+        let mut c = Config::default();
+        c.set_by_dotted_key("ocr.live_tune", "false").unwrap();
+        assert!(!c.ocr.live_tune);
+        c.set_by_dotted_key("ocr.live_tune", "true").unwrap();
+        assert!(c.ocr.live_tune);
+        assert!(c.set_by_dotted_key("ocr.live_tune", "maybe").is_err());
+
+        c.apply_env_overrides(|k: &str| (k == "MOKURO_OCR_LIVE_TUNE").then(|| "false".to_string()))
+            .unwrap();
+        assert!(!c.ocr.live_tune);
     }
 }

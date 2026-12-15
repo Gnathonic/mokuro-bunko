@@ -108,11 +108,12 @@ async fn benchmark_opens_freeze_live_tuning_while_volume_sessions_enable_it() {
         "expected only Benchmark opens during bench, got {bench_purposes:?}"
     );
 
-    // 2. Run an ordinary volume session: open must receive `SessionPurpose::Volume`.
+    // 2. Run an ordinary volume session with live_tune=true: open must receive `SessionPurpose::Volume`.
     link.ops
         .send(Op::OpenSession {
             sid: "s1".into(),
-            generation: spec,
+            generation: spec.clone(),
+            live_tune: true,
         })
         .await
         .unwrap();
@@ -140,4 +141,65 @@ async fn benchmark_opens_freeze_live_tuning_while_volume_sessions_enable_it() {
     let _ = until_exit(&mut link.events, "s1", 10).await;
     let vol_purposes = std::mem::take(&mut *purposes.lock().unwrap());
     assert_eq!(vol_purposes, vec![SessionPurpose::Volume]);
+
+    // 3. Run an ordinary volume session with live_tune=false: open must receive `SessionPurpose::VolumeFixed`.
+    link.ops
+        .send(Op::OpenSession {
+            sid: "s2".into(),
+            generation: spec,
+            live_tune: false,
+        })
+        .await
+        .unwrap();
+    link.ops
+        .send(Op::CloseSession { sid: "s2".into() })
+        .await
+        .unwrap();
+    let _ = until_exit(&mut link.events, "s2", 10).await;
+    let fixed_purposes = std::mem::take(&mut *purposes.lock().unwrap());
+    assert_eq!(fixed_purposes, vec![SessionPurpose::VolumeFixed]);
+}
+
+#[tokio::test]
+async fn legacy_open_session_json_does_not_enable_live_tuning() {
+    let dir = tempfile::tempdir().unwrap();
+    let purposes = Arc::new(Mutex::new(Vec::new()));
+    let pipeline = Arc::new(RecordingPipeline {
+        inner: FakePipeline::new(FakeConfig {
+            page_delay: Duration::from_millis(1),
+            ..FakeConfig::default()
+        }),
+        purposes: purposes.clone(),
+    });
+    let mut link = LocalProcessor::spawn_with(
+        pipeline,
+        LocalConfig {
+            results_dir: dir.path().join("results"),
+        },
+        BenchConfig::default(),
+    );
+
+    // An older server sends `open_session` without any `live_tune` opt-in bit.
+    let mut spec = row("hayai-nova");
+    spec.precision = "fp32".into();
+    let legacy_wire = serde_json::json!({
+        "op": "open_session",
+        "sid": "s-legacy",
+        "generation": spec,
+    });
+    let op: Op = serde_json::from_value(legacy_wire).unwrap();
+    link.ops.send(op).await.unwrap();
+    link.ops
+        .send(Op::CloseSession {
+            sid: "s-legacy".into(),
+        })
+        .await
+        .unwrap();
+    let _ = until_exit(&mut link.events, "s-legacy", 10).await;
+    let opened = std::mem::take(&mut *purposes.lock().unwrap());
+    assert_eq!(
+        opened,
+        vec![SessionPurpose::VolumeFixed],
+        "an older server without live_tune opt-in must open fixed-width"
+    );
 }
