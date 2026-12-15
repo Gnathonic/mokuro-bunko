@@ -1127,8 +1127,6 @@ mod tests {
         assert!(!hint.contains(&*library.to_string_lossy()), "{hint}");
     }
 
-    // A sparse fixture file is made with std::fs on purpose.
-    #[allow(clippy::disallowed_methods)]
     #[test]
     fn the_disk_row_warns_under_the_floor_and_for_budgets_larger_than_the_disk() {
         use bunko_remote::disk::Space;
@@ -1164,6 +1162,8 @@ mod tests {
         assert_eq!(r.verdict, Verdict::Warn, "{r:?}");
     }
 
+    // A sparse fixture file is made with std::fs on purpose.
+    #[allow(clippy::disallowed_methods)]
     #[test]
     fn spool_needs_two_archives_per_lane() {
         let dir = tempfile::tempdir().unwrap();
