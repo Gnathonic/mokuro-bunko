@@ -217,14 +217,11 @@ impl Drop for Server {
 #[ignore = "resident memory of a real server; run with --ignored on Linux"]
 fn a_loaded_then_trickled_server_stays_within_its_memory_budget() {
     let env = common::Env::new();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    env.write_config(&format!(
-        "server:\n  host: 127.0.0.1\n  port: {port}\nregistration:\n  allow_anonymous_browse: true\n  allow_anonymous_download: true\ncatalog:\n  enabled: true\nupdate:\n  check: false\n  auto: false\n"
-    ));
+    // Port 0: the server binds a free port and says which (a port picked here and
+    // released could be taken before the server binds it).
+    env.write_config(
+        "server:\n  host: 127.0.0.1\n  port: 0\nregistration:\n  allow_anonymous_browse: true\n  allow_anonymous_download: true\ncatalog:\n  enabled: true\nupdate:\n  check: false\n  auto: false\n",
+    );
     make_library(&env.storage().join("library"));
     env.cmd()
         .args([
@@ -248,14 +245,20 @@ fn a_loaded_then_trickled_server_stays_within_its_memory_budget() {
     let pid = child.id();
     let stdout = child.stdout.take().unwrap();
     let _server = Server(child);
+    let (port_tx, bound) = mpsc::channel();
     let (passed_tx, passed) = mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if line.contains("full pass done") {
+            if let Some(port) = common::bound_port(&line) {
+                let _ = port_tx.send(port);
+            } else if line.contains("full pass done") {
                 let _ = passed_tx.send(());
             }
         }
     });
+    let port = bound
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the server binds its port");
     passed
         .recv_timeout(Duration::from_secs(300))
         .expect("the first metadata pass finishes");
@@ -397,14 +400,11 @@ fn write_dense_volume(
 #[ignore = "resident memory of a real server during a cold pass over large sidecars; run with --ignored on Linux"]
 fn cold_first_metadata_pass_stays_within_its_memory_budget() {
     let env = common::Env::new();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    env.write_config(&format!(
-        "server:\n  host: 127.0.0.1\n  port: {port}\nregistration:\n  allow_anonymous_browse: true\n  allow_anonymous_download: true\ncatalog:\n  enabled: true\nupdate:\n  check: false\n  auto: false\n"
-    ));
+    // Port 0: the server binds a free port and says which (a port picked here and
+    // released could be taken before the server binds it).
+    env.write_config(
+        "server:\n  host: 127.0.0.1\n  port: 0\nregistration:\n  allow_anonymous_browse: true\n  allow_anonymous_download: true\ncatalog:\n  enabled: true\nupdate:\n  check: false\n  auto: false\n",
+    );
     let library = env.storage().join("library");
     for s in 0..20 {
         write_volume(&library, &format!("Sample Series {s:02}"), 1, s, s);
