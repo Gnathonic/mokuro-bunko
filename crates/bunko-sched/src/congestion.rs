@@ -449,6 +449,9 @@ pub fn build_record(summary: &Object, volume: &str, at: f64, timing: VolumeTimin
                 "blocked_pct".into(),
                 stage.get("blocked_pct").cloned().unwrap_or(Value::Null),
             );
+            if truthy(stage.get("device_bound")) {
+                row.insert("device_bound".into(), Value::Bool(true));
+            }
             stages.push(Value::Object(row));
             if let Some(Value::Object(queue)) = stage.get("queue")
                 && truthy(queue.get("name"))
@@ -549,6 +552,7 @@ pub fn average_runs(runs: &[Value]) -> Option<Object> {
         name: Value,
         device: Value,
         fused: bool,
+        device_bound: bool,
     }
     let mut order: Vec<(String, Acc)> = Vec::new();
     for run in &usable {
@@ -580,6 +584,7 @@ pub fn average_runs(runs: &[Value]) -> Option<Object> {
                             name: Value::Null,
                             device: Value::Null,
                             fused: false,
+                            device_bound: false,
                         },
                     ));
                     order.len() - 1
@@ -597,6 +602,7 @@ pub fn average_runs(runs: &[Value]) -> Option<Object> {
                 Value::from("cpu")
             };
             acc.fused = truthy(stage.get("fused"));
+            acc.device_bound |= truthy(stage.get("device_bound"));
             collect(&mut acc.busy, stage.get("busy_pct"));
             collect(&mut acc.starved, stage.get("starved_pct"));
             collect(&mut acc.blocked, stage.get("blocked_pct"));
@@ -666,6 +672,7 @@ pub fn average_runs(runs: &[Value]) -> Option<Object> {
         vrow.insert("name".into(), acc.name.clone());
         vrow.insert("device".into(), acc.device.clone());
         vrow.insert("fused".into(), Value::Bool(acc.fused));
+        vrow.insert("device_bound".into(), Value::Bool(acc.device_bound));
         vrow.insert("items".into(), Value::from(avg_round(&acc.items)));
         let prefix = format!("{key}->");
         vrow.insert(
@@ -1041,10 +1048,24 @@ mod tests {
         assert_eq!(rec["stages"][0]["busy_pct"], json!(60.0));
         assert_eq!(rec["stages"][0]["blocked_pct"], json!(20.0));
         assert_eq!(rec["stages"][0]["starved_pct"], json!(20.0));
-        let avg = average_runs(&[Value::Object(rec)]).unwrap();
+        assert_eq!(rec["stages"][1]["device_bound"], json!(true));
+        let avg = average_runs(&[Value::Object(rec.clone())]).unwrap();
         assert_eq!(avg["stages"][0]["busy_pct"], json!(60));
         assert_eq!(avg["stages"][0]["blocked_pct"], json!(20));
         assert_eq!(avg["stages"][0]["starved_pct"], json!(20));
+        assert_eq!(
+            avg["verdict"],
+            json!("engine busy 90% on the gpu:0 — it sets the pace and cannot be widened")
+        );
+        // Legacy stored record without `device_bound` still averages via the fallback.
+        let mut legacy_rec = rec;
+        if let Some(Value::Array(st)) = legacy_rec.get_mut("stages")
+            && let Some(Value::Object(eng)) = st.get_mut(1)
+        {
+            eng.remove("device_bound");
+        }
+        let legacy_avg = average_runs(&[Value::Object(legacy_rec)]).unwrap();
+        assert_eq!(legacy_avg["stages"][0]["busy_pct"], json!(60));
 
         // Narrowed 4 -> 1 (4 for 1 s, 1 for 9 s => 13 worker-seconds, current workers = 1).
         let narrowed = json!({

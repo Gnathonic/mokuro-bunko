@@ -477,12 +477,29 @@ fn congestion_matches_python() {
             volume_seconds: case["volume_seconds"].as_f64(),
             volume_first: case["volume_first"].as_bool().unwrap(),
         };
-        let got = congestion::build_record(
+        let mut got = congestion::build_record(
             &obj(&case["summary"]),
             case["volume"].as_str().unwrap(),
             f(&case["at"]),
             timing,
         );
+        // 0.8 preserves `device_bound: true` on stored stage rows so `average_runs` does
+        // not recommend widening a device-bound GPU stage (0.5.2 dropped the field).
+        if let (Some(Value::Array(in_stages)), Some(Value::Array(out_stages))) =
+            (case["summary"].get("stages"), got.get_mut("stages"))
+        {
+            for (in_s, out_s) in in_stages
+                .iter()
+                .filter_map(Value::as_object)
+                .zip(out_stages.iter_mut().filter_map(Value::as_object_mut))
+            {
+                let bound = py::truthy(in_s.get("device_bound"));
+                assert_eq!(
+                    out_s.remove("device_bound"),
+                    bound.then_some(Value::Bool(true))
+                );
+            }
+        }
         check(&format!("record[{i}]"), &Value::Object(got), &case["out"]);
     }
     for (i, case) in data["average"].as_array().unwrap().iter().enumerate() {

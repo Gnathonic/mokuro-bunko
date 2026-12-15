@@ -357,6 +357,7 @@ impl<T> Queue<T> {
     }
 }
 
+#[derive(Debug)]
 enum Dequeue<T> {
     Item(T, f64),
     Retired,
@@ -2000,6 +2001,22 @@ impl<T: Send + 'static> Pipeline<T> {
     }
 
     #[cfg(test)]
+    pub(crate) fn force_active_probe_for_test(&self, stage: usize, prev_w: u32, new_w: u32) {
+        assert_eq!(self.set_stage_workers(stage, new_w).unwrap(), new_w);
+        let mut t = self.tuner.lock();
+        t.phase = TunePhase::Probe {
+            stage,
+            prev_w,
+            new_w,
+            prev_rate: 1.0,
+            up: new_w > prev_w,
+            state: ProbeState::Measuring {
+                confirmed_windows: 0,
+            },
+        };
+    }
+
+    #[cfg(test)]
     fn wait_live_workers(&self, stage_idx: usize, expected: u32) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -2276,15 +2293,8 @@ mod tests {
     #[test]
     fn ongoing_intervals_are_credited_at_snapshot_without_double_counting() {
         let clock = FakeClock::new();
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let release_rx = Arc::new(Mutex::new(release_rx));
-        let entered_tx = Arc::new(Mutex::new(entered_tx));
-        let gate: StageFn<u64> = Arc::new(move |x| {
-            let _ = entered_tx.lock().send(());
-            let _ = release_rx.lock().recv();
-            x
-        });
+        let gate = StageGate::new();
+        let g = gate.clone();
         let p = Pipeline::start_with_options(
             "t",
             vec![StageDef {
@@ -2296,7 +2306,10 @@ mod tests {
                 ceiling: 1,
                 auto_tune: false,
                 capacity: 1,
-                run: gate,
+                run: Arc::new(move |x| {
+                    g.enter();
+                    x
+                }),
             }],
             2,
             None,
@@ -2307,6 +2320,7 @@ mod tests {
             },
         )
         .unwrap();
+        let _open = OpenOnDrop(vec![gate.clone()]);
 
         // Starved for 2 s before any item arrives.
         clock.advance(Duration::from_secs(2));
@@ -2322,7 +2336,8 @@ mod tests {
 
         // Enter item 1: busy for 3 s, snapshot mid-item, then 2 s more before releasing.
         p.put(1).unwrap();
-        entered_rx.recv().unwrap();
+        gate.wait_waiting(1);
+        p.wait_stage_phases(0, 1, 0, 0);
         clock.advance(Duration::from_secs(3));
         let r_mid = p.report();
         assert!((r_mid.stages[0].starved_seconds - 2.0).abs() < 1e-9);
@@ -2330,7 +2345,7 @@ mod tests {
         assert!((r_mid.stages[0].utilisation - 0.6).abs() < 1e-9);
 
         clock.advance(Duration::from_secs(2));
-        release_tx.send(()).unwrap();
+        gate.release(1);
         assert_eq!(p.take(), Some(1));
 
         // After completion, total busy is 5.0 (no double counting of the first 3 s).
@@ -2343,6 +2358,7 @@ mod tests {
         assert!((delta.stages[0].busy_seconds - 2.0).abs() < 1e-9);
         assert!((delta.stages[0].utilisation - 1.0).abs() < 1e-9);
 
+        gate.open_all();
         p.shutdown();
     }
 
@@ -2892,7 +2908,9 @@ mod tests {
         .unwrap();
         let _open = OpenOnDrop(vec![gate.clone()]);
 
-        // All 4 workers start starved waiting in `inq.get_admitted`.
+        // Wait until all 4 workers are actually blocked in `inq.work.wait` (M4), not just
+        // initialized in the `Starved` phase.
+        p.queues[0].wait_waiting_consumers(4);
         p.wait_stage_phases(0, 0, 0, 4);
 
         // Shrink to 1 while queue is empty: the 3 excess workers must wake from `get`
@@ -3166,44 +3184,52 @@ mod tests {
         .unwrap();
 
         // Let detect run freely so its workers pack `detect->engine` (cap 1) and block there.
+        // I8: track exact `in_flight` against `desired = 3 + target` (1 engine + 1 queue +
+        // active detect + 1 buffered in `in->detect`) so `put` can NEVER overfill `in->detect`
+        // (cap 8) or deadlock against blocked detect workers; bound the whole scenario.
         let _open = OpenOnDrop(vec![d_gate2.clone(), e_gate2.clone()]);
         d_gate2.open_all();
+        let scenario_deadline = Instant::now() + Duration::from_secs(10);
         let mut next_id = 0u64;
-        // Put enough items to fill engine (1) + detect->engine (1) + 4 blocked detect workers.
-        for _ in 0..6 {
+        let mut in_flight = 0u32;
+        let desired_for = |target: u32| 3 + target; // <= 7 < source_capacity (8)
+        while in_flight < desired_for(4) {
             p2.put(SimItem::ok(next_id)).unwrap();
             next_id += 1;
+            in_flight += 1;
         }
         let mut dn_widths = Vec::new();
         for _ in 0..80 {
+            assert!(
+                Instant::now() < scenario_deadline,
+                "shrink scenario exceeded hard deadline; widths={dn_widths:?}"
+            );
             e_gate2.wait_waiting(1);
             p2.wait_stage_phases(1, 1, 0, 0);
-            // Feed any active detect worker waiting on input until all live detect workers
-            // are blocked on full `detect->engine`.
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                let (busy, blocked, starved) = p2.stage_phases(0);
-                if busy == 0 && starved == 0 && blocked > 0 {
-                    break;
-                }
-                if starved > 0 {
-                    p2.put(SimItem::ok(next_id)).unwrap();
-                    next_id += 1;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "timed out packing detect stage: ({busy}, {blocked}, {starved})"
-                );
-                std::thread::yield_now();
+            let target_w = p2.active_widths()[0];
+            let live_w = p2.live_workers()[0];
+            if in_flight == desired_for(target_w) && live_w == target_w {
+                p2.wait_stage_phases(0, 0, live_w, 0);
             }
-            // Engine takes 1.0 s while all live detect workers are blocked waiting to put.
+            // Engine takes 1.0 s while active detect workers are blocked waiting to put.
             clock2.advance(Duration::from_secs(1));
             e_gate2.release(1);
             assert!(p2.take().is_some());
+            in_flight -= 1;
+            let desired_after = desired_for(p2.active_widths()[0]);
+            while in_flight < desired_after {
+                p2.put(SimItem::ok(next_id)).unwrap();
+                next_id += 1;
+                in_flight += 1;
+            }
             dn_widths.push(p2.active_widths()[0]);
         }
         // Drain remaining in-flight items so every retiring worker finishes handing off.
         while p2.live_workers()[0] > p2.active_widths()[0] {
+            assert!(
+                Instant::now() < scenario_deadline,
+                "drain exceeded hard deadline"
+            );
             e_gate2.wait_waiting(1);
             e_gate2.release(1);
             assert!(p2.take().is_some());
@@ -3297,16 +3323,143 @@ mod tests {
         );
         p.shutdown();
 
-        // Oscillation damping: direct OnlineTuner check across alternating accepted flips.
-        let mut tuner = OnlineTuner::new(2, TuneConfig::default(), Duration::ZERO);
-        // Same-direction wins keep backoff at 0.
-        tuner.last_dir[0] = Some(1);
-        assert_eq!(tuner.backoff[0], 0);
-        // Reversing direction triggers exponential cooldown 2 -> 4 -> 8 -> 16 -> 32 -> 32.
-        for expected in [2, 4, 8, 16, 32, 32] {
-            tuner.apply_backoff(0);
-            assert_eq!(tuner.backoff[0], expected);
+        // M4: Drive a REAL direction flip (+1 accepted, then workload turns blocked and
+        // -1 is accepted) through the pipeline's actual tuner decision code, verifying that
+        // reversing direction sets `last_dir == Some(-1)` and triggers backoff == 2.
+        let f_clock = FakeClock::new();
+        let fd_gate = StageGate::new();
+        let fe_gate = StageGate::new();
+        let fdg = fd_gate.clone();
+        let feg = fe_gate.clone();
+        let pf = Pipeline::start_with_options(
+            "flip",
+            vec![
+                StageDef {
+                    key: "detect".into(),
+                    name: "d".into(),
+                    device: "cpu".into(),
+                    device_bound: false,
+                    workers: 1,
+                    ceiling: 2,
+                    auto_tune: true,
+                    capacity: 1,
+                    run: Arc::new(move |x: SimItem| {
+                        fdg.enter();
+                        x
+                    }),
+                },
+                StageDef {
+                    key: "engine".into(),
+                    name: "e".into(),
+                    device: "gpu:0".into(),
+                    device_bound: true,
+                    workers: 1,
+                    ceiling: 1,
+                    auto_tune: false,
+                    capacity: 4,
+                    run: Arc::new(move |x: SimItem| {
+                        feg.enter();
+                        x
+                    }),
+                },
+            ],
+            8,
+            None,
+            PipelineOptions {
+                clock: f_clock.clone(),
+                tune: TuneConfig {
+                    min_items: 4,
+                    min_secs: 2.0,
+                    max_idle_gap: 10.0,
+                },
+                is_useful: Some(Arc::new(|x: &SimItem| x.useful)),
+                resource_probe: Some(healthy_probe(&f_clock)),
+                ..PipelineOptions::default()
+            },
+        )
+        .unwrap();
+        let _open_f = OpenOnDrop(vec![fd_gate.clone(), fe_gate.clone()]);
+
+        // Phase 1: starving detect -> accepts widen 1 -> 2 (`last_dir == Some(1)`, `backoff == 0`).
+        let mut next_id = 0u64;
+        pf.put(SimItem::ok(next_id)).unwrap();
+        next_id += 1;
+        let mut in_detect = 1usize;
+        for _ in 0..32 {
+            fd_gate.wait_waiting(in_detect);
+            pf.wait_stage_phases(0, in_detect as u32, 0, 0);
+            pf.wait_stage_phases(1, 0, 0, 1);
+            let starve_ms = if in_detect == 1 { 800 } else { 600 };
+            f_clock.advance(Duration::from_millis(starve_ms));
+            fd_gate.release(in_detect);
+            let mut produced = in_detect;
+            for _ in 0..in_detect {
+                pf.put(SimItem::ok(next_id)).unwrap();
+                next_id += 1;
+            }
+            fd_gate.wait_waiting(in_detect);
+            while produced > 0 {
+                fe_gate.wait_waiting(1);
+                pf.wait_stage_phases(1, 1, 0, 0);
+                f_clock.advance(Duration::from_millis(200));
+                fe_gate.release(1);
+                assert!(pf.take().is_some());
+                produced -= 1;
+                let w_after = pf.active_widths()[0] as usize;
+                while in_detect < w_after {
+                    pf.put(SimItem::ok(next_id)).unwrap();
+                    next_id += 1;
+                    in_detect += 1;
+                }
+            }
+            if pf.tuner.lock().last_dir[0] == Some(1) {
+                break;
+            }
         }
+        assert_eq!(pf.active_widths()[0], 2);
+        assert_eq!(pf.tuner.lock().last_dir[0], Some(1));
+        assert_eq!(pf.tuner.lock().backoff[0], 0);
+
+        // Phase 2: workload flips to slow engine (blocked detect at w=2) -> accepts shrink
+        // 2 -> 1, reversing direction (`last_dir == Some(-1)`) and damping with `backoff == 2`!
+        fd_gate.open_all();
+        let mut in_flight = pf.gen_tracker.total_in_flight.load(Ordering::Acquire) as u32;
+        while in_flight < 5 {
+            pf.put(SimItem::ok(next_id)).unwrap();
+            next_id += 1;
+            in_flight += 1;
+        }
+        for _ in 0..48 {
+            fe_gate.wait_waiting(1);
+            pf.wait_stage_phases(1, 1, 0, 0);
+            let target_w = pf.active_widths()[0];
+            let live_w = pf.live_workers()[0];
+            if in_flight == 3 + target_w && live_w == target_w {
+                pf.wait_stage_phases(0, 0, live_w, 0);
+            }
+            f_clock.advance(Duration::from_secs(1));
+            fe_gate.release(1);
+            assert!(pf.take().is_some());
+            in_flight -= 1;
+            let desired = 3 + pf.active_widths()[0];
+            while in_flight < desired {
+                pf.put(SimItem::ok(next_id)).unwrap();
+                next_id += 1;
+                in_flight += 1;
+            }
+            if pf.tuner.lock().last_dir[0] == Some(-1) {
+                break;
+            }
+        }
+        assert_eq!(pf.active_widths()[0], 1);
+        assert_eq!(pf.tuner.lock().last_dir[0], Some(-1));
+        assert_eq!(
+            pf.tuner.lock().backoff[0],
+            2,
+            "direction flip +1 -> -1 through real tuner must set damping backoff == 2"
+        );
+        fe_gate.open_all();
+        pf.shutdown();
     }
 
     #[test]
@@ -3579,13 +3732,18 @@ mod tests {
         assert_eq!(p.live_workers()[0], 1);
         p.shutdown();
 
-        // Race resize, panic, shutdown and drop while a probe is in flight: must join
-        // promptly without deadlocking or leaking threads.
+        // M4: Actually open a real probe via `take()` + fake clock (verifying `TunePhase::Probe`),
+        // use production `on_panic: None`, force a real worker panic + `invalidate_probe` +
+        // concurrent resize + `shutdown` + `drop`, and assert bounded join.
         let clock = FakeClock::new();
         let d_gate = StageGate::new();
         let e_gate = StageGate::new();
         let dg = d_gate.clone();
         let eg = e_gate.clone();
+        let panic_armed = Arc::new(AtomicBool::new(false));
+        let panic_armed_c = panic_armed.clone();
+        let panicked = Arc::new(AtomicBool::new(false));
+        let panicked_c = panicked.clone();
         let p2 = Pipeline::start_with_options(
             "race",
             vec![
@@ -3600,7 +3758,9 @@ mod tests {
                     capacity: 2,
                     run: Arc::new(move |x: SimItem| {
                         dg.enter();
-                        if x.id == 5 {
+                        if panic_armed_c.load(Ordering::Acquire)
+                            && !panicked_c.swap(true, Ordering::SeqCst)
+                        {
                             panic!("boom mid-probe");
                         }
                         x
@@ -3622,7 +3782,7 @@ mod tests {
                 },
             ],
             4,
-            Some(Arc::new(|_| Some(SimItem::failed(999)))),
+            None, // Production uses `on_panic = None`!
             PipelineOptions {
                 clock: clock.clone(),
                 tune: TuneConfig {
@@ -3631,17 +3791,53 @@ mod tests {
                     max_idle_gap: 10.0,
                 },
                 is_useful: Some(Arc::new(|x: &SimItem| x.useful)),
+                resource_probe: Some(healthy_probe(&clock)),
                 ..PipelineOptions::default()
             },
         )
         .unwrap();
+        let _open2 = OpenOnDrop(vec![d_gate.clone(), e_gate.clone()]);
 
-        // Put items and start a concurrent resizer + shutdown/drop under a hard timeout.
+        // Drive Warmup (2) + Observing (2) through `take()` + fake clock to open a REAL probe!
+        let mut next_id = 0u64;
+        p2.put(SimItem::ok(next_id)).unwrap();
+        next_id += 1;
+        for _ in 0..4 {
+            d_gate.wait_waiting(1);
+            p2.wait_stage_phases(0, 1, 0, 0);
+            p2.wait_stage_phases(1, 0, 0, 1);
+            clock.advance(Duration::from_millis(800));
+            d_gate.release(1);
+            p2.put(SimItem::ok(next_id)).unwrap();
+            next_id += 1;
+            e_gate.wait_waiting(1);
+            p2.wait_stage_phases(1, 1, 0, 0);
+            clock.advance(Duration::from_millis(200));
+            e_gate.release(1);
+            assert!(p2.take().is_some());
+        }
+        assert!(
+            matches!(p2.tuner.lock().phase, TunePhase::Probe { .. }),
+            "a real probe must be open before triggering panic/resize/shutdown"
+        );
+        assert_eq!(p2.active_widths()[0], 2);
+
+        // Arm the real worker panic and feed items so a worker actually panics mid-probe!
+        panic_armed.store(true, Ordering::Release);
+        p2.put(SimItem::ok(next_id)).unwrap();
+        d_gate.wait_waiting(2);
         d_gate.open_all();
         e_gate.open_all();
-        for i in 0..8u64 {
-            let _ = p2.put(SimItem::ok(i));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !panicked.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "worker panic never fired mid-probe"
+            );
+            std::thread::yield_now();
         }
+        // Exercise direct cancel invalidation, concurrent resizer and shutdown while probe is active.
+        p2.invalidate_probe();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let p2_resizer = p2.clone();
         let resizer = std::thread::spawn(move || {
@@ -3666,10 +3862,12 @@ mod tests {
 
     #[test]
     fn interleaved_streams_under_live_resizing_match_fixed_output() {
-        // Two interleaved streams (even/odd volume ids), delayed early items, failed items,
-        // full and empty queues while resizing detect 1 -> 3 -> 1 -> 2 mid-flight must
-        // produce the exact same sorted per-volume output set as a fixed-width run.
+        // Pipeline-level conservation check across forced resizes (1 -> 3 -> 1 -> 2) with
+        // a delayed early item; full production-sink ordering and byte-exact sidecar identity
+        // are proven in `session::tests::i7_overlapping_volumes_under_live_resizing_match_fixed_sidecars_and_progress`.
         let run_case = |resize: bool| -> (Vec<u64>, Vec<u64>) {
+            let p0_ready = Arc::new((Mutex::new(false), Condvar::new()));
+            let p0_ready_c = p0_ready.clone();
             let p = Pipeline::start_with_options(
                 if resize { "live" } else { "fixed" },
                 vec![
@@ -3682,7 +3880,23 @@ mod tests {
                         ceiling: 3,
                         auto_tune: false,
                         capacity: 2,
-                        run: Arc::new(|(vol, idx): (u8, u64)| (vol, idx * 3 + 1)),
+                        run: Arc::new(move |(vol, idx): (u8, u64)| {
+                            if resize && vol == 0 && idx == 12 {
+                                let (mu, cv) = &*p0_ready_c;
+                                let mut done = mu.lock();
+                                let deadline = Instant::now() + Duration::from_secs(5);
+                                while !*done {
+                                    assert!(Instant::now() < deadline);
+                                    cv.wait_for(&mut done, Duration::from_millis(50));
+                                }
+                            }
+                            if resize && vol == 0 && idx == 13 {
+                                let (mu, cv) = &*p0_ready_c;
+                                *mu.lock() = true;
+                                cv.notify_all();
+                            }
+                            (vol, idx * 3 + 1)
+                        }),
                     },
                     StageDef {
                         key: "engine".into(),
@@ -3715,15 +3929,9 @@ mod tests {
             for seen in 0..80 {
                 if resize {
                     match seen {
-                        10 => {
-                            let _ = p.set_stage_workers(0, 3);
-                        }
-                        35 => {
-                            let _ = p.set_stage_workers(0, 1);
-                        }
-                        55 => {
-                            let _ = p.set_stage_workers(0, 2);
-                        }
+                        10 => assert_eq!(p.set_stage_workers(0, 3).unwrap(), 3),
+                        35 => assert_eq!(p.set_stage_workers(0, 1).unwrap(), 1),
+                        55 => assert_eq!(p.set_stage_workers(0, 2).unwrap(), 2),
                         _ => {}
                     }
                 }
@@ -3870,22 +4078,45 @@ mod tests {
         q.put(100).unwrap();
         assert_eq!(q.get(), Some(100));
 
-        // Now let c1 resume: queue is empty again, so c1 must enter wait.
+        // Now let c1 resume: queue is empty again, so c1 must enter `work.wait`.
         hook_resume_tx.send(()).unwrap();
-        // Give c1 a moment to enter `work.wait`, advance clock, push 101.
-        let clock_c = clock.clone();
-        let q_prod = q.clone();
-        let prod = std::thread::spawn(move || {
-            // Wait until c1 has entered `work.wait` (state lock acquired cleanly) or push.
-            std::thread::yield_now();
-            clock_c.advance(Duration::from_secs(3));
-            q_prod.put(101).unwrap();
-        });
-        assert!(matches!(c1.join().unwrap(), Dequeue::Item(101, _)));
-        prod.join().unwrap();
+        // M4: Wait deterministically until c1 is actually inside `work.wait` (no yield race),
+        // then advance the fake clock by 3 s and push item 101.
+        q.wait_waiting_consumers(1);
+        clock.advance(Duration::from_secs(3));
+        q.put(101).unwrap();
+        match c1.join().unwrap() {
+            Dequeue::Item(101, waited) => assert!((waited - 3.0).abs() < 1e-9, "waited={waited}"),
+            other => panic!("expected Dequeue::Item(101, 3.0), got {other:?}"),
+        }
         let r = q.report(3.0);
         assert_eq!(r.puts, 2);
         assert_eq!(r.gets, 2);
+        assert_eq!(r.starved_events, 1);
+        assert!((r.starved_seconds - 3.0).abs() < 1e-9, "{r:?}");
+    }
+
+    /// M1: When `admitted()` flips from true to false between the initial empty-queue check
+    /// and re-acquiring the queue lock after the idle cache-release hook, `wait_and_pop`
+    /// must return `Dequeue::Retired` without recording a starvation event or wait time.
+    #[test]
+    fn m1_wait_and_pop_records_zero_starved_when_admission_flips_before_wait() {
+        let clock = FakeClock::new();
+        let q = Queue::<u64>::with_clock("retire", 2, clock.clone());
+        let admitted = AtomicBool::new(true);
+        let clock_c = clock.clone();
+        let got = q.get_admitted_with_idle_hook(
+            || admitted.load(Ordering::Acquire),
+            || {
+                // Simulate time passing in cache release and concurrent shrink retiring this worker.
+                clock_c.advance(Duration::from_secs(2));
+                admitted.store(false, Ordering::Release);
+            },
+        );
+        assert!(matches!(got, Dequeue::Retired));
+        let r = q.report(2.0);
+        assert_eq!(r.starved_events, 0);
+        assert_eq!(r.starved_seconds, 0.0);
     }
 
     /// I2: A reporter paused right before acquiring snapshot locks while another thread

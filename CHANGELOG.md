@@ -15,8 +15,8 @@
   Utilisation, congestion readouts and stored history now count each width for
   the time it ran.
 - **Stage workers dequeue ready items under a single queue lock**, releasing
-  their allocator thread cache outside the lock only before actually waiting on
-  an empty open queue.
+  their allocator thread cache outside the lock after observing an empty open
+  queue and before rechecking (and upon retiring).
 - **OCR and the server use less memory, and some paths are faster.** This is a
   memory and speed pass over the PP-OCR, VLM, Torch and ncnn pipelines, WebDAV, the
   library index, the OCR queue, analytics and the catalog. It gives the same OCR
