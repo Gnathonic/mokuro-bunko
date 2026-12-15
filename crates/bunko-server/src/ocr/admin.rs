@@ -366,6 +366,7 @@ impl OcrAdmin for OcrControl {
             );
             if let Some(Value::Object(b)) = saved.get(&row.id) {
                 let mut b = b.clone();
+                crate::ocr::sched::sanitize_historical_bench(&mut b);
                 b.remove("trials");
                 b.insert("progress".into(), Value::Null);
                 e.insert("bench".into(), Value::Object(b));

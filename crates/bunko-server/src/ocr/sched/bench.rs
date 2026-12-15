@@ -177,6 +177,24 @@ fn bench_error(status: u16, message: impl Into<String>) -> (u16, Value) {
     )
 }
 
+/// Ensure a persisted `.ocr-bench.json` entry loaded from disk is marked `can_apply = false`
+/// (display-only) unless it carries explicit verified full-search evidence.
+pub fn sanitize_historical_bench(b: &mut Map<String, Value>) {
+    let min_w = bunko_sched::bench::BENCH_MIN_WINDOW_SECONDS - 1e-3;
+    let verified = b.get("can_apply") == Some(&json!(true))
+        && b.get("mode").and_then(Value::as_str) == Some("full")
+        && b.get("outcome").and_then(Value::as_str) == Some("complete")
+        && b.get("precision_only") != Some(&json!(true))
+        && b.get("best").and_then(Value::as_object).is_some_and(|best| {
+            best.get("short_window") != Some(&json!(true))
+                && as_float(best.get("window_seconds"))
+                    .is_some_and(|w| w.is_finite() && w >= min_w)
+        });
+    if !verified {
+        b.insert("can_apply".into(), json!(false));
+    }
+}
+
 /// `DRAFT_KEY_RE`: `^draft-[a-z0-9-]{1,24}\Z`.
 pub fn is_draft(key: &str) -> bool {
     key.strip_prefix("draft-").is_some_and(|rest| {
@@ -1345,7 +1363,11 @@ impl Scheduler {
                 .load()
                 .get(key)
                 .and_then(Value::as_object)
-                .cloned();
+                .cloned()
+                .map(|mut b| {
+                    sanitize_historical_bench(&mut b);
+                    b
+                });
         }
         let Some(mut data) = found else {
             return json!({"state": "idle", "generation": key, "key": key, "queue": self.queue_value()});

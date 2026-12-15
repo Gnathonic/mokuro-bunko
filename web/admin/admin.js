@@ -3410,6 +3410,7 @@ const BENCH_VOLUME_PAGES = 200;
 // enough of the machine to mean anything, and the server never decided
 // anything on it; neither may this page show it as if it had.
 const BENCH_SHORT_WINDOW_SECONDS = 10;
+const BENCH_FULL_WINDOW_SECONDS = 20;
 
 // Keyed by BENCH KEY (`benchKeyFor`), not by row index or object: rows are
 // rebuilt from scratch on every save and every render, and a benchmark
@@ -3788,7 +3789,7 @@ function applyBench(index) {
     // is not connected there is no table of its to put them in, and the
     // row's own -- the config default, and this server's pools -- is never
     // the fallback (the button is not offered then either).
-    if (!benchCanApply(result)) return;
+    if (!benchCanApply(result, row)) return;
     const measured = benchMeasuredOn(result);
     const applied = {
         stage_workers: Object.assign({}, best.stage_workers),
@@ -4134,21 +4135,38 @@ function benchShortState(live) {
     return where.head.replace(/…$/, '').toLowerCase() + ' (' + where.time + ')';
 }
 
-function benchIsEstimate(result) {
-    return !!(result && (result.mode === 'quick' || result.outcome === 'estimate'));
-}
-
 function benchIsIncomplete(result) {
     return !!(result && (result.outcome === 'incomplete' || result.outcome === 'unverified'));
 }
 
+function benchIsEstimate(result) {
+    return !!(result && !benchIsIncomplete(result) && result.outcome === 'estimate' &&
+        result.estimate && typeof result.estimate.pages_per_second === 'number' &&
+        result.estimate.pages_per_second > 0);
+}
+
 function benchHeadlineRate(result) {
-    if (!result) return null;
-    if (result.best && typeof result.best.pages_per_second === 'number') return result.best.pages_per_second;
-    if (result.estimate && typeof result.estimate.pages_per_second === 'number') return result.estimate.pages_per_second;
-    if (result.partial && typeof result.partial.pages_per_second === 'number') return result.partial.pages_per_second;
-    if (result.baseline && typeof result.baseline.pages_per_second === 'number') return result.baseline.pages_per_second;
+    if (!result || benchIsIncomplete(result)) return null;
+    if (benchIsEstimate(result)) return result.estimate.pages_per_second;
+    if (result.best && typeof result.best.pages_per_second === 'number' &&
+        result.best.pages_per_second > 0) {
+        return result.best.pages_per_second;
+    }
     return null;
+}
+
+function benchEstimateWindowHtml(estimate) {
+    const seconds = estimate && typeof estimate.window_seconds === 'number' ? estimate.window_seconds : null;
+    const pages = estimate && typeof estimate.pages_measured === 'number'
+        ? estimate.pages_measured
+        : (estimate && typeof estimate.pages === 'number' ? estimate.pages : null);
+    const span = seconds !== null
+        ? ' over ' + benchDuration(seconds) + (pages !== null ? ' (' + benchThousands(pages) + ' pages)' : '')
+        : '';
+    return '<p class="bench-res__window" role="note">' +
+        escapeHtml('Quick estimate measured' + span +
+            ' on current settings (excluding disposable sidecar writes). Run a full benchmark to tune and save settings.') +
+        '</p>';
 }
 
 function benchResultHtml(row, index) {
@@ -4156,9 +4174,9 @@ function benchResultHtml(row, index) {
     const result = benchResult(row);
     const rate = result ? benchHeadlineRate(result) : null;
     const headline = benchRatePerMinute(rate);
-    const isEstimate = benchIsEstimate(result);
     const isIncomplete = benchIsIncomplete(result);
-    const metric = (result && (result.best || result.estimate || result.partial)) || {};
+    const isEstimate = !isIncomplete && benchIsEstimate(result);
+    const metric = (result && (isIncomplete ? result.partial : (result.best || result.estimate))) || {};
     const best = (result && result.best) || {};
     // A run whose window was too short or incomplete still accounts for itself:
     // hiding it would leave the row looking as though nothing had run.
@@ -4174,10 +4192,10 @@ function benchResultHtml(row, index) {
     const perDay = benchVolumesPerDay(rate);
     const sub = [];
     if (perDay) sub.push(perDay);
-    if (isEstimate) {
-        sub.push('quick estimate on current settings');
-    } else if (isIncomplete) {
+    if (isIncomplete) {
         sub.push('incomplete run — settings not tuned or saved');
+    } else if (isEstimate) {
+        sub.push('quick estimate on current settings');
     } else {
         sub.push(tuned ? 'with the tuned settings below' : 'as measured');
     }
@@ -4195,11 +4213,11 @@ function benchResultHtml(row, index) {
         '<div class="bench-res__body">' +
         '<p class="bench-res__lead"><strong class="bench-res__rate">' + escapeHtml(headline || 'No usable rate') + '</strong>' +
         '<span class="bench-res__sub">' + escapeHtml(sub.join(' · ')) + '</span></p>' +
-        (isEstimate
-            ? '<p class="bench-res__window" role="note">Quick estimate measured on current settings (excluding disposable sidecar writes). Run a full benchmark to tune and save settings.</p>'
-            : isIncomplete
-                ? '<p class="bench-res__window bench-res__window--short" role="note">Incomplete benchmark (' +
-                  escapeHtml(result.reason || 'did not complete') + ') — existing settings were kept unchanged.</p>'
+        (isIncomplete
+            ? '<p class="bench-res__window bench-res__window--short" role="note">Incomplete benchmark (' +
+              escapeHtml(result.reason || 'did not complete') + ') — existing settings were kept unchanged.</p>'
+            : isEstimate
+                ? benchEstimateWindowHtml(result.estimate)
                 : benchWindowHtml(best)) +
         benchSpecNoticeHtml(result, row) +
         benchPreemptedHtml(result) +
@@ -4214,15 +4232,17 @@ function benchResultHtml(row, index) {
 function benchSummaryText(result) {
     const best = result.best || {};
     const bits = [];
-    const prefix = benchIsEstimate(result)
-        ? 'Quick estimate'
-        : benchIsIncomplete(result)
-            ? 'Incomplete benchmark'
+    const incomplete = benchIsIncomplete(result);
+    const estimate = !incomplete && benchIsEstimate(result);
+    const prefix = incomplete
+        ? 'Incomplete benchmark'
+        : estimate
+            ? 'Quick estimate'
             : 'Benchmark result';
-    if (benchIsEstimate(result)) {
-        bits.push('estimate');
-    } else if (benchIsIncomplete(result)) {
+    if (incomplete) {
         bits.push(result.reason || 'incomplete');
+    } else if (estimate) {
+        bits.push('estimate');
     } else if (benchShortWindow(best)) {
         bits.push('window too short to tune on');
     } else if (result.tunable !== false) {
@@ -4247,17 +4267,27 @@ function benchNoResultHtml(row) {
 // One machine's benchmark of a row in pages a minute, and when: the full
 // result when this page has it, else the figure the server keeps for that
 // machine (its profile, or the Processors card's Benchmark number).
+// Incomplete/unverified runs are excluded so partial rates never enter aggregates.
 function benchMachineRate(row, machine) {
     const result = benchResultFor(benchKeyFor(row), machine);
-    const pps = result ? benchHeadlineRate(result) : null;
-    if (pps) return { ppm: pps * 60, at: result.finished_at || result.started_at || null };
+    if (result) {
+        if (benchIsIncomplete(result)) return null;
+        const pps = benchHeadlineRate(result);
+        if (pps) {
+            return {
+                ppm: pps * 60,
+                at: result.finished_at || result.started_at || null,
+                estimate: benchIsEstimate(result),
+            };
+        }
+    }
     const flat = machine === 'local' ? row.localBench : row.processorBench[machine];
     if (flat && typeof flat.pages_per_second === 'number' && flat.pages_per_second > 0) {
-        return { ppm: flat.pages_per_second * 60, at: flat.at || null };
+        return { ppm: flat.pages_per_second * 60, at: flat.at || null, estimate: false };
     }
     const layer = genSpeedLayer(row, machine);
     if (layer && typeof layer.bench_pages_per_minute === 'number' && layer.bench_pages_per_minute > 0) {
-        return { ppm: layer.bench_pages_per_minute, at: null };
+        return { ppm: layer.bench_pages_per_minute, at: null, estimate: false };
     }
     return null;
 }
@@ -4273,16 +4303,24 @@ function benchAllResultHtml(row) {
         return '<p class="bench-res bench-res--none"><span class="bench-res__none">Benchmark results — none yet</span></p>';
     }
     const total = measured.reduce((sum, entry) => sum + entry.rate.ppm, 0);
-    const line = 'Benchmark results — ' + genPpmText(total) + ' pages/min' +
-        (measured.length > 1 ? ' combined' : '') + ' · ' + measured.length + ' of ' +
+    const hasEstimate = measured.some((entry) => entry.rate.estimate);
+    const allEstimates = measured.every((entry) => entry.rate.estimate);
+    const prefix = allEstimates ? 'Quick estimates' : 'Benchmark results';
+    const note = allEstimates
+        ? ' (estimate)'
+        : (hasEstimate ? ' (includes quick estimate)' : '');
+    const line = prefix + ' — ' + genPpmText(total) + ' pages/min' +
+        (measured.length > 1 ? ' combined' : '') + note + ' · ' + measured.length + ' of ' +
         genCount(machines.length, 'machine');
     const items = machines.map((entry) => {
         const label = '<span class="bench-res__machine">' + escapeHtml(genMachineLabel(entry.machine)) + '</span> ';
         if (!entry.rate) return '<li data-machine="' + escapeHtml(entry.machine) + '">' + label + 'not benchmarked</li>';
+        const est = entry.rate.estimate ? ' (quick estimate)' : '';
         const when = entry.rate.at && !isNaN(Date.parse(entry.rate.at))
             ? ' · ' + agoShort(Date.parse(entry.rate.at) / 1000) : '';
         return '<li data-machine="' + escapeHtml(entry.machine) + '">' + label + '<strong>' +
-            escapeHtml(genPpmText(entry.rate.ppm)) + ' pages/min</strong>' + escapeHtml(when) + '</li>';
+            escapeHtml(genPpmText(entry.rate.ppm)) + ' pages/min</strong>' +
+            escapeHtml(est + when) + '</li>';
     }).join('');
     return (
         '<details class="bench-res bench-res--all" data-bench-id="' + escapeHtml(key) + '"' +
@@ -4482,9 +4520,6 @@ function benchHostHtml(result) {
 
 // The tuning story: what was tried, what each trial showed, what was kept.
 function benchStoryHtml(result, row, index, applied) {
-    if (benchIsEstimate(result)) {
-        return '<p class="bench-res__conclusion">This is a quick estimate on current settings — run a full benchmark to search pool widths, placement, and precision.</p>';
-    }
     if (benchIsIncomplete(result)) {
         const trials = Array.isArray(result.trials) ? result.trials : [];
         return (
@@ -4492,13 +4527,16 @@ function benchStoryHtml(result, row, index, applied) {
             '<p class="bench-res__conclusion">This benchmark did not finish completely, so no settings can be applied from it.</p>'
         );
     }
+    if (benchIsEstimate(result)) {
+        return '<p class="bench-res__conclusion">This is a quick estimate on current settings — run a full benchmark to search pool widths, placement, and precision.</p>';
+    }
     if (result.tunable === false) {
         return '<p class="bench-res__conclusion">This engine reads a volume in one pass, so it has no pools to tune — this is simply how fast it is here.</p>';
     }
     const best = result.best || {};
     const trials = Array.isArray(result.trials) ? result.trials : [];
-    const worthApplying = benchHasPools(best) && !applied && benchResultApplyable(result);
-    const canApply = worthApplying && benchCanApply(result);
+    const worthApplying = benchHasPools(best) && !applied && benchResultApplyable(result, row);
+    const canApply = worthApplying && benchCanApply(result, row);
     const gone = worthApplying && !canApply && !benchMachineConnected(result)
         ? '<p class="bench-res__gone" role="note">Measured on ' + escapeHtml(benchMeasuredOn(result)) +
           ', which is not connected: these settings are that machine’s, and can be applied to its pools once it is back.</p>'
@@ -4607,22 +4645,35 @@ function benchMachineConnected(result) {
     return measured === 'local' || genProcessors.some((p) => p.name === measured);
 }
 
-// Only a complete, full-search result with a decidable `best` may be applied:
-// never a quick estimate, incomplete/unverified run, precision-only run, or short window.
-function benchResultApplyable(result) {
+// Only a verified, complete, full-search result with explicit `can_apply === true`,
+// a full measurement window, and matching current row spec may be applied. Historical
+// unverifiable `.ocr-bench.json` entries are display-only.
+function benchResultApplyable(result, row) {
     if (!result || !result.best) return false;
-    if (result.can_apply === false) return false;
+    if (result.can_apply !== true) return false;
+    if (result.mode !== 'full' || result.outcome !== 'complete') return false;
     if (result.precision_only === true) return false;
     if (benchIsEstimate(result) || benchIsIncomplete(result)) return false;
-    if (benchShortWindow(result.best)) return false;
+    if (result.best.short_window === true) return false;
+    if (typeof result.best.window_seconds !== 'number' ||
+        !isFinite(result.best.window_seconds) ||
+        result.best.window_seconds < BENCH_FULL_WINDOW_SECONDS - 1e-3) {
+        return false;
+    }
+    if (row && result.spec) {
+        const measuredOn = benchMeasuredOn(result);
+        if (!genSpecsEqual(genSpecWithMode(result.spec), genSpecWithMode(genSpecFor(row, measuredOn)))) {
+            return false;
+        }
+    }
     return true;
 }
 
 // A result may be applied to the machine that measured it, and only while
-// it is a complete full-search result and that machine has a table on this
+// it is a verified complete full-search result and that machine has a table on this
 // page: this server always, a processor while it is connected.
-function benchCanApply(result) {
-    return benchResultApplyable(result) && benchMachineConnected(result);
+function benchCanApply(result, row) {
+    return benchResultApplyable(result, row) && benchMachineConnected(result);
 }
 
 function benchHasPools(best) {

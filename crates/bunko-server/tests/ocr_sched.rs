@@ -4993,4 +4993,32 @@ mod b1_server_proving {
             "preview from previous hardware must NOT be served after hardware change"
         );
     }
+
+    #[test]
+    fn s10_historical_bench_file_entry_is_marked_not_applyable() {
+        let row = primary();
+        let h = harness(vec![row.clone()]);
+        // Simulate a historical `.ocr-bench.json` entry written by an older release
+        // without `can_apply`, `mode`, `outcome`, or `window_seconds`.
+        let mut legacy = serde_json::Map::new();
+        legacy.insert("state".into(), serde_json::json!("done"));
+        legacy.insert(
+            "best".into(),
+            serde_json::json!({
+                "pages_per_second": 7.5,
+                "stage_workers": {"detect": 5},
+                "queue_capacity": {},
+                "stage_device": {},
+            }),
+        );
+        BenchFile::new(&h.storage())
+            .save(&row.id, legacy, std::slice::from_ref(&row.id))
+            .unwrap();
+        let got = h.s.bench_get(&row.id, "local");
+        assert_eq!(got["state"], "done");
+        assert_eq!(
+            got["can_apply"], false,
+            "historical unverified .ocr-bench.json entry MUST be display-only (can_apply=false): {got}"
+        );
+    }
 }

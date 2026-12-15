@@ -49,7 +49,7 @@ pub use availability::availability_of;
 pub use bench::{
     BENCH_LOAD_WARMUP_WATCHDOG_SECONDS, BENCH_NO_EMISSION_WATCHDOG_SECONDS, BENCH_PARK_SECONDS,
     BENCH_QUICK_WATCHDOG_SECONDS, BenchRequest, BenchState, Parked, PreviewEntry, cpu_label,
-    physical_cores,
+    physical_cores, sanitize_historical_bench,
 };
 pub use by_volume::{OWNER_PATIENCE_SECONDS, VolumeOwner};
 pub use claim::{SUFFIX_BATCH, catalog_can_run, supported_for};
