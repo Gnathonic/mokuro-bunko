@@ -199,12 +199,12 @@ pub(crate) async fn propfind(inner: &Arc<Inner>, req: &Req, body: Body) -> DavRe
     let inner2 = inner.clone();
     let dctx = req.ctx.clone();
     if depth == Some(1) && res.is_collection() {
-        // A folder's members: generated compressed in one of the cache's bounded
-        // generation slots and streamed out, so a 30k-member folder costs its compressed
-        // size per request and at most a few are built at once.
-        let hit = inner
+        // A folder's members: built in one of the cache's bounded generation slots and
+        // never cached. Identity responses up to 256 KiB stay raw without deflate +
+        // reinflation; larger folders spill into the streaming compressor in the same walk.
+        return inner
             .cache
-            .live(move |feed| {
+            .live_respond(gzip, move |feed| {
                 let ctx = PropCtx {
                     caller: dctx.caller(),
                     locks: Some(&inner2.locks),
@@ -214,8 +214,7 @@ pub(crate) async fn propfind(inner: &Arc<Inner>, req: &Req, body: Body) -> DavRe
                 propfind::walk(&inner2.roots, &res, depth, &mode, &ctx, feed);
             })
             .await
-            .ok_or_else(|| DavError::status(crate::SERVER_ERROR))?;
-        return Ok(crate::cache::respond(hit, String::new(), gzip));
+            .ok_or_else(|| DavError::status(crate::SERVER_ERROR));
     }
     let xml = blocking(move || {
         let ctx = PropCtx {

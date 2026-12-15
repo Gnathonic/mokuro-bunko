@@ -230,6 +230,92 @@ fn compress(level: Compression, body: impl FnOnce(&mut dyn FnMut(&str))) -> Opti
     Some(Entry::from_prefix(gz, crc, raw_len))
 }
 
+/// Maximum raw XML size buffered directly for a live identity (`Depth: 1`) response
+/// before spilling into the streaming deflate path in the same walk.
+pub(super) const LIVE_IDENTITY_CAP: usize = 256 * 1024;
+
+enum LiveIdentity {
+    Raw(String),
+    Compressed(Entry),
+}
+
+/// One-pass live identity collector: buffers raw XML up to [`LIVE_IDENTITY_CAP`]
+/// (including `MULTISTATUS_CLOSE`), avoiding deflate + reinflation for normal folders;
+/// on first overflow, feeds the accumulated prefix and crossing chunk once into
+/// [`SyncDeflate`] and finishes the same walk compressed.
+fn compress_identity(body: impl FnOnce(&mut dyn FnMut(&str))) -> Option<LiveIdentity> {
+    enum Acc {
+        Raw(String),
+        Deflate {
+            crc: crc32fast::Hasher,
+            raw_len: u64,
+            enc: SyncDeflate,
+            failed: bool,
+        },
+    }
+    let mut acc = Acc::Raw(String::from(MULTISTATUS_OPEN));
+    let mut feed = |chunk: &str| match &mut acc {
+        Acc::Raw(buf) => {
+            if buf.len() + chunk.len() + MULTISTATUS_CLOSE.len() <= LIVE_IDENTITY_CAP {
+                buf.push_str(chunk);
+            } else {
+                let prefix = std::mem::take(buf);
+                let mut crc = crc32fast::Hasher::new();
+                let mut raw_len = 0u64;
+                let mut enc = SyncDeflate::new(Compression::fast());
+                let mut failed = false;
+                for piece in [prefix.as_bytes(), chunk.as_bytes()] {
+                    crc.update(piece);
+                    raw_len += piece.len() as u64;
+                    if !failed && enc.write(piece).is_err() {
+                        failed = true;
+                    }
+                }
+                drop(prefix);
+                acc = Acc::Deflate {
+                    crc,
+                    raw_len,
+                    enc,
+                    failed,
+                };
+            }
+        }
+        Acc::Deflate {
+            crc,
+            raw_len,
+            enc,
+            failed,
+        } => {
+            crc.update(chunk.as_bytes());
+            *raw_len += chunk.len() as u64;
+            if !*failed && enc.write(chunk.as_bytes()).is_err() {
+                *failed = true;
+            }
+        }
+    };
+    body(&mut feed);
+    match acc {
+        Acc::Raw(mut buf) => {
+            buf.push_str(MULTISTATUS_CLOSE);
+            Some(LiveIdentity::Raw(buf))
+        }
+        Acc::Deflate {
+            crc,
+            raw_len,
+            enc,
+            failed,
+        } => {
+            if failed {
+                return None;
+            }
+            let gz = enc.finish_sync().ok()?;
+            Some(LiveIdentity::Compressed(Entry::from_prefix(
+                gz, crc, raw_len,
+            )))
+        }
+    }
+}
+
 /// A cache answer, before per-user injection.
 pub(crate) struct Hit {
     entry: Entry,
@@ -289,6 +375,36 @@ impl PropfindCache {
             .ok()
             .flatten()?;
         Some(Hit { entry })
+    }
+
+    /// Run `body` under one bounded generation slot and build the 207 response without
+    /// caching it. Gzip answers use the streaming compressor; identity answers stay raw
+    /// up to [`LIVE_IDENTITY_CAP`] and spill into the same compressor on overflow in a
+    /// single walk.
+    pub(crate) async fn live_respond(
+        &self,
+        gzip: bool,
+        body: impl FnOnce(&mut dyn FnMut(&str)) + Send + 'static,
+    ) -> Option<Response<Body>> {
+        if gzip {
+            let hit = self.live(body).await?;
+            return Some(respond(hit, String::new(), true));
+        }
+        let _slot = self.slots.clone().acquire_owned().await.ok()?;
+        let out = bunko_core::mem::spawn_blocking(move || compress_identity(body))
+            .await
+            .ok()
+            .flatten()?;
+        match out {
+            LiveIdentity::Raw(xml) => {
+                let total = xml.len() as u64;
+                let mut r = Response::new(Body::from(xml));
+                r.headers_mut()
+                    .insert(CONTENT_LENGTH, HeaderValue::from(total));
+                Some(finalize_response(r, total, false))
+            }
+            LiveIdentity::Compressed(entry) => Some(respond(Hit { entry }, String::new(), false)),
+        }
     }
 
     fn insert(&self, key: &str, mut entry: Entry, epoch: u64) {
@@ -559,7 +675,7 @@ fn deflate_tail_level6(input: &[u8]) -> Vec<u8> {
 /// Build the 207 answer of a hit with `tail_xml` (injected responses) appended.
 pub(crate) fn respond(hit: Hit, mut tail_xml: String, gzip: bool) -> Response<Body> {
     let total = hit.entry.raw_len + (tail_xml.len() + MULTISTATUS_CLOSE.len()) as u64;
-    let mut resp = if gzip {
+    let resp = if gzip {
         if tail_xml.is_empty() {
             let len = hit.entry.full_gz.len();
             let mut r = Response::new(Body::from(hit.entry.full_gz));
@@ -600,6 +716,10 @@ pub(crate) fn respond(hit: Hit, mut tail_xml: String, gzip: bool) -> Response<Bo
             .insert(CONTENT_LENGTH, HeaderValue::from(total));
         r
     };
+    finalize_response(resp, total, gzip)
+}
+
+fn finalize_response(mut resp: Response<Body>, raw_len: u64, gzip: bool) -> Response<Body> {
     *resp.status_mut() = StatusCode::MULTI_STATUS;
     resp.headers_mut().insert(
         CONTENT_TYPE,
@@ -608,10 +728,8 @@ pub(crate) fn respond(hit: Hit, mut tail_xml: String, gzip: bool) -> Response<Bo
     resp.headers_mut()
         .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
     // For the request accounting: what the listing is before compression.
-    resp.extensions_mut().insert(crate::ListingInfo {
-        raw_len: total,
-        gzip,
-    });
+    resp.extensions_mut()
+        .insert(crate::ListingInfo { raw_len, gzip });
     resp
 }
 

@@ -317,3 +317,114 @@ async fn tail_boundaries_and_alternating_users_match_old_respond_exactly() {
         }
     }
 }
+
+/// S5 proving test: `live_respond` across the 256 KiB ±1 cap boundary, both encodings,
+/// multiple chunkings, single-walk verification, and bounded concurrent generation permits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_respond_matches_old_across_cap_boundaries_and_concurrent_permits() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let roots = Roots {
+        library: dir.path().to_path_buf(),
+        users: dir.path().to_path_buf(),
+        history: Default::default(),
+    };
+    let cache = PropfindCache::new(CacheConfig::default(), roots);
+    let mut rng = Rng::new(0x5555);
+    let overhead = MULTISTATUS_OPEN.len() + MULTISTATUS_CLOSE.len();
+    let body_sizes = [
+        0usize,
+        1,
+        1024,
+        LIVE_IDENTITY_CAP - overhead - 1,
+        LIVE_IDENTITY_CAP - overhead,
+        LIVE_IDENTITY_CAP - overhead + 1,
+        LIVE_IDENTITY_CAP + 40_000,
+    ];
+    for &size in &body_sizes {
+        let body = payload(&mut rng, size);
+        for chunk_len in [usize::MAX, 64 * 1024, 4096] {
+            let pieces: Vec<String> = if body.is_empty() {
+                Vec::new()
+            } else {
+                let mut out = Vec::new();
+                let mut rest = body.as_str();
+                while !rest.is_empty() {
+                    let n = chunk_len.min(rest.len());
+                    out.push(rest[..n].to_string());
+                    rest = &rest[n..];
+                }
+                out
+            };
+            for gzip in [false, true] {
+                let p_old = pieces.clone();
+                let parts = old_compress(Compression::fast(), move |feed| {
+                    for p in &p_old {
+                        feed(p);
+                    }
+                })
+                .unwrap();
+                let old = seen(old_respond(parts, "", gzip)).await;
+
+                let walks = Arc::new(AtomicUsize::new(0));
+                let walks2 = Arc::clone(&walks);
+                let p_new = pieces.clone();
+                let resp = cache
+                    .live_respond(gzip, move |feed| {
+                        walks2.fetch_add(1, Ordering::SeqCst);
+                        for p in &p_new {
+                            feed(p);
+                        }
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(walks.load(Ordering::SeqCst), 1, "must walk exactly once");
+                let new = seen(resp).await;
+                let label = format!("size={size} chunk={chunk_len} gzip={gzip}");
+                assert_eq!(new.status, old.status, "{label}");
+                assert_eq!(new.info, old.info, "{label}");
+                assert_eq!(new.headers, old.headers, "{label} (headers and order)");
+                assert_eq!(new.body, old.body, "{label}");
+            }
+        }
+    }
+    assert_eq!(cache.usage().0, 0, "live_respond must never populate cache");
+
+    // Simultaneous identity requests respect GENERATION_SLOTS.
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let total_walks = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..12 {
+        let cache = Arc::clone(&cache);
+        let active = Arc::clone(&active);
+        let peak = Arc::clone(&peak);
+        let total_walks = Arc::clone(&total_walks);
+        handles.push(tokio::spawn(async move {
+            let resp = cache
+                .live_respond(false, move |feed| {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    total_walks.fetch_add(1, Ordering::SeqCst);
+                    feed("<D:response><D:href>/x</D:href></D:response>");
+                    std::thread::yield_now();
+                    active.fetch_sub(1, Ordering::SeqCst);
+                })
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::MULTI_STATUS);
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    assert_eq!(total_walks.load(Ordering::SeqCst), 12);
+    assert!(
+        peak.load(Ordering::SeqCst) <= GENERATION_SLOTS,
+        "peak {} exceeded GENERATION_SLOTS {}",
+        peak.load(Ordering::SeqCst),
+        GENERATION_SLOTS
+    );
+    assert_eq!(cache.usage().0, 0);
+}

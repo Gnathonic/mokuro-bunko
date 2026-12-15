@@ -172,6 +172,47 @@ async fn depth_one_of_a_big_folder_streams_compressed() {
     assert_eq!(decode_gzip(&gz.body), ident.body);
     // Not cached: a live answer (locks and dead properties are per request).
     assert_eq!(env.dav.propfind_cache().usage().0, 0);
+
+    // Small Depth: 1 folder (well below 256 KiB) matches gzip and keeps error precedence.
+    let small_id = env
+        .req(
+            None,
+            "PROPFIND",
+            "/mokuro-reader/series",
+            &[("depth", "1")],
+            b"",
+        )
+        .await;
+    assert_eq!(small_id.code(), 207);
+    assert_eq!(small_id.header("vary"), Some("Accept-Encoding"));
+    assert_eq!(
+        small_id.header("content-length").unwrap(),
+        small_id.body.len().to_string()
+    );
+    let small_gz = env
+        .req(
+            None,
+            "PROPFIND",
+            "/mokuro-reader/series",
+            &[("depth", "1"), ("accept-encoding", "gzip")],
+            b"",
+        )
+        .await;
+    assert_eq!(small_gz.code(), 207);
+    assert_eq!(small_gz.header("content-encoding"), Some("gzip"));
+    assert_eq!(decode_gzip(&small_gz.body), small_id.body);
+    // Invalid If-Match is still judged before XML body parsing (412, not 400).
+    let bad_if = env
+        .req(
+            None,
+            "PROPFIND",
+            "/mokuro-reader/series",
+            &[("depth", "1"), ("if-match", "\"nope\"")],
+            b"<not xml",
+        )
+        .await;
+    assert_eq!(bad_if.code(), 412);
+    assert_eq!(env.dav.propfind_cache().usage().0, 0);
 }
 
 #[tokio::test]
