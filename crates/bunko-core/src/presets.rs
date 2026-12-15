@@ -739,6 +739,93 @@ pub fn rate_label(pages_per_second: f64) -> Option<RateLabel> {
     })
 }
 
+/// What the preset picker no longer shows: the figures it quoted from the project's own
+/// benchmark (scores, counts, times per 200 pages), the devices they were measured on,
+/// and phrases that report such a measurement. The picker compares presets in words and
+/// steps; its only times are the user's own computer's. Checked by the tests on the
+/// blurbs here and on the picker's payload and pages (bunko-server).
+#[doc(hidden)]
+pub const REMOVED_FROM_THE_PICKER: &[&str] = &[
+    // Scores and counts.
+    "7,789",
+    "7789",
+    "7,299",
+    "7299",
+    "7,543",
+    "7543",
+    "7,584",
+    "7584",
+    "1,847",
+    "93.71",
+    "96.84",
+    "97.37",
+    "+244",
+    "+41",
+    "about half the text boxes",
+    "41 of the 246",
+    "20 more boxes",
+    "605 more boxes",
+    "196 boxes",
+    "60 over the GPU pair",
+    "fastest CPU option",
+    // Times per 200 pages (CPU, GPU, and Paddle's own share).
+    "1 min 26 s",
+    "56 s",
+    "1 min 54 s",
+    "26 min",
+    "58 min",
+    "14 min",
+    "32 min",
+    "12 min",
+    // The test devices.
+    "Ryzen",
+    "7950X",
+    "9070",
+    "RTX 4060",
+    "RTX 3070",
+    // Measurement phrases.
+    "JMangaBench",
+    "Test hardware",
+    "How we measured",
+    "Exact matches",
+    "Extra matches",
+    "in our test",
+    "we tested",
+    "we measured",
+    "Time estimates use",
+    "more boxes",
+    "boxes over",
+    "per 200 pages",
+];
+
+/// Units that make a number a measured rate or time: `40 s a page`, `0.47 p/s`,
+/// `4.861 pages/s` (a number right before them; "reads a page" is fine).
+const MEASURED_UNITS: &[&str] = &[" s a page", " p/s", " pages/s"];
+
+/// The first entry of [`REMOVED_FROM_THE_PICKER`] in `text` (case aside), or a number
+/// with one of [`MEASURED_UNITS`] (`40 s a page`, `0.47 p/s`).
+#[doc(hidden)]
+pub fn project_measurement_in(text: &str) -> Option<String> {
+    let lower = text.to_lowercase();
+    if let Some(found) = REMOVED_FROM_THE_PICKER
+        .iter()
+        .find(|p| lower.contains(&p.to_lowercase()))
+    {
+        return Some((*found).to_string());
+    }
+    MEASURED_UNITS.iter().find_map(|unit| {
+        lower
+            .match_indices(unit)
+            .find(|(i, _)| lower[..*i].ends_with(|c: char| c.is_ascii_digit()))
+            .map(|(i, m)| {
+                let start = lower[..i]
+                    .rfind(|c: char| !c.is_ascii_digit() && c != '.')
+                    .map_or(0, |j| j + 1);
+                format!("{}{m}", &lower[start..i])
+            })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -759,31 +846,11 @@ mod tests {
     }
 
     /// What a card says about a preset or a recipe compares in words: none of the
-    /// counts the old blurbs quoted from the project's own benchmark, and no phrase that
-    /// reports a measurement, in the three tiers, the old presets and the recipes.
-    /// (Plain numbers stay allowed: a model's version is no measurement.)
+    /// project's own figures or test devices, and no phrase that reports a measurement,
+    /// in the three tiers, the old presets and the recipes. (Plain numbers stay
+    /// allowed: a model's version is no measurement.)
     #[test]
     fn blurbs_carry_no_project_measurements() {
-        const REMOVED: &[&str] = &[
-            "about half the text boxes",
-            "41 of the 246",
-            "20 more boxes",
-            "605 more boxes",
-            "196 boxes",
-            "60 over the GPU pair",
-            "fastest CPU option",
-        ];
-        const MEASUREMENT: &[&str] = &[
-            "in our test",
-            "we tested",
-            "we measured",
-            "more boxes",
-            "boxes over",
-            "per 200 pages",
-            "s a page",
-            "pages/s",
-            "p/s",
-        ];
         let blurbs = PRESETS
             .iter()
             .chain(LEGACY)
@@ -791,10 +858,22 @@ mod tests {
             .chain(TEMPLATES.iter().map(|t| (t.id, t.blurb)))
             .chain([(CUSTOM, CUSTOM_BLURB)]);
         for (id, blurb) in blurbs {
-            let lower = blurb.to_lowercase();
-            for phrase in REMOVED.iter().chain(MEASUREMENT) {
-                assert!(!lower.contains(&phrase.to_lowercase()), "{id}: {blurb}");
-            }
+            assert_eq!(project_measurement_in(blurb), None, "{id}: {blurb}");
+        }
+        // The check itself: the measurement form, not ordinary words.
+        for (text, found) in [
+            ("about 40 s a page on 16 threads", Some("40 s a page")),
+            ("9.5 s a page", Some("9.5 s a page")),
+            ("Hayai reads a page line by line", None),
+            ("PaddleOCR-VL 1.6, 3.6 GB of weights", None),
+            ("fewer boxes when nothing is missed", None),
+            ("We tested 7,789 boxes", Some("7,789")),
+            ("GPU / 56 s", Some("56 s")),
+            ("paddle 0.47 vs 0.09 p/s", Some("0.09 p/s")),
+            ("4.861 pages/s on CPU", Some("4.861 pages/s")),
+            ("const group = row.p/span", None),
+        ] {
+            assert_eq!(project_measurement_in(text).as_deref(), found, "{text}");
         }
     }
 

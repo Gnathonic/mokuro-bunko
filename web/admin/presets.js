@@ -80,22 +80,18 @@ function presetsRender() {
     const cards = presetsList().map((p, i) => presetCardHtml(p, estimates[i])).join('');
     // Concrete times come only from this computer's own measurements, so the cards
     // speak of them only where this server does OCR itself; a server that leaves OCR
-    // to processors never has them. A fold is named only when it is on the page.
+    // to processors never has them.
     const local = presetLocal();
-    const panelHtml = presetPanelHtml();
-    const where = panelHtml.includes('preset-status') ? ' under Model progress and benchmarks'
-        : presetState.active === 'custom' && presetState.selected === 'custom' ? ' in Custom OCR settings' : '';
-    const howTo = 'Local estimates appear after this computer has measured every model in the preset.' +
-        (where ? ' To measure a model now, use Benchmark &amp; tune' + where + '.' : '');
+    const howTo = 'Local estimates appear after this computer has measured every model in the preset.';
     const untimed = local && presetsList().some((p, i) => !estimates[i] && presetTimeable(p));
     const timing = estimates.some(Boolean)
         ? '<p class="form-hint preset-timing">“This computer” uses your measured speeds. Daily totals assume continuous processing, one model at a time.' +
           (untimed ? ' ' + howTo : '') + '</p>'
-        : local ? '<p class="form-hint preset-timing">' + howTo + '</p>' : '';
+        : untimed ? '<p class="form-hint preset-timing">' + howTo + '</p>' : '';
     const expanded = mount.querySelector('.preset-details[open]');
     const progress = mount.querySelector('.preset-status[open]');
     const details = window.BunkoPresets.comparisonHtml(presetsList());
-    const panel = '<div class="presets__panel" id="preset-panel">' + panelHtml + '</div>';
+    const panel = '<div class="presets__panel" id="preset-panel">' + presetPanelHtml() + '</div>';
     const preview = presetState.selected !== presetState.active;
     mount.innerHTML =
         '<div class="presets">' +

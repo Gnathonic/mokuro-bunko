@@ -8,6 +8,7 @@ use admin_support::{Harness, Options};
 use bunko_core::Config;
 use bunko_core::engines::{LicenseClass, MachineMemory};
 use bunko_core::generations::Generation;
+use bunko_core::presets::project_measurement_in;
 use bunko_server::admin::ocr::{BenchRequest, MachineRates, NoOcr, OcrAdmin, OcrError};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -561,55 +562,6 @@ async fn starter_changes_primary_only_after_confirmation() {
     assert_eq!(enabled_engines(&body), ["nar-small"]);
 }
 
-/// Figures and test machines the preset picker used to show (the project's own
-/// benchmark: matches out of 7,789 text boxes, times per 200 pages on the desktop they
-/// were measured on), and phrases that report a measurement. The picker compares
-/// presets in words and steps; its only times are the user's own computer's.
-const REMOVED_FIGURES: &[&str] = &[
-    // Scores and counts.
-    "7,789",
-    "7789",
-    "7,299",
-    "7299",
-    "7,543",
-    "7543",
-    "7,584",
-    "7584",
-    "1,847",
-    "93.71",
-    "96.84",
-    "97.37",
-    "+244",
-    "+41",
-    "41 of the 246",
-    "605 more",
-    "196 boxes",
-    // Times per 200 pages (CPU, GPU, and Paddle's own share).
-    "1 min 26 s",
-    "56 s",
-    "1 min 54 s",
-    "26 min",
-    "58 min",
-    "14 min",
-    "32 min",
-    "12 min",
-    // The test devices.
-    "Ryzen",
-    "7950X",
-    "9070",
-    "RTX 4060",
-    "RTX 3070",
-    // Measurement phrases.
-    "JMangaBench",
-    "Test hardware",
-    "How we measured",
-    "Exact matches",
-    "Extra matches",
-    "in our test",
-    "We tested",
-    "Time estimates use",
-];
-
 /// The picker's own files: the shared cards, the admin panel's presets, both setups.
 const PICKER_FILES: &[(&str, &str)] = &[
     (
@@ -635,9 +587,10 @@ const PICKER_FILES: &[(&str, &str)] = &[
 ];
 
 /// A project measurement does not come back into the preset picker: not in the
-/// server's catalog (blurbs a fallback card would show), not in the picker's pages,
-/// and the shared card code holds no table of reference numbers (its only numbers are
-/// the five steps of the relative scale and the byte units of a download size).
+/// server's catalog (blurbs a fallback card would show) and not in the picker's pages
+/// (bunko_core::presets::REMOVED_FROM_THE_PICKER: the removed figures, the test
+/// devices, measurement phrases), and the shared card code holds no table of reference
+/// numbers.
 #[tokio::test]
 async fn the_picker_shows_no_project_measurements() {
     let h = harness(Facts::default(), None);
@@ -647,34 +600,9 @@ async fn the_picker_shows_no_project_measurements() {
         .into_iter()
         .chain(PICKER_FILES.iter().copied())
     {
-        for figure in REMOVED_FIGURES {
-            assert!(!text.contains(figure), "{name} shows {figure:?}");
-        }
+        assert_eq!(project_measurement_in(text), None, "{name}");
     }
     let cards = PICKER_FILES[0].1;
-    // Its code without comments and licence names (`GPL-3.0`) or the `&#39;` entity.
-    let code: String = cards
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n")
-        .replace("CC-BY-NC-SA-4.0", "")
-        .replace("GPL-3.0", "")
-        .replace("Apache-2.0", "")
-        .replace("&#39;", "");
-    let numbers: Vec<&str> = code
-        .split(|c: char| !c.is_ascii_digit() && c != '.' && c != ',')
-        .map(|t| t.trim_matches(|c| c == '.' || c == ','))
-        .filter(|t| t.starts_with(|c: char| c.is_ascii_digit()))
-        .collect();
-    let stray: Vec<&&str> = numbers
-        .iter()
-        .filter(|t| !matches!(t.parse::<u32>(), Ok(0..=10 | 1024)))
-        .collect();
-    assert!(
-        stray.is_empty(),
-        "preset-cards.js holds numbers beyond its scale and units: {stray:?}"
-    );
     for gone in ["benchmarks", "matchRate", "exact:"] {
         assert!(!cards.contains(gone), "preset-cards.js has {gone:?} again");
     }

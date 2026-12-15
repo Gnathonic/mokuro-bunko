@@ -554,7 +554,10 @@ try {
         'This computer · not timed yet',
         'This computer · About 3 min 20 s per 200 pages · 430 volumes/day',
     ]);
-    assert.match(await page.innerText('.preset-timing'), /uses your measured speeds.*Local estimates appear after this computer has measured every model in the preset\. To measure a model now, use Benchmark & tune under Model progress and benchmarks\./s);
+    // Partly timed: the sentence follows the note on measured speeds.
+    const sentence = 'Local estimates appear after this computer has measured every model in the preset.';
+    assert.equal(await page.innerText('.preset-timing'),
+        '“This computer” uses your measured speeds. Daily totals assume continuous processing, one model at a time. ' + sentence);
     await noFigures(page.locator('.preset-timing'), 'timing line');
     assert.match(await page.innerText('#settings-ocr .settings-section__header'), /saves each result separately/);
     await checkOptions(cards);
@@ -583,7 +586,9 @@ try {
         presetsRender();
     });
     assert.deepEqual((await costs())[2], 'This computer · About 13 min per 200 pages · 110 volumes/day · 10 min extra per volume');
-    assert.doesNotMatch(await page.innerText('.preset-timing'), /Benchmark & tune/);
+    // All timed: no sentence.
+    assert.equal(await page.innerText('.preset-timing'),
+        '“This computer” uses your measured speeds. Daily totals assume continuous processing, one model at a time.');
     await page.click('.preset-details summary');
     await page.click('#gen-custom-summary');
     assert.doesNotMatch(await page.innerText('#settings-ocr'), /\bprimary\b/i);
@@ -603,22 +608,20 @@ try {
     });
     // No local rate: no time on any card, and the line says how to get one.
     assert.deepEqual(await costs(), Array(4).fill('This computer · not timed yet'));
-    assert.equal(await page.innerText('.preset-timing'), 'Local estimates appear after this computer has measured every model in the preset. To measure a model now, use Benchmark & tune under Model progress and benchmarks.');
+    assert.equal(await page.innerText('.preset-timing'), sentence);
     await noFigures(page.locator('.preset-timing'), 'timing line');
-    // Another preset previewed: the progress fold is not on the page, so it is not named.
+    // Previewing another preset, and Custom active: the same standalone sentence.
     await page.evaluate(() => {
         presetState.selected = 'compare';
         presetState.preview = null;
         presetsRender();
     });
-    assert.equal(await page.locator('.preset-status').count(), 0);
-    assert.equal(await page.innerText('.preset-timing'), 'Local estimates appear after this computer has measured every model in the preset.');
-    // Custom active: Benchmark & tune is in the editor.
+    assert.equal(await page.innerText('.preset-timing'), sentence);
     await page.evaluate(() => {
         presetState.active = presetState.selected = 'custom';
         presetsRender();
     });
-    assert.match(await page.innerText('.preset-timing'), /use Benchmark & tune in Custom OCR settings\.$/);
+    assert.equal(await page.innerText('.preset-timing'), sentence);
     // A server that leaves OCR to processors never times anything here: no placeholder,
     // no promise, only the relative comparison.
     await page.evaluate(() => {
