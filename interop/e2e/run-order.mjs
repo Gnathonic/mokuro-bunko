@@ -50,8 +50,11 @@ const answer = (generations, preset, ids) => ({
 // What the server answers now; tests change it as the server would.
 const server = { list: answer(two, 'cpu-pair', ['g-2', 'g-1']), held: null };
 const queueStatus = {
-    pending_count: 0, machines: [], queue_order: 'generation', run_order: 'measured',
+    pending_count: 0, queue_order: 'generation', run_order: 'measured', level: 'detailed',
     generations: [{ id: 'g-2', name: 'charspot-small' }, { id: 'g-1', name: 'ppocr-manga' }],
+    // One machine reading both layers; the speeds come in configured order.
+    machines: [{ name: 'box', slots: 2, jobs: [] }],
+    speed: [{ generation: 'ppocr-manga', pages_per_minute: 20, machines: 1 }, { generation: 'charspot-small', pages_per_minute: 40, machines: 1 }],
 };
 
 const browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
@@ -141,6 +144,15 @@ try {
     await page.evaluate(() => saveGenerations());
     assert.deepEqual(puts.at(-1).generations.map((g) => g.id), ['g-2', 'g-1']);
 
+    // A row removed in the editor and not saved still runs: the status keeps it, with
+    // its buttons off until the editor is saved or reverted.
+    await page.locator('[data-act="remove"][data-idx="1"]').click(WAIT);
+    await page.locator('[data-act="remove-yes"][data-idx="1"]').click(WAIT);
+    assert.equal(await page.evaluate(() => genRows.length), 1, 'removed in the editor');
+    assert.deepEqual(await statusNames(), ['ppocr-manga', 'charspot-small'], 'the status lists the saved rows');
+    assert.ok(await page.locator('.preset-status__item').nth(1).getByRole('button', { name: 'Benchmark & tune' }).isDisabled(),
+        'no action on a row the editor no longer has');
+
     // An answer held across an Apply: the list the Apply saved stays.
     server.list = answer(two, 'cpu-pair', ['g-2', 'g-1']);
     await page.evaluate(() => loadGenerations());
@@ -165,6 +177,9 @@ try {
     await page.waitForSelector('#run-order:not([hidden])', WAIT);
     assert.deepEqual(await page.locator('#run-order-list .queue-order__item').allTextContents(), ['1charspot-small', '2ppocr-manga']);
     assert.equal(await page.textContent('#run-order-why'), '(fastest first, by measured speed)');
+    // The speed lines come in the order the layers run.
+    await page.waitForSelector('#speed-section:not([hidden])', WAIT);
+    assert.deepEqual(await page.locator('#speed-list .speed__gen').allTextContents(), ['charspot-small', 'ppocr-manga']);
     assert.deepEqual(errors, []);
     console.log('run-order: ok');
 } finally {

@@ -905,6 +905,110 @@ fn an_earlier_job_the_machine_cannot_read_drains_nothing() {
     );
 }
 
+/// An earlier job this machine may not try again (its release failed it; another
+/// release may) drains nothing either: the warm session runs on.
+#[test]
+fn an_earlier_job_the_machine_may_not_retry_drains_nothing() {
+    let mut h = pair_harness();
+    for rel in ["A/V1.cbz", "A/V2.cbz", "A/V3.cbz"] {
+        h.add(rel, 2);
+        let layer = rel.replace(".cbz", ".ppocr-manga.mokuro");
+        std::fs::write(
+            h.library().join(layer),
+            r#"{"version":"0.2.5","title":"x","volume":"y","pages":[]}"#,
+        )
+        .unwrap();
+    }
+    h.add("B/V1.cbz", 2);
+    h.at(0.0);
+    // Release 0.7.4 failed g-2's B/V1 just now; a machine of another release (registered
+    // here, not connected) may still try it, so the job stays in the queue.
+    let row =
+        h.s.settings
+            .rows
+            .iter()
+            .find(|r| r.id == "g-2")
+            .unwrap()
+            .clone();
+    let key = bunko_sched::failures::failure_key("B/V1.cbz", row.primary, &row.name);
+    h.s.failures.insert(
+        key,
+        json!({"series": "B", "volume": "V1", "generation": row.name, "engine": row.engine,
+            "error": "unknown error", "attempts": 9, "last_attempt_at": 4.0e9,
+            "library_version": h.s.deps.version, "tried_by": ["0.7.4"]}),
+    );
+    register_as(&mut h, "spare", "Test CPU (8 cores)");
+    let mut p = h.connect_version("box", 1, "0.7.4");
+    bench(&mut h, "box", "g-2", 2.0);
+    let mut w = Worker::default();
+    w.take(&mut h, &mut p);
+    assert_eq!(w.sent, jobs(&[("g-1", "A/V1.cbz"), ("g-1", "B/V1.cbz")]));
+    w.finish_next(&mut h, &mut p, 2.0);
+    assert_eq!(order(&h), (ids(&["g-2", "g-1"]), RunOrderReason::Measured));
+    assert!(
+        queue(&mut h).contains(&("g-2".to_string(), "B/V1.cbz".to_string())),
+        "the earlier job is there, for a machine that may try it"
+    );
+    let sid = w.waiting[0].sid.clone();
+    assert_eq!(h.s.sessions[&sid].draining, None);
+    assert_eq!(
+        w.sent,
+        jobs(&[
+            ("g-1", "A/V1.cbz"),
+            ("g-1", "B/V1.cbz"),
+            ("g-1", "A/V2.cbz")
+        ])
+    );
+}
+
+/// A volume run on a busy host is no rate for the order: its time says nothing of how
+/// fast the machine runs the row.
+#[test]
+fn a_volume_run_on_a_busy_host_is_no_rate() {
+    let mut h = pair_harness();
+    h.add("A/V1.cbz", 2);
+    h.at(0.0);
+    let mut p = h.connect("box", 1);
+    bench(&mut h, "box", "g-2", 2.0);
+    let ops = p.drain();
+    let sid = opened(&ops)[0].clone();
+    let claim = volumes(&ops)[0].1.clone();
+    h.event(&p, ready(&sid));
+    h.event(&p, started(&sid, &claim, 2));
+    let dir = h.storage().join(".processing").join(&sid).join(&claim);
+    std::fs::create_dir_all(&dir).unwrap();
+    let stored = dir.join(bunko_proto::RESULT_FILE);
+    std::fs::write(
+        &stored,
+        br#"{"version":"0.2.5","title":"x","volume":"y","pages":[]}"#,
+    )
+    .unwrap();
+    let sha = bunko_server::ocr::collect::sha256_file(&stored).unwrap();
+    h.s.handle(Msg::ResultStored {
+        pid: p.pid.clone(),
+        sid: sid.clone(),
+        claim: claim.clone(),
+        name: "V1.mokuro".into(),
+        sha256: sha.clone(),
+    });
+    h.event(
+        &p,
+        bunko_proto::Event::VolumeDone {
+            sid: sid.clone(),
+            id: claim.clone(),
+            pages: 2,
+            failed_pages: 0,
+            seconds: 2.0,
+            stats: Value::Null,
+            cpu_pressure: Some(0.9),
+            other_cpu: None,
+            sidecar_sha256: Some(sha),
+        },
+    );
+    assert_eq!(rate_of(&h.s, "box", "g-1"), None);
+    assert_eq!(order(&h), (ids(&["g-1", "g-2"]), RunOrderReason::Waiting));
+}
+
 /// Register `name` with another processor than [`host`] says, without opening its
 /// socket: registered, not connected.
 fn register_as(h: &mut H, name: &str, cpu: &str) -> String {
@@ -1180,6 +1284,32 @@ fn speeds_within_a_tenth_keep_the_order() {
         h.s.sessions[&sid].draining.as_deref(),
         Some("an earlier generation has work")
     );
+}
+
+/// A settings change or a preset chosen again leaves no order in force to keep: the
+/// next one is strictly fastest first, even between speeds within a tenth.
+#[test]
+fn a_settings_or_preset_change_decides_strictly() {
+    let mut h = pair_harness();
+    h.at(0.0);
+    remember(&mut h, "attic");
+    bench(&mut h, "attic", "g-1", 1.0);
+    bench(&mut h, "attic", "g-2", 2.0);
+    assert_eq!(order(&h).0, ids(&["g-2", "g-1"]));
+    bench(&mut h, "attic", "g-1", 2.1);
+    assert_eq!(order(&h).0, ids(&["g-2", "g-1"]), "kept: within a tenth");
+    let same = h.s.settings.clone();
+    h.run(move |s| s.apply_settings(same));
+    assert_eq!(order(&h), (ids(&["g-1", "g-2"]), RunOrderReason::Measured));
+    bench(&mut h, "attic", "g-2", 2.2);
+    assert_eq!(order(&h).0, ids(&["g-1", "g-2"]), "kept: within a tenth");
+    h.run(|s| s.set_preset(presets::CUSTOM.into()));
+    assert_eq!(
+        order(&h),
+        (ids(&["g-1", "g-2"]), RunOrderReason::Configured)
+    );
+    h.run(|s| s.set_preset(PAIR.into()));
+    assert_eq!(order(&h), (ids(&["g-2", "g-1"]), RunOrderReason::Measured));
 }
 
 /// Going offline changes no sum: machines are added in name order, so three that tie

@@ -1082,7 +1082,10 @@ fn bench_done_is_completed_and_stored_as_0_5_2_did() {
         .filter(|(_, v)| v.as_str().is_some_and(|d| !d.is_empty() && d != "auto"))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    assert_eq!(bench["identity"]["placement"], serde_json::Value::Object(pinned));
+    assert_eq!(
+        bench["identity"]["placement"],
+        serde_json::Value::Object(pinned)
+    );
     let keys: Vec<&str> = bench.keys().map(String::as_str).collect();
     assert_eq!(
         keys,

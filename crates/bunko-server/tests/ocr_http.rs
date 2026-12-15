@@ -3309,3 +3309,48 @@ async fn a_placement_saved_for_a_processor_decides_the_run_order_again() {
     e.stop.cancel();
     e.ocr.stop().await;
 }
+
+/// The admin answer is decided from the order in force: speeds within a tenth of each
+/// other keep it there too, as the scheduler runs it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_admin_reads_the_order_in_force() {
+    use bunko_server::admin::ocr::OcrAdmin;
+    let rows = vec![
+        bunko_core::generations::default_generation("g-1"),
+        bunko_core::presets::layer_row("ppocr-manga", "g-2", "ppocr-manga", false),
+    ];
+    let e = env(|c| {
+        c.ocr.generations = rows.clone();
+        c.ocr.preset = "light-pair".into();
+    });
+    let _ops = fake_processor(&e.ocr, "box").await;
+    let set = |rates: Vec<(&'static str, f64)>| {
+        move |s: &mut bunko_server::ocr::sched::Scheduler| {
+            for (id, pps) in rates {
+                let row = s.row(id).unwrap().clone();
+                let bench = json!({"pages_per_second": pps,
+                    "verified_by": bunko_server::ocr::sched::bench_verify::VERIFIED_BY,
+                    "outcome": "complete",
+                    "identity": s.order_identity_of("box", &row)});
+                s.profiles.set_bench(
+                    "box",
+                    id,
+                    bench.as_object().unwrap(),
+                    Some(&row.output_affecting()),
+                );
+            }
+            s.run_order_changed();
+        }
+    };
+    e.ocr.ask(set(vec![("g-1", 1.0), ("g-2", 2.0)])).await;
+    // Within a tenth of g-2: the order in force stays, where a fresh one would turn.
+    e.ocr.ask(set(vec![("g-1", 2.1)])).await;
+    let ocr = e.ocr.clone();
+    let config = e.core.config.read().clone();
+    let in_force = tokio::task::spawn_blocking(move || ocr.run_order_in_force(&config))
+        .await
+        .unwrap();
+    assert_eq!(in_force, Some(vec!["g-2".to_string(), "g-1".to_string()]));
+    e.stop.cancel();
+    e.ocr.stop().await;
+}
