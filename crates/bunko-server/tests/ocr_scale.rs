@@ -602,7 +602,16 @@ fn a_sample_packed_while_its_processor_was_away_is_sent_on_its_return() {
     let head = tower_bids(&x.s)[0].clone();
     // It drops off before the helper hands the sample over.
     x.drop_processor(&pid, "the socket closed");
-    x.settle(Duration::from_millis(200));
+    // The helper packs on a thread of its own and takes as long as it takes: wait for
+    // its answer, not for a fixed while.
+    let t0 = std::time::Instant::now();
+    while x.s.bench.parked["tower"].runs[0].built.is_none() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(20),
+            "the helper never handed the sample over"
+        );
+        x.settle(Duration::from_millis(50));
+    }
     let parked = &x.s.bench.parked["tower"];
     assert_eq!(parked.runs[0].bid, head);
     assert!(parked.runs[0].built.is_some(), "the sample is kept for it");
