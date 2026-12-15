@@ -881,4 +881,84 @@ mod tests {
             assert_eq!(got, full_data, "full short-read mismatch at len={len}");
         }
     }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn single_propfind_renderer_matches_propfind_walk() {
+        use super::{
+            MULTISTATUS_CLOSE, MULTISTATUS_OPEN, PropCtx, propfind, render_single_propfind,
+        };
+        use crate::propfind::Mode;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("storage");
+        std::fs::create_dir_all(base.join("library/series")).unwrap();
+        std::fs::write(base.join("library/series/vol1.cbz"), b"archive-bytes").unwrap();
+        let dav =
+            crate::Dav::new(&bunko_core::StorageLayout::new(&base), Default::default()).unwrap();
+        let inner = &dav.inner;
+
+        let file_res = inner
+            .roots
+            .lookup("/mokuro-reader/series/vol1.cbz", None)
+            .unwrap();
+        let key = propfind::resource_key(&file_res, Some("admin"));
+        inner
+            .locks
+            .acquire(
+                &key,
+                &file_res.href(),
+                crate::locks::Scope::Exclusive,
+                false,
+                String::new(),
+                crate::locks::parse_timeout(Some("Infinite")),
+                "admin",
+            )
+            .ok()
+            .expect("acquire infinite lock");
+        let dead_elem = crate::xml::parse(br#"<x:note xmlns:x="urn:test">hello</x:note>"#).unwrap();
+        assert!(
+            inner
+                .dead
+                .set(&key, Some("urn:test"), "note", Some(dead_elem))
+        );
+
+        let dctx =
+            crate::DavContext::user("admin", bunko_core::Role::Admin, Arc::new(crate::NoHooks));
+        let folder_res = inner
+            .roots
+            .lookup("/mokuro-reader/series", dctx.caller())
+            .unwrap();
+        let virtual_root = inner.roots.lookup("/", dctx.caller()).unwrap();
+        let virtual_reader = inner.roots.lookup("/mokuro-reader", dctx.caller()).unwrap();
+
+        let named_mode = propfind::parse_mode(
+            br#"<D:propfind xmlns:D="DAV:" xmlns:x="urn:test"><D:prop><D:resourcetype/><D:getetag/><D:lockdiscovery/><x:note/><x:missing/></D:prop></D:propfind>"#,
+        )
+        .unwrap();
+        let modes = [Mode::AllProp, Mode::PropName, named_mode];
+
+        for (label, res) in [
+            ("file", &file_res),
+            ("folder", &folder_res),
+            ("virtual_root", &virtual_root),
+            ("virtual_reader", &virtual_reader),
+        ] {
+            for mode in &modes {
+                let got = render_single_propfind(inner, &dctx, res, mode);
+                let ctx = PropCtx {
+                    caller: dctx.caller(),
+                    locks: Some(&inner.locks),
+                    dead: Some(&inner.dead),
+                    hidden_personal: None,
+                };
+                let mut want = String::from(MULTISTATUS_OPEN);
+                propfind::walk(&inner.roots, res, Some(0), mode, &ctx, &mut |chunk| {
+                    want.push_str(chunk)
+                });
+                want.push_str(MULTISTATUS_CLOSE);
+                assert_eq!(got, want, "{label} {mode:?}");
+            }
+        }
+    }
 }

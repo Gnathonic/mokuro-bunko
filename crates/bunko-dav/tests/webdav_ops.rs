@@ -357,18 +357,24 @@ async fn propfind_single_resource_and_depth_header_parity() {
         bad.text()
     );
 
-    // S4: lock a file and set a custom dead property on it.
+    // S4: lock a file with Infinite timeout (so sequential XML comparisons cannot cross a
+    // one-second countdown boundary) and set a custom dead property on it.
     let lock_body = br#"<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>"#;
     let locked = env
         .req(
             Some("admin"),
             "LOCK",
             "/mokuro-reader/series/vol1.cbz",
-            &[("depth", "0")],
+            &[("depth", "0"), ("timeout", "Infinite")],
             lock_body,
         )
         .await;
     assert_eq!(locked.code(), 200, "{}", locked.text());
+    assert!(
+        locked.text().contains("<D:timeout>Infinite</D:timeout>"),
+        "{}",
+        locked.text()
+    );
     let token = locked.header("lock-token").expect("lock-token").to_string();
 
     let proppatch = br#"<D:propertyupdate xmlns:D="DAV:" xmlns:x="urn:test"><D:set><D:prop><x:note>hello</x:note></D:prop></D:set></D:propertyupdate>"#;
