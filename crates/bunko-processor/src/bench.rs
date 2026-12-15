@@ -693,6 +693,9 @@ pub struct BenchRun<'a> {
     engine_cov: PhaseCoverage,
     detect_cov: PhaseCoverage,
     width_cov: WidthSearchCoverage,
+    /// True once `Event::BenchReady` has been emitted so subsequent model opens report
+    /// `BenchProgress { phase: "loading" }` and trial starts report `phase: "measuring"`.
+    ready_sent: bool,
 }
 
 impl<'a> BenchRun<'a> {
@@ -748,6 +751,7 @@ impl<'a> BenchRun<'a> {
             engine_cov: PhaseCoverage::not_applicable(),
             detect_cov: PhaseCoverage::not_applicable(),
             width_cov: WidthSearchCoverage::default(),
+            ready_sent: false,
         }
     }
 
@@ -849,7 +853,22 @@ impl<'a> BenchRun<'a> {
         spec
     }
 
+    fn emit_phase(&self, phase: &str) {
+        if !self.ready_sent {
+            return;
+        }
+        let mut detail = Map::new();
+        detail.insert("phase".into(), json!(phase));
+        detail.insert("trial".into(), json!(self.trials.len() + 1));
+        detail.insert("pass_index".into(), json!(0));
+        self.emit(Event::BenchProgress {
+            bid: self.bid(),
+            detail,
+        });
+    }
+
     fn open(&self, widths: Option<&[u32]>, precision: Option<&str>) -> Result<Loaded, String> {
+        self.emit_phase("loading");
         let spec = self.spec_for(widths, precision);
         let purpose = self.open_purpose();
         // Freeze live width tuning (B2) on every benchmark open via OpenPurpose.
@@ -1529,6 +1548,7 @@ impl<'a> BenchRun<'a> {
             return Ok(TrialResult::Deadline);
         }
         let n = self.trials.len() + 1;
+        self.emit_phase("measuring");
         tracing::info!(
             "benchmark {} trial {n} ({note}): {:?}",
             self.op.bid,
@@ -2569,6 +2589,7 @@ impl<'a> BenchRun<'a> {
             bid: self.bid(),
             detail: ready,
         });
+        self.ready_sent = true;
 
         let (measured, verdict) = self.measure_quick(&widths, 1)?;
         let failed_emissions = measured.failed_emissions;
@@ -2740,6 +2761,7 @@ impl<'a> BenchRun<'a> {
             bid: self.bid(),
             detail: ready,
         });
+        self.ready_sent = true;
 
         let mut winner = if usable.is_empty() {
             self.precision_cov = PhaseCoverage::not_applicable();

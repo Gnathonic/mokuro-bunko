@@ -277,8 +277,14 @@ pub fn physical_cores() -> Option<u32> {
         .map(|n| n.get() as u32)
 }
 
+#[cfg(test)]
+static HAS_ARCHIVE_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Is there any `.cbz` under the library? (Stops at the first.)
 fn has_archive(library: &Path) -> bool {
+    #[cfg(test)]
+    HAS_ARCHIVE_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut stack = vec![library.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(rd) = bunko_store::fs::read_dir(&dir) else {
@@ -1802,7 +1808,7 @@ impl Scheduler {
         if state != "done" {
             run.data.insert("can_apply".into(), json!(false));
         }
-        if state == "done" && !run.draft && run.verified_complete {
+        let stored_in_previews = if state == "done" && !run.draft && run.verified_complete {
             self.bench_store(&run);
             // Authoritative full result replaces any pending preview / confirmation.
             let pkey = profile_key(machine);
@@ -1810,11 +1816,14 @@ impl Scheduler {
             self.bench
                 .previews
                 .remove(&(run.key.clone(), machine.to_string()));
+            false
         } else if state == "done"
             && run.mode == BenchMode::Quick
             && run.data.get("outcome").and_then(Value::as_str) == Some("estimate")
             && let Some(ck) = &run.confirm_key
         {
+            // Keep valid Quick estimates ONLY in `previews` (never in unrestricted `recent`)
+            // so TTL expiry and hardware/config provenance are always enforced.
             self.bench.previews.insert(
                 (run.key.clone(), machine.to_string()),
                 PreviewEntry {
@@ -1823,10 +1832,16 @@ impl Scheduler {
                     expires_mono: self.mono() + BENCH_PREVIEW_TTL_SECONDS,
                 },
             );
-        }
-        // When a background confirmation yields to arriving OCR work, keep any valid
-        // quick preview visible rather than overwriting `recent` with "cancelled".
-        if !(yielded && run.background_confirm) {
+            self.bench
+                .recent
+                .shift_remove(&(run.key.clone(), machine.to_string()));
+            true
+        } else {
+            false
+        };
+        // When a background confirmation yields to arriving OCR work, or when a Quick
+        // estimate was placed in `previews`, do not overwrite `recent`.
+        if !(yielded && run.background_confirm) && !stored_in_previews {
             self.bench
                 .recent
                 .insert((run.key.clone(), machine.to_string()), run.data.clone());
@@ -2057,7 +2072,14 @@ impl Scheduler {
                     run.set_phase("measuring", now);
                 }
                 Event::BenchProgress { detail, .. } => {
-                    bench_progress(run, &detail);
+                    if let Some(phase @ ("loading" | "measuring")) =
+                        detail.get("phase").and_then(Value::as_str)
+                    {
+                        run.set_phase(phase, now);
+                    }
+                    if detail.contains_key("pages_done") {
+                        bench_progress(run, &detail);
+                    }
                     run.progress_mono = now;
                 }
                 Event::BenchTrial { detail, .. } => {
@@ -3143,27 +3165,33 @@ impl Scheduler {
             }
         } else if run.mode == BenchMode::Quick {
             self.autobench.asked.remove(&key);
-            if state == "done" {
-                // Whether the preview produced a stable estimate or was sparse/incomplete,
-                // mark it previewed so claims proceed on existing settings without looping
-                // and schedule full confirmation for idle time.
-                if let Some(ck) = &run.confirm_key {
-                    self.autobench.previewed.insert(ck.clone());
-                    let kind = run.full_kind.unwrap_or(FullBenchKind::Full);
-                    self.autobench
-                        .confirm_due
-                        .entry(ck.clone())
-                        .or_insert_with(|| ConfirmDue {
-                            key: ck.clone(),
-                            kind,
-                            backoff_until: 0.0,
-                            failures: 0,
-                        });
-                }
-            } else {
-                let left = machine != LOCAL && self.machine_by_name(machine).is_none();
-                if !left {
-                    self.autobench.failed.insert(key);
+            let left = machine != LOCAL && self.machine_by_name(machine).is_none();
+            if !left
+                && let Some(ck) = &run.confirm_key
+            {
+                let now = self.mono();
+                // Whether the quick preview produced a stable estimate, was sparse/incomplete,
+                // failed fatally, timed out, or was cancelled: mark it previewed so claims
+                // proceed on existing settings without looping, and schedule/retain full
+                // confirmation at idle time (with bounded exponential backoff on non-done).
+                self.autobench.previewed.insert(ck.clone());
+                let kind = run.full_kind.unwrap_or(FullBenchKind::Full);
+                let due = self
+                    .autobench
+                    .confirm_due
+                    .entry(ck.clone())
+                    .or_insert_with(|| ConfirmDue {
+                        key: ck.clone(),
+                        kind,
+                        backoff_until: 0.0,
+                        failures: 0,
+                    });
+                if state != "done" {
+                    due.failures = due.failures.saturating_add(1);
+                    let exp = due.failures.saturating_sub(1).min(10) as i32;
+                    let delay = (BENCH_CONFIRM_BACKOFF_INITIAL_SECONDS * 2.0f64.powi(exp))
+                        .min(BENCH_CONFIRM_BACKOFF_MAX_SECONDS);
+                    due.backoff_until = now + delay;
                 }
             }
         } else {
@@ -3282,98 +3310,197 @@ impl Scheduler {
         }
     }
 
-    /// True if machine `pid` has any runnable owed job waiting that it can take right now.
-    pub(super) fn machine_has_runnable_work(&self, pid: &str) -> bool {
-        let Some(mach) = self.machines.get(pid).filter(|m| m.connected()) else {
+    /// True when at least one benchmark is actually in flight (running on a processor or
+    /// actively packing its sample on a helper thread). An unsent, non-building run waiting
+    /// on an update drain is NOT active and must not deadlock the updater.
+    pub(super) fn has_active_benchmark(&self) -> bool {
+        self.bench
+            .lines
+            .values()
+            .flatten()
+            .any(|r| r.sent || r.building)
+    }
+
+    /// Reconstruct owed idle-time confirmations for a connected machine from persisted
+    /// profiles: if a row already ran volumes on this machine (non-empty `runs`) after a
+    /// quick preview before restart, yet still lacks a current full benchmark, restore
+    /// both `previewed` and `confirm_due`.
+    pub(super) fn reconstruct_confirm_due(&mut self, pid: &str) {
+        if !self.settings.autobench {
+            return;
+        }
+        let Some((name, supports_modes)) = self
+            .machines
+            .get(pid)
+            .filter(|m| m.connected())
+            .map(|m| (m.name.clone(), m.supports(CAP_BENCH_MODES)))
+        else {
+            return;
+        };
+        if !supports_modes {
+            return;
+        }
+        let rows = self.settings.rows.clone();
+        for row in &rows {
+            if !row.runnable() || self.refusal(pid, row).is_some() {
+                continue;
+            }
+            let Some(kind) = self.full_autobench_kind(pid, row) else {
+                continue;
+            };
+            let has_runs = self
+                .machine_profile(&name, row)
+                .is_some_and(|p| !p.runs.is_empty());
+            if !has_runs {
+                continue;
+            }
+            let Some(ck) = self.confirm_key(pid, row) else {
+                continue;
+            };
+            self.autobench.previewed.insert(ck.clone());
+            self.autobench
+                .confirm_due
+                .entry(ck.clone())
+                .or_insert_with(|| ConfirmDue {
+                    key: ck,
+                    kind,
+                    backoff_until: 0.0,
+                    failures: 0,
+                });
+        }
+    }
+
+    /// Reconstruct owed idle-time confirmations across every connected machine.
+    pub(super) fn reconstruct_all_confirm_due(&mut self) {
+        let pids: Vec<String> = self
+            .machines
+            .values()
+            .filter(|m| m.connected())
+            .map(|m| m.pid.clone())
+            .collect();
+        for pid in pids {
+            self.reconstruct_confirm_due(&pid);
+        }
+    }
+
+    /// True if machine `pid` has any runnable owed job waiting that it can actually claim
+    /// right now (sharing candidate ordering, `by_volume` ownership, page-format support,
+    /// and memoized per-row refusal/backoff checks with claim selection).
+    pub(super) fn machine_has_runnable_work(&mut self, pid: &str) -> bool {
+        let Some((mname, local, installing)) = self
+            .machines
+            .get(pid)
+            .filter(|m| m.connected())
+            .map(|m| (m.name.clone(), m.local, m.installing()))
+        else {
             return false;
         };
-        if mach.local && !self.settings.local_processing {
+        if local && !self.settings.local_processing {
             return false;
         }
-        if self.machine_paused(pid) || mach.installing() || self.breaker_open(pid) {
+        if self.machine_paused(pid) || installing || self.breaker_open(pid) {
+            return false;
+        }
+        let unavailable: HashSet<Job> = self
+            .claims
+            .keys()
+            .cloned()
+            .chain(self.attempted.iter().cloned())
+            .collect();
+        let mut proposed = self.candidates(&unavailable, true);
+        if self.upgrade_hold().is_some() {
+            proposed.retain(|j| !self.replaces_in_place(j));
+        }
+        if proposed.is_empty() {
+            return false;
+        }
+        let jobs_for_machine: Vec<Job> = if self.settings.by_volume {
+            let my_lanes: Vec<super::Lane> = self
+                .lanes
+                .iter()
+                .filter(|l| l.pid == pid)
+                .cloned()
+                .collect();
+            if my_lanes.is_empty() {
+                return false;
+            }
+            let mut open_jobs = Vec::new();
+            let mut seen = HashSet::new();
+            for lane in &my_lanes {
+                let (mine, open) = self.volume_turns(lane, proposed.clone());
+                for job in mine.into_iter().chain(open) {
+                    if seen.insert(job.clone()) {
+                        open_jobs.push(job);
+                    }
+                }
+            }
+            open_jobs
+        } else {
+            proposed
+        };
+        if jobs_for_machine.is_empty() {
             return false;
         }
         let now = self.now();
-        let poll = self.settings.poll_interval;
-        let primary = self.primary().map(|p| p.id.clone());
-        let library_version = self.deps.version.clone();
-        let fleet = bunko_sched::failures::Fleet {
-            library_version: &library_version,
-            machine_versions: self.machines.keys().map(|id| self.release_of(id)).collect(),
-        };
-        let upgrade_held = self.upgrade_hold().is_some();
-        for (rel, vol) in &self.owed.volumes {
-            for job in super::by_volume::owed_jobs(rel, vol, primary.as_deref()) {
-                if self.claims.contains_key(&job) || self.attempted.contains(&job) {
-                    continue;
+        let mut row_allowed: HashMap<String, bool> = HashMap::new();
+        for job in &jobs_for_machine {
+            let gid = job.gid.as_ref();
+            let ok = match row_allowed.get(gid) {
+                Some(&v) => v,
+                None => {
+                    let v = self.row(gid).cloned().is_some_and(|row| {
+                        if self.stopped.contains(&(row.id.clone(), mname.clone())) {
+                            return false;
+                        }
+                        if self.refusal(pid, &row).is_some() {
+                            return false;
+                        }
+                        if let Some(backoff) =
+                            self.start_backoff.get(&(row.id.clone(), mname.clone()))
+                        {
+                            let sig = self.start_signature(pid, &row);
+                            if bunko_sched::breaker::backoff_state(backoff, &sig, now)
+                                == bunko_sched::breaker::BackoffState::Waiting
+                            {
+                                return false;
+                            }
+                        }
+                        true
+                    });
+                    row_allowed.insert(gid.to_string(), v);
+                    v
                 }
-                if upgrade_held && self.replaces_in_place(&job) {
-                    continue;
-                }
-                let Some(row) = self.row(&job.gid) else {
-                    continue;
-                };
-                if self.stopped.contains(&(row.id.clone(), mach.name.clone())) {
-                    continue;
-                }
-                if self
-                    .returned_by
-                    .get(&job)
-                    .is_some_and(|by| by.contains(pid))
-                {
-                    continue;
-                }
-                if self.refusal(pid, row).is_some() {
-                    continue;
-                }
-                if let Some(backoff) = self.start_backoff.get(&(row.id.clone(), mach.name.clone()))
-                {
-                    let sig = self.start_signature(pid, row);
-                    if bunko_sched::breaker::backoff_state(backoff, &sig, now)
-                        == bunko_sched::breaker::BackoffState::Waiting
-                    {
-                        continue;
-                    }
-                }
-                if !self.failures.is_empty() {
-                    let fkey = self.failure_key_of(&job, row);
-                    let record = self.failures.get(&fkey).and_then(Value::as_object);
-                    if matches!(
-                        bunko_sched::failures::eligibility_in(
-                            record,
-                            Some(vol.mtime),
-                            now,
-                            poll,
-                            &fleet,
-                        ),
-                        bunko_sched::failures::Eligibility::BackedOff
-                            | bunko_sched::failures::Eligibility::Parked
-                    ) {
-                        continue;
-                    }
-                    if !self.may_retry_on(pid, &job) {
-                        continue;
-                    }
-                }
-                return true;
+            };
+            if !ok {
+                continue;
             }
+            if self
+                .returned_by
+                .get(job)
+                .is_some_and(|by| by.contains(pid))
+            {
+                continue;
+            }
+            if !self.may_retry_on(pid, job) {
+                continue;
+            }
+            if self.machine_reading(pid, job) != Some(true) {
+                continue;
+            }
+            return true;
         }
         false
     }
 
-    /// Yield any running or queued background idle confirmation on machines that now have
-    /// runnable OCR work waiting, without penalising its backoff so it resumes at next idle.
-    pub(super) fn maybe_yield_confirm_benchmarks(&mut self) {
+    /// Yield EVERY running or queued background idle confirmation across all machines
+    /// (used when an update drain starts so the updater never waits on background tuning).
+    pub(super) fn yield_all_confirm_benchmarks(&mut self) {
         let candidates: Vec<(String, usize, Option<String>)> = self
             .bench
             .lines
             .iter()
             .filter_map(|(machine, line)| {
                 let pos = line.iter().position(|r| r.background_confirm)?;
-                let pid = self.machine_by_name(machine)?.pid.clone();
-                if !self.machine_has_runnable_work(&pid) {
-                    return None;
-                }
                 let cancel_bid = (pos == 0 && line[0].sent).then(|| line[0].bid.clone());
                 Some((machine.clone(), pos, cancel_bid))
             })
@@ -3392,19 +3519,62 @@ impl Scheduler {
         }
     }
 
+    /// Yield any running or queued background idle confirmation on machines that now have
+    /// runnable OCR work waiting, without penalising its backoff so it resumes at next idle.
+    pub(super) fn maybe_yield_confirm_benchmarks(&mut self) {
+        let confirm_machines: Vec<(String, String)> = self
+            .bench
+            .lines
+            .iter()
+            .filter_map(|(machine, line)| {
+                line.iter().any(|r| r.background_confirm).then(|| {
+                    self.machine_by_name(machine)
+                        .map(|m| (machine.clone(), m.pid.clone()))
+                })?
+            })
+            .collect();
+        let mut to_yield: Vec<(String, usize, Option<String>)> = Vec::new();
+        for (machine, pid) in confirm_machines {
+            if !self.machine_has_runnable_work(&pid) {
+                continue;
+            }
+            if let Some(line) = self.bench.lines.get(&machine)
+                && let Some(pos) = line.iter().position(|r| r.background_confirm)
+            {
+                let cancel_bid = (pos == 0 && line[0].sent).then(|| line[0].bid.clone());
+                to_yield.push((machine, pos, cancel_bid));
+            }
+        }
+        for (machine, pos, cancel_bid) in to_yield {
+            if let Some(bid) = cancel_bid
+                && let Some(m) = self.machine_by_name(&machine)
+            {
+                m.send(Op::Cancel {
+                    sid: None,
+                    claim: None,
+                    bid: Some(bid),
+                });
+            }
+            self.bench_finish_inner(&machine, pos, "cancelled", None, true);
+        }
+    }
+
     /// When a machine is idle (no claims, no sessions, no bench line, no runnable work
     /// waiting) and has a pending full confirmation whose backoff has elapsed, start it
     /// in the background so the authoritative full search completes and stores settings.
     pub(super) fn maybe_start_confirm(&mut self) {
-        if !self.settings.autobench || self.update_drain || self.stopping {
-            return;
-        }
-        if !has_archive(&self.library()) {
+        if !self.settings.autobench
+            || self.update_drain
+            || self.stopping
+            || self.autobench.confirm_due.is_empty()
+        {
             return;
         }
         let now = self.mono();
         let keys: Vec<ConfirmKey> = self.autobench.confirm_due.keys().cloned().collect();
         let mut started_machines: std::collections::HashSet<String> = Default::default();
+        let mut library_has_archive: Option<bool> =
+            (!self.owed.volumes.is_empty()).then_some(true);
         for ck in keys {
             let Some(due) = self.autobench.confirm_due.get(&ck).cloned() else {
                 continue;
@@ -3428,15 +3598,15 @@ impl Scheduler {
                 continue;
             }
             let Some(row) = self.row(&ck.row_id).cloned() else {
-                self.autobench.confirm_due.shift_remove(&ck);
+                self.autobench.drop_confirm(&ck);
                 continue;
             };
             if self.confirm_key(&pid, &row).as_ref() != Some(&ck) {
-                self.autobench.confirm_due.shift_remove(&ck);
+                self.autobench.drop_confirm(&ck);
                 continue;
             }
             let Some(live_kind) = self.full_autobench_kind(&pid, &row) else {
-                self.autobench.confirm_due.shift_remove(&ck);
+                self.autobench.drop_confirm(&ck);
                 continue;
             };
             if due.backoff_until > now {
@@ -3454,6 +3624,12 @@ impl Scheduler {
                 || self.machine_has_runnable_work(&pid)
             {
                 continue;
+            }
+            // Defer archive check until an eligible confirmation is actually ready to enqueue.
+            let has_any = *library_has_archive
+                .get_or_insert_with(|| has_archive(&self.library()));
+            if !has_any {
+                return;
             }
             // Honour the originally required search kind unless the live row now only
             // requires precision (e.g. pools were hand-set meanwhile).
@@ -3791,5 +3967,46 @@ mod tests {
         assert!(!is_draft("g-1"));
         assert_eq!(bench_sample_filename("bench-a/b"), "bench-ab.cbz");
         assert_eq!(bench_sample_filename("///"), "sample.cbz");
+    }
+
+    #[test]
+    fn s6_maybe_start_confirm_does_not_walk_library_when_confirm_due_empty() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let layout = bunko_core::StorageLayout::new(dir.path().to_path_buf());
+        layout.ensure_directories().unwrap();
+        let settings = super::super::Settings {
+            rows: Vec::new(),
+            poll_interval: 30.0,
+            local_processing: false,
+            concurrency: 1,
+            autobench: true,
+            upgrade: Default::default(),
+            by_volume: false,
+        };
+        let mut sched = Scheduler::new(
+            super::super::SchedDeps {
+                layout,
+                db: None,
+                facts: Arc::new(crate::ocr::FileFacts),
+                locks: Arc::new(bunko_library::service::NoPathLocks),
+                clock: Arc::new(bunko_sched::rate::ManualClock::new(100.0)),
+                exec: super::super::Exec::Inline,
+                upgrade: None,
+                generator: "test".into(),
+                version: "0.8.0-test".into(),
+            },
+            settings,
+        );
+        let before = HAS_ARCHIVE_CALLS.load(Ordering::SeqCst);
+        for _ in 0..5 {
+            sched.maybe_start_confirm();
+        }
+        let after = HAS_ARCHIVE_CALLS.load(Ordering::SeqCst);
+        assert_eq!(
+            after, before,
+            "maybe_start_confirm must NOT call has_archive when confirm_due is empty"
+        );
     }
 }

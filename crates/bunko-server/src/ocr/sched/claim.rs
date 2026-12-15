@@ -865,7 +865,9 @@ impl Scheduler {
         });
         self.bump();
         self.bump_page();
-        if !on {
+        if on {
+            self.yield_all_confirm_benchmarks();
+        } else {
             for lane in &mut self.lanes {
                 lane.idle_at = None;
             }
@@ -904,7 +906,7 @@ impl Scheduler {
                 self.results.len()
             ));
         }
-        if !self.autobench.inflight.is_empty() || self.paused_for_benchmark().is_some() {
+        if self.has_active_benchmark() {
             parts.push("a benchmark".to_string());
         }
         (!parts.is_empty()).then(|| parts.join(", "))

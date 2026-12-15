@@ -391,6 +391,11 @@ impl AutobenchState {
         self.previewed
             .retain(|k| !(k.profile == profile && k.row_id == row_id));
     }
+
+    pub fn drop_confirm(&mut self, key: &ConfirmKey) {
+        self.confirm_due.shift_remove(key);
+        self.previewed.remove(key);
+    }
 }
 
 /// The cached pending list and the queue generation it was computed at.
@@ -1345,6 +1350,7 @@ impl Scheduler {
         self.autobench.previewed.retain(still_matches);
         self.autobench.confirm_due.retain(|k, _| still_matches(k));
         self.bench.previews.retain(|_, p| still_matches(&p.key));
+        self.reconstruct_all_confirm_due();
         self.bump();
         self.bump_page();
         // Cancel what a removed / disabled / recipe-changed row is running.

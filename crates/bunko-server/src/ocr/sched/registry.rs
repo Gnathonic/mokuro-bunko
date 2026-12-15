@@ -651,6 +651,7 @@ impl Scheduler {
         self.bump();
         self.bump_page();
         self.bench_machine_back(pid);
+        self.reconstruct_confirm_due(pid);
         let slots = self.lanes.iter().filter(|l| l.pid == pid).count();
         if self.scan_active {
             self.log(format!(
@@ -708,6 +709,7 @@ impl Scheduler {
         self.local_was_up = true;
         self.rebuild_lanes();
         self.bump();
+        self.reconstruct_confirm_due(LOCAL);
         self.maybe_start_scan();
     }
 
@@ -1010,6 +1012,7 @@ impl Scheduler {
             .set_identity(crate::ocr::profiles::profile_key(&name), &host, &value);
         self.rebuild_lanes();
         self.bump();
+        self.reconstruct_confirm_due(pid);
         self.maybe_start_scan();
     }
 

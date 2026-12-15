@@ -4497,4 +4497,500 @@ mod b1_server_proving {
             "unsearched pin `post: 2` MUST be preserved, not reset to auto"
         );
     }
+
+    #[test]
+    fn s4_failed_timed_out_or_cancelled_quick_still_owes_confirmation_with_backoff() {
+        // Subcase A: Fatal quick preview -> volume runs untuned, NOT permanently suppressed,
+        // and idle confirmation retries after bounded backoff.
+        {
+            let mut row = primary();
+            row.precision = "auto-balanced".into();
+            let mut h = harness(vec![row.clone()]);
+            h.s.settings.autobench = true;
+            h.add("A/V1.cbz", 4);
+            h.at(0.0);
+            let mut p = h.connect_gpu("gpubox", &["fp32", "fp16", "bf16"]);
+            h.at(0.0);
+            let qop = bench_op(&p.drain()).expect("quick autobench");
+            assert_eq!(qop.mode, Some(BenchMode::Quick));
+            h.event(
+                &p,
+                Event::Fatal {
+                    sid: qop.bid.clone(),
+                    error: "transient quick crash".into(),
+                },
+            );
+            h.event(&p, exit(&qop.bid, Some(1)));
+            // Hold released; volume starts untuned immediately.
+            h.at(1.0);
+            let ops = p.drain();
+            let sid = opened(&ops)[0].clone();
+            let claim = volumes(&ops)[0].1.clone();
+            h.done(&p, &sid, &claim, "V1.mokuro", 4, 1.0);
+            h.event(&p, exit(&sid, None));
+            // Still backed off at 30 s.
+            h.at(30.0);
+            assert!(bench_op(&p.drain()).is_none(), "backed off at 30 s");
+            // After initial 60 s backoff elapses at idle -> full confirmation starts!
+            h.at(65.0);
+            let cop = bench_op(&p.drain())
+                .expect("failed quick run MUST still owe idle confirmation after backoff");
+            assert_eq!(cop.mode, Some(BenchMode::Full));
+        }
+
+        // Subcase B: Cancelled quick preview -> volume runs untuned, confirmation retries after backoff.
+        {
+            let mut row = primary();
+            row.precision = "auto-balanced".into();
+            let mut h = harness(vec![row.clone()]);
+            h.s.settings.autobench = true;
+            h.add("A/V1.cbz", 4);
+            h.at(0.0);
+            let mut p = h.connect_gpu("gpubox", &["fp32", "fp16", "bf16"]);
+            h.at(0.0);
+            let qop = bench_op(&p.drain()).expect("quick autobench");
+            assert_eq!(qop.mode, Some(BenchMode::Quick));
+            h.s.bench_cancel("g-1", "gpubox").unwrap();
+            p.drain();
+            h.at(1.0);
+            let ops = p.drain();
+            let sid = opened(&ops)[0].clone();
+            let claim = volumes(&ops)[0].1.clone();
+            h.done(&p, &sid, &claim, "V1.mokuro", 4, 1.0);
+            h.event(&p, exit(&sid, None));
+            h.at(65.0);
+            let cop = bench_op(&p.drain())
+                .expect("cancelled quick run MUST still owe idle confirmation after backoff");
+            assert_eq!(cop.mode, Some(BenchMode::Full));
+        }
+
+        // Subcase C: Watchdog-timed-out quick preview -> volume runs untuned, confirmation retries.
+        {
+            let mut row = primary();
+            row.precision = "auto-balanced".into();
+            let mut h = harness(vec![row.clone()]);
+            h.s.settings.autobench = true;
+            h.add("A/V1.cbz", 4);
+            h.at(0.0);
+            let mut p = h.connect_gpu("gpubox", &["fp32", "fp16", "bf16"]);
+            h.at(0.0);
+            let qop = bench_op(&p.drain()).expect("quick autobench");
+            h.event(
+                &p,
+                Event::BenchReady {
+                    bid: qop.bid.clone(),
+                    detail: detail(serde_json::json!({"startup_seconds": 1.0, "pages": 4, "tunable": false})),
+                },
+            );
+            h.at(BENCH_QUICK_WATCHDOG_SECONDS + 5.0);
+            let ops = p.drain();
+            let sid = opened(&ops)[0].clone();
+            let claim = volumes(&ops)[0].1.clone();
+            h.done(&p, &sid, &claim, "V1.mokuro", 4, 1.0);
+            h.event(&p, exit(&sid, None));
+            h.at(BENCH_QUICK_WATCHDOG_SECONDS + 70.0);
+            let cop = bench_op(&p.drain())
+                .expect("timed-out quick run MUST still owe idle confirmation after backoff");
+            assert_eq!(cop.mode, Some(BenchMode::Full));
+        }
+    }
+
+    #[test]
+    fn s5_confirm_due_survives_real_restart_and_never_leaves_stale_previewed() {
+        // Subcase A: Real restart after preview + last volume completes.
+        {
+            let mut row = primary();
+            row.precision = "auto-balanced".into();
+            let mut h = harness(vec![row.clone()]);
+            h.s.settings.autobench = true;
+            h.add("A/V1.cbz", 4);
+            h.at(0.0);
+            let mut p = h.connect_gpu("gpubox", &["fp32", "fp16", "bf16"]);
+            h.at(0.0);
+            let qop = bench_op(&p.drain()).expect("quick preview");
+            emit_quick_estimate(&mut h, &p, &qop.bid, 6.0);
+            h.at(1.0);
+            let ops = p.drain();
+            let sid = opened(&ops)[0].clone();
+            let claim = volumes(&ops)[0].1.clone();
+            h.done(&p, &sid, &claim, "V1.mokuro", 4, 1.0);
+            h.event(&p, exit(&sid, None));
+            // Simulate a full server restart BEFORE idle confirmation starts!
+            let layout = bunko_core::StorageLayout::new(h.storage());
+            let mut restarted_settings = settings(vec![row.clone()]);
+            restarted_settings.autobench = true;
+            h.s = bunko_server::ocr::sched::Scheduler::new(
+                bunko_server::ocr::sched::SchedDeps {
+                    layout,
+                    db: h.db.clone(),
+                    facts: Arc::new(bunko_server::ocr::FileFacts),
+                    locks: Arc::new(bunko_library::service::NoPathLocks),
+                    clock: h.clock.clone(),
+                    exec: bunko_server::ocr::sched::Exec::Inline,
+                    upgrade: None,
+                    generator: "mokuro-bunko test".into(),
+                    version: "0.7.0-test".into(),
+                },
+                restarted_settings,
+            );
+            h.at(10.0);
+            let mut p2 = h.connect_gpu("gpubox", &["fp32", "fp16", "bf16"]);
+            h.at(11.0);
+            let cop = bench_op(&p2.drain())
+                .expect("fresh Scheduler after restart MUST reconstruct owed idle confirmation");
+            assert_eq!(cop.mode, Some(BenchMode::Full));
+        }
+
+        // Subcase B: Changing hardware drops confirm_due AND matching previewed so returning
+        // to the original hardware never leaves previewed without confirm_due.
+        {
+            let mut row = primary();
+            row.precision = "auto-balanced".into();
+            let mut h = harness(vec![row.clone()]);
+            h.s.settings.autobench = true;
+            h.add("A/V1.cbz", 4);
+            h.at(0.0);
+            let mut p = h.connect_gpu("gpubox", &["fp32", "fp16", "bf16"]);
+            h.at(0.0);
+            let qop = bench_op(&p.drain()).expect("quick preview");
+            emit_quick_estimate(&mut h, &p, &qop.bid, 6.0);
+            assert!(!h.s.autobench.confirm_due.is_empty());
+            assert!(!h.s.autobench.previewed.is_empty());
+            // Disconnect and reconnect with different hardware (CPU only) -> tick drops confirm_due.
+            h.s.handle(Msg::Drop {
+                pid: p.pid.clone(),
+                reason: "disconnected".into(),
+            });
+            let _p_cpu = h.connect("gpubox", 1);
+            h.at(2.0);
+            assert!(
+                h.s.autobench.confirm_due.is_empty(),
+                "stale confirm_due dropped on hardware change"
+            );
+            assert!(
+                h.s.autobench.previewed.is_empty(),
+                "matching previewed MUST also be dropped whenever confirm_due is removed"
+            );
+        }
+    }
+
+    #[test]
+    fn s7_confirm_does_not_yield_to_other_lanes_volume_or_unreadable_jxl() {
+        // Subcase A: `by_volume = true`, m1 owns V1 (leaving g-2 on V1 for m1); m2 is idle
+        // and running background confirmation, which must NOT yield to m1's volume.
+        {
+            let r1 = primary();
+            let mut r2 = bunko_core::generations::default_generation("g-2");
+            r2.primary = false;
+            r2.name = "Secondary".into();
+            let mut h = harness(vec![r1.clone(), r2.clone()]);
+            h.s.settings.autobench = true;
+            h.s.settings.by_volume = true;
+            h.add("A/V1.cbz", 4);
+            h.at(0.0);
+            // Seed m1 as already benchmarked on both rows BEFORE connecting so m1 claims V1 directly.
+            let prof = Profiles::new(&h.storage());
+            let bench = serde_json::json!({
+                "pages_per_second": 5.0, "window_seconds": 20.0,
+                "precision": "fp32", "precision_mode": "auto-accuracy",
+                "at": "2026-01-01T00:00:00Z",
+            });
+            for r in [&r1, &r2] {
+                prof.set_bench("m1", &r.id, bench.as_object().unwrap(), Some(&r.output_affecting()));
+            }
+            let mut m1 = h.connect("m1", 1);
+            let mut m2 = h.connect("m2", 1);
+            h.at(0.0);
+            let m1_ops = m1.drain();
+            assert!(!opened(&m1_ops).is_empty(), "m1 owns V1 now: {m1_ops:?}");
+            // Give m2 a pending confirmation for g-1 while m1 owns V1 (so V1's g-2 job belongs to m1).
+            let ck = h.s.confirm_key(&m2.pid, &r1).unwrap();
+            h.s.autobench.previewed.insert(ck.clone());
+            h.s.autobench.confirm_due.insert(
+                ck.clone(),
+                bunko_server::ocr::sched::ConfirmDue {
+                    key: ck,
+                    kind: bunko_server::ocr::sched::FullBenchKind::Full,
+                    backoff_until: 0.0,
+                    failures: 0,
+                },
+            );
+            m2.drain();
+            h.at(1.0);
+            let m2_ops = m2.drain();
+            assert!(
+                bench_op(&m2_ops).is_some(),
+                "m2 MUST start idle confirmation instead of being blocked by m1's owned volume: {m2_ops:?}"
+            );
+            h.at(2.0);
+            let m2_next = m2.drain();
+            assert!(
+                !m2_next.iter().any(|o| matches!(o, Op::Cancel { bid: Some(_), .. })),
+                "m2 confirmation MUST NOT yield to m1's owned volume: {m2_next:?}"
+            );
+        }
+
+        // Subcase B: older processor (< 0.7.5) cannot read .jxl volumes; idle confirmation must
+        // NOT be blocked or cancelled by an unreadable .jxl volume in the queue.
+        {
+            let row = primary();
+            let mut h = harness(vec![row.clone()]);
+            h.s.settings.autobench = true;
+            // One already-done .jpg volume (provides a readable sample) and one owed .jxl volume.
+            h.add("A/Done.cbz", 4);
+            std::fs::write(h.library().join("A/Done.mokuro"), "{}").unwrap();
+            h.add_jxl("B/JxlOnly.cbz", 4);
+            h.at(0.0);
+            let catalog = serde_json::json!({
+                "engines": ENGINES,
+                "detectors": ["ppocr-manga"],
+                "devices": [{"id": "cpu", "label": "CPU"}],
+                "engine_revisions": current_revisions(ENGINES),
+            });
+            let host = serde_json::json!({"cpu": "Test CPU (8 cores)", "version": "0.7.4"});
+            let mut p = h.connect_host_with_caps(
+                "oldbox",
+                1,
+                catalog,
+                host,
+                vec![bunko_proto::CAP_BENCH_MODES.into()],
+            );
+            let ck = h.s.confirm_key(&p.pid, &row).unwrap();
+            h.s.autobench.previewed.insert(ck.clone());
+            h.s.autobench.confirm_due.insert(
+                ck.clone(),
+                bunko_server::ocr::sched::ConfirmDue {
+                    key: ck,
+                    kind: bunko_server::ocr::sched::FullBenchKind::Full,
+                    backoff_until: 0.0,
+                    failures: 0,
+                },
+            );
+            p.drain();
+            h.at(1.0);
+            let ops = p.drain();
+            assert!(
+                bench_op(&ops).is_some(),
+                "unreadable .jxl volume MUST NOT block idle confirmation on 0.7.4 processor: {ops:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn s8_full_search_subsequent_model_open_past_180s_survives_silence_watchdog() {
+        let mut row = primary();
+        row.precision = "auto-balanced".into();
+        let mut h = harness(vec![row]);
+        h.add("A/V1.cbz", 8);
+        h.at(0.0);
+        let mut p = h.connect_gpu("gpubox", &["fp32", "fp16", "bf16"]);
+        p.drain();
+
+        let op = bench_on(&mut h, &mut p, "g-1", None);
+        h.at(5.0);
+        h.event(
+            &p,
+            Event::BenchReady {
+                bid: op.bid.clone(),
+                detail: detail(serde_json::json!({
+                    "startup_seconds": 5.0, "pages": 8, "tunable": true, "max_trials": 4
+                })),
+            },
+        );
+        // Trial 1 completes at t=30s; processor signals phase "loading" for candidate 2 at t=31s.
+        h.at(30.0);
+        h.event(
+            &p,
+            Event::BenchTrial {
+                bid: op.bid.clone(),
+                detail: detail(serde_json::json!({
+                    "n": 1, "precision": "bf16", "stage_workers": {"detect": 1},
+                    "pages_per_second": 10.0, "window_seconds": 20.0, "pages_measured": 200,
+                    "short_window": false, "failed_emissions": 0,
+                })),
+            },
+        );
+        h.at(31.0);
+        h.event(
+            &p,
+            Event::BenchProgress {
+                bid: op.bid.clone(),
+                detail: detail(serde_json::json!({"phase": "loading"})),
+            },
+        );
+        // Model load takes 250 s (> 180 s silence watchdog, < 1200 s load watchdog).
+        h.at(281.0);
+        let got = h.s.bench_get("g-1", "gpubox");
+        assert_eq!(
+            got["state"], "running",
+            "subsequent model load > 180 s must NOT be killed by silence watchdog: {got}"
+        );
+        assert_eq!(got["phase"], "loading");
+
+        // Processor enters measuring for trial 2, then truly stalls > 180 s -> watchdog fires.
+        h.at(282.0);
+        h.event(
+            &p,
+            Event::BenchProgress {
+                bid: op.bid.clone(),
+                detail: detail(serde_json::json!({
+                    "phase": "measuring", "trial": 2, "pages_done": 1, "pages": 32
+                })),
+            },
+        );
+        assert_eq!(h.s.bench_get("g-1", "gpubox")["phase"], "measuring");
+        h.at(282.0 + BENCH_NO_EMISSION_WATCHDOG_SECONDS + 5.0);
+        let got = h.s.bench_get("g-1", "gpubox");
+        assert_eq!(got["state"], "failed");
+        assert!(
+            got["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("stopped reporting progress")
+        );
+    }
+
+    #[test]
+    fn s9_update_drain_does_not_deadlock_on_unsent_or_background_confirm_benchmark() {
+        // Subcase A: sample finishes packing while update_drain is active -> run is held unsent,
+        // and `in_flight()` MUST return None so the updater does not wait forever.
+        {
+            let row = primary();
+            let mut h = harness(vec![row]);
+            h.add("A/V1.cbz", 4);
+            h.at(0.0);
+            let mut p = h.connect("box", 1);
+            p.drain();
+            let (tx, _rx) = std::sync::mpsc::channel();
+            h.s.deps.exec = bunko_server::ocr::sched::Exec::Threads(tx);
+            h.s.bench_enqueue(BenchRequest {
+                key: "g-1".into(),
+                processor: "box".into(),
+                ..Default::default()
+            })
+            .unwrap();
+            let bid = h.s.bench.lines["box"][0].bid.clone();
+            assert!(h.s.bench.lines["box"][0].building);
+            // Update drain begins while sample is packing.
+            h.s.set_update_drain(true);
+            // Sample finishes packing -> bench_send holds it unsent because update_drain == true.
+            h.s.handle(Msg::BenchSample {
+                machine: "box".into(),
+                bid,
+                result: Ok((4, 1)),
+            });
+            assert!(!h.s.bench.lines["box"][0].building);
+            assert!(!h.s.bench.lines["box"][0].sent);
+            assert_eq!(
+                h.s.in_flight(),
+                None,
+                "unsent drain-blocked benchmark must NOT block updater forever"
+            );
+        }
+
+        // Subcase B: background confirmation is running when update_drain begins -> yielded
+        // immediately so updater does not wait on background confirmation, and confirm_due kept.
+        {
+            let mut row = primary();
+            row.precision = "auto-balanced".into();
+            let mut h = harness(vec![row.clone()]);
+            h.s.settings.autobench = true;
+            // Mark V1 done BEFORE the initial walk so `owed` is empty and idle background confirmation starts.
+            h.add("A/V1.cbz", 4);
+            std::fs::write(h.library().join("A/V1.mokuro"), "{}").unwrap();
+            h.at(0.0);
+            let mut p = h.connect_gpu("gpubox", &["fp32", "fp16", "bf16"]);
+            let ck = h.s.confirm_key(&p.pid, &row).unwrap();
+            h.s.autobench.previewed.insert(ck.clone());
+            h.s.autobench.confirm_due.insert(
+                ck.clone(),
+                bunko_server::ocr::sched::ConfirmDue {
+                    key: ck.clone(),
+                    kind: bunko_server::ocr::sched::FullBenchKind::Full,
+                    backoff_until: 0.0,
+                    failures: 0,
+                },
+            );
+            h.at(1.0);
+            let cop = bench_op(&p.drain()).expect("background confirmation started");
+            assert_eq!(cop.mode, Some(BenchMode::Full));
+            h.s.set_update_drain(true);
+            let ops = p.drain();
+            assert!(
+                ops.iter()
+                    .any(|o| matches!(o, Op::Cancel { bid: Some(b), .. } if b == &cop.bid)),
+                "update drain must yield running background confirmation: {ops:?}"
+            );
+            assert_eq!(h.s.in_flight(), None);
+            assert!(
+                h.s.autobench.confirm_due.contains_key(&ck),
+                "yielded confirmation obligation stays scheduled without backoff penalty"
+            );
+            assert_eq!(h.s.autobench.confirm_due[&ck].failures, 0);
+        }
+    }
+
+    #[test]
+    fn s12_quick_preview_expires_and_respects_hardware_provenance() {
+        let mut row = primary();
+        row.precision = "auto-balanced".into();
+        let mut h = harness(vec![row]);
+        h.add("A/V1.cbz", 8);
+        h.at(0.0);
+        let mut p = h.connect_gpu("gpubox", &["fp32", "fp16", "bf16"]);
+        p.drain();
+
+        // 1. Run a Quick preview -> visible while valid.
+        h.s.bench_enqueue(BenchRequest {
+            key: "g-1".into(),
+            processor: "gpubox".into(),
+            mode: BenchMode::Quick,
+            ..Default::default()
+        })
+        .unwrap();
+        h.at(1.0);
+        let qop = bench_op(&p.drain()).unwrap();
+        emit_quick_estimate(&mut h, &p, &qop.bid, 6.0);
+        assert_eq!(h.s.bench_get("g-1", "gpubox")["outcome"], "estimate");
+
+        // 2. Advance clock past BENCH_PREVIEW_TTL_SECONDS (86400 s) while machine stays
+        //    connected -> preview MUST expire on TTL.
+        h.s.machines.get_mut(&p.pid).unwrap().last_frame = h.s.mono() + 86_400.0 + 10.0;
+        h.at(86_400.0 + 10.0);
+        assert!(h.s.machine_by_name("gpubox").is_some(), "machine stayed connected");
+        assert_eq!(
+            h.s.bench_get("g-1", "gpubox")["state"],
+            "idle",
+            "expired quick preview must NOT be served from recent"
+        );
+
+        // 3. Fresh Quick preview, then reconnect under same name with DIFFERENT hardware ->
+        //    stale preview from old hardware MUST NOT be served.
+        let t_base = 86_400.0 + 20.0;
+        h.s.machines.get_mut(&p.pid).unwrap().last_frame = h.s.mono() + 20.0;
+        h.at(t_base);
+        h.s.bench_enqueue(BenchRequest {
+            key: "g-1".into(),
+            processor: "gpubox".into(),
+            mode: BenchMode::Quick,
+            ..Default::default()
+        })
+        .unwrap();
+        h.at(t_base + 1.0);
+        let qop2 = bench_op(&p.drain()).unwrap();
+        emit_quick_estimate(&mut h, &p, &qop2.bid, 7.0);
+        assert_eq!(h.s.bench_get("g-1", "gpubox")["outcome"], "estimate");
+
+        h.s.handle(Msg::Drop {
+            pid: p.pid.clone(),
+            reason: "disconnected".into(),
+        });
+        let _p_new_hw = h.connect_gpu("gpubox", &["fp32", "fp16"]);
+        h.at(t_base + 2.0);
+        assert_eq!(
+            h.s.bench_get("g-1", "gpubox")["state"],
+            "idle",
+            "preview from previous hardware must NOT be served after hardware change"
+        );
+    }
 }
