@@ -720,4 +720,25 @@ mod tests {
         assert!(found.is_absolute());
         assert_eq!(found, good);
     }
+
+    #[test]
+    fn the_workflows_install_the_pinned_runner() {
+        let root = crate::util::workspace_root();
+        for wf in ["ci.yml", "release-build.yml"] {
+            let text = std::fs::read_to_string(root.join(".github/workflows").join(wf)).unwrap();
+            let pins: Vec<&str> = text
+                .match_indices("cargo-nextest@")
+                .map(|(i, m)| {
+                    let rest = &text[i + m.len()..];
+                    &rest[..rest
+                        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+                        .unwrap_or(rest.len())]
+                })
+                .collect();
+            assert!(
+                !pins.is_empty() && pins.iter().all(|v| *v == NEXTEST_VERSION),
+                "{wf}: {pins:?}"
+            );
+        }
+    }
 }

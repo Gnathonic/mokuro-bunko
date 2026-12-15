@@ -291,6 +291,10 @@ fn git_setting(root: &Path, key: &str) -> Option<String> {
 }
 
 /// The extra feature runs of a full run, in order (each `cargo nextest run` arguments).
+///
+/// 1. This server's OCR runs in a worker process, which never outlives it.
+/// 2. xtask's `live` feature (the live runs' sign-in commands, on the cloud simulator).
+/// 3. The lite build compiles and tests on every OS.
 const EXTRAS: [&[&str]; 3] = [
     &[
         "-p",
