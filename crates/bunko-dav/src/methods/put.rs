@@ -317,23 +317,39 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
         Some(base) => Some(inner.history_writers.lock(base).await),
         None => None,
     };
-    let before = bunko_store::afs::metadata(&dest).await.ok();
-    let existed_before = before.is_some();
     let expected = expected_size(req);
-    // A history file's cap, and the room the account's history tree has left for it.
-    let caps = match history {
-        Some(_) => {
-            let replaced = before.as_ref().map_or(0, |m| m.len());
-            Some(history_caps(inner, req, expected, replaced).await?)
-        }
-        None => None,
+    // Fresh post-lock existence observation and store writable check before staging or
+    // polling the body. History keeps its cap check ahead of writable; non-history skips
+    // the no-op writable dispatch when no remote store is mounted, or fuses both into one
+    // interactive blocking job when a remote store is mounted.
+    let (before, caps) = if history.is_some() {
+        let before = bunko_store::afs::metadata(&dest).await.ok();
+        let replaced = before.as_ref().map_or(0, |m| m.len());
+        let caps = history_caps(inner, req, expected, replaced).await?;
+        bunko_store::afs::writable(&dest)
+            .await
+            .map_err(|e| Rejection::from_io(&e, "accepting the upload"))?;
+        (before, Some(caps))
+    } else if !bunko_store::mount::has_remote() {
+        let before = bunko_store::afs::metadata(&dest).await.ok();
+        (before, None)
+    } else {
+        let dest2 = dest.clone();
+        let (before, writable) = super::blocking(move || {
+            let before = if bunko_store::mount::is_remote(&dest2) {
+                bunko_store::fs::metadata(&dest2).ok()
+            } else {
+                #[allow(clippy::disallowed_methods)]
+                std::fs::metadata(&dest2).ok().map(bunko_store::Meta::Std)
+            };
+            let writable = bunko_store::fs::writable(&dest2);
+            (before, writable)
+        })
+        .await?;
+        writable.map_err(|e| Rejection::from_io(&e, "accepting the upload"))?;
+        (before, None)
     };
-    // A library store that cannot take a write now (a cloud library without its
-    // lease, §9.2) says so before the client sends the body.
-    let dest2 = dest.clone();
-    super::blocking(move || bunko_store::fs::writable(&dest2))
-        .await?
-        .map_err(|e| Rejection::from_io(&e, "accepting the upload"))?;
+    let existed_before = before.is_some();
     let digest = upload::parse_content_digest(req.header("content-digest"));
     let mut staging = if kind == Some(FileKind::Library) {
         Staging::create_in_existing(&dest, expected, digest).await?
