@@ -865,4 +865,284 @@ mod tests {
         cache.get(&path).unwrap();
         assert_eq!(cache.reads(), 3, "then kept");
     }
+
+    /// Independent ungated seal oracle (full `bunko_layout::json::Value::parse` +
+    /// `bunko_layout::seal::seal_of`, bypassing any lexical pre-scan in `is_sealed`).
+    fn reference_is_sealed(bytes: &[u8]) -> bool {
+        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+        let Some(data) = std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|t| bunko_layout::json::Value::parse(t).ok())
+        else {
+            return false;
+        };
+        let Some(stamp) = data
+            .get("ocr_engine")
+            .and_then(|e| e.get(bunko_layout::seal::SEAL_KEY))
+            .and_then(bunko_layout::json::Value::as_str)
+        else {
+            return false;
+        };
+        let well_formed = stamp
+            .strip_prefix(bunko_layout::seal::SEAL_PREFIX)
+            .is_some_and(|d| {
+                d.len() == 64
+                    && d.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            });
+        well_formed && bunko_layout::seal::seal_of(&data).as_deref() == Some(stamp)
+    }
+
+    /// Reference three-reader `SidecarFacts`: full `pyjson::parse`, full `serde_json::Value`,
+    /// and ungated `reference_is_sealed`.
+    fn reference_sidecar_facts(bytes: &[u8]) -> SidecarFacts {
+        let object = std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| pyjson::parse(pyjson::strip_bom(text)).ok())
+            .and_then(|v| match v {
+                JsonValue::Object(data) => Some(ObjectFacts::of(&data)),
+                _ => None,
+            });
+        let json = serde_json::from_slice::<Value>(super::super::upgrade::strip_bom(bytes))
+            .ok()
+            .map(|d| JsonFacts::of(&d));
+        SidecarFacts {
+            object,
+            json,
+            sealed: reference_is_sealed(bytes),
+        }
+    }
+
+    /// Three-reader differential suite pinning `SidecarFacts::of`, `SidecarFacts::of_file`,
+    /// `superseded`, and `upgrade::recipe_of` against the three original reference readers
+    /// across BOMs, escaped keys, repeated keys in both orders, numeric boundaries,
+    /// non-standard Python JSON, deep nesting, trailing/malformed bytes, and gzipped files.
+    #[test]
+    fn sidecar_facts_matches_three_reference_readers() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write as _;
+
+        let sealed_v1 = sealed_own_output("1");
+        let sealed_v2 = sealed_own_output("2");
+        let sealed_escaped_key = sealed_v1.replacen(r#""seal""#, r#""\u0073eal""#, 1);
+        assert_ne!(sealed_escaped_key, sealed_v1);
+        let sealed_escaped_engine =
+            sealed_v1.replacen(r#""ocr_engine""#, r#""\u006fcr_engine""#, 1);
+        let sealed_bom = format!("\u{feff}{sealed_v1}");
+        let sealed_double_bom = format!("\u{feff}\u{feff}{sealed_v1}");
+        let sealed_with_nan = sealed_v1.replacen('{', r#"{"extra":NaN,"#, 1);
+        let sealed_with_inf = sealed_v1.replacen('{', r#"{"extra":-Infinity,"#, 1);
+        let sealed_with_overflow = sealed_v1.replacen('{', r#"{"extra":1e999,"#, 1);
+        let sealed_engine_then_sealed = sealed_v1.replacen('{', r#"{"ocr_engine":{"id":"x"},"#, 1);
+        let sealed_then_unsealed = format!(
+            "{},\"ocr_engine\":{{\"id\":\"hayai-nova\",\"revision\":1}}}}",
+            &sealed_v1[..sealed_v1.len() - 1]
+        );
+        let sealed_tampered = sealed_v1.replacen(r#""revision":1"#, r#""revision":2"#, 1);
+
+        // Deep nesting around serde_json's 128-level limit and pyjson's 512-level limit.
+        let deep = |n: usize| {
+            format!(
+                r#"{{"version":"0.2.4","ocr_engine":{{"id":"hayai-nova","revision":1}},"deep":{}{},"pages":[]}}"#,
+                "[".repeat(n),
+                "]".repeat(n)
+            )
+        };
+
+        let mut cases: Vec<(&str, Vec<u8>)> = vec![
+            ("sealed_v1", sealed_v1.into_bytes()),
+            ("sealed_v2", sealed_v2.into_bytes()),
+            ("sealed_escaped_seal_key", sealed_escaped_key.into_bytes()),
+            (
+                "sealed_escaped_engine_key",
+                sealed_escaped_engine.into_bytes(),
+            ),
+            ("sealed_bom", sealed_bom.into_bytes()),
+            ("sealed_double_bom", sealed_double_bom.into_bytes()),
+            ("sealed_with_nan", sealed_with_nan.into_bytes()),
+            ("sealed_with_inf", sealed_with_inf.into_bytes()),
+            ("sealed_with_overflow", sealed_with_overflow.into_bytes()),
+            (
+                "repeated_engine_unsealed_then_sealed",
+                sealed_engine_then_sealed.into_bytes(),
+            ),
+            (
+                "repeated_engine_sealed_then_unsealed",
+                sealed_then_unsealed.into_bytes(),
+            ),
+            ("sealed_tampered", sealed_tampered.into_bytes()),
+            ("deep_120", deep(120).into_bytes()),
+            ("deep_135_past_serde", deep(135).into_bytes()),
+            ("deep_520_past_pyjson", deep(520).into_bytes()),
+            ("empty", b"".to_vec()),
+            ("invalid_utf8", b"{\"version\":\"\xff\"}".to_vec()),
+            ("top_array", b"[1,2,3]".to_vec()),
+            ("top_number", b"42".to_vec()),
+            ("top_string", b"\"hello\"".to_vec()),
+            ("top_null", b"null".to_vec()),
+            ("top_bool", b"true".to_vec()),
+            ("trailing_junk", br#"{"version":"0.2.4"} junk"#.to_vec()),
+            ("trailing_comma", br#"{"version":"0.2.4",}"#.to_vec()),
+            ("truncated", br#"{"version":"0.2.4","pages":[{"img_path":"a.jpg""#.to_vec()),
+            ("bad_escape", br#"{"version":"\x41"}"#.to_vec()),
+            (
+                "lone_surrogate",
+                br#"{"version":"0.2.4","pages":[{"img_path":"\ud800.jpg"}]}"#.to_vec(),
+            ),
+            (
+                "escaped_all_keys",
+                br#"{"\u0076ersion":"0.2.5","\u0065dited":{"by":"u"},"\u006fcr_engine":{"\u0069d":"hayai-nova","\u0064etector":"ppocr","\u0070atch_budget":512,"\u0072evision":3,"\u0075pgraded_from_primary":true},"\u0070ages":[{"\u0069mg_path":"001.jpg","blocks":[{"lines":["hi"]}]},{"\u0069mg_path":"001.jpg"}]}"#.to_vec(),
+            ),
+            (
+                "edited_scalar_vs_object",
+                br#"{"edited":1,"ocr_engine":{"id":"hayai-nova","revision":1}}"#.to_vec(),
+            ),
+            (
+                "edited_null",
+                br#"{"edited":null,"ocr_engine":{"id":"hayai-nova","revision":1}}"#.to_vec(),
+            ),
+            (
+                "edited_dup_obj_then_scalar",
+                br#"{"edited":{},"edited":false,"ocr_engine":{"id":"hayai-nova","revision":1}}"#.to_vec(),
+            ),
+            (
+                "edited_dup_scalar_then_obj",
+                br#"{"edited":false,"edited":{},"ocr_engine":{"id":"hayai-nova","revision":1}}"#.to_vec(),
+            ),
+            (
+                "empty_engine_id",
+                br#"{"ocr_engine":{"id":"","revision":1},"pages":[]}"#.to_vec(),
+            ),
+            (
+                "non_string_engine_id",
+                br#"{"ocr_engine":{"id":123,"revision":2},"pages":[]}"#.to_vec(),
+            ),
+            (
+                "pages_mixed_and_dup",
+                br#"{"pages":"not-array","pages":[{"img_path":"b.jpg","img_path":1},{"img_path":2,"img_path":"a.jpg"},{"img_path":"a.jpg"},42]}"#.to_vec(),
+            ),
+            (
+                "pages_valid_then_non_array",
+                br#"{"pages":[{"img_path":"a.jpg"}],"pages":null}"#.to_vec(),
+            ),
+            (
+                "version_empty_then_nonempty",
+                br#"{"version":"","version":"0.2.1"}"#.to_vec(),
+            ),
+            (
+                "version_nonempty_then_empty",
+                br#"{"version":"0.2.1","version":""}"#.to_vec(),
+            ),
+            (
+                "big_pages_and_blocks",
+                br#"{"version":"0.2.5","ocr_engine":{"id":"hayai-nova","detector":"animetext","patch_budget":256.8,"revision":2,"upgraded_from_primary":0.0},"pages":[{"img_path":"001.jpg","img_width":1000,"img_height":1500,"blocks":[{"box":[1,2,3,4],"lines":["a","b"],"lines_coords":[[[0,0],[1,0],[1,1],[0,1]]]}]},{"img_path":"002.jpg","blocks":[]}]}"#.to_vec(),
+            ),
+        ];
+
+        // Revision boundaries across i64 / u32 / BigInt / float / negative / bool / string.
+        for rev in [
+            "0",
+            "1",
+            "2",
+            "4294967295",
+            "4294967296",
+            "9223372036854775807",
+            "9223372036854775808",
+            "18446744073709551616",
+            "-1",
+            "-0",
+            "2.0",
+            "1e2",
+            "true",
+            "\"2\"",
+            "null",
+        ] {
+            cases.push((
+                "revision_boundary",
+                format!(
+                    r#"{{"version":"0.2.4","ocr_engine":{{"id":"hayai-nova","revision":{rev}}},"pages":[]}}"#
+                )
+                .into_bytes(),
+            ));
+        }
+
+        // `upgraded_from_primary` Python truthiness cases.
+        for truthy in [
+            "true",
+            "false",
+            "0",
+            "1",
+            "0.0",
+            "-0.0",
+            "1.5",
+            "999999999999999999999999",
+            "\"\"",
+            "\"yes\"",
+            "[]",
+            "[0]",
+            "{}",
+            "{\"k\":0}",
+            "null",
+        ] {
+            cases.push((
+                "upgraded_truthy",
+                format!(
+                    r#"{{"ocr_engine":{{"id":"hayai-nova","upgraded_from_primary":{truthy}}},"pages":[]}}"#
+                )
+                .into_bytes(),
+            ));
+        }
+
+        // `patch_budget` cases.
+        for budget in ["0", "512", "512.9", "-5", "1e20", "NaN", "true", "\"512\""] {
+            cases.push((
+                "patch_budget",
+                format!(
+                    r#"{{"ocr_engine":{{"id":"hayai-nova","patch_budget":{budget}}},"pages":[]}}"#
+                )
+                .into_bytes(),
+            ));
+        }
+
+        for (i, (label, bytes)) in cases.iter().enumerate() {
+            let expected = reference_sidecar_facts(bytes);
+            let got = SidecarFacts::of(bytes);
+            assert_eq!(
+                got,
+                expected,
+                "case #{i} ({label}): input={:?}",
+                String::from_utf8_lossy(bytes)
+            );
+            for rev in [1, 2, u32::MAX] {
+                assert_eq!(
+                    got.superseded("hayai-nova", rev),
+                    expected.superseded("hayai-nova", rev),
+                    "superseded mismatch case #{i} ({label}) rev={rev}"
+                );
+            }
+            assert_eq!(
+                super::super::upgrade::recipe_of(&got, None),
+                super::super::upgrade::recipe_of(&expected, None),
+                "recipe mismatch case #{i} ({label})"
+            );
+        }
+
+        // Gzipped and plain files through `SidecarFacts::of_file`.
+        let dir = tempfile::tempdir().unwrap();
+        for (i, (label, bytes)) in cases.iter().take(12).enumerate() {
+            let plain_path = dir.path().join(format!("c{i}.mokuro"));
+            std::fs::write(&plain_path, bytes).unwrap();
+            let gz_path = dir.path().join(format!("c{i}.mokuro.gz"));
+            let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(bytes).unwrap();
+            std::fs::write(&gz_path, enc.finish().unwrap()).unwrap();
+            let expected = reference_sidecar_facts(bytes);
+            assert_eq!(
+                SidecarFacts::of_file(&plain_path),
+                expected,
+                "plain file {label}"
+            );
+            assert_eq!(SidecarFacts::of_file(&gz_path), expected, "gz file {label}");
+        }
+    }
 }
