@@ -36,13 +36,15 @@ pub trait PagePipeline: Send + Sync {
     /// processor runs become visible on the next reconnect. May block briefly.
     fn describe(&self) -> MachineInfo;
 
-    /// The runtime a plain format names on each GPU for `engine` right now (`{"gpu:1":
-    /// "ncnn"}`), where a runtime choice exists (a GPU the Vulkan runtimes drive alone);
-    /// a GPU missing here has none. A benchmark takes it once, with the catalog, and
-    /// holds every runner it opens to it ([`VolumeRunner::default_runtime`]).
-    fn default_runtimes(&self, engine: &str) -> BTreeMap<String, String> {
+    /// The catalog a benchmark of `engine` searches, and the runtime a plain format
+    /// names on each GPU in it (`{"gpu:1": "ncnn"}`) where a runtime choice exists (a
+    /// GPU the Vulkan runtimes drive alone; a GPU missing here has none). Both come
+    /// from one ranking of each GPU's runtimes, so the catalog's `fp32` and
+    /// `fp32@<runtime>` mean what the map says. A benchmark takes it once and holds
+    /// every runner it opens to it ([`VolumeRunner::default_runtime`]).
+    fn bench_catalog(&self, engine: &str) -> (Catalog, BTreeMap<String, String>) {
         let _ = engine;
-        BTreeMap::new()
+        (self.describe().catalog, BTreeMap::new())
     }
 
     /// Load the models for one generation row and return the loaded session.
@@ -125,7 +127,7 @@ pub trait VolumeRunner: Send + Sync {
     /// The runtime this session's plain formats name (`ready().precision` `fp32` is
     /// read by it), as it was when the session opened; None: no runtime choice. A
     /// benchmark compares it with the one it took with the catalog
-    /// ([`PagePipeline::default_runtimes`]): a name that changed its runtime between
+    /// ([`PagePipeline::bench_catalog`]): a name that changed its runtime between
     /// two opens measures two readers under one name.
     fn default_runtime(&self) -> Option<String> {
         None

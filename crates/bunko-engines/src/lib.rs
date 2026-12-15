@@ -517,16 +517,30 @@ impl EnginePipeline {
 
     /// `(candidates, fallbacks)` of `engine` on a pairing, each in `ocr.vulkan_backends`
     /// order, by [`vulkan::standing`]; excluded runtimes and ones with a failed verdict or
-    /// no files obtainable are in neither.
+    /// no files obtainable are in neither. Inside a [`RankingScope`] each (engine, GPU)
+    /// is ranked once and that ranking answers every later ask.
     #[cfg(feature = "torch")]
-    fn vulkan_ranked(
-        &self,
-        engine: &str,
-        p: &vulkan::Pairing,
-    ) -> (Vec<vulkan::Candidate>, Vec<vulkan::Candidate>) {
+    fn vulkan_ranked(&self, engine: &str, p: &vulkan::Pairing) -> Ranked {
+        let key = (engine.to_string(), p.entry.id.clone());
+        if let Some(r) = RANKINGS.with(|m| m.borrow().as_ref().and_then(|m| m.get(&key).cloned())) {
+            return r;
+        }
+        let r = self.rank_vulkan(engine, p);
+        RANKINGS.with(|m| {
+            if let Some(m) = m.borrow_mut().as_mut() {
+                m.insert(key, r.clone());
+            }
+        });
+        r
+    }
+
+    /// [`Self::vulkan_ranked`], made now from one read of the verdict store.
+    #[cfg(feature = "torch")]
+    fn rank_vulkan(&self, engine: &str, p: &vulkan::Pairing) -> Ranked {
         let Ok(vb) = self.vulkan() else {
             return (Vec::new(), Vec::new());
         };
+        let verdicts = vb.store.all();
         let all = vb.candidates(
             &self.config.vulkan_backends,
             engine,
@@ -536,7 +550,7 @@ impl EnginePipeline {
         );
         let usable = |c: &vulkan::Candidate| {
             self.store.vulkan_obtainable(engine, &c.runtime)
-                && vb.store.verdict(&c.key).is_none_or(|v| v.pass)
+                && verdicts.get(&c.key).is_none_or(|v| v.pass)
         };
         let (mut ranked, mut fallback) = (Vec::new(), Vec::new());
         for c in all {
@@ -2551,19 +2565,54 @@ fn with_reading(v: Arc<vulkan::VulkanRecognizer>) -> (Arc<dyn Recognizer>, sessi
     (v, Some(Arc::new(move || now.runtime())))
 }
 
+/// `(candidates, fallbacks)` of one engine on one GPU ([`EnginePipeline::vulkan_ranked`]).
+#[cfg(feature = "torch")]
+type Ranked = (Vec<vulkan::Candidate>, Vec<vulkan::Candidate>);
+
+#[cfg(feature = "torch")]
+thread_local! {
+    /// While this thread takes a benchmark's catalog ([`RankingScope`]): the Vulkan
+    /// ranking of each (engine, pack GPU), made once, so the formats the catalog lists
+    /// and the default runtime the benchmark pins come from the same one.
+    static RANKINGS: std::cell::RefCell<Option<std::collections::HashMap<(String, String), Ranked>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Every Vulkan ranking made on this thread while it lives is made once
+/// ([`PagePipeline::bench_catalog`]); the next one ranks afresh.
+struct RankingScope;
+
+impl RankingScope {
+    fn begin() -> RankingScope {
+        #[cfg(feature = "torch")]
+        RANKINGS.with(|m| *m.borrow_mut() = Some(Default::default()));
+        RankingScope
+    }
+}
+
+impl Drop for RankingScope {
+    fn drop(&mut self) {
+        #[cfg(feature = "torch")]
+        RANKINGS.with(|m| *m.borrow_mut() = None);
+    }
+}
+
 impl PagePipeline for EnginePipeline {
-    fn default_runtimes(&self, engine: &str) -> std::collections::BTreeMap<String, String> {
-        let devices = self.catalog_devices();
-        devices
+    fn bench_catalog(&self, engine: &str) -> (Catalog, std::collections::BTreeMap<String, String>) {
+        let _one_ranking = RankingScope::begin();
+        let catalog = self.describe().catalog;
+        let devices = &catalog.devices;
+        let defaults = devices
             .iter()
             .filter_map(|d| {
-                let (p, _) = runtime::place(Some(&d.id), &devices);
+                let (p, _) = runtime::place(Some(&d.id), devices);
                 (p.is_gpu() && p.device == d.id)
                     .then(|| self.default_runtime(engine, &p))
                     .flatten()
                     .map(|rt| (d.id.clone(), rt))
             })
-            .collect()
+            .collect();
+        (catalog, defaults)
     }
 
     fn describe(&self) -> MachineInfo {

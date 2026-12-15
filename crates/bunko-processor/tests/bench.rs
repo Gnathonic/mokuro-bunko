@@ -1051,8 +1051,17 @@ mod evidence {
         }
 
         fn default_runtime(&self) -> Option<String> {
+            self.ranking().into_iter().next()
+        }
+
+        /// The runtimes still in the ranking, in order: one read of the store.
+        fn ranking(&self) -> Vec<String> {
             let failed = self.failed.lock();
-            self.order.iter().find(|r| !failed.contains(*r)).cloned()
+            self.order
+                .iter()
+                .filter(|r| !failed.contains(*r))
+                .cloned()
+                .collect()
         }
 
         /// The runtime that reads for a session asking `asked` (None: the default): the
@@ -1109,6 +1118,12 @@ mod evidence {
         /// `gpu:0` is driven by the Vulkan runtimes ([`Verdicts`]); every GPU open says
         /// `fp32` or `fp32@<runtime>` as the engines would.
         pub vulkan: Option<Arc<Verdicts>>,
+        /// `gpu:0`'s formats are the ranking's, as the engines list them: `fp32` for the
+        /// first runtime, `fp32@<runtime>` for each other.
+        pub ranked_catalog: bool,
+        /// Runs once, right after the first catalog is built (another process changing
+        /// the verdict store then).
+        pub after_catalog: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         live: Live,
         pub opens: AtomicUsize,
         pub opened: Mutex<Vec<Key>>,
@@ -1136,6 +1151,8 @@ mod evidence {
                 one_format_on_card: false,
                 refused: AtomicUsize::new(0),
                 vulkan: None,
+                ranked_catalog: false,
+                after_catalog: Mutex::new(None),
                 live: Arc::new(Mutex::new(Vec::new())),
                 opens: AtomicUsize::new(0),
                 opened: Mutex::new(Vec::new()),
@@ -1171,17 +1188,42 @@ mod evidence {
     }
 
     impl PagePipeline for Scripted {
-        fn default_runtimes(&self, _engine: &str) -> BTreeMap<String, String> {
-            match (&self.vulkan, &self.gpu_formats) {
-                (Some(v), Some(_)) => v
-                    .default_runtime()
+        fn bench_catalog(&self, _engine: &str) -> (Catalog, BTreeMap<String, String>) {
+            // One read of the store: the catalog and its default runtime agree.
+            let ranking = self.vulkan.as_ref().map(|v| v.ranking());
+            let catalog = self.catalog(ranking.as_deref());
+            let defaults = match (ranking, &self.gpu_formats) {
+                (Some(r), Some(_)) => r
+                    .into_iter()
+                    .next()
                     .map(|rt| BTreeMap::from([("gpu:0".to_string(), rt)]))
                     .unwrap_or_default(),
                 _ => BTreeMap::new(),
-            }
+            };
+            (catalog, defaults)
         }
 
         fn describe(&self) -> MachineInfo {
+            let ranking = self.vulkan.as_ref().map(|v| v.ranking());
+            MachineInfo {
+                host: HostInfo {
+                    cpu: "scripted".into(),
+                    backend: "cpu".into(),
+                    ..Default::default()
+                },
+                catalog: self.catalog(ranking.as_deref()),
+            }
+        }
+
+        fn open(&self, spec: &RowSpec) -> Result<Box<dyn VolumeRunner>, String> {
+            self.open_runner(spec)
+        }
+    }
+
+    impl Scripted {
+        /// The catalog, `gpu:0`'s formats from `ranking` when [`Scripted::ranked_catalog`]
+        /// is set; then [`Scripted::after_catalog`], once.
+        fn catalog(&self, ranking: Option<&[String]>) -> Catalog {
             let mut devices = vec![Device {
                 id: "cpu".into(),
                 label: "CPU".into(),
@@ -1191,31 +1233,42 @@ mod evidence {
                 format_engines: Default::default(),
             }];
             if let Some(formats) = &self.gpu_formats {
+                let formats = match ranking {
+                    Some(r) if self.ranked_catalog => r
+                        .iter()
+                        .enumerate()
+                        .map(|(i, rt)| {
+                            if i == 0 {
+                                "fp32".into()
+                            } else {
+                                format!("fp32@{rt}")
+                            }
+                        })
+                        .collect(),
+                    _ => formats.clone(),
+                };
                 devices.push(Device {
                     id: "gpu:0".into(),
                     label: "GPU 0".into(),
-                    formats: formats.clone(),
+                    formats,
                     provider: Some("cuda".into()),
                     arch: Some("sm_89".into()),
                     format_engines: Default::default(),
                 });
             }
-            MachineInfo {
-                host: HostInfo {
-                    cpu: "scripted".into(),
-                    backend: "cpu".into(),
-                    ..Default::default()
-                },
-                catalog: Catalog {
-                    engines: self.engines.clone(),
-                    detectors: vec!["ppocr-manga".into(), "animetext-blocks".into()],
-                    devices,
-                    engine_revisions: Default::default(),
-                },
+            let catalog = Catalog {
+                engines: self.engines.clone(),
+                detectors: vec!["ppocr-manga".into(), "animetext-blocks".into()],
+                devices,
+                engine_revisions: Default::default(),
+            };
+            if let Some(then) = self.after_catalog.lock().take() {
+                then();
             }
+            catalog
         }
 
-        fn open(&self, spec: &RowSpec) -> Result<Box<dyn VolumeRunner>, String> {
+        fn open_runner(&self, spec: &RowSpec) -> Result<Box<dyn VolumeRunner>, String> {
             let index = self.opens.fetch_add(1, Ordering::SeqCst);
             let pinned = spec.pools.stage_device.get("engine").map(String::as_str);
             let engine_device = match (pinned, &self.gpu_formats) {
@@ -2791,5 +2844,34 @@ mod evidence {
             "{result:?}"
         );
         assert!(seen.done.is_none(), "{:#?}", seen.done);
+    }
+
+    /// Processor finding #4, round 4: another process demotes ncnn right after the
+    /// catalog is built. The catalog (`fp32` for ncnn, `fp32@webgpu`) and the default it
+    /// pins come from one ranking, so the first runner, which reads WebGPU as plain
+    /// `fp32`, disagrees with it: the benchmark ends unverified, and WebGPU is never
+    /// called unavailable.
+    #[test]
+    fn a_verdict_that_changes_as_the_catalog_is_taken_never_splits_its_names() {
+        let mut p = Scripted::new(|_, _| 0.1);
+        p.engines = vec!["hayai-nova".into()];
+        p.gpu_formats = Some(Vec::new());
+        p.ranked_catalog = true;
+        let store = Verdicts::new(&["ncnn", "webgpu"]);
+        p.vulkan = Some(store.clone());
+        *p.after_catalog.lock() = Some(Box::new(move || store.demote("ncnn")));
+        let seen = bench(
+            &p,
+            op(row_of("hayai-nova", "auto-speed")),
+            &production(&p.clock),
+        );
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "incomplete", "{done:#?}");
+        assert_eq!(done["reason"], "unverified");
+        let cov = &done["coverage"]["precision"];
+        assert_eq!(cov["expected"], json!(["fp32", "fp32@webgpu"]), "{cov:#?}");
+        assert_eq!(cov["stop"], "unverified", "{cov:#?}");
+        assert_eq!(cov["unavailable"], json!([]), "WebGPU did run: {cov:#?}");
+        assert_eq!(cov["completed"], json!([]), "{cov:#?}");
     }
 }

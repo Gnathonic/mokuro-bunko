@@ -571,7 +571,7 @@ pub struct BenchRun<'a> {
     deadline: f64,
     catalog: Catalog,
     /// The runtime a plain format names on each GPU, taken once with the catalog
-    /// ([`PagePipeline::default_runtimes`]): every runner is held to it, so one name
+    /// ([`PagePipeline::bench_catalog`]): every runner is held to it, so one name
     /// means one reader for the whole benchmark.
     runtimes: BTreeMap<String, String>,
     sampler: Option<Sampler>,
@@ -2247,8 +2247,7 @@ impl<'a> BenchRun<'a> {
         let warm = self.workspace.join("warm-up.cbz");
         write_prefix(&self.sample, warm_pages, &warm)
             .map_err(|e| BenchAbort::Fatal(format!("could not prepare the warm-up pages: {e}")))?;
-        self.catalog = self.pipeline.describe().catalog;
-        self.runtimes = self.pipeline.default_runtimes(&self.op.spec.engine);
+        (self.catalog, self.runtimes) = self.pipeline.bench_catalog(&self.op.spec.engine);
         self.sampler = Some(Sampler::start(
             device_index(
                 self.op
