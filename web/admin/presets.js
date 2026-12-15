@@ -9,7 +9,9 @@
 // generation button of the editor offers the server's recipes (templates).
 //
 // Show individual model throughput in pages per minute. Only the preset
-// estimates use local speeds to calculate daily volume counts.
+// estimates use local speeds to calculate daily volume counts. The cards' own
+// comparison is relative (web/_static/preset-cards.js): the only times on them are
+// this computer's, and a preset with any model not measured here shows none.
 // ============================================
 
 const PRESET_POLL_MS = 15000;
@@ -76,11 +78,17 @@ function presetsRender() {
     if (!mount || !presetState.catalog) return;
     const estimates = presetsList().map(presetEstimate);
     const cards = presetsList().map((p, i) => presetCardHtml(p, estimates[i])).join('');
+    // Concrete times come only from this computer's own measurements, so the cards
+    // speak of them only where this server does OCR itself; a server that leaves OCR
+    // to processors never has them.
+    const local = presetLocal();
+    const howTo = 'Local estimates appear after this computer has measured every model in the preset.';
+    const untimed = local && presetsList().some((p, i) => !estimates[i] && presetTimeable(p));
     const timing = estimates.some(Boolean)
-        ? '<p class="form-hint preset-timing">“This computer” uses your measured speeds. Daily totals assume continuous processing, one model at a time.</p>'
-        : '';
+        ? '<p class="form-hint preset-timing">“This computer” uses your measured speeds. Daily totals assume continuous processing, one model at a time.' +
+          (untimed ? ' ' + howTo : '') + '</p>'
+        : untimed ? '<p class="form-hint preset-timing">' + howTo + '</p>' : '';
     const expanded = mount.querySelector('.preset-details[open]');
-    const measuring = mount.querySelector('.preset-details details[open]');
     const progress = mount.querySelector('.preset-status[open]');
     const details = window.BunkoPresets.comparisonHtml(presetsList());
     const panel = '<div class="presets__panel" id="preset-panel">' + presetPanelHtml() + '</div>';
@@ -89,12 +97,11 @@ function presetsRender() {
         '<div class="presets">' +
         '<div class="presets__cards preset-options" role="radiogroup" aria-label="OCR presets">' + window.BunkoPresets.choicesHtml(presetsList(), cards) + '</div>' +
         timing + (preview ? panel : '') +
-        '<details class="preset-details"' + (expanded ? ' open' : '') + '><summary>Benchmark details, models and licenses</summary>' +
+        '<details class="preset-details"' + (expanded ? ' open' : '') + '><summary>Compare models and licenses</summary>' +
         details + '</details>' +
         (preview ? '' : panel) +
         '</div>';
     if (progress && mount.querySelector('.preset-status')) mount.querySelector('.preset-status').open = true;
-    if (measuring && mount.querySelector('.preset-details details')) mount.querySelector('.preset-details details').open = true;
     mount.querySelectorAll('input[name="ocr-preset"]').forEach((input) => {
         input.addEventListener('change', () => presetSelect(input.value));
     });
@@ -183,6 +190,18 @@ function presetEstimate(p) {
     return text;
 }
 
+// Whether this server does OCR itself (`local_processing`, admin.js): only then can
+// it measure anything, and only then do the cards speak of its times.
+function presetLocal() {
+    return typeof genLocalProcessing === 'undefined' || genLocalProcessing;
+}
+
+// A card that could show a time for this computer: offered, and with models to time.
+function presetTimeable(p) {
+    if (!p.offered) return false;
+    return p.id !== 'custom' || presetState.generations.some((g) => g.enabled !== false && !g.retired);
+}
+
 function presetCardHtml(p, estimate) {
     const warnings = [];
     const layers = p.id === 'custom'
@@ -193,6 +212,7 @@ function presetCardHtml(p, estimate) {
     return window.BunkoPresets.cardHtml(p, {
         name: 'ocr-preset', checked: p.id === presetState.selected,
         active: p.id === presetState.active, warnings, estimate,
+        untimed: !estimate && presetLocal() && presetTimeable(p) ? 'not timed yet' : '',
     });
 }
 

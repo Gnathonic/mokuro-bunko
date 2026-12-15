@@ -8,6 +8,7 @@ use admin_support::{Harness, Options};
 use bunko_core::Config;
 use bunko_core::engines::{LicenseClass, MachineMemory};
 use bunko_core::generations::Generation;
+use bunko_core::presets::project_measurement_in;
 use bunko_server::admin::ocr::{BenchRequest, MachineRates, NoOcr, OcrAdmin, OcrError};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -559,4 +560,50 @@ async fn starter_changes_primary_only_after_confirmation() {
     let (status, body) = preset(&h, json!({"preset":"gpu-single","confirm_primary":true})).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(enabled_engines(&body), ["nar-small"]);
+}
+
+/// The picker's own files: the shared cards, the admin panel's presets, both setups.
+const PICKER_FILES: &[(&str, &str)] = &[
+    (
+        "web/_static/preset-cards.js",
+        include_str!("../../../web/_static/preset-cards.js"),
+    ),
+    (
+        "web/admin/presets.js",
+        include_str!("../../../web/admin/presets.js"),
+    ),
+    (
+        "web/setup/setup.js",
+        include_str!("../../../web/setup/setup.js"),
+    ),
+    (
+        "web/setup/reconfigure.js",
+        include_str!("../../../web/setup/reconfigure.js"),
+    ),
+    (
+        "web/setup/index.html",
+        include_str!("../../../web/setup/index.html"),
+    ),
+];
+
+/// A project measurement does not come back into the preset picker: not in the
+/// server's catalog (blurbs a fallback card would show) and not in the picker's pages
+/// (bunko_core::presets::REMOVED_FROM_THE_PICKER: the removed figures, the test
+/// devices, measurement phrases), and the shared card code holds no table of reference
+/// numbers.
+#[tokio::test]
+async fn the_picker_shows_no_project_measurements() {
+    let h = harness(Facts::default(), None);
+    let body = listed(&h).await;
+    let catalog = body["preset_catalog"].to_string();
+    for (name, text) in [("preset_catalog", catalog.as_str())]
+        .into_iter()
+        .chain(PICKER_FILES.iter().copied())
+    {
+        assert_eq!(project_measurement_in(text), None, "{name}");
+    }
+    let cards = PICKER_FILES[0].1;
+    for gone in ["benchmarks", "matchRate", "exact:"] {
+        assert!(!cards.contains(gone), "preset-cards.js has {gone:?} again");
+    }
 }

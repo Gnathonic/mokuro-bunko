@@ -2282,6 +2282,11 @@ details[open] > .bench-res__summary::before {
     font-size: .9rem;
 }
 
+.preset-cost--none {
+    color: var(--text-secondary);
+    font-weight: 400;
+}
+
 .preset-details { margin-top: .75rem; }
 .preset-details summary { cursor: pointer; }
 .preset-details section { margin: .8rem 0; }

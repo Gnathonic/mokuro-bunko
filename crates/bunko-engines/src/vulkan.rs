@@ -77,14 +77,19 @@ pub struct Exception {
     /// `Some(true)`: only on a GPU libtorch drives too (its pack covers it).
     pub beside_libtorch: Option<bool>,
     pub action: Action,
+    /// The reason people see (the admin panel's Vulkan line, `doctor`): the rule in
+    /// words, never this project's measurements or the cards they were taken on.
     pub why: &'static str,
+    /// The measurements behind the row, for whoever maintains the table (not shown).
+    pub evidence: &'static str,
 }
 
 /// Hardcoded overrides of the benchmark (docs/rust-port/VULKAN.md §4): with the defaults
 /// every runtime that can drive a GPU is a candidate, the ones that load and pass the
 /// self-test are measured by the machine's benchmark and the fastest is used. A row here
 /// takes a runtime out, makes it the only one, or keeps it as a fallback only, where
-/// measurements showed it offers nothing there. Each reason carries its evidence.
+/// measurements showed it offers nothing there. Each row carries its evidence apart from
+/// the reason it shows.
 pub const EXCEPTIONS: &[Exception] = &[
     Exception {
         runtime: "ncnn",
@@ -94,7 +99,8 @@ pub const EXCEPTIONS: &[Exception] = &[
         arch: None,
         beside_libtorch: Some(true),
         action: Action::FallbackOnly,
-        why: "the CUDA pack drives this NVIDIA GPU: ncnn measured 0.40-0.53x of CUDA (RTX 4060: hayai 1.006 vs 2.5 p/s, paddle 0.141 = 0.49x; RTX 3070 Windows hayai 0.925, paddle 0.146)",
+        why: "CUDA is preferred on this NVIDIA GPU; ncnn is available as a fallback",
+        evidence: "ncnn measured 0.40-0.53x of CUDA (RTX 4060: hayai 1.006 vs 2.5 p/s, paddle 0.141 = 0.49x; RTX 3070 Windows hayai 0.925, paddle 0.146)",
     },
     Exception {
         runtime: "webgpu",
@@ -104,7 +110,8 @@ pub const EXCEPTIONS: &[Exception] = &[
         arch: None,
         beside_libtorch: Some(true),
         action: Action::FallbackOnly,
-        why: "the CUDA pack drives this NVIDIA GPU: WebGPU measured 0.40-0.53x of CUDA (RTX 4060 paddle 0.154 p/s; hayai below ncnn there)",
+        why: "CUDA is preferred on this NVIDIA GPU; WebGPU is available as a fallback",
+        evidence: "WebGPU measured 0.40-0.53x of CUDA (RTX 4060 paddle 0.154 p/s; hayai below ncnn there)",
     },
     Exception {
         runtime: "webgpu",
@@ -114,7 +121,8 @@ pub const EXCEPTIONS: &[Exception] = &[
         arch: None,
         beside_libtorch: None,
         action: Action::FallbackOnly,
-        why: "ncnn reads paddle-manga faster on AMD (196 p: RX 6600 0.144 vs 0.122, 6900 XT 0.287 vs 0.211, 9070 XT 0.398 vs 0.215 p/s; server benchmarks 2026-10-12: RX 6600 0.175 vs 0.029, 9070 XT 0.47 vs 0.09) and WebGPU needs 7 GB of VRAM to ncnn's 4.6",
+        why: "ncnn generally reads paddle-manga faster on AMD and needs less graphics memory than WebGPU; WebGPU is available as a fallback",
+        evidence: "196 p: RX 6600 0.144 vs 0.122, 6900 XT 0.287 vs 0.211, 9070 XT 0.398 vs 0.215 p/s; server benchmarks 2026-10-12: RX 6600 0.175 vs 0.029, 9070 XT 0.47 vs 0.09; WebGPU needs 7 GB of VRAM to ncnn's 4.6",
     },
 ];
 
@@ -1787,19 +1795,41 @@ mod tests {
             assert_eq!(st("webgpu", "hayai-nova", AMD, beside), Standing::Candidate);
             assert_eq!(st("ncnn", "paddle-manga", AMD, beside), Standing::Candidate);
             assert!(
-                matches!(st("webgpu", "paddle-manga", AMD, beside), Standing::FallbackOnly(w) if w.contains("7 GB"))
+                matches!(st("webgpu", "paddle-manga", AMD, beside), Standing::FallbackOnly(w) if w.contains("graphics memory"))
             );
         }
         assert_eq!(
             st("webgpu", "paddle-manga", INTEL, false),
             Standing::Candidate
         );
-        // Every reason carries its evidence.
+        // The AMD paddle row keeps its memory figures with its speeds.
+        let amd_paddle = EXCEPTIONS
+            .iter()
+            .find(|e| {
+                e.runtime == "webgpu" && e.engine == Some("paddle-manga") && e.vendor == Some(AMD)
+            })
+            .unwrap();
         assert!(
-            EXCEPTIONS
-                .iter()
-                .all(|e| e.why.contains("p/s") || e.why.contains("x of"))
+            amd_paddle.evidence.contains("7 GB") && amd_paddle.evidence.contains("4.6"),
+            "{}",
+            amd_paddle.evidence
         );
+        // Every row carries its evidence, and the reason people see carries none of it:
+        // no figure, no test card.
+        for e in EXCEPTIONS {
+            assert!(
+                e.evidence.contains("p/s") || e.evidence.contains("x of"),
+                "{}",
+                e.evidence
+            );
+            assert!(
+                !e.why.chars().any(|c| c.is_ascii_digit())
+                    && !e.why.contains("RX ")
+                    && !e.why.contains("RTX"),
+                "{}",
+                e.why
+            );
+        }
         // A test table: exclude and force.
         const T: &[Exception] = &[
             Exception {
@@ -1811,6 +1841,7 @@ mod tests {
                 beside_libtorch: None,
                 action: Action::Exclude,
                 why: "test",
+                evidence: "",
             },
             Exception {
                 runtime: "ncnn",
@@ -1821,6 +1852,7 @@ mod tests {
                 beside_libtorch: None,
                 action: Action::Force,
                 why: "test",
+                evidence: "",
             },
         ];
         let t = |rt, e, os, a| standing(T, rt, e, os, AMD, a, false);

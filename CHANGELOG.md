@@ -3,6 +3,15 @@
 ## [Unreleased]
 
 ### Changed
+- **Preset cards now compare relative speed and coverage.** The OCR preset picker
+  (setup, setup again and the admin page) says what each preset adds and shows its
+  processing time on a CPU and on a GPU as steps relative to the other presets; the
+  fold is now “Compare models and licenses”. Benchmark your library to see local
+  times: the admin card's “This computer” estimate stays the only time shown. On a
+  server that does OCR itself, a preset not yet measured here says so; a server that
+  leaves OCR to processors shows only the comparison. The paddle-manga CPU note and the
+  Vulkan fallback reasons in the admin page and `doctor` state the rule without test
+  figures.
 - **OCR and the server use less memory, and some paths are faster.** This is a
   memory and speed pass over the PP-OCR, VLM, Torch and ncnn pipelines, WebDAV, the
   library index, the OCR queue, analytics and the catalog. It gives the same OCR
