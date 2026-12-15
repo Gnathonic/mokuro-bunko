@@ -101,7 +101,7 @@ async fn handle_api(
             let headers = headers.clone();
             blocking(move || {
                 let (body, degraded) = list_library(&deps);
-                let cache = (!degraded).then_some(deps.library_gzip_cache.as_ref());
+                let cache = (!degraded).then_some(deps.runtime.library_gzip_cache());
                 util::json_bytes_cached_gzip(200, body.into_bytes(), Some(&headers), &[], cache)
             })
             .await

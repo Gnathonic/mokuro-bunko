@@ -87,7 +87,8 @@ pub(crate) struct CachedGzip {
     gz: bytes::Bytes,
 }
 
-/// Cap on the uncompressed JSON size kept in a [`CachedGzip`] entry (16 MiB).
+/// Cap on the total retained bytes (`raw.len() + gz.len()`, with no spare vector
+/// capacity) kept in a [`CachedGzip`] entry (16 MiB).
 const MAX_CACHED_GZIP_BYTES: usize = 16 * 1024 * 1024;
 
 /// Shared response assembly for [`json_bytes`] and [`json_bytes_cached_gzip`]: identical
@@ -120,9 +121,10 @@ fn build_json_response(
 
 /// [`json_bytes`] with an optional single-entry gzip cache keyed by exact uncompressed
 /// bytes. When `cache` is `Some` and the caller negotiates gzip for a payload at least
-/// [`GZIP_MIN_BYTES`] (and at most [`MAX_CACHED_GZIP_BYTES`]), reuses the cached level-6
-/// gzip output on an exact byte match instead of compressing again. Pass `cache = None`
-/// for degraded or fallback payloads so they never populate or reuse the cache.
+/// [`GZIP_MIN_BYTES`] whose retained key + compressed bytes together fit within
+/// [`MAX_CACHED_GZIP_BYTES`], reuses the cached level-6 gzip output on an exact byte
+/// match instead of compressing again. Pass `cache = None` for degraded or fallback
+/// payloads so they never populate or reuse the cache.
 pub(crate) fn json_bytes_cached_gzip(
     code: u16,
     body: Vec<u8>,
@@ -130,34 +132,53 @@ pub(crate) fn json_bytes_cached_gzip(
     extra: &[(&'static str, &'static str)],
     cache: Option<&parking_lot::Mutex<Option<CachedGzip>>>,
 ) -> Response {
+    json_bytes_cached_gzip_with_cap(code, body, gzip_from, extra, cache, MAX_CACHED_GZIP_BYTES)
+}
+
+fn json_bytes_cached_gzip_with_cap(
+    code: u16,
+    body: Vec<u8>,
+    gzip_from: Option<&HeaderMap>,
+    extra: &[(&'static str, &'static str)],
+    cache: Option<&parking_lot::Mutex<Option<CachedGzip>>>,
+    max_retained_bytes: usize,
+) -> Response {
     let Some(headers) = gzip_from else {
         return build_json_response(code, bytes::Bytes::from(body), false, extra);
     };
     if body.len() < GZIP_MIN_BYTES || !accepts_gzip(headers) {
         return build_json_response(code, bytes::Bytes::from(body), false, extra);
     }
-    if let Some(slot) = cache
-        && body.len() <= MAX_CACHED_GZIP_BYTES
-    {
-        if let Some(hit) = slot
-            .lock()
-            .as_ref()
-            .filter(|c| c.raw.as_ref() == body.as_slice())
-            .map(|c| c.gz.clone())
-        {
-            return build_json_response(code, hit, true, extra);
-        }
-        return match gzip(&body) {
-            Some(compressed) => {
-                let gz = bytes::Bytes::from(compressed);
-                *slot.lock() = Some(CachedGzip {
-                    raw: bytes::Bytes::from(body),
-                    gz: gz.clone(),
-                });
-                build_json_response(code, gz, true, extra)
+    if let Some(slot) = cache {
+        if body.len() <= max_retained_bytes {
+            if let Some(hit) = slot
+                .lock()
+                .as_ref()
+                .filter(|c| c.raw.as_ref() == body.as_slice())
+                .map(|c| c.gz.clone())
+            {
+                return build_json_response(code, hit, true, extra);
             }
-            None => build_json_response(code, bytes::Bytes::from(body), false, extra),
-        };
+            return match gzip(&body) {
+                Some(compressed) => {
+                    if body.len().saturating_add(compressed.len()) <= max_retained_bytes {
+                        // Drop spare vector capacity before retaining both allocations.
+                        let gz = bytes::Bytes::from(compressed.into_boxed_slice());
+                        let raw = bytes::Bytes::from(body.into_boxed_slice());
+                        *slot.lock() = Some(CachedGzip {
+                            raw,
+                            gz: gz.clone(),
+                        });
+                        build_json_response(code, gz, true, extra)
+                    } else {
+                        *slot.lock() = None;
+                        build_json_response(code, bytes::Bytes::from(compressed), true, extra)
+                    }
+                }
+                None => build_json_response(code, bytes::Bytes::from(body), false, extra),
+            };
+        }
+        *slot.lock() = None;
     }
     match gzip(&body) {
         Some(compressed) => build_json_response(code, bytes::Bytes::from(compressed), true, extra),
@@ -381,5 +402,84 @@ mod tests {
             .unwrap()
             .to_bytes();
         assert_eq!(rb, exp_b);
+    }
+
+    /// M2 regression test: the gzip cache cap counts BOTH the retained uncompressed key
+    /// bytes and the retained compressed payload bytes (after dropping spare vector
+    /// capacity), so an entry whose key alone fits under the cap but whose combined
+    /// retained bytes exceed the cap is never kept in the cache.
+    #[tokio::test]
+    async fn cached_gzip_cap_counts_both_key_and_compressed_bytes() {
+        use http_body_util::BodyExt as _;
+
+        let cap = 1024usize;
+        let cache = parking_lot::Mutex::new(None);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+
+        // 1) Fits within `cap` even when input Vec has large spare capacity.
+        let mut small = Vec::with_capacity(65_536);
+        small.extend_from_slice(format!(r#"{{"pad":"{}"}}"#, "a".repeat(590)).as_bytes());
+        assert_eq!(small.len(), 600);
+        let r_small = json_bytes_cached_gzip_with_cap(
+            200,
+            small.clone(),
+            Some(&headers),
+            &[],
+            Some(&cache),
+            cap,
+        );
+        let small_bytes = r_small.into_body().collect().await.unwrap().to_bytes();
+        let exp_small = json_bytes(200, small, Some(&headers), &[])
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(small_bytes, exp_small);
+        {
+            let guard = cache.lock();
+            let entry = guard.as_ref().expect("small entry fits under cap");
+            assert!(
+                entry.raw.len() + entry.gz.len() <= cap,
+                "retained bytes ({} + {}) must stay within cap {cap}",
+                entry.raw.len(),
+                entry.gz.len()
+            );
+        }
+
+        // 2) Incompressible payload: raw.len() == 800 <= cap, but raw.len() + gz.len() > cap.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut noise = String::with_capacity(790);
+        for _ in 0..790 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            noise.push((b'!' + (state % 90) as u8) as char);
+        }
+        let noisy_raw = format!(r#"{{"pad":"{noise}"}}"#).into_bytes();
+        assert_eq!(noisy_raw.len(), 800);
+        let expected_gz = json_bytes(200, noisy_raw.clone(), Some(&headers), &[])
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        assert!(
+            noisy_raw.len() + expected_gz.len() > cap,
+            "fixture must exceed cap once compressed bytes are counted"
+        );
+        let got_gz =
+            json_bytes_cached_gzip_with_cap(200, noisy_raw, Some(&headers), &[], Some(&cache), cap)
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes();
+        assert_eq!(got_gz, expected_gz);
+        assert!(
+            cache.lock().is_none(),
+            "entry exceeding combined raw + compressed cap must not be retained"
+        );
     }
 }

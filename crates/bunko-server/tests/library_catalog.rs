@@ -854,3 +854,20 @@ async fn a_shadowed_spelling_of_a_series_answers_its_winner() {
         }
     }
 }
+
+/// M5 regression test: `LibraryDeps` remains externally constructible with a struct
+/// literal (no private fields added to the public struct).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn library_deps_remains_externally_constructible_by_struct_literal() {
+    let env = Env::new(|_| {});
+    let deps = bunko_server::library::LibraryDeps {
+        core: env.deps.core.clone(),
+        db: env.db.clone(),
+        runtime: env.runtime.clone(),
+        ocr_status: None,
+        outlook: None,
+        layer_order: None,
+        popular: None,
+    };
+    assert_eq!(deps.runtime.library_path(), env.runtime.library_path());
+}

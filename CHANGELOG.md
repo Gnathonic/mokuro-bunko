@@ -22,8 +22,9 @@
 - **The main database's write-ahead log is held to 8 MiB** after each checkpoint,
   as the analytics database's already was, instead of keeping the largest size it
   ever reached.
-- **Compiling a long series resolves volume covers once per folder** instead of
-  rescanning the folder listing and rebuilding sidecar ownership for each volume.
+- **Compiling a long series builds volume-cover ownership indexes once per folder**
+  instead of rescanning the folder listing and rebuilding ownership for each volume
+  (individual cover resolution and stat still run per volume).
 - **Series queue HTTP ETags hash directly from the rendered body** without cloning
   the queue map or buffering a second JSON copy.
 - **Series facts and community JSON columns parse directly from SQLite row buffers**
@@ -32,18 +33,21 @@
 - **Saving series facts formats synonyms directly from the borrowed slice**
   through the shared Python JSON array formatter without cloning the array.
 - **Repeated `/catalog/api/library` gzip responses reuse the last compressed
-  payload** when the freshly built JSON bytes match exactly, while still seeing
-  cross-process database writes and recovering immediately after database errors.
-- **Compiling a series on a remote library selects archives from the same
-  directory listing** when the remote index and staging state are unchanged,
-  skipping a second directory scan and per-archive file checks while keeping
-  separate all-entry and file-only loser sets.
-- **Unsealed sidecars skip full seal JSON parsing** via a sound lexical pre-scan
-  inside the seal reader itself, preserving exact handling of Unicode-escaped
-  keys, BOMs, non-standard JSON numbers, and duplicate blocks.
-- **Sidecar facts extraction streams both JSON readers** without building page
-  block trees in memory, while validating every skipped token with each reader's
-  own grammar, numeric bounds, and nesting limits.
+  payload** when the freshly built JSON bytes match exactly and the combined key and
+  compressed entry stays within its memory cap, while still seeing cross-process
+  database writes and recovering immediately after database errors.
+- **Compiling a series on a remote library reuses its single complete directory
+  listing for archive selection** when the remote index (including commits from other
+  connections), case winners, and staging state stay unchanged through archive
+  selection; local folders keep the second scan.
+- **Qualifying unsealed sidecars skip full seal JSON parsing** via a lexical pre-scan
+  derived from the seal reader's own escape grammar, preserving exact handling of
+  Unicode-escaped keys (including signed escapes), BOMs, non-standard JSON numbers,
+  and duplicate blocks.
+- **Sidecar facts extraction streams the Python-JSON reader** without building page
+  block trees or per-page vectors in memory while keeping full `serde_json::Value`
+  parsing on the stamp pass and validating every skipped token with the Python
+  reader's own grammar, numeric bounds, and nesting limits.
 - **Dependencies are up to date.** bcrypt 0.19 (passwords set with any earlier
   release, 0.5.x included, sign in as before) and nine smaller updates, plus the image
   the libtorch packs are built in.

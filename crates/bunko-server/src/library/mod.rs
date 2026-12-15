@@ -138,9 +138,6 @@ pub struct LibraryDeps {
     /// The catalog's "Popular" order (`popular_rank` per series while
     /// `analytics.enabled`); `None` = no ranks.
     pub popular: Option<crate::analytics::popular::Popularity>,
-    /// Bounded single-entry gzip cache for `/catalog/api/library`, keyed by exact
-    /// uncompressed JSON bytes (non-degraded materialized responses only).
-    pub(crate) library_gzip_cache: Arc<parking_lot::Mutex<Option<util::CachedGzip>>>,
 }
 
 impl LibraryDeps {
@@ -153,7 +150,6 @@ impl LibraryDeps {
             outlook: None,
             layer_order: None,
             popular: None,
-            library_gzip_cache: Arc::new(parking_lot::Mutex::new(None)),
         }
     }
 }
