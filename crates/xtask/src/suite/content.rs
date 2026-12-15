@@ -95,13 +95,30 @@ pub fn split_names(nul_separated: &[u8]) -> Vec<GitName> {
         .collect()
 }
 
-/// `git <args>` in `root` with the caller's environment; its output. A read only: git
-/// takes no optional lock (`GIT_OPTIONAL_LOCKS=0`), so `git status` refreshes the index
-/// in memory and never writes it.
+/// A `git` read in `root`: the caller's environment (in the hook, the one git gave it:
+/// `GIT_INDEX_FILE` names the index being committed), and no optional lock
+/// (`GIT_OPTIONAL_LOCKS=0`), so `git status` refreshes the index in memory and never
+/// writes it.
+///
+/// In xtask's own test build the inherited `GIT_` variables are shed first: those tests
+/// read scratch repositories, and a hook's `GIT_DIR` must not send them elsewhere.
+pub(crate) fn read_git(root: &Path) -> Command {
+    read_git_in(root, cfg!(test))
+}
+
+/// [`read_git`]; `shed_inherited`: remove the inherited `GIT_` variables first.
+fn read_git_in(root: &Path, shed_inherited: bool) -> Command {
+    let mut cmd = Command::new("git");
+    if shed_inherited {
+        super::runner::scrub_git_env(&mut cmd);
+    }
+    cmd.current_dir(root).env("GIT_OPTIONAL_LOCKS", "0");
+    cmd
+}
+
+/// `git <args>` ([`read_git`]) in `root`; its output.
 fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let out = Command::new("git")
-        .current_dir(root)
-        .env("GIT_OPTIONAL_LOCKS", "0")
+    let out = read_git(root)
         .args(args)
         .output()
         .with_context(|| format!("starting git {}", args.join(" ")))?;
@@ -439,6 +456,33 @@ mod tests {
     }
 
     #[test]
+    fn the_reads_keep_the_callers_environment() {
+        // What the product runs: nothing removed, only the optional locks turned off.
+        let root = Path::new("/the-root");
+        let cmd = read_git_in(root, false);
+        let env: Vec<_> = cmd.get_envs().collect();
+        assert_eq!(
+            env,
+            [(
+                std::ffi::OsStr::new("GIT_OPTIONAL_LOCKS"),
+                Some(std::ffi::OsStr::new("0"))
+            )]
+        );
+        assert_eq!(cmd.get_current_dir(), Some(root));
+        // The test build's reads shed what they inherited, and keep the lock setting.
+        let cmd = read_git(root);
+        let env: Vec<_> = cmd.get_envs().collect();
+        assert!(
+            env.contains(&(std::ffi::OsStr::new("GIT_DIR"), None)),
+            "{env:?}"
+        );
+        assert!(env.contains(&(
+            std::ffi::OsStr::new("GIT_OPTIONAL_LOCKS"),
+            Some(std::ffi::OsStr::new("0"))
+        )));
+    }
+
+    #[test]
     fn reading_git_never_writes_the_index() {
         if !have_git() {
             return;
@@ -588,7 +632,9 @@ pub(crate) mod testing {
 
     /// Whether `git` runs here; the tests that need it print why they are skipped.
     pub fn have_git() -> bool {
-        let ok = Command::new("git")
+        let mut cmd = Command::new("git");
+        crate::suite::runner::scrub_git_env(&mut cmd);
+        let ok = cmd
             .arg("--version")
             .output()
             .is_ok_and(|o| o.status.success());

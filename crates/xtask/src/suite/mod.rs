@@ -192,11 +192,9 @@ fn setup(
     git: impl Fn() -> Command,
     install: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
-    // `git config` writes go through this too: GIT_OPTIONAL_LOCKS only drops the
-    // optional locks of reads.
+    // The reads and the writes alike: `git()` as it comes, the caller's environment.
     let read = |args: &[&str]| -> Result<std::process::Output> {
         git()
-            .env("GIT_OPTIONAL_LOCKS", "0")
             .args(args)
             .output()
             .with_context(|| format!("starting git {}", args.join(" ")))
@@ -282,9 +280,7 @@ fn setup(
 fn git_setting(root: &Path, key: &str) -> Option<String> {
     // Deliberately the caller's environment, not the test homes: git must read the
     // user's own configuration (its global file may live in their XDG config home).
-    let out = Command::new("git")
-        .current_dir(root)
-        .env("GIT_OPTIONAL_LOCKS", "0")
+    let out = content::read_git(root)
         .args(["config", "--get", key])
         .output()
         .ok()?;
@@ -740,7 +736,10 @@ mod tests {
             true,
             Some("w"),
             || {
+                // Inherited git variables (a hook's `GIT_DIR`) shed first, so this setup
+                // can only reach the scratch repository; then the configuration chosen.
                 let mut cmd = setup_git(s.repo());
+                runner::scrub_git_env(&mut cmd);
                 cmd.env("GIT_CONFIG_GLOBAL", &global)
                     .env("GIT_CONFIG_NOSYSTEM", "1");
                 cmd
@@ -756,6 +755,64 @@ mod tests {
         assert_eq!(setting(&s, "core.hooksPath"), None);
         assert_eq!(setting(&s, "bunko.suite.enforce"), None);
         assert_eq!(setting(&s, "bunko.suite.wrapper"), None);
+    }
+
+    /// Setup through a fake `git` that records every `GIT_` variable it is started with
+    /// and answers: nothing set, git folder `.git` (no hooks folder), writes succeed.
+    #[cfg(unix)]
+    #[test]
+    fn setup_adds_nothing_to_the_callers_git_environment() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let seen = tmp.path().join("seen");
+        let fake = tmp.path().join("fake-git");
+        let script = "#!/bin/sh\n\
+                      env | grep '^GIT_' >> \"$SEEN\"\n\
+                      case \"$1 $2\" in\n\
+                      'config --get') exit 1 ;;\n\
+                      'rev-parse --git-common-dir') echo .git ;;\n\
+                      esac\n\
+                      exit 0\n";
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A process another test thread forked while the script was open for writing holds
+        // it until that process execs ("Text file busy"): wait until it runs.
+        for _ in 0..200 {
+            match Command::new(&fake)
+                .env("SEEN", tmp.path().join("probe"))
+                .output()
+            {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                _ => break,
+            }
+        }
+        let calls = std::cell::Cell::new(0);
+        let installed = std::cell::Cell::new(false);
+        setup(
+            tmp.path(),
+            true,
+            Some("w"),
+            || {
+                calls.set(calls.get() + 1);
+                // The caller's own environment, its inherited git variables shed: what
+                // the fake then sees of `GIT_` came from setup.
+                let mut cmd = Command::new(&fake);
+                runner::scrub_git_env(&mut cmd);
+                cmd.current_dir(tmp.path()).env("SEEN", &seen);
+                cmd
+            },
+            |_| {
+                installed.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(installed.get());
+        assert_eq!(calls.get(), 5, "config --get, rev-parse, three writes");
+        let added = std::fs::read_to_string(&seen).unwrap_or_default();
+        assert_eq!(added, "", "setup changed the caller's git environment");
     }
 
     #[test]
