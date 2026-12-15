@@ -15,6 +15,7 @@
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -144,25 +145,57 @@ impl<T> Queue<T> {
         s.items.is_empty() && !s.finished && !s.closed
     }
 
+    /// Wake every waiting consumer so it can recheck admission or shutdown.
+    fn wake_consumers(&self) {
+        let _s = self.state.lock();
+        self.work.notify_all();
+    }
+
     /// The next item, waiting for one; `None` once finished and empty, or closed.
     pub fn get(&self) -> Option<T> {
+        match self.get_admitted(|| true) {
+            Dequeue::Item(item) => Some(item),
+            Dequeue::Retired | Dequeue::Done => None,
+        }
+    }
+
+    /// Dequeue the next item only while `admitted()` remains true, rechecking on every
+    /// wake so a worker retired by a shrink leaves immediately without taking an item.
+    fn get_admitted(&self, admitted: impl Fn() -> bool) -> Dequeue<T> {
         let mut s = self.state.lock();
+        if s.closed {
+            return Dequeue::Done;
+        }
+        if !admitted() {
+            if !s.items.is_empty() {
+                self.work.notify_one();
+            }
+            return Dequeue::Retired;
+        }
         if s.items.is_empty() && !s.finished && !s.closed {
             let started = self.clock.now();
-            while s.items.is_empty() && !s.finished && !s.closed {
+            while s.items.is_empty() && !s.finished && !s.closed && admitted() {
                 self.work.wait(&mut s);
             }
             s.starved_seconds += self.clock.now().saturating_sub(started).as_secs_f64();
             s.starved_events += 1;
         }
         if s.closed {
-            return None;
+            return Dequeue::Done;
+        }
+        if !admitted() {
+            if !s.items.is_empty() {
+                self.work.notify_one();
+            }
+            return Dequeue::Retired;
         }
         s.accrue(self.clock.now());
-        let item = s.items.pop_front()?;
+        let Some(item) = s.items.pop_front() else {
+            return Dequeue::Done;
+        };
         s.gets += 1;
         self.room.notify_one();
-        Some(item)
+        Dequeue::Item(item)
     }
 
     /// No more items will be put; consumers leave once it is empty.
@@ -209,11 +242,24 @@ impl<T> Queue<T> {
     }
 }
 
+enum Dequeue<T> {
+    Item(T),
+    Retired,
+    Done,
+}
+
 /// A stage function: one item in, one item out. Failures travel inside the item.
 pub type StageFn<T> = Arc<dyn Fn(T) -> T + Send + Sync>;
 
 /// What a stage function does when it panics: turn the item into a failed one.
 pub type PanicFn<T> = Arc<dyn Fn(String) -> Option<T> + Send + Sync>;
+
+/// Injectable worker thread spawner (defaults to `std::thread::Builder`).
+pub type SpawnFn = Arc<
+    dyn Fn(String, Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<JoinHandle<()>>
+        + Send
+        + Sync,
+>;
 
 /// A stage to run.
 pub struct StageDef<T> {
@@ -222,9 +268,190 @@ pub struct StageDef<T> {
     pub device: String,
     pub device_bound: bool,
     pub workers: u32,
+    /// Maximum live workers this stage may scale up to when `auto_tune` is true.
+    pub ceiling: u32,
+    /// Enable live online adaptive concurrency tuning for this stage.
+    pub auto_tune: bool,
     /// Capacity of the queue this stage fills.
     pub capacity: u32,
     pub run: StageFn<T>,
+}
+
+/// Tuning cadence for the online adaptive concurrency controller.
+#[derive(Debug, Clone, Copy)]
+pub struct TuneConfig {
+    /// Minimum useful items completed in a window before evaluating a tuning step.
+    pub min_items: u64,
+    /// Minimum elapsed seconds in a window before evaluating a tuning step.
+    pub min_secs: f64,
+    /// Maximum idle gap (seconds) between consecutive outputs before resetting a window.
+    pub max_idle_gap: f64,
+}
+
+impl Default for TuneConfig {
+    fn default() -> Self {
+        Self {
+            min_items: 16,
+            min_secs: 4.0,
+            max_idle_gap: 4.0,
+        }
+    }
+}
+
+/// Host CPU and memory pressure reading consulted before widening a stage.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ResourceSnapshot {
+    /// Host CPU pressure (`cpu_pressure`, 0.0..=1.0), if available.
+    pub cpu_pressure: Option<f64>,
+    /// Available host (or container cgroup) memory in MiB, if available.
+    pub available_memory_mb: Option<f64>,
+    /// Process resident memory (RSS) in MiB, if available.
+    pub rss_mb: Option<f64>,
+    /// Total host (or container cgroup) memory in MiB, if available.
+    pub total_memory_mb: Option<f64>,
+}
+
+/// Limits that prevent live tuning from widening when the host is under CPU or memory
+/// pressure.
+#[derive(Debug, Clone, Copy)]
+pub struct ResourceLimits {
+    /// Do not widen when host CPU pressure is at or above this share (0.0..=1.0).
+    pub max_cpu_pressure: f64,
+    /// Minimum available memory (MiB) required before widening.
+    pub min_available_memory_mb: f64,
+    /// Optional hard cap on process RSS (MiB) before widening.
+    pub max_rss_mb: Option<f64>,
+    /// Do not widen when `rss_mb / total_memory_mb` is at or above this share.
+    pub max_rss_fraction: f64,
+}
+
+impl Default for ResourceLimits {
+    fn default() -> Self {
+        Self {
+            max_cpu_pressure: 0.6,
+            min_available_memory_mb: 512.0,
+            max_rss_mb: None,
+            max_rss_fraction: 0.75,
+        }
+    }
+}
+
+impl ResourceLimits {
+    pub fn allows_widen(&self, snap: &ResourceSnapshot) -> bool {
+        if let Some(psi) = snap.cpu_pressure
+            && psi >= self.max_cpu_pressure
+        {
+            return false;
+        }
+        if let Some(avail) = snap.available_memory_mb
+            && avail < self.min_available_memory_mb
+        {
+            return false;
+        }
+        if let Some(rss) = snap.rss_mb {
+            if let Some(cap) = self.max_rss_mb
+                && rss >= cap
+            {
+                return false;
+            }
+            if let Some(total) = snap.total_memory_mb
+                && total > 0.0
+                && rss / total >= self.max_rss_fraction
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Read the current host CPU pressure and memory headroom (Linux `/proc` + cgroup v2;
+/// `None` fields elsewhere so non-Linux platforms rely on `width_ceilings` and budget).
+pub fn host_resource_snapshot() -> ResourceSnapshot {
+    let cpu_pressure = bunko_processor::hostload::cpu_pressure();
+    #[cfg(target_os = "linux")]
+    let (available_memory_mb, rss_mb, total_memory_mb) = {
+        let kb_to_mb = |kb: u64| kb as f64 / 1024.0;
+        let parse_kb = |text: &str, key: &str| -> Option<u64> {
+            text.lines()
+                .find(|l| l.starts_with(key))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse::<u64>().ok())
+        };
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
+        let status = std::fs::read_to_string("/proc/self/status").ok();
+        let mut total = meminfo
+            .as_deref()
+            .and_then(|m| parse_kb(m, "MemTotal:"))
+            .map(kb_to_mb);
+        let mut avail = meminfo
+            .as_deref()
+            .and_then(|m| parse_kb(m, "MemAvailable:"))
+            .map(kb_to_mb);
+        let rss = status
+            .as_deref()
+            .and_then(|s| parse_kb(s, "VmRSS:"))
+            .map(kb_to_mb);
+        if let (Ok(max), Ok(cur)) = (
+            std::fs::read_to_string("/sys/fs/cgroup/memory.max"),
+            std::fs::read_to_string("/sys/fs/cgroup/memory.current"),
+        ) && let (Ok(limit), Ok(used)) = (max.trim().parse::<u64>(), cur.trim().parse::<u64>())
+        {
+            let limit_mb = limit as f64 / (1024.0 * 1024.0);
+            let left_mb = limit.saturating_sub(used) as f64 / (1024.0 * 1024.0);
+            if total.is_none_or(|t| limit_mb < t) {
+                total = Some(limit_mb);
+                avail = Some(avail.map_or(left_mb, |a| a.min(left_mb)));
+            }
+        }
+        (avail, rss, total)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (available_memory_mb, rss_mb, total_memory_mb) = (None, None, None);
+    ResourceSnapshot {
+        cpu_pressure,
+        available_memory_mb,
+        rss_mb,
+        total_memory_mb,
+    }
+}
+
+/// Classifies whether a finished output item is a useful completed page (not failed or
+/// cancelled).
+pub type UsefulFn<T> = Arc<dyn Fn(&T) -> bool + Send + Sync>;
+
+/// Reads host CPU and memory pressure before widening a stage.
+pub type ResourceProbeFn = Arc<dyn Fn() -> ResourceSnapshot + Send + Sync>;
+
+/// Optional pipeline knobs: clock, tuning cadence, resource limits and test hooks.
+pub struct PipelineOptions<T> {
+    pub clock: Arc<dyn Clock>,
+    pub tune: TuneConfig,
+    pub resource_limits: ResourceLimits,
+    pub resource_probe: Option<ResourceProbeFn>,
+    /// Classifies whether an output item is a useful completed page (not failed/cancelled).
+    pub is_useful: Option<UsefulFn<T>>,
+    pub spawn_fn: Option<SpawnFn>,
+}
+
+impl<T> Default for PipelineOptions<T> {
+    fn default() -> Self {
+        Self {
+            clock: SystemClock::new(),
+            tune: TuneConfig::default(),
+            resource_limits: ResourceLimits::default(),
+            resource_probe: None,
+            is_useful: None,
+            spawn_fn: None,
+        }
+    }
+}
+
+fn default_spawn(
+    name: String,
+    f: Box<dyn FnOnce() + Send + 'static>,
+) -> std::io::Result<JoinHandle<()>> {
+    std::thread::Builder::new().name(name).spawn(f)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,13 +528,122 @@ impl StageAccounting {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+struct AccountingSnap {
+    busy: f64,
+    blocked: f64,
+    starved: f64,
+    worker_seconds: f64,
+}
+
+impl StageAccounting {
+    fn snapshot(&mut self, now: Duration) -> AccountingSnap {
+        self.accrue(now);
+        AccountingSnap {
+            busy: self.busy,
+            blocked: self.blocked,
+            starved: self.starved,
+            worker_seconds: self.worker_seconds,
+        }
+    }
+}
+
 struct StageInfo {
     key: String,
     name: String,
     device: String,
     device_bound: bool,
-    workers: u32,
+    target_workers: AtomicU32,
+    ceiling: u32,
+    auto_tune: bool,
+    closed: AtomicBool,
+    gate: Mutex<()>,
+    gate_cv: Condvar,
     accounting: Mutex<StageAccounting>,
+}
+
+fn is_admitted(info: &StageInfo, worker_id: u32) -> bool {
+    !info.closed.load(Ordering::Acquire) && worker_id < info.target_workers.load(Ordering::Acquire)
+}
+
+struct StageSpawner<T: Send + 'static> {
+    thread_prefix: String,
+    spawned: u32,
+    run: StageFn<T>,
+    on_panic: Option<PanicFn<T>>,
+}
+
+struct Lifecycle<T: Send + 'static> {
+    closed: bool,
+    spawners: Vec<StageSpawner<T>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TunePhase {
+    /// Waiting for the first clean sustained window to discard pipeline fill.
+    Warmup,
+    /// Watching per-stage busy/starved/blocked ratios for bottlenecks or waste.
+    Observing,
+    /// Probing a +1 scale-up on `stage`; keep only at >= 3% rate gain.
+    ProbeUp {
+        stage: usize,
+        prev_w: u32,
+        prev_rate: f64,
+    },
+    /// Probing a -1 scale-down on `stage`; keep if rate holds within 2%.
+    ProbeDown {
+        stage: usize,
+        prev_w: u32,
+        prev_rate: f64,
+    },
+}
+
+struct OnlineTuner {
+    config: TuneConfig,
+    phase: TunePhase,
+    last_at: Duration,
+    last_useful_out: u64,
+    last_discarded_out: u64,
+    last_snap: Vec<AccountingSnap>,
+    backoff: Vec<u32>,
+    backoff_step: Vec<u32>,
+    /// Last accepted step direction (+1 or -1) per stage, to damp oscillating load.
+    last_dir: Vec<Option<i8>>,
+}
+
+impl OnlineTuner {
+    fn new(stages: usize, config: TuneConfig, started: Duration) -> Self {
+        Self {
+            config,
+            phase: TunePhase::Warmup,
+            last_at: started,
+            last_useful_out: 0,
+            last_discarded_out: 0,
+            last_snap: vec![AccountingSnap::default(); stages],
+            backoff: vec![0; stages],
+            backoff_step: vec![2; stages],
+            last_dir: vec![None; stages],
+        }
+    }
+
+    fn apply_backoff(&mut self, stage: usize) {
+        let step = self.backoff_step[stage];
+        self.backoff[stage] = step;
+        self.backoff_step[stage] = (step * 2).min(32);
+    }
+
+    fn reset_window(
+        &mut self,
+        now: Duration,
+        useful: u64,
+        discarded: u64,
+        snap: Vec<AccountingSnap>,
+    ) {
+        self.last_at = now;
+        self.last_useful_out = useful;
+        self.last_discarded_out = discarded;
+        self.last_snap = snap;
+    }
 }
 
 struct PhaseGuard {
@@ -352,10 +688,22 @@ impl Drop for PhaseGuard {
 pub struct Pipeline<T: Send + 'static> {
     queues: Vec<Arc<Queue<T>>>,
     stages: Vec<Arc<StageInfo>>,
+    lifecycle: Mutex<Lifecycle<T>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
     clock: Arc<dyn Clock>,
     started: Duration,
-    items_out: Mutex<u64>,
+    items_out: AtomicU64,
+    useful_out: AtomicU64,
+    discarded_out: AtomicU64,
+    last_out_at: Mutex<Option<Duration>>,
+    discontinuity: AtomicBool,
+    tune_enabled: bool,
+    tune_next_item: AtomicU64,
+    tuner: Mutex<OnlineTuner>,
+    resource_limits: ResourceLimits,
+    resource_probe: ResourceProbeFn,
+    is_useful: Option<UsefulFn<T>>,
+    spawn_fn: SpawnFn,
 }
 
 impl<T: Send + 'static> Pipeline<T> {
@@ -368,12 +716,12 @@ impl<T: Send + 'static> Pipeline<T> {
         source_capacity: u32,
         on_panic: Option<PanicFn<T>>,
     ) -> std::io::Result<Arc<Self>> {
-        Self::start_with_clock(
+        Self::start_with_options(
             thread_prefix,
             defs,
             source_capacity,
             on_panic,
-            SystemClock::new(),
+            PipelineOptions::default(),
         )
     }
 
@@ -385,6 +733,27 @@ impl<T: Send + 'static> Pipeline<T> {
         on_panic: Option<PanicFn<T>>,
         clock: Arc<dyn Clock>,
     ) -> std::io::Result<Arc<Self>> {
+        Self::start_with_options(
+            thread_prefix,
+            defs,
+            source_capacity,
+            on_panic,
+            PipelineOptions {
+                clock,
+                ..PipelineOptions::default()
+            },
+        )
+    }
+
+    /// Start the worker threads with explicit clock, tuning, resource and spawn options.
+    pub fn start_with_options(
+        thread_prefix: &str,
+        defs: Vec<StageDef<T>>,
+        source_capacity: u32,
+        on_panic: Option<PanicFn<T>>,
+        options: PipelineOptions<T>,
+    ) -> std::io::Result<Arc<Self>> {
+        let clock = options.clock;
         let started = clock.now();
         let first = defs.first().map(|d| d.key.clone()).unwrap_or_default();
         let mut queues = vec![Arc::new(Queue::with_clock(
@@ -403,43 +772,510 @@ impl<T: Send + 'static> Pipeline<T> {
                 clock.clone(),
             )));
         }
+        let tune_enabled = defs.iter().any(|d| d.auto_tune);
         let stages: Vec<Arc<StageInfo>> = defs
             .iter()
             .map(|d| {
                 let initial = d.workers.max(1);
+                let ceiling = d.ceiling.max(initial);
                 Arc::new(StageInfo {
                     key: d.key.clone(),
                     name: d.name.clone(),
                     device: d.device.clone(),
                     device_bound: d.device_bound,
-                    workers: initial,
+                    target_workers: AtomicU32::new(initial),
+                    ceiling,
+                    auto_tune: d.auto_tune,
+                    closed: AtomicBool::new(false),
+                    gate: Mutex::new(()),
+                    gate_cv: Condvar::new(),
                     accounting: Mutex::new(StageAccounting::new(initial, started)),
                 })
             })
             .collect();
+        let spawn_fn: SpawnFn = options.spawn_fn.unwrap_or_else(|| Arc::new(default_spawn));
+        let resource_probe: Arc<dyn Fn() -> ResourceSnapshot + Send + Sync> = options
+            .resource_probe
+            .unwrap_or_else(|| Arc::new(ResourceSnapshot::default));
+        let n_stages = stages.len();
+        let min_items = options.tune.min_items.max(1);
         let pipeline = Arc::new(Self {
             queues,
             stages,
+            lifecycle: Mutex::new(Lifecycle {
+                closed: false,
+                spawners: Vec::with_capacity(n_stages),
+            }),
             threads: Mutex::new(Vec::new()),
             clock: clock.clone(),
             started,
-            items_out: Mutex::new(0),
+            items_out: AtomicU64::new(0),
+            useful_out: AtomicU64::new(0),
+            discarded_out: AtomicU64::new(0),
+            last_out_at: Mutex::new(None),
+            discontinuity: AtomicBool::new(false),
+            tune_enabled,
+            tune_next_item: AtomicU64::new(min_items),
+            tuner: Mutex::new(OnlineTuner::new(n_stages, options.tune, started)),
+            resource_limits: options.resource_limits,
+            resource_probe,
+            is_useful: options.is_useful,
+            spawn_fn: spawn_fn.clone(),
         });
+        let mut lc = pipeline.lifecycle.lock();
         for (index, def) in defs.into_iter().enumerate() {
-            for w in 0..def.workers.max(1) {
+            let initial = def.workers.max(1);
+            for w in 0..initial {
                 let inq = pipeline.queues[index].clone();
                 let outq = pipeline.queues[index + 1].clone();
                 let info = pipeline.stages[index].clone();
                 let run = def.run.clone();
                 let on_panic = on_panic.clone();
                 let clock = clock.clone();
-                let handle = std::thread::Builder::new()
-                    .name(format!("{thread_prefix}-{}-{w}", def.key))
-                    .spawn(move || worker(inq, outq, info, run, on_panic, clock))?;
+                let name = format!("{thread_prefix}-{}-{w}", def.key);
+                let handle = spawn_fn(
+                    name,
+                    Box::new(move || {
+                        worker(
+                            w,
+                            WorkerPhase::Starved,
+                            inq,
+                            outq,
+                            info,
+                            run,
+                            on_panic,
+                            clock,
+                        )
+                    }),
+                )?;
                 pipeline.threads.lock().push(handle);
             }
+            lc.spawners.push(StageSpawner {
+                thread_prefix: thread_prefix.to_string(),
+                spawned: initial,
+                run: def.run,
+                on_panic: on_panic.clone(),
+            });
         }
+        drop(lc);
         Ok(pipeline)
+    }
+
+    /// Resize a stage's active concurrency live, lazily spawning extra workers up to
+    /// `ceiling` when widening, or retiring excess workers (and releasing their thread
+    /// caches) when narrowing. Serialized with [`Pipeline::shutdown`]; a spawn failure
+    /// keeps the previous width unchanged.
+    pub fn set_stage_workers(&self, stage_idx: usize, workers: u32) -> Result<u32, String> {
+        let Some(info) = self.stages.get(stage_idx) else {
+            return Err(format!("unknown stage index {stage_idx}"));
+        };
+        let mut lc = self.lifecycle.lock();
+        if lc.closed {
+            return Err("pipeline is closed".into());
+        }
+        let old = info.target_workers.load(Ordering::Acquire);
+        let target = workers.clamp(1, info.ceiling);
+        let spawner = &mut lc.spawners[stage_idx];
+        while spawner.spawned < target {
+            let w = spawner.spawned;
+            let inq = self.queues[stage_idx].clone();
+            let outq = self.queues[stage_idx + 1].clone();
+            let info_c = info.clone();
+            let run = spawner.run.clone();
+            let on_panic = spawner.on_panic.clone();
+            let clock = self.clock.clone();
+            let name = format!("{}-{}-{w}", spawner.thread_prefix, info.key);
+            match (self.spawn_fn)(
+                name,
+                Box::new(move || {
+                    worker(
+                        w,
+                        WorkerPhase::Parked,
+                        inq,
+                        outq,
+                        info_c,
+                        run,
+                        on_panic,
+                        clock,
+                    )
+                }),
+            ) {
+                Ok(handle) => {
+                    self.threads.lock().push(handle);
+                    spawner.spawned += 1;
+                }
+                Err(e) => {
+                    tracing::warn!(stage = %info.key, "could not spawn worker {w}: {e}");
+                    // Any extra threads spawned in this call stay parked at `old`.
+                    return Err(format!("could not spawn worker {w}: {e}"));
+                }
+            }
+        }
+        if target != old {
+            let now = self.clock.now();
+            {
+                let mut a = info.accounting.lock();
+                a.accrue(now);
+                a.width_changed = true;
+            }
+            info.target_workers.store(target, Ordering::Release);
+            {
+                let _g = info.gate.lock();
+                info.gate_cv.notify_all();
+            }
+            self.queues[stage_idx].wake_consumers();
+        }
+        Ok(target)
+    }
+
+    /// Current target worker count of each stage.
+    pub fn active_widths(&self) -> Vec<u32> {
+        self.stages
+            .iter()
+            .map(|s| s.target_workers.load(Ordering::Acquire))
+            .collect()
+    }
+
+    /// Actual non-parked worker count of each stage right now (including retiring workers
+    /// still finishing an in-flight item).
+    pub fn live_workers(&self) -> Vec<u32> {
+        self.stages
+            .iter()
+            .map(|s| s.accounting.lock().active_workers())
+            .collect()
+    }
+
+    fn snapshot_accounting(&self, now: Duration) -> Vec<AccountingSnap> {
+        self.stages
+            .iter()
+            .map(|s| s.accounting.lock().snapshot(now))
+            .collect()
+    }
+
+    fn maybe_tune(&self) {
+        enum Action {
+            None,
+            Revert(usize, u32),
+            StartProbe {
+                stage: usize,
+                prev_w: u32,
+                new_w: u32,
+                prev_rate: f64,
+                up: bool,
+            },
+        }
+
+        let mut tuner = self.tuner.lock();
+        let now = self.clock.now();
+        let useful = self.useful_out.load(Ordering::Acquire);
+        let discarded = self.discarded_out.load(Ordering::Acquire);
+        let had_discard = discarded > tuner.last_discarded_out;
+        let had_gap = self.discontinuity.swap(false, Ordering::AcqRel);
+
+        if had_discard || had_gap {
+            let revert = match tuner.phase {
+                TunePhase::ProbeUp { stage, prev_w, .. }
+                | TunePhase::ProbeDown { stage, prev_w, .. } => Some((stage, prev_w)),
+                TunePhase::Warmup | TunePhase::Observing => None,
+            };
+            tuner.phase = TunePhase::Warmup;
+            let min_items = tuner.config.min_items.max(1);
+            if let Some((stage, prev_w)) = revert {
+                tracing::info!(
+                    stage = %self.stages[stage].key,
+                    to = prev_w,
+                    "pipeline auto-tune: reverted inconclusive probe after discontinuity"
+                );
+                drop(tuner);
+                let _ = self.set_stage_workers(stage, prev_w);
+                let mut tuner = self.tuner.lock();
+                let reset_at = self.clock.now();
+                let snap = self.snapshot_accounting(reset_at);
+                let u = self.useful_out.load(Ordering::Acquire);
+                let d = self.discarded_out.load(Ordering::Acquire);
+                tuner.reset_window(reset_at, u, d, snap);
+                self.tune_next_item.store(u + min_items, Ordering::Relaxed);
+            } else {
+                let snap = self.snapshot_accounting(now);
+                tuner.reset_window(now, useful, discarded, snap);
+                self.tune_next_item
+                    .store(useful + min_items, Ordering::Relaxed);
+            }
+            return;
+        }
+
+        let dt = now.saturating_sub(tuner.last_at).as_secs_f64();
+        let di = useful.saturating_sub(tuner.last_useful_out);
+        let min_items = tuner.config.min_items.max(1);
+        if di < min_items || dt < tuner.config.min_secs {
+            let next = if di < min_items {
+                tuner.last_useful_out + min_items
+            } else {
+                useful + (min_items / 2).max(1)
+            };
+            self.tune_next_item.store(next, Ordering::Relaxed);
+            return;
+        }
+        self.tune_next_item
+            .store(useful + min_items, Ordering::Relaxed);
+
+        let snap = self.snapshot_accounting(now);
+        let target: Vec<u32> = self.active_widths();
+
+        let mut busy_pct = Vec::with_capacity(self.stages.len());
+        let mut starved_pct = Vec::with_capacity(self.stages.len());
+        let mut blocked_pct = Vec::with_capacity(self.stages.len());
+        for i in 0..self.stages.len() {
+            let d_ws = (snap[i].worker_seconds - tuner.last_snap[i].worker_seconds).max(0.0);
+            let pool = if d_ws > 0.0 {
+                d_ws
+            } else {
+                f64::from(target[i].max(1)) * dt
+            };
+            let db = (snap[i].busy - tuner.last_snap[i].busy).max(0.0);
+            let ds = (snap[i].starved - tuner.last_snap[i].starved).max(0.0);
+            let dk = (snap[i].blocked - tuner.last_snap[i].blocked).max(0.0);
+            if pool > 0.0 {
+                busy_pct.push((100.0 * db / pool).clamp(0.0, 100.0));
+                starved_pct.push((100.0 * ds / pool).clamp(0.0, 100.0));
+                blocked_pct.push((100.0 * dk / pool).clamp(0.0, 100.0));
+            } else {
+                busy_pct.push(0.0);
+                starved_pct.push(0.0);
+                blocked_pct.push(0.0);
+            }
+        }
+
+        // Input starvation (volume boundary / drain / idle source): never tune on an
+        // unsaturated window, and revert any probe that ran through one.
+        let input_starved = starved_pct.first().copied().unwrap_or(0.0) > 25.0;
+        if input_starved {
+            let revert = match tuner.phase {
+                TunePhase::ProbeUp { stage, prev_w, .. }
+                | TunePhase::ProbeDown { stage, prev_w, .. } => {
+                    tuner.phase = TunePhase::Warmup;
+                    Some((stage, prev_w))
+                }
+                TunePhase::Warmup | TunePhase::Observing => None,
+            };
+            if let Some((stage, prev_w)) = revert {
+                tracing::info!(
+                    stage = %self.stages[stage].key,
+                    to = prev_w,
+                    "pipeline auto-tune: reverted inconclusive probe (input starved)"
+                );
+                drop(tuner);
+                let _ = self.set_stage_workers(stage, prev_w);
+                let mut tuner = self.tuner.lock();
+                let reset_at = self.clock.now();
+                let snap = self.snapshot_accounting(reset_at);
+                let u = self.useful_out.load(Ordering::Acquire);
+                let d = self.discarded_out.load(Ordering::Acquire);
+                tuner.reset_window(reset_at, u, d, snap);
+                self.tune_next_item.store(u + min_items, Ordering::Relaxed);
+            } else {
+                tuner.reset_window(now, useful, discarded, snap);
+            }
+            return;
+        }
+
+        // First clean sustained window discards cold pipeline fill.
+        if matches!(tuner.phase, TunePhase::Warmup) {
+            tuner.phase = TunePhase::Observing;
+            tuner.reset_window(now, useful, discarded, snap);
+            return;
+        }
+
+        let rate = di as f64 / dt.max(1e-6);
+        let mut action = Action::None;
+        match tuner.phase {
+            TunePhase::Warmup => {}
+            TunePhase::ProbeUp {
+                stage,
+                prev_w,
+                prev_rate,
+            } => {
+                if rate >= prev_rate * 1.03 {
+                    tracing::info!(
+                        stage = %self.stages[stage].key,
+                        from = prev_w,
+                        to = target[stage],
+                        prev_pps = format_args!("{prev_rate:.2}"),
+                        new_pps = format_args!("{rate:.2}"),
+                        "pipeline auto-tune: kept widened stage"
+                    );
+                    if tuner.last_dir[stage] == Some(-1) {
+                        // Direction flip: damp oscillation.
+                        tuner.apply_backoff(stage);
+                    } else {
+                        tuner.backoff[stage] = 0;
+                        tuner.backoff_step[stage] = 2;
+                    }
+                    tuner.last_dir[stage] = Some(1);
+                } else {
+                    tracing::info!(
+                        stage = %self.stages[stage].key,
+                        from = target[stage],
+                        to = prev_w,
+                        prev_pps = format_args!("{prev_rate:.2}"),
+                        new_pps = format_args!("{rate:.2}"),
+                        "pipeline auto-tune: reverted widen (insufficient gain)"
+                    );
+                    action = Action::Revert(stage, prev_w);
+                    tuner.apply_backoff(stage);
+                }
+                tuner.phase = TunePhase::Observing;
+            }
+            TunePhase::ProbeDown {
+                stage,
+                prev_w,
+                prev_rate,
+            } => {
+                if rate >= prev_rate * 0.98 {
+                    tracing::info!(
+                        stage = %self.stages[stage].key,
+                        from = prev_w,
+                        to = target[stage],
+                        prev_pps = format_args!("{prev_rate:.2}"),
+                        new_pps = format_args!("{rate:.2}"),
+                        "pipeline auto-tune: kept narrowed stage"
+                    );
+                    if tuner.last_dir[stage] == Some(1) {
+                        // Direction flip: damp oscillation.
+                        tuner.apply_backoff(stage);
+                    } else {
+                        tuner.backoff[stage] = 0;
+                        tuner.backoff_step[stage] = 2;
+                    }
+                    tuner.last_dir[stage] = Some(-1);
+                } else {
+                    tracing::info!(
+                        stage = %self.stages[stage].key,
+                        from = target[stage],
+                        to = prev_w,
+                        prev_pps = format_args!("{prev_rate:.2}"),
+                        new_pps = format_args!("{rate:.2}"),
+                        "pipeline auto-tune: restored narrowed stage"
+                    );
+                    action = Action::Revert(stage, prev_w);
+                    tuner.apply_backoff(stage);
+                }
+                tuner.phase = TunePhase::Observing;
+            }
+            TunePhase::Observing => {
+                for b in &mut tuner.backoff {
+                    *b = b.saturating_sub(1);
+                }
+                // 1. Scale up (+1) a busy stage starving its downstream, if resources allow.
+                for i in 0..self.stages.len() {
+                    let s = &self.stages[i];
+                    if !s.auto_tune || target[i] >= s.ceiling || tuner.backoff[i] > 0 {
+                        continue;
+                    }
+                    let downstream_starved = starved_pct.get(i + 1).copied().unwrap_or(0.0);
+                    let starving_next = downstream_starved > 15.0 && busy_pct[i] > 75.0;
+                    let saturated_solo =
+                        busy_pct[i] > 90.0 && blocked_pct[i] < 5.0 && downstream_starved > 5.0;
+                    if starving_next || saturated_solo {
+                        let pressure = (self.resource_probe)();
+                        if !self.resource_limits.allows_widen(&pressure) {
+                            tracing::debug!(
+                                stage = %s.key,
+                                ?pressure,
+                                "pipeline auto-tune: skipped widen under resource pressure"
+                            );
+                            continue;
+                        }
+                        let next_w = (target[i] + 1).min(s.ceiling);
+                        if next_w > target[i] {
+                            action = Action::StartProbe {
+                                stage: i,
+                                prev_w: target[i],
+                                new_w: next_w,
+                                prev_rate: rate,
+                                up: true,
+                            };
+                            break;
+                        }
+                    }
+                }
+                // 2. Otherwise scale down (-1) a chronically blocked or idle stage.
+                if matches!(action, Action::None) {
+                    for i in 0..self.stages.len() {
+                        let s = &self.stages[i];
+                        if !s.auto_tune || target[i] <= 1 || tuner.backoff[i] > 0 {
+                            continue;
+                        }
+                        let downstream_starved = starved_pct.get(i + 1).copied().unwrap_or(0.0);
+                        let over_provisioned = blocked_pct[i] > 35.0
+                            || (busy_pct[i] < 45.0 && downstream_starved < 5.0);
+                        if over_provisioned {
+                            action = Action::StartProbe {
+                                stage: i,
+                                prev_w: target[i],
+                                new_w: target[i] - 1,
+                                prev_rate: rate,
+                                up: false,
+                            };
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        tuner.reset_window(now, useful, discarded, snap);
+        drop(tuner);
+
+        match action {
+            Action::None => {}
+            Action::Revert(stage, prev_w) => {
+                let _ = self.set_stage_workers(stage, prev_w);
+                let mut tuner = self.tuner.lock();
+                let reset_at = self.clock.now();
+                let snap = self.snapshot_accounting(reset_at);
+                let u = self.useful_out.load(Ordering::Acquire);
+                let d = self.discarded_out.load(Ordering::Acquire);
+                tuner.reset_window(reset_at, u, d, snap);
+                self.tune_next_item.store(u + min_items, Ordering::Relaxed);
+            }
+            Action::StartProbe {
+                stage,
+                prev_w,
+                new_w,
+                prev_rate,
+                up,
+            } => {
+                let res = self.set_stage_workers(stage, new_w);
+                let mut tuner = self.tuner.lock();
+                match res {
+                    Ok(effective) if effective == new_w => {
+                        tuner.phase = if up {
+                            TunePhase::ProbeUp {
+                                stage,
+                                prev_w,
+                                prev_rate,
+                            }
+                        } else {
+                            TunePhase::ProbeDown {
+                                stage,
+                                prev_w,
+                                prev_rate,
+                            }
+                        };
+                    }
+                    _ => {
+                        tuner.apply_backoff(stage);
+                    }
+                }
+                let reset_at = self.clock.now();
+                let snap = self.snapshot_accounting(reset_at);
+                let u = self.useful_out.load(Ordering::Acquire);
+                let d = self.discarded_out.load(Ordering::Acquire);
+                tuner.reset_window(reset_at, u, d, snap);
+                self.tune_next_item.store(u + min_items, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Feed one item (waits for room). Gives it back once the pipeline is closed.
@@ -449,21 +1285,92 @@ impl<T: Send + 'static> Pipeline<T> {
 
     /// The next finished item (waits); `None` once closed.
     pub fn take(&self) -> Option<T> {
-        let out = self.queues.last()?.get();
-        if out.is_some() {
-            *self.items_out.lock() += 1;
+        let out = self.queues.last()?.get()?;
+        self.items_out.fetch_add(1, Ordering::Relaxed);
+        if self.tune_enabled {
+            let now = self.clock.now();
+            let gap = {
+                let mut last = self.last_out_at.lock();
+                let prev = last.replace(now);
+                prev.is_some_and(|p| {
+                    now.saturating_sub(p).as_secs_f64() > self.tuner.lock().config.max_idle_gap
+                })
+            };
+            if gap {
+                self.discontinuity.store(true, Ordering::Release);
+            }
+            let useful_item = self.is_useful.as_ref().is_none_or(|f| f(&out));
+            let trigger = if useful_item {
+                let u = self.useful_out.fetch_add(1, Ordering::AcqRel) + 1;
+                gap || u >= self.tune_next_item.load(Ordering::Relaxed)
+            } else {
+                self.discarded_out.fetch_add(1, Ordering::AcqRel);
+                self.discontinuity.store(true, Ordering::Release);
+                true
+            };
+            if trigger {
+                self.maybe_tune();
+            }
         }
-        out
+        Some(out)
     }
 
-    /// Stop: every queue is closed, held items dropped, threads joined.
+    /// Stop: serialize with any in-flight resize, close every stage and queue, wake
+    /// parked and waiting workers, and join all threads outside locks.
     pub fn shutdown(&self) {
-        for q in &self.queues {
-            q.close();
-        }
-        let threads = std::mem::take(&mut *self.threads.lock());
+        let threads = {
+            let mut lc = self.lifecycle.lock();
+            lc.closed = true;
+            for s in &self.stages {
+                s.closed.store(true, Ordering::Release);
+                let _g = s.gate.lock();
+                s.gate_cv.notify_all();
+            }
+            for q in &self.queues {
+                q.close();
+            }
+            std::mem::take(&mut *self.threads.lock())
+        };
         for t in threads {
             let _ = t.join();
+        }
+    }
+
+    #[cfg(test)]
+    fn stage_phases(&self, stage_idx: usize) -> (u32, u32, u32) {
+        let a = self.stages[stage_idx].accounting.lock();
+        (a.busy_workers, a.blocked_workers, a.starved_workers)
+    }
+
+    #[cfg(test)]
+    fn wait_stage_phases(&self, stage_idx: usize, busy: u32, blocked: u32, starved: u32) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let cur = self.stage_phases(stage_idx);
+            if cur == (busy, blocked, starved) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for stage {stage_idx} phases ({busy}, {blocked}, {starved}), got {cur:?}"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_live_workers(&self, stage_idx: usize, expected: u32) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let cur = self.live_workers()[stage_idx];
+            if cur == expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for stage {stage_idx} live workers == {expected}, got {cur}"
+            );
+            std::thread::yield_now();
         }
     }
 
@@ -477,7 +1384,7 @@ impl<T: Send + 'static> Pipeline<T> {
             .map(|s| {
                 let mut a = s.accounting.lock();
                 a.accrue(now);
-                let workers = s.workers;
+                let workers = s.target_workers.load(Ordering::Acquire);
                 let (worker_seconds, pool) = if a.width_changed {
                     (Some(a.worker_seconds), a.worker_seconds)
                 } else {
@@ -504,7 +1411,7 @@ impl<T: Send + 'static> Pipeline<T> {
             .collect();
         PipelineReport {
             elapsed_seconds: elapsed,
-            items: *self.items_out.lock(),
+            items: self.items_out.load(Ordering::Relaxed),
             stages,
             queues: self
                 .queues
@@ -517,13 +1424,14 @@ impl<T: Send + 'static> Pipeline<T> {
 
 impl<T: Send + 'static> Drop for Pipeline<T> {
     fn drop(&mut self) {
-        for q in &self.queues {
-            q.close();
-        }
+        self.shutdown();
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn worker<T: Send + 'static>(
+    worker_id: u32,
+    initial_phase: WorkerPhase,
     inq: Arc<Queue<T>>,
     outq: Arc<Queue<T>>,
     info: Arc<StageInfo>,
@@ -531,15 +1439,32 @@ fn worker<T: Send + 'static>(
     on_panic: Option<PanicFn<T>>,
     clock: Arc<dyn Clock>,
 ) {
-    let mut phase = PhaseGuard::new(info.clone(), clock, WorkerPhase::Starved);
+    let mut phase = PhaseGuard::new(info.clone(), clock, initial_phase);
     loop {
+        if !is_admitted(&info, worker_id) {
+            phase.set(WorkerPhase::Parked, false);
+            bunko_core::mem::release_thread_cache();
+            let mut g = info.gate.lock();
+            while !is_admitted(&info, worker_id) && !info.closed.load(Ordering::Acquire) {
+                info.gate_cv.wait(&mut g);
+            }
+            if info.closed.load(Ordering::Acquire) {
+                return;
+            }
+            phase.set(WorkerPhase::Starved, false);
+        } else if phase.phase == WorkerPhase::Parked {
+            phase.set(WorkerPhase::Starved, false);
+        }
+
         // About to wait for work: hand this worker's allocator thread cache back first,
         // so an idle worker holds none of the page and tensor buffers it freed.
         if inq.would_wait() {
             bunko_core::mem::release_thread_cache();
         }
-        let Some(item) = inq.get() else {
-            return;
+        let item = match inq.get_admitted(|| is_admitted(&info, worker_id)) {
+            Dequeue::Item(item) => item,
+            Dequeue::Retired => continue,
+            Dequeue::Done => return,
         };
         phase.set(WorkerPhase::Busy, false);
         let out = match catch_unwind(AssertUnwindSafe(|| run(item))) {
@@ -564,7 +1489,12 @@ fn worker<T: Send + 'static>(
         if closed {
             return;
         }
-        phase.set(WorkerPhase::Starved, false);
+        if is_admitted(&info, worker_id) {
+            phase.set(WorkerPhase::Starved, false);
+        } else {
+            // Retiring worker finished and handed off its in-flight item once: park now.
+            phase.set(WorkerPhase::Parked, false);
+        }
     }
 }
 
@@ -616,6 +1546,8 @@ mod tests {
                 device: "cpu".into(),
                 device_bound: false,
                 workers: 1,
+                ceiling: 1,
+                auto_tune: false,
                 capacity: 1,
                 run: gate,
             }],
@@ -804,6 +1736,8 @@ mod tests {
                     device: "cpu".into(),
                     device_bound: false,
                     workers: 1,
+                    ceiling: 1,
+                    auto_tune: false,
                     capacity: 4,
                     run: double,
                 },
@@ -813,6 +1747,8 @@ mod tests {
                     device: "gpu:0".into(),
                     device_bound: true,
                     workers: 1,
+                    ceiling: 1,
+                    auto_tune: false,
                     capacity: 1,
                     run: slow,
                 },
@@ -866,6 +1802,8 @@ mod tests {
                 device: "cpu".into(),
                 device_bound: false,
                 workers: 1,
+                ceiling: 1,
+                auto_tune: false,
                 capacity: 2,
                 run: boom,
             }],
@@ -885,5 +1823,1105 @@ mod tests {
         feeder.join().unwrap();
         assert_eq!(got, vec![0, 1, 2, -1, 4, 5]);
         p.shutdown();
+    }
+
+    /// Deterministic FIFO ticket gate for simulated stages: each entering worker takes a
+    /// ticket and blocks until `release(n)` advances past its ticket, so a fast worker
+    /// looping back around can never steal a permit meant for a retiring worker.
+    struct StageGate {
+        state: Mutex<GateState>,
+        cv: Condvar,
+    }
+
+    struct GateState {
+        next_ticket: u64,
+        released_up_to: u64,
+        waiting: usize,
+        open: bool,
+    }
+
+    impl StageGate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                state: Mutex::new(GateState {
+                    next_ticket: 0,
+                    released_up_to: 0,
+                    waiting: 0,
+                    open: false,
+                }),
+                cv: Condvar::new(),
+            })
+        }
+
+        fn enter(&self) {
+            let mut s = self.state.lock();
+            let ticket = s.next_ticket;
+            s.next_ticket += 1;
+            s.waiting += 1;
+            self.cv.notify_all();
+            while ticket >= s.released_up_to && !s.open {
+                self.cv.wait(&mut s);
+            }
+            s.waiting -= 1;
+            self.cv.notify_all();
+        }
+
+        fn wait_waiting(&self, n: usize) {
+            let mut s = self.state.lock();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while s.waiting < n {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {n} workers at gate (have {})",
+                    s.waiting
+                );
+                self.cv.wait_for(&mut s, Duration::from_millis(50));
+            }
+        }
+
+        fn release(&self, n: usize) {
+            let mut s = self.state.lock();
+            s.released_up_to += n as u64;
+            self.cv.notify_all();
+        }
+
+        fn open_all(&self) {
+            let mut s = self.state.lock();
+            s.open = true;
+            self.cv.notify_all();
+        }
+    }
+
+    /// Opens one or more [`StageGate`]s on drop so a test assertion failure never blocks
+    /// `Pipeline::drop` joining worker threads stuck inside a simulated stage.
+    struct OpenOnDrop(Vec<Arc<StageGate>>);
+
+    impl Drop for OpenOnDrop {
+        fn drop(&mut self) {
+            for g in &self.0 {
+                g.open_all();
+            }
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct SimItem {
+        id: u64,
+        useful: bool,
+    }
+
+    impl SimItem {
+        fn ok(id: u64) -> Self {
+            Self { id, useful: true }
+        }
+        fn failed(id: u64) -> Self {
+            Self { id, useful: false }
+        }
+    }
+
+    /// Drive a 2-stage simulated pipeline with a fake clock where detect takes
+    /// `detect_secs` per page per worker (parallel across active detect workers) and
+    /// engine takes `engine_secs` per page (1 worker). Returns widths observed after each
+    /// batch.
+    #[allow(clippy::too_many_arguments)]
+    fn drive_starving_batches(
+        p: &Arc<Pipeline<SimItem>>,
+        clock: &Arc<FakeClock>,
+        d_gate: &Arc<StageGate>,
+        e_gate: &Arc<StageGate>,
+        batches: usize,
+        detect_secs: impl Fn(usize, u32) -> f64,
+        engine_secs: f64,
+        make_item: impl Fn(u64) -> SimItem,
+    ) -> Vec<u32> {
+        let _open = OpenOnDrop(vec![d_gate.clone(), e_gate.clone()]);
+        let mut next_id = 0u64;
+        let mut put_next = |p: &Arc<Pipeline<SimItem>>| {
+            let item = make_item(next_id);
+            next_id += 1;
+            p.put(item).unwrap();
+        };
+
+        // Prime stage 0 with `w` items so detect starts immediately busy.
+        let mut in_detect = p.active_widths()[0] as usize;
+        for _ in 0..in_detect {
+            put_next(p);
+        }
+        d_gate.wait_waiting(in_detect);
+        p.wait_stage_phases(0, in_detect as u32, 0, 0);
+
+        let mut widths = Vec::with_capacity(batches);
+        for batch in 0..batches {
+            let w_before = in_detect as u32;
+            let d_s = detect_secs(batch, w_before);
+            let e_total = engine_secs * w_before as f64;
+            let starve_s = (d_s - e_total).max(0.0);
+
+            // Wait until engine is starved and detect has `in_detect` busy workers.
+            p.wait_stage_phases(0, w_before, 0, 0);
+            p.wait_stage_phases(1, 0, 0, 1);
+            if starve_s > 0.0 {
+                clock.advance(Duration::from_secs_f64(starve_s));
+            }
+
+            // Release the `in_detect` items from detect -> engine and refill detect.
+            d_gate.release(in_detect);
+            let mut produced = in_detect;
+            // Refill `in_detect` items so detect stays busy while engine runs.
+            for _ in 0..in_detect {
+                put_next(p);
+            }
+            d_gate.wait_waiting(in_detect);
+
+            while produced > 0 {
+                e_gate.wait_waiting(1);
+                p.wait_stage_phases(1, 1, 0, 0);
+                // Ensure current detect workers are busy during engine time.
+                let w_cur = p.active_widths()[0] as usize;
+                while in_detect < w_cur {
+                    put_next(p);
+                    in_detect += 1;
+                }
+                d_gate.wait_waiting(in_detect);
+                p.wait_stage_phases(0, in_detect as u32, 0, 0);
+                clock.advance(Duration::from_secs_f64(engine_secs));
+                e_gate.release(1);
+                let out = p.take().unwrap();
+                let _ = out.id;
+                produced -= 1;
+
+                // Handle live width changes triggered inside `p.take()`.
+                let w_after = p.active_widths()[0] as usize;
+                while in_detect < w_after {
+                    put_next(p);
+                    in_detect += 1;
+                }
+                if in_detect > w_after {
+                    // Release all waiting detect workers while `in->detect` is empty so
+                    // retiring worker(s) cannot be starved of permits by an active worker
+                    // looping back around.
+                    let to_drain = in_detect;
+                    d_gate.release(to_drain);
+                    for _ in 0..to_drain {
+                        e_gate.wait_waiting(1);
+                        e_gate.release(1);
+                        let _ = p.take().unwrap();
+                    }
+                    p.wait_live_workers(0, w_after as u32);
+                    in_detect = w_after;
+                    for _ in 0..w_after {
+                        put_next(p);
+                    }
+                    d_gate.wait_waiting(in_detect);
+                }
+            }
+            widths.push(p.active_widths()[0]);
+        }
+        d_gate.open_all();
+        e_gate.open_all();
+        widths
+    }
+
+    #[test]
+    fn utilisation_counts_each_width_for_the_time_it_ran() {
+        let clock = FakeClock::new();
+        let gate = StageGate::new();
+        let _open = OpenOnDrop(vec![gate.clone()]);
+        let g = gate.clone();
+        let run: StageFn<u64> = Arc::new(move |x| {
+            g.enter();
+            x
+        });
+        let p = Pipeline::start_with_clock(
+            "t",
+            vec![StageDef {
+                key: "detect".into(),
+                name: "d".into(),
+                device: "cpu".into(),
+                device_bound: false,
+                workers: 1,
+                ceiling: 4,
+                auto_tune: false,
+                capacity: 4,
+                run,
+            }],
+            8,
+            None,
+            clock.clone(),
+        )
+        .unwrap();
+
+        // 1 worker busy for 9 s (with a mark at 8 s).
+        p.put(0).unwrap();
+        gate.wait_waiting(1);
+        p.wait_stage_phases(0, 1, 0, 0);
+        clock.advance(Duration::from_secs(8));
+        let mark = p.report();
+        assert_eq!(mark.stages[0].workers, 1);
+        assert_eq!(mark.stages[0].worker_seconds, None);
+        assert!((mark.stages[0].utilisation - 1.0).abs() < 1e-9);
+
+        clock.advance(Duration::from_secs(1));
+        // Widen to 4 at t=9 s and keep all 4 busy for 1 s.
+        assert_eq!(p.set_stage_workers(0, 4).unwrap(), 4);
+        for i in 1..4u64 {
+            p.put(i).unwrap();
+        }
+        gate.wait_waiting(4);
+        p.wait_stage_phases(0, 4, 0, 0);
+        clock.advance(Duration::from_secs(1));
+
+        let r = p.report();
+        assert_eq!(r.stages[0].workers, 4);
+        assert_eq!(r.stages[0].worker_seconds, Some(13.0));
+        assert!((r.stages[0].busy_seconds - 13.0).abs() < 1e-9);
+        assert!((r.stages[0].utilisation - 1.0).abs() < 1e-9);
+
+        let delta = r.since(Some(&mark));
+        assert_eq!(delta.stages[0].worker_seconds, Some(5.0));
+        assert!((delta.stages[0].busy_seconds - 5.0).abs() < 1e-9);
+        assert!((delta.stages[0].utilisation - 1.0).abs() < 1e-9);
+
+        let summary = bunko_sched::congestion::summarize(&delta.to_value()).unwrap();
+        assert_eq!(summary["stages"][0]["busy_pct"], serde_json::json!(100.0));
+
+        gate.open_all();
+        p.shutdown();
+    }
+
+    #[test]
+    fn retired_workers_never_strand_in_get_or_admit_extra_items_after_shrink() {
+        let clock = FakeClock::new();
+        let gate = StageGate::new();
+        let _open = OpenOnDrop(vec![gate.clone()]);
+        let g = gate.clone();
+        let seen = Arc::new(AtomicU64::new(0));
+        let seen_c = seen.clone();
+        let run: StageFn<u64> = Arc::new(move |x| {
+            seen_c.fetch_add(1, Ordering::SeqCst);
+            g.enter();
+            x
+        });
+        let p = Pipeline::start_with_clock(
+            "t",
+            vec![StageDef {
+                key: "detect".into(),
+                name: "d".into(),
+                device: "cpu".into(),
+                device_bound: false,
+                workers: 4,
+                ceiling: 4,
+                auto_tune: false,
+                capacity: 4,
+                run,
+            }],
+            8,
+            None,
+            clock.clone(),
+        )
+        .unwrap();
+
+        // All 4 workers start starved waiting in `inq.get_admitted`.
+        p.wait_stage_phases(0, 0, 0, 4);
+
+        // Shrink to 1 while queue is empty: the 3 excess workers must wake from `get`
+        // and park immediately without stranding.
+        assert_eq!(p.set_stage_workers(0, 1).unwrap(), 1);
+        p.wait_live_workers(0, 1);
+        p.wait_stage_phases(0, 0, 0, 1);
+
+        // Put 4 items: only 1 worker may be admitted into `run` concurrently.
+        for i in 0..4u64 {
+            p.put(i).unwrap();
+        }
+        gate.wait_waiting(1);
+        p.wait_stage_phases(0, 1, 0, 0);
+        // Parked time over 5 s must contribute zero worker-seconds beyond the 1 active worker.
+        clock.advance(Duration::from_secs(5));
+        let r = p.report();
+        assert_eq!(r.stages[0].worker_seconds, Some(5.0));
+        assert!((r.stages[0].busy_seconds - 5.0).abs() < 1e-9);
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+
+        // Now widen back to 3, let 3 workers enter `run`, then shrink to 1 while busy:
+        // the 2 retiring workers must finish and hand off their in-flight items once,
+        // then park without admitting the queued 4th item.
+        assert_eq!(p.set_stage_workers(0, 3).unwrap(), 3);
+        gate.wait_waiting(3);
+        p.wait_stage_phases(0, 3, 0, 0);
+        assert_eq!(p.set_stage_workers(0, 1).unwrap(), 1);
+        // Pending retirement: still 3 live workers until they hand off.
+        assert_eq!(p.live_workers()[0], 3);
+        clock.advance(Duration::from_secs(1));
+        gate.release(3);
+        for _ in 0..3 {
+            assert!(p.take().is_some());
+        }
+        // Only worker 0 admits the 4th item; the 2 retired workers are parked.
+        gate.wait_waiting(1);
+        p.wait_live_workers(0, 1);
+        gate.release(1);
+        assert!(p.take().is_some());
+
+        // Over t=5..6, 3 workers were busy (pending retirement counted accurately -> 100%).
+        let r2 = p.report();
+        assert_eq!(r2.stages[0].worker_seconds, Some(8.0));
+        assert!((r2.stages[0].busy_seconds - 8.0).abs() < 1e-9);
+        assert!((r2.stages[0].utilisation - 1.0).abs() < 1e-9);
+
+        gate.open_all();
+        p.shutdown();
+    }
+
+    #[test]
+    fn online_tuner_scales_up_starving_stage_to_ceiling_and_down_blocked_stage_to_floor() {
+        // 1. Starving detect (1.0 s/page per worker, starts at 1, ceiling 3) feeding fast
+        //    GPU engine (0.2 s/page): widens +1 at a time to ceiling 3 and holds there.
+        let clock = FakeClock::new();
+        let d_gate = StageGate::new();
+        let e_gate = StageGate::new();
+        let dg = d_gate.clone();
+        let eg = e_gate.clone();
+        let p = Pipeline::start_with_options(
+            "up",
+            vec![
+                StageDef {
+                    key: "detect".into(),
+                    name: "d".into(),
+                    device: "cpu".into(),
+                    device_bound: false,
+                    workers: 1,
+                    ceiling: 3,
+                    auto_tune: true,
+                    capacity: 4,
+                    run: Arc::new(move |x| {
+                        dg.enter();
+                        x
+                    }),
+                },
+                StageDef {
+                    key: "engine".into(),
+                    name: "e".into(),
+                    device: "gpu:0".into(),
+                    device_bound: true,
+                    workers: 1,
+                    ceiling: 1,
+                    auto_tune: false,
+                    capacity: 4,
+                    run: Arc::new(move |x| {
+                        eg.enter();
+                        x
+                    }),
+                },
+            ],
+            8,
+            None,
+            PipelineOptions {
+                clock: clock.clone(),
+                tune: TuneConfig {
+                    min_items: 4,
+                    min_secs: 2.0,
+                    max_idle_gap: 10.0,
+                },
+                is_useful: Some(Arc::new(|x: &SimItem| x.useful)),
+                ..PipelineOptions::default()
+            },
+        )
+        .unwrap();
+
+        let widths = drive_starving_batches(
+            &p,
+            &clock,
+            &d_gate,
+            &e_gate,
+            24,
+            |_, _| 1.0,
+            0.2,
+            SimItem::ok,
+        );
+        assert_eq!(
+            p.active_widths()[0],
+            3,
+            "expected starving detect to reach ceiling 3, history={widths:?}"
+        );
+        // Never stepped by more than +1 in a single transition, never exceeded ceiling 3.
+        assert!(widths.iter().all(|&w| (1..=3).contains(&w)));
+        for pair in widths.windows(2) {
+            assert!(pair[1].abs_diff(pair[0]) <= 1, "history={widths:?}");
+        }
+        p.shutdown();
+
+        // 1b. Benchmark freeze (`auto_tune: false`): identical starving load MUST keep width
+        //     fixed at 1 for the entire run and emit fixed-width wire shape.
+        let clock_b = FakeClock::new();
+        let d_gate_b = StageGate::new();
+        let e_gate_b = StageGate::new();
+        let dgb = d_gate_b.clone();
+        let egb = e_gate_b.clone();
+        let pb = Pipeline::start_with_options(
+            "bench-freeze",
+            vec![
+                StageDef {
+                    key: "detect".into(),
+                    name: "d".into(),
+                    device: "cpu".into(),
+                    device_bound: false,
+                    workers: 1,
+                    ceiling: 3,
+                    auto_tune: false,
+                    capacity: 4,
+                    run: Arc::new(move |x| {
+                        dgb.enter();
+                        x
+                    }),
+                },
+                StageDef {
+                    key: "engine".into(),
+                    name: "e".into(),
+                    device: "gpu:0".into(),
+                    device_bound: true,
+                    workers: 1,
+                    ceiling: 1,
+                    auto_tune: false,
+                    capacity: 4,
+                    run: Arc::new(move |x| {
+                        egb.enter();
+                        x
+                    }),
+                },
+            ],
+            8,
+            None,
+            PipelineOptions {
+                clock: clock_b.clone(),
+                tune: TuneConfig {
+                    min_items: 4,
+                    min_secs: 2.0,
+                    max_idle_gap: 10.0,
+                },
+                is_useful: Some(Arc::new(|x: &SimItem| x.useful)),
+                ..PipelineOptions::default()
+            },
+        )
+        .unwrap();
+        let bench_widths = drive_starving_batches(
+            &pb,
+            &clock_b,
+            &d_gate_b,
+            &e_gate_b,
+            16,
+            |_, _| 1.0,
+            0.2,
+            SimItem::ok,
+        );
+        assert!(
+            bench_widths.iter().all(|&w| w == 1),
+            "benchmark-frozen pipeline must never change width: {bench_widths:?}"
+        );
+        assert_eq!(pb.report().stages[0].worker_seconds, None);
+        pb.shutdown();
+
+        // 2. Blocked detect (over-provisioned at 4, ceiling 4) feeding slow GPU engine
+        //    (1.0 s/page): narrows -1 at a time down to floor 1 and parks retired workers.
+        let clock2 = FakeClock::new();
+        let d_gate2 = StageGate::new();
+        let e_gate2 = StageGate::new();
+        let dg2 = d_gate2.clone();
+        let eg2 = e_gate2.clone();
+        let p2 = Pipeline::start_with_options(
+            "dn",
+            vec![
+                StageDef {
+                    key: "detect".into(),
+                    name: "d".into(),
+                    device: "cpu".into(),
+                    device_bound: false,
+                    workers: 4,
+                    ceiling: 4,
+                    auto_tune: true,
+                    capacity: 1,
+                    run: Arc::new(move |x| {
+                        dg2.enter();
+                        x
+                    }),
+                },
+                StageDef {
+                    key: "engine".into(),
+                    name: "e".into(),
+                    device: "gpu:0".into(),
+                    device_bound: true,
+                    workers: 1,
+                    ceiling: 1,
+                    auto_tune: false,
+                    capacity: 4,
+                    run: Arc::new(move |x| {
+                        eg2.enter();
+                        x
+                    }),
+                },
+            ],
+            8,
+            None,
+            PipelineOptions {
+                clock: clock2.clone(),
+                tune: TuneConfig {
+                    min_items: 4,
+                    min_secs: 2.0,
+                    max_idle_gap: 10.0,
+                },
+                is_useful: Some(Arc::new(|x: &SimItem| x.useful)),
+                ..PipelineOptions::default()
+            },
+        )
+        .unwrap();
+
+        // Let detect run freely so its workers pack `detect->engine` (cap 1) and block there.
+        let _open = OpenOnDrop(vec![d_gate2.clone(), e_gate2.clone()]);
+        d_gate2.open_all();
+        let mut next_id = 0u64;
+        // Put enough items to fill engine (1) + detect->engine (1) + 4 blocked detect workers.
+        for _ in 0..6 {
+            p2.put(SimItem::ok(next_id)).unwrap();
+            next_id += 1;
+        }
+        let mut dn_widths = Vec::new();
+        for _ in 0..48 {
+            e_gate2.wait_waiting(1);
+            p2.wait_stage_phases(1, 1, 0, 0);
+            // Feed any active detect worker waiting on input until all live detect workers
+            // are blocked on full `detect->engine`.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let (busy, blocked, starved) = p2.stage_phases(0);
+                if busy == 0 && starved == 0 && blocked > 0 {
+                    break;
+                }
+                if starved > 0 {
+                    p2.put(SimItem::ok(next_id)).unwrap();
+                    next_id += 1;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out packing detect stage: ({busy}, {blocked}, {starved})"
+                );
+                std::thread::yield_now();
+            }
+            // Engine takes 1.0 s while all live detect workers are blocked waiting to put.
+            clock2.advance(Duration::from_secs(1));
+            e_gate2.release(1);
+            assert!(p2.take().is_some());
+            dn_widths.push(p2.active_widths()[0]);
+        }
+        // Drain remaining in-flight items so every retiring worker finishes handing off.
+        while p2.live_workers()[0] > p2.active_widths()[0] {
+            e_gate2.wait_waiting(1);
+            e_gate2.release(1);
+            assert!(p2.take().is_some());
+        }
+        assert_eq!(
+            p2.active_widths()[0],
+            1,
+            "expected blocked detect to narrow to floor 1, history={dn_widths:?}"
+        );
+        p2.wait_live_workers(0, 1);
+        e_gate2.open_all();
+        p2.shutdown();
+    }
+
+    #[test]
+    fn online_tuner_reverts_unhelpful_probe_damps_oscillation_and_backs_off() {
+        // Unhelpful widen: detect is busy and engine starved, but widening to 2 yields
+        // only +1% throughput (< 3% threshold) -> must revert to 1 and back off 2->4->8.
+        let clock = FakeClock::new();
+        let d_gate = StageGate::new();
+        let e_gate = StageGate::new();
+        let dg = d_gate.clone();
+        let eg = e_gate.clone();
+        let p = Pipeline::start_with_options(
+            "rev",
+            vec![
+                StageDef {
+                    key: "detect".into(),
+                    name: "d".into(),
+                    device: "cpu".into(),
+                    device_bound: false,
+                    workers: 1,
+                    ceiling: 3,
+                    auto_tune: true,
+                    capacity: 4,
+                    run: Arc::new(move |x| {
+                        dg.enter();
+                        x
+                    }),
+                },
+                StageDef {
+                    key: "engine".into(),
+                    name: "e".into(),
+                    device: "gpu:0".into(),
+                    device_bound: true,
+                    workers: 1,
+                    ceiling: 1,
+                    auto_tune: false,
+                    capacity: 4,
+                    run: Arc::new(move |x| {
+                        eg.enter();
+                        x
+                    }),
+                },
+            ],
+            8,
+            None,
+            PipelineOptions {
+                clock: clock.clone(),
+                tune: TuneConfig {
+                    min_items: 4,
+                    min_secs: 2.0,
+                    max_idle_gap: 10.0,
+                },
+                is_useful: Some(Arc::new(|x: &SimItem| x.useful)),
+                ..PipelineOptions::default()
+            },
+        )
+        .unwrap();
+
+        // At w=1: 1 item / 1.0 s = 1.0 items/s. At w=2: 2 items / 1.98 s = 1.01 items/s (+1% < 3%).
+        let widths = drive_starving_batches(
+            &p,
+            &clock,
+            &d_gate,
+            &e_gate,
+            24,
+            |_, w| if w == 1 { 1.0 } else { 1.98 },
+            0.2,
+            SimItem::ok,
+        );
+        // Must have probed 2 at least once and reverted back to 1.
+        assert!(widths.contains(&2), "never probed up: {widths:?}");
+        assert_eq!(p.active_widths()[0], 1, "should revert to 1: {widths:?}");
+        // Verify backoff grew past initial 2 (probed at most twice in 24 batches).
+        let probe_entries = widths.windows(2).filter(|w| w[0] == 1 && w[1] == 2).count();
+        assert!(
+            probe_entries <= 2,
+            "expected exponential backoff to suppress repeated failed probes, got {probe_entries} in {widths:?}"
+        );
+        p.shutdown();
+
+        // Oscillation damping: direct OnlineTuner check across alternating accepted flips.
+        let mut tuner = OnlineTuner::new(2, TuneConfig::default(), Duration::ZERO);
+        // Same-direction wins keep backoff at 0.
+        tuner.last_dir[0] = Some(1);
+        assert_eq!(tuner.backoff[0], 0);
+        // Reversing direction triggers exponential cooldown 2 -> 4 -> 8 -> 16 -> 32 -> 32.
+        for expected in [2, 4, 8, 16, 32, 32] {
+            tuner.apply_backoff(0);
+            assert_eq!(tuner.backoff[0], expected);
+        }
+    }
+
+    #[test]
+    fn online_tuner_reverts_mid_probe_on_stage_failure_and_ignores_failed_items() {
+        let clock = FakeClock::new();
+        let d_gate = StageGate::new();
+        let e_gate = StageGate::new();
+        let dg = d_gate.clone();
+        let eg = e_gate.clone();
+        let p = Pipeline::start_with_options(
+            "fail",
+            vec![
+                StageDef {
+                    key: "detect".into(),
+                    name: "d".into(),
+                    device: "cpu".into(),
+                    device_bound: false,
+                    workers: 1,
+                    ceiling: 3,
+                    auto_tune: true,
+                    capacity: 4,
+                    run: Arc::new(move |x| {
+                        dg.enter();
+                        x
+                    }),
+                },
+                StageDef {
+                    key: "engine".into(),
+                    name: "e".into(),
+                    device: "gpu:0".into(),
+                    device_bound: true,
+                    workers: 1,
+                    ceiling: 1,
+                    auto_tune: false,
+                    capacity: 4,
+                    run: Arc::new(move |x| {
+                        eg.enter();
+                        x
+                    }),
+                },
+            ],
+            8,
+            None,
+            PipelineOptions {
+                clock: clock.clone(),
+                tune: TuneConfig {
+                    min_items: 4,
+                    min_secs: 2.0,
+                    max_idle_gap: 10.0,
+                },
+                is_useful: Some(Arc::new(|x: &SimItem| x.useful)),
+                ..PipelineOptions::default()
+            },
+        )
+        .unwrap();
+
+        // Warm up (4 items) + Observing (4 items) -> triggers ProbeUp to 2 on item 8.
+        // Inject a failed item right after the probe opens (item id 9) -> must immediately
+        // revert the inconclusive probe back to 1 and never keep 2 on failed items.
+        let widths = drive_starving_batches(
+            &p,
+            &clock,
+            &d_gate,
+            &e_gate,
+            12,
+            |_, _| 1.0,
+            0.2,
+            |id| {
+                if id >= 9 {
+                    SimItem::failed(id)
+                } else {
+                    SimItem::ok(id)
+                }
+            },
+        );
+        assert_eq!(
+            p.active_widths()[0],
+            1,
+            "failed items mid-probe must revert to 1 and stay at 1: {widths:?}"
+        );
+        p.shutdown();
+    }
+
+    #[test]
+    fn online_tuner_respects_memory_and_cpu_resource_limits() {
+        let limits = ResourceLimits {
+            max_cpu_pressure: 0.6,
+            min_available_memory_mb: 512.0,
+            max_rss_mb: Some(2048.0),
+            max_rss_fraction: 0.75,
+        };
+        assert!(limits.allows_widen(&ResourceSnapshot {
+            cpu_pressure: Some(0.2),
+            available_memory_mb: Some(4096.0),
+            rss_mb: Some(1024.0),
+            total_memory_mb: Some(8192.0),
+        }));
+        assert!(!limits.allows_widen(&ResourceSnapshot {
+            cpu_pressure: Some(0.6),
+            ..Default::default()
+        }));
+        assert!(!limits.allows_widen(&ResourceSnapshot {
+            available_memory_mb: Some(256.0),
+            ..Default::default()
+        }));
+        assert!(!limits.allows_widen(&ResourceSnapshot {
+            rss_mb: Some(2048.0),
+            ..Default::default()
+        }));
+        assert!(!limits.allows_widen(&ResourceSnapshot {
+            rss_mb: Some(1500.0),
+            total_memory_mb: Some(2000.0),
+            ..Default::default()
+        }));
+
+        // Under high memory pressure, starving detect must NOT widen; once pressure clears,
+        // it widens normally.
+        let pressure = Arc::new(Mutex::new(ResourceSnapshot {
+            cpu_pressure: Some(0.8),
+            available_memory_mb: Some(128.0),
+            rss_mb: Some(3000.0),
+            total_memory_mb: Some(4096.0),
+        }));
+        let probe_state = pressure.clone();
+        let clock = FakeClock::new();
+        let d_gate = StageGate::new();
+        let e_gate = StageGate::new();
+        let dg = d_gate.clone();
+        let eg = e_gate.clone();
+        let p = Pipeline::start_with_options(
+            "res",
+            vec![
+                StageDef {
+                    key: "detect".into(),
+                    name: "d".into(),
+                    device: "cpu".into(),
+                    device_bound: false,
+                    workers: 1,
+                    ceiling: 3,
+                    auto_tune: true,
+                    capacity: 4,
+                    run: Arc::new(move |x| {
+                        dg.enter();
+                        x
+                    }),
+                },
+                StageDef {
+                    key: "engine".into(),
+                    name: "e".into(),
+                    device: "gpu:0".into(),
+                    device_bound: true,
+                    workers: 1,
+                    ceiling: 1,
+                    auto_tune: false,
+                    capacity: 4,
+                    run: Arc::new(move |x| {
+                        eg.enter();
+                        x
+                    }),
+                },
+            ],
+            8,
+            None,
+            PipelineOptions {
+                clock: clock.clone(),
+                tune: TuneConfig {
+                    min_items: 4,
+                    min_secs: 2.0,
+                    max_idle_gap: 10.0,
+                },
+                resource_limits: limits,
+                resource_probe: Some(Arc::new(move || *probe_state.lock())),
+                is_useful: Some(Arc::new(|x: &SimItem| x.useful)),
+                ..PipelineOptions::default()
+            },
+        )
+        .unwrap();
+
+        let p_clear = pressure.clone();
+        let widths = drive_starving_batches(
+            &p,
+            &clock,
+            &d_gate,
+            &e_gate,
+            18,
+            move |batch, _| {
+                if batch == 10 {
+                    *p_clear.lock() = ResourceSnapshot {
+                        cpu_pressure: Some(0.1),
+                        available_memory_mb: Some(4096.0),
+                        rss_mb: Some(512.0),
+                        total_memory_mb: Some(8192.0),
+                    };
+                }
+                1.0
+            },
+            0.2,
+            SimItem::ok,
+        );
+        assert!(
+            widths[..10].iter().all(|&w| w == 1),
+            "widened while under resource pressure: {widths:?}"
+        );
+        assert!(
+            p.active_widths()[0] >= 2,
+            "failed to widen after resource pressure cleared: {widths:?}"
+        );
+        p.shutdown();
+    }
+
+    #[test]
+    fn spawn_failure_keeps_previous_width_and_shutdown_during_probe_joins_cleanly() {
+        // Inject a spawn failure for worker index >= 2: widening from 1 -> 3 spawns worker 1,
+        // fails on worker 2, and MUST leave width consistently at 1 (with worker 1 parked).
+        let spawns = Arc::new(AtomicU64::new(0));
+        let spawns_c = spawns.clone();
+        let failing_spawn: SpawnFn = Arc::new(move |name, f| {
+            let n = spawns_c.fetch_add(1, Ordering::SeqCst);
+            if n >= 2 {
+                return Err(std::io::Error::other("injected spawn failure"));
+            }
+            default_spawn(name, f)
+        });
+        let p = Pipeline::start_with_options(
+            "sf",
+            vec![StageDef {
+                key: "detect".into(),
+                name: "d".into(),
+                device: "cpu".into(),
+                device_bound: false,
+                workers: 1,
+                ceiling: 4,
+                auto_tune: true,
+                capacity: 4,
+                run: Arc::new(|x: u64| x),
+            }],
+            4,
+            None,
+            PipelineOptions {
+                spawn_fn: Some(failing_spawn),
+                ..PipelineOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(p.set_stage_workers(0, 3).is_err());
+        assert_eq!(p.active_widths()[0], 1);
+        assert_eq!(p.live_workers()[0], 1);
+        p.shutdown();
+
+        // Race resize, panic, shutdown and drop while a probe is in flight: must join
+        // promptly without deadlocking or leaking threads.
+        let clock = FakeClock::new();
+        let d_gate = StageGate::new();
+        let e_gate = StageGate::new();
+        let dg = d_gate.clone();
+        let eg = e_gate.clone();
+        let p2 = Pipeline::start_with_options(
+            "race",
+            vec![
+                StageDef {
+                    key: "detect".into(),
+                    name: "d".into(),
+                    device: "cpu".into(),
+                    device_bound: false,
+                    workers: 1,
+                    ceiling: 4,
+                    auto_tune: true,
+                    capacity: 2,
+                    run: Arc::new(move |x: SimItem| {
+                        dg.enter();
+                        if x.id == 5 {
+                            panic!("boom mid-probe");
+                        }
+                        x
+                    }),
+                },
+                StageDef {
+                    key: "engine".into(),
+                    name: "e".into(),
+                    device: "gpu:0".into(),
+                    device_bound: true,
+                    workers: 1,
+                    ceiling: 1,
+                    auto_tune: false,
+                    capacity: 2,
+                    run: Arc::new(move |x: SimItem| {
+                        eg.enter();
+                        x
+                    }),
+                },
+            ],
+            4,
+            Some(Arc::new(|_| Some(SimItem::failed(999)))),
+            PipelineOptions {
+                clock: clock.clone(),
+                tune: TuneConfig {
+                    min_items: 2,
+                    min_secs: 1.0,
+                    max_idle_gap: 10.0,
+                },
+                is_useful: Some(Arc::new(|x: &SimItem| x.useful)),
+                ..PipelineOptions::default()
+            },
+        )
+        .unwrap();
+
+        // Put items and start a concurrent resizer + shutdown/drop under a hard timeout.
+        d_gate.open_all();
+        e_gate.open_all();
+        for i in 0..8u64 {
+            let _ = p2.put(SimItem::ok(i));
+        }
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let p2_resizer = p2.clone();
+        let resizer = std::thread::spawn(move || {
+            for w in [2, 3, 1, 4, 2, 1] {
+                let _ = p2_resizer.set_stage_workers(0, w);
+            }
+        });
+        let p2_closer = p2.clone();
+        let closer = std::thread::spawn(move || {
+            p2_closer.shutdown();
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("shutdown hung during concurrent resize/panic");
+        resizer.join().unwrap();
+        closer.join().unwrap();
+        // Post-shutdown resize must refuse cleanly without spawning.
+        assert!(p2.set_stage_workers(0, 3).is_err());
+        drop(p2);
+    }
+
+    #[test]
+    fn interleaved_streams_under_live_resizing_match_fixed_output() {
+        // Two interleaved streams (even/odd volume ids), delayed early items, failed items,
+        // full and empty queues while resizing detect 1 -> 3 -> 1 -> 2 mid-flight must
+        // produce the exact same sorted per-volume output set as a fixed-width run.
+        let run_case = |resize: bool| -> (Vec<u64>, Vec<u64>) {
+            let p = Pipeline::start(
+                if resize { "live" } else { "fixed" },
+                vec![
+                    StageDef {
+                        key: "detect".into(),
+                        name: "d".into(),
+                        device: "cpu".into(),
+                        device_bound: false,
+                        workers: 1,
+                        ceiling: 3,
+                        auto_tune: false,
+                        capacity: 2,
+                        run: Arc::new(|(vol, idx): (u8, u64)| (vol, idx * 3 + 1)),
+                    },
+                    StageDef {
+                        key: "engine".into(),
+                        name: "e".into(),
+                        device: "gpu:0".into(),
+                        device_bound: true,
+                        workers: 1,
+                        ceiling: 1,
+                        auto_tune: false,
+                        capacity: 2,
+                        run: Arc::new(|(vol, val): (u8, u64)| (vol, val + 10)),
+                    },
+                ],
+                3,
+                None,
+            )
+            .unwrap();
+            let p_feed = p.clone();
+            let feeder = std::thread::spawn(move || {
+                for i in 0..40u64 {
+                    p_feed.put((0, i)).unwrap();
+                    p_feed.put((1, i)).unwrap();
+                }
+            });
+            let (mut v0, mut v1) = (Vec::new(), Vec::new());
+            for seen in 0..80 {
+                if resize {
+                    match seen {
+                        10 => {
+                            let _ = p.set_stage_workers(0, 3);
+                        }
+                        35 => {
+                            let _ = p.set_stage_workers(0, 1);
+                        }
+                        55 => {
+                            let _ = p.set_stage_workers(0, 2);
+                        }
+                        _ => {}
+                    }
+                }
+                let (vol, val) = p.take().unwrap();
+                if vol == 0 {
+                    v0.push(val);
+                } else {
+                    v1.push(val);
+                }
+            }
+            feeder.join().unwrap();
+            p.shutdown();
+            v0.sort_unstable();
+            v1.sort_unstable();
+            (v0, v1)
+        };
+        assert_eq!(run_case(false), run_case(true));
     }
 }

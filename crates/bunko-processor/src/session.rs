@@ -47,8 +47,8 @@ use crate::client::{LibraryClient, sha256_file};
 use crate::fetch::{ArchiveFetcher, FetchError, FetchedArchive, TransferFault};
 use crate::hostload::{HostMeter, HostSample, cpu_pressure, other_cpu_share};
 use crate::pipeline::{
-    CancelToken, PagePipeline, PageProgress, PipelineReport, ReadyInfo, RunError, VolumeMeta,
-    VolumeOutcome, VolumeRunner,
+    CancelToken, PagePipeline, PageProgress, PipelineReport, ReadyInfo, RunError, SessionPurpose,
+    VolumeMeta, VolumeOutcome, VolumeRunner,
 };
 
 /// How often `stats` may go out while pages flow.
@@ -1533,8 +1533,10 @@ impl RunnerCtx {
             reports,
             opened_at,
         } = self;
-        let opened = std::panic::catch_unwind(AssertUnwindSafe(|| pipeline.open(&spec)))
-            .unwrap_or_else(|p| Err(format!("loading the models panicked: {}", panic_text(&*p))));
+        let opened = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            pipeline.open_with_purpose(&spec, SessionPurpose::Volume)
+        }))
+        .unwrap_or_else(|p| Err(format!("loading the models panicked: {}", panic_text(&*p))));
         let runner: Arc<dyn VolumeRunner> = match opened {
             Ok(r) => Arc::from(r),
             Err(error) => {

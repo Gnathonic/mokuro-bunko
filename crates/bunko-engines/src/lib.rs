@@ -55,7 +55,7 @@ use std::time::Instant;
 use bunko_ocr::models::{Manifest, ModelStore, StoreOptions};
 use bunko_ocr::ppocr::{PpOcr, PpocrPageReader};
 use bunko_ocr::runtime::{ExecutionTarget, RuntimeOptions};
-use bunko_processor::{MachineInfo, PagePipeline, ReadyInfo, VolumeRunner};
+use bunko_processor::{MachineInfo, PagePipeline, ReadyInfo, SessionPurpose, VolumeRunner};
 use bunko_proto::Device;
 use bunko_proto::{Catalog, RowSpec};
 /// The precision an engine runs at (an [`EngineNeed`]'s).
@@ -2146,7 +2146,11 @@ impl EnginePipeline {
         self.recognizer(&spec, &placement, precision, None)
     }
 
-    fn open_session(&self, spec: &RowSpec) -> Result<EngineRunner, String> {
+    fn open_session(
+        &self,
+        spec: &RowSpec,
+        purpose: SessionPurpose,
+    ) -> Result<EngineRunner, String> {
         let started = Instant::now();
         let engine = spec.engine.as_str();
         let road = Road::of(engine).ok_or_else(|| {
@@ -2493,7 +2497,9 @@ impl EnginePipeline {
         });
         let source = detect_workers as u32 + SOURCE_EXTRA;
         let ceilings = plan::width_ceilings(&stages, &host);
-        let runner = EngineRunner::start(info, engines, road, &stages, source, ceilings)?;
+        let live_tuning = purpose == SessionPurpose::Volume;
+        let runner =
+            EngineRunner::start(info, engines, road, &stages, source, ceilings, live_tuning)?;
         info!(
             "{} ({engine}) ready in {:.1}s: {pipeline}",
             spec.name,
@@ -2555,7 +2561,15 @@ impl PagePipeline for EnginePipeline {
     }
 
     fn open(&self, spec: &RowSpec) -> Result<Box<dyn VolumeRunner>, String> {
-        self.open_session(spec)
+        self.open_with_purpose(spec, SessionPurpose::Volume)
+    }
+
+    fn open_with_purpose(
+        &self,
+        spec: &RowSpec,
+        purpose: SessionPurpose,
+    ) -> Result<Box<dyn VolumeRunner>, String> {
+        self.open_session(spec, purpose)
             .map(|r| Box::new(r) as Box<dyn VolumeRunner>)
     }
 

@@ -27,6 +27,20 @@ pub struct MachineInfo {
     pub catalog: Catalog,
 }
 
+/// Why a session is being opened.
+///
+/// Benchmarks measure fixed stage widths, so live feeder tuning is frozen for
+/// [`SessionPurpose::Benchmark`] and enabled (when the plan is eligible) for
+/// [`SessionPurpose::Volume`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionPurpose {
+    /// An ordinary volume-processing session (live tuning allowed when eligible).
+    #[default]
+    Volume,
+    /// A benchmark trial (all stage widths stay fixed for the life of the session).
+    Benchmark,
+}
+
 /// The OCR engine side of a processor. One instance serves every session of a
 /// processor; [`PagePipeline::open`] is called once per `open_session`, on a dedicated
 /// OS thread (never a tokio worker), and may block for as long as model loading takes.
@@ -44,6 +58,20 @@ pub trait PagePipeline: Send + Sync {
     /// a failure record, as 0.5.2 did. (A server's OCR worker that never came up says
     /// `spawn_failed` instead, which only backs the start off.)
     fn open(&self, spec: &RowSpec) -> Result<Box<dyn VolumeRunner>, String>;
+
+    /// Load the models for one generation row with an explicit [`SessionPurpose`].
+    ///
+    /// Benchmarks call `open_with_purpose(spec, SessionPurpose::Benchmark)` so live
+    /// feeder tuning is frozen for fixed-width measurements; ordinary volume sessions
+    /// use [`SessionPurpose::Volume`].
+    fn open_with_purpose(
+        &self,
+        spec: &RowSpec,
+        purpose: SessionPurpose,
+    ) -> Result<Box<dyn VolumeRunner>, String> {
+        let _ = purpose;
+        self.open(spec)
+    }
 
     /// A session ended (closed, cancelled, failed, or its models never loaded): its
     /// runner and models are dropped by now. Called once per `open`, on the session's

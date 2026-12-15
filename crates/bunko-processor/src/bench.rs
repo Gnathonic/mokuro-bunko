@@ -58,8 +58,8 @@ use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 
 use crate::pipeline::{
-    CancelToken, PagePipeline, PageProgress, PipelineReport, ReadyInfo, RunError, VolumeMeta,
-    VolumeRunner,
+    CancelToken, PagePipeline, PageProgress, PipelineReport, ReadyInfo, RunError, SessionPurpose,
+    VolumeMeta, VolumeRunner,
 };
 use crate::utilization::{Sampler, device_index, peak_rss_mb};
 
@@ -596,8 +596,11 @@ impl<'a> BenchRun<'a> {
 
     fn open(&self, widths: Option<&[u32]>, precision: Option<&str>) -> Result<Loaded, String> {
         let spec = self.spec_for(widths, precision);
-        let opened = std::panic::catch_unwind(AssertUnwindSafe(|| self.pipeline.open(&spec)))
-            .unwrap_or_else(|p| Err(format!("loading the models panicked: {}", panic_text(&*p))))?;
+        let opened = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            self.pipeline
+                .open_with_purpose(&spec, SessionPurpose::Benchmark)
+        }))
+        .unwrap_or_else(|p| Err(format!("loading the models panicked: {}", panic_text(&*p))))?;
         let ready = opened.ready();
         let widths = match widths {
             Some(w) => w.to_vec(),

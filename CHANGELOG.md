@@ -3,6 +3,13 @@
 ## [Unreleased]
 
 ### Changed
+- **GPU OCR sessions adapt their CPU detector pool width live.** When a session
+  reads on a GPU with an unpinned CPU detector pool, the pipeline widens the
+  detector by one worker at a time when it starves the GPU and narrows it back
+  when it stays blocked or idle, within the host budget, resource limits and
+  stage ceilings, while keeping benchmark trials fixed-width. Utilisation,
+  congestion readouts and stored history now count each width for the time it
+  ran.
 - **OCR and the server use less memory, and some paths are faster.** This is a
   memory and speed pass over the PP-OCR, VLM, Torch and ncnn pipelines, WebDAV, the
   library index, the OCR queue, analytics and the catalog. It gives the same OCR

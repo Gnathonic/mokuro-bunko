@@ -28,7 +28,9 @@ use tracing::{debug, error, info, warn};
 
 use crate::page::{Engines, Finished, State, VolumeCtx, Work};
 use crate::plan::{Road, STAGE_DETECT, STAGE_ENGINE, STAGE_LAYOUT, STAGE_POST, StagePlan};
-use crate::stages::{PanicFn, Pipeline, StageDef, StageFn};
+use crate::stages::{
+    PanicFn, Pipeline, PipelineOptions, StageDef, StageFn, host_resource_snapshot,
+};
 
 /// Everything a session needs to write sidecars besides its pages.
 pub struct SessionInfo {
@@ -101,6 +103,36 @@ pub struct EngineRunner {
     _engines: Arc<Engines>,
 }
 
+/// Whether `device` names a concrete GPU (`gpu:<index>`).
+fn is_gpu_device(device: &str) -> bool {
+    device
+        .strip_prefix("gpu:")
+        .is_some_and(|idx| !idx.is_empty() && idx.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// The stages whose width the pipeline may tune live: only an unpinned CPU `detect`
+/// pool feeding a downstream `engine` stage that actually resolved onto a GPU
+/// (`gpu:<index>` after any fallback), and only when `live_tuning` is enabled (never
+/// during a benchmark). An all-CPU pipeline (including a device-bound CPU engine) or a
+/// GPU block detector (`detect` on `gpu:<n>`, even though `device_bound` is false) is
+/// never live-tuned.
+fn auto_tuned(stages: &[StagePlan], live_tuning: bool) -> Vec<&'static str> {
+    if !live_tuning {
+        return Vec::new();
+    }
+    let has_gpu_engine = stages
+        .iter()
+        .any(|s| s.key == STAGE_ENGINE && is_gpu_device(&s.device));
+    if !has_gpu_engine {
+        return Vec::new();
+    }
+    stages
+        .iter()
+        .filter(|s| s.key == STAGE_DETECT && s.device == "cpu" && !s.pinned && !s.device_bound)
+        .map(|s| s.key)
+        .collect()
+}
+
 impl EngineRunner {
     pub fn start(
         info: SessionInfo,
@@ -109,7 +141,9 @@ impl EngineRunner {
         stages: &[StagePlan],
         source_capacity: u32,
         ceilings: BTreeMap<String, u32>,
+        live_tuning: bool,
     ) -> Result<EngineRunner, String> {
+        let tuned = auto_tuned(stages, live_tuning);
         let defs: Vec<StageDef<Work>> = stages
             .iter()
             .map(|s| {
@@ -127,12 +161,20 @@ impl EngineRunner {
                         })
                     }
                 };
+                let ceiling = ceilings
+                    .get(s.key)
+                    .copied()
+                    .unwrap_or(s.workers)
+                    .max(s.workers);
+                let auto_tune = tuned.contains(&s.key);
                 StageDef {
                     key: s.key.to_string(),
                     name: s.name.to_string(),
                     device: s.device.clone(),
                     device_bound: s.device_bound,
                     workers: s.workers,
+                    ceiling,
+                    auto_tune,
                     capacity: s.capacity,
                     run,
                 }
@@ -142,8 +184,16 @@ impl EngineRunner {
         // page, so a panic is turned into nothing here and the sink times the page
         // out (see `run_volume`). Stage functions do not panic in practice.
         let on_panic: Option<PanicFn<Work>> = None;
-        let pipeline = Pipeline::start("ocr", defs, source_capacity, on_panic)
-            .map_err(|e| format!("could not start the pipeline threads: {e}"))?;
+        let options = PipelineOptions {
+            is_useful: Some(Arc::new(|w: &Work| {
+                matches!(w.state, State::Done(_)) && !w.vol.cancelled.load(Ordering::Relaxed)
+            })),
+            resource_probe: Some(Arc::new(host_resource_snapshot)),
+            ..PipelineOptions::default()
+        };
+        let pipeline =
+            Pipeline::start_with_options("ocr", defs, source_capacity, on_panic, options)
+                .map_err(|e| format!("could not start the pipeline threads: {e}"))?;
         let router = {
             let p = pipeline.clone();
             std::thread::Builder::new()
@@ -465,6 +515,90 @@ pub fn stage_devices(stages: &[StagePlan]) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::{Host, plan as make_plan};
+    use bunko_proto::PoolsSpec;
+
+    fn stage(key: &'static str, device: &str, device_bound: bool, pinned: bool) -> StagePlan {
+        StagePlan {
+            key,
+            name: key,
+            device: device.into(),
+            device_bound,
+            workers: 1,
+            capacity: 1,
+            seconds: 0.1,
+            pinned,
+        }
+    }
+
+    #[test]
+    fn only_a_gpu_pipeline_tunes_its_detect_pool() {
+        let host = Host {
+            budget: 6,
+            physical_cores: 8,
+            jobs: 1,
+            fast_gpu: false,
+        };
+        let none = PoolsSpec::default();
+
+        // CPU device-bound singleton (hayai-nova on CPU / after GPU fallback): never tuned.
+        let cpu_bound = make_plan("hayai-nova", Road::Reconciled, "cpu", "cpu", &none, &host);
+        assert!(auto_tuned(&cpu_bound, true).is_empty());
+
+        // CPU pooled text-box engine (nar-small on CPU): never tuned.
+        let cpu_pool = make_plan("nar-small", Road::Reconciled, "cpu", "cpu", &none, &host);
+        assert!(auto_tuned(&cpu_pool, true).is_empty());
+
+        // Line road (ppocr-manga): no GPU engine, never tuned.
+        let line = make_plan("ppocr-manga", Road::Line, "cpu", "cpu", &none, &host);
+        assert!(auto_tuned(&line, true).is_empty());
+
+        // Real planned GPU block detector (device_bound == false, device == "gpu:0") beside
+        // a GPU engine: MUST NOT be tuned!
+        let gpu_detect = make_plan(
+            "nar-small",
+            Road::Reconciled,
+            "gpu:0",
+            "gpu:0",
+            &none,
+            &host,
+        );
+        assert!(!gpu_detect[0].device_bound);
+        assert_eq!(gpu_detect[0].device, "gpu:0");
+        assert!(auto_tuned(&gpu_detect, true).is_empty());
+
+        // Real planned GPU block detector beside a CPU engine: MUST NOT be tuned!
+        let gpu_detect_cpu_eng =
+            make_plan("nar-small", Road::Reconciled, "cpu", "gpu:0", &none, &host);
+        assert!(auto_tuned(&gpu_detect_cpu_eng, true).is_empty());
+
+        // Eligible GPU pipeline: unpinned CPU detect feeding GPU engine -> tuned for volumes,
+        // frozen for benchmarks (`live_tuning = false`).
+        let gpu = make_plan("hayai-nova", Road::Reconciled, "gpu:0", "cpu", &none, &host);
+        assert_eq!(auto_tuned(&gpu, true), vec![STAGE_DETECT]);
+        assert!(auto_tuned(&gpu, false).is_empty());
+
+        // Pinned detect width (local or saved remote/profile width): never tuned.
+        let mut pinned_pools = PoolsSpec::default();
+        pinned_pools.stage_workers.insert(STAGE_DETECT.into(), 2);
+        let pinned = make_plan(
+            "hayai-nova",
+            Road::Reconciled,
+            "gpu:0",
+            "cpu",
+            &pinned_pools,
+            &host,
+        );
+        assert!(pinned[0].pinned);
+        assert!(auto_tuned(&pinned, true).is_empty());
+
+        // Non-numeric / bogus GPU device label is not admitted as a GPU engine.
+        let bogus = [
+            stage(STAGE_DETECT, "cpu", false, false),
+            stage(STAGE_ENGINE, "gpu:", true, false),
+        ];
+        assert!(auto_tuned(&bogus, true).is_empty());
+    }
 
     #[test]
     fn turnstile_serves_in_ticket_order_and_skips_quitters() {
