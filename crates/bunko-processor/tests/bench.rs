@@ -3422,9 +3422,14 @@ mod quick {
     /// says. The late page changes nothing.
     #[test]
     fn a_page_let_out_after_the_limit_is_no_part_of_the_window() {
-        let run = |drains: bool| {
-            let mut p = Scripted::new(|_, i| 0.1 + 0.01 * i as f64);
-            p.hang_at = Some((40, 60.0));
+        // (page time, the page the engine goes silent before) -> (bench_done, progress)
+        let run = |slow: bool, at: usize, drains: bool| {
+            let mut p = if slow {
+                Scripted::new(|_, i| 0.1 + 0.01 * i as f64)
+            } else {
+                Scripted::new(|_, _| 0.1)
+            };
+            p.hang_at = Some((at, 60.0));
             p.hang_drains = drains;
             let seen = bench(
                 &p,
@@ -3435,15 +3440,41 @@ mod quick {
                 p.hung.load(Ordering::SeqCst),
                 "the engine never went silent"
             );
-            seen.done.clone().expect("bench_done")
+            (
+                seen.done.clone().expect("bench_done"),
+                seen.progress.clone(),
+            )
         };
-        let silent = run(false);
-        let late = run(true);
-        assert_eq!(late["estimate"], Value::Null, "{late:#?}");
-        assert_eq!(late["reason"], silent["reason"], "{late:#?}");
-        assert_eq!(late["measured"], silent["measured"], "{late:#?}");
-        let window = late["measured"]["window_seconds"].as_f64().unwrap();
-        assert!(window <= 20.0, "{late:#?}");
+        let said = |progress: &[Map<String, Value>]| -> Vec<(u64, f64)> {
+            progress
+                .iter()
+                .filter(|d| d.contains_key("pages_done"))
+                .map(|d| {
+                    (
+                        d["pages_measured"].as_u64().unwrap_or(0),
+                        d["window_seconds"].as_f64().unwrap_or(0.0),
+                    )
+                })
+                .collect()
+        };
+        // Silent once the window spans over 5 s (unstable), and once it spans 1.5 s:
+        // sixteen 100 ms pages after the fill (the final check's case, short_window).
+        for (slow, at, reason) in [(true, 40, "unstable"), (false, 28, "short_window")] {
+            let (silent, _) = run(slow, at, false);
+            let (late, progress) = run(slow, at, true);
+            assert_eq!(late["estimate"], Value::Null, "{late:#?}");
+            assert_eq!(silent["reason"], reason, "{silent:#?}");
+            assert_eq!(late["reason"], silent["reason"], "{late:#?}");
+            assert_eq!(late["measured"], silent["measured"], "{late:#?}");
+            let window = late["measured"]["window_seconds"].as_f64().unwrap();
+            assert!(window <= 20.0, "{late:#?}");
+            // Nor does the late page reach the progress: no window past the limit.
+            let said = said(&progress);
+            assert!(!said.is_empty(), "no progress said");
+            assert!(said.iter().all(|(_, w)| *w <= 20.0), "{said:?}");
+            let most = late["measured"]["pages_measured"].as_u64().unwrap();
+            assert!(said.iter().all(|(n, _)| *n <= most), "{said:?}");
+        }
     }
 
     /// A refill whose start carries the clock past the limit feeds nothing more.

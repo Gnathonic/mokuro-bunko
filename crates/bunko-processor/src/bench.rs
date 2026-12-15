@@ -1064,6 +1064,11 @@ impl<'a> BenchRun<'a> {
             if trial == 0 {
                 return;
             }
+            // A quick feed stopped (decided, or the watcher at the limit) says no more:
+            // a page let out after it is in no window, so in no progress either.
+            if quick_limit.is_some() && run_cancel.is_cancelled() {
+                return;
+            }
             let mut last = announced.lock();
             if last.is_some_and(|t| now - t < interval) {
                 return;

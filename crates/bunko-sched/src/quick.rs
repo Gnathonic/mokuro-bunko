@@ -124,8 +124,14 @@ pub fn quick_verdict(
     if span > max_seconds {
         // Past the limit, whatever the latest page shows: the decision was owed at it,
         // on the pages that had come by then ([`quick_decided_len`]).
-        let n = quick_decided_len(emissions, fill, max_seconds) - start;
-        return QuickVerdict::NoEstimate(why_not(n, max_seconds, max_seconds));
+        // The reason, too, is the one those pages give (their own span, not the limit):
+        // a page let out late changes nothing.
+        let kept = &emissions[start..quick_decided_len(emissions, fill, max_seconds)];
+        let span = match (kept.first(), kept.last()) {
+            (Some(a), Some(b)) => b - a,
+            _ => 0.0,
+        };
+        return QuickVerdict::NoEstimate(why_not(kept.len(), span, max_seconds));
     }
     let gaps = gaps(measured, &inside);
     if span >= QUICK_TARGET_SECONDS && measured.len() >= QUICK_MIN_PAGES && halves_agree(&gaps) {
