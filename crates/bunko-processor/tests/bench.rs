@@ -980,6 +980,7 @@ async fn models_that_will_not_load_and_a_missing_sample_are_fatal() {
 /// same way on any host (no real sleeps decide anything).
 mod evidence {
     use super::*;
+    use std::collections::BTreeSet;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1020,6 +1021,61 @@ mod evidence {
     /// The live runners: (open index, format, engine device).
     type Live = Arc<Mutex<Vec<(usize, Option<String>, String)>>>;
 
+    /// `gpu:0` as a GPU the Vulkan runtimes drive alone, with one verdict store that
+    /// every open (and anything else on the machine) shares: the runtimes in rank
+    /// order, those with a failed verdict out of it. Plain `fp32` names the first one
+    /// still in it at the moment a session opens, as the engines name it.
+    pub(super) struct Verdicts {
+        order: Vec<String>,
+        failed: Mutex<BTreeSet<String>>,
+        /// Runtimes whose next load fails its self-test (and writes a failed verdict).
+        fails_next_load: Mutex<BTreeSet<String>>,
+    }
+
+    impl Verdicts {
+        pub fn new(order: &[&str]) -> Arc<Self> {
+            Arc::new(Verdicts {
+                order: order.iter().map(|r| r.to_string()).collect(),
+                failed: Mutex::new(BTreeSet::new()),
+                fails_next_load: Mutex::new(BTreeSet::new()),
+            })
+        }
+
+        pub fn fail_next_load(&self, runtime: &str) {
+            self.fails_next_load.lock().insert(runtime.into());
+        }
+
+        /// Another process's self-test failed it.
+        pub fn demote(&self, runtime: &str) {
+            self.failed.lock().insert(runtime.into());
+        }
+
+        fn default_runtime(&self) -> Option<String> {
+            let failed = self.failed.lock();
+            self.order.iter().find(|r| !failed.contains(*r)).cloned()
+        }
+
+        /// The runtime that reads for a session asking `asked` (None: the default): the
+        /// one asked, else the next in order that loads.
+        fn load(&self, asked: Option<&str>) -> Option<String> {
+            let first = asked
+                .map(str::to_string)
+                .or_else(|| self.default_runtime())?;
+            let rest = self.order.iter().filter(|r| **r != first).cloned();
+            for rt in std::iter::once(first.clone()).chain(rest) {
+                if self.failed.lock().contains(&rt) {
+                    continue;
+                }
+                if self.fails_next_load.lock().remove(&rt) {
+                    self.failed.lock().insert(rt);
+                    continue;
+                }
+                return Some(rt);
+            }
+            None
+        }
+    }
+
     /// A pipeline whose pages take `page_time(key, page index)` seconds of the manual
     /// clock. `on_open(key, open index)` may change what a runner really runs (a clamp,
     /// a fallback), refuse to open, or return seconds the load takes on the clock.
@@ -1050,6 +1106,9 @@ mod evidence {
         pub one_format_on_card: bool,
         /// Opens refused because the card held another format.
         pub refused: AtomicUsize,
+        /// `gpu:0` is driven by the Vulkan runtimes ([`Verdicts`]); every GPU open says
+        /// `fp32` or `fp32@<runtime>` as the engines would.
+        pub vulkan: Option<Arc<Verdicts>>,
         live: Live,
         pub opens: AtomicUsize,
         pub opened: Mutex<Vec<Key>>,
@@ -1076,6 +1135,7 @@ mod evidence {
                 cancel_at_open: None,
                 one_format_on_card: false,
                 refused: AtomicUsize::new(0),
+                vulkan: None,
                 live: Arc::new(Mutex::new(Vec::new())),
                 opens: AtomicUsize::new(0),
                 opened: Mutex::new(Vec::new()),
@@ -1101,6 +1161,7 @@ mod evidence {
         started: f64,
         id: usize,
         live: Live,
+        default_runtime: Option<String>,
     }
 
     impl Drop for Runner {
@@ -1110,6 +1171,16 @@ mod evidence {
     }
 
     impl PagePipeline for Scripted {
+        fn default_runtimes(&self, _engine: &str) -> BTreeMap<String, String> {
+            match (&self.vulkan, &self.gpu_formats) {
+                (Some(v), Some(_)) => v
+                    .default_runtime()
+                    .map(|rt| BTreeMap::from([("gpu:0".to_string(), rt)]))
+                    .unwrap_or_default(),
+                _ => BTreeMap::new(),
+            }
+        }
+
         fn describe(&self) -> MachineInfo {
             let mut devices = vec![Device {
                 id: "cpu".into(),
@@ -1204,6 +1275,23 @@ mod evidence {
                     self.clock.advance(load);
                 }
             }
+            let mut default_runtime = None;
+            if let Some(v) = &self.vulkan
+                && key.engine_device == "gpu:0"
+            {
+                default_runtime = v.default_runtime();
+                let asked = spec
+                    .precision_pick
+                    .as_deref()
+                    .and_then(|p| p.split_once('@'))
+                    .map(|(_, rt)| rt);
+                let reads = v.load(asked).ok_or("no Vulkan runtime would load")?;
+                key.precision = Some(if Some(&reads) == default_runtime.as_ref() {
+                    "fp32".into()
+                } else {
+                    format!("fp32@{reads}")
+                });
+            }
             if let Some((at, cancel)) = &self.cancel_at_open
                 && *at == index
             {
@@ -1240,6 +1328,7 @@ mod evidence {
                 started: self.clock.monotonic(),
                 id: index,
                 live: self.live.clone(),
+                default_runtime,
             }))
         }
     }
@@ -1311,6 +1400,10 @@ mod evidence {
         fn precision_now(&self) -> Option<String> {
             let midway = self.midway.as_ref()?;
             midway(&self.key, self.pages.load(Ordering::SeqCst))
+        }
+
+        fn default_runtime(&self) -> Option<String> {
+            self.default_runtime.clone()
         }
 
         fn stats(&self) -> Option<PipelineReport> {
@@ -2497,5 +2590,206 @@ mod evidence {
             }),
             "{done:#?}"
         );
+    }
+
+    fn strs(v: &Value) -> Vec<&str> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap())
+            .collect()
+    }
+
+    /// Processor finding #4: on a GPU the Vulkan runtimes drive alone, ncnn fails its
+    /// first load and WebGPU reads. The first runner says `fp32@webgpu`; the next open,
+    /// for plain `fp32`, finds WebGPU first in the shared verdict store and would call
+    /// it `fp32`. One name for two readers: the benchmark ends unverified there, and
+    /// neither candidate is credited to the wrong reader nor called unavailable.
+    #[test]
+    fn a_plain_format_that_names_another_runtime_between_opens_ends_unverified() {
+        let mut p = Scripted::new(|_, _| 0.1);
+        p.engines = vec!["hayai-nova".into()];
+        p.gpu_formats = Some(vec!["fp32".into(), "fp32@webgpu".into()]);
+        let store = Verdicts::new(&["ncnn", "webgpu"]);
+        store.fail_next_load("ncnn");
+        p.vulkan = Some(store);
+        let seen = bench(
+            &p,
+            op(row_of("hayai-nova", "auto-speed")),
+            &production(&p.clock),
+        );
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "incomplete", "{done:#?}");
+        assert_eq!(done["reason"], "unverified");
+        let cov = &done["coverage"]["precision"];
+        assert_eq!(cov["stop"], "unverified", "{done:#?}");
+        assert!(
+            !strs(&cov["completed"]).contains(&"fp32"),
+            "plain fp32 was never read by ncnn: {cov:#?}"
+        );
+        assert_eq!(cov["unavailable"], json!([]), "WebGPU did run: {cov:#?}");
+        let opened: Vec<_> = p
+            .opened
+            .lock()
+            .iter()
+            .map(|k| k.precision.clone())
+            .collect();
+        assert_eq!(
+            opened,
+            [Some("fp32@webgpu".to_string()), Some("fp32".to_string())],
+            "nothing opens after the rename"
+        );
+
+        // Another process demotes ncnn before `fp32@webgpu` opens: WebGPU reads it as
+        // asked, but is now called plain `fp32`. It did run: never unavailable.
+        let mut p = Scripted::new(|_, _| 0.1);
+        p.engines = vec!["hayai-nova".into()];
+        p.gpu_formats = Some(vec!["fp32".into(), "fp32@webgpu".into()]);
+        let store = Verdicts::new(&["ncnn", "webgpu"]);
+        p.vulkan = Some(store.clone());
+        p.on_open = Some(Arc::new(move |_, i| {
+            if i == 1 {
+                store.demote("ncnn");
+            }
+            Ok(0.0)
+        }));
+        let seen = bench(
+            &p,
+            op(row_of("hayai-nova", "auto-speed")),
+            &production(&p.clock),
+        );
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "incomplete", "{done:#?}");
+        let cov = &done["coverage"]["precision"];
+        assert_eq!(cov["stop"], "unverified", "{done:#?}");
+        assert_eq!(cov["completed"], json!(["fp32"]), "{cov:#?}");
+        assert_eq!(cov["unavailable"], json!([]), "WebGPU did run: {cov:#?}");
+    }
+
+    /// Processor finding #4: another process demotes ncnn between two clean windows.
+    /// Both runners say `fp32`, but the second reads on WebGPU: the width comparison
+    /// (and the detector's, likewise) is between two readers and ends unverified.
+    #[test]
+    fn a_verdict_that_changes_between_two_windows_never_makes_a_comparison() {
+        let width_run = |demote_at: Option<usize>| {
+            let mut p = Scripted::new(useful(2));
+            p.gpu_formats = Some(vec!["fp32".into()]);
+            let store = Verdicts::new(&["ncnn", "webgpu"]);
+            p.vulkan = Some(store.clone());
+            p.on_open = Some(Arc::new(move |_, i| {
+                if Some(i) == demote_at {
+                    store.demote("ncnn");
+                }
+                Ok(0.0)
+            }));
+            p
+        };
+        // The store unchanged: the same search finishes whole on ncnn.
+        let p = width_run(None);
+        let seen = bench(
+            &p,
+            op(row_of("fake", "auto-accuracy")),
+            &production(&p.clock),
+        );
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "complete", "{done:#?}");
+        assert_eq!(
+            done["coverage"]["width"]["searched_keys"],
+            json!(["engine"])
+        );
+
+        // Between the width windows.
+        let p = width_run(Some(1));
+        let seen = bench(
+            &p,
+            op(row_of("fake", "auto-accuracy")),
+            &production(&p.clock),
+        );
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(notes(&seen), ["auto", "widen engine to 2"], "{done:#?}");
+        assert!(
+            seen.trials.iter().all(|t| t["precision"] == "fp32"),
+            "one name for both: {:#?}",
+            seen.trials
+        );
+        assert_eq!(done["outcome"], "incomplete", "{done:#?}");
+        assert_eq!(done["reason"], "unverified");
+        assert_eq!(done["coverage"]["width"]["stop"], "unverified");
+        assert_eq!(done["coverage"]["width"]["searched_keys"], json!([]));
+
+        // Between the detector's GPU and CPU windows.
+        let (mut p, row) = detect_row();
+        p.gpu_formats = Some(vec!["fp32".into()]);
+        let store = Verdicts::new(&["ncnn", "webgpu"]);
+        p.vulkan = Some(store.clone());
+        p.on_open = Some(Arc::new(move |k: &mut Key, _| {
+            if k.detect_device.as_deref() == Some("cpu") {
+                store.demote("ncnn");
+            }
+            Ok(0.0)
+        }));
+        let seen = bench(&p, op(row), &production(&p.clock));
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "incomplete", "{done:#?}");
+        assert_eq!(done["reason"], "unverified");
+        let detect = &done["coverage"]["detect_placement"];
+        assert_eq!(detect["stop"], "unverified", "{done:#?}");
+        assert_eq!(detect["completed"], json!(["gpu:0"]));
+    }
+
+    /// Processor finding #17: a precision-only run with `fp32` and `fp32@ncnn`
+    /// advertised, where every open reads on WebGPU. Neither candidate ran, so the
+    /// contest has no winner: the result is incomplete with none chosen, and a library
+    /// that does not check the evidence hears no result at all.
+    #[test]
+    fn a_precision_contest_with_no_measured_candidate_ends_unverified() {
+        let scripted = || {
+            let mut p = Scripted::new(|_, _| 0.1);
+            p.engines = vec!["hayai-nova".into()];
+            p.gpu_formats = Some(vec!["fp32".into(), "fp32@ncnn".into()]);
+            p.on_open = Some(Arc::new(|k: &mut Key, _| {
+                if k.engine_device == "gpu:0" {
+                    k.precision = Some("fp32@webgpu".into());
+                }
+                Ok(0.0)
+            }));
+            p
+        };
+        let asked = BenchOp {
+            precision_only: true,
+            ..op(row_of("hayai-nova", "auto-speed"))
+        };
+        let p = scripted();
+        let seen = bench(&p, asked.clone(), &production(&p.clock));
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "incomplete", "{done:#?}");
+        assert_eq!(done["reason"], "unverified");
+        let cov = &done["coverage"]["precision"];
+        assert_eq!(cov["stop"], "unverified");
+        assert_eq!(cov["completed"], json!([]));
+        assert_eq!(cov["unavailable"], json!(["fp32", "fp32@ncnn"]), "{cov:#?}");
+        assert!(
+            done["precision_trials"]
+                .as_array()
+                .is_none_or(|t| t.iter().all(|t| t["chosen"] == false)),
+            "nothing is chosen: {done:#?}"
+        );
+        assert!(
+            seen.trials.is_empty(),
+            "nothing measured: {:#?}",
+            seen.trials
+        );
+
+        let p = scripted();
+        let older = BenchOp {
+            evidence: 0,
+            ..asked
+        };
+        let (result, seen) = bench_with(&p, older, &production(&p.clock), 32, &CancelToken::new());
+        assert!(
+            matches!(&result, Err(BenchAbort::Fatal(e)) if e.contains("(unverified)")),
+            "{result:?}"
+        );
+        assert!(seen.done.is_none(), "{:#?}", seen.done);
     }
 }

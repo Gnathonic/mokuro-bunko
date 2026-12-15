@@ -36,6 +36,15 @@ pub trait PagePipeline: Send + Sync {
     /// processor runs become visible on the next reconnect. May block briefly.
     fn describe(&self) -> MachineInfo;
 
+    /// The runtime a plain format names on each GPU for `engine` right now (`{"gpu:1":
+    /// "ncnn"}`), where a runtime choice exists (a GPU the Vulkan runtimes drive alone);
+    /// a GPU missing here has none. A benchmark takes it once, with the catalog, and
+    /// holds every runner it opens to it ([`VolumeRunner::default_runtime`]).
+    fn default_runtimes(&self, engine: &str) -> BTreeMap<String, String> {
+        let _ = engine;
+        BTreeMap::new()
+    }
+
     /// Load the models for one generation row and return the loaded session.
     /// An `Err` becomes `fatal{error}` then `exit{returncode: 1}`, a session that never
     /// became ready: the library backs the row's start off on this machine and counts
@@ -110,6 +119,15 @@ pub trait VolumeRunner: Send + Sync {
     /// benchmark checks it after each window: a rate measured across a change belongs to
     /// no one format.
     fn precision_now(&self) -> Option<String> {
+        None
+    }
+
+    /// The runtime this session's plain formats name (`ready().precision` `fp32` is
+    /// read by it), as it was when the session opened; None: no runtime choice. A
+    /// benchmark compares it with the one it took with the catalog
+    /// ([`PagePipeline::default_runtimes`]): a name that changed its runtime between
+    /// two opens measures two readers under one name.
+    fn default_runtime(&self) -> Option<String> {
         None
     }
 }

@@ -322,6 +322,9 @@ struct Trial {
     /// The format the runner read at by the end of the window, when that was no longer
     /// the one it opened with ([`VolumeRunner::precision_now`]).
     changed_to: Option<String>,
+    /// Its runner was opened with a plain format naming another runtime than the one
+    /// the benchmark took with the catalog: its name is not its reader's.
+    renamed: bool,
 }
 
 impl Trial {
@@ -339,7 +342,7 @@ impl Trial {
         let rate = self.pages_per_second();
         if self.cut_by_deadline {
             Some(evidence::DEADLINE)
-        } else if self.changed_to.is_some() {
+        } else if self.changed_to.is_some() || self.renamed {
             Some(evidence::UNVERIFIED)
         } else if self.failed_pages > 0 {
             Some(evidence::FAILED_PAGES)
@@ -446,6 +449,9 @@ struct Loaded {
     widths: Vec<u32>,
     /// The format it was forced to; None: the row's mode resolved it.
     forced: Option<String>,
+    /// Why its plain format names another runtime than the one taken with the catalog
+    /// ([`BenchRun::runtimes`]); None: the same one.
+    renamed: Option<String>,
 }
 
 /// What one candidate phase covered (`coverage.precision`, `.engine_placement` and
@@ -564,6 +570,10 @@ pub struct BenchRun<'a> {
     /// No trial starts past this, on [`Self::clock`].
     deadline: f64,
     catalog: Catalog,
+    /// The runtime a plain format names on each GPU, taken once with the catalog
+    /// ([`PagePipeline::default_runtimes`]): every runner is held to it, so one name
+    /// means one reader for the whole benchmark.
+    runtimes: BTreeMap<String, String>,
     sampler: Option<Sampler>,
     current: Option<Loaded>,
     keys: Vec<String>,
@@ -635,6 +645,7 @@ impl<'a> BenchRun<'a> {
             origin_instant: Instant::now(),
             deadline: origin + config.budget.as_secs_f64(),
             catalog: Catalog::default(),
+            runtimes: BTreeMap::new(),
             sampler: None,
             current: None,
             keys: Vec::new(),
@@ -797,11 +808,34 @@ impl<'a> BenchRun<'a> {
             Some(w) => w.to_vec(),
             None => self.widths_of(&ready),
         };
+        let renamed = self.renamed(&ready, opened.default_runtime());
+        if let Some(why) = &renamed {
+            tracing::warn!(
+                "benchmark {}: {why}; what it measures is no evidence",
+                self.op.bid
+            );
+        }
         Ok(Loaded {
             runner: opened,
             ready,
             widths,
             forced: precision.map(str::to_string),
+            renamed,
+        })
+    }
+
+    /// Why a runner's plain format names another runtime than the benchmark took with
+    /// the catalog on its recognizer's device (None: the same one, or none on both).
+    fn renamed(&self, ready: &ReadyInfo, used: Option<String>) -> Option<String> {
+        let on = ready.stage_device.get("engine");
+        let pinned = on.and_then(|d| self.runtimes.get(d));
+        (used.as_ref() != pinned).then(|| {
+            format!(
+                "on {} a plain format names {} now, {} when the benchmark began",
+                on.map_or("?", String::as_str),
+                used.as_deref().unwrap_or("no runtime"),
+                pinned.map_or("no runtime", String::as_str)
+            )
         })
     }
 
@@ -1264,6 +1298,7 @@ impl<'a> BenchRun<'a> {
             failed_pages: m.failed_pages,
             cut_by_deadline: m.cut_by_deadline,
             changed_to,
+            renamed: loaded.is_some_and(|l| l.renamed.is_some()),
         };
         tracing::info!(
             "benchmark {} trial {n}: {:.3} pages/s over {:.1}s of emissions ({} pages, {} pass(es), {:.1}s wall){}; verdict: {}",
@@ -1606,6 +1641,12 @@ impl<'a> BenchRun<'a> {
                 continue;
             }
             self.check()?;
+            if self.current.as_ref().is_some_and(|l| l.renamed.is_some()) {
+                // What it would call this candidate's name is another reader's.
+                self.precision_cov.stop = evidence::UNVERIFIED;
+                self.stop_short(evidence::UNVERIFIED);
+                break;
+            }
             let (ran, on, same_devices) = self.current.as_ref().map_or((None, None, false), |l| {
                 (
                     l.ready.precision.clone(),
@@ -1679,11 +1720,19 @@ impl<'a> BenchRun<'a> {
             }
             return Ok(winner);
         }
-        self.precision_cov.stop = evidence::DONE;
         let Some((chosen, why)) = picked else {
-            self.settle(&usable[0])?;
+            // Not one candidate measured: nothing was compared, and no format is the
+            // contest's to settle on.
+            tracing::warn!(
+                "benchmark {}: no precision candidate ran here ({:?} would not run); the contest has no winner",
+                self.op.bid,
+                self.precision_cov.unavailable
+            );
+            self.precision_cov.stop = evidence::UNVERIFIED;
+            self.stop_short(evidence::UNVERIFIED);
             return Ok(None);
         };
+        self.precision_cov.stop = evidence::DONE;
         for (fmt, t) in &by_format {
             self.emit_trial(*t, *fmt == chosen);
         }
@@ -2199,6 +2248,7 @@ impl<'a> BenchRun<'a> {
         write_prefix(&self.sample, warm_pages, &warm)
             .map_err(|e| BenchAbort::Fatal(format!("could not prepare the warm-up pages: {e}")))?;
         self.catalog = self.pipeline.describe().catalog;
+        self.runtimes = self.pipeline.default_runtimes(&self.op.spec.engine);
         self.sampler = Some(Sampler::start(
             device_index(
                 self.op

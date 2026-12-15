@@ -252,6 +252,10 @@ impl VolumeRunner for EngineRunner {
         ))
     }
 
+    fn default_runtime(&self) -> Option<String> {
+        self.info.default_runtime.clone()
+    }
+
     fn stats(&self) -> Option<PipelineReport> {
         Some(self.pipeline.report())
     }

@@ -2552,6 +2552,20 @@ fn with_reading(v: Arc<vulkan::VulkanRecognizer>) -> (Arc<dyn Recognizer>, sessi
 }
 
 impl PagePipeline for EnginePipeline {
+    fn default_runtimes(&self, engine: &str) -> std::collections::BTreeMap<String, String> {
+        let devices = self.catalog_devices();
+        devices
+            .iter()
+            .filter_map(|d| {
+                let (p, _) = runtime::place(Some(&d.id), &devices);
+                (p.is_gpu() && p.device == d.id)
+                    .then(|| self.default_runtime(engine, &p))
+                    .flatten()
+                    .map(|rt| (d.id.clone(), rt))
+            })
+            .collect()
+    }
+
     fn describe(&self) -> MachineInfo {
         let devices = self.catalog_devices();
         let engines =
