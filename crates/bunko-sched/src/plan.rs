@@ -12,6 +12,7 @@
 //! Every row now runs in a session, so a lane pays a row's startup only when
 //! it switches to it.
 
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value};
@@ -391,14 +392,23 @@ pub fn no_prediction(entry: &mut Object, reason: &str) {
     entry.insert("reason".into(), Value::String(reason.to_owned()));
 }
 
-/// `_median_pages`: the middle page count of the items that have one.
-pub fn median_pages(pending: &[Object]) -> Option<i64> {
+fn median_pages_iter<'a>(pending: impl IntoIterator<Item = &'a Object>) -> Option<i64> {
     let known: Vec<i64> = pending
-        .iter()
+        .into_iter()
         .filter_map(|i| as_int(i.get("pages")))
         .filter(|p| *p > 0)
         .collect();
     median_int(&known)
+}
+
+/// `_median_pages`: the middle page count of the items that have one.
+pub fn median_pages(pending: &[Object]) -> Option<i64> {
+    median_pages_iter(pending.iter())
+}
+
+/// [`median_pages`] over borrowed pending items.
+pub fn median_pages_refs(pending: &[&Object]) -> Option<i64> {
+    median_pages_iter(pending.iter().copied())
 }
 
 /// `refusal_for(generation_id, machine)`: why that machine may not run the row.
@@ -432,6 +442,25 @@ pub struct PlanInputs<'a> {
 /// a held item (no lane may take its row, or the caller marked it `held` with
 /// its `reason`) blocks nothing.
 pub fn plan_queue(running: &[Object], pending: &[Object], inputs: &PlanInputs<'_>) -> QueuePlan {
+    plan_queue_impl(running, pending, inputs)
+}
+
+/// [`plan_queue`] over borrowed pending items: computes `median_pages` over the entire
+/// slice and checks truncation against `pending.len()`, cloning only entries emitted up
+/// to `inputs.through`.
+pub fn plan_queue_refs(
+    running: &[Object],
+    pending: &[&Object],
+    inputs: &PlanInputs<'_>,
+) -> QueuePlan {
+    plan_queue_impl(running, pending, inputs)
+}
+
+fn plan_queue_impl<T: Borrow<Object>>(
+    running: &[Object],
+    pending: &[T],
+    inputs: &PlanInputs<'_>,
+) -> QueuePlan {
     let pricing = inputs.pricing;
     let now = inputs.now;
     let (mut lanes, priced, lane_of) = lanes_from_running_at(
@@ -449,7 +478,7 @@ pub fn plan_queue(running: &[Object], pending: &[Object], inputs: &PlanInputs<'_
             volume_lane.entry(volume_of(entry)).or_insert(*lane);
         }
     }
-    let median = median_pages(pending);
+    let median = median_pages_iter(pending.iter().map(Borrow::borrow));
     let mut planned: Vec<Object> = Vec::new();
     let mut blocked_by: Option<String> = None;
 
@@ -459,7 +488,7 @@ pub fn plan_queue(running: &[Object], pending: &[Object], inputs: &PlanInputs<'_
         {
             break;
         }
-        let mut entry = item.clone();
+        let mut entry = item.borrow().clone();
         let generation_id = if truthy(entry.get("generation_id")) {
             py_str(entry.get("generation_id"))
         } else {
@@ -931,5 +960,123 @@ mod tests {
             plan.pending[1]
         );
         assert!(plan.pending[1].get("held").is_none());
+    }
+
+    /// B4 proving test: `plan_queue_refs` produces field-for-field identical plans to
+    /// `plan_queue` across unknown-first, even counts, zero counts, truncation cutoffs,
+    /// holds, and both `by_volume` modes while computing `median_pages` over the whole
+    /// borrowed slice.
+    #[test]
+    fn plan_queue_refs_matches_plan_queue_field_for_field() {
+        let mut unknown = item("g-1", 0);
+        unknown.insert("pages".into(), Value::Null);
+        unknown.insert("series".into(), Value::from("S0"));
+        unknown.insert("volume".into(), Value::from("V0"));
+
+        let mut held = item("g-1", 20);
+        held.insert("series".into(), Value::from("S1"));
+        held.insert("volume".into(), Value::from("V1"));
+        held.insert("held".into(), Value::Bool(true));
+        held.insert("reason".into(), Value::from("Upgrades wait"));
+
+        let mk = |s: &str, v: &str, g: &str, p: Option<i64>| {
+            let mut m = item(g, p.unwrap_or(0));
+            m.insert("series".into(), Value::from(s));
+            m.insert("volume".into(), Value::from(v));
+            m.insert("pages".into(), p.map_or(Value::Null, Value::from));
+            m
+        };
+
+        let cases: Vec<(&str, Vec<Object>)> = vec![
+            (
+                "unknown first with later known counts",
+                vec![
+                    unknown.clone(),
+                    mk("S2", "V1", "g-1", Some(10)),
+                    mk("S3", "V1", "g-1", Some(300)),
+                    mk("S4", "V1", "g-1", Some(500)),
+                ],
+            ),
+            (
+                "even known counts with unknown before and after",
+                vec![
+                    mk("S0", "V1", "g-1", None),
+                    mk("S1", "V1", "g-1", Some(10)),
+                    mk("S2", "V1", "g-1", Some(40)),
+                    mk("S3", "V1", "g-1", Some(100)),
+                    mk("S4", "V1", "g-1", Some(500)),
+                    mk("S5", "V1", "g-1", None),
+                ],
+            ),
+            (
+                "no known counts at all",
+                vec![
+                    mk("S0", "V1", "g-1", None),
+                    mk("S1", "V1", "g-1", Some(0)),
+                    mk("S2", "V1", "g-1", Some(-5)),
+                ],
+            ),
+            (
+                "multiple rows per volume and held item",
+                vec![
+                    held.clone(),
+                    mk("S2", "V1", "g-1", None),
+                    mk("S2", "V1", "g-2", None),
+                    mk("S3", "V1", "g-1", Some(200)),
+                    mk("S3", "V1", "g-2", Some(200)),
+                ],
+            ),
+        ];
+
+        let machines = vec!["slow".to_owned(), "fast".to_owned()];
+        for (name, pending) in &cases {
+            let refs: Vec<&Object> = pending.iter().collect();
+            assert_eq!(median_pages(pending), median_pages_refs(&refs), "{name}");
+            for by_volume in [false, true] {
+                for through in [None, Some(0), Some(1), Some(pending.len() as i64 - 1)] {
+                    let inputs = PlanInputs {
+                        lane_count: 2,
+                        lane_machines: Some(&machines),
+                        pricing: &Fixed,
+                        now: 1000.0,
+                        through,
+                        refusal_for: None,
+                        hold_for: None,
+                        by_volume,
+                    };
+                    let owned_plan = plan_queue(&[], pending, &inputs);
+                    let ref_plan = plan_queue_refs(&[], &refs, &inputs);
+                    assert_eq!(
+                        owned_plan, ref_plan,
+                        "{name} by_volume={by_volume} through={through:?}"
+                    );
+                }
+            }
+        }
+        // Verify truncation flag is preserved when `through` stops before the last item.
+        let pending = [
+            mk("S0", "V1", "g-1", None),
+            mk("S1", "V1", "g-1", Some(100)),
+            mk("S2", "V1", "g-1", Some(400)),
+        ];
+        let refs: Vec<&Object> = pending.iter().collect();
+        let inputs_trunc = PlanInputs {
+            lane_count: 1,
+            lane_machines: None,
+            pricing: &Fixed,
+            now: 0.0,
+            through: Some(0),
+            refusal_for: None,
+            hold_for: None,
+            by_volume: false,
+        };
+        let p = plan_queue_refs(&[], &refs, &inputs_trunc);
+        assert_eq!(p.pending.len(), 1);
+        assert_eq!(
+            p.pending[0]["pages"], 250,
+            "median of whole slice [100, 400]"
+        );
+        assert_eq!(p.done_in, None, "truncated plan keeps done_in=None");
+        assert_eq!(p.done_at, None, "truncated plan keeps done_at=None");
     }
 }
