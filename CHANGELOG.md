@@ -150,7 +150,8 @@
   - The library index kept a 256 KiB copy of the end of every archive it had read,
     where only the archive's directory (usually a few KiB) was needed. On a large
     library this made the index grow to gigabytes. It now keeps only the
-    directory. Rows written by earlier builds are trimmed in the background, in
+    directory, compressed. Rows written by earlier builds are trimmed and compressed
+    in the background, in
     small steps that need almost no free space and resume after a restart. The file
     is then rewritten once to give the space back, when there is room for it; until
     then the storage status says how much room that takes. The file shrinks once no

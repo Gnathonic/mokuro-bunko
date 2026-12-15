@@ -154,7 +154,7 @@ pub struct DiskReport {
     pub blobs: Part,
     /// Archive spool (reserved bytes).
     pub spool: Part,
-    /// Archive directory rows in `index.sqlite`.
+    /// Archive directory rows in `index.sqlite` (their bytes as stored).
     pub zipdir: Part,
     /// `index.sqlite` with its WAL (no budget: it holds the listing).
     pub index_file: Part,

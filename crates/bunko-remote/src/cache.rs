@@ -11,7 +11,7 @@
 //!   budget (§5.6 "Budget").
 //! - [`ZipDirCache`]: the end of an archive a zip reader needs (central directory,
 //!   zip64 records, end record, comment: [`directory_start`]) per `(pid, cver)` in the
-//!   `zipdir` table, so listing an archive again costs no network.
+//!   `archive_dir` table, deflated, so listing an archive again costs no network.
 //! - [`BlockCache`]: 256 KiB blocks of large files keyed `(pid, cver, block)`, in
 //!   memory, LRU within a byte budget.
 //!
@@ -516,7 +516,47 @@ fn says_zip64(tail: &[u8]) -> bool {
         || (at >= 20 && &tail[at - 20..at - 16] == b"PK\x06\x07")
 }
 
-/// The part of `t` the `zipdir` table keeps ([`directory_start`]).
+/// How a directory row is stored: its bytes as they are.
+pub(crate) const CODEC_RAW: i64 = 0;
+/// How a directory row is stored: deflated (level 6).
+pub(crate) const CODEC_DEFLATE: i64 = 1;
+
+/// `dir` as a row stores it: `(codec, bytes)`, deflated unless that is not smaller.
+pub(crate) fn encode_dir(dir: &[u8]) -> (i64, Vec<u8>) {
+    use flate2::{Compression, write::DeflateEncoder};
+    let mut e = DeflateEncoder::new(Vec::new(), Compression::new(6));
+    match e.write_all(dir).and_then(|_| e.finish()) {
+        Ok(z) if z.len() < dir.len() => (CODEC_DEFLATE, z),
+        _ => (CODEC_RAW, dir.to_vec()),
+    }
+}
+
+/// A row's directory: `len` bytes stored as `codec` says. `None` (a miss) for an
+/// unknown codec, bytes that do not inflate, or another length than `len`.
+pub(crate) fn decode_dir(codec: i64, len: i64, stored: Vec<u8>) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let len = u64::try_from(len).ok()?;
+    let dir = match codec {
+        CODEC_RAW => stored,
+        CODEC_DEFLATE => {
+            let mut out = Vec::new();
+            flate2::read::DeflateDecoder::new(stored.as_slice())
+                .take(len.saturating_add(1))
+                .read_to_end(&mut out)
+                .ok()?;
+            out
+        }
+        _ => return None,
+    };
+    (dir.len() as u64 == len).then_some(dir)
+}
+
+/// Whether `e` says a table is missing (the old `zipdir`, once it is dropped).
+fn no_table(e: &rusqlite::Error) -> bool {
+    matches!(e, rusqlite::Error::SqliteFailure(_, Some(m)) if m.starts_with("no such table"))
+}
+
+/// The part of `t` the `archive_dir` table keeps ([`directory_start`]).
 fn trimmed(t: &ZipTail) -> ZipTail {
     let keep = directory_start(&t.bytes, t.start);
     ZipTail {
@@ -526,23 +566,24 @@ fn trimmed(t: &ZipTail) -> ZipTail {
     }
 }
 
-/// How many leading bytes of a stored `zipdir` row (the file's last `cd.len()`
-/// bytes) the trim rule drops: the row read as a tail at an offset far enough in that
-/// any directory it describes starts inside the file.
+/// How many leading bytes of an older version's `zipdir` row (the file's last
+/// `cd.len()` bytes) the directory-only rule drops: the row read as a tail at an
+/// offset far enough in that any directory it describes starts inside the file.
 pub(crate) fn row_trim(cd: &[u8]) -> usize {
     const BASE: u64 = 1 << 48;
     (directory_start(cd, BASE) - BASE) as usize
 }
 
-/// Archive directories per `(pid, cver)` in the `zipdir` table, with a small
-/// in-memory front.
+/// Archive directories per `(pid, cver)` in the `archive_dir` table, deflated
+/// ([`encode_dir`]), with a small in-memory front of plain directories.
 ///
-/// **The bound.** The rows' bytes stay within `budget`, least recently used rows out
-/// first, but only once every row follows the directory-only rule (the upkeep's
-/// marker, [`crate::upkeep::trimmed`]): rows from an older version are mostly bytes
-/// the trimming drops, and deleting them first would cost a provider read each to
-/// list their archives again for nothing. Each upkeep step calls
-/// [`ZipDirCache::settle`], which applies the bound once the marker is there.
+/// **The bound.** The rows' stored bytes stay within `budget`, least recently used
+/// rows out first, but only once the rows of an older version's `zipdir` table are
+/// all moved here (the upkeep's migration, [`crate::upkeep::migrated`]): they are
+/// mostly bytes the move drops, and deleting rows first would cost a provider read
+/// each to list their archives again for nothing. Until then a directory not here is
+/// looked up in the old table. Each upkeep step calls [`ZipDirCache::settle`], which
+/// applies the bound once the move is done.
 ///
 /// **The totals** (rows, bytes) are kept in memory: counted at open and when the
 /// rule is done, adjusted by every put and eviction; no write sums the table. They
@@ -565,9 +606,9 @@ pub struct ZipDirCache {
 /// See [`ZipDirCache`]'s docs.
 #[derive(Default)]
 struct Accounts {
-    /// `(rows, bytes)` of the table; `None`: unknown (a count failed).
+    /// `(rows, stored bytes)` of the table; `None`: unknown (a count failed).
     totals: Option<(u64, u64)>,
-    /// The bound is in force (every row follows the rule).
+    /// The bound is in force (the old table's rows are all moved).
     enforce: bool,
 }
 
@@ -595,7 +636,7 @@ impl ZipDirCache {
             counted: AtomicUsize::new(0),
         };
         let opened = z.db.try_with(|c| {
-            let rule_done = crate::upkeep::trimmed(c)?;
+            let rule_done = crate::upkeep::migrated(c)?;
             z.recount(c, rule_done)
         });
         match opened {
@@ -614,7 +655,7 @@ impl ZipDirCache {
     fn recount(&self, c: &Connection, rule_done: bool) -> rusqlite::Result<()> {
         self.counted.fetch_add(1, Ordering::Relaxed);
         let t = c.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(length(cd)), 0) FROM zipdir",
+            "SELECT COUNT(*), COALESCE(SUM(length(dir)), 0) FROM archive_dir",
             [],
             |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
         );
@@ -678,7 +719,7 @@ impl ZipDirCache {
                 let tx = Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
                 let victims: Vec<(i64, i64)> = tx
                     .prepare(
-                        "SELECT rowid, length(cd) FROM zipdir WHERE NOT (pid = ?1 AND cver = ?2) \
+                        "SELECT rowid, length(dir) FROM archive_dir WHERE NOT (pid = ?1 AND cver = ?2) \
                          ORDER BY last_access, rowid LIMIT ?3",
                     )?
                     .query_map(params![kp, kc, EVICT_BATCH as i64], |r| {
@@ -690,7 +731,7 @@ impl ZipDirCache {
                     if freed >= over {
                         break;
                     }
-                    tx.execute("DELETE FROM zipdir WHERE rowid = ?1", [rowid])?;
+                    tx.execute("DELETE FROM archive_dir WHERE rowid = ?1", [rowid])?;
                     n += 1;
                     freed += len as u64;
                 }
@@ -715,31 +756,74 @@ impl ZipDirCache {
         out
     }
 
-    /// The tail of `(pid, cver)`, whose file is `size` bytes long.
+    /// The tail of `(pid, cver)`, whose file is `size` bytes long. A row that does not
+    /// decode ([`decode_dir`]) is deleted: a miss, and the directory is read again.
     pub(crate) fn get(&self, pid: &str, cver: &str, size: u64) -> Option<Arc<ZipTail>> {
         let key = (pid.to_string(), cver.to_string());
         if let Some(t) = self.mem.lock().get(&key) {
             return Some(t.clone());
         }
-        let (eocd, cd, stamp): (i64, Vec<u8>, i64) = self
+        let (eocd, dir, stamp) = self
             .db
             .with("zipdir get", |c| {
-                c.query_row(
-                    "SELECT eocd_off, cd, last_access FROM zipdir WHERE pid = ?1 AND cver = ?2",
-                    params![pid, cver],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()
+                let row = c
+                    .query_row(
+                        "SELECT eocd_off, codec, len, dir, last_access FROM archive_dir \
+                         WHERE pid = ?1 AND cver = ?2",
+                        params![pid, cver],
+                        |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, i64>(2)?,
+                                r.get::<_, Vec<u8>>(3)?,
+                                r.get::<_, i64>(4)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+                if let Some((eocd, codec, len, stored, stamp)) = row {
+                    let stored_len = stored.len() as u64;
+                    if let Some(dir) = decode_dir(codec, len, stored) {
+                        return Ok(Some((eocd, dir, Some(stamp))));
+                    }
+                    tracing::warn!("zipdir: the row of {pid} does not decode; read again");
+                    if c.execute(
+                        "DELETE FROM archive_dir WHERE pid = ?1 AND cver = ?2",
+                        params![pid, cver],
+                    )? == 1
+                        && let Some(t) = &mut self.acc.lock().totals
+                    {
+                        *t = (t.0.saturating_sub(1), t.1.saturating_sub(stored_len));
+                    }
+                    return Ok(None);
+                }
+                // Not moved yet: an older version's row, the file's last bytes.
+                if self.acc.lock().enforce {
+                    return Ok(None);
+                }
+                match c
+                    .query_row(
+                        "SELECT eocd_off, cd FROM zipdir WHERE pid = ?1 AND cver = ?2",
+                        params![pid, cver],
+                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
+                    )
+                    .optional()
+                {
+                    Ok(old) => Ok(old.map(|(eocd, cd)| (eocd, cd, None))),
+                    Err(e) if no_table(&e) => Ok(None),
+                    Err(e) => Err(e),
+                }
             })
             .flatten()?;
-        let start = size.checked_sub(cd.len() as u64)?;
+        let start = size.checked_sub(dir.len() as u64)?;
         let now = now_ms();
-        if now.saturating_sub(stamp) >= TOUCH_STEP_MS {
+        if stamp.is_some_and(|s| now.saturating_sub(s) >= TOUCH_STEP_MS) {
             // The cutoff in the statement too: of two reads of one old stamp only one
             // writes it, and an older write never replaces a newer stamp.
             self.db.with("zipdir touch", |c| {
                 c.execute(
-                    "UPDATE zipdir SET last_access = ?3 \
+                    "UPDATE archive_dir SET last_access = ?3 \
                      WHERE pid = ?1 AND cver = ?2 AND last_access <= ?4",
                     params![pid, cver, now, now - TOUCH_STEP_MS],
                 )
@@ -748,7 +832,7 @@ impl ZipDirCache {
         let t = Arc::new(ZipTail {
             start,
             eocd_off: u64::try_from(eocd).ok(),
-            bytes: cd,
+            bytes: dir,
         });
         self.remember(key, t.clone());
         Some(t)
@@ -762,40 +846,51 @@ impl ZipDirCache {
         m.insert(key, t);
     }
 
-    /// Store the directory part of a verified tail ([`directory_start`]); older
-    /// versions of `pid` are dropped. Kept in memory only when it does not fit (under
-    /// the store's free-space floor, or larger than the whole bound) or the totals
-    /// are unknown.
+    /// Store the directory part of a verified tail ([`directory_start`]), deflated;
+    /// older versions of `pid` are dropped (an older version's row of `pid` too).
+    /// Kept in memory only when it does not fit (under the store's free-space floor,
+    /// or stored larger than the whole bound) or the totals are unknown.
     pub(crate) fn put(&self, pid: &str, cver: &str, t: &ZipTail) {
         let t = Arc::new(trimmed(t));
         let eocd = t.eocd_off.map_or(-1, |o| o as i64);
-        let len = t.bytes.len() as u64;
+        let (codec, stored) = encode_dir(&t.bytes);
+        // What the bound and the totals count: the bytes on disk.
+        let len = stored.len() as u64;
         if len > self.budget {
             tracing::debug!("zipdir: a {len}-byte directory is larger than the table's bound");
         } else if self.room.make(len, None) {
             let put = self.room.attempt("zipdir put", len, || {
                 self.db
                     .try_with(|c| {
-                        if self.acc.lock().totals.is_none() {
-                            return Ok(false);
-                        }
+                        let moving = match &*self.acc.lock() {
+                            Accounts { totals: None, .. } => return Ok(false),
+                            a => !a.enforce,
+                        };
                         let tx = Transaction::new_unchecked(
                             c,
                             rusqlite::TransactionBehavior::Immediate,
                         )?;
                         let (n, bytes): (i64, i64) = tx.query_row(
-                            "SELECT COUNT(*), COALESCE(SUM(length(cd)), 0) FROM zipdir WHERE pid = ?1",
+                            "SELECT COUNT(*), COALESCE(SUM(length(dir)), 0) FROM archive_dir WHERE pid = ?1",
                             [pid],
                             |r| Ok((r.get(0)?, r.get(1)?)),
                         )?;
                         tx.execute(
-                            "DELETE FROM zipdir WHERE pid = ?1 AND cver != ?2",
+                            "DELETE FROM archive_dir WHERE pid = ?1 AND cver != ?2",
                             params![pid, cver],
                         )?;
+                        // While the migration runs, `pid`'s old row (any version) is not
+                        // moved after this one.
+                        if moving {
+                            match tx.execute("DELETE FROM zipdir WHERE pid = ?1", [pid]) {
+                                Err(e) if !no_table(&e) => return Err(e),
+                                _ => {}
+                            }
+                        }
                         tx.execute(
-                            "INSERT OR REPLACE INTO zipdir(pid, cver, eocd_off, cd, last_access) \
-                             VALUES(?1, ?2, ?3, ?4, ?5)",
-                            params![pid, cver, eocd, t.bytes, now_ms()],
+                            "INSERT OR REPLACE INTO archive_dir(pid, cver, eocd_off, codec, len, dir, last_access) \
+                             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                            params![pid, cver, eocd, codec, t.bytes.len() as i64, stored, now_ms()],
                         )?;
                         tx.commit()?;
                         self.room.pause_point("zipdir put committed");
@@ -823,7 +918,7 @@ impl ZipDirCache {
         self.remember((pid.to_string(), cver.to_string()), t);
     }
 
-    /// `(rows, bytes)`, from memory (see the type's docs); zero while unknown.
+    /// `(rows, stored bytes)`, from memory (see the type's docs); zero while unknown.
     pub(crate) fn stats(&self) -> (u64, u64) {
         self.acc.lock().totals.unwrap_or((0, 0))
     }
@@ -1313,6 +1408,7 @@ pub struct CacheStats {
     pub blobs: u64,
     pub blob_bytes: u64,
     pub zipdirs: u64,
+    /// The archive directories' bytes as stored (deflated).
     pub zipdir_bytes: u64,
     pub blocks: u64,
     pub block_bytes: u64,
@@ -1417,11 +1513,15 @@ mod tests {
                 bytes: z,
             }
         };
-        // What the table keeps of one (its directory).
-        let row = trimmed(&tail(0)).bytes.len() as u64;
-        // Every row follows the rule (the upkeep's marker): the bound applies.
+        // What the table keeps of one (its directory, as stored); all the same size.
+        let stored = |t: &ZipTail| encode_dir(&trimmed(t).bytes).1.len() as u64;
+        let row = stored(&tail(0));
+        assert!((1..5).all(|i| stored(&tail(i)) == row));
+        // A file that is its directory: the size a read names.
+        let plain = trimmed(&tail(0)).bytes.len() as u64;
+        // The old table is moved (the upkeep's marker): the bound applies.
         db.with("rule", |c| {
-            c.execute("INSERT INTO meta(k, v) VALUES('zipdir_rule', '2')", [])
+            c.execute("INSERT INTO meta(k, v) VALUES('zipdir_rule', '3')", [])
         });
         let z = ZipDirCache::new(db.clone(), 3 * row, room.clone());
         // Every statement the cache runs from here on, for their plans below.
@@ -1436,7 +1536,7 @@ mod tests {
         let plan: Vec<String> = db
             .with("plan", |c| {
                 c.prepare(
-                    "EXPLAIN QUERY PLAN SELECT rowid, length(cd) FROM zipdir \
+                    "EXPLAIN QUERY PLAN SELECT rowid, length(dir) FROM archive_dir \
                      WHERE NOT (pid = 'a' AND cver = 'b') ORDER BY last_access, rowid LIMIT 64",
                 )?
                 .query_map([], |r| r.get(3))?
@@ -1444,35 +1544,39 @@ mod tests {
             })
             .unwrap();
         assert!(
-            plan.iter().any(|p| p.contains("INDEX zipdir_lru"))
+            plan.iter().any(|p| p.contains("INDEX archive_dir_lru"))
                 && !plan.iter().any(|p| p.contains("TEMP B-TREE")),
             "{plan:?}"
         );
         // p0 is read (from the table), so p1 is the least recently used.
         z.mem.lock().clear();
-        untraced(&db, |c| c.execute("UPDATE zipdir SET last_access = 1", []));
-        assert!(z.get("p0", "c", row).is_some());
+        untraced(&db, |c| {
+            c.execute("UPDATE archive_dir SET last_access = 1", [])
+        });
+        assert!(z.get("p0", "c", plain).is_some());
         // A stamp less than an hour old is not written again by a read from disk.
         let recent = now_ms() - 600_000;
         untraced(&db, |c| {
             c.execute(
-                "UPDATE zipdir SET last_access = ?1 WHERE pid = 'p2'",
+                "UPDATE archive_dir SET last_access = ?1 WHERE pid = 'p2'",
                 [recent],
             )
         });
         z.mem.lock().clear();
-        assert!(z.get("p2", "c", row).is_some());
+        assert!(z.get("p2", "c", plain).is_some());
         let stamp: i64 = untraced(&db, |c| {
-            c.query_row("SELECT last_access FROM zipdir WHERE pid = 'p2'", [], |r| {
-                r.get(0)
-            })
+            c.query_row(
+                "SELECT last_access FROM archive_dir WHERE pid = 'p2'",
+                [],
+                |r| r.get(0),
+            )
         });
         assert_eq!(stamp, recent, "not rewritten within the hour");
         z.put("p3", "c", &tail(3));
         trace(&db.0.lock(), false);
         let pids: Vec<String> = db
             .with("pids", |c| {
-                c.prepare("SELECT pid FROM zipdir ORDER BY pid")?
+                c.prepare("SELECT pid FROM archive_dir ORDER BY pid")?
                     .query_map([], |r| r.get(0))?
                     .collect()
             })
@@ -1485,9 +1589,9 @@ mod tests {
         assert!(
             traced
                 .iter()
-                .any(|s| s.contains("DELETE FROM zipdir WHERE rowid"))
+                .any(|s| s.contains("DELETE FROM archive_dir WHERE rowid"))
         );
-        for sql in traced.iter().filter(|s| s.contains("zipdir")) {
+        for sql in traced.iter().filter(|s| s.contains("archive_dir")) {
             // Its parameters stay unbound: the plan does not depend on them.
             let plan: Vec<String> = db
                 .try_with(|c| {
@@ -1503,7 +1607,7 @@ mod tests {
             assert!(
                 !plan
                     .iter()
-                    .any(|p| p == "SCAN zipdir" || p.contains("TEMP B-TREE")),
+                    .any(|p| p == "SCAN archive_dir" || p.contains("TEMP B-TREE")),
                 "{sql}: {plan:?}"
             );
         }
@@ -1511,24 +1615,27 @@ mod tests {
         free.store(0, Ordering::SeqCst);
         z.put("p4", "c", &tail(4));
         assert_eq!(z.stats().0, 3);
-        assert!(z.get("p4", "c", row).is_some());
+        assert!(z.get("p4", "c", plain).is_some());
         // A directory larger than the whole bound: kept in memory only, and the rows
         // already there stay.
         free.store(u64::MAX / 4, Ordering::SeqCst);
         let names: Vec<String> = (0..40)
-            .map(|i| format!("{i:03}-a-long-member-name.jpg"))
+            .map(|i| {
+                format!(
+                    "{:016x}.jpg",
+                    (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                )
+            })
             .collect();
         let members: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"x"[..])).collect();
         let big = zip_of(&members);
         assert!(
-            trimmed(&ZipTail {
+            stored(&ZipTail {
                 start: 0,
                 eocd_off: None,
                 bytes: big.clone()
-            })
-            .bytes
-            .len() as u64
-                > 3 * row
+            }) > 3 * row,
+            "stored larger than the bound"
         );
         z.put(
             "big",
@@ -1754,13 +1861,155 @@ mod tests {
         room.set_fault(None);
         let sql: (u64, u64) = db
             .with("sql", |c| {
-                c.query_row("SELECT COUNT(*), SUM(length(cd)) FROM zipdir", [], |r| {
-                    Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
-                })
+                c.query_row(
+                    "SELECT COUNT(*), SUM(length(dir)) FROM archive_dir",
+                    [],
+                    |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+                )
             })
             .unwrap();
         assert_eq!(sql.0, 2);
         assert_eq!(z.stats(), sql, "rows and bytes, as SQL counts them");
+    }
+
+    /// A cache on a fresh index whose old table is moved (the bound in force).
+    fn dir_cache(tmp: &Path) -> (Arc<CacheDb>, ZipDirCache) {
+        let path = tmp.join("index.sqlite");
+        drop(crate::index::Index::open(&path).unwrap());
+        let db = Arc::new(CacheDb::open(&path).unwrap());
+        db.with("rule", |c| {
+            c.execute("INSERT INTO meta(k, v) VALUES('zipdir_rule', '3')", [])
+        });
+        let room = Arc::new(Room::new(
+            crate::disk::DiskProbe::new(Free(Arc::new(std::sync::atomic::AtomicU64::new(
+                u64::MAX / 4,
+            )))),
+            tmp.to_path_buf(),
+            0,
+            true,
+        ));
+        let z = ZipDirCache::new(db.clone(), 1 << 30, room);
+        (db, z)
+    }
+
+    /// `(codec, len, stored bytes)` of `pid`'s row.
+    fn dir_row(db: &CacheDb, pid: &str) -> Option<(i64, i64, i64)> {
+        db.with("row", |c| {
+            c.query_row(
+                "SELECT codec, len, length(dir) FROM archive_dir WHERE pid = ?1",
+                [pid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+        })
+        .unwrap()
+    }
+
+    fn sql_dirs(db: &CacheDb) -> (u64, u64) {
+        db.with("sql", |c| {
+            c.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(length(dir)), 0) FROM archive_dir",
+                [],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+            )
+        })
+        .unwrap()
+    }
+
+    /// An ordinary archive's directory (a few hundred page names).
+    fn ordinary_dir() -> ZipTail {
+        let names: Vec<String> = (0..300)
+            .map(|i| format!("A Series/Volume 01/page-{i:04}.jpg"))
+            .collect();
+        let members: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"x"[..])).collect();
+        let z = zip_of(&members);
+        ZipTail {
+            start: 0,
+            eocd_off: Some(z.len() as u64 - 22),
+            bytes: z,
+        }
+    }
+
+    /// A directory is stored deflated when that is smaller (an ordinary archive's, by
+    /// far), as it is otherwise (bytes that do not deflate); either way it reads back
+    /// whole, and the totals count the stored bytes, as SQL does.
+    #[test]
+    fn directories_round_trip_deflated_or_as_they_are() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, z) = dir_cache(tmp.path());
+        let ordinary = ordinary_dir();
+        // Not a zip: the end-record search window is kept, and noise does not deflate.
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let noise: Vec<u8> = (0..100_000)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        let other = ZipTail {
+            start: 0,
+            eocd_off: None,
+            bytes: noise,
+        };
+        z.put("a", "c", &ordinary);
+        z.put("b", "c", &other);
+        let (codec, len, stored) = dir_row(&db, "a").unwrap();
+        let dir = trimmed(&ordinary).bytes;
+        assert_eq!((codec, len), (CODEC_DEFLATE, dir.len() as i64));
+        assert!(stored * 3 < len, "{stored} of {len} bytes");
+        let (codec, len, stored) = dir_row(&db, "b").unwrap();
+        assert_eq!(codec, CODEC_RAW);
+        assert_eq!((len, stored), (EOCD_SEARCH as i64, EOCD_SEARCH as i64));
+        assert_eq!(z.stats(), sql_dirs(&db), "the stored bytes");
+        // From the table, not from memory.
+        z.mem.lock().clear();
+        let a = z.get("a", "c", ordinary.bytes.len() as u64).unwrap();
+        assert_eq!(
+            (a.start, &a.bytes),
+            (ordinary.bytes.len() as u64 - dir.len() as u64, &dir)
+        );
+        let b = z.get("b", "c", other.bytes.len() as u64).unwrap();
+        assert_eq!(b.bytes, trimmed(&other).bytes);
+        assert_eq!(b.start, other.bytes.len() as u64 - EOCD_SEARCH);
+    }
+
+    /// A row that does not inflate, inflates to another length than it states, or
+    /// names an unknown codec is a miss: deleted and counted out, never returned; the
+    /// next put stores the directory again.
+    #[test]
+    fn a_row_that_does_not_decode_is_a_miss_that_heals() {
+        let ordinary = ordinary_dir();
+        let size = ordinary.bytes.len() as u64;
+        for (what, sql) in [
+            (
+                "does not inflate",
+                "UPDATE archive_dir SET dir = zeroblob(length(dir))",
+            ),
+            ("another length", "UPDATE archive_dir SET len = len + 1"),
+            ("a shorter length", "UPDATE archive_dir SET len = len - 1"),
+            ("an unknown codec", "UPDATE archive_dir SET codec = 7"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (db, z) = dir_cache(tmp.path());
+            z.put("a", "c", &ordinary);
+            z.put("b", "c", &ordinary);
+            db.with("corrupt", |c| {
+                c.execute(&format!("{sql} WHERE pid = 'a'"), [])
+            })
+            .unwrap();
+            z.mem.lock().clear();
+            assert!(z.get("a", "c", size).is_none(), "{what}");
+            assert_eq!(dir_row(&db, "a"), None, "{what}: the row is gone");
+            assert_eq!(z.stats(), sql_dirs(&db), "{what}");
+            assert_eq!(z.stats().0, 1, "{what}");
+            z.put("a", "c", &ordinary);
+            z.mem.lock().clear();
+            let a = z.get("a", "c", size).unwrap();
+            assert_eq!(a.bytes, trimmed(&ordinary).bytes, "{what}");
+            assert_eq!(z.stats(), sql_dirs(&db), "{what}");
+        }
     }
 
     #[test]

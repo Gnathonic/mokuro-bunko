@@ -71,7 +71,6 @@ CREATE INDEX IF NOT EXISTS node_eid ON node(eid);
 CREATE TABLE IF NOT EXISTS tombstone(pid TEXT PRIMARY KEY, path TEXT, is_dir INTEGER, removed_at INTEGER, applied INTEGER);
 CREATE TABLE IF NOT EXISTS blob(sha256 TEXT PRIMARY KEY, size INTEGER, last_access INTEGER);
 CREATE TABLE IF NOT EXISTS cached(pid TEXT, cver TEXT, sha256 TEXT, PRIMARY KEY(pid, cver));
-CREATE TABLE IF NOT EXISTS zipdir(pid TEXT, cver TEXT, eocd_off INTEGER, cd BLOB, PRIMARY KEY(pid, cver));
 CREATE TABLE IF NOT EXISTS spool(pid TEXT, cver TEXT, file TEXT, size INTEGER, filled INTEGER, verified INTEGER,
   pins INTEGER, last_access INTEGER, PRIMARY KEY(pid, cver));
 CREATE TABLE IF NOT EXISTS api_log(at INTEGER, class TEXT, status INTEGER, ms INTEGER, units INTEGER, bytes INTEGER);
@@ -327,15 +326,22 @@ fn soft<T>(r: rusqlite::Result<T>, what: &str) -> Option<T> {
     r.map_err(|e| tracing::warn!("index {what}: {e}")).ok()
 }
 
-/// Add `zipdir.last_access` (the rows' LRU stamp) to an index from before it. A
-/// second opener that saw the old table too finds the column already there: not an
-/// error.
-pub(crate) fn add_zipdir_stamp(conn: &Connection) -> rusqlite::Result<()> {
-    match conn.execute_batch("ALTER TABLE zipdir ADD COLUMN last_access INTEGER NOT NULL DEFAULT 0")
-    {
-        Err(rusqlite::Error::SqliteFailure(_, Some(m))) if m.contains("duplicate column") => Ok(()),
-        r => r,
-    }
+/// The archive directories ([`crate::cache::ZipDirCache`]): `dir` holds `len` bytes
+/// stored as `codec` says (0: as they are, 1: deflate), `last_access` their LRU
+/// stamp. It replaces the `zipdir` table of older versions, which the published
+/// 0.8.0-beta.2 reads as the file's last bytes: compressed bytes never go there.
+/// Its rows are moved here by the index upkeep ([`crate::upkeep`]).
+const ARCHIVE_DIR_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS archive_dir(pid TEXT NOT NULL, cver TEXT NOT NULL, eocd_off INTEGER NOT NULL,
+  codec INTEGER NOT NULL, len INTEGER NOT NULL, dir BLOB NOT NULL,
+  last_access INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(pid, cver));
+CREATE INDEX IF NOT EXISTS archive_dir_lru ON archive_dir(last_access);
+";
+
+/// Whether the database holds a table named `name`.
+pub(crate) fn has_table(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    conn.prepare_cached("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")?
+        .exists([name])
 }
 
 /// A test's injected "no space" in the index: called with `"store folders"` (before
@@ -371,21 +377,16 @@ impl Index {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_size_limit", crate::cache::JOURNAL_LIMIT)?;
         conn.execute_batch(SCHEMA)?;
-        // The zipdir rows' LRU stamp (their budget), on an index from before it.
-        let has_stamp = conn
-            .prepare("SELECT 1 FROM pragma_table_info('zipdir') WHERE name = 'last_access'")?
-            .exists([])?;
-        if !has_stamp {
+        // The archive directories' table, on an index from before it.
+        if !has_table(&conn, "archive_dir")? {
             if fault.is_some_and(|f| (f.0)("index schema")) {
                 return Err(rusqlite::Error::SqliteFailure(
                     rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
                     Some("database or disk is full (injected)".into()),
                 ));
             }
-            add_zipdir_stamp(&conn)?;
+            conn.execute_batch(ARCHIVE_DIR_SCHEMA)?;
         }
-        // The rows' eviction order.
-        conn.execute_batch("CREATE INDEX IF NOT EXISTS zipdir_lru ON zipdir(last_access)")?;
         let idx = Index {
             conn,
             generation: Cell::new(0),

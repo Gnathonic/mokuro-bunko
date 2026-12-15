@@ -1,21 +1,28 @@
-//! Upkeep of `index.sqlite`: the `zipdir` rows written before the directory-only rule
-//! ([`crate::cache::directory_start`]) are trimmed, and the space that frees is given
-//! back to the filesystem.
+//! Upkeep of `index.sqlite`: the rows of an older version's `zipdir` table (whole
+//! 256 KiB tails from a published build, or directories from an earlier build of the
+//! directory-only rule) are moved to `archive_dir`, trimmed to their directory
+//! ([`crate::cache::directory_start`]) and deflated; then `zipdir` is dropped and the
+//! space that frees is given back to the filesystem. The table is not changed in
+//! place: the published 0.8.0-beta.2 reads a `zipdir` row as the file's last bytes,
+//! so compressed bytes there would be read as archive bytes after a downgrade.
 //!
-//! **Trimming** runs in small batches ([`TRIM_BATCH`] rows), each one transaction
-//! that also moves a cursor in `meta` (`zipdir_trim_at`); the rule marker
-//! (`zipdir_rule`) is written by the batch that finds no rows left. So a stop or a
-//! crash between batches loses nothing (the next run starts at the cursor), a failed
-//! batch (a full disk) rolls back whole, and the cache connection's lock is held for
-//! one batch at a time. A shrinking row frees its overflow pages to SQLite's free
-//! list without writing them, so a batch adds a few pages per row to the WAL, which
-//! a passive checkpoint after every batch lets SQLite reuse.
+//! **Moving** runs in small batches ([`TRIM_BATCH`] rows, the old table's first by
+//! rowid), each one transaction that inserts the batch's rows into `archive_dir` and
+//! deletes them from `zipdir`; the batch that finds fewer rows than that also drops
+//! `zipdir` and writes the rule marker (`zipdir_rule`, [`ZIPDIR_RULE`]). So a stop
+//! or a crash between batches loses nothing (the next run starts at the first row
+//! left), a failed batch (a full disk) rolls back whole, and the cache connection's
+//! lock is held for one batch at a time. A deleted row frees its overflow pages to
+//! SQLite's free list without writing them, so a batch adds a few pages per row to
+//! the WAL, which a passive checkpoint after every batch lets SQLite reuse. A
+//! `zipdir` table that appears again (a downgraded build made it) is moved the same
+//! way.
 //!
 //! While the log's backlog (frames a checkpoint could not copy back yet, because a
 //! reader still uses them) is over [`WAL_BACKLOG_MAX`], no new batch is written: the
 //! upkeep waits for the readers ([`Step::Wait`]).
 //!
-//! Once the marker is there the archive-directory bound applies
+//! Once the move is done the archive-directory bound applies
 //! ([`crate::cache::ZipDirCache::settle`], called by every step until it is done,
 //! its eviction batches behind the same WAL guard): never before, so rows that are
 //! about to shrink are not deleted (and read again from the provider) to meet it. A
@@ -25,7 +32,8 @@
 //! the file smaller by rewriting the live data (into the WAL, and possibly a
 //! temporary file), so it waits until the filesystem has three times the live data
 //! free plus [`COMPACT_SLACK`] ([`IndexUpkeep::WaitingForRoom`], in the store's
-//! status). Its marker (`zipdir_compacted`) is written as soon as the rewrite
+//! status). Its marker (`zipdir_compacted`, [`ZIPDIR_RULE`]: an index rewritten after
+//! the earlier rule is rewritten once more) is written as soon as the rewrite
 //! succeeded, so it never runs twice. The file shrinks at the truncating checkpoint
 //! that follows; while a reader holds the log that waits
 //! ([`IndexUpkeep::CheckpointPending`]), each attempt waiting at most
@@ -39,18 +47,21 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-use crate::cache::{BUSY_TIMEOUT, BatchGuard, CacheDb, row_trim};
+use crate::cache::{BUSY_TIMEOUT, BatchGuard, CacheDb, encode_dir, row_trim};
 use crate::disk::DiskProbe;
+use crate::index::has_table;
 
-/// The `zipdir` rule in force: 2, rows hold the directory only.
-pub(crate) const ZIPDIR_RULE: &str = "2";
+/// The directory rule in force: 3, directories live deflated in `archive_dir` and
+/// `zipdir` is gone (2, of an earlier build: `zipdir` rows hold the directory only).
+pub(crate) const ZIPDIR_RULE: &str = "3";
 const RULE_KEY: &str = "zipdir_rule";
+/// The earlier rule's trimming cursor: no longer used, deleted when the move is done.
 const CURSOR_KEY: &str = "zipdir_trim_at";
 const COMPACTED_KEY: &str = "zipdir_compacted";
 /// No new batch while the WAL holds more than this many bytes a checkpoint could not
 /// copy back yet.
 pub(crate) const WAL_BACKLOG_MAX: u64 = 1 << 20;
-/// Rows per trimming transaction.
+/// Rows per moving transaction.
 pub(crate) const TRIM_BATCH: usize = 16;
 /// Compaction needs this much free room beyond three times the live data.
 pub(crate) const COMPACT_SLACK: u64 = 64 << 20;
@@ -60,12 +71,12 @@ pub(crate) const COMPACT_MIN: u64 = 8 << 20;
 /// readers (the cache connection's lock is held meanwhile).
 pub(crate) const CHECKPOINT_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// What one trimming batch left.
+/// What one moving batch left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Batch {
-    /// Rows may remain after the cursor.
+    /// Rows may remain in the old table.
     More,
-    /// Every row follows the rule; the marker is written.
+    /// Every row is moved, the old table dropped and the marker written.
     Done,
 }
 
@@ -82,44 +93,71 @@ fn meta_set(c: &Connection, k: &str, v: &str) -> rusqlite::Result<()> {
     .map(drop)
 }
 
-/// Whether every `zipdir` row follows the rule in force.
-pub(crate) fn trimmed(c: &Connection) -> rusqlite::Result<bool> {
-    Ok(meta_get(c, RULE_KEY)?.as_deref() == Some(ZIPDIR_RULE))
+/// Whether the move is done: the marker is written and no `zipdir` table is left.
+pub(crate) fn migrated(c: &Connection) -> rusqlite::Result<bool> {
+    Ok(meta_get(c, RULE_KEY)?.as_deref() == Some(ZIPDIR_RULE) && !has_table(c, "zipdir")?)
 }
 
-/// Trim up to `rows` rows after the cursor, in one transaction with the cursor (or,
-/// when none are left, the rule marker).
-pub(crate) fn trim_batch(c: &Connection, rows: usize) -> rusqlite::Result<Batch> {
-    if trimmed(c)? {
+/// Move up to `rows` rows of the old table to `archive_dir`, in one transaction; the
+/// batch that finds fewer drops the old table and writes the marker. A row a put
+/// already stored in `archive_dir` meanwhile is kept, the old one dropped.
+pub(crate) fn move_batch(c: &Connection, rows: usize) -> rusqlite::Result<Batch> {
+    if migrated(c)? {
         return Ok(Batch::Done);
     }
     let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
-    let at: i64 = meta_get(&tx, CURSOR_KEY)?
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    let batch: Vec<(i64, Vec<u8>)> = tx
-        .prepare("SELECT rowid, cd FROM zipdir WHERE rowid > ?1 ORDER BY rowid LIMIT ?2")?
-        .query_map(params![at, rows as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    for (rowid, cd) in &batch {
-        let drop_n = row_trim(cd);
-        if drop_n > 0 {
+    // The published build's columns allow NULL: such a row is dropped, not moved, so
+    // it cannot stop the move.
+    type Old = (
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<Vec<u8>>,
+        i64,
+    );
+    let mut batch: Vec<Old> = Vec::new();
+    if has_table(&tx, "zipdir")? {
+        // A published build's table has no stamp column: its rows are the oldest.
+        let stamped = tx
+            .prepare("SELECT 1 FROM pragma_table_info('zipdir') WHERE name = 'last_access'")?
+            .exists([])?;
+        let stamp = if stamped { "last_access" } else { "0" };
+        batch = tx
+            .prepare(&format!(
+                "SELECT rowid, pid, cver, eocd_off, cd, {stamp} FROM zipdir ORDER BY rowid LIMIT ?1"
+            ))?
+            .query_map([rows as i64], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+    }
+    for (rowid, pid, cver, eocd, cd, stamp) in &batch {
+        if let (Some(pid), Some(cver), Some(eocd), Some(cd)) = (pid, cver, eocd, cd) {
+            let dir = &cd[row_trim(cd)..];
+            let (codec, stored) = encode_dir(dir);
             tx.execute(
-                "UPDATE zipdir SET cd = ?1 WHERE rowid = ?2",
-                params![&cd[drop_n..], rowid],
+                "INSERT OR IGNORE INTO archive_dir(pid, cver, eocd_off, codec, len, dir, last_access) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![pid, cver, eocd, codec, dir.len() as i64, stored, stamp],
             )?;
         }
+        tx.execute("DELETE FROM zipdir WHERE rowid = ?1", [rowid])?;
     }
-    let out = match batch.last() {
-        Some((last, _)) if batch.len() == rows => {
-            meta_set(&tx, CURSOR_KEY, &last.to_string())?;
-            Batch::More
-        }
-        _ => {
-            tx.execute("DELETE FROM meta WHERE k = ?1", [CURSOR_KEY])?;
-            meta_set(&tx, RULE_KEY, ZIPDIR_RULE)?;
-            Batch::Done
-        }
+    let out = if batch.len() == rows {
+        Batch::More
+    } else {
+        tx.execute_batch("DROP TABLE IF EXISTS zipdir")?;
+        tx.execute("DELETE FROM meta WHERE k = ?1", [CURSOR_KEY])?;
+        meta_set(&tx, RULE_KEY, ZIPDIR_RULE)?;
+        Batch::Done
     };
     tx.commit()?;
     Ok(out)
@@ -174,7 +212,7 @@ pub(crate) fn checkpoint(c: &Connection, mode: &str) -> rusqlite::Result<(i64, i
 
 /// Whether the migration's rewrite has run.
 pub(crate) fn compacted(c: &Connection) -> rusqlite::Result<bool> {
-    Ok(meta_get(c, COMPACTED_KEY)?.is_some())
+    Ok(meta_get(c, COMPACTED_KEY)?.as_deref() == Some(ZIPDIR_RULE))
 }
 
 /// The migration's compaction (see the module docs): the file is rewritten, once,
@@ -211,7 +249,7 @@ pub(crate) fn compact(c: &Connection, available: u64) -> rusqlite::Result<Compac
         c.execute_batch("VACUUM")?;
         tracing::info!("index upkeep: index.sqlite rewritten in {:?}", t0.elapsed());
     }
-    meta_set(c, COMPACTED_KEY, "1")?;
+    meta_set(c, COMPACTED_KEY, ZIPDIR_RULE)?;
     cut_back(c, p)
 }
 
@@ -236,7 +274,8 @@ fn cut_back(c: &Connection, before: Pages) -> rusqlite::Result<Compaction> {
 pub enum IndexUpkeep {
     /// Nothing to do.
     Done,
-    /// Archive directories from an older version are being trimmed.
+    /// Archive directories from an older version are being moved (trimmed and
+    /// deflated).
     Trimming,
     /// The index file is larger than its contents; it shrinks once `need` bytes are
     /// free on its filesystem.
@@ -319,7 +358,7 @@ impl Upkeep {
     /// One trimming batch, or (once trimming is done) one compaction attempt.
     pub(crate) fn step(&self) -> Step {
         let guard = |c: &Connection| self.log_has_room(c);
-        let r = match self.db.try_with(trimmed) {
+        let r = match self.db.try_with(migrated) {
             Ok(true) => Ok(Some(Batch::Done)),
             Ok(false) => (self.settle)(false, &guard).and_then(|_| self.trim_step()),
             Err(e) => Err(e),
@@ -404,7 +443,7 @@ impl Upkeep {
         if let Some(e) = self.hook.lock().clone().and_then(|h| h(n)) {
             return Err(e);
         }
-        Ok(Some(self.db.try_with(|c| trim_batch(c, TRIM_BATCH))?))
+        Ok(Some(self.db.try_with(|c| move_batch(c, TRIM_BATCH))?))
     }
 
     /// The guard before a batch: a passive checkpoint copies back what the readers
@@ -474,8 +513,19 @@ mod tests {
         zip_of(&members)
     }
 
-    /// Old rows: the whole 256 KiB tail of `n` archives.
+    /// A published build's `zipdir` table (four columns), when there is none.
+    fn old_table(c: &Connection) {
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS zipdir(pid TEXT, cver TEXT, eocd_off INTEGER, cd BLOB, \
+             PRIMARY KEY(pid, cver));",
+        )
+        .unwrap();
+    }
+
+    /// Old rows, as a published build wrote them: the whole 256 KiB tail of `n`
+    /// archives.
     fn fill_old(c: &Connection, n: usize) -> Vec<Vec<u8>> {
+        old_table(c);
         let mut tails = Vec::new();
         for i in 0..n {
             let z = archive(i as u8);
@@ -490,10 +540,27 @@ mod tests {
         tails
     }
 
-    fn rows(c: &Connection) -> Vec<(String, Vec<u8>)> {
+    /// The rows still in the old table, in order (none once it is dropped).
+    fn old_rows(c: &Connection) -> Vec<(String, Vec<u8>)> {
+        if !has_table(c, "zipdir").unwrap() {
+            return Vec::new();
+        }
         c.prepare("SELECT pid, cd FROM zipdir ORDER BY rowid")
             .unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// The moved rows' directories, in the order they were moved.
+    fn rows(c: &Connection) -> Vec<(String, Vec<u8>)> {
+        c.prepare("SELECT pid, codec, len, dir FROM archive_dir ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| {
+                let dir = crate::cache::decode_dir(r.get(1)?, r.get(2)?, r.get(3)?);
+                Ok((r.get(0)?, dir.expect("a moved row decodes")))
+            })
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap()
@@ -508,36 +575,120 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let c = db(tmp.path());
         let tails = fill_old(&c, 40);
-        while trim_batch(&c, TRIM_BATCH).unwrap() == Batch::More {}
-        assert!(trimmed(&c).unwrap());
-        for ((_, cd), tail) in rows(&c).iter().zip(&tails) {
+        // A row with a NULL (the published table allows them) is dropped, not moved.
+        c.execute(
+            "INSERT INTO zipdir(pid, cver, eocd_off, cd) VALUES('null', 'c', 0, NULL)",
+            [],
+        )
+        .unwrap();
+        while move_batch(&c, TRIM_BATCH).unwrap() == Batch::More {}
+        assert!(migrated(&c).unwrap());
+        assert!(
+            !has_table(&c, "zipdir").unwrap(),
+            "the old table is dropped"
+        );
+        let moved = rows(&c);
+        assert_eq!(moved.len(), tails.len());
+        for ((_, cd), tail) in moved.iter().zip(&tails) {
             let keep = directory_start(tail, 0) as usize;
             assert_eq!(cd.as_slice(), &tail[keep..], "the directory, to the end");
             assert!(cd.len() < 4 << 10, "{} bytes", cd.len());
         }
+        let (deflated, stored): (i64, i64) = c
+            .query_row(
+                "SELECT SUM(codec = 1), SUM(length(dir)) FROM archive_dir",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let plain: usize = moved.iter().map(|(_, d)| d.len()).sum();
+        assert_eq!(deflated, 40, "kept deflated");
+        assert!((stored as usize) < plain, "{stored} of {plain} bytes");
+        // A downgraded build makes the old table again and fills it: it is moved the
+        // same way, and the rows already moved stay.
+        fill_old(&c, 3);
+        assert!(!migrated(&c).unwrap());
+        assert_eq!(move_batch(&c, TRIM_BATCH).unwrap(), Batch::Done);
+        assert!(migrated(&c).unwrap() && !has_table(&c, "zipdir").unwrap());
+        assert_eq!(rows(&c).len(), 40, "the same (pid, cver), kept once");
+    }
+
+    /// Rows an earlier build of the directory-only rule wrote (trimmed already, with
+    /// their stamp, its rule marker and possibly its rewrite marker): moved as they
+    /// are, their stamps kept; the rewrite runs once more for the space it frees.
+    #[test]
+    fn rows_of_the_earlier_rule_move_with_their_stamps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = db(tmp.path());
+        c.execute_batch(
+            "CREATE TABLE zipdir(pid TEXT, cver TEXT, eocd_off INTEGER, cd BLOB, \
+             last_access INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(pid, cver));
+             CREATE INDEX zipdir_lru ON zipdir(last_access);",
+        )
+        .unwrap();
+        let mut dirs = Vec::new();
+        for i in 0..40 {
+            let z = archive(i as u8);
+            let dir = z[directory_start(&z, 0) as usize..].to_vec();
+            c.execute(
+                "INSERT INTO zipdir(pid, cver, eocd_off, cd, last_access) VALUES(?1, 'c', ?2, ?3, ?4)",
+                params![format!("p{i}"), (z.len() - 22) as i64, dir, 1000 + i as i64],
+            )
+            .unwrap();
+            dirs.push(dir);
+        }
+        meta_set(&c, RULE_KEY, "2").unwrap();
+        meta_set(&c, COMPACTED_KEY, "1").unwrap();
+        assert!(!migrated(&c).unwrap() && !compacted(&c).unwrap());
+        assert_eq!(move_batch(&c, TRIM_BATCH).unwrap(), Batch::More);
+        // The process stops here; the next run goes on with the rows left.
+        drop(c);
+        let c = db(tmp.path());
+        assert_eq!(rows(&c).len(), TRIM_BATCH);
+        assert_eq!(old_rows(&c).len(), 40 - TRIM_BATCH);
+        while move_batch(&c, TRIM_BATCH).unwrap() == Batch::More {}
+        assert!(migrated(&c).unwrap() && !has_table(&c, "zipdir").unwrap());
+        let moved = rows(&c);
+        assert_eq!(moved.len(), 40);
+        for (i, ((pid, dir), want)) in moved.iter().zip(&dirs).enumerate() {
+            assert_eq!((pid.as_str(), dir), (format!("p{i}").as_str(), want));
+        }
+        let stamps: Vec<i64> = c
+            .prepare("SELECT last_access FROM archive_dir ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(stamps, (1000..1040).collect::<Vec<i64>>());
+        assert!(!compacted(&c).unwrap(), "rewritten once more");
     }
 
     #[test]
-    fn trimming_resumes_at_its_cursor_after_a_stop_between_batches() {
+    fn moving_resumes_after_a_stop_between_batches() {
         let tmp = tempfile::tempdir().unwrap();
         let c = db(tmp.path());
         fill_old(&c, 50);
-        assert_eq!(trim_batch(&c, TRIM_BATCH).unwrap(), Batch::More);
-        assert_eq!(trim_batch(&c, TRIM_BATCH).unwrap(), Batch::More);
+        // An earlier build's trimming stopped half way: its cursor is left.
+        meta_set(&c, CURSOR_KEY, "7").unwrap();
+        assert_eq!(move_batch(&c, TRIM_BATCH).unwrap(), Batch::More);
+        assert_eq!(move_batch(&c, TRIM_BATCH).unwrap(), Batch::More);
         // The process stops here: nothing but the committed batches remains.
         drop(c);
         let c = db(tmp.path());
-        assert!(!trimmed(&c).unwrap(), "the marker waits for the last row");
+        assert!(!migrated(&c).unwrap(), "the marker waits for the last row");
+        assert_eq!(rows(&c).len(), 2 * TRIM_BATCH);
+        let left = old_rows(&c);
+        assert_eq!(left.len(), 50 - 2 * TRIM_BATCH);
+        assert!(left.iter().all(|(_, cd)| cd.len() == TAIL));
+        assert_eq!(left[0].0, format!("p{}", 2 * TRIM_BATCH), "the first left");
+        // The rest: one more full batch, then the last.
+        assert_eq!(move_batch(&c, TRIM_BATCH).unwrap(), Batch::More);
+        assert_eq!(move_batch(&c, TRIM_BATCH).unwrap(), Batch::Done);
+        assert!(migrated(&c).unwrap());
         let r = rows(&c);
-        assert!(r[..2 * TRIM_BATCH].iter().all(|(_, cd)| cd.len() < TAIL));
-        assert!(r[2 * TRIM_BATCH..].iter().all(|(_, cd)| cd.len() == TAIL));
-        let at: i64 = meta_get(&c, CURSOR_KEY).unwrap().unwrap().parse().unwrap();
-        assert_eq!(at, 2 * TRIM_BATCH as i64);
-        // The rest, from the cursor: one more full batch, then the last.
-        assert_eq!(trim_batch(&c, TRIM_BATCH).unwrap(), Batch::More);
-        assert_eq!(trim_batch(&c, TRIM_BATCH).unwrap(), Batch::Done);
-        assert!(trimmed(&c).unwrap());
-        assert!(rows(&c).iter().all(|(_, cd)| cd.len() < TAIL));
+        assert_eq!(r.len(), 50);
+        assert!(r.iter().all(|(_, cd)| cd.len() < TAIL));
         assert_eq!(meta_get(&c, CURSOR_KEY).unwrap(), None);
     }
 
@@ -565,15 +716,16 @@ mod tests {
         assert!(!up.run(), "stopped at the full disk");
         assert_eq!(up.stats().upkeep, IndexUpkeep::Retrying);
         let c = Connection::open(&path).unwrap();
-        let r = rows(&c);
-        assert!(r[..TRIM_BATCH].iter().all(|(_, cd)| cd.len() < TAIL));
-        assert!(r[TRIM_BATCH..].iter().all(|(_, cd)| cd.len() == TAIL));
-        assert!(!trimmed(&c).unwrap());
+        assert_eq!(rows(&c).len(), TRIM_BATCH);
+        assert_eq!(old_rows(&c).len(), 40 - TRIM_BATCH);
+        assert!(!migrated(&c).unwrap());
         // Room again: the next run picks up where the last stopped.
         up.set_hook(None);
         assert!(up.run());
-        assert!(trimmed(&c).unwrap());
-        assert!(rows(&c).iter().all(|(_, cd)| cd.len() < TAIL));
+        assert!(migrated(&c).unwrap());
+        let r = rows(&c);
+        assert_eq!(r.len(), 40);
+        assert!(r.iter().all(|(_, cd)| cd.len() < TAIL));
         assert_eq!(up.stats().upkeep, IndexUpkeep::Done);
     }
 
@@ -599,7 +751,7 @@ mod tests {
             let mut m = m.lock();
             *m = (*m).max(wal_len(&d));
             // The cache connection is free between batches: this would deadlock.
-            c2.try_with(|c| c.query_row("SELECT COUNT(*) FROM zipdir", [], |_| Ok(())))
+            c2.try_with(|c| c.query_row("SELECT COUNT(*) FROM archive_dir", [], |_| Ok(())))
                 .unwrap();
             None
         })));
@@ -623,7 +775,7 @@ mod tests {
         let path = tmp.path().join("index.sqlite");
         let c = db(tmp.path());
         fill_old(&c, 100);
-        while trim_batch(&c, TRIM_BATCH).unwrap() == Batch::More {}
+        while move_batch(&c, TRIM_BATCH).unwrap() == Batch::More {}
         let live = Pages::read(&c).unwrap().live_bytes();
         let need = 3 * live + COMPACT_SLACK;
         assert_eq!(compact(&c, need - 1).unwrap(), Compaction::NoRoom { need });
@@ -638,9 +790,9 @@ mod tests {
         assert!(compacted(&c).unwrap());
         // Once: freed pages later are reused in place, the file is not rewritten
         // again, and no auto-vacuum mode is switched on.
-        c.execute("DELETE FROM zipdir", []).unwrap();
+        c.execute("DELETE FROM archive_dir", []).unwrap();
         fill_old(&c, 60);
-        c.execute("DELETE FROM zipdir", []).unwrap();
+        c.execute("DROP TABLE zipdir", []).unwrap();
         checkpoint(&c, "TRUNCATE").unwrap();
         let grown = std::fs::metadata(&path).unwrap().len();
         assert!(Pages::read(&c).unwrap().free_bytes() >= COMPACT_MIN);
@@ -653,7 +805,7 @@ mod tests {
         assert_eq!(mode, 0, "no auto-vacuum mode");
     }
 
-    /// A reader on another connection holds the WAL: trimming stops adding batches
+    /// A reader on another connection holds the WAL: moving stops adding batches
     /// once the backlog passes its bound, and goes on when the reader lets go;
     /// compaction is not done until its truncating checkpoint ran.
     #[test]
@@ -682,7 +834,7 @@ mod tests {
         let reader = Connection::open(&path).unwrap();
         reader.execute_batch("BEGIN").unwrap();
         let _: i64 = reader
-            .query_row("SELECT COUNT(*) FROM zipdir", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get(0))
             .unwrap();
         let mut batches = 0;
         let step = loop {
@@ -717,11 +869,11 @@ mod tests {
         let path = tmp.path().join("index.sqlite");
         let c = db(tmp.path());
         fill_old(&c, 100);
-        while trim_batch(&c, TRIM_BATCH).unwrap() == Batch::More {}
+        while move_batch(&c, TRIM_BATCH).unwrap() == Batch::More {}
         let reader = Connection::open(&path).unwrap();
         reader.execute_batch("BEGIN").unwrap();
         let _: i64 = reader
-            .query_row("SELECT COUNT(*) FROM zipdir", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
             compact(&c, u64::MAX).unwrap(),
@@ -738,57 +890,38 @@ mod tests {
         assert!(std::fs::metadata(&path).unwrap().len() < 4 << 20);
     }
 
-    /// A batch that fails inside its transaction (after one row of it was updated)
-    /// leaves no row and no cursor changed, as another connection sees them.
+    /// A batch that fails inside its transaction (after one row of it was moved)
+    /// leaves no row changed, as another connection sees them.
     #[test]
     fn a_batch_failing_half_way_changes_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("index.sqlite");
         let c = db(tmp.path());
         fill_old(&c, 40);
-        assert_eq!(trim_batch(&c, TRIM_BATCH).unwrap(), Batch::More);
-        // The second UPDATE of the next batch fails.
+        assert_eq!(move_batch(&c, TRIM_BATCH).unwrap(), Batch::More);
+        // The second insert of the next batch fails.
         c.execute_batch(
             "CREATE TEMP TABLE n(x);
-             CREATE TEMP TRIGGER fail_second BEFORE UPDATE ON main.zipdir BEGIN
+             CREATE TEMP TRIGGER fail_second BEFORE INSERT ON main.archive_dir BEGIN
                INSERT INTO n VALUES(1);
                SELECT RAISE(ABORT, 'database or disk is full') WHERE (SELECT COUNT(*) FROM n) >= 2;
              END;",
         )
         .unwrap();
-        assert!(trim_batch(&c, TRIM_BATCH).is_err());
+        assert!(move_batch(&c, TRIM_BATCH).is_err());
         let other = Connection::open(&path).unwrap();
-        let r = rows(&other);
-        assert!(r[..TRIM_BATCH].iter().all(|(_, cd)| cd.len() < TAIL));
-        assert!(
-            r[TRIM_BATCH..].iter().all(|(_, cd)| cd.len() == TAIL),
-            "the failed batch's first row is not trimmed either"
+        assert_eq!(rows(&other).len(), TRIM_BATCH);
+        let left = old_rows(&other);
+        assert_eq!(
+            left.len(),
+            40 - TRIM_BATCH,
+            "the failed batch's first row is not moved either"
         );
-        let at: i64 = meta_get(&other, CURSOR_KEY)
-            .unwrap()
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert_eq!(at, TRIM_BATCH as i64, "the cursor did not move");
+        assert!(left.iter().all(|(_, cd)| cd.len() == TAIL));
         c.execute_batch("DROP TRIGGER temp.fail_second").unwrap();
-        while trim_batch(&c, TRIM_BATCH).unwrap() == Batch::More {}
-        assert!(rows(&other).iter().all(|(_, cd)| cd.len() < TAIL));
-    }
-
-    /// An index from before the rows' stamp: two openers both see the old table;
-    /// the second finds the column already added, and that is not an error.
-    #[test]
-    fn a_second_opener_finds_the_stamp_column_already_added() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("index.sqlite");
-        let c = db(tmp.path());
-        c.execute_batch("DROP INDEX zipdir_lru; ALTER TABLE zipdir DROP COLUMN last_access;")
-            .unwrap();
-        let a = Connection::open(&path).unwrap();
-        let b = Connection::open(&path).unwrap();
-        crate::index::add_zipdir_stamp(&a).unwrap();
-        crate::index::add_zipdir_stamp(&b).unwrap();
-        drop(crate::index::Index::open(&path).unwrap());
+        while move_batch(&c, TRIM_BATCH).unwrap() == Batch::More {}
+        assert_eq!(rows(&other).len(), 40);
+        assert!(old_rows(&other).is_empty());
     }
 
     /// A reader holds the log and another connection's truncating checkpoint waits
@@ -809,7 +942,7 @@ mod tests {
         let reader = Connection::open(&path).unwrap();
         reader.execute_batch("BEGIN").unwrap();
         let _: i64 = reader
-            .query_row("SELECT COUNT(*) FROM zipdir", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get(0))
             .unwrap();
         let (p, (started, waiting)) = (path.clone(), std::sync::mpsc::channel());
         let other = std::thread::spawn(move || {
@@ -821,12 +954,12 @@ mod tests {
         waiting.recv().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert_eq!(up.step(), Step::Wait, "the backlog is unknown");
-        assert_eq!(meta_get(&c, CURSOR_KEY).unwrap(), None, "no batch");
-        assert!(rows(&c).iter().all(|(_, cd)| cd.len() == TAIL));
+        assert!(rows(&c).is_empty(), "no batch");
+        assert_eq!(old_rows(&c).len(), 40);
         reader.execute_batch("COMMIT").unwrap();
         other.join().unwrap();
         while up.step() == Step::More {}
-        assert!(trimmed(&c).unwrap());
+        assert!(migrated(&c).unwrap());
     }
 
     /// A store whose cache, and its upkeep driving the cache's bound.
@@ -853,10 +986,10 @@ mod tests {
         (z, up)
     }
 
-    /// `(rows, bytes)` of the table, as SQL counts them.
+    /// `(rows, stored bytes)` of the table, as SQL counts them.
     fn sql_totals(c: &Connection) -> (u64, u64) {
         c.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(length(cd)), 0) FROM zipdir",
+            "SELECT COUNT(*), COALESCE(SUM(length(dir)), 0) FROM archive_dir",
             [],
             |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
         )
@@ -884,7 +1017,7 @@ mod tests {
             if n == last {
                 let r = r.lock();
                 r.execute_batch("BEGIN").unwrap();
-                r.query_row("SELECT COUNT(*) FROM zipdir", [], |_| Ok(()))
+                r.query_row("SELECT COUNT(*) FROM sqlite_master", [], |_| Ok(()))
                     .unwrap();
             }
             None
@@ -896,7 +1029,7 @@ mod tests {
             }
         };
         assert_eq!(step, Step::Wait);
-        assert!(trimmed(&c).unwrap());
+        assert!(migrated(&c).unwrap());
         assert_eq!(rows(&c).len(), 40, "no eviction batch past the log's bound");
         assert_eq!(up.step(), Step::Wait, "still held");
         reader.lock().execute_batch("COMMIT").unwrap();
@@ -915,7 +1048,7 @@ mod tests {
         let path = tmp.path().join("index.sqlite");
         let c = db(tmp.path());
         fill_old(&c, 100);
-        while trim_batch(&c, TRIM_BATCH).unwrap() == Batch::More {}
+        while move_batch(&c, TRIM_BATCH).unwrap() == Batch::More {}
         let cache = Arc::new(CacheDb::open(&path).unwrap());
         let up = Upkeep::new(
             cache.clone(),
@@ -926,7 +1059,7 @@ mod tests {
         let reader = Connection::open(&path).unwrap();
         reader.execute_batch("BEGIN").unwrap();
         let _: i64 = reader
-            .query_row("SELECT COUNT(*) FROM zipdir", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get(0))
             .unwrap();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (s, l) = (stop.clone(), cache.clone());
@@ -935,7 +1068,9 @@ mod tests {
             while !s.load(std::sync::atomic::Ordering::SeqCst) {
                 let t0 = std::time::Instant::now();
                 l.try_with(|c| {
-                    c.query_row("SELECT cd FROM zipdir WHERE pid = 'p1'", [], |_| Ok(()))
+                    c.query_row("SELECT dir FROM archive_dir WHERE pid = 'p1'", [], |_| {
+                        Ok(())
+                    })
                 })
                 .unwrap();
                 worst = worst.max(t0.elapsed());
@@ -956,12 +1091,13 @@ mod tests {
         // More than a rewrite's worth of pages freed while the checkpoint waits.
         for i in 0..60 {
             c.execute(
-                "INSERT INTO zipdir(pid, cver, eocd_off, cd) VALUES(?1, 'c', 0, zeroblob(?2))",
+                "INSERT INTO archive_dir(pid, cver, eocd_off, codec, len, dir) \
+                 VALUES(?1, 'c', 0, 0, ?2, zeroblob(?2))",
                 params![format!("x{i}"), TAIL as i64],
             )
             .unwrap();
         }
-        c.execute("DELETE FROM zipdir WHERE pid LIKE 'x%'", [])
+        c.execute("DELETE FROM archive_dir WHERE pid LIKE 'x%'", [])
             .unwrap();
         assert!(Pages::read(&c).unwrap().free_bytes() >= COMPACT_MIN);
         for _ in 0..3 {
@@ -993,7 +1129,7 @@ mod tests {
         let path = tmp.path().join("index.sqlite");
         let c = db(tmp.path());
         fill_old(&c, 20);
-        while trim_batch(&c, TRIM_BATCH).unwrap() == Batch::More {}
+        while move_batch(&c, TRIM_BATCH).unwrap() == Batch::More {}
         let (_, bytes) = sql_totals(&c);
         c.execute_batch("ALTER TABLE meta RENAME TO meta_away")
             .unwrap();
@@ -1030,10 +1166,10 @@ mod tests {
         assert_eq!(z.stats(), sql);
 
         // The next start cannot count the rows: unknown, not zero, until a step counts.
-        c.execute_batch("ALTER TABLE zipdir RENAME TO zipdir_away")
+        c.execute_batch("ALTER TABLE archive_dir RENAME TO archive_dir_away")
             .unwrap();
         let (z, up) = with_cache(&path, bytes / 2, u64::MAX);
-        c.execute_batch("ALTER TABLE zipdir_away RENAME TO zipdir")
+        c.execute_batch("ALTER TABLE archive_dir_away RENAME TO archive_dir")
             .unwrap();
         let before = sql_totals(&c);
         z.put("later", "c", &tail(201));
@@ -1056,13 +1192,13 @@ mod tests {
         fill_old(&c, 40);
         let (z, up) = with_cache(&path, 4 << 10, 0);
         c.execute_batch(
-            "CREATE TRIGGER refuse BEFORE DELETE ON zipdir BEGIN
+            "CREATE TRIGGER refuse BEFORE DELETE ON archive_dir BEGIN
                SELECT RAISE(ABORT, 'disk I/O error');
              END;",
         )
         .unwrap();
         assert!(!up.run());
-        assert!(trimmed(&c).unwrap());
+        assert!(migrated(&c).unwrap());
         assert_eq!(up.stats().upkeep, IndexUpkeep::Retrying);
         assert_eq!(sql_totals(&c).0, 40);
         assert_eq!(z.stats(), sql_totals(&c));

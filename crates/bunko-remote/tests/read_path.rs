@@ -1331,6 +1331,78 @@ fn read_from(p: &Path, from: u64) -> Vec<u8> {
     out
 }
 
+/// The bytes a directory row stores for `dir`: deflated at level 6 unless that is not
+/// smaller (the rule, computed here on its own).
+fn stored(dir: &[u8]) -> u64 {
+    let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(6));
+    e.write_all(dir).unwrap();
+    (e.finish().unwrap().len()).min(dir.len()) as u64
+}
+
+/// `(pid, cver, eocd_off)` of the archive directories stored now, in order.
+fn dir_keys(db: &rusqlite::Connection) -> Vec<(String, String, i64)> {
+    db.prepare("SELECT pid, cver, eocd_off FROM archive_dir ORDER BY rowid")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+/// An older build's row: `(pid, cver, eocd_off, cd, stamp)`.
+type OldRow = (String, String, i64, Vec<u8>, i64);
+
+/// Make the index what an older build left: `archive_dir` emptied and `rows` in a
+/// `zipdir` table, in order. `published`: the published build's table (four columns,
+/// no stamp) and no marker; else the earlier build of the directory-only rule's (a
+/// stamp column, its rule marker 2 and its rewrite marker).
+fn older_build(db: &rusqlite::Connection, published: bool, rows: &[OldRow]) {
+    db.execute_batch(
+        "DELETE FROM archive_dir;
+         DELETE FROM meta WHERE k IN ('zipdir_rule', 'zipdir_compacted', 'zipdir_trim_at');",
+    )
+    .unwrap();
+    if published {
+        db.execute_batch(
+            "CREATE TABLE zipdir(pid TEXT, cver TEXT, eocd_off INTEGER, cd BLOB, \
+             PRIMARY KEY(pid, cver));",
+        )
+        .unwrap();
+    } else {
+        db.execute_batch(
+            "CREATE TABLE zipdir(pid TEXT, cver TEXT, eocd_off INTEGER, cd BLOB, \
+             last_access INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(pid, cver));
+             CREATE INDEX zipdir_lru ON zipdir(last_access);
+             INSERT INTO meta(k, v) VALUES('zipdir_rule', '2'), ('zipdir_compacted', '1');",
+        )
+        .unwrap();
+    }
+    for (pid, cver, eocd, cd, stamp) in rows {
+        if published {
+            db.execute(
+                "INSERT INTO zipdir(pid, cver, eocd_off, cd) VALUES(?1, ?2, ?3, ?4)",
+                rusqlite::params![pid, cver, eocd, cd],
+            )
+        } else {
+            db.execute(
+                "INSERT INTO zipdir(pid, cver, eocd_off, cd, last_access) VALUES(?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![pid, cver, eocd, cd, stamp],
+            )
+        }
+        .unwrap();
+    }
+}
+
+/// Rows in the old table (none once it is gone) and in the new one.
+fn old_and_new_rows(index: &Path) -> (i64, i64) {
+    let db = rusqlite::Connection::open(index).unwrap();
+    let count = |t: &str| -> i64 {
+        db.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))
+            .unwrap_or(0)
+    };
+    (count("zipdir"), count("archive_dir"))
+}
+
 /// The row of a listed archive is its central directory to the end, not the whole
 /// 256 KiB read; a new handle lists it again and reads its last block with no
 /// provider read (the block came with the tail read).
@@ -1348,7 +1420,7 @@ fn an_archive_row_holds_its_directory_only() {
         assert_eq!(st.zipdirs, 1, "{name}");
         assert_eq!(
             st.zipdir_bytes,
-            (zip.len() - cd) as u64,
+            stored(&zip[cd..]),
             "{name}: the directory and the end record, of a {TAIL}-byte read"
         );
         t.fake().reset_calls();
@@ -1394,7 +1466,7 @@ fn rows_keep_what_an_end_record_search_reads() {
         };
         assert_eq!(
             t.store.cache_stats().zipdir_bytes,
-            size - keep,
+            stored(&bytes[keep as usize..]),
             "{name}: {first:?}"
         );
         t.fake().reset_calls();
@@ -1464,25 +1536,17 @@ fn old_rows_shrink_and_the_index_gives_the_space_back_when_there_is_room() {
     }
     // From here on no room to compact (nor to cache anything new).
     free.store(0, Ordering::SeqCst);
-    // As an older version left the index: the whole tail read in every row.
+    // As the published build left the index: the whole tail read in every row.
     let index = tmp.path().join("cloud/s/index.sqlite");
     {
         let db = rusqlite::Connection::open(&index).unwrap();
-        let tail = &zip[zip.len() - TAIL..];
-        db.execute("UPDATE zipdir SET cd = ?1", [tail]).unwrap();
+        let tail = zip[zip.len() - TAIL..].to_vec();
+        let (pid, cver, eocd) = dir_keys(&db).remove(0);
+        let mut rows = vec![(pid, cver, eocd, tail.clone(), 0)];
         for i in 1..OLD_ROWS {
-            db.execute(
-                "INSERT INTO zipdir(pid, cver, eocd_off, cd) VALUES(?1, 'c', ?2, ?3)",
-                rusqlite::params![format!("gone{i}"), (zip.len() - 22) as i64, tail],
-            )
-            .unwrap();
+            rows.push((format!("gone{i}"), "c".into(), eocd, tail.clone(), 0));
         }
-        // An older version wrote neither marker.
-        db.execute(
-            "DELETE FROM meta WHERE k IN ('zipdir_rule', 'zipdir_compacted')",
-            [],
-        )
-        .unwrap();
+        older_build(&db, true, &rows);
         db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
             .unwrap();
     }
@@ -1492,14 +1556,15 @@ fn old_rows_shrink_and_the_index_gives_the_space_back_when_there_is_room() {
     let store = RemoteStore::open(cfg(), fake()).unwrap();
     assert!(store.wait_steady(WAIT));
     assert_eq!(
-        store.cache_stats().zipdir_bytes,
-        (OLD_ROWS * TAIL) as u64,
-        "not trimmed before the upkeep runs"
+        old_and_new_rows(&index),
+        (OLD_ROWS as i64, 0),
+        "not moved before the upkeep runs"
     );
     // No room to compact: the rows shrink, the file does not grow, and the status
     // says it is larger than its contents.
     assert!(!store.upkeep_now());
-    let per_row = (zip.len() - cd_offset(&zip)) as u64;
+    assert_eq!(old_and_new_rows(&index), (0, OLD_ROWS as i64));
+    let per_row = stored(&zip[cd_offset(&zip)..]);
     assert_eq!(store.cache_stats().zipdir_bytes, OLD_ROWS as u64 * per_row);
     let st = store.index_stats();
     let bunko_remote::upkeep::IndexUpkeep::WaitingForRoom { need } = st.upkeep else {
@@ -1567,29 +1632,19 @@ fn an_index_over_its_bound_before_trimming_keeps_every_row() {
     }
     let index = tmp.path().join("cloud/s/index.sqlite");
     let rows = || -> i64 {
-        rusqlite::Connection::open(&index)
-            .unwrap()
-            .query_row("SELECT COUNT(*) FROM zipdir", [], |r| r.get(0))
-            .unwrap()
+        let (old, new) = old_and_new_rows(&index);
+        old + new
     };
     {
         let db = rusqlite::Connection::open(&index).unwrap();
-        let tail = &zip[zip.len() - TAIL..];
+        let tail = zip[zip.len() - TAIL..].to_vec();
         // The real archive's row is the first and the least recently used.
-        db.execute("UPDATE zipdir SET cd = ?1, last_access = 0", [tail])
-            .unwrap();
+        let (pid, cver, eocd) = dir_keys(&db).remove(0);
+        let mut rows = vec![(pid, cver, eocd, tail.clone(), 0)];
         for i in 1..OLD_ROWS {
-            db.execute(
-                "INSERT INTO zipdir(pid, cver, eocd_off, cd, last_access) VALUES(?1, 'c', ?2, ?3, ?4)",
-                rusqlite::params![format!("gone{i}"), (zip.len() - 22) as i64, tail, i as i64],
-            )
-            .unwrap();
+            rows.push((format!("gone{i}"), "c".into(), eocd, tail.clone(), i as i64));
         }
-        db.execute(
-            "DELETE FROM meta WHERE k IN ('zipdir_rule', 'zipdir_compacted')",
-            [],
-        )
-        .unwrap();
+        older_build(&db, true, &rows);
     }
     let store = RemoteStore::open(cfg(), fake()).unwrap();
     assert!(store.wait_steady(WAIT));
@@ -1598,7 +1653,11 @@ fn an_index_over_its_bound_before_trimming_keeps_every_row() {
     assert_eq!(rows(), OLD_ROWS as i64, "no row deleted at open");
     assert_eq!(list(&store), 0, "the earliest row is still there");
     assert!(store.upkeep_now());
-    assert_eq!(rows(), OLD_ROWS as i64, "trimmed, every row fits");
+    assert_eq!(
+        old_and_new_rows(&index),
+        (0, OLD_ROWS as i64),
+        "moved, every row fits"
+    );
     let st = store.cache_stats();
     assert_eq!(st.zipdirs, OLD_ROWS as u64);
     assert!(st.zipdir_bytes < bound, "{st:?}");
@@ -1606,6 +1665,184 @@ fn an_index_over_its_bound_before_trimming_keeps_every_row() {
     let store = RemoteStore::open(cfg(), fake()).unwrap();
     assert!(store.wait_steady(WAIT));
     assert_eq!(list(&store), 0, "listed from its row after a restart");
+}
+
+/// The migration from either older format (the published build's whole tails, or the
+/// earlier build's trimmed directories with their stamps), stopped after its first
+/// batch and resumed after a restart: at the end no `zipdir` table, every row there,
+/// and the byte total what SQL counts. Throughout, a directory already moved and one
+/// still in the old table list with no provider read; a directory first listed during
+/// the migration goes to the new table.
+#[test]
+fn the_migration_from_either_older_format_resumes_and_reads_nothing_twice() {
+    const ROWS: usize = 40;
+    let (v, vm) = archive(3, 2 << 20, 130);
+    let (w, wm) = archive(4, 2 << 20, 131);
+    let (x, xm) = archive(2, 2 << 20, 132);
+    for published in [true, false] {
+        let tmp = TempDir::new().unwrap();
+        let cfg = || {
+            let mut c = config(&tmp);
+            c.upkeep = false;
+            c
+        };
+        let fake = || {
+            let f = FakeBackend::webdav_cas();
+            for (name, z) in [("v", &v), ("w", &w), ("x", &x)] {
+                f.reader_put(&format!("{FOLDER}/S/{name}.cbz"), z);
+            }
+            f
+        };
+        let list = |store: &Arc<RemoteStore<FakeBackend>>, name: &str, n: usize| {
+            store.backend().reset_calls();
+            let mut f = store.open(&store.root().join(name)).unwrap();
+            assert_eq!(read_central_directory(&mut f).unwrap().len(), n, "{name}");
+            store.backend().calls(FakeOp::Read)
+        };
+        let index = tmp.path().join("cloud/s/index.sqlite");
+        {
+            let store = RemoteStore::open(cfg(), fake()).unwrap();
+            assert!(store.wait_steady(WAIT));
+            list(&store, "S/v.cbz", vm.len());
+            list(&store, "S/w.cbz", wm.len());
+            assert!(store.upkeep_now());
+        }
+        {
+            let db = rusqlite::Connection::open(&index).unwrap();
+            let keys = dir_keys(&db);
+            let key = |z: &[u8]| {
+                let eocd = (z.len() - 22) as i64;
+                keys.iter().find(|k| k.2 == eocd).unwrap().clone()
+            };
+            let row = |z: &[u8]| {
+                if published {
+                    z[z.len() - TAIL..].to_vec()
+                } else {
+                    z[cd_offset(z)..].to_vec()
+                }
+            };
+            // v's row first, w's last, rows of archives that are gone between.
+            let (vp, vc, ve) = key(&v);
+            let (wp, wc, we) = key(&w);
+            let mut rows = vec![(vp, vc, ve, row(&v), 0)];
+            for i in 1..ROWS - 1 {
+                rows.push((format!("gone{i}"), "c".into(), ve, row(&v), i as i64));
+            }
+            rows.push((wp, wc, we, row(&w), ROWS as i64));
+            older_build(&db, published, &rows);
+        }
+        {
+            let store = RemoteStore::open(cfg(), fake()).unwrap();
+            assert!(store.wait_steady(WAIT));
+            // The first batch, then a stop (a full disk).
+            store.set_upkeep_hook(Some(Arc::new(|n| {
+                (n == 1).then(|| {
+                    rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                        Some("database or disk is full".into()),
+                    )
+                })
+            })));
+            assert!(!store.upkeep_now());
+            let (old, new) = old_and_new_rows(&index);
+            assert!(
+                new > 0 && old > 0 && old + new == ROWS as i64,
+                "{old} + {new}"
+            );
+            assert_eq!(list(&store, "S/v.cbz", vm.len()), 0, "moved");
+            assert_eq!(list(&store, "S/w.cbz", wm.len()), 0, "from the old table");
+            assert!(list(&store, "S/x.cbz", xm.len()) > 0, "never listed before");
+            assert_eq!(
+                old_and_new_rows(&index),
+                (old, new + 1),
+                "x's row went to the new table"
+            );
+        }
+        let store = RemoteStore::open(cfg(), fake()).unwrap();
+        assert!(store.wait_steady(WAIT));
+        assert_eq!(list(&store, "S/w.cbz", wm.len()), 0, "from the old table");
+        assert!(store.upkeep_now());
+        assert_eq!(old_and_new_rows(&index), (0, ROWS as i64 + 1));
+        let gone: bool = rusqlite::Connection::open(&index)
+            .unwrap()
+            .prepare("SELECT 1 FROM sqlite_master WHERE name = 'zipdir'")
+            .unwrap()
+            .exists([])
+            .unwrap();
+        assert!(!gone, "the old table is dropped");
+        drop(store);
+        let store = RemoteStore::open(cfg(), fake()).unwrap();
+        assert!(store.wait_steady(WAIT));
+        for (name, n) in [
+            ("S/v.cbz", vm.len()),
+            ("S/w.cbz", wm.len()),
+            ("S/x.cbz", xm.len()),
+        ] {
+            assert_eq!(list(&store, name, n), 0, "{name}");
+        }
+        let sql: (i64, i64) = rusqlite::Connection::open(&index)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*), SUM(length(dir)) FROM archive_dir",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let st = store.cache_stats();
+        assert_eq!((st.zipdirs, st.zipdir_bytes), (sql.0 as u64, sql.1 as u64));
+    }
+}
+
+/// A directory row that does not decode (its bytes damaged, or a wrong length) is a
+/// miss: the archive's directory is read from the provider again and stored again,
+/// and after a restart it lists with no provider read.
+#[test]
+fn a_damaged_directory_row_is_read_again_and_heals() {
+    let (zip, members) = archive(3, 2 << 20, 140);
+    for damage in [
+        "UPDATE archive_dir SET dir = zeroblob(length(dir))",
+        "UPDATE archive_dir SET len = len + 1",
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let cfg = || {
+            let mut c = config(&tmp);
+            c.upkeep = false;
+            c
+        };
+        let fake = || {
+            let f = FakeBackend::webdav_cas();
+            f.reader_put(&format!("{FOLDER}/S/v.cbz"), &zip);
+            f
+        };
+        let list = |store: &Arc<RemoteStore<FakeBackend>>| {
+            store.backend().reset_calls();
+            let mut f = store.open(&store.root().join("S/v.cbz")).unwrap();
+            assert_eq!(read_central_directory(&mut f).unwrap().len(), members.len());
+            store.backend().calls(FakeOp::Read)
+        };
+        let index = tmp.path().join("cloud/s/index.sqlite");
+        {
+            let store = RemoteStore::open(cfg(), fake()).unwrap();
+            assert!(store.wait_steady(WAIT));
+            assert!(list(&store) > 0);
+        }
+        rusqlite::Connection::open(&index)
+            .unwrap()
+            .execute(damage, [])
+            .unwrap();
+        {
+            let store = RemoteStore::open(cfg(), fake()).unwrap();
+            assert!(store.wait_steady(WAIT));
+            assert!(list(&store) > 0, "{damage}: read again");
+        }
+        let store = RemoteStore::open(cfg(), fake()).unwrap();
+        assert!(store.wait_steady(WAIT));
+        assert_eq!(list(&store), 0, "{damage}: stored again");
+        assert_eq!(
+            store.cache_stats().zipdir_bytes,
+            stored(&zip[cd_offset(&zip)..])
+        );
+    }
 }
 
 /// Measurement, run by hand (`--run-ignored only`): the upkeep of an index holding a
@@ -1637,33 +1874,31 @@ fn measure_the_upkeep_of_old_rows() {
         assert!(store.upkeep_now());
     }
     let index = tmp.path().join("cloud/s/index.sqlite");
+    // `MEASURE_FROM=earlier`: rows as the earlier build of the directory-only rule
+    // left them; else as the published build did.
+    let published = std::env::var("MEASURE_FROM").as_deref() != Ok("earlier");
     {
         let mut db = rusqlite::Connection::open(&index).unwrap();
-        let tail = &zip[zip.len() - TAIL..];
+        let row = if published {
+            zip[zip.len() - TAIL..].to_vec()
+        } else {
+            zip[cd_offset(&zip)..].to_vec()
+        };
         let tx = db.transaction().unwrap();
-        tx.execute("UPDATE zipdir SET cd = ?1", [tail]).unwrap();
+        let (pid, cver, eocd) = dir_keys(&tx).remove(0);
+        let mut rows = vec![(pid, cver, eocd, row.clone(), 0)];
         for i in 1..ROWS {
-            tx.execute(
-                "INSERT INTO zipdir(pid, cver, eocd_off, cd) VALUES(?1, 'c', ?2, ?3)",
-                rusqlite::params![format!("gone{i}"), (zip.len() - 22) as i64, tail],
-            )
-            .unwrap();
+            rows.push((format!("gone{i}"), "c".into(), eocd, row.clone(), i as i64));
         }
-        tx.execute(
-            "DELETE FROM meta WHERE k IN ('zipdir_rule', 'zipdir_compacted')",
-            [],
-        )
-        .unwrap();
+        older_build(&tx, published, &rows);
         tx.commit().unwrap();
         db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
             .unwrap();
     }
     let len = || std::fs::metadata(&index).unwrap().len();
     let rows = || -> i64 {
-        rusqlite::Connection::open(&index)
-            .unwrap()
-            .query_row("SELECT COUNT(*) FROM zipdir", [], |r| r.get(0))
-            .unwrap()
+        let (old, new) = old_and_new_rows(&index);
+        old + new
     };
     let before = len();
     let rows_before = rows();
@@ -1675,7 +1910,9 @@ fn measure_the_upkeep_of_old_rows() {
     let rows_open = rows();
     free.store(0, std::sync::atomic::Ordering::SeqCst);
     let t0 = Instant::now();
-    assert!(!store.upkeep_now());
+    // The published build's rows free enough to need room for the rewrite; the
+    // earlier build's were small already, and nothing is worth rewriting.
+    assert_eq!(store.upkeep_now(), !published);
     let trim = t0.elapsed();
     let trimmed = len();
     let rows_trimmed = rows();
@@ -1688,12 +1925,16 @@ fn measure_the_upkeep_of_old_rows() {
     let rows_after = rows();
     let c = store.cache_stats();
     eprintln!(
-        "MEASURE rows: before={rows_before} after_open={rows_open} after_trim={rows_trimmed} \
+        "MEASURE from={} rows: before={rows_before} after_open={rows_open} after_trim={rows_trimmed} \
          after_compaction={rows_after}; index bytes: before={before} after_trim={trimmed} \
          (reclaimable {}) after_compaction={after}; zipdir_bytes={} (zipdirs {}); \
          open={open:?} trim={trim:?} compaction={compact:?}",
-        st.reclaimable_bytes, c.zipdir_bytes, c.zipdirs
+        if published { "published" } else { "earlier" },
+        st.reclaimable_bytes,
+        c.zipdir_bytes,
+        c.zipdirs
     );
+    assert_eq!(old_and_new_rows(&index).0, 0, "the old table is gone");
     assert_eq!(
         (rows_open, rows_trimmed, rows_after),
         (ROWS as i64, ROWS as i64, ROWS as i64),
@@ -2366,7 +2607,7 @@ fn a_missing_folder_on_a_full_disk_is_made_once_the_spool_is_gone() {
     assert!(dir.join("index.sqlite").is_file() && dir.join("state.sqlite").is_file());
 }
 
-/// An index from before the rows' stamp, on a disk too full for the schema change:
+/// An index from before the `archive_dir` table, on a disk too full for the schema change:
 /// the store removes its spool files, tries once more, and opens with the change.
 #[test]
 fn an_older_index_whose_schema_change_finds_no_room_opens_after_the_spool_goes() {
@@ -2382,11 +2623,17 @@ fn an_older_index_whose_schema_change_finds_no_room_opens_after_the_spool_goes()
         assert_eq!(read_central_directory(&mut f).unwrap().len(), members.len());
         drop(s.local_path(&s.root().join("S/a.cbz"), None).unwrap());
     }
-    // As an older version left it: no stamp column, no eviction-order index.
-    rusqlite::Connection::open(dir.join("index.sqlite"))
-        .unwrap()
-        .execute_batch("DROP INDEX zipdir_lru; ALTER TABLE zipdir DROP COLUMN last_access;")
-        .unwrap();
+    // As the published build left it: its `zipdir` row, no `archive_dir` table.
+    {
+        let db = rusqlite::Connection::open(dir.join("index.sqlite")).unwrap();
+        let (pid, cver, eocd) = dir_keys(&db).remove(0);
+        older_build(
+            &db,
+            true,
+            &[(pid, cver, eocd, a[a.len() - TAIL..].to_vec(), 0)],
+        );
+        db.execute_batch("DROP TABLE archive_dir").unwrap();
+    }
     assert!(du(&dir.join("spool")) > 0);
     let tries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut c = config(&tmp);
@@ -2404,7 +2651,7 @@ fn an_older_index_whose_schema_change_finds_no_room_opens_after_the_spool_goes()
     assert_eq!(du(&dir.join("spool")), 0, "the spool went for the retry");
     let has: bool = rusqlite::Connection::open(dir.join("index.sqlite"))
         .unwrap()
-        .prepare("SELECT 1 FROM pragma_table_info('zipdir') WHERE name = 'last_access'")
+        .prepare("SELECT 1 FROM sqlite_master WHERE name = 'archive_dir'")
         .unwrap()
         .exists([])
         .unwrap();

@@ -208,9 +208,10 @@ them.
   already stored takes effect at the next start: the least recently used files go
   first.
 - **Archive directories.** The archives' directories kept in the library index get
-  2 % of the disk, at most 256 MiB. That bounds those rows only: the index file
-  also holds the library's file list, which has no budget and grows with the
-  library. The first start after updating from an earlier 0.8 build trims the
+  2 % of the disk, at most 256 MiB. They are kept compressed, and the budget counts
+  their compressed size. That bounds those rows only: the index file also holds the
+  library's file list, which has no budget and grows with the library. The first
+  start after updating from an earlier 0.8 build trims and compresses the
   directory rows those builds wrote, in the background, then rewrites the index
   file once to give the space back, when there is room for the rewrite; the
   storage status says how much room that needs meanwhile. The file shrinks as soon

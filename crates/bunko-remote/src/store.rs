@@ -535,7 +535,8 @@ pub(crate) struct Core<B: Backend> {
     pub(crate) budgets: crate::room::Budgets,
     /// The free space the store keeps.
     pub(crate) room: Arc<crate::room::Room>,
-    /// The index upkeep: old archive directories trimmed, the file compacted.
+    /// The index upkeep: old archive directories moved (trimmed, deflated), the file
+    /// compacted.
     pub(crate) upkeep: Arc<crate::upkeep::Upkeep>,
     pub blocks: BlockCache,
     pub spool: Arc<Spool>,
