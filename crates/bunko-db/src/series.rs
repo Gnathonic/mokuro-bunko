@@ -176,10 +176,6 @@ const SELECT_SERIES_FACTS_ALL: &str = "SELECT series_key, series_title, external
     synonyms, tag, unit, facts_updated_at, spine_offset, volume_offsets, updated_by, updated_at \
     FROM series_facts";
 
-fn unicode_json(v: &Value) -> String {
-    pyfmt::dumps(v, JsonStyle::DEFAULT_UNICODE)
-}
-
 fn unicode_json_map(m: &Map<String, Value>) -> String {
     let mut out = String::from("{");
     for (i, (k, v)) in m.iter().enumerate() {
@@ -195,15 +191,7 @@ fn unicode_json_map(m: &Map<String, Value>) -> String {
 }
 
 fn ascii_json_list(items: &[Value]) -> String {
-    let mut out = String::from("[");
-    for (i, v) in items.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        pyfmt::write_value(&mut out, v, JsonStyle::DEFAULT_ASCII);
-    }
-    out.push(']');
-    out
+    pyfmt::dumps_array(items, JsonStyle::DEFAULT_ASCII)
 }
 
 impl Database {
@@ -246,7 +234,7 @@ impl Database {
 
     /// Insert or replace one series' facts and shelf alignment (`updated_at` = now).
     pub fn put_series_facts(&self, row: &SeriesFacts) -> Result<()> {
-        let synonyms = unicode_json(&Value::Array(row.synonyms.clone()));
+        let synonyms = pyfmt::dumps_array(&row.synonyms, JsonStyle::DEFAULT_UNICODE);
         self.write(|conn| {
             conn.prepare_cached(
                 "INSERT INTO series_facts (series_key, series_title, external_ids, titles, \
@@ -784,6 +772,52 @@ mod tests {
             got.titles.is_empty() && got.synonyms.is_empty(),
             "corrupt JSON degrades"
         );
+    }
+
+    /// S17: writing borrowed `synonyms` through `pyfmt::dumps_array` stores the exact
+    /// same bytes as `pyfmt::dumps(&Value::Array(synonyms.clone()), DEFAULT_UNICODE)`
+    /// across empty arrays, nested maps, control characters, floats, and Unicode.
+    #[test]
+    fn borrowed_synonyms_match_dumps_byte_for_byte() {
+        let (_dir, db) = temp_db();
+        let cases: Vec<Vec<Value>> = vec![
+            vec![],
+            vec![json!("plain"), json!("\u{1F600}"), json!("日本")],
+            vec![
+                json!({"nested": [1, 2.0, 1e-5, true, null, "a\nb\t\u{0007}\"\\"]}),
+                json!([{"z": 0.0, "a": -42}, []]),
+                json!(1e20),
+            ],
+        ];
+        for (i, synonyms) in cases.iter().enumerate() {
+            let expected =
+                pyfmt::dumps(&Value::Array(synonyms.clone()), JsonStyle::DEFAULT_UNICODE);
+            assert_eq!(
+                pyfmt::dumps_array(synonyms, JsonStyle::DEFAULT_UNICODE),
+                expected
+            );
+            assert_eq!(
+                pyfmt::dumps_array(synonyms, JsonStyle::DEFAULT_ASCII),
+                pyfmt::dumps(&Value::Array(synonyms.clone()), JsonStyle::DEFAULT_ASCII)
+            );
+            assert_eq!(
+                pyfmt::dumps_array(synonyms, JsonStyle::COMPACT_ASCII),
+                pyfmt::dumps(&Value::Array(synonyms.clone()), JsonStyle::COMPACT_ASCII)
+            );
+            let mut row = facts(&format!("syn_{i}"), None);
+            row.synonyms = synonyms.clone();
+            db.put_series_facts(&row).unwrap();
+            let stored: String = db
+                .with_writer_connection(|c| {
+                    c.query_row(
+                        "SELECT synonyms FROM series_facts WHERE series_key = ?",
+                        [&row.series_key],
+                        |r| r.get(0),
+                    )
+                })
+                .unwrap();
+            assert_eq!(stored, expected, "case {i}");
+        }
     }
 
     #[test]
