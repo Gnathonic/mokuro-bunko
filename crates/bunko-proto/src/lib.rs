@@ -19,6 +19,10 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 pub const PROTOCOL_VERSION: u32 = 3;
+/// Capability flag negotiated in [`RegisterRequest::capabilities`] and
+/// [`RegisterReply::capabilities`]: both sides understand negotiated benchmark modes
+/// (`quick` / `full`) and explicit outcomes / coverage on [`Event::BenchDone`].
+pub const CAP_BENCH_MODES: &str = "bench-modes-v1";
 pub const PROCESSOR_ROOT: &str = "/_processor";
 pub const ARCHIVES_ROOT: &str = "/mokuro-reader/";
 
@@ -184,6 +188,16 @@ pub struct RegisterRequest {
     /// processor is offered no work from its first frame on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub availability: Option<Availability>,
+    /// Optional protocol capabilities advertised by this processor (e.g.
+    /// [`CAP_BENCH_MODES`]). Omitted by older processors.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+}
+
+impl RegisterRequest {
+    pub fn supports(&self, cap: &str) -> bool {
+        self.capabilities.iter().any(|c| c == cap)
+    }
 }
 
 /// A processor's own pause (GUI.md §3). The library stops offering work to a paused
@@ -377,6 +391,16 @@ pub struct RegisterReply {
     /// None: a library that does not say (the processor fetches every engine's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engines: Option<Vec<EngineWant>>,
+    /// Optional protocol capabilities advertised by this library (e.g.
+    /// [`CAP_BENCH_MODES`]). Omitted by older libraries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+}
+
+impl RegisterReply {
+    pub fn supports(&self, cap: &str) -> bool {
+        self.capabilities.iter().any(|c| c == cap)
+    }
 }
 
 /// One engine a library runs (`RegisterReply.engines`).
@@ -564,6 +588,26 @@ pub enum Op {
     Heartbeat,
 }
 
+/// Negotiated benchmark mode, separate from `precision_only` and `budget_seconds`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BenchMode {
+    /// Complete search: precision, placement, and width search with full windows.
+    #[default]
+    Full,
+    /// Single fixed-width baseline preview on current settings; never authoritative.
+    Quick,
+}
+
+impl BenchMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BenchMode::Full => "full",
+            BenchMode::Quick => "quick",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BenchOp {
     pub bid: String,
@@ -574,10 +618,20 @@ pub struct BenchOp {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub precision_only: bool,
     /// The search's time budget in seconds, when the library bounds it below the
-    /// processor's own (a benchmark that volumes wait for). Past it no trial starts and
-    /// the best measured so far is the result.
+    /// processor's own. Past it no new trial or refeed starts, and an incomplete
+    /// search is marked incomplete rather than complete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_seconds: Option<f64>,
+    /// Negotiated benchmark mode (`quick` or `full`). Omitted (`None`) for legacy
+    /// processors that did not advertise [`CAP_BENCH_MODES`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<BenchMode>,
+}
+
+impl BenchOp {
+    pub fn effective_mode(&self) -> BenchMode {
+        self.mode.unwrap_or(BenchMode::Full)
+    }
 }
 
 // --- events: processor → library ---------------------------------------------------------
@@ -1015,6 +1069,52 @@ mod tests {
             !serde_json::to_string(&old)
                 .unwrap()
                 .contains("engine_revisions")
+        );
+    }
+
+    #[test]
+    fn bench_mode_and_capabilities_are_backwards_compatible() {
+        let legacy_reg: RegisterRequest = serde_json::from_str(r#"{"protocol":3}"#).unwrap();
+        assert!(!legacy_reg.supports(CAP_BENCH_MODES));
+        assert!(
+            !serde_json::to_string(&legacy_reg)
+                .unwrap()
+                .contains("capabilities")
+        );
+        let modern_reg = RegisterRequest {
+            capabilities: vec![CAP_BENCH_MODES.to_string()],
+            ..legacy_reg
+        };
+        let wire = serde_json::to_string(&modern_reg).unwrap();
+        assert!(wire.contains(CAP_BENCH_MODES));
+        assert!(
+            serde_json::from_str::<RegisterRequest>(&wire)
+                .unwrap()
+                .supports(CAP_BENCH_MODES)
+        );
+
+        let legacy_bench: BenchOp = serde_json::from_str(
+            r#"{"bid":"b1","spec":{"id":"g-1","name":"hayai","engine":"hayai-nova"},"sample":"/s","pages":16}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_bench.mode, None);
+        assert_eq!(legacy_bench.effective_mode(), BenchMode::Full);
+        assert!(
+            !serde_json::to_string(&legacy_bench)
+                .unwrap()
+                .contains("mode")
+        );
+        let quick_bench = BenchOp {
+            mode: Some(BenchMode::Quick),
+            ..legacy_bench
+        };
+        let wire = serde_json::to_string(&quick_bench).unwrap();
+        assert!(wire.contains(r#""mode":"quick""#), "{wire}");
+        assert_eq!(
+            serde_json::from_str::<BenchOp>(&wire)
+                .unwrap()
+                .effective_mode(),
+            BenchMode::Quick
         );
     }
 }

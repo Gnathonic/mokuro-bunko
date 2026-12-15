@@ -9,19 +9,30 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use bunko_core::generations::{Generation, parse_bench_spec};
-use bunko_proto::{BenchOp, Event, Op, PoolsSpec, RowSpec};
+use bunko_proto::{BenchMode, BenchOp, CAP_BENCH_MODES, Event, Op, PoolsSpec, RowSpec};
+use bunko_sched::bench::{BENCH_QUICK_BUDGET_SECONDS, BENCH_SHORT_WINDOW_SECONDS};
 use bunko_sched::precision as policy;
 use bunko_sched::py::as_float;
 use serde_json::{Map, Value, json};
 
 use super::claim::catalog_can_run;
-use super::{Msg, Scheduler};
+use super::{ConfirmDue, ConfirmKey, FullBenchKind, Msg, Scheduler};
 use crate::ocr::profiles::{POOL_AUTO, profile_key};
 use crate::ocr::types::{Job, LOCAL};
 
 pub const BENCH_MAX_TRIALS: i64 = 8;
 pub const BENCH_BUDGET_SECONDS: f64 = 900.0;
 pub const BENCH_SLACK_SECONDS: f64 = 1800.0;
+/// Separate server watchdog for model download, load, and warm-up (`phase == "loading"`).
+pub const BENCH_LOAD_WARMUP_WATCHDOG_SECONDS: f64 = 1200.0;
+/// Separate server watchdog for quick preview measurement (`phase == "measuring"`).
+pub const BENCH_QUICK_WATCHDOG_SECONDS: f64 = 120.0;
+/// Watchdog when a measuring benchmark produces no progress or trial updates.
+pub const BENCH_NO_EMISSION_WATCHDOG_SECONDS: f64 = 180.0;
+/// How long an in-memory quick preview remains valid for display before expiring.
+pub const BENCH_PREVIEW_TTL_SECONDS: f64 = 86_400.0;
+const BENCH_CONFIRM_BACKOFF_INITIAL_SECONDS: f64 = 60.0;
+const BENCH_CONFIRM_BACKOFF_MAX_SECONDS: f64 = 3600.0;
 pub const DEFAULT_SAMPLE_PAGES: i64 = 32;
 pub const MIN_SAMPLE_PAGES: i64 = 4;
 pub const MAX_SAMPLE_PAGES: i64 = 512;
@@ -40,6 +51,12 @@ pub struct BenchRequest {
     pub processor: String,
     pub autobench: bool,
     pub precision_only: bool,
+    /// Negotiated benchmark mode (`Full` by default for manual requests).
+    pub mode: BenchMode,
+    /// Idle-time confirmation queued after a quick preview; yields to arriving work.
+    pub background_confirm: bool,
+    /// Originally required full search kind when starting a quick autobench.
+    pub full_kind: Option<FullBenchKind>,
 }
 
 /// One queued or running benchmark.
@@ -53,6 +70,16 @@ pub struct BenchRun {
     pub draft: bool,
     pub autobench: bool,
     pub precision_only: bool,
+    pub mode: BenchMode,
+    pub background_confirm: bool,
+    pub full_kind: Option<FullBenchKind>,
+    pub confirm_key: Option<ConfirmKey>,
+    /// Snapshot of the saved row and effective pools at enqueue time, to reject stale
+    /// completions if the row changed while the benchmark was running.
+    pub row_snapshot: Option<(Generation, PoolsSpec)>,
+    /// Set to true by `complete_done` ONLY after every server-side completeness and
+    /// provenance check succeeds for a full/precision-only result.
+    pub verified_complete: bool,
     pub pages: i64,
     pub data: Map<String, Value>,
     pub started_mono: Option<f64>,
@@ -100,6 +127,15 @@ impl BenchRun {
     }
 }
 
+/// An in-memory quick preview estimate kept with provenance and expiry; never written to
+/// `.ocr-bench.json` or processor profiles.
+#[derive(Clone, Debug)]
+pub struct PreviewEntry {
+    pub key: ConfirmKey,
+    pub data: Map<String, Value>,
+    pub expires_mono: f64,
+}
+
 #[derive(Default, Debug)]
 pub struct BenchState {
     /// One FIFO line per machine.
@@ -108,6 +144,8 @@ pub struct BenchState {
     pub order: Vec<(String, String)>,
     /// The last result of each `(key, machine)`.
     pub recent: indexmap::IndexMap<(String, String), Map<String, Value>>,
+    /// Non-authoritative quick previews kept separately in memory with provenance & TTL.
+    pub previews: HashMap<(String, String), PreviewEntry>,
     /// Machines whose line holds (and pre-empted) their OCR.
     pub holding: HashMap<String, Vec<Value>>,
     /// The autobench runs of processors that dropped off, by name, kept for their
@@ -425,6 +463,7 @@ fn int_of(v: &Value) -> Option<i64> {
 /// `_workers_to_apply` / `_capacity_to_apply`: the runner's table, then each width the
 /// spec pins and the search left alone — the pin when the winning trial ran at it,
 /// `"auto"` otherwise (a benchmark never persists what it did not measure).
+#[allow(dead_code)]
 fn table_to_apply(
     best: Option<&Value>,
     pins: &std::collections::BTreeMap<String, u32>,
@@ -452,6 +491,255 @@ fn table_to_apply(
         );
     }
     table
+}
+
+/// Verified whole-table projection for Apply: preserves every pin whose key was not
+/// searched or omitted by the runner, only resetting a pin to `"auto"` when the search
+/// ran that key and the winning trial actually ran at a different width.
+fn table_to_apply_verified(
+    best: Option<&Value>,
+    pins: &std::collections::BTreeMap<String, u32>,
+    ran: Option<&Value>,
+    searched: bool,
+) -> Map<String, Value> {
+    let mut table: Map<String, Value> = best
+        .and_then(Value::as_object)
+        .map(|t| {
+            t.iter()
+                .filter_map(|(k, v)| int_of(v).map(|n| (k.clone(), json!(n))))
+                .collect()
+        })
+        .unwrap_or_default();
+    for (key, pin) in pins {
+        if table.contains_key(key) {
+            continue;
+        }
+        if !searched {
+            table.insert(key.clone(), json!(pin));
+            continue;
+        }
+        match ran.and_then(|r| r.get(key)).and_then(int_of) {
+            Some(n) if n != i64::from(*pin) => {
+                table.insert(key.clone(), json!(POOL_AUTO));
+            }
+            _ => {
+                table.insert(key.clone(), json!(pin));
+            }
+        }
+    }
+    table
+}
+
+fn pools_to_json_table_u32(pins: &std::collections::BTreeMap<String, u32>) -> Map<String, Value> {
+    pins.iter().map(|(k, v)| (k.clone(), json!(v))).collect()
+}
+
+fn pools_to_json_table_str(
+    pins: &std::collections::BTreeMap<String, String>,
+) -> Map<String, Value> {
+    pins.iter().map(|(k, v)| (k.clone(), json!(v))).collect()
+}
+
+fn whitelist_reason(v: Option<&Value>) -> Option<String> {
+    let s = v.and_then(Value::as_str)?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    Some(s.chars().take(64).collect())
+}
+
+fn whitelist_string_vec(v: Option<&Value>) -> Option<Vec<String>> {
+    let arr = v?.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr.iter().take(64) {
+        let s = item.as_str()?;
+        out.push(s.chars().take(64).collect());
+    }
+    Some(out)
+}
+
+fn whitelist_phase_coverage(v: Option<&Value>) -> Option<Value> {
+    let obj = v?.as_object()?;
+    let required = obj.get("required").and_then(Value::as_bool)?;
+    let expected = whitelist_string_vec(obj.get("expected"))?;
+    let tried = whitelist_string_vec(obj.get("tried"))?;
+    let load_failed = whitelist_string_vec(obj.get("load_failed"))?;
+    let skipped = whitelist_string_vec(obj.get("skipped"))?;
+    let completed = whitelist_string_vec(obj.get("completed"))?;
+    let done = obj.get("done").and_then(Value::as_bool)?;
+    let stop_reason = whitelist_reason(obj.get("stop_reason")).unwrap_or_default();
+    Some(json!({
+        "required": required,
+        "expected": expected,
+        "tried": tried,
+        "load_failed": load_failed,
+        "skipped": skipped,
+        "completed": completed,
+        "done": done,
+        "stop_reason": stop_reason,
+    }))
+}
+
+fn whitelist_width_coverage(v: Option<&Value>) -> Option<Value> {
+    let obj = v?.as_object()?;
+    let required = obj.get("required").and_then(Value::as_bool)?;
+    let performed = obj.get("performed").and_then(Value::as_bool)?;
+    let completed = obj.get("completed").and_then(Value::as_bool)?;
+    let stop_reason = whitelist_reason(obj.get("stop_reason")).unwrap_or_default();
+    Some(json!({
+        "required": required,
+        "performed": performed,
+        "completed": completed,
+        "stop_reason": stop_reason,
+    }))
+}
+
+fn whitelist_coverage(v: Option<&Value>) -> Option<Map<String, Value>> {
+    let obj = v?.as_object()?;
+    let mut out = Map::new();
+    for phase in ["precision", "engine_placement", "detect_placement"] {
+        if let Some(p) = whitelist_phase_coverage(obj.get(phase)) {
+            out.insert(phase.into(), p);
+        }
+    }
+    if let Some(w) = whitelist_width_coverage(obj.get("width_search")) {
+        out.insert("width_search".into(), w);
+    }
+    for key in ["measured_window_seconds", "target_window_seconds"] {
+        if let Some(w) = as_float(obj.get(key)).filter(|x| x.is_finite() && *x >= 0.0) {
+            out.insert(key.into(), bunko_sched::py::float_value(w));
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn validate_full_coverage(cov: &Map<String, Value>, precision_only: bool) -> bool {
+    for phase in ["precision", "engine_placement", "detect_placement"] {
+        let Some(p) = cov.get(phase).and_then(Value::as_object) else {
+            return false;
+        };
+        let done = p.get("done").and_then(Value::as_bool).unwrap_or(false);
+        let skipped_empty = p
+            .get("skipped")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty);
+        let stop_reason = p.get("stop_reason").and_then(Value::as_str).unwrap_or("");
+        if !done || !skipped_empty || stop_reason == "deadline" {
+            return false;
+        }
+        let expected = p
+            .get("expected")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let tried = p
+            .get("tried")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let load_failed = p
+            .get("load_failed")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for cand in expected {
+            if !tried.contains(cand) && !load_failed.contains(cand) {
+                return false;
+            }
+        }
+    }
+    let Some(w) = cov.get("width_search").and_then(Value::as_object) else {
+        return false;
+    };
+    let completed = w.get("completed").and_then(Value::as_bool).unwrap_or(false);
+    let performed = w.get("performed").and_then(Value::as_bool).unwrap_or(false);
+    let stop_reason = w.get("stop_reason").and_then(Value::as_str).unwrap_or("");
+    if !completed || stop_reason == "deadline" {
+        return false;
+    }
+    if precision_only && performed {
+        return false;
+    }
+    true
+}
+
+fn whitelist_numeric_table(v: Option<&Value>) -> Map<String, Value> {
+    v.and_then(Value::as_object)
+        .map(|t| {
+            t.iter()
+                .filter_map(|(k, v)| int_of(v).filter(|n| *n > 0).map(|n| (k.clone(), json!(n))))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn whitelist_string_table(v: Option<&Value>) -> Map<String, Value> {
+    v.and_then(Value::as_object)
+        .map(|t| {
+            t.iter()
+                .filter_map(|(k, v)| {
+                    v.as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| (k.clone(), json!(s)))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn whitelist_partial(v: Option<&Value>) -> Value {
+    let Some(obj) = v.and_then(Value::as_object) else {
+        return Value::Null;
+    };
+    let mut out = Map::new();
+    if let Some(n) = obj.get("trial").and_then(int_of) {
+        out.insert("trial".into(), json!(n));
+    }
+    if let Some(pps) = as_float(obj.get("pages_per_second")).filter(|x| x.is_finite() && *x > 0.0) {
+        out.insert("pages_per_second".into(), bunko_sched::py::float_value(pps));
+    }
+    if let Some(w) = as_float(obj.get("window_seconds")).filter(|x| x.is_finite() && *x >= 0.0) {
+        out.insert("window_seconds".into(), bunko_sched::py::float_value(w));
+    }
+    if let Some(p) = obj.get("pages").and_then(int_of).filter(|p| *p >= 0) {
+        out.insert("pages".into(), json!(p));
+    }
+    if let Some(s) = obj.get("short_window").and_then(Value::as_bool) {
+        out.insert("short_window".into(), json!(s));
+    }
+    if let Some(sp) = as_float(obj.get("speedup")).filter(|x| x.is_finite() && *x > 0.0) {
+        out.insert("speedup".into(), bunko_sched::py::float_value(sp));
+    }
+    for k in ["gpu_busy_pct", "cpu_busy_pct"] {
+        if let Some(b) = as_float(obj.get(k)).filter(|x| x.is_finite() && *x >= 0.0) {
+            out.insert(k.into(), bunko_sched::py::float_value(b));
+        }
+    }
+    out.insert(
+        "stage_workers".into(),
+        Value::Object(whitelist_numeric_table(obj.get("stage_workers"))),
+    );
+    out.insert(
+        "queue_capacity".into(),
+        Value::Object(whitelist_numeric_table(obj.get("queue_capacity"))),
+    );
+    out.insert(
+        "stage_device".into(),
+        Value::Object(whitelist_string_table(obj.get("stage_device"))),
+    );
+    if out.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(out)
+    }
+}
+
+fn trial_is_clean(t: &Map<String, Value>) -> bool {
+    let pps = as_float(t.get("pages_per_second")).is_some_and(|p| p.is_finite() && p > 0.0);
+    let failed = t.get("failed_emissions").and_then(int_of).unwrap_or(0);
+    let cut = t.get("cut_by_deadline") == Some(&json!(true));
+    let timed_out = t.get("timed_out") == Some(&json!(true));
+    pps && failed == 0 && !cut && !timed_out
 }
 
 /// `_placement_to_apply`: the spec's pins (a pin the run did not honour replaced by
@@ -685,6 +973,24 @@ impl Scheduler {
         if !has_archive(&self.library()) {
             return Err(bench_error(400, EMPTY_LIBRARY));
         }
+        if req.mode == BenchMode::Quick
+            && !self
+                .machines
+                .get(&pid)
+                .is_some_and(|m| m.supports(CAP_BENCH_MODES))
+        {
+            return Err(bench_error(
+                400,
+                format!(
+                    "{} does not support quick benchmarks; run a full benchmark instead",
+                    if machine == LOCAL {
+                        "this server".to_string()
+                    } else {
+                        machine.clone()
+                    }
+                ),
+            ));
+        }
         if self
             .bench
             .lines
@@ -704,6 +1010,15 @@ impl Scheduler {
                 ),
             ));
         }
+        let confirm_key = (!draft).then(|| self.confirm_key(&pid, &row)).flatten();
+        let row_snapshot = (!draft)
+            .then(|| {
+                self.row(&req.key).cloned().map(|saved_row| {
+                    let effective = self.row_spec(&machine, &saved_row).pools;
+                    (saved_row, effective)
+                })
+            })
+            .flatten();
         let bid = format!("bench-{}", crate::ocr::types::token_hex(6));
         let mono = self.mono();
         let mut data = Map::new();
@@ -714,6 +1029,14 @@ impl Scheduler {
         data.insert("processor".into(), json!(machine));
         data.insert("autobench".into(), json!(req.autobench));
         data.insert("precision_only".into(), json!(req.precision_only));
+        data.insert("mode".into(), json!(req.mode.as_str()));
+        data.insert("background_confirm".into(), json!(req.background_confirm));
+        data.insert("outcome".into(), Value::Null);
+        data.insert("reason".into(), Value::Null);
+        data.insert("can_apply".into(), json!(false));
+        data.insert("estimate".into(), Value::Null);
+        data.insert("partial".into(), Value::Null);
+        data.insert("coverage".into(), Value::Null);
         data.insert("spec".into(), spec_payload(&row));
         data.insert("started_at".into(), json!(self.now_iso()));
         data.insert("finished_at".into(), Value::Null);
@@ -749,6 +1072,12 @@ impl Scheduler {
             draft,
             autobench: req.autobench,
             precision_only: req.precision_only,
+            mode: req.mode,
+            background_confirm: req.background_confirm,
+            full_kind: req.full_kind,
+            confirm_key,
+            row_snapshot,
+            verified_complete: false,
             pages,
             data,
             started_mono: None,
@@ -806,6 +1135,21 @@ impl Scheduler {
             .recent
             .get(&(key.to_string(), machine.to_string()))
             .cloned();
+        if found.is_none()
+            && let Some(preview) = self
+                .bench
+                .previews
+                .get(&(key.to_string(), machine.to_string()))
+                .filter(|p| self.mono() <= p.expires_mono)
+        {
+            let still_matches = self
+                .machine_by_name(machine)
+                .and_then(|m| self.row(key).and_then(|r| self.confirm_key(&m.pid, r)))
+                .is_some_and(|ck| ck == preview.key);
+            if still_matches {
+                found = Some(preview.data.clone());
+            }
+        }
         if found.is_none() && machine == LOCAL && !is_draft(key) {
             found = bunko_sched::bench_file::BenchFile::new(&self.storage())
                 .load()
@@ -1136,7 +1480,7 @@ impl Scheduler {
         }
         let Some(target) = self
             .machine_by_name(machine)
-            .map(|m| (m.pid.clone(), m.local))
+            .map(|m| (m.pid.clone(), m.local, m.supports(CAP_BENCH_MODES)))
         else {
             self.bench_finish(
                 machine,
@@ -1146,12 +1490,29 @@ impl Scheduler {
             );
             return;
         };
-        let Some(row) = self
-            .head_mut(machine)
-            .map(|r| (r.row.clone(), r.precision_only, r.autobench))
+        let Some((row, precision_only, autobench, mode, background_confirm, draft)) =
+            self.head_mut(machine).map(|r| {
+                (
+                    r.row.clone(),
+                    r.precision_only,
+                    r.autobench,
+                    r.mode,
+                    r.background_confirm,
+                    r.draft,
+                )
+            })
         else {
             return;
         };
+        if mode == BenchMode::Quick && !target.2 {
+            self.bench_finish(
+                machine,
+                0,
+                "failed",
+                Some(format!("{machine} does not support quick benchmarks")),
+            );
+            return;
+        }
         let sample = if target.1 {
             self.sample_path(bid).to_string_lossy().into_owned()
         } else {
@@ -1162,17 +1523,30 @@ impl Scheduler {
                 bid
             )
         };
+        let mut spec = bench_spec(&row);
+        if mode == BenchMode::Quick && !draft {
+            let (pick, why) = self.machine_pick(machine, &row);
+            spec.precision_pick = pick;
+            spec.precision_why = why;
+        }
+        let budget_seconds = match mode {
+            BenchMode::Quick => Some(BENCH_QUICK_BUDGET_SECONDS),
+            // Legacy first-use autobench (no CAP_BENCH_MODES) keeps its bounded budget;
+            // full searches (manual and idle-time background confirmation) run with the
+            // full processor budget so they finish completely.
+            BenchMode::Full if autobench && !background_confirm && !target.2 => {
+                Some(bunko_sched::bench::BENCH_FIRST_RUN_BUDGET_SECONDS)
+            }
+            BenchMode::Full => None,
+        };
         let op = Op::Bench(BenchOp {
             bid: bid.to_string(),
-            spec: bench_spec(&row.0),
+            spec,
             sample,
             pages: pages as u32,
-            precision_only: row.1,
-            // A benchmark the library asked for by itself holds the volumes that wait
-            // for its result: it is bounded, and the best measured by then is used.
-            budget_seconds: row
-                .2
-                .then_some(bunko_sched::bench::BENCH_FIRST_RUN_BUDGET_SECONDS),
+            precision_only,
+            budget_seconds,
+            mode: target.2.then_some(mode),
         });
         let sent = self.machines.get(&target.0).is_some_and(|m| m.send(op));
         let mono = self.mono();
@@ -1195,8 +1569,20 @@ impl Scheduler {
     }
 
     /// `_finish`: settle the run at `pos` of a machine's line — persist it (if it is
-    /// one to keep) BEFORE the state is visible, then the next run of the line.
+    /// verified complete and one to keep) BEFORE the state is visible, then the next run
+    /// of the line.
     fn bench_finish(&mut self, machine: &str, pos: usize, state: &str, error: Option<String>) {
+        self.bench_finish_inner(machine, pos, state, error, false);
+    }
+
+    fn bench_finish_inner(
+        &mut self,
+        machine: &str,
+        pos: usize,
+        state: &str,
+        error: Option<String>,
+        yielded: bool,
+    ) {
         let Some(mut run) = self
             .bench
             .lines
@@ -1229,12 +1615,38 @@ impl Scheduler {
         } else if state == "cancelled" {
             run.data.insert("error".into(), Value::Null);
         }
-        if state == "done" && !run.draft {
-            self.bench_store(&run);
+        if state != "done" {
+            run.data.insert("can_apply".into(), json!(false));
         }
-        self.bench
-            .recent
-            .insert((run.key.clone(), machine.to_string()), run.data.clone());
+        if state == "done" && !run.draft && run.verified_complete {
+            self.bench_store(&run);
+            // Authoritative full result replaces any pending preview / confirmation.
+            let pkey = profile_key(machine);
+            self.autobench.clear_confirm_for(pkey, &run.row.id);
+            self.bench
+                .previews
+                .remove(&(run.key.clone(), machine.to_string()));
+        } else if state == "done"
+            && run.mode == BenchMode::Quick
+            && run.data.get("outcome").and_then(Value::as_str) == Some("estimate")
+            && let Some(ck) = &run.confirm_key
+        {
+            self.bench.previews.insert(
+                (run.key.clone(), machine.to_string()),
+                PreviewEntry {
+                    key: ck.clone(),
+                    data: run.data.clone(),
+                    expires_mono: self.mono() + BENCH_PREVIEW_TTL_SECONDS,
+                },
+            );
+        }
+        // When a background confirmation yields to arriving OCR work, keep any valid
+        // quick preview visible rather than overwriting `recent` with "cancelled".
+        if !(yielded && run.background_confirm) {
+            self.bench
+                .recent
+                .insert((run.key.clone(), machine.to_string()), run.data.clone());
+        }
         let drafts: Vec<(String, String)> = self
             .bench
             .recent
@@ -1248,7 +1660,7 @@ impl Scheduler {
         {
             self.bench.recent.shift_remove(stale);
         }
-        let error = run
+        let error_suffix = run
             .data
             .get("error")
             .and_then(Value::as_str)
@@ -1259,12 +1671,19 @@ impl Scheduler {
         } else {
             format!(" on {machine}")
         };
-        self.log(format!(
-            "Benchmark of {}{on}: {state}{error}",
-            self.bench_display_name(&run.key)
-        ));
-        if run.autobench {
-            self.autobench_settled(machine, &run.row.id, state);
+        if yielded && run.background_confirm {
+            self.log(format!(
+                "Yielding background benchmark of {}{on} to arriving OCR work",
+                self.bench_display_name(&run.key)
+            ));
+        } else {
+            self.log(format!(
+                "Benchmark of {}{on}: {state}{error_suffix}",
+                self.bench_display_name(&run.key)
+            ));
+        }
+        if run.autobench || run.background_confirm {
+            self.autobench_settled(machine, &run, state, yielded);
         }
         self.bump_page();
         if pos == 0 {
@@ -1424,13 +1843,14 @@ impl Scheduler {
             return;
         };
         if let Event::BenchDone { detail, .. } = &event {
-            let done = self.complete_done(&machine, pos, detail);
+            let (done, verified_complete) = self.complete_done(&machine, pos, detail);
             if let Some(run) = self
                 .bench
                 .lines
                 .get_mut(&machine)
                 .and_then(|l| l.get_mut(pos))
             {
+                run.verified_complete = verified_complete;
                 run.data.extend(done);
             }
             self.bench_finish(&machine, pos, "done", None);
@@ -1497,56 +1917,416 @@ impl Scheduler {
         }
     }
 
-    /// `bench_done`, completed: `best` as whole tables (applying it is `pools = best`),
-    /// the precision kept beside it (never in it), `same_as_spec`, the winning trial's
-    /// busy numbers, the estimates.
+    /// `bench_done`, validated and completed BEFORE any persistence or Apply eligibility:
+    /// checks machine, bid, live row & snapshot, `spec_echo`, precision capabilities,
+    /// referenced trials, and per-phase coverage. Returns `(fields, verified_complete)`.
     fn complete_done(
         &self,
         machine: &str,
         pos: usize,
         event: &Map<String, Value>,
-    ) -> Map<String, Value> {
+    ) -> (Map<String, Value>, bool) {
         let Some(run) = self.bench.lines.get(machine).and_then(|l| l.get(pos)) else {
-            return Map::new();
+            return (Map::new(), false);
         };
+        let mut out = Map::new();
+        out.insert("progress".into(), Value::Null);
+        out.insert("mode".into(), json!(run.mode.as_str()));
+        out.insert("can_apply".into(), json!(false));
+        out.insert("best".into(), Value::Null);
+        out.insert("estimate".into(), Value::Null);
+        out.insert("partial".into(), Value::Null);
+        out.insert(
+            "peak_rss_mb".into(),
+            event.get("peak_rss_mb").cloned().unwrap_or(Value::Null),
+        );
+        out.insert(
+            "peak_vram_mb".into(),
+            event.get("peak_vram_mb").cloned().unwrap_or(Value::Null),
+        );
+        let baseline = event
+            .get("baseline")
+            .and_then(Value::as_object)
+            .filter(|b| !b.is_empty())
+            .cloned();
+        out.insert(
+            "baseline".into(),
+            baseline.map_or(Value::Null, Value::Object),
+        );
+        let cov = whitelist_coverage(event.get("coverage"));
+        out.insert(
+            "coverage".into(),
+            cov.clone().map_or(Value::Null, Value::Object),
+        );
+
+        let reject = |mut out: Map<String, Value>, reason: &str, partial: Value| {
+            out.insert("outcome".into(), json!("incomplete"));
+            out.insert("reason".into(), json!(reason));
+            out.insert("best".into(), Value::Null);
+            out.insert("estimate".into(), Value::Null);
+            out.insert("partial".into(), partial);
+            out.insert("can_apply".into(), json!(false));
+            out.insert("estimates".into(), Value::Null);
+            (out, false)
+        };
+
+        // 1. Machine must still be connected and capable of running this row.
+        let Some(mach) = self.machine_by_name(machine).filter(|m| m.connected()) else {
+            return reject(out, "machine_disconnected", Value::Null);
+        };
+        let supports_modes = mach.supports(CAP_BENCH_MODES);
+        let stage_device: Map<String, Value> = run
+            .row
+            .pools
+            .stage_device
+            .iter()
+            .map(|(k, v)| (k.clone(), json!(v)))
+            .collect();
+        if catalog_can_run(&mach.catalog, &run.row, &stage_device).is_some() {
+            return reject(out, "capability_mismatch", Value::Null);
+        }
+
+        // 2. Check mode and spec_echo when supplied by the processor.
+        if let Some(m) = event.get("mode").and_then(Value::as_str)
+            && m != run.mode.as_str()
+        {
+            return reject(out, "mode_mismatch", Value::Null);
+        }
+        if let Some(echo) = event.get("spec_echo").and_then(Value::as_object) {
+            let engine_ok =
+                echo.get("engine").and_then(Value::as_str) == Some(run.row.engine.as_str());
+            let det_ok =
+                echo.get("detector").and_then(Value::as_str) == run.row.detector.as_deref();
+            let pb_ok = echo.get("patch_budget").and_then(int_of).map(|n| n as u32)
+                == Some(run.row.patch_budget);
+            let prec_ok =
+                echo.get("precision").and_then(Value::as_str) == Some(run.row.precision.as_str());
+            let po_ok =
+                echo.get("precision_only").and_then(Value::as_bool) == Some(run.precision_only);
+            let mode_ok = echo
+                .get("mode")
+                .and_then(Value::as_str)
+                .is_none_or(|m| m == run.mode.as_str());
+            if !(engine_ok && det_ok && pb_ok && prec_ok && po_ok && mode_ok) {
+                return reject(out, "spec_mismatch", Value::Null);
+            }
+        }
+
+        // 3. For non-drafts, verify the live row and hardware did not change while running.
+        if !run.draft {
+            let Some(saved) = self.row(&run.row.id) else {
+                return reject(out, "row_deleted", Value::Null);
+            };
+            if saved.output_affecting() != run.row.output_affecting()
+                || saved.precision != run.row.precision
+            {
+                return reject(out, "row_changed", Value::Null);
+            }
+            if let Some((snap_row, snap_pools)) = &run.row_snapshot {
+                let current_effective = self.row_spec(machine, saved).pools;
+                if saved.output_affecting() != snap_row.output_affecting()
+                    || saved.precision != snap_row.precision
+                    || saved.pools != snap_row.pools
+                    || current_effective != *snap_pools
+                {
+                    return reject(out, "row_changed", Value::Null);
+                }
+            }
+            if let Some(ck) = &run.confirm_key
+                && self.confirm_key(&mach.pid, saved).as_ref() != Some(ck)
+            {
+                return reject(out, "hardware_changed", Value::Null);
+            }
+        }
+
         let trials: Vec<Map<String, Value>> = run
             .data
             .get("trials")
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(Value::as_object).cloned().collect())
             .unwrap_or_default();
-        let mut best = event
+
+        // 4. Quick mode: never authoritative, never persisted, never actionable `best`.
+        if run.mode == BenchMode::Quick {
+            let reported = event.get("outcome").and_then(Value::as_str);
+            if reported != Some("estimate") {
+                let reason =
+                    whitelist_reason(event.get("reason")).unwrap_or_else(|| "incomplete".into());
+                return reject(out, &reason, whitelist_partial(event.get("partial")));
+            }
+            let Some(est) = event.get("estimate").and_then(Value::as_object) else {
+                return reject(out, "invalid_estimate", Value::Null);
+            };
+            let pps = as_float(est.get("pages_per_second")).filter(|p| p.is_finite() && *p > 0.0);
+            let win = as_float(est.get("window_seconds")).filter(|w| w.is_finite() && *w > 0.0);
+            let pages = est
+                .get("pages_measured")
+                .or_else(|| est.get("pages"))
+                .and_then(int_of)
+                .filter(|p| *p >= 1);
+            let winner = trials
+                .iter()
+                .find(|t| t.get("n").is_some() && t.get("n") == est.get("trial"));
+            let (Some(pps), Some(win), Some(pages), Some(winner)) = (pps, win, pages, winner)
+            else {
+                return reject(out, "invalid_estimate", Value::Null);
+            };
+            if !trial_is_clean(winner) {
+                return reject(out, "failed_emissions", Value::Null);
+            }
+            let short = est.get("short_window") == Some(&json!(true))
+                || winner.get("short_window") == Some(&json!(true))
+                || win < BENCH_SHORT_WINDOW_SECONDS;
+            let mut clean = Map::new();
+            clean.insert("trial".into(), winner.get("n").cloned().unwrap_or(json!(1)));
+            clean.insert("pages_per_second".into(), bunko_sched::py::float_value(pps));
+            clean.insert("window_seconds".into(), bunko_sched::py::float_value(win));
+            clean.insert("pages_measured".into(), json!(pages));
+            clean.insert("pages".into(), json!(pages));
+            if let Some(passes) = est.get("passes").and_then(int_of).filter(|p| *p >= 1) {
+                clean.insert("passes".into(), json!(passes));
+            }
+            clean.insert("short_window".into(), json!(short));
+            for k in ["gpu_busy_pct", "cpu_busy_pct"] {
+                if let Some(b) = as_float(est.get(k).or_else(|| winner.get(k)))
+                    .filter(|x| x.is_finite() && *x >= 0.0)
+                {
+                    clean.insert(k.into(), bunko_sched::py::float_value(b));
+                }
+            }
+            clean.insert(
+                "stage_workers".into(),
+                Value::Object(whitelist_numeric_table(
+                    est.get("stage_workers")
+                        .or_else(|| winner.get("stage_workers")),
+                )),
+            );
+            clean.insert(
+                "queue_capacity".into(),
+                Value::Object(whitelist_numeric_table(est.get("queue_capacity"))),
+            );
+            clean.insert(
+                "stage_device".into(),
+                Value::Object(whitelist_string_table(
+                    est.get("stage_device")
+                        .or_else(|| winner.get("stage_device")),
+                )),
+            );
+            if let Some(p) = est
+                .get("precision")
+                .or_else(|| event.get("precision"))
+                .and_then(Value::as_str)
+                .filter(|p| policy::is_format(p))
+            {
+                clean.insert("precision".into(), json!(p));
+            }
+            clean.insert("label".into(), json!("estimate"));
+            out.insert("outcome".into(), json!("estimate"));
+            out.insert(
+                "reason".into(),
+                json!(whitelist_reason(event.get("reason")).unwrap_or_else(|| "stable".into())),
+            );
+            out.insert("estimate".into(), Value::Object(clean));
+            out.insert(
+                "estimates".into(),
+                self.bench_estimates(&run.row, Some(pps)),
+            );
+            return (out, false);
+        }
+
+        // 5. Legacy processor (no CAP_BENCH_MODES) without explicit outcome/coverage:
+        // treat ambiguous legacy completions as unverified for automatic promotion and
+        // never overwrite existing saved settings.
+        let has_explicit_complete =
+            event.get("outcome").and_then(Value::as_str) == Some("complete") && cov.is_some();
+        if !supports_modes && !has_explicit_complete {
+            let partial = whitelist_partial(event.get("best").or_else(|| event.get("partial")));
+            out.insert("outcome".into(), json!("unverified"));
+            out.insert("reason".into(), json!("legacy_unverified"));
+            out.insert("best".into(), Value::Null);
+            out.insert("partial".into(), partial);
+            out.insert("can_apply".into(), json!(false));
+            out.insert("estimates".into(), Value::Null);
+            return (out, false);
+        }
+
+        // 6. Full mode with explicit outcome & coverage verification.
+        let reported_outcome = event.get("outcome").and_then(Value::as_str);
+        if reported_outcome != Some("complete") {
+            let reason =
+                whitelist_reason(event.get("reason")).unwrap_or_else(|| "incomplete".into());
+            return reject(
+                out,
+                &reason,
+                whitelist_partial(event.get("partial").or_else(|| event.get("best"))),
+            );
+        }
+        let Some(cov_map) = cov.as_ref() else {
+            return reject(
+                out,
+                "missing_coverage",
+                whitelist_partial(event.get("best")),
+            );
+        };
+        if !validate_full_coverage(cov_map, run.precision_only) {
+            return reject(
+                out,
+                "incomplete_coverage",
+                whitelist_partial(event.get("partial").or_else(|| event.get("best"))),
+            );
+        }
+
+        let Some(best_in) = event
             .get("best")
             .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let winner = trials
+            .filter(|b| !b.is_empty())
+        else {
+            return reject(out, "missing_best", Value::Null);
+        };
+        let Some(pps) =
+            as_float(best_in.get("pages_per_second")).filter(|p| p.is_finite() && *p > 0.0)
+        else {
+            return reject(out, "invalid_rate", whitelist_partial(event.get("best")));
+        };
+        let Some(winner) = trials
             .iter()
-            .find(|t| t.get("n").is_some() && t.get("n") == best.get("trial"));
-        let pools = &run.row.pools;
-        let workers = table_to_apply(
-            best.get("stage_workers"),
-            &pools.stage_workers,
-            winner.and_then(|w| w.get("stage_workers")),
-        );
-        best.insert("stage_workers".into(), Value::Object(workers));
-        let placement = placement_to_apply(
-            &pools.stage_device,
-            run.data.get("host").and_then(|h| h.get("devices")),
-            best.get("stage_device"),
-        );
-        best.insert("stage_device".into(), Value::Object(placement));
-        let capacity = table_to_apply(
-            best.get("queue_capacity"),
-            &pools.queue_capacity,
-            winner.and_then(|w| w.get("queue_capacity")),
-        );
-        best.insert("queue_capacity".into(), Value::Object(capacity));
+            .find(|t| t.get("n").is_some() && t.get("n") == best_in.get("trial"))
+        else {
+            return reject(
+                out,
+                "missing_winning_trial",
+                whitelist_partial(event.get("best")),
+            );
+        };
+        if !trial_is_clean(winner) {
+            return reject(
+                out,
+                "unclean_winning_trial",
+                whitelist_partial(event.get("best")),
+            );
+        }
+        let short_window = best_in.get("short_window") == Some(&json!(true))
+            || winner.get("short_window") == Some(&json!(true));
+        if short_window {
+            return reject(out, "short_window", whitelist_partial(event.get("best")));
+        }
+
+        // 7. Validate precision against current device capabilities when precision applies.
         let ran = event
             .get("precision")
-            .or_else(|| best.get("precision"))
+            .or_else(|| best_in.get("precision"))
             .and_then(Value::as_str)
             .map(str::to_string);
+        if run.row.precision_applies() {
+            let supported = self.machine_formats(machine, &run.row);
+            let resolved = policy::resolve_mode(
+                &run.row.engine,
+                &run.row.precision,
+                supported.as_ref(),
+                None,
+                "",
+            );
+            if let Some(ref r) = ran {
+                if !policy::is_format(r) {
+                    return reject(
+                        out,
+                        "invalid_precision",
+                        whitelist_partial(event.get("best")),
+                    );
+                }
+                if supported.is_some() && !resolved.usable.contains(r) {
+                    return reject(
+                        out,
+                        "unsupported_precision",
+                        whitelist_partial(event.get("best")),
+                    );
+                }
+            }
+            if supported.is_some() && policy::needs_bench(&run.row.precision, &resolved.usable) {
+                let Some(ref chosen) = ran else {
+                    return reject(
+                        out,
+                        "missing_precision_pick",
+                        whitelist_partial(event.get("best")),
+                    );
+                };
+                if let Some(pm) = event.get("precision_mode").and_then(Value::as_str)
+                    && pm != run.row.precision
+                {
+                    return reject(
+                        out,
+                        "precision_mode_mismatch",
+                        whitelist_partial(event.get("best")),
+                    );
+                }
+                let Some(Value::Array(tried)) = event.get("precision_trials") else {
+                    return reject(
+                        out,
+                        "missing_precision_trials",
+                        whitelist_partial(event.get("best")),
+                    );
+                };
+                let valid_chosen = tried.iter().any(|t| {
+                    t.get("precision").and_then(Value::as_str) == Some(chosen.as_str())
+                        && t.get("chosen") == Some(&json!(true))
+                        && as_float(t.get("pages_per_second"))
+                            .is_some_and(|p| p.is_finite() && p > 0.0)
+                });
+                if !valid_chosen {
+                    return reject(
+                        out,
+                        "invalid_precision_trials",
+                        whitelist_partial(event.get("best")),
+                    );
+                }
+            }
+        }
+
+        // 8. Build verified `best` tables without inferring resets from omitted/unsearched keys.
+        let mut best = best_in.clone();
+        let pools = &run.row.pools;
+        let width_performed = cov_map
+            .get("width_search")
+            .and_then(|w| w.get("performed"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if run.precision_only {
+            best.insert(
+                "stage_workers".into(),
+                Value::Object(pools_to_json_table_u32(&pools.stage_workers)),
+            );
+            best.insert(
+                "queue_capacity".into(),
+                Value::Object(pools_to_json_table_u32(&pools.queue_capacity)),
+            );
+            best.insert(
+                "stage_device".into(),
+                Value::Object(pools_to_json_table_str(&pools.stage_device)),
+            );
+        } else {
+            let workers = table_to_apply_verified(
+                best.get("stage_workers"),
+                &pools.stage_workers,
+                winner.get("stage_workers"),
+                width_performed,
+            );
+            best.insert("stage_workers".into(), Value::Object(workers));
+            let placement = placement_to_apply(
+                &pools.stage_device,
+                run.data.get("host").and_then(|h| h.get("devices")),
+                best.get("stage_device"),
+            );
+            best.insert("stage_device".into(), Value::Object(placement));
+            // `queue_capacity` is not searched by width tuning; preserve pins rather than
+            // turning omitted keys into `"auto"`.
+            let capacity = table_to_apply_verified(
+                best.get("queue_capacity"),
+                &pools.queue_capacity,
+                winner.get("queue_capacity"),
+                false,
+            );
+            best.insert("queue_capacity".into(), Value::Object(capacity));
+        }
         for stale in [
             "precision",
             "precision_auto",
@@ -1555,7 +2335,6 @@ impl Scheduler {
         ] {
             best.remove(stale);
         }
-        let mut out = Map::new();
         if run.row.precision_applies()
             && let Some(ran) = ran.filter(|r| policy::is_format(r))
         {
@@ -1585,54 +2364,70 @@ impl Scheduler {
                 );
             }
         }
-        best.insert("same_as_spec".into(), json!(same_as_spec(&run.row, &best)));
-        if let Some(w) = winner {
-            for k in ["gpu_busy_pct", "cpu_busy_pct"] {
-                best.entry(k)
-                    .or_insert_with(|| w.get(k).cloned().unwrap_or(Value::Null));
-            }
+        let same = if run.precision_only {
+            true
+        } else {
+            same_as_spec(&run.row, &best)
+        };
+        best.insert("same_as_spec".into(), json!(same));
+        for k in ["gpu_busy_pct", "cpu_busy_pct"] {
+            best.entry(k)
+                .or_insert_with(|| winner.get(k).cloned().unwrap_or(Value::Null));
         }
-        let pps = as_float(best.get("pages_per_second"));
-        let baseline = event
-            .get("baseline")
-            .and_then(Value::as_object)
-            .filter(|b| !b.is_empty())
-            .cloned();
+        out.insert("outcome".into(), json!("complete"));
         out.insert(
-            "baseline".into(),
-            baseline.map_or(Value::Null, Value::Object),
+            "reason".into(),
+            json!(whitelist_reason(event.get("reason")).unwrap_or_else(|| "complete".into())),
+        );
+        out.insert(
+            "can_apply".into(),
+            json!(!run.precision_only && !short_window),
         );
         out.insert("best".into(), Value::Object(best));
         out.insert(
-            "peak_rss_mb".into(),
-            event.get("peak_rss_mb").cloned().unwrap_or(Value::Null),
+            "estimates".into(),
+            self.bench_estimates(&run.row, Some(pps)),
         );
-        out.insert(
-            "peak_vram_mb".into(),
-            event.get("peak_vram_mb").cloned().unwrap_or(Value::Null),
-        );
-        out.insert("estimates".into(), self.bench_estimates(&run.row, pps));
-        out.insert("progress".into(), Value::Null);
-        out
+        (out, true)
     }
 
-    /// The look at running benchmarks: give up on a silent one.
+    /// The look at running benchmarks: separate watchdogs for load/warm-up, quick
+    /// measurement, no-emission stalls, and full runs, plus parked and preview expiry.
     pub fn bench_tick(&mut self) {
         let now = self.mono();
-        let overdue: Vec<String> = self
+        let overdue: Vec<(String, &'static str)> = self
             .bench
             .lines
             .iter()
             .filter_map(|(m, l)| {
-                l.front()
-                    .filter(|r| {
-                        r.started_mono
-                            .is_some_and(|t| now - t > BENCH_BUDGET_SECONDS + BENCH_SLACK_SECONDS)
-                    })
-                    .map(|_| m.clone())
+                let r = l.front()?;
+                let started = r.started_mono?;
+                let phase = r.data.get("phase").and_then(Value::as_str);
+                let reason = if phase == Some("loading") {
+                    (now - r.phase_mono > BENCH_LOAD_WARMUP_WATCHDOG_SECONDS).then_some(
+                        "the benchmark timed out while loading and warming up the models",
+                    )
+                } else if phase == Some("measuring") {
+                    if now - r.progress_mono > BENCH_NO_EMISSION_WATCHDOG_SECONDS {
+                        Some("the benchmark stopped reporting progress and was stopped")
+                    } else if r.mode == BenchMode::Quick
+                        && now - r.phase_mono > BENCH_QUICK_WATCHDOG_SECONDS
+                    {
+                        Some("the quick benchmark ran past its time budget and was stopped")
+                    } else if now - started > BENCH_BUDGET_SECONDS + BENCH_SLACK_SECONDS {
+                        Some("the benchmark ran past its time budget and was stopped")
+                    } else {
+                        None
+                    }
+                } else if now - started > BENCH_BUDGET_SECONDS + BENCH_SLACK_SECONDS {
+                    Some("the benchmark ran past its time budget and was stopped")
+                } else {
+                    None
+                };
+                reason.map(|why| (m.clone(), why))
             })
             .collect();
-        for machine in overdue {
+        for (machine, why) in overdue {
             if let Some(bid) = self
                 .bench
                 .lines
@@ -1647,13 +2442,9 @@ impl Scheduler {
                     bid: Some(bid),
                 });
             }
-            self.bench_finish(
-                &machine,
-                0,
-                "failed",
-                Some("the benchmark ran past its time budget and was stopped".into()),
-            );
+            self.bench_finish(&machine, 0, "failed", Some(why.into()));
         }
+        self.bench.previews.retain(|_, p| now <= p.expires_mono);
         let expired: Vec<String> = self
             .bench
             .parked
@@ -1710,14 +2501,37 @@ impl Scheduler {
         self.bench.order.retain(|(_, m)| m != machine);
         let mut parked = VecDeque::new();
         for mut run in line {
+            if run.background_confirm {
+                // Background idle confirmation is tracked in `confirm_due`; clean up
+                // its sample and let it run when the machine returns and is idle.
+                if !run.building {
+                    #[allow(clippy::disallowed_methods)]
+                    let _ = std::fs::remove_file(self.sample_path(&run.bid));
+                }
+                let key = (profile_key(machine).to_string(), run.row.id.clone());
+                self.autobench.inflight.remove(&key);
+                self.autobench.asked.remove(&key);
+                continue;
+            }
             if identity.is_some() && run.autobench {
                 // The processor lost what it was running: the run starts over.
                 run.sent = false;
                 run.started_mono = None;
                 run.fatal = None;
-                for k in ["progress", "startup_seconds", "baseline", "best"] {
+                for k in [
+                    "progress",
+                    "startup_seconds",
+                    "baseline",
+                    "best",
+                    "outcome",
+                    "reason",
+                    "estimate",
+                    "partial",
+                    "coverage",
+                ] {
                     run.data.insert(k.into(), Value::Null);
                 }
+                run.data.insert("can_apply".into(), json!(false));
                 run.data.insert("trials".into(), json!([]));
                 run.data.insert("state".into(), json!("queued"));
                 let now = self.mono();
@@ -1839,7 +2653,9 @@ impl Scheduler {
                 let _ = std::fs::remove_file(self.sample_path(&run.bid));
                 continue;
             }
-            let kind = if run.precision_only {
+            let kind = if run.mode == BenchMode::Quick {
+                "quick"
+            } else if run.precision_only {
                 "precision"
             } else {
                 "full"
@@ -1874,16 +2690,60 @@ impl Scheduler {
         }
     }
 
-    /// `_autobench_settled`.
-    fn autobench_settled(&mut self, machine: &str, gid: &str, state: &str) {
-        let key = (profile_key(machine).to_string(), gid.to_string());
+    /// `_autobench_settled`: update autobench & confirmation state when a quick preview,
+    /// legacy autobench, or idle-time background confirmation finishes.
+    fn autobench_settled(&mut self, machine: &str, run: &BenchRun, state: &str, yielded: bool) {
+        let key = (profile_key(machine).to_string(), run.row.id.clone());
         self.autobench.inflight.remove(&key);
-        if state != "done" {
-            let left = machine != LOCAL && self.machine_by_name(machine).is_none();
-            if left {
-                self.autobench.asked.remove(&key);
+        if run.background_confirm {
+            self.autobench.asked.remove(&key);
+            let now = self.mono();
+            if state == "done" && run.verified_complete {
+                // Already cleared by `bench_finish_inner`.
+            } else if !yielded
+                && let Some(ck) = &run.confirm_key
+                && let Some(due) = self.autobench.confirm_due.get_mut(ck)
+            {
+                due.failures = due.failures.saturating_add(1);
+                let exp = due.failures.saturating_sub(1).min(10) as i32;
+                let delay = (BENCH_CONFIRM_BACKOFF_INITIAL_SECONDS * 2.0f64.powi(exp))
+                    .min(BENCH_CONFIRM_BACKOFF_MAX_SECONDS);
+                due.backoff_until = now + delay;
+            }
+        } else if run.mode == BenchMode::Quick {
+            self.autobench.asked.remove(&key);
+            if state == "done" {
+                // Whether the preview produced a stable estimate or was sparse/incomplete,
+                // mark it previewed so claims proceed on existing settings without looping
+                // and schedule full confirmation for idle time.
+                if let Some(ck) = &run.confirm_key {
+                    self.autobench.previewed.insert(ck.clone());
+                    let kind = run.full_kind.unwrap_or(FullBenchKind::Full);
+                    self.autobench
+                        .confirm_due
+                        .entry(ck.clone())
+                        .or_insert_with(|| ConfirmDue {
+                            key: ck.clone(),
+                            kind,
+                            backoff_until: 0.0,
+                            failures: 0,
+                        });
+                }
             } else {
-                self.autobench.failed.insert(key);
+                let left = machine != LOCAL && self.machine_by_name(machine).is_none();
+                if !left {
+                    self.autobench.failed.insert(key);
+                }
+            }
+        } else {
+            // Legacy full / precision-only autobench (no CAP_BENCH_MODES).
+            if state != "done" || !run.verified_complete {
+                let left = machine != LOCAL && self.machine_by_name(machine).is_none();
+                if left {
+                    self.autobench.asked.remove(&key);
+                } else {
+                    self.autobench.failed.insert(key);
+                }
             }
         }
         self.bump();
@@ -1909,8 +2769,18 @@ impl Scheduler {
             };
             let Some(kind) = self.autobench_kind(&pid, &row) else {
                 // Answered meanwhile (a pick landed, the row changed).
-                self.autobench_settled(&machine, &gid, "done");
+                self.autobench.inflight.remove(&(profile, gid));
+                self.bump();
+                for lane in &mut self.lanes {
+                    lane.idle_at = None;
+                }
                 continue;
+            };
+            let full_kind = self.full_autobench_kind(&pid, &row);
+            let mode = if kind == "quick" {
+                BenchMode::Quick
+            } else {
+                BenchMode::Full
             };
             let precision_only = kind == "precision";
             let label = self
@@ -1918,7 +2788,12 @@ impl Scheduler {
                 .get(&pid)
                 .map(|m| m.label())
                 .unwrap_or_default();
-            self.log(if precision_only {
+            self.log(if mode == BenchMode::Quick {
+                format!(
+                    "Running quick benchmark estimate for {} on {label} before it runs there",
+                    row.name
+                )
+            } else if precision_only {
                 format!(
                     "Benchmarking {}'s precision ({}) on {label} before it runs there; its pools stay as set",
                     row.name, row.precision
@@ -1926,9 +2801,9 @@ impl Scheduler {
             } else {
                 format!("Benchmarking {} on {label} before it runs there", row.name)
             });
-            // A precision-only benchmark measures the machine's pools exactly as it
-            // runs them; a whole one starts from the row.
-            let spec = precision_only.then(|| {
+            // Quick preview and precision-only runs measure the machine's pools as it
+            // currently runs them; a whole search starts from the row.
+            let spec = (mode == BenchMode::Quick || precision_only).then(|| {
                 let run = self.row_spec(&machine, &row);
                 let mut v = row.to_value();
                 if let Value::Object(m) = &mut v {
@@ -1950,6 +2825,9 @@ impl Scheduler {
                 processor: machine.clone(),
                 autobench: true,
                 precision_only,
+                mode,
+                background_confirm: false,
+                full_kind,
             };
             if let Err((_, body)) = self.bench_enqueue(req) {
                 self.log(format!(
@@ -1957,7 +2835,241 @@ impl Scheduler {
                     row.name,
                     body["error"].as_str().unwrap_or_default()
                 ));
-                self.autobench_settled(&machine, &gid, "refused");
+                let key = (profile_key(&machine).to_string(), gid.clone());
+                self.autobench.inflight.remove(&key);
+                let left = machine != LOCAL && self.machine_by_name(&machine).is_none();
+                if left {
+                    self.autobench.asked.remove(&key);
+                } else {
+                    self.autobench.failed.insert(key);
+                }
+                self.bump();
+                for lane in &mut self.lanes {
+                    lane.idle_at = None;
+                }
+            }
+        }
+    }
+
+    /// True if machine `pid` has any runnable owed job waiting that it can take right now.
+    pub(super) fn machine_has_runnable_work(&self, pid: &str) -> bool {
+        let Some(mach) = self.machines.get(pid).filter(|m| m.connected()) else {
+            return false;
+        };
+        if mach.local && !self.settings.local_processing {
+            return false;
+        }
+        if self.machine_paused(pid) || mach.installing() || self.breaker_open(pid) {
+            return false;
+        }
+        let now = self.now();
+        let poll = self.settings.poll_interval;
+        let primary = self.primary().map(|p| p.id.clone());
+        let library_version = self.deps.version.clone();
+        let fleet = bunko_sched::failures::Fleet {
+            library_version: &library_version,
+            machine_versions: self.machines.keys().map(|id| self.release_of(id)).collect(),
+        };
+        let upgrade_held = self.upgrade_hold().is_some();
+        for (rel, vol) in &self.owed.volumes {
+            for job in super::by_volume::owed_jobs(rel, vol, primary.as_deref()) {
+                if self.claims.contains_key(&job) || self.attempted.contains(&job) {
+                    continue;
+                }
+                if upgrade_held && self.replaces_in_place(&job) {
+                    continue;
+                }
+                let Some(row) = self.row(&job.gid) else {
+                    continue;
+                };
+                if self.stopped.contains(&(row.id.clone(), mach.name.clone())) {
+                    continue;
+                }
+                if self
+                    .returned_by
+                    .get(&job)
+                    .is_some_and(|by| by.contains(pid))
+                {
+                    continue;
+                }
+                if self.refusal(pid, row).is_some() {
+                    continue;
+                }
+                if let Some(backoff) = self.start_backoff.get(&(row.id.clone(), mach.name.clone()))
+                {
+                    let sig = self.start_signature(pid, row);
+                    if bunko_sched::breaker::backoff_state(backoff, &sig, now)
+                        == bunko_sched::breaker::BackoffState::Waiting
+                    {
+                        continue;
+                    }
+                }
+                if !self.failures.is_empty() {
+                    let fkey = self.failure_key_of(&job, row);
+                    let record = self.failures.get(&fkey).and_then(Value::as_object);
+                    if matches!(
+                        bunko_sched::failures::eligibility_in(
+                            record,
+                            Some(vol.mtime),
+                            now,
+                            poll,
+                            &fleet,
+                        ),
+                        bunko_sched::failures::Eligibility::BackedOff
+                            | bunko_sched::failures::Eligibility::Parked
+                    ) {
+                        continue;
+                    }
+                    if !self.may_retry_on(pid, &job) {
+                        continue;
+                    }
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Yield any running or queued background idle confirmation on machines that now have
+    /// runnable OCR work waiting, without penalising its backoff so it resumes at next idle.
+    pub(super) fn maybe_yield_confirm_benchmarks(&mut self) {
+        let candidates: Vec<(String, usize, Option<String>)> = self
+            .bench
+            .lines
+            .iter()
+            .filter_map(|(machine, line)| {
+                let pos = line.iter().position(|r| r.background_confirm)?;
+                let pid = self.machine_by_name(machine)?.pid.clone();
+                if !self.machine_has_runnable_work(&pid) {
+                    return None;
+                }
+                let cancel_bid = (pos == 0 && line[0].sent).then(|| line[0].bid.clone());
+                Some((machine.clone(), pos, cancel_bid))
+            })
+            .collect();
+        for (machine, pos, cancel_bid) in candidates {
+            if let Some(bid) = cancel_bid
+                && let Some(m) = self.machine_by_name(&machine)
+            {
+                m.send(Op::Cancel {
+                    sid: None,
+                    claim: None,
+                    bid: Some(bid),
+                });
+            }
+            self.bench_finish_inner(&machine, pos, "cancelled", None, true);
+        }
+    }
+
+    /// When a machine is idle (no claims, no sessions, no bench line, no runnable work
+    /// waiting) and has a pending full confirmation whose backoff has elapsed, start it
+    /// in the background so the authoritative full search completes and stores settings.
+    pub(super) fn maybe_start_confirm(&mut self) {
+        if !self.settings.autobench || self.update_drain || self.stopping {
+            return;
+        }
+        if !has_archive(&self.library()) {
+            return;
+        }
+        let now = self.mono();
+        let keys: Vec<ConfirmKey> = self.autobench.confirm_due.keys().cloned().collect();
+        let mut started_machines: std::collections::HashSet<String> = Default::default();
+        for ck in keys {
+            let Some(due) = self.autobench.confirm_due.get(&ck).cloned() else {
+                continue;
+            };
+            let machine = if ck.profile == crate::ocr::profiles::LOCAL_PROFILE {
+                LOCAL.to_string()
+            } else {
+                ck.profile.clone()
+            };
+            if started_machines.contains(&machine) {
+                continue;
+            }
+            let Some((pid, label)) = self
+                .machine_by_name(&machine)
+                .filter(|m| m.connected() && !m.installing())
+                .map(|m| (m.pid.clone(), m.label()))
+            else {
+                continue;
+            };
+            if self.machine_paused(&pid) {
+                continue;
+            }
+            let Some(row) = self.row(&ck.row_id).cloned() else {
+                self.autobench.confirm_due.shift_remove(&ck);
+                continue;
+            };
+            if self.confirm_key(&pid, &row).as_ref() != Some(&ck) {
+                self.autobench.confirm_due.shift_remove(&ck);
+                continue;
+            }
+            let Some(live_kind) = self.full_autobench_kind(&pid, &row) else {
+                self.autobench.confirm_due.shift_remove(&ck);
+                continue;
+            };
+            if due.backoff_until > now {
+                continue;
+            }
+            if self.held(&machine)
+                || self
+                    .bench
+                    .lines
+                    .get(&machine)
+                    .is_some_and(|l| !l.is_empty())
+                || self.bench.parked.contains_key(&machine)
+                || self.claims.values().any(|c| c.pid == pid)
+                || self.sessions.values().any(|s| s.pid == pid)
+                || self.machine_has_runnable_work(&pid)
+            {
+                continue;
+            }
+            // Honour the originally required search kind unless the live row now only
+            // requires precision (e.g. pools were hand-set meanwhile).
+            let effective_kind = match (due.kind, live_kind) {
+                (_, FullBenchKind::PrecisionOnly) => FullBenchKind::PrecisionOnly,
+                (FullBenchKind::PrecisionOnly, FullBenchKind::Full) => FullBenchKind::Full,
+                (k, _) => k,
+            };
+            let precision_only = effective_kind == FullBenchKind::PrecisionOnly;
+            let spec = precision_only.then(|| {
+                let run = self.row_spec(&machine, &row);
+                let mut v = row.to_value();
+                if let Value::Object(m) = &mut v {
+                    m.insert(
+                        "pools".into(),
+                        json!({
+                            "stage_workers": run.pools.stage_workers,
+                            "queue_capacity": run.pools.queue_capacity,
+                            "stage_device": run.pools.stage_device,
+                        }),
+                    );
+                }
+                v
+            });
+            self.log(format!(
+                "Confirming {} benchmark on {label} while idle",
+                row.name
+            ));
+            let req = BenchRequest {
+                key: row.id.clone(),
+                spec,
+                pages: None,
+                processor: machine.clone(),
+                autobench: true,
+                precision_only,
+                mode: BenchMode::Full,
+                background_confirm: true,
+                full_kind: Some(effective_kind),
+            };
+            if self.bench_enqueue(req).is_ok() {
+                started_machines.insert(machine);
+            } else if let Some(entry) = self.autobench.confirm_due.get_mut(&ck) {
+                entry.failures = entry.failures.saturating_add(1);
+                let exp = entry.failures.saturating_sub(1).min(10) as i32;
+                let delay = (BENCH_CONFIRM_BACKOFF_INITIAL_SECONDS * 2.0f64.powi(exp))
+                    .min(BENCH_CONFIRM_BACKOFF_MAX_SECONDS);
+                entry.backoff_until = now + delay;
             }
         }
     }

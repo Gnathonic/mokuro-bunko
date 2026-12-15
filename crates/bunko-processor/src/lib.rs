@@ -44,8 +44,8 @@ pub use fake::{FakeConfig, FakePipeline};
 pub use fetch::{ArchiveFetcher, FetchTiming};
 pub use local::{EVENTS_CAPACITY, LocalConfig, LocalLink, LocalProcessor};
 pub use pipeline::{
-    CancelToken, MachineInfo, PagePipeline, PageProgress, PipelineReport, QueueReport, ReadyInfo,
-    RunError, StageReport, VolumeMeta, VolumeOutcome, VolumeRunner,
+    CancelToken, MachineInfo, OpenPurpose, PagePipeline, PageProgress, PipelineReport, QueueReport,
+    ReadyInfo, RunError, StageReport, VolumeMeta, VolumeOutcome, VolumeRunner,
 };
 pub use remote::{ServeError, ServeExit, ServeOptions, serve};
 pub use session::{HubControl, SIDECAR_NOT_SENT};

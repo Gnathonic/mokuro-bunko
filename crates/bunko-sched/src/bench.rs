@@ -43,6 +43,20 @@ pub const BENCH_FIRST_RUN_BUDGET_SECONDS: f64 = 120.0;
 pub const BENCH_WINDOW_IS_THE_FEED: f64 = 0.25;
 /// Under this the number is reported, flagged and never decided on.
 pub const BENCH_SHORT_WINDOW_SECONDS: f64 = 10.0;
+/// Proposed target post-fill window for a quick preview estimate.
+pub const BENCH_QUICK_WINDOW_SECONDS: f64 = 5.0;
+/// Maximum post-fill window when extending a noisy or sparse quick preview.
+pub const BENCH_QUICK_MAX_WINDOW_SECONDS: f64 = 20.0;
+/// Minimum post-fill emissions required for a confident quick preview estimate.
+pub const BENCH_QUICK_MIN_PAGES: usize = 16;
+/// Maximum relative difference between first-half and second-half rates for a quick preview.
+pub const BENCH_QUICK_STABILITY: f64 = 0.03;
+/// Default measurement budget for a quick preview (separate from full 900 s budget).
+pub const BENCH_QUICK_BUDGET_SECONDS: f64 = 60.0;
+/// Separate timeout for model loading and warm-up before measurement starts.
+pub const BENCH_LOAD_WARMUP_TIMEOUT_SECONDS: f64 = 600.0;
+/// Cancellation timeout when no page emissions arrive during a feed.
+pub const BENCH_NO_EMISSION_TIMEOUT_SECONDS: f64 = 120.0;
 
 /// `bench_fill(pages)`: emissions discarded as pipeline fill, `min(8, N/4)`, taken
 /// off the head of the first pass only.
@@ -170,6 +184,91 @@ pub fn sized_repeat(
     (was + 1).max(rules.max_repeat.min(needed))
 }
 
+/// Why a quick preview window is or is not a confident estimate.
+#[derive(Debug, Clone, PartialEq)]
+pub enum QuickVerdict {
+    /// Stable, non-stalled, non-degenerate window meeting the quick threshold.
+    Stable,
+    /// Not enough post-fill emissions or span yet; keep feeding up to the quick limit.
+    NeedMore,
+    /// Zero or negative span (bursty equal timestamps).
+    ZeroSpan,
+    /// A stall disrupted the measurement window.
+    Stall,
+    /// Split-half rates diverged beyond the stability tolerance.
+    Unstable,
+}
+
+/// Evaluate post-fill `emissions` for a quick preview estimate.
+///
+/// Rejects zero spans, insufficient data (`< min_pages` or span `< min_window`),
+/// stalls across the window (either inside a half or across the midpoint), and
+/// split-half rate divergence exceeding `max_drift`.
+pub fn evaluate_quick_window(
+    emissions: &[f64],
+    fill: usize,
+    min_window: f64,
+    min_pages: usize,
+    max_drift: f64,
+) -> QuickVerdict {
+    let measured = emissions.get(fill..).unwrap_or(&[]);
+    let required_pages = min_pages.max(4);
+    if measured.len() < 2 {
+        return QuickVerdict::NeedMore;
+    }
+    let first = measured[0];
+    let last = measured[measured.len() - 1];
+    let span = last - first;
+    if !span.is_finite() || span <= 0.0 {
+        return if measured.len() >= required_pages {
+            QuickVerdict::ZeroSpan
+        } else {
+            QuickVerdict::NeedMore
+        };
+    }
+    if measured.len() < required_pages || span < min_window {
+        return QuickVerdict::NeedMore;
+    }
+    let intervals = (measured.len() - 1) as f64;
+    let overall_rate = intervals / span;
+    if !overall_rate.is_finite() || overall_rate <= 0.0 {
+        return QuickVerdict::ZeroSpan;
+    }
+    let mean_gap = span / intervals;
+    let mut max_gap = 0.0_f64;
+    for pair in measured.windows(2) {
+        let gap = pair[1] - pair[0];
+        if !gap.is_finite() || gap < 0.0 {
+            return QuickVerdict::ZeroSpan;
+        }
+        if gap > max_gap {
+            max_gap = gap;
+        }
+    }
+    // A single gap that is both much larger than the mean cadence and a noticeable
+    // fraction of the target preview window is a stall, even if it lands on the midpoint
+    // or the sample later extends to the 20 s limit.
+    if max_gap > (mean_gap * 5.0).max(min_window * 0.10) {
+        return QuickVerdict::Stall;
+    }
+    let mid = measured.len() / 2;
+    let span1 = measured[mid - 1] - measured[0];
+    let span2 = measured[measured.len() - 1] - measured[mid];
+    if !span1.is_finite() || !span2.is_finite() || span1 <= 0.0 || span2 <= 0.0 {
+        return QuickVerdict::ZeroSpan;
+    }
+    let rate1 = (mid - 1) as f64 / span1;
+    let rate2 = (measured.len() - 1 - mid) as f64 / span2;
+    if !rate1.is_finite() || !rate2.is_finite() || rate1 <= 0.0 || rate2 <= 0.0 {
+        return QuickVerdict::ZeroSpan;
+    }
+    let within = |a: f64, b: f64| (a - b).abs() / a.max(b) <= max_drift;
+    if !within(rate1, rate2) || !within(rate1, overall_rate) || !within(rate2, overall_rate) {
+        return QuickVerdict::Unstable;
+    }
+    QuickVerdict::Stable
+}
+
 /// `emission_window(emissions, passes)`: the library's copy of the window rule over
 /// UNSORTED instants (`{pages_per_second, window_seconds, pages_measured, passes,
 /// short_window, first_emission_at, last_emission_at}`; the instants are 0.0 when
@@ -275,5 +374,61 @@ mod tests {
         let m = emission_window(&[], 1);
         assert_eq!(m["first_emission_at"], 0.0);
         assert_eq!(m["short_window"], true);
+    }
+
+    #[test]
+    fn quick_window_evaluation_checks_stability_stalls_and_spans() {
+        // Steady 5 s window with 26 post-fill pages (5 p/s): stable.
+        let steady: Vec<f64> = (0..30).map(|i| f64::from(i) * 0.2).collect();
+        assert_eq!(
+            evaluate_quick_window(&steady, 4, 5.0, 16, 0.03),
+            QuickVerdict::Stable
+        );
+        // Preserves 10 s short_window flag even when quick preview is stable.
+        let w = bench_window(&steady, 4, 1, BENCH_SHORT_WINDOW_SECONDS);
+        assert!(w.short_window);
+        assert!(w.window_seconds >= 5.0);
+
+        // Bursty equal timestamps -> ZeroSpan.
+        let burst = vec![1.0; 24];
+        assert_eq!(
+            evaluate_quick_window(&burst, 4, 5.0, 16, 0.03),
+            QuickVerdict::ZeroSpan
+        );
+
+        // Sparse (too few pages) -> NeedMore.
+        let sparse: Vec<f64> = (0..12).map(|i| f64::from(i) * 1.0).collect();
+        assert_eq!(
+            evaluate_quick_window(&sparse, 2, 5.0, 16, 0.03),
+            QuickVerdict::NeedMore
+        );
+
+        // Steady prefix then slowdown -> Unstable.
+        let mut slowing = Vec::new();
+        let mut t = 0.0;
+        for _ in 0..16 {
+            slowing.push(t);
+            t += 0.2;
+        }
+        for _ in 0..16 {
+            slowing.push(t);
+            t += 0.4;
+        }
+        assert_eq!(
+            evaluate_quick_window(&slowing, 4, 5.0, 16, 0.03),
+            QuickVerdict::Unstable
+        );
+
+        // Midpoint 0.7 s stall -> Stall.
+        let mut stalled = Vec::new();
+        let mut t = 0.0;
+        for i in 0..50 {
+            stalled.push(t);
+            t += if i == 25 { 0.7 } else { 0.12 };
+        }
+        assert_eq!(
+            evaluate_quick_window(&stalled, 4, 5.0, 16, 0.03),
+            QuickVerdict::Stall
+        );
     }
 }

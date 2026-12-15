@@ -87,11 +87,13 @@ impl From<GenerationError> for OcrError {
 /// `/api/ocr/generations/<key>/bench`, by method.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BenchRequest {
-    /// POST: `spec`/`pages` as sent (absent → None); `processor` defaults to `local`.
+    /// POST: `spec`/`pages` as sent (absent → None); `processor` defaults to `local`;
+    /// `mode` defaults to `Full`.
     Enqueue {
         spec: Option<Value>,
         pages: Option<Value>,
         processor: String,
+        mode: bunko_proto::BenchMode,
     },
     /// GET `?processor=` (None → this server's own).
     Get { processor: Option<String> },
@@ -865,10 +867,19 @@ pub(super) mod http {
                     Some(Value::String(p)) => p.clone(),
                     Some(other) => other.to_string(),
                 };
+                let mode = match body.get("mode") {
+                    None | Some(Value::Null) => bunko_proto::BenchMode::Full,
+                    Some(Value::String(s)) if s.is_empty() || s == "full" => {
+                        bunko_proto::BenchMode::Full
+                    }
+                    Some(Value::String(s)) if s == "quick" => bunko_proto::BenchMode::Quick,
+                    Some(_) => return error(400, "mode must be 'quick' or 'full'"),
+                };
                 BenchRequest::Enqueue {
                     spec: body.get("spec").cloned(),
                     pages: body.get("pages").cloned(),
                     processor,
+                    mode,
                 }
             }
             "GET" => BenchRequest::Get { processor: asked },

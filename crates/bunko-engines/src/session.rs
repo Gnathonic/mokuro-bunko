@@ -421,7 +421,7 @@ fn sink(
             }
         }
         while let Some(f) = held.remove(&next) {
-            match f.outcome {
+            let page_ok = match f.outcome {
                 Ok(page) => {
                     debug!(
                         claim = %vol.claim,
@@ -433,6 +433,7 @@ fn sink(
                         page_started.elapsed().as_secs_f64()
                     );
                     results.push((f.rel, page));
+                    true
                 }
                 Err(failure) => {
                     failed += 1;
@@ -440,14 +441,22 @@ fn sink(
                     if let Some((w, h)) = failure.size {
                         results.push((f.rel, Page::blank(w, h)));
                     }
+                    false
                 }
-            }
+            };
             page_started = Instant::now();
             next += 1;
-            progress(PageProgress::Page {
-                done: next as u32,
-                total: total as u32,
-            });
+            if page_ok {
+                progress(PageProgress::Page {
+                    done: next as u32,
+                    total: total as u32,
+                });
+            } else {
+                progress(PageProgress::PageFailed {
+                    done: next as u32,
+                    total: total as u32,
+                });
+            }
         }
     }
     Ok((results, failed))

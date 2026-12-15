@@ -273,6 +273,10 @@ impl ManualClock {
     pub fn set(&self, now: f64) {
         *lock(&self.now) = now;
     }
+
+    pub fn advance(&self, dt: f64) {
+        *lock(&self.now) += dt;
+    }
 }
 
 impl Clock for ManualClock {

@@ -46,7 +46,11 @@ use super::profiles::Profiles;
 use super::types::{Job, LibraryFacts, PathLocks};
 
 pub use availability::availability_of;
-pub use bench::{BENCH_PARK_SECONDS, BenchRequest, BenchState, Parked, cpu_label, physical_cores};
+pub use bench::{
+    BENCH_LOAD_WARMUP_WATCHDOG_SECONDS, BENCH_NO_EMISSION_WATCHDOG_SECONDS, BENCH_PARK_SECONDS,
+    BENCH_QUICK_WATCHDOG_SECONDS, BenchRequest, BenchState, Parked, PreviewEntry, cpu_label,
+    physical_cores,
+};
 pub use by_volume::{OWNER_PATIENCE_SECONDS, VolumeOwner};
 pub use claim::{SUFFIX_BATCH, catalog_can_run, supported_for};
 pub use registry::{
@@ -333,6 +337,33 @@ impl std::fmt::Debug for SpoolHold {
     }
 }
 
+/// Which full benchmark a `(machine, row)` pair owes once its quick preview settles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FullBenchKind {
+    Full,
+    PrecisionOnly,
+}
+
+/// Identifies a `(machine, row, recipe, precision_mode, hardware)` tuple so quick
+/// previews and pending full confirmations stay scoped to the exact configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ConfirmKey {
+    pub profile: String,
+    pub row_id: String,
+    pub recipe: (String, String, Option<u32>),
+    pub precision_mode: String,
+    pub hardware: String,
+}
+
+/// A full benchmark confirmation owed at idle time after a quick preview.
+#[derive(Clone, Debug)]
+pub struct ConfirmDue {
+    pub key: ConfirmKey,
+    pub kind: FullBenchKind,
+    pub backoff_until: f64,
+    pub failures: u32,
+}
+
 /// Autobench bookkeeping (§14.2).
 #[derive(Default, Debug)]
 pub struct AutobenchState {
@@ -340,6 +371,26 @@ pub struct AutobenchState {
     pub failed: HashSet<(String, String)>,
     pub inflight: HashSet<(String, String)>,
     pub wanted: Vec<(String, String)>,
+    /// Configurations whose quick preview already settled: claims proceed on existing
+    /// settings without re-requesting preview while confirmation waits for idle time.
+    pub previewed: HashSet<ConfirmKey>,
+    /// Full confirmations owed on the next idle opportunity or explicit request.
+    pub confirm_due: IndexMap<ConfirmKey, ConfirmDue>,
+}
+
+impl AutobenchState {
+    pub fn has_confirm_due(&self, profile: &str, row_id: &str) -> bool {
+        self.confirm_due
+            .keys()
+            .any(|k| k.profile == profile && k.row_id == row_id)
+    }
+
+    pub fn clear_confirm_for(&mut self, profile: &str, row_id: &str) {
+        self.confirm_due
+            .retain(|k, _| !(k.profile == profile && k.row_id == row_id));
+        self.previewed
+            .retain(|k| !(k.profile == profile && k.row_id == row_id));
+    }
 }
 
 /// The cached pending list and the queue generation it was computed at.
@@ -750,11 +801,11 @@ impl Scheduler {
         self.check_storage_hold();
         self.check_upgrade_hold();
         self.note_ocr_activity();
+        self.bench_tick();
         let now = self.mono();
         if now - self.last_poll_tick >= self.settings.poll_interval {
             self.last_poll_tick = now;
             self.start_walk();
-            self.bench_tick();
         }
         // A waiting lane retries every tick: its left volume's deadline may have passed.
         for lane in &mut self.lanes {
@@ -762,6 +813,7 @@ impl Scheduler {
                 lane.idle_at = None;
             }
         }
+        self.maybe_start_confirm();
     }
 
     /// Forget ended sessions older than [`ENDED_SESSIONS_KEEP`], then the oldest past
@@ -1197,6 +1249,7 @@ impl Scheduler {
             return;
         }
         self.prune_volume_owners();
+        self.maybe_yield_confirm_benchmarks();
         self.drain_autobench_requests();
         let lane_ids: Vec<u64> = self.lanes.iter().map(|l| l.id).collect();
         for id in lane_ids {
@@ -1235,6 +1288,7 @@ impl Scheduler {
         self.drain_autobench_requests();
         self.start_suffix_reads();
         self.maybe_end_scan();
+        self.maybe_start_confirm();
     }
 
     fn stop(&mut self) {
@@ -1274,6 +1328,19 @@ impl Scheduler {
         }
         self.autobench.asked.clear();
         self.autobench.failed.clear();
+        // Drop preview / pending confirmation state for rows whose recipe or mode changed.
+        let live_rows = &self.settings.rows;
+        let still_matches = |k: &ConfirmKey| {
+            live_rows.iter().any(|r| {
+                r.runnable()
+                    && r.id == k.row_id
+                    && r.output_affecting() == k.recipe
+                    && r.precision == k.precision_mode
+            })
+        };
+        self.autobench.previewed.retain(still_matches);
+        self.autobench.confirm_due.retain(|k, _| still_matches(k));
+        self.bench.previews.retain(|_, p| still_matches(&p.key));
         self.bump();
         self.bump_page();
         // Cancel what a removed / disabled / recipe-changed row is running.

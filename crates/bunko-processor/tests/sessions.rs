@@ -697,6 +697,7 @@ async fn a_bench_runs_beside_sessions_and_a_repeated_bid_is_ignored() {
         pages: 8,
         precision_only: false,
         budget_seconds: None,
+        mode: None,
     });
     send(&link, op.clone()).await;
     send(&link, op).await;

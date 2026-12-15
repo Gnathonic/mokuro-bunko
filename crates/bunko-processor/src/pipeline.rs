@@ -27,6 +27,22 @@ pub struct MachineInfo {
     pub catalog: Catalog,
 }
 
+/// Why a pipeline session is being opened.
+///
+/// Live width tuning (B2) attaches here and MUST stay frozen on every benchmark open
+/// (`BenchmarkFull` and `BenchmarkQuick`). Quick previews (`BenchmarkQuick`) also
+/// identify non-authoritative preview runs for B3.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OpenPurpose {
+    /// Normal OCR volume processing.
+    #[default]
+    Session,
+    /// Full authoritative benchmark search (live tuning frozen; normal sidecar I/O).
+    BenchmarkFull,
+    /// Non-authoritative quick preview benchmark (live tuning frozen).
+    BenchmarkQuick,
+}
+
 /// The OCR engine side of a processor. One instance serves every session of a
 /// processor; [`PagePipeline::open`] is called once per `open_session`, on a dedicated
 /// OS thread (never a tokio worker), and may block for as long as model loading takes.
@@ -44,6 +60,19 @@ pub trait PagePipeline: Send + Sync {
     /// a failure record, as 0.5.2 did. (A server's OCR worker that never came up says
     /// `spawn_failed` instead, which only backs the start off.)
     fn open(&self, spec: &RowSpec) -> Result<Box<dyn VolumeRunner>, String>;
+
+    /// Load the models for one generation row with an explicit [`OpenPurpose`].
+    ///
+    /// Hook for live width tuning (B2): any implementation that supports live tuning
+    /// MUST keep live tuning frozen whenever `purpose != OpenPurpose::Session`.
+    fn open_for(
+        &self,
+        spec: &RowSpec,
+        purpose: OpenPurpose,
+    ) -> Result<Box<dyn VolumeRunner>, String> {
+        let _ = purpose;
+        self.open(spec)
+    }
 
     /// A session ended (closed, cancelled, failed, or its models never loaded): its
     /// runner and models are dropped by now. Called once per `open`, on the session's
@@ -128,8 +157,12 @@ pub struct VolumeMeta {
 pub enum PageProgress {
     /// The page list is known.
     Started { pages: u32 },
-    /// A page left the pipeline (`done` counts failed pages too).
+    /// A page left the pipeline successfully (`done` counts all finished pages so far).
     Page { done: u32, total: u32 },
+    /// A page failed in the pipeline (`done` counts all finished pages so far).
+    /// Benchmarks count this as a failed emission immediately, before cancellation can
+    /// hide the final volume failure count.
+    PageFailed { done: u32, total: u32 },
 }
 
 /// A finished volume. The sidecar is at `out`.

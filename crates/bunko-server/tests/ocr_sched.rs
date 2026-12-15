@@ -857,9 +857,24 @@ fn bench_preempts_and_holds_its_machine() {
     assert_eq!(got["preempted"][0]["volume"], "V1");
     h.event(
         &p,
+        Event::BenchTrial {
+            bid: op.bid.clone(),
+            detail: detail(serde_json::json!({
+                "n": 1, "stage_workers": {"detect": 1}, "pages_per_second": 5.0,
+                "window_seconds": 20.0, "pages_measured": 100, "passes": 2,
+                "short_window": false, "failed_emissions": 0,
+            })),
+        },
+    );
+    h.event(
+        &p,
         Event::BenchDone {
             bid: op.bid.clone(),
             detail: detail(serde_json::json!({
+                "mode": "full",
+                "outcome": "complete",
+                "reason": "complete",
+                "coverage": full_coverage(false, true),
                 "baseline": {"pages_per_second": 4.0},
                 "best": {"trial": 1, "pages_per_second": 5.0, "stage_workers": {}, "queue_capacity": {}, "stage_device": {}},
             })),
@@ -1022,6 +1037,10 @@ fn bench_done_is_completed_and_stored_as_0_5_2_did() {
         Event::BenchDone {
             bid: bid.clone(),
             detail: detail(serde_json::json!({
+                "mode": "full",
+                "outcome": "complete",
+                "reason": "complete",
+                "coverage": full_coverage(false, true),
                 "baseline": {"pages_per_second": 5.1157, "seconds_per_page": 0.1955, "window_seconds": 27.758},
                 "best": {"trial": 1, "stage_workers": {}, "queue_capacity": {}, "stage_device": {},
                          "pages_per_second": 5.1157, "seconds_per_page": 0.1955, "speedup": 1.0,
@@ -1189,10 +1208,11 @@ fn autobench_runs_first_then_the_row_runs_untuned_when_it_fails() {
     );
     let op = bench_op(&ops).expect("autobench sent");
     assert!(!op.precision_only);
-    // Volumes wait for it: its search is bounded.
+    // Modern processors run a bounded quick preview first so volumes start fast.
+    assert_eq!(op.mode, Some(bunko_proto::BenchMode::Quick));
     assert_eq!(
         op.budget_seconds,
-        Some(bunko_sched::bench::BENCH_FIRST_RUN_BUDGET_SECONDS)
+        Some(bunko_sched::bench::BENCH_QUICK_BUDGET_SECONDS)
     );
     assert!(h.s.bench_get("g-1", "box")["autobench"] == true);
     h.event(
@@ -1216,12 +1236,42 @@ fn autobench_applies_best_where_nobody_set_pools_and_then_offers_the_row() {
     h.at(0.0);
     let mut p = h.connect("box", 1);
     h.at(0.0);
-    let op = bench_op(&p.drain()).expect("autobench sent");
+    // First-use autobench sends a quick preview so OCR starts on existing settings.
+    let qop = bench_op(&p.drain()).expect("quick autobench sent");
+    assert_eq!(qop.mode, Some(bunko_proto::BenchMode::Quick));
+    emit_quick_estimate(&mut h, &p, &qop.bid, 4.0);
+    // Volume runs immediately on existing settings without waiting for full tuning.
+    h.at(1.0);
+    let ops = p.drain();
+    let sid = opened(&ops)[0].clone();
+    let claim = volumes(&ops)[0].1.clone();
+    h.done(&p, &sid, &claim, "V1.mokuro", 2, 0.5);
+    h.event(&p, exit(&sid, None));
+    // Machine is now idle: background full confirmation starts automatically.
+    h.at(2.0);
+    let op = bench_op(&p.drain()).expect("idle full confirmation sent");
+    assert_eq!(op.mode, Some(bunko_proto::BenchMode::Full));
+    assert_eq!(op.budget_seconds, None);
+    h.event(
+        &p,
+        Event::BenchTrial {
+            bid: op.bid.clone(),
+            detail: detail(serde_json::json!({
+                "n": 2, "stage_workers": {"detect": 2}, "pages_per_second": 5.0,
+                "window_seconds": 20.0, "pages_measured": 100, "passes": 2,
+                "short_window": false, "failed_emissions": 0,
+            })),
+        },
+    );
     h.event(
         &p,
         Event::BenchDone {
             bid: op.bid.clone(),
             detail: detail(serde_json::json!({
+                "mode": "full",
+                "outcome": "complete",
+                "reason": "complete",
+                "coverage": full_coverage(false, true),
                 "baseline": {"pages_per_second": 4.0},
                 "best": {"trial": 2, "stage_workers": {"detect": 2}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 5.0},
                 "precision": "fp32", "precision_mode": "auto-accuracy",
@@ -1238,8 +1288,10 @@ fn autobench_applies_best_where_nobody_set_pools_and_then_offers_the_row() {
     );
     let raw = prof.load("box");
     assert_eq!(raw["rows"]["g-1"]["pools_autobench"], serde_json::json!({}));
-    // Measured: the row is offered there now, with the found pools.
-    h.at(1.0);
+    // Next volume runs with the confirmed pools.
+    let v2 = h.add("A/V2.cbz", 2);
+    h.s.handle(Msg::ArchiveArrived(v2));
+    h.at(3.0);
     let ops = p.drain();
     let open = ops.iter().find_map(|o| match o {
         Op::OpenSession { generation, .. } => Some(generation.clone()),
@@ -1270,6 +1322,23 @@ fn hand_set_pools_get_a_precision_only_autobench_and_keep_their_pools() {
     h.at(0.0);
     let mut p = h.connect_gpu("gpubox", &["fp32", "fp16", "bf16"]);
     h.at(0.0);
+    // Quick preview runs first on the hand-set pools; volume runs immediately after.
+    let qop = bench_op(&p.drain()).expect("quick preview");
+    assert_eq!(qop.mode, Some(bunko_proto::BenchMode::Quick));
+    assert_eq!(
+        qop.spec.pools.stage_workers.get("detect"),
+        Some(&1),
+        "its pools as set"
+    );
+    emit_quick_estimate(&mut h, &p, &qop.bid, 4.5);
+    h.at(1.0);
+    let ops = p.drain();
+    let sid = opened(&ops)[0].clone();
+    let claim = volumes(&ops)[0].1.clone();
+    h.done(&p, &sid, &claim, "V1.mokuro", 2, 0.4);
+    h.event(&p, exit(&sid, None));
+    // Idle confirmation runs precision-only, preserving the hand-set pools.
+    h.at(2.0);
     let op = bench_op(&p.drain()).expect("a precision bench");
     assert!(op.precision_only);
     assert_eq!(
@@ -1279,9 +1348,24 @@ fn hand_set_pools_get_a_precision_only_autobench_and_keep_their_pools() {
     );
     h.event(
         &p,
+        Event::BenchTrial {
+            bid: op.bid.clone(),
+            detail: detail(serde_json::json!({
+                "n": 1, "stage_workers": {"detect": 1}, "pages_per_second": 5.0,
+                "window_seconds": 20.0, "pages_measured": 100, "passes": 2,
+                "short_window": false, "failed_emissions": 0,
+            })),
+        },
+    );
+    h.event(
+        &p,
         Event::BenchDone {
             bid: op.bid.clone(),
             detail: detail(serde_json::json!({
+                "mode": "full",
+                "outcome": "complete",
+                "reason": "complete",
+                "coverage": full_coverage(true, false),
                 "baseline": {"pages_per_second": 5.0},
                 "best": {"trial": 1, "stage_workers": {}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 5.0},
                 "precision": "bf16", "precision_mode": "auto-balanced",
@@ -1300,7 +1384,9 @@ fn hand_set_pools_get_a_precision_only_autobench_and_keep_their_pools() {
         "never a pool from a precision-only run"
     );
     assert_eq!(stored.bench.unwrap()["precision"], "bf16");
-    h.at(1.0);
+    let v2 = h.add("A/V2.cbz", 2);
+    h.s.handle(Msg::ArchiveArrived(v2));
+    h.at(3.0);
     let open = p.drain().into_iter().find_map(|o| match o {
         Op::OpenSession { generation, .. } => Some(generation),
         _ => None,
@@ -1456,12 +1542,13 @@ fn this_servers_autobench_lands_in_its_own_profile_and_bench_file() {
     h.at(0.0);
     let sent = drain_rx(&mut ops);
     assert!(opened(&sent).is_empty(), "measured first: {sent:?}");
-    let op = bench_op(&sent).expect("an autobench of this server");
-    assert!(!op.precision_only);
+    let qop = bench_op(&sent).expect("a quick autobench of this server");
+    assert!(!qop.precision_only);
+    assert_eq!(qop.mode, Some(bunko_proto::BenchMode::Quick));
     assert!(
-        std::path::Path::new(&op.sample).is_file(),
+        std::path::Path::new(&qop.sample).is_file(),
         "the in-process processor reads the sample in place: {}",
-        op.sample
+        qop.sample
     );
     let local = h.s.machines.values().find(|m| m.local).unwrap().pid.clone();
     let event = |h: &mut H, event: Event| {
@@ -1472,9 +1559,97 @@ fn this_servers_autobench_lands_in_its_own_profile_and_bench_file() {
     };
     event(
         &mut h,
+        Event::BenchTrial {
+            bid: qop.bid.clone(),
+            detail: detail(serde_json::json!({
+                "n": 1, "stage_workers": {"detect": 2}, "pages_per_second": 8.0,
+                "window_seconds": 5.2, "pages_measured": 42, "passes": 2,
+                "short_window": true, "failed_emissions": 0,
+            })),
+        },
+    );
+    event(
+        &mut h,
+        Event::BenchDone {
+            bid: qop.bid.clone(),
+            detail: detail(serde_json::json!({
+                "mode": "quick",
+                "outcome": "estimate",
+                "reason": "stable",
+                "baseline": {"pages_per_second": 8.0},
+                "best": null,
+                "estimate": {
+                    "trial": 1, "label": "estimate", "pages_per_second": 8.0,
+                    "window_seconds": 5.2, "pages_measured": 42, "short_window": true,
+                },
+            })),
+        },
+    );
+    // Quick preview did not write `.ocr-bench.json` or profile; volume runs immediately.
+    assert!(!h.storage().join(".ocr-bench.json").exists());
+    h.at(1.0);
+    let sent = drain_rx(&mut ops);
+    let sid = opened(&sent)[0].clone();
+    let claim = volumes(&sent)[0].1.clone();
+    let out = h
+        .storage()
+        .join(".processing")
+        .join(&sid)
+        .join(&claim)
+        .join(bunko_proto::RESULT_FILE);
+    std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+    std::fs::write(
+        &out,
+        br#"{"version":"0.2.5","title":"x","volume":"y","pages":[]}"#,
+    )
+    .unwrap();
+    let sha = bunko_server::ocr::collect::sha256_file(&out).unwrap();
+    h.s.handle(Msg::ResultStored {
+        pid: local.clone(),
+        sid: sid.clone(),
+        claim: claim.clone(),
+        name: "V1.mokuro".into(),
+        sha256: sha.clone(),
+    });
+    event(
+        &mut h,
+        Event::VolumeDone {
+            sid: sid.clone(),
+            id: claim,
+            pages: 6,
+            failed_pages: 0,
+            seconds: 1.0,
+            stats: serde_json::Value::Null,
+            cpu_pressure: None,
+            other_cpu: None,
+            sidecar_sha256: Some(sha),
+        },
+    );
+    event(&mut h, exit(&sid, None));
+    // Machine is now idle -> full confirmation starts and lands in `.ocr-bench.json` + profile.
+    h.at(2.0);
+    let op = bench_op(&drain_rx(&mut ops)).expect("idle full confirmation");
+    assert_eq!(op.mode, Some(bunko_proto::BenchMode::Full));
+    event(
+        &mut h,
+        Event::BenchTrial {
+            bid: op.bid.clone(),
+            detail: detail(serde_json::json!({
+                "n": 4, "stage_workers": {"detect": 8}, "pages_per_second": 10.0,
+                "window_seconds": 21.0, "pages_measured": 210, "passes": 4,
+                "short_window": false, "failed_emissions": 0,
+            })),
+        },
+    );
+    event(
+        &mut h,
         Event::BenchDone {
             bid: op.bid.clone(),
             detail: detail(serde_json::json!({
+                "mode": "full",
+                "outcome": "complete",
+                "reason": "complete",
+                "coverage": full_coverage(false, true),
                 "baseline": {"pages_per_second": 8.0},
                 "best": {"trial": 4, "stage_workers": {"detect": 8}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 10.0},
                 "precision": "fp16", "precision_mode": "auto-speed",
@@ -1509,8 +1684,10 @@ fn this_servers_autobench_lands_in_its_own_profile_and_bench_file() {
         serde_json::json!({"detect": 8})
     );
     assert_eq!(mine.bench.as_ref().unwrap()["precision"], "fp16");
-    // ... and runs the row with them, at its pick.
-    h.at(1.0);
+    // ... and runs the next volume with them, at its pick.
+    let v2 = h.add("A/V2.cbz", 6);
+    h.s.handle(Msg::ArchiveArrived(v2));
+    h.at(3.0);
     let sent = drain_rx(&mut ops);
     let open = sent.iter().find_map(|o| match o {
         Op::OpenSession { generation, .. } => Some(generation.clone()),
@@ -1566,10 +1743,25 @@ fn a_benchmark_by_hand_on_this_server_is_not_run_again_before_its_first_volume()
     assert!(opened(&sent).is_empty(), "the benchmark holds the queue");
     let local = h.s.machines.values().find(|m| m.local).unwrap().pid.clone();
     h.s.handle(Msg::Event {
+        pid: local.clone(),
+        event: Event::BenchTrial {
+            bid: op.bid.clone(),
+            detail: detail(serde_json::json!({
+                "n": 2, "stage_workers": {"detect": 5}, "pages_per_second": 8.9,
+                "window_seconds": 20.0, "pages_measured": 178, "passes": 4,
+                "short_window": false, "failed_emissions": 0,
+            })),
+        },
+    });
+    h.s.handle(Msg::Event {
         pid: local,
         event: Event::BenchDone {
             bid: op.bid.clone(),
             detail: detail(serde_json::json!({
+                "mode": "full",
+                "outcome": "complete",
+                "reason": "complete",
+                "coverage": full_coverage(false, true),
                 "baseline": {"pages_per_second": 8.0},
                 "best": {"trial": 2, "stage_workers": {"detect": 5}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 8.9},
                 "precision": "bf16", "precision_mode": "auto-accuracy",
@@ -1621,7 +1813,8 @@ fn fp32_device_autobenches_once(device: serde_json::Value) {
     });
     let mut p = h.connect_catalog("box", 1, catalog);
     h.at(0.0);
-    let op = bench_op(&p.drain()).expect("one autobench");
+    let qop = bench_op(&p.drain()).expect("one quick autobench");
+    assert_eq!(qop.mode, Some(bunko_proto::BenchMode::Quick));
     // auto-accuracy on this device is fp32: what the engines there will run.
     let row = primary();
     let on = h.s.precision_on(&row);
@@ -1629,11 +1822,52 @@ fn fp32_device_autobenches_once(device: serde_json::Value) {
         on["box"]["auto-accuracy"]["precision"], "fp32",
         "{device}: {on:#?}"
     );
+    emit_quick_estimate(&mut h, &p, &qop.bid, 2.7);
+    h.event(&p, exit(&qop.bid, None));
+    // Both volumes run immediately on existing settings without re-requesting a benchmark.
+    h.at(1.0);
+    let ops = p.drain();
+    let sid = opened(&ops)[0].clone();
+    for (_, claim, vname) in volumes(&ops) {
+        let sidecar = format!(
+            "{}.mokuro",
+            vname.trim_end_matches(".cbz").rsplit('/').next().unwrap()
+        );
+        h.done(&p, &sid, &claim, &sidecar, 4, 1.5);
+    }
+    let more = p.drain();
+    for (_, claim, vname) in volumes(&more) {
+        let sidecar = format!(
+            "{}.mokuro",
+            vname.trim_end_matches(".cbz").rsplit('/').next().unwrap()
+        );
+        h.done(&p, &sid, &claim, &sidecar, 4, 1.5);
+    }
+    h.event(&p, exit(&sid, None));
+    // Once idle, background full confirmation runs and stores fp32.
+    h.at(2.0);
+    let op = bench_op(&p.drain()).expect("idle full confirmation");
+    assert_eq!(op.mode, Some(bunko_proto::BenchMode::Full));
+    h.event(
+        &p,
+        Event::BenchTrial {
+            bid: op.bid.clone(),
+            detail: detail(serde_json::json!({
+                "n": 1, "stage_workers": {"detect": 1}, "pages_per_second": 2.7,
+                "window_seconds": 20.0, "pages_measured": 54, "passes": 3,
+                "short_window": false, "failed_emissions": 0,
+            })),
+        },
+    );
     h.event(
         &p,
         Event::BenchDone {
             bid: op.bid.clone(),
             detail: detail(serde_json::json!({
+                "mode": "full",
+                "outcome": "complete",
+                "reason": "complete",
+                "coverage": full_coverage(false, true),
                 "baseline": {"pages_per_second": 2.7},
                 "best": {"trial": 1, "stage_workers": {}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 2.7},
                 "precision": "fp32", "precision_mode": "auto-accuracy",
@@ -1650,10 +1884,12 @@ fn fp32_device_autobenches_once(device: serde_json::Value) {
             .bench
             .is_some()
     );
-    // The volume runs there now, and later scans ask for no benchmark again.
+    // A new volume runs there now, and later scans ask for no benchmark again.
+    let v3 = h.add("A/V3.cbz", 4);
+    h.s.handle(Msg::ArchiveArrived(v3));
     let mut benches = 0;
     let mut opened_any = false;
-    for t in [1.0, 31.0, 62.0, 93.0] {
+    for t in [3.0, 31.0, 62.0, 93.0] {
         h.at(t);
         let ops = p.drain();
         benches += ops.iter().filter(|o| matches!(o, Op::Bench(_))).count();
@@ -2257,6 +2493,7 @@ fn reconnect_installing(
             body: serde_json::json!({
                 "protocol": 3, "name": name, "host": host, "catalog": catalog,
                 "max_sessions": 1,
+                "capabilities": [bunko_proto::CAP_BENCH_MODES],
                 "availability": {"paused": true, "reason": "installing"},
             }),
             account_stamp: None,
@@ -2631,4 +2868,940 @@ fn ended_sessions_keep_at_most_the_newest_few_thousand() {
         h.s.ended_sessions
             .contains_key(&format!("s{}", ENDED_SESSIONS_MAX + extra - 1))
     );
+}
+
+fn full_coverage(precision_only: bool, width_performed: bool) -> serde_json::Value {
+    let phase_done = |required: bool| {
+        serde_json::json!({
+            "required": required,
+            "expected": [],
+            "tried": [],
+            "load_failed": [],
+            "skipped": [],
+            "completed": [],
+            "done": true,
+            "stop_reason": if required { "completed" } else { "not_applicable" },
+        })
+    };
+    serde_json::json!({
+        "measured_window_seconds": 20.0,
+        "target_window_seconds": 20.0,
+        "precision": phase_done(false),
+        "engine_placement": phase_done(false),
+        "detect_placement": phase_done(false),
+        "width_search": {
+            "required": !precision_only,
+            "performed": width_performed && !precision_only,
+            "completed": true,
+            "stop_reason": if precision_only { "precision_only" } else { "completed" },
+        },
+    })
+}
+
+fn emit_quick_estimate(h: &mut H, p: &Proc, bid: &str, pps: f64) {
+    h.event(
+        p,
+        Event::BenchTrial {
+            bid: bid.to_string(),
+            detail: detail(serde_json::json!({
+                "n": 1,
+                "stage_workers": {"detect": 1},
+                "pages_per_second": pps,
+                "window_seconds": 5.2,
+                "pages_measured": 24,
+                "passes": 2,
+                "short_window": true,
+                "failed_emissions": 0,
+            })),
+        },
+    );
+    h.event(
+        p,
+        Event::BenchDone {
+            bid: bid.to_string(),
+            detail: detail(serde_json::json!({
+                "mode": "quick",
+                "outcome": "estimate",
+                "reason": "stable",
+                "baseline": {"pages_per_second": pps},
+                "best": null,
+                "estimate": {
+                    "trial": 1,
+                    "label": "estimate",
+                    "pages_per_second": pps,
+                    "window_seconds": 5.2,
+                    "pages_measured": 24,
+                    "short_window": true,
+                },
+            })),
+        },
+    );
+}
+
+/// B1 server-side proving tests: validation before storage, Apply protection, seeded
+/// setting preservation across every failure/cut/restart path, manual pin preservation,
+/// quick first-use + idle confirmation + yield + backoff, legacy negotiation, and
+/// separate load/warm-up/quick/no-emission watchdogs.
+mod b1_server_proving {
+    use super::*;
+    use bunko_core::generations::Generation;
+    use bunko_proto::BenchMode;
+    use bunko_sched::bench_file::BenchFile;
+    use bunko_server::ocr::profiles::{LOCAL_PROFILE, Profiles};
+    use bunko_server::ocr::sched::{
+        BENCH_LOAD_WARMUP_WATCHDOG_SECONDS, BENCH_NO_EMISSION_WATCHDOG_SECONDS,
+        BENCH_QUICK_WATCHDOG_SECONDS, BenchRequest,
+    };
+
+    fn seed_confirmed_settings(h: &H, row: &Generation) {
+        let prof = Profiles::new(&h.storage());
+        let recipe = row.output_affecting();
+        let pools = serde_json::json!({
+            "stage_workers": {"detect": 3, "engine": 1},
+            "queue_capacity": {"detect": 6},
+            "stage_device": {"engine": "gpu:0"},
+        });
+        let bench = serde_json::json!({
+            "pages_per_second": 9.5,
+            "window_seconds": 22.0,
+            "precision": "bf16",
+            "precision_mode": "auto-balanced",
+            "precision_trials": [
+                {"precision": "bf16", "pages_per_second": 9.5, "chosen": true},
+                {"precision": "fp32", "pages_per_second": 3.0, "chosen": false},
+            ],
+            "precision_why": "seeded",
+            "at": "2026-01-01T00:00:00Z",
+        });
+        for who in [LOCAL_PROFILE, "gpubox"] {
+            prof.set_pools(
+                who,
+                &row.id,
+                pools.as_object().unwrap(),
+                Some(&recipe),
+                false,
+                false,
+            );
+            prof.set_bench(who, &row.id, bench.as_object().unwrap(), Some(&recipe));
+        }
+        let mut local_saved = serde_json::Map::new();
+        local_saved.insert("state".into(), serde_json::json!("done"));
+        local_saved.insert("precision".into(), serde_json::json!("bf16"));
+        local_saved.insert(
+            "best".into(),
+            serde_json::json!({
+                "pages_per_second": 9.5,
+                "stage_workers": {"detect": 3, "engine": 1},
+                "queue_capacity": {"detect": 6},
+                "stage_device": {"engine": "gpu:0"},
+            }),
+        );
+        BenchFile::new(&h.storage())
+            .save(&row.id, local_saved, std::slice::from_ref(&row.id))
+            .unwrap();
+    }
+
+    fn assert_seeded_unchanged(h: &H, row: &Generation, ctx: &str) {
+        let prof = Profiles::new(&h.storage());
+        let recipe = row.output_affecting();
+        for who in [LOCAL_PROFILE, "gpubox"] {
+            let stored = prof
+                .row(who, &row.id, Some(&recipe))
+                .unwrap_or_else(|| panic!("{ctx}: {who} profile missing"));
+            assert_eq!(
+                stored.pools["stage_workers"],
+                serde_json::json!({"detect": 3, "engine": 1}),
+                "{ctx}: {who} stage_workers changed"
+            );
+            assert_eq!(
+                stored.pools["queue_capacity"],
+                serde_json::json!({"detect": 6}),
+                "{ctx}: {who} queue_capacity changed"
+            );
+            assert_eq!(
+                stored.pools["stage_device"],
+                serde_json::json!({"engine": "gpu:0"}),
+                "{ctx}: {who} stage_device changed"
+            );
+            let b = stored.bench.expect("bench present");
+            assert_eq!(b["precision"], "bf16", "{ctx}: {who} precision changed");
+            assert_eq!(b["pages_per_second"], 9.5, "{ctx}: {who} rate changed");
+        }
+        let saved = BenchFile::new(&h.storage()).load();
+        assert_eq!(
+            saved[&row.id]["precision"], "bf16",
+            "{ctx}: .ocr-bench.json precision changed"
+        );
+        assert_eq!(
+            saved[&row.id]["best"]["pages_per_second"], 9.5,
+            "{ctx}: .ocr-bench.json rate changed"
+        );
+    }
+
+    #[test]
+    fn seeded_settings_survive_incomplete_malformed_late_changed_cancelled_failed_and_restart() {
+        let mut row = primary();
+        row.precision = "auto-balanced".into();
+        let mut h = harness(vec![row.clone()]);
+        h.s.settings.local_processing = true;
+        h.add("A/V1.cbz", 8);
+        seed_confirmed_settings(&h, &row);
+        h.at(0.0);
+        let mut local_ops = local_up(&mut h, &["fp32", "fp16", "bf16"]);
+        let local_pid = h.s.machines.values().find(|m| m.local).unwrap().pid.clone();
+        let mut remote = h.connect_gpu("gpubox", &["fp32", "fp16", "bf16"]);
+        drain_rx(&mut local_ops);
+        remote.drain();
+
+        // 1. Incomplete full BenchDone (deadline cut) on both local and remote.
+        for (machine, is_local) in [("local", true), ("gpubox", false)] {
+            h.s.bench_enqueue(BenchRequest {
+                key: "g-1".into(),
+                processor: machine.into(),
+                ..Default::default()
+            })
+            .unwrap();
+            h.at(1.0);
+            let op = if is_local {
+                bench_op(&drain_rx(&mut local_ops)).unwrap()
+            } else {
+                bench_op(&remote.drain()).unwrap()
+            };
+            let pid = if is_local {
+                local_pid.clone()
+            } else {
+                remote.pid.clone()
+            };
+            h.s.handle(Msg::Event {
+                pid: pid.clone(),
+                event: Event::BenchTrial {
+                    bid: op.bid.clone(),
+                    detail: detail(serde_json::json!({
+                        "n": 1, "stage_workers": {"detect": 9}, "pages_per_second": 20.0,
+                        "window_seconds": 20.0, "pages_measured": 100, "short_window": false,
+                    })),
+                },
+            });
+            h.s.handle(Msg::Event {
+                pid,
+                event: Event::BenchDone {
+                    bid: op.bid,
+                    detail: detail(serde_json::json!({
+                        "mode": "full",
+                        "outcome": "incomplete",
+                        "reason": "deadline",
+                        "best": null,
+                        "partial": {"trial": 1, "pages_per_second": 20.0, "stage_workers": {"detect": 9}},
+                    })),
+                },
+            });
+            let got = h.s.bench_get("g-1", machine);
+            assert_eq!(got["outcome"], "incomplete");
+            assert_eq!(got["best"], serde_json::Value::Null);
+            assert_eq!(got["can_apply"], false);
+            assert_seeded_unchanged(&h, &row, &format!("deadline cut on {machine}"));
+        }
+
+        // 2. Malformed / forged "complete" events: skipped phase, missing trial, failed
+        //    emissions, short_window, unsupported precision, spec_echo mismatch.
+        let forged_cases: Vec<(&str, Option<serde_json::Value>, serde_json::Value)> = vec![
+            (
+                "skipped phase",
+                Some(serde_json::json!({
+                    "n": 1, "stage_workers": {"detect": 7}, "pages_per_second": 15.0,
+                    "window_seconds": 20.0, "pages_measured": 100, "short_window": false,
+                })),
+                serde_json::json!({
+                    "mode": "full", "outcome": "complete", "reason": "complete",
+                    "coverage": {
+                        "measured_window_seconds": 20.0, "target_window_seconds": 20.0,
+                        "precision": {"required": true, "expected": ["bf16", "fp32"], "tried": ["bf16"], "load_failed": [], "skipped": ["fp32"], "completed": ["bf16"], "done": false, "stop_reason": "deadline"},
+                        "engine_placement": {"required": false, "expected": [], "tried": [], "load_failed": [], "skipped": [], "completed": [], "done": true, "stop_reason": "not_applicable"},
+                        "detect_placement": {"required": false, "expected": [], "tried": [], "load_failed": [], "skipped": [], "completed": [], "done": true, "stop_reason": "not_applicable"},
+                        "width_search": {"required": true, "performed": true, "completed": true, "stop_reason": "completed"},
+                    },
+                    "best": {"trial": 1, "stage_workers": {"detect": 7}, "pages_per_second": 15.0},
+                    "precision": "bf16", "precision_mode": "auto-balanced",
+                    "precision_trials": [{"precision": "bf16", "pages_per_second": 15.0, "chosen": true}],
+                }),
+            ),
+            (
+                "missing winning trial",
+                None,
+                serde_json::json!({
+                    "mode": "full", "outcome": "complete", "reason": "complete",
+                    "coverage": full_coverage(false, true),
+                    "best": {"trial": 99, "stage_workers": {"detect": 7}, "pages_per_second": 15.0},
+                    "precision": "bf16", "precision_mode": "auto-balanced",
+                    "precision_trials": [{"precision": "bf16", "pages_per_second": 15.0, "chosen": true}],
+                }),
+            ),
+            (
+                "failed emissions on winner",
+                Some(serde_json::json!({
+                    "n": 1, "stage_workers": {"detect": 7}, "pages_per_second": 15.0,
+                    "window_seconds": 20.0, "pages_measured": 100, "short_window": false,
+                    "failed_emissions": 2,
+                })),
+                serde_json::json!({
+                    "mode": "full", "outcome": "complete", "reason": "complete",
+                    "coverage": full_coverage(false, true),
+                    "best": {"trial": 1, "stage_workers": {"detect": 7}, "pages_per_second": 15.0},
+                    "precision": "bf16", "precision_mode": "auto-balanced",
+                    "precision_trials": [{"precision": "bf16", "pages_per_second": 15.0, "chosen": true}],
+                }),
+            ),
+            (
+                "short_window winner",
+                Some(serde_json::json!({
+                    "n": 1, "stage_workers": {"detect": 7}, "pages_per_second": 15.0,
+                    "window_seconds": 4.0, "pages_measured": 60, "short_window": true,
+                })),
+                serde_json::json!({
+                    "mode": "full", "outcome": "complete", "reason": "complete",
+                    "coverage": full_coverage(false, true),
+                    "best": {"trial": 1, "stage_workers": {"detect": 7}, "pages_per_second": 15.0, "short_window": true},
+                    "precision": "bf16", "precision_mode": "auto-balanced",
+                    "precision_trials": [{"precision": "bf16", "pages_per_second": 15.0, "chosen": true}],
+                }),
+            ),
+            (
+                "unsupported precision",
+                Some(serde_json::json!({
+                    "n": 1, "stage_workers": {"detect": 7}, "pages_per_second": 15.0,
+                    "window_seconds": 20.0, "pages_measured": 100, "short_window": false,
+                })),
+                serde_json::json!({
+                    "mode": "full", "outcome": "complete", "reason": "complete",
+                    "coverage": full_coverage(false, true),
+                    "best": {"trial": 1, "stage_workers": {"detect": 7}, "pages_per_second": 15.0},
+                    "precision": "int8", "precision_mode": "auto-balanced",
+                    "precision_trials": [{"precision": "int8", "pages_per_second": 15.0, "chosen": true}],
+                }),
+            ),
+            (
+                "spec_echo mismatch",
+                Some(serde_json::json!({
+                    "n": 1, "stage_workers": {"detect": 7}, "pages_per_second": 15.0,
+                    "window_seconds": 20.0, "pages_measured": 100, "short_window": false,
+                })),
+                serde_json::json!({
+                    "mode": "full", "outcome": "complete", "reason": "complete",
+                    "spec_echo": {"engine": "ppocr-manga", "detector": null, "patch_budget": 512, "precision": "auto-balanced", "precision_only": false, "mode": "full"},
+                    "coverage": full_coverage(false, true),
+                    "best": {"trial": 1, "stage_workers": {"detect": 7}, "pages_per_second": 15.0},
+                    "precision": "bf16", "precision_mode": "auto-balanced",
+                    "precision_trials": [{"precision": "bf16", "pages_per_second": 15.0, "chosen": true}],
+                }),
+            ),
+        ];
+
+        for (name, trial, done_json) in forged_cases {
+            let op = bench_on(&mut h, &mut remote, "g-1", None);
+            if let Some(t) = trial {
+                h.event(
+                    &remote,
+                    Event::BenchTrial {
+                        bid: op.bid.clone(),
+                        detail: detail(t),
+                    },
+                );
+            }
+            h.event(
+                &remote,
+                Event::BenchDone {
+                    bid: op.bid.clone(),
+                    detail: detail(done_json),
+                },
+            );
+            let got = h.s.bench_get("g-1", "gpubox");
+            assert_eq!(got["outcome"], "incomplete", "{name}: {got:#}");
+            assert_eq!(got["best"], serde_json::Value::Null, "{name}");
+            assert_eq!(got["can_apply"], false, "{name}");
+            assert_seeded_unchanged(&h, &row, name);
+        }
+
+        // 3. Cancellation + late BenchDone after cancellation.
+        let op = bench_on(&mut h, &mut remote, "g-1", None);
+        h.s.bench_cancel("g-1", "gpubox").unwrap();
+        h.event(
+            &remote,
+            Event::BenchDone {
+                bid: op.bid.clone(),
+                detail: detail(serde_json::json!({
+                    "mode": "full", "outcome": "complete", "reason": "complete",
+                    "coverage": full_coverage(false, true),
+                    "best": {"trial": 1, "stage_workers": {"detect": 9}, "pages_per_second": 30.0},
+                    "precision": "fp32", "precision_mode": "auto-balanced",
+                    "precision_trials": [{"precision": "fp32", "pages_per_second": 30.0, "chosen": true}],
+                })),
+            },
+        );
+        assert_eq!(h.s.bench_get("g-1", "gpubox")["state"], "cancelled");
+        assert_eq!(h.s.bench_get("g-1", "gpubox")["can_apply"], false);
+        assert_seeded_unchanged(&h, &row, "late BenchDone after cancel");
+
+        // 4. Fatal failure.
+        let op = bench_on(&mut h, &mut remote, "g-1", None);
+        h.event(
+            &remote,
+            Event::Fatal {
+                sid: op.bid.clone(),
+                error: "OOM".into(),
+            },
+        );
+        h.event(&remote, exit(&op.bid, Some(1)));
+        assert_eq!(h.s.bench_get("g-1", "gpubox")["state"], "failed");
+        assert_eq!(h.s.bench_get("g-1", "gpubox")["can_apply"], false);
+        assert_seeded_unchanged(&h, &row, "fatal failure");
+
+        // 5. Row changed while benchmark was running.
+        let op = bench_on(&mut h, &mut remote, "g-1", None);
+        h.event(
+            &remote,
+            Event::BenchTrial {
+                bid: op.bid.clone(),
+                detail: detail(serde_json::json!({
+                    "n": 1, "stage_workers": {"detect": 7}, "pages_per_second": 15.0,
+                    "window_seconds": 20.0, "pages_measured": 100, "short_window": false,
+                })),
+            },
+        );
+        let mut changed = row.clone();
+        changed.pools.stage_workers.insert("detect".into(), 5);
+        h.s.settings.rows = vec![changed];
+        h.event(
+            &remote,
+            Event::BenchDone {
+                bid: op.bid.clone(),
+                detail: detail(serde_json::json!({
+                    "mode": "full", "outcome": "complete", "reason": "complete",
+                    "coverage": full_coverage(false, true),
+                    "best": {"trial": 1, "stage_workers": {"detect": 7}, "pages_per_second": 15.0},
+                    "precision": "bf16", "precision_mode": "auto-balanced",
+                    "precision_trials": [{"precision": "bf16", "pages_per_second": 15.0, "chosen": true}],
+                })),
+            },
+        );
+        let got = h.s.bench_get("g-1", "gpubox");
+        assert_eq!(got["outcome"], "incomplete");
+        assert_eq!(got["reason"], "row_changed");
+        assert_eq!(got["can_apply"], false);
+        assert_seeded_unchanged(&h, &row, "row changed while running");
+
+        // 6. Fresh reload from disk (restart simulation) still has exact seeded values.
+        assert_seeded_unchanged(&h, &row, "after restart reload");
+    }
+
+    #[test]
+    fn manual_pins_omitted_queue_capacity_and_precision_only_never_infer_auto_reset() {
+        let mut row = primary();
+        row.precision = "auto-balanced".into();
+        row.pools.stage_workers.insert("detect".into(), 3);
+        row.pools.queue_capacity.insert("detect".into(), 8);
+        row.pools
+            .stage_device
+            .insert("engine".into(), "gpu:0".into());
+        let mut h = harness(vec![row.clone()]);
+        h.add("A/V1.cbz", 8);
+        h.at(0.0);
+        let mut p = h.connect_gpu("gpubox", &["fp32", "fp16", "bf16"]);
+        p.drain();
+
+        // Full run where runner reports stage_workers (no queue_capacity in trial):
+        // manual queue_capacity pin MUST stay 8, never reset to "auto"!
+        let op = bench_on(&mut h, &mut p, "g-1", None);
+        h.event(
+            &p,
+            Event::BenchTrial {
+                bid: op.bid.clone(),
+                detail: detail(serde_json::json!({
+                    "n": 1, "stage_workers": {"detect": 3, "engine": 1},
+                    "pages_per_second": 8.0, "window_seconds": 20.0, "pages_measured": 160,
+                    "short_window": false, "failed_emissions": 0,
+                })),
+            },
+        );
+        h.event(
+            &p,
+            Event::BenchDone {
+                bid: op.bid.clone(),
+                detail: detail(serde_json::json!({
+                    "mode": "full", "outcome": "complete", "reason": "complete",
+                    "coverage": full_coverage(false, true),
+                    "baseline": {"pages_per_second": 8.0},
+                    "best": {"trial": 1, "stage_workers": {}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 8.0},
+                    "precision": "bf16", "precision_mode": "auto-balanced",
+                    "precision_trials": [
+                        {"precision": "bf16", "pages_per_second": 8.0, "chosen": true},
+                        {"precision": "fp32", "pages_per_second": 2.0, "chosen": false},
+                    ],
+                })),
+            },
+        );
+        let got = h.s.bench_get("g-1", "gpubox");
+        assert_eq!(got["outcome"], "complete");
+        assert_eq!(got["can_apply"], true);
+        assert_eq!(
+            got["best"]["queue_capacity"],
+            serde_json::json!({"detect": 8})
+        );
+        assert_eq!(
+            got["best"]["stage_workers"],
+            serde_json::json!({"detect": 3})
+        );
+        assert_eq!(
+            got["best"]["stage_device"],
+            serde_json::json!({"engine": "gpu:0"})
+        );
+        assert_eq!(got["best"]["same_as_spec"], true);
+
+        // Precision-only complete run: updates pick without changing pools, can_apply == false.
+        h.s.bench_enqueue(BenchRequest {
+            key: "g-1".into(),
+            processor: "gpubox".into(),
+            precision_only: true,
+            ..Default::default()
+        })
+        .unwrap();
+        h.at(1.0);
+        let op = bench_op(&p.drain()).unwrap();
+        assert!(op.precision_only);
+        h.event(
+            &p,
+            Event::BenchTrial {
+                bid: op.bid.clone(),
+                detail: detail(serde_json::json!({
+                    "n": 1, "stage_workers": {"detect": 1}, // intentionally differs from pin 3
+                    "pages_per_second": 9.0, "window_seconds": 20.0, "pages_measured": 180,
+                    "short_window": false, "failed_emissions": 0,
+                })),
+            },
+        );
+        h.event(
+            &p,
+            Event::BenchDone {
+                bid: op.bid.clone(),
+                detail: detail(serde_json::json!({
+                    "mode": "full", "outcome": "complete", "reason": "complete",
+                    "coverage": full_coverage(true, false),
+                    "baseline": {"pages_per_second": 9.0},
+                    "best": {"trial": 1, "stage_workers": {}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 9.0},
+                    "precision": "fp32", "precision_mode": "auto-balanced",
+                    "precision_trials": [
+                        {"precision": "bf16", "pages_per_second": 4.0, "chosen": false},
+                        {"precision": "fp32", "pages_per_second": 9.0, "chosen": true},
+                    ],
+                })),
+            },
+        );
+        let got = h.s.bench_get("g-1", "gpubox");
+        assert_eq!(got["outcome"], "complete");
+        assert_eq!(
+            got["can_apply"], false,
+            "precision_only must never be Applyable"
+        );
+        assert_eq!(
+            got["best"]["stage_workers"],
+            serde_json::json!({"detect": 3})
+        );
+        assert_eq!(
+            got["best"]["queue_capacity"],
+            serde_json::json!({"detect": 8})
+        );
+        assert_eq!(got["best"]["same_as_spec"], true);
+        let prof = Profiles::new(&h.storage());
+        let stored = prof
+            .row("gpubox", "g-1", Some(&row.output_affecting()))
+            .unwrap();
+        assert_eq!(stored.bench.unwrap()["precision"], "fp32");
+        assert!(stored.pools.is_empty(), "precision-only never writes pools");
+    }
+
+    #[test]
+    fn quick_first_use_releases_hold_once_runs_work_confirms_at_idle_yields_and_backs_off() {
+        let mut row = primary();
+        row.precision = "auto-balanced".into();
+        let mut h = harness(vec![row.clone()]);
+        h.s.settings.autobench = true;
+        h.add("A/V1.cbz", 4);
+        h.at(0.0);
+        let mut p = h.connect_gpu("gpubox", &["fp32", "fp16", "bf16"]);
+        h.at(0.0);
+
+        // 1. First claim triggers Quick autobench and holds machine.
+        let qop = bench_op(&p.drain()).expect("quick autobench");
+        assert_eq!(qop.mode, Some(BenchMode::Quick));
+        assert!(h.s.held("gpubox"));
+
+        // 2. Quick preview settles with an estimate -> hold released ONCE, NO immediate full
+        //    queued in FIFO, precision_on reports "preview", volume runs on existing settings.
+        emit_quick_estimate(&mut h, &p, &qop.bid, 6.0);
+        assert!(
+            !h.s.held("gpubox"),
+            "hold released right after quick preview"
+        );
+        assert!(
+            h.s.bench.lines.get("gpubox").is_none_or(|l| l.is_empty()),
+            "full confirmation is NOT appended immediately to held FIFO"
+        );
+        let got = h.s.bench_get("g-1", "gpubox");
+        assert_eq!(got["mode"], "quick");
+        assert_eq!(got["outcome"], "estimate");
+        assert_eq!(got["can_apply"], false);
+        assert_eq!(got["best"], serde_json::Value::Null);
+        assert_eq!(got["estimate"]["label"], "estimate");
+        assert_eq!(
+            h.s.precision_on(&row)["gpubox"]["auto-balanced"]["bench"],
+            "preview"
+        );
+
+        // No profile or .ocr-bench.json written by quick preview.
+        let prof = Profiles::new(&h.storage());
+        assert!(
+            prof.row("gpubox", "g-1", Some(&row.output_affecting()))
+                .is_none()
+        );
+
+        // 3. Volume runs immediately on existing settings across multiple ticks without re-request loop.
+        h.at(1.0);
+        let ops = p.drain();
+        assert!(bench_op(&ops).is_none(), "no re-request loop");
+        let sid = opened(&ops)[0].clone();
+        let claim = volumes(&ops)[0].1.clone();
+        h.at(5.0);
+        assert!(
+            bench_op(&p.drain()).is_none(),
+            "still no re-request while running"
+        );
+        h.done(&p, &sid, &claim, "V1.mokuro", 4, 1.0);
+        h.event(&p, exit(&sid, None));
+
+        // 4. Machine is now idle -> background full confirmation starts automatically.
+        h.at(6.0);
+        let cop = bench_op(&p.drain()).expect("idle full confirmation");
+        assert_eq!(cop.mode, Some(BenchMode::Full));
+        assert_eq!(cop.budget_seconds, None);
+        assert_eq!(
+            h.s.precision_on(&row)["gpubox"]["auto-balanced"]["bench"],
+            "confirming"
+        );
+
+        // 5. New volume arrives while confirmation is running -> confirmation YIELDS immediately
+        //    without backoff penalty, hold released, preview still visible, volume claimed!
+        let v2 = h.add("A/V2.cbz", 4);
+        h.s.handle(Msg::ArchiveArrived(v2));
+        h.at(7.0);
+        let ops = p.drain();
+        assert!(
+            ops.iter()
+                .any(|o| matches!(o, Op::Cancel { bid: Some(b), .. } if b == &cop.bid)),
+            "background confirmation cancelled on arriving work: {ops:?}"
+        );
+        let sid2 = opened(&ops)[0].clone();
+        let claim2 = volumes(&ops)[0].1.clone();
+        assert_eq!(
+            h.s.bench_get("g-1", "gpubox")["outcome"],
+            "estimate",
+            "yielding keeps the valid preview visible"
+        );
+        h.done(&p, &sid2, &claim2, "V2.mokuro", 4, 1.0);
+        h.event(&p, exit(&sid2, None));
+
+        // 6. Idle again immediately (no backoff penalty for yielding) -> confirmation retries.
+        h.at(8.0);
+        let cop2 = bench_op(&p.drain()).expect("resumed confirmation immediately after yield");
+        // Fail this confirmation -> exponential backoff (60 s).
+        h.event(
+            &p,
+            Event::Fatal {
+                sid: cop2.bid.clone(),
+                error: "transient failure".into(),
+            },
+        );
+        h.event(&p, exit(&cop2.bid, Some(1)));
+        h.at(30.0);
+        assert!(
+            bench_op(&p.drain()).is_none(),
+            "backed off for 60 s after failure"
+        );
+
+        // 7. After backoff elapses -> confirmation runs again and completes -> stored & replaces preview.
+        h.at(70.0);
+        let cop3 = bench_op(&p.drain()).expect("confirmation after backoff");
+        h.event(
+            &p,
+            Event::BenchTrial {
+                bid: cop3.bid.clone(),
+                detail: detail(serde_json::json!({
+                    "n": 2, "stage_workers": {"detect": 4}, "pages_per_second": 11.0,
+                    "window_seconds": 20.0, "pages_measured": 220, "short_window": false,
+                    "failed_emissions": 0,
+                })),
+            },
+        );
+        h.event(
+            &p,
+            Event::BenchDone {
+                bid: cop3.bid.clone(),
+                detail: detail(serde_json::json!({
+                    "mode": "full", "outcome": "complete", "reason": "complete",
+                    "coverage": full_coverage(false, true),
+                    "baseline": {"pages_per_second": 6.0},
+                    "best": {"trial": 2, "stage_workers": {"detect": 4}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 11.0},
+                    "precision": "bf16", "precision_mode": "auto-balanced",
+                    "precision_trials": [
+                        {"precision": "bf16", "pages_per_second": 11.0, "chosen": true},
+                        {"precision": "fp32", "pages_per_second": 3.0, "chosen": false},
+                    ],
+                })),
+            },
+        );
+        let stored = prof
+            .row("gpubox", "g-1", Some(&row.output_affecting()))
+            .unwrap();
+        assert_eq!(
+            stored.pools["stage_workers"],
+            serde_json::json!({"detect": 4})
+        );
+        assert_eq!(stored.bench.unwrap()["precision"], "bf16");
+        assert_eq!(
+            h.s.precision_on(&row)["gpubox"]["auto-balanced"]["bench"],
+            "done"
+        );
+        assert!(h.s.autobench.confirm_due.is_empty());
+        assert!(h.s.bench.previews.is_empty());
+    }
+
+    #[test]
+    fn sparse_or_failed_quick_preview_neither_loops_nor_skips_confirmation() {
+        let mut h = harness(vec![primary()]);
+        h.s.settings.autobench = true;
+        h.add("A/V1.cbz", 4);
+        h.at(0.0);
+        let mut p = h.connect("box", 1);
+        h.at(0.0);
+        let qop = bench_op(&p.drain()).expect("quick autobench");
+        assert_eq!(qop.mode, Some(BenchMode::Quick));
+        // Processor reports quick preview incomplete (e.g. failed emissions).
+        h.event(
+            &p,
+            Event::BenchDone {
+                bid: qop.bid.clone(),
+                detail: detail(serde_json::json!({
+                    "mode": "quick",
+                    "outcome": "incomplete",
+                    "reason": "failed_emissions",
+                    "best": null,
+                    "estimate": null,
+                })),
+            },
+        );
+        let got = h.s.bench_get("g-1", "box");
+        assert_eq!(got["outcome"], "incomplete");
+        assert_eq!(got["estimate"], serde_json::Value::Null);
+        assert_eq!(got["can_apply"], false);
+        assert!(
+            !h.s.autobench.confirm_due.is_empty(),
+            "incomplete quick preview still schedules full confirmation"
+        );
+        // Volume runs immediately without looping quick previews.
+        h.at(1.0);
+        let ops = p.drain();
+        assert!(bench_op(&ops).is_none());
+        let sid = opened(&ops)[0].clone();
+        let claim = volumes(&ops)[0].1.clone();
+        h.done(&p, &sid, &claim, "V1.mokuro", 4, 1.0);
+        h.event(&p, exit(&sid, None));
+        // Idle -> full confirmation runs!
+        h.at(2.0);
+        let cop = bench_op(&p.drain()).expect("full confirmation runs at idle");
+        assert_eq!(cop.mode, Some(BenchMode::Full));
+    }
+
+    #[test]
+    fn legacy_processor_never_receives_quick_and_ambiguous_completion_never_overwrites_saved() {
+        let mut row = primary();
+        row.precision = "auto-balanced".into();
+        let mut h = harness(vec![row.clone()]);
+        h.s.settings.autobench = true;
+        h.add("A/V1.cbz", 4);
+        h.at(0.0);
+        let mut legacy = h.connect_gpu_legacy("gpubox", &["fp32", "fp16", "bf16"]);
+        h.at(0.0);
+
+        // 1. Legacy processor autobench never sends Quick (`mode` is omitted / None).
+        let op = bench_op(&legacy.drain()).expect("legacy autobench");
+        assert_eq!(op.mode, None, "never send BenchMode to legacy processor");
+        assert_eq!(
+            op.budget_seconds,
+            Some(bunko_sched::bench::BENCH_FIRST_RUN_BUDGET_SECONDS)
+        );
+        // Manual Quick request to legacy processor is rejected with 400.
+        let err =
+            h.s.bench_enqueue(BenchRequest {
+                key: "g-1".into(),
+                processor: "gpubox".into(),
+                mode: BenchMode::Quick,
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(err.0, 400);
+
+        // Legacy processor sends old-style BenchDone with no outcome or coverage on a fresh
+        // run -> marked unverified, never auto-promotes pools.
+        h.event(
+            &legacy,
+            Event::BenchDone {
+                bid: op.bid.clone(),
+                detail: detail(serde_json::json!({
+                    "baseline": {"pages_per_second": 1.0},
+                    "best": {"trial": 1, "stage_workers": {"detect": 9}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 99.0},
+                    "precision": "fp32", "precision_mode": "auto-balanced",
+                })),
+            },
+        );
+        let got = h.s.bench_get("g-1", "gpubox");
+        assert_eq!(got["outcome"], "unverified");
+        assert_eq!(got["can_apply"], false);
+        assert!(
+            Profiles::new(&h.storage())
+                .row("gpubox", "g-1", Some(&row.output_affecting()))
+                .is_none(),
+            "unverified legacy autobench must not auto-promote pools or write profile"
+        );
+
+        // Now seed confirmed settings, run a manual full benchmark on the legacy processor,
+        // and verify its ambiguous legacy BenchDone preserves all existing saved settings.
+        seed_confirmed_settings(&h, &row);
+        let op2 = bench_on(&mut h, &mut legacy, "g-1", None);
+        assert_eq!(op2.mode, None);
+        h.event(
+            &legacy,
+            Event::BenchDone {
+                bid: op2.bid.clone(),
+                detail: detail(serde_json::json!({
+                    "baseline": {"pages_per_second": 1.0},
+                    "best": {"trial": 1, "stage_workers": {"detect": 9}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 99.0},
+                    "precision": "fp32", "precision_mode": "auto-balanced",
+                })),
+            },
+        );
+        let got = h.s.bench_get("g-1", "gpubox");
+        assert_eq!(got["outcome"], "unverified");
+        assert_eq!(got["can_apply"], false);
+        assert_seeded_unchanged(&h, &row, "ambiguous legacy completion");
+    }
+
+    #[test]
+    fn separate_load_warmup_quick_and_no_emission_watchdogs() {
+        let mut h = harness(vec![primary()]);
+        h.add("A/V1.cbz", 4);
+        h.at(0.0);
+        let mut p = h.connect("box", 1);
+        p.drain();
+
+        // 1. Loading phase survives past quick and no-emission watchdogs, times out past load watchdog.
+        h.s.bench_enqueue(BenchRequest {
+            key: "g-1".into(),
+            processor: "box".into(),
+            mode: BenchMode::Quick,
+            ..Default::default()
+        })
+        .unwrap();
+        h.at(0.0);
+        let op = bench_op(&p.drain()).unwrap();
+        h.at(BENCH_NO_EMISSION_WATCHDOG_SECONDS + 50.0);
+        assert_eq!(
+            h.s.bench_get("g-1", "box")["phase"],
+            "loading",
+            "loading has its own longer watchdog"
+        );
+        h.at(BENCH_LOAD_WARMUP_WATCHDOG_SECONDS + 5.0);
+        let got = h.s.bench_get("g-1", "box");
+        assert_eq!(got["state"], "failed");
+        assert!(
+            got["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("loading and warming up"),
+            "{got:#}"
+        );
+        let ops = p.drain();
+        assert!(
+            ops.iter()
+                .any(|o| matches!(o, Op::Cancel { bid: Some(b), .. } if b == &op.bid))
+        );
+
+        // 2. Quick measuring phase times out past BENCH_QUICK_WATCHDOG_SECONDS even with progress.
+        let t0 = BENCH_LOAD_WARMUP_WATCHDOG_SECONDS + 20.0;
+        h.at(t0);
+        h.s.bench_enqueue(BenchRequest {
+            key: "g-1".into(),
+            processor: "box".into(),
+            mode: BenchMode::Quick,
+            ..Default::default()
+        })
+        .unwrap();
+        h.at(t0);
+        let op = bench_op(&p.drain()).unwrap();
+        h.event(
+            &p,
+            Event::BenchReady {
+                bid: op.bid.clone(),
+                detail: detail(
+                    serde_json::json!({"startup_seconds": 1.0, "pages": 4, "tunable": true}),
+                ),
+            },
+        );
+        h.at(t0 + BENCH_QUICK_WATCHDOG_SECONDS - 10.0);
+        h.event(
+            &p,
+            Event::BenchProgress {
+                bid: op.bid.clone(),
+                detail: detail(serde_json::json!({"trial": 1, "pages_done": 5, "pages": 32})),
+            },
+        );
+        assert_eq!(h.s.bench_get("g-1", "box")["state"], "running");
+        h.at(t0 + BENCH_QUICK_WATCHDOG_SECONDS + 5.0);
+        let got = h.s.bench_get("g-1", "box");
+        assert_eq!(got["state"], "failed");
+        assert!(
+            got["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("quick benchmark")
+        );
+
+        // 3. Full measuring phase with silence times out past BENCH_NO_EMISSION_WATCHDOG_SECONDS.
+        let t1 = t0 + BENCH_QUICK_WATCHDOG_SECONDS + 20.0;
+        h.at(t1);
+        h.s.bench_enqueue(BenchRequest {
+            key: "g-1".into(),
+            processor: "box".into(),
+            mode: BenchMode::Full,
+            ..Default::default()
+        })
+        .unwrap();
+        h.at(t1);
+        let op = bench_op(&p.drain()).unwrap();
+        h.event(
+            &p,
+            Event::BenchReady {
+                bid: op.bid.clone(),
+                detail: detail(
+                    serde_json::json!({"startup_seconds": 1.0, "pages": 4, "tunable": true}),
+                ),
+            },
+        );
+        h.at(t1 + BENCH_NO_EMISSION_WATCHDOG_SECONDS + 5.0);
+        let got = h.s.bench_get("g-1", "box");
+        assert_eq!(got["state"], "failed");
+        assert!(
+            got["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("stopped reporting progress")
+        );
+    }
 }

@@ -2300,6 +2300,7 @@ async fn a_benchmark_during_the_install_says_the_ocr_is_still_being_set_up() {
                     spec: None,
                     pages: None,
                     processor: "local".into(),
+                    mode: bunko_proto::BenchMode::Full,
                 },
             )
         })

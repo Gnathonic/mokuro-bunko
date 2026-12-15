@@ -587,6 +587,7 @@ impl OcrAdmin for OcrControl {
                 spec,
                 pages,
                 processor,
+                mode,
             } => {
                 if processor == "local"
                     && let Some(why) = self.local_not_ready()
@@ -600,6 +601,8 @@ impl OcrAdmin for OcrControl {
                     processor,
                     autobench: false,
                     precision_only: false,
+                    mode,
+                    ..Default::default()
                 };
                 match ask(self, move |s| s.bench_enqueue(req)) {
                     Some(Ok(v)) => Ok((202, v)),

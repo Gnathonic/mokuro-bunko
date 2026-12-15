@@ -24,8 +24,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bunko_proto::{
-    Event, HEARTBEAT_SECONDS, Op, PROTOCOL_VERSION, RegisterReply, RegisterRequest, UpdateReport,
-    VersionMismatch,
+    CAP_BENCH_MODES, Event, HEARTBEAT_SECONDS, Op, PROTOCOL_VERSION, RegisterReply,
+    RegisterRequest, UpdateReport, VersionMismatch,
 };
 use bunko_update::auto::{InstallFailure, ProcessorAction, ReleaseInstaller, Retry};
 use futures_util::{SinkExt, StreamExt};
@@ -532,6 +532,7 @@ async fn connect(options: &ServeOptions) -> Result<Connected, ClientError> {
         catalog: info.catalog,
         max_sessions: config.processor.max_sessions,
         availability,
+        capabilities: vec![CAP_BENCH_MODES.to_string()],
     };
     let reply = tokio::select! {
         _ = options.shutdown.cancelled() => return Err(ClientError::Library("stopping".into())),
@@ -597,12 +598,14 @@ async fn run_connection(
         work: work_dir(&options.config),
         lost: lost.clone(),
     }));
+    let mut bench_config = options.bench.clone();
+    bench_config.server_supports_bench_modes = reply.supports(CAP_BENCH_MODES);
     let hub = Hub::new(
         options.pipeline.clone(),
         link,
         tx,
         leaving.clone(),
-        options.bench.clone(),
+        bench_config,
         crate::session::HubControl::from_control(options.control.as_ref()),
         options.install.clone(),
     );

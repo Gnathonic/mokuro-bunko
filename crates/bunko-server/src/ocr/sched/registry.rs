@@ -158,9 +158,25 @@ pub struct Machine {
     pub version_mismatch: Option<bunko_proto::VersionMismatch>,
     /// Where its automatic update stands (`update_status`), if it said.
     pub update: Option<bunko_proto::UpdateReport>,
+    /// Optional protocol capabilities negotiated at registration (e.g. `bench-modes-v1`).
+    pub capabilities: Vec<String>,
 }
 
 impl Machine {
+    pub fn supports(&self, cap: &str) -> bool {
+        self.capabilities.iter().any(|c| c == cap)
+    }
+
+    /// Deterministic fingerprint of this machine's reported hardware/catalog identity,
+    /// used to scope benchmark previews and pending confirmations.
+    pub fn hardware_fingerprint(&self) -> String {
+        use sha2::Digest;
+        let raw = crate::ocr::pyjson::dumps(
+            &json!({"host": self.host_value, "catalog": self.catalog_value}),
+            crate::ocr::pyjson::DEFAULT,
+        );
+        hex::encode(sha2::Sha256::digest(raw.as_bytes()))[..16].to_string()
+    }
     /// `label()`: `"<name> (<gpu>)"` or the name; `"this server"` for local.
     pub fn label(&self) -> String {
         if self.local {
@@ -483,6 +499,16 @@ impl Scheduler {
         for (pid, reason) in doomed {
             self.drop_processor(&pid, reason);
         }
+        let capabilities: Vec<String> = body
+            .get("capabilities")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
         let pid = token_hex(8);
         let machine = Machine {
             pid: pid.clone(),
@@ -504,6 +530,7 @@ impl Scheduler {
             pause: super::availability::availability_of(body),
             version_mismatch: version_mismatch.clone(),
             update: None,
+            capabilities,
         };
         self.public_names.assign(&name, public_name.as_deref());
         self.profiles
@@ -556,6 +583,7 @@ impl Scheduler {
             version: self.deps.version.clone(),
             version_mismatch,
             engines: Some(self.wanted_engines()),
+            capabilities: vec![bunko_proto::CAP_BENCH_MODES.to_string()],
         })
     }
 
@@ -674,6 +702,7 @@ impl Scheduler {
             pause: None,
             version_mismatch: None,
             update: None,
+            capabilities: vec![bunko_proto::CAP_BENCH_MODES.to_string()],
         };
         self.machines.shift_insert(0, LOCAL.into(), machine);
         self.local_was_up = true;

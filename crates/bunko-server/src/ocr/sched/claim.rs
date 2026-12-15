@@ -688,11 +688,21 @@ impl Scheduler {
                 .filter(|d| !d.is_empty())
                 .unwrap_or("auto");
             let bench = profile.and_then(|p| p.bench);
-            let key = (profile_key(&machine.name).to_string(), row.id.clone());
+            let pkey = profile_key(&machine.name).to_string();
+            let key = (pkey.clone(), row.id.clone());
+            let confirming = self
+                .bench
+                .lines
+                .get(&machine.name)
+                .is_some_and(|l| l.iter().any(|r| r.row.id == row.id && r.background_confirm));
             let unpicked = if !self.settings.autobench {
                 "off"
             } else if self.autobench.failed.contains(&key) {
                 "failed"
+            } else if confirming {
+                "confirming"
+            } else if self.autobench.has_confirm_due(&pkey, &row.id) {
+                "preview"
             } else {
                 "pending"
             };
@@ -943,13 +953,23 @@ impl Scheduler {
         digest[..16].to_string()
     }
 
-    /// `autobench_kind`: which benchmark the (row, machine) pair needs before it runs
-    /// there. `"full"`: no profile entry for the row's current recipe, or a stale
-    /// benchmark (widths, and the precision trials of a balanced/speed mode).
-    /// `"precision"`: hand-set pools switch width tuning off but not the pick — a
-    /// balanced/speed row with more than one candidate here and no current pick gets a
-    /// precision-only benchmark at the machine's pools. None: nothing to measure.
-    pub fn autobench_kind(&self, pid: &str, row: &Generation) -> Option<&'static str> {
+    /// Build the `(machine, row, recipe, mode, hardware)` confirmation key for a
+    /// connected machine and row.
+    pub fn confirm_key(&self, pid: &str, row: &Generation) -> Option<super::ConfirmKey> {
+        let machine = self.machines.get(pid)?;
+        Some(super::ConfirmKey {
+            profile: profile_key(&machine.name).to_string(),
+            row_id: row.id.clone(),
+            recipe: row.output_affecting(),
+            precision_mode: row.precision.clone(),
+            hardware: machine.hardware_fingerprint(),
+        })
+    }
+
+    /// Which authoritative full benchmark the `(row, machine)` pair needs (ignoring any
+    /// quick preview): `Full` when unmeasured or stale without hand-set pools,
+    /// `PrecisionOnly` when hand-set pools still owe a precision pick, else `None`.
+    pub fn full_autobench_kind(&self, pid: &str, row: &Generation) -> Option<super::FullBenchKind> {
         if !self.settings.autobench {
             return None;
         }
@@ -970,11 +990,43 @@ impl Scheduler {
             Formats::Known(supported.as_ref()),
         );
         let hand_set = machine.local && !row.pools.is_empty();
-        let full = !hand_set && profile.as_ref().is_none_or(|p| p.stale_bench);
+        // A volume that ran after a quick preview writes `runs` to the profile before
+        // full confirmation lands; treat a profile with neither a fresh bench nor
+        // hand-set pools as still unmeasured.
+        let unmeasured = profile
+            .as_ref()
+            .is_none_or(|p| p.stale_bench || (p.bench.is_none() && p.pools.is_empty()));
+        let full = !hand_set && unmeasured;
         if full {
-            return Some("full");
+            return Some(super::FullBenchKind::Full);
         }
-        precision_pick_needed(row, profile.as_ref(), supported.as_ref()).then_some("precision")
+        precision_pick_needed(row, profile.as_ref(), supported.as_ref())
+            .then_some(super::FullBenchKind::PrecisionOnly)
+    }
+
+    /// `autobench_kind`: which benchmark blocks first use of `(row, machine)` before
+    /// claims run there.
+    ///
+    /// On a processor that negotiated [`bunko_proto::CAP_BENCH_MODES`]: returns `"quick"`
+    /// once per `(machine, row, recipe, mode, hardware)` key; once the quick preview has
+    /// settled, returns `None` so OCR starts immediately on existing settings while the
+    /// required [`Self::full_autobench_kind`] waits in `autobench.confirm_due` for idle
+    /// time. On a legacy processor (no `CAP_BENCH_MODES`), returns `"full"` or
+    /// `"precision"` directly and never sends Quick.
+    pub fn autobench_kind(&self, pid: &str, row: &Generation) -> Option<&'static str> {
+        let full_kind = self.full_autobench_kind(pid, row)?;
+        let machine = self.machines.get(pid)?;
+        if machine.supports(bunko_proto::CAP_BENCH_MODES) {
+            let ck = self.confirm_key(pid, row)?;
+            if self.autobench.previewed.contains(&ck) {
+                return None;
+            }
+            return Some("quick");
+        }
+        Some(match full_kind {
+            super::FullBenchKind::Full => "full",
+            super::FullBenchKind::PrecisionOnly => "precision",
+        })
     }
 
     /// The benchmark of row `gid` on the machine named `machine` is asked for or runs.

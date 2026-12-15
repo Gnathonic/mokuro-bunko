@@ -567,3 +567,62 @@ async fn the_http_side_drives_the_trait() {
         .await;
     assert_eq!(r.json(), json!({"stats_pending": true}));
 }
+
+#[tokio::test]
+async fn bench_endpoint_parses_quick_full_and_rejects_invalid_mode() {
+    let rec = Arc::new(Recorder::default());
+    let h = Harness::with(Options {
+        ocr: Some(rec.clone()),
+        ..Options::default()
+    });
+    let admin = h.admin();
+
+    // Default (no mode) preserves Full.
+    let r = h
+        .call(
+            "POST",
+            "/_admin/api/ocr/generations/g-1/bench",
+            Some(&admin),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(r.status.as_u16(), 202);
+    assert!(rec.calls.lock().last().unwrap().contains("mode: Full"));
+
+    // Explicit quick mode.
+    let r = h
+        .call(
+            "POST",
+            "/_admin/api/ocr/generations/g-1/bench",
+            Some(&admin),
+            Some(json!({"mode": "quick"})),
+        )
+        .await;
+    assert_eq!(r.status.as_u16(), 202);
+    assert!(rec.calls.lock().last().unwrap().contains("mode: Quick"));
+
+    // Explicit full mode.
+    let r = h
+        .call(
+            "POST",
+            "/_admin/api/ocr/generations/g-1/bench",
+            Some(&admin),
+            Some(json!({"mode": "full"})),
+        )
+        .await;
+    assert_eq!(r.status.as_u16(), 202);
+    assert!(rec.calls.lock().last().unwrap().contains("mode: Full"));
+
+    // Invalid mode returns 400 without touching OcrAdmin.
+    let before = rec.calls.lock().len();
+    let r = h
+        .call(
+            "POST",
+            "/_admin/api/ocr/generations/g-1/bench",
+            Some(&admin),
+            Some(json!({"mode": "turbo"})),
+        )
+        .await;
+    assert_eq!(r.status.as_u16(), 400);
+    assert_eq!(rec.calls.lock().len(), before);
+}

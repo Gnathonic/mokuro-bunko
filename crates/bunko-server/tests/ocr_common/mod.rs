@@ -307,6 +307,46 @@ impl H {
         catalog: serde_json::Value,
         host: serde_json::Value,
     ) -> Proc {
+        self.connect_host_with_caps(
+            name,
+            sessions,
+            catalog,
+            host,
+            vec![bunko_proto::CAP_BENCH_MODES.to_string()],
+        )
+    }
+
+    pub fn connect_legacy(&mut self, name: &str, sessions: u32) -> Proc {
+        let catalog = json!({
+            "engines": ENGINES,
+            "detectors": ["ppocr-manga"],
+            "devices": [{"id": "cpu", "label": "CPU"}],
+            "engine_revisions": current_revisions(ENGINES),
+        });
+        let host = json!({"cpu": "Test CPU (8 cores)", "gpu": "Test GPU", "backend": "cuda"});
+        self.connect_host_with_caps(name, sessions, catalog, host, Vec::new())
+    }
+
+    pub fn connect_gpu_legacy(&mut self, name: &str, formats: &[&str]) -> Proc {
+        let catalog = json!({
+            "engines": ENGINES,
+            "detectors": ["ppocr-manga"],
+            "devices": [{"id": "cpu", "label": "CPU"},
+                        {"id": "gpu:0", "label": "GPU 0", "formats": formats, "provider": "cuda", "arch": "sm_89"}],
+            "engine_revisions": current_revisions(ENGINES),
+        });
+        let host = json!({"cpu": "Test CPU (8 cores)", "gpu": "Test GPU", "backend": "cuda"});
+        self.connect_host_with_caps(name, 1, catalog, host, Vec::new())
+    }
+
+    pub fn connect_host_with_caps(
+        &mut self,
+        name: &str,
+        sessions: u32,
+        catalog: serde_json::Value,
+        host: serde_json::Value,
+        capabilities: Vec<String>,
+    ) -> Proc {
         let (reply, mut rx) = tokio::sync::oneshot::channel();
         let body = json!({
             "protocol": 3,
@@ -314,6 +354,7 @@ impl H {
             "host": host,
             "catalog": catalog,
             "max_sessions": sessions,
+            "capabilities": capabilities,
         });
         self.s.handle(Msg::Register {
             input: RegisterInput {

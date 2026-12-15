@@ -645,6 +645,7 @@ async fn a_registration_the_library_answers_after_a_minute_still_registers() {
         catalog: Default::default(),
         max_sessions: 1,
         availability: None,
+        capabilities: Vec::new(),
     };
     let started = tokio::time::Instant::now();
     let idle_never = tokio::spawn(async {

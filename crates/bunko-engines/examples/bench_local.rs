@@ -78,6 +78,7 @@ fn main() -> Result<()> {
         pages,
         precision_only: false,
         budget_seconds: None,
+        mode: None,
     };
     let workspace = tempfile::tempdir()?;
     let cancel = CancelToken::new();
