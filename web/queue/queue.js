@@ -940,7 +940,7 @@
   // Why the generations run in the order they do (`run_order` of the status):
   // `measured` once every model of the preset has a measured speed.
   function runOrderWhy(why) {
-    if (why === "measured") return "fastest first, by measured speed";
+    if (why === "measured") return "by measured speed";
     if (why === "waiting") return "as configured until every model has a measured speed, then fastest first";
     return "as configured";
   }
@@ -1089,7 +1089,7 @@
   }
 
   function pendingOrderSentence(generations, order, why) {
-    var how = why === "measured" ? "fastest first, by measured speed"
+    var how = why === "measured" ? "by measured speed (sorted again once one is about a tenth faster than the one just ahead)"
       : why === "waiting" ? "in their configured order until every one has a measured speed"
       : "in their configured order";
     if (order === "volume") {

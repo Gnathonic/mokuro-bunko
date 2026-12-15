@@ -1647,14 +1647,29 @@ async function saveUpgrade() {
     }
 }
 
-// Every intentional read or write of the list (a load, Save, a preset applied) takes
-// the next number; an answer that arrives after a later one started is dropped, so a
-// slow reply never puts back an older list. The presets' background refresh takes no
-// number and never rebuilds the editor (presetsRefresh).
+// Every request of this tab that reads or writes the saved list (a load, Save, a
+// preset applied, a processor's pools saved) takes the next number; an answer that
+// arrives after a later one started is dropped, so a slow reply never puts back an
+// older list. `genEpoch` moves when any of them starts or finishes and `genInFlight`
+// counts the ones still out: the presets' background refresh (presetsRefresh) drops
+// any answer one of them overtook, and asks nothing while one is out.
 let genLoadSeq = 0;
+let genEpoch = 0;
+let genInFlight = 0;
+
+function genRequestStart() {
+    genInFlight += 1;
+    genEpoch += 1;
+    return ++genLoadSeq;
+}
+
+function genRequestEnd() {
+    genInFlight -= 1;
+    genEpoch += 1;
+}
 
 async function loadGenerations() {
-    const seq = ++genLoadSeq;
+    const seq = genRequestStart();
     try {
         const data = await apiGet('/ocr/generations');
         if (seq !== genLoadSeq) return;
@@ -1664,6 +1679,8 @@ async function loadGenerations() {
         if (seq !== genLoadSeq) return;
         genLoadError = err.message;
         renderGenerations();
+    } finally {
+        genRequestEnd();
     }
 }
 
@@ -1743,6 +1760,7 @@ async function loadGenerationStats(attempt) {
         row.volumesSkipped = typeof stats.volumes_skipped === 'number' ? stats.volumes_skipped : 0;
         row.volumesByMachine = Object.assign({}, stats.volumes_by_machine);
     });
+    if (typeof presetsCounts === 'function') presetsCounts(byId);
     renderGenerations();
 }
 
@@ -1827,6 +1845,7 @@ function genRowFromServer(g, openById, machineById) {
 // there is more than one machine to choose from, and only on a saved row (a
 // processor's pools are filed under the row's id).
 const GEN_ALL = 'all';
+const GEN_MACHINES_CHANGED = 'The machines changed since this list was loaded. Reload to benchmark.';
 
 function genHasMachineChoice(row) {
     return genProcessors.length > 0 && !!(row && row.id);
@@ -3321,6 +3340,34 @@ function genIsDirty() {
     return JSON.stringify(genPutRows()) !== genSavedJson;
 }
 
+// A processor's pools edited and not saved yet (they are saved with their own button,
+// never with the list, so genIsDirty does not see them).
+function genProcessorDraftsDirty() {
+    const tables = (pools) => genStableJson({
+        stage_workers: genCleanPool((pools && pools.stage_workers) || {}),
+        queue_capacity: genCleanPool((pools && pools.queue_capacity) || {}),
+        stage_device: genCleanDevices((pools && pools.stage_device) || {}),
+    });
+    return genRows.some((row) => Object.keys(row.machinePools || {}).some((name) =>
+        tables(row.machinePools[name]) !== tables(poolsFor(row, name))));
+}
+
+// The list as saved when this tab last took it whole, for a saved model's actions:
+// its recipe as it was saved (null for a row not saved).
+function genSavedSpec(id) {
+    if (!genSavedJson || !id) return null;
+    return JSON.parse(genSavedJson).find((r) => r.id === id) || null;
+}
+
+// Whether the editor's row `id` would measure another recipe than the saved one.
+function genRecipeEdited(id) {
+    const saved = genSavedSpec(id);
+    const now = genPutRows().find((r) => r.id === id);
+    if (!saved || !now) return true;
+    return ['engine', 'detector', 'patch_budget', 'precision'].some((key) =>
+        genStableJson(saved[key] === undefined ? null : saved[key]) !== genStableJson(now[key] === undefined ? null : now[key]));
+}
+
 async function savePoolsFor(generationId, processorName, pools) {
     if (processorName === 'local') return saveGenerations();
     return apiPut('/ocr/generations/' + encodeURIComponent(generationId) + '/pools', {
@@ -3349,6 +3396,7 @@ async function saveMachinePools(index) {
         });
         return out;
     };
+    genRequestStart();
     try {
         const body = {
             stage_workers: said(genCleanPool, 'stage_workers'),
@@ -3358,10 +3406,13 @@ async function saveMachinePools(index) {
         const saved = await savePoolsFor(row.id, machine, body);
         row.processorPools[machine] = saved.pools || {};
         row.machinePools[machine] = genClonePools(saved.pools);
+        if (typeof presetsSavedPools === 'function') presetsSavedPools(row.id, machine, saved.pools || {});
         showToast('Pools saved for ' + genMachineLabel(machine) + '; its next session uses them', 'success');
         renderGenerations();
     } catch (err) {
         showToast(err.message, 'error');
+    } finally {
+        genRequestEnd();
     }
 }
 
@@ -3372,7 +3423,7 @@ function revertGenerations() {
 
 async function saveGenerations() {
     const note = document.getElementById('gen-save-note');
-    const seq = ++genLoadSeq;
+    const seq = genRequestStart();
     try {
         const result = await apiPut('/ocr/generations', { generations: genPutRows() });
         if (seq === genLoadSeq) adoptGenerations(result);
@@ -3394,6 +3445,8 @@ async function saveGenerations() {
             }
         }
         showToast(err.message, 'error');
+    } finally {
+        genRequestEnd();
     }
 }
 
@@ -3718,9 +3771,17 @@ async function startBench(index) {
     // On the machine the card shows (spec section 5): this server's own
     // hardware or one connected processor -- or, in the All view, every
     // machine that can run the row, each in its own machine's line.
-    const machines = (all ? benchEligibleMachines(row) : [genPoolMachine(row)])
-        .filter((machine) => !benchIsActive(genBenchLive[benchSlot(key, machine)]));
+    const targets = all ? benchEligibleMachines(row) : [genPoolMachine(row)];
     delete genBenchNote[benchSlot(key, GEN_ALL)];
+    // A machine the server no longer lists is never asked (the list here is older than
+    // the server's last answer): reload first.
+    const gone = typeof presetsUnlisted === 'function' ? presetsUnlisted(targets) : [];
+    if (gone.length) {
+        genBenchNote[benchSlot(key, all ? GEN_ALL : targets[0])] = GEN_MACHINES_CHANGED;
+        benchRefreshAll();
+        return;
+    }
+    const machines = targets.filter((machine) => !benchIsActive(genBenchLive[benchSlot(key, machine)]));
     if (!machines.length) {
         if (all) {
             genBenchNote[benchSlot(key, GEN_ALL)] = 'No connected machine can run this model.';

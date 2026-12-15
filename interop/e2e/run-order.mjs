@@ -1,9 +1,12 @@
 // Run with node interop/e2e/run-order.mjs. All requests stay in Playwright.
 // The admin panel's preset status lists the saved models in the order they run
 // (fastest first once measured) while the editor keeps the configured order; a button
-// on a moved row acts on that row. The background refresh updates the speeds and the
-// run order without touching the editor, and an answer that comes back after an Apply
-// never puts the older list back. The queue page says why the order is what it is.
+// on a moved row acts on that row. The background refresh takes a generations answer
+// whole only while nothing is edited and no request of the tab is out; otherwise it
+// only shows speeds, the run order and counts, says when the saved models changed
+// elsewhere, and never changes what a Save, Apply or Benchmark is built from. An
+// answer overtaken by a load, Save, Apply or newer refresh is dropped. The queue page
+// says why the order is what it is.
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -35,7 +38,7 @@ const catalog = {
     ],
     templates: [], memory: {}, volume_note: '', volume_pages: 200,
 };
-const answer = (generations, preset, ids) => ({
+const answer = (generations, preset, ids, extra) => Object.assign({
     generations,
     catalog: { engines: [], detectors: [], devices: [], patch_budgets: [512], precision_modes: ['auto-accuracy'] },
     processors: [],
@@ -45,10 +48,19 @@ const answer = (generations, preset, ids) => ({
     preset_catalog: catalog,
     layer_rates: { 'g-1': rate('60 pages/min', 'on this computer'), 'g-2': rate('120 pages/min', 'on this computer') },
     run_order: { ids, names: ids.map((id) => generations.find((g) => g.id === id).name), configured_ids: generations.map((g) => g.id), reason: 'measured' },
-});
+}, extra || {});
 
-// What the server answers now; tests change it as the server would.
-const server = { list: answer(two, 'cpu-pair', ['g-2', 'g-1']), held: null };
+// A gate a test opens when it wants: `held` until `open()`.
+const gate = () => {
+    let open;
+    const held = new Promise((resolve) => { open = resolve; });
+    return { held, open };
+};
+
+// What the server answers now; tests change it as the server would. A GET takes the
+// answer as it is when asked and waits for the next gate in `getGates`, if any; Save
+// and Apply wait for theirs.
+const server = { list: answer(two, 'cpu-pair', ['g-2', 'g-1']), afterPut: null, getGates: [], putGate: null, applyGate: null, applyAnswer: null };
 const queueStatus = {
     pending_count: 0, queue_order: 'generation', run_order: 'measured', level: 'detailed',
     generations: [{ id: 'g-2', name: 'charspot-small' }, { id: 'g-1', name: 'ppocr-manga' }],
@@ -65,18 +77,23 @@ try {
     page.on('pageerror', (error) => errors.push(error.message));
     const posts = [];
     const puts = [];
+    let gets = 0;
     await page.route('**/*', async (route) => {
         const request = route.request();
         const path = new URL(request.url()).pathname;
         if (path === '/_admin/api/ocr/generations' && request.method() === 'GET') {
-            // The answer as it is when asked; a held one is sent when released.
+            gets += 1;
             const now = server.list;
-            if (server.held) await server.held;
+            const held = server.getGates.shift();
+            if (held) await held.held;
             return route.fulfill({ json: now });
         }
         if (path === '/_admin/api/ocr/generations' && request.method() === 'PUT') {
             puts.push(request.postDataJSON());
-            return route.fulfill({ json: server.list });
+            const now = server.afterPut || server.list;
+            server.list = now;
+            if (server.putGate) await server.putGate.held;
+            return route.fulfill({ json: now });
         }
         if (path === '/_admin/api/ocr/generations/preset') {
             const body = request.postDataJSON();
@@ -88,8 +105,11 @@ try {
                     configured_order: ['ppocr-manga', 'charspot-small', 'hayai-nova', 'nar-small'], changes: true,
                 } } });
             }
-            server.list = answer(four, 'compare', ['g-1', 'g-2', 'g-3', 'g-4']);
-            return route.fulfill({ json: server.list });
+            // `applyAnswer`: what this Apply answers when the test says so (the saved
+            // list is then left as the test set it).
+            const now = server.applyAnswer || (server.list = answer(four, 'compare', ['g-1', 'g-2', 'g-3', 'g-4']));
+            if (server.applyGate) await server.applyGate.held;
+            return route.fulfill({ json: now });
         }
         if (path.includes('/api/')) {
             if (request.method() === 'POST') posts.push(path);
@@ -103,19 +123,41 @@ try {
         const html = await readFile(file, 'utf8');
         return route.fulfill({ contentType: 'text/html', body: html.replace('<head>', '<head><base href="/"><meta name="mokuro-in-app">') });
     });
+    // A page evaluation that may wait on the network: bounded like every other wait.
+    const run = (fn, arg) => {
+        let timer;
+        const limit = new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error('page evaluation timed out')), WAIT.timeout);
+        });
+        return Promise.race([page.evaluate(fn, arg), limit]).finally(() => clearTimeout(timer));
+    };
+    const until = (fn, arg) => page.waitForFunction(fn, arg, WAIT);
+    // Until the route has seen `n` generations GETs in all (bounded).
+    const waitGets = async (n) => {
+        const deadline = Date.now() + WAIT.timeout;
+        while (gets < n) {
+            if (Date.now() > deadline) throw new Error('no GET arrived');
+            await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+    };
     // The editor's rows as drawn, top to bottom (by their name fields).
     const editorNames = () => page.$$eval('.gen[data-idx]', (items) =>
         items.map((item) => item.querySelector('[data-act="name"]').value));
     const statusNames = () => page.locator('.preset-status__name').evaluateAll((items) =>
         items.map((item) => item.firstChild.textContent.trim()));
+    const statusItem = (name) => page.locator('.preset-status__item').filter({ hasText: name });
+    const benchButton = (name) => statusItem(name).getByRole('button', { name: 'Benchmark & tune' });
+    const pools = { stage_workers: { engine: 3 }, queue_capacity: {}, stage_device: {} };
 
     await page.goto('http://localhost/_admin/#ocr');
     await page.waitForSelector('.preset-status__list .preset-status__item', { state: 'attached', ...WAIT });
     assert.deepEqual(await statusNames(), ['charspot-small', 'ppocr-manga'], 'status rows in run order');
-    assert.match(await page.locator('.preset-status .form-hint').textContent(), /fastest first, by measured speed/);
+    const hint = await page.locator('.preset-status .form-hint').textContent();
+    assert.match(hint, /by measured speed/);
+    assert.match(hint, /about a tenth faster than the one just ahead/);
     assert.match(await page.locator('.preset-status__item').nth(1).textContent(), /writes the main file/);
     // The editor keeps the configured order, in memory and on screen.
-    assert.deepEqual(await page.evaluate(() => genRows.map((r) => r.id)), ['g-1', 'g-2']);
+    assert.deepEqual(await run(() => genRows.map((r) => r.id)), ['g-1', 'g-2']);
     assert.deepEqual(await editorNames(), ['ppocr-manga', 'charspot-small'], 'editor drawn in configured order');
     // Benchmark on the first status row (configured second) benchmarks g-2: a real
     // click, which fails if the button is hidden or disabled.
@@ -125,58 +167,164 @@ try {
     assert.equal(new URL((await benched).url()).pathname, '/_admin/api/ocr/generations/g-2/bench');
     assert.ok(!posts.some((p) => p.includes('/g-1/')), 'nothing posted for g-1: ' + JSON.stringify(posts));
 
-    // The background refresh: a row moved in the editor and a processor's pools
-    // edited there both stay; the status follows the new order.
-    await page.evaluate(() => { document.getElementById('gen-custom').open = true; });
+    // Edited (a row moved, a processor's pools changed): the refresh only shows. The
+    // status follows the new order and the new counts; the move, the pools and the
+    // editor's own drawing stay, and the editor stays unsaved.
+    await run(() => { document.getElementById('gen-custom').open = true; });
     await page.locator('[data-act="up"][data-idx="1"]').click(WAIT);
     assert.deepEqual(await editorNames(), ['charspot-small', 'ppocr-manga'], 'moved in the editor');
-    await page.evaluate(() => {
-        genRows.find((r) => r.id === 'g-1').machinePools.box = { stage_workers: { engine: 3 }, queue_capacity: {}, stage_device: {} };
+    await run((p) => {
+        genRows.find((r) => r.id === 'g-1').machinePools.box = p;
         document.querySelector('.gen[data-idx="0"]').dataset.drawn = 'before the refresh';
-    });
-    server.list = answer(two, 'cpu-pair', ['g-1', 'g-2']);
-    await page.evaluate(() => presetsRefresh());
+    }, pools);
+    const counted = two.map((g) => Object.assign({}, g, g.id === 'g-1' ? { volumes_done: 6, volumes_total: 10 } : {}));
+    server.list = answer(counted, 'cpu-pair', ['g-1', 'g-2']);
+    await run(() => presetsRefresh());
     assert.deepEqual(await statusNames(), ['ppocr-manga', 'charspot-small'], 'status follows the new order');
+    assert.match(await statusItem('ppocr-manga').textContent(), /6 of 10 volumes/, 'fresh counts');
     assert.deepEqual(await editorNames(), ['charspot-small', 'ppocr-manga'], 'the move stays');
-    assert.equal(await page.evaluate(() => document.querySelector('.gen[data-idx="0"]').dataset.drawn), 'before the refresh', 'the editor was not drawn again');
-    assert.deepEqual(await page.evaluate(() => genRows.find((r) => r.id === 'g-1').machinePools.box), { stage_workers: { engine: 3 }, queue_capacity: {}, stage_device: {} });
-    // Saved: the list as edited, in its configured (edited) order.
-    await page.evaluate(() => saveGenerations());
+    assert.equal(await run(() => document.querySelector('.gen[data-idx="0"]').dataset.drawn), 'before the refresh', 'the editor was not drawn again');
+    assert.deepEqual(await run(() => genRows.find((r) => r.id === 'g-1').machinePools.box), pools);
+    assert.equal(await run(() => genIsDirty()), true, 'still unsaved');
+    assert.equal(await page.locator('#preset-conflict').count(), 0, 'nothing changed elsewhere');
+
+    // A saved model's Benchmark times the saved recipe: with its draft changed, it waits.
+    await run(() => { genRows.find((r) => r.id === 'g-2').engine = 'nar-small'; presetsRenderStatus(); });
+    assert.ok(await benchButton('charspot-small').isDisabled(), 'a draft recipe is not the saved model');
+    assert.match(await benchButton('charspot-small').getAttribute('title'), /Changed in the editor/);
+    await run(() => { genRows.find((r) => r.id === 'g-2').engine = 'charspot-small'; presetsRenderStatus(); });
+    assert.ok(!(await benchButton('charspot-small').isDisabled()), 'the saved recipe again');
+
+    // A machine the server's last answer no longer lists is never benchmarked.
+    server.list = answer(counted, 'cpu-pair', ['g-1', 'g-2'], { local_processing: false });
+    await run(() => presetsRefresh());
+    assert.ok(await benchButton('charspot-small').isDisabled(), 'this server no longer runs OCR');
+    assert.match(await benchButton('charspot-small').getAttribute('title'), /machines changed/);
+    server.list = answer(counted, 'cpu-pair', ['g-1', 'g-2']);
+    await run(() => presetsRefresh());
+    assert.ok(!(await benchButton('charspot-small').isDisabled()), 'listed again');
+
+    // Saved elsewhere meanwhile (another preset, four models): said, not taken.
+    server.list = answer(four, 'compare', ['g-1', 'g-2', 'g-3', 'g-4']);
+    await run(() => presetsRefresh());
+    assert.match(await page.locator('#preset-conflict').textContent(), /The saved models changed elsewhere\. Reload to see them; saving now would replace them\./);
+    assert.equal(await run(() => genRows.length), 2, 'the editor is untouched');
+    assert.equal(await run(() => presetState.active), 'cpu-pair');
+    assert.deepEqual(await statusNames(), ['ppocr-manga', 'charspot-small'], 'the saved models this tab knows');
+    // Saved anyway: the list as edited, in its configured (edited) order.
+    server.afterPut = answer([two[1], two[0]], 'custom', ['g-2', 'g-1'], { run_order: { ids: ['g-2', 'g-1'], names: ['charspot-small', 'ppocr-manga'], configured_ids: ['g-2', 'g-1'], reason: 'configured' } });
+    await run(() => saveGenerations());
     assert.deepEqual(puts.at(-1).generations.map((g) => g.id), ['g-2', 'g-1']);
+    assert.equal(await run(() => genIsDirty()), false);
+    server.afterPut = null;
 
-    // A row removed in the editor and not saved still runs: the status keeps it, with
-    // its buttons off until the editor is saved or reverted.
-    await page.locator('[data-act="remove"][data-idx="1"]').click(WAIT);
-    await page.locator('[data-act="remove-yes"][data-idx="1"]').click(WAIT);
-    assert.equal(await page.evaluate(() => genRows.length), 1, 'removed in the editor');
-    assert.deepEqual(await statusNames(), ['ppocr-manga', 'charspot-small'], 'the status lists the saved rows');
-    assert.ok(await page.locator('.preset-status__item').nth(1).getByRole('button', { name: 'Benchmark & tune' }).isDisabled(),
-        'no action on a row the editor no longer has');
-
-    // An answer held across an Apply: the list the Apply saved stays.
+    // Only a processor's pools edited: still an edit, so the refresh only shows.
     server.list = answer(two, 'cpu-pair', ['g-2', 'g-1']);
-    await page.evaluate(() => loadGenerations());
-    await page.waitForFunction(() => genRows.length === 2 && genRows[0].id === 'g-1', null, WAIT);
-    let release;
-    server.held = new Promise((resolve) => { release = resolve; });
-    const late = page.waitForResponse((r) => r.url().endsWith('/_admin/api/ocr/generations') && r.request().method() === 'GET', WAIT);
-    await page.evaluate(() => { window.lateAnswers = Promise.all([presetsRefresh(), loadGenerations()]); });
+    await run((p) => { genRows.find((r) => r.id === 'g-1').machinePools.box = p; }, pools);
+    await run(() => presetsRefresh());
+    assert.deepEqual(await run(() => genRows.map((r) => r.id)), ['g-2', 'g-1'], 'pools edited: not taken');
+    assert.deepEqual(await run(() => genRows.find((r) => r.id === 'g-1').machinePools.box), pools, 'the pools stay');
+    await run(() => { delete genRows.find((r) => r.id === 'g-1').machinePools.box; });
+
+    // Nothing edited: a list changed elsewhere is taken whole.
+    await run(() => presetsRefresh());
+    assert.deepEqual(await run(() => genRows.map((r) => r.id)), ['g-1', 'g-2'], 'taken whole');
+    assert.equal(await run(() => presetState.active), 'cpu-pair');
+
+    // While a Save is out, the refresh asks nothing.
+    const saved = answer([two[1], two[0]], 'custom', ['g-2', 'g-1']);
+    server.afterPut = saved;
+    server.putGate = gate();
+    const before = puts.length;
+    await run(() => { window.saving = saveGenerations(); });
+    await until(() => genInFlight > 0);
+    const asked = gets;
+    await run(() => presetsRefresh());
+    assert.equal(gets, asked, 'no refresh while a Save is out');
+    server.putGate.open();
+    server.putGate = null;
+    await run(() => window.saving);
+    assert.equal(puts.length, before + 1);
+    // A refresh asked before a Save finishes is dropped: the Save's list stays.
+    server.list = answer(two, 'cpu-pair', ['g-2', 'g-1']);
+    await run(() => loadGenerations());
+    const late = gate();
+    server.getGates.push(late);
+    const sent = gets;
+    await run(() => { window.lateRefresh = presetsRefresh(); });
+    await waitGets(sent + 1);
+    server.afterPut = saved;
+    await run(() => { genRows.reverse(); return saveGenerations(); });
+    late.open();
+    await run(() => window.lateRefresh);
+    assert.deepEqual(await run(() => genRows.map((r) => r.id)), ['g-2', 'g-1'], 'the Save stays');
+    assert.equal(await run(() => presetState.active), 'custom');
+    assert.equal(await run(() => genIsDirty()), false);
+    server.afterPut = null;
+    // Of two refreshes, the older answer never replaces the newer one.
+    server.list = answer(two, 'cpu-pair', ['g-2', 'g-1']);
+    await run(() => loadGenerations());
+    const older = gate();
+    server.getGates.push(older);
+    const first = gets;
+    await run(() => { window.olderRefresh = presetsRefresh(); });
+    await waitGets(first + 1);
+    server.list = answer(two, 'cpu-pair', ['g-1', 'g-2'], { run_order: { ids: ['g-1', 'g-2'], names: ['ppocr-manga', 'charspot-small'], configured_ids: ['g-1', 'g-2'], reason: 'waiting' } });
+    await run(() => presetsRefresh());
+    older.open();
+    await run(() => window.olderRefresh);
+    assert.equal(await run(() => presetState.runOrder.reason), 'waiting', 'the newer answer stays');
+    // A load overtaken by a Save: the Save's list stays.
+    server.list = answer(two, 'cpu-pair', ['g-2', 'g-1']);
+    await run(() => loadGenerations());
+    const slow = gate();
+    server.getGates.push(slow);
+    const loads = gets;
+    await run(() => { window.slowLoad = loadGenerations(); });
+    await waitGets(loads + 1);
+    server.afterPut = saved;
+    await run(() => { genRows.reverse(); return saveGenerations(); });
+    slow.open();
+    await run(() => window.slowLoad);
+    assert.deepEqual(await run(() => genRows.map((r) => r.id)), ['g-2', 'g-1'], 'the Save outlives an older load');
+    assert.equal(await run(() => presetState.active), 'custom');
+    server.afterPut = null;
+
+    // An Apply overtaken by a Revert: the Revert's list stays, the picker still shows
+    // the active preset and the refresh keeps running.
+    server.list = answer(two, 'cpu-pair', ['g-2', 'g-1']);
+    await run(() => loadGenerations());
+    await until(() => genRows.length === 2 && genRows[0].id === 'g-1');
+    await run(() => { document.getElementById('gen-custom').open = true; });
+    await page.locator('[data-act="up"][data-idx="1"]').click(WAIT);
+    // Saved meanwhile in another order: what the Revert reads, unlike the Apply's answer.
+    const reordered = [four[1], four[0], four[2], four[3]];
+    server.applyAnswer = answer(four, 'compare', ['g-1', 'g-2', 'g-3', 'g-4']);
+    server.list = answer(reordered, 'compare', ['g-2', 'g-1', 'g-3', 'g-4']);
+    server.applyGate = gate();
     await page.locator('input[name="ocr-preset"][value="compare"]').check({ force: true, ...WAIT });
+    const applied = page.waitForRequest((r) => r.url().endsWith('/ocr/generations/preset') && !r.postDataJSON().dry_run, WAIT);
     await page.locator('[data-preset-act="apply"]').click(WAIT);
-    await page.waitForFunction(() => genRows.length === 4, null, WAIT);
-    server.held = null;
-    release();
-    await late;
-    await page.evaluate(() => window.lateAnswers);
-    assert.equal(await page.evaluate(() => genRows.length), 4, 'the late answer was dropped');
-    assert.equal(await page.evaluate(() => presetState.active), 'compare');
-    await page.evaluate(() => saveGenerations());
-    assert.deepEqual(puts.at(-1).generations.map((g) => g.id), ['g-1', 'g-2', 'g-3', 'g-4']);
+    await applied;
+    await run(() => revertGenerations());
+    await until(() => genRows.length === 4 && presetState.active === 'compare');
+    server.applyGate.open();
+    server.applyGate = null;
+    server.applyAnswer = null;
+    await until(() => !presetState.applying);
+    assert.deepEqual(await run(() => genRows.map((r) => r.id)), ['g-2', 'g-1', 'g-3', 'g-4'], 'the Revert stays');
+    assert.equal(await run(() => presetState.selected), 'compare', 'the picker shows the active preset');
+    assert.ok(await page.locator('input[name="ocr-preset"][value="compare"]').isChecked());
+    const polled = gets;
+    await run(() => presetsRefresh());
+    assert.equal(gets, polled + 1, 'the refresh still asks');
+    await run(() => saveGenerations());
+    assert.deepEqual(puts.at(-1).generations.map((g) => g.id), ['g-2', 'g-1', 'g-3', 'g-4']);
 
     await page.goto('http://localhost/queue/');
     await page.waitForSelector('#run-order:not([hidden])', WAIT);
     assert.deepEqual(await page.locator('#run-order-list .queue-order__item').allTextContents(), ['1charspot-small', '2ppocr-manga']);
-    assert.equal(await page.textContent('#run-order-why'), '(fastest first, by measured speed)');
+    assert.equal(await page.textContent('#run-order-why'), '(by measured speed)');
     // The speed lines come in the order the layers run.
     await page.waitForSelector('#speed-section:not([hidden])', WAIT);
     assert.deepEqual(await page.locator('#speed-list .speed__gen').allTextContents(), ['charspot-small', 'ppocr-manga']);

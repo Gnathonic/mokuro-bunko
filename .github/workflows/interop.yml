@@ -46,6 +46,7 @@ jobs:
           npm ci
           npx playwright install --with-deps chromium
       - name: run order on the admin and queue pages
+        timeout-minutes: 5
         run: node interop/e2e/run-order.mjs
       - name: catalog-perf
         run: cargo xtask interop catalog-perf --bin target/release/mokuro-bunko --browser

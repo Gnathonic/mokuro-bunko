@@ -15,6 +15,7 @@
 // ============================================
 
 const PRESET_POLL_MS = 15000;
+const PRESET_CONFLICT = 'The saved models changed elsewhere. Reload to see them; saving now would replace them.';
 
 const presetState = {
     active: null,      // `preset` of the last generations answer
@@ -22,6 +23,13 @@ const presetState = {
     rates: {},         // `layer_rates`, by row id
     runOrder: null,    // `run_order`: {ids, names, configured_ids, reason}
     generations: [],   // the rows as the server sent them (saved, not the editor's)
+    // The background refresh's, by row id: what the status lines show between full
+    // answers. Nothing a request is built from.
+    counts: {},        // {done, total} per row id, the freshest known
+    listed: null,      // {local, processors: [name]}: the machines the last answer lists
+    savedKey: null,    // the saved configuration this tab last took whole, as compared
+    conflict: false,   // that configuration changed elsewhere while the editor is edited
+    pollSeq: 0,        // the background refresh's own numbering
     selected: null,    // the card picked here (may differ from `active`)
     preview: null,     // the dry run of `selected`
     previewError: null,
@@ -40,6 +48,12 @@ function presetsAdopt(data) {
     presetState.rates = data.layer_rates || {};
     presetState.runOrder = data.run_order || null;
     presetState.generations = data.generations || [];
+    presetState.counts = presetsCountsOf(data.generations);
+    presetState.listed = presetsListedOf(data);
+    presetState.savedRows = presetsSavedRowsOf(data);
+    presetState.savedPreset = data.preset || null;
+    presetState.savedKey = presetsKeyOf(presetState.savedPreset, presetState.savedRows);
+    presetState.conflict = false;
     if (!presetState.selected || changed) {
         presetState.selected = presetState.active;
         presetState.preview = null;
@@ -47,6 +61,66 @@ function presetsAdopt(data) {
     }
     presetsSyncCustom();
     presetsRender();
+}
+
+// The saved configuration of a generations answer, as two tabs compare it: the rows'
+// own settings and each processor's saved pools (never counts, speeds or states).
+function presetsSavedRowsOf(data) {
+    return (data.generations || []).map((g) => ({
+        id: g.id || null, name: g.name, engine: g.engine, detector: g.detector === undefined ? null : g.detector,
+        patch_budget: g.patch_budget === undefined ? null : g.patch_budget,
+        precision: g.precision === undefined ? null : g.precision,
+        primary: !!g.primary, enabled: g.enabled !== false, retired: g.retired || null,
+        pools: g.pools || {}, processor_pools: Object.assign({}, g.processor_pools),
+    }));
+}
+
+function presetsKeyOf(preset, rows) {
+    return genStableJson({ preset: preset || null, rows: rows });
+}
+
+// The machines an answer lists: this server while it does OCR, and every processor.
+function presetsListedOf(data) {
+    return {
+        local: data.local_processing !== false,
+        processors: (data.processors || []).filter((p) => !p.local).map((p) => p.name),
+    };
+}
+
+function presetsCountsOf(generations) {
+    const out = {};
+    (generations || []).forEach((g) => {
+        if (g.id && typeof g.volumes_total === 'number') {
+            out[g.id] = { done: typeof g.volumes_done === 'number' ? g.volumes_done : 0, total: g.volumes_total };
+        }
+    });
+    return out;
+}
+
+// Fresh volume counts (the stats answer, by id).
+function presetsCounts(byId) {
+    Object.keys(byId || {}).forEach((id) => {
+        const stats = byId[id];
+        if (stats && typeof stats.volumes_total === 'number') {
+            presetState.counts[id] = { done: typeof stats.volumes_done === 'number' ? stats.volumes_done : 0, total: stats.volumes_total };
+        }
+    });
+}
+
+// A processor's pools this tab saved: part of what it knows to be saved.
+function presetsSavedPools(id, machine, pools) {
+    const row = (presetState.savedRows || []).find((r) => r.id === id);
+    if (!row) return;
+    row.processor_pools[machine] = pools;
+    presetState.savedKey = presetsKeyOf(presetState.savedPreset, presetState.savedRows);
+}
+
+// Of `machines` ('local' or processor names), the ones the server's last answer no
+// longer lists.
+function presetsUnlisted(machines) {
+    const listed = presetState.listed;
+    if (!listed) return [];
+    return machines.filter((m) => (m === 'local' ? !listed.local : listed.processors.indexOf(m) < 0));
 }
 
 function presetsList() {
@@ -220,7 +294,7 @@ function presetCustomSwitchHtml() {
     return (
         '<div class="preset-preview">' +
         '<p>Keep these models and switch to <strong>Custom</strong>? They will run in the order you list them, ' +
-        'whatever is measured, instead of fastest first by measured speed.</p>' +
+        'whatever is measured, instead of by measured speed.</p>' +
         '<div class="gen-actions">' +
         '<button type="button" class="btn btn--primary btn--sm" data-preset-act="apply"' + (presetState.applying ? ' disabled' : '') + '>Switch to Custom</button>' +
         '<button type="button" class="btn btn--secondary btn--sm" data-preset-act="cancel">Cancel</button>' +
@@ -269,7 +343,7 @@ function presetChangesHtml(pv, checkboxId) {
         const names = pv.order.map((n, i) => (pv.primary && ids[i] === pv.primary ? n + ' (main file)' : n));
         parts.push('<p class="form-hint">Run order with the speeds measured now: ' + escapeHtml(names.join(' → ')) + ' (' +
             (pv.order_reason === 'measured'
-                ? 'fastest first, by measured speed; it follows new measurements'
+                ? 'by measured speed; it follows new measurements'
                 : 'the configured order until every model has a measured speed, then fastest first') +
             ').</p>');
     }
@@ -307,7 +381,7 @@ function presetRunRows(rows) {
 // What the order of the list below means.
 function presetRunOrderHint() {
     const why = presetState.runOrder && presetState.runOrder.reason;
-    if (why === 'measured') return 'Models appear in the order they run: fastest first, by measured speed (models within about a tenth of each other\'s speed keep their places).';
+    if (why === 'measured') return 'Models appear in the order they run, by measured speed. The order stays until a model is about a tenth faster than the one just ahead of it; then all of them are sorted by speed again.';
     if (why === 'waiting') return 'Models appear in the order they run: their configured order until every model has a measured speed, then fastest first.';
     return 'Models appear in the order they run.';
 }
@@ -330,13 +404,21 @@ function presetStatusHtml() {
         const active = row && typeof genIsAll === 'function' && genIsAll(row)
             ? benchActiveMachines(row).length > 0 : benchIsActive(live);
         const hold = typeof g.precision_hold === 'string' && g.precision_hold ? g.precision_hold : null;
-        const done = row ? row.volumesDone : g.volumes_done;
-        const total = row ? row.volumesTotal : g.volumes_total;
+        // The freshest counts: the last answer's, else the editor's, else the saved list's.
+        const fresh = presetState.counts[g.id];
+        const done = fresh ? fresh.done : (row ? row.volumesDone : g.volumes_done);
+        const total = fresh ? fresh.total : (row ? row.volumesTotal : g.volumes_total);
         let state;
         if (hold) state = 'on hold: ' + hold;
         else if (total !== null && total !== undefined) state = (done || 0) + ' of ' + total + ' volumes';
         else state = genStatsPending ? 'Counting volumes…' : 'Progress unavailable';
-        const off = row ? '' : ' disabled title="Removed in the editor: save or revert the editor first"';
+        // Benchmark times the saved model on the machines the server lists now: never a
+        // draft recipe, never a machine that is gone.
+        let why = null;
+        if (!row) why = 'Removed in the editor: save or revert the editor first';
+        else if (typeof genRecipeEdited === 'function' && genRecipeEdited(g.id)) why = 'Changed in the editor: save or revert the editor first';
+        else if (presetsUnlisted(genIsAll(row) ? benchEligibleMachines(row) : [genPoolMachine(row)]).length) why = GEN_MACHINES_CHANGED;
+        const off = why ? ' disabled title="' + escapeHtml(why) + '"' : '';
         let bench;
         if (active) {
             running = true;
@@ -366,6 +448,7 @@ function presetStatusHtml() {
     return (
         '<details class="preset-status fold-tech"' + (running ? ' open' : '') + '>' +
         '<summary>Model progress and benchmarks' + (running ? ' · Benchmark running' : '') + '</summary>' +
+        (presetState.conflict ? '<p class="preset-warn" role="status" id="preset-conflict">' + escapeHtml(PRESET_CONFLICT) + '</p>' : '') +
         '<p class="form-hint">' + presetRunOrderHint() + ' When several processors have tested a model, its speed is their combined rate. ' +
         'Benchmarking pauses the OCR queue while Bunko tests pages from your library.</p>' +
         '<ol class="preset-status__list">' + items.join('') + '</ol></details>'
@@ -410,23 +493,28 @@ async function presetApply() {
     }
     presetState.applying = true;
     presetsRender();
-    const seq = ++genLoadSeq;
+    const seq = genRequestStart();
     try {
         const result = await apiPost('/ocr/generations/preset', {
             preset: id,
             confirm_primary: !!(confirm && confirm.checked),
         });
-        presetState.selected = null;
-        presetState.preview = null;
-        if (seq === genLoadSeq) adoptGenerations(result);
         const label = (presetById(id) || { label: id }).label;
         showToast(liveApplyMessage(result, 'Preset ' + label + ' saved'), result?.restart_required ? 'warning' : 'success');
+        // A later load, Save or Apply of this tab answers instead: nothing here is
+        // touched (the picker, the preview, the list).
+        if (seq !== genLoadSeq) return;
+        presetState.selected = null;
+        presetState.preview = null;
+        adoptGenerations(result);
         if (typeof loadUpgrade === 'function') loadUpgrade();
     } catch (err) {
+        if (seq !== genLoadSeq) return;
         presetState.previewError = err.message;
         if (err.payload && err.payload.preview) presetState.preview = err.payload.preview;
         showToast(err.message, 'error');
     } finally {
+        genRequestEnd();
         presetState.applying = false;
         presetsRender();
     }
@@ -516,29 +604,38 @@ document.addEventListener('keydown', (event) => {
     }
 });
 
-// The background refresh: the rates, the run order and the saved rows' state, by id.
-// It never rebuilds the editor (whatever is being edited there stays as it is), and
-// its answer is dropped when a load, Save or Apply started after it was asked
-// (genLoadSeq): theirs is newer. Only a list changed elsewhere, with nothing edited
-// here, is taken whole.
+// The background refresh. It asks nothing while a load, Save or Apply of this tab is
+// out, and drops its answer if one of them started or finished meanwhile, or a newer
+// refresh was asked (theirs is newer). With nothing edited in the editor (the list and
+// every processor's pools) the answer is taken whole, as a load would. Otherwise it
+// is display-only: the speeds, the run order and its reason, and the volume counts,
+// by row id; nothing a Save, Apply or Benchmark is built from, and the editor is never
+// marked clean. A saved configuration changed elsewhere meanwhile is said, not taken.
 async function presetsRefresh() {
-    const seq = genLoadSeq;
+    if (genInFlight > 0) return;
+    const epoch = genEpoch;
+    const mine = ++presetState.pollSeq;
     let data;
     try {
         data = await apiGet('/ocr/generations');
     } catch (err) {
         return;
     }
-    if (seq !== genLoadSeq || !data || !data.preset_catalog) return;
-    const active = presetById(data.preset) ? data.preset : 'custom';
-    if (active !== presetState.active) {
-        if (typeof genIsDirty === 'function' && !genIsDirty()) adoptGenerations(data);
+    if (epoch !== genEpoch || mine !== presetState.pollSeq || genInFlight > 0) return;
+    if (!data || !data.preset_catalog) return;
+    if (!genIsDirty() && !genProcessorDraftsDirty()) {
+        adoptGenerations(data);
         return;
     }
-    presetState.catalog = data.preset_catalog;
     presetState.rates = data.layer_rates || {};
     presetState.runOrder = data.run_order || null;
-    presetState.generations = data.generations || [];
+    Object.assign(presetState.counts, presetsCountsOf(data.generations));
+    presetState.listed = presetsListedOf(data);
+    presetState.conflict = presetsKeyOf(data.preset, presetsSavedRowsOf(data)) !== presetState.savedKey;
+    if (data.stats_pending && !genStatsPending) {
+        genStatsPending = true;
+        loadGenerationStats();
+    }
     presetsRender();
     // The editor's speed lines, in place.
     document.querySelectorAll('.gen[data-idx]').forEach((item) => {
