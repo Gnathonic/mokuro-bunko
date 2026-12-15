@@ -993,7 +993,10 @@ mod tests {
         record(
             &rec,
             &fp,
-            &Verdict::Stopped { phase: TESTS },
+            &Verdict::Stopped {
+                phase: TESTS,
+                how: crate::suite::clock::Stop::Ended,
+            },
             "2026-12-14T10:01:00Z",
         )
         .unwrap();

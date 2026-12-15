@@ -1,8 +1,9 @@
 //! The pinned test runner, cargo-nextest: installed by `cargo xtask suite install` into
 //! `target/tools` (works with a read-only home `.cargo`), found and version-checked
 //! before every run. Every child started here (the install, each version probe, the run)
-//! gets the same XDG homes under `target/xdg`, never the developer's own; the install and
-//! the run lose git's hook variables ([`scrub_git_env`]).
+//! gets the same XDG homes under `target/xdg`, never the developer's own (on Windows the
+//! children that run tests also get their own `LOCALAPPDATA`, [`Homes::vars`]); every
+//! one loses git's hook variables ([`scrub_git_env`]).
 
 use crate::util;
 use anyhow::{Context, Result, bail};
@@ -19,10 +20,42 @@ pub fn tools_dir(root: &Path) -> PathBuf {
     util::target_dir(root).join("tools")
 }
 
-/// The XDG config and data homes every child gets: `<target>/xdg/{config,data}`.
+/// What a child does, which decides the homes it gets ([`Homes::vars`]).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Purpose {
+    /// Builds, installs or answers a version probe: the caller's `LOCALAPPDATA` (build
+    /// tools on Windows may keep their caches there).
+    Build,
+    /// Runs tests: on Windows its own `LOCALAPPDATA`, where the application keeps its
+    /// configuration and data.
+    Run,
+}
+
+/// The platform a child's homes are chosen for.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Os {
+    Windows,
+    Other,
+}
+
+impl Os {
+    /// This machine's.
+    pub fn this() -> Os {
+        if cfg!(windows) {
+            Os::Windows
+        } else {
+            Os::Other
+        }
+    }
+}
+
+/// The homes the children get: `<target>/xdg/{config,data}` as the XDG config and data
+/// homes, and `<target>/xdg/localappdata` as Windows' `LOCALAPPDATA` for the children
+/// that run tests.
 pub struct Homes {
     config: PathBuf,
     data: PathBuf,
+    local_app_data: PathBuf,
 }
 
 impl Homes {
@@ -31,23 +64,39 @@ impl Homes {
         Homes {
             config: xdg.join("config"),
             data: xdg.join("data"),
+            local_app_data: xdg.join("localappdata"),
         }
     }
 
     /// The homes for `root`, created: call before starting any child.
     pub fn create(root: &Path) -> Result<Homes> {
         let homes = Homes::under(&util::target_dir(root));
-        for dir in [&homes.config, &homes.data] {
+        for dir in [&homes.config, &homes.data, &homes.local_app_data] {
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("creating the test home {}", dir.display()))?;
         }
         Ok(homes)
     }
 
-    /// Point `cmd` at these homes.
-    pub(crate) fn apply<'c>(&self, cmd: &'c mut Command) -> &'c mut Command {
-        cmd.env("XDG_CONFIG_HOME", &self.config)
-            .env("XDG_DATA_HOME", &self.data)
+    /// The variables a child for `purpose` on `os` gets: the XDG homes always; on
+    /// Windows a child that runs tests also gets `LOCALAPPDATA`.
+    pub fn vars(&self, purpose: Purpose, os: Os) -> Vec<(&'static str, &Path)> {
+        let mut vars = vec![
+            ("XDG_CONFIG_HOME", self.config.as_path()),
+            ("XDG_DATA_HOME", self.data.as_path()),
+        ];
+        if purpose == Purpose::Run && os == Os::Windows {
+            vars.push(("LOCALAPPDATA", self.local_app_data.as_path()));
+        }
+        vars
+    }
+
+    /// Point `cmd`, a child for `purpose`, at these homes ([`Homes::vars`]).
+    pub(crate) fn apply<'c>(&self, cmd: &'c mut Command, purpose: Purpose) -> &'c mut Command {
+        for (name, dir) in self.vars(purpose, Os::this()) {
+            cmd.env(name, dir);
+        }
+        cmd
     }
 }
 
@@ -128,7 +177,7 @@ pub fn install(root: &Path) -> Result<()> {
     if let Some(force) = force {
         let target = util::target_dir(root);
         let mut cmd = util::cargo();
-        homes.apply(&mut cmd);
+        homes.apply(&mut cmd, Purpose::Build);
         scrub_git_env(&mut cmd);
         cmd.current_dir(root)
             .args([
@@ -167,12 +216,12 @@ pub fn find(root: &Path) -> Result<PathBuf> {
     find_in(&homes, &dirs)
 }
 
-/// The runner in `runner_dir` (from [`find`], which also creates the XDG homes) started
+/// The runner in `runner_dir` (from [`find`], which also creates the homes) started
 /// directly as `cargo-nextest nextest`, so the binary that was checked is the one that
-/// runs; cwd `root`, the XDG homes under `target/xdg`.
-pub fn nextest(root: &Path, runner_dir: &Path) -> Command {
+/// runs; cwd `root`, the homes under `target/xdg` for `purpose`.
+pub fn nextest(root: &Path, runner_dir: &Path, purpose: Purpose) -> Command {
     let mut cmd = Command::new(runner_dir.join(exe_name()));
-    Homes::under(&util::target_dir(root)).apply(&mut cmd);
+    Homes::under(&util::target_dir(root)).apply(&mut cmd, purpose);
     scrub_git_env(&mut cmd);
     cmd.current_dir(root).arg("nextest");
     cmd
@@ -182,8 +231,10 @@ pub fn nextest(root: &Path, runner_dir: &Path) -> Command {
 pub struct Phase {
     /// It ran to the end and succeeded.
     pub ok: bool,
-    /// It was ended at its deadline.
+    /// It was ended at its deadline (or, not `started`, never begun).
     pub cut: bool,
+    /// Its child was started: false only when its deadline had already passed.
+    pub started: bool,
     pub took: Duration,
 }
 
@@ -202,6 +253,7 @@ pub fn run_phase(cmd: &mut Command, deadline: Option<Instant>) -> Result<Phase> 
         return Ok(Phase {
             ok: false,
             cut: true,
+            started: false,
             took: Duration::ZERO,
         });
     }
@@ -214,6 +266,7 @@ pub fn run_phase(cmd: &mut Command, deadline: Option<Instant>) -> Result<Phase> 
         return Ok(Phase {
             ok: status.success(),
             cut: false,
+            started: true,
             took: start.elapsed(),
         });
     };
@@ -222,6 +275,7 @@ pub fn run_phase(cmd: &mut Command, deadline: Option<Instant>) -> Result<Phase> 
             return Ok(Phase {
                 ok: status.success(),
                 cut: false,
+                started: true,
                 took: start.elapsed(),
             });
         }
@@ -231,6 +285,7 @@ pub fn run_phase(cmd: &mut Command, deadline: Option<Instant>) -> Result<Phase> 
             return Ok(Phase {
                 ok: false,
                 cut: true,
+                started: true,
                 took: start.elapsed(),
             });
         }
@@ -304,14 +359,22 @@ enum Probe {
     Broken(String),
 }
 
-/// Run `bin nextest --version` (with the XDG homes) and classify it.
+/// `bin nextest --version` with the XDG homes, git's variables removed.
+fn probe_command(homes: &Homes, bin: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    homes
+        .apply(&mut cmd, Purpose::Build)
+        .args(["nextest", "--version"]);
+    scrub_git_env(&mut cmd);
+    cmd
+}
+
+/// Run `bin nextest --version` ([`probe_command`]) and classify it.
 fn probe(homes: &Homes, bin: &Path) -> Probe {
     if !bin.is_file() {
         return Probe::Missing;
     }
-    let mut cmd = Command::new(bin);
-    homes.apply(&mut cmd).args(["nextest", "--version"]);
-    let out = match cmd.output() {
+    let out = match probe_command(homes, bin).output() {
         Ok(out) => out,
         Err(e) => return Probe::Broken(format!("nextest --version did not start: {e}")),
     };
@@ -477,7 +540,7 @@ mod tests {
     #[test]
     fn the_run_starts_the_checked_binary_with_the_test_homes() {
         let root = Path::new("/the-root");
-        let cmd = nextest(root, Path::new("/runner"));
+        let cmd = nextest(root, Path::new("/runner"), Purpose::Run);
         assert_eq!(
             Path::new(cmd.get_program()),
             Path::new("/runner").join(exe_name())
@@ -496,6 +559,47 @@ mod tests {
         )));
         // A run started by the commit hook gets none of git's hook variables.
         assert!(env.contains(&(std::ffi::OsStr::new("GIT_INDEX_FILE"), None)));
+    }
+
+    #[test]
+    fn a_child_that_runs_tests_on_windows_gets_its_own_local_app_data() {
+        let homes = Homes::under(Path::new("/t"));
+        let names = |purpose, os| -> Vec<(&str, PathBuf)> {
+            homes
+                .vars(purpose, os)
+                .into_iter()
+                .map(|(n, p)| (n, p.to_path_buf()))
+                .collect()
+        };
+        let xdg = vec![
+            ("XDG_CONFIG_HOME", PathBuf::from("/t/xdg/config")),
+            ("XDG_DATA_HOME", PathBuf::from("/t/xdg/data")),
+        ];
+        let mut windows_run = xdg.clone();
+        windows_run.push(("LOCALAPPDATA", PathBuf::from("/t/xdg/localappdata")));
+        assert_eq!(names(Purpose::Run, Os::Windows), windows_run);
+        // A build, an install or a version probe keeps the caller's (build tools use it).
+        assert_eq!(names(Purpose::Build, Os::Windows), xdg);
+        assert_eq!(names(Purpose::Run, Os::Other), xdg);
+        assert_eq!(names(Purpose::Build, Os::Other), xdg);
+
+        // The commands carry exactly that, for this platform.
+        let root = Path::new("/the-root");
+        let target = util::target_dir(root);
+        let here = Homes::under(&target);
+        for purpose in [Purpose::Build, Purpose::Run] {
+            let cmd = nextest(root, Path::new("/runner"), purpose);
+            let set: Vec<_> = cmd
+                .get_envs()
+                .filter_map(|(n, v)| Some((n.to_str()?.to_string(), PathBuf::from(v?))))
+                .collect();
+            let want: Vec<_> = here
+                .vars(purpose, Os::this())
+                .into_iter()
+                .map(|(n, p)| (n.to_string(), p.to_path_buf()))
+                .collect();
+            assert_eq!(set, want, "{purpose:?}");
+        }
     }
 
     /// A fake `cargo-nextest` in a fresh folder under `parent`, running `body` (sh).
@@ -575,6 +679,21 @@ mod tests {
         let seen = std::fs::read_to_string(dir.join(format!("{}.seen", exe_name()))).unwrap();
         let want = format!("{}\n{}", homes.config.display(), homes.data.display());
         assert_eq!(seen, want);
+    }
+
+    #[test]
+    fn the_version_probe_loses_gits_variables() {
+        let homes = Homes::under(Path::new("/t"));
+        let cmd = probe_command(&homes, Path::new("/runner/cargo-nextest"));
+        let env: Vec<_> = cmd.get_envs().collect();
+        for name in ["GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"] {
+            assert!(
+                env.contains(&(std::ffi::OsStr::new(name), None)),
+                "{name}: {env:?}"
+            );
+        }
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, ["nextest", "--version"]);
     }
 
     #[cfg(unix)]
@@ -693,10 +812,13 @@ mod tests {
         c.arg("30");
         let p = run_phase(&mut c, Some(Instant::now() + Duration::from_millis(300))).unwrap();
         assert!(
-            p.cut && !p.ok && p.took < Duration::from_secs(5),
+            p.cut && p.started && !p.ok && p.took < Duration::from_secs(5),
             "{:?}",
             p.took
         );
+        // A deadline already past starts nothing.
+        let p = run_phase(&mut c, Some(Instant::now())).unwrap();
+        assert!(p.cut && !p.started && p.took == Duration::ZERO);
     }
 
     #[cfg(unix)]
@@ -726,10 +848,11 @@ mod tests {
         let root = crate::util::workspace_root();
         for wf in ["ci.yml", "release-build.yml"] {
             let text = std::fs::read_to_string(root.join(".github/workflows").join(wf)).unwrap();
+            // The install step's own `tool:` line, not a mention in a comment.
             let pins: Vec<&str> = text
-                .match_indices("cargo-nextest@")
-                .map(|(i, m)| {
-                    let rest = &text[i + m.len()..];
+                .lines()
+                .filter_map(|l| l.trim_start().strip_prefix("tool: cargo-nextest@"))
+                .map(|rest| {
                     &rest[..rest
                         .find(|c: char| !(c.is_ascii_digit() || c == '.'))
                         .unwrap_or(rest.len())]

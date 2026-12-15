@@ -7,8 +7,9 @@ mod runner;
 
 use crate::util;
 use anyhow::{Context, Result, bail};
-use clock::{DOC_TESTS, EXTRA_RUNS, FAIL, Mode, TESTS, Times, Verdict};
+use clock::{DOC_TESTS, EXTRA_RUNS, FAIL, Mode, Stop, TESTS, Times, Verdict};
 use content::GitName;
+use runner::Purpose;
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -46,9 +47,11 @@ enum SuiteCmd {
         /// Enforce the time limit at commit in this clone (bunko.suite.enforce).
         #[arg(long)]
         enforce: bool,
-        /// Run the hook's suite through this command, as `<command> <worktree> cargo
-        /// xtask suite hook`: a machine's own sandbox (bunko.suite.wrapper).
-        #[arg(long, value_name = "COMMAND")]
+        /// Run the hook's suite through this program, as `<wrapper> <worktree> cargo run
+        /// --locked -p xtask -- suite hook`: a machine's own sandbox (bunko.suite.wrapper,
+        /// or BUNKO_SUITE_WRAPPER for one command). One executable path, which may hold
+        /// spaces; not a command line with arguments.
+        #[arg(long, value_name = "PATH")]
         wrapper: Option<String>,
     },
     /// What the pre-commit hook runs: nothing for a commit of documentation only, else
@@ -96,11 +99,7 @@ fn resolve_mode(root: &Path, report_only: bool, enforce: bool) -> Mode {
 /// mode; `None` (said why) where there is none, for example outside a git checkout: the
 /// run then neither reuses nor records a pass.
 fn fingerprint(root: &Path, mode: Mode) -> Option<String> {
-    let rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
-        .current_dir(root)
-        .arg("-V")
-        .output();
-    let rustc = match rustc {
+    let rustc = match rustc_probe(root).output() {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
         _ => {
             eprintln!("suite: note: rustc -V failed; this run is not reused or recorded");
@@ -115,6 +114,14 @@ fn fingerprint(root: &Path, mode: Mode) -> Option<String> {
             None
         }
     }
+}
+
+/// `rustc -V` in `root` (`RUSTC` if set), git's variables removed as from the phases.
+fn rustc_probe(root: &Path) -> Command {
+    let mut cmd = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+    runner::scrub_git_env(&mut cmd);
+    cmd.current_dir(root).arg("-V");
+    cmd
 }
 
 /// Why the hook skips the suite, if it does: nothing staged against HEAD (an amended
@@ -187,8 +194,9 @@ fn setup_git(root: &Path) -> Command {
     cmd
 }
 
-/// `cargo xtask suite setup`: turn the hook on in the clone at `root`, record the mode
-/// (and the wrapper), then `install` the runner. `git` makes a `git` command for the
+/// `cargo xtask suite setup`: `install` the runner, record the mode (and the wrapper),
+/// then turn the hook on in the clone at `root` (`core.hooksPath`, last: a setup that
+/// stops early leaves no hook that cannot run). `git` makes a `git` command for the
 /// clone. A clone with hooks of its own (another `core.hooksPath`, a hook in its hooks
 /// folder) is left as it is: `core.hooksPath` would turn them off.
 fn setup(
@@ -263,11 +271,13 @@ fn setup(
         }
     }
 
+    install(root)?;
     let enforce = if enforce { "true" } else { "false" };
-    let mut settings = vec![("core.hooksPath", HOOKS), ("bunko.suite.enforce", enforce)];
+    let mut settings = vec![("bunko.suite.enforce", enforce)];
     if let Some(w) = wrapper {
         settings.push(("bunko.suite.wrapper", w));
     }
+    settings.push(("core.hooksPath", HOOKS));
     for (key, value) in settings {
         let out = read(&["config", key, value])?;
         if !out.status.success() {
@@ -279,7 +289,7 @@ fn setup(
         }
         println!("suite: set {key} = {value}");
     }
-    install(root)
+    Ok(())
 }
 
 /// `git config --get <key>` in `root`; `None` when unset or when git fails.
@@ -419,8 +429,8 @@ fn run_locked(
         packages.iter().flat_map(|p| ["-p", p.as_str()]).collect()
     };
     let extras: &[&[&str]] = if full { &EXTRAS } else { &[] };
-    let nextest = |args: &[&str]| {
-        let mut cmd = runner::nextest(root, &runner_dir);
+    let nextest = |purpose, args: &[&str]| {
+        let mut cmd = runner::nextest(root, &runner_dir, purpose);
         cmd.args(args);
         cmd
     };
@@ -432,7 +442,7 @@ fn run_locked(
     // The build: what every nextest phase runs, compiled before the test clock starts.
     let mut built = true;
     for args in std::iter::once(scope.as_slice()).chain(extras.iter().copied()) {
-        let mut cmd = nextest(&["run", "--no-run", "--locked"]);
+        let mut cmd = nextest(Purpose::Build, &["run", "--no-run", "--locked"]);
         let phase = runner::run_phase(cmd.args(args), None)?;
         built &= phase.ok;
         times.build += phase.took;
@@ -453,17 +463,17 @@ fn run_locked(
         };
         let run = ["run", "--locked", "-P", mode.profile()];
         let mut commands: Vec<(&'static str, Command, Option<Instant>)> = Vec::new();
-        let mut main = nextest(&run);
+        let mut main = nextest(Purpose::Run, &run);
         main.args(&scope);
         commands.push((TESTS, main, main_deadline));
         for args in extras {
-            let mut cmd = nextest(&run);
+            let mut cmd = nextest(Purpose::Run, &run);
             cmd.args(*args);
             commands.push((EXTRA_RUNS, cmd, deadline));
         }
         if full {
             let mut doc = util::cargo();
-            homes.apply(&mut doc);
+            homes.apply(&mut doc, Purpose::Run);
             doc.current_dir(root)
                 .args(["test", "--workspace", "--doc", "--locked"]);
             commands.push((DOC_TESTS, doc, deadline));
@@ -496,15 +506,29 @@ type TestPhase<'a> = (&'static str, Box<dyn FnMut() -> Result<runner::Phase> + '
 /// suite is reported); the run stops in a phase cut at its deadline, and, in enforce
 /// mode, in a phase that failed with the test clock (the phases' time) at [`FAIL`]:
 /// nextest's own `global-timeout` ended it, and the later phases have no time left.
-/// Returns whether every phase passed, and the phase the run stopped in.
-fn run_tests(phases: Vec<TestPhase>, mode: Mode) -> Result<(bool, Option<&'static str>)> {
+/// Returns whether every phase passed, and the phase the run stopped in and how
+/// ([`Stop`]: only the main phase is ended by nextest's own timeout).
+fn run_tests(phases: Vec<TestPhase>, mode: Mode) -> Result<(bool, Option<(&'static str, Stop)>)> {
     let (mut ok, mut spent) = (true, Duration::ZERO);
     for (name, mut run) in phases {
         let phase = run()?;
         ok &= phase.ok;
         spent += phase.took;
-        if phase.cut || (mode == Mode::Enforce && !phase.ok && spent >= FAIL) {
-            return Ok((ok, Some(name)));
+        if phase.cut {
+            let how = if phase.started {
+                Stop::Ended
+            } else {
+                Stop::NoTimeLeft
+            };
+            return Ok((ok, Some((name, how))));
+        }
+        if mode == Mode::Enforce && !phase.ok && spent >= FAIL {
+            let how = if name == TESTS {
+                Stop::Timeout
+            } else {
+                Stop::Ended
+            };
+            return Ok((ok, Some((name, how))));
         }
     }
     Ok((ok, None))
@@ -575,14 +599,14 @@ mod tests {
             return;
         }
         let s = scratch(&[]);
-        let (r, installed) = setup_scratch(&s, true, Some("my-sandbox --flag"));
+        let (r, installed) = setup_scratch(&s, true, Some("/opt/my sandbox/run"));
         r.unwrap();
         assert!(installed);
         assert_eq!(setting(&s, "core.hooksPath").as_deref(), Some(".githooks"));
         assert_eq!(setting(&s, "bunko.suite.enforce").as_deref(), Some("true"));
         assert_eq!(
             setting(&s, "bunko.suite.wrapper").as_deref(),
-            Some("my-sandbox --flag")
+            Some("/opt/my sandbox/run")
         );
         // Again, report-only and without a wrapper: the hook is already ours.
         let (r, installed) = setup_scratch(&s, false, None);
@@ -591,7 +615,7 @@ mod tests {
         assert_eq!(setting(&s, "bunko.suite.enforce").as_deref(), Some("false"));
         assert_eq!(
             setting(&s, "bunko.suite.wrapper").as_deref(),
-            Some("my-sandbox --flag")
+            Some("/opt/my sandbox/run")
         );
     }
 
@@ -619,7 +643,114 @@ mod tests {
             e.contains("could not write") && e.contains("outside the sandbox"),
             "{e}"
         );
-        assert!(!installed);
+        // The runner is installed first; the hook was never turned on.
+        assert!(installed);
+        assert_eq!(setting(&s, "core.hooksPath"), None);
+    }
+
+    #[test]
+    fn setup_installs_first_and_turns_the_hook_on_last() {
+        if !have_git() {
+            return;
+        }
+        // An install that fails: nothing is written.
+        let s = scratch(&[]);
+        let r = setup(
+            s.repo(),
+            true,
+            Some("w"),
+            || scratch_git(s.repo()),
+            |_| bail!("the install failed"),
+        );
+        assert!(r.unwrap_err().to_string().contains("install failed"));
+        for key in [
+            "core.hooksPath",
+            "bunko.suite.enforce",
+            "bunko.suite.wrapper",
+        ] {
+            assert_eq!(setting(&s, key), None, "{key}");
+        }
+        // The install runs before any setting is written.
+        let r = setup(
+            s.repo(),
+            true,
+            Some("w"),
+            || scratch_git(s.repo()),
+            |_| {
+                assert_eq!(setting(&s, "core.hooksPath"), None);
+                assert_eq!(setting(&s, "bunko.suite.enforce"), None);
+                Ok(())
+            },
+        );
+        r.unwrap();
+        assert_eq!(setting(&s, "core.hooksPath").as_deref(), Some(".githooks"));
+    }
+
+    /// The hook script starts a wrapper whose path holds a space, as one program.
+    #[cfg(unix)]
+    #[test]
+    fn the_hook_starts_a_wrapper_whose_path_holds_spaces() {
+        use std::os::unix::fs::PermissionsExt;
+        if !have_git() {
+            return;
+        }
+        let s = scratch(&[]);
+        let tools = tempfile::tempdir().unwrap();
+        let dir = tools.path().join("my sandbox");
+        std::fs::create_dir_all(&dir).unwrap();
+        let wrapper = dir.join("run it");
+        // The fake records its arguments, one per line; no path goes into its text.
+        std::fs::write(&wrapper, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.seen\"\n").unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let hook = util::workspace_root().join(".githooks").join("pre-commit");
+        let run = || {
+            let mut cmd = Command::new("sh");
+            runner::scrub_git_env(&mut cmd);
+            cmd.arg(&hook)
+                .current_dir(s.repo())
+                .env("BUNKO_SUITE_WRAPPER", &wrapper)
+                .output()
+                .unwrap()
+        };
+        // A process another test thread forked while the script was open for writing
+        // holds it until that process execs ("Text file busy"): wait until it runs.
+        let mut out = run();
+        for _ in 0..200 {
+            if out.status.success() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            out = run();
+        }
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let seen = std::fs::read_to_string(dir.join("run it.seen")).unwrap();
+        let args: Vec<&str> = seen.lines().collect();
+        let root = String::from_utf8(
+            scratch_git(s.repo())
+                .args(["rev-parse", "--show-toplevel"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert_eq!(
+            args,
+            [
+                root.trim_end(),
+                "cargo",
+                "run",
+                "--locked",
+                "-p",
+                "xtask",
+                "--",
+                "suite",
+                "hook"
+            ]
+        );
     }
 
     #[test]
@@ -751,6 +882,19 @@ mod tests {
     }
 
     #[test]
+    fn the_compiler_probe_loses_gits_variables() {
+        let cmd = rustc_probe(Path::new("/the-root"));
+        let env: Vec<_> = cmd.get_envs().collect();
+        for name in ["GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"] {
+            assert!(
+                env.contains(&(std::ffi::OsStr::new(name), None)),
+                "{name}: {env:?}"
+            );
+        }
+        assert_eq!(cmd.get_current_dir(), Some(Path::new("/the-root")));
+    }
+
+    #[test]
     fn setup_reads_git_with_the_callers_environment() {
         let root = Path::new("/the-root");
         let cmd = setup_git(root);
@@ -800,9 +944,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let seen = tmp.path().join("seen");
+        let calls_file = tmp.path().join("calls");
         let fake = tmp.path().join("fake-git");
         let script = "#!/bin/sh\n\
                       env | grep '^GIT_' >> \"$SEEN\"\n\
+                      printf '%s\\n' \"$*\" >> \"$CALLS\"\n\
                       case \"$1 $2\" in\n\
                       'config --get') exit 1 ;;\n\
                       'rev-parse --git-common-dir') echo .git ;;\n\
@@ -813,10 +959,9 @@ mod tests {
         // A process another test thread forked while the script was open for writing holds
         // it until that process execs ("Text file busy"): wait until it runs.
         for _ in 0..200 {
-            match Command::new(&fake)
-                .env("SEEN", tmp.path().join("probe"))
-                .output()
-            {
+            let mut probe = Command::new(&fake);
+            runner::scrub_git_env(&mut probe);
+            match probe.env("SEEN", tmp.path().join("probe")).output() {
                 Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
                     std::thread::sleep(Duration::from_millis(10))
                 }
@@ -835,7 +980,9 @@ mod tests {
                 // the fake then sees of `GIT_` came from setup.
                 let mut cmd = Command::new(&fake);
                 runner::scrub_git_env(&mut cmd);
-                cmd.current_dir(tmp.path()).env("SEEN", &seen);
+                cmd.current_dir(tmp.path())
+                    .env("SEEN", &seen)
+                    .env("CALLS", &calls_file);
                 cmd
             },
             |_| {
@@ -848,6 +995,17 @@ mod tests {
         assert_eq!(calls.get(), 5, "config --get, rev-parse, three writes");
         let added = std::fs::read_to_string(&seen).unwrap_or_default();
         assert_eq!(added, "", "setup changed the caller's git environment");
+        // The settings, the hook last.
+        let calls = std::fs::read_to_string(&calls_file).unwrap();
+        let writes: Vec<_> = calls.lines().skip(2).collect();
+        assert_eq!(
+            writes,
+            [
+                "config bunko.suite.enforce true",
+                "config bunko.suite.wrapper w",
+                "config core.hooksPath .githooks"
+            ]
+        );
     }
 
     #[test]
@@ -923,7 +1081,12 @@ mod tests {
         type Outcome = fn() -> Result<Verdict>;
         let outcomes: [(&str, Outcome); 3] = [
             ("a failure", || Ok(Verdict::Failed)),
-            ("a stop", || Ok(Verdict::Stopped { phase: TESTS })),
+            ("a stop", || {
+                Ok(Verdict::Stopped {
+                    phase: TESTS,
+                    how: Stop::Timeout,
+                })
+            }),
             ("an interruption", || bail!("interrupted")),
         ];
         for (what, outcome) in outcomes {
@@ -1024,6 +1187,7 @@ mod tests {
             Ok(runner::Phase {
                 ok,
                 cut: false,
+                started: true,
                 took: Duration::from_secs(took),
             })
         };
@@ -1043,7 +1207,7 @@ mod tests {
             ]
         };
         let (ok, cut) = run_tests(phases(), Mode::Enforce).unwrap();
-        assert_eq!((ok, cut), (false, Some(TESTS)));
+        assert_eq!((ok, cut), (false, Some((TESTS, Stop::Timeout))));
         assert_eq!(*started.borrow(), [TESTS], "a later phase was started");
         let times = Times {
             tests: Duration::from_secs(240),
@@ -1051,7 +1215,10 @@ mod tests {
         };
         assert_eq!(
             clock::verdict(&times, ok, cut, Mode::Enforce),
-            Verdict::Stopped { phase: TESTS }
+            Verdict::Stopped {
+                phase: TESTS,
+                how: Stop::Timeout
+            }
         );
 
         // Report mode enforces nothing: every phase runs and the failure is reported.
@@ -1074,26 +1241,49 @@ mod tests {
     #[test]
     fn a_cut_phase_ends_the_run() {
         let started = std::cell::RefCell::new(Vec::new());
-        let cut_extra: TestPhase = (
-            EXTRA_RUNS,
-            Box::new(|| {
-                started.borrow_mut().push(EXTRA_RUNS);
-                Ok(runner::Phase {
-                    ok: false,
-                    cut: true,
-                    took: Duration::from_secs(10),
-                })
-            }),
-        );
+        let cut = |name: &'static str, began: bool| -> TestPhase {
+            let started = &started;
+            (
+                name,
+                Box::new(move || {
+                    started.borrow_mut().push(name);
+                    Ok(runner::Phase {
+                        ok: false,
+                        cut: true,
+                        started: began,
+                        took: Duration::from_secs(if began { 10 } else { 0 }),
+                    })
+                }),
+            )
+        };
         let phases = vec![
             fake(&started, TESTS, true, 230),
-            cut_extra,
+            cut(EXTRA_RUNS, true),
             fake(&started, DOC_TESTS, true, 2),
         ];
         assert_eq!(
             run_tests(phases, Mode::Enforce).unwrap(),
-            (false, Some(EXTRA_RUNS))
+            (false, Some((EXTRA_RUNS, Stop::Ended)))
         );
         assert_eq!(*started.borrow(), [TESTS, EXTRA_RUNS]);
+
+        // A phase whose deadline had passed before it could start: no time left.
+        started.borrow_mut().clear();
+        let phases = vec![
+            fake(&started, TESTS, true, 240),
+            cut(EXTRA_RUNS, false),
+            fake(&started, DOC_TESTS, true, 2),
+        ];
+        assert_eq!(
+            run_tests(phases, Mode::Enforce).unwrap(),
+            (false, Some((EXTRA_RUNS, Stop::NoTimeLeft)))
+        );
+        // The main phase ended by xtask's backstop: ended, not nextest's timeout.
+        started.borrow_mut().clear();
+        let phases = vec![cut(TESTS, true), fake(&started, EXTRA_RUNS, true, 5)];
+        assert_eq!(
+            run_tests(phases, Mode::Enforce).unwrap(),
+            (false, Some((TESTS, Stop::Ended)))
+        );
     }
 }

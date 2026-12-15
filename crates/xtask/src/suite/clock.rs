@@ -39,6 +39,19 @@ pub struct Times {
     pub tests: Duration,
 }
 
+/// How a phase was stopped at the time limit.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Stop {
+    /// nextest's own `global-timeout` ended the main phase ([`TESTS`]); it printed the
+    /// tests still running (its SIGTERM lines).
+    Timeout,
+    /// xtask ended the phase at its deadline (its own clock, or the main phase's
+    /// backstop): the phase's child was ended, its tests not listed.
+    Ended,
+    /// The deadline had passed before the phase could start.
+    NoTimeLeft,
+}
+
 /// How the run ended.
 #[derive(PartialEq, Debug)]
 pub enum Verdict {
@@ -46,9 +59,10 @@ pub enum Verdict {
     /// Passed, over the [`WARN`] target (or, in report mode, over the [`FAIL`] limit).
     SlowPass,
     Failed,
-    /// Stopped at the time limit while `phase` ran.
+    /// Stopped at the time limit in `phase`, as `how` says.
     Stopped {
         phase: &'static str,
+        how: Stop,
     },
 }
 
@@ -82,16 +96,25 @@ fn is_true(value: &str) -> bool {
         .any(|t| v.eq_ignore_ascii_case(t))
 }
 
-/// The verdict. `tests_ok`: every test phase passed; `cut`: the phase the run was cut
-/// in at its deadline. The warning counts build and tests, the stop counts tests only.
-pub fn verdict(t: &Times, tests_ok: bool, cut: Option<&'static str>, mode: Mode) -> Verdict {
-    if let Some(phase) = cut {
-        return Verdict::Stopped { phase };
+/// The verdict. `tests_ok`: every test phase passed; `cut`: the phase the run stopped
+/// in at the limit, and how. The warning counts build and tests, the stop counts tests
+/// only.
+pub fn verdict(
+    t: &Times,
+    tests_ok: bool,
+    cut: Option<(&'static str, Stop)>,
+    mode: Mode,
+) -> Verdict {
+    if let Some((phase, how)) = cut {
+        return Verdict::Stopped { phase, how };
     }
     if !tests_ok {
         // nextest's own `global-timeout` ends the main phase: a failure at the limit.
         if mode == Mode::Enforce && t.tests >= FAIL {
-            return Verdict::Stopped { phase: TESTS };
+            return Verdict::Stopped {
+                phase: TESTS,
+                how: Stop::Timeout,
+            };
         }
         return Verdict::Failed;
     }
@@ -139,13 +162,24 @@ pub fn summary_for(
             secs(WARN)
         ),
         Verdict::Failed => format!("suite: FAILED in {total} s {times}"),
-        Verdict::Stopped { phase } => {
+        Verdict::Stopped { phase, how } => {
             let load = load.map(|l| format!(" Load {l}.")).unwrap_or_default();
-            format!(
-                "suite: STOPPED at {limit} s of test time in {phase} (limit {limit} s{waited}). \
-                 The tests still running are the SIGTERM lines above.{load} One retry is allowed.",
-                limit = secs(FAIL)
-            )
+            let limit = secs(FAIL);
+            let retry = format!("{load} One retry is allowed.");
+            match how {
+                // Only nextest's own timeout names the tests it ended.
+                Stop::Timeout => format!(
+                    "suite: STOPPED at {limit} s of test time in {phase} (limit {limit} s{waited}). \
+                     The tests still running are the SIGTERM lines above.{retry}"
+                ),
+                Stop::Ended => format!(
+                    "suite: STOPPED at {limit} s of test time in {phase} (limit {limit} s{waited}): \
+                     the phase was ended.{retry}"
+                ),
+                Stop::NoTimeLeft => format!(
+                    "suite: STOPPED: no test time left for {phase} (limit {limit} s{waited}).{retry}"
+                ),
+            }
         }
     };
     if mode == Mode::Report {
@@ -204,11 +238,22 @@ mod tests {
         );
         assert_eq!(
             verdict(&t(4, 240), false, None, Mode::Enforce),
-            Verdict::Stopped { phase: "tests" }
+            Verdict::Stopped {
+                phase: "tests",
+                how: Stop::Timeout
+            }
         );
         assert_eq!(
-            verdict(&t(4, 240), false, Some("doc tests"), Mode::Enforce),
-            Verdict::Stopped { phase: "doc tests" }
+            verdict(
+                &t(4, 240),
+                false,
+                Some(("doc tests", Stop::Ended)),
+                Mode::Enforce
+            ),
+            Verdict::Stopped {
+                phase: "doc tests",
+                how: Stop::Ended
+            }
         );
         assert_eq!(
             verdict(&t(4, 92), false, None, Mode::Enforce),
@@ -256,7 +301,10 @@ mod tests {
         );
         let s = summary(
             &t(4, 240),
-            &Verdict::Stopped { phase: "tests" },
+            &Verdict::Stopped {
+                phase: "tests",
+                how: Stop::Timeout,
+            },
             Mode::Enforce,
             Some(14.2),
         );
@@ -269,6 +317,51 @@ mod tests {
                 && s.contains("Load 14.2")
                 && s.ends_with("One retry is allowed."),
             "{s}"
+        );
+    }
+
+    #[test]
+    fn only_nextests_own_timeout_points_at_the_sigterm_lines() {
+        let stopped = |phase, how| Verdict::Stopped { phase, how };
+        assert_eq!(
+            summary(
+                &t(4, 240),
+                &stopped(TESTS, Stop::Timeout),
+                Mode::Enforce,
+                Some(3.5)
+            ),
+            "suite: STOPPED at 240 s of test time in tests (limit 240 s). The tests still \
+             running are the SIGTERM lines above. Load 3.5. One retry is allowed."
+        );
+        assert_eq!(
+            summary(
+                &t(4, 240),
+                &stopped(DOC_TESTS, Stop::Ended),
+                Mode::Enforce,
+                Some(3.5)
+            ),
+            "suite: STOPPED at 240 s of test time in doc tests (limit 240 s): the phase was \
+             ended. Load 3.5. One retry is allowed."
+        );
+        assert_eq!(
+            summary(
+                &t(4, 240),
+                &stopped(TESTS, Stop::Ended),
+                Mode::Enforce,
+                None
+            ),
+            "suite: STOPPED at 240 s of test time in tests (limit 240 s): the phase was \
+             ended. One retry is allowed."
+        );
+        assert_eq!(
+            summary(
+                &t(4, 241),
+                &stopped(EXTRA_RUNS, Stop::NoTimeLeft),
+                Mode::Enforce,
+                Some(3.5)
+            ),
+            "suite: STOPPED: no test time left for the extra feature runs (limit 240 s). \
+             Load 3.5. One retry is allowed."
         );
     }
 
@@ -316,14 +409,17 @@ mod tests {
         );
         let s = summary(
             &times,
-            &Verdict::Stopped { phase: "doc tests" },
+            &Verdict::Stopped {
+                phase: "doc tests",
+                how: Stop::Ended,
+            },
             Mode::Enforce,
             None,
         );
         assert!(
             s.starts_with(
                 "suite: STOPPED at 240 s of test time in doc tests \
-                 (limit 240 s, waited 41 s for another run). "
+                 (limit 240 s, waited 41 s for another run): the phase was ended. "
             ) && !s.contains("Load"),
             "{s}"
         );
