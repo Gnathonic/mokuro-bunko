@@ -523,6 +523,18 @@ impl<B: Backend> RemoteStore<B> {
                 ));
             }
         }
+        // Under the store's free-space floor (after evicting what can go) nothing more
+        // is taken in: refused (507) before the bytes are taken, the caller keeps them.
+        if !self.core.room.make(0, None) {
+            return Err(kind_err(
+                io::ErrorKind::StorageFull,
+                dest,
+                &format!(
+                    "not enough free disk space on the server: it keeps {} bytes free",
+                    self.core.room.floor
+                ),
+            ));
+        }
         // A Sync write the fence refuses now is refused before the bytes are taken:
         // `stage_put` moves the caller's file into the outbox, and the refusal would
         // then drop it with the op. The caller keeps its bytes, as above.

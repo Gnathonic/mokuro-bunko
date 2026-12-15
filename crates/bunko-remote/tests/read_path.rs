@@ -641,7 +641,7 @@ fn spool_budget_admission() {
         FakeBackend::webdav_cas(),
         &[("S/a.cbz", &a), ("S/b.cbz", &b), ("S/big.cbz", &big)],
         |cfg| {
-            cfg.spool_bytes = budget;
+            cfg.spool_bytes = Some(budget);
             cfg.spool_wait = Duration::from_millis(300);
         },
     );
@@ -799,7 +799,7 @@ fn a_whole_file_stream_without_spool_room_reads_ahead_at_once() {
     let (zip, _) = archive(3, 2 << 20, 26);
     let size = zip.len() as u64;
     let t = start(FakeBackend::drive_like(), &[("S/v.cbz", &zip)], |cfg| {
-        cfg.spool_bytes = 1 << 20;
+        cfg.spool_bytes = Some(1 << 20);
     });
     let p = t.abs("S/v.cbz");
     t.fake().reset_calls();
@@ -1241,7 +1241,7 @@ fn streaming_sidecar_compile_is_one_provider_read_on_a_remote_store() {
         FakeBackend::drive_like(),
         &[("S/v.mokuro", &sidecar)],
         |cfg| {
-            cfg.spool_bytes = 1 << 20;
+            cfg.spool_bytes = Some(1 << 20);
         },
     );
     let p_full = t_full.abs("S/v.mokuro");
@@ -1418,7 +1418,7 @@ fn old_rows_shrink_and_the_index_gives_the_space_back_when_there_is_room() {
     const OLD_ROWS: usize = 64;
     let (zip, members) = archive(3, 2 << 20, 110);
     let tmp = TempDir::new().unwrap();
-    let free = Arc::new(AtomicU64::new(0));
+    let free = Arc::new(AtomicU64::new(u64::MAX / 4));
     let cfg = || {
         let mut c = config(&tmp);
         c.upkeep = false;
@@ -1440,6 +1440,8 @@ fn old_rows_shrink_and_the_index_gives_the_space_back_when_there_is_room() {
         list(&store);
         assert!(store.upkeep_now());
     }
+    // From here on no room to compact (nor to cache anything new).
+    free.store(0, Ordering::SeqCst);
     // As an older version left the index: the whole tail read in every row.
     let index = tmp.path().join("cloud/s/index.sqlite");
     {
@@ -1572,4 +1574,296 @@ fn measure_the_upkeep_of_old_rows() {
          after_compaction={after} zipdir_bytes={} trim={trim:?} compaction={compact:?}",
         st.reclaimable_bytes, c.zipdir_bytes
     );
+}
+
+// ---- disk budgets and the free-space floor ---------------------------------------------
+
+/// A filesystem of `total` bytes whose free space is `capacity` less what the store's
+/// folder holds: evicting gives space back, as on a real disk.
+struct FakeDisk {
+    total: u64,
+    capacity: std::sync::atomic::AtomicU64,
+}
+
+fn du(p: &Path) -> u64 {
+    match std::fs::symlink_metadata(p) {
+        Ok(m) if m.is_dir() => std::fs::read_dir(p)
+            .map(|rd| rd.flatten().map(|e| du(&e.path())).sum())
+            .unwrap_or(0),
+        Ok(m) => m.len(),
+        Err(_) => 0,
+    }
+}
+
+impl FakeDisk {
+    fn new(total: u64) -> Arc<FakeDisk> {
+        Arc::new(FakeDisk {
+            total,
+            capacity: std::sync::atomic::AtomicU64::new(u64::MAX / 4),
+        })
+    }
+
+    /// Make `available` bytes free in `dir` now.
+    fn set_free(&self, dir: &Path, available: u64) {
+        self.capacity
+            .store(du(dir) + available, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn roomy(&self) {
+        self.capacity
+            .store(u64::MAX / 4, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+struct DiskOf(Arc<FakeDisk>);
+
+impl bunko_remote::disk::DiskSpace for DiskOf {
+    fn space(&self, dir: &Path) -> std::io::Result<bunko_remote::disk::Space> {
+        let cap = self.0.capacity.load(std::sync::atomic::Ordering::SeqCst);
+        Ok(bunko_remote::disk::Space {
+            total: self.0.total,
+            available: cap.saturating_sub(du(dir)),
+        })
+    }
+}
+
+const GB: u64 = 1_000_000_000;
+
+fn store_dir(t: &T) -> PathBuf {
+    t.root.parent().unwrap().to_path_buf()
+}
+
+/// Unset budgets follow the disk; explicit ones are used as written.
+#[test]
+fn budgets_follow_the_disk_unless_set() {
+    let disk = FakeDisk::new(10 * GB);
+    let d = disk.clone();
+    let t = start(
+        FakeBackend::drive_like(),
+        &[("S/a.mokuro", SIDECAR)],
+        move |c| {
+            c.disk = bunko_remote::disk::DiskProbe::new(DiskOf(d));
+        },
+    );
+    let b = t.store.budgets();
+    assert_eq!(b.cache, 10 * GB / 100 * 5);
+    assert_eq!(b.spool, 10 * GB / 100 * 15);
+    assert_eq!(b.outbox_max, 10 * GB / 100 * 15);
+    assert_eq!(b.floor, 10 * GB / 100 * 5);
+    drop(t);
+    let d = FakeDisk::new(10 * GB);
+    let t = start(
+        FakeBackend::drive_like(),
+        &[("S/a.mokuro", SIDECAR)],
+        move |c| {
+            c.disk = bunko_remote::disk::DiskProbe::new(DiskOf(d));
+            c.spool_bytes = Some(6 << 30);
+            c.outbox_max_bytes = Some(5 << 30);
+        },
+    );
+    let b = t.store.budgets();
+    assert_eq!((b.spool, b.outbox_max), (6 << 30, 5 << 30));
+    assert_eq!(b.cache, 10 * GB / 100 * 5);
+}
+
+/// A budget smaller than the last run's takes effect at the start: the least
+/// recently used spool files and blobs go.
+#[test]
+fn a_smaller_budget_evicts_at_the_next_start() {
+    let (a, _) = archive(3, 2 << 20, 130);
+    let (b, _) = archive(3, 2 << 20, 131);
+    let small: Vec<Vec<u8>> = (0..3).map(|i| noise(300_000, 140 + i)).collect();
+    let fake = Arc::new(FakeBackend::drive_like());
+    for (rel, bytes) in [("S/a.cbz", &a), ("S/b.cbz", &b)] {
+        fake.reader_put(&format!("{FOLDER}/{rel}"), bytes);
+    }
+    for (i, s) in small.iter().enumerate() {
+        fake.reader_put(&format!("{FOLDER}/S/{i}.mokuro"), s);
+    }
+    let tmp = TempDir::new().unwrap();
+    let open = |spool: u64, cache: u64, fake: Arc<FakeBackend>| {
+        let mut c = config(&tmp);
+        c.spool_bytes = Some(spool);
+        c.cache_bytes = Some(cache);
+        let s = RemoteStore::open_shared(c, fake).unwrap();
+        assert!(s.wait_steady(WAIT));
+        s
+    };
+    {
+        let s = open(64 << 20, 64 << 20, fake.clone());
+        drop(s.local_path(&s.root().join("S/a.cbz"), None).unwrap());
+        drop(s.local_path(&s.root().join("S/b.cbz"), None).unwrap());
+        for i in 0..3 {
+            let mut f = s.open(&s.root().join(format!("S/{i}.mokuro"))).unwrap();
+            let mut v = Vec::new();
+            f.read_to_end(&mut v).unwrap();
+        }
+        let st = s.cache_stats();
+        assert_eq!((st.spools, st.blobs), (2, 3), "{st:?}");
+    }
+    let s = open(a.len().max(b.len()) as u64, 700_000, fake);
+    let st = s.cache_stats();
+    assert_eq!((st.spools, st.blobs), (1, 2), "{st:?}");
+}
+
+/// Under the floor the store evicts unpinned spool files first, then blobs; a pinned
+/// spool file is never evicted; content that does not fit is served without being
+/// cached; and once there is room again it is cached, without a restart.
+#[test]
+fn under_the_floor_spool_then_blobs_go_and_pinned_files_stay() {
+    let (a, _) = archive(3, 2 << 20, 150);
+    let (b, _) = archive(3, 2 << 20, 151);
+    let small: Vec<Vec<u8>> = (0..4).map(|i| noise(1 << 20, 160 + i)).collect();
+    let disk = FakeDisk::new(10 * GB);
+    let floor = 10 * GB / 100 * 5;
+    let mut files: Vec<(String, Vec<u8>)> =
+        vec![("S/a.cbz".into(), a.clone()), ("S/b.cbz".into(), b.clone())];
+    for (i, s) in small.iter().enumerate() {
+        files.push((format!("S/s{i}.mokuro"), s.clone()));
+    }
+    let refs: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_slice()))
+        .collect();
+    let d = disk.clone();
+    let t = start(FakeBackend::drive_like(), &refs, move |c| {
+        c.disk = bunko_remote::disk::DiskProbe::new(DiskOf(d));
+    });
+    let dir = store_dir(&t);
+    let read = |i: usize| fs::read(t.abs(&format!("S/s{i}.mokuro"))).unwrap();
+    drop(t.store.local_path(&t.abs("S/a.cbz"), None).unwrap());
+    let held_b = t.store.local_path(&t.abs("S/b.cbz"), None).unwrap();
+    assert_eq!(read(0), small[0]);
+    assert_eq!(
+        (t.store.cache_stats().spools, t.store.cache_stats().blobs),
+        (2, 1)
+    );
+
+    // Just under the floor: the unpinned spool file makes room for the next blob.
+    disk.set_free(&dir, floor - 1);
+    assert_eq!(read(1), small[1]);
+    let st = t.store.cache_stats();
+    assert_eq!(
+        (st.spools, st.blobs),
+        (1, 2),
+        "a went, b (pinned) stayed: {st:?}"
+    );
+    assert!(held_b.path().exists());
+
+    // Room for half a blob: one blob goes for the next.
+    disk.set_free(&dir, floor + (1 << 19));
+    assert_eq!(read(2), small[2]);
+    let st = t.store.cache_stats();
+    assert_eq!((st.spools, st.blobs), (1, 2), "{st:?}");
+
+    // Far under the floor: every blob goes and the next is still not cached, but it
+    // is served; the pinned spool file stays.
+    disk.set_free(&dir, floor - (3 << 20));
+    assert_eq!(read(3), small[3]);
+    let st = t.store.cache_stats();
+    assert_eq!((st.spools, st.blobs), (1, 0), "{st:?}");
+    assert!(held_b.path().exists());
+    assert!(
+        !t.store.accepting_claims(),
+        "no new OCR claims under the floor"
+    );
+
+    // Room again: cached, no restart.
+    disk.roomy();
+    assert_eq!(read(3), small[3]);
+    assert_eq!(t.store.cache_stats().blobs, 1);
+    drop(held_b);
+}
+
+/// Under the floor with nothing to evict, a sequential read streams by ranged reads
+/// (no spool), a whole-file `local_path` waits and then gives up with `StorageFull`
+/// (its admission wait is short here), and works once there is room.
+#[test]
+fn under_the_floor_archives_stream_and_local_path_waits_for_room() {
+    let (a, _) = archive(3, 2 << 20, 170);
+    let disk = FakeDisk::new(10 * GB);
+    let floor = 10 * GB / 100 * 5;
+    let d = disk.clone();
+    let t = start(FakeBackend::drive_like(), &[("S/a.cbz", &a)], move |c| {
+        c.disk = bunko_remote::disk::DiskProbe::new(DiskOf(d));
+        c.spool_wait = Duration::ZERO;
+    });
+    disk.set_free(&store_dir(&t), floor - 1);
+    assert_eq!(fs::read(t.abs("S/a.cbz")).unwrap(), a);
+    assert_eq!(t.store.cache_stats().spools, 0, "streamed, not spooled");
+    let Err(e) = t.store.local_path(&t.abs("S/a.cbz"), None) else {
+        panic!("spooled under the floor")
+    };
+    assert_eq!(e.kind(), std::io::ErrorKind::StorageFull, "{e}");
+    assert!(e.to_string().contains("free-space floor"), "{e}");
+    disk.roomy();
+    t.store.recheck_disk();
+    let held = t.store.local_path(&t.abs("S/a.cbz"), None).unwrap();
+    assert_eq!(std::fs::read(held.path()).unwrap(), a);
+}
+
+/// A `local_path` waiting for room goes on once room is made.
+#[test]
+fn a_waiting_local_path_goes_on_when_room_is_made() {
+    let (a, _) = archive(3, 2 << 20, 180);
+    let disk = FakeDisk::new(10 * GB);
+    let floor = 10 * GB / 100 * 5;
+    let d = disk.clone();
+    let t = start(FakeBackend::drive_like(), &[("S/a.cbz", &a)], move |c| {
+        c.disk = bunko_remote::disk::DiskProbe::new(DiskOf(d));
+    });
+    disk.set_free(&store_dir(&t), floor - 1);
+    let (tx, rx) = mpsc::channel();
+    let (store, p) = (t.store.clone(), t.abs("S/a.cbz"));
+    std::thread::spawn(move || {
+        let r = store
+            .local_path(&p, None)
+            .map(|l| std::fs::read(l.path()).unwrap());
+        tx.send(r).unwrap();
+    });
+    disk.roomy();
+    let got = loop {
+        t.store.recheck_disk();
+        if let Ok(r) = rx.recv_timeout(Duration::from_millis(50)) {
+            break r;
+        }
+    };
+    assert_eq!(got.unwrap(), a);
+}
+
+/// An upload the disk has no room for (after evicting what can go) is refused with
+/// `StorageFull` (507) and the caller keeps its file; with room it goes through.
+#[test]
+fn an_upload_under_the_floor_is_refused_as_storage_full() {
+    use bunko_store::{Durability, Mode, Origin, WriteIntent};
+    let disk = FakeDisk::new(10 * GB);
+    let floor = 10 * GB / 100 * 5;
+    let d = disk.clone();
+    let t = start(
+        FakeBackend::drive_like(),
+        &[("S/a.mokuro", SIDECAR)],
+        move |c| {
+            c.disk = bunko_remote::disk::DiskProbe::new(DiskOf(d));
+        },
+    );
+    let base = store_dir(&t)
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let src = base.join("upload.mokuro");
+    std::fs::write(&src, b"{}").unwrap();
+    let w = WriteIntent::new(
+        Mode::CreateNew,
+        Origin::Ocr { claim: "c".into() },
+        Durability::Deferred,
+    );
+    disk.set_free(&store_dir(&t), floor - 1);
+    let e = fs::publish(&src, t.abs("S/b.mokuro"), &w).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::StorageFull, "{e}");
+    assert!(e.to_string().contains("free disk space"), "{e}");
+    assert!(src.exists(), "the caller keeps its bytes");
+    disk.roomy();
+    fs::publish(&src, t.abs("S/b.mokuro"), &w).unwrap();
 }

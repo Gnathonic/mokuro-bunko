@@ -638,10 +638,14 @@ pub struct LibraryConfig {
     /// no HTTP call changes it. The CLI, the desktop app and a browser on the server
     /// itself are not held to it.
     pub folder_roots: Vec<PathBuf>,
-    pub cache_mb: u32,
-    pub spool_gb: u32,
-    pub outbox_hold_mb: u32,
-    pub outbox_max_gb: u32,
+    /// The disk budgets of a cloud library's store (`None`: not set, sized to the
+    /// disk by the store: the smaller of the former default and a share of the
+    /// filesystem). A value equal to the former default ([`FORMER_DEFAULTS`]) reads
+    /// as not set: 0.8 betas wrote all four into every cloud library's file.
+    pub cache_mb: Option<u32>,
+    pub spool_gb: Option<u32>,
+    pub outbox_hold_mb: Option<u32>,
+    pub outbox_max_gb: Option<u32>,
     pub quiet_s: u32,
     pub poll: PollConfig,
     pub drive_background_units_per_min: u32,
@@ -663,10 +667,10 @@ impl Default for LibraryConfig {
             webdav: WebDavLibraryConfig::default(),
             path: None,
             folder_roots: Vec::new(),
-            cache_mb: 1024,
-            spool_gb: 4,
-            outbox_hold_mb: 2048,
-            outbox_max_gb: 8,
+            cache_mb: None,
+            spool_gb: None,
+            outbox_hold_mb: None,
+            outbox_max_gb: None,
             quiet_s: 120,
             poll: PollConfig::default(),
             drive_background_units_per_min: 20000,
@@ -677,6 +681,21 @@ impl Default for LibraryConfig {
             oauth: OAuthOverrides::default(),
         }
     }
+}
+
+/// The budgets' defaults before they were sized to the disk: `(key, value)`. Every
+/// 0.8 beta wrote these into a cloud library's `config.yaml`, chosen or not, so a
+/// value equal to one reads as not set (write any other number to pin it).
+pub const FORMER_DEFAULTS: [(&str, u32); 4] = [
+    ("cache_mb", 1024),
+    ("spool_gb", 4),
+    ("outbox_hold_mb", 2048),
+    ("outbox_max_gb", 8),
+];
+
+/// `v` unless it is `key`'s former default ([`FORMER_DEFAULTS`]).
+fn unless_former_default(key: &str, v: Option<u32>) -> Option<u32> {
+    v.filter(|v| !FORMER_DEFAULTS.contains(&(key, *v)))
 }
 
 /// The `storage.library` variables, beside the dotted keys they set.
@@ -736,10 +755,13 @@ impl LibraryConfig {
                 .map(PathBuf::from)
                 .collect(),
         };
-        l.cache_mb = get_positive(&m, SEC, "cache_mb", d.cache_mb)?;
-        l.spool_gb = get_positive(&m, SEC, "spool_gb", d.spool_gb)?;
-        l.outbox_hold_mb = get_positive(&m, SEC, "outbox_hold_mb", d.outbox_hold_mb)?;
-        l.outbox_max_gb = get_positive(&m, SEC, "outbox_max_gb", d.outbox_max_gb)?;
+        let budget = |key: &str| -> Result<Option<u32>, ConfigError> {
+            Ok(unless_former_default(key, get_opt_positive(&m, SEC, key)?))
+        };
+        l.cache_mb = budget("cache_mb")?;
+        l.spool_gb = budget("spool_gb")?;
+        l.outbox_hold_mb = budget("outbox_hold_mb")?;
+        l.outbox_max_gb = budget("outbox_max_gb")?;
         l.quiet_s = get_positive(&m, SEC, "quiet_s", d.quiet_s)?;
         let poll = section(&m, "poll")?;
         l.poll.active_s = get_opt_positive(&poll, "storage.library.poll", "active_s")?;
@@ -876,10 +898,11 @@ impl LibraryConfig {
                 "storage.library.backend: webdav needs storage.library.webdav.url (MOKURO_WEBDAV_URL)",
             ));
         }
-        if u64::from(self.outbox_hold_mb) > u64::from(self.outbox_max_gb) * 1024 {
+        if let (Some(hold), Some(max)) = (self.outbox_hold_mb, self.outbox_max_gb)
+            && u64::from(hold) > u64::from(max) * 1024
+        {
             return Err(invalid(format!(
-                "storage.library.outbox_hold_mb ({} MB) must not exceed storage.library.outbox_max_gb ({} GB)",
-                self.outbox_hold_mb, self.outbox_max_gb
+                "storage.library.outbox_hold_mb ({hold} MB) must not exceed storage.library.outbox_max_gb ({max} GB)"
             )));
         }
         let g = &self.oauth.google;
@@ -957,6 +980,14 @@ impl LibraryConfig {
         if self.disconnected {
             value["disconnected"] = json!(true);
         }
+        // A budget that is not set is not written: the store sizes it to the disk.
+        if let Some(obj) = value.as_object_mut() {
+            for (key, _) in FORMER_DEFAULTS {
+                if obj.get(key).is_some_and(Value::is_null) {
+                    obj.remove(key);
+                }
+            }
+        }
         value
     }
 
@@ -991,10 +1022,10 @@ impl LibraryConfig {
             "webdav.password" => return Err(invalid(WEBDAV_PASSWORD_REFUSED)),
             "path" => self.path = opt().map(PathBuf::from),
             "folder_roots" => self.folder_roots = split_roots(value),
-            "cache_mb" => self.cache_mb = pos()?,
-            "spool_gb" => self.spool_gb = pos()?,
-            "outbox_hold_mb" => self.outbox_hold_mb = pos()?,
-            "outbox_max_gb" => self.outbox_max_gb = pos()?,
+            "cache_mb" => self.cache_mb = unless_former_default(field, opt_pos()?),
+            "spool_gb" => self.spool_gb = unless_former_default(field, opt_pos()?),
+            "outbox_hold_mb" => self.outbox_hold_mb = unless_former_default(field, opt_pos()?),
+            "outbox_max_gb" => self.outbox_max_gb = unless_former_default(field, opt_pos()?),
             "quiet_s" => self.quiet_s = pos()?,
             "poll.active_s" => self.poll.active_s = opt_pos()?,
             "poll.idle_s" => self.poll.idle_s = opt_pos()?,
@@ -2761,7 +2792,7 @@ mod tests {
                 l.outbox_max_gb,
                 l.quiet_s
             ),
-            (1024, 4, 2048, 8, 120)
+            (None, None, None, None, 120)
         );
         assert_eq!(l.poll, PollConfig::default());
         assert_eq!(l.drive_background_units_per_min, 20000);
@@ -2796,7 +2827,10 @@ mod tests {
         assert_eq!(l.webdav.username.as_deref(), Some("alice"));
         assert_eq!(l.poll.active_s, Some(15));
         assert_eq!(l.poll.idle_s, None);
-        assert_eq!((l.cache_mb, l.spool_gb, l.quiet_s), (512, 6, 60));
+        assert_eq!(
+            (l.cache_mb, l.spool_gb, l.quiet_s),
+            (Some(512), Some(6), 60)
+        );
         assert!(!l.status_files);
         assert!(!l.dedup);
         assert_eq!(l.progress_user.as_deref(), Some("alice"));
@@ -2809,6 +2843,57 @@ mod tests {
         assert_eq!(again.storage, c.storage);
         assert_eq!(again.server, c.server);
         assert_eq!(again.extra, c.extra);
+    }
+
+    /// The 0.8 betas wrote the four budgets into every cloud library's file: a value
+    /// equal to the former default reads as not set and is not saved again; any other
+    /// number is kept as written.
+    #[test]
+    fn former_default_budgets_read_as_unset_and_are_not_saved() {
+        let c = Config::from_value(&yaml(
+            "storage:\n  library:\n    backend: gdrive\n    cache_mb: 1024\n    spool_gb: 4\n    outbox_hold_mb: 2048\n    outbox_max_gb: 8\n",
+        ))
+        .unwrap();
+        let l = &c.storage.library;
+        assert_eq!(
+            (l.cache_mb, l.spool_gb, l.outbox_hold_mb, l.outbox_max_gb),
+            (None, None, None, None)
+        );
+        let v = c.to_value();
+        for (key, _) in FORMER_DEFAULTS {
+            assert!(v["storage"]["library"].get(key).is_none(), "{key}: {v}");
+        }
+        assert!(c.to_yaml().contains("backend: gdrive"));
+        for (key, _) in FORMER_DEFAULTS {
+            assert!(!c.to_yaml().contains(key), "{key}");
+        }
+
+        let c = Config::from_value(&yaml(
+            "storage:\n  library:\n    backend: gdrive\n    cache_mb: 1023\n    spool_gb: 2\n    outbox_hold_mb: 512\n    outbox_max_gb: 3\n",
+        ))
+        .unwrap();
+        let l = &c.storage.library;
+        assert_eq!(
+            (l.cache_mb, l.spool_gb, l.outbox_hold_mb, l.outbox_max_gb),
+            (Some(1023), Some(2), Some(512), Some(3))
+        );
+        let again = Config::from_value(&c.to_value()).unwrap();
+        assert_eq!(again.storage.library, c.storage.library);
+        let v = c.to_value();
+        assert_eq!(v["storage"]["library"]["cache_mb"], 1023);
+        assert_eq!(v["storage"]["library"]["outbox_max_gb"], 3);
+
+        // `config set` alike: the former default unsets, another number pins.
+        let mut c = c;
+        c.set_by_dotted_key("storage.library.spool_gb", "4")
+            .unwrap();
+        assert_eq!(c.storage.library.spool_gb, None);
+        c.set_by_dotted_key("storage.library.spool_gb", "5")
+            .unwrap();
+        assert_eq!(c.storage.library.spool_gb, Some(5));
+        c.set_by_dotted_key("storage.library.spool_gb", "null")
+            .unwrap();
+        assert_eq!(c.storage.library.spool_gb, None);
     }
 
     #[test]
@@ -2859,7 +2944,8 @@ mod tests {
         }
         assert!(bad("storage: {library: {poll: {active_s: 0}}}").contains("poll.active_s"));
         assert!(
-            bad("storage: {library: {outbox_hold_mb: 9000, outbox_max_gb: 8}}")
+            // (8, the former default, reads as not set: nothing to compare with.)
+            bad("storage: {library: {outbox_hold_mb: 9000, outbox_max_gb: 7}}")
                 .contains("outbox_hold_mb")
         );
         assert!(bad("storage: {library: {folder: ''}}").contains("folder"));

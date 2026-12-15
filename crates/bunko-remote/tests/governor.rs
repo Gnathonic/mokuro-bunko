@@ -493,8 +493,8 @@ fn a_full_provider_keeps_deferred_writes_in_the_outbox_and_recovers() {
 #[test]
 fn the_outbox_limits_hold_claims_and_refuse_deferred_writes() {
     let s = store(FakeBackend::drive_like(), |c| {
-        c.outbox_hold_bytes = 10;
-        c.outbox_max_bytes = 30;
+        c.outbox_hold_bytes = Some(10);
+        c.outbox_max_bytes = Some(30);
     });
     let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let g = gate.clone();

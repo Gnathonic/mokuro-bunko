@@ -1198,7 +1198,7 @@ fn run_local_claim(refuse: bool) {
 /// loaded machine, and ends as soon as the room is freed.
 fn two_archive_spool(c: &mut bunko_remote::RemoteStoreConfig) {
     c.lease = false;
-    c.spool_bytes = cbz(3, 1000).len() as u64 * 5 / 2;
+    c.spool_bytes = Some(cbz(3, 1000).len() as u64 * 5 / 2);
     c.spool_wait = Duration::from_secs(30);
 }
 

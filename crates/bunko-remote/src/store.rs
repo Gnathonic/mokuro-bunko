@@ -113,10 +113,11 @@ pub struct RemoteStoreConfig {
     pub folder: String,
     /// Create the root folder when the provider has none.
     pub create_root: bool,
-    /// The small-file cache budget (`cache_mb`, §5.5), bytes.
-    pub cache_bytes: u64,
-    /// The archive spool budget (`spool_gb`, §5.6), bytes.
-    pub spool_bytes: u64,
+    /// The small-file cache budget (`cache_mb`, §5.5), bytes; `None`: sized to the
+    /// disk ([`crate::room::Budgets::resolve`]).
+    pub cache_bytes: Option<u64>,
+    /// The archive spool budget (`spool_gb`, §5.6), bytes; `None`: sized to the disk.
+    pub spool_bytes: Option<u64>,
     /// How long `local_path` waits for spool budget before `StorageFull`.
     pub spool_wait: Duration,
     /// The in-memory 256 KiB block cache budget, bytes.
@@ -169,11 +170,11 @@ pub struct RemoteStoreConfig {
     /// minute, for providers that have one (Drive: 20,000).
     pub background_units_per_min: Option<u64>,
     /// `outbox_hold_mb`: above this many bytes of Deferred writes waiting in the
-    /// outbox, [`RemoteStore::accepting_claims`] says no (default 2 GiB).
-    pub outbox_hold_bytes: u64,
+    /// outbox, [`RemoteStore::accepting_claims`] says no; `None`: sized to the disk.
+    pub outbox_hold_bytes: Option<u64>,
     /// `outbox_max_gb`: a Deferred write that would take the outbox above this fails
-    /// with `StorageFull` (507; default 8 GiB).
-    pub outbox_max_bytes: u64,
+    /// with `StorageFull` (507); `None`: sized to the disk.
+    pub outbox_max_bytes: Option<u64>,
     /// Merge case variants automatically (§5.9, owner decision; default on). Merges
     /// run only once a [`crate::merge::CaseMergePolicy`] is installed.
     pub case_merge: bool,
@@ -194,8 +195,9 @@ pub struct RemoteStoreConfig {
 }
 
 impl RemoteStoreConfig {
-    /// The defaults: 1 GiB small-file cache, 4 GiB spool (10 min admission wait),
-    /// 64 MiB block cache, the feed's WebDAV cadence and quiet period.
+    /// The defaults: the disk budgets sized to the disk (at most a 1 GiB small-file
+    /// cache, a 4 GiB spool with a 10 min admission wait, an 8 GiB outbox), a 64 MiB
+    /// block cache, the feed's WebDAV cadence and quiet period.
     pub fn new(
         root: impl Into<PathBuf>,
         dir: impl Into<PathBuf>,
@@ -218,8 +220,8 @@ impl RemoteStoreConfig {
             dir,
             folder,
             create_root: false,
-            cache_bytes: 1024 << 20,
-            spool_bytes: 4 << 30,
+            cache_bytes: None,
+            spool_bytes: None,
             spool_wait: Duration::from_secs(600),
             block_cache_bytes: 64 << 20,
             quiet: feed.quiet,
@@ -240,8 +242,8 @@ impl RemoteStoreConfig {
             local_sources,
             limits: None,
             background_units_per_min: None,
-            outbox_hold_bytes: 2048 << 20,
-            outbox_max_bytes: 8 << 30,
+            outbox_hold_bytes: None,
+            outbox_max_bytes: None,
             case_merge: true,
             merge_interval: Duration::from_secs(30),
             dedup: true,
@@ -516,8 +518,12 @@ pub(crate) struct Core<B: Backend> {
     pub outbox_max: u64,
     pub caps: BackendCaps,
     pub index: Arc<Mutex<Index>>,
-    pub blobs: BlobCache,
+    pub blobs: Arc<BlobCache>,
     pub zipdir: ZipDirCache,
+    /// The disk budgets in force.
+    pub(crate) budgets: crate::room::Budgets,
+    /// The free space the store keeps.
+    pub(crate) room: Arc<crate::room::Room>,
     /// The index upkeep: old archive directories trimmed, the file compacted.
     pub(crate) upkeep: Arc<crate::upkeep::Upkeep>,
     pub blocks: BlockCache,
@@ -844,13 +850,45 @@ impl<B: Backend> RemoteStore<B> {
         let index = Index::open(&index_path).map_err(io::Error::other)?;
         let index = Arc::new(Mutex::new(index));
         let db = Arc::new(CacheDb::open(&index_path)?);
-        let blobs = BlobCache::open(cfg.dir.join("blobs"), db.clone(), cfg.cache_bytes)?;
+        let total = match cfg.disk.space(&cfg.dir) {
+            Ok(s) => Some(s.total),
+            Err(e) => {
+                tracing::warn!(
+                    "the size of {}'s disk: {e}; the former default budgets",
+                    cfg.dir.display()
+                );
+                None
+            }
+        };
+        let budgets = crate::room::Budgets::resolve(
+            crate::room::Explicit {
+                cache: cfg.cache_bytes,
+                spool: cfg.spool_bytes,
+                outbox_hold: cfg.outbox_hold_bytes,
+                outbox_max: cfg.outbox_max_bytes,
+            },
+            total,
+        );
+        tracing::info!(?budgets, "cloud store disk budgets");
+        let room = Arc::new(crate::room::Room::new(
+            cfg.disk.clone(),
+            cfg.dir.clone(),
+            budgets.floor,
+        ));
+        let blobs = Arc::new(BlobCache::open(
+            cfg.dir.join("blobs"),
+            db.clone(),
+            budgets.cache,
+            room.clone(),
+        )?);
         let spool = Arc::new(Spool::open(
             cfg.dir.join("spool"),
             db.clone(),
-            cfg.spool_bytes,
+            budgets.spool,
             cfg.spool_wait,
+            room.clone(),
         )?);
+        room.attach(&spool, &blobs);
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("bunko-store")
@@ -965,11 +1003,13 @@ impl<B: Backend> RemoteStore<B> {
         let core = Arc::new(Core {
             backend,
             gov,
-            outbox_max: cfg.outbox_max_bytes,
+            outbox_max: budgets.outbox_max,
             caps,
             index,
             blobs,
-            zipdir: ZipDirCache::new(db.clone()),
+            zipdir: ZipDirCache::new(db.clone(), budgets.zipdir, room.clone()),
+            budgets,
+            room,
             upkeep: Arc::new(crate::upkeep::Upkeep::new(
                 db.clone(),
                 index_path.clone(),
@@ -1339,7 +1379,9 @@ impl<B: Backend> RemoteStore<B> {
     /// outbox holds no more than `outbox_hold_mb`. Running jobs finish into the outbox
     /// either way.
     pub fn accepting_claims(&self) -> bool {
-        self.health() == Health::Online && self.outbox_bytes() <= self.cfg.outbox_hold_bytes
+        self.health() == Health::Online
+            && self.outbox_bytes() <= self.core.budgets.outbox_hold
+            && self.core.room.above_floor()
     }
 
     /// New credentials are in place after `NeedsReauth`: provider calls resume, the
@@ -1372,6 +1414,18 @@ impl<B: Backend> RemoteStore<B> {
     /// A test hook before each trimming batch of the index upkeep.
     pub fn set_upkeep_hook(&self, h: Option<crate::upkeep::UpkeepHook>) {
         self.core.upkeep.set_hook(h);
+    }
+
+    /// The disk budgets in force (explicit, or sized to the disk at open).
+    pub fn budgets(&self) -> crate::room::Budgets {
+        self.core.budgets
+    }
+
+    /// Look at the free space again now: admissions waiting for room retry (they
+    /// also do every 15 s on their own).
+    pub fn recheck_disk(&self) {
+        self.core.room.above_floor();
+        self.core.spool.wake();
     }
 
     /// What the caches hold.

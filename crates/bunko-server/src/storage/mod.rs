@@ -977,8 +977,11 @@ pub fn open_library_store(
         let root = dir.join("library");
         let (active, idle) = poll_intervals(lib);
         let mut rc = RemoteStoreConfig::new(root.clone(), dir, lib.folder.clone());
-        rc.cache_bytes = u64::from(lib.cache_mb) << 20;
-        rc.spool_bytes = u64::from(lib.spool_gb) << 30;
+        // Not set: the store sizes them to its disk.
+        rc.cache_bytes = lib.cache_mb.map(|m| u64::from(m) << 20);
+        rc.spool_bytes = lib.spool_gb.map(|g| u64::from(g) << 30);
+        rc.outbox_hold_bytes = lib.outbox_hold_mb.map(|m| u64::from(m) << 20);
+        rc.outbox_max_bytes = lib.outbox_max_gb.map(|g| u64::from(g) << 30);
         rc.quiet = Duration::from_secs(u64::from(lib.quiet_s));
         rc.poll_active = active;
         rc.poll_idle = idle;

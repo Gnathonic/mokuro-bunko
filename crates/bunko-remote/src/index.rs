@@ -334,6 +334,15 @@ impl Index {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_size_limit", crate::cache::JOURNAL_LIMIT)?;
         conn.execute_batch(SCHEMA)?;
+        // The zipdir rows' LRU stamp (their budget), on an index from before it.
+        let has_stamp = conn
+            .prepare("SELECT 1 FROM pragma_table_info('zipdir') WHERE name = 'last_access'")?
+            .exists([])?;
+        if !has_stamp {
+            conn.execute_batch(
+                "ALTER TABLE zipdir ADD COLUMN last_access INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
         let idx = Index {
             conn,
             generation: Cell::new(0),

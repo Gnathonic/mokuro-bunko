@@ -45,6 +45,7 @@ pub mod names;
 #[cfg(feature = "onedrive")]
 pub mod onedrive;
 pub mod outbox;
+pub mod room;
 pub mod series_queue;
 pub mod state;
 pub mod status;

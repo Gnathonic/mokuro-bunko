@@ -537,15 +537,31 @@ pub fn case_variant_rows(library: &Path) -> Vec<Row> {
 fn spool_row(config: &Config, store_dir: Option<std::path::PathBuf>) -> Row {
     let lanes = u64::from(config.ocr.concurrency.max(1));
     let largest = store_dir
+        .as_ref()
         .map(|d| largest_file(&d.join("spool")))
         .unwrap_or(0)
         .max(DEFAULT_LARGEST_ARCHIVE);
     let need = 2 * lanes * largest;
-    let have = u64::from(config.storage.library.spool_gb) << 30;
     let gib = |n: u64| format!("{:.1} GiB", n as f64 / f64::from(1u32 << 30));
+    let (have, setting) = match config.storage.library.spool_gb {
+        Some(g) => (u64::from(g) << 30, format!("spool_gb {g}")),
+        None => {
+            // Not set: the store sizes it to the disk it is on.
+            use bunko_remote::disk::DiskSpace;
+            let total = store_dir
+                .iter()
+                .chain([&config.storage.base_path])
+                .find_map(|d| bunko_remote::disk::OsDisk.space(d).ok())
+                .map(|s| s.total);
+            let b = bunko_remote::room::Budgets::resolve(Default::default(), total);
+            (
+                b.spool,
+                format!("spool {} (sized to the disk)", gib(b.spool)),
+            )
+        }
+    };
     let detail = format!(
-        "spool_gb {} (needs at least {}: 2 × {lanes} lane{} × {} largest archive)",
-        config.storage.library.spool_gb,
+        "{setting} (needs at least {}: 2 × {lanes} lane{} × {} largest archive)",
         gib(need),
         if lanes == 1 { "" } else { "s" },
         gib(largest)
@@ -1035,12 +1051,12 @@ mod tests {
     fn spool_needs_two_archives_per_lane() {
         let dir = tempfile::tempdir().unwrap();
         let mut c = cloud_config(dir.path(), LibraryBackend::WebDav);
-        c.storage.library.spool_gb = 1;
+        c.storage.library.spool_gb = Some(1);
         c.ocr.concurrency = 2;
         let r = spool_row(&c, None);
         assert_eq!(r.verdict, Verdict::Warn, "{r:?}");
         assert!(r.detail.contains("2.0 GiB"), "{}", r.detail);
-        c.storage.library.spool_gb = 4;
+        c.storage.library.spool_gb = Some(4);
         assert_eq!(spool_row(&c, None).verdict, Verdict::Pass);
         // The largest spooled archive raises the estimate.
         let store = dir.path().join("store");

@@ -319,10 +319,7 @@ impl Upkeep {
 
     pub(crate) fn stats(&self) -> IndexStats {
         let file_bytes = std::fs::metadata(&self.path).map_or(0, |m| m.len());
-        let reclaimable_bytes = self
-            .db
-            .try_with(Pages::read)
-            .map_or(0, |p| p.free_bytes());
+        let reclaimable_bytes = self.db.try_with(Pages::read).map_or(0, |p| p.free_bytes());
         IndexStats {
             file_bytes,
             reclaimable_bytes,
