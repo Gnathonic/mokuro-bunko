@@ -1207,13 +1207,13 @@ run on this machine.
 | `concurrency` | integer | `1` | How many OCR jobs this machine runs at once (1–8). Not a pool size. At startup. | See [Concurrency](#concurrency). |
 | `sessions` | boolean | `true` | Accepted so old files load, and ignored: models always stay loaded between volumes. | Never. |
 | `local_processing` | boolean | `true` | Whether the machine serving the library runs OCR at all. A file edit applies at the next start; the admin panel's Machine card applies it at once (refused when `MOKURO_OCR_LOCAL_PROCESSING` sets it). | `false` on a small always-on server that leaves OCR to [remote processors](#remote-ocr-processors). |
-| `autobench` | boolean | `true` | Benchmark a generation on a machine the first time it is seen there, and apply the widths found, before offering it volumes. At startup. | `false` if you prefer to run the derived settings and benchmark by hand. |
+| `autobench` | boolean | `true` | Benchmark a generation on a machine the first time it is seen there, and apply the widths found. A machine that can take a [first estimate](#the-first-estimate) runs its volumes after that short measurement and gets the full benchmark after its first volume; any other gets the full benchmark before it is offered volumes. At startup. | `false` if you prefer to run the derived settings and benchmark by hand. |
 | `queue_order` | string | unset | How the queue takes work: `generation` or `volume` (see [Queue order](#queue-order-by-generation-or-by-volume)). Unset (or `auto`): `volume` on a MEGA library, `generation` otherwise. Live (Admin → OCR). | `volume` to download each archive once (any cloud library with a transfer quota); `generation` for the first generation across the whole library soonest. |
 | `preset` | string | `default` | The [preset](#presets-ready-made-sets-of-layers) the generations list was made from. Setup offers `cpu-pair`, `compare`, `handwriting` and `custom`. Older IDs still load. `config set ocr.preset <name>` (and `MOKURO_OCR_PRESET`) applies that preset to the list. A config without the key is `default` when its list is exactly the default row, else `custom`; one whose list no longer holds its preset's layers loads as `custom`, with a warning. | To switch presets without the admin panel. |
 | `install_from` | string | empty | A folder every install without `--from` takes the backend pack from, exactly as `install-ocr --from` does (the setup's, `install-ocr --if-needed`, the background install): the pack archive of this release (or its parts), checked against `release.json` and `release.json.sig` when they lie beside it, else against the pack's own checksums with a warning. Model files there under their release names are used before the network; the rest download as usual. Empty: the published release. `MOKURO_OCR_INSTALL_FROM` sets it (also for a processor). | A host that cannot reach the release (see [A host without internet](troubleshooting.md)), or a build that is not published. |
 | `upgrade.enabled` | boolean | `false` | Replace old primary OCR with the current primary generation's (see [Replacing old OCR](#replacing-old-ocr)). | After moving from 0.5.x, when you want the whole library on the new engine. |
 | `upgrade.replace` | list | `[mokuro-legacy, mokuro]` | Which existing primary sidecars may be replaced: an engine id, or `mokuro-legacy` for files written by mokuro itself. | To also re-run when you change the primary's recipe, list the primary's own engine. |
-| `generations` | list | one `hayai-nova` row | The OCR recipes every volume gets a sidecar from, in the order the queue runs them. | To add OCR layers, change engines, or reorder. See below. |
+| `generations` | list | one `hayai-nova` row | The OCR recipes every volume gets a sidecar from, in their configured order (the queue's order unless a measured preset runs them fastest first). | To add OCR layers, change engines, or reorder. See below. |
 
 How it all works underneath (scheduling, pipeline stages, benchmarks,
 precision) is described in [OCR internals](ocr-internals.md). This page
@@ -1305,55 +1305,36 @@ noncommercial or GPL models can use Custom.
 | **Custom** | Choose individual engines and detectors in the admin panel | `custom` |
 
 The saved IDs keep earlier configurations working. In particular, the old
-`everything` ID pairs Paddle with PP-OCR. Older combinations outside the three
-tiers appear under Custom. Switching to the new Everything tier creates a
+`everything` ID pairs Paddle with PP-OCR. An older combination of several models
+that the list still holds is shown in the admin panel and in setup by its own name,
+marked as an older preset (keeping it in setup keeps it); any other older one
+appears under Custom. Switching to the new Everything tier creates a
 separate file for Paddle’s results and keeps the previous files.
 
-**How often does another model help?** Each box counts once if at least one
-model reads its entire text correctly. You choose which model’s results to use in Mokuro Reader.
-The [full benchmark](rust-port/MODELS.md#complementary-readings-and-nar-small-crops)
-includes 5,877 printed boxes among 7,789 boxes from 1,847 pages.
+**What each tier adds.** More models give you more readings to choose from: if
+one model misses a word, switch to another model's reading in Mokuro Reader. Each
+tier includes the models of the tiers before it.
 
-| Tier | Exact matches | Coverage | Additional matches |
-|---|---:|---:|---:|
-| Essential | 7,299 | 93.71% | Baseline |
-| Comprehensive | 7,543 | 96.84% | 244 |
-| Everything | 7,584 | 97.37% | 41 |
+| Tier | Adds | Time on a CPU | Time on a GPU |
+|---|---|---|---|
+| Essential | PP-OCR reads lines and CharSpot places individual characters. A good starting point on a CPU or a GPU. | quickest | quickest |
+| Comprehensive | NAR-small and Hayai can catch words the first two miss. | considerably longer | a little longer |
+| Everything | Paddle with AnimeText offers another reading for difficult handwriting: a smaller additional gain. | the longest | considerably longer |
 
-Estimated time per 200 pages, excluding startup
-
-| Tier | Ryzen 9 7950X | RX 9070 XT |
-|---|---:|---:|
-| Essential | 1 min 26 s | 56 s |
-| Comprehensive | 26 min | 1 min 54 s |
-| Everything | 58 min | 14 min |
-
-Everything includes a Paddle pass with AnimeText. That pass alone adds
-about 32 min on CPU or 12 min on GPU. Totals and increments are rounded
-separately. Paddle and NAR-small may reflow text on narrow screens when
-line spacing is unclear.
-
-The comparison uses the same 7,789 Japanese JMangaBench_Read boxes with 32 pixels
-of padding and RIN 1.2 normalization. It measures exact text on crops. Page
-detection, layout and model errors on your books may differ. Timings come from a
-separate 0.8 beta test on one volume with a Ryzen 9 7950X and an RX 9070 XT.
-For each tier we summed the warm seconds per page of its models. PP-OCR runs
-on CPU in both cases. In model order (PP-OCR, CharSpot, NAR-small and Hayai),
-median tuned rates in pages per second were 4.861, 4.512, 1.839 and 0.145 on
-CPU and 5.524, 9.768, 17.331 and 4.318 with GPU. Each had three runs of 32
-CPU or 100 GPU pages.
-
-For Paddle with AnimeText we ran the 0.8 `ocr_volume` example separately
-on each device with `--detector animetext-blocks --precision auto-accuracy`.
-We sampled the middle page of each of 6 equal sections on CPU and 32 on
-GPU from the same 225-page volume. After the first page the average was
-9.54 seconds per page on CPU and 3.73 on GPU. Each estimate uses one
-isolated run, so the Everything times are especially sensitive to page
-content. Use Benchmark & tune to check your own machine.
+The times compare the tiers with each other. How long a volume takes depends on your
+hardware and the amount of text, so the picker shows no times of its own. On a
+server that does OCR itself (`ocr.local_processing`), local estimates appear on the
+admin page's cards after this computer has measured every model in the preset: with
+`ocr.autobench` on, before a model's first volume here, or when you run Benchmark &
+tune. A server that leaves OCR to processors shows no local estimate. Different models can miss different words, and page layout matters too.
+Paddle and NAR-small may reflow text on narrow screens when line spacing is unclear.
+The engineering notes keep the benchmark these comparisons come from
+([MODELS.md](rust-port/MODELS.md#complementary-readings-and-nar-small-crops)).
 
 `nar-small` and `charspot-small` read with the `animetext-blocks` block detector in
-presets and in the Add-generation recipes (nar-small reads 96.73 on JMangaBench_Read
-with it, 95.84 with `ppocr-manga`; charspot-small builds real lines from its blocks).
+presets and in the Add-generation recipes (nar-small reads Japanese text blocks in one
+pass and works particularly well with AnimeText; charspot-small builds real lines from
+its blocks).
 A card names the licence of each layer that is not Apache-2.0 (`CC-BY-NC-SA-4.0`,
 `GPL-3.0`). A preset whose models no machine of the library runs (a build without
 `gpl-models` or `nc-models`, and no processor that has them) is shown but cannot be
@@ -1376,19 +1357,37 @@ again and turned off, and the downloads the new ones need. Then:
   the preset as a layer writes `<Volume>.<name>.mokuro` from then on, so it reads every
   volume again.
 
-**Order by measured speed.** A preset's layers run fastest first. Each layer's speed is
-its benchmark on each machine (Benchmark & tune, or the automatic benchmark before a
-machine's first volume), else the rate its recent volumes really ran at, added up over
-the machines that measured it: the library's combined rate. Measured layers run
-fastest first; a layer not measured yet runs after them, in the starting order
-hayai-nova, ppocr-manga, charspot-small, nar-small, paddle-manga. The primary stays
-first whatever is measured, so every volume gets its main file before any extra layer.
-The server checks the order every 20 s while a preset is active and saves a new one
-when results change. Only the order changes: no name, no primary, nothing read again.
-A slow layer, such as paddle-manga at about 40 s a page on a CPU, simply runs last.
+**Order by measured speed.** Applying a preset saves its layers with the primary
+first, then in the starting order hayai-nova, ppocr-manga, charspot-small, nar-small,
+paddle-manga (Paddle with AnimeText last). Applying the preset the list already holds
+keeps the list's order. Measured speed never rewrites `ocr.generations`.
+
+Once **every** layer of the active preset has a measured speed, the layers *run*
+fastest first; until then they run in the order the list has. The speeds are the
+ones the admin panel's presets section (Model progress and benchmarks) shows for
+each model. Bunko adds up the speeds of all machines that have measured that model:
+the library's combined rate. A machine's benchmark counts when it has one, its recent processing speed
+otherwise, and a processor that is offline now still counts with its last known
+speed. The queue page's speed lines are a different figure (the live throughput of
+the work running now). The order then stays until a layer is
+about a tenth faster than the one just ahead of it; then all of them are sorted by
+speed again, equal speeds keeping the list's order. At startup and after a change of
+settings or preset they are always sorted afresh.
+
+The primary has no place of its own in that order: a faster additional layer can run
+ahead of it, so a volume's main `<Volume>.mokuro` (and with it the character counts
+readers show) may arrive after a faster layer's file. What changes is only which job
+is offered first: nothing running is stopped, nothing is renamed or read again, the
+file names, the reader's layer list and the order the editor shows stay as
+configured. The order is decided again when a benchmark is kept, a volume finishes, a
+processor connects or leaves, a processor's devices are saved, or the settings
+change. **Custom** (or a list edited
+away from its preset) always runs in the order you set. The admin panel and the queue
+page say which order is in force: fastest first, or the configured order until every
+layer is measured.
 
 **Estimating the time for a library.** Setup shows relative speeds. Expand
-the details for model names, licences, reference benchmarks and download sizes.
+the details for relative speeds, models, licences and downloads.
 Once this computer has measured every pass in a tier, the admin card estimates
 its time per 200 pages by adding the time for each pass. It also shows how many
 such volumes could run in a day, assuming continuous sequential processing.
@@ -1408,8 +1407,8 @@ ppocr-manga) are compared with the machine's memory, or its card's when it has o
 warning never stops a preset from being applied.
 
 **Custom.** While a preset is active the generations editor is folded away under the
-presets, with a short list of the layers in queue order: each one's state, rate and its
-Benchmark & tune. Saving an edit in the editor (a row added, removed, renamed, moved,
+presets, with a short list of the layers in the order they run: each one's state, rate
+and its Benchmark & tune. Saving an edit in the editor (a row added, removed, renamed, moved,
 turned on or off, made primary, or given another recipe or precision) makes the list
 `custom`, and its order stays as you set it; a pools change does not. Choosing Custom
 keeps the list as it is.
@@ -1430,7 +1429,7 @@ choose it in the admin panel, which asks first). The admin API is
 `POST /_admin/api/ocr/generations/preset {"preset": "<name>", "dry_run": true}` for the
 preview and `{"preset": "<name>", "confirm_primary": true}` to apply.
 
-#### `ocr.generations`: the OCR recipes, in the order they run
+#### `ocr.generations`: the OCR recipes, in their configured order
 
 A **generation** is one named recipe: an engine, the detector that feeds it,
 the resolution it reads at, and how its pipeline is laid out on the hardware.
@@ -1466,10 +1465,12 @@ ocr:
 | `precision` | `auto-accuracy` | The row's [precision mode](#precision-modes), the same on every machine: `auto-accuracy`, `auto-balanced`, `auto-speed`, or `fp32` / `bf16` / `fp16` only. `nar-small` has no `bf16` (a row error). `ppocr-manga` fixes its own and ignores it. |
 | `pools` | `{}` (derive) | Where each stage of this row runs and how wide. See [Pools](#pools-stages-and-devices). |
 
-**The order is the setting.** The queue runs the rows top to bottom: every
-volume gets the first row's sidecar before any volume gets the second row's,
-so a fast layer reaches readers quickly while a slower one fills in behind
-it. The order is a priority, not a dependency: a layer never waits for
+**The order is the setting.** The queue runs the rows top to bottom (under a
+preset whose every layer is measured, fastest first instead: see
+[Order by measured speed](#presets-ready-made-sets-of-layers)): among the jobs a
+machine can run, the first row's come before the second row's (by volume order
+within each volume), so a fast layer usually reaches readers quickly while a
+slower one fills in behind it. The order is a priority, not a dependency: a layer never waits for
 its volume's primary `<Volume>.mokuro`, so machines with nothing earlier to
 do (or that finish it sooner) run a volume's other rows while its first one
 is still running. Within a row, series take turns and each series is read in
@@ -1538,7 +1539,8 @@ Existing `<Volume>.mokuro` files are untouched. See
 `ocr.queue_order` (Admin → OCR → Queue order) sets how the queue takes work:
 
 - **By generation** (`generation`): each generation runs across the whole
-  library in the order of `ocr.generations`, each generation's upgrades after
+  library in the run order (the order of `ocr.generations`, or fastest first under
+  a preset whose every layer is measured), each generation's upgrades after
   its missing files, series taking turns. Every job downloads the volume's
   archive again (a processor fetches it from the library; on a cloud library
   this server's own OCR fetches it from the provider, unless the spool still
@@ -1636,10 +1638,10 @@ CPU. Nothing that runs on ONNX Runtime needs a backend pack.
 | Engine | What it is | Runs on | Use it for |
 |--------|-----------|---------|------------|
 | `hayai-nova` | [hayai-ocr v2.5 "Nova"](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.5-nova) | card or CPU | The default. Better text than 0.5's mokuro engine, especially display lettering, sound effects and colour pages. Reads at the row's `patch_budget`. Needs a detector. |
-| `paddle-manga` | [PaddleOCR-VL 1.6 + manga LoRA](https://huggingface.co/sorryhyun/paddleocr-vl-1.6-manga-lora) | card recommended | A slower option for display text and sound effects. About 1.8 GB of model files in bf16/fp16, 3.6 GB in fp32, which the CPU and the default `auto-accuracy` mode run. Needs a detector. On the CPU about 40 s a page on 16 threads: there hayai-nova is the engine of choice. |
+| `paddle-manga` | [PaddleOCR-VL 1.6 + manga LoRA](https://huggingface.co/sorryhyun/paddleocr-vl-1.6-manga-lora) | card recommended | A slower option for display text and sound effects. About 1.8 GB of model files in bf16/fp16, 3.6 GB in fp32, which the CPU and the default `auto-accuracy` mode run. Needs a detector. Much slower on the CPU: prefer hayai-nova for everyday CPU reading and add paddle-manga for difficult pages. |
 | `ppocr-manga` | [PP-OCRv6 manga](https://huggingface.co/Kellenok/PP-OCRv6_manga) line detector + CTC recognizer, 23 MB | CPU only | Reads lines rather than bubbles, removes furigana, and reads scanned **novel** pages (as do the other engines on the `ppocr-manga` detector). Brings its own detector. |
-| `charspot-small` | [manga-ocr-charspot-small](https://huggingface.co/muscgab/manga-ocr-charspot-small), 44 MB | card or CPU | Detects and classifies each character of a text block; no decoder, so it is fast on a CPU (over twenty times hayai-nova there, measured on a 16-core desktop), and it leaves furigana out by itself. Japanese only. On an NVIDIA or AMD card with the libtorch backend pack it reads in fp32 with the same characters and reading order as on the CPU, all of a page's blocks in one call, from two compiled graphs of this project's `textbox-torch-v1` release (no weights in them) bound to the authors' 44 MB `model.safetensors`, which a card fetches instead of the ONNX file; a block with more than 1,024 characters is read on the CPU. Elsewhere it reads on the CPU. Needs a detector, a line or a block one. Weights CC BY-NC-SA 4.0. |
-| `nar-small` | [manga-ocr-nar-small](https://huggingface.co/muscgab/manga-ocr-nar-small) `r16`: the author's 217 MB weights and a 0.7 MB graph from this project's `textbox-graphs-v1` release | card or CPU | Writes a text block in one pass (at most 160 characters). Japanese only. On an NVIDIA or AMD card with the libtorch backend pack it reads all of a page's blocks in one call, from a compiled graph of this project's `textbox-torch-v1` release (about 4 MB, no weights) bound to the same author's weights: at fp16 in every auto mode, the default included, or at fp32 with the same text as on the CPU when the row says `fp32` (see [Precision modes](#precision-modes)); elsewhere it reads on the CPU, at fp32. Needs a detector, a line or a block one. The most accurate engine on JMangaBench_Read through Bunko's pipeline: 95.84 (90.6% of the boxes exact) on the `ppocr-manga` detector, 96.73 (92.1%) on `animetext-blocks`, where hayai-nova reads 94.58 (86.2%); see [MODELS.md](rust-port/MODELS.md) §8. Weights CC BY-NC-SA 4.0. |
+| `charspot-small` | [manga-ocr-charspot-small](https://huggingface.co/muscgab/manga-ocr-charspot-small), 44 MB | card or CPU | Detects and classifies each character of a text block; no decoder, so it is fast on a CPU (much faster than hayai-nova there), and it leaves furigana out by itself. Japanese only. On an NVIDIA or AMD card with the libtorch backend pack it reads in fp32 with the same characters and reading order as on the CPU, all of a page's blocks in one call, from two compiled graphs of this project's `textbox-torch-v1` release (no weights in them) bound to the authors' 44 MB `model.safetensors`, which a card fetches instead of the ONNX file; a block with more than 1,024 characters is read on the CPU. Elsewhere it reads on the CPU. Needs a detector, a line or a block one. Weights CC BY-NC-SA 4.0. |
+| `nar-small` | [manga-ocr-nar-small](https://huggingface.co/muscgab/manga-ocr-nar-small) `r16`: the author's 217 MB weights and a 0.7 MB graph from this project's `textbox-graphs-v1` release | card or CPU | Writes a text block in one pass (at most 160 characters). Japanese only. On an NVIDIA or AMD card with the libtorch backend pack it reads all of a page's blocks in one call, from a compiled graph of this project's `textbox-torch-v1` release (about 4 MB, no weights) bound to the same author's weights: at fp16 in every auto mode, the default included, or at fp32 with the same text as on the CPU when the row says `fp32` (see [Precision modes](#precision-modes)); elsewhere it reads on the CPU, at fp32. Needs a detector, a line or a block one. Works particularly well with `animetext-blocks`; it often catches words a line reader misses, though no model wins on every book. Weights CC BY-NC-SA 4.0. |
 
 **Licences.** `hayai-nova`, `paddle-manga`, `ppocr-manga` and the `ppocr-manga`
 detector are Apache-2.0 and are what a default configuration uses. The other models
@@ -1710,7 +1712,7 @@ merged line by line; the same layout groups the lines into blocks and orders the
 |---|---|---|
 | `ppocr-manga` (default) | The PP-OCRv6 manga line detector (Apache-2.0) | Rotated per-line boxes with furigana separated, sound effects included. The pairing to use for **novels**. |
 | `ctd-lines` | The line map of [comic-text-detector](https://github.com/dmMaze/comic-text-detector) (weights GPL-3.0, 95 MB) | Tight boxes on dialogue; leaves most sound effects and furigana out, so it finds fewer lines. Looks at the page at 1024 px, so small text on large pages can be missed. Opt-in; see [Licences](#ocr-engines). |
-| `animetext-blocks` | [AnimeText YOLO12-x](https://huggingface.co/deepghs/AnimeText_yolo) (weights GPL-3.0, 237 MB) | A **block** detector: it boxes whole pieces of text (a balloon's lines together, a sound effect). For `charspot-small`, `nar-small` and `paddle-manga`, which read a block at once. The slowest of the three on a CPU (about a third of a second a page). Opt-in. |
+| `animetext-blocks` | [AnimeText YOLO12-x](https://huggingface.co/deepghs/AnimeText_yolo) (weights GPL-3.0, 237 MB) | A **block** detector: it boxes whole pieces of text (a balloon's lines together, a sound effect). For `charspot-small`, `nar-small` and `paddle-manga`, which read a block at once. It takes longer on a CPU than the line detectors. Opt-in. |
 
 `ppocr-manga` and `ctd-lines` run on the CPU. `animetext-blocks` also runs on an
 NVIDIA or AMD card with the libtorch backend pack (fp32, the same blocks as on the
@@ -1826,8 +1828,9 @@ the more accurate one. The pick is kept with the machine's benchmark of the
 row; changing the row's mode, or the machine's candidates changing, makes it
 stale and it is measured again. A machine whose pools you set by hand is
 never width-tuned, but still gets this precision-only benchmark. With
-automatic benchmarks off (`ocr.autobench: false`), or after a machine's
-benchmark of the row failed, nothing is measured automatically: a machine
+automatic benchmarks off (`ocr.autobench: false`), or while a machine's failed
+benchmark of the row waits to be asked again, nothing is measured
+automatically: a machine
 keeps its current pick if it has one, else runs the first candidate its card
 supports.
 
@@ -1907,15 +1910,34 @@ the result.
 - It then tries pool widths, following the pipeline's own bottleneck: it
   widens the stage the pipeline says is in the way while that gains at least
   3%, then gives back workers that are not needed while the speed stays within
-  1% of the best. The detector always runs on the CPU, so there is no
-  placement to search for it. At most 8 width trials (plus the format and
-  placement trials) and
-  15 minutes.
+  1% of the best. For an `animetext-blocks` detector the engines put on a card
+  without a pin, it measures detection on the card and on the CPU the same way.
+  At most 8 width trials (plus the format and placement trials) and 15 minutes.
 - Every speed is timed by when pages come out of the pipeline: each trial
   feeds the sample again until it has 20 seconds of output, or after 8 feeds
-  or at the 15-minute budget. A trial measured over less than 10 seconds is
-  shown but flagged and never decides a width (a short format trial still
-  picks the format).
+  or at the 15-minute budget. A trial that cannot decide stops the search: one
+  measured over less than 20 seconds, one in which a page failed, or one the
+  15-minute budget cut. The result then says the search did not finish.
+- The server checks a finished benchmark before it keeps it: that it answers the
+  benchmark the server sent that machine, that it carries the evidence version the
+  server asked for, that the machine says its search finished, and that what it
+  would set names only stages of the row, devices `cpu` or `gpu:<n>`, 1 to 64
+  workers a stage and a known precision mode, within size limits. Those are the
+  checks: the editor's other rules (a stage that runs only on the CPU, for one) are
+  not checked again. It does not re-check the search itself: a processor is your
+  own machine running this release, and says a search finished only when it did. A
+  worker width you pinned stays as you set it unless the result says its own stage
+  was searched; a device you pinned is replaced only where the machine could not
+  run the stage there. A search that did not finish, or a result with a missing or
+  unsupported evidence version, is shown as measured and labelled, never stored,
+  and changes nothing.
+- A result measured for something that is no longer so is **superseded**, for
+  good: an unsaved edit of the row's recipe (engine, detector, patch budget,
+  precision mode), a save that changed the recipe while it ran, or a machine whose
+  devices or host changed while it ran. A save that leaves the recipe as it was
+  supersedes nothing. A superseded result is shown and labelled, never stored or
+  applied, even after you save that edit or the machine goes back to what it was.
+  Save first, then benchmark again.
 - While it runs, the row (and a preset's layer list) says where it is and for how
   long, so a slow one never looks stuck: queued, picking sample pages, getting the
   model ready (the machine downloads it if it has not got it, loads it and reads a few
@@ -1923,7 +1945,8 @@ the result.
   its kernels, and on an old CPU a single page can take a minute or more), then the
   trial, its pages and the rate so far, with how long since it last reported. Cancel
   works in every phase. The bench endpoint carries `phase` (`queued`, `sampling`,
-  `loading`, `measuring`, then `done`, `failed` or `cancelled`), `phase_seconds`,
+  `loading` (again while a later format or placement loads), `measuring`, then
+  `done`, `failed` or `cancelled`), `phase_seconds`,
   `elapsed_seconds`, `quiet_seconds` and `progress.rate_text`.
 - It reports pages a minute (every rate the panel shows is in pages a minute, slow or
   fast, with about how many volumes a day that is), what a 200-page volume would take, how long
@@ -1932,7 +1955,12 @@ the result.
   during each trial, the process's peak memory and how far the card's VRAM
   use rose. **Apply** writes the
   widths it found into the row you are editing (or into that processor's
-  settings); you still save.
+  settings); you still save. It is offered only for a checked, complete, full
+  (not precision-only) result of the row's recipe as you are editing it (engine,
+  detector, patch budget, precision mode), while its machine is connected and is
+  the machine it was measured on (the same devices and the same processor, card
+  and system; a new release of Bunko on it is the same machine); clicking it asks
+  the server again.
 - Benchmarks queue: several can be requested at once and run one at a time
   per machine; different machines' benchmarks run side by side.
 
@@ -1945,23 +1973,79 @@ With `ocr.autobench: true`, a row is benchmarked on a machine automatically,
 before that machine is offered its volumes, when the machine has no entry for
 the row's current recipe (engine, detector, patch budget), or when the stored
 measurement no longer matches the row's precision mode or the formats the
-machine's card supports. A machine that already has an entry without a
-benchmark (it ran the row with autobench off, or pools were saved for it)
-gets no width benchmark. The widths found are kept in that machine's profile
+machine's card supports. An entry with only the volumes it ran (no benchmark,
+no pools) still gets one; a machine whose pools were saved for the row gets no
+width benchmark. The widths found are kept in that machine's profile
 (`<storage>/processors/`), never in `config.yaml`. On this server the width
 benchmark runs only for a row whose pools table is empty, though widths an
 earlier automatic benchmark saved (`@local.json`) keep precedence over the
 table until the row's recipe changes. In every case a balanced/speed row still
-gets its precision-only benchmark. A machine whose automatic benchmark fails
-runs the row untuned (and on its first supported format) rather than never.
+gets its precision-only benchmark. A machine whose automatic benchmark fails,
+or whose search did not finish, runs the row untuned (and on its first
+supported format) rather than never, and is asked again after 10 minutes, then
+20, doubling up to 6 hours; at once when the settings change or the processor
+comes back as another machine (another version or card). A benchmark by hand
+always runs. A superseded automatic benchmark (the row's recipe, or the machine,
+changed while it ran) is neither kept nor counted as a failure: it is asked for
+again on the next eligible claim, for the row and machine as they are now.
 
-An automatic benchmark holds that machine's volumes until it ends, so it is
-bounded: no trial starts more than 120 seconds after it began, and the best
-setting measured by then is used (the trial running at that moment finishes,
-about 20 seconds more). A benchmark asked for by hand keeps the full budget
-(900 seconds). Each trial measures a window of at least 20 seconds; the sample
+An automatic benchmark is the same full search as one asked for by hand (up to
+900 seconds), and holds that machine's volumes until it ends. It never cancels a
+volume: when it comes due while the machine has volumes out, no new volume starts
+there, the ones out finish, and then it runs. When that wait ends it is decided
+again: on a paused machine it waits for the machine to resume, and one a fresh
+decision would not ask for (the row disabled, automatic benchmarks off, nothing
+owed there now, or another kind or settings) is dropped without counting as a
+failure; the next eligible claim asks for what is owed. A benchmark asked for by
+hand starts when it reaches the front of its machine's queue, and then cancels
+what the machine is running (those volumes go back to the queue). Each trial
+measures a window of at least 20 seconds; the sample
 is fed as one run sized from the rate measured so far (with a margin), the
 next trial starts at that size, and a run stops as soon as its window is full.
+
+#### The first estimate
+
+A processor of this release, and this server's own OCR, answer a row's first
+automatic benchmark on a machine with a short first estimate instead of making
+the row's volumes wait for the full search. The estimate measures the row once,
+at the settings the machine runs it with now (its pools, devices and precision
+pick), on the same sample and warm-up as a trial, over a window of 5 seconds
+that grows up to the usual 20 when the pages come out unevenly. Nothing is
+compared or tuned. As soon as it answers, the machine runs the row's volumes
+with those settings. The full search stays owed and is asked for as an ordinary
+automatic benchmark (above) once the machine has finished one volume, of any
+row, since the estimate, or has no work it could take. So a machine drains once
+for its full search after its first volume: the volumes it has out finish, no
+new one starts, and the full search runs. On a preset with several rows each
+row gets its estimate before the machine's first volume, and the full searches
+then run one after another.
+
+The admin page and the setup wizard show the estimate as "about N pages a
+minute" with "full tuning follows after the first volume". It offers nothing
+to apply. It is not stored (`.ocr-bench.json`, the machine's profile), not used
+as a rate for the queue's order, its finish estimates or the presets' speeds,
+and does not count as the row's benchmark anywhere; the full search's result
+replaces it. The first estimate is an average over a few seconds of real
+work; a pause during those seconds lowers it; it is replaced by the full
+search's result after the first volume. It tends to read somewhat higher than the tuned
+result, and the very first volume of a model on a machine can run much slower
+than later ones while the GPU library chooses its algorithms. The short pause between two passes over
+the sample (the sample read again from the start) is not part of the
+measurement: it is left out of the rate, though it counts toward the 5 and 20
+seconds. A pipeline too slow or too uneven for an estimate within 20 seconds
+gets none. That is no failure: the pages say there is no first estimate, that OCR runs at the
+machine's current settings, and where full tuning is. A failed full search
+after an estimate is retried as the full search, after the usual wait.
+
+Each machine gets one estimate per row in each run of the server; it is asked
+for again after a restart, and when the row's settings on that machine change.
+A benchmark asked for by hand is always the full search; asked for while the
+row's estimate is queued or measuring on that machine, it takes the estimate's
+place in the line, and the machine stays held. On the admin page the Benchmark
+button is back once the estimate ends. A processor of an
+earlier release gets the full search first, as before. Turning automatic
+benchmarking off hides the estimates until it is on again; disabling, removing
+or changing a row drops its estimates.
 
 #### Concurrency
 

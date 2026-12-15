@@ -13,9 +13,12 @@
 
 mod availability;
 mod bench;
+pub mod bench_verify;
 mod by_volume;
 mod claim;
+mod quick;
 mod registry;
+pub mod run_order;
 mod session;
 mod settle;
 mod status;
@@ -46,9 +49,13 @@ use super::profiles::Profiles;
 use super::types::{Job, LibraryFacts, PathLocks};
 
 pub use availability::availability_of;
-pub use bench::{BENCH_PARK_SECONDS, BenchRequest, BenchState, Parked, cpu_label, physical_cores};
+pub use bench::{
+    BENCH_BUDGET_SECONDS, BENCH_PARK_SECONDS, BENCH_SLACK_SECONDS, BenchRequest, BenchState,
+    Parked, cpu_label, physical_cores,
+};
 pub use by_volume::{OWNER_PATIENCE_SECONDS, VolumeOwner};
 pub use claim::{SUFFIX_BATCH, catalog_can_run, supported_for};
+pub use quick::{QUICK_MEASURE_LIMIT_SECONDS, QuickEnd, QuickState};
 pub use registry::{
     FailedLogin, Machine, PublicNames, RegisterInput, RegisterOutcome, SocketRefusal, TransferStats,
 };
@@ -89,6 +96,9 @@ pub struct Settings {
     /// one lane runs every job of a volume it can, back to back, from one copy of its
     /// archive.
     pub by_volume: bool,
+    /// `ocr.preset` as saved: what [`run_order`] reads to decide whether the rows may
+    /// run fastest first (a named preset the list still holds) or as configured.
+    pub preset: String,
 }
 
 /// Where helper-thread work runs.
@@ -337,9 +347,38 @@ impl std::fmt::Debug for SpoolHold {
 #[derive(Default, Debug)]
 pub struct AutobenchState {
     pub asked: HashSet<(String, String)>,
-    pub failed: HashSet<(String, String)>,
+    /// The pairs whose last automatic benchmark failed or was not kept: asked again
+    /// once their backoff has passed ([`AutobenchRetry`]).
+    pub failed: HashMap<(String, String), AutobenchRetry>,
     pub inflight: HashSet<(String, String)>,
     pub wanted: Vec<(String, String)>,
+    /// The quick first estimates, per pair ([`QuickState`]): in memory only.
+    pub quick: HashMap<(String, String), QuickState>,
+    /// Volumes each machine (by profile key) finished in this process: one finished
+    /// since its estimate, and the full search is asked for.
+    pub volumes_done: HashMap<String, u64>,
+}
+
+/// The first wait before an automatic benchmark that failed (or whose result was not
+/// kept) is asked for again; it doubles with each failure in a row, up to
+/// [`AUTOBENCH_RETRY_MAX_SECONDS`].
+pub const AUTOBENCH_RETRY_SECONDS: f64 = 600.0;
+pub const AUTOBENCH_RETRY_MAX_SECONDS: f64 = 6.0 * 3600.0;
+
+/// A pair's failed automatic benchmarks in a row, and when it may be asked again (the
+/// scheduler's monotonic clock).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AutobenchRetry {
+    pub failures: u32,
+    pub not_before: f64,
+}
+
+impl AutobenchRetry {
+    /// The wait after `failures` in a row: 10 minutes, doubling, at most 6 hours.
+    pub fn backoff(failures: u32) -> f64 {
+        let doublings = failures.saturating_sub(1).min(16);
+        (AUTOBENCH_RETRY_SECONDS * f64::from(1u32 << doublings)).min(AUTOBENCH_RETRY_MAX_SECONDS)
+    }
 }
 
 /// The cached pending list and the queue generation it was computed at.
@@ -348,6 +387,8 @@ pub type PendingCache = Option<(u64, Arc<Vec<Map<String, Value>>>)>;
 pub struct Scheduler {
     pub deps: SchedDeps,
     pub settings: Settings,
+    /// The order the rows run in and the rates it was decided from ([`run_order`]).
+    pub run_order: run_order::RunOrder,
     pub rates: Arc<RateModel>,
     pub profiles: Profiles,
     pub congestion: CongestionHistory,
@@ -413,6 +454,10 @@ pub struct Scheduler {
     pub claim_seq: u64,
     pub autobench: AutobenchState,
     pub bench: BenchState,
+    /// The window every trial a kept benchmark result rests on must span
+    /// ([`bunko_sched::bench::BENCH_MIN_WINDOW_SECONDS`]); tests that run a real
+    /// processor on short windows lower it.
+    pub bench_min_window: f64,
     pub internal: VecDeque<Msg>,
     pub stopping: bool,
     pub pending_cache: PendingCache,
@@ -485,7 +530,8 @@ impl Scheduler {
         let failure_store = FailureStore::new(&storage);
         let failures = failure_store.load();
         let started_at = deps.clock.time();
-        Scheduler {
+        let mut s = Scheduler {
+            run_order: run_order::RunOrder::default(),
             profiles: Profiles::new(&storage),
             congestion: CongestionHistory::new(&storage),
             failure_store,
@@ -536,6 +582,7 @@ impl Scheduler {
             claim_seq: 0,
             autobench: AutobenchState::default(),
             bench: BenchState::default(),
+            bench_min_window: bunko_sched::bench::BENCH_MIN_WINDOW_SECONDS,
             internal: VecDeque::new(),
             stopping: false,
             pending_cache: None,
@@ -555,7 +602,9 @@ impl Scheduler {
             recent_finished: IndexMap::new(),
             local_scratch: HashSet::new(),
             deps,
-        }
+        };
+        s.settle_run_order();
+        s
     }
 
     // --- clocks and small helpers ----------------------------------------------------------
@@ -656,6 +705,8 @@ impl Scheduler {
             while let Some(next) = self.internal.pop_front() {
                 self.dispatch(next);
             }
+            // One decision per message, before any lane takes work.
+            self.settle_run_order();
             self.pump();
             if self.internal.is_empty() {
                 break;
@@ -1146,10 +1197,12 @@ impl Scheduler {
             self.autobench.asked.clear();
         }
         self.bump();
+        // The scan is said in the order it runs in: decided now if anything moved it.
+        self.settle_run_order();
         let jobs = self.candidates(&HashSet::new(), true);
         if !jobs.is_empty() {
             let volumes: HashSet<&str> = jobs.iter().map(|j| &*j.rel).collect();
-            let order: Vec<String> = self.enabled_rows().iter().map(|r| r.name.clone()).collect();
+            let order: Vec<String> = self.run_rows().iter().map(|r| r.name.clone()).collect();
             let how = if self.settings.by_volume {
                 "volume by volume, each through its generations in run order"
             } else {
@@ -1204,7 +1257,12 @@ impl Scheduler {
             return;
         }
         self.prune_volume_owners();
+        // A machine's first volume since its quick estimate makes its full search due:
+        // asked for before its lanes are topped up, so it waits for what is out and no
+        // new work starts meanwhile (the idle trigger is looked at again below).
+        self.quick_follow_up();
         self.drain_autobench_requests();
+        self.bench_start_waiting();
         let lane_ids: Vec<u64> = self.lanes.iter().map(|l| l.id).collect();
         for id in lane_ids {
             let Some(lane) = self.lanes.iter().find(|l| l.id == id).cloned() else {
@@ -1239,6 +1297,7 @@ impl Scheduler {
                 }
             }
         }
+        self.quick_follow_up();
         self.drain_autobench_requests();
         self.start_suffix_reads();
         self.maybe_end_scan();
@@ -1281,6 +1340,9 @@ impl Scheduler {
         }
         self.autobench.asked.clear();
         self.autobench.failed.clear();
+        self.quick_settings_changed();
+        self.decide_run_order_afresh();
+        self.settle_run_order();
         self.bump();
         self.bump_page();
         // Cancel what a removed / disabled / recipe-changed row is running.
@@ -1312,7 +1374,7 @@ impl Scheduler {
         self.walk_cancel.cancel();
         self.prune_failures();
         self.start_walk();
-        let order: Vec<String> = self.enabled_rows().iter().map(|r| r.name.clone()).collect();
+        let order: Vec<String> = self.run_rows().iter().map(|r| r.name.clone()).collect();
         self.log(format!(
             "OCR settings applied (work taken {}; generations, in run order: {})",
             if self.settings.by_volume {

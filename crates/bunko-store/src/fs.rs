@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 pub use crate::file::{DirEntry, File, OpenOptions, ReadDir};
 use crate::meta::Meta;
 use crate::mount::{has_remote, route, same_store, store_for};
-use crate::store::{Published, WriteIntent, crosses_devices};
+use crate::store::{FoldedChild, Published, WriteIntent, crosses_devices};
 
 pub fn metadata(p: impl AsRef<Path>) -> io::Result<Meta> {
     let p = p.as_ref();
@@ -29,6 +29,16 @@ pub fn read_dir(p: impl AsRef<Path>) -> io::Result<ReadDir> {
         p,
         |s| s.read_dir(p),
         || std::fs::read_dir(p).map(ReadDir::Std),
+    )
+}
+
+/// Live folded-name lookup of one child under `parent` on the covering store, if supported.
+pub fn folded_child(parent: impl AsRef<Path>, fold: &str, top_reserved: bool) -> FoldedChild {
+    let p = parent.as_ref();
+    route(
+        p,
+        |s| s.folded_child(p, fold, top_reserved),
+        || FoldedChild::Fallback,
     )
 }
 

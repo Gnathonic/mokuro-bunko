@@ -1675,8 +1675,9 @@ impl Config {
     }
 
     /// `ocr.preset` set from the command line or the environment: the generations list
-    /// becomes the preset's ([`crate::presets::apply_preset`], starting order; the
-    /// server sorts it by measured speed). A preset that is already in place changes
+    /// becomes the preset's ([`crate::presets::apply_preset`], starting order; once
+    /// every layer is measured the server runs them fastest first without rewriting the
+    /// list). A preset that is already in place changes
     /// nothing. One that would move the primary to another row is refused: the admin
     /// panel says what that changes and asks first.
     pub fn set_preset(&mut self, value: &str) -> Result<(), ConfigError> {
@@ -1689,7 +1690,7 @@ impl Config {
         if self.ocr.preset == id && presets::list_matches(p, &self.ocr.generations) {
             return Ok(());
         }
-        let plan = presets::apply_preset(p, &self.ocr.generations, &Default::default());
+        let plan = presets::apply_preset(p, &self.ocr.generations);
         if let Some(change) = &plan.primary_change {
             let from = change
                 .from

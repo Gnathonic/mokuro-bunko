@@ -53,6 +53,25 @@ pub fn dumps(value: &Value, style: JsonStyle) -> String {
     out
 }
 
+/// `json.dumps(items, ...)` for a borrowed slice without cloning into a `Value::Array`.
+pub fn dumps_array(items: &[Value], style: JsonStyle) -> String {
+    let mut out = String::new();
+    write_array(&mut out, items, style);
+    out
+}
+
+/// Write a borrowed JSON array in `style` (shared by [`write_value`] and [`dumps_array`]).
+pub fn write_array(out: &mut String, items: &[Value], style: JsonStyle) {
+    out.push('[');
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(style.item_separator);
+        }
+        write_value(out, item, style);
+    }
+    out.push(']');
+}
+
 /// A JSON string literal (with quotes) as `json.dumps(s, ensure_ascii=...)` writes it.
 pub fn dumps_str(s: &str, ensure_ascii: bool) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -67,16 +86,7 @@ pub fn write_value(out: &mut String, value: &Value, style: JsonStyle) {
         Value::Bool(false) => out.push_str("false"),
         Value::Number(n) => write_number(out, n),
         Value::String(s) => write_str(out, s, style.ensure_ascii),
-        Value::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(style.item_separator);
-                }
-                write_value(out, item, style);
-            }
-            out.push(']');
-        }
+        Value::Array(items) => write_array(out, items, style),
         Value::Object(map) => {
             out.push('{');
             for (i, (key, item)) in map.iter().enumerate() {

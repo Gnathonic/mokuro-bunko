@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-/// A release server that holds every request until released, then answers 503.
+/// A release server that holds every request until released, then answers 403: a
+/// failure the install does not retry (its transient retries are `bunko-update`'s
+/// tests), so each install fails at once.
 struct SlowRelease {
     port: u16,
     release: Arc<AtomicBool>,
@@ -35,7 +37,7 @@ fn slow_release() -> SlowRelease {
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 let _ = conn.write_all(
-                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 );
             });
         }

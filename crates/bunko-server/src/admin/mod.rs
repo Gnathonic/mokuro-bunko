@@ -146,7 +146,6 @@ pub fn router(deps: AdminDeps) -> Router {
         config_lock: parking_lot::Mutex::new(()),
         machine_actions: parking_lot::Mutex::new(std::collections::HashMap::new()),
     }));
-    presets::spawn_resort(&state);
     Router::new()
         .route("/_admin", any(entry))
         .route("/_admin/", any(entry))

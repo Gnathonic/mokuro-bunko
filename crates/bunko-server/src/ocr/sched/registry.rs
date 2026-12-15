@@ -337,6 +337,7 @@ impl Scheduler {
 
     /// `POST /_processor/register` (spec remote-processors §5.2, protocol v3).
     pub fn register(&mut self, input: RegisterInput) -> RegisterOutcome {
+        self.run_order_changed();
         let refuse = |status: u16, error: String| RegisterOutcome::Refused {
             status,
             body: json!({"error": error}),
@@ -506,6 +507,15 @@ impl Scheduler {
             update: None,
         };
         self.public_names.assign(&name, public_name.as_deref());
+        // A processor back as another machine (an upgrade, another card) has its failed
+        // automatic benchmarks asked for again at once; one back unchanged waits out
+        // their backoff.
+        let before = self.profiles.load(&name);
+        if before.get("host") != Some(&host_value) || before.get("catalog") != Some(&catalog_value)
+        {
+            let profile = crate::ocr::profiles::profile_key(&name).to_string();
+            self.autobench.failed.retain(|(p, _), _| *p != profile);
+        }
         self.profiles
             .set_identity(&name, &host_value, &catalog_value);
         self.machines.insert(pid.clone(), machine);
@@ -586,6 +596,7 @@ impl Scheduler {
         username: &str,
         ops: mpsc::UnboundedSender<Op>,
     ) -> Result<(), super::SocketRefusal> {
+        self.run_order_changed();
         let Some(m) = self.machines.get(pid) else {
             return Err(SocketRefusal {
                 status: 404,
@@ -639,6 +650,7 @@ impl Scheduler {
     /// With local processing off (turned off while it was starting) it is not taken:
     /// dropping its link ends it.
     pub fn local_up(&mut self, ops: mpsc::UnboundedSender<Op>, catalog: Catalog, host: HostInfo) {
+        self.run_order_changed();
         if !self.settings.local_processing {
             self.log(
                 "This server's OCR came up after local processing was turned off: stopped again",
@@ -775,6 +787,7 @@ impl Scheduler {
     /// claim of that machine not being installed goes back unrecorded and is offered
     /// again this scan; its sessions end blaming nobody; its breaker goes.
     pub fn drop_processor(&mut self, pid: &str, reason: &str) {
+        self.run_order_changed();
         let Some(machine) = self.machines.shift_remove(pid) else {
             return;
         };
@@ -963,6 +976,7 @@ impl Scheduler {
 
     /// A `catalog` event: what the processor can run changed (models downloaded).
     pub fn catalog_changed(&mut self, pid: &str, catalog: Catalog) {
+        self.run_order_changed();
         let name;
         let value = serde_json::to_value(&catalog).unwrap_or(json!({}));
         if let Some(m) = self.machines.get_mut(pid) {

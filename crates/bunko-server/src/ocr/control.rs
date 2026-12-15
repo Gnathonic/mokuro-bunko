@@ -299,6 +299,7 @@ pub fn settings_from_config(config: &Config, local_available: bool) -> Settings 
         autobench: config.ocr.autobench,
         upgrade: config.ocr.upgrade.clone(),
         by_volume: config.queue_order() == bunko_core::config::QueueOrder::Volume,
+        preset: config.ocr.preset.clone(),
     }
 }
 
@@ -1167,6 +1168,18 @@ impl OcrControl {
     }
 
     // --- settings and accounts -------------------------------------------------------------
+
+    /// A saved `ocr.preset` whose rows did not change: the scheduler only decides its
+    /// run order again ([`Scheduler::set_preset`]).
+    pub fn set_preset(&self, preset: &str) {
+        let p = preset.to_string();
+        if let Some((s, _)) = self.0.pending.lock().as_mut() {
+            s.set_preset(p);
+            return;
+        }
+        let q: sched::Query = Box::new(move |s: &mut Scheduler| s.set_preset(p));
+        let _ = self.send(Msg::Query(q));
+    }
 
     /// `OcrControl.apply`: push saved OCR settings into the running scheduler.
     /// `{applied, installing, restart_required, reason}`.

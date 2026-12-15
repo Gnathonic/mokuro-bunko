@@ -31,6 +31,16 @@ pub async fn metadata(p: impl AsRef<Path>) -> io::Result<Meta> {
     blocking(move || crate::fs::metadata(&p)).await
 }
 
+/// [`crate::fs::writable`], skipping the blocking hop when `!has_remote()` makes it
+/// a guaranteed no-op.
+pub async fn writable(p: impl AsRef<Path>) -> io::Result<()> {
+    if !crate::mount::has_remote() {
+        return Ok(());
+    }
+    let p = p.as_ref().to_path_buf();
+    blocking(move || crate::fs::writable(&p)).await
+}
+
 pub async fn create_dir_all(p: impl AsRef<Path>) -> io::Result<()> {
     let p = p.as_ref();
     if local(p) {

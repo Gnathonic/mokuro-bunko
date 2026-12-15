@@ -970,6 +970,7 @@ impl Scheduler {
         let first_of_session = s.completed == 0;
         s.completed += 1;
         let (machine, local) = (s.machine.clone(), s.local);
+        self.quick_volume_done(&machine);
         let mut ev = Map::new();
         ev.insert("cpu_pressure".into(), json!(cpu_pressure));
         ev.insert("other_cpu".into(), json!(other_cpu));
@@ -1026,6 +1027,9 @@ impl Scheduler {
                 contended,
                 now,
             );
+            // A processor's measured rate moved: the run order is decided again. This
+            // server's own rate moves when the volume is installed (`finish`).
+            self.run_order_changed();
         }
         // The local, uncontended record goes into this server's congestion history at
         // collection (it only counts if the volume is installed).

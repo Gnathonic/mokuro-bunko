@@ -285,6 +285,11 @@ async fn hello_comes_first_then_ops_become_events_and_a_sidecar() {
     assert_eq!(hello.version, bunko_processor::worker::VERSION);
     assert_eq!(hello.pid, std::process::id());
     assert_eq!(hello.catalog, fake.describe().catalog);
+    assert_eq!(
+        hello.host.bench_modes,
+        [bunko_proto::BENCH_QUICK],
+        "it says it runs the quick first estimate"
+    );
     assert_eq!(hello.report["load_seconds"], 0.5);
     worker.send(ToWorker::Pause(None)).await;
     worker.send(ToWorker::Op(open("s1"))).await;

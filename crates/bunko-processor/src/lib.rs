@@ -38,7 +38,7 @@ pub mod verify;
 pub mod wants;
 pub mod worker;
 
-pub use bench::BenchConfig;
+pub use bench::{BenchClock, BenchConfig};
 pub use config::{ProcessorConfig, TlsVerify, load_processor_config};
 pub use fake::{FakeConfig, FakePipeline};
 pub use fetch::{ArchiveFetcher, FetchTiming};

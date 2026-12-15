@@ -602,3 +602,137 @@ async fn concurrent_history_puts_of_one_account_stay_within_its_cap() {
     assert!(!dev.join("b").exists());
     assert_eq!(std::fs::read(dev.join("a")).unwrap(), vec![b'a'; 100]);
 }
+
+/// S13 proving test: PUT follow-up and post-hook ETag computation keep independent
+/// failure boundaries (hook replacement, hook panic, and post-hook stat failure),
+/// preserve Reader verdict/digest/manifest headers, and invoke hooks exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn put_follow_up_and_etag_failure_isolation() {
+    use base64::Engine as _;
+    use bunko_dav::{DavContext, DavHooks, PutFollowUp};
+    use sha2::{Digest, Sha256};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    enum HookAction {
+        Normal,
+        RewriteFile,
+        Panic,
+        DeleteFile,
+    }
+
+    struct FaultHooks {
+        action: HookAction,
+        calls: AtomicUsize,
+    }
+
+    impl DavHooks for FaultHooks {
+        fn put_follow_up(&self, dest: &Path, _series: &str, _volume: &str) -> Option<PutFollowUp> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match self.action {
+                HookAction::Normal => {}
+                HookAction::RewriteFile => {
+                    let mut bytes = std::fs::read(dest).unwrap();
+                    bytes.extend_from_slice(&[b'!'; 123]);
+                    std::fs::write(dest, &bytes).unwrap();
+                }
+                HookAction::Panic => panic!("simulated hook failure"),
+                HookAction::DeleteFile => {
+                    std::fs::remove_file(dest).unwrap();
+                }
+            }
+            Some(PutFollowUp {
+                manifest: "/catalog/api/manifest?series=S&volume=v".into(),
+                recheck_after: 5,
+            })
+        }
+    }
+
+    let env = env();
+    let body = cbz_bytes(5);
+    let digest = format!(
+        "sha-256=:{}:",
+        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&body))
+    );
+
+    let run = |name: &'static str, action: HookAction| {
+        let env = &env;
+        let body = body.clone();
+        let digest = digest.clone();
+        async move {
+            let hooks = Arc::new(FaultHooks {
+                action,
+                calls: AtomicUsize::new(0),
+            });
+            let ctx = DavContext::user(
+                "admin",
+                bunko_core::Role::Admin,
+                hooks.clone() as Arc<dyn DavHooks>,
+            );
+            let req = request(
+                "PUT",
+                &format!("/mokuro-reader/S/{name}"),
+                &[("content-digest", &digest)],
+                &body,
+            );
+            let r = env.send_ctx(ctx, req).await;
+            assert_eq!(
+                hooks.calls.load(Ordering::SeqCst),
+                1,
+                "{name}: hook must run exactly once"
+            );
+            r
+        }
+    };
+
+    // 1. Normal: ETag + upload + size + digest + manifest + recheck_after.
+    let r = run("normal.cbz", HookAction::Normal).await;
+    assert_eq!(r.code(), 201, "{}", r.text());
+    let expected_etag =
+        bunko_dav::strong_file_etag(&bunko_store::fs::metadata(env.lib("S/normal.cbz")).unwrap());
+    assert_eq!(r.header("etag"), Some(expected_etag.as_str()));
+    assert_eq!(r.header("x-mokuro-upload"), Some("verified"));
+    assert_eq!(
+        r.header("x-mokuro-size"),
+        Some(body.len().to_string().as_str())
+    );
+    assert_eq!(r.header("x-mokuro-digest-verified"), Some("sha-256"));
+    assert_eq!(
+        r.header("x-mokuro-manifest"),
+        Some("/catalog/api/manifest?series=S&volume=v")
+    );
+    assert_eq!(r.header("x-mokuro-recheck-after"), Some("5"));
+
+    // 2. Hook replaces file on disk: ETag reflects post-hook file.
+    let r = run("rewritten.cbz", HookAction::RewriteFile).await;
+    assert_eq!(r.code(), 201, "{}", r.text());
+    let post_meta = bunko_store::fs::metadata(env.lib("S/rewritten.cbz")).unwrap();
+    assert_eq!(post_meta.len(), (body.len() + 123) as u64);
+    let post_etag = bunko_dav::strong_file_etag(&post_meta);
+    assert_eq!(r.header("etag"), Some(post_etag.as_str()));
+    assert_eq!(
+        r.header("x-mokuro-manifest"),
+        Some("/catalog/api/manifest?series=S&volume=v")
+    );
+
+    // 3. Hook panics: committed write still answers 201 WITH ETag and upload headers, no manifest.
+    let r = run("panicked.cbz", HookAction::Panic).await;
+    assert_eq!(r.code(), 201, "{}", r.text());
+    let expected_etag =
+        bunko_dav::strong_file_etag(&bunko_store::fs::metadata(env.lib("S/panicked.cbz")).unwrap());
+    assert_eq!(r.header("etag"), Some(expected_etag.as_str()));
+    assert_eq!(r.header("x-mokuro-upload"), Some("verified"));
+    assert_eq!(r.header("x-mokuro-digest-verified"), Some("sha-256"));
+    assert_eq!(r.header("x-mokuro-manifest"), None);
+
+    // 4. Stat fails (hook deleted dest): still answers 201 WITH manifest headers, no ETag.
+    let r = run("deleted.cbz", HookAction::DeleteFile).await;
+    assert_eq!(r.code(), 201, "{}", r.text());
+    assert_eq!(r.header("etag"), None);
+    assert_eq!(r.header("x-mokuro-upload"), Some("verified"));
+    assert_eq!(
+        r.header("x-mokuro-manifest"),
+        Some("/catalog/api/manifest?series=S&volume=v")
+    );
+    assert_eq!(r.header("x-mokuro-recheck-after"), Some("5"));
+}

@@ -3,6 +3,65 @@
 ## [Unreleased]
 
 ### Changed
+- **Preset cards now compare relative speed and coverage.** The OCR preset picker
+  (setup, setup again and the admin page) says what each preset adds and shows its
+  processing time on a CPU and on a GPU as steps relative to the other presets; the
+  fold is now “Compare models and licenses”. Benchmark your library to see local
+  times: the admin card's “This computer” estimate stays the only time shown. On a
+  server that does OCR itself, a preset not yet measured here says so; a server that
+  leaves OCR to processors shows only the comparison. The paddle-manga CPU note and the
+  Vulkan fallback reasons in the admin page and `doctor` state the rule without test
+  figures.
+- **Once every model of a preset has a measured speed, the models run fastest
+  first.** The speeds are the ones the admin panel's presets section shows for each
+  model. Bunko adds up the speeds of all machines that have measured that model. A
+  machine's benchmark counts when it has one, its recent processing speed otherwise,
+  and a machine that is offline now still counts with its last known speed. Until
+  every model of the preset is measured, and always for Custom, the models run in the order of the list. Bunko
+  then keeps the current order until a model is about a tenth faster than the one
+  just ahead of it; then it sorts all models by speed again (equal speeds keep the
+  list's order).
+  - **Behaviour change:** a faster additional model can now run ahead of the main
+    one. A volume's main `.mokuro` file, and the character counts that come with
+    it, may then arrive after the faster model's file.
+  - The configuration is no longer rewritten when speeds change (it used to be
+    re-sorted every 20 seconds). File names, the reader's layer order and the
+    editor keep the order you set. A change of order cancels nothing that is
+    running.
+  - The admin panel's preset list and the queue page show the models in the order
+    they run and say why. An older preset of several models that the list still
+    holds is shown by its own name instead of as Custom, in the admin panel and in
+    setup; keeping it in setup keeps it.
+- **A machine starts OCR after a short first estimate instead of the full
+  benchmark.** The first time a row runs on a processor of this release (or on
+  this server), the machine takes one short measurement at the settings it
+  already has, shows it as "about N pages a minute" (an estimate, with nothing to
+  apply, stored nowhere), and starts the row's volumes. The full benchmark
+  follows after its first volume, or as soon as it has nothing else to do, and
+  replaces the estimate. The estimate is an average over a few seconds of real
+  work, so a pause during those seconds lowers it (the pause between two passes
+  over the sample is not part of the measurement). A pipeline too slow or too
+  uneven for one gets no estimate, and the pages say so and where full tuning
+  is. A benchmark by hand takes the estimate's place.
+  Behaviour change:
+  the machine drains once for that full benchmark after its first volume (the
+  volumes it has out finish, then the benchmark runs). A benchmark by hand, and
+  any processor of an earlier release, get the full benchmark first, as before.
+- **A benchmark is kept only when its search finished.** A processor says whether
+  its search finished and which pools it searched; the server keeps a result only
+  when it answers the benchmark it sent, carries the evidence version the server
+  asked for, is complete, sets only stages of the row, `cpu` or `gpu:<n>` devices,
+  1 to 64 workers a stage and a known precision mode, and is still for the row's
+  recipe and the machine (its devices and host). A search cut short (or one whose
+  GPU runtime changed between trials), a result with a missing or unsupported
+  evidence version, or one for a recipe edit that was not saved when it was asked
+  for is shown as measured, labelled, and changes no setting, for good. A worker
+  pin changes only where its own pool was searched; a device pin is replaced only
+  where the machine could not run the stage there. Apply asks the server again
+  when clicked. A failed automatic benchmark is asked for again after a growing
+  wait instead of never; an automatic benchmark waits for the volumes a machine is
+  reading instead of cancelling them, and is decided again when that wait ends;
+  and a benchmark waiting for its turn no longer holds an update.
 - **OCR and the server use less memory, and some paths are faster.** This is a
   memory and speed pass over the PP-OCR, VLM, Torch and ncnn pipelines, WebDAV, the
   library index, the OCR queue, analytics and the catalog. It gives the same OCR
@@ -10,6 +69,31 @@
   an installed 0.8.0-beta.2 pack keeps working and an update downloads no new pack.
   The speed-ups inside the pack (the libtorch and Vulkan recognizers) reach a pack
   installed with this release: a new install, or `mokuro-bunko install-ocr --force`.
+  - CharSpot NMS skips IoU calculation for boxes separated on either axis when all
+    batch coordinates lie within the finite non-overflowing bound, falling back to
+    the full reference path otherwise.
+  - AnimeText area downscaling uses exact checked integer accumulation on unit-weight
+    spans and peeled four-column `f64x4` accumulation on fractional scales, keeping
+    bit-identical canvas bytes.
+  - PP-OCR CTC row argmax scans blocks with ordered greater-than masks against the
+    current maximum instead of per-block horizontal reductions, keeping exact class
+    and probability bits while staying compatible with the browser package.
+  - WebDAV cached `Depth: infinity` listings build a signed-in account's progress and
+    personal correction tails in one blocking job and reuse the owned tail buffer with
+    a bounded pool of reset level-6 deflate encoders for identical gzip output.
+  - WebDAV `PROPFIND` parses valid `Depth` headers without allocating, renders simple
+    single-resource (`Depth: 0` and single-file) XML inline to save the rendering
+    blocking hop, and serves small uncompressed `Depth: 1` listings in one bounded pass
+    without a deflate/reinflate round trip.
+  - WebDAV local `GET` and range responses right-size their streaming read buffers to
+    the requested length (up to 64 KiB) while keeping reads lazy after headers.
+  - WebDAV `PUT` skips the no-op writability dispatch on local-only deployments, fuses
+    non-history post-lock existence and writability checks into one job when a remote
+    store is mounted, and computes local post-hook `ETag`s inside the follow-up job
+    with independent failure recovery.
+  - WebDAV reads and catalog cover lookups resolve unique folded names directly from a
+    remote library's live index and reuse pure Unicode fold maps over freshly verified
+    local listings, keeping every reachability, symlink and shadowing check live.
 - **The server's web pages and their scripts revalidate instead of downloading
   again.**
   - `/_static` and `/catalog` answer with an `ETag` and send 304 for a matching
@@ -19,6 +103,9 @@
   - The admin, login and queue pages and the desktop app's pages now carry an `ETag`,
     and `Vary: Accept-Encoding` on those four file types. They are still sent whole,
     uncompressed and without 304.
+- **The catalog does less work when you search, sort or return to the series
+  list.** All matches appear immediately. The catalog skips one-second ETA
+  updates in hidden tabs and refreshes the estimate when you return.
 - **The main database's write-ahead log is held to 8 MiB** after each checkpoint,
   as the analytics database's already was, instead of keeping the largest size it
   ever reached.
@@ -32,6 +119,28 @@
   OCR work and refuses uploads with `507`. A value equal to the old default counts
   as not set, and `config set` says so. `mokuro-bunko doctor` checks the disk. See
   "Disk space for a cloud library" in `docs/configuration.md`.
+- **Compiling a long series builds volume-cover ownership indexes once per folder**
+  instead of rescanning the folder listing and rebuilding ownership for each volume
+  (individual cover resolution and stat still run per volume).
+- **Series queue HTTP ETags hash directly from the rendered body** without cloning
+  the queue map or buffering a second JSON copy.
+- **Series facts and community JSON columns parse directly from SQLite row buffers**
+  when valid UTF-8, avoiding intermediate string copies while keeping U+FFFD
+  replacement for invalid bytes.
+- **Saving series facts formats synonyms directly from the borrowed slice**
+  through the shared Python JSON array formatter without cloning the array.
+- **Repeated `/catalog/api/library` gzip responses reuse the last compressed
+  payload** when the freshly built JSON bytes match exactly and the combined key and
+  compressed entry stays within its memory cap, while still seeing cross-process
+  database writes and recovering immediately after database errors.
+- **Qualifying unsealed sidecars skip full seal JSON parsing** via a lexical pre-scan
+  derived from the seal reader's own escape grammar, preserving exact handling of
+  Unicode-escaped keys (including signed escapes), BOMs, non-standard JSON numbers,
+  and duplicate blocks.
+- **Sidecar facts extraction streams the Python-JSON reader** without building page
+  block trees or per-page vectors in memory while keeping full `serde_json::Value`
+  parsing on the stamp pass and validating every skipped token with the Python
+  reader's own grammar, numeric bounds, and nesting limits.
 - **Dependencies are up to date.** bcrypt 0.19 (passwords set with any earlier
   release, 0.5.x included, sign in as before) and nine smaller updates, plus the image
   the libtorch packs are built in.

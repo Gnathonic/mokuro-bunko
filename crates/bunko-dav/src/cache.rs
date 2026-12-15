@@ -230,6 +230,92 @@ fn compress(level: Compression, body: impl FnOnce(&mut dyn FnMut(&str))) -> Opti
     Some(Entry::from_prefix(gz, crc, raw_len))
 }
 
+/// Maximum raw XML size buffered directly for a live identity (`Depth: 1`) response
+/// before spilling into the streaming deflate path in the same walk.
+pub(super) const LIVE_IDENTITY_CAP: usize = 256 * 1024;
+
+enum LiveIdentity {
+    Raw(String),
+    Compressed(Entry),
+}
+
+/// One-pass live identity collector: buffers raw XML up to [`LIVE_IDENTITY_CAP`]
+/// (including `MULTISTATUS_CLOSE`), avoiding deflate + reinflation for normal folders;
+/// on first overflow, feeds the accumulated prefix and crossing chunk once into
+/// [`SyncDeflate`] and finishes the same walk compressed.
+fn compress_identity(body: impl FnOnce(&mut dyn FnMut(&str))) -> Option<LiveIdentity> {
+    enum Acc {
+        Raw(String),
+        Deflate {
+            crc: crc32fast::Hasher,
+            raw_len: u64,
+            enc: SyncDeflate,
+            failed: bool,
+        },
+    }
+    let mut acc = Acc::Raw(String::from(MULTISTATUS_OPEN));
+    let mut feed = |chunk: &str| match &mut acc {
+        Acc::Raw(buf) => {
+            if buf.len() + chunk.len() + MULTISTATUS_CLOSE.len() <= LIVE_IDENTITY_CAP {
+                buf.push_str(chunk);
+            } else {
+                let prefix = std::mem::take(buf);
+                let mut crc = crc32fast::Hasher::new();
+                let mut raw_len = 0u64;
+                let mut enc = SyncDeflate::new(Compression::fast());
+                let mut failed = false;
+                for piece in [prefix.as_bytes(), chunk.as_bytes()] {
+                    crc.update(piece);
+                    raw_len += piece.len() as u64;
+                    if !failed && enc.write(piece).is_err() {
+                        failed = true;
+                    }
+                }
+                drop(prefix);
+                acc = Acc::Deflate {
+                    crc,
+                    raw_len,
+                    enc,
+                    failed,
+                };
+            }
+        }
+        Acc::Deflate {
+            crc,
+            raw_len,
+            enc,
+            failed,
+        } => {
+            crc.update(chunk.as_bytes());
+            *raw_len += chunk.len() as u64;
+            if !*failed && enc.write(chunk.as_bytes()).is_err() {
+                *failed = true;
+            }
+        }
+    };
+    body(&mut feed);
+    match acc {
+        Acc::Raw(mut buf) => {
+            buf.push_str(MULTISTATUS_CLOSE);
+            Some(LiveIdentity::Raw(buf))
+        }
+        Acc::Deflate {
+            crc,
+            raw_len,
+            enc,
+            failed,
+        } => {
+            if failed {
+                return None;
+            }
+            let gz = enc.finish_sync().ok()?;
+            Some(LiveIdentity::Compressed(Entry::from_prefix(
+                gz, crc, raw_len,
+            )))
+        }
+    }
+}
+
 /// A cache answer, before per-user injection.
 pub(crate) struct Hit {
     entry: Entry,
@@ -283,12 +369,48 @@ impl PropfindCache {
         &self,
         body: impl FnOnce(&mut dyn FnMut(&str)) + Send + 'static,
     ) -> Option<Hit> {
-        let _slot = self.slots.clone().acquire_owned().await.ok()?;
-        let entry = bunko_core::mem::spawn_blocking(move || compress(Compression::fast(), body))
-            .await
-            .ok()
-            .flatten()?;
+        let slot = self.slots.clone().acquire_owned().await.ok()?;
+        let entry = bunko_core::mem::spawn_blocking(move || {
+            let _slot = slot;
+            compress(Compression::fast(), body)
+        })
+        .await
+        .ok()
+        .flatten()?;
         Some(Hit { entry })
+    }
+
+    /// Run `body` under one bounded generation slot and build the 207 response without
+    /// caching it. Gzip answers use the streaming compressor; identity answers stay raw
+    /// up to [`LIVE_IDENTITY_CAP`] and spill into the same compressor on overflow in a
+    /// single walk.
+    pub(crate) async fn live_respond(
+        &self,
+        gzip: bool,
+        body: impl FnOnce(&mut dyn FnMut(&str)) + Send + 'static,
+    ) -> Option<Response<Body>> {
+        if gzip {
+            let hit = self.live(body).await?;
+            return Some(respond(hit, String::new(), true));
+        }
+        let slot = self.slots.clone().acquire_owned().await.ok()?;
+        let out = bunko_core::mem::spawn_blocking(move || {
+            let _slot = slot;
+            compress_identity(body)
+        })
+        .await
+        .ok()
+        .flatten()?;
+        match out {
+            LiveIdentity::Raw(xml) => {
+                let total = xml.len() as u64;
+                let mut r = Response::new(Body::from(xml));
+                r.headers_mut()
+                    .insert(CONTENT_LENGTH, HeaderValue::from(total));
+                Some(finalize_response(r, total, false))
+            }
+            LiveIdentity::Compressed(entry) => Some(respond(Hit { entry }, String::new(), false)),
+        }
     }
 
     fn insert(&self, key: &str, mut entry: Entry, epoch: u64) {
@@ -344,11 +466,13 @@ impl PropfindCache {
         let epoch = self.state.lock().epoch;
         let roots = self.roots.clone();
         let k = key.to_string();
-        let entry = bunko_core::mem::spawn_blocking(move || Self::generate(&roots, &k))
-            .await
-            .ok()
-            .flatten();
-        drop(slot);
+        let entry = bunko_core::mem::spawn_blocking(move || {
+            let _slot = slot;
+            Self::generate(&roots, &k)
+        })
+        .await
+        .ok()
+        .flatten();
         if let Some(e) = &entry {
             self.insert(key, e.clone(), epoch);
         }
@@ -387,12 +511,14 @@ impl PropfindCache {
             let epoch = this.state.lock().epoch;
             let roots = this.roots.clone();
             let k = key.clone();
-            if let Ok(Some(entry)) =
-                bunko_core::mem::spawn_blocking(move || Self::generate(&roots, &k)).await
+            if let Ok(Some(entry)) = bunko_core::mem::spawn_blocking(move || {
+                let _slot = slot;
+                Self::generate(&roots, &k)
+            })
+            .await
             {
                 this.insert(&key, entry, epoch);
             }
-            drop(slot);
             this.state.lock().refreshing.remove(&key);
         });
     }
@@ -524,10 +650,42 @@ fn deflated_close() -> Bytes {
         .clone()
 }
 
+/// Bounded pool of level-6 raw deflate encoders for per-user PROPFIND tails.
+///
+/// Initializing `DeflateEncoder::new(_, Compression::new(6))` allocates and zeroes a
+/// ~320 KiB compressor state; reusing up to `MAX_TAIL_ENCODERS` reset encoders avoids
+/// that per personalized cache hit while keeping peak retained memory bounded and
+/// producing byte-identical level-6 output. `reset(Vec::new())` swaps out the finished
+/// output buffer so an oversized tail never stays pinned in the pool.
+const MAX_TAIL_ENCODERS: usize = 4;
+
+fn tail_encoder_pool() -> &'static Mutex<Vec<DeflateEncoder<Vec<u8>>>> {
+    static POOL: std::sync::OnceLock<Mutex<Vec<DeflateEncoder<Vec<u8>>>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn deflate_tail_level6(input: &[u8]) -> Vec<u8> {
+    let mut enc = tail_encoder_pool()
+        .lock()
+        .pop()
+        .unwrap_or_else(|| DeflateEncoder::new(Vec::new(), Compression::new(6)));
+    match enc.write_all(input).and_then(|_| enc.reset(Vec::new())) {
+        Ok(out) => {
+            let mut pool = tail_encoder_pool().lock();
+            if pool.len() < MAX_TAIL_ENCODERS {
+                pool.push(enc);
+            }
+            out
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
 /// Build the 207 answer of a hit with `tail_xml` (injected responses) appended.
-pub(crate) fn respond(hit: Hit, tail_xml: &str, gzip: bool) -> Response<Body> {
+pub(crate) fn respond(hit: Hit, mut tail_xml: String, gzip: bool) -> Response<Body> {
     let total = hit.entry.raw_len + (tail_xml.len() + MULTISTATUS_CLOSE.len()) as u64;
-    let mut resp = if gzip {
+    let resp = if gzip {
         if tail_xml.is_empty() {
             let len = hit.entry.full_gz.len();
             let mut r = Response::new(Body::from(hit.entry.full_gz));
@@ -537,26 +695,17 @@ pub(crate) fn respond(hit: Hit, tail_xml: &str, gzip: bool) -> Response<Body> {
                 .insert(CONTENT_LENGTH, HeaderValue::from(len));
             r
         } else {
-            let mut tail = String::with_capacity(tail_xml.len() + MULTISTATUS_CLOSE.len());
-            tail.push_str(tail_xml);
-            tail.push_str(MULTISTATUS_CLOSE);
-            let mut enc = DeflateEncoder::new(Vec::new(), Compression::new(6));
-            let tail_deflated = enc
-                .write_all(tail.as_bytes())
-                .and_then(|_| enc.finish())
-                .unwrap_or_default();
+            tail_xml.push_str(MULTISTATUS_CLOSE);
+            let mut tail_and_trailer = deflate_tail_level6(tail_xml.as_bytes());
             let mut crc = hit.entry.crc.clone();
-            crc.update(tail.as_bytes());
-            let mut trailer = Vec::with_capacity(8);
-            trailer.extend_from_slice(&crc.finalize().to_le_bytes());
-            trailer.extend_from_slice(&(total as u32).to_le_bytes());
+            crc.update(tail_xml.as_bytes());
+            tail_and_trailer.reserve(8);
+            tail_and_trailer.extend_from_slice(&crc.finalize().to_le_bytes());
+            tail_and_trailer.extend_from_slice(&(total as u32).to_le_bytes());
             let prefix = hit.entry.gz_prefix();
-            let len = prefix.len() + tail_deflated.len() + trailer.len();
-            let parts: Vec<Result<Bytes, std::io::Error>> = vec![
-                Ok(prefix),
-                Ok(Bytes::from(tail_deflated)),
-                Ok(Bytes::from(trailer)),
-            ];
+            let len = prefix.len() + tail_and_trailer.len();
+            let parts: [Result<Bytes, std::io::Error>; 2] =
+                [Ok(prefix), Ok(Bytes::from(tail_and_trailer))];
             let mut r = Response::new(Body::from_stream(stream::iter(parts)));
             r.headers_mut()
                 .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
@@ -568,10 +717,8 @@ pub(crate) fn respond(hit: Hit, tail_xml: &str, gzip: bool) -> Response<Body> {
         let tail = if tail_xml.is_empty() {
             Bytes::from_static(MULTISTATUS_CLOSE.as_bytes())
         } else {
-            let mut s = String::with_capacity(tail_xml.len() + MULTISTATUS_CLOSE.len());
-            s.push_str(tail_xml);
-            s.push_str(MULTISTATUS_CLOSE);
-            Bytes::from(s)
+            tail_xml.push_str(MULTISTATUS_CLOSE);
+            Bytes::from(tail_xml)
         };
         let body = inflate_stream(hit.entry.gz_prefix().slice(GZIP_HEADER.len()..), tail);
         let mut r = Response::new(body);
@@ -579,6 +726,10 @@ pub(crate) fn respond(hit: Hit, tail_xml: &str, gzip: bool) -> Response<Body> {
             .insert(CONTENT_LENGTH, HeaderValue::from(total));
         r
     };
+    finalize_response(resp, total, gzip)
+}
+
+fn finalize_response(mut resp: Response<Body>, raw_len: u64, gzip: bool) -> Response<Body> {
     *resp.status_mut() = StatusCode::MULTI_STATUS;
     resp.headers_mut().insert(
         CONTENT_TYPE,
@@ -587,10 +738,8 @@ pub(crate) fn respond(hit: Hit, tail_xml: &str, gzip: bool) -> Response<Body> {
     resp.headers_mut()
         .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
     // For the request accounting: what the listing is before compression.
-    resp.extensions_mut().insert(crate::ListingInfo {
-        raw_len: total,
-        gzip,
-    });
+    resp.extensions_mut()
+        .insert(crate::ListingInfo { raw_len, gzip });
     resp
 }
 
@@ -705,7 +854,7 @@ mod tests {
                 let hit = Hit {
                     entry: entry.clone(),
                 };
-                let (len, ident) = body_of(respond(hit, "", false)).await;
+                let (len, ident) = body_of(respond(hit, String::new(), false)).await;
                 assert_eq!(len, Some(want.len() as u64), "{case}");
                 if ident != want.as_bytes() {
                     wrong.push(format!(
@@ -715,7 +864,7 @@ mod tests {
                     ));
                 }
 
-                let (len, gz) = body_of(respond(Hit { entry }, "", true)).await;
+                let (len, gz) = body_of(respond(Hit { entry }, String::new(), true)).await;
                 assert_eq!(len, Some(gz.len() as u64), "{case}");
                 let mut unzipped = Vec::new();
                 let read = flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut unzipped);

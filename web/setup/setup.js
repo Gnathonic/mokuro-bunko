@@ -1107,7 +1107,8 @@
             downloads.push('<details><summary>' + P().esc(p.label + ' · ' + total) +
                 '</summary><ul>' + parts.map(part => '<li>' + P().esc(part) + '</li>').join('') + '</ul></details>');
         });
-        $('ocr-presets').innerHTML = P().choicesHtml(d.presets, cards.join(''));
+        $('ocr-presets').innerHTML = P().choicesHtml(d.presets, cards.join(''),
+            'Once this computer has measured every model in a preset, the OCR section of the admin page shows how long a volume takes here.');
         $('ocr-model-info').innerHTML = P().comparisonHtml(d.presets);
         $('ocr-download-list').innerHTML = downloads.join('');
         $('ocr-downloads').hidden = !!d.layers_pinned;
@@ -1941,6 +1942,11 @@
                 pending ? quantity(pending, 'job') + ' waiting for OCR' : '',
             ].filter(Boolean).join(' · ');
             const line = $('done-ocr');
+            // A machine's first estimate of a row's speed, or plainly that its
+            // speed is known after the first volume: never a wait, never a failure.
+            const estimate = $('done-estimate');
+            estimate.textContent = (q.first_estimates || []).map(firstEstimateText).filter(Boolean).join(' ');
+            estimate.hidden = !estimate.textContent;
             idle = !synced || scan || jobs.length || pending || owed.length ? 0 : idle + 1;
             if (jobs.length) {
                 const job = jobs[0];
@@ -1951,8 +1957,11 @@
                     : synced ? 'Uploading OCR results…' : 'OCR results will upload once the library is ready.';
             } else if (pending && q.paused_for_benchmark) {
                 const b = q.paused_for_benchmark;
-                line.textContent = 'Measuring ' + (b.generation || 'OCR') + ' speed on '
-                    + (b.processor && b.processor !== 'local' ? b.processor : 'this computer') + '…';
+                const where = b.processor && b.processor !== 'local' ? b.processor : 'this computer';
+                line.textContent = b.quick
+                    ? 'Measuring a first estimate of ' + (b.generation || 'OCR') + ' speed on ' + where
+                        + '; OCR starts right after it…'
+                    : 'Measuring ' + (b.generation || 'OCR') + ' speed on ' + where + '…';
             } else if (pending && q.processing_hold?.reason === 'no-processor') {
                 line.textContent = (revisit ? $('ocr-elsewhere').checked : !ocrHere())
                     ? 'Connect a processor to start OCR.' : 'Starting OCR on this computer…';
@@ -1966,6 +1975,15 @@
                 line.textContent = firstJob || uploading ? 'OCR finished. No jobs are waiting.' : 'No volumes are waiting for OCR.';
                 $('done-auto').hidden = false;
                 $('done-background').hidden = true;
+                // OCR is done and this is the last look: tuning still to come is
+                // said in words that stay true once it has ended (it runs on in the
+                // background, and setup does not wait for it).
+                const tuning = (q.first_estimates || [])
+                    .some(e => ['queued', 'running', 'waiting'].includes(e.full_search));
+                estimate.textContent = tuning
+                    ? 'Any speed tuning still to do runs in the background; its results appear in the OCR settings.'
+                    : '';
+                estimate.hidden = !estimate.textContent;
                 return;
             } else {
                 line.textContent = 'Checking the OCR queue…';
@@ -1973,6 +1991,27 @@
             setTimeout(tick, 2500);
         };
         tick();
+    }
+
+    // One machine's first estimate of a row (`first_estimates` in the queue
+    // status), in plain words. An estimate is rough and replaced by the full
+    // tuning's result; with none, OCR simply starts.
+    function firstEstimateText(e) {
+        if (!e || (e.state !== 'estimate' && e.state !== 'none')) return '';
+        const where = e.processor && e.processor !== 'local' ? e.processor : 'this computer';
+        const name = e.name || 'OCR';
+        // Where the full search is (`full_search`): said for both outcomes, so
+        // nothing promises a first volume that has already finished.
+        const after = e.full_search === 'running' || e.full_search === 'queued'
+            ? 'full tuning is under way.'
+            : e.full_search === 'waiting'
+                ? 'full tuning will be tried again later.'
+                : 'full tuning follows after the first volume.';
+        if (e.state === 'estimate' && e.pages_per_minute > 0) {
+            return name + ' on ' + where + ': about ' + Math.round(e.pages_per_minute).toLocaleString()
+                + ' pages a minute (a first estimate); ' + after;
+        }
+        return name + ' on ' + where + ': no first estimate; ' + after;
     }
 
     // Wait until `url` answers (a restart), up to `secs` seconds.

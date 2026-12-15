@@ -18,7 +18,7 @@ type JudgedRow = (Map<String, Value>, HashMap<String, Value>);
 use super::profiles::{LOCAL_PROFILE, Profiles, profile_key};
 use super::sched::{BenchRequest as SchedBench, Scheduler};
 use crate::admin::ocr::{
-    BenchRequest, MachineRates, OcrAdmin, OcrError, catalog, default_devices, generation_entry,
+    BenchRequest, OcrAdmin, OcrError, RunOrderFacts, catalog, default_devices, generation_entry,
     stage_rows,
 };
 use bunko_core::engines::{LicenseClass, MachineMemory};
@@ -346,6 +346,29 @@ impl OcrAdmin for OcrControl {
         let profiles = Profiles::new(&storage);
         let names = profiles.names();
         let saved = bunko_sched::bench_file::BenchFile::new(&storage).load();
+        // Each saved result as the bench endpoint reads it: whether it may be applied
+        // is decided now (`can_apply`), never taken from the file.
+        let checked: HashMap<String, Map<String, Value>> = {
+            let saved: Vec<(String, Map<String, Value>)> = rows
+                .iter()
+                .filter_map(|r| {
+                    saved
+                        .get(&r.id)
+                        .and_then(Value::as_object)
+                        .map(|b| (r.id.clone(), b.clone()))
+                })
+                .collect();
+            ask(self, move |s| {
+                saved
+                    .into_iter()
+                    .map(|(id, mut b)| {
+                        s.bench_applicability(&mut b, &id, super::types::LOCAL);
+                        (id, b)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+        };
         let history = bunko_sched::congestion::CongestionHistory::new(&storage);
         let stats = cached_stats(&stats_key(self, &rows)).map(|(_, v)| v);
         let mut entries = Vec::new();
@@ -365,7 +388,11 @@ impl OcrAdmin for OcrControl {
                 history.summary(&row.id).map_or(Value::Null, Value::Object),
             );
             if let Some(Value::Object(b)) = saved.get(&row.id) {
-                let mut b = b.clone();
+                let mut b = checked.get(&row.id).cloned().unwrap_or_else(|| {
+                    let mut b = b.clone();
+                    b.insert("can_apply".into(), json!(false));
+                    b
+                });
                 b.remove("trials");
                 b.insert("progress".into(), Value::Null);
                 e.insert("bench".into(), Value::Object(b));
@@ -460,6 +487,10 @@ impl OcrAdmin for OcrControl {
     fn apply(&self, config: &Config) -> Option<Value> {
         STATS.lock().take();
         Some(self.apply_config(config))
+    }
+
+    fn preset_changed(&self, config: &Config) {
+        self.set_preset(&config.ocr.preset);
     }
 
     fn wait_local_stopped(&self) {
@@ -571,7 +602,14 @@ impl OcrAdmin for OcrControl {
             false,
             false,
         );
-        Ok(json!({"success": true, "pools": stored}))
+        // The run order is recomputed from the rates as they stand (a benchmark the
+        // profile still accepts keeps counting), within the order's usual tenth.
+        let _ = ask(self, |s| s.run_order_changed());
+        // The pair's last finished benchmark as of now: the admin page follows the
+        // tuning these pools may owe until a finished run other than this one shows.
+        let (key, machine) = (row.id.clone(), processor.to_string());
+        let finished = ask(self, move |s| s.bench_finished(&key, &machine)).flatten();
+        Ok(json!({"success": true, "pools": stored, "bench_finished": finished}))
     }
 
     fn bench(
@@ -600,6 +638,8 @@ impl OcrAdmin for OcrControl {
                     processor,
                     autobench: false,
                     precision_only: false,
+                    // A benchmark asked for by hand is always the full search.
+                    quick: false,
                 };
                 match ask(self, move |s| s.bench_enqueue(req)) {
                     Some(Ok(v)) => Ok((202, v)),
@@ -676,41 +716,14 @@ impl OcrAdmin for OcrControl {
         out
     }
 
-    /// From the Processors card's speed list: per machine and row, its benchmark (pages
-    /// a minute, made pages a second), else its recent volumes' real rate.
-    fn layer_rates(&self, _config: &Config) -> Vec<MachineRates> {
-        let speed = ask(self, |s| s.preset_speeds()).unwrap_or_default();
-        speed
-            .iter()
-            .map(|entry| {
-                let rates = entry
-                    .get("layers")
-                    .and_then(Value::as_array)
-                    .map(|layers| {
-                        layers
-                            .iter()
-                            .filter_map(|l| {
-                                let id = l.get("generation_id")?.as_str()?.to_string();
-                                let per_minute =
-                                    |k: &str| l.get(k).and_then(Value::as_f64).filter(|v| *v > 0.0);
-                                let ppm = per_minute("bench_pages_per_minute")
-                                    .or_else(|| per_minute("pages_per_minute"))?;
-                                Some((id, ppm / 60.0))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                MachineRates {
-                    machine: entry
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    local: entry.get("local") == Some(&json!(true)),
-                    rates,
-                }
+    /// The scheduler's run order and the rates it was decided from, in one request.
+    fn run_order(&self, _config: &Config) -> RunOrderFacts {
+        ask(self, |s| s.run_order_view())
+            .map(|v| RunOrderFacts {
+                rates: v.rates.as_ref().clone(),
+                decided: Some((v.ids, v.reason)),
             })
-            .collect()
+            .unwrap_or_default()
     }
 
     /// This server (while it does OCR) and every connected processor: the memory each

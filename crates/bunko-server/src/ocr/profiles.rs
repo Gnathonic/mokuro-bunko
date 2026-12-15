@@ -197,12 +197,15 @@ pub fn runner_pools(pools: &Map<String, Value>) -> Map<String, Value> {
 #[derive(Clone, Debug)]
 pub struct Profiles {
     pub dir: PathBuf,
+    /// Profiles read by this store and its clones (what a test counts).
+    pub reads: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Profiles {
     pub fn new(storage: &Path) -> Profiles {
         Profiles {
             dir: storage.join(PROFILES_DIRNAME),
+            reads: Default::default(),
         }
     }
 
@@ -224,6 +227,8 @@ impl Profiles {
     }
 
     pub fn load(&self, name: &str) -> Map<String, Value> {
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self::read(&self.path(name))
     }
 
@@ -331,6 +336,8 @@ impl Profiles {
         let mut paths: Vec<PathBuf> = rd
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|e| e == "json"))
+            // This server's own profile is never a processor: not even read.
+            .filter(|p| p.file_name().is_none_or(|f| f != LOCAL_PROFILE_FILENAME))
             .collect();
         paths.sort();
         let mut out = Vec::new();

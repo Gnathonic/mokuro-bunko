@@ -1,84 +1,125 @@
-//! OCR presets in the admin panel (`bunko_core::presets`): what the picker shows, the
-//! route that applies one, and the background step that keeps a preset's layers in
-//! order of measured speed.
+//! OCR presets in the admin panel (`bunko_core::presets`): what the picker shows and the
+//! route that applies one.
 //!
 //! * `GET /api/ocr/generations` (and every answer that carries the list) adds `preset`
 //!   (the active one), `preset_catalog` (the presets and the Add-generation templates
 //!   with each layer's licences, whether a machine of this library can run it, and its
-//!   memory warnings) and `layer_rates` (each row's measured rate, labelled).
+//!   memory warnings), `layer_rates` (each row's measured rate, labelled) and
+//!   `run_order` (the order the rows run in, and why: [`run_order_value`]).
 //! * `POST /api/ocr/generations/preset {preset, dry_run?, confirm_primary?}` applies
 //!   one: `dry_run` answers the preview only; a preset that moves the primary to
 //!   another row answers 409 `confirm_primary` with the preview until asked again with
 //!   `confirm_primary: true`. `custom` keeps the list and stops following a preset.
-//! * Every [`RESORT_SECONDS`], while a preset is active and the list is still its, the
-//!   rows are put in order of measured speed ([`presets::reorder_rows`]); a change is
-//!   saved and applied. Only the order changes.
+//!
+//! Measured speed never rewrites the list: the scheduler runs an active preset's layers
+//! fastest first once every one is measured (`ocr::sched::run_order`), from the same
+//! rates the panel shows.
 
-use super::ocr::{MachineRates, OcrAdmin};
+use super::ocr::{MachineRates, OcrAdmin, RateBasis};
 use super::settings::{default_outcome, merge};
 use super::{AdminState, ApiRequest, blocking, json_response, ok, save_config};
 use bunko_core::Config;
 use bunko_core::engines::{self, MachineMemory};
 use bunko_core::generations::Generation;
-use bunko_core::presets::{self, Preset, PresetPlan};
+use bunko_core::presets::{self, Preset, PresetPlan, RunOrderReason};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
-use std::sync::Arc;
 
-/// How often a preset's order is checked against the measurements.
-pub const RESORT_SECONDS: u64 = 20;
+pub use crate::ocr::sched::run_order::combined_rates;
 
 /// What "volumes a day" assumes, said once beside the rates.
 pub const VOLUME_NOTE: &str = "Volumes a day count a volume as 200 pages, read around the clock by every machine that measured it.";
 
-/// Each row's measured speed added up over the machines that measured it: the
-/// library's combined rate, in pages a second. A machine that has not measured a row
-/// adds nothing to it.
-pub fn combined_rates(list: &[MachineRates]) -> HashMap<String, f64> {
-    let mut out: HashMap<String, f64> = HashMap::new();
-    for m in list {
-        for (id, r) in &m.rates {
-            if r.is_finite() && *r > 0.0 {
-                *out.entry(id.clone()).or_default() += r;
-            }
-        }
-    }
-    out
-}
-
 fn machine_label(m: &MachineRates) -> String {
     if m.local {
         "this computer".into()
+    } else if m.remembered {
+        format!("{} (not connected)", m.machine)
     } else {
         m.machine.clone()
     }
+}
+
+/// `run_order`: the rows' ids and names in the order they run, the configured order's,
+/// and why (`configured`, `waiting` for every layer of the preset to be measured, or
+/// `measured`: fastest first).
+///
+/// `decided` is the scheduler's own decision ([`OcrAdmin::run_order`]): taken as it is
+/// when it orders exactly these rows. Otherwise (a preview of other rows, a scheduler
+/// that has not taken a saved change yet, none at all) the order is decided afresh from
+/// `rates`.
+pub fn run_order_value(
+    stored: &str,
+    rows: &[Generation],
+    rates: &[MachineRates],
+    decided: Option<&(Vec<String>, RunOrderReason)>,
+) -> Value {
+    let fresh = presets::effective_order_from(stored, rows, &combined_rates(rates), None);
+    let (ids, reason) = match decided {
+        Some((ids, reason))
+            if ids.len() == fresh.0.len() && fresh.0.iter().all(|id| ids.contains(id)) =>
+        {
+            (ids.clone(), *reason)
+        }
+        _ => fresh,
+    };
+    let name = |id: &String| {
+        rows.iter()
+            .find(|r| &r.id == id)
+            .map_or_else(String::new, |r| r.name.clone())
+    };
+    let configured: Vec<&Generation> = bunko_core::generations::enabled_generations(rows).collect();
+    json!({
+        "ids": ids,
+        "names": ids.iter().map(name).collect::<Vec<_>>(),
+        "configured_ids": configured.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
+        "reason": reason.as_str(),
+    })
 }
 
 /// One row's rate as the panel shows it: `text` (`1.5 pages/min · about 11 volumes a
 /// day`, or `not measured yet`), `basis` (`on this computer`, `on <processor>`,
 /// `combined over 2 machines`) and each machine's own rate.
 pub fn rate_entry(id: &str, list: &[MachineRates]) -> Value {
-    let measured: Vec<(&MachineRates, f64)> = list
+    let measured: Vec<(&MachineRates, f64, RateBasis)> = list
         .iter()
         .filter_map(|m| {
             m.rates
                 .get(id)
-                .copied()
-                .filter(|r| r.is_finite() && *r > 0.0)
-                .map(|r| (m, r))
+                .and_then(|r| r.usable().map(|v| (m, v, r.basis)))
         })
         .collect();
-    let total: f64 = measured.iter().map(|(_, r)| r).sum();
+    let total: f64 = measured.iter().map(|(_, r, _)| r).sum();
     let Some(label) = presets::rate_label(total) else {
         return json!({"measured": false, "text": "not measured yet", "basis": null, "machines": []});
     };
     let basis = match measured.as_slice() {
-        [(m, _)] => format!("on {}", machine_label(m)),
-        many => format!("combined over {} machines", many.len()),
+        [(m, _, _)] => format!("on {}", machine_label(m)),
+        many => {
+            // A machine that is not connected still counts: say so.
+            let away = many.iter().filter(|(m, _, _)| m.remembered).count();
+            if away == 0 {
+                format!("combined over {} machines", many.len())
+            } else {
+                format!(
+                    "combined over {} machines, {away} not connected",
+                    many.len()
+                )
+            }
+        }
     };
     let machines: Vec<Value> = measured
         .iter()
-        .map(|(m, r)| json!({"machine": machine_label(m), "rate": presets::pages_per_minute_text(*r)}))
+        .map(|(m, r, b)| {
+            json!({
+                "machine": machine_label(m),
+                "rate": presets::pages_per_minute_text(*r),
+                "measured_by": match b {
+                    RateBasis::Benchmark => "benchmark",
+                    RateBasis::Processing => "processing",
+                },
+                "remembered": m.remembered,
+            })
+        })
         .collect();
     json!({
         "measured": true,
@@ -86,7 +127,7 @@ pub fn rate_entry(id: &str, list: &[MachineRates]) -> Value {
         "rate": label.rate,
         "volumes": label.volumes,
         // Do not combine different machines when estimating a volume on this host.
-        "local_pages_per_second": measured.iter().find(|(m, _)| m.local).map(|(_, r)| r),
+        "local_pages_per_second": measured.iter().find(|(m, _, _)| m.local).map(|(_, r, _)| r),
         "pages_per_minute": label.pages_per_minute,
         "volumes_per_day": label.volumes_per_day,
         "basis": basis,
@@ -142,29 +183,44 @@ fn layer_value(
 pub fn merge_payload(body: &mut Map<String, Value>, ocr: &dyn OcrAdmin, config: &Config) {
     let offered = ocr.license_classes(config);
     let machines = ocr.machine_memory(config);
-    let rates = ocr.layer_rates(config);
+    let facts = ocr.run_order(config);
+    let rates = facts.rates;
+    let card = |p: &presets::Preset, label: String, blurb: &str| {
+        let layers: Vec<Value> = p
+            .layers
+            .iter()
+            .map(|l| layer_value(l, &offered, &machines))
+            .collect();
+        let why_not = p
+            .layers
+            .iter()
+            .find_map(|l| presets::class_refusal(l, &offered));
+        json!({
+            "id": p.id,
+            "label": label,
+            "blurb": blurb,
+            "layers": layers,
+            "offered": why_not.is_none(),
+            "why_not": why_not.map(|w| format!("{w}; no machine of this library runs one")),
+        })
+    };
     let mut list: Vec<Value> = presets::PRESETS
         .iter()
-        .map(|p| {
-            let layers: Vec<Value> = p
-                .layers
-                .iter()
-                .map(|l| layer_value(l, &offered, &machines))
-                .collect();
-            let why_not = p
-                .layers
-                .iter()
-                .find_map(|l| presets::class_refusal(l, &offered));
-            json!({
-                "id": p.id,
-                "label": p.label,
-                "blurb": p.blurb,
-                "layers": layers,
-                "offered": why_not.is_none(),
-                "why_not": why_not.map(|w| format!("{w}; no machine of this library runs one")),
-            })
-        })
+        .map(|p| card(p, p.label.to_string(), p.blurb))
         .collect();
+    // A legacy preset of several layers the list still holds is still that preset (its
+    // layers run fastest first once measured): shown as itself, marked as an older one,
+    // beside Custom, judged like any other card. A one-layer one (a fresh install's
+    // `default`) has no order to decide and is shown as Custom, as always.
+    if let Some(p) = presets::active_legacy(&config.ocr.preset, &config.ocr.generations) {
+        let mut legacy = card(
+            p,
+            format!("{} (older preset)", p.label),
+            presets::LEGACY_BLURB,
+        );
+        legacy["legacy"] = json!(true);
+        list.push(legacy);
+    }
     list.push(json!({
         "id": presets::CUSTOM,
         "label": presets::CUSTOM_LABEL,
@@ -205,10 +261,18 @@ pub fn merge_payload(body: &mut Map<String, Value>, ocr: &dyn OcrAdmin, config: 
             "memory": memory,
             "volume_note": VOLUME_NOTE,
             "volume_pages": presets::VOLUME_PAGES,
-            "primary_first": presets::PRIMARY_FIRST,
         }),
     );
     body.insert("layer_rates".into(), Value::Object(layer_rates));
+    body.insert(
+        "run_order".into(),
+        run_order_value(
+            &config.ocr.preset,
+            &config.ocr.generations,
+            &rates,
+            facts.decided.as_ref(),
+        ),
+    );
 }
 
 fn row_brief(
@@ -235,6 +299,7 @@ fn preview(
     before: &[Generation],
     plan: &PresetPlan,
     rates: &[MachineRates],
+    decided: Option<&(Vec<String>, RunOrderReason)>,
     machines: &[(String, MachineMemory)],
 ) -> Value {
     let brief = |ids: &[String], rows: &[Generation]| -> Vec<Value> {
@@ -275,9 +340,17 @@ fn preview(
             "text": text,
         })
     });
-    let order: Vec<&str> = bunko_core::generations::enabled_generations(&plan.rows)
+    // The list as it will be saved, and the order it will run in with what is measured
+    // now.
+    let configured: Vec<&str> = bunko_core::generations::enabled_generations(&plan.rows)
         .map(|r| r.name.as_str())
         .collect();
+    let run = run_order_value(p.id, &plan.rows, rates, decided);
+    let primary_id = plan
+        .rows
+        .iter()
+        .find(|r| r.primary && r.runnable())
+        .map(|r| r.id.clone());
     json!({
         "preset": p.id,
         "label": p.label,
@@ -287,7 +360,11 @@ fn preview(
         "turned_off": brief(&plan.turned_off, &plan.rows),
         "downloads": downloads,
         "primary_change": primary,
-        "order": order,
+        "order": run["names"],
+        "order_ids": run["ids"],
+        "primary": primary_id,
+        "order_reason": run["reason"],
+        "configured_order": configured,
         "changes": !plan.added.is_empty() || !plan.turned_on.is_empty() || !plan.turned_off.is_empty()
             || plan.primary_change.is_some(),
     })
@@ -337,6 +414,8 @@ pub async fn apply(s: &AdminState, req: &ApiRequest) -> axum::response::Response
                 if let Err(r) = save_config(&s2) {
                     return r;
                 }
+                // The same rows, now in the order the owner wrote them.
+                ocr.preset_changed(&s2.core().config.read().clone());
             }
             let saved = s2.core().config.read().clone();
             let mut extra = Map::new();
@@ -354,10 +433,23 @@ pub async fn apply(s: &AdminState, req: &ApiRequest) -> axum::response::Response
                 ),
             );
         }
-        let rates = ocr.layer_rates(&current);
+        let facts = ocr.run_order(&current);
         let machines = ocr.machine_memory(&current);
-        let plan = presets::apply_preset(p, &current.ocr.generations, &combined_rates(&rates));
-        let shown = preview(p, &current.ocr.generations, &plan, &rates, &machines);
+        let plan = presets::apply_preset(p, &current.ocr.generations);
+        let as_values = |g: &[Generation]| g.iter().map(Generation::to_value).collect::<Vec<_>>();
+        // The preset the list already holds, unchanged: it keeps the order in force, so
+        // the preview shows that one. Any real change is decided afresh.
+        let unchanged = current.ocr.preset == p.id
+            && as_values(&plan.rows) == as_values(&current.ocr.generations);
+        let decided = facts.decided.as_ref().filter(|_| unchanged);
+        let shown = preview(
+            p,
+            &current.ocr.generations,
+            &plan,
+            &facts.rates,
+            decided,
+            &machines,
+        );
         if dry_run {
             return ok(json!({"success": true, "dry_run": true, "preview": shown}));
         }
@@ -380,7 +472,6 @@ pub async fn apply(s: &AdminState, req: &ApiRequest) -> axum::response::Response
                 return json_response(e.status, &e.body);
             }
         };
-        let as_values = |g: &[Generation]| g.iter().map(Generation::to_value).collect::<Vec<_>>();
         let changed = as_values(&parsed.rows) != as_values(&current.ocr.generations);
         {
             let mut cfg = s2.core().config.write();
@@ -394,6 +485,10 @@ pub async fn apply(s: &AdminState, req: &ApiRequest) -> axum::response::Response
         let outcome = if changed {
             ocr.apply(&saved).unwrap_or_else(|| default_outcome(true))
         } else {
+            if current.ocr.preset != saved.ocr.preset {
+                // The rows are the same; the run order may not be.
+                ocr.preset_changed(&saved);
+            }
             default_outcome(false)
         };
         tracing::info!("OCR preset {} applied", p.id);
@@ -406,62 +501,6 @@ pub async fn apply(s: &AdminState, req: &ApiRequest) -> axum::response::Response
     .unwrap_or_else(|r| r)
 }
 
-/// Put an active preset's layers in order of measured speed now; true when the order
-/// changed (and was saved and applied).
-pub(crate) fn resort_now(s: &AdminState) -> bool {
-    let ocr = s.ocr();
-    let _guard = s.config_lock.lock();
-    let current = s.core().config.read().clone();
-    let Some(p) = presets::preset(&current.ocr.preset) else {
-        return false;
-    };
-    if !presets::list_matches(p, &current.ocr.generations) {
-        return false;
-    }
-    let rates = combined_rates(&ocr.layer_rates(&current));
-    let rows = presets::reorder_rows(p, &current.ocr.generations, &rates);
-    let ids = |r: &[Generation]| r.iter().map(|g| g.id.clone()).collect::<Vec<_>>();
-    if ids(&rows) == ids(&current.ocr.generations) {
-        return false;
-    }
-    let order: Vec<String> = bunko_core::generations::enabled_generations(&rows)
-        .map(|g| g.name.clone())
-        .collect();
-    s.core().config.write().ocr.generations = rows;
-    if save_config(s).is_err() {
-        // Logged by save_config; the order is live until the next start either way.
-        tracing::warn!("OCR preset {}: the new queue order was not saved", p.id);
-    }
-    let saved = s.core().config.read().clone();
-    let _ = ocr.apply(&saved);
-    tracing::info!(
-        "OCR preset {}: queue order by measured speed is now {}",
-        p.id,
-        order.join(", ")
-    );
-    true
-}
-
-/// Check the order every [`RESORT_SECONDS`] for as long as the admin module lives.
-pub(crate) fn spawn_resort(s: &AdminState) {
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    let weak = Arc::downgrade(&s.0);
-    handle.spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(RESORT_SECONDS)).await;
-            let Some(inner) = weak.upgrade() else {
-                break;
-            };
-            let state = AdminState(inner);
-            if blocking(move || resort_now(&state)).await.is_err() {
-                break;
-            }
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,7 +509,11 @@ mod tests {
         MachineRates {
             machine: name.into(),
             local,
-            rates: rates.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            remembered: false,
+            rates: rates
+                .iter()
+                .map(|(k, v)| (k.to_string(), super::super::ocr::RowRate::benchmark(*v)))
+                .collect(),
         }
     }
 

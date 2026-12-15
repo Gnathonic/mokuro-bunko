@@ -233,6 +233,7 @@ fn a_processor_registering_paused_gets_no_work() {
         processor: "box".into(),
         autobench: false,
         precision_only: false,
+        quick: false,
     });
     let (status, body) = refused.unwrap_err();
     assert_eq!(status, 409);

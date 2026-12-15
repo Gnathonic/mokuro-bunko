@@ -44,6 +44,152 @@ pub const BENCH_WINDOW_IS_THE_FEED: f64 = 0.25;
 /// Under this the number is reported, flagged and never decided on.
 pub const BENCH_SHORT_WINDOW_SECONDS: f64 = 10.0;
 
+/// The words of a finished benchmark's evidence (`bench_done`'s `outcome`, `reason` and
+/// `coverage`; `BenchOp.evidence` 1), shared by the processor that writes them and the
+/// library that checks them. The library never takes a processor's word that a search
+/// finished: it derives what the row needed from the request it sent and checks the
+/// recorded trials ([`evidence::finished`] only names the stops that can end a phase
+/// whole).
+pub mod evidence {
+    pub const COMPLETE: &str = "complete";
+    pub const INCOMPLETE: &str = "incomplete";
+
+    /// `coverage`'s phases.
+    pub const PRECISION: &str = "precision";
+    pub const ENGINE_PLACEMENT: &str = "engine_placement";
+    pub const DETECT_PLACEMENT: &str = "detect_placement";
+    pub const WIDTH: &str = "width";
+
+    // Why a phase ended. A whole phase:
+    /// Every candidate measured on a full window, or would not run here.
+    pub const DONE: &str = "done";
+    /// Nothing to try for this row on this machine.
+    pub const NOT_APPLICABLE: &str = "not_applicable";
+    /// The width search: its documented trial cap ended it.
+    pub const TRIAL_CAP: &str = "trial_cap";
+    /// The width search: nothing on the road can be widened (one trial).
+    pub const NOT_TUNABLE: &str = "not_tunable";
+    // A cut one:
+    /// The search's time ran out first.
+    pub const DEADLINE: &str = "deadline";
+    /// A trial's window was shorter than the target.
+    pub const SHORT_WINDOW: &str = "short_window";
+    /// A page failed inside a trial.
+    pub const FAILED_PAGES: &str = "failed_pages";
+    /// A trial measured no rate (no span between its pages).
+    pub const NO_RATE: &str = "no_rate";
+    /// A candidate loaded, then its measurement failed.
+    pub const MEASUREMENT_FAILED: &str = "measurement_failed";
+    /// The runner did not say what it ran (its format or device), so no trial of it
+    /// can be credited.
+    pub const UNVERIFIED: &str = "unverified";
+    /// An earlier phase ended the search before this one.
+    pub const NOT_REACHED: &str = "not_reached";
+
+    /// A phase that ended this way covered everything it had to.
+    pub fn finished(stop: &str) -> bool {
+        matches!(stop, DONE | NOT_APPLICABLE | TRIAL_CAP | NOT_TUNABLE)
+    }
+}
+
+/// What a full search of a row has to try, decided the same way by the processor that
+/// runs it and by the library that checks its result: the formats of the precision
+/// phase and the two sides of each placement phase, from the row, the catalog and
+/// where the first load put each stage.
+pub mod phases {
+    use std::collections::BTreeMap;
+
+    use crate::precision as policy;
+
+    /// A catalog device's formats, as [`row_precision_candidates`] reads them.
+    #[derive(Debug, Clone, Copy)]
+    pub struct DeviceFormats<'a> {
+        pub formats: &'a [String],
+        pub format_engines: &'a BTreeMap<String, Vec<String>>,
+        pub provider: Option<&'a str>,
+        pub arch: Option<&'a str>,
+    }
+
+    /// The formats `device` (None: a device the catalog does not list, fp32 only) runs
+    /// a row of `engine` in precision `mode` at, as the machine reports it
+    /// (`policy::device_formats`: bf16 only where native for the auto modes; a format
+    /// only some engines run there counts for those only).
+    pub fn row_device_formats(
+        engine: &str,
+        mode: &str,
+        device: Option<DeviceFormats<'_>>,
+    ) -> std::collections::BTreeSet<String> {
+        match device {
+            Some(d) => policy::device_formats(
+                mode,
+                &policy::formats_for_engine(d.formats, d.format_engines, Some(engine)),
+                d.provider.or(Some("cpu")),
+                d.arch,
+            ),
+            None => std::collections::BTreeSet::from([policy::FP32.to_string()]),
+        }
+    }
+
+    /// The precision candidates a row of `engine` in precision `mode` tries on `device`
+    /// (empty: nothing to try): what its mode can resolve to there, when that needs a
+    /// benchmark (balanced/speed with more than one, or another backend of the format).
+    pub fn row_precision_candidates(
+        engine: &str,
+        mode: &str,
+        device: Option<DeviceFormats<'_>>,
+    ) -> Vec<String> {
+        if !policy::is_precision_engine(engine) {
+            return Vec::new();
+        }
+        let mode = policy::normalize_mode(Some(mode)).unwrap_or(policy::DEFAULT_MODE);
+        let formats = row_device_formats(engine, mode, device);
+        let usable = policy::resolve_mode(engine, mode, Some(&formats), None, "").usable;
+        if policy::needs_bench(mode, &usable) {
+            usable
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn unpinned(asked: Option<&str>) -> bool {
+        asked.is_none_or(|a| a.is_empty() || a == "auto")
+    }
+
+    /// The engine-stage placements a benchmark tries for this row: `[placed, "cpu"]` for
+    /// a text-box recognizer (charspot-small, nar-small) that the engines `placed` on a
+    /// GPU while the row left its engine stage unpinned (`asked` None or `auto`: a
+    /// benchmark keeps the row's device pins), else none. On the CPU a text-box
+    /// recognizer is a pool over every core, so a weak card can be slower than the host
+    /// it sits in.
+    pub fn engine_candidates(engine: &str, asked: Option<&str>, placed: &str) -> Vec<String> {
+        let textbox = matches!(engine, "charspot-small" | "nar-small");
+        if textbox && unpinned(asked) && placed.starts_with("gpu") {
+            vec![placed.to_string(), "cpu".to_string()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The detect-stage placements a benchmark tries for this row: `[placed, "cpu"]` for
+    /// the AnimeText block detector (`animetext-blocks`) that the engines `placed` on a
+    /// GPU while the row left its detect stage unpinned, else none. A weak card beside a
+    /// busy engine can detect slower than the host's cores.
+    pub fn detect_candidates(detector: &str, asked: Option<&str>, placed: &str) -> Vec<String> {
+        if detector == "animetext-blocks" && unpinned(asked) && placed.starts_with("gpu") {
+            vec![placed.to_string(), "cpu".to_string()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Whether the CPU side of a placement phase wins: the GPU keeps a tie within
+    /// [`policy::PRECISION_TIE`] (5%), as the more accurate format does in
+    /// `pick_precision`.
+    pub fn cpu_beats_gpu(gpu_pps: f64, cpu_pps: f64) -> bool {
+        gpu_pps < cpu_pps * (1.0 - policy::PRECISION_TIE)
+    }
+}
+
 /// `bench_fill(pages)`: emissions discarded as pipeline fill, `min(8, N/4)`, taken
 /// off the head of the first pass only.
 pub fn bench_fill(pages: usize) -> usize {

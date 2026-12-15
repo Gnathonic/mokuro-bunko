@@ -305,12 +305,7 @@ async fn choosing_a_preset_saves_its_layers_and_starts_the_install() {
     assert_eq!(a["preset"], "handwriting");
     assert_eq!(a["started"]["installing"], true);
     assert_eq!(a["status"], status());
-    let expected = presets::apply_preset(
-        presets::preset("handwriting").unwrap(),
-        &before,
-        &std::collections::HashMap::new(),
-    )
-    .rows;
+    let expected = presets::apply_preset(presets::preset("handwriting").unwrap(), &before).rows;
     let c = env.deps.core.config.read().clone();
     assert_eq!(c.ocr.generations, expected);
     assert_eq!(c.ocr.preset, "handwriting");
@@ -349,6 +344,61 @@ async fn choosing_a_preset_saves_its_layers_and_starts_the_install() {
             .await;
         assert_eq!(r.status, 400, "{body}: {}", r.text());
     }
+}
+
+/// Setup again over an older preset the models still hold (`light-pair`): it is
+/// offered as itself, in words, and is the current choice; choosing it again keeps the
+/// preset and every row (Custom would end its order by measured speed).
+#[tokio::test]
+async fn an_older_preset_kept_in_setup_stays_itself() {
+    let (env, _machine) = env_with(FakeMachine::new(ALL));
+    let rows = vec![
+        bunko_core::generations::default_generation("g-1"),
+        presets::layer_row("ppocr-manga", "g-2", "ppocr-manga", false),
+    ];
+    {
+        let mut c = env.deps.core.config.write();
+        c.ocr.generations = rows.clone();
+        c.ocr.preset = "light-pair".into();
+    }
+    let info = env.send(empty(req("GET", "/setup/api/ocr"))).await.json();
+    assert_eq!(info["current"], "light-pair", "{info}");
+    let card = preset(&info, "light-pair");
+    assert_eq!(card["legacy"], true);
+    assert_eq!(card["offered"], true);
+    assert!(card["label"].as_str().unwrap().ends_with("(older preset)"));
+    let blurb = card["blurb"].as_str().unwrap();
+    assert!(
+        !blurb.chars().any(|c| c.is_ascii_digit()),
+        "no figures: {blurb}"
+    );
+    assert_eq!(preset(&info, "custom")["offered"], true);
+    let r = env
+        .send(json_body(
+            req("POST", "/setup/api/ocr"),
+            json!({"preset": info["current"], "backend": "cpu"}),
+        ))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let c = env.deps.core.config.read().clone();
+    assert_eq!(c.ocr.preset, "light-pair");
+    assert_eq!(c.ocr.generations, rows);
+    let saved = bunko_core::config::load_config(Some(&env.dir.path().join("config.yaml"))).unwrap();
+    assert_eq!(saved.ocr.preset, "light-pair");
+    assert_eq!(saved.ocr.generations, rows);
+    let again = env.send(empty(req("GET", "/setup/api/ocr"))).await.json();
+    assert_eq!(again["current"], "light-pair");
+    // An older preset the list no longer holds is no choice: Custom is current.
+    env.deps.core.config.write().ocr.generations.pop();
+    let edited = env.send(empty(req("GET", "/setup/api/ocr"))).await.json();
+    assert_eq!(edited["current"], "custom");
+    assert!(
+        edited["presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["id"] != "light-pair")
+    );
 }
 
 /// The install's state as the page reads it (the machine's, part by part), and its
