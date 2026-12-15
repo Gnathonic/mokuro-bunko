@@ -4,11 +4,14 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use bunko_remote::fake::FakeBackend;
+use bunko_remote::fake::{FakeBackend, FakeOp};
 use bunko_remote::{RemoteStore, RemoteStoreConfig};
-use bunko_store::{FoldedChild, LibraryStore, MountGuard, OpenOptions, fs};
+use bunko_store::{
+    Durability, FoldedChild, LibraryStore, Mode, MountGuard, OpenOptions, Origin, WriteIntent, fs,
+};
 use tempfile::TempDir;
 
 const FOLDER: &str = "mokuro-reader";
@@ -134,4 +137,86 @@ fn remote_folded_child_handles_unique_missing_reserved_nonminimal_winner_and_sta
         "Series A/Staged.cbz"
     );
     assert!(canon.reaches("Series A/Staged.cbz"));
+}
+
+/// C1: A pending deferred sidecar whose index row was concurrently replaced by a
+/// provider directory of the same exact name must fall back to `read_dir` (which sees
+/// the live deferred file via `meta(c)`), never short-circuit as `Unique { is_dir: true }`
+/// and bypass archive shadowing.
+#[test]
+fn remote_folded_child_falls_back_for_pending_sidecar_under_same_named_dir() {
+    let fake = Arc::new(FakeBackend::drive_like());
+    fake.reader_mkdir(FOLDER);
+    fake.reader_mkdir(&format!("{FOLDER}/S"));
+    // Older `V.cbz` wins over newer `v.cbz` (Drive's store winner is the oldest entry).
+    fake.reader_put(&format!("{FOLDER}/S/V.cbz"), b"older-winner");
+    fake.reader_put(&format!("{FOLDER}/S/v.cbz"), b"newer-loser");
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = RemoteStoreConfig::new(
+        tmp.path().join("cloud/s/library"),
+        tmp.path().join("cloud/s"),
+        FOLDER,
+    );
+    cfg.poll_active = Duration::from_secs(3600);
+    cfg.poll_idle = Duration::from_secs(3600);
+    cfg.mount_id = 43;
+    cfg.lease = false;
+    cfg.case_merge = false;
+    let root = cfg.root.clone();
+    let store = RemoteStore::open_shared(cfg, fake.clone()).unwrap();
+    let open = Arc::new(AtomicBool::new(false));
+    let open_gate = open.clone();
+    store.set_lease_gate(Arc::new(move || open_gate.load(Ordering::Acquire)));
+    assert!(store.wait_steady(WAIT), "{:?}", store.engine_state());
+    wait_until(|| store.backend().change_pages() >= 1 && store.adopted());
+    // Settle initial steady poll before deferred write.
+    for _ in 0..2 {
+        let n = fake.calls(FakeOp::Changes);
+        store.feed().poll_now();
+        wait_until(|| fake.calls(FakeOp::Changes) > n);
+    }
+    let _mount = bunko_store::mount(store.clone() as Arc<dyn LibraryStore>);
+
+    // Publish a deferred write of `S/v.webp` (owned by shadowed `v.cbz`) while the gate
+    // holds it in the outbox so `entry.pending_op` stays live and the staging key is gone.
+    let staged = tmp.path().join("staged-v.webp");
+    std::fs::write(&staged, b"hidden-cover-bytes").unwrap();
+    store
+        .publish(
+            &staged,
+            &root.join("S/v.webp"),
+            &WriteIntent::new(
+                Mode::CreateNew,
+                Origin::Ocr { claim: "c1".into() },
+                Durability::Deferred,
+            ),
+        )
+        .unwrap();
+    wait_until(|| store.outbox().first().is_some_and(|op| op.state == "HELD"));
+
+    // Provider concurrently adds a directory with the exact same name `S/v.webp`.
+    // Recomputing the row sets `entry.kind = KIND_DIR` while `pending_op` stays live.
+    fake.reader_mkdir(&format!("{FOLDER}/S/v.webp"));
+    for _ in 0..2 {
+        let n = fake.calls(FakeOp::Changes);
+        store.feed().poll_now();
+        wait_until(|| fake.calls(FakeOp::Changes) > n);
+    }
+
+    // Live metadata still reports the pending deferred write as a file.
+    assert!(fs::metadata(root.join("S/v.webp")).unwrap().is_file());
+    // `folded_child` must fall back instead of returning `Unique { is_dir: true }`.
+    assert_eq!(
+        fs::folded_child(root.join("S"), "v.webp", false),
+        FoldedChild::Fallback
+    );
+    // And `LibraryPathCanonicalizer::reaches` must hide `S/v.webp` (shadowed by `V.cbz`).
+    let canon = bunko_dav::LibraryPathCanonicalizer::new(&root);
+    assert!(canon.reaches("S/V.cbz"));
+    assert!(!canon.reaches("S/v.cbz"));
+    assert!(
+        !canon.reaches("S/v.webp"),
+        "pending remote sidecar shadowed by V.cbz must stay hidden"
+    );
 }

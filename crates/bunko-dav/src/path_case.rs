@@ -129,9 +129,32 @@ fn may_be_hidden_by_archive(on_disk: &str) -> bool {
         || strip_suffix_ci(on_disk, ".nocover").is_some()
 }
 
-/// Bounded cache of pure folded-name maps keyed by exact freshly enumerated `(name, is_dir)`
-/// listings. Never skips `fs::read_dir`, never caches store winner or symlink target state,
-/// and falls back to live `reachable_in` on any collision or potentially hidden sidecar.
+#[cfg(test)]
+std::thread_local! {
+    static FILE_TYPE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_file_type_calls() {
+    FILE_TYPE_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn file_type_calls() -> usize {
+    FILE_TYPE_CALLS.with(|c| c.get())
+}
+
+#[inline]
+fn entry_file_type(entry: &fs::DirEntry) -> std::io::Result<bunko_store::FileType> {
+    #[cfg(test)]
+    FILE_TYPE_CALLS.with(|c| c.set(c.get() + 1));
+    entry.file_type()
+}
+
+/// Bounded cache of pure folded-name maps keyed by exact freshly enumerated name listings.
+/// Never skips `fs::read_dir`, never calls `file_type()` on non-matching non-archive
+/// entries, never caches store winner or symlink target state, and always takes a fresh
+/// second `listing(parent, top)` for collisions or potentially hidden sidecars.
 /// Uses two-hit promotion (`Seen` -> `Ready`) so a one-off lookup keeps zero extra
 /// allocations while repeated burst lookups over non-ASCII folders skip repeated folding.
 const FOLD_CACHE_SLOTS: usize = 8;
@@ -146,19 +169,19 @@ enum FoldSlot {
 struct CachedFoldDir {
     parent: PathBuf,
     top: bool,
-    entries: Vec<(String, bool)>,
+    names: Vec<String>,
     by_fold: std::collections::HashMap<String, FoldSlot>,
-    saw_cbz: bool,
+    has_cbz_name: bool,
 }
 
 impl CachedFoldDir {
-    fn build(parent: PathBuf, top: bool, entries: Vec<(String, bool)>) -> Self {
+    fn build(parent: PathBuf, top: bool, names: Vec<String>) -> Self {
         let mut by_fold: std::collections::HashMap<String, FoldSlot> =
-            std::collections::HashMap::with_capacity(entries.len());
-        let mut saw_cbz = false;
-        for (idx, (entry_name, is_dir)) in entries.iter().enumerate() {
-            if !*is_dir && bunko_core::sidecar_names::cbz_stem(entry_name).is_some() {
-                saw_cbz = true;
+            std::collections::HashMap::with_capacity(names.len());
+        let mut has_cbz_name = false;
+        for (idx, entry_name) in names.iter().enumerate() {
+            if bunko_core::sidecar_names::cbz_stem(entry_name).is_some() {
+                has_cbz_name = true;
             }
             match by_fold.entry(fold_name(entry_name)) {
                 std::collections::hash_map::Entry::Vacant(v) => {
@@ -176,22 +199,9 @@ impl CachedFoldDir {
         Self {
             parent,
             top,
-            entries,
+            names,
             by_fold,
-            saw_cbz,
-        }
-    }
-
-    fn resolve(&self, parent: &Path, name: &str, fold: &str) -> Option<String> {
-        match self.by_fold.get(fold)? {
-            FoldSlot::One(idx) => {
-                let (ref found, is_dir) = self.entries[*idx];
-                if is_dir || !self.saw_cbz || !may_be_hidden_by_archive(found) {
-                    return Some(found.clone());
-                }
-                reachable_in(parent, &self.entries, name)
-            }
-            FoldSlot::Many(_) => reachable_in(parent, &self.entries, name),
+            has_cbz_name,
         }
     }
 }
@@ -257,6 +267,34 @@ fn put_fold_dir_cache(slot: CacheSlot) {
     cache.push(slot);
 }
 
+fn evict_fold_dir_cache(parent: &Path, top: bool) {
+    let mut cache = fold_dir_cache().lock();
+    if let Some(pos) = cache.iter().position(|c| c.matches(parent, top)) {
+        cache.remove(pos);
+    }
+}
+
+fn finish_on_disk_name(
+    parent: &Path,
+    name: &str,
+    top: bool,
+    variants: Vec<(String, bool)>,
+    saw_cbz: bool,
+) -> Option<String> {
+    if variants.is_empty() {
+        return None;
+    }
+    // One spelling, and nothing can hide it: a folder, a folder with no archive, or a
+    // file rule v1 gives no archive.
+    if variants.len() == 1
+        && (variants[0].1 || !saw_cbz || !may_be_hidden_by_archive(&variants[0].0))
+    {
+        return variants.into_iter().next().map(|(n, _)| n);
+    }
+    let entries = listing(parent, top)?;
+    reachable_in(parent, &entries, name)
+}
+
 /// The one listed spelling `name` resolves to in `parent`, or `None` when nothing there
 /// that a request may reach folds like it.
 ///
@@ -295,7 +333,7 @@ pub(crate) fn on_disk_name(parent: &Path, name: &str, top: bool) -> Option<Strin
 
     // For local bursts over folders containing non-ASCII names (where Unicode NFD/casefold
     // dominates repeated lookups), verify a fresh `read_dir` stream against the cached
-    // pure fold index without allocating per entry.
+    // pure fold index without calling `file_type()` on non-matching non-archive entries.
     let cache_state = if bunko_store::mount::is_remote(parent) {
         CacheLookup::Miss
     } else {
@@ -303,11 +341,17 @@ pub(crate) fn on_disk_name(parent: &Path, name: &str, top: bool) -> Option<Strin
     };
     match cache_state {
         CacheLookup::Ready(cached) => {
+            let fold = fold_key_cow(&target);
+            let slot = cached.by_fold.get(fold.as_ref());
             let mut iter = fs::read_dir(parent).ok()?;
             let mut matched = 0usize;
             let mut exact = true;
             let mut cacheable = true;
-            let mut extra: Option<(String, bool)> = None;
+            let mut saw_cbz = false;
+            let mut target_is_dir: Option<bool> = None;
+            let mut many_variants: Vec<(usize, bool)> = Vec::new();
+            let mut extra: Option<fs::DirEntry> = None;
+
             for item in &mut iter {
                 let Ok(entry) = item else {
                     exact = false;
@@ -318,80 +362,93 @@ pub(crate) fn on_disk_name(parent: &Path, name: &str, top: bool) -> Option<Strin
                 let Some(s) = raw.to_str() else {
                     continue;
                 };
-                let ft = entry.file_type();
-                let dir = ft.as_ref().is_ok_and(|t| t.is_dir());
-                if matched < cached.entries.len()
-                    && cached.entries[matched].0 == s
-                    && cached.entries[matched].1 == dir
-                    && ft.is_ok()
-                {
-                    // `cached.entries` already excludes reserved per-user root names when
+                if matched < cached.names.len() && cached.names[matched] == s {
+                    // `cached.names` already excludes reserved per-user root names when
                     // `top` is true, so a byte-exact match skips `is_per_user_root_name`
-                    // (which would otherwise run `fold_name` on every non-ASCII name).
+                    // and `fold_name`, and only checks `file_type()` for matching entries
+                    // or the first `.cbz` archive (identical to the uncached scan).
+                    let is_target = match slot {
+                        None => false,
+                        Some(FoldSlot::One(idx)) => matched == *idx,
+                        Some(FoldSlot::Many(indices)) => indices.contains(&matched),
+                    };
+                    if is_target {
+                        let dir = entry_file_type(&entry).is_ok_and(|t| t.is_dir());
+                        if !dir && bunko_core::sidecar_names::cbz_stem(s).is_some() {
+                            saw_cbz = true;
+                        }
+                        match slot {
+                            Some(FoldSlot::One(_)) => target_is_dir = Some(dir),
+                            Some(FoldSlot::Many(_)) => many_variants.push((matched, dir)),
+                            None => {}
+                        }
+                    } else if cached.has_cbz_name
+                        && !saw_cbz
+                        && bunko_core::sidecar_names::cbz_stem(s).is_some()
+                        && !entry_file_type(&entry).is_ok_and(|t| t.is_dir())
+                    {
+                        saw_cbz = true;
+                    }
                     matched += 1;
                     continue;
                 }
                 if top && reader_tree::is_per_user_root_name(s) {
                     continue;
                 }
-                if ft.is_err() {
-                    cacheable = false;
-                }
                 exact = false;
-                extra = Some((s.to_string(), dir));
+                extra = Some(entry);
                 break;
             }
-            if exact && matched == cached.entries.len() {
-                let fold = fold_key_cow(&target);
-                return cached.resolve(parent, name, &fold);
-            }
-            // Listing changed mid-stream: finish draining the same iterator without re-reading.
-            let mut entries = Vec::with_capacity(matched + 16);
-            entries.extend_from_slice(&cached.entries[..matched]);
-            if let Some(pair) = extra {
-                entries.push(pair);
-            }
-            for item in iter {
-                let Ok(entry) = item else {
-                    cacheable = false;
-                    continue;
+            if exact && matched == cached.names.len() {
+                return match slot {
+                    None => None,
+                    Some(FoldSlot::One(idx)) => {
+                        let found = &cached.names[*idx];
+                        let is_dir = target_is_dir.unwrap_or(false);
+                        if is_dir || !saw_cbz || !may_be_hidden_by_archive(found) {
+                            Some(found.clone())
+                        } else {
+                            let entries = listing(parent, top)?;
+                            reachable_in(parent, &entries, name)
+                        }
+                    }
+                    Some(FoldSlot::Many(_)) => {
+                        let entries = listing(parent, top)?;
+                        reachable_in(parent, &entries, name)
+                    }
                 };
-                let Ok(entry_name) = entry.file_name().into_string() else {
-                    continue;
-                };
-                if top && reader_tree::is_per_user_root_name(&entry_name) {
-                    continue;
-                }
-                let ft = entry.file_type();
-                let dir = ft.as_ref().is_ok_and(|t| t.is_dir());
-                if ft.is_err() {
-                    cacheable = false;
-                }
-                entries.push((entry_name, dir));
             }
-            let non_ascii = entries.iter().filter(|(n, _)| !n.is_ascii()).count();
-            if cacheable
-                && non_ascii >= FOLD_CACHE_MIN_NON_ASCII
-                && entries.len() <= FOLD_CACHE_MAX_ENTRIES
-            {
-                let fresh =
-                    std::sync::Arc::new(CachedFoldDir::build(parent.to_path_buf(), top, entries));
-                let fold = fold_key_cow(&target);
-                let ans = fresh.resolve(parent, name, &fold);
-                put_fold_dir_cache(CacheSlot::Ready(fresh));
-                return ans;
+            // Listing changed or hit an iterator error mid-stream: carry forward any
+            // variants matched so far and finish streaming `iter` with trunk's exact rules.
+            let mut variants: Vec<(String, bool)> = Vec::new();
+            match slot {
+                Some(FoldSlot::One(idx)) if *idx < matched => {
+                    variants.push((cached.names[*idx].clone(), target_is_dir.unwrap_or(false)));
+                }
+                Some(FoldSlot::Many(_)) => {
+                    for (idx, dir) in many_variants {
+                        variants.push((cached.names[idx].clone(), dir));
+                    }
+                }
+                _ => {}
             }
-            return reachable_in(parent, &entries, name);
-        }
-        CacheLookup::Promote => {
-            // Second lookup of a non-ASCII local folder: collect once in a single scan
-            // and build the pure fold index for subsequent burst lookups.
-            let mut entries = Vec::new();
-            let mut cacheable = true;
+            let mut new_names: Vec<String> = Vec::new();
             let mut non_ascii = 0usize;
-            for item in fs::read_dir(parent).ok()? {
+            if cacheable && matched <= FOLD_CACHE_MAX_ENTRIES {
+                new_names.reserve(matched);
+                for n in &cached.names[..matched] {
+                    if !n.is_ascii() {
+                        non_ascii += 1;
+                    }
+                    new_names.push(n.clone());
+                }
+            } else {
+                cacheable = false;
+            }
+            for item in extra.into_iter().map(Ok).chain(iter) {
                 let Ok(entry) = item else {
                     cacheable = false;
+                    new_names = Vec::new();
                     continue;
                 };
                 let Ok(entry_name) = entry.file_name().into_string() else {
@@ -403,25 +460,112 @@ pub(crate) fn on_disk_name(parent: &Path, name: &str, top: bool) -> Option<Strin
                 if !entry_name.is_ascii() {
                     non_ascii += 1;
                 }
-                let ft = entry.file_type();
-                let dir = ft.as_ref().is_ok_and(|t| t.is_dir());
-                if ft.is_err() {
-                    cacheable = false;
+                if entry_name == name || FoldKey::new(&entry_name) == target {
+                    let dir = entry_file_type(&entry).is_ok_and(|t| t.is_dir());
+                    if !dir && bunko_core::sidecar_names::cbz_stem(&entry_name).is_some() {
+                        saw_cbz = true;
+                    }
+                    if cacheable {
+                        if new_names.len() < FOLD_CACHE_MAX_ENTRIES {
+                            new_names.push(entry_name.clone());
+                        } else {
+                            cacheable = false;
+                            new_names = Vec::new();
+                        }
+                    }
+                    variants.push((entry_name, dir));
+                } else {
+                    if !saw_cbz
+                        && bunko_core::sidecar_names::cbz_stem(&entry_name).is_some()
+                        && !entry_file_type(&entry).is_ok_and(|t| t.is_dir())
+                    {
+                        saw_cbz = true;
+                    }
+                    if cacheable {
+                        if new_names.len() < FOLD_CACHE_MAX_ENTRIES {
+                            new_names.push(entry_name);
+                        } else {
+                            cacheable = false;
+                            new_names = Vec::new();
+                        }
+                    }
                 }
-                entries.push((entry_name, dir));
             }
-            if cacheable
-                && non_ascii >= FOLD_CACHE_MIN_NON_ASCII
-                && entries.len() <= FOLD_CACHE_MAX_ENTRIES
-            {
-                let fresh =
-                    std::sync::Arc::new(CachedFoldDir::build(parent.to_path_buf(), top, entries));
-                let fold = fold_key_cow(&target);
-                let ans = fresh.resolve(parent, name, &fold);
-                put_fold_dir_cache(CacheSlot::Ready(fresh));
-                return ans;
+            if cacheable && non_ascii >= FOLD_CACHE_MIN_NON_ASCII {
+                put_fold_dir_cache(CacheSlot::Ready(std::sync::Arc::new(CachedFoldDir::build(
+                    parent.to_path_buf(),
+                    top,
+                    new_names,
+                ))));
+            } else {
+                evict_fold_dir_cache(parent, top);
             }
-            return reachable_in(parent, &entries, name);
+            return finish_on_disk_name(parent, name, top, variants, saw_cbz);
+        }
+        CacheLookup::Promote => {
+            // Second lookup of a non-ASCII local folder: stream with trunk's exact
+            // `file_type()` rules and collect pure names up to `FOLD_CACHE_MAX_ENTRIES`.
+            let mut variants: Vec<(String, bool)> = Vec::new();
+            let mut saw_cbz = false;
+            let mut new_names: Vec<String> = Vec::new();
+            let mut cacheable = true;
+            let mut non_ascii = 0usize;
+            for item in fs::read_dir(parent).ok()? {
+                let Ok(entry) = item else {
+                    cacheable = false;
+                    new_names = Vec::new();
+                    continue;
+                };
+                let Ok(entry_name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if top && reader_tree::is_per_user_root_name(&entry_name) {
+                    continue;
+                }
+                if !entry_name.is_ascii() {
+                    non_ascii += 1;
+                }
+                if entry_name == name || FoldKey::new(&entry_name) == target {
+                    let dir = entry_file_type(&entry).is_ok_and(|t| t.is_dir());
+                    if !dir && bunko_core::sidecar_names::cbz_stem(&entry_name).is_some() {
+                        saw_cbz = true;
+                    }
+                    if cacheable {
+                        if new_names.len() < FOLD_CACHE_MAX_ENTRIES {
+                            new_names.push(entry_name.clone());
+                        } else {
+                            cacheable = false;
+                            new_names = Vec::new();
+                        }
+                    }
+                    variants.push((entry_name, dir));
+                } else {
+                    if !saw_cbz
+                        && bunko_core::sidecar_names::cbz_stem(&entry_name).is_some()
+                        && !entry_file_type(&entry).is_ok_and(|t| t.is_dir())
+                    {
+                        saw_cbz = true;
+                    }
+                    if cacheable {
+                        if new_names.len() < FOLD_CACHE_MAX_ENTRIES {
+                            new_names.push(entry_name);
+                        } else {
+                            cacheable = false;
+                            new_names = Vec::new();
+                        }
+                    }
+                }
+            }
+            if cacheable && non_ascii >= FOLD_CACHE_MIN_NON_ASCII {
+                put_fold_dir_cache(CacheSlot::Ready(std::sync::Arc::new(CachedFoldDir::build(
+                    parent.to_path_buf(),
+                    top,
+                    new_names,
+                ))));
+            } else {
+                evict_fold_dir_cache(parent, top);
+            }
+            return finish_on_disk_name(parent, name, top, variants, saw_cbz);
         }
         CacheLookup::Miss => {}
     }
@@ -448,14 +592,14 @@ pub(crate) fn on_disk_name(parent: &Path, name: &str, top: bool) -> Option<Strin
             non_ascii += 1;
         }
         if entry_name == name || FoldKey::new(&entry_name) == target {
-            let dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            let dir = entry_file_type(&entry).is_ok_and(|t| t.is_dir());
             if !dir && bunko_core::sidecar_names::cbz_stem(&entry_name).is_some() {
                 saw_cbz = true;
             }
             variants.push((entry_name, dir));
         } else if !saw_cbz
             && bunko_core::sidecar_names::cbz_stem(&entry_name).is_some()
-            && !entry.file_type().is_ok_and(|t| t.is_dir())
+            && !entry_file_type(&entry).is_ok_and(|t| t.is_dir())
         {
             saw_cbz = true;
         }
@@ -466,18 +610,7 @@ pub(crate) fn on_disk_name(parent: &Path, name: &str, top: bool) -> Option<Strin
             top,
         });
     }
-    if variants.is_empty() {
-        return None;
-    }
-    // One spelling, and nothing can hide it: a folder, a folder with no archive, or a
-    // file rule v1 gives no archive.
-    if variants.len() == 1
-        && (variants[0].1 || !saw_cbz || !may_be_hidden_by_archive(&variants[0].0))
-    {
-        return variants.into_iter().next().map(|(n, _)| n);
-    }
-    let entries = listing(parent, top)?;
-    reachable_in(parent, &entries, name)
+    finish_on_disk_name(parent, name, top, variants, saw_cbz)
 }
 
 /// [`on_disk_name`] over `entries`, `parent`'s [`listing`].

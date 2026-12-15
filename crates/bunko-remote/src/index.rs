@@ -699,22 +699,28 @@ impl Index {
     }
 
     /// Up to `limit` direct children of `parent_eid` whose stored `fold` equals `fold`,
-    /// returned as `(name, is_dir)` using the `entry_fold` index. `None` on SQLite error.
+    /// returned as `(name, is_dir, has_pending)` using the `entry_fold` index. `None` on
+    /// SQLite error. Rows with `pending_op IS NOT NULL` are included (never filtered out in
+    /// SQL) so callers cannot mistake a pending entry for absent or non-colliding.
     pub fn folded_children_limited(
         &self,
         parent_eid: i64,
         fold: &str,
         limit: usize,
-    ) -> Option<Vec<(String, bool)>> {
+    ) -> Option<Vec<(String, bool, bool)>> {
         let mut stmt = self
             .conn
             .prepare_cached(
-                "SELECT name, kind FROM entry WHERE parent_eid = ?1 AND fold = ?2 LIMIT ?3",
+                "SELECT name, kind, pending_op IS NOT NULL FROM entry WHERE parent_eid = ?1 AND fold = ?2 LIMIT ?3",
             )
             .ok()?;
         let rows = stmt
             .query_map(params![parent_eid, fold, limit as i64], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? == KIND_DIR))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? == KIND_DIR,
+                    r.get::<_, bool>(2)?,
+                ))
             })
             .ok()?;
         rows.collect::<rusqlite::Result<Vec<_>>>().ok()

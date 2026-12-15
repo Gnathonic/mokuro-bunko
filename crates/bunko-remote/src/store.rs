@@ -1993,7 +1993,7 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
         let Some(mut rows) = idx.folded_children_limited(parent_eid, fold, 2) else {
             return FoldedChild::Fallback;
         };
-        if rows.len() > 1 {
+        if rows.len() > 1 || rows.first().is_some_and(|(_, _, has_pending)| *has_pending) {
             return FoldedChild::Fallback;
         }
         // Check staging under the same index lock so staged files neither disappear nor
@@ -2015,7 +2015,7 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
         drop(idx);
         match rows.pop() {
             None => FoldedChild::Missing,
-            Some((name, is_dir)) => FoldedChild::Unique { name, is_dir },
+            Some((name, is_dir, _)) => FoldedChild::Unique { name, is_dir },
         }
     }
 

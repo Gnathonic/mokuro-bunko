@@ -447,3 +447,360 @@ fn a_sidecar_suffix_spelled_by_the_fold_is_still_hidden() {
         Some("KıNgdom.cbZ")
     );
 }
+
+static TEST_MOUNT_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// Dummy remote store mounted on an unrelated path so `mount::route` dispatches to our
+/// scripted local store (`caps().remote == false`) while `mount::is_remote(dir)` stays false.
+struct ScriptDummyRemote(std::path::PathBuf);
+
+impl bunko_store::LibraryStore for ScriptDummyRemote {
+    fn root(&self) -> &Path {
+        &self.0
+    }
+    fn caps(&self) -> bunko_store::Caps {
+        bunko_store::Caps {
+            remote: true,
+            ..bunko_store::LocalStore::new(&self.0).caps()
+        }
+    }
+    fn canonicalize(&self, _: &Path) -> std::io::Result<std::path::PathBuf> {
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+    }
+    fn read_link(&self, _: &Path) -> std::io::Result<std::path::PathBuf> {
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+    }
+    fn local_path(
+        &self,
+        _: &Path,
+        _: Option<&bunko_store::Version>,
+    ) -> std::io::Result<bunko_store::LocalPath> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+    fn copy(&self, _: &Path, _: &Path) -> std::io::Result<u64> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+    fn metadata(&self, _: &Path) -> std::io::Result<bunko_store::Meta> {
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+    }
+    fn symlink_metadata(&self, _: &Path) -> std::io::Result<bunko_store::Meta> {
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+    }
+    fn read_dir(&self, _: &Path) -> std::io::Result<bunko_store::fs::ReadDir> {
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+    }
+    fn open(&self, _: &Path) -> std::io::Result<bunko_store::File> {
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+    }
+    fn open_with(
+        &self,
+        _: &Path,
+        _: &bunko_store::OpenOptions,
+    ) -> std::io::Result<bunko_store::File> {
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+    }
+    fn publish(
+        &self,
+        _: &Path,
+        _: &Path,
+        _: &bunko_store::WriteIntent,
+    ) -> std::io::Result<bunko_store::Published> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+    fn rename(&self, _: &Path, _: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+    fn remove_file(&self, _: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+    fn remove_dir(&self, _: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+    fn remove_dir_all(&self, _: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+    fn create_dir(&self, _: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+    fn create_dir_all(&self, _: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+    fn watch(&self, _: bunko_store::WatchSink) -> std::io::Result<bunko_store::WatchGuard> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+}
+
+type ScriptedScan = Vec<Result<(String, bool), std::io::ErrorKind>>;
+
+/// Local (`caps().remote == false`) store that serves scripted `read_dir` sequences so
+/// tests can deterministically exercise concurrent insertions, mid-scan iterator errors,
+/// and directories larger than `FOLD_CACHE_MAX_ENTRIES`.
+struct ScriptedLocalStore {
+    root: std::path::PathBuf,
+    scans: parking_lot::Mutex<std::collections::VecDeque<ScriptedScan>>,
+    fallback_scan: parking_lot::Mutex<ScriptedScan>,
+}
+
+impl ScriptedLocalStore {
+    fn new(root: std::path::PathBuf, default_scan: ScriptedScan) -> Self {
+        Self {
+            root,
+            scans: parking_lot::Mutex::new(std::collections::VecDeque::new()),
+            fallback_scan: parking_lot::Mutex::new(default_scan),
+        }
+    }
+
+    fn push_scan(&self, scan: ScriptedScan) {
+        self.scans.lock().push_back(scan);
+    }
+
+    fn set_default(&self, scan: ScriptedScan) {
+        *self.fallback_scan.lock() = scan;
+    }
+
+    fn make_entry(parent: &Path, name: String, is_dir: bool) -> bunko_store::fs::DirEntry {
+        bunko_store::fs::DirEntry::Remote(bunko_store::RemoteEntry {
+            path: parent.join(&name),
+            name: std::ffi::OsString::from(name),
+            meta: bunko_store::Meta::Remote(bunko_store::RemoteMeta {
+                size: 0,
+                mtime_ns: 0,
+                ctime_s: 0,
+                is_dir,
+                dev: 1,
+                ino: 1,
+                cver: None,
+                own: false,
+                sha256: None,
+            }),
+        })
+    }
+}
+
+impl bunko_store::LibraryStore for ScriptedLocalStore {
+    fn root(&self) -> &Path {
+        &self.root
+    }
+    fn caps(&self) -> bunko_store::Caps {
+        bunko_store::LocalStore::new(&self.root).caps()
+    }
+    fn canonicalize(&self, _: &Path) -> std::io::Result<std::path::PathBuf> {
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+    }
+    fn read_link(&self, _: &Path) -> std::io::Result<std::path::PathBuf> {
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+    }
+    fn local_path(
+        &self,
+        _: &Path,
+        _: Option<&bunko_store::Version>,
+    ) -> std::io::Result<bunko_store::LocalPath> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+    fn copy(&self, _: &Path, _: &Path) -> std::io::Result<u64> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+    fn metadata(&self, _: &Path) -> std::io::Result<bunko_store::Meta> {
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+    }
+    fn symlink_metadata(&self, _: &Path) -> std::io::Result<bunko_store::Meta> {
+        Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+    }
+    fn read_dir(&self, p: &Path) -> std::io::Result<bunko_store::fs::ReadDir> {
+        let scan = self
+            .scans
+            .lock()
+            .pop_front()
+            .unwrap_or_else(|| self.fallback_scan.lock().clone());
+        let out: Vec<std::io::Result<bunko_store::fs::DirEntry>> = scan
+            .into_iter()
+            .map(|item| match item {
+                Ok((name, is_dir)) => Ok(Self::make_entry(p, name, is_dir)),
+                Err(kind) => Err(std::io::Error::from(kind)),
+            })
+            .collect();
+        Ok(bunko_store::fs::ReadDir::Remote(out.into_iter()))
+    }
+    fn open(&self, _: &Path) -> std::io::Result<bunko_store::File> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+    fn open_with(
+        &self,
+        _: &Path,
+        _: &bunko_store::OpenOptions,
+    ) -> std::io::Result<bunko_store::File> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+    fn publish(
+        &self,
+        _: &Path,
+        _: &Path,
+        _: &bunko_store::WriteIntent,
+    ) -> std::io::Result<bunko_store::Published> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+    fn rename(&self, _: &Path, _: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+    fn remove_file(&self, _: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+    fn remove_dir(&self, _: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+    fn remove_dir_all(&self, _: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+    fn create_dir(&self, _: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+    fn create_dir_all(&self, _: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+    fn watch(&self, _: bunko_store::WatchSink) -> std::io::Result<bunko_store::WatchGuard> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+}
+
+fn non_ascii_base_entries(n: usize) -> ScriptedScan {
+    (0..n).map(|i| Ok((format!("漫画_{i:04}"), true))).collect()
+}
+
+/// C2: Both Promote and Ready states must take a fresh second `listing(parent, top)` for
+/// a possible hidden sidecar in a folder with an archive (and on iterator errors), just as
+/// trunk's `on_disk_name` does.
+#[test]
+fn warm_local_lookup_takes_fresh_listing_for_sidecar_and_fault_in_promote_and_ready() {
+    let _serial = TEST_MOUNT_LOCK.lock();
+    let _remote = bunko_store::mount(std::sync::Arc::new(ScriptDummyRemote(
+        std::path::PathBuf::from("/unrelated-remote-c2"),
+    )));
+
+    let make_old = || {
+        let mut s = non_ascii_base_entries(10);
+        s.push(Ok(("v.cbz".into(), false)));
+        s.push(Ok(("v.webp".into(), false)));
+        s
+    };
+    let make_with_winner = || {
+        let mut s = make_old();
+        s.push(Ok(("V.cbz".into(), false)));
+        s
+    };
+    let make_fault = || {
+        let mut s = make_old();
+        s.push(Err(std::io::ErrorKind::Other));
+        s
+    };
+
+    for (label, warm_calls, use_fault) in [
+        ("promote_race", 1usize, false),
+        ("ready_race", 2, false),
+        ("promote_fault", 1, true),
+        ("ready_fault", 2, true),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(label);
+        let store = std::sync::Arc::new(ScriptedLocalStore::new(dir.clone(), make_old()));
+        let _local = bunko_store::mount(store.clone());
+
+        // Warm to `Seen` (1 call -> next is Promote) or `Ready` (2 calls -> next is Ready).
+        for _ in 0..warm_calls {
+            assert_eq!(
+                on_disk_name(&dir, "漫画_0000", false).as_deref(),
+                Some("漫画_0000")
+            );
+        }
+
+        // First scan of the target lookup sees either the old listing (race) or an
+        // iterator error in place of `V.cbz` (fault); the second scan sees `V.cbz`,
+        // which wins over `v.cbz` and hides `v.webp`.
+        if use_fault {
+            store.push_scan(make_fault());
+        } else {
+            store.push_scan(make_old());
+        }
+        store.push_scan(make_with_winner());
+
+        assert_eq!(
+            on_disk_name(&dir, "v.webp", false),
+            None,
+            "{label}: warm local lookup must take fresh listing and hide shadowed v.webp"
+        );
+    }
+}
+
+/// I4: Local fold caching must not call `file_type()` on non-matching entries in a folder
+/// without archives (avoiding per-entry metadata round trips on DT_UNKNOWN mounts), and
+/// growing past `FOLD_CACHE_MAX_ENTRIES` must stop collecting and evict the stale slot.
+#[test]
+fn warm_local_fold_cache_skips_non_matching_file_type_and_evicts_over_cap() {
+    let _serial = TEST_MOUNT_LOCK.lock();
+
+    // Part 1: real local directory with 20 non-ASCII subdirectories and no archives.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("non_ascii_dirs");
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..20 {
+        std::fs::create_dir(dir.join(format!("シリーズ_{i:02}"))).unwrap();
+    }
+
+    // Cold (Miss), Promote (2nd lookup), and Ready (3rd+ lookup): never call `file_type()`
+    // on non-matching non-archive entries (0 calls on miss, <=1 call on unique match).
+    for (stage, query, max_calls) in [
+        ("miss_absent", "absent", 0usize),
+        ("promote_absent", "absent", 0),
+        ("ready_absent", "absent", 0),
+        ("ready_present", "シリーズ_07", 1),
+    ] {
+        super::reset_file_type_calls();
+        let got = on_disk_name(&dir, query, false);
+        let calls = super::file_type_calls();
+        assert!(
+            calls <= max_calls,
+            "{stage}: expected <= {max_calls} file_type() calls, got {calls} (result={got:?})"
+        );
+    }
+
+    // Part 2: growing a warmed directory past FOLD_CACHE_MAX_ENTRIES evicts the stale slot.
+    let _remote = bunko_store::mount(std::sync::Arc::new(ScriptDummyRemote(
+        std::path::PathBuf::from("/unrelated-remote-i4"),
+    )));
+    let over_dir = tmp.path().join("over_cap");
+    let store = std::sync::Arc::new(ScriptedLocalStore::new(
+        over_dir.clone(),
+        non_ascii_base_entries(16),
+    ));
+    let _local = bunko_store::mount(store.clone());
+
+    // Two lookups promote the folder to Ready.
+    assert_eq!(
+        on_disk_name(&over_dir, "漫画_0001", false).as_deref(),
+        Some("漫画_0001")
+    );
+    assert_eq!(
+        on_disk_name(&over_dir, "漫画_0002", false).as_deref(),
+        Some("漫画_0002")
+    );
+    assert!(matches!(
+        super::lookup_fold_dir_cache(&over_dir, false),
+        super::CacheLookup::Ready(_)
+    ));
+
+    // Grow past FOLD_CACHE_MAX_ENTRIES (50_000) and perform a lookup.
+    store.set_default(non_ascii_base_entries(super::FOLD_CACHE_MAX_ENTRIES + 1));
+    super::reset_file_type_calls();
+    assert_eq!(on_disk_name(&over_dir, "missing_over_cap", false), None);
+    assert_eq!(
+        super::file_type_calls(),
+        0,
+        "over-cap scan must not call file_type() on non-matching entries"
+    );
+    assert!(
+        matches!(
+            super::lookup_fold_dir_cache(&over_dir, false),
+            super::CacheLookup::Miss
+        ),
+        "stale Ready slot must be evicted when directory grows past FOLD_CACHE_MAX_ENTRIES"
+    );
+}
