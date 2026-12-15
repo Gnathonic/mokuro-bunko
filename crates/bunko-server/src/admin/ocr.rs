@@ -20,8 +20,9 @@ use bunko_core::generations::{self, Generation, GenerationError, ParsedGeneratio
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
-/// One machine's measured speed of each row: its confirmed benchmark, else what its
-/// recent volumes really ran at ([`crate::ocr::sched::run_order`]). `machine` is the
+/// One machine's measured speed of each row, as the preset panel shows it: its
+/// benchmark where the profile accepts it, else its measured processing rate
+/// ([`crate::ocr::sched::run_order`]). `machine` is the
 /// processor's name, `local` for this server's own OCR. The scheduler's run order and
 /// the admin panel read the same list.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -40,13 +41,20 @@ pub struct RowRate {
     pub basis: RateBasis,
 }
 
+/// [`OcrAdmin::run_order`]: the rates and the decision made from them, together.
+#[derive(Debug, Clone, Default)]
+pub struct RunOrderFacts {
+    pub rates: Vec<MachineRates>,
+    /// The runnable rows' ids in the order they run, and why (None: no scheduler).
+    pub decided: Option<(Vec<String>, bunko_core::presets::RunOrderReason)>,
+}
+
 /// Where a [`RowRate`] comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RateBasis {
-    /// A confirmed benchmark: proven, complete, of the row's recipe and mode, on the
-    /// machine as it is.
+    /// The machine's benchmark of the row, where its profile accepts it.
     Benchmark,
-    /// The machine's recent volumes of the row, as they really ran.
+    /// The machine's measured processing rate of the row.
     Processing,
 }
 
@@ -236,18 +244,12 @@ pub trait OcrAdmin: Send + Sync + 'static {
         ]
     }
 
-    /// Each machine's measured speed of the rows: the scheduler's own snapshot, the one
-    /// its run order is decided from. The default: nothing measured.
-    fn layer_rates(&self, config: &Config) -> Vec<MachineRates> {
+    /// The scheduler's run order as decided, from one request: each machine's measured
+    /// speed of the rows (the snapshot it was decided from), and the order and its
+    /// reason. The default: nothing measured, nothing decided.
+    fn run_order(&self, config: &Config) -> RunOrderFacts {
         let _ = config;
-        Vec::new()
-    }
-
-    /// The order the scheduler runs the rows in now, when one is in force (it is kept
-    /// while measured speeds stay within a tenth of each other). The default: none.
-    fn run_order_in_force(&self, config: &Config) -> Option<Vec<String>> {
-        let _ = config;
-        None
+        RunOrderFacts::default()
     }
 
     /// The memory of each machine that runs OCR for this library, by the name the

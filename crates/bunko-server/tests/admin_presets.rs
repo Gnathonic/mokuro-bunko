@@ -8,10 +8,17 @@ use admin_support::{Harness, Options};
 use bunko_core::Config;
 use bunko_core::engines::{LicenseClass, MachineMemory};
 use bunko_core::generations::Generation;
-use bunko_server::admin::ocr::{BenchRequest, MachineRates, NoOcr, OcrAdmin, OcrError, RowRate};
+use bunko_core::presets::RunOrderReason;
+use bunko_server::admin::ocr::{
+    BenchRequest, MachineRates, NoOcr, OcrAdmin, OcrError, RowRate, RunOrderFacts,
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+fn ids(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
 
 /// `NoOcr` with the facts a preset reads set by the test.
 #[derive(Default)]
@@ -21,8 +28,8 @@ struct Facts {
     memory: Vec<(String, MachineMemory)>,
     /// Every `ocr.preset` the scheduler was told of without a change of rows.
     told: Arc<parking_lot::Mutex<Vec<String>>>,
-    /// The order the scheduler keeps in force.
-    in_force: Option<Vec<String>>,
+    /// The scheduler's own decision: the order in force and why.
+    decided: Option<(Vec<String>, RunOrderReason)>,
 }
 
 impl OcrAdmin for Facts {
@@ -67,11 +74,11 @@ impl OcrAdmin for Facts {
             .clone()
             .unwrap_or_else(|| NoOcr.license_classes(c))
     }
-    fn layer_rates(&self, _c: &Config) -> Vec<MachineRates> {
-        self.rates.clone()
-    }
-    fn run_order_in_force(&self, _c: &Config) -> Option<Vec<String>> {
-        self.in_force.clone()
+    fn run_order(&self, _c: &Config) -> RunOrderFacts {
+        RunOrderFacts {
+            rates: self.rates.clone(),
+            decided: self.decided.clone(),
+        }
     }
     fn machine_memory(&self, _c: &Config) -> Vec<(String, MachineMemory)> {
         self.memory.clone()
@@ -723,8 +730,11 @@ async fn the_order_follows_measured_speed() {
     assert_eq!(h.saved_config().ocr.preset, "everything");
 }
 
-/// The panel shows the order the scheduler keeps in force: layers within a tenth of
-/// each other keep their places there, so they do here.
+/// The panel shows the scheduler's own decision, rates and order from one request,
+/// when it orders these rows: within a tenth the order in force stays, as the scheduler
+/// keeps it. A decision of other rows (or none) is decided afresh. Previewing the preset
+/// the list already holds shows that same decision; a real change (the preset chosen
+/// again from Custom) is decided afresh.
 #[tokio::test]
 async fn the_panel_shows_the_order_in_force() {
     let rates = |g1: f64, g2: f64| {
@@ -738,23 +748,17 @@ async fn the_panel_shows_the_order_in_force() {
                 .collect(),
         }]
     };
-    for (in_force, g1, ids) in [
-        (None, 2.1, ["g-1", "g-2"]),
-        (
-            Some(vec!["g-2".to_string(), "g-1".to_string()]),
-            2.1,
-            ["g-2", "g-1"],
-        ),
-        (
-            Some(vec!["g-2".to_string(), "g-1".to_string()]),
-            2.5,
-            ["g-1", "g-2"],
-        ),
+    let kept = (ids(&["g-2", "g-1"]), RunOrderReason::Measured);
+    let other = (ids(&["g-2"]), RunOrderReason::Measured);
+    for (decided, shown) in [
+        (None, ["g-1", "g-2"]),
+        (Some(kept.clone()), ["g-2", "g-1"]),
+        (Some(other), ["g-1", "g-2"]),
     ] {
         let h = harness(
             Facts {
-                rates: rates(g1, 2.0),
-                in_force: in_force.clone(),
+                rates: rates(2.1, 2.0),
+                decided: decided.clone(),
                 ..Facts::default()
             },
             None,
@@ -762,8 +766,25 @@ async fn the_panel_shows_the_order_in_force() {
         let (status, _) = preset(&h, json!({"preset": "light-pair"})).await;
         assert_eq!(status, 200);
         let body = listed(&h).await;
-        assert_eq!(body["run_order"]["ids"], json!(ids), "{in_force:?} {g1}");
+        assert_eq!(body["run_order"]["ids"], json!(shown), "{decided:?}");
+        assert_eq!(body["run_order"]["reason"], "measured", "{decided:?}");
+        let (_, dry) = preset(&h, json!({"preset": "light-pair", "dry_run": true})).await;
+        assert_eq!(dry["preview"]["order_ids"], json!(shown), "{decided:?}");
     }
+    // From Custom, the same rows: the preset chosen again is a change, decided afresh.
+    let h = harness(
+        Facts {
+            rates: rates(2.1, 2.0),
+            decided: Some(kept),
+            ..Facts::default()
+        },
+        None,
+    );
+    preset(&h, json!({"preset": "light-pair"})).await;
+    let (status, _) = preset(&h, json!({"preset": "custom"})).await;
+    assert_eq!(status, 200);
+    let (_, dry) = preset(&h, json!({"preset": "light-pair", "dry_run": true})).await;
+    assert_eq!(dry["preview"]["order_ids"], json!(["g-1", "g-2"]));
 }
 
 /// An older preset whose model class no machine of the library runs any more: its card

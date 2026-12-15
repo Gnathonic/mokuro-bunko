@@ -18,7 +18,7 @@ type JudgedRow = (Map<String, Value>, HashMap<String, Value>);
 use super::profiles::{LOCAL_PROFILE, Profiles, profile_key};
 use super::sched::{BenchRequest as SchedBench, Scheduler};
 use crate::admin::ocr::{
-    BenchRequest, MachineRates, OcrAdmin, OcrError, catalog, default_devices, generation_entry,
+    BenchRequest, OcrAdmin, OcrError, RunOrderFacts, catalog, default_devices, generation_entry,
     stage_rows,
 };
 use bunko_core::engines::{LicenseClass, MachineMemory};
@@ -710,18 +710,14 @@ impl OcrAdmin for OcrControl {
         out
     }
 
-    /// The scheduler's own rates snapshot: what its run order is decided from.
-    fn layer_rates(&self, _config: &Config) -> Vec<MachineRates> {
-        ask(self, |s| s.rate_snapshot())
-            .map(|r| r.as_ref().clone())
+    /// The scheduler's run order and the rates it was decided from, in one request.
+    fn run_order(&self, _config: &Config) -> RunOrderFacts {
+        ask(self, |s| s.run_order_view())
+            .map(|v| RunOrderFacts {
+                rates: v.rates.as_ref().clone(),
+                decided: Some((v.ids, v.reason)),
+            })
             .unwrap_or_default()
-    }
-
-    fn run_order_in_force(&self, _config: &Config) -> Option<Vec<String>> {
-        ask(self, |s| {
-            (!s.run_order.afresh).then(|| s.run_order.ids.clone())
-        })
-        .flatten()
     }
 
     /// This server (while it does OCR) and every connected processor: the memory each

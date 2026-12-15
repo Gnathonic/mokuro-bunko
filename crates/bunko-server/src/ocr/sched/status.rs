@@ -1028,15 +1028,39 @@ fn row_parts(row: &Generation) -> Value {
     )
 }
 
-/// One (machine, layer) line of the admin speed list (`_speed_layer`), or None when
-/// there is nothing to say. `bench_flat`: a profile's bench (its own
-/// `pages_per_second`), else a `.ocr-bench.json` result (`best`, then `baseline`).
-fn speed_layer(
-    row: &Generation,
-    found: Option<bunko_sched::throughput::Throughput>,
-    bench: Option<&Map<String, Value>>,
-    bench_flat: bool,
-) -> Option<Value> {
+/// One machine's speed on one row, as the admin speed list and the preset picker read
+/// it, unrounded: its real throughput and its own benchmark (pages a second).
+#[derive(Debug, Clone, Copy)]
+pub struct RowSpeed {
+    pub found: Option<bunko_sched::throughput::Throughput>,
+    pub bench_pps: Option<f64>,
+}
+
+impl RowSpeed {
+    /// The rate the presets order by: the benchmark where there is one, else the real
+    /// throughput; None when neither is a positive finite rate.
+    pub fn rate(&self) -> Option<(f64, bool)> {
+        self.bench_pps
+            .map(|r| (r, true))
+            .or_else(|| self.found.map(|f| (f.pages_per_second(), false)))
+            .filter(|(r, _)| r.is_finite() && *r > 0.0)
+    }
+}
+
+/// One machine's [`RowSpeed`]s, rows it has nothing for left out.
+#[derive(Debug, Clone)]
+pub struct MachineSpeeds {
+    pub name: String,
+    pub local: bool,
+    pub connected: bool,
+    /// Its host as last registered (None for this server).
+    pub host: Option<Value>,
+    pub rows: Vec<(Generation, RowSpeed)>,
+}
+
+/// `bench_flat`: a profile's bench (its own `pages_per_second`), else a
+/// `.ocr-bench.json` result (`best`, then `baseline`). The first positive rate.
+fn bench_rate(bench: Option<&Map<String, Value>>, bench_flat: bool) -> Option<f64> {
     let blocks: Vec<Option<&Value>> = match bench {
         None => Vec::new(),
         Some(b) if bench_flat => vec![b.get("pages_per_second")],
@@ -1045,12 +1069,18 @@ fn speed_layer(
             b.get("baseline").and_then(|v| v.get("pages_per_second")),
         ],
     };
-    let bench_pps = blocks
+    blocks
         .into_iter()
         .flatten()
         .filter(|v| v.is_number())
         .filter_map(Value::as_f64)
-        .find(|v| *v > 0.0);
+        .find(|v| *v > 0.0)
+}
+
+/// One (machine, layer) line of the admin speed list (`_speed_layer`), or None when
+/// there is nothing to say.
+fn speed_layer(row: &Generation, speed: &RowSpeed) -> Option<Value> {
+    let (found, bench_pps) = (speed.found, speed.bench_pps);
     if found.is_none() && bench_pps.is_none() {
         return None;
     }
@@ -1089,12 +1119,44 @@ impl Scheduler {
     /// (real throughput) beside its own benchmark — this server first (while it does
     /// OCR), then every connected processor, then every remembered one.
     pub fn admin_speed(&self, local_host: Option<&Value>) -> Vec<Value> {
+        self.row_speeds(local_host, false)
+    }
+
+    /// An upgrade can re-enable a previously measured model. Keep those rates
+    /// available to the picker without adding disabled rows to activity reports.
+    pub fn preset_speeds(&self) -> Vec<Value> {
+        self.row_speeds(None, true)
+    }
+
+    fn row_speeds(&self, local_host: Option<&Value>, include_disabled: bool) -> Vec<Value> {
+        self.machine_speeds(include_disabled)
+            .into_iter()
+            .map(|m| {
+                let layers: Vec<Value> = m
+                    .rows
+                    .iter()
+                    .filter_map(|(row, speed)| speed_layer(row, speed))
+                    .collect();
+                if m.local {
+                    json!({"name": m.name, "local": true, "connected": true,
+                        "host": local_host.cloned().unwrap_or(Value::Null), "layers": layers})
+                } else {
+                    json!({"name": m.name, "local": false, "connected": m.connected,
+                        "host": hardware(m.host.as_ref()), "layers": layers})
+                }
+            })
+            .collect()
+    }
+
+    /// What [`Self::preset_speeds`] shows, unrounded: this server first (while it does
+    /// OCR), then every connected processor, then every remembered one.
+    pub fn machine_speeds(&self, include_disabled: bool) -> Vec<MachineSpeeds> {
         use bunko_sched::throughput::{RECENT_VOLUMES, profile_throughput, records_throughput};
         let rows: Vec<Generation> = self
             .settings
             .rows
             .iter()
-            .filter(|r| r.enabled)
+            .filter(|r| r.enabled || (include_disabled && r.retired.is_none()))
             .cloned()
             .collect();
         if rows.is_empty() {
@@ -1104,7 +1166,7 @@ impl Scheduler {
         if self.settings.local_processing {
             let history = self.congestion.load();
             let saved = bunko_sched::bench_file::BenchFile::new(&self.storage()).load();
-            let mut layers = Vec::new();
+            let mut speeds = Vec::new();
             for row in &rows {
                 let records: Vec<Value> = history
                     .iter()
@@ -1119,16 +1181,23 @@ impl Scheduler {
                             .and_then(Value::as_str)
                             .is_some_and(|p| p.is_empty() || p == LOCAL)
                 });
-                let layer = if measured_here {
-                    speed_layer(row, found, mine, false)
+                let bench_pps = if measured_here {
+                    bench_rate(mine, false)
                 } else {
                     let profile = self.machine_profile(LOCAL, row);
-                    speed_layer(row, found, profile.and_then(|p| p.bench).as_ref(), true)
+                    bench_rate(profile.and_then(|p| p.bench).as_ref(), true)
                 };
-                layers.extend(layer);
+                if found.is_some() || bench_pps.is_some() {
+                    speeds.push((row.clone(), RowSpeed { found, bench_pps }));
+                }
             }
-            out.push(json!({"name": LOCAL, "local": true, "connected": true,
-                "host": local_host.cloned().unwrap_or(Value::Null), "layers": layers}));
+            out.push(MachineSpeeds {
+                name: LOCAL.to_string(),
+                local: true,
+                connected: true,
+                host: None,
+                rows: speeds,
+            });
         }
         let connected: Vec<&super::Machine> = self
             .machines
@@ -1146,7 +1215,7 @@ impl Scheduler {
         names.extend(remembered);
         for name in names {
             let live = connected.iter().find(|m| m.name == name);
-            let mut layers = Vec::new();
+            let mut speeds = Vec::new();
             for row in &rows {
                 let profile = match live {
                     Some(_) => self.machine_profile(&name, row),
@@ -1160,21 +1229,25 @@ impl Scheduler {
                 };
                 let Some(profile) = profile else { continue };
                 let runs = Value::Object(profile.runs.clone());
-                layers.extend(speed_layer(
-                    row,
-                    profile_throughput(Some(&runs)),
-                    profile.bench.as_ref(),
-                    true,
-                ));
+                let speed = RowSpeed {
+                    found: profile_throughput(Some(&runs)),
+                    bench_pps: bench_rate(profile.bench.as_ref(), true),
+                };
+                if speed.found.is_some() || speed.bench_pps.is_some() {
+                    speeds.push((row.clone(), speed));
+                }
             }
             let host = match live {
                 Some(m) => Some(m.host_value.clone()),
                 None => self.profiles.load(&name).get("host").cloned(),
             };
-            out.push(
-                json!({"name": name, "local": false, "connected": live.is_some(),
-                "host": hardware(host.as_ref()), "layers": layers}),
-            );
+            out.push(MachineSpeeds {
+                name,
+                local: false,
+                connected: live.is_some(),
+                host,
+                rows: speeds,
+            });
         }
         out
     }

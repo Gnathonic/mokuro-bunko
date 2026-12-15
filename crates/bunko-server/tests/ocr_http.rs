@@ -3251,43 +3251,56 @@ async fn a_start_of_this_servers_ocr_that_fails_is_tried_again_later() {
     ocr.stop().await;
 }
 
-/// A device placement saved for one processor from the admin page: the run order is
-/// decided again at once, since what was measured at the old placement no longer counts
-/// there.
+/// Benchmarks of both rows written to `box`'s profile at `rates` (pages a second); the
+/// scheduler is told only when `tell`.
+fn bench_box(
+    rates: Vec<(&'static str, f64)>,
+    tell: bool,
+) -> impl FnOnce(&mut bunko_server::ocr::sched::Scheduler) + Send + 'static {
+    move |s| {
+        for (id, pps) in rates {
+            let row = s.row(id).unwrap().clone();
+            let bench = json!({"pages_per_second": pps, "precision": "fp32"});
+            s.profiles.set_bench(
+                "box",
+                id,
+                bench.as_object().unwrap(),
+                Some(&row.output_affecting()),
+            );
+        }
+        if tell {
+            s.run_order_changed();
+        }
+    }
+}
+
+fn light_pair() -> Vec<bunko_core::generations::Generation> {
+    vec![
+        bunko_core::generations::default_generation("g-1"),
+        bunko_core::presets::layer_row("ppocr-manga", "g-2", "ppocr-manga", false),
+    ]
+}
+
+/// A placement saved for one processor (its pools) has the run order decided again,
+/// from what its profile holds now.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_placement_saved_for_a_processor_decides_the_run_order_again() {
     use bunko_core::presets::RunOrderReason;
     use bunko_server::admin::ocr::OcrAdmin;
-    let rows = vec![
-        bunko_core::generations::default_generation("g-1"),
-        bunko_core::presets::layer_row("ppocr-manga", "g-2", "ppocr-manga", false),
-    ];
+    let rows = light_pair();
     let e = env(|c| {
         c.ocr.generations = rows.clone();
         c.ocr.preset = "light-pair".into();
     });
     let _ops = fake_processor(&e.ocr, "box").await;
-    let reason = e
-        .ocr
-        .ask(|s| {
-            for (id, pps) in [("g-1", 1.0), ("g-2", 2.0)] {
-                let row = s.row(id).unwrap().clone();
-                let bench = json!({"pages_per_second": pps,
-                    "verified_by": bunko_server::ocr::sched::bench_verify::VERIFIED_BY,
-                    "outcome": "complete",
-                    "identity": s.order_identity_of("box", &row)});
-                s.profiles.set_bench(
-                    "box",
-                    id,
-                    bench.as_object().unwrap(),
-                    Some(&row.output_affecting()),
-                );
-            }
-            s.run_order_changed();
-        })
-        .await
-        .and(e.ocr.ask(|s| s.run_order_reason()).await);
-    assert_eq!(reason, Some(RunOrderReason::Measured));
+    // Written without a word to the scheduler: its order stays as decided.
+    e.ocr
+        .ask(bench_box(vec![("g-1", 1.0), ("g-2", 2.0)], false))
+        .await;
+    assert_eq!(
+        e.ocr.ask(|s| s.run_order_reason()).await,
+        Some(RunOrderReason::Waiting)
+    );
     let ocr = e.ocr.clone();
     let config = e.core.config.read().clone();
     let row = rows[0].clone();
@@ -3304,53 +3317,49 @@ async fn a_placement_saved_for_a_processor_decides_the_run_order_again() {
     .unwrap();
     assert_eq!(
         e.ocr.ask(|s| s.run_order_reason()).await,
-        Some(RunOrderReason::Waiting)
+        Some(RunOrderReason::Measured)
     );
     e.stop.cancel();
     e.ocr.stop().await;
 }
 
-/// The admin answer is decided from the order in force: speeds within a tenth of each
-/// other keep it there too, as the scheduler runs it.
+/// The admin reads the run order in one request: the rates and the order decided from
+/// them, as the scheduler runs it (within a tenth, the order in force stays).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_admin_reads_the_order_in_force() {
+    use bunko_core::presets::RunOrderReason;
     use bunko_server::admin::ocr::OcrAdmin;
-    let rows = vec![
-        bunko_core::generations::default_generation("g-1"),
-        bunko_core::presets::layer_row("ppocr-manga", "g-2", "ppocr-manga", false),
-    ];
     let e = env(|c| {
-        c.ocr.generations = rows.clone();
+        c.ocr.generations = light_pair();
         c.ocr.preset = "light-pair".into();
     });
     let _ops = fake_processor(&e.ocr, "box").await;
-    let set = |rates: Vec<(&'static str, f64)>| {
-        move |s: &mut bunko_server::ocr::sched::Scheduler| {
-            for (id, pps) in rates {
-                let row = s.row(id).unwrap().clone();
-                let bench = json!({"pages_per_second": pps,
-                    "verified_by": bunko_server::ocr::sched::bench_verify::VERIFIED_BY,
-                    "outcome": "complete",
-                    "identity": s.order_identity_of("box", &row)});
-                s.profiles.set_bench(
-                    "box",
-                    id,
-                    bench.as_object().unwrap(),
-                    Some(&row.output_affecting()),
-                );
-            }
-            s.run_order_changed();
-        }
-    };
-    e.ocr.ask(set(vec![("g-1", 1.0), ("g-2", 2.0)])).await;
+    e.ocr
+        .ask(bench_box(vec![("g-1", 1.0), ("g-2", 2.0)], true))
+        .await;
     // Within a tenth of g-2: the order in force stays, where a fresh one would turn.
-    e.ocr.ask(set(vec![("g-1", 2.1)])).await;
+    e.ocr.ask(bench_box(vec![("g-1", 2.1)], true)).await;
     let ocr = e.ocr.clone();
     let config = e.core.config.read().clone();
-    let in_force = tokio::task::spawn_blocking(move || ocr.run_order_in_force(&config))
+    let facts = tokio::task::spawn_blocking(move || ocr.run_order(&config))
         .await
         .unwrap();
-    assert_eq!(in_force, Some(vec!["g-2".to_string(), "g-1".to_string()]));
+    assert_eq!(
+        facts.decided,
+        Some((
+            vec!["g-2".to_string(), "g-1".to_string()],
+            RunOrderReason::Measured
+        ))
+    );
+    let rate = |id: &str| {
+        facts
+            .rates
+            .iter()
+            .find(|m| m.machine == "box")
+            .and_then(|m| m.rates.get(id))
+            .map(|r| r.pages_per_second)
+    };
+    assert_eq!((rate("g-1"), rate("g-2")), (Some(2.1), Some(2.0)));
     e.stop.cancel();
     e.ocr.stop().await;
 }

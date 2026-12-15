@@ -18,7 +18,6 @@ use bunko_core::presets::{self, RunOrderReason};
 use bunko_proto::Op;
 use bunko_server::admin::ocr::RateBasis;
 use bunko_server::ocr::profiles::profile_key;
-use bunko_server::ocr::sched::bench_verify::VERIFIED_BY;
 use bunko_server::ocr::sched::{Msg, Scheduler};
 use bunko_server::ocr::types::Job;
 use ocr_common::*;
@@ -66,25 +65,17 @@ fn remember(h: &mut H, machine: &str) {
     });
 }
 
-/// A benchmark of row `id` on `machine` as a proven, complete result of this release is
-/// stored, at `pps` pages a second, measured as the machine runs the row now; `spoil`
-/// changes it before it is written.
-fn bench_with(h: &mut H, machine: &str, id: &str, pps: f64, spoil: fn(&mut Value)) {
+/// A benchmark of row `id` on `machine` at `pps` pages a second is stored in its
+/// profile (as a finished benchmark stores one), and the order is decided again.
+fn bench(h: &mut H, machine: &str, id: &str, pps: f64) {
     let (machine, id) = (machine.to_string(), id.to_string());
     h.run(move |s| {
         let row = s.settings.rows.iter().find(|r| r.id == id).unwrap().clone();
-        let identity = s.order_identity_of(&machine, &row);
-        assert!(identity.is_some(), "{machine} has registered its hardware");
-        let mut bench = json!({
+        let bench = json!({
             "pages_per_second": pps,
             "precision": "fp32",
-            "verified_by": VERIFIED_BY,
-            "outcome": "complete",
-            "hardware": s.bench_hardware(&machine),
-            "identity": identity,
             "at": "2026-12-01T00:00:00Z",
         });
-        spoil(&mut bench);
         s.profiles.set_bench(
             profile_key(&machine),
             &id,
@@ -93,10 +84,6 @@ fn bench_with(h: &mut H, machine: &str, id: &str, pps: f64, spoil: fn(&mut Value
         );
         s.run_order_changed();
     });
-}
-
-fn bench(h: &mut H, machine: &str, id: &str, pps: f64) {
-    bench_with(h, machine, id, pps, |_| {});
 }
 
 fn order(h: &H) -> (Vec<String>, RunOrderReason) {
@@ -201,63 +188,6 @@ fn custom_runs_as_configured() {
     );
 }
 
-/// Only a confirmed benchmark counts as one: proven by this release's rules, complete,
-/// measured as the machine runs the row now (recipe, precision mode, hardware,
-/// placement). Anything else is no rate (and a row with no rate keeps the order
-/// configured).
-#[test]
-fn only_a_confirmed_benchmark_is_a_rate() {
-    type Spoil = (&'static str, fn(&mut Value));
-    let spoiled: [Spoil; 9] = [
-        ("an older release's result", |b| {
-            b.as_object_mut().unwrap().remove("verified_by");
-        }),
-        ("other rules", |b| b["verified_by"] = json!(VERIFIED_BY + 1)),
-        ("an incomplete search", |b| {
-            b["outcome"] = json!("incomplete")
-        }),
-        ("an estimate", |b| b["outcome"] = json!("estimate")),
-        ("no outcome", |b| {
-            b.as_object_mut().unwrap().remove("outcome");
-        }),
-        ("a summary that does not say what it measured", |b| {
-            b.as_object_mut().unwrap().remove("identity");
-        }),
-        ("other hardware", |b| {
-            b["identity"]["hardware"]["host"]["gpu"] = json!("Another GPU")
-        }),
-        ("another precision mode", |b| {
-            b["identity"]["mode"] = json!("auto-speed")
-        }),
-        ("another placement", |b| {
-            b["identity"]["placement"] = json!({"engine": "gpu:0"})
-        }),
-    ];
-    for (what, spoil) in spoiled {
-        // On hayai-nova (g-1), whose precision mode a result is judged by.
-        let mut h = pair_harness();
-        h.at(0.0);
-        let _p = h.connect("box", 1);
-        bench(&mut h, "box", "g-2", 2.0);
-        bench_with(&mut h, "box", "g-1", 1.0, spoil);
-        assert_eq!(rate_of(&h.s, "box", "g-1"), None, "{what}");
-        assert_eq!(
-            order(&h),
-            (ids(&["g-1", "g-2"]), RunOrderReason::Waiting),
-            "{what}"
-        );
-    }
-    // A broken rate is no rate.
-    for pps in [0.0, -1.0] {
-        let mut h = pair_harness();
-        h.at(0.0);
-        let _p = h.connect("box", 1);
-        bench(&mut h, "box", "g-1", 1.0);
-        bench(&mut h, "box", "g-2", pps);
-        assert_eq!(order(&h).1, RunOrderReason::Waiting, "{pps}");
-    }
-}
-
 /// A benchmark of another recipe (the row was edited since) is no rate of the row.
 #[test]
 fn a_stale_recipe_is_no_rate() {
@@ -266,8 +196,7 @@ fn a_stale_recipe_is_no_rate() {
     let _p = h.connect("box", 1);
     bench(&mut h, "box", "g-1", 1.0);
     h.run(|s| {
-        let bench = json!({"pages_per_second": 2.0, "verified_by": VERIFIED_BY,
-            "outcome": "complete", "hardware": s.bench_hardware("box")});
+        let bench = json!({"pages_per_second": 2.0, "precision": "fp32"});
         let other = ("paddle-manga".to_string(), "ppocr-manga".to_string(), None);
         s.profiles
             .set_bench("box", "g-2", bench.as_object().unwrap(), Some(&other));
@@ -312,56 +241,36 @@ fn a_slow_rate_counts() {
     );
 }
 
-/// Volumes `machine` ran of row `id`, `pages` each in `seconds`, as they are kept for
-/// the run order: `as_now` with what the machine runs the row as now, else spoiled.
-fn ran(h: &mut H, machine: &str, id: &str, pages: i64, seconds: f64, spoil: fn(&mut Value)) {
+/// Volumes `machine` ran of row `id`, `pages` in `seconds` each, as the queue keeps them
+/// (its profile's `runs`).
+fn ran(h: &mut H, machine: &str, id: &str, pages: i64, seconds: f64) {
     let (machine, id) = (machine.to_string(), id.to_string());
     h.run(move |s| {
         let row = s.settings.rows.iter().find(|r| r.id == id).unwrap().clone();
-        let mut identity = s.order_identity_of(&machine, &row).unwrap();
-        spoil(&mut identity);
-        s.profiles.record_order_run(
+        s.profiles.record_run(
             profile_key(&machine),
             &id,
-            Some(&row.output_affecting()),
-            &identity,
             pages,
             seconds,
+            None,
+            Some(&row.output_affecting()),
+            false,
             100.0,
         );
         s.run_order_changed();
     });
 }
 
-/// With no benchmark, what a machine's volumes really ran at is its rate; a confirmed
-/// benchmark is preferred to it, never added to it. The queue's own record of volumes
-/// (`runs`, read by its estimates) says nothing about how they ran, and is no rate of
-/// the order.
+/// With no benchmark, what a machine's volumes really ran at is its rate; a benchmark
+/// is preferred to it, never added to it.
 #[test]
 fn volumes_run_are_a_rate_and_a_benchmark_wins() {
     let mut h = pair_harness();
     h.at(0.0);
     let _p = h.connect("box", 1);
-    h.run(|s| {
-        for row in s.settings.rows.clone() {
-            s.profiles.record_run(
-                "box",
-                &row.id,
-                10,
-                1.0,
-                None,
-                Some(&row.output_affecting()),
-                false,
-                100.0,
-            );
-        }
-        s.run_order_changed();
-    });
-    assert_eq!(rate_of(&h.s, "box", "g-1"), None);
-    assert_eq!(order(&h).1, RunOrderReason::Waiting);
     // g-1 at 1 page a second, g-2 at 4.
-    ran(&mut h, "box", "g-1", 10, 10.0, |_| {});
-    ran(&mut h, "box", "g-2", 10, 2.5, |_| {});
+    ran(&mut h, "box", "g-1", 10, 10.0);
+    ran(&mut h, "box", "g-2", 10, 2.5);
     assert_eq!(
         rate_of(&h.s, "box", "g-2"),
         Some((4.0, RateBasis::Processing))
@@ -375,42 +284,111 @@ fn volumes_run_are_a_rate_and_a_benchmark_wins() {
     assert_eq!(order(&h), (ids(&["g-1", "g-2"]), RunOrderReason::Measured));
 }
 
-/// Volumes that ran as anything other than the machine runs the row now (another
-/// precision mode, other hardware, another placement) are no rate; a volume that runs
-/// otherwise starts the record again rather than mix with it.
+/// The rates the order is decided from are the speeds the admin panel shows for each
+/// model on each machine (`preset_speeds`), unrounded: the same machines, the same rows,
+/// a benchmark where the profile accepts one, else real throughput. This server (a
+/// benchmark in its own `.ocr-bench.json`, another in its profile), a connected
+/// processor, a remembered one, a stale recipe and a disabled row.
 #[test]
-fn volumes_run_otherwise_are_no_rate() {
-    type Spoil = (&'static str, fn(&mut Value));
-    let spoiled: [Spoil; 3] = [
-        ("another precision mode", |i| {
-            i["mode"] = json!("auto-speed")
-        }),
-        ("other hardware", |i| {
-            i["hardware"]["host"]["cpu"] = json!("Another CPU")
-        }),
-        ("another placement", |i| {
-            i["placement"] = json!({"engine": "gpu:0"})
-        }),
+fn the_order_reads_the_speeds_the_panel_shows() {
+    let mut rows = vec![
+        primary(),
+        presets::layer_row("ppocr-manga", "g-2", "ppocr-manga", false),
+        presets::layer_row("paddle-manga", "g-3", "ppocr-manga", false),
     ];
-    for (what, spoil) in spoiled {
-        let mut h = pair_harness();
-        h.at(0.0);
-        let _p = h.connect("box", 1);
-        bench(&mut h, "box", "g-2", 2.0);
-        ran(&mut h, "box", "g-1", 10, 1.0, spoil);
-        assert_eq!(rate_of(&h.s, "box", "g-1"), None, "{what}");
-        assert_eq!(order(&h).1, RunOrderReason::Waiting, "{what}");
-        // Ten pages in ten seconds as it runs now: only these count.
-        ran(&mut h, "box", "g-1", 10, 10.0, |_| {});
-        assert_eq!(
-            rate_of(&h.s, "box", "g-1"),
-            Some((1.0, RateBasis::Processing)),
-            "{what}"
-        );
-        // And the other way back: the window starts again, the 1 a second is gone.
-        ran(&mut h, "box", "g-1", 10, 1.0, spoil);
-        assert_eq!(rate_of(&h.s, "box", "g-1"), None, "{what}");
+    rows[2].enabled = false;
+    let mut h = harness(rows);
+    h.at(0.0);
+    let mut settings = h.s.settings.clone();
+    settings.local_processing = true;
+    h.s.handle(Msg::Apply {
+        settings: Box::new(settings),
+        reply: None,
+    });
+    // This server: g-1 benchmarked here (the saved full result), g-2 in its profile.
+    let storage = h.storage();
+    bunko_sched::bench_file::BenchFile::new(&storage)
+        .save(
+            "g-1",
+            json!({"processor": null, "best": {"pages_per_second": 0.7},
+                "baseline": {"pages_per_second": 0.5}})
+            .as_object()
+            .unwrap()
+            .clone(),
+            &ids(&["g-1", "g-2", "g-3"]),
+        )
+        .unwrap();
+    bench(&mut h, "local", "g-2", 1.3);
+    // A processor connected now: a benchmark of g-1, volumes of g-2, both of g-3 (off).
+    let _p = h.connect("box", 1);
+    bench(&mut h, "box", "g-1", 2.25);
+    ran(&mut h, "box", "g-2", 7, 3.0);
+    ran(&mut h, "box", "g-3", 5, 2.0);
+    bench(&mut h, "box", "g-3", 0.9);
+    // One remembered: volumes of g-1, and a benchmark of g-2 for another recipe.
+    remember(&mut h, "attic");
+    ran(&mut h, "attic", "g-1", 11, 7.0);
+    h.run(|s| {
+        let bench = json!({"pages_per_second": 9.0, "precision": "fp32"});
+        let other = ("paddle-manga".to_string(), "ppocr-manga".to_string(), None);
+        s.profiles
+            .set_bench("attic", "g-2", bench.as_object().unwrap(), Some(&other));
+        s.run_order_changed();
+    });
+    h.run(|s| s.settle_run_order());
+    let shown = h.s.preset_speeds();
+    let snapshot = h.s.rate_snapshot();
+    let machines = |v: &[Value]| -> Vec<String> {
+        v.iter()
+            .map(|m| m["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(
+        machines(&shown),
+        snapshot
+            .iter()
+            .map(|m| m.machine.clone())
+            .collect::<Vec<_>>()
+    );
+    let mut compared = 0;
+    for (m, rates) in shown.iter().zip(snapshot.iter()) {
+        let layers = m["layers"].as_array().unwrap();
+        assert_eq!(layers.len(), rates.rates.len(), "{}", rates.machine);
+        for layer in layers {
+            let id = layer["generation_id"].as_str().unwrap();
+            let rate = rates.rates[id];
+            let (shown_ppm, basis) = match layer["bench_pages_per_minute"].as_f64() {
+                Some(b) => (b, RateBasis::Benchmark),
+                None => (
+                    layer["pages_per_minute"].as_f64().unwrap(),
+                    RateBasis::Processing,
+                ),
+            };
+            assert_eq!(rate.basis, basis, "{} {id}", rates.machine);
+            assert_eq!(
+                (rate.pages_per_second * 600.0).round() / 10.0,
+                shown_ppm,
+                "{} {id}",
+                rates.machine
+            );
+            compared += 1;
+        }
     }
+    assert_eq!(compared, 6, "{shown:?}");
+    // Exactly, unrounded, for the ones set here.
+    assert_eq!(
+        rate_of(&h.s, "local", "g-1"),
+        Some((0.7, RateBasis::Benchmark))
+    );
+    assert_eq!(
+        rate_of(&h.s, "box", "g-2"),
+        Some((7.0 / 3.0, RateBasis::Processing))
+    );
+    assert_eq!(rate_of(&h.s, "attic", "g-2"), None, "another recipe");
+    assert_eq!(
+        rate_of(&h.s, "attic", "g-1"),
+        Some((11.0 / 7.0, RateBasis::Processing))
+    );
 }
 
 /// A volume finishing gives its machine a rate of the row, and the order is decided
@@ -479,8 +457,8 @@ fn a_disabled_row_is_not_ordered() {
     assert_eq!(rate_of(&h.s, "box", "g-3").map(|r| r.0), Some(9.0));
 }
 
-/// A real benchmark: what it stores is a confirmed rate, and its arrival decides the
-/// order again.
+/// A real benchmark: what it stores is a rate, and its arrival decides the order
+/// again.
 #[test]
 fn a_finished_benchmark_decides_the_order() {
     let mut h = pair_harness();
@@ -864,9 +842,9 @@ fn a_warm_session_takes_no_slower_job_once_the_order_turns() {
     assert!(queue(&mut h).is_empty(), "every job ran");
 }
 
-/// An earlier job this machine cannot read (its release predates the volume's page
-/// format) drains nothing: the session keeps taking its own row rather than drain and
-/// reopen for a job it will never be given.
+/// Earlier jobs this machine cannot take drain nothing: one it cannot read (its release
+/// predates the volume's page format) and one it reads but gave back. The session keeps
+/// taking its own row rather than drain and reopen for a job it will never be given.
 #[test]
 fn an_earlier_job_the_machine_cannot_read_drains_nothing() {
     let mut h = pair_harness();
@@ -881,8 +859,24 @@ fn an_earlier_job_the_machine_cannot_read_drains_nothing() {
         .unwrap();
     }
     h.add_jxl("B/J1.cbz", 2);
+    // And one it reads but gave back: its main file is there, it owes only g-2.
+    h.add("C/V1.cbz", 2);
+    std::fs::write(
+        h.library().join("C/V1.mokuro"),
+        r#"{"version":"0.2.5","title":"x","volume":"y","pages":[]}"#,
+    )
+    .unwrap();
     h.at(0.0);
     let mut p = h.connect_version("box", 1, "0.7.4");
+    let returned =
+        h.s.candidates(&HashSet::new(), false)
+            .into_iter()
+            .find(|j| &*j.gid == "g-2" && &*j.rel == "C/V1.cbz")
+            .expect("C/V1 owes g-2");
+    h.s.returned_by
+        .entry(returned)
+        .or_default()
+        .insert(p.pid.clone());
     bench(&mut h, "box", "g-2", 2.0);
     let mut w = Worker::default();
     w.take(&mut h, &mut p);
@@ -892,6 +886,10 @@ fn an_earlier_job_the_machine_cannot_read_drains_nothing() {
     assert!(
         queue(&mut h).contains(&("g-2".to_string(), "B/J1.cbz".to_string())),
         "the earlier job is there, for a machine that reads it"
+    );
+    assert!(
+        queue(&mut h).contains(&("g-2".to_string(), "C/V1.cbz".to_string())),
+        "and the one it gave back, for another machine"
     );
     let sid = w.waiting[0].sid.clone();
     assert_eq!(h.s.sessions[&sid].draining, None);
@@ -1029,215 +1027,6 @@ fn register_as(h: &mut H, name: &str, cpu: &str) -> String {
         bunko_server::ocr::sched::RegisterOutcome::Ok(r) => r.processor_id,
         other => panic!("register refused: {other:?}"),
     }
-}
-
-/// A processor replaced under the same name by another machine: what the old one
-/// measured is no rate, whether the new one is registered, connected, gone again or the
-/// server restarted. Back as it was, it counts again.
-#[test]
-fn a_replaced_processor_keeps_no_old_rate() {
-    let mut h = pair_harness();
-    h.at(0.0);
-    let p = h.connect("box", 1);
-    bench(&mut h, "box", "g-1", 1.0);
-    bench(&mut h, "box", "g-2", 2.0);
-    assert_eq!(order(&h).1, RunOrderReason::Measured);
-    h.s.handle(Msg::Drop {
-        pid: p.pid.clone(),
-        reason: "replaced".into(),
-    });
-    assert_eq!(
-        order(&h).1,
-        RunOrderReason::Measured,
-        "remembered as it was"
-    );
-    let pid = register_as(&mut h, "box", "Another CPU");
-    assert_eq!(order(&h).1, RunOrderReason::Waiting, "registered");
-    let (tx, _ops) = tokio::sync::mpsc::unbounded_channel();
-    let (reply, mut rx) = tokio::sync::oneshot::channel();
-    h.s.handle(Msg::SocketOpen {
-        pid: pid.clone(),
-        username: "acct-box".into(),
-        ops: tx,
-        reply,
-    });
-    rx.try_recv().unwrap().unwrap();
-    assert_eq!(order(&h).1, RunOrderReason::Waiting, "connected");
-    h.s.handle(Msg::Drop {
-        pid,
-        reason: "gone".into(),
-    });
-    assert_eq!(
-        order(&h).1,
-        RunOrderReason::Waiting,
-        "remembered as replaced"
-    );
-    assert_eq!(rate_of(&h.s, "box", "g-1"), None);
-    let mut fresh = settings(pair());
-    fresh.preset = PAIR.into();
-    let again = Scheduler::new(h.s.deps.clone(), fresh.clone());
-    assert_eq!(
-        again.run_order_reason(),
-        RunOrderReason::Waiting,
-        "restarted"
-    );
-    // The old machine back: its measurements describe it again.
-    let _p = h.connect("box", 1);
-    assert_eq!(order(&h), (ids(&["g-2", "g-1"]), RunOrderReason::Measured));
-}
-
-/// A precision mode changed in the settings: a rate measured at the old one is no rate
-/// of the row, even on a machine whose device computes in one format whatever the mode.
-#[test]
-fn a_changed_precision_mode_is_measured_again() {
-    let mut h = pair_harness();
-    h.at(0.0);
-    let _p = h.connect("box", 1);
-    bench(&mut h, "box", "g-1", 1.0);
-    bench(&mut h, "box", "g-2", 2.0);
-    assert_eq!(order(&h).1, RunOrderReason::Measured);
-    let mut settings = h.s.settings.clone();
-    settings.rows[0].precision = "auto-speed".into();
-    h.s.handle(Msg::Apply {
-        settings: Box::new(settings),
-        reply: None,
-    });
-    assert_eq!(rate_of(&h.s, "box", "g-1"), None);
-    assert_eq!(order(&h).1, RunOrderReason::Waiting);
-}
-
-/// A device placement saved for one processor: what was measured at the old placement
-/// is no rate there.
-#[test]
-fn a_placement_saved_for_a_processor_is_measured_again() {
-    let mut h = pair_harness();
-    h.at(0.0);
-    let _p = h.connect("box", 1);
-    bench(&mut h, "box", "g-1", 1.0);
-    bench(&mut h, "box", "g-2", 2.0);
-    assert_eq!(order(&h).1, RunOrderReason::Measured);
-    h.run(|s| {
-        let row = s.row("g-1").unwrap().clone();
-        let pools = json!({"stage_workers": {}, "queue_capacity": {},
-            "stage_device": {"engine": "cpu"}});
-        s.profiles.set_pools(
-            "box",
-            "g-1",
-            pools.as_object().unwrap(),
-            Some(&row.output_affecting()),
-            false,
-            false,
-        );
-        s.run_order_changed();
-    });
-    assert_eq!(rate_of(&h.s, "box", "g-1"), None);
-    assert_eq!(order(&h).1, RunOrderReason::Waiting);
-}
-
-/// This server's result as an earlier release stored it: a profile summary that does
-/// not say what it measured, and the full result in `.ocr-bench.json`, which does.
-fn saved_result(h: &mut H, id: &str, pps: f64, spoil: fn(&mut Value)) {
-    let id = id.to_string();
-    h.run(move |s| {
-        let row = s.row(&id).unwrap().clone();
-        let summary = json!({"pages_per_second": pps, "precision": "fp32",
-            "at": "2026-12-01T00:00:00Z"});
-        s.profiles.set_bench(
-            profile_key("local"),
-            &id,
-            summary.as_object().unwrap(),
-            Some(&row.output_affecting()),
-        );
-        let hardware = s.order_identity_of("local", &row).unwrap()["hardware"].clone();
-        let mut full = json!({
-            "state": "done",
-            "key": id,
-            "generation": id,
-            "processor": "local",
-            "autobench": false,
-            "precision_only": false,
-            "spec": row.to_value(),
-            "hardware": hardware,
-            "outcome": "complete",
-            "verified_by": VERIFIED_BY,
-            "best": {"pages_per_second": pps, "stage_workers": {}, "queue_capacity": {},
-                "stage_device": {}},
-        });
-        spoil(&mut full);
-        let ids: Vec<String> = s.settings.rows.iter().map(|r| r.id.clone()).collect();
-        bunko_sched::bench_file::BenchFile::new(&s.storage())
-            .save(&id, full.as_object().unwrap().clone(), &ids)
-            .unwrap();
-        s.run_order_changed();
-    });
-}
-
-fn local_pair() -> H {
-    let mut h = pair_harness();
-    h.at(0.0);
-    remember(&mut h, "local");
-    let mut settings = h.s.settings.clone();
-    settings.local_processing = true;
-    h.s.handle(Msg::Apply {
-        settings: Box::new(settings),
-        reply: None,
-    });
-    h
-}
-
-/// Upgraded from a release whose profile summary did not say what it measured: this
-/// server's full result counts when it proves what it measured, as this server runs
-/// the row now. One that does not is left out; a current summary is used, never added
-/// to the full result.
-#[test]
-fn this_servers_saved_result_counts_when_it_proves_what_it_measured() {
-    let mut h = local_pair();
-    saved_result(&mut h, "g-1", 1.0, |_| {});
-    saved_result(&mut h, "g-2", 2.0, |_| {});
-    assert_eq!(
-        rate_of(&h.s, "local", "g-1"),
-        Some((1.0, RateBasis::Benchmark))
-    );
-    assert_eq!(order(&h), (ids(&["g-2", "g-1"]), RunOrderReason::Measured));
-
-    type Spoil = (&'static str, fn(&mut Value));
-    let stale: [Spoil; 7] = [
-        ("measured on other hardware", |d| {
-            d["hardware"]["host"]["cpu"] = json!("Another CPU")
-        }),
-        ("another recipe", |d| {
-            d["spec"]["engine"] = json!("paddle-manga")
-        }),
-        ("another precision mode", |d| {
-            d["spec"]["precision"] = json!("auto-speed")
-        }),
-        ("another placement", |d| {
-            d["best"]["stage_device"] = json!({"engine": "gpu:0"})
-        }),
-        ("unproven", |d| d["outcome"] = json!("unverified")),
-        ("proven by other rules", |d| {
-            d["verified_by"] = json!(VERIFIED_BY - 1)
-        }),
-        ("not kept", |d| d["superseded"] = json!("the row changed")),
-    ];
-    for (what, spoil) in stale {
-        let mut h = local_pair();
-        saved_result(&mut h, "g-1", 1.0, spoil);
-        saved_result(&mut h, "g-2", 2.0, |_| {});
-        assert_eq!(rate_of(&h.s, "local", "g-1"), None, "{what}");
-        assert_eq!(order(&h).1, RunOrderReason::Waiting, "{what}");
-    }
-
-    // Both current: the summary's rate, once.
-    let mut h = local_pair();
-    saved_result(&mut h, "g-1", 3.0, |_| {});
-    saved_result(&mut h, "g-2", 2.0, |_| {});
-    bench(&mut h, "local", "g-1", 1.0);
-    assert_eq!(
-        rate_of(&h.s, "local", "g-1"),
-        Some((1.0, RateBasis::Benchmark))
-    );
-    assert_eq!(order(&h), (ids(&["g-2", "g-1"]), RunOrderReason::Measured));
 }
 
 /// Measured speeds that wander within a tenth of each other keep the order in force:

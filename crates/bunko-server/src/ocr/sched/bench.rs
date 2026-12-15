@@ -1580,17 +1580,6 @@ impl Scheduler {
                 .filter(|v| bunko_sched::py::truthy(Some(v)))
                 .cloned()
         };
-        // What makes it a confirmed measurement where the run order reads it
-        // ([`super::run_order`]): the rules it was proven by, its outcome, and the
-        // machine it was measured on. Only a proven result is ever stored here.
-        for k in ["verified_by", "outcome", "hardware"] {
-            if let Some(v) = run.data.get(k) {
-                bench.insert(k.into(), v.clone());
-            }
-        }
-        if let Some(identity) = super::run_order::bench_identity(&run.row, &run.data) {
-            bench.insert("identity".into(), identity);
-        }
         if let Some(p) = truthy("precision") {
             bench.insert("precision".into(), p);
         }
@@ -1965,10 +1954,24 @@ impl Scheduler {
     /// The machine as a result is tied to: its devices and their formats, and its host,
     /// as it registered them (`null` when it is not connected). Compared when a run is
     /// sent, when it finishes and whenever its result is read.
-    pub fn bench_hardware(&self, machine: &str) -> Value {
+    fn bench_hardware(&self, machine: &str) -> Value {
         self.machine_by_name(machine)
             .filter(|m| m.connected())
-            .map(|m| super::run_order::hardware_of(&m.host, &m.catalog))
+            .map(|m| {
+                // What the machine is, not which release runs on it: its devices and
+                // the host's processor, card, backend, system and cores.
+                let h = &m.host;
+                json!({
+                    "devices": m.catalog.devices,
+                    "host": {
+                        "cpu": h.cpu,
+                        "gpu": h.gpu,
+                        "backend": h.backend,
+                        "os": h.os,
+                        "cores": h.cores,
+                    },
+                })
+            })
             .unwrap_or(Value::Null)
     }
 

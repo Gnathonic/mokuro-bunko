@@ -49,10 +49,6 @@ pub struct Session {
     /// loading, or one beside the session the host killed the worker for.
     pub spawn_failed: bool,
     pub next_claim_at: f64,
-    /// What its volumes run as, for the run order's rates
-    /// ([`super::run_order::order_identity`]); None when the machine's hardware is not
-    /// known.
-    pub ran_as: Option<Value>,
 }
 
 /// One volume a session holds.
@@ -101,11 +97,6 @@ impl Scheduler {
         let row = claimed.row.clone();
         let sid = token_hex(6);
         let spec = self.row_spec(&name, &row);
-        let ran_as = super::run_order::order_identity(
-            &row,
-            &self.bench_hardware(&name),
-            super::run_order::placement_value(&spec.pools.stage_device),
-        );
         let now = self.now();
         let session = Session {
             pid: claimed.pid.clone(),
@@ -126,7 +117,6 @@ impl Scheduler {
             fatal_error: None,
             spawn_failed: false,
             next_claim_at: 0.0,
-            ran_as,
         };
         let sent = self.machines.get(&claimed.pid).is_some_and(|m| {
             m.send(Op::OpenSession {
@@ -979,7 +969,7 @@ impl Scheduler {
         };
         let first_of_session = s.completed == 0;
         s.completed += 1;
-        let (machine, local, ran_as) = (s.machine.clone(), s.local, s.ran_as.clone());
+        let (machine, local) = (s.machine.clone(), s.local);
         let mut ev = Map::new();
         ev.insert("cpu_pressure".into(), json!(cpu_pressure));
         ev.insert("other_cpu".into(), json!(other_cpu));
@@ -1034,22 +1024,6 @@ impl Scheduler {
                 record.as_ref(),
                 Some(&recipe),
                 contended,
-                now,
-            );
-        }
-        if !contended && let Some(identity) = &ran_as {
-            let key = if local {
-                LOCAL_PROFILE
-            } else {
-                profile_key(&machine)
-            };
-            self.profiles.record_order_run(
-                key,
-                &entry.row.id,
-                Some(&recipe),
-                identity,
-                i64::from(pages),
-                seconds,
                 now,
             );
         }

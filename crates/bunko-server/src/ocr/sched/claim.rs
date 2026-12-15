@@ -1114,46 +1114,32 @@ impl Scheduler {
             && !by_volume
         {
             let mine = rank.get(g).copied().unwrap_or(rank.len());
-            let ranks: Vec<usize> = proposed
+            // The earlier jobs this machine would be given: ranked before this row, on
+            // a row not stopped, backed off or waiting for a measurement there, one it
+            // runs, not left to a faster lane and not one it gave back.
+            let earlier: Vec<Job> = proposed
                 .iter()
-                .map(|j| {
+                .filter(|j| {
                     rank.get(&self.job_key(j).generation_id)
                         .copied()
                         .unwrap_or(rank.len())
+                        < mine
+                        && !self.stopped.contains(&(j.gid.to_string(), mname.clone()))
+                        && !backed_off.contains(&*j.gid)
+                        && !unmeasured.contains(&*j.gid)
+                        && offered.get(&*j.gid) == Some(&true)
+                        && !eft.skip.contains(j)
+                        && !self.returned_by.get(j).is_some_and(|by| by.contains(&pid))
                 })
+                .cloned()
                 .collect();
-            preempt = proposed.iter().zip(ranks).any(|(j, r)| {
-                r < mine
-                    && !self.stopped.contains(&(j.gid.to_string(), mname.clone()))
-                    && !backed_off.contains(&*j.gid)
-                    && !unmeasured.contains(&*j.gid)
-                    && offered.get(&*j.gid) == Some(&true)
-                    // Not a job left to a faster lane or one this machine gave back:
-                    // the session would drain, reopen on its own row and drain again.
-                    && !eft.skip.contains(j)
-                    && !self.returned_by.get(j).is_some_and(|by| by.contains(&pid))
-            });
-            if preempt {
-                // The session takes no more of its own row: it drains now, for an
-                // earlier job this machine can start. One it may not retry or cannot
-                // read drains nothing (else each reopening drains again); one whose
-                // pages are still being read holds the lane until they are.
-                let earlier: Vec<Job> = proposed
-                    .iter()
-                    .filter(|j| {
-                        rank.get(&self.job_key(j).generation_id)
-                            .copied()
-                            .unwrap_or(rank.len())
-                            < mine
-                            && *j.gid != *g
-                    })
-                    .cloned()
-                    .collect();
-                match self.earlier_ready(&pid, &earlier) {
-                    Some(true) => return (None, true),
-                    None => return (None, false),
-                    Some(false) => preempt = false,
-                }
+            // The session takes no more of its own row and drains, for one of those
+            // same jobs that the machine may try and is known to read. One it may not
+            // retry, cannot read or whose pages are not known yet drains nothing (else
+            // each reopening would drain again): the session runs on, and a later claim
+            // drains once the job is known to be readable.
+            if self.earlier_ready(&pid, &earlier) {
+                return (None, true);
             }
         }
         let mut ordered = proposed.clone();
@@ -1276,21 +1262,11 @@ impl Scheduler {
         }
     }
 
-    /// Whether machine `pid` could start one of `jobs` now: Some(true) when it may try
-    /// one and reads its pages, None when one waits only for its pages to be read.
-    fn earlier_ready(&mut self, pid: &str, jobs: &[Job]) -> Option<bool> {
-        let mut reading = false;
-        for job in jobs {
-            if !self.may_retry_on(pid, job) {
-                continue;
-            }
-            match self.machine_reading(pid, job) {
-                Some(true) => return Some(true),
-                Some(false) => {}
-                None => reading = true,
-            }
-        }
-        (!reading).then_some(false)
+    /// Whether machine `pid` could start one of `jobs` now: it may try it again and its
+    /// release is known to read its pages.
+    fn earlier_ready(&mut self, pid: &str, jobs: &[Job]) -> bool {
+        jobs.iter()
+            .any(|job| self.may_retry_on(pid, job) && self.machine_reading(pid, job) == Some(true))
     }
 
     fn take(&mut self, lane: &Lane, machine: &str, job: &Job, row: Generation) {

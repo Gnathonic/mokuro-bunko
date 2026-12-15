@@ -21,7 +21,7 @@ use super::{AdminState, ApiRequest, blocking, json_response, ok, save_config};
 use bunko_core::Config;
 use bunko_core::engines::{self, MachineMemory};
 use bunko_core::generations::Generation;
-use bunko_core::presets::{self, Preset, PresetPlan};
+use bunko_core::presets::{self, Preset, PresetPlan, RunOrderReason};
 use serde_json::{Map, Value, json};
 
 pub use crate::ocr::sched::run_order::combined_rates;
@@ -43,16 +43,25 @@ fn machine_label(m: &MachineRates) -> String {
 /// and why (`configured`, `waiting` for every layer of the preset to be measured, or
 /// `measured`: fastest first).
 ///
-/// `current` is the order in force, as the scheduler keeps it (None for a list that is
-/// not in force yet, a preview).
+/// `decided` is the scheduler's own decision ([`OcrAdmin::run_order`]): taken as it is
+/// when it orders exactly these rows. Otherwise (a preview of other rows, a scheduler
+/// that has not taken a saved change yet, none at all) the order is decided afresh from
+/// `rates`.
 pub fn run_order_value(
     stored: &str,
     rows: &[Generation],
     rates: &[MachineRates],
-    current: Option<&[String]>,
+    decided: Option<&(Vec<String>, RunOrderReason)>,
 ) -> Value {
-    let (ids, reason) =
-        presets::effective_order_from(stored, rows, &combined_rates(rates), current);
+    let fresh = presets::effective_order_from(stored, rows, &combined_rates(rates), None);
+    let (ids, reason) = match decided {
+        Some((ids, reason))
+            if ids.len() == fresh.0.len() && fresh.0.iter().all(|id| ids.contains(id)) =>
+        {
+            (ids.clone(), *reason)
+        }
+        _ => fresh,
+    };
     let name = |id: &String| {
         rows.iter()
             .find(|r| &r.id == id)
@@ -174,7 +183,8 @@ fn layer_value(
 pub fn merge_payload(body: &mut Map<String, Value>, ocr: &dyn OcrAdmin, config: &Config) {
     let offered = ocr.license_classes(config);
     let machines = ocr.machine_memory(config);
-    let rates = ocr.layer_rates(config);
+    let facts = ocr.run_order(config);
+    let rates = facts.rates;
     let card = |p: &presets::Preset, label: String, blurb: &str| {
         let layers: Vec<Value> = p
             .layers
@@ -260,7 +270,7 @@ pub fn merge_payload(body: &mut Map<String, Value>, ocr: &dyn OcrAdmin, config: 
             &config.ocr.preset,
             &config.ocr.generations,
             &rates,
-            ocr.run_order_in_force(config).as_deref(),
+            facts.decided.as_ref(),
         ),
     );
 }
@@ -289,6 +299,7 @@ fn preview(
     before: &[Generation],
     plan: &PresetPlan,
     rates: &[MachineRates],
+    decided: Option<&(Vec<String>, RunOrderReason)>,
     machines: &[(String, MachineMemory)],
 ) -> Value {
     let brief = |ids: &[String], rows: &[Generation]| -> Vec<Value> {
@@ -334,7 +345,7 @@ fn preview(
     let configured: Vec<&str> = bunko_core::generations::enabled_generations(&plan.rows)
         .map(|r| r.name.as_str())
         .collect();
-    let run = run_order_value(p.id, &plan.rows, rates, None);
+    let run = run_order_value(p.id, &plan.rows, rates, decided);
     let primary_id = plan
         .rows
         .iter()
@@ -422,10 +433,23 @@ pub async fn apply(s: &AdminState, req: &ApiRequest) -> axum::response::Response
                 ),
             );
         }
-        let rates = ocr.layer_rates(&current);
+        let facts = ocr.run_order(&current);
         let machines = ocr.machine_memory(&current);
         let plan = presets::apply_preset(p, &current.ocr.generations);
-        let shown = preview(p, &current.ocr.generations, &plan, &rates, &machines);
+        let as_values = |g: &[Generation]| g.iter().map(Generation::to_value).collect::<Vec<_>>();
+        // The preset the list already holds, unchanged: it keeps the order in force, so
+        // the preview shows that one. Any real change is decided afresh.
+        let unchanged = current.ocr.preset == p.id
+            && as_values(&plan.rows) == as_values(&current.ocr.generations);
+        let decided = facts.decided.as_ref().filter(|_| unchanged);
+        let shown = preview(
+            p,
+            &current.ocr.generations,
+            &plan,
+            &facts.rates,
+            decided,
+            &machines,
+        );
         if dry_run {
             return ok(json!({"success": true, "dry_run": true, "preview": shown}));
         }
@@ -448,7 +472,6 @@ pub async fn apply(s: &AdminState, req: &ApiRequest) -> axum::response::Response
                 return json_response(e.status, &e.body);
             }
         };
-        let as_values = |g: &[Generation]| g.iter().map(Generation::to_value).collect::<Vec<_>>();
         let changed = as_values(&parsed.rows) != as_values(&current.ocr.generations);
         {
             let mut cfg = s2.core().config.write();
