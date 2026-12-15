@@ -1396,3 +1396,180 @@ fn rows_keep_what_an_end_record_search_reads() {
         );
     }
 }
+
+/// A filesystem reading the tests set.
+struct Probe(Arc<std::sync::atomic::AtomicU64>);
+
+impl bunko_remote::disk::DiskSpace for Probe {
+    fn space(&self, _: &Path) -> std::io::Result<bunko_remote::disk::Space> {
+        Ok(bunko_remote::disk::Space {
+            total: 1 << 40,
+            available: self.0.load(std::sync::atomic::Ordering::SeqCst),
+        })
+    }
+}
+
+/// Rows an older version wrote (the whole 256 KiB read) shrink to their directory at
+/// the next start; listings still read nothing. With too little free space the
+/// index keeps its size (and says so) until there is room; then it shrinks.
+#[test]
+fn old_rows_shrink_and_the_index_gives_the_space_back_when_there_is_room() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const OLD_ROWS: usize = 64;
+    let (zip, members) = archive(3, 2 << 20, 110);
+    let tmp = TempDir::new().unwrap();
+    let free = Arc::new(AtomicU64::new(0));
+    let cfg = || {
+        let mut c = config(&tmp);
+        c.upkeep = false;
+        c.disk = bunko_remote::disk::DiskProbe::new(Probe(free.clone()));
+        c
+    };
+    let fake = || {
+        let f = FakeBackend::webdav_cas();
+        f.reader_put(&format!("{FOLDER}/S/v.cbz"), &zip);
+        f
+    };
+    let list = |store: &Arc<RemoteStore<FakeBackend>>| {
+        let mut f = store.open(&store.root().join("S/v.cbz")).unwrap();
+        assert_eq!(read_central_directory(&mut f).unwrap().len(), members.len());
+    };
+    {
+        let store = RemoteStore::open(cfg(), fake()).unwrap();
+        assert!(store.wait_steady(WAIT));
+        list(&store);
+        assert!(store.upkeep_now());
+    }
+    // As an older version left the index: the whole tail read in every row.
+    let index = tmp.path().join("cloud/s/index.sqlite");
+    {
+        let db = rusqlite::Connection::open(&index).unwrap();
+        let tail = &zip[zip.len() - TAIL..];
+        db.execute("UPDATE zipdir SET cd = ?1", [tail]).unwrap();
+        for i in 1..OLD_ROWS {
+            db.execute(
+                "INSERT INTO zipdir(pid, cver, eocd_off, cd) VALUES(?1, 'c', ?2, ?3)",
+                rusqlite::params![format!("gone{i}"), (zip.len() - 22) as i64, tail],
+            )
+            .unwrap();
+        }
+        db.execute("DELETE FROM meta WHERE k = 'zipdir_rule'", [])
+            .unwrap();
+        db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+    }
+    let before = std::fs::metadata(&index).unwrap().len();
+    assert!(before > (OLD_ROWS * TAIL) as u64, "{before}");
+
+    let store = RemoteStore::open(cfg(), fake()).unwrap();
+    assert!(store.wait_steady(WAIT));
+    assert_eq!(
+        store.cache_stats().zipdir_bytes,
+        (OLD_ROWS * TAIL) as u64,
+        "not trimmed before the upkeep runs"
+    );
+    // No room to compact: the rows shrink, the file does not grow, and the status
+    // says it is larger than its contents.
+    assert!(!store.upkeep_now());
+    let per_row = (zip.len() - cd_offset(&zip)) as u64;
+    assert_eq!(store.cache_stats().zipdir_bytes, OLD_ROWS as u64 * per_row);
+    let st = store.index_stats();
+    let bunko_remote::upkeep::IndexUpkeep::WaitingForRoom { need } = st.upkeep else {
+        panic!("{st:?}")
+    };
+    assert!(
+        st.reclaimable_bytes > (OLD_ROWS * TAIL / 2) as u64,
+        "{st:?}"
+    );
+    assert!(std::fs::metadata(&index).unwrap().len() <= before);
+    store.backend().reset_calls();
+    list(&store);
+    assert_eq!(
+        store.backend().calls(FakeOp::Read),
+        0,
+        "listed from the trimmed row"
+    );
+
+    // Room again: the next upkeep compacts.
+    free.store(need, Ordering::SeqCst);
+    assert!(store.upkeep_now());
+    let after = std::fs::metadata(&index).unwrap().len();
+    assert!(after < before / 4, "{before} -> {after}");
+    assert_eq!(
+        store.index_stats().upkeep,
+        bunko_remote::upkeep::IndexUpkeep::Done
+    );
+    store.backend().reset_calls();
+    list(&store);
+    assert_eq!(store.backend().calls(FakeOp::Read), 0);
+}
+
+/// Measurement, run by hand (`--run-ignored only`): the upkeep of an index holding a
+/// few thousand rows an older version wrote. Prints sizes and times.
+#[test]
+#[ignore = "a measurement: writes about 800 MB"]
+fn measure_the_upkeep_of_old_rows() {
+    use std::sync::atomic::AtomicU64;
+    const ROWS: usize = 3000;
+    let (zip, members) = archive(3, 2 << 20, 120);
+    let tmp = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let free = Arc::new(AtomicU64::new(u64::MAX / 4));
+    let cfg = || {
+        let mut c = config(&tmp);
+        c.upkeep = false;
+        c.disk = bunko_remote::disk::DiskProbe::new(Probe(free.clone()));
+        c
+    };
+    let fake = || {
+        let f = FakeBackend::webdav_cas();
+        f.reader_put(&format!("{FOLDER}/S/v.cbz"), &zip);
+        f
+    };
+    {
+        let store = RemoteStore::open(cfg(), fake()).unwrap();
+        assert!(store.wait_steady(WAIT));
+        let mut f = store.open(&store.root().join("S/v.cbz")).unwrap();
+        assert_eq!(read_central_directory(&mut f).unwrap().len(), members.len());
+        assert!(store.upkeep_now());
+    }
+    let index = tmp.path().join("cloud/s/index.sqlite");
+    {
+        let mut db = rusqlite::Connection::open(&index).unwrap();
+        let tail = &zip[zip.len() - TAIL..];
+        let tx = db.transaction().unwrap();
+        tx.execute("UPDATE zipdir SET cd = ?1", [tail]).unwrap();
+        for i in 1..ROWS {
+            tx.execute(
+                "INSERT INTO zipdir(pid, cver, eocd_off, cd) VALUES(?1, 'c', ?2, ?3)",
+                rusqlite::params![format!("gone{i}"), (zip.len() - 22) as i64, tail],
+            )
+            .unwrap();
+        }
+        tx.execute("DELETE FROM meta WHERE k = 'zipdir_rule'", [])
+            .unwrap();
+        tx.commit().unwrap();
+        db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+    }
+    let len = || std::fs::metadata(&index).unwrap().len();
+    let before = len();
+    let store = RemoteStore::open(cfg(), fake()).unwrap();
+    assert!(store.wait_steady(WAIT));
+    free.store(0, std::sync::atomic::Ordering::SeqCst);
+    let t0 = Instant::now();
+    assert!(!store.upkeep_now());
+    let trim = t0.elapsed();
+    let trimmed = len();
+    let st = store.index_stats();
+    free.store(u64::MAX / 4, std::sync::atomic::Ordering::SeqCst);
+    let t1 = Instant::now();
+    assert!(store.upkeep_now());
+    let compact = t1.elapsed();
+    let after = len();
+    let c = store.cache_stats();
+    eprintln!(
+        "MEASURE rows={ROWS} index_before={before} after_trim={trimmed} (reclaimable {}) \
+         after_compaction={after} zipdir_bytes={} trim={trim:?} compaction={compact:?}",
+        st.reclaimable_bytes, c.zipdir_bytes
+    );
+}

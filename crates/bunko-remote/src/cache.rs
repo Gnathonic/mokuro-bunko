@@ -73,6 +73,9 @@ fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     })
 }
 
+/// The WAL size SQLite cuts `index.sqlite-wal` back to after a checkpoint.
+pub(crate) const JOURNAL_LIMIT: i64 = 4 << 20;
+
 /// A second connection to `index.sqlite` for the cache tables, so cache traffic does
 /// not wait on the feed's lock of the [`crate::index::Index`].
 pub(crate) struct CacheDb(Mutex<Connection>);
@@ -84,6 +87,9 @@ impl CacheDb {
         conn.busy_timeout(Duration::from_secs(5)).map_err(db_io)?;
         conn.pragma_update(None, "synchronous", "NORMAL")
             .map_err(db_io)?;
+        // A WAL that grew (a big write) is cut back once it is reset.
+        conn.pragma_update(None, "journal_size_limit", JOURNAL_LIMIT)
+            .map_err(db_io)?;
         Ok(CacheDb(Mutex::new(conn)))
     }
 
@@ -93,6 +99,13 @@ impl CacheDb {
             .ok()
     }
 
+    /// `f` on the connection, its error kept.
+    pub(crate) fn try_with<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        f(&self.0.lock())
+    }
 }
 
 // ---- hashing ----------------------------------------------------------------------
@@ -393,6 +406,14 @@ fn trimmed(t: &ZipTail) -> ZipTail {
         eocd_off: t.eocd_off,
         bytes: t.bytes[(keep - t.start) as usize..].to_vec(),
     }
+}
+
+/// How many leading bytes of a stored `zipdir` row (the file's last `cd.len()`
+/// bytes) the trim rule drops: the row read as a tail at an offset far enough in that
+/// any directory it describes starts inside the file.
+pub(crate) fn row_trim(cd: &[u8]) -> usize {
+    const BASE: u64 = 1 << 48;
+    (directory_start(cd, BASE) - BASE) as usize
 }
 
 /// Archive directories per `(pid, cver)` in the `zipdir` table, with a small

@@ -127,6 +127,8 @@ pub trait CloudStore: Send + Sync {
     /// The change feed's poll cadence now (§5.3).
     fn poll_cadence(&self) -> bunko_remote::PollCadence;
     fn cache_stats(&self) -> CacheStats;
+    /// `index.sqlite`: its size, unused part, upkeep.
+    fn index_stats(&self) -> bunko_remote::upkeep::IndexStats;
     /// Block (a content-kind call: never from inside an async task) until the change
     /// feed is steady; false on timeout.
     fn wait_steady(&self, timeout: Duration) -> bool;
@@ -187,6 +189,9 @@ impl<B: Backend> CloudStore for RemoteStore<B> {
     }
     fn cache_stats(&self) -> CacheStats {
         RemoteStore::cache_stats(self)
+    }
+    fn index_stats(&self) -> bunko_remote::upkeep::IndexStats {
+        RemoteStore::index_stats(self)
     }
     fn wait_steady(&self, timeout: Duration) -> bool {
         RemoteStore::wait_steady(self, timeout)
@@ -455,6 +460,7 @@ impl StoreHandle {
                 "spool_bytes": c.spool_bytes,
             })
         });
+        let index = self.store.as_ref().map(|s| index_json(&s.index_stats()));
         let poll = self.store.as_ref().map(|s| poll_json(&s.poll_cadence()));
         let outbox = self.store.as_ref().map(|s| outbox_json(&s.outbox()));
         let series_queue = self.store.as_ref().map(|s| s.series_queue_status());
@@ -549,6 +555,7 @@ impl StoreHandle {
             "poll": poll,
             "synced_at": synced_at.map(unix_s),
             "cache": cache,
+            "index": index,
             "outbox": outbox,
             "conflicts": conflicts,
             "recent_merges": merges,
@@ -812,6 +819,57 @@ pub fn health_json(h: &Health) -> Value {
         Health::Suspect => json!({"state": "suspect"}),
         Health::LeaseHeld { by } => json!({"state": "lease-held", "by": by}),
     }
+}
+
+/// `n` bytes for a sentence (KiB, MiB, GiB).
+fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut x = n as f64;
+    let mut u = 0;
+    while x >= 1024.0 && u + 1 < UNITS.len() {
+        x /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{n} B")
+    } else {
+        format!("{x:.1} {}", UNITS[u])
+    }
+}
+
+/// `index.sqlite` in the status: its size, the part of it a compaction gives back,
+/// and the upkeep's state (`detail`: what the admin reads when the file is larger than
+/// its contents).
+fn index_json(i: &bunko_remote::upkeep::IndexStats) -> Value {
+    use bunko_remote::upkeep::IndexUpkeep as U;
+    let (state, need) = match i.upkeep {
+        U::Done => ("done", None),
+        U::Trimming => ("trimming", None),
+        U::WaitingForRoom { need } => ("waiting-for-room", Some(need)),
+        U::Retrying => ("retrying", None),
+    };
+    let detail = match i.upkeep {
+        U::WaitingForRoom { need } => Some(format!(
+            "The library index file is {} larger than its contents; it shrinks once {} are free on its disk.",
+            human_bytes(i.reclaimable_bytes),
+            human_bytes(need)
+        )),
+        U::Trimming => {
+            Some("Archive directories cached by an older version are being trimmed.".to_string())
+        }
+        U::Retrying => Some(
+            "Trimming or compacting the library index could not finish (the disk may be full); it is tried again in a few minutes."
+                .to_string(),
+        ),
+        U::Done => None,
+    };
+    json!({
+        "file_bytes": i.file_bytes,
+        "reclaimable_bytes": i.reclaimable_bytes,
+        "upkeep": state,
+        "need_free_bytes": need,
+        "detail": detail,
+    })
 }
 
 /// How often the change feed asks the provider for changes, and why (§5.3):

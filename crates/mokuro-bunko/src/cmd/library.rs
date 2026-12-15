@@ -245,6 +245,18 @@ pub fn describe(v: &Value, source: &str) -> Vec<String> {
             bytes(n("spool_bytes"))
         ));
     }
+    let i = &v["index"];
+    if i.is_object() {
+        let n = |k: &str| i[k].as_u64().unwrap_or(0);
+        let mut line = format!("Index:   {} file", bytes(n("file_bytes")));
+        if n("reclaimable_bytes") > 0 {
+            line.push_str(&format!(", {} of it unused", bytes(n("reclaimable_bytes"))));
+        }
+        if let Some(d) = text(&i["detail"]) {
+            line.push_str(&format!(": {d}"));
+        }
+        out.push(line);
+    }
     out.push(format!("(from the {source})"));
     out
 }
@@ -1264,6 +1276,20 @@ mod tests {
             "account": "me@https://dav.example/", "problem": null});
         let all = describe(&v, "configuration").join("\n");
         assert!(!all.contains("password"));
+    }
+
+    /// An index file larger than its contents says so, and when it shrinks.
+    #[test]
+    fn an_oversized_index_reads_as_a_line() {
+        let v = json!({"backend": "gdrive", "folder": "mokuro-reader", "store_id": "x",
+            "index": {"file_bytes": 1_610_612_736u64, "reclaimable_bytes": 1_590_689_792u64,
+                "upkeep": "waiting-for-room", "need_free_bytes": 130_023_424u64,
+                "detail": "The library index file is 1.5 GiB larger than its contents; it shrinks once 124.0 MiB are free on its disk."}});
+        let lines = describe(&v, "running server");
+        assert!(
+            lines.contains(&"Index:   1.5 GiB file, 1.5 GiB of it unused: The library index file is 1.5 GiB larger than its contents; it shrinks once 124.0 MiB are free on its disk.".to_string()),
+            "{lines:?}"
+        );
     }
 
     #[test]

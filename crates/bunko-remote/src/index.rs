@@ -332,6 +332,7 @@ impl Index {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.pragma_update(None, "journal_size_limit", crate::cache::JOURNAL_LIMIT)?;
         conn.execute_batch(SCHEMA)?;
         let idx = Index {
             conn,

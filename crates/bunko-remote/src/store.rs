@@ -183,6 +183,14 @@ pub struct RemoteStoreConfig {
     /// "Duplicates"; default on), as Mokuro Reader does. Merges run only once a
     /// [`crate::merge::CaseMergePolicy`] is installed; the marker says so (`dedup`).
     pub dedup: bool,
+    /// The size and free space of `dir`'s filesystem (tests inject their own).
+    pub disk: crate::disk::DiskProbe,
+    /// Run the index upkeep ([`crate::upkeep`]) in the background from the start
+    /// (default on; tests drive it with [`RemoteStore::upkeep_now`]).
+    pub upkeep: bool,
+    /// How long the background upkeep waits after an attempt that could not finish
+    /// (a full disk, no room to compact) before the next (default 10 min).
+    pub upkeep_retry: Duration,
 }
 
 impl RemoteStoreConfig {
@@ -237,6 +245,9 @@ impl RemoteStoreConfig {
             case_merge: true,
             merge_interval: Duration::from_secs(30),
             dedup: true,
+            disk: crate::disk::DiskProbe::default(),
+            upkeep: true,
+            upkeep_retry: Duration::from_secs(600),
         }
     }
 
@@ -507,6 +518,8 @@ pub(crate) struct Core<B: Backend> {
     pub index: Arc<Mutex<Index>>,
     pub blobs: BlobCache,
     pub zipdir: ZipDirCache,
+    /// The index upkeep: old archive directories trimmed, the file compacted.
+    pub(crate) upkeep: Arc<crate::upkeep::Upkeep>,
     pub blocks: BlockCache,
     pub spool: Arc<Spool>,
     pub feed: FeedHandle,
@@ -957,6 +970,11 @@ impl<B: Backend> RemoteStore<B> {
             index,
             blobs,
             zipdir: ZipDirCache::new(db.clone()),
+            upkeep: Arc::new(crate::upkeep::Upkeep::new(
+                db.clone(),
+                index_path.clone(),
+                cfg.disk.clone(),
+            )),
             blocks: BlockCache::new(cfg.block_cache_bytes),
             spool,
             feed,
@@ -991,6 +1009,22 @@ impl<B: Backend> RemoteStore<B> {
             subs_lock: tokio::sync::Mutex::new(()),
         });
         core.seq.store(core.max_seq(), Ordering::Release);
+        if cfg.upkeep {
+            // One step per blocking task, so dropping the store never waits on more
+            // than one batch.
+            let up = core.upkeep.clone();
+            let retry = cfg.upkeep_retry;
+            handle.spawn(async move {
+                loop {
+                    let u = up.clone();
+                    match bunko_core::mem::spawn_blocking(move || u.step()).await {
+                        Ok(crate::upkeep::Step::More) => {}
+                        Ok(crate::upkeep::Step::Done) | Err(_) => return,
+                        Ok(crate::upkeep::Step::Later) => tokio::time::sleep(retry).await,
+                    }
+                }
+            });
+        }
         core.replay();
         crate::write::load_staging(&core);
         {
@@ -1322,6 +1356,22 @@ impl<B: Backend> RemoteStore<B> {
         if cfg!(debug_assertions) {
             self.block_on(what, async {});
         }
+    }
+
+    /// `index.sqlite`: its size, the part a compaction would give back, the upkeep.
+    pub fn index_stats(&self) -> crate::upkeep::IndexStats {
+        self.core.upkeep.stats()
+    }
+
+    /// Run the index upkeep now, until it is done or must wait (tests; the
+    /// background upkeep runs the same steps): `true` when nothing is left to do.
+    pub fn upkeep_now(&self) -> bool {
+        self.core.upkeep.run()
+    }
+
+    /// A test hook before each trimming batch of the index upkeep.
+    pub fn set_upkeep_hook(&self, h: Option<crate::upkeep::UpkeepHook>) {
+        self.core.upkeep.set_hook(h);
     }
 
     /// What the caches hold.
