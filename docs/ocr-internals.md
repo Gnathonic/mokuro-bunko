@@ -483,14 +483,24 @@ that machine runs it now (`row_spec`: its pools, devices and precision pick),
 not the saved row the full search starts from. The processor opens one runner
 with exactly that spec, runs the same sample, warm-up and fill discard as a
 trial, and measures one window across its feeds (`bunko_sched::quick`): an
-estimate once the window covers 5 s and 16 page intervals and its two halves'
-rates agree within 3%, else it keeps feeding up to the ordinary 20 s window,
-and past it there is none (`unstable`, `sparse`, `short_window`, `failed_pages`,
-`unverified`, `deadline`). Its `bench_done` says `outcome: "estimate"`, the
+estimate once the window covers 5 s and 16 pages and its two halves' rates
+agree within 3%, else it keeps feeding up to the ordinary 20 s window, and past
+it there is none (`unstable`, `sparse`, `short_window`, `failed_pages`,
+`unverified`, `stalled`, `deadline`). Pages emitted together (one batch) are
+one instant; a gap between instants over 0.5 s and over four times their median
+gap is a stall, and a window with one gives no estimate. The first verdict
+reached is final, with the pages it was made on (a batch drained as the feed
+stops changes nothing). The 20 s limit runs from the first page after the fill
+whether or not another page comes: a watcher stops the feed at it, and a refill
+past it starts nothing. A runtime that fails over during the run, and a
+replacement worker that does not list `quick`, give no estimate (`unverified`,
+or the op is refused as a benchmark that could not start). The runner is
+released before `bench_done`. Its `bench_done` says `outcome: "estimate"`, the
 `estimate` (`pages_per_second`, `window_seconds`, `pages_measured`) or a
 `reason`, and echoes the request with `mode`. The server checks it
-(`verify_estimate`: the echo, ready heard, the window's bounds and the rate
-being its window's) and keeps it in memory only, per `(machine, row)`, with a
+(`verify_estimate`: the echo, the `bench_done` and the ready naming `quick`,
+the window's bounds and the rate being its window's; a full answer that names
+any mode is refused the same way) and keeps it in memory only, per `(machine, row)`, with a
 signature of the row's spec there and the machine's catalog and host
 (`sched/quick.rs`). An ended estimate, with or without a number, lets the
 row's claims run on that machine although its profile still owes the full
@@ -506,7 +516,16 @@ failure and starts no backoff: no estimate, a fatal, a cancel by hand, and the
 120 s limit after `bench_ready` (the run is cancelled) all leave "no
 estimate", and the volumes run. A machine that leaves while one is queued or
 running is not parked: the entry is forgotten and the next claim asks afresh.
-A row disabled or changed while its estimate waits drops it the same way. A
+A row disabled, removed or changed drops its estimates (`apply_settings`), and
+an answer about a row no longer run that way is read as nothing. The follow-up
+runs on every message but reads only memory until a volume finished or the
+machine is idle; it asks nothing of a machine that is registered but not yet
+connected (a parked full search comes back with the socket). An automatic
+estimate is admitted on the placement the machine runs (`machine_row_pools`),
+as claims are. A benchmark by hand of the same row and machine replaces a
+queued or running estimate in place (the running one is cancelled, its answer
+ignored, the machine stays held), and a kept result by hand clears the pair's
+failure and estimate. A
 failed full search afterwards keeps part A's backoff, and its retry is the full
 search. A benchmark by hand is never quick (`BenchRequest.quick` counts only on
 the scheduler's own automatic request). A processor without `bench_modes`, or

@@ -3105,7 +3105,7 @@ function onGenClick(event) {
     if (!target || !document.getElementById('gen-list').contains(target)) return;
     const act = target.dataset.act;
     const known = ['up', 'down', 'remove', 'remove-yes', 'remove-no', 'reset-name',
-                   'bench-start', 'bench-cancel', 'bench-apply', 'pools-save'];
+                   'bench-start', 'bench-cancel', 'bench-apply', 'bench-tune-now', 'pools-save'];
     if (known.indexOf(act) === -1) return;
     const index = parseInt(target.dataset.idx, 10);
     const row = genRows[index];
@@ -3113,6 +3113,7 @@ function onGenClick(event) {
     if (act.indexOf('bench-') === 0) {
         if (act === 'bench-start') startBench(index);
         else if (act === 'bench-cancel') cancelBench(index);
+        else if (act === 'bench-tune-now') tuneNow(index);
         else if (act === 'bench-apply') applyBench(index);
         return;
     }
@@ -3403,6 +3404,9 @@ async function saveGenerations() {
 // ============================================
 
 const BENCH_POLL_MS = 2000;
+// A slot with a first estimate out (its full search still owed, queued or
+// running) is followed at a slower pace until the full result replaces it.
+const BENCH_ESTIMATE_POLL_MS = 10000;
 const BENCH_VOLUME_PAGES = 200;
 // ADDENDUM 9. A rate read over a window shorter than this was not read over
 // enough of the machine to mean anything, and the server never decided
@@ -3617,9 +3621,10 @@ function benchForget(key) {
 
 function benchSchedule(slot) {
     benchStop(slot);
-    if (!benchIsActive(genBenchLive[slot])) return;
+    const active = benchIsActive(genBenchLive[slot]);
+    if (!active && !genBenchEstimate[slot]) return;
     if (document.hidden) return;
-    genBenchTimers[slot] = setTimeout(() => benchPoll(slot), BENCH_POLL_MS);
+    genBenchTimers[slot] = setTimeout(() => benchPoll(slot), active ? BENCH_POLL_MS : BENCH_ESTIMATE_POLL_MS);
 }
 
 async function benchPoll(slot) {
@@ -3697,9 +3702,9 @@ function onBenchVisibility() {
         Object.keys(genBenchTimers).forEach(benchStop);
         return;
     }
-    Object.keys(genBenchLive).forEach((slot) => {
-        if (benchIsActive(genBenchLive[slot])) benchPoll(slot);
-    });
+    const slots = new Set(Object.keys(genBenchLive).filter((slot) => benchIsActive(genBenchLive[slot])));
+    Object.keys(genBenchEstimate).forEach((slot) => slots.add(slot));
+    slots.forEach((slot) => benchPoll(slot));
 }
 
 // ---- actions ------------------------------------------------------------
@@ -3734,6 +3739,17 @@ async function startBench(index) {
     });
     benchRefreshAll();
     await Promise.all(machines.map((machine) => benchPost(row, key, machine)));
+}
+
+// While a first estimate measures, the full search by hand takes its place
+// on that machine (the server stops the estimate; the machine stays held).
+async function tuneNow(index) {
+    const row = genRows[index];
+    if (!row) return;
+    const key = benchKeyFor(row);
+    const machine = genPoolMachine(row);
+    if (!benchIsQuick(genBenchLive[benchSlot(key, machine)])) return;
+    await benchPost(row, key, machine);
 }
 
 async function benchPost(row, key, machine) {
@@ -3961,7 +3977,7 @@ function genBenchHtml(row, index) {
             : benchStartHtml(row, index)) +
         benchNoteHtml(row) +
         (active ? '' : benchOutcomeHtml(row)) +
-        (active || all ? '' : benchEstimateHtml(row)) +
+        (all ? '' : benchEstimateHtml(row)) +
         benchResultHtml(row, index) +
         '</div>'
     );
@@ -4084,6 +4100,10 @@ function benchProgressHtml(live, index) {
         '<div class="bench-run__head">' +
         '<span class="bench-run__spin" aria-hidden="true"></span>' +
         '<span class="bench-run__title" role="status" aria-live="polite">' + escapeHtml(head) + '</span>' +
+        (benchIsQuick(live)
+            ? '<button type="button" class="btn btn--secondary btn--sm bench-run__cancel" data-act="bench-tune-now" data-idx="' + index + '"' +
+              ' title="Stop the first estimate and run the full benchmark and tuning now">Tune now</button>'
+            : '') +
         '<button type="button" class="btn btn--secondary btn--sm bench-run__cancel" data-act="bench-cancel" data-idx="' + index + '">Cancel</button>' +
         '</div>' +
         (pct === null
@@ -4162,12 +4182,15 @@ function benchEstimateText(estimate, machine) {
     const after = estimate.full_search === 'running' || estimate.full_search === 'queued'
         ? 'Full tuning is under way.'
         : estimate.full_search === 'waiting'
-            ? 'Full tuning will be tried again shortly.'
+            ? 'Full tuning will be tried again later.'
             : 'Full tuning follows after the first volume.';
     if (estimate.state === 'estimate' && typeof estimate.pages_per_minute === 'number' && estimate.pages_per_minute > 0) {
-        return 'First estimate' + on + ': about ' + genPpmText(estimate.pages_per_minute) + ' pages a minute. ' + after;
+        const over = typeof estimate.pages_measured === 'number' && typeof estimate.window_seconds === 'number'
+            ? ' (' + benchThousands(estimate.pages_measured) + ' pages over ' + benchDuration(estimate.window_seconds) + ')'
+            : '';
+        return 'First estimate' + on + ': about ' + genPpmText(estimate.pages_per_minute) + ' pages a minute' + over + '. ' + after;
     }
-    return 'OCR is starting' + on + '; its speed will be known after the first volume.';
+    return 'No first estimate' + on + '; OCR runs at its current settings. ' + after;
 }
 
 function benchEstimateHtml(row) {
@@ -4204,6 +4227,7 @@ function benchShortState(live) {
     if (live.state === 'done') return 'done';
     if (live.state === 'queued') return 'queued, ' + benchOrdinal(live.position || 1) + ' in line';
     const where = benchPhase(live);
+    if (benchIsQuick(live)) return 'measuring a first estimate (' + where.time + ')';
     return where.head.replace(/…$/, '').toLowerCase() + ' (' + where.time + ')';
 }
 
@@ -4314,13 +4338,20 @@ function benchAllResultHtml(row) {
     const key = benchKeyFor(row);
     const machines = genAllMachines().map((machine) => ({ machine: machine, rate: benchMachineRate(row, machine) }));
     const measured = machines.filter((entry) => entry.rate);
-    if (!measured.length) {
+    const estimated = machines.some((entry) => {
+        const estimate = genBenchEstimate[benchSlot(key, entry.machine)];
+        return estimate && estimate.state === 'estimate';
+    });
+    if (!measured.length && !estimated) {
         return '<p class="bench-res bench-res--none"><span class="bench-res__none">Benchmark results — none yet</span></p>';
     }
+    // Estimates are never added up: with none measured there is no total.
     const total = measured.reduce((sum, entry) => sum + entry.rate.ppm, 0);
-    const line = 'Benchmark results — ' + genPpmText(total) + ' pages/min' +
-        (measured.length > 1 ? ' combined' : '') + ' · ' + measured.length + ' of ' +
-        genCount(machines.length, 'machine');
+    const line = measured.length
+        ? 'Benchmark results — ' + genPpmText(total) + ' pages/min' +
+            (measured.length > 1 ? ' combined' : '') + ' · ' + measured.length + ' of ' +
+            genCount(machines.length, 'machine')
+        : 'Benchmark results — none yet; first estimates only';
     const items = machines.map((entry) => {
         const label = '<span class="bench-res__machine">' + escapeHtml(genMachineLabel(entry.machine)) + '</span> ';
         if (!entry.rate) {

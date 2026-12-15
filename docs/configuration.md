@@ -1950,14 +1950,20 @@ to apply. It is not stored (`.ocr-bench.json`, the machine's profile), not used
 as a rate for the queue's order, its finish estimates or the presets' speeds,
 and does not count as the row's benchmark anywhere; the full search's result
 replaces it. A pipeline too slow or too uneven for an estimate within 20
-seconds gets none. That is no failure: the pages say that OCR is starting and
-its speed will be known after the first volume. A failed full search after an
-estimate is retried as the full search, after the usual wait.
+seconds gets none, and so does one that stalls while it is measured (a pause
+over half a second and over four times its usual gap between pages). That is
+no failure: the pages say there is no first estimate, that OCR runs at the
+machine's current settings, and where full tuning is. A failed full search
+after an estimate is retried as the full search, after the usual wait.
 
 Each machine gets one estimate per row in each run of the server; it is asked
 for again after a restart, and when the row's settings on that machine change.
-A benchmark asked for by hand is always the full search, and a processor of an
-earlier release gets the full search first, as before.
+A benchmark asked for by hand is always the full search; asked for while the
+row's estimate is queued or measuring on that machine, it takes the estimate's
+place ("Tune now" on the running estimate does the same). A processor of an
+earlier release gets the full search first, as before. Turning automatic
+benchmarking off hides the estimates until it is on again; disabling, removing
+or changing a row drops its estimates.
 
 #### Concurrency
 

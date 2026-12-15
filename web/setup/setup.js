@@ -1974,7 +1974,12 @@
                 line.textContent = firstJob || uploading ? 'OCR finished. No jobs are waiting.' : 'No volumes are waiting for OCR.';
                 $('done-auto').hidden = false;
                 $('done-background').hidden = true;
-                estimate.hidden = true;
+                // OCR is done; tuning still under way is said once (it runs on
+                // in the background, and setup does not wait for it).
+                estimate.textContent = (q.first_estimates || [])
+                    .filter(e => e.full_search === 'queued' || e.full_search === 'running')
+                    .map(firstEstimateText).filter(Boolean).join(' ');
+                estimate.hidden = !estimate.textContent;
                 return;
             } else {
                 line.textContent = 'Checking the OCR queue…';
@@ -1991,11 +1996,18 @@
         if (!e || (e.state !== 'estimate' && e.state !== 'none')) return '';
         const where = e.processor && e.processor !== 'local' ? e.processor : 'this computer';
         const name = e.name || 'OCR';
+        // Where the full search is (`full_search`): said for both outcomes, so
+        // nothing promises a first volume that has already finished.
+        const after = e.full_search === 'running' || e.full_search === 'queued'
+            ? 'full tuning is under way.'
+            : e.full_search === 'waiting'
+                ? 'full tuning will be tried again later.'
+                : 'full tuning follows after the first volume.';
         if (e.state === 'estimate' && e.pages_per_minute > 0) {
             return name + ' on ' + where + ': about ' + Math.round(e.pages_per_minute).toLocaleString()
-                + ' pages a minute (a first estimate); full tuning follows after the first volume.';
+                + ' pages a minute (a first estimate); ' + after;
         }
-        return name + ' on ' + where + ': OCR is starting, and its speed will be known after the first volume.';
+        return name + ' on ' + where + ': no first estimate; ' + after;
     }
 
     // Wait until `url` answers (a restart), up to `secs` seconds.
