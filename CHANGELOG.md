@@ -10,9 +10,11 @@
   apply, stored nowhere), and starts the row's volumes. The full benchmark
   follows after its first volume, or as soon as it has nothing else to do, and
   replaces the estimate. A pipeline too slow, too uneven or stalling while it is
-  measured gets no estimate, and the pages say so and where full tuning is. A
-  benchmark by hand (or "Tune now" on a running estimate) takes the estimate's
-  place. Behaviour change:
+  measured gets no estimate (a pause longer than half a second and more than
+  four times the pipeline's ordinary long gaps is a stall; the pause between two
+  passes over the sample is not part of the measurement), and the pages say so
+  and where full tuning is. A benchmark by hand takes the estimate's place.
+  Behaviour change:
   the machine drains once for that full benchmark after its first volume (the
   volumes it has out finish, then the benchmark runs). A benchmark by hand, and
   any processor of an earlier release, get the full benchmark first, as before.

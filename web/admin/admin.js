@@ -3105,7 +3105,7 @@ function onGenClick(event) {
     if (!target || !document.getElementById('gen-list').contains(target)) return;
     const act = target.dataset.act;
     const known = ['up', 'down', 'remove', 'remove-yes', 'remove-no', 'reset-name',
-                   'bench-start', 'bench-cancel', 'bench-apply', 'bench-tune-now', 'pools-save'];
+                   'bench-start', 'bench-cancel', 'bench-apply', 'pools-save'];
     if (known.indexOf(act) === -1) return;
     const index = parseInt(target.dataset.idx, 10);
     const row = genRows[index];
@@ -3113,7 +3113,6 @@ function onGenClick(event) {
     if (act.indexOf('bench-') === 0) {
         if (act === 'bench-start') startBench(index);
         else if (act === 'bench-cancel') cancelBench(index);
-        else if (act === 'bench-tune-now') tuneNow(index);
         else if (act === 'bench-apply') applyBench(index);
         return;
     }
@@ -3407,6 +3406,7 @@ const BENCH_POLL_MS = 2000;
 // A slot with a first estimate out (its full search still owed, queued or
 // running) is followed at a slower pace until the full result replaces it.
 const BENCH_ESTIMATE_POLL_MS = 10000;
+const BENCH_LOST = 'Lost track of the benchmark: ';
 const BENCH_VOLUME_PAGES = 200;
 // ADDENDUM 9. A rate read over a window shorter than this was not read over
 // enough of the machine to mean anything, and the server never decided
@@ -3636,13 +3636,23 @@ async function benchPoll(slot) {
     } catch (err) {
         // A key this server no longer knows (a draft's result is memory-only
         // and does not survive a restart) reads as idle, quietly -- not as a
-        // benchmark that was lost.
+        // benchmark that was lost; nor is there an estimate of it any more.
         delete genBenchLive[slot];
-        if (!err || err.status !== 404) {
-            genBenchNote[slot] = 'Lost track of the benchmark: ' + err.message;
-        }
+        const missing = !!err && err.status === 404;
+        if (missing) delete genBenchEstimate[slot];
+        else genBenchNote[slot] = BENCH_LOST + ((err && err.message) || 'no answer');
         benchRefreshAll();
+        // A first estimate still shown is followed on: a read that failed (the
+        // server restarting, the network) is tried again at the slow pace.
+        if (!missing && genBenchEstimate[slot] && !document.hidden) {
+            genBenchTimers[slot] = setTimeout(() => benchPoll(slot), BENCH_ESTIMATE_POLL_MS);
+        }
         return;
+    }
+    // Read again: a "lost track" note from a failed read is out of date.
+    if (String(genBenchNote[slot] || '').indexOf(BENCH_LOST) === 0) {
+        delete genBenchNote[slot];
+        benchRefreshAll();
     }
     benchSchedule(slot);
 }
@@ -3741,17 +3751,6 @@ async function startBench(index) {
     await Promise.all(machines.map((machine) => benchPost(row, key, machine)));
 }
 
-// While a first estimate measures, the full search by hand takes its place
-// on that machine (the server stops the estimate; the machine stays held).
-async function tuneNow(index) {
-    const row = genRows[index];
-    if (!row) return;
-    const key = benchKeyFor(row);
-    const machine = genPoolMachine(row);
-    if (!benchIsQuick(genBenchLive[benchSlot(key, machine)])) return;
-    await benchPost(row, key, machine);
-}
-
 async function benchPost(row, key, machine) {
     const slot = benchSlot(key, machine);
     try {
@@ -3785,6 +3784,9 @@ async function cancelBench(index) {
         benchStop(slot);
         try {
             benchAdopt(slot, await apiDelete(benchPath(key, machine)));
+            // Followed on as a read would be: a cancelled estimate leaves its
+            // outcome and the full search still to come.
+            benchSchedule(slot);
         } catch (err) {
             genBenchNote[slot] = 'Could not cancel: ' + err.message;
             benchRefreshAll();
@@ -4100,10 +4102,6 @@ function benchProgressHtml(live, index) {
         '<div class="bench-run__head">' +
         '<span class="bench-run__spin" aria-hidden="true"></span>' +
         '<span class="bench-run__title" role="status" aria-live="polite">' + escapeHtml(head) + '</span>' +
-        (benchIsQuick(live)
-            ? '<button type="button" class="btn btn--secondary btn--sm bench-run__cancel" data-act="bench-tune-now" data-idx="' + index + '"' +
-              ' title="Stop the first estimate and run the full benchmark and tuning now">Tune now</button>'
-            : '') +
         '<button type="button" class="btn btn--secondary btn--sm bench-run__cancel" data-act="bench-cancel" data-idx="' + index + '">Cancel</button>' +
         '</div>' +
         (pct === null
@@ -4191,6 +4189,21 @@ function benchEstimateText(estimate, machine) {
         return 'First estimate' + on + ': about ' + genPpmText(estimate.pages_per_minute) + ' pages a minute' + over + '. ' + after;
     }
     return 'No first estimate' + on + '; OCR runs at its current settings. ' + after;
+}
+
+// The All view's word on one machine's first estimate, beside "not
+// benchmarked": the rough rate or that there was none, and where full tuning is.
+function benchEstimateAside(estimate) {
+    if (!estimate || (estimate.state !== 'estimate' && estimate.state !== 'none')) return '';
+    const after = estimate.full_search === 'running' || estimate.full_search === 'queued'
+        ? 'full tuning under way'
+        : estimate.full_search === 'waiting'
+            ? 'full tuning to be tried again'
+            : 'full tuning after the first volume';
+    if (estimate.state === 'estimate' && estimate.pages_per_minute > 0) {
+        return ' (first estimate about ' + genPpmText(estimate.pages_per_minute) + ' pages/min; ' + after + ')';
+    }
+    return ' (no first estimate; ' + after + ')';
 }
 
 function benchEstimateHtml(row) {
@@ -4338,11 +4351,13 @@ function benchAllResultHtml(row) {
     const key = benchKeyFor(row);
     const machines = genAllMachines().map((machine) => ({ machine: machine, rate: benchMachineRate(row, machine) }));
     const measured = machines.filter((entry) => entry.rate);
-    const estimated = machines.some((entry) => {
+    const ended = (state) => machines.some((entry) => {
         const estimate = genBenchEstimate[benchSlot(key, entry.machine)];
-        return estimate && estimate.state === 'estimate';
+        return estimate && estimate.state === state;
     });
-    if (!measured.length && !estimated) {
+    const estimated = ended('estimate');
+    // A first estimate that gave none is an outcome too: the machine list says so.
+    if (!measured.length && !estimated && !ended('none')) {
         return '<p class="bench-res bench-res--none"><span class="bench-res__none">Benchmark results — none yet</span></p>';
     }
     // Estimates are never added up: with none measured there is no total.
@@ -4351,16 +4366,16 @@ function benchAllResultHtml(row) {
         ? 'Benchmark results — ' + genPpmText(total) + ' pages/min' +
             (measured.length > 1 ? ' combined' : '') + ' · ' + measured.length + ' of ' +
             genCount(machines.length, 'machine')
-        : 'Benchmark results — none yet; first estimates only';
+        : estimated
+            ? 'Benchmark results — none yet; first estimates only'
+            : 'Benchmark results — none yet; no first estimate';
     const items = machines.map((entry) => {
         const label = '<span class="bench-res__machine">' + escapeHtml(genMachineLabel(entry.machine)) + '</span> ';
         if (!entry.rate) {
             // An estimate is no benchmark: said beside the machine, never added up.
             const estimate = genBenchEstimate[benchSlot(key, entry.machine)];
-            const rough = estimate && estimate.state === 'estimate' && estimate.pages_per_minute > 0
-                ? ' (first estimate about ' + genPpmText(estimate.pages_per_minute) + ' pages/min)' : '';
             return '<li data-machine="' + escapeHtml(entry.machine) + '">' + label + 'not benchmarked' +
-                escapeHtml(rough) + '</li>';
+                escapeHtml(benchEstimateAside(estimate)) + '</li>';
         }
         const when = entry.rate.at && !isNaN(Date.parse(entry.rate.at))
             ? ' · ' + agoShort(Date.parse(entry.rate.at) / 1000) : '';

@@ -1974,11 +1974,14 @@
                 line.textContent = firstJob || uploading ? 'OCR finished. No jobs are waiting.' : 'No volumes are waiting for OCR.';
                 $('done-auto').hidden = false;
                 $('done-background').hidden = true;
-                // OCR is done; tuning still under way is said once (it runs on
-                // in the background, and setup does not wait for it).
-                estimate.textContent = (q.first_estimates || [])
-                    .filter(e => e.full_search === 'queued' || e.full_search === 'running')
-                    .map(firstEstimateText).filter(Boolean).join(' ');
+                // OCR is done and this is the last look: tuning still to come is
+                // said in words that stay true once it has ended (it runs on in the
+                // background, and setup does not wait for it).
+                const tuning = (q.first_estimates || [])
+                    .some(e => ['queued', 'running', 'waiting'].includes(e.full_search));
+                estimate.textContent = tuning
+                    ? 'Any speed tuning still to do runs in the background; its results appear in the OCR settings.'
+                    : '';
                 estimate.hidden = !estimate.textContent;
                 return;
             } else {

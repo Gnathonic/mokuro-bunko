@@ -486,21 +486,36 @@ trial, and measures one window across its feeds (`bunko_sched::quick`): an
 estimate once the window covers 5 s and 16 pages and its two halves' rates
 agree within 3%, else it keeps feeding up to the ordinary 20 s window, and past
 it there is none (`unstable`, `sparse`, `short_window`, `failed_pages`,
-`unverified`, `stalled`, `deadline`). Pages emitted together (one batch) are
-one instant; a gap between instants over 0.5 s and over four times their median
-gap is a stall, and a window with one gives no estimate. The first verdict
-reached is final, with the pages it was made on (a batch drained as the feed
-stops changes nothing). The 20 s limit runs from the first page after the fill
-whether or not another page comes: a watcher stops the feed at it, and a refill
-past it starts nothing. A runtime that fails over during the run, and a
-replacement worker that does not list `quick`, give no estimate (`unverified`,
-or the op is refused as a benchmark that could not start). The runner is
-released before `bench_done`. Its `bench_done` says `outcome: "estimate"`, the
-`estimate` (`pages_per_second`, `window_seconds`, `pages_measured`) or a
-`reason`, and echoes the request with `mode`. The server checks it
-(`verify_estimate`: the echo, the `bench_done` and the ready naming `quick`,
-the window's bounds and the rate being its window's; a full answer that names
-any mode is refused the same way) and keeps it in memory only, per `(machine, row)`, with a
+`unverified`, `stalled`, `deadline`). The pause between two passes over the
+sample (the last page of one feed to the first of the next: a feed boundary)
+is no part of the measurement: it is left out of the stall test, out of the
+time and interval count of its half in the stability test, and out of the rate
+(in-feed intervals over in-feed seconds); only the clock limits (5 s, 20 s, the
+silence cutoff) count it. Archive edges inside one feed, where volumes overlap,
+are no boundary. The stall test takes the gaps between consecutive pages inside
+feeds, every page counted: with G1 the longest and G3 the third longest, the
+window stalled when G1 is over 0.5 s and over four times G3. A pause is a stall
+when it is longer than half a second and more than four times the pipeline's
+ordinary long gaps; batched pipelines have many gaps as long as their batch
+period, so their ordinary rhythm never qualifies. It is judged from when the
+window can decide (5 s, or the pages run out), and a stall gives no estimate.
+The first verdict reached is final, with the pages it was made on: pages a
+runner still lets out as the feed stops cannot extend that prefix, though a
+failed page or a runtime change still means no estimate. The 20 s limit runs
+from the first page after the fill whether or not another page comes: a watcher
+stops the feed at it, and a refill past it starts nothing. A runtime that fails
+over during the run, however the run ends, and a replacement worker that does
+not list `quick`, give no estimate (`unverified`, or the op is refused as a
+benchmark that could not start). A worker thread that cannot start fails the
+feed. The runner is released before `bench_done`. Its `bench_done` says
+`outcome: "estimate"`, the `estimate` (`pages_per_second`, `window_seconds`,
+`pages_measured`, `passes`: the sample passes its pages came from,
+`boundaries`, `boundary_seconds`) or a `reason`, `feeds`, `measured` (what the
+window held at the decision, either way), and echoes the request with `mode`.
+The server checks it (`verify_estimate`: the echo and the `bench_done` naming
+`quick`, a ready that names no other mode, the window's bounds and the rate
+being its window's in-feed rate; a full answer that names any mode is refused
+the same way) and keeps it in memory only, per `(machine, row)`, with a
 signature of the row's spec there and the machine's catalog and host
 (`sched/quick.rs`). An ended estimate, with or without a number, lets the
 row's claims run on that machine although its profile still owes the full
@@ -522,10 +537,15 @@ runs on every message but reads only memory until a volume finished or the
 machine is idle; it asks nothing of a machine that is registered but not yet
 connected (a parked full search comes back with the socket). An automatic
 estimate is admitted on the placement the machine runs (`machine_row_pools`),
-as claims are. A benchmark by hand of the same row and machine replaces a
-queued or running estimate in place (the running one is cancelled, its answer
-ignored, the machine stays held), and a kept result by hand clears the pair's
-failure and estimate. A
+as claims are. A paused machine's unsent estimate is looked at
+on every message without reading a profile: only a row disabled or gone retires
+it then, and the rest is decided when the machine resumes. A benchmark by hand
+of the same row and machine replaces a queued or running estimate in place, in
+its line and the global order (the running one is cancelled, its answer
+ignored, the machine stays held); one asked for after the estimate ended is an
+ordinary benchmark by hand. A kept result by hand clears the pair's failure and
+estimate, and a full search by hand of the pair is the follow-up the estimate
+names (`full_search`). A
 failed full search afterwards keeps part A's backoff, and its retry is the full
 search. A benchmark by hand is never quick (`BenchRequest.quick` counts only on
 the scheduler's own automatic request). A processor without `bench_modes`, or

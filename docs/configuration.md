@@ -1950,8 +1950,13 @@ to apply. It is not stored (`.ocr-bench.json`, the machine's profile), not used
 as a rate for the queue's order, its finish estimates or the presets' speeds,
 and does not count as the row's benchmark anywhere; the full search's result
 replaces it. A pipeline too slow or too uneven for an estimate within 20
-seconds gets none, and so does one that stalls while it is measured (a pause
-over half a second and over four times its usual gap between pages). That is
+seconds gets none, and so does one that stalls while it is measured. A pause is
+a stall when it is longer than half a second and more than four times the
+pipeline's ordinary long gaps; batched pipelines have many gaps as long as their
+batch period, so their ordinary rhythm never qualifies. The short pause between
+two passes over the sample (the sample read again from the start) is not part of
+the measurement: it is no stall and is left out of the rate, though it counts
+toward the 5 and 20 seconds. That is
 no failure: the pages say there is no first estimate, that OCR runs at the
 machine's current settings, and where full tuning is. A failed full search
 after an estimate is retried as the full search, after the usual wait.
@@ -1960,7 +1965,8 @@ Each machine gets one estimate per row in each run of the server; it is asked
 for again after a restart, and when the row's settings on that machine change.
 A benchmark asked for by hand is always the full search; asked for while the
 row's estimate is queued or measuring on that machine, it takes the estimate's
-place ("Tune now" on the running estimate does the same). A processor of an
+place in the line, and the machine stays held. On the admin page the Benchmark
+button is back once the estimate ends. A processor of an
 earlier release gets the full search first, as before. Turning automatic
 benchmarking off hides the estimates until it is on again; disabling, removing
 or changing a row drops its estimates.
