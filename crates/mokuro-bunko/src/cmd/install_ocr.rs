@@ -52,6 +52,7 @@ mod full {
     use crate::hwdetect;
     use crate::out::Fail;
     use bunko_update::backend::{self as pack, BackendArtifact, PackManifest};
+    use bunko_update::retry::Retry;
     use std::path::{Path, PathBuf};
 
     /// `$MOKURO_BACKEND_MANIFEST`: release.json URL or path to use instead of this
@@ -1181,13 +1182,15 @@ mod full {
     /// `version` only (a pack belongs to one release).
     async fn signed_artifact(
         client: &reqwest::Client,
+        retry: &Retry,
         source: &ReleaseSource,
         version: &str,
         target: &str,
         variant: &str,
     ) -> Result<BackendArtifact, PackFailure> {
         let loc = &source.manifest;
-        let m = match bunko_update::fetch_signed(client, loc, &source.public_key).await {
+        let m = match bunko_update::fetch_signed_with(client, loc, &source.public_key, retry).await
+        {
             Ok(m) => m,
             Err(e @ bunko_update::UpdateError::BadSignature) => {
                 return Err(PackFailure::owner(
@@ -1624,10 +1627,18 @@ mod full {
         std::fs::create_dir_all(root).map_err(io)?;
         let downloads = root.join(".download");
         std::fs::create_dir_all(&downloads).map_err(io)?;
+        // A stalled connection fails (and `pack::download` tries again) instead of
+        // hanging. The read timeout is per read: no `.timeout()`, which would cap the
+        // whole multi-gigabyte transfer.
         let client = reqwest::Client::builder()
             .user_agent(format!("mokuro-bunko/{}", bunko_core::VERSION))
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(60))
             .build()
             .map_err(PackFailure::retry)?;
+        // The attempts of the release reads: the signed manifest, the pack's parts, the
+        // NVIDIA wheels.
+        let retry = Retry::default();
         let hw = hwdetect::detect();
 
         // The archive parts and, when signed, the whole-archive checksum.
@@ -1650,7 +1661,8 @@ mod full {
                         manifest: manifest.display().to_string(),
                         public_key: source.public_key.clone(),
                     };
-                    let a = signed_artifact(&client, &local, version, target, variant).await?;
+                    let a =
+                        signed_artifact(&client, &retry, &local, version, target, variant).await?;
                     println!(
                         "Checking {} against the signed release.json",
                         files[0].display()
@@ -1667,7 +1679,7 @@ mod full {
             }
             None => {
                 println!("Release manifest: {}", source.manifest);
-                let a = signed_artifact(&client, source, version, target, variant).await?;
+                let a = signed_artifact(&client, &retry, source, version, target, variant).await?;
                 if let Some(f) = a.requires.as_ref().and_then(|r| unmet_requirements(r, &hw)) {
                     return Err(f);
                 }
@@ -1699,7 +1711,7 @@ mod full {
                     let dest = downloads.join(&name);
                     let at = before;
                     before += p.size;
-                    pack::download(
+                    pack::download_with(
                         &client,
                         &p.url,
                         &dest,
@@ -1709,6 +1721,7 @@ mod full {
                             format!("{name} [{}/{}]", i + 1, a.parts.len()),
                             Some(("downloading", at, a.size)),
                         ),
+                        &retry,
                     )
                     .await
                     .map_err(|e| match e {
@@ -1820,7 +1833,7 @@ mod full {
                 Some(p) => p.display().to_string(),
                 None => ext.url.clone(),
             };
-            pack::download(
+            pack::download_with(
                 &client,
                 &src,
                 &dest,
@@ -1830,6 +1843,7 @@ mod full {
                     format!("{} {} ({})", ext.name, ext.version, ext.license),
                     Some(("libraries", at, fetch_total)),
                 ),
+                &retry,
             )
             .await
             .map_err(PackFailure::retry)?;
