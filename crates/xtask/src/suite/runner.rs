@@ -1,7 +1,8 @@
 //! The pinned test runner, cargo-nextest: installed by `cargo xtask suite install` into
 //! `target/tools` (works with a read-only home `.cargo`), found and version-checked
 //! before every run. Every child started here (the install, each version probe, the run)
-//! gets the same XDG homes under `target/xdg`, never the developer's own.
+//! gets the same XDG homes under `target/xdg`, never the developer's own; the install and
+//! the run lose git's hook variables ([`scrub_git_env`]).
 
 use crate::util;
 use anyhow::{Context, Result, bail};
@@ -49,6 +50,36 @@ impl Homes {
     }
 }
 
+/// The variables git gives a hook that would point a child's own `git` at the commit
+/// being made (its repository, its index, its author, the `git -c` settings of the
+/// commit command): removed from every child that builds or runs the tests, so a test's
+/// scratch repository is its own. Without `GIT_CONFIG_COUNT` git ignores the
+/// `GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>` pairs.
+const GIT_HOOK_VARS: [&str; 15] = [
+    "GIT_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_WORK_TREE",
+    "GIT_PREFIX",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_EXEC_PATH",
+    "GIT_EDITOR",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_AUTHOR_DATE",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+];
+
+/// Remove git's hook variables ([`GIT_HOOK_VARS`]) from `cmd`'s environment.
+pub fn scrub_git_env(cmd: &mut Command) {
+    for var in GIT_HOOK_VARS {
+        cmd.env_remove(var);
+    }
+}
+
 /// Compile and install the pinned cargo-nextest into [`tools_dir`], unless a runner of
 /// the right version is already there.
 pub fn install(root: &Path) -> Result<()> {
@@ -70,6 +101,7 @@ pub fn install(root: &Path) -> Result<()> {
         let target = util::target_dir(root);
         let mut cmd = util::cargo();
         homes.apply(&mut cmd);
+        scrub_git_env(&mut cmd);
         cmd.current_dir(root)
             .args([
                 "install",
@@ -113,6 +145,7 @@ pub fn find(root: &Path) -> Result<PathBuf> {
 pub fn nextest(root: &Path, runner_dir: &Path) -> Command {
     let mut cmd = Command::new(runner_dir.join(exe_name()));
     Homes::under(&util::target_dir(root)).apply(&mut cmd);
+    scrub_git_env(&mut cmd);
     cmd.current_dir(root).arg("nextest");
     cmd
 }
@@ -133,7 +166,9 @@ const GRACE: Duration = Duration::from_secs(10);
 /// Run `cmd` with its output inherited. At `deadline` the process is ended and the
 /// phase is `cut`; a deadline already past starts nothing. The child stays in this
 /// process group, so a terminal's Ctrl-C reaches it and its tests together with xtask.
+/// Git's hook variables are removed ([`scrub_git_env`]).
 pub fn run_phase(cmd: &mut Command, deadline: Option<Instant>) -> Result<Phase> {
+    scrub_git_env(cmd);
     let start = Instant::now();
     if deadline.is_some_and(|d| d <= start) {
         return Ok(Phase {
@@ -431,6 +466,8 @@ mod tests {
             std::ffi::OsStr::new("XDG_DATA_HOME"),
             Some(homes.data.as_os_str())
         )));
+        // A run started by the commit hook gets none of git's hook variables.
+        assert!(env.contains(&(std::ffi::OsStr::new("GIT_INDEX_FILE"), None)));
     }
 
     /// A fake `cargo-nextest` in a fresh folder under `parent`, running `body` (sh).
@@ -530,6 +567,50 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(!e.contains("found"), "{e}");
+    }
+
+    #[test]
+    fn the_hooks_git_variables_do_not_reach_the_tests() {
+        use crate::suite::content::testing::{have_git, scratch, scratch_git};
+        use std::ffi::OsStr;
+        let mut cmd = Command::new("git");
+        cmd.env("GIT_DIR", "/elsewhere/.git")
+            .env("GIT_INDEX_FILE", "/elsewhere/.git/index")
+            .env("GIT_WORK_TREE", "/elsewhere")
+            // `git -c core.hooksPath=.githooks commit` gives its hook this.
+            .env("GIT_CONFIG_PARAMETERS", "'core.hookspath'='.githooks'");
+        scrub_git_env(&mut cmd);
+        let env: Vec<_> = cmd.get_envs().collect();
+        for name in [
+            "GIT_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_WORK_TREE",
+            "GIT_CONFIG_PARAMETERS",
+        ] {
+            assert!(env.contains(&(OsStr::new(name), None)), "{name}: {env:?}");
+        }
+
+        if !have_git() {
+            return;
+        }
+        let first = scratch(&[]);
+        let second = scratch(&[]);
+        std::fs::write(first.repo().join("f"), "f\n").unwrap();
+        let second_index = second.repo().join(".git").join("index");
+        let index_before = std::fs::read(&second_index).unwrap();
+        // What a hook started by the second repository's commit inherits.
+        let mut add = scratch_git(first.repo());
+        add.env("GIT_DIR", second.repo().join(".git"))
+            .env("GIT_INDEX_FILE", &second_index)
+            .args(["add", "f"]);
+        scrub_git_env(&mut add);
+        assert!(add.status().unwrap().success());
+        let listed = scratch_git(first.repo())
+            .args(["ls-files", "f"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&listed.stdout), "f\n");
+        assert_eq!(std::fs::read(&second_index).unwrap(), index_before);
     }
 
     #[cfg(unix)]

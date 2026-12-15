@@ -2,10 +2,11 @@
 //! (docs/design/0.8.1-test-cycle.md).
 
 mod clock;
+mod content;
 mod runner;
 
 use crate::util;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clock::{DOC_TESTS, EXTRA_RUNS, FAIL, Mode, TESTS, Times, Verdict};
 use std::fs::{File, TryLockError};
 use std::path::Path;
@@ -37,27 +38,181 @@ pub struct SuiteArgs {
 enum SuiteCmd {
     /// Install the pinned test runner (cargo-nextest) into target/tools.
     Install,
+    /// Turn the pre-commit hook on in this clone (git's core.hooksPath = .githooks),
+    /// record the mode, install the runner. Run it outside any sandbox: it writes the
+    /// clone's git configuration.
+    Setup {
+        /// Enforce the time limit at commit in this clone (bunko.suite.enforce).
+        #[arg(long)]
+        enforce: bool,
+        /// Run the hook's suite through this command, as `<command> <worktree> cargo
+        /// xtask suite hook`: a machine's own sandbox (bunko.suite.wrapper).
+        #[arg(long, value_name = "COMMAND")]
+        wrapper: Option<String>,
+    },
+    /// What the pre-commit hook runs: nothing for a commit of documentation only, else
+    /// the full suite on the working tree (an earlier pass of the same content counts).
+    Hook,
 }
+
+/// The hooks folder `suite setup` turns on (relative to the worktree).
+const HOOKS: &str = ".githooks";
 
 pub fn run(a: &SuiteArgs) -> Result<()> {
     let root = util::workspace_root();
-    match a.cmd {
-        Some(SuiteCmd::Install) => runner::install(&root),
+    let passed = match &a.cmd {
+        Some(SuiteCmd::Install) => return runner::install(&root),
+        Some(SuiteCmd::Setup { enforce, wrapper }) => {
+            let git = || {
+                let mut cmd = Command::new("git");
+                runner::scrub_git_env(&mut cmd);
+                cmd.current_dir(&root);
+                cmd
+            };
+            return setup(&root, *enforce, wrapper.as_deref(), git, runner::install);
+        }
+        Some(SuiteCmd::Hook) => hook(&root)?,
         None => {
-            // `--fresh` matters once passes are recorded; nothing is reused yet.
-            let _ = a.fresh;
-            let env = std::env::var("BUNKO_SUITE_ENFORCE")
-                .ok()
-                .filter(|v| !v.trim().is_empty());
-            let git = git_setting(&root, "bunko.suite.enforce");
-            let mode = clock::mode(a.report_only, a.enforce, env.as_deref(), git.as_deref());
-            let (_, verdict) = run_suite(&root, &a.packages, mode)?;
-            if !verdict.passed() {
-                std::process::exit(1);
+            let mode = resolve_mode(&root, a.report_only, a.enforce);
+            if a.packages.is_empty() {
+                run_full(&root, mode, a.fresh, || fingerprint(&root, mode))?
+            } else {
+                run_suite(&root, &a.packages, mode)?.1.passed()
             }
-            Ok(())
+        }
+    };
+    if !passed {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// The mode: the flags, then `BUNKO_SUITE_ENFORCE`, then git's `bunko.suite.enforce`.
+fn resolve_mode(root: &Path, report_only: bool, enforce: bool) -> Mode {
+    let env = std::env::var("BUNKO_SUITE_ENFORCE")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let git = git_setting(root, "bunko.suite.enforce");
+    clock::mode(report_only, enforce, env.as_deref(), git.as_deref())
+}
+
+/// The fingerprint of the content to test, salted with the runner, the compiler and the
+/// mode; `None` (said why) where there is none, for example outside a git checkout: the
+/// run then neither reuses nor records a pass.
+fn fingerprint(root: &Path, mode: Mode) -> Option<String> {
+    let rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .current_dir(root)
+        .arg("-V")
+        .output();
+    let rustc = match rustc {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        _ => {
+            eprintln!("suite: note: rustc -V failed; this run is not reused or recorded");
+            return None;
+        }
+    };
+    let salt = format!("{}\n{rustc}\n{}", runner::NEXTEST_VERSION, mode.profile());
+    match content::fingerprint(root, &salt) {
+        Ok(fp) => Some(fp),
+        Err(e) => {
+            eprintln!("suite: note: {e:#}; this run is not reused or recorded");
+            None
         }
     }
+}
+
+/// `cargo xtask suite hook`. Git's names and the fingerprint are read first, with the
+/// environment git gave the hook; every child after that is scrubbed. Whether it passed.
+fn hook(root: &Path) -> Result<bool> {
+    let read_by_tests = content::read_exceptions(root)?;
+    let staged = content::staged(root)?;
+    if staged.iter().all(|p| content::is_docs(p, &read_by_tests)) {
+        println!("suite: skipped (documentation only)");
+        return Ok(true);
+    }
+    let unstaged = content::unstaged_tested(root, &read_by_tests)?;
+    let mode = resolve_mode(root, false, false);
+    let fp = fingerprint(root, mode);
+    if !unstaged.is_empty() {
+        println!(
+            "suite: note: the working tree is tested as it is, including {} file(s) with \
+             changes that are not staged",
+            unstaged.len()
+        );
+    }
+    run_full(root, mode, false, || fp)
+}
+
+/// `cargo xtask suite setup`: turn the hook on in the clone at `root`, record the mode
+/// (and the wrapper), then `install` the runner. `git` makes a `git` command for the
+/// clone. A clone with hooks of its own (another `core.hooksPath`, a hook in its hooks
+/// folder) is left as it is: `core.hooksPath` would turn them off.
+fn setup(
+    root: &Path,
+    enforce: bool,
+    wrapper: Option<&str>,
+    git: impl Fn() -> Command,
+    install: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let read = |args: &[&str]| -> Result<std::process::Output> {
+        git()
+            .args(args)
+            .output()
+            .with_context(|| format!("starting git {}", args.join(" ")))
+    };
+    let hooks_path = read(&["config", "--get", "core.hooksPath"])?;
+    if hooks_path.status.success() {
+        let current = String::from_utf8_lossy(&hooks_path.stdout)
+            .trim()
+            .to_string();
+        if current != HOOKS {
+            bail!(
+                "suite setup changed nothing: core.hooksPath is already set to {current:?}, \
+                 and the suite's hook would replace those hooks"
+            );
+        }
+    }
+    let common = read(&["rev-parse", "--git-common-dir"])?;
+    if !common.status.success() {
+        bail!(
+            "suite setup: git rev-parse --git-common-dir failed: {}",
+            String::from_utf8_lossy(&common.stderr).trim()
+        );
+    }
+    let hooks = root
+        .join(String::from_utf8_lossy(&common.stdout).trim())
+        .join("hooks");
+    if let Ok(entries) = std::fs::read_dir(&hooks) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            if !is_dir && !name.ends_with(".sample") {
+                bail!(
+                    "suite setup changed nothing: {} is a hook of this clone, and \
+                     core.hooksPath would turn it off",
+                    hooks.join(&name).display()
+                );
+            }
+        }
+    }
+
+    let enforce = if enforce { "true" } else { "false" };
+    let mut settings = vec![("core.hooksPath", HOOKS), ("bunko.suite.enforce", enforce)];
+    if let Some(w) = wrapper {
+        settings.push(("bunko.suite.wrapper", w));
+    }
+    for (key, value) in settings {
+        let out = read(&["config", key, value])?;
+        if !out.status.success() {
+            bail!(
+                "git could not write its configuration ({key}: {}): run \
+                 `cargo xtask suite setup` outside the sandbox",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        println!("suite: set {key} = {value}");
+    }
+    install(root)
 }
 
 /// `git config --get <key>` in `root`; `None` when unset or when git fails.
@@ -93,11 +248,57 @@ const EXTRAS: [&[&str]; 3] = [
 /// summary line. `packages` empty is the full suite. Returns the times and the verdict;
 /// the caller turns the verdict into the exit status.
 pub(crate) fn run_suite(root: &Path, packages: &[String], mode: Mode) -> Result<(Times, Verdict)> {
+    let (_lock, waited) = lock(root)?;
+    run_locked(root, packages, mode, waited)
+}
+
+/// The full run with the record of passes: under the worktree's lock, a content that
+/// already passed (`fingerprint`, asked for once the lock is held) is not tested again
+/// unless `fresh`; a pass is recorded. Whether it passed.
+fn run_full(
+    root: &Path,
+    mode: Mode,
+    fresh: bool,
+    fingerprint: impl FnOnce() -> Option<String>,
+) -> Result<bool> {
+    let (_lock, waited) = lock(root)?;
+    let fp = fingerprint();
+    let record = content::record_path(root);
+    if let Some(fp) = fp.as_deref().filter(|_| !fresh)
+        && let Some(when) = content::passed(&record, fp)
+    {
+        println!("suite: PASS (reused: this content passed at {when})");
+        return Ok(true);
+    }
+    let (_, verdict) = run_locked(root, &[], mode, waited)?;
+    if let Some(fp) = &fp {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Err(e) = content::record(&record, fp, &verdict, &util::iso_utc(now)) {
+            eprintln!("suite: note: the pass was not recorded: {e:#}");
+        }
+    }
+    Ok(verdict.passed())
+}
+
+/// The worktree's run lock, `<target>/suite/lock`, and how long it took to get it.
+fn lock(root: &Path) -> Result<(File, Duration)> {
+    lock_with(&util::target_dir(root).join("suite"), || {
+        println!("suite: waiting for another run in this worktree")
+    })
+}
+
+/// The run itself, the worktree's lock held (`waited` for it).
+fn run_locked(
+    root: &Path,
+    packages: &[String],
+    mode: Mode,
+    waited: Duration,
+) -> Result<(Times, Verdict)> {
     let runner_dir = runner::find(root)?;
     let homes = runner::Homes::create(root)?;
-    let (_lock, waited) = lock_with(&util::target_dir(root).join("suite"), || {
-        println!("suite: waiting for another run in this worktree")
-    })?;
     let full = packages.is_empty();
     let scope: Vec<&str> = if full {
         vec!["--workspace"]
@@ -226,6 +427,138 @@ fn lock_with(dir: &Path, on_wait: impl FnOnce()) -> Result<(File, Duration)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use content::testing::{Scratch, have_git, scratch, scratch_git};
+
+    /// `git config --get <key>` in the scratch repository.
+    fn setting(s: &Scratch, key: &str) -> Option<String> {
+        let out = scratch_git(s.repo())
+            .args(["config", "--get", key])
+            .output()
+            .unwrap();
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// `suite setup` on the scratch repository, the install step recorded, not run.
+    fn setup_scratch(s: &Scratch, enforce: bool, wrapper: Option<&str>) -> (Result<()>, bool) {
+        let installed = std::cell::Cell::new(false);
+        let r = setup(
+            s.repo(),
+            enforce,
+            wrapper,
+            || scratch_git(s.repo()),
+            |_| {
+                installed.set(true);
+                Ok(())
+            },
+        );
+        (r, installed.get())
+    }
+
+    #[test]
+    fn setup_turns_the_hook_on_and_records_the_settings() {
+        if !have_git() {
+            return;
+        }
+        let s = scratch(&[]);
+        let (r, installed) = setup_scratch(&s, true, Some("my-sandbox --flag"));
+        r.unwrap();
+        assert!(installed);
+        assert_eq!(setting(&s, "core.hooksPath").as_deref(), Some(".githooks"));
+        assert_eq!(setting(&s, "bunko.suite.enforce").as_deref(), Some("true"));
+        assert_eq!(
+            setting(&s, "bunko.suite.wrapper").as_deref(),
+            Some("my-sandbox --flag")
+        );
+        // Again, report-only and without a wrapper: the hook is already ours.
+        let (r, installed) = setup_scratch(&s, false, None);
+        r.unwrap();
+        assert!(installed);
+        assert_eq!(setting(&s, "bunko.suite.enforce").as_deref(), Some("false"));
+        assert_eq!(
+            setting(&s, "bunko.suite.wrapper").as_deref(),
+            Some("my-sandbox --flag")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_where_git_cannot_write_says_to_run_outside_the_sandbox() {
+        use std::os::unix::fs::PermissionsExt;
+        if !have_git() {
+            return;
+        }
+        let s = scratch(&[]);
+        let git_dir = s.repo().join(".git");
+        let mode = |m| std::fs::set_permissions(&git_dir, std::fs::Permissions::from_mode(m));
+        // A read-only git folder, as inside the sandbox: no config.lock can be made.
+        mode(0o555).unwrap();
+        if std::fs::write(git_dir.join("probe"), "").is_ok() {
+            mode(0o755).unwrap();
+            eprintln!("skipped: a read-only folder is writable here (root)");
+            return;
+        }
+        let (r, installed) = setup_scratch(&s, false, None);
+        mode(0o755).unwrap();
+        let e = r.unwrap_err().to_string();
+        assert!(
+            e.contains("could not write") && e.contains("outside the sandbox"),
+            "{e}"
+        );
+        assert!(!installed);
+    }
+
+    #[test]
+    fn setup_never_turns_off_the_clones_own_hooks() {
+        if !have_git() {
+            return;
+        }
+        // Another hooks folder.
+        let s = scratch(&[]);
+        assert!(
+            scratch_git(s.repo())
+                .args(["config", "core.hooksPath", "my-hooks"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (r, installed) = setup_scratch(&s, true, Some("w"));
+        let e = r.unwrap_err().to_string();
+        assert!(
+            e.contains("core.hooksPath") && e.contains("my-hooks"),
+            "{e}"
+        );
+        assert!(!e.contains('\n'), "{e}");
+        assert!(!installed);
+        assert_eq!(setting(&s, "core.hooksPath").as_deref(), Some("my-hooks"));
+        assert_eq!(setting(&s, "bunko.suite.enforce"), None);
+        assert_eq!(setting(&s, "bunko.suite.wrapper"), None);
+
+        // A hook of the clone's own (the samples git ships are not hooks).
+        let s = scratch(&[]);
+        let hooks = s.repo().join(".git").join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::write(hooks.join("pre-commit.sample"), "#!/bin/sh\n").unwrap();
+        let (r, installed) = setup_scratch(&s, false, None);
+        r.unwrap();
+        assert!(installed);
+        assert!(
+            scratch_git(s.repo())
+                .args(["config", "--unset", "core.hooksPath"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(hooks.join("commit-msg"), "#!/bin/sh\n").unwrap();
+        let (r, installed) = setup_scratch(&s, true, None);
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains("commit-msg"), "{e}");
+        assert!(!e.contains('\n'), "{e}");
+        assert!(!installed);
+        assert_eq!(setting(&s, "core.hooksPath"), None);
+        assert_eq!(setting(&s, "bunko.suite.enforce").as_deref(), Some("false"));
+    }
 
     #[test]
     fn a_second_run_waits_for_the_first_and_counts_the_wait() {
