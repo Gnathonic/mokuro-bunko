@@ -521,3 +521,300 @@ async fn the_owners_physical_correction_is_listed_to_the_owner_only() {
     let got = edit_hrefs(&listing(&env, owner(), "/mokuro-reader", "infinity").await);
     assert!(got.is_empty(), "{got:?}");
 }
+
+/// Every `<D:href>` in a multistatus, in wire order.
+fn ordered_hrefs(xml: &str) -> Vec<String> {
+    xml.split("<D:href>")
+        .skip(1)
+        .filter_map(|s| s.split("</D:href>").next())
+        .map(str::to_string)
+        .collect()
+}
+
+/// S6 proving test: exact ordered XML and isolation across anonymous, two signed-in users
+/// and the cloud-root owner on root (`/`, `/mokuro-reader`) and subfolder
+/// (`/mokuro-reader/series`) cached Depth:infinity hits, in both identity and gzip.
+#[tokio::test]
+async fn cached_depth_infinity_tail_order_and_isolation_across_callers() {
+    let env = Env::new();
+    std::fs::create_dir_all(env.lib("series/deeper")).unwrap();
+    std::fs::write(env.lib("series/deeper/v.cbz"), b"x").unwrap();
+
+    // Populate progress files (reverse order on disk), history trees, and corrections for
+    // alice, bob, and the cloud-root owner.
+    let owner = || {
+        let mut ctx = env.ctx(Some("owner"));
+        ctx.owns_cloud_root = true;
+        ctx
+    };
+    for (name, body) in [
+        ("goals.json", b"{\"g\":1}".as_slice()),
+        ("volume-data.json", b"{\"v\":1}".as_slice()),
+        ("profiles.json", b"{\"p\":1}".as_slice()),
+    ] {
+        let path = format!("/mokuro-reader/{name}");
+        assert_eq!(
+            env.req(Some("alice"), "PUT", &path, &[], body).await.code(),
+            201
+        );
+    }
+    assert_eq!(
+        env.req(Some("alice"), "MKCOL", "/mokuro-reader/history", &[], b"")
+            .await
+            .code(),
+        201
+    );
+    assert_eq!(
+        env.req(
+            Some("alice"),
+            "MKCOL",
+            "/mokuro-reader/history/dev-a",
+            &[],
+            b""
+        )
+        .await
+        .code(),
+        201
+    );
+    assert_eq!(
+        env.req(
+            Some("alice"),
+            "PUT",
+            "/mokuro-reader/history/dev-a/snap.json",
+            &[],
+            b"{\"a\":1}"
+        )
+        .await
+        .code(),
+        201
+    );
+    assert_eq!(
+        env.req(
+            Some("bob"),
+            "PUT",
+            "/mokuro-reader/goals.json",
+            &[],
+            b"{\"b\":1}"
+        )
+        .await
+        .code(),
+        201
+    );
+    assert_eq!(
+        env.req(Some("bob"), "MKCOL", "/mokuro-reader/history", &[], b"")
+            .await
+            .code(),
+        201
+    );
+    assert_eq!(
+        env.req(
+            Some("bob"),
+            "MKCOL",
+            "/mokuro-reader/history/dev-b",
+            &[],
+            b""
+        )
+        .await
+        .code(),
+        201
+    );
+    assert_eq!(
+        env.req(
+            Some("bob"),
+            "PUT",
+            "/mokuro-reader/history/dev-b/bob.json",
+            &[],
+            b"{\"b\":2}"
+        )
+        .await
+        .code(),
+        201
+    );
+    assert_eq!(
+        env.send_ctx(
+            owner(),
+            request("PUT", "/mokuro-reader/volume-data.json", &[], b"{\"o\":1}")
+        )
+        .await
+        .code(),
+        201
+    );
+    assert_eq!(
+        env.send_ctx(
+            owner(),
+            request("PUT", "/mokuro-reader/goals.json", &[], b"{\"o\":2}")
+        )
+        .await
+        .code(),
+        201
+    );
+    assert_eq!(
+        env.send_ctx(
+            owner(),
+            request("MKCOL", "/mokuro-reader/history", &[], b"")
+        )
+        .await
+        .code(),
+        201
+    );
+    assert_eq!(
+        env.send_ctx(
+            owner(),
+            request("MKCOL", "/mokuro-reader/history/dev-o", &[], b"")
+        )
+        .await
+        .code(),
+        201
+    );
+    assert_eq!(
+        env.send_ctx(
+            owner(),
+            request(
+                "PUT",
+                "/mokuro-reader/history/dev-o/owner.json",
+                &[],
+                b"{\"o\":3}"
+            )
+        )
+        .await
+        .code(),
+        201
+    );
+
+    // Personal corrections: alice has root + series + deeper; bob has series; owner has physical in series.
+    for (user, path) in [
+        ("alice", "/mokuro-reader/manga1.edit.mokuro"),
+        ("alice", "/mokuro-reader/series/vol1.edit.mokuro"),
+        ("alice", "/mokuro-reader/series/deeper/v.edit-2.mokuro"),
+        ("bob", "/mokuro-reader/series/vol1.edit.mokuro"),
+    ] {
+        assert_eq!(
+            env.req(Some(user), "PUT", path, &[], &correction(user))
+                .await
+                .code(),
+            201
+        );
+    }
+    assert_eq!(
+        env.send_ctx(
+            owner(),
+            request(
+                "PUT",
+                "/mokuro-reader/series/vol1.edit.mokuro",
+                &[],
+                &correction("owner")
+            )
+        )
+        .await
+        .code(),
+        201
+    );
+
+    env.dav.propfind_cache().invalidate();
+
+    for path in ["/", "/mokuro-reader", "/mokuro-reader/series"] {
+        let is_root = path != "/mokuro-reader/series";
+        let anon_xml = listing(&env, env.ctx(None), path, "infinity").await;
+        let anon_prefix = anon_xml
+            .strip_suffix("</D:multistatus>")
+            .expect("multistatus close");
+        let anon_hrefs = ordered_hrefs(&anon_xml);
+        assert!(
+            !anon_hrefs.iter().any(|h| h.contains("volume-data")
+                || h.contains("goals")
+                || h.contains("history")
+                || h.contains(".edit")),
+            "anon leaked private hrefs on {path}: {anon_hrefs:?}"
+        );
+
+        let cases: Vec<(&str, bunko_dav::DavContext, Vec<&str>)> = vec![
+            (
+                "alice",
+                env.ctx(Some("alice")),
+                if is_root {
+                    vec![
+                        "/mokuro-reader/volume-data.json",
+                        "/mokuro-reader/profiles.json",
+                        "/mokuro-reader/goals.json",
+                        "/mokuro-reader/history/",
+                        "/mokuro-reader/history/dev-a/",
+                        "/mokuro-reader/history/dev-a/snap.json",
+                        "/mokuro-reader/manga1.edit.mokuro",
+                        "/mokuro-reader/series/deeper/v.edit-2.mokuro",
+                        "/mokuro-reader/series/vol1.edit.mokuro",
+                    ]
+                } else {
+                    vec![
+                        "/mokuro-reader/series/deeper/v.edit-2.mokuro",
+                        "/mokuro-reader/series/vol1.edit.mokuro",
+                    ]
+                },
+            ),
+            (
+                "bob",
+                env.ctx(Some("bob")),
+                if is_root {
+                    vec![
+                        "/mokuro-reader/goals.json",
+                        "/mokuro-reader/history/",
+                        "/mokuro-reader/history/dev-b/",
+                        "/mokuro-reader/history/dev-b/bob.json",
+                        "/mokuro-reader/series/vol1.edit.mokuro",
+                    ]
+                } else {
+                    vec!["/mokuro-reader/series/vol1.edit.mokuro"]
+                },
+            ),
+            (
+                "owner",
+                owner(),
+                if is_root {
+                    vec![
+                        "/mokuro-reader/volume-data.json",
+                        "/mokuro-reader/goals.json",
+                        "/mokuro-reader/history/",
+                        "/mokuro-reader/history/dev-o/",
+                        "/mokuro-reader/history/dev-o/owner.json",
+                        "/mokuro-reader/series/vol1.edit.mokuro",
+                    ]
+                } else {
+                    vec!["/mokuro-reader/series/vol1.edit.mokuro"]
+                },
+            ),
+        ];
+
+        for (label, ctx, want_tail_hrefs) in cases {
+            let xml = listing(&env, ctx.clone(), path, "infinity").await;
+            assert!(
+                xml.starts_with(anon_prefix),
+                "{label} on {path} diverged from shared prefix"
+            );
+            let tail = xml
+                .strip_prefix(anon_prefix)
+                .unwrap()
+                .strip_suffix("</D:multistatus>")
+                .unwrap();
+            let got_tail_hrefs = ordered_hrefs(tail);
+            assert_eq!(
+                got_tail_hrefs, want_tail_hrefs,
+                "{label} on {path} tail order/isolation mismatch"
+            );
+            // Gzip carries the exact same bytes.
+            let gz = env
+                .send_ctx(
+                    ctx,
+                    request(
+                        "PROPFIND",
+                        path,
+                        &[("depth", "infinity"), ("accept-encoding", "gzip")],
+                        b"",
+                    ),
+                )
+                .await;
+            assert_eq!(gz.code(), 207);
+            assert_eq!(gz.header("content-encoding"), Some("gzip"));
+            assert_eq!(decode_gzip(&gz.body), xml.as_bytes());
+        }
+    }
+    assert_eq!(env.dav.propfind_cache().usage().0, 3);
+}

@@ -15,7 +15,7 @@ use super::{Req, XML_BODY_LIMIT, blocking, eval_if, lookup, read_body};
 use crate::conditional::{self, RangeOutcome};
 use crate::paths::Target;
 use crate::propfind::{self, Mode, PropCtx};
-use crate::resource::{FileKind, Resource, Stat, content_type};
+use crate::resource::{FileKind, Resource, Roots, Stat, content_type};
 use crate::response::{self, DavError, DavResult, Resp};
 use crate::xml::{MULTISTATUS_CLOSE, MULTISTATUS_OPEN};
 use crate::{DavInfo, DavTarget, Inner, Served, paths};
@@ -141,8 +141,7 @@ pub(crate) async fn propfind(inner: &Arc<Inner>, req: &Req, body: Body) -> DavRe
         && !matches!(paths::classify(&norm), paths::Target::Progress(_))
     {
         if let Some(hit) = inner.cache.get(&norm).await {
-            let mut tail = injected_progress(inner, req, &norm).await?;
-            tail.push_str(&injected_personal(inner, req, &res, &hit).await?);
+            let tail = injected_tail(inner, req, &norm, &res, &hit).await?;
             return Ok(crate::cache::respond(hit, &tail, gzip));
         }
         return Err(DavError::new(StatusCode::NOT_FOUND, &req.path));
@@ -193,96 +192,94 @@ pub(crate) async fn propfind(inner: &Arc<Inner>, req: &Req, body: Body) -> DavRe
     ))
 }
 
-/// The caller's own tree, appended to a shared `/` or `/mokuro-reader` listing (spec
-/// §10.1 item 4): its root files, then its whole `history/` (a Depth-infinity listing is
-/// allprop at every level). The cached shared body itself stays anonymous.
-async fn injected_progress(inner: &Arc<Inner>, req: &Req, norm: &str) -> DavResult<String> {
-    if req.caller().is_none() {
-        return Ok(String::new());
-    }
-    if !matches!(
-        paths::classify(norm),
-        paths::Target::Root | paths::Target::ReaderRoot
-    ) {
-        return Ok(String::new());
-    }
-    let inner = inner.clone();
-    let dctx = req.ctx.clone();
-    blocking(move || {
-        let mut out = String::new();
-        let ctx = PropCtx {
-            caller: dctx.caller(),
-            locks: None,
-            dead: None,
-            hidden_personal: None,
-        };
-        for name in paths::PER_USER_FILES {
-            if let Some(res) = inner
-                .roots
-                .lookup(&format!("/{}/{name}", paths::READER_ROOT), ctx.caller)
-            {
-                propfind::write_response(&mut out, &res, &Mode::AllProp, &ctx);
-            }
+/// Append the caller's own root files (canonical order) and recursive `history/` to `out`
+/// (spec §10.1 item 4). Preserves every fresh lookup and history containment check.
+fn append_progress(roots: &Roots, ctx: &PropCtx<'_>, out: &mut String) {
+    for name in paths::PER_USER_FILES {
+        if let Some(res) = roots.lookup(&format!("/{}/{name}", paths::READER_ROOT), ctx.caller) {
+            propfind::write_response(out, &res, &Mode::AllProp, ctx);
         }
-        let history = format!("/{}/{}", paths::READER_ROOT, reader_tree::HISTORY_DIR);
-        if let Some(res) = inner.roots.lookup(&history, ctx.caller)
-            && res.is_collection()
-        {
-            propfind::walk(
-                &inner.roots,
-                &res,
-                None,
-                &Mode::AllProp,
-                &ctx,
-                &mut |chunk| out.push_str(chunk),
-            );
-        }
-        out
-    })
-    .await
+    }
+    let history = format!("/{}/{}", paths::READER_ROOT, reader_tree::HISTORY_DIR);
+    if let Some(res) = roots.lookup(&history, ctx.caller)
+        && res.is_collection()
+    {
+        propfind::walk(roots, &res, None, &Mode::AllProp, ctx, &mut |chunk| {
+            out.push_str(chunk)
+        });
+    }
 }
 
-/// The caller's own corrections (D27) below a cached collection, appended to its
-/// shared listing: the cloud-root owner's physical ones the cache set aside, or anyone
-/// else's overlays, each beside its archive. Anonymous has none.
-async fn injected_personal(
+/// Append the caller's own correction overlays (D27) below `folder_rel` to `out`.
+fn append_overlays(
+    roots: &Roots,
+    caller: reader_tree::Caller<'_>,
+    folder_rel: &str,
+    ctx: &PropCtx<'_>,
+    out: &mut String,
+) {
+    for res in roots.overlays_under(caller, folder_rel) {
+        propfind::write_response(out, &res, &Mode::AllProp, ctx);
+    }
+}
+
+/// The caller's own tree and corrections (D27), appended to a shared `Depth: infinity`
+/// listing in one blocking job and one string. Anonymous callers and no-work paths do not
+/// dispatch; the cloud-root owner on a subfolder returns only the saved owner tail.
+async fn injected_tail(
     inner: &Arc<Inner>,
     req: &Req,
+    norm: &str,
     res: &Resource,
     hit: &crate::cache::Hit,
 ) -> DavResult<String> {
     let Some(caller) = req.caller() else {
         return Ok(String::new());
     };
-    if caller.owns_cloud_root {
-        return Ok(hit.owner_tail().to_string());
-    }
-    let folder_rel = match res.phys() {
-        Some(phys) => match inner.roots.library_rel(phys) {
-            Some(rel) => rel,
-            None => return Ok(String::new()),
-        },
-        // `/` and `/mokuro-reader` list the whole library.
-        None => String::new(),
+    let want_progress = matches!(
+        paths::classify(norm),
+        paths::Target::Root | paths::Target::ReaderRoot
+    );
+    let owner_tail = caller.owns_cloud_root;
+    let overlay_rel = if owner_tail {
+        None
+    } else {
+        match res.phys() {
+            Some(phys) => inner.roots.library_rel(phys),
+            // `/` and `/mokuro-reader` list the whole library.
+            None => Some(String::new()),
+        }
     };
+    if !want_progress && overlay_rel.is_none() {
+        return Ok(if owner_tail {
+            hit.owner_tail().to_string()
+        } else {
+            String::new()
+        });
+    }
     let inner = inner.clone();
     let dctx = req.ctx.clone();
-    blocking(move || {
+    let mut out = blocking(move || {
+        let mut out = String::new();
         let ctx = PropCtx {
             caller: dctx.caller(),
             locks: None,
             dead: None,
             hidden_personal: None,
         };
-        let mut out = String::new();
-        if let Some(caller) = ctx.caller {
-            for res in inner.roots.overlays_under(caller, &folder_rel) {
-                propfind::write_response(&mut out, &res, &Mode::AllProp, &ctx);
-            }
+        if want_progress {
+            append_progress(&inner.roots, &ctx, &mut out);
+        }
+        if let (Some(caller), Some(folder_rel)) = (ctx.caller, overlay_rel.as_deref()) {
+            append_overlays(&inner.roots, caller, folder_rel, &ctx, &mut out);
         }
         out
     })
-    .await
+    .await?;
+    if owner_tail {
+        out.push_str(hit.owner_tail());
+    }
+    Ok(out)
 }
 
 /// A GET's failed open or first read: a gone (or locally unreadable) file is a 404, a
