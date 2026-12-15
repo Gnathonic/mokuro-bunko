@@ -135,29 +135,26 @@ except under an active named preset (`ocr.preset`, a legacy id included) whose
 list still holds it and whose every runnable layer has a measured rate: those
 layers rank fastest first by the library's combined rate, a tie keeping the list
 order, with no place kept for the primary (`ocr::sched::run_order`,
-`presets::effective_order_from`). A rate counts only when it positively matches how
-the machine runs the row now (`run_order::order_identity`): the row's recipe, its
-precision mode where the engine has one, the machine's hardware (devices, processor,
-card, backend, system, cores) and the device placement the row runs at there, judged
-from what a connected machine registered now and from what a disconnected one
-registered last; anything that cannot be identified is left out. A machine's rate is
-its confirmed benchmark of the row (stored by this version as proven and complete,
-with that identity), else, on this server, the full result `.ocr-bench.json` keeps
-(it records the same facts; read once a refresh, only when the profile has no current
-benchmark), else its recent uncontended volumes (`order_runs` in the profile: kept
-with the identity the session ran with, started again when it changes). The queue's
-estimates and the pools keep reading the profile's own `runs`. Rates are summed over
-machines in name order, each once; this server counts only with local processing on.
+`presets::effective_order_from`). A machine's rate of a row is the one the preset
+panel shows (`Scheduler::machine_speeds`, which `preset_speeds` renders): its
+positive benchmark where the profile still accepts it for the row's recipe and
+precision (`Profiles::row_for`), else its measured processing rate; on this server
+the congestion history and `.ocr-bench.json` come first, as they do for the panel.
+Rates are summed unrounded over machines in name order, each once.
 The scheduler keeps one snapshot of these rates, decides the order again at most once
 per message (after a kept benchmark, a finished volume, a processor change, a
 processor's placement saved or new settings) before lanes take work, and the admin
 panel reads the same snapshot and the order in force. An order in force is kept while
-no layer is more than a tenth faster than the one just ahead of it; only then is it
-decided again, strictly fastest first, and so it is at startup and after a settings or
-preset change. A session on a row that an earlier one now outranks takes none of its
-own row's work from then on: it drains with what it holds, unless this machine may
-not retry or cannot read every earlier job (then it carries on) or one is still
-having its pages read (then it waits). Nothing in the configuration is rewritten. Files keep
+no layer is more than a tenth faster than the one just ahead of it; only then are all
+of them sorted again, strictly fastest first (a tie keeping the list order), and so
+they are at startup and after a settings or preset change. A processor's placement
+saved only marks the order to be decided again, with the same tenth. A session on a
+row that an earlier one now outranks takes none of its own row's work from then on
+once the machine could take one of those earlier jobs now: one the claim would offer
+it (same eligibility as a claim: offered, not stopped or backing off, measured, not
+skipped, not handed back by this machine), that it may retry and whose pages it is
+known to read. Then it drains with what it holds; otherwise it carries on (a read
+still pending or unknown never holds it). Nothing in the configuration is rewritten. Files keep
 the list order: sidecar names, manifests, the volume id, the owed-rows views and
 the series queue put the primary first, then the list. A reorder offers
 different jobs next; it cancels nothing and keeps claims, volume owners, series

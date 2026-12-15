@@ -1310,28 +1310,12 @@ paddle-manga (Paddle with AnimeText last). Applying the preset the list already 
 keeps the list's order. Measured speed never rewrites `ocr.generations`.
 
 Once **every** layer of the active preset has a measured speed, the layers *run*
-fastest first; until then they run in the order the list has. A layer's speed is its
-confirmed benchmark on each machine (Benchmark & tune, or the automatic benchmark
-before a machine's first volume), else the rate its recent volumes really ran at,
-added up over the machines that measured it: the library's combined rate. A
-confirmed benchmark is one this version checked and kept as complete. Either kind
-counts only when it describes how the machine runs the row now: the row's recipe,
-its precision mode (for the engines that have one), the machine's hardware and the
-devices the row runs on there. A connected processor is judged by what it registered
-now, one that is not connected by what it registered last; one whose hardware was
-never recorded counts for nothing. A search cut short, a result shown as not kept, or
-a speed measured with other settings, other hardware or other devices counts for
-nothing. This server's own results count only while it does OCR of its own. A tie
-keeps the list's order, and layers whose measured speeds are within about a tenth of
-each other keep their current order.
-
-**After upgrading, the order becomes "measured" once each layer has been
-benchmarked again or has processed volumes on this version.** Benchmarks and volume
-speeds kept by earlier versions do not say what they measured, so they do not count
-for the order (they still feed the queue's time estimates). This server's own
-complete benchmark results from the previous version are the exception: they record
-what they measured and count when that is how the row runs now. To get there sooner,
-run Benchmark & tune on each model.
+fastest first; until then they run in the order the list has. The speeds are the
+speeds the queue page already shows for each model on each machine, added up over
+the machines: the library's combined rate. The order then stays until a layer is
+about a tenth faster than the one just ahead of it; then all of them are sorted by
+speed again, equal speeds keeping the list's order. At startup and after a change of
+settings or preset they are always sorted afresh.
 
 The primary has no place of its own in that order: a faster additional layer can run
 ahead of it, so a volume's main `<Volume>.mokuro` (and with it the character counts
