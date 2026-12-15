@@ -20,14 +20,61 @@ use bunko_core::generations::{self, Generation, GenerationError, ParsedGeneratio
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
-/// One machine's measured speed of each row (row id → pages a second): its benchmark,
-/// else what its recent volumes really ran at. `machine` is the processor's name,
-/// `local` for this server's own OCR.
+/// One machine's measured speed of each row, as the preset panel shows it: its
+/// benchmark where the profile accepts it, else its measured processing rate
+/// ([`crate::ocr::sched::run_order`]). `machine` is the
+/// processor's name, `local` for this server's own OCR. The scheduler's run order and
+/// the admin panel read the same list.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MachineRates {
     pub machine: String,
     pub local: bool,
-    pub rates: HashMap<String, f64>,
+    /// Not connected now: what its profile remembers.
+    pub remembered: bool,
+    pub rates: HashMap<String, RowRate>,
+}
+
+/// One row's measured speed on one machine, in pages a second, unrounded.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RowRate {
+    pub pages_per_second: f64,
+    pub basis: RateBasis,
+}
+
+/// [`OcrAdmin::run_order`]: the rates and the decision made from them, together.
+#[derive(Debug, Clone, Default)]
+pub struct RunOrderFacts {
+    pub rates: Vec<MachineRates>,
+    /// The runnable rows' ids in the order they run, and why (None: no scheduler).
+    pub decided: Option<(Vec<String>, bunko_core::presets::RunOrderReason)>,
+}
+
+/// Where a [`RowRate`] comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateBasis {
+    /// The machine's benchmark of the row, where its profile accepts it.
+    Benchmark,
+    /// The machine's measured processing rate of the row.
+    Processing,
+}
+
+impl RowRate {
+    pub fn benchmark(pages_per_second: f64) -> RowRate {
+        RowRate {
+            pages_per_second,
+            basis: RateBasis::Benchmark,
+        }
+    }
+    pub fn processing(pages_per_second: f64) -> RowRate {
+        RowRate {
+            pages_per_second,
+            basis: RateBasis::Processing,
+        }
+    }
+    /// A finite rate above 0: anything else is no measurement.
+    pub fn usable(&self) -> Option<f64> {
+        Some(self.pages_per_second).filter(|r| r.is_finite() && *r > 0.0)
+    }
 }
 
 /// An OCR endpoint's refusal: the status and the whole JSON body (`{"error", ...}`;
@@ -136,6 +183,12 @@ pub trait OcrAdmin: Send + Sync + 'static {
     /// to push into" and the caller answers `restart_required: <changed>`.
     fn apply(&self, config: &Config) -> Option<Value>;
 
+    /// `ocr.preset` was saved and the rows were not changed: the scheduler decides only
+    /// its run order again. The default: nothing to tell.
+    fn preset_changed(&self, config: &Config) {
+        let _ = config;
+    }
+
     /// Called from a blocking thread after OCR on this machine was turned off (through
     /// [`Self::apply`]): wait, bounded, until it has stopped (its sessions ended, its
     /// engine freed, its scratch swept), so that its files may go.
@@ -191,11 +244,12 @@ pub trait OcrAdmin: Send + Sync + 'static {
         ]
     }
 
-    /// Each machine's measured speed of the rows (what orders a preset's layers and
-    /// labels their rates). The default: nothing measured.
-    fn layer_rates(&self, config: &Config) -> Vec<MachineRates> {
+    /// The scheduler's run order as decided, from one request: each machine's measured
+    /// speed of the rows (the snapshot it was decided from), and the order and its
+    /// reason. The default: nothing measured, nothing decided.
+    fn run_order(&self, config: &Config) -> RunOrderFacts {
         let _ = config;
-        Vec::new()
+        RunOrderFacts::default()
     }
 
     /// The memory of each machine that runs OCR for this library, by the name the
@@ -720,7 +774,7 @@ pub(super) mod http {
         }
     }
 
-    /// `PUT /api/ocr/generations`: the whole list, in run order.
+    /// `PUT /api/ocr/generations`: the whole list, in its configured order.
     pub async fn replace(s: &AdminState, req: &ApiRequest) -> Response {
         let data = match &req.body {
             Ok(d) => d.clone(),
@@ -729,7 +783,7 @@ pub(super) mod http {
         let Some(rows) = data.get("generations").cloned() else {
             return json_response(
                 400,
-                &json!({"error": "generations is required (a list of rows, in run order)", "row": null, "field": null}),
+                &json!({"error": "generations is required (a list of rows, in their configured order)", "row": null, "field": null}),
             );
         };
         let s2 = s.clone();

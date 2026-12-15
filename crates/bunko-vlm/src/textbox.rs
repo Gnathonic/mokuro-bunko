@@ -378,6 +378,13 @@ pub fn charspot_detect(maps: &DenseMaps, h8: usize, w8: usize) -> Option<Detecte
     })
 }
 
+/// Coordinate bound for the disjoint-box fast path in [`charspot_nms`]: when every used
+/// coordinate satisfies `|c| <= 2^30` (which also rejects NaN and ±inf), coordinate
+/// differences are at most `2^31` and two areas sum to at most `2^63`, so two boxes
+/// apart on either axis always have `inter = ±0.0` and a finite positive denominator,
+/// giving `iou = ±0.0` (never NaN, never >= `CHARSPOT_NMS_IOU`).
+const CHARSPOT_NMS_FAST_BOUND: f32 = (1u32 << 30) as f32;
+
 /// `core.nms`: boxes by score, descending, equal scores in their order (numpy's stable
 /// sort); each kept box removes every later one whose IoU with it is at least 0.2
 /// (`1e-6` added to the union, in f32) or whose centre lies within a quarter of the
@@ -393,6 +400,9 @@ pub fn charspot_nms(boxes: &[[f32; 4]], scores: &[f32]) -> Vec<usize> {
             (a, b) => a.cmp(&b),
         }
     });
+    let bounded = boxes[..count]
+        .iter()
+        .all(|b| b.iter().all(|c| c.abs() <= CHARSPOT_NMS_FAST_BOUND));
     let areas: Vec<f32> = boxes[..count]
         .iter()
         .map(|b| clip_low(b[2] - b[0], 0.0) * clip_low(b[3] - b[1], 0.0))
@@ -403,33 +413,70 @@ pub fn charspot_nms(boxes: &[[f32; 4]], scores: &[f32]) -> Vec<usize> {
         .collect();
     let mut alive = vec![true; order.len()];
     let mut keep = Vec::new();
-    for i in 0..order.len() {
-        if !alive[i] {
-            continue;
+    if bounded {
+        for i in 0..order.len() {
+            if !alive[i] {
+                continue;
+            }
+            let ki = order[i];
+            let a = &boxes[ki];
+            let area_a = areas[ki];
+            let (acx, acy) = centres[ki];
+            let (hx, hy) = ((a[2] - a[0]) * 0.25, (a[3] - a[1]) * 0.25);
+            keep.push(ki);
+            for (j, live) in alive.iter_mut().enumerate().skip(i + 1) {
+                if !*live {
+                    continue;
+                }
+                let kj = order[j];
+                let b = &boxes[kj];
+                let (bcx, bcy) = centres[kj];
+                if ((bcx - acx).abs() <= hx) & ((bcy - acy).abs() <= hy) {
+                    *live = false;
+                    continue;
+                }
+                // Bitwise OR keeps the four axis checks branchless so there is one
+                // highly predictable branch instead of four data-dependent ones.
+                if (a[2] <= b[0]) | (b[2] <= a[0]) | (a[3] <= b[1]) | (b[3] <= a[1]) {
+                    continue;
+                }
+                let inter = clip_low(a[2].min(b[2]) - a[0].max(b[0]), 0.0)
+                    * clip_low(a[3].min(b[3]) - a[1].max(b[1]), 0.0);
+                let iou = inter / (area_a + areas[kj] - inter + 1e-6);
+                if iou >= CHARSPOT_NMS_IOU {
+                    *live = false;
+                }
+            }
         }
-        let ki = order[i];
-        let a = &boxes[ki];
-        let area_a = areas[ki];
-        let (acx, acy) = centres[ki];
-        let (hx, hy) = ((a[2] - a[0]) * 0.25, (a[3] - a[1]) * 0.25);
-        keep.push(ki);
-        for (j, live) in alive.iter_mut().enumerate().skip(i + 1) {
-            if !*live {
+    } else {
+        for i in 0..order.len() {
+            if !alive[i] {
                 continue;
             }
-            let kj = order[j];
-            let b = &boxes[kj];
-            let (bcx, bcy) = centres[kj];
-            if (bcx - acx).abs() <= hx && (bcy - acy).abs() <= hy {
-                *live = false;
-                continue;
-            }
-            let inter = clip_low(np_min(a[2], b[2]) - np_max(a[0], b[0]), 0.0)
-                * clip_low(np_min(a[3], b[3]) - np_max(a[1], b[1]), 0.0);
-            let iou = inter / (area_a + areas[kj] - inter + 1e-6);
-            // numpy's `~(iou < thr)`: a NaN IoU suppresses too.
-            if iou >= CHARSPOT_NMS_IOU || iou.is_nan() {
-                *live = false;
+            let ki = order[i];
+            let a = &boxes[ki];
+            let area_a = areas[ki];
+            let (acx, acy) = centres[ki];
+            let (hx, hy) = ((a[2] - a[0]) * 0.25, (a[3] - a[1]) * 0.25);
+            keep.push(ki);
+            for (j, live) in alive.iter_mut().enumerate().skip(i + 1) {
+                if !*live {
+                    continue;
+                }
+                let kj = order[j];
+                let b = &boxes[kj];
+                let (bcx, bcy) = centres[kj];
+                if (bcx - acx).abs() <= hx && (bcy - acy).abs() <= hy {
+                    *live = false;
+                    continue;
+                }
+                let inter = clip_low(np_min(a[2], b[2]) - np_max(a[0], b[0]), 0.0)
+                    * clip_low(np_min(a[3], b[3]) - np_max(a[1], b[1]), 0.0);
+                let iou = inter / (area_a + areas[kj] - inter + 1e-6);
+                // numpy's `~(iou < thr)`: a NaN IoU suppresses too.
+                if iou >= CHARSPOT_NMS_IOU || iou.is_nan() {
+                    *live = false;
+                }
             }
         }
     }
@@ -1456,6 +1503,148 @@ mod tests {
                     [x0, y0, coord(next()), coord(next())]
                 } else {
                     [x0, y0, x0 + w, y0 + h]
+                });
+                scores.push(match next() % 10 {
+                    0 => f32::NAN,
+                    _ => (next() % 100) as f32 / 100.0,
+                });
+            }
+            assert_eq!(
+                charspot_nms(&boxes, &scores),
+                reference(&boxes, &scores),
+                "{boxes:?} {scores:?}"
+            );
+        }
+    }
+
+    /// Cases just inside and outside the fast-path coordinate bound (`2^30`), reversed
+    /// corners, touching/equal zero-area boxes, and ordinary bounded sets all match
+    /// the reference NMS.
+    #[test]
+    fn nms_fast_bound_reversed_and_zero_area_match_reference() {
+        fn reference(boxes: &[[f32; 4]], scores: &[f32]) -> Vec<usize> {
+            let mut order: Vec<usize> = (0..boxes.len().min(scores.len())).collect();
+            order.sort_by(|&a, &b| {
+                let (x, y) = (-scores[a], -scores[b]);
+                match (x.is_nan(), y.is_nan()) {
+                    (false, false) => x.partial_cmp(&y).unwrap().then(a.cmp(&b)),
+                    (a_nan, b_nan) if a_nan != b_nan => a_nan.cmp(&b_nan),
+                    _ => a.cmp(&b),
+                }
+            });
+            let area = |b: &[f32; 4]| clip_low(b[2] - b[0], 0.0) * clip_low(b[3] - b[1], 0.0);
+            let suppresses = |a: &[f32; 4], b: &[f32; 4]| {
+                let inter = clip_low(np_min(a[2], b[2]) - np_max(a[0], b[0]), 0.0)
+                    * clip_low(np_min(a[3], b[3]) - np_max(a[1], b[1]), 0.0);
+                let iou = inter / (area(a) + area(b) - inter + 1e-6);
+                let (acx, acy) = ((a[0] + a[2]) / 2.0, (a[1] + a[3]) / 2.0);
+                let (bcx, bcy) = ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
+                let (hx, hy) = ((a[2] - a[0]) * 0.25, (a[3] - a[1]) * 0.25);
+                let inside = (bcx - acx).abs() <= hx && (bcy - acy).abs() <= hy;
+                iou >= CHARSPOT_NMS_IOU || iou.is_nan() || inside
+            };
+            let mut alive = vec![true; order.len()];
+            let mut keep = Vec::new();
+            for i in 0..order.len() {
+                if !alive[i] {
+                    continue;
+                }
+                let kept = &boxes[order[i]];
+                keep.push(order[i]);
+                for (j, live) in alive.iter_mut().enumerate().skip(i + 1) {
+                    if *live && suppresses(kept, &boxes[order[j]]) {
+                        *live = false;
+                    }
+                }
+            }
+            keep
+        }
+
+        let bound = (1u32 << 30) as f32;
+        let just_over = bound.next_up();
+        let cases = [
+            (
+                "at fast bound apart in x",
+                vec![
+                    [-bound, -bound, 0.0, bound],
+                    [0.0, -bound, bound, bound],
+                    [bound, -bound, bound, bound],
+                ],
+                vec![0.9, 0.8, 0.7],
+            ),
+            (
+                "just outside fast bound",
+                vec![
+                    [-just_over, -bound, 0.0, bound],
+                    [0.0, -bound, just_over, bound],
+                ],
+                vec![0.9, 0.8],
+            ),
+            (
+                "reversed corners",
+                vec![
+                    [10.0, 10.0, 2.0, 2.0],
+                    [5.0, 5.0, 15.0, 15.0],
+                    [10.0, 10.0, 2.0, 2.0],
+                    [0.0, 0.0, 20.0, 20.0],
+                ],
+                vec![0.9, 0.8, 0.7, 0.6],
+            ),
+            (
+                "equal and touching zero-area boxes",
+                vec![
+                    [5.0, 5.0, 5.0, 5.0],
+                    [5.0, 5.0, 5.0, 5.0],
+                    [5.0, 5.0, 6.0, 6.0],
+                    [5.0, 10.0, 5.0, 10.0],
+                ],
+                vec![0.9, 0.8, 0.7, 0.6],
+            ),
+            (
+                "extra unused box outside bound",
+                vec![
+                    [0.0, 0.0, 10.0, 10.0],
+                    [20.0, 0.0, 30.0, 10.0],
+                    [f32::NAN; 4],
+                ],
+                vec![0.9, 0.8],
+            ),
+        ];
+        for (name, boxes, scores) in &cases {
+            assert_eq!(
+                charspot_nms(boxes, scores),
+                reference(boxes, scores),
+                "{name}"
+            );
+        }
+
+        // Random bounded batches including reversed corners, touching edges, zero-area
+        // boxes and NaN scores.
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..3000 {
+            let n = (next() % 12) as usize;
+            let mut boxes = Vec::with_capacity(n);
+            let mut scores = Vec::with_capacity(n);
+            for _ in 0..n {
+                let coord = |r: u64| match r % 10 {
+                    0 => bound,
+                    1 => -bound,
+                    2 => -0.0,
+                    3 => 0.0,
+                    _ => ((r >> 8) % 128) as f32 - 32.0,
+                };
+                let (x0, y0) = (coord(next()), coord(next()));
+                let (w, h) = ((next() % 24) as f32, (next() % 24) as f32);
+                boxes.push(match next() % 4 {
+                    0 => [x0, y0, coord(next()), coord(next())],
+                    1 => [x0, y0, x0, y0],
+                    _ => [x0, y0, x0 + w, y0 + h],
                 });
                 scores.push(match next() % 10 {
                     0 => f32::NAN,

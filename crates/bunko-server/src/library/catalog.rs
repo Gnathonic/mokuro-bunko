@@ -100,8 +100,9 @@ async fn handle_api(
         "/catalog/api/library" => {
             let headers = headers.clone();
             blocking(move || {
-                let body = list_library(&deps);
-                json_bytes(200, body.into_bytes(), Some(&headers), &[])
+                let (body, degraded) = list_library(&deps);
+                let cache = (!degraded).then_some(deps.runtime.library_gzip_cache());
+                util::json_bytes_cached_gzip(200, body.into_bytes(), Some(&headers), &[], cache)
             })
             .await
             .unwrap_or_else(internal_error)
@@ -158,13 +159,13 @@ struct DisplayExtra {
 }
 
 /// `_display_facts_by_series_key`: `titles` (non-empty object) and `tag` (non-blank)
-/// per series key.
-fn display_facts(deps: &LibraryDeps) -> std::collections::HashMap<String, DisplayExtra> {
+/// per series key. Returns `(map, degraded)` where `degraded` is true if the query failed.
+fn display_facts(deps: &LibraryDeps) -> (std::collections::HashMap<String, DisplayExtra>, bool) {
     let rows = match deps.db.list_series_display_facts() {
         Ok(rows) => rows,
         Err(error) => {
             tracing::warn!(%error, "catalog: series facts unavailable");
-            return Default::default();
+            return (Default::default(), true);
         }
     };
     let mut out = std::collections::HashMap::with_capacity(rows.len());
@@ -180,18 +181,23 @@ fn display_facts(deps: &LibraryDeps) -> std::collections::HashMap<String, Displa
             );
         }
     }
-    out
+    (out, false)
 }
 
 fn community_by_key(
     deps: &LibraryDeps,
-) -> std::collections::HashMap<String, bunko_db::CommunityDetails> {
+) -> (
+    std::collections::HashMap<String, bunko_db::CommunityDetails>,
+    bool,
+) {
     match deps.db.list_community_details() {
-        Ok(rows) => rows
-            .into_iter()
-            .map(|row| (row.series_key.clone(), row))
-            .collect(),
-        Err(_) => Default::default(),
+        Ok(rows) => (
+            rows.into_iter()
+                .map(|row| (row.series_key.clone(), row))
+                .collect(),
+            false,
+        ),
+        Err(_) => (Default::default(), true),
     }
 }
 
@@ -275,25 +281,30 @@ fn write_community(out: &mut String, details: &bunko_db::CommunityDetails) {
 
 /// `_list_library`: the root view's one slim payload (Python `json.dumps` text), with
 /// each series' `popular_rank` (1 = the most downloaded over the last 30 days) when
-/// analytics has one for it.
+/// analytics has one for it. Returns `(json, degraded)` where `degraded` is true on any
+/// database read failure or when falling back to the live index.
 ///
 /// Written directly into one pre-sized buffer rather than through a `Vec<serde_json::Value>`
 /// of `Map`s: for a 1,100-series library that cuts per-request transient allocations from
 /// several MiB down to the rows and the output string itself, byte-identical to
 /// `pyfmt::dumps(..., JsonStyle::DEFAULT_ASCII)`.
-fn list_library(deps: &LibraryDeps) -> String {
-    let facts = display_facts(deps);
-    let rows = deps.db.list_catalog_series().unwrap_or_else(|error| {
-        tracing::warn!(%error, "catalog: catalog_folders unavailable; listing from the index");
-        Vec::new()
-    });
+fn list_library(deps: &LibraryDeps) -> (String, bool) {
+    let (facts, facts_degraded) = display_facts(deps);
+    let (rows, rows_degraded) = match deps.db.list_catalog_series() {
+        Ok(rows) => (rows, false),
+        Err(error) => {
+            tracing::warn!(%error, "catalog: catalog_folders unavailable; listing from the index");
+            (Vec::new(), true)
+        }
+    };
     if !rows.is_empty() {
-        let community = community_by_key(deps);
+        let (community, community_degraded) = community_by_key(deps);
         let ranks = {
             let names: Vec<&str> = rows.iter().map(|r| r.folder_name.as_str()).collect();
             popular_ranks(deps, &names)
         };
-        format_catalog_rows(&rows, &facts, &community, ranks.as_deref())
+        let body = format_catalog_rows(&rows, &facts, &community, ranks.as_deref());
+        (body, facts_degraded || rows_degraded || community_degraded)
     } else {
         // First boot, before the startup pass filled the table: never blank.
         let snapshot = deps.runtime.index().get_snapshot();
@@ -321,7 +332,7 @@ fn list_library(deps: &LibraryDeps) -> String {
             out.push('}');
         }
         out.push_str("]}");
-        out
+        (out, true)
     }
 }
 

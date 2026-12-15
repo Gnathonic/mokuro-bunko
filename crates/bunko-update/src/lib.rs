@@ -15,6 +15,9 @@
 pub mod auto;
 pub mod backend;
 pub mod layout;
+pub mod retry;
+#[cfg(test)]
+mod test_server;
 pub mod tools;
 
 use base64::Engine as _;
@@ -38,6 +41,10 @@ pub const TARGET: &str = env!("BUNKO_TARGET");
 pub enum UpdateError {
     #[error("could not reach the release server: {0}")]
     Http(#[from] reqwest::Error),
+    /// A read retried ([`read_location_with`]) that kept failing: the error with its
+    /// causes, after `attempts` attempts.
+    #[error("could not reach the release server: {message} ({attempts} attempts)")]
+    Unreachable { message: String, attempts: u32 },
     /// The release server answered 404: nothing is published there (yet).
     #[error("no release has been published yet ({0} does not exist)")]
     NotPublished(String),
@@ -169,14 +176,69 @@ pub async fn read_location(client: &reqwest::Client, loc: &str) -> Result<Vec<u8
     }
 }
 
-/// Fetch and verify the signed manifest at `loc` (and `<loc>.sig`).
+/// [`read_location`] with the attempts and waits of `retry` for a remote `loc`.
+pub async fn read_location_with(
+    client: &reqwest::Client,
+    loc: &str,
+    retry: &retry::Retry,
+) -> Result<Vec<u8>, UpdateError> {
+    if !loc.contains("://") || loc.starts_with("file://") {
+        return read_location(client, loc).await;
+    }
+    let mut attempts = retry.start();
+    loop {
+        attempts.begin();
+        let failure = match read_remote(client, loc).await {
+            Ok(bytes) => return Ok(bytes),
+            Err(Read::NotFound) => return Err(UpdateError::NotPublished(loc.to_string())),
+            Err(Read::Failed(f)) => f,
+        };
+        if !attempts.again(loc, &failure).await {
+            return Err(UpdateError::Unreachable {
+                message: failure.message,
+                attempts: attempts.made(),
+            });
+        }
+    }
+}
+
+/// Why one remote read failed.
+enum Read {
+    NotFound,
+    Failed(retry::Failure),
+}
+
+/// One GET of `loc`, its body included.
+async fn read_remote(client: &reqwest::Client, loc: &str) -> Result<Vec<u8>, Read> {
+    let failed = |e: reqwest::Error, after| Read::Failed(retry::Failure::http(&e, after));
+    let resp = client.get(loc).send().await.map_err(|e| failed(e, None))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(Read::NotFound);
+    }
+    let after = retry::retry_after(&resp);
+    let resp = resp.error_for_status().map_err(|e| failed(e, after))?;
+    Ok(resp.bytes().await.map_err(|e| failed(e, None))?.to_vec())
+}
+
+/// Fetch and verify the signed manifest at `loc` (and `<loc>.sig`), one attempt each.
 pub async fn fetch_signed(
     client: &reqwest::Client,
     loc: &str,
     public_key: &str,
 ) -> Result<Manifest, UpdateError> {
-    let body = read_location(client, loc).await?;
-    let sig = read_location(client, &format!("{loc}.sig")).await?;
+    fetch_signed_with(client, loc, public_key, &retry::Retry::once()).await
+}
+
+/// [`fetch_signed`] reading both files with `retry` ([`read_location_with`]). A
+/// signature that does not verify is never read again.
+pub async fn fetch_signed_with(
+    client: &reqwest::Client,
+    loc: &str,
+    public_key: &str,
+    retry: &retry::Retry,
+) -> Result<Manifest, UpdateError> {
+    let body = read_location_with(client, loc, retry).await?;
+    let sig = read_location_with(client, &format!("{loc}.sig"), retry).await?;
     parse_manifest(&body, &String::from_utf8_lossy(&sig), public_key)
 }
 

@@ -117,6 +117,11 @@ pub struct HostInfo {
     /// card, or not reported).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_memory_mb: Option<u64>,
+    /// The benchmark modes beside the full search this processor runs (0.8 addition):
+    /// [`BENCH_QUICK`] for the quick first estimate. A library asks for a mode only
+    /// from a processor that names it here; an older processor names none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bench_modes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -578,6 +583,34 @@ pub struct BenchOp {
     /// the best measured so far is the result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_seconds: Option<f64>,
+    /// The `bench_done` evidence this library checks before it stores a result
+    /// ([`BENCH_EVIDENCE`]); 0: a library that predates the check, which stores every
+    /// `bench_done` as a finished search. To such a library a processor never says
+    /// `bench_done` for a search it did not finish: it says `fatal` with the reason, so
+    /// the library keeps what it had.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub evidence: u32,
+    /// None: the full search. [`BENCH_QUICK`]: one baseline at the settings the row runs
+    /// with now, measured on one short window, for a first estimate that decides
+    /// nothing (its `bench_done` says `outcome` `estimate`). Sent only to a processor
+    /// whose `HostInfo.bench_modes` names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+/// `BenchOp.mode` of the quick first estimate, and the `HostInfo.bench_modes` word of a
+/// processor that runs it.
+pub const BENCH_QUICK: &str = "quick";
+
+/// The version of the benchmark evidence a library verifies (`BenchOp.evidence`): a
+/// `bench_done` says its `outcome` (`complete` or `incomplete`), its `reason`, its
+/// `coverage` of each phase and the measured window, and every decision it names rests
+/// on `bench_trial`s the library recorded. A later version (a quick estimate beside the
+/// full search) raises it.
+pub const BENCH_EVIDENCE: u32 = 1;
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 // --- events: processor → library ---------------------------------------------------------

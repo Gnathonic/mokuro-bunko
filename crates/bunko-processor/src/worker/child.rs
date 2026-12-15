@@ -73,12 +73,14 @@ pub(crate) async fn run<R, W>(
         report,
         bench,
     } = options;
+    let mut host = machine.host;
+    crate::bench::announce(&mut host);
     let hello = FromWorker::Hello(Box::new(Hello {
         protocol: WORKER_PROTOCOL,
         version: super::VERSION.to_string(),
         pid: std::process::id(),
         catalog: machine.catalog,
-        host: machine.host,
+        host,
         report,
     }));
     if let Err(e) = write_frame(&mut output, &hello).await {
@@ -206,8 +208,20 @@ async fn write_events<W: AsyncWrite + Unpin + Send + 'static>(
 /// `bench_progress`) are dropped: a later one says as much, and they are what a busy
 /// session says most. Every other event is kept: a handful per volume and per session,
 /// so what waits is bounded by the sessions' volumes (themselves bounded by what the
-/// server hands out) plus this.
+/// server hands out) plus this. A `bench_progress` that says the benchmark's phase
+/// (`loading` a model, `measuring` a trial) is kept too: no later event repeats it, and
+/// the library's watchdog judges the benchmark's silence by it (one per model load).
 const PROGRESS_QUEUED_MAX: usize = 1024;
+
+/// Whether `event` is progress a later event repeats, which may be dropped while the
+/// output is behind ([`PROGRESS_QUEUED_MAX`]).
+fn droppable(event: &Event) -> bool {
+    match event {
+        Event::Page { .. } | Event::Stats { .. } => true,
+        Event::BenchProgress { detail, .. } => !detail.contains_key("phase"),
+        _ => false,
+    }
+}
 
 /// The encoded events that wait for the output, oldest first.
 #[derive(Default)]
@@ -219,11 +233,7 @@ struct Backlog {
 
 impl Backlog {
     fn push(&mut self, event: Event, hub: &Arc<Hub>) {
-        let progress = matches!(
-            event,
-            Event::Page { .. } | Event::Stats { .. } | Event::BenchProgress { .. }
-        );
-        if progress && self.lines.len() >= PROGRESS_QUEUED_MAX {
+        if droppable(&event) && self.lines.len() >= PROGRESS_QUEUED_MAX {
             if self.dropped == 0 {
                 tracing::warn!(
                     "the server reads this OCR worker's events slowly: progress events are dropped until it catches up"
@@ -293,4 +303,34 @@ fn too_big(event: &Event, e: &std::io::Error, hub: &Arc<Hub>) -> Option<Vec<u8>>
     tracing::error!("{error}");
     hub.handle(cancel);
     encode_frame(&FromWorker::Event(Event::Fatal { sid: id, error })).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression (finding #10 of the benchmark review): behind a full backlog the
+    /// `bench_progress` that said a later model load (or the measuring after it) was
+    /// dropped like any page count, and the library judged the benchmark's silence by
+    /// a phase it never heard of.
+    #[test]
+    fn a_benchmarks_phase_is_never_dropped_behind_a_slow_server() {
+        let progress = |detail: serde_json::Value| Event::BenchProgress {
+            bid: "bench-1".into(),
+            detail: detail.as_object().unwrap().clone(),
+        };
+        assert!(!droppable(&progress(
+            serde_json::json!({"phase": "loading"})
+        )));
+        assert!(!droppable(&progress(
+            serde_json::json!({"phase": "measuring"})
+        )));
+        assert!(droppable(&progress(
+            serde_json::json!({"trial": 2, "pages_done": 40})
+        )));
+        assert!(!droppable(&Event::BenchTrial {
+            bid: "bench-1".into(),
+            detail: Default::default(),
+        }));
+    }
 }

@@ -291,6 +291,7 @@ pub async fn start(
         changed: changed_tx,
         first: Some(first_tx),
         registered: None,
+        child_bench_modes: Vec::new(),
         told_pause: None,
         said: None,
         open_sids: HashSet::new(),
@@ -702,6 +703,9 @@ struct Host {
     /// [`start`] waits for the first child's hello (or why there is none).
     first: Option<oneshot::Sender<Result<Hello, String>>>,
     registered: Option<(Catalog, HostInfo)>,
+    /// The benchmark modes the child in Up said it runs (its hello's `bench_modes`): a
+    /// child that replaced an earlier one may run fewer than the machine registered with.
+    child_bench_modes: Vec<String>,
     /// The pause the child in Up was last told (what its hub obeys).
     told_pause: Option<PauseState>,
     /// The `availability` last said (None: none, or not paused).
@@ -1012,6 +1016,20 @@ impl Host {
     /// Hand an op to the child in Up, and keep the books the crash handling needs.
     /// False: the child is gone (killed: it is too far behind its input).
     async fn forward(&mut self, op: Op) -> bool {
+        // A benchmark in a mode this child does not run would be read as the full
+        // search (an older child ignores the mode): it fails instead, as the library
+        // expects of a benchmark that could not start.
+        if let Op::Bench(b) = &op
+            && let Some(mode) = &b.mode
+            && !self.child_bench_modes.contains(mode)
+        {
+            self.refuse(
+                op,
+                "this server's OCR worker does not run that benchmark (it was replaced by another build; restart the server)".into(),
+            )
+            .await;
+            return true;
+        }
         let line = match encode_frame(&ToWorker::Op(op.clone())) {
             Ok(line) => line,
             Err(e) => {
@@ -1231,6 +1249,7 @@ impl Host {
             return;
         }
         let machine = (hello.catalog.clone(), hello.host.clone());
+        self.child_bench_modes = hello.host.bench_modes.clone();
         match &self.registered {
             None => self.registered = Some(machine),
             Some(registered) if *registered != machine => {
@@ -1983,6 +2002,7 @@ mod tests {
             changed: watch::channel(0).0,
             first: None,
             registered: None,
+            child_bench_modes: Vec::new(),
             told_pause: None,
             said: None,
             open_sids: sessions.clone(),

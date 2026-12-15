@@ -93,6 +93,27 @@ impl T {
         let root = cfg.root.clone();
         let store = RemoteStore::open(cfg, fake).unwrap();
         assert!(store.wait_steady(WAIT), "{:?}", store.engine_state());
+        // A `series.json` the store did not write is a submission: the store reads that
+        // version on a task of its own, after the feed is steady. Wait for the read,
+        // so that it lands in no measured window.
+        for (rel, _) in files {
+            if !rel.ends_with("/series.json") {
+                continue;
+            }
+            let t0 = std::time::Instant::now();
+            while !store
+                .submissions()
+                .iter()
+                .any(|(path, _, state)| path == rel && state != "fetching")
+            {
+                assert!(
+                    t0.elapsed() < WAIT,
+                    "the submission of {rel} was not read: {:?}",
+                    store.submissions()
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
         let mount = bunko_store::mount(store.clone() as Arc<dyn LibraryStore>);
         T {
             _tmp: tmp,

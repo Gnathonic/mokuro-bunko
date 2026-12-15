@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use bunko_core::generations::Generation;
 use bunko_sched::outlook::{OwedRow, pending_entries};
-use bunko_sched::plan::{PlanInputs, QueuePlan, job_identity, plan_queue};
+use bunko_sched::plan::{PlanInputs, QueuePlan, job_identity, plan_queue_refs};
 use bunko_sched::speed::{RowRef, SPEED_WINDOW_SECONDS, speed_report};
 use serde_json::{Map, Value, json};
 
@@ -323,11 +323,12 @@ impl Scheduler {
         list
     }
 
-    /// `plan_items`: the pending list without what runs.
-    pub fn plan_items(
-        pending: &[Map<String, Value>],
+    /// Borrowed non-running pending entries, preserving exact `job_identity` and
+    /// `Value::Null` equality without cloning the queue maps.
+    pub fn plan_item_refs<'a>(
+        pending: &'a [Map<String, Value>],
         running: &[Map<String, Value>],
-    ) -> Vec<Map<String, Value>> {
+    ) -> Vec<&'a Map<String, Value>> {
         // A few volumes per lane run: they are compared as values, not by a text key
         // made for each of a large queue's thousands of entries.
         static NULL: Value = Value::Null;
@@ -339,7 +340,18 @@ impl Scheduler {
                     && e.get("generation_id").unwrap_or(&NULL) == g
             })
         };
-        pending.iter().filter(|e| !runs(e)).cloned().collect()
+        pending.iter().filter(|e| !runs(e)).collect()
+    }
+
+    /// `plan_items`: the pending list without what runs.
+    pub fn plan_items(
+        pending: &[Map<String, Value>],
+        running: &[Map<String, Value>],
+    ) -> Vec<Map<String, Value>> {
+        Self::plan_item_refs(pending, running)
+            .into_iter()
+            .cloned()
+            .collect()
     }
 
     /// `_lane_machines()`: one entry per lane, by hardware name.
@@ -355,6 +367,18 @@ impl Scheduler {
         &self,
         running: &[Map<String, Value>],
         pending: &[Map<String, Value>],
+        through: Option<i64>,
+    ) -> QueuePlan {
+        let refs: Vec<&Map<String, Value>> = pending.iter().collect();
+        self.queue_plan_refs(running, &refs, through)
+    }
+
+    /// [`Self::queue_plan`] over borrowed pending entries, computing the median across
+    /// the whole filtered slice while cloning only emitted items through `through`.
+    pub fn queue_plan_refs(
+        &self,
+        running: &[Map<String, Value>],
+        pending: &[&Map<String, Value>],
         through: Option<i64>,
     ) -> QueuePlan {
         let pricing = self.pricing();
@@ -442,7 +466,7 @@ impl Scheduler {
             hold_for: Some(&hold),
             by_volume: self.settings.by_volume,
         };
-        plan_queue(running, pending, &inputs)
+        plan_queue_refs(running, pending, &inputs)
     }
 
     /// `connected_machines()` (§25.2), in lane order.
@@ -492,7 +516,7 @@ impl Scheduler {
 
     pub fn speed(&self, running: &[Map<String, Value>]) -> Vec<Value> {
         let rows: Vec<RowRef> = self
-            .enabled_rows()
+            .run_rows()
             .iter()
             .map(|r| RowRef {
                 id: r.id.clone(),
@@ -561,17 +585,18 @@ impl Scheduler {
         out
     }
 
-    /// The enabled rows in run order: `[{id, name, engine, detector}]`.
+    /// The enabled rows in run order ([`Self::run_rows`]): `[{id, name, engine,
+    /// detector}]`.
     pub fn generation_order(&self) -> Vec<Value> {
-        self.enabled_rows().iter().map(|r| json!({"id": r.id, "name": r.name, "engine": r.engine, "detector": r.effective_detector()})).collect()
+        self.run_rows().iter().map(|r| json!({"id": r.id, "name": r.name, "engine": r.engine, "detector": r.effective_detector()})).collect()
     }
 
     /// `QueueAPI.raw_status` (the input of the queue page's shaping).
     pub fn raw_status(&mut self) -> RawStatus {
         let running = self.running_jobs();
         let pending = self.pending_jobs();
-        let items = Self::plan_items(&pending, &running);
-        let plan = self.queue_plan(&running, &items, None);
+        let items = Self::plan_item_refs(&pending, &running);
+        let plan = self.queue_plan_refs(&running, &items, None);
         let mut raw = Map::new();
         raw.insert(
             "current".into(),
@@ -597,6 +622,9 @@ impl Scheduler {
         raw.insert("failed".into(), Value::Array(self.failed_list()));
         raw.insert("backend".into(), json!(self.backend_label()));
         raw.insert("generations".into(), Value::Array(self.generation_order()));
+        // Why `generations` are in the order they are: configured, waiting (for every
+        // layer of the preset to be measured) or measured (fastest first).
+        raw.insert("run_order".into(), json!(self.run_order_reason().as_str()));
         raw.insert(
             "queue_order".into(),
             json!(if self.settings.by_volume {
@@ -613,6 +641,7 @@ impl Scheduler {
             "paused_for_benchmark".into(),
             self.paused_for_benchmark().unwrap_or(Value::Null),
         );
+        raw.insert("first_estimates".into(), Value::Array(self.quick_views()));
         raw.insert(
             "processing_hold".into(),
             self.processing_hold().unwrap_or(Value::Null),
@@ -714,23 +743,20 @@ impl Scheduler {
         if self.queue_hold().is_none() {
             let running = self.running_jobs();
             let pending = self.pending_jobs();
-            let items = Self::plan_items(&pending, &running);
-            let ours: Vec<usize> = items
+            let items = Self::plan_item_refs(&pending, &running);
+            let last = items
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| {
+                .rev()
+                .find(|(_, e)| {
                     e.get("series").and_then(Value::as_str) == Some(series.as_str())
                         && e.get("volume").and_then(Value::as_str) == Some(volume.as_str())
                 })
                 .map(|(i, _)| i)
-                .collect();
-            let last = ours
-                .last()
-                .copied()
                 .filter(|l| max_items.is_none_or(|m| *l < m));
             let plan = match last {
-                Some(l) => self.queue_plan(&running, &items, Some(l as i64)),
-                None => self.queue_plan(&running, &[], None),
+                Some(l) => self.queue_plan_refs(&running, &items, Some(l as i64)),
+                None => self.queue_plan_refs(&running, &[], None),
             };
             planned.extend(plan.running);
             planned.extend(plan.pending);
@@ -749,8 +775,8 @@ impl Scheduler {
         let held = self.queue_hold();
         let running = self.running_jobs();
         let pending = self.pending_jobs();
-        let items = Self::plan_items(&pending, &running);
-        let plan = self.queue_plan(&running, &items, None);
+        let items = Self::plan_item_refs(&pending, &running);
+        let plan = self.queue_plan_refs(&running, &items, None);
         // Claimed, no card yet: the session is opening or the archive is being spooled.
         // Sorted so the file (and its ETag) does not follow the map's order.
         let mut waiting_claims: Vec<&Job> = self
@@ -1003,15 +1029,39 @@ fn row_parts(row: &Generation) -> Value {
     )
 }
 
-/// One (machine, layer) line of the admin speed list (`_speed_layer`), or None when
-/// there is nothing to say. `bench_flat`: a profile's bench (its own
-/// `pages_per_second`), else a `.ocr-bench.json` result (`best`, then `baseline`).
-fn speed_layer(
-    row: &Generation,
-    found: Option<bunko_sched::throughput::Throughput>,
-    bench: Option<&Map<String, Value>>,
-    bench_flat: bool,
-) -> Option<Value> {
+/// One machine's speed on one row, as the admin speed list and the preset picker read
+/// it, unrounded: its real throughput and its own benchmark (pages a second).
+#[derive(Debug, Clone, Copy)]
+pub struct RowSpeed {
+    pub found: Option<bunko_sched::throughput::Throughput>,
+    pub bench_pps: Option<f64>,
+}
+
+impl RowSpeed {
+    /// The rate the presets order by: the benchmark where there is one, else the real
+    /// throughput; None when neither is a positive finite rate.
+    pub fn rate(&self) -> Option<(f64, bool)> {
+        self.bench_pps
+            .map(|r| (r, true))
+            .or_else(|| self.found.map(|f| (f.pages_per_second(), false)))
+            .filter(|(r, _)| r.is_finite() && *r > 0.0)
+    }
+}
+
+/// One machine's [`RowSpeed`]s, rows it has nothing for left out.
+#[derive(Debug, Clone)]
+pub struct MachineSpeeds {
+    pub name: String,
+    pub local: bool,
+    pub connected: bool,
+    /// Its host as last registered (None for this server).
+    pub host: Option<Value>,
+    pub rows: Vec<(Generation, RowSpeed)>,
+}
+
+/// `bench_flat`: a profile's bench (its own `pages_per_second`), else a
+/// `.ocr-bench.json` result (`best`, then `baseline`). The first positive rate.
+fn bench_rate(bench: Option<&Map<String, Value>>, bench_flat: bool) -> Option<f64> {
     let blocks: Vec<Option<&Value>> = match bench {
         None => Vec::new(),
         Some(b) if bench_flat => vec![b.get("pages_per_second")],
@@ -1020,12 +1070,18 @@ fn speed_layer(
             b.get("baseline").and_then(|v| v.get("pages_per_second")),
         ],
     };
-    let bench_pps = blocks
+    blocks
         .into_iter()
         .flatten()
         .filter(|v| v.is_number())
         .filter_map(Value::as_f64)
-        .find(|v| *v > 0.0);
+        .find(|v| *v > 0.0)
+}
+
+/// One (machine, layer) line of the admin speed list (`_speed_layer`), or None when
+/// there is nothing to say.
+fn speed_layer(row: &Generation, speed: &RowSpeed) -> Option<Value> {
+    let (found, bench_pps) = (speed.found, speed.bench_pps);
     if found.is_none() && bench_pps.is_none() {
         return None;
     }
@@ -1069,11 +1125,33 @@ impl Scheduler {
 
     /// An upgrade can re-enable a previously measured model. Keep those rates
     /// available to the picker without adding disabled rows to activity reports.
-    pub(crate) fn preset_speeds(&self) -> Vec<Value> {
+    pub fn preset_speeds(&self) -> Vec<Value> {
         self.row_speeds(None, true)
     }
 
     fn row_speeds(&self, local_host: Option<&Value>, include_disabled: bool) -> Vec<Value> {
+        self.machine_speeds(include_disabled)
+            .into_iter()
+            .map(|m| {
+                let layers: Vec<Value> = m
+                    .rows
+                    .iter()
+                    .filter_map(|(row, speed)| speed_layer(row, speed))
+                    .collect();
+                if m.local {
+                    json!({"name": m.name, "local": true, "connected": true,
+                        "host": local_host.cloned().unwrap_or(Value::Null), "layers": layers})
+                } else {
+                    json!({"name": m.name, "local": false, "connected": m.connected,
+                        "host": hardware(m.host.as_ref()), "layers": layers})
+                }
+            })
+            .collect()
+    }
+
+    /// What [`Self::preset_speeds`] shows, unrounded: this server first (while it does
+    /// OCR), then every connected processor, then every remembered one.
+    pub fn machine_speeds(&self, include_disabled: bool) -> Vec<MachineSpeeds> {
         use bunko_sched::throughput::{RECENT_VOLUMES, profile_throughput, records_throughput};
         let rows: Vec<Generation> = self
             .settings
@@ -1089,7 +1167,7 @@ impl Scheduler {
         if self.settings.local_processing {
             let history = self.congestion.load();
             let saved = bunko_sched::bench_file::BenchFile::new(&self.storage()).load();
-            let mut layers = Vec::new();
+            let mut speeds = Vec::new();
             for row in &rows {
                 let records: Vec<Value> = history
                     .iter()
@@ -1104,16 +1182,23 @@ impl Scheduler {
                             .and_then(Value::as_str)
                             .is_some_and(|p| p.is_empty() || p == LOCAL)
                 });
-                let layer = if measured_here {
-                    speed_layer(row, found, mine, false)
+                let bench_pps = if measured_here {
+                    bench_rate(mine, false)
                 } else {
                     let profile = self.machine_profile(LOCAL, row);
-                    speed_layer(row, found, profile.and_then(|p| p.bench).as_ref(), true)
+                    bench_rate(profile.and_then(|p| p.bench).as_ref(), true)
                 };
-                layers.extend(layer);
+                if found.is_some() || bench_pps.is_some() {
+                    speeds.push((row.clone(), RowSpeed { found, bench_pps }));
+                }
             }
-            out.push(json!({"name": LOCAL, "local": true, "connected": true,
-                "host": local_host.cloned().unwrap_or(Value::Null), "layers": layers}));
+            out.push(MachineSpeeds {
+                name: LOCAL.to_string(),
+                local: true,
+                connected: true,
+                host: None,
+                rows: speeds,
+            });
         }
         let connected: Vec<&super::Machine> = self
             .machines
@@ -1131,7 +1216,7 @@ impl Scheduler {
         names.extend(remembered);
         for name in names {
             let live = connected.iter().find(|m| m.name == name);
-            let mut layers = Vec::new();
+            let mut speeds = Vec::new();
             for row in &rows {
                 let profile = match live {
                     Some(_) => self.machine_profile(&name, row),
@@ -1145,21 +1230,25 @@ impl Scheduler {
                 };
                 let Some(profile) = profile else { continue };
                 let runs = Value::Object(profile.runs.clone());
-                layers.extend(speed_layer(
-                    row,
-                    profile_throughput(Some(&runs)),
-                    profile.bench.as_ref(),
-                    true,
-                ));
+                let speed = RowSpeed {
+                    found: profile_throughput(Some(&runs)),
+                    bench_pps: bench_rate(profile.bench.as_ref(), true),
+                };
+                if speed.found.is_some() || speed.bench_pps.is_some() {
+                    speeds.push((row.clone(), speed));
+                }
             }
             let host = match live {
                 Some(m) => Some(m.host_value.clone()),
                 None => self.profiles.load(&name).get("host").cloned(),
             };
-            out.push(
-                json!({"name": name, "local": false, "connected": live.is_some(),
-                "host": hardware(host.as_ref()), "layers": layers}),
-            );
+            out.push(MachineSpeeds {
+                name,
+                local: false,
+                connected: live.is_some(),
+                host,
+                rows: speeds,
+            });
         }
         out
     }

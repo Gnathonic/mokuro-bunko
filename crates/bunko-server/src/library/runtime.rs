@@ -132,6 +132,9 @@ pub struct LibraryRuntime {
     started: AtomicBool,
     hold_until_start: bool,
     worker: Arc<MetadataWorker>,
+    /// Bounded single-entry gzip cache for `/catalog/api/library`, keyed by exact
+    /// uncompressed JSON bytes (non-degraded materialized responses only).
+    library_gzip_cache: Mutex<Option<super::util::CachedGzip>>,
 }
 
 /// What the metadata thread has been asked to do since its last pass.
@@ -307,6 +310,7 @@ impl LibraryRuntime {
                     }),
                     ..MetadataWorker::default()
                 }),
+                library_gzip_cache: Mutex::new(None),
             }
         })
     }
@@ -345,6 +349,10 @@ impl LibraryRuntime {
 
     pub fn policy(&self) -> &DebouncePolicy {
         &self.policy
+    }
+
+    pub(crate) fn library_gzip_cache(&self) -> &Mutex<Option<super::util::CachedGzip>> {
+        &self.library_gzip_cache
     }
 
     /// The running community fetcher, if `catalog.enabled && catalog.enrich_community`

@@ -297,3 +297,199 @@ fn a_volume_eta_prices_an_unknown_count_at_the_whole_queues_median() {
         .expect("C owes OCR");
     assert_eq!(main["eta"], queued);
 }
+
+/// B4 proving test: borrowed `plan_item_refs` + `queue_plan_refs` + `volume_pending`
+/// match the full-clone `plan_items` + `queue_plan` oracle field-by-field at frozen time
+/// across unknown-first, even counts, zero counts, multiple rows per volume, running
+/// identities (including null fields), both `by_volume` modes, holds, and `max_items`
+/// limits immediately before, at, and after the target's last match.
+#[test]
+fn borrowed_volume_pending_matches_full_clone_oracle_across_all_edge_cases() {
+    use bunko_sched::outlook::pending_entries;
+    use bunko_server::ocr::sched::Scheduler;
+    use bunko_server::ocr::types::Job;
+
+    fn oracle_volume_pending(
+        s: &mut Scheduler,
+        rel: &str,
+        max_items: Option<usize>,
+    ) -> Vec<serde_json::Value> {
+        let job = Job::new(rel, "");
+        let (series, volume) = (job.series().to_string(), job.volume().to_string());
+        let owed = s.owed_rows(rel);
+        if owed.is_empty() {
+            return Vec::new();
+        }
+        let mut planned = Vec::new();
+        if s.queue_hold().is_none() {
+            let running = s.running_jobs();
+            let pending = s.pending_jobs();
+            let items = Scheduler::plan_items(&pending, &running);
+            let ours: Vec<usize> = items
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    e.get("series").and_then(serde_json::Value::as_str) == Some(series.as_str())
+                        && e.get("volume").and_then(serde_json::Value::as_str)
+                            == Some(volume.as_str())
+                })
+                .map(|(i, _)| i)
+                .collect();
+            let last = ours
+                .last()
+                .copied()
+                .filter(|l| max_items.is_none_or(|m| *l < m));
+            let plan = match last {
+                Some(l) => s.queue_plan(&running, &items, Some(l as i64)),
+                None => s.queue_plan(&running, &[], None),
+            };
+            planned.extend(plan.running);
+            planned.extend(plan.pending);
+        }
+        pending_entries(&owed, &series, &volume, &planned)
+    }
+
+    let write_unreadable = |h: &H, rel: &str| {
+        let p = h.library().join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b"not a zip").unwrap();
+    };
+
+    // 1. Unknown-first, even known counts, multiple rows per volume, running identity,
+    //    both `by_volume` modes, and `max_items` boundary around the last match.
+    for by_volume in [false, true] {
+        let mut g2 = layer("g-2", "Second");
+        g2.engine = "paddle-manga".into();
+        let mut h = harness(vec![primary(), g2]);
+        h.s.settings.by_volume = by_volume;
+        // Running first item + unknown first pending + even number (4) of known counts.
+        h.add("A/V1.cbz", 10);
+        write_unreadable(&h, "B/V1.cbz");
+        h.add("C/V1.cbz", 20);
+        h.add("D/V1.cbz", 80);
+        h.add("E/V1.cbz", 300);
+        h.add("F/V1.cbz", 500);
+        h.at(0.0);
+        for g in ["g-1", "g-2"] {
+            for _ in 0..3 {
+                h.s.rates()
+                    .record_volume(&bunko_sched::rate::rate_key(g, "a"), 5.0, 50.0, false);
+            }
+        }
+        let mut p = h.connect("a", 1);
+        let ops = p.drain();
+        let sid = opened(&ops)[0].clone();
+        h.event(&p, ready(&sid));
+        h.at(1.0);
+
+        let running = h.s.running_jobs();
+        let pending = h.s.pending_jobs();
+        let owned_items = Scheduler::plan_items(&pending, &running);
+        let ref_items = Scheduler::plan_item_refs(&pending, &running);
+        assert_eq!(
+            owned_items,
+            ref_items.iter().map(|m| (*m).clone()).collect::<Vec<_>>(),
+            "by_volume={by_volume}: plan_item_refs must match plan_items"
+        );
+        assert_eq!(
+            h.s.queue_plan(&running, &owned_items, None),
+            h.s.queue_plan_refs(&running, &ref_items, None),
+            "by_volume={by_volume}: full queue_plan_refs must match queue_plan"
+        );
+
+        // Find exact last match index of B/V1.cbz (unknown-first with 2 rows) and test
+        // limits immediately before (`last`), at (`last + 1`), and after (`last + 2`).
+        let last_b = ref_items
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, e)| {
+                e.get("series").and_then(serde_json::Value::as_str) == Some("B")
+                    && e.get("volume").and_then(serde_json::Value::as_str) == Some("V1")
+            })
+            .map(|(i, _)| i)
+            .expect("B/V1 in pending");
+
+        for rel in ["A/V1.cbz", "B/V1.cbz", "D/V1.cbz", "F/V1.cbz"] {
+            for limit in [
+                None,
+                Some(0),
+                Some(last_b),
+                Some(last_b + 1),
+                Some(last_b + 2),
+            ] {
+                let got = h.s.volume_pending(rel, limit);
+                let expected = oracle_volume_pending(&mut h.s, rel, limit);
+                assert_eq!(
+                    got, expected,
+                    "by_volume={by_volume} rel={rel} limit={limit:?}"
+                );
+            }
+        }
+
+        // Held queue (pause the only machine) must also match identically.
+        h.s.hold_queue("a");
+        for rel in ["A/V1.cbz", "B/V1.cbz"] {
+            assert_eq!(
+                h.s.volume_pending(rel, None),
+                oracle_volume_pending(&mut h.s, rel, None),
+                "held queue by_volume={by_volume} rel={rel}"
+            );
+        }
+        h.s.release_queue("a");
+    }
+
+    // 2. Zero known page counts anywhere in the queue: unknown items stay unpriced.
+    {
+        let mut h = harness(vec![primary()]);
+        write_unreadable(&h, "A/V1.cbz");
+        write_unreadable(&h, "B/V1.cbz");
+        h.at(0.0);
+        for _ in 0..3 {
+            h.s.rates()
+                .record_volume(&bunko_sched::rate::rate_key("g-1", "a"), 5.0, 50.0, false);
+        }
+        let mut p = h.connect("a", 1);
+        p.drain();
+        h.at(1.0);
+        for rel in ["A/V1.cbz", "B/V1.cbz"] {
+            assert_eq!(
+                h.s.volume_pending(rel, None),
+                oracle_volume_pending(&mut h.s, rel, None),
+                "zero known counts rel={rel}"
+            );
+        }
+    }
+
+    // 3. Running identity filtering preserves exact Value::Null equality.
+    {
+        let pending = vec![
+            serde_json::json!({"series": "S", "volume": "V", "generation_id": null})
+                .as_object()
+                .cloned()
+                .unwrap(),
+            serde_json::json!({"series": "S", "volume": "V"})
+                .as_object()
+                .cloned()
+                .unwrap(),
+            serde_json::json!({"series": "S", "volume": "V2", "generation_id": "g-1"})
+                .as_object()
+                .cloned()
+                .unwrap(),
+        ];
+        let running = vec![
+            serde_json::json!({"series": "S", "volume": "V"})
+                .as_object()
+                .cloned()
+                .unwrap(),
+        ];
+        let owned = Scheduler::plan_items(&pending, &running);
+        let refs = Scheduler::plan_item_refs(&pending, &running);
+        assert_eq!(owned.len(), 1);
+        assert_eq!(
+            owned,
+            refs.into_iter().cloned().collect::<Vec<_>>(),
+            "missing key and explicit Value::Null must match identically"
+        );
+    }
+}

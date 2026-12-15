@@ -210,10 +210,10 @@ shows what it detects without installing anything.
 
 ## paddle-manga is slow on the CPU
 
-paddle-manga runs on the CPU, as in 0.5.2, but slowly: about 40 s a page on 16
-threads (a Ryzen 7 5800X), where hayai-nova takes about 4 s. Its CPU package
-downloads 3.6 GB of weights (fp32; the same files its GPU packages use) and
-needs about 6 GB of RAM while it reads. The processor's OCR pages and the
+paddle-manga runs on the CPU, as in 0.5.2, but much more slowly than hayai-nova.
+Prefer hayai-nova for everyday CPU reading and add paddle-manga for difficult
+pages. Its CPU package downloads 3.6 GB of weights (fp32; the same files its GPU
+packages use) and needs about 6 GB of RAM while it reads. The processor's OCR pages and the
 admin panel's pools table say so where the CPU is picked for it.
 
 On a machine without a GPU, use hayai-nova (the default) for the library's

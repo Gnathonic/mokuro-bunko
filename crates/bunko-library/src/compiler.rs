@@ -678,8 +678,8 @@ pub fn compile_series_volumes(
     let mut entries: Vec<VolumeEntry> = Vec::new();
     let mut published: Option<HashMap<String, JsonObject>> = None;
     let listing = sidecar::Listed::of(&series.path).unwrap_or_default();
-    let listed: Vec<&str> = listing.files.iter().map(String::as_str).collect();
-    let folder = Folder::new(&listed);
+    let listed_ctx = sidecar::ListedContext::new(&listing);
+    let folder = listed_ctx.folder();
     // The freeze: the series folder a member of a group at the root, or the volume of
     // one in the folder.
     let series_frozen = series.path.parent().is_some_and(|root| {
@@ -690,7 +690,7 @@ pub fn compile_series_volumes(
         let cbz_path = series.path.join(&name);
         let frozen = series_frozen || groups.is_frozen(&name);
         let volume_title = py_stem(&name).to_owned();
-        let Some(stats) = volume_stats(&cbz_path, Some(&folder)) else {
+        let Some(stats) = volume_stats(&cbz_path, Some(folder)) else {
             continue;
         };
         let key = volume_key_for(&series.title, &volume_title);
@@ -737,7 +737,7 @@ pub fn compile_series_volumes(
         // The cover stat is never cached: thumbnails appear on their own schedule.
         // Only a cover the folder lists for the volume (never a built name a host
         // might open in another spelling).
-        let cover = sidecar::listed_file_in(&cbz_path, ".webp", &listing)
+        let cover = sidecar::listed_file_in_with(&cbz_path, ".webp", &listing, Some(&listed_ctx))
             .and_then(|path| fsutil::stat(&path));
         entry.cover_size = cover.as_ref().map(size_of);
         entry.cover_modified = cover.as_ref().map(py_mtime_int);
@@ -1045,6 +1045,48 @@ mod tests {
             .map(|e| e.volume_title)
             .collect();
         assert_eq!(titles, ["._V1", "V1"]);
+    }
+
+    /// S19: `compile_series_volumes` resolves every volume's cover (size, mtime, missing,
+    /// directory conflict, case-only rename) identically via the shared `ListedContext`.
+    #[test]
+    fn series_compile_resolves_covers_with_shared_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let series = dir.path().join("S");
+        bunko_store::fs::create_dir(&series).unwrap();
+        let zip = stored_zip(&["001.jpg"]);
+        for name in ["V1.cbz", "V2.cbz", "V3.cbz"] {
+            bunko_store::fs::write(series.join(name), &zip).unwrap();
+        }
+        bunko_store::fs::write(series.join("v1.WEBP"), b"cover-one").unwrap();
+        bunko_store::fs::create_dir(series.join("v2.WEBP")).unwrap();
+
+        let folder = SeriesFolder {
+            title: "S".into(),
+            path: series.clone(),
+        };
+        let compiled = compile_series_volumes(&folder, None, false).unwrap();
+        let cover_meta = fsutil::stat(&series.join("v1.WEBP")).unwrap();
+        assert_eq!(compiled[0].volume_title, "V1");
+        assert_eq!(compiled[0].cover_size, Some(size_of(&cover_meta)));
+        assert_eq!(compiled[0].cover_modified, Some(py_mtime_int(&cover_meta)));
+        assert_eq!(compiled[1].volume_title, "V2");
+        assert_eq!(compiled[1].cover_size, None);
+        assert_eq!(compiled[1].cover_modified, None);
+        assert_eq!(compiled[2].volume_title, "V3");
+        assert_eq!(compiled[2].cover_size, None);
+
+        // Case-only rename of the cover: next pass still finds the renamed cover.
+        let tmp = series.join("v1.tmp.webp");
+        bunko_store::fs::rename(series.join("v1.WEBP"), &tmp).unwrap();
+        bunko_store::fs::rename(&tmp, series.join("V1.webp")).unwrap();
+        let recompiled = compile_series_volumes(&folder, None, false).unwrap();
+        let renamed_meta = fsutil::stat(&series.join("V1.webp")).unwrap();
+        assert_eq!(recompiled[0].cover_size, Some(size_of(&renamed_meta)));
+        assert_eq!(
+            recompiled[0].cover_modified,
+            Some(py_mtime_int(&renamed_meta))
+        );
     }
 
     fn stored_zip(entries: &[&str]) -> Vec<u8> {

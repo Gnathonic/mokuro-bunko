@@ -433,6 +433,11 @@ async fn register_socket_volume_upload_done_close_exit() {
         "each listed engine's revision is announced"
     );
     assert_eq!(request.host.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        request.host.bench_modes,
+        [bunko_proto::BENCH_QUICK],
+        "it says it runs the quick first estimate"
+    );
 
     let archive = lib.0.lock().archive.clone();
     let (name, sha, body) = &uploads["v1"];

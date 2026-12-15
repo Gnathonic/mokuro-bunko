@@ -1585,6 +1585,12 @@ details[open] > .bench-res__summary::before {
     margin-bottom: 0;
 }
 
+/* A first estimate: a rough rate, never a result (no Apply). */
+.bench-res--estimate {
+    margin-bottom: 0;
+    color: var(--text-secondary);
+}
+
 .bench-res__machines {
     list-style: none;
     margin: 0;
@@ -2282,6 +2288,11 @@ details[open] > .bench-res__summary::before {
     font-size: .9rem;
 }
 
+.preset-cost--none {
+    color: var(--text-secondary);
+    font-weight: 400;
+}
+
 .preset-details { margin-top: .75rem; }
 .preset-details summary { cursor: pointer; }
 .preset-details section { margin: .8rem 0; }
@@ -2350,6 +2361,17 @@ details[open] > .bench-res__summary::before {
     display: block;
     font-size: 0.75rem;
     color: var(--text-muted);
+}
+
+/* The saved settings changed in another tab: beside Save models. */
+.gen-conflict {
+    margin: 0.5rem 0 0;
+    font-size: 0.8125rem;
+    color: var(--warning);
+}
+
+.gen-conflict[hidden] {
+    display: none;
 }
 
 .preset-warn {

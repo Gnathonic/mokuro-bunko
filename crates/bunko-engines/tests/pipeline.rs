@@ -167,14 +167,19 @@ fn ppocr_volume_with_bad_pages() {
         .unwrap();
     let events = events.into_inner().unwrap();
     assert_eq!(events[0], PageProgress::Started { pages: 5 });
-    let done: Vec<u32> = events[1..]
+    // One event per page, in order; the two bad pages (sorted last) say they failed.
+    let done: Vec<(u32, bool)> = events[1..]
         .iter()
         .map(|e| match e {
-            PageProgress::Page { done, total: 5 } => *done,
+            PageProgress::Page { done, total: 5 } => (*done, false),
+            PageProgress::PageFailed { done, total: 5 } => (*done, true),
             other => panic!("{other:?}"),
         })
         .collect();
-    assert_eq!(done, vec![1, 2, 3, 4, 5]);
+    assert_eq!(
+        done,
+        vec![(1, false), (2, false), (3, false), (4, true), (5, true)]
+    );
     assert_eq!(
         outcome.pages, 4,
         "3 read + 1 blank; the headerless one is omitted"

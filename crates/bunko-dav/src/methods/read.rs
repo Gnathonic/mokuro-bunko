@@ -15,7 +15,7 @@ use super::{Req, XML_BODY_LIMIT, blocking, eval_if, lookup, read_body};
 use crate::conditional::{self, RangeOutcome};
 use crate::paths::Target;
 use crate::propfind::{self, Mode, PropCtx};
-use crate::resource::{FileKind, Resource, Stat, content_type};
+use crate::resource::{FileKind, Resource, Roots, Stat, content_type};
 use crate::response::{self, DavError, DavResult, Resp};
 use crate::xml::{MULTISTATUS_CLOSE, MULTISTATUS_OPEN};
 use crate::{DavInfo, DavTarget, Inner, Served, paths};
@@ -108,16 +108,49 @@ pub(crate) async fn options(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
     Ok(resp)
 }
 
+/// Whether a single-resource PROPFIND can be rendered directly on the async worker without
+/// touching `LockManager`, `DeadProps`, or large named property lists.
+fn can_inline_single_propfind(mode: &Mode) -> bool {
+    match mode {
+        Mode::AllProp | Mode::PropName => true,
+        Mode::Named(list) => {
+            list.len() <= 16
+                && list.iter().all(|el| {
+                    el.ns.as_deref() == Some(crate::xml::DAV_NS) && el.local != "lockdiscovery"
+                })
+        }
+    }
+}
+
+fn render_single_propfind(
+    inner: &Inner,
+    dctx: &crate::DavContext,
+    res: &Resource,
+    mode: &Mode,
+) -> String {
+    let ctx = PropCtx {
+        caller: dctx.caller(),
+        locks: Some(&inner.locks),
+        dead: Some(&inner.dead),
+        hidden_personal: None,
+    };
+    let mut out = String::with_capacity(MULTISTATUS_OPEN.len() + MULTISTATUS_CLOSE.len() + 768);
+    out.push_str(MULTISTATUS_OPEN);
+    propfind::write_response(&mut out, res, mode, &ctx);
+    out.push_str(MULTISTATUS_CLOSE);
+    out
+}
+
 pub(crate) async fn propfind(inner: &Arc<Inner>, req: &Req, body: Body) -> DavResult<Resp> {
-    let raw_depth = req.header("depth").map(str::to_ascii_lowercase);
-    let depth = match raw_depth.as_deref() {
-        None | Some("infinity") => None,
+    let depth = match req.header("depth") {
+        None => None,
+        Some(d) if d.eq_ignore_ascii_case("infinity") => None,
         Some("0") => Some(0),
         Some("1") => Some(1),
         Some(other) => {
             return Err(DavError::new(
                 StatusCode::BAD_REQUEST,
-                format!("Invalid Depth header: '{other}'."),
+                format!("Invalid Depth header: '{}'.", other.to_ascii_lowercase()),
             ));
         }
     };
@@ -141,24 +174,37 @@ pub(crate) async fn propfind(inner: &Arc<Inner>, req: &Req, body: Body) -> DavRe
         && !matches!(paths::classify(&norm), paths::Target::Progress(_))
     {
         if let Some(hit) = inner.cache.get(&norm).await {
-            let mut tail = injected_progress(inner, req, &norm).await?;
-            tail.push_str(&injected_personal(inner, req, &res, &hit).await?);
-            return Ok(crate::cache::respond(hit, &tail, gzip));
+            let tail = injected_tail(inner, req, &norm, &res, &hit).await?;
+            return Ok(crate::cache::respond(hit, tail, gzip));
         }
         return Err(DavError::new(StatusCode::NOT_FOUND, &req.path));
     }
 
     let mode =
         propfind::parse_mode(&body).ok_or_else(|| DavError::status(StatusCode::BAD_REQUEST))?;
+    if depth == Some(0) || !res.is_collection() {
+        let xml = if can_inline_single_propfind(&mode) {
+            render_single_propfind(inner, &req.ctx, &res, &mode)
+        } else {
+            let inner2 = inner.clone();
+            let dctx = req.ctx.clone();
+            blocking(move || render_single_propfind(&inner2, &dctx, &res, &mode)).await?
+        };
+        return Ok(response::bytes_response(
+            StatusCode::MULTI_STATUS,
+            "application/xml; charset=utf-8",
+            xml.into_bytes(),
+        ));
+    }
     let inner2 = inner.clone();
     let dctx = req.ctx.clone();
     if depth == Some(1) && res.is_collection() {
-        // A folder's members: generated compressed in one of the cache's bounded
-        // generation slots and streamed out, so a 30k-member folder costs its compressed
-        // size per request and at most a few are built at once.
-        let hit = inner
+        // A folder's members: built in one of the cache's bounded generation slots and
+        // never cached. Identity responses up to 256 KiB stay raw without deflate +
+        // reinflation; larger folders spill into the streaming compressor in the same walk.
+        return inner
             .cache
-            .live(move |feed| {
+            .live_respond(gzip, move |feed| {
                 let ctx = PropCtx {
                     caller: dctx.caller(),
                     locks: Some(&inner2.locks),
@@ -168,8 +214,7 @@ pub(crate) async fn propfind(inner: &Arc<Inner>, req: &Req, body: Body) -> DavRe
                 propfind::walk(&inner2.roots, &res, depth, &mode, &ctx, feed);
             })
             .await
-            .ok_or_else(|| DavError::status(crate::SERVER_ERROR))?;
-        return Ok(crate::cache::respond(hit, "", gzip));
+            .ok_or_else(|| DavError::status(crate::SERVER_ERROR));
     }
     let xml = blocking(move || {
         let ctx = PropCtx {
@@ -193,96 +238,103 @@ pub(crate) async fn propfind(inner: &Arc<Inner>, req: &Req, body: Body) -> DavRe
     ))
 }
 
-/// The caller's own tree, appended to a shared `/` or `/mokuro-reader` listing (spec
-/// §10.1 item 4): its root files, then its whole `history/` (a Depth-infinity listing is
-/// allprop at every level). The cached shared body itself stays anonymous.
-async fn injected_progress(inner: &Arc<Inner>, req: &Req, norm: &str) -> DavResult<String> {
-    if req.caller().is_none() {
-        return Ok(String::new());
-    }
-    if !matches!(
-        paths::classify(norm),
-        paths::Target::Root | paths::Target::ReaderRoot
-    ) {
-        return Ok(String::new());
-    }
-    let inner = inner.clone();
-    let dctx = req.ctx.clone();
-    blocking(move || {
-        let mut out = String::new();
-        let ctx = PropCtx {
-            caller: dctx.caller(),
-            locks: None,
-            dead: None,
-            hidden_personal: None,
-        };
-        for name in paths::PER_USER_FILES {
-            if let Some(res) = inner
-                .roots
-                .lookup(&format!("/{}/{name}", paths::READER_ROOT), ctx.caller)
-            {
-                propfind::write_response(&mut out, &res, &Mode::AllProp, &ctx);
-            }
+/// Append the caller's own root files (canonical order) and recursive `history/` to `out`
+/// (spec §10.1 item 4), keeping canonical per-file [`Roots::lookup`] calls so mutable
+/// account directories cannot combine file metadata from different membership snapshots.
+fn append_progress(roots: &Roots, ctx: &PropCtx<'_>, out: &mut String) {
+    for name in paths::PER_USER_FILES {
+        let path = format!("/{}/{name}", paths::READER_ROOT);
+        if let Some(res) = roots.lookup(&path, ctx.caller) {
+            propfind::write_response(out, &res, &Mode::AllProp, ctx);
         }
-        let history = format!("/{}/{}", paths::READER_ROOT, reader_tree::HISTORY_DIR);
-        if let Some(res) = inner.roots.lookup(&history, ctx.caller)
-            && res.is_collection()
-        {
-            propfind::walk(
-                &inner.roots,
-                &res,
-                None,
-                &Mode::AllProp,
-                &ctx,
-                &mut |chunk| out.push_str(chunk),
-            );
-        }
-        out
-    })
-    .await
+    }
+    let history = format!("/{}/{}", paths::READER_ROOT, reader_tree::HISTORY_DIR);
+    if let Some(res) = roots.lookup(&history, ctx.caller)
+        && res.is_collection()
+    {
+        propfind::walk(roots, &res, None, &Mode::AllProp, ctx, &mut |chunk| {
+            out.push_str(chunk)
+        });
+    }
 }
 
-/// The caller's own corrections (D27) below a cached collection, appended to its
-/// shared listing: the cloud-root owner's physical ones the cache set aside, or anyone
-/// else's overlays, each beside its archive. Anonymous has none.
-async fn injected_personal(
+/// Append the caller's own correction overlays (D27) below `folder_rel` to `out`.
+fn append_overlays(
+    roots: &Roots,
+    caller: reader_tree::Caller<'_>,
+    folder_rel: &str,
+    ctx: &PropCtx<'_>,
+    out: &mut String,
+) {
+    for res in roots.overlays_under(caller, folder_rel) {
+        propfind::write_response(out, &res, &Mode::AllProp, ctx);
+    }
+}
+
+/// The caller's own tree and corrections (D27), appended to a shared `Depth: infinity`
+/// listing in one blocking job and one string. Anonymous callers and no-work paths do not
+/// dispatch; the cloud-root owner on a subfolder returns only the saved owner tail.
+async fn injected_tail(
     inner: &Arc<Inner>,
     req: &Req,
+    norm: &str,
     res: &Resource,
     hit: &crate::cache::Hit,
 ) -> DavResult<String> {
     let Some(caller) = req.caller() else {
         return Ok(String::new());
     };
-    if caller.owns_cloud_root {
-        return Ok(hit.owner_tail().to_string());
-    }
-    let folder_rel = match res.phys() {
-        Some(phys) => match inner.roots.library_rel(phys) {
-            Some(rel) => rel,
-            None => return Ok(String::new()),
-        },
-        // `/` and `/mokuro-reader` list the whole library.
-        None => String::new(),
+    let want_progress = matches!(
+        paths::classify(norm),
+        paths::Target::Root | paths::Target::ReaderRoot
+    );
+    let owner_tail = caller.owns_cloud_root;
+    let overlay_rel = if owner_tail {
+        None
+    } else {
+        match res.phys() {
+            Some(phys) => inner.roots.library_rel(phys),
+            // `/` and `/mokuro-reader` list the whole library.
+            None => Some(String::new()),
+        }
     };
+    if !want_progress && overlay_rel.is_none() {
+        return Ok(if owner_tail {
+            hit.owner_tail().to_string()
+        } else {
+            String::new()
+        });
+    }
     let inner = inner.clone();
     let dctx = req.ctx.clone();
-    blocking(move || {
+    let mut out = blocking(move || {
+        let mut out = String::new();
         let ctx = PropCtx {
             caller: dctx.caller(),
             locks: None,
             dead: None,
             hidden_personal: None,
         };
-        let mut out = String::new();
-        if let Some(caller) = ctx.caller {
-            for res in inner.roots.overlays_under(caller, &folder_rel) {
-                propfind::write_response(&mut out, &res, &Mode::AllProp, &ctx);
-            }
+        if want_progress {
+            append_progress(&inner.roots, &ctx, &mut out);
+        }
+        if let (Some(caller), Some(folder_rel)) = (ctx.caller, overlay_rel.as_deref()) {
+            append_overlays(&inner.roots, caller, folder_rel, &ctx, &mut out);
         }
         out
     })
-    .await
+    .await?;
+    if owner_tail {
+        out.push_str(hit.owner_tail());
+    }
+    Ok(out)
+}
+
+/// Right-size a local GET/range `ReaderStream` buffer to `min(len, 64 KiB)` so small
+/// JSON and cover reads allocate their own size instead of 64 KiB, while keeping reads
+/// lazy until the body stream is polled.
+fn local_stream_capacity(len: u64) -> usize {
+    len.clamp(1, 64 * 1024) as usize
 }
 
 /// A GET's failed open or first read: a gone (or locally unreadable) file is a 404, a
@@ -516,7 +568,7 @@ pub(crate) async fn get(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
             len,
         } => {
             let file = tokio::fs::File::from_std(file);
-            let stream = ReaderStream::with_capacity(file.take(len), 64 * 1024);
+            let stream = ReaderStream::with_capacity(file.take(len), local_stream_capacity(len));
             *resp.body_mut() = Body::from_stream(stream);
             return Ok(resp);
         }
@@ -686,11 +738,14 @@ pub(crate) async fn get(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
     }
     match file {
         bunko_store::afs::File::Tokio(mut file) => {
-            if start > 0 {
-                file.seek(SeekFrom::Start(start)).await?;
+            if len > 0 {
+                if start > 0 {
+                    file.seek(SeekFrom::Start(start)).await?;
+                }
+                let stream =
+                    ReaderStream::with_capacity(file.take(len), local_stream_capacity(len));
+                *resp.body_mut() = Body::from_stream(stream);
             }
-            let stream = ReaderStream::with_capacity(file.take(len), 64 * 1024);
-            *resp.body_mut() = Body::from_stream(stream);
         }
         remote => {
             use futures_util::StreamExt;
@@ -710,4 +765,219 @@ pub(crate) async fn get(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
         }
     }
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+
+    use futures_util::StreamExt;
+    use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+    use tokio_util::io::ReaderStream;
+
+    use super::local_stream_capacity;
+
+    /// Fault-injecting `AsyncRead` for S9: counts polls, optionally fails on the first
+    /// read, or yields short chunks / early EOF.
+    struct FaultReader {
+        data: Vec<u8>,
+        pos: usize,
+        max_chunk: usize,
+        fail_first: bool,
+        polls: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for FaultReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let n = self.polls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_first && n == 0 {
+                return Poll::Ready(Err(io::Error::other("injected read error")));
+            }
+            let avail = self.data.len().saturating_sub(self.pos);
+            let take = avail.min(self.max_chunk).min(buf.remaining());
+            if take > 0 {
+                buf.put_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn local_stream_capacity_preserves_lazy_first_read_error_and_short_reads() {
+        assert_eq!(local_stream_capacity(1), 1);
+        assert_eq!(local_stream_capacity(1024), 1024);
+        assert_eq!(local_stream_capacity(65_536), 65_536);
+        assert_eq!(local_stream_capacity(65_537), 65_536);
+
+        for len in [1u64, 65_536, 65_537] {
+            // 1. First-read failure: zero reads before polling, error yielded on first poll.
+            let polls = Arc::new(AtomicUsize::new(0));
+            let reader = FaultReader {
+                data: vec![b'x'; len as usize],
+                pos: 0,
+                max_chunk: usize::MAX,
+                fail_first: true,
+                polls: Arc::clone(&polls),
+            };
+            let mut stream =
+                ReaderStream::with_capacity(reader.take(len), local_stream_capacity(len));
+            assert_eq!(polls.load(Ordering::SeqCst), 0, "no read before poll");
+            let first = stream.next().await.expect("first item");
+            assert!(first.is_err(), "len={len} must yield stream error");
+            assert_eq!(polls.load(Ordering::SeqCst), 1);
+
+            // 2. Short EOF before `len`: matches 64 KiB stream outcome identically.
+            let short_data: Vec<u8> = (0..(len as usize / 2)).map(|i| (i % 251) as u8).collect();
+            let run = |cap: usize| {
+                let data = short_data.clone();
+                async move {
+                    let reader = FaultReader {
+                        data,
+                        pos: 0,
+                        max_chunk: 13,
+                        fail_first: false,
+                        polls: Arc::new(AtomicUsize::new(0)),
+                    };
+                    let mut stream = ReaderStream::with_capacity(reader.take(len), cap);
+                    let mut out = Vec::new();
+                    while let Some(chunk) = stream.next().await {
+                        out.extend_from_slice(&chunk.unwrap());
+                    }
+                    out
+                }
+            };
+            assert_eq!(
+                run(local_stream_capacity(len)).await,
+                run(64 * 1024).await,
+                "short EOF outcome mismatch at len={len}"
+            );
+
+            // 3. Full data with short chunked reads: exact bytes reassembled.
+            let full_data: Vec<u8> = (0..len as usize).map(|i| (i % 251) as u8).collect();
+            let polls = Arc::new(AtomicUsize::new(0));
+            let reader = FaultReader {
+                data: full_data.clone(),
+                pos: 0,
+                max_chunk: 4093,
+                fail_first: false,
+                polls: Arc::clone(&polls),
+            };
+            let mut stream =
+                ReaderStream::with_capacity(reader.take(len), local_stream_capacity(len));
+            assert_eq!(polls.load(Ordering::SeqCst), 0);
+            let mut got = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                got.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(got, full_data, "full short-read mismatch at len={len}");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn single_propfind_renderer_matches_propfind_walk() {
+        use super::{
+            MULTISTATUS_CLOSE, MULTISTATUS_OPEN, PropCtx, propfind, render_single_propfind,
+        };
+        use crate::propfind::Mode;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("storage");
+        std::fs::create_dir_all(base.join("library/series")).unwrap();
+        std::fs::write(base.join("library/series/vol1.cbz"), b"archive-bytes").unwrap();
+        let dav =
+            crate::Dav::new(&bunko_core::StorageLayout::new(&base), Default::default()).unwrap();
+        let inner = &dav.inner;
+
+        let file_res = inner
+            .roots
+            .lookup("/mokuro-reader/series/vol1.cbz", None)
+            .unwrap();
+        let key = propfind::resource_key(&file_res, Some("admin"));
+        inner
+            .locks
+            .acquire(
+                &key,
+                &file_res.href(),
+                crate::locks::Scope::Exclusive,
+                false,
+                String::new(),
+                crate::locks::parse_timeout(Some("Infinite")),
+                "admin",
+            )
+            .ok()
+            .expect("acquire infinite lock");
+        let dead_elem = crate::xml::parse(br#"<x:note xmlns:x="urn:test">hello</x:note>"#).unwrap();
+        assert!(
+            inner
+                .dead
+                .set(&key, Some("urn:test"), "note", Some(dead_elem))
+        );
+
+        let dctx =
+            crate::DavContext::user("admin", bunko_core::Role::Admin, Arc::new(crate::NoHooks));
+        let folder_res = inner
+            .roots
+            .lookup("/mokuro-reader/series", dctx.caller())
+            .unwrap();
+        let virtual_root = inner.roots.lookup("/", dctx.caller()).unwrap();
+        let virtual_reader = inner.roots.lookup("/mokuro-reader", dctx.caller()).unwrap();
+
+        let named_mode = propfind::parse_mode(
+            br#"<D:propfind xmlns:D="DAV:" xmlns:x="urn:test"><D:prop><D:resourcetype/><D:getetag/><D:lockdiscovery/><x:note/><x:missing/></D:prop></D:propfind>"#,
+        )
+        .unwrap();
+        let modes = [Mode::AllProp, Mode::PropName, named_mode];
+
+        let now_sec = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        for (label, res) in [
+            ("file", &file_res),
+            ("folder", &folder_res),
+            ("virtual_root", &virtual_root),
+            ("virtual_reader", &virtual_reader),
+        ] {
+            for mode in &modes {
+                let mut attempts = 0usize;
+                loop {
+                    let t0 = now_sec();
+                    let got = render_single_propfind(inner, &dctx, res, mode);
+                    let ctx = PropCtx {
+                        caller: dctx.caller(),
+                        locks: Some(&inner.locks),
+                        dead: Some(&inner.dead),
+                        hidden_personal: None,
+                    };
+                    let mut want = String::from(MULTISTATUS_OPEN);
+                    propfind::walk(&inner.roots, res, Some(0), mode, &ctx, &mut |chunk| {
+                        want.push_str(chunk)
+                    });
+                    want.push_str(MULTISTATUS_CLOSE);
+                    let t1 = now_sec();
+                    if t0 == t1 {
+                        assert_eq!(got, want, "{label} {mode:?}");
+                        break;
+                    }
+                    attempts += 1;
+                    assert!(
+                        attempts < 5,
+                        "{label} {mode:?}: wall-clock second rolled over on every retry"
+                    );
+                }
+            }
+        }
+    }
 }
