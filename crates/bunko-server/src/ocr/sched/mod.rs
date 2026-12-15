@@ -16,6 +16,7 @@ mod bench;
 pub mod bench_verify;
 mod by_volume;
 mod claim;
+mod quick;
 mod registry;
 mod session;
 mod settle;
@@ -53,6 +54,7 @@ pub use bench::{
 };
 pub use by_volume::{OWNER_PATIENCE_SECONDS, VolumeOwner};
 pub use claim::{SUFFIX_BATCH, catalog_can_run, supported_for};
+pub use quick::{QUICK_MEASURE_LIMIT_SECONDS, QuickEnd, QuickState};
 pub use registry::{
     FailedLogin, Machine, PublicNames, RegisterInput, RegisterOutcome, SocketRefusal, TransferStats,
 };
@@ -346,6 +348,11 @@ pub struct AutobenchState {
     pub failed: HashMap<(String, String), AutobenchRetry>,
     pub inflight: HashSet<(String, String)>,
     pub wanted: Vec<(String, String)>,
+    /// The quick first estimates, per pair ([`QuickState`]): in memory only.
+    pub quick: HashMap<(String, String), QuickState>,
+    /// Volumes each machine (by profile key) finished in this process: one finished
+    /// since its estimate, and the full search is asked for.
+    pub volumes_done: HashMap<String, u64>,
 }
 
 /// The first wait before an automatic benchmark that failed (or whose result was not
@@ -1230,6 +1237,10 @@ impl Scheduler {
             return;
         }
         self.prune_volume_owners();
+        // A machine's first volume since its quick estimate makes its full search due:
+        // asked for before its lanes are topped up, so it waits for what is out and no
+        // new work starts meanwhile (the idle trigger is looked at again below).
+        self.quick_follow_up();
         self.drain_autobench_requests();
         self.bench_start_waiting();
         let lane_ids: Vec<u64> = self.lanes.iter().map(|l| l.id).collect();
@@ -1266,6 +1277,7 @@ impl Scheduler {
                 }
             }
         }
+        self.quick_follow_up();
         self.drain_autobench_requests();
         self.start_suffix_reads();
         self.maybe_end_scan();

@@ -2883,6 +2883,8 @@ mod evidence {
 mod quick {
     use super::evidence::{Key, Scripted, bench, op, production, row_of};
     use super::*;
+    use bunko_sched::rate::Clock;
+    use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
     fn quick_op(spec: RowSpec) -> BenchOp {
@@ -2997,5 +2999,112 @@ mod quick {
         let done = seen.done.clone().expect("bench_done");
         assert_eq!(done["reason"], "failed_pages", "{done:#?}");
         assert_eq!(done["estimate"], Value::Null);
+    }
+
+    /// The report's measure, on the manual clock: how long a row's first benchmark
+    /// keeps its machine from OCR, from the op to its `bench_done`, with each load
+    /// taking `load` seconds: the full search, then the quick estimate, of the same
+    /// pipeline. Printed as `TIMING` lines; the estimate is always the shorter.
+    #[test]
+    fn the_first_answer_comes_sooner_on_the_clock() {
+        type Make = fn() -> (Scripted, RowSpec);
+        let cases: [(&str, Make); 3] = [
+            ("cpu, useful width 2", || {
+                (
+                    Scripted::new(evidence::useful(2)),
+                    row_of("fake", "auto-accuracy"),
+                )
+            }),
+            ("gpu, fp32 and fp16", || {
+                let mut p = Scripted::new(|k: &Key, _| {
+                    if k.precision.as_deref() == Some("fp16") {
+                        0.05
+                    } else {
+                        0.08
+                    }
+                });
+                p.engines = vec!["hayai-nova".into()];
+                p.gpu_formats = Some(vec!["fp32".into(), "fp16".into()]);
+                (p, spec("hayai-nova", "auto-speed", &[]))
+            }),
+            ("slow engine, 1.5 s a page", || {
+                (Scripted::new(|_, _| 1.5), row_of("fake", "auto-accuracy"))
+            }),
+        ];
+        let load = 6.0;
+        for (name, make) in cases {
+            let mut took = Vec::new();
+            for quick in [false, true] {
+                let (mut p, row) = make();
+                p.on_open = Some(Arc::new(move |_: &mut Key, _| Ok(load)));
+                let start = p.clock.monotonic();
+                let op = if quick { quick_op(row) } else { op(row) };
+                let seen = bench(&p, op, &production(&p.clock));
+                let done = seen.done.clone().expect("bench_done");
+                took.push((
+                    p.clock.monotonic() - start,
+                    p.opens.load(Ordering::SeqCst),
+                    done["outcome"].as_str().unwrap_or_default().to_string(),
+                    done["reason"].clone(),
+                ));
+            }
+            eprintln!(
+                "TIMING {name} (loads {load} s): full {:.1} s ({} loads, {}), quick {:.1} s ({} load, {} {})",
+                took[0].0, took[0].1, took[0].2, took[1].0, took[1].1, took[1].2, took[1].3
+            );
+            assert!(took[1].0 < took[0].0, "{name}: {took:?}");
+            assert_eq!(took[1].1, 1, "{name}: one load");
+        }
+    }
+}
+
+/// The report's measure as a real run of the fake pipeline with the production
+/// windows (minutes of real time, so run by hand): the time from the op to
+/// `bench_done`, for the full search and for the quick estimate of the same row.
+#[tokio::test]
+#[ignore = "a measurement in real time: minutes"]
+async fn the_first_answer_comes_sooner_in_real_time() {
+    for (name, config, row) in [(
+        "cpu fake, 50 ms a page",
+        FakeConfig {
+            load_delay: Duration::from_secs(2),
+            page_delay: Duration::from_millis(50),
+            ..FakeConfig::default()
+        },
+        row("fake"),
+    )] {
+        let mut took = Vec::new();
+        for quick in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = sample(dir.path(), 32);
+            let fake = FakePipeline::new(config.clone());
+            let mut link = LocalProcessor::spawn_with(
+                std::sync::Arc::new(fake.clone()),
+                LocalConfig {
+                    results_dir: dir.path().join("results"),
+                },
+                BenchConfig::default(),
+            );
+            let Op::Bench(mut b) = bench_op("bench-1", row.clone(), &path, false) else {
+                unreachable!()
+            };
+            b.pages = 32;
+            if quick {
+                b.mode = Some(bunko_proto::BENCH_QUICK.into());
+            }
+            let t = std::time::Instant::now();
+            link.ops.send(Op::Bench(b)).await.unwrap();
+            let events = until_exit(&mut link.events, "bench-1", 900).await;
+            let secs = t.elapsed().as_secs_f64();
+            link.shutdown().await;
+            let seen = sort(events, "bench-1");
+            let done = seen.done.expect("bench_done");
+            took.push((secs, done["outcome"].clone(), done["reason"].clone()));
+        }
+        eprintln!(
+            "REALTIME {name}: full {:.1} s ({}), quick {:.1} s ({} {})",
+            took[0].0, took[0].1, took[1].0, took[1].1, took[1].2
+        );
+        assert!(took[1].0 < took[0].0);
     }
 }

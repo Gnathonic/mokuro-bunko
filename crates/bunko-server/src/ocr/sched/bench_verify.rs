@@ -496,3 +496,99 @@ mod tests {
         }
     }
 }
+
+/// What a quick first estimate was asked as ([`verify_estimate`]).
+#[derive(Debug, Clone, Copy)]
+pub struct QuickAsked<'a> {
+    /// The id this attempt was sent with.
+    pub bid: &'a str,
+    /// The row exactly as sent: as the machine runs it now.
+    pub spec: &'a Value,
+}
+
+/// A quick first estimate's `bench_done`, checked: the estimate as the library keeps it
+/// in memory (its rate, its window, the pages it rests on and the format that ran), or
+/// why there is none, in plain words. An estimate is never a result: nothing of it is
+/// stored, applied or counted as the row's benchmark, whatever this says. The check is
+/// the same in kind as [`verify`]'s: the answer to this request, in bounds, and its
+/// numbers consistent with each other; then it is believed.
+pub fn verify_estimate(
+    asked: &QuickAsked<'_>,
+    done: &Map<String, Value>,
+    ready_heard: bool,
+    oversized: bool,
+) -> Result<Map<String, Value>, String> {
+    use bunko_sched::quick::{ESTIMATE, QUICK, QUICK_MIN_PAGES, QUICK_TARGET_SECONDS, reason};
+    if oversized || serialized_len(done) > DONE_BYTES {
+        return Err("the processor said more than a benchmark ever says".into());
+    }
+    if done.get("evidence").and_then(Value::as_u64) != Some(u64::from(bunko_proto::BENCH_EVIDENCE))
+    {
+        return Err(
+            "the processor did not say what it measured in a form this library reads".into(),
+        );
+    }
+    let request = done
+        .get("request")
+        .and_then(Value::as_object)
+        .ok_or("the result does not say which request it answers")?;
+    if request.get("bid").and_then(Value::as_str) != Some(asked.bid)
+        || request.get("precision_only").and_then(Value::as_bool) != Some(false)
+        || request.get("mode").and_then(Value::as_str) != Some(QUICK)
+        || request.get("spec") != Some(asked.spec)
+    {
+        return Err("the result answers another request than the one sent".into());
+    }
+    if done.get("outcome").and_then(Value::as_str) != Some(ESTIMATE) {
+        return Err("the result is not a first estimate".into());
+    }
+    if !ready_heard {
+        return Err("the processor never said it was ready".into());
+    }
+    let Some(estimate) = done.get("estimate").and_then(Value::as_object) else {
+        return Err(match done.get("reason").and_then(Value::as_str) {
+            Some(reason::UNSTABLE) => "its speed did not settle within the window",
+            Some(reason::SPARSE) => "too few pages came out within the window",
+            Some(reason::SHORT_WINDOW) => "the sample ran out before the window",
+            Some(reason::FAILED_PAGES) => "a page failed while it was measured",
+            Some(reason::UNVERIFIED) => "another runtime read than the one asked",
+            Some(evidence::DEADLINE) => "it ran out of time",
+            _ => "no estimate was measured",
+        }
+        .into());
+    };
+    let number = |key: &str| {
+        estimate
+            .get(key)
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+    };
+    let rate = number("pages_per_second").filter(|r| *r > 0.0);
+    let window = number("window_seconds");
+    let pages = estimate.get("pages_measured").and_then(Value::as_u64);
+    let (Some(rate), Some(window), Some(pages)) = (rate, window, pages) else {
+        return Err("the estimate is missing its rate, window or pages".into());
+    };
+    let limit = bunko_sched::bench::BENCH_MIN_WINDOW_SECONDS;
+    // Rounded on the wire to a millisecond.
+    if !(QUICK_TARGET_SECONDS - 1e-3..=limit + 1e-3).contains(&window)
+        || pages < (QUICK_MIN_PAGES + 1) as u64
+    {
+        return Err("the estimate's window is not one a first estimate rests on".into());
+    }
+    // The rate is its window's: (pages - 1) over its seconds (four decimals on the wire).
+    let derived = (pages - 1) as f64 / window;
+    if (rate - derived).abs() > 0.01 * derived + 1e-4 {
+        return Err("the estimate's rate is not its window's".into());
+    }
+    let precision = done
+        .get("precision")
+        .and_then(Value::as_str)
+        .filter(|p| p.len() <= 64);
+    let mut kept = Map::new();
+    kept.insert("pages_per_second".into(), json!(rate));
+    kept.insert("window_seconds".into(), json!(window));
+    kept.insert("pages_measured".into(), json!(pages));
+    kept.insert("precision".into(), json!(precision));
+    Ok(kept)
+}

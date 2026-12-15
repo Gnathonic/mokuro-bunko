@@ -637,6 +637,7 @@ impl Scheduler {
             "paused_for_benchmark".into(),
             self.paused_for_benchmark().unwrap_or(Value::Null),
         );
+        raw.insert("first_estimates".into(), Value::Array(self.quick_views()));
         raw.insert(
             "processing_hold".into(),
             self.processing_hold().unwrap_or(Value::Null),
