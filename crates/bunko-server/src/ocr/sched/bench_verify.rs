@@ -564,7 +564,6 @@ pub fn verify_estimate(
             Some(reason::SHORT_WINDOW) => "the sample ran out before the window",
             Some(reason::FAILED_PAGES) => "a page failed while it was measured",
             Some(reason::UNVERIFIED) => "another runtime read than the one asked",
-            Some(reason::STALLED) => "the pipeline stalled while it was measured",
             Some(evidence::DEADLINE) => "it ran out of time",
             _ => "no estimate was measured",
         }
@@ -590,24 +589,58 @@ pub fn verify_estimate(
         return Err("the estimate's window is not one a first estimate rests on".into());
     }
     // The pauses between passes over the sample (feed boundaries) are no part of the
-    // rate: it is the window's intervals inside feeds over their seconds. Absent: none.
-    let boundaries = match estimate.get("boundaries") {
-        None => Some(0),
-        Some(b) => b.as_u64().filter(|b| *b < pages - 1),
+    // rate: it is the window's intervals inside feeds over their seconds. The two
+    // fields come together or not at all (an older processor: none); seconds with no
+    // boundary, or boundaries with no field for their seconds, are no summary.
+    let malformed = || Err("the estimate's feed boundaries are not its window's".to_string());
+    let (boundaries, boundary_seconds) =
+        match (estimate.get("boundaries"), estimate.get("boundary_seconds")) {
+            (None, None) => (0, 0.0),
+            (Some(b), Some(_)) => {
+                let b = b.as_u64().filter(|b| *b < pages - 1);
+                let t = number("boundary_seconds").filter(|t| (0.0..window).contains(t));
+                match (b, t) {
+                    (Some(0), Some(0.0)) => (0, 0.0),
+                    (Some(b), Some(t)) if b > 0 => (b, t),
+                    _ => return malformed(),
+                }
+            }
+            _ => return malformed(),
+        };
+    // Feeds: at least one, no more than a window may take, one more than its
+    // boundaries at least.
+    let feeds = match done.get("feeds") {
+        None => None,
+        Some(f) => match f.as_u64().filter(|f| {
+            (1..=bunko_sched::bench::BENCH_MAX_PASSES as u64).contains(f) && *f > boundaries
+        }) {
+            Some(f) => Some(f),
+            None => return malformed(),
+        },
     };
-    let boundary_seconds = match estimate.get("boundary_seconds") {
-        None => Some(0.0),
-        Some(_) => number("boundary_seconds").filter(|s| (0.0..window).contains(s)),
+    let intervals = (pages - 1 - boundaries) as f64;
+    // Four decimals on the wire for the rate.
+    let agrees = |lo: f64, hi: f64| rate >= lo * 0.99 - 1e-4 && rate <= hi * 1.01 + 1e-4;
+    let rested = window - boundary_seconds;
+    let consistent = match estimate.get("in_feed_seconds") {
+        // The seconds the processor divided by, as measured: the check is the same
+        // division, exact but for the rate's four decimals on the wire. They must be
+        // the window less its boundaries (both rounded to a millisecond).
+        Some(_) => match number("in_feed_seconds") {
+            Some(t) if t > 0.0 && (t - rested).abs() <= 0.0011 => {
+                (rate - intervals / t).abs() <= 1e-4
+            }
+            _ => false,
+        },
+        // Older (round three) processors: both seconds rounded to a millisecond, so
+        // the in-feed time is the difference within a millisecond either way.
+        None => {
+            rested > 0.001 && agrees(intervals / (rested + 0.001), intervals / (rested - 0.001))
+        }
     };
-    let (Some(boundaries), Some(boundary_seconds)) = (boundaries, boundary_seconds) else {
-        return Err("the estimate's feed boundaries are not its window's".into());
-    };
-    // Four decimals on the wire for the rate, a millisecond for the seconds.
-    let derived = (pages - 1 - boundaries) as f64 / (window - boundary_seconds);
-    if (rate - derived).abs() > 0.01 * derived + 1e-4 {
+    if !consistent {
         return Err("the estimate's rate is not its window's".into());
     }
-    let feeds = done.get("feeds").and_then(Value::as_u64);
     let precision = done
         .get("precision")
         .and_then(Value::as_str)

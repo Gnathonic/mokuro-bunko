@@ -5533,7 +5533,64 @@ mod quick {
             ),
             (
                 "more boundaries than intervals",
-                Box::new(|d| d["estimate"]["boundaries"] = json!(30)),
+                Box::new(|d| {
+                    d["estimate"]["boundaries"] = json!(30);
+                    d["estimate"]["boundary_seconds"] = json!(0.6);
+                }),
+                Some(&ready),
+            ),
+            (
+                "seconds left out for no boundary",
+                Box::new(|d| {
+                    d["estimate"]["window_seconds"] = json!(5.6);
+                    d["estimate"]["boundaries"] = json!(0);
+                    d["estimate"]["boundary_seconds"] = json!(0.6);
+                }),
+                Some(&ready),
+            ),
+            (
+                "seconds left out with no boundary count",
+                Box::new(|d| {
+                    d["estimate"]["window_seconds"] = json!(5.6);
+                    d["estimate"]["boundary_seconds"] = json!(0.6);
+                }),
+                Some(&ready),
+            ),
+            (
+                "a boundary count with no seconds",
+                Box::new(|d| d["estimate"]["boundaries"] = json!(1)),
+                Some(&ready),
+            ),
+            (
+                "a boundary in one feed",
+                Box::new(|d| {
+                    d["estimate"]["window_seconds"] = json!(5.6);
+                    d["estimate"]["pages_per_second"] = json!(3.8);
+                    d["estimate"]["boundaries"] = json!(1);
+                    d["estimate"]["boundary_seconds"] = json!(0.6);
+                    d.insert("feeds".into(), json!(1));
+                }),
+                Some(&ready),
+            ),
+            (
+                "more feeds than a window takes",
+                Box::new(|d| {
+                    d.insert("feeds".into(), json!(9));
+                }),
+                Some(&ready),
+            ),
+            (
+                "in-feed seconds that are not the window less its boundaries",
+                Box::new(|d| {
+                    // The rate is these seconds' own: only the tie to the window fails.
+                    d["estimate"]["in_feed_seconds"] = json!(4.0);
+                    d["estimate"]["pages_per_second"] = json!(5.0);
+                }),
+                Some(&ready),
+            ),
+            (
+                "no in-feed seconds",
+                Box::new(|d| d["estimate"]["in_feed_seconds"] = json!(0.0)),
                 Some(&ready),
             ),
             (
@@ -5547,12 +5604,18 @@ mod quick {
             ),
             (
                 "boundaries as long as the window",
-                Box::new(|d| d["estimate"]["boundary_seconds"] = json!(5.0)),
+                Box::new(|d| {
+                    d["estimate"]["boundaries"] = json!(1);
+                    d["estimate"]["boundary_seconds"] = json!(5.0);
+                }),
                 Some(&ready),
             ),
             (
                 "boundaries not counted",
-                Box::new(|d| d["estimate"]["boundaries"] = json!(-1)),
+                Box::new(|d| {
+                    d["estimate"]["boundaries"] = json!(-1);
+                    d["estimate"]["boundary_seconds"] = json!(0.0);
+                }),
                 Some(&ready),
             ),
             (
@@ -5585,11 +5648,6 @@ mod quick {
             "sixteen pages"
         );
         let mut d = good();
-        d["estimate"] = serde_json::Value::Null;
-        d.insert("reason".into(), json!("stalled"));
-        let why = verify_estimate(&asked, &d, Some(&ready), false).unwrap_err();
-        assert!(why.contains("stalled"), "{why}");
-        let mut d = good();
         d["estimate"]["window_seconds"] = json!(20.0);
         d["estimate"]["pages_measured"] = json!(81);
         assert!(
@@ -5609,6 +5667,82 @@ mod quick {
         assert_eq!(kept["boundary_seconds"], 0.6);
         assert_eq!(kept["feeds"], 2);
         assert_eq!(kept["window_seconds"], 5.6);
+        // With the seconds it divided by, checked on exactly them.
+        d["estimate"]["in_feed_seconds"] = json!(5.0);
+        assert!(verify_estimate(&asked, &d, Some(&ready), false).is_ok());
+        // Zero boundaries with zero seconds is a summary of none.
+        let mut d = good();
+        d["estimate"]["boundaries"] = json!(0);
+        d["estimate"]["boundary_seconds"] = json!(0.0);
+        assert!(verify_estimate(&asked, &d, Some(&ready), false).is_ok());
+    }
+
+    /// Reviews #15 and B1: a window that is mostly a refill, through the processor's
+    /// own arithmetic (`bunko_sched::quick`) and wire form, then the check. Rounded
+    /// separately, the clock span and the boundary seconds once put the rate outside
+    /// the check's 1%; the in-feed seconds as measured make the check exact (to the
+    /// rate's four decimals), and a round-three answer without them is read within the
+    /// millisecond either way.
+    #[test]
+    fn an_estimate_that_is_mostly_a_refill_passes_the_check() {
+        use bunko_sched::quick::{QuickVerdict, quick_verdict};
+        use bunko_server::ocr::sched::bench_verify::{QuickAsked, verify_estimate};
+        let spec = json!({"id": "g-1", "engine": "hayai-nova"});
+        let asked = QuickAsked {
+            bid: "b-1",
+            spec: &spec,
+        };
+        let ready = detail(json!({"mode": "quick"}));
+        // (gap inside a feed, the refill edge after the 12th measured page), four fill
+        // pages first.
+        for (gap, refill) in [(0.00506, 4.9406), (0.0698 / 14.0, 4.9306)] {
+            let mut e = vec![0.0, 0.001, 0.002, 0.003];
+            let mut t = 0.004;
+            for i in 0..15 {
+                e.push(t);
+                t += if i == 11 { refill } else { gap };
+            }
+            e.push(t);
+            let n = (1..=e.len())
+                .find(|n| {
+                    let marks: Vec<usize> = [16].into_iter().filter(|m| m < n).collect();
+                    !matches!(
+                        quick_verdict(&e[..*n], &marks, 4, 20.0, false),
+                        QuickVerdict::Measuring
+                    )
+                })
+                .expect("decided");
+            let QuickVerdict::Estimate(q) = quick_verdict(&e[..n], &[16], 4, 20.0, false) else {
+                panic!("no estimate at {n}")
+            };
+            let mut estimate = serde_json::Map::new();
+            let rate = (q.window.pages_per_second * 1e4).round() / 1e4;
+            estimate.insert("pages_per_second".into(), json!(rate));
+            estimate.extend(q.to_map());
+            let said = |estimate: &serde_json::Map<String, serde_json::Value>| {
+                detail(json!({
+                    "evidence": 1, "mode": "quick", "outcome": "estimate", "feeds": 2,
+                    "estimate": estimate, "precision": "fp16",
+                    "request": {"bid": "b-1", "precision_only": false, "spec": spec, "mode": "quick"},
+                }))
+            };
+            let kept = verify_estimate(&asked, &said(&estimate), Some(&ready), false);
+            assert!(kept.is_ok(), "{gap} {refill}: {kept:?} {estimate:?}");
+            // The check is exact: the same seconds rounded to a millisecond before they
+            // were sent are not what the rate was divided by.
+            let mut rounded = estimate.clone();
+            let t = rounded["in_feed_seconds"].as_f64().unwrap();
+            rounded.insert("in_feed_seconds".into(), json!((t * 1e3).round() / 1e3));
+            let kept = verify_estimate(&asked, &said(&rounded), Some(&ready), false);
+            assert!(kept.is_err(), "{gap} {refill} sent rounded: {rounded:?}");
+            // Without the measured seconds (a round-three processor).
+            estimate.remove("in_feed_seconds");
+            let kept = verify_estimate(&asked, &said(&estimate), Some(&ready), false);
+            assert!(
+                kept.is_ok(),
+                "{gap} {refill} rounded: {kept:?} {estimate:?}"
+            );
+        }
     }
 
     /// An answer that does not pass the check is shown as no estimate (in words), and
