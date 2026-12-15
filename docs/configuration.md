@@ -1951,7 +1951,9 @@ as a rate for the queue's order, its finish estimates or the presets' speeds,
 and does not count as the row's benchmark anywhere; the full search's result
 replaces it. The first estimate is an average over a few seconds of real
 work; a pause during those seconds lowers it; it is replaced by the full
-search's result after the first volume. The short pause between two passes over
+search's result after the first volume. It tends to read somewhat higher than the tuned
+result, and the very first volume of a model on a machine can run much slower
+than later ones while the GPU library chooses its algorithms. The short pause between two passes over
 the sample (the sample read again from the start) is not part of the
 measurement: it is left out of the rate, though it counts toward the 5 and 20
 seconds. A pipeline too slow or too uneven for an estimate within 20 seconds

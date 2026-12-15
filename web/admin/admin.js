@@ -2692,7 +2692,7 @@ function genLocalNoteHtml(row) {
         // result above offers Apply). Either way it is not measured again.
         bits.push('Not configured by hand: this server runs the derived sizes (already measured, so it is not benchmarked again).');
     } else {
-        bits.push('Not configured by hand: this server benchmarks it before it runs it.');
+        bits.push('Not configured by hand: this server benchmarks it by itself when it first runs it.');
     }
     const pps = row.localBench && row.localBench.pages_per_second;
     if (typeof pps === 'number' && pps > 0) bits.push('Benchmark: ' + benchRatePerMinute(pps) + '.');
@@ -3350,7 +3350,7 @@ async function saveMachinePools(index) {
         row.processorPools[machine] = saved.pools || {};
         row.machinePools[machine] = genClonePools(saved.pools);
         showToast('Pools saved for ' + genMachineLabel(machine) + '; its next session uses them', 'success');
-        benchWatchPools(row, machine);
+        benchWatchPools(row, machine, saved.bench_finished);
         renderGenerations();
     } catch (err) {
         showToast(err.message, 'error');
@@ -3430,6 +3430,8 @@ let genBenchNote = {};    // a message about this slot's button (a refusal, a lo
 let genBenchEstimate = {}; // the slot's quick first estimate (`quick_estimate`): never a result
 let genBenchTimers = {};  // the poll in flight for a slot
 let genBenchWatch = {};   // a slot whose pools were saved, followed until its new tuning has run (`benchWatchPools`)
+let genBenchSeq = {};     // a slot's newest read (`benchRead`): an answer to an older one is out of date
+let genBenchBusy = {};    // a slot whose newest read is on its way
 let genBenchOpen = {};    // has the reader folded this key's result away
 let genTrialsOpen = {};   // ... and its trials table
 let genDraftBenchIds = {}; // row.key -> the draft bench id minted for it
@@ -3516,7 +3518,7 @@ function adoptBenchSummaries(generations) {
     // A key that belongs to no current row -- a saved row that was removed,
     // or a draft row that was removed or saved (and so traded its draft key
     // for a real id) -- takes its benchmark tracking with it.
-    [genBenchLast, genBenchLive, genBenchNote, genBenchWatch].forEach((map) => {
+    [genBenchLast, genBenchLive, genBenchNote, genBenchWatch, genBenchBusy].forEach((map) => {
         Object.keys(map).forEach((slot) => { if (!present[benchSlotKey(slot)]) delete map[slot]; });
     });
     [genBenchOpen, genTrialsOpen].forEach((map) => {
@@ -3616,7 +3618,7 @@ function benchStop(slot) {
 // server; nothing here is left polling for it.
 function benchForget(key) {
     benchSlotsOf(key, genBenchTimers).forEach(benchStop);
-    [genBenchLive, genBenchLast, genBenchNote, genBenchEstimate, genBenchWatch].forEach((map) => {
+    [genBenchLive, genBenchLast, genBenchNote, genBenchEstimate, genBenchWatch, genBenchBusy].forEach((map) => {
         benchSlotsOf(key, map).forEach((slot) => { delete map[slot]; });
     });
     delete genBenchOpen[key];
@@ -3631,13 +3633,34 @@ function benchSchedule(slot) {
     genBenchTimers[slot] = setTimeout(() => benchPoll(slot), active ? BENCH_POLL_MS : BENCH_ESTIMATE_POLL_MS);
 }
 
+// One read of a slot. Reads can overlap (a timer's, a pool save's, a
+// refresh's): only the newest one started answers for the slot, so an
+// answer taken before a save can never put back what the save retired.
+// Resolves to {data} or {err}, or null when a newer read has started.
+async function benchRead(slot) {
+    const seq = (genBenchSeq[slot] || 0) + 1;
+    genBenchSeq[slot] = seq;
+    genBenchBusy[slot] = true;
+    let got;
+    try {
+        got = { data: await apiGet(benchPath(benchSlotKey(slot), benchSlotMachine(slot))) };
+    } catch (err) {
+        got = { err };
+    }
+    if (genBenchSeq[slot] !== seq) return null;
+    delete genBenchBusy[slot];
+    return got;
+}
+
 async function benchPoll(slot) {
     delete genBenchTimers[slot];
     const key = benchSlotKey(slot);
     if (!genRows.some((row) => benchKeyFor(row) === key)) return;
-    try {
-        benchAdopt(slot, await apiGet(benchPath(key, benchSlotMachine(slot))));
-    } catch (err) {
+    const got = await benchRead(slot);
+    // A newer read answers for the slot, and follows it on.
+    if (!got) return;
+    if ('err' in got) {
+        const err = got.err;
         // A key this server no longer knows (a draft's result is memory-only
         // and does not survive a restart) reads as idle, quietly -- not as a
         // benchmark that was lost; nor is there an estimate of it any more.
@@ -3653,6 +3676,7 @@ async function benchPoll(slot) {
         }
         return;
     }
+    benchAdopt(slot, got.data);
     // Read again: a "lost track" note from a failed read is out of date.
     if (String(genBenchNote[slot] || '').indexOf(BENCH_LOST) === 0) {
         delete genBenchNote[slot];
@@ -3685,17 +3709,21 @@ function benchAdopt(slot, data) {
 // search, which start only when that machine next claims a volume -- perhaps
 // after a read has found the slot idle and stopped following it. So the slot is
 // watched: read now, and again whenever the machines' work is refreshed, until
-// a full search finished after the save has been seen.
-function benchWatchPools(row, machine) {
+// a finished run other than the one the slot had at the save is seen. The save
+// says which that was (`finished`: its start, null for none), whatever a read
+// shows meanwhile; a server that does not say it leaves it to the first read.
+// The read now replaces any read or timer from before the save.
+function benchWatchPools(row, machine, finished) {
     const slot = benchSlot(benchKeyFor(row), machine);
     delete genBenchEstimate[slot];
-    genBenchWatch[slot] = {};
+    genBenchWatch[slot] = finished === undefined ? {} : { before: finished || null };
+    benchStop(slot);
     benchRefreshAll();
-    benchWatchProbe(slot);
+    benchWatchProbe(slot, true);
 }
 
-// The first read after the save notes the finished run the slot already had,
-// if any; a finished run that is not that one ends the watch.
+// Without the save's word, the first read after it notes the finished run the
+// slot already had, if any. A finished run that is not that one ends the watch.
 function benchWatchSeen(slot, data) {
     const watch = genBenchWatch[slot];
     if (!watch) return;
@@ -3704,19 +3732,22 @@ function benchWatchSeen(slot, data) {
     else if (run !== null && run !== watch.before) delete genBenchWatch[slot];
 }
 
-// A watched slot with no read already on its way is read now.
-function benchWatchProbe(slot) {
-    if (genBenchUnsupported || !genBenchWatch[slot] || genBenchTimers[slot]) return;
+// A watched slot with no read on its way or due is read now (`now`: whatever
+// is on its way, the save's own read).
+function benchWatchProbe(slot, now) {
+    if (genBenchUnsupported || !genBenchWatch[slot]) return;
+    if (!now && (genBenchTimers[slot] || genBenchBusy[slot])) return;
     const key = benchSlotKey(slot);
     if (!genRows.some((row) => benchKeyFor(row) === key)) return;
-    apiGet(benchPath(key, benchSlotMachine(slot))).then((data) => {
-        benchAdopt(slot, data);
+    benchRead(slot).then((got) => {
+        if (!got || 'err' in got) return;
+        benchAdopt(slot, got.data);
         benchSchedule(slot);
-    }).catch(() => {});
+    });
 }
 
 function benchWatchAll() {
-    Object.keys(genBenchWatch).forEach(benchWatchProbe);
+    Object.keys(genBenchWatch).forEach((slot) => benchWatchProbe(slot));
 }
 
 // Asks every row's key whether it has a benchmark going. This is what makes
@@ -3734,10 +3765,14 @@ function benchProbeRow(row) {
     const key = benchKeyFor(row);
     benchViewMachines(row).forEach((machine) => {
         const slot = benchSlot(key, machine);
-        apiGet(benchPath(key, machine)).then((data) => {
-            benchAdopt(slot, data);
-            benchSchedule(slot);
-        }).catch((err) => {
+        benchRead(slot).then((got) => {
+            if (!got) return;
+            if (!('err' in got)) {
+                benchAdopt(slot, got.data);
+                benchSchedule(slot);
+                return;
+            }
+            const err = got.err;
             if (!err || err.status !== 404) return;
             // A draft key legitimately 404s until it is ever posted; that is
             // not "this server has no benchmarks". Only a REAL id 404ing

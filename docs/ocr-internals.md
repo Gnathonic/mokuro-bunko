@@ -488,7 +488,9 @@ agree within 3%, else it keeps feeding up to the ordinary 20 s window, and past
 it there is none (`unstable`, `sparse`, `short_window`, `failed_pages`,
 `unverified`, `deadline`). The first estimate is an average over a few seconds
 of real work; a pause during those seconds lowers it; it is replaced by the full
-search's result after the first volume. The estimate is the average in-feed
+search's result after the first volume. It tends to read somewhat higher than
+the tuned result, and the very first volume of a model on a machine can run much
+slower than later ones while the GPU library chooses its algorithms. The estimate is the average in-feed
 rate over the window: in-feed intervals over in-feed seconds, with a pause
 inside a feed simply part of that average. The pause between two passes over
 the sample (the last page of one feed to the first of the next: a feed
@@ -503,7 +505,8 @@ runner still lets out as the feed stops cannot extend that prefix, though a
 failed page or a runtime change still means no estimate. Past the 20 s limit
 the verdict, and what `measured` reports, rest on the pages up to the last one
 inside the limit, whichever way the run stops (the watcher, a page past it, the
-feed's end). The 20 s limit runs
+feed's end), and so does the reason (their own span, not the limit's). A page a
+runner lets out after its feed was stopped is in no window and no progress. The 20 s limit runs
 from the first page after the fill whether or not another page comes: a watcher
 stops the feed at it, and a refill past it starts nothing. A runtime that fails
 over during the run, however the run ends, and a replacement worker that does
@@ -520,9 +523,14 @@ pages done but no rate. The server checks it (`verify_estimate`: the echo and
 the `bench_done` naming `quick`, a ready that names no other mode, the window's
 bounds, `boundaries` and `boundary_seconds` both present or both absent, zero
 seconds with zero boundaries, fewer boundaries than intervals and fewer than
-`feeds`, `in_feed_seconds` the window less `boundary_seconds`, and the rate
-being in-feed intervals over `in_feed_seconds` to its four decimals; a full answer that names any
-mode is refused the same way) and keeps it in memory only, per `(machine, row)`, with a
+`feeds`, boundary seconds no longer than the window (both are rounded to a
+millisecond, so a window that is nearly all refill can read as equal),
+`in_feed_seconds` positive and the window less `boundary_seconds`, and the rate
+being in-feed intervals over `in_feed_seconds` within the rounding of the rate
+as sent, four decimals, nothing wider; without `in_feed_seconds`, some
+positive in-feed time within a millisecond of the window less its boundaries
+must give the rate sent; a full answer that names any mode is refused the same
+way) and keeps it in memory only, per `(machine, row)`, with a
 signature of the row's spec there and the machine's catalog and host
 (`sched/quick.rs`). An ended estimate, with or without a number, lets the
 row's claims run on that machine although its profile still owes the full
@@ -542,7 +550,9 @@ A row disabled, removed or changed drops its estimates (`apply_settings`), and
 an answer about a row no longer run that way is read as nothing. The follow-up
 runs on every message but reads only memory until a volume finished or the
 machine is idle; it asks nothing of a machine that is registered but not yet
-connected (a parked full search comes back with the socket). An automatic
+connected (a parked full search comes back with the socket). Its log line says
+it is the tuning that follows the first estimate, not a benchmark before the
+row runs there. An automatic
 estimate is admitted on the placement the machine runs (`machine_row_pools`),
 as claims are. A paused machine's unsent estimate is looked at
 on every message without reading a profile: only a row disabled or gone retires
