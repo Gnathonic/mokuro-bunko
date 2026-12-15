@@ -311,6 +311,7 @@ impl Cloud {
     fn open(&mut self) {
         let mut cfg =
             RemoteStoreConfig::new(self.root.clone(), self.tmp.path().join("cloud/s"), FOLDER);
+        cfg.disk = bunko_remote::disk::DiskProbe::roomy();
         cfg.poll_active = Duration::from_secs(3600);
         cfg.poll_idle = Duration::from_secs(3600);
         cfg.lease = false;
@@ -712,6 +713,7 @@ fn open_folder(tmp: &Path, disk: &Path, root: &Path) -> (FolderStore, MountGuard
         .unwrap();
     drop(rt);
     let mut cfg = RemoteStoreConfig::new(root.to_path_buf(), tmp.join("cloud/s"), FOLDER);
+    cfg.disk = bunko_remote::disk::DiskProbe::roomy();
     cfg.poll_active = Duration::from_secs(3600);
     cfg.poll_idle = Duration::from_secs(3600);
     cfg.lease = false;

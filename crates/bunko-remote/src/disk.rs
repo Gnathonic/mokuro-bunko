@@ -38,6 +38,19 @@ impl DiskSpace for OsDisk {
     }
 }
 
+/// [`DiskProbe::roomy`]'s disk.
+#[derive(Debug, Clone, Copy, Default)]
+struct Roomy;
+
+impl DiskSpace for Roomy {
+    fn space(&self, _: &Path) -> io::Result<Space> {
+        Ok(Space {
+            total: 1 << 40,
+            available: 1 << 39,
+        })
+    }
+}
+
 /// The [`DiskSpace`] a store uses ([`OsDisk`] unless a test sets another).
 #[derive(Clone)]
 pub struct DiskProbe(Arc<dyn DiskSpace>);
@@ -45,6 +58,13 @@ pub struct DiskProbe(Arc<dyn DiskSpace>);
 impl DiskProbe {
     pub fn new(d: impl DiskSpace + 'static) -> DiskProbe {
         DiskProbe(Arc::new(d))
+    }
+
+    /// A 1 TiB filesystem with half of it free: the disk tests run on unless they set
+    /// their own (none depends on the real one).
+    #[doc(hidden)]
+    pub fn roomy() -> DiskProbe {
+        DiskProbe::new(Roomy)
     }
 
     pub fn space(&self, dir: &Path) -> io::Result<Space> {

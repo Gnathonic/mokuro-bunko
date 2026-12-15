@@ -90,6 +90,7 @@ impl T {
         cfg.poll_active = Duration::from_secs(3600);
         cfg.poll_idle = Duration::from_secs(3600);
         cfg.lease = false;
+        cfg.disk = bunko_remote::disk::DiskProbe::roomy();
         let root = cfg.root.clone();
         let store = RemoteStore::open(cfg, fake).unwrap();
         assert!(store.wait_steady(WAIT), "{:?}", store.engine_state());
@@ -571,6 +572,7 @@ fn measure_read_costs() {
         cfg.poll_active = Duration::from_secs(3600);
         cfg.poll_idle = Duration::from_secs(3600);
         cfg.lease = false;
+        cfg.disk = bunko_remote::disk::DiskProbe::roomy();
         let store = RemoteStore::open(cfg, fake).unwrap();
         assert!(store.wait_steady(WAIT));
         let mount = bunko_store::mount(store.clone() as Arc<dyn LibraryStore>);

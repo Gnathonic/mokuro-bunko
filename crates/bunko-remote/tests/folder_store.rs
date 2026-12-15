@@ -80,6 +80,7 @@ impl T {
 
     fn cfg(&self) -> RemoteStoreConfig {
         let mut cfg = RemoteStoreConfig::new(&self.root, self.state_dir(), FOLDER);
+        cfg.disk = bunko_remote::disk::DiskProbe::roomy();
         // Only the watcher wakes the feed.
         cfg.poll_active = Duration::from_secs(3600);
         cfg.poll_idle = Duration::from_secs(3600);

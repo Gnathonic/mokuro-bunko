@@ -105,6 +105,7 @@ impl Scale {
             }
             let mut cfg =
                 RemoteStoreConfig::new(base.join("cloud/s/library"), base.join("cloud/s"), ROOT);
+            cfg.disk = bunko_remote::disk::DiskProbe::roomy();
             cfg.poll_active = Duration::from_secs(3600);
             cfg.poll_idle = Duration::from_secs(3600);
             cfg.lease = false;

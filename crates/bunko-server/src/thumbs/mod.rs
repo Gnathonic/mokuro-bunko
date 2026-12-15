@@ -2081,6 +2081,7 @@ mod tests {
         let root = tmp.path().join("cloud/s/library");
         let mut cfg =
             bunko_remote::RemoteStoreConfig::new(&root, tmp.path().join("cloud/s"), FOLDER);
+        cfg.disk = bunko_remote::disk::DiskProbe::roomy();
         cfg.poll_active = Duration::from_secs(3600);
         cfg.poll_idle = Duration::from_secs(3600);
         cfg.lease = false;
