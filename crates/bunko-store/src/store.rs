@@ -235,6 +235,12 @@ pub trait LibraryStore: Send + Sync + 'static {
     /// last such note (0.8 design §5.3). Called on request paths, so it must stay
     /// cheap (no locks). Default: ignored (a local store has a filesystem watcher).
     fn note_activity(&self, _why: Activity) {}
+    /// Monotonic generation covering this store's directory listings, staging overlay,
+    /// and case winners (`None` when the store cannot certify listing stability across
+    /// calls, as on a plain local filesystem with external writers).
+    fn listing_generation(&self, _dir: &Path) -> Option<u64> {
+        None
+    }
 }
 
 /// What makes a library active for the poll cadence (0.8 design §5.3).

@@ -410,6 +410,9 @@ impl<B: Backend> RemoteStore<B> {
             .state
             .local_put(&rel.to_string(), "staging", &fname);
         self.core.staging.lock().insert(rel, local.clone());
+        self.core
+            .staging_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(File::Remote(Box::new(StagingFile {
             file,
             path: local,
@@ -461,7 +464,11 @@ impl<B: Backend> RemoteStore<B> {
         }
         let forget_staging = |s: &Self| {
             if let Some(srel) = &staging_rel {
-                s.core.staging.lock().remove(srel);
+                if s.core.staging.lock().remove(srel).is_some() {
+                    s.core
+                        .staging_gen
+                        .fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
                 s.core.state.local_del(&srel.to_string());
             }
         };
@@ -674,7 +681,11 @@ impl<B: Backend> RemoteStore<B> {
             if let Some(local) = staged
                 && how == Remove::File
             {
-                self.core.staging.lock().remove(&rel);
+                if self.core.staging.lock().remove(&rel).is_some() {
+                    self.core
+                        .staging_gen
+                        .fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
                 self.core.state.local_del(&rel.to_string());
                 return std::fs::remove_file(local);
             }
@@ -707,7 +718,11 @@ impl<B: Backend> RemoteStore<B> {
         };
         fits(&e)?;
         if let Some(local) = staged {
-            self.core.staging.lock().remove(&rel);
+            if self.core.staging.lock().remove(&rel).is_some() {
+                self.core
+                    .staging_gen
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
             self.core.state.local_del(&rel.to_string());
             let _ = std::fs::remove_file(local);
         }

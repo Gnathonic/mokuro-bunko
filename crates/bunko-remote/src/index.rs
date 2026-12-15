@@ -326,6 +326,12 @@ fn soft<T>(r: rusqlite::Result<T>, what: &str) -> Option<T> {
 }
 
 impl Index {
+    /// Total DML row changes applied through this connection since open: strictly
+    /// increases on every committed index mutation (entries, nodes, winners).
+    pub fn total_changes(&self) -> u64 {
+        self.conn.total_changes()
+    }
+
     /// Open (or create) the index at `path`, in WAL mode.
     pub fn open(path: &Path) -> rusqlite::Result<Index> {
         let conn = Connection::open(path)?;

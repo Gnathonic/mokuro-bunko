@@ -1255,3 +1255,49 @@ fn streaming_sidecar_compile_is_one_provider_read_on_a_remote_store() {
     );
     assert_eq!(t_full.store.cache_stats().spools, 0);
 }
+
+/// S18: `RemoteStore::listing_generation` returns a stable generation when no files are
+/// staged, returns `None` while a staging file exists, and strictly advances after
+/// staging removal or an index change.
+#[test]
+fn listing_generation_tracks_index_and_staging() {
+    use bunko_store::LibraryStore as _;
+    use std::io::Write as _;
+
+    let t = start(
+        FakeBackend::drive_like(),
+        &[("S/V1.cbz", b"zip-bytes")],
+        |_| {},
+    );
+    let series = t.abs("S");
+    let g1 = t.store.listing_generation(&series).expect("stable gen");
+    assert_eq!(t.store.listing_generation(&series), Some(g1));
+
+    // Staging a file invalidates stability (returns None) while present.
+    let staged = series.join("V2.cbz");
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)
+            .unwrap();
+        f.write_all(b"staged").unwrap();
+    }
+    assert_eq!(t.store.listing_generation(&series), None);
+
+    // Removing the staged file restores a strictly higher generation.
+    fs::remove_file(&staged).unwrap();
+    let g2 = t
+        .store
+        .listing_generation(&series)
+        .expect("gen after staging removal");
+    assert_ne!(g2, g1);
+
+    // A remote index change (new file arriving via the feed) advances the generation.
+    t.reader_replace("S/V3.cbz", b"zip3");
+    let g3 = t
+        .store
+        .listing_generation(&series)
+        .expect("gen after index update");
+    assert_ne!(g3, g2);
+}

@@ -549,6 +549,9 @@ pub(crate) struct Core<B: Backend> {
     pub series_queue: Option<Arc<SeriesQueueSink>>,
     /// Staging files by library path (never published on drop).
     pub staging: Mutex<HashMap<RelPath, PathBuf>>,
+    /// Bumped on every `staging` insert/remove so `listing_generation` detects staging
+    /// churn even when `staging` is empty at both observations.
+    pub staging_gen: AtomicU64,
     // ---- submissions and adoption (submissions.rs) ----
     /// First adoption is done: Compiler ops may leave HELD, the lease may claim.
     pub adopted: AtomicBool,
@@ -983,6 +986,7 @@ impl<B: Backend> RemoteStore<B> {
             queue_floor,
             series_queue,
             staging: Mutex::new(HashMap::new()),
+            staging_gen: AtomicU64::new(0),
             adopted: AtomicBool::new(false),
             adopted_tx: tokio::sync::watch::channel(false).0,
             adopting: AtomicBool::new(false),
@@ -1981,5 +1985,21 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
     /// reader's direct write keeps it at the active interval for five minutes.
     fn note_activity(&self, why: bunko_store::Activity) {
         self.core.feed.note_activity(why);
+    }
+
+    /// Monotonic generation covering `index` (entries, nodes, winners) and `staging`.
+    /// Returns `None` while any file is staged so callers re-list against live staging
+    /// metadata instead of reusing an earlier enumeration.
+    fn listing_generation(&self, dir: &Path) -> Option<u64> {
+        self.rel(dir).ok()?;
+        let staging_gen = {
+            let staging = self.core.staging.lock();
+            if !staging.is_empty() {
+                return None;
+            }
+            self.core.staging_gen.load(Ordering::Acquire)
+        };
+        let index_changes = self.core.index.lock().total_changes();
+        Some(index_changes.wrapping_add(staging_gen))
     }
 }

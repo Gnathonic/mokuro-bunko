@@ -177,6 +177,23 @@ pub struct Listed {
     pub dirs: Vec<String>,
 }
 
+/// One entry returned by a complete folder scan, carrying its path and whether the
+/// listing's entry type already certified a non-symlink regular file.
+#[derive(Debug, Clone)]
+pub(crate) struct RawEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_regular_file: bool,
+}
+
+/// Result of a single directory scan: the flattened [`Listed`] view (matching
+/// [`Listed::of`]) plus, when `read_dir` opened and every entry succeeded without error,
+/// the complete entry list for callers that can prove listing stability.
+pub(crate) struct CompleteListing {
+    pub listed: Listed,
+    pub entries: Option<Vec<RawEntry>>,
+}
+
 impl Listed {
     /// `directory`'s UTF-8 entries (`None` when it cannot be listed).
     pub fn of(directory: &Path) -> Option<Listed> {
@@ -194,6 +211,58 @@ impl Listed {
         out.files.sort();
         out.dirs.sort();
         Some(out)
+    }
+
+    /// Scan `directory` once, producing both the flattened [`Listed`] view and, iff
+    /// `read_dir` opened and yielded zero per-entry errors, the complete entry list.
+    pub(crate) fn scan_complete(directory: &Path) -> CompleteListing {
+        let Ok(rd) = fs::read_dir(directory) else {
+            return CompleteListing {
+                listed: Listed::default(),
+                entries: None,
+            };
+        };
+        let mut listed = Listed::default();
+        let mut raw = Vec::new();
+        let mut complete = true;
+        for entry in rd {
+            let Ok(entry) = entry else {
+                complete = false;
+                continue;
+            };
+            let name = match entry.file_name().into_string() {
+                Ok(name) => name,
+                Err(raw_name) => {
+                    tracing::warn!(
+                        dir = %directory.display(),
+                        name = ?raw_name,
+                        "skipping a non-UTF-8 file name"
+                    );
+                    continue;
+                }
+            };
+            let ft = entry.file_type().ok();
+            let is_dir = ft.as_ref().is_some_and(|t| t.is_dir());
+            let is_regular_file = ft.as_ref().is_some_and(|t| t.is_file() && !t.is_symlink());
+            if complete {
+                raw.push(RawEntry {
+                    name: name.clone(),
+                    path: entry.path(),
+                    is_regular_file,
+                });
+            }
+            if is_dir {
+                listed.dirs.push(name);
+            } else {
+                listed.files.push(name);
+            }
+        }
+        listed.files.sort();
+        listed.dirs.sort();
+        CompleteListing {
+            listed,
+            entries: complete.then_some(raw),
+        }
     }
 
     /// Files only (a caller that listed them; no folder known).
