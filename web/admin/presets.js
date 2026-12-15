@@ -634,18 +634,33 @@ async function presetsRefresh() {
     }
     if (epoch !== genEpoch || mine !== presetState.pollSeq ||
         genInFlight > 0 || genBenchApplying > 0) return;
-    // A preview opened meanwhile is left as the owner has it (its confirmation box
-    // included): the next refresh, once it is closed, brings this news.
-    if (presetState.selected !== presetState.active) return;
     if (!data || !data.preset_catalog) return;
-    if (!genIsDirty() && !genProcessorDraftsDirty()) {
+    const edited = genIsDirty() || genProcessorDraftsDirty();
+    // A preview opened meanwhile is left as the owner has it (its page, its
+    // confirmation box, the editor's draft). What keeps a request safe is still taken:
+    // the machines the server lists and, with edits, whether the saved settings
+    // changed elsewhere (its notice is beside Save, not in the preview).
+    if (presetState.selected !== presetState.active) {
+        presetState.listed = presetsListedOf(data);
+        if (edited) {
+            presetState.conflict = presetsKeyOf(data.preset, presetsSavedRowsOf(data)) !== presetState.savedKey;
+            presetsShowConflict();
+        }
+        return;
+    }
+    if (!edited) {
         adoptGenerations(data);
         return;
     }
     presetState.rates = data.layer_rates || {};
     presetState.runOrder = data.run_order || null;
     const counts = presetsCountsOf(data.generations);
-    if (Object.keys(counts).length) genCountsSeq += 1;
+    if (Object.keys(counts).length) {
+        genCountsSeq += 1;
+        // Complete counts: a stats request still out is overtaken (its answer is
+        // dropped), so a later pending answer may ask again.
+        if (!data.stats_pending) genStatsPending = false;
+    }
     Object.assign(presetState.counts, counts);
     presetState.listed = presetsListedOf(data);
     presetState.conflict = presetsKeyOf(data.preset, presetsSavedRowsOf(data)) !== presetState.savedKey;

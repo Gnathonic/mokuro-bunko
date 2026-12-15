@@ -3446,11 +3446,13 @@ async function saveMachinePools(index) {
 function revertGenerations() {
     genServerError = null;
     // An explicit Revert also leaves the preset preview (an Apply this load overtakes
-    // would otherwise leave it open, and the refresh paused behind it).
+    // would otherwise leave it open, and the refresh paused behind it): the picker
+    // shows the active preset again, whether or not the load succeeds.
     if (typeof presetState !== 'undefined') {
-        presetState.selected = null;
+        presetState.selected = presetState.active;
         presetState.preview = null;
         presetState.previewError = null;
+        presetsRender();
     }
     loadGenerations();
 }
