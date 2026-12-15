@@ -49,11 +49,105 @@ impl AnimeText {
 /// pixels). When `SWAP_RB` is true, writes RGB order; otherwise keeps BGR.
 ///
 /// The arithmetic is the reference's, term for term: each output pixel sums
-/// `pixel * wx * wy` in row-major order and divides by the summed weight. A separable
-/// form (row sums, then a product of reciprocals) adds the same terms in another order
-/// and rounds a mean that is exactly `.5` (or a hair from it) the other way, so it is
-/// not used: the detector must see the bytes it always saw.
+/// `(pixel * wx) * wy` in row-major order and divides by the summed weight (no
+/// reassociation and no reciprocal multiplication, so exact `.5` ties round identically).
+/// Spans whose weights are all `1.0` accumulate in checked `u64` while `255 * area <= 2^53`
+/// (every partial f64 sum is an exact integer); fractional spans peel the boundary rows
+/// and columns to skip multiplying by `1.0` and process four neighbouring output columns
+/// together in `[b, g, r, weight]` f64x4 accumulators so the add latency overlaps and
+/// vectorises cleanly without altering operation order.
 fn area_shrink_into<const SWAP_RB: bool>(
+    bgr: &BgrImage,
+    w: usize,
+    h: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support verified above.
+        unsafe {
+            area_shrink_into_avx2::<SWAP_RB>(bgr, w, h, dst, dst_stride);
+        }
+        return;
+    }
+    area_shrink_into_inner::<SWAP_RB>(bgr, w, h, dst, dst_stride);
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn area_shrink_into_avx2<const SWAP_RB: bool>(
+    bgr: &BgrImage,
+    w: usize,
+    h: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+) {
+    area_shrink_into_inner::<SWAP_RB>(bgr, w, h, dst, dst_stride);
+}
+
+#[inline(always)]
+fn add_row_weighted(
+    srow: &[u8],
+    x0: usize,
+    x1: usize,
+    wx0: f64,
+    wx1: f64,
+    wy: f64,
+    acc: &mut [f64; 4],
+) {
+    if x0 >= x1 {
+        return;
+    }
+    let p0 = &srow[x0 * 3..x0 * 3 + 3];
+    let v0 = [f64::from(p0[0]), f64::from(p0[1]), f64::from(p0[2]), 1.0];
+    for k in 0..4 {
+        acc[k] += (v0[k] * wx0) * wy;
+    }
+    if x0 + 1 < x1 {
+        let mid = &srow[(x0 + 1) * 3..(x1 - 1) * 3];
+        for px in mid.as_chunks::<3>().0 {
+            let v = [f64::from(px[0]), f64::from(px[1]), f64::from(px[2]), 1.0];
+            for k in 0..4 {
+                acc[k] += v[k] * wy;
+            }
+        }
+        let p1 = &srow[(x1 - 1) * 3..(x1 - 1) * 3 + 3];
+        let v1 = [f64::from(p1[0]), f64::from(p1[1]), f64::from(p1[2]), 1.0];
+        for k in 0..4 {
+            acc[k] += (v1[k] * wx1) * wy;
+        }
+    }
+}
+
+#[inline(always)]
+fn add_row_unit(srow: &[u8], x0: usize, x1: usize, wx0: f64, wx1: f64, acc: &mut [f64; 4]) {
+    if x0 >= x1 {
+        return;
+    }
+    let p0 = &srow[x0 * 3..x0 * 3 + 3];
+    let v0 = [f64::from(p0[0]), f64::from(p0[1]), f64::from(p0[2]), 1.0];
+    for k in 0..4 {
+        acc[k] += v0[k] * wx0;
+    }
+    if x0 + 1 < x1 {
+        let mid = &srow[(x0 + 1) * 3..(x1 - 1) * 3];
+        for px in mid.as_chunks::<3>().0 {
+            let v = [f64::from(px[0]), f64::from(px[1]), f64::from(px[2]), 1.0];
+            for k in 0..4 {
+                acc[k] += v[k];
+            }
+        }
+        let p1 = &srow[(x1 - 1) * 3..(x1 - 1) * 3 + 3];
+        let v1 = [f64::from(p1[0]), f64::from(p1[1]), f64::from(p1[2]), 1.0];
+        for k in 0..4 {
+            acc[k] += v1[k] * wx1;
+        }
+    }
+}
+
+#[inline(always)]
+fn area_shrink_into_inner<const SWAP_RB: bool>(
     bgr: &BgrImage,
     w: usize,
     h: usize,
@@ -75,37 +169,155 @@ fn area_shrink_into<const SWAP_RB: bool>(
             .collect()
     };
     let (xs, ys) = (spans(w, fx, sw), spans(h, fy, sh));
+    let all_unit_x = xs.iter().all(|&(_, _, w0, w1)| w0 == 1.0 && w1 == 1.0);
+    let all_unit_y = ys.iter().all(|&(_, _, w0, w1)| w0 == 1.0 && w1 == 1.0);
+    const MAX_EXACT_INT: u64 = 1u64 << 53;
+
+    if all_unit_x && all_unit_y {
+        for (y, &(y0, y1, _, _)) in ys.iter().enumerate() {
+            let drow = &mut dst[y * dst_stride * 3..y * dst_stride * 3 + w * 3];
+            let row_h = y1.saturating_sub(y0);
+            for (dpx, &(x0, x1, _, _)) in drow.as_chunks_mut::<3>().0.iter_mut().zip(&xs) {
+                let col_w = x1.saturating_sub(x0);
+                if let Some(area) = row_h.checked_mul(col_w)
+                    && area > 0
+                    && (area as u64)
+                        .checked_mul(255)
+                        .is_some_and(|m| m <= MAX_EXACT_INT)
+                {
+                    let mut sum = [0u64; 3];
+                    for sy in y0..y1 {
+                        let slice = &src[(sy * sw + x0) * 3..(sy * sw + x1) * 3];
+                        for px in slice.as_chunks::<3>().0 {
+                            sum[0] += u64::from(px[0]);
+                            sum[1] += u64::from(px[1]);
+                            sum[2] += u64::from(px[2]);
+                        }
+                    }
+                    let weight = area as f64;
+                    let c = [
+                        (sum[0] as f64 / weight).round() as u8,
+                        (sum[1] as f64 / weight).round() as u8,
+                        (sum[2] as f64 / weight).round() as u8,
+                    ];
+                    *dpx = if SWAP_RB { [c[2], c[1], c[0]] } else { c };
+                    continue;
+                }
+                let mut acc = [0.0f64; 4];
+                for sy in y0..y1 {
+                    let slice = &src[(sy * sw + x0) * 3..(sy * sw + x1) * 3];
+                    for px in slice.as_chunks::<3>().0 {
+                        acc[0] += f64::from(px[0]);
+                        acc[1] += f64::from(px[1]);
+                        acc[2] += f64::from(px[2]);
+                        acc[3] += 1.0;
+                    }
+                }
+                let weight = acc[3].max(f64::MIN_POSITIVE);
+                let c = [
+                    (acc[0] / weight).round() as u8,
+                    (acc[1] / weight).round() as u8,
+                    (acc[2] / weight).round() as u8,
+                ];
+                *dpx = if SWAP_RB { [c[2], c[1], c[0]] } else { c };
+            }
+        }
+        return;
+    }
+
     for (y, &(y0, y1, wy0, wy1)) in ys.iter().enumerate() {
         let drow = &mut dst[y * dst_stride * 3..y * dst_stride * 3 + w * 3];
-        for (dpx, &(x0, x1, wx0, wx1)) in drow.as_chunks_mut::<3>().0.iter_mut().zip(&xs) {
-            let (mut sum, mut weight) = ([0.0f64; 3], 0.0f64);
-            for sy in y0..y1 {
-                let wy = if sy == y0 {
-                    wy0
-                } else if sy + 1 == y1 {
-                    wy1
-                } else {
-                    1.0
-                };
-                let srow = &src[sy * sw * 3..(sy + 1) * sw * 3];
-                for sx in x0..x1 {
-                    let wx = if sx == x0 {
-                        wx0
-                    } else if sx + 1 == x1 {
-                        wx1
-                    } else {
-                        1.0
-                    };
-                    let px = &srow[sx * 3..sx * 3 + 3];
-                    for c in 0..3 {
-                        sum[c] += f64::from(px[c]) * wx * wy;
-                    }
-                    weight += wx * wy;
+        if y0 >= y1 {
+            drow.fill(0);
+            continue;
+        }
+        let dpxs = drow.as_chunks_mut::<3>().0;
+        let first_row = &src[y0 * sw * 3..(y0 + 1) * sw * 3];
+        let last_row = &src[(y1 - 1) * sw * 3..y1 * sw * 3];
+        let mut x = 0;
+        while x + 4 <= w {
+            let mut acc = [[0.0f64; 4]; 4];
+            let sp = [xs[x], xs[x + 1], xs[x + 2], xs[x + 3]];
+            if wy0 == 1.0 {
+                for i in 0..4 {
+                    add_row_unit(first_row, sp[i].0, sp[i].1, sp[i].2, sp[i].3, &mut acc[i]);
+                }
+            } else {
+                for i in 0..4 {
+                    add_row_weighted(
+                        first_row,
+                        sp[i].0,
+                        sp[i].1,
+                        sp[i].2,
+                        sp[i].3,
+                        wy0,
+                        &mut acc[i],
+                    );
                 }
             }
-            let weight = weight.max(f64::MIN_POSITIVE);
-            let c = sum.map(|v| (v / weight).round() as u8);
-            *dpx = if SWAP_RB { [c[2], c[1], c[0]] } else { c };
+            for sy in (y0 + 1)..(y1 - 1) {
+                let srow = &src[sy * sw * 3..(sy + 1) * sw * 3];
+                for i in 0..4 {
+                    add_row_unit(srow, sp[i].0, sp[i].1, sp[i].2, sp[i].3, &mut acc[i]);
+                }
+            }
+            if y0 + 1 < y1 {
+                if wy1 == 1.0 {
+                    for i in 0..4 {
+                        add_row_unit(last_row, sp[i].0, sp[i].1, sp[i].2, sp[i].3, &mut acc[i]);
+                    }
+                } else {
+                    for i in 0..4 {
+                        add_row_weighted(
+                            last_row,
+                            sp[i].0,
+                            sp[i].1,
+                            sp[i].2,
+                            sp[i].3,
+                            wy1,
+                            &mut acc[i],
+                        );
+                    }
+                }
+            }
+            for i in 0..4 {
+                let weight = acc[i][3].max(f64::MIN_POSITIVE);
+                let c = [
+                    (acc[i][0] / weight).round() as u8,
+                    (acc[i][1] / weight).round() as u8,
+                    (acc[i][2] / weight).round() as u8,
+                ];
+                dpxs[x + i] = if SWAP_RB { [c[2], c[1], c[0]] } else { c };
+            }
+            x += 4;
+        }
+        while x < w {
+            let (x0, x1, wx0, wx1) = xs[x];
+            let mut acc = [0.0f64; 4];
+            if wy0 == 1.0 {
+                add_row_unit(first_row, x0, x1, wx0, wx1, &mut acc);
+            } else {
+                add_row_weighted(first_row, x0, x1, wx0, wx1, wy0, &mut acc);
+            }
+            for sy in (y0 + 1)..(y1 - 1) {
+                let srow = &src[sy * sw * 3..(sy + 1) * sw * 3];
+                add_row_unit(srow, x0, x1, wx0, wx1, &mut acc);
+            }
+            if y0 + 1 < y1 {
+                if wy1 == 1.0 {
+                    add_row_unit(last_row, x0, x1, wx0, wx1, &mut acc);
+                } else {
+                    add_row_weighted(last_row, x0, x1, wx0, wx1, wy1, &mut acc);
+                }
+            }
+            let weight = acc[3].max(f64::MIN_POSITIVE);
+            let c = [
+                (acc[0] / weight).round() as u8,
+                (acc[1] / weight).round() as u8,
+                (acc[2] / weight).round() as u8,
+            ];
+            dpxs[x] = if SWAP_RB { [c[2], c[1], c[0]] } else { c };
+            x += 1;
         }
     }
 }
@@ -380,6 +592,81 @@ mod tests {
                 reference_fit(&page, w, h).as_raw(),
                 "{sw}x{sh} -> {w}x{h}"
             );
+        }
+    }
+
+    #[test]
+    fn area_shrink_matches_reference_for_both_swaps_and_strided_padding() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_u8 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 56) as u8
+        };
+        for (sw, sh, w, h, pad_cols) in [
+            (5, 5, 1, 1, 3),
+            (11, 7, 3, 2, 4),
+            (12, 12, 2, 2, 5),
+            (16, 12, 4, 3, 2),
+            (31, 17, 7, 5, 3),
+            (100, 70, 64, 45, 7),
+            (1654, 2339, 453, 640, 27),
+        ] {
+            // Asymmetric per-channel values so channel-swap errors cannot cancel.
+            let mut data = Vec::with_capacity(sw * sh * 3);
+            for i in 0..sw * sh {
+                let b = next_u8();
+                let g = next_u8().wrapping_add((i % 29) as u8);
+                let r = next_u8().wrapping_add((i % 97) as u8);
+                data.extend_from_slice(&[b, g, r]);
+            }
+            let page = BgrImage::from_raw(sw, sh, data).unwrap();
+            let reference = reference_fit(&page, w, h);
+            let ref_raw = reference.as_raw();
+            let stride = w + pad_cols;
+            const SENTINEL: u8 = 0xA5;
+
+            for (label, portable) in [("dispatched", false), ("portable", true)] {
+                for swap_rb in [false, true] {
+                    let mut buf = vec![SENTINEL; (h + 2) * stride * 3];
+                    match (portable, swap_rb) {
+                        (false, true) => area_shrink_into::<true>(&page, w, h, &mut buf, stride),
+                        (false, false) => area_shrink_into::<false>(&page, w, h, &mut buf, stride),
+                        (true, true) => {
+                            area_shrink_into_inner::<true>(&page, w, h, &mut buf, stride)
+                        }
+                        (true, false) => {
+                            area_shrink_into_inner::<false>(&page, w, h, &mut buf, stride)
+                        }
+                    }
+                    for y in 0..h {
+                        let dst_row = &buf[y * stride * 3..(y + 1) * stride * 3];
+                        let ref_row = &ref_raw[y * w * 3..(y + 1) * w * 3];
+                        for x in 0..w {
+                            let d = &dst_row[x * 3..x * 3 + 3];
+                            let r = &ref_row[x * 3..x * 3 + 3];
+                            let want = if swap_rb {
+                                [r[2], r[1], r[0]]
+                            } else {
+                                [r[0], r[1], r[2]]
+                            };
+                            assert_eq!(
+                                d, want,
+                                "{label} {sw}x{sh}->{w}x{h} swap={swap_rb} at ({x},{y})"
+                            );
+                        }
+                        assert!(
+                            dst_row[w * 3..].iter().all(|&v| v == SENTINEL),
+                            "{label} row padding clobbered at y={y}"
+                        );
+                    }
+                    assert!(
+                        buf[h * stride * 3..].iter().all(|&v| v == SENTINEL),
+                        "{label} trailing sentinel rows clobbered"
+                    );
+                }
+            }
         }
     }
 
