@@ -332,6 +332,174 @@ async fn propfind_named_and_propname() {
     );
 }
 
+/// S3 + S4 proving test: mixed-case invalid Depth keeps its lowercased 400 diagnostic
+/// before path lookup, and single-resource PROPFIND (depth 0 on any resource, or any
+/// depth on a file) preserves allprop, propname, Reader probes, locks, dead properties,
+/// preconditions and recursive progress-history walks.
+#[tokio::test]
+async fn propfind_single_resource_and_depth_header_parity() {
+    let env = Env::new();
+
+    // S3: mixed-case invalid Depth on a missing path answers 400 with lowercased value.
+    let bad = env
+        .req(
+            None,
+            "PROPFIND",
+            "/mokuro-reader/nope",
+            &[("depth", "MiXeD")],
+            b"<not xml",
+        )
+        .await;
+    assert_eq!(bad.code(), 400);
+    assert!(
+        bad.text().contains("Invalid Depth header: 'mixed'."),
+        "{}",
+        bad.text()
+    );
+
+    // S4: lock a file and set a custom dead property on it.
+    let lock_body = br#"<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>"#;
+    let locked = env
+        .req(
+            Some("admin"),
+            "LOCK",
+            "/mokuro-reader/series/vol1.cbz",
+            &[("depth", "0")],
+            lock_body,
+        )
+        .await;
+    assert_eq!(locked.code(), 200, "{}", locked.text());
+    let token = locked.header("lock-token").expect("lock-token").to_string();
+
+    let proppatch = br#"<D:propertyupdate xmlns:D="DAV:" xmlns:x="urn:test"><D:set><D:prop><x:note>hello</x:note></D:prop></D:set></D:propertyupdate>"#;
+    let patched = env
+        .req(
+            Some("admin"),
+            "PROPPATCH",
+            "/mokuro-reader/series/vol1.cbz",
+            &[("if", &format!("({token})"))],
+            proppatch,
+        )
+        .await;
+    assert_eq!(patched.code(), 207, "{}", patched.text());
+
+    let reader_probe = br#"<D:propfind xmlns:D="DAV:"><D:prop><D:current-user-privilege-set/><D:resourcetype/><D:getetag/></D:prop></D:propfind>"#;
+    let locked_and_dead = br#"<D:propfind xmlns:D="DAV:" xmlns:x="urn:test"><D:prop><D:lockdiscovery/><D:supportedlock/><x:note/><x:missing/></D:prop></D:propfind>"#;
+    let propname = br#"<D:propfind xmlns:D="DAV:"><D:propname/></D:propfind>"#;
+    let wide_named = {
+        let mut s = String::from(r#"<D:propfind xmlns:D="DAV:"><D:prop>"#);
+        for i in 0..20 {
+            s.push_str(&format!("<D:extra{i}/>"));
+        }
+        s.push_str("</D:prop></D:propfind>");
+        s.into_bytes()
+    };
+
+    // Every depth on a file must produce byte-identical responses for every mode.
+    for (label, body) in [
+        ("allprop", b"".as_slice()),
+        ("propname", propname.as_slice()),
+        ("reader_probe", reader_probe.as_slice()),
+        ("locked_and_dead", locked_and_dead.as_slice()),
+        ("wide_named", wide_named.as_slice()),
+    ] {
+        let d0 = env
+            .req(
+                Some("admin"),
+                "PROPFIND",
+                "/mokuro-reader/series/vol1.cbz",
+                &[("depth", "0")],
+                body,
+            )
+            .await;
+        assert_eq!(d0.code(), 207, "{label}");
+        assert_eq!(
+            d0.header("content-type"),
+            Some("application/xml; charset=utf-8")
+        );
+        for depth_hdr in [Some("1"), Some("infinity"), Some("InFiNiTy"), None] {
+            let hdrs: Vec<(&str, &str)> = depth_hdr.map(|d| ("depth", d)).into_iter().collect();
+            let r = env
+                .req(
+                    Some("admin"),
+                    "PROPFIND",
+                    "/mokuro-reader/series/vol1.cbz",
+                    &hdrs,
+                    body,
+                )
+                .await;
+            assert_eq!(r.code(), 207, "{label} {depth_hdr:?}");
+            assert_eq!(r.body, d0.body, "{label} {depth_hdr:?}");
+        }
+        if label == "locked_and_dead" {
+            let t = d0.text();
+            let bare_token = token.trim_matches(|c| c == '<' || c == '>');
+            assert!(t.contains(bare_token), "missing lock token: {t}");
+            assert!(
+                t.contains("<ns0:note xmlns:ns0=\"urn:test\">hello</ns0:note>"),
+                "{t}"
+            );
+            assert!(t.contains("<ns0:missing xmlns:ns0=\"urn:test\" />"), "{t}");
+        }
+        if label == "reader_probe" {
+            let t = d0.text();
+            assert!(t.contains("<D:resourcetype />"), "{t}");
+            assert!(t.contains("<D:getetag>"), "{t}");
+            assert!(t.contains("<D:current-user-privilege-set />"), "{t}");
+        }
+    }
+
+    // Virtual root and physical folder at Depth: 0.
+    for path in ["/", "/mokuro-reader", "/mokuro-reader/series"] {
+        let r = env
+            .req(
+                Some("admin"),
+                "PROPFIND",
+                path,
+                &[("depth", "0")],
+                reader_probe,
+            )
+            .await;
+        assert_eq!(r.code(), 207, "{path}");
+        assert!(
+            r.text().contains("<D:collection />"),
+            "{path}: {}",
+            r.text()
+        );
+    }
+
+    // Failed If: precondition stays 412 before body parsing.
+    let pre = env
+        .req(
+            Some("admin"),
+            "PROPFIND",
+            "/mokuro-reader/series/vol1.cbz",
+            &[("depth", "0"), ("if-match", "\"wrong-etag\"")],
+            b"<not xml",
+        )
+        .await;
+    assert_eq!(pre.code(), 412);
+
+    // Progress collection with Depth: infinity still walks recursively (not truncated to depth 0).
+    put_history(&env, "reader", b"hist-data").await;
+    let hist = env
+        .req(
+            Some("reader"),
+            "PROPFIND",
+            "/mokuro-reader/history",
+            &[("depth", "infinity")],
+            b"",
+        )
+        .await;
+    assert_eq!(hist.code(), 207);
+    assert!(
+        hist.text()
+            .contains("/mokuro-reader/history/dev-1/2026-10.events"),
+        "{}",
+        hist.text()
+    );
+}
+
 #[tokio::test]
 async fn depth_infinity_is_cached_and_injects_progress() {
     let env = Env::new();

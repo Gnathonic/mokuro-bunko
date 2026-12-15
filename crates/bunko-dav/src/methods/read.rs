@@ -108,16 +108,49 @@ pub(crate) async fn options(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
     Ok(resp)
 }
 
+/// Whether a single-resource PROPFIND can be rendered directly on the async worker without
+/// touching `LockManager`, `DeadProps`, or large named property lists.
+fn can_inline_single_propfind(mode: &Mode) -> bool {
+    match mode {
+        Mode::AllProp | Mode::PropName => true,
+        Mode::Named(list) => {
+            list.len() <= 16
+                && list.iter().all(|el| {
+                    el.ns.as_deref() == Some(crate::xml::DAV_NS) && el.local != "lockdiscovery"
+                })
+        }
+    }
+}
+
+fn render_single_propfind(
+    inner: &Inner,
+    dctx: &crate::DavContext,
+    res: &Resource,
+    mode: &Mode,
+) -> String {
+    let ctx = PropCtx {
+        caller: dctx.caller(),
+        locks: Some(&inner.locks),
+        dead: Some(&inner.dead),
+        hidden_personal: None,
+    };
+    let mut out = String::with_capacity(MULTISTATUS_OPEN.len() + MULTISTATUS_CLOSE.len() + 768);
+    out.push_str(MULTISTATUS_OPEN);
+    propfind::write_response(&mut out, res, mode, &ctx);
+    out.push_str(MULTISTATUS_CLOSE);
+    out
+}
+
 pub(crate) async fn propfind(inner: &Arc<Inner>, req: &Req, body: Body) -> DavResult<Resp> {
-    let raw_depth = req.header("depth").map(str::to_ascii_lowercase);
-    let depth = match raw_depth.as_deref() {
-        None | Some("infinity") => None,
+    let depth = match req.header("depth") {
+        None => None,
+        Some(d) if d.eq_ignore_ascii_case("infinity") => None,
         Some("0") => Some(0),
         Some("1") => Some(1),
         Some(other) => {
             return Err(DavError::new(
                 StatusCode::BAD_REQUEST,
-                format!("Invalid Depth header: '{other}'."),
+                format!("Invalid Depth header: '{}'.", other.to_ascii_lowercase()),
             ));
         }
     };
@@ -149,6 +182,20 @@ pub(crate) async fn propfind(inner: &Arc<Inner>, req: &Req, body: Body) -> DavRe
 
     let mode =
         propfind::parse_mode(&body).ok_or_else(|| DavError::status(StatusCode::BAD_REQUEST))?;
+    if depth == Some(0) || !res.is_collection() {
+        let xml = if can_inline_single_propfind(&mode) {
+            render_single_propfind(inner, &req.ctx, &res, &mode)
+        } else {
+            let inner2 = inner.clone();
+            let dctx = req.ctx.clone();
+            blocking(move || render_single_propfind(&inner2, &dctx, &res, &mode)).await?
+        };
+        return Ok(response::bytes_response(
+            StatusCode::MULTI_STATUS,
+            "application/xml; charset=utf-8",
+            xml.into_bytes(),
+        ));
+    }
     let inner2 = inner.clone();
     let dctx = req.ctx.clone();
     if depth == Some(1) && res.is_collection() {
