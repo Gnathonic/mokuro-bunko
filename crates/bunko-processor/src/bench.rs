@@ -1385,13 +1385,8 @@ impl<'a> BenchRun<'a> {
                 timed_out = Some(why);
             }
             let feed_fill = if feeds == 1 { fill } else { 0 };
-            let feed_verdict = evaluate_quick_window(
-                &fed.emissions,
-                feed_fill,
-                min_window,
-                min_pages,
-                stability,
-            );
+            let feed_verdict =
+                evaluate_quick_window(&fed.emissions, feed_fill, min_window, min_pages, stability);
             all_emissions.extend_from_slice(&fed.emissions);
             total_repeats += repeat;
             let window = bench_window(&all_emissions, fill, total_repeats, short_seconds);
@@ -1419,8 +1414,13 @@ impl<'a> BenchRun<'a> {
             if window.window_seconds >= min_window {
                 target_rules.min_window_seconds = (max_window - window.window_seconds).max(1.0);
             }
-            let mut grown =
-                sized_repeat(self.pages, &fed.emissions, fed.seconds, repeat, &target_rules);
+            let mut grown = sized_repeat(
+                self.pages,
+                &fed.emissions,
+                fed.seconds,
+                repeat,
+                &target_rules,
+            );
             let needed_for_pages = (fill + min_pages)
                 .saturating_sub(all_emissions.len())
                 .div_ceil(self.pages.max(1));
@@ -1654,12 +1654,12 @@ impl<'a> BenchRun<'a> {
         let mut widen_cut: Option<&'static str> = None;
         let mut widen_reason = "balanced";
         loop {
-            if self.deadline_expired() {
-                widen_cut = Some("deadline");
-                break;
-            }
             if self.trial_cap_reached() {
                 widen_reason = "trial_cap";
+                break;
+            }
+            if self.deadline_expired() {
+                widen_cut = Some("deadline");
                 break;
             }
             let target = self.trials[best].reading.as_ref().and_then(widen_target);
@@ -1695,14 +1695,14 @@ impl<'a> BenchRun<'a> {
                 widen_cut = Some("deadline");
                 break;
             }
-            let t = match self.trial(&candidate, &format!("widen {name} to {}", candidate[index]))?
-            {
-                TrialResult::Measured(t) => t,
-                TrialResult::Deadline => {
-                    widen_cut = Some("deadline");
-                    break;
-                }
-            };
+            let t =
+                match self.trial(&candidate, &format!("widen {name} to {}", candidate[index]))? {
+                    TrialResult::Measured(t) => t,
+                    TrialResult::Deadline => {
+                        widen_cut = Some("deadline");
+                        break;
+                    }
+                };
             if !self.decidable(t, best) {
                 self.emit_trial(t, false);
                 widen_cut = Some(if !self.trials[t].is_decidable(min_window) {
@@ -1753,12 +1753,12 @@ impl<'a> BenchRun<'a> {
         let mut hit_trial_cap = false;
         'narrow: for index in order {
             while widths[index] > 1 {
-                if self.deadline_expired() {
-                    narrow_cut = Some("deadline");
-                    break 'narrow;
-                }
                 if self.trial_cap_reached() {
                     hit_trial_cap = true;
+                    break 'narrow;
+                }
+                if self.deadline_expired() {
+                    narrow_cut = Some("deadline");
                     break 'narrow;
                 }
                 let mut candidate = widths.clone();

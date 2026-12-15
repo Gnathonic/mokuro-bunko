@@ -613,16 +613,18 @@ async fn bench_endpoint_parses_quick_full_and_rejects_invalid_mode() {
     assert_eq!(r.status.as_u16(), 202);
     assert!(rec.calls.lock().last().unwrap().contains("mode: Full"));
 
-    // Invalid mode returns 400 without touching OcrAdmin.
+    // Invalid modes (including explicit null and empty string) return 400 without touching OcrAdmin.
     let before = rec.calls.lock().len();
-    let r = h
-        .call(
-            "POST",
-            "/_admin/api/ocr/generations/g-1/bench",
-            Some(&admin),
-            Some(json!({"mode": "turbo"})),
-        )
-        .await;
-    assert_eq!(r.status.as_u16(), 400);
+    for bad in [json!("turbo"), json!(null), json!(""), json!(123)] {
+        let r = h
+            .call(
+                "POST",
+                "/_admin/api/ocr/generations/g-1/bench",
+                Some(&admin),
+                Some(json!({"mode": bad})),
+            )
+            .await;
+        assert_eq!(r.status.as_u16(), 400, "mode={bad} must return 400");
+    }
     assert_eq!(rec.calls.lock().len(), before);
 }

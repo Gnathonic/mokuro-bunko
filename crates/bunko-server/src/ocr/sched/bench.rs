@@ -185,11 +185,13 @@ pub fn sanitize_historical_bench(b: &mut Map<String, Value>) {
         && b.get("mode").and_then(Value::as_str) == Some("full")
         && b.get("outcome").and_then(Value::as_str) == Some("complete")
         && b.get("precision_only") != Some(&json!(true))
-        && b.get("best").and_then(Value::as_object).is_some_and(|best| {
-            best.get("short_window") != Some(&json!(true))
-                && as_float(best.get("window_seconds"))
-                    .is_some_and(|w| w.is_finite() && w >= min_w)
-        });
+        && b.get("best")
+            .and_then(Value::as_object)
+            .is_some_and(|best| {
+                best.get("short_window") != Some(&json!(true))
+                    && as_float(best.get("window_seconds"))
+                        .is_some_and(|w| w.is_finite() && w >= min_w)
+            });
     if !verified {
         b.insert("can_apply".into(), json!(false));
     }
@@ -296,8 +298,7 @@ pub fn physical_cores() -> Option<u32> {
 }
 
 #[cfg(test)]
-static HAS_ARCHIVE_CALLS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static HAS_ARCHIVE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Is there any `.cbz` under the library? (Stops at the first.)
 fn has_archive(library: &Path) -> bool {
@@ -1086,7 +1087,7 @@ impl Scheduler {
                 ),
             ));
         }
-        let row = match &req.spec {
+        let mut row = match &req.spec {
             Some(spec) => match parse_bench_spec(spec) {
                 Ok(mut r) => {
                     r.id = req.key.clone();
@@ -1105,7 +1106,7 @@ impl Scheduler {
                     ));
                 }
             },
-            None => match saved {
+            None => match saved.clone() {
                 Some(r) => r,
                 None => {
                     return Err(bench_error(
@@ -1118,6 +1119,17 @@ impl Scheduler {
                 }
             },
         };
+        // Manual Quick runs measure the machine's effective pools (including `@local.json`
+        // overrides) whenever pools were not explicitly edited away from the saved row.
+        if req.mode == BenchMode::Quick
+            && !draft
+            && (req.spec.is_none() || saved.as_ref().is_some_and(|s| row.pools == s.pools))
+        {
+            let eff = self.row_spec(&machine, &row).pools;
+            row.pools.stage_workers = eff.stage_workers;
+            row.pools.queue_capacity = eff.queue_capacity;
+            row.pools.stage_device = eff.stage_device;
+        }
         // Judged on the MEASURED row's own placement, against that machine's catalog.
         let stage_device: Map<String, Value> = row
             .pools
@@ -2239,8 +2251,8 @@ impl Scheduler {
             let pb_ok = echo.get("patch_budget").and_then(int_of).map(|n| n as u32)
                 == Some(run.row.patch_budget);
             let prec_val = echo.get("precision").and_then(Value::as_str);
-            let prec_ok =
-                prec_val == Some(run.row.precision.as_str()) || prec_val == Some(expected_prec_norm);
+            let prec_ok = prec_val == Some(run.row.precision.as_str())
+                || prec_val == Some(expected_prec_norm);
             let po_ok =
                 echo.get("precision_only").and_then(Value::as_bool) == Some(run.precision_only);
             let mode_ok = echo.get("mode").and_then(Value::as_str) == Some(run.mode.as_str());
@@ -2619,11 +2631,7 @@ impl Scheduler {
                     && let Some(wp) = winner.get("precision").and_then(Value::as_str)
                     && wp != r.as_str()
                 {
-                    return reject(
-                        out,
-                        "winner_mismatch",
-                        whitelist_partial(event.get("best")),
-                    );
+                    return reject(out, "winner_mismatch", whitelist_partial(event.get("best")));
                 }
             }
             if !req_precision.is_empty() {
@@ -3188,9 +3196,7 @@ impl Scheduler {
         } else if run.mode == BenchMode::Quick {
             self.autobench.asked.remove(&key);
             let left = machine != LOCAL && self.machine_by_name(machine).is_none();
-            if !left
-                && let Some(ck) = &run.confirm_key
-            {
+            if !left && let Some(ck) = &run.confirm_key {
                 let now = self.mono();
                 // Whether the quick preview produced a stable estimate, was sparse/incomplete,
                 // failed fatally, timed out, or was cancelled: mark it previewed so claims
@@ -3496,11 +3502,7 @@ impl Scheduler {
             if !ok {
                 continue;
             }
-            if self
-                .returned_by
-                .get(job)
-                .is_some_and(|by| by.contains(pid))
-            {
+            if self.returned_by.get(job).is_some_and(|by| by.contains(pid)) {
                 continue;
             }
             if !self.may_retry_on(pid, job) {
@@ -3595,8 +3597,7 @@ impl Scheduler {
         let now = self.mono();
         let keys: Vec<ConfirmKey> = self.autobench.confirm_due.keys().cloned().collect();
         let mut started_machines: std::collections::HashSet<String> = Default::default();
-        let mut library_has_archive: Option<bool> =
-            (!self.owed.volumes.is_empty()).then_some(true);
+        let mut library_has_archive: Option<bool> = (!self.owed.volumes.is_empty()).then_some(true);
         for ck in keys {
             let Some(due) = self.autobench.confirm_due.get(&ck).cloned() else {
                 continue;
@@ -3648,8 +3649,7 @@ impl Scheduler {
                 continue;
             }
             // Defer archive check until an eligible confirmation is actually ready to enqueue.
-            let has_any = *library_has_archive
-                .get_or_insert_with(|| has_archive(&self.library()));
+            let has_any = *library_has_archive.get_or_insert_with(|| has_archive(&self.library()));
             if !has_any {
                 return;
             }

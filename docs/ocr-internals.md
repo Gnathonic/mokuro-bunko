@@ -307,10 +307,13 @@ forced `fp32` / `bf16` / `fp16`. `ppocr-manga` fixes its own and ignores it.
   row forces it (on RDNA2, `auto-speed` may still pick fp16).
 - `auto-accuracy` takes the first candidate the machine supports (fixed, no
   benchmark). `auto-balanced` and `auto-speed` take the machine's benchmark
-  pick: each machine benchmarks the row automatically before its first
-  volume, and again when the mode or its candidates change, and keeps the
-  fastest; within 5% of the fastest the earlier (more accurate) candidate
-  wins.
+  pick: on first use, modern processors run a quick preview estimate so
+  volumes start on existing settings immediately, and the authoritative full
+  benchmark runs at idle time (or on manual request), and again when the
+  mode or its candidates change, keeping the fastest; within 5% of the
+  fastest the earlier (more accurate) candidate wins. Legacy processors
+  without bench-mode negotiation run the full benchmark before their first
+  volume.
 - A forced mode runs only on machines that support it; every other machine is
   *not eligible* and is never offered the row. A row that no connected
   machine can run is **held**, and the admin card, the queue page (admins)

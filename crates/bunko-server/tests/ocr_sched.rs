@@ -2974,15 +2974,14 @@ fn full_coverage(precision_only: bool, width_performed: bool) -> serde_json::Val
 }
 
 fn emit_quick_estimate(h: &mut H, p: &Proc, bid: &str, pps: f64) {
-    let echo = h
-        .s
-        .bench
-        .lines
-        .values()
-        .flatten()
-        .find(|r| r.bid == bid)
-        .map(|r| spec_echo_for(&r.row, r.precision_only, "quick"))
-        .unwrap_or_else(|| spec_echo_for(&primary(), false, "quick"));
+    let echo =
+        h.s.bench
+            .lines
+            .values()
+            .flatten()
+            .find(|r| r.bid == bid)
+            .map(|r| spec_echo_for(&r.row, r.precision_only, "quick"))
+            .unwrap_or_else(|| spec_echo_for(&primary(), false, "quick"));
     h.event(
         p,
         Event::BenchTrial {
@@ -4105,7 +4104,10 @@ mod b1_server_proving {
                 ],
             }),
         );
-        assert_eq!(got["outcome"], "incomplete", "12s window must be rejected: {got}");
+        assert_eq!(
+            got["outcome"], "incomplete",
+            "12s window must be rejected: {got}"
+        );
         assert_eq!(got["can_apply"], false);
 
         // 1B: missing spec_echo on CAP_BENCH_MODES machine must be rejected.
@@ -4125,7 +4127,10 @@ mod b1_server_proving {
                 ],
             }),
         );
-        assert_eq!(got["outcome"], "incomplete", "missing spec_echo must be rejected: {got}");
+        assert_eq!(
+            got["outcome"], "incomplete",
+            "missing spec_echo must be rejected: {got}"
+        );
 
         // 1C: missing mode on CAP_BENCH_MODES machine must be rejected.
         let got = run_case(
@@ -4145,7 +4150,10 @@ mod b1_server_proving {
                 ],
             }),
         );
-        assert_eq!(got["outcome"], "incomplete", "missing mode must be rejected: {got}");
+        assert_eq!(
+            got["outcome"], "incomplete",
+            "missing mode must be rejected: {got}"
+        );
 
         // 1D: empty precision phase on a GPU auto-balanced row must be rejected.
         let mut empty_prec_cov = good_cov();
@@ -4170,7 +4178,10 @@ mod b1_server_proving {
                 ],
             }),
         );
-        assert_eq!(got["outcome"], "incomplete", "empty required precision phase must be rejected: {got}");
+        assert_eq!(
+            got["outcome"], "incomplete",
+            "empty required precision phase must be rejected: {got}"
+        );
 
         // 1E: candidate in `tried` but NOT in `completed` or `load_failed` must be rejected.
         let mut uncompleted_cov = good_cov();
@@ -4192,7 +4203,10 @@ mod b1_server_proving {
                 ],
             }),
         );
-        assert_eq!(got["outcome"], "incomplete", "tried-without-completed must be rejected: {got}");
+        assert_eq!(
+            got["outcome"], "incomplete",
+            "tried-without-completed must be rejected: {got}"
+        );
 
         assert_seeded_unchanged(&h, &row, "after all S1 forged completions");
     }
@@ -4303,7 +4317,10 @@ mod b1_server_proving {
                 ],
             }),
         );
-        assert_eq!(got["outcome"], "incomplete", "duplicate trial n must be rejected: {got}");
+        assert_eq!(
+            got["outcome"], "incomplete",
+            "duplicate trial n must be rejected: {got}"
+        );
 
         // 2B: best.stage_workers claims detect: 9 while trial 1 ran detect: 3.
         let got = send(
@@ -4335,7 +4352,10 @@ mod b1_server_proving {
                 ],
             }),
         );
-        assert_eq!(got["outcome"], "incomplete", "best.stage_workers mismatch must be rejected: {got}");
+        assert_eq!(
+            got["outcome"], "incomplete",
+            "best.stage_workers mismatch must be rejected: {got}"
+        );
 
         // 2C: best.pages_per_second disagrees with recorded winning trial.
         let got = send(
@@ -4367,7 +4387,10 @@ mod b1_server_proving {
                 ],
             }),
         );
-        assert_eq!(got["outcome"], "incomplete", "best rate mismatch must be rejected: {got}");
+        assert_eq!(
+            got["outcome"], "incomplete",
+            "best rate mismatch must be rejected: {got}"
+        );
 
         // 2D: precision_trials cites fp32 with NO recorded trial for fp32.
         let got = send(
@@ -4392,7 +4415,10 @@ mod b1_server_proving {
                 ],
             }),
         );
-        assert_eq!(got["outcome"], "incomplete", "unbacked precision candidate must be rejected: {got}");
+        assert_eq!(
+            got["outcome"], "incomplete",
+            "unbacked precision candidate must be rejected: {got}"
+        );
 
         // 2E: precision_only run whose trials used detect: 1 instead of pinned detect: 3 must be rejected.
         let got = send(
@@ -4424,7 +4450,10 @@ mod b1_server_proving {
                 ],
             }),
         );
-        assert_eq!(got["outcome"], "incomplete", "precision_only pool mismatch must be rejected: {got}");
+        assert_eq!(
+            got["outcome"], "incomplete",
+            "precision_only pool mismatch must be rejected: {got}"
+        );
 
         assert_seeded_unchanged(&h, &row, "after all S2 forged completions");
     }
@@ -4579,7 +4608,9 @@ mod b1_server_proving {
                 &p,
                 Event::BenchReady {
                     bid: qop.bid.clone(),
-                    detail: detail(serde_json::json!({"startup_seconds": 1.0, "pages": 4, "tunable": false})),
+                    detail: detail(
+                        serde_json::json!({"startup_seconds": 1.0, "pages": 4, "tunable": false}),
+                    ),
                 },
             );
             h.at(BENCH_QUICK_WATCHDOG_SECONDS + 5.0);
@@ -4696,7 +4727,12 @@ mod b1_server_proving {
                 "at": "2026-01-01T00:00:00Z",
             });
             for r in [&r1, &r2] {
-                prof.set_bench("m1", &r.id, bench.as_object().unwrap(), Some(&r.output_affecting()));
+                prof.set_bench(
+                    "m1",
+                    &r.id,
+                    bench.as_object().unwrap(),
+                    Some(&r.output_affecting()),
+                );
             }
             let mut m1 = h.connect("m1", 1);
             let mut m2 = h.connect("m2", 1);
@@ -4725,7 +4761,9 @@ mod b1_server_proving {
             h.at(2.0);
             let m2_next = m2.drain();
             assert!(
-                !m2_next.iter().any(|o| matches!(o, Op::Cancel { bid: Some(_), .. })),
+                !m2_next
+                    .iter()
+                    .any(|o| matches!(o, Op::Cancel { bid: Some(_), .. })),
                 "m2 confirmation MUST NOT yield to m1's owned volume: {m2_next:?}"
             );
         }
@@ -4957,7 +4995,10 @@ mod b1_server_proving {
         //    connected -> preview MUST expire on TTL.
         h.s.machines.get_mut(&p.pid).unwrap().last_frame = h.s.mono() + 86_400.0 + 10.0;
         h.at(86_400.0 + 10.0);
-        assert!(h.s.machine_by_name("gpubox").is_some(), "machine stayed connected");
+        assert!(
+            h.s.machine_by_name("gpubox").is_some(),
+            "machine stayed connected"
+        );
         assert_eq!(
             h.s.bench_get("g-1", "gpubox")["state"],
             "idle",
@@ -5019,6 +5060,70 @@ mod b1_server_proving {
         assert_eq!(
             got["can_apply"], false,
             "historical unverified .ocr-bench.json entry MUST be display-only (can_apply=false): {got}"
+        );
+    }
+
+    #[test]
+    fn s_minor_2_manual_quick_resolves_local_profile_pools_unless_edited() {
+        let row = primary();
+        let mut h = harness(vec![row.clone()]);
+        h.s.settings.local_processing = true;
+        h.add("A/V1.cbz", 8);
+        // Seed `@local.json` with tuned local pools (`detect: 4`) while the saved row has `{}`.
+        let prof = Profiles::new(&h.storage());
+        let local_pools = serde_json::json!({
+            "stage_workers": {"detect": 4},
+            "queue_capacity": {},
+            "stage_device": {},
+        });
+        prof.set_pools(
+            LOCAL_PROFILE,
+            &row.id,
+            local_pools.as_object().unwrap(),
+            Some(&row.output_affecting()),
+            false,
+            false,
+        );
+        h.at(0.0);
+        let mut local_ops = local_up(&mut h, &["fp32", "bf16"]);
+        drain_rx(&mut local_ops);
+
+        // 1. Manual Quick with unedited row spec -> resolves `@local.json` pools (`detect: 4`).
+        h.s.bench_enqueue(BenchRequest {
+            key: "g-1".into(),
+            processor: "local".into(),
+            mode: BenchMode::Quick,
+            spec: Some(row.to_value()),
+            ..Default::default()
+        })
+        .unwrap();
+        h.at(1.0);
+        let op = bench_op(&drain_rx(&mut local_ops)).expect("local quick op");
+        assert_eq!(
+            op.spec.pools.stage_workers.get("detect"),
+            Some(&4),
+            "unedited manual Quick for local must resolve @local.json pools"
+        );
+        h.s.bench_cancel("g-1", "local").unwrap();
+        drain_rx(&mut local_ops);
+
+        // 2. Manual Quick with explicitly edited pools (`detect: 2`) -> retains edited pools.
+        let mut edited = row.clone();
+        edited.pools.stage_workers.insert("detect".into(), 2);
+        h.s.bench_enqueue(BenchRequest {
+            key: "g-1".into(),
+            processor: "local".into(),
+            mode: BenchMode::Quick,
+            spec: Some(edited.to_value()),
+            ..Default::default()
+        })
+        .unwrap();
+        h.at(2.0);
+        let op2 = bench_op(&drain_rx(&mut local_ops)).expect("local quick op with edited pools");
+        assert_eq!(
+            op2.spec.pools.stage_workers.get("detect"),
+            Some(&2),
+            "edited manual Quick must keep explicitly edited pools"
         );
     }
 }

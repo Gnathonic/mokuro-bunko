@@ -868,10 +868,8 @@ pub(super) mod http {
                     Some(other) => other.to_string(),
                 };
                 let mode = match body.get("mode") {
-                    None | Some(Value::Null) => bunko_proto::BenchMode::Full,
-                    Some(Value::String(s)) if s.is_empty() || s == "full" => {
-                        bunko_proto::BenchMode::Full
-                    }
+                    None => bunko_proto::BenchMode::Full,
+                    Some(Value::String(s)) if s == "full" => bunko_proto::BenchMode::Full,
                     Some(Value::String(s)) if s == "quick" => bunko_proto::BenchMode::Quick,
                     Some(_) => return error(400, "mode must be 'quick' or 'full'"),
                 };

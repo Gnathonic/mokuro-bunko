@@ -1833,15 +1833,14 @@ the result.
 - It then tries pool widths, following the pipeline's own bottleneck: it
   widens the stage the pipeline says is in the way while that gains at least
   3%, then gives back workers that are not needed while the speed stays within
-  1% of the best. The detector always runs on the CPU, so there is no
-  placement to search for it. At most 8 width trials (plus the format and
+  1% of the best. At most 8 width trials (plus the format and
   placement trials) and
   15 minutes.
 - Every speed is timed by when pages come out of the pipeline: each trial
   feeds the sample again until it has 20 seconds of output, or after 8 feeds
-  or at the 15-minute budget. A trial measured over less than 10 seconds is
-  shown but flagged and never decides a width (a short format trial still
-  picks the format).
+  or at the 15-minute budget. A trial that fails to reach the 20-second
+  target window (or a trial with failed emissions or a deadline cut) is
+  never decidable and cannot certify a width, placement, or format pick.
 - While it runs, the row (and a preset's layer list) says where it is and for how
   long, so a slow one never looks stuck: queued, picking sample pages, getting the
   model ready (the machine downloads it if it has not got it, loads it and reads a few

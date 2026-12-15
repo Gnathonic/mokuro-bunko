@@ -1394,19 +1394,19 @@ mod b1_proving {
     /// 5) 0.7 s stall inside a quick preview must be rejected.
     #[test]
     fn fake_clock_timestamp_replays_match_full_window_reference() {
-        // 1. Steady 5 s prefix (0.1 s/page for 50 pages) then slowdown (0.5 s/page) on bf16,
-        //    vs steady 0.2 s/page on fp32 -> full 20 s window picks fp32!
+        // 1. Steady 5 s prefix (0.1 s/page for 50 MEASURED pages after 4 warmup + 4 fill = 8)
+        //    then slowdown (0.5 s/page) on bf16, vs steady 0.2 s/page on fp32 -> full 20 s
+        //    window picks fp32! Sample is 64 pages so feed 1 contains the entire 5 s fast prefix.
         {
             let clock = Arc::new(ManualClock::new(1000.0));
             let mut pipeline = ScriptedPipeline::new(
                 clock.clone(),
                 Arc::new(|key, page_idx| match key.precision.as_str() {
                     "bf16" => {
-                        if page_idx < 50 {
-                            0.10
-                        } else {
-                            0.50
-                        }
+                        // Warmup uses 4 pages (0..4); feed 1 fill uses 4 pages (4..8).
+                        // Measured pages 0..50 (idx 8..58) run at 0.10 s/page (steady 5.0 s prefix),
+                        // then slow to 0.50 s/page thereafter.
+                        if page_idx < 58 { 0.10 } else { 0.50 }
                     }
                     _ => 0.20,
                 }),
@@ -1418,12 +1418,12 @@ mod b1_proving {
                 bid: "bench-slowdown".into(),
                 spec: spec("hayai-nova", "auto-balanced", &[]),
                 sample: String::new(),
-                pages: 32,
+                pages: 64,
                 precision_only: true,
                 budget_seconds: None,
                 mode: Some(BenchMode::Full),
             };
-            let (res, seen) = run_scripted(&pipeline, op, prod_config(clock), 32);
+            let (res, seen) = run_scripted(&pipeline, op, prod_config(clock), 64);
             assert_eq!(res, Ok(()));
             let done = seen.done.unwrap();
             assert_eq!(done["outcome"], "complete");
@@ -1545,31 +1545,24 @@ mod b1_proving {
             assert!(done["best"].is_null());
         }
 
-        // 5. 0.7 s stall inside quick preview's measured window -> rejected (no confident estimate).
+        // 5. Exactly ONE 0.7 s stall inside quick preview's measured window followed by steady
+        //    0.1 s emissions -> rejected as stall (never forgotten on extension).
         {
             let clock = Arc::new(ManualClock::new(1000.0));
             let pipeline = ScriptedPipeline::new(
                 clock.clone(),
-                // A recurring 0.7 s stall every 25 pages disrupts every window through
-                // the 20 s extension limit, so quick preview must reject it as a stall.
-                Arc::new(|_, page_idx| {
-                    if page_idx > 0 && page_idx % 25 == 0 {
-                        0.7
-                    } else {
-                        0.1
-                    }
-                }),
+                Arc::new(|_, page_idx| if page_idx == 20 { 0.7 } else { 0.1 }),
             );
             let op = BenchOp {
                 bid: "bench-quick-stall".into(),
                 spec: spec("fake", "auto-accuracy", &[]),
                 sample: String::new(),
-                pages: 32,
+                pages: 64,
                 precision_only: false,
                 budget_seconds: None,
                 mode: Some(BenchMode::Quick),
             };
-            let (res, seen) = run_scripted(&pipeline, op, prod_config(clock), 32);
+            let (res, seen) = run_scripted(&pipeline, op, prod_config(clock), 64);
             assert_eq!(res, Ok(()));
             let done = seen.done.unwrap();
             assert_eq!(done["outcome"], "incomplete", "{done:#?}");
@@ -1628,21 +1621,25 @@ mod b1_proving {
             );
         }
 
-        // Failed emission counted immediately via PageProgress::PageFailed before cancel.
+        // Failed emission counted immediately via PageProgress::PageFailed even when the
+        // volume is cancelled by the quick window before it can return VolumeOutcome.
         {
             let clock = Arc::new(ManualClock::new(1000.0));
             let mut pipeline = ScriptedPipeline::new(clock.clone(), Arc::new(|_, _| 0.10));
+            // Sample of 128 pages at 0.10 s/page: quick stops via child cancellation around
+            // ~55 pages (well before page 128), so the pass exits with RunError::Cancelled
+            // and NEVER returns VolumeOutcome { failed_pages: ... }. Page 10 fails early.
             pipeline.fail_fn = Some(Arc::new(|_, idx| idx == 10));
             let op = BenchOp {
                 bid: "bench-q-fail".into(),
                 spec: spec("fake", "auto-accuracy", &[]),
                 sample: String::new(),
-                pages: 32,
+                pages: 128,
                 precision_only: false,
                 budget_seconds: None,
                 mode: Some(BenchMode::Quick),
             };
-            let (res, seen) = run_scripted(&pipeline, op, prod_config(clock), 32);
+            let (res, seen) = run_scripted(&pipeline, op, prod_config(clock), 128);
             assert_eq!(res, Ok(()));
             let done = seen.done.unwrap();
             assert_eq!(done["outcome"], "incomplete", "{done:#?}");
@@ -1817,17 +1814,54 @@ mod b1_proving {
             assert_eq!(done["coverage"]["width_search"]["stop_reason"], "deadline");
         }
 
-        // 6. Midway through a refill (first feed is 3.2 s < 20 s, budget 2.0 s expires before feed 2).
+        // 6. Midway through a real multi-feed refill: feed 1 finishes within budget (3.2 s < 6.0 s),
+        //    feed 2 runs (capped at max_repeat=2 -> +6.4 s) crossing the 6.0 s budget while still
+        //    below 20.0 s, so feed 3 is cut by deadline.
         {
             let clock = Arc::new(ManualClock::new(1000.0));
-            let pipeline = ScriptedPipeline::new(clock.clone(), Arc::new(|_, _| 0.1));
+            let pipeline = ScriptedPipeline::new(clock.clone(), Arc::new(|_, _| 0.2));
             let op = BenchOp {
                 bid: "cut-refill".into(),
                 spec: spec("fake", "auto-accuracy", &[]),
                 sample: String::new(),
+                pages: 16,
+                precision_only: false,
+                budget_seconds: Some(6.0),
+                mode: Some(BenchMode::Full),
+            };
+            let mut cfg = prod_config(clock);
+            cfg.rules.max_repeat = 2;
+            let (res, seen) = run_scripted(&pipeline, op, cfg, 16);
+            assert_eq!(res, Ok(()));
+            let done = seen.done.unwrap();
+            assert_eq!(done["outcome"], "incomplete", "{done:#?}");
+            assert_eq!(done["reason"], "deadline");
+            assert!(done["best"].is_null());
+            assert_eq!(seen.trials.len(), 1);
+            assert!(seen.trials[0]["passes"].as_u64().unwrap() >= 2);
+            assert!(f(&seen.trials[0]["window_seconds"]) < 20.0);
+        }
+
+        // 7. Deadline expires INSIDE a runner open (`open_advance`) during precision phase.
+        {
+            let clock = Arc::new(ManualClock::new(1000.0));
+            let mut pipeline = ScriptedPipeline::new(clock.clone(), Arc::new(|_, _| 0.2));
+            pipeline.engines = vec!["hayai-nova".into()];
+            pipeline.gpu_formats = Some(vec!["fp32".into(), "bf16".into()]);
+            pipeline.open_advance = Some(Arc::new(|key, idx| {
+                if idx > 0 && key.precision == "fp32" {
+                    30.0
+                } else {
+                    0.0
+                }
+            }));
+            let op = BenchOp {
+                bid: "cut-open".into(),
+                spec: spec("hayai-nova", "auto-balanced", &[]),
+                sample: String::new(),
                 pages: 32,
                 precision_only: false,
-                budget_seconds: Some(2.0),
+                budget_seconds: Some(40.0),
                 mode: Some(BenchMode::Full),
             };
             let (res, seen) = run_scripted(&pipeline, op, prod_config(clock), 32);
@@ -1836,8 +1870,7 @@ mod b1_proving {
             assert_eq!(done["outcome"], "incomplete", "{done:#?}");
             assert_eq!(done["reason"], "deadline");
             assert!(done["best"].is_null());
-            assert_eq!(seen.trials.len(), 1);
-            assert_eq!(seen.trials[0]["short_window"], true);
+            assert_eq!(done["coverage"]["precision"]["skipped"], json!(["fp32"]));
         }
     }
 
@@ -1911,30 +1944,107 @@ mod b1_proving {
         assert!(seen.done.is_none());
     }
 
-    /// B1 proving test: a hung runner that emits no pages is cancelled by `no_emission_timeout`.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn no_emission_timeout_cancels_stalled_quick_feed() {
+    /// B1 proving test: a runner that completes warm-up cleanly and then stalls mid-feed
+    /// is cancelled by `no_emission_timeout` and reports `outcome = "incomplete"`,
+    /// `reason = "no_emissions"` with null `estimate` and `best`.
+    #[test]
+    fn no_emission_timeout_cancels_stalled_quick_feed() {
+        struct StallAfterWarmupPipeline;
+        struct StallAfterWarmupRunner {
+            calls: AtomicUsize,
+        }
+        impl PagePipeline for StallAfterWarmupPipeline {
+            fn describe(&self) -> MachineInfo {
+                MachineInfo {
+                    host: HostInfo {
+                        cpu: "test".into(),
+                        ..Default::default()
+                    },
+                    catalog: Catalog {
+                        engines: vec!["fake".into()],
+                        devices: vec![Device {
+                            id: "cpu".into(),
+                            label: "CPU".into(),
+                            formats: vec!["fp32".into()],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                }
+            }
+            fn open(&self, spec: &RowSpec) -> Result<Box<dyn VolumeRunner>, String> {
+                self.open_for(spec, OpenPurpose::Session)
+            }
+            fn open_for(
+                &self,
+                _spec: &RowSpec,
+                _purpose: OpenPurpose,
+            ) -> Result<Box<dyn VolumeRunner>, String> {
+                Ok(Box::new(StallAfterWarmupRunner {
+                    calls: AtomicUsize::new(0),
+                }))
+            }
+        }
+        impl VolumeRunner for StallAfterWarmupRunner {
+            fn ready(&self) -> ReadyInfo {
+                ReadyInfo {
+                    stage_workers: BTreeMap::from([("engine".into(), 1)]),
+                    stage_device: BTreeMap::from([("engine".into(), "cpu".into())]),
+                    precision: Some("fp32".into()),
+                    ..Default::default()
+                }
+            }
+            fn run_volume(
+                &self,
+                archive: &Path,
+                _meta: &VolumeMeta,
+                _out: &Path,
+                progress: &dyn Fn(PageProgress),
+                cancel: &CancelToken,
+            ) -> Result<VolumeOutcome, RunError> {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                let pages = bunko_processor::bench::sample_pages(archive)
+                    .map_err(RunError::Volume)?
+                    .len() as u32;
+                progress(PageProgress::Started { pages });
+                if call == 0 {
+                    // Warm-up completes cleanly.
+                    for i in 1..=pages {
+                        progress(PageProgress::Page {
+                            done: i,
+                            total: pages,
+                        });
+                    }
+                    return Ok(VolumeOutcome {
+                        pages,
+                        failed_pages: 0,
+                        stats: None,
+                    });
+                }
+                // Measured feed emits 1 page then stalls until the no-emission watchdog cancels it.
+                progress(PageProgress::Page {
+                    done: 1,
+                    total: pages,
+                });
+                while !cancel.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(RunError::Cancelled)
+            }
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let path = sample(dir.path(), 8);
-        let hold = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let config = FakeConfig {
-            page_delay: Duration::from_millis(5),
-            hold: Some(hold.clone()),
-            ..Default::default()
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let cfg = BenchConfig {
+            no_emission_timeout: Duration::from_millis(80),
+            load_warmup_timeout: Duration::from_secs(10),
+            warmup_pages: 2,
+            server_supports_bench_modes: true,
+            ..BenchConfig::default()
         };
-        let fake = FakePipeline::new(config);
-        let mut bench_cfg = quick();
-        bench_cfg.no_emission_timeout = Duration::from_millis(120);
-        bench_cfg.warmup_pages = 2;
-        let mut link = LocalProcessor::spawn_with(
-            Arc::new(fake),
-            LocalConfig {
-                results_dir: dir.path().join("results"),
-            },
-            bench_cfg,
-        );
-        // Release hold during warmup won't happen, so warmup itself times out cleanly.
-        let op = Op::Bench(BenchOp {
+        let op = BenchOp {
             bid: "bench-hang".into(),
             spec: row("fake"),
             sample: path.to_string_lossy().into_owned(),
@@ -1942,14 +2052,31 @@ mod b1_proving {
             precision_only: false,
             budget_seconds: None,
             mode: Some(BenchMode::Quick),
-        });
-        link.ops.send(op).await.unwrap();
-        let events = until_exit(&mut link.events, "bench-hang", 10).await;
-        hold.store(false, Ordering::SeqCst);
-        link.shutdown().await;
-        let seen = sort(events, "bench-hang");
-        assert!(seen.fatal.is_some(), "expected timeout fatal: {seen:?}");
-        assert!(seen.done.is_none());
+        };
+        let events: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+        let cancel = CancelToken::new();
+        let say = |e: Event| events.lock().push(e);
+        let res = BenchRun::new(
+            &StallAfterWarmupPipeline,
+            &op,
+            path,
+            work,
+            &cfg,
+            &cancel,
+            &say,
+        )
+        .run();
+        assert_eq!(res, Ok(()));
+        let seen = sort(events.into_inner(), "bench-hang");
+        assert!(
+            seen.ready.is_some(),
+            "warm-up must complete before stalling"
+        );
+        let done = seen.done.expect("BenchDone");
+        assert_eq!(done["outcome"], "incomplete", "{done:#?}");
+        assert_eq!(done["reason"], "no_emissions", "{done:#?}");
+        assert!(done["estimate"].is_null());
+        assert!(done["best"].is_null());
     }
 
     #[test]
@@ -1996,7 +2123,10 @@ mod b1_proving {
         let done = events.done.expect("BenchDone");
         assert_eq!(done["outcome"], "incomplete");
         assert_eq!(done["reason"], "deadline");
-        assert!(done["best"].is_null(), "deadline-cut run must not emit best");
+        assert!(
+            done["best"].is_null(),
+            "deadline-cut run must not emit best"
+        );
         assert_eq!(done["coverage"]["width_search"]["completed"], false);
         assert_eq!(done["coverage"]["width_search"]["stop_reason"], "deadline");
     }
@@ -2011,9 +2141,7 @@ mod b1_proving {
             pipe.engines = vec!["charspot-small".into()];
             pipe.gpu_formats = Some(vec!["fp32".into()]);
             pipe.width_ceiling = 1;
-            pipe.fatal_fn = Some(Arc::new(|key, idx| {
-                key.engine_device == "cpu" && idx == 2
-            }));
+            pipe.fatal_fn = Some(Arc::new(|key, idx| key.engine_device == "cpu" && idx == 2));
 
             let op = BenchOp {
                 bid: "bench-p2-engine".into(),
@@ -2279,8 +2407,7 @@ mod b1_proving {
             budget_seconds: None,
             mode: Some(BenchMode::Full),
         };
-        let (res, seen) =
-            run_scripted_with_cancel(&pipe, op, prod_config(clock), 32, &cancel);
+        let (res, seen) = run_scripted_with_cancel(&pipe, op, prod_config(clock), 32, &cancel);
         assert_eq!(
             res,
             Err(BenchAbort::Cancelled),
@@ -2296,7 +2423,9 @@ mod b1_proving {
     #[tokio::test]
     async fn p6_local_worker_refuses_incomplete_bench_done_on_legacy_mode_none_op() {
         use bunko_processor::worker::child::{ChildOptions, serve_child};
-        use bunko_processor::worker::wire::{FromWorker, MAX_FRAME_BYTES, ToWorker, read_frame, write_frame};
+        use bunko_processor::worker::wire::{
+            FromWorker, MAX_FRAME_BYTES, ToWorker, read_frame, write_frame,
+        };
         use tokio::io::BufReader;
 
         let dir = tempfile::tempdir().unwrap();
@@ -2381,6 +2510,45 @@ mod b1_proving {
             seen.fatal.is_some(),
             "worker must report Fatal instead of incomplete BenchDone to legacy host"
         );
+    }
+
+    #[test]
+    fn p7_trial_cap_precedes_deadline_when_final_trial_crosses_budget() {
+        let clock = Arc::new(ManualClock::new(1000.0));
+        // max_trials = 2 (baseline width 1 + widen width 2).
+        // Trial 1 takes ~24 s (within 40 s budget); trial 2 starts at ~24 s (within 40 s budget)
+        // and finishes around ~48 s (past the 40 s deadline). Because trial 2 hit the structural
+        // trial cap, the next loop check MUST report `outcome = "complete"`, `reason = "trial_cap"`,
+        // NOT `outcome = "incomplete"`, `reason = "deadline"`.
+        let mut pipe = ScriptedPipeline::new(
+            clock.clone(),
+            Arc::new(|key, _| if key.width == 1 { 1.0 } else { 0.8 }),
+        );
+        pipe.width_ceiling = 4;
+        pipe.reported_utilisation = 0.95;
+
+        let op = BenchOp {
+            bid: "bench-p7-cap".into(),
+            spec: row("fake"),
+            sample: String::new(),
+            pages: 30,
+            precision_only: false,
+            budget_seconds: Some(40.0),
+            mode: Some(BenchMode::Full),
+        };
+        let mut cfg = prod_config(clock);
+        cfg.max_trials = 2;
+        let (res, seen) = run_scripted(&pipe, op, cfg, 30);
+        assert_eq!(res, Ok(()));
+        let done = seen.done.expect("BenchDone");
+        assert_eq!(
+            done["outcome"], "complete",
+            "final allowed trial finishing past deadline must still stop on trial_cap: {done:#?}"
+        );
+        assert_eq!(done["reason"], "trial_cap", "{done:#?}");
+        assert_eq!(done["coverage"]["width_search"]["completed"], true);
+        assert_eq!(done["coverage"]["width_search"]["stop_reason"], "trial_cap");
+        assert!(!done["best"].is_null());
     }
 }
 
@@ -2560,6 +2728,10 @@ mod b3_proving {
         });
         let work_q = dir.path().join("work-quick");
         std::fs::create_dir_all(&work_q).unwrap();
+        // Pre-place sentinel `bench-0.mokuro` (warmup) and `bench-1.mokuro` (first quick pass):
+        // Quick mode must skip both sidecar writes AND `remove_file` cleanup, so sentinels remain untouched!
+        let q_sentinel = work_q.join("bench-1.mokuro");
+        std::fs::write(&q_sentinel, b"sentinel").unwrap();
         let cfg = BenchConfig {
             clock: Some(clock.clone() as Arc<dyn Clock>),
             server_supports_bench_modes: true,
@@ -2603,14 +2775,22 @@ mod b3_proving {
             0,
             "quick must write 0 sidecars"
         );
-        let leftovers: Vec<_> = std::fs::read_dir(&work_q)
+        assert_eq!(
+            std::fs::read(&q_sentinel).ok().as_deref(),
+            Some(b"sentinel".as_slice()),
+            "quick must neither overwrite nor remove bench-1.mokuro when preview discard is supported"
+        );
+        let other_mokuros: Vec<_> = std::fs::read_dir(&work_q)
             .unwrap()
             .flatten()
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".mokuro"))
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.ends_with(".mokuro") && name != "bench-1.mokuro"
+            })
             .collect();
         assert!(
-            leftovers.is_empty(),
-            "no sidecars created in quick workspace"
+            other_mokuros.is_empty(),
+            "no sidecars created in quick workspace: {other_mokuros:?}"
         );
 
         // 2. Full mode: calls `run_volume` (NOT `run_volume_preview`), writes and cleans sidecars.
