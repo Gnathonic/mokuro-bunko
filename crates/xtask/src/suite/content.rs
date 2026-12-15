@@ -132,7 +132,11 @@ pub fn staged(root: &Path) -> Result<Vec<GitName>> {
 /// porcelain `git diff` either rewrites the index after a change of a file's times alone
 /// (its automatic refresh) or, with that refresh off, lists such a file as changed;
 /// `git status` without optional locks compares the content in memory and writes nothing.
-fn worktree(root: &Path) -> Result<(Vec<GitName>, Vec<GitName>)> {
+///
+/// Also returned: the names whose only change is staged (`X ` entries), a staged
+/// deletion among them. Such a name is in neither the index nor the working tree, so
+/// only these entries show the fingerprint a name that is not UTF-8.
+fn worktree(root: &Path) -> Result<Worktree> {
     let args = [
         "status",
         "--porcelain=v1",
@@ -141,7 +145,7 @@ fn worktree(root: &Path) -> Result<(Vec<GitName>, Vec<GitName>)> {
         "--untracked-files=all",
     ];
     let out = git(root, &args)?;
-    let (mut unstaged, mut untracked) = (Vec::new(), Vec::new());
+    let mut tree = Worktree::default();
     for entry in out.split(|b| *b == 0).filter(|e| !e.is_empty()) {
         // `XY <path>`: X the index against HEAD, Y the working tree against the index.
         let (Some(xy), Some(path)) = (entry.get(..2), entry.get(3..)) else {
@@ -149,20 +153,28 @@ fn worktree(root: &Path) -> Result<(Vec<GitName>, Vec<GitName>)> {
         };
         let name = GitName::from_bytes(path);
         match xy {
-            b"??" => untracked.push(name),
+            b"??" => tree.untracked.push(name),
             b"!!" => {}
-            [_, b' '] => {}
-            _ => unstaged.push(name),
+            [_, b' '] => tree.staged_only.push(name),
+            _ => tree.unstaged.push(name),
         }
     }
-    Ok((unstaged, untracked))
+    Ok(tree)
+}
+
+/// What `git status` says of the working tree ([`worktree`]).
+#[derive(Default)]
+struct Worktree {
+    unstaged: Vec<GitName>,
+    untracked: Vec<GitName>,
+    staged_only: Vec<GitName>,
 }
 
 /// The files with changes that are not staged, documentation removed: the run tests them
 /// as they are in the working tree.
 pub fn unstaged_tested(root: &Path, read_by_tests: &[String]) -> Result<Vec<GitName>> {
     Ok(worktree(root)?
-        .0
+        .unstaged
         .into_iter()
         .filter(|n| !n.is_docs(read_by_tests))
         .collect())
@@ -203,8 +215,13 @@ pub fn fingerprint(root: &Path, salt: &str) -> Result<String> {
     }
 
     let mut changed = BTreeSet::new();
-    let (unstaged, untracked) = worktree(root)?;
-    for name in unstaged.iter().chain(&untracked) {
+    let tree = worktree(root)?;
+    // A staged-only change is in the index entries above (a deletion, by its absence);
+    // its name must still be exact.
+    for name in &tree.staged_only {
+        name.exact()?;
+    }
+    for name in tree.unstaged.iter().chain(&tree.untracked) {
         let path = name.exact()?;
         if !is_docs(path, &ex) {
             changed.insert(path.to_string());
@@ -371,6 +388,52 @@ mod tests {
         let s = scratch(&[("src.rs", "fn a() {}\n")]);
         fingerprint(s.repo(), "salt").unwrap();
         assert!(write_raw(s.repo(), b"bad\xfe.rs", "fn b() {}\n"));
+        let e = fingerprint(s.repo(), "salt").unwrap_err().to_string();
+        assert!(e.contains("UTF-8"), "{e}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_deletion_of_a_name_that_is_not_utf8_leaves_no_fingerprint() {
+        use std::os::unix::ffi::OsStrExt;
+        if !have_git() {
+            return;
+        }
+        let s = scratch(&[("src.rs", "fn a() {}\n")]);
+        if !write_raw(s.repo(), b"bad\xff.rs", "fn b() {}\n") {
+            return;
+        }
+        let git = |args: &[&std::ffi::OsStr]| {
+            let ok = super::testing::scratch_git(s.repo())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(ok.success(), "git {args:?}");
+        };
+        let os = |a: &'static str| std::ffi::OsStr::new(a);
+        git(&[os("add"), os("-A")]);
+        git(&[
+            os("-c"),
+            os("user.name=t"),
+            os("-c"),
+            os("user.email=t@example.com"),
+            os("commit"),
+            os("-q"),
+            os("-m"),
+            os("init"),
+        ]);
+        fingerprint(s.repo(), "salt").unwrap_err();
+        // Its deletion staged: the name is in neither the index nor the folder.
+        git(&[
+            os("rm"),
+            os("-q"),
+            std::ffi::OsStr::from_bytes(b"bad\xff.rs"),
+        ]);
+        let staged = staged(s.repo()).unwrap();
+        assert!(
+            matches!(staged.as_slice(), [GitName::NotUtf8(_)]) && !staged[0].is_docs(&[]),
+            "{staged:?}"
+        );
         let e = fingerprint(s.repo(), "salt").unwrap_err().to_string();
         assert!(e.contains("UTF-8"), "{e}");
     }

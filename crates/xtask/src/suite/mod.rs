@@ -64,12 +64,7 @@ pub fn run(a: &SuiteArgs) -> Result<()> {
     let passed = match &a.cmd {
         Some(SuiteCmd::Install) => return runner::install(&root),
         Some(SuiteCmd::Setup { enforce, wrapper }) => {
-            let git = || {
-                let mut cmd = Command::new("git");
-                runner::scrub_git_env(&mut cmd);
-                cmd.current_dir(&root);
-                cmd
-            };
+            let git = || setup_git(&root);
             return setup(&root, *enforce, wrapper.as_deref(), git, runner::install);
         }
         Some(SuiteCmd::Hook) => hook(&root)?,
@@ -174,6 +169,16 @@ fn hook_in(
         || fingerprint(root, mode),
         |waited| run(mode, waited),
     )
+}
+
+/// The `git` command `suite setup` runs in `root`: the caller's environment untouched, so
+/// it reads and writes the configuration the caller's git would (`GIT_CONFIG_GLOBAL`,
+/// `GIT_CONFIG_SYSTEM` and the like included). Only the children that build and run the
+/// tests are scrubbed.
+fn setup_git(root: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root);
+    cmd
 }
 
 /// `cargo xtask suite setup`: turn the hook on in the clone at `root`, record the mode
@@ -712,6 +717,45 @@ mod tests {
         assert!(e.contains("\".githooks \""), "{e}");
         assert!(!installed);
         assert_eq!(setting(&s, "bunko.suite.enforce"), None);
+    }
+
+    #[test]
+    fn setup_reads_git_with_the_callers_environment() {
+        let root = Path::new("/the-root");
+        let cmd = setup_git(root);
+        let changed: Vec<_> = cmd.get_envs().collect();
+        assert!(changed.is_empty(), "{changed:?}");
+        assert_eq!(cmd.get_current_dir(), Some(root));
+
+        if !have_git() {
+            return;
+        }
+        // A global configuration the caller's environment chose, with its own hooks.
+        let s = scratch(&[]);
+        let global = s.repo().parent().unwrap().join("chosen-global-config");
+        std::fs::write(&global, "[core]\n\thooksPath = global-hooks\n").unwrap();
+        let installed = std::cell::Cell::new(false);
+        let r = setup(
+            s.repo(),
+            true,
+            Some("w"),
+            || {
+                let mut cmd = setup_git(s.repo());
+                cmd.env("GIT_CONFIG_GLOBAL", &global)
+                    .env("GIT_CONFIG_NOSYSTEM", "1");
+                cmd
+            },
+            |_| {
+                installed.set(true);
+                Ok(())
+            },
+        );
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains("global-hooks") && !e.contains('\n'), "{e}");
+        assert!(!installed.get());
+        assert_eq!(setting(&s, "core.hooksPath"), None);
+        assert_eq!(setting(&s, "bunko.suite.enforce"), None);
+        assert_eq!(setting(&s, "bunko.suite.wrapper"), None);
     }
 
     #[test]
