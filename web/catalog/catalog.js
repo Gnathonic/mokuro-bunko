@@ -11,10 +11,14 @@ let currentVolumes = [];
 let filteredVolumes = [];
 let readerUrl = 'https://reader.mokuro.app';
 let serverReaderUrl = 'https://reader.mokuro.app';
+const OCR_POLL_INTERVAL_MS = 2000;
 let ocrStatus = { active: false };
 let ocrStatusTimer = null;
 let ocrEtaTickTimer = null;
 let lastOcrStatusReceivedAtMs = 0;
+let ocrStatusFresh = false;
+let ocrStatusGeneration = 0;
+let seriesLoadGeneration = 0;
 // Root-view state, preserved across a series visit and restored on the way back.
 let rootSearchQuery = '';
 let rootScrollY = 0;
@@ -51,11 +55,17 @@ document.addEventListener('DOMContentLoaded', () => {
     initSortMode();
     initDamagedFilter();
     loadCatalog();
-    startOcrStatusPolling();
     startEtaTicker();
     document.addEventListener('visibilitychange', () => {
-        if (!document.hidden && currentView === 'series' && ocrStatus && ocrStatus.active) {
+        if (document.hidden) {
+            pauseOcrStatus();
+            if (currentView === 'series') {
+                updateVolumeOcrBadges();
+            }
+        } else if (currentView === 'series') {
             updateVolumeOcrBadges();
+            refreshOcrStatus();
+            startOcrStatusPolling();
         }
     });
     search.addEventListener('input', () => {
@@ -393,16 +403,13 @@ async function logout() {
 // Load root catalog
 async function loadCatalog() {
     try {
-        // Fetch config and library in parallel
-        const [configRes, libraryRes, ocrRes] = await Promise.all([
+        // Fetch config and library in parallel; /ocr-status is fetched on entering a visible series.
+        const [configRes, libraryRes] = await Promise.all([
             fetch(API_BASE + '/config'),
             fetch(API_BASE + '/library'),
-            fetch(API_BASE + '/ocr-status'),
         ]);
         const config = await configRes.json();
         const data = await libraryRes.json();
-        ocrStatus = ocrRes.ok ? await ocrRes.json() : { active: false };
-        lastOcrStatusReceivedAtMs = Date.now();
         serverReaderUrl = config.reader_url || serverReaderUrl;
         // User override from localStorage takes priority
         const userOverride = localStorage.getItem('mokuro_reader_url');
@@ -427,9 +434,32 @@ async function loadCatalog() {
     }
 }
 
+function hasFreshOcrStatus() {
+    if (!ocrStatusFresh || document.hidden || currentView !== 'series') {
+        return false;
+    }
+    return (Date.now() - lastOcrStatusReceivedAtMs) <= OCR_POLL_INTERVAL_MS;
+}
+
+function stopOcrStatusPolling() {
+    if (ocrStatusTimer) {
+        clearInterval(ocrStatusTimer);
+        ocrStatusTimer = null;
+    }
+}
+
+function pauseOcrStatus() {
+    stopOcrStatusPolling();
+    ocrStatusGeneration++;
+    ocrStatusFresh = false;
+}
+
 function startOcrStatusPolling() {
-    if (ocrStatusTimer) clearInterval(ocrStatusTimer);
-    ocrStatusTimer = setInterval(refreshOcrStatus, 2000);
+    stopOcrStatusPolling();
+    if (document.hidden || currentView !== 'series') return;
+    ocrStatusTimer = setInterval(() => {
+        refreshOcrStatus();
+    }, OCR_POLL_INTERVAL_MS);
 }
 
 function startEtaTicker() {
@@ -441,17 +471,29 @@ function startEtaTicker() {
     }, 1000);
 }
 
-async function refreshOcrStatus() {
+async function refreshOcrStatus(expectedNavGen) {
+    if (document.hidden) return;
+    if (expectedNavGen === undefined && currentView !== 'series') return;
+    const gen = ++ocrStatusGeneration;
+    const navGen = expectedNavGen !== undefined ? expectedNavGen : seriesLoadGeneration;
     try {
         const response = await fetch(API_BASE + '/ocr-status');
         if (!response.ok) return;
-        ocrStatus = await response.json();
+        const nextStatus = await response.json();
+        if (gen !== ocrStatusGeneration || navGen !== seriesLoadGeneration || document.hidden) {
+            return;
+        }
+        if (expectedNavGen === undefined && currentView !== 'series') {
+            return;
+        }
+        ocrStatus = nextStatus;
         lastOcrStatusReceivedAtMs = Date.now();
+        ocrStatusFresh = true;
         if (currentView === 'series') {
             updateVolumeOcrBadges();
         }
     } catch (_) {
-        // Ignore transient polling errors.
+        // Ignore transient polling errors; non-live volume state remains intact.
     }
 }
 
@@ -546,6 +588,8 @@ function filterVolumes(query) {
 // Show root view, restoring the search, active filter and scroll position
 // the user left behind when they opened a series.
 function showRoot(fromPopState) {
+    seriesLoadGeneration++;
+    pauseOcrStatus();
     currentView = 'root';
     currentSeries = null;
     search.value = rootSearchQuery;
@@ -567,15 +611,23 @@ async function openSeries(seriesName, fromPopState) {
         rootSearchQuery = search.value;
         rootScrollY = window.scrollY;
     }
+    const navGen = ++seriesLoadGeneration;
+    pauseOcrStatus();
     grid.innerHTML = '<div class="loading">Loading...</div>';
     empty.style.display = 'none';
 
+    if (!document.hidden) {
+        refreshOcrStatus(navGen);
+    }
+
     try {
         const response = await fetch(API_BASE + '/series?name=' + encodeURIComponent(seriesName));
+        if (navGen !== seriesLoadGeneration) return;
         if (!response.ok) {
             throw new Error('Series not found');
         }
         const data = await response.json();
+        if (navGen !== seriesLoadGeneration) return;
 
         currentView = 'series';
         currentSeries = data;
@@ -589,11 +641,21 @@ async function openSeries(seriesName, fromPopState) {
         updateToolbarForView();
         window.scrollTo(0, 0);
         renderVolumes();
+        if (!document.hidden) {
+            if (ocrStatusFresh && !hasFreshOcrStatus()) {
+                ocrStatusFresh = false;
+                updateVolumeOcrBadges();
+                refreshOcrStatus(navGen);
+            }
+            startOcrStatusPolling();
+        }
 
         if (!fromPopState) {
             history.pushState({ series: seriesName }, '', window.location.pathname + window.location.search + '#' + encodeURIComponent(seriesName));
         }
     } catch (err) {
+        if (navGen !== seriesLoadGeneration) return;
+        pauseOcrStatus();
         grid.innerHTML = '<div class="loading">Error: ' + escapeHtml(err.message) + '</div>';
     }
 }
@@ -848,6 +910,7 @@ function openVolume(seriesName, volumeName, coverPath) {
 
 function renderVolumeBadgesHtml(v, seriesName) {
     const isActiveVolume =
+        hasFreshOcrStatus() &&
         ocrStatus &&
         ocrStatus.active &&
         ocrStatus.series === seriesName &&

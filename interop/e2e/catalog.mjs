@@ -101,6 +101,7 @@ export async function createStubContext(browser, webRoot, options = {}) {
 
     const context = await browser.newContext({ viewport });
     const page = await context.newPage();
+    page.setDefaultTimeout(10_000);
     const errors = [];
     page.on('pageerror', (err) => errors.push(err.message));
 
@@ -615,9 +616,14 @@ async function runTests() {
                 window.__badgeObserver.observe(slot, { childList: true, subtree: true, characterData: true });
             });
 
-            // Hide tab and hold polling failures so only the 1s ETA ticker could mutate badges.
+            // Hide tab and drain the hide-transition mutation record (S29 clears pre-pause live badges),
+            // then advance 25s while hidden to verify zero hidden ETA writes.
             failStatus = true;
-            await page.evaluate(() => window.__setHidden(true));
+            await page.evaluate(() => {
+                window.__setHidden(true);
+                window.__badgeObserver.takeRecords();
+                window.__badgeMutations = 0;
+            });
             await page.clock.runFor(25_000);
             assert.equal(
                 await page.evaluate(() => window.__badgeMutations),
@@ -625,9 +631,11 @@ async function runTests() {
                 'hidden tab must not run ETA badge writes',
             );
 
-            // Reveal tab: first visible ETA must immediately reflect 25s elapsed wall time (120 - 25 = 95s = 0:1:35)
-            // without waiting for the next 1s interval, and cover <img> node must be untouched.
+            // Reveal tab: once status loads (with same updated_at from 25s ago), first visible ETA
+            // must reflect 25s elapsed wall time (120 - 25 = 95s = 0:1:35) and cover <img> stays untouched.
+            failStatus = false;
             await page.evaluate(() => window.__setHidden(false));
+            await page.waitForSelector('.volume-card[data-volume="Volume 02"] .volume-card__badge--progress');
             assert.equal(
                 await page.textContent('.volume-card[data-volume="Volume 02"] .volume-card__badge--progress'),
                 'OCR 42% ETA 0:1:35',
@@ -650,6 +658,354 @@ async function runTests() {
             await context.close();
         }
 
+        // --- S29: OCR status polling paused on root & hidden tab, fresh-before-live, error & race safety ---
+        {
+            const baseNowMs = 1_700_000_000_000;
+            const baseNowSec = Math.floor(baseNowMs / 1000);
+            const seriesA = largeLibrary[0].name;
+            const seriesB = largeLibrary[1].name;
+
+            function deferred() {
+                let resolve;
+                const promise = new Promise((r) => { resolve = r; });
+                return { promise, resolve };
+            }
+
+            let nextOcrMode = 'immediate'; // 'immediate' | 'defer' | 'fail'
+            const pendingOcrRoutes = [];
+            const ocrWaiters = [];
+            const notifyOcr = () => { while (ocrWaiters.length) ocrWaiters.shift()(); };
+            const waitOcrPending = async (n, label = 'waitOcrPending') => {
+                const deadline = Date.now() + 5000;
+                while (pendingOcrRoutes.length < n) {
+                    const remaining = deadline - Date.now();
+                    if (remaining <= 0) {
+                        const diag = await page.evaluate(() => ({
+                            currentView,
+                            hidden: document.hidden,
+                            hasPollTimer: ocrStatusTimer !== null,
+                            ocrStatusFresh,
+                            ocrStatusGeneration,
+                            seriesLoadGeneration,
+                        }));
+                        throw new Error(`Timeout (${label}): wanted ${n} pending /ocr-status, got ${pendingOcrRoutes.length} (total ocrRequests=${state.ocrRequests}, diag=${JSON.stringify(diag)})`);
+                    }
+                    await new Promise((r) => {
+                        const timer = setTimeout(r, Math.min(remaining, 100));
+                        ocrWaiters.push(() => { clearTimeout(timer); r(); });
+                    });
+                }
+            };
+            let nextSeriesMode = 'immediate'; // 'immediate' | 'defer'
+            const pendingSeriesRoutes = [];
+            const seriesWaiters = [];
+            const notifySeries = () => { while (seriesWaiters.length) seriesWaiters.shift()(); };
+            const waitSeriesPending = async (n, label = 'waitSeriesPending') => {
+                const deadline = Date.now() + 5000;
+                while (pendingSeriesRoutes.length < n) {
+                    const remaining = deadline - Date.now();
+                    if (remaining <= 0) {
+                        const diag = await page.evaluate(() => ({
+                            currentView,
+                            hidden: document.hidden,
+                            hasPollTimer: ocrStatusTimer !== null,
+                            seriesLoadGeneration,
+                        }));
+                        throw new Error(`Timeout (${label}): wanted ${n} pending /series, got ${pendingSeriesRoutes.length} (total seriesRequests=${state.seriesRequests}, diag=${JSON.stringify(diag)})`);
+                    }
+                    await new Promise((r) => {
+                        const timer = setTimeout(r, Math.min(remaining, 100));
+                        seriesWaiters.push(() => { clearTimeout(timer); r(); });
+                    });
+                }
+            };
+
+            const { context, page, errors, state } = await createStubContext(browser, REPO_WEB, {
+                seriesList: largeLibrary.slice(0, 30),
+                volumeCount: 10,
+                initialOcrStatus: {
+                    active: true,
+                    series: seriesA,
+                    volume: 'Volume 02',
+                    percent: 55,
+                    eta_seconds: 120,
+                    updated_at: baseNowSec,
+                },
+                ocrHandler: async (route, st) => {
+                    if (nextOcrMode === 'fail') {
+                        return route.fulfill({ status: 503, body: '' });
+                    }
+                    if (nextOcrMode === 'defer') {
+                        const d = deferred();
+                        pendingOcrRoutes.push({ route, done: d });
+                        notifyOcr();
+                        const payload = await d.promise;
+                        if (payload && payload.status && payload.status !== 200) {
+                            return route.fulfill({ status: payload.status, body: '' });
+                        }
+                        return route.fulfill({ json: payload ?? st.ocrStatus });
+                    }
+                    return route.fulfill({ json: st.ocrStatus });
+                },
+                seriesHandler: async (route, name) => {
+                    if (nextSeriesMode === 'defer') {
+                        const d = deferred();
+                        pendingSeriesRoutes.push({ route, name, done: d });
+                        notifySeries();
+                        await d.promise;
+                    }
+                    return route.fulfill({ json: { name, volumes: buildStubVolumes(name, 10) } });
+                },
+            });
+
+            await page.clock.install({ time: baseNowMs });
+            await page.addInitScript(() => {
+                let hidden = false;
+                Object.defineProperty(document, 'hidden', { get: () => hidden, configurable: true });
+                Object.defineProperty(document, 'visibilityState', { get: () => (hidden ? 'hidden' : 'visible'), configurable: true });
+                window.__setHidden = (next) => {
+                    hidden = next;
+                    document.dispatchEvent(new Event('visibilitychange'));
+                };
+            });
+
+            // 1. Root grid does NOT poll /ocr-status at all (initial load + 10s idle).
+            await page.goto('http://localhost/catalog');
+            await page.waitForSelector('.volume-card[data-series]');
+            await page.clock.runFor(10_000);
+            assert.equal(state.ocrRequests, 0, 'root grid must make zero /ocr-status requests');
+
+            // 2. Open Series A: /series and /ocr-status are requested in parallel.
+            nextSeriesMode = 'defer';
+            nextOcrMode = 'defer';
+            await page.click(`.volume-card[data-series="${seriesA.replace(/"/g, '\\"')}"]`);
+            await Promise.all([waitSeriesPending(1, 'step2-series'), waitOcrPending(1, 'step2-ocr')]);
+            // Both requests must be in flight before /series resolves.
+            assert.equal(pendingSeriesRoutes.length, 1, '/series request should be in flight');
+            assert.equal(pendingOcrRoutes.length, 1, '/ocr-status must be requested in parallel with /series');
+
+            // Let /ocr-status resolve BEFORE /series: first render immediately shows fresh live badge.
+            const ocrResp1 = page.waitForResponse((r) => r.url().includes('/catalog/api/ocr-status'));
+            pendingOcrRoutes.shift().done.resolve({
+                active: true,
+                series: seriesA,
+                volume: 'Volume 02',
+                percent: 55,
+                eta_seconds: 120,
+                updated_at: baseNowSec + 10,
+            });
+            await ocrResp1;
+            pendingSeriesRoutes.shift().done.resolve();
+            await page.waitForSelector('.volume-card[data-volume="Volume 02"] .volume-card__badge--progress');
+            assert.equal(
+                await page.textContent('.volume-card[data-volume="Volume 02"] .volume-card__badge--progress'),
+                'OCR 55% ETA 0:2:00',
+            );
+
+            // Normal visible 2s polling works while viewing Series A.
+            nextOcrMode = 'immediate';
+            nextSeriesMode = 'immediate';
+            const reqsBeforeVisiblePoll = state.ocrRequests;
+            state.ocrStatus = {
+                active: true,
+                series: seriesA,
+                volume: 'Volume 02',
+                percent: 60,
+                eta_seconds: 118,
+                updated_at: baseNowSec + 12,
+            };
+            const visiblePollResp = page.waitForResponse((r) => r.url().includes('/catalog/api/ocr-status'));
+            await page.clock.runFor(2000);
+            await visiblePollResp;
+            await page.waitForFunction(() =>
+                document.querySelector('.volume-card[data-volume="Volume 02"] .volume-card__badge--progress')?.textContent === 'OCR 60% ETA 0:1:58',
+            );
+            assert.equal(state.ocrRequests, reqsBeforeVisiblePoll + 1, 'visible series polls /ocr-status every 2s');
+
+            // 3. Return to root grid: polling pauses (0 requests over 10s), job finishes while on root.
+            await page.goBack();
+            await page.waitForSelector('.volume-card[data-series]:not([data-volume])');
+            const reqsOnRoot = state.ocrRequests;
+            state.ocrStatus = { active: false };
+            await page.clock.runFor(10_000);
+            assert.equal(state.ocrRequests, reqsOnRoot, 'no /ocr-status requests while on root grid');
+
+            // Re-enter Series A with /series resolving BEFORE /ocr-status:
+            // pre-pause live badge MUST stay absent on first render; non-live badges stay visible.
+            nextSeriesMode = 'immediate';
+            nextOcrMode = 'defer';
+            await page.click(`.volume-card[data-series="${seriesA.replace(/"/g, '\\"')}"]`);
+            await page.waitForSelector('.volume-card[data-volume="Volume 02"]');
+            await waitOcrPending(1, 'step3-reenter-ocr');
+            assert.equal(
+                await page.locator('.volume-card__badge--progress').count(),
+                0,
+                'first render after root pause must not show stale live OCR badge',
+            );
+            assert.equal(
+                await page.textContent('.volume-card[data-volume="Volume 02"] .volume-card__badge'),
+                'OCR pending',
+                'non-live volume badges must still render while waiting for fresh status',
+            );
+            assert.equal(
+                await page.locator('.volume-card[data-volume="Volume 04"] .volume-card__badge--failed').count(),
+                1,
+            );
+            assert.equal(
+                await page.locator('.volume-card[data-volume="Volume 05"] .volume-card__badge--damage').count(),
+                1,
+            );
+            // Resolve /ocr-status as finished: live badge stays absent.
+            assert.equal(pendingOcrRoutes.length, 1);
+            const ocrResp2 = page.waitForResponse((r) => r.url().includes('/catalog/api/ocr-status'));
+            pendingOcrRoutes.shift().done.resolve({ active: false });
+            await ocrResp2;
+            await page.waitForFunction(() => true);
+            assert.equal(await page.locator('.volume-card__badge--progress').count(), 0);
+
+            // 4. Active job resumes, then tab hides for 10s (0 requests), job finishes while hidden.
+            nextOcrMode = 'immediate';
+            state.ocrStatus = {
+                active: true,
+                series: seriesA,
+                volume: 'Volume 02',
+                percent: 70,
+                eta_seconds: 90,
+                updated_at: baseNowSec + 24,
+            };
+            await page.clock.runFor(2000);
+            await page.waitForSelector('.volume-card[data-volume="Volume 02"] .volume-card__badge--progress');
+
+            const reqsBeforeHide = state.ocrRequests;
+            await page.evaluate(() => window.__setHidden(true));
+            await page.clock.runFor(10_000);
+            assert.equal(state.ocrRequests, reqsBeforeHide, 'hidden tab must make zero /ocr-status requests');
+
+            // Reveal tab while refresh is deferred -> first visible frame has NO pre-pause live badge!
+            nextOcrMode = 'defer';
+            await page.evaluate(() => window.__setHidden(false));
+            await waitOcrPending(1, 'step4-reveal-ocr');
+            assert.equal(
+                await page.locator('.volume-card__badge--progress').count(),
+                0,
+                'first visible frame after hidden-tab pause must not show stale live OCR badge',
+            );
+            assert.equal(pendingOcrRoutes.length, 1, 'visibility reveal must immediately request /ocr-status');
+
+            // 5. Failed refresh on reveal keeps live badges absent and retains non-live volume state.
+            const failResp = page.waitForResponse((r) => r.url().includes('/catalog/api/ocr-status'));
+            pendingOcrRoutes.shift().done.resolve({ status: 503 });
+            await failResp;
+            await page.waitForFunction(() => true);
+            assert.equal(await page.locator('.volume-card__badge--progress').count(), 0);
+            assert.equal(
+                await page.textContent('.volume-card[data-volume="Volume 02"] .volume-card__badge'),
+                'OCR pending',
+                'non-live state must stay intact on failed status refresh',
+            );
+
+            // 6. Reverse completion order: older /ocr-status resolving after newer one must be discarded.
+            // Trigger poll #1 (stale 10%) then poll #2 (fresh 88%) and resolve #2 before #1.
+            await page.clock.runFor(2000); // poll #1
+            await waitOcrPending(1, 'step6-poll1');
+            await page.clock.runFor(2000); // poll #2
+            await waitOcrPending(2, 'step6-poll2');
+            assert.equal(pendingOcrRoutes.length, 2, 'two overlapping /ocr-status polls expected');
+            const staleReq = pendingOcrRoutes.shift();
+            const freshReq = pendingOcrRoutes.shift();
+            freshReq.done.resolve({
+                active: true,
+                series: seriesA,
+                volume: 'Volume 02',
+                percent: 88,
+                eta_seconds: 30,
+                updated_at: baseNowSec + 38,
+            });
+            await page.waitForSelector('.volume-card[data-volume="Volume 02"] .volume-card__badge--progress');
+            assert.match(
+                await page.textContent('.volume-card[data-volume="Volume 02"] .volume-card__badge--progress'),
+                /^OCR 88% ETA/,
+            );
+            const staleResp = page.waitForResponse((r) => r.url().includes('/catalog/api/ocr-status'));
+            staleReq.done.resolve({
+                active: true,
+                series: seriesA,
+                volume: 'Volume 02',
+                percent: 10,
+                eta_seconds: 999,
+                updated_at: baseNowSec + 36,
+            });
+            await staleResp;
+            await page.waitForFunction(() => true);
+            assert.match(
+                await page.textContent('.volume-card[data-volume="Volume 02"] .volume-card__badge--progress'),
+                /^OCR 88% ETA/,
+                'stale out-of-order /ocr-status response must be discarded',
+            );
+
+            // 7. Overlapping openSeries navigation in reverse completion order:
+            // Navigate to Series A (slow) then Series B (fast); Series B must win even when A resolves later.
+            await page.goBack();
+            await page.waitForSelector('.volume-card[data-series]:not([data-volume])');
+            nextSeriesMode = 'defer';
+            nextOcrMode = 'defer';
+            await page.click(`.volume-card[data-series="${seriesA.replace(/"/g, '\\"')}"]`);
+            await Promise.all([waitSeriesPending(1, 'step7-seriesA'), waitOcrPending(1, 'step7-ocrA')]);
+            assert.equal(pendingSeriesRoutes.length, 1);
+            assert.equal(pendingOcrRoutes.length, 1);
+            const slowSeriesA = pendingSeriesRoutes.shift();
+            const slowOcrA = pendingOcrRoutes.shift();
+
+            // Trigger navigation to Series B while A is still in flight (do not return the async Promise to page.evaluate).
+            await page.evaluate((b) => { void openSeries(b, false); }, seriesB);
+            await Promise.all([waitSeriesPending(1, 'step7-seriesB'), waitOcrPending(1, 'step7-ocrB')]);
+            assert.equal(pendingSeriesRoutes.length, 1);
+            assert.equal(pendingOcrRoutes.length, 1);
+            const fastSeriesB = pendingSeriesRoutes.shift();
+            const fastOcrB = pendingOcrRoutes.shift();
+
+            const oBResp = page.waitForResponse((r) => r.url().includes('/catalog/api/ocr-status'));
+            fastOcrB.done.resolve({
+                active: true,
+                series: seriesB,
+                volume: 'Volume 03',
+                percent: 91,
+                eta_seconds: 20,
+                updated_at: baseNowSec + 38,
+            });
+            await oBResp;
+            fastSeriesB.done.resolve();
+            await page.waitForSelector('.volume-card[data-volume="Volume 03"] .volume-card__badge--progress');
+
+            // Now resolve slow Series A responses: both must be discarded!
+            const sAResp = page.waitForResponse((r) => r.url().includes('/catalog/api/series'));
+            const oAResp = page.waitForResponse((r) => r.url().includes('/catalog/api/ocr-status'));
+            slowSeriesA.done.resolve();
+            slowOcrA.done.resolve({
+                active: true,
+                series: seriesA,
+                volume: 'Volume 02',
+                percent: 5,
+                eta_seconds: 500,
+                updated_at: baseNowSec + 38,
+            });
+            await Promise.all([sAResp, oAResp]);
+            await page.waitForFunction(() => true);
+            assert.equal(
+                await page.getAttribute('.volume-card[data-volume="Volume 03"]', 'data-series'),
+                seriesB,
+                'older overlapping openSeries response must not overwrite current series',
+            );
+            assert.match(
+                await page.textContent('.volume-card[data-volume="Volume 03"] .volume-card__badge--progress'),
+                /^OCR 91% ETA/,
+                'older overlapping /ocr-status response must not overwrite current series badges',
+            );
+
+            assert.deepEqual(errors, [], 'no page errors');
+            await context.close();
+        }
+
         console.log('catalog.mjs: all tests passed');
     } finally {
         await browser.close();
@@ -657,5 +1013,10 @@ async function runTests() {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-    runTests();
+    const watchdog = setTimeout(() => {
+        console.error('catalog.mjs: overall 120s timeout exceeded');
+        process.exit(1);
+    }, 120_000);
+    watchdog.unref();
+    runTests().then(() => clearTimeout(watchdog));
 }
