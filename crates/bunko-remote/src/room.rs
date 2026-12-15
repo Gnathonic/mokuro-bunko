@@ -11,14 +11,23 @@
 //! recently used first, and when that is not enough the content is not admitted:
 //! a read is served without caching it, a sequential read streams by ranged reads, a
 //! waiting `local_path` waits, and an upload is refused with `StorageFull` (507).
+//!
+//! **A full disk.** A write that fails for lack of room anyway (another program
+//! filled the disk, `SQLITE_FULL`) goes through [`Room::attempt`]: the store evicts as
+//! above and tries once more. Still no room: the write fails as `StorageFull` (a read
+//! is still served, without caching), and the store reads as [`DiskState::Full`]
+//! until a write succeeds or the floor is free again; no restart is needed.
 
 use std::collections::HashMap;
+use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
+use parking_lot::RwLock;
+
 use crate::cache::{BlobCache, Key, Spool, SpoolEntry};
-use crate::disk::DiskProbe;
+use crate::disk::{DiskProbe, no_space};
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
@@ -85,6 +94,63 @@ impl Budgets {
     }
 }
 
+/// How a store's disk is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskState {
+    /// The floor is free.
+    Ok,
+    /// Under the floor: caches are evicted, new content waits or is not cached,
+    /// uploads are refused.
+    Low,
+    /// A write failed for lack of room even after evicting.
+    Full,
+}
+
+impl DiskState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DiskState::Ok => "ok",
+            DiskState::Low => "low",
+            DiskState::Full => "full",
+        }
+    }
+}
+
+/// One part of the store's disk use against its budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Part {
+    pub bytes: u64,
+    /// `None`: the part has no budget of its own.
+    pub budget: Option<u64>,
+}
+
+/// The store's disk at a glance (admin status, `doctor`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskReport {
+    /// The filesystem's size and free bytes (`None`: they cannot be read).
+    pub total: Option<u64>,
+    pub available: Option<u64>,
+    /// Free space the store keeps.
+    pub floor: u64,
+    pub state: DiskState,
+    /// Small-file blobs.
+    pub blobs: Part,
+    /// Archive spool (reserved bytes).
+    pub spool: Part,
+    /// Archive directory rows in `index.sqlite`.
+    pub zipdir: Part,
+    /// `index.sqlite` with its WAL (no budget: it holds the listing).
+    pub index_file: Part,
+    /// Writes waiting for the provider; the budget is `outbox_max_gb`.
+    pub outbox: Part,
+    /// New OCR claims wait above this much in the outbox.
+    pub outbox_hold: u64,
+}
+
+/// A test's injected "no space": called with the write's name before each try;
+/// `true` fails that try as the OS would.
+pub type DiskFault = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// The free space a store keeps, and the evictions that restore it.
 pub(crate) struct Room {
     probe: DiskProbe,
@@ -94,6 +160,9 @@ pub(crate) struct Room {
     blobs: OnceLock<Weak<BlobCache>>,
     /// Under the floor at the last look.
     low: AtomicBool,
+    /// A write failed for lack of room after evicting, and none succeeded since.
+    full: AtomicBool,
+    fault: RwLock<Option<DiskFault>>,
 }
 
 impl Room {
@@ -105,7 +174,108 @@ impl Room {
             spool: OnceLock::new(),
             blobs: OnceLock::new(),
             low: AtomicBool::new(false),
+            full: AtomicBool::new(false),
+            fault: RwLock::new(None),
         }
+    }
+
+    pub(crate) fn set_fault(&self, f: Option<DiskFault>) {
+        *self.fault.write() = f;
+    }
+
+    /// The injected "no space" for `what`, if a test set one.
+    pub(crate) fn injected(&self, what: &str) -> io::Result<()> {
+        match &*self.fault.read() {
+            Some(f) if f(what) => Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                format!("{what}: no space left on device (injected)"),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Run the write `f` (named `what`, wanting about `need` bytes). When it fails for
+    /// lack of room, evict down to the floor plus `need` and try once more; failing
+    /// again for lack of room, the store is [`DiskState::Full`] and the error is
+    /// `StorageFull`. Must not be called with the spool's entries locked.
+    pub(crate) fn attempt<T>(
+        &self,
+        what: &str,
+        need: u64,
+        mut f: impl FnMut() -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut run = || {
+            self.injected(what)?;
+            f()
+        };
+        let first = match run() {
+            Err(e) if no_space(&e) => e,
+            r => return self.settled(r),
+        };
+        tracing::warn!("{what}: no room on the disk ({first}); evicting and trying again");
+        self.make_after_refusal(need);
+        match run() {
+            Err(e) if no_space(&e) => Err(self.full(what, e)),
+            r => self.settled(r),
+        }
+    }
+
+    fn settled<T>(&self, r: io::Result<T>) -> io::Result<T> {
+        if r.is_ok() {
+            self.full.store(false, Ordering::Relaxed);
+        }
+        r
+    }
+
+    /// A write `what` failed for lack of room after evicting: the store is full until
+    /// a write succeeds or the floor is free. The error is `StorageFull`.
+    pub(crate) fn full(&self, what: &str, e: io::Error) -> io::Error {
+        if !self.full.swap(true, Ordering::Relaxed) {
+            tracing::error!("{what}: the disk is full ({e}); the store serves without caching");
+        }
+        if e.kind() == io::ErrorKind::StorageFull {
+            e
+        } else {
+            io::Error::new(io::ErrorKind::StorageFull, format!("{what}: {e}"))
+        }
+    }
+
+    /// A write somewhere outside [`Room::attempt`] (the feed's index) failed for lack
+    /// of room: evict down to the floor, so its next try has room, and read as full.
+    pub(crate) fn hit_full(&self, what: &str) {
+        self.full.store(true, Ordering::Relaxed);
+        tracing::warn!("{what}: no room on the disk; evicting");
+        self.make_after_refusal(0);
+    }
+
+    /// The disk's state now. Full after a failed write until a write succeeds (here a
+    /// small test write, so freeing space elsewhere ends it without waiting for the
+    /// next cache fill); low under the floor.
+    pub(crate) fn state(&self) -> (DiskState, Option<crate::disk::Space>) {
+        let space = self.probe.space(&self.dir).ok();
+        let above = space.is_none_or(|s| s.available >= self.floor);
+        self.low.store(!above, Ordering::Relaxed);
+        if self.full.load(Ordering::Relaxed) && self.test_write().is_ok() {
+            self.full.store(false, Ordering::Relaxed);
+            tracing::info!("the disk has room again");
+        }
+        let state = if self.full.load(Ordering::Relaxed) {
+            DiskState::Full
+        } else if !above {
+            DiskState::Low
+        } else {
+            DiskState::Ok
+        };
+        (state, space)
+    }
+
+    /// Write and remove a 4 KiB file in the store's folder.
+    fn test_write(&self) -> io::Result<()> {
+        self.injected("disk test write")?;
+        let p = self.dir.join(".disk-test-write");
+        let r = std::fs::write(&p, [0u8; 4096]);
+        let _ = std::fs::remove_file(&p);
+        r
     }
 
     /// The caches [`Room::make`] evicts from.
@@ -139,6 +309,31 @@ impl Room {
         ok
     }
 
+    /// Evict the least recently used unpinned complete spool file, else the least
+    /// recently used blob. `false`: there is none.
+    fn evict_one(&self, held: Option<&mut HashMap<Key, Arc<SpoolEntry>>>) -> bool {
+        let spool = self.spool.get().and_then(Weak::upgrade);
+        let spooled = match (held, &spool) {
+            (Some(m), Some(s)) => s.evict_lru_in(m),
+            (None, Some(s)) => s.evict_lru(),
+            _ => false,
+        };
+        spooled
+            || self
+                .blobs
+                .get()
+                .and_then(Weak::upgrade)
+                .is_some_and(|b| b.evict_lru())
+    }
+
+    /// The OS refused a write for lack of room: evict at least one item (its reading
+    /// may still show room: a quota, blocks kept for the administrator) and then down
+    /// to the floor plus `need`.
+    fn make_after_refusal(&self, need: u64) {
+        self.evict_one(None);
+        self.make(need, None);
+    }
+
     /// Make room for `need` more bytes above the floor: evict unpinned complete spool
     /// files, then blobs, least recently used first, until they fit. `held`: the
     /// spool's entries, when the caller holds their lock. `false`: they do not fit.
@@ -155,17 +350,7 @@ impl Room {
                 self.low.store(a < self.floor, Ordering::Relaxed);
                 return true;
             }
-            let spool = self.spool.get().and_then(Weak::upgrade);
-            let evicted = match (&mut held, &spool) {
-                (Some(m), Some(s)) => s.evict_lru_in(m),
-                (None, Some(s)) => s.evict_lru(),
-                _ => false,
-            } || self
-                .blobs
-                .get()
-                .and_then(Weak::upgrade)
-                .is_some_and(|b| b.evict_lru());
-            if !evicted {
+            if !self.evict_one(held.as_deref_mut()) {
                 self.low.store(true, Ordering::Relaxed);
                 tracing::warn!(
                     "{} bytes do not fit: {a} bytes free, {} kept free, nothing left to evict",

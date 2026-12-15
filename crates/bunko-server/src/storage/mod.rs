@@ -129,6 +129,9 @@ pub trait CloudStore: Send + Sync {
     fn cache_stats(&self) -> CacheStats;
     /// `index.sqlite`: its size, unused part, upkeep.
     fn index_stats(&self) -> bunko_remote::upkeep::IndexStats;
+    /// The store's disk: free space, the floor, ok / low / full, each part's bytes
+    /// against its budget.
+    fn disk_report(&self) -> bunko_remote::room::DiskReport;
     /// Block (a content-kind call: never from inside an async task) until the change
     /// feed is steady; false on timeout.
     fn wait_steady(&self, timeout: Duration) -> bool;
@@ -192,6 +195,9 @@ impl<B: Backend> CloudStore for RemoteStore<B> {
     }
     fn index_stats(&self) -> bunko_remote::upkeep::IndexStats {
         RemoteStore::index_stats(self)
+    }
+    fn disk_report(&self) -> bunko_remote::room::DiskReport {
+        RemoteStore::disk_report(self)
     }
     fn wait_steady(&self, timeout: Duration) -> bool {
         RemoteStore::wait_steady(self, timeout)
@@ -461,6 +467,8 @@ impl StoreHandle {
             })
         });
         let index = self.store.as_ref().map(|s| index_json(&s.index_stats()));
+        let disk_report = self.store.as_ref().map(|s| s.disk_report());
+        let disk = disk_report.as_ref().map(disk_json);
         let poll = self.store.as_ref().map(|s| poll_json(&s.poll_cadence()));
         let outbox = self.store.as_ref().map(|s| outbox_json(&s.outbox()));
         let series_queue = self.store.as_ref().map(|s| s.series_queue_status());
@@ -533,7 +541,7 @@ impl StoreHandle {
             }
             (ob, _, _) => ob,
         };
-        let problems = storage_problems(self, &health, conflicts.len());
+        let problems = storage_problems(self, &health, conflicts.len(), disk_report.as_ref());
         json!({
             "backend": self.backend.as_str(),
             "provider": connect::provider_name(self.backend),
@@ -556,6 +564,7 @@ impl StoreHandle {
             "synced_at": synced_at.map(unix_s),
             "cache": cache,
             "index": index,
+            "disk": disk,
             "outbox": outbox,
             "conflicts": conflicts,
             "recent_merges": merges,
@@ -822,7 +831,7 @@ pub fn health_json(h: &Health) -> Value {
 }
 
 /// `n` bytes for a sentence (KiB, MiB, GiB).
-fn human_bytes(n: u64) -> String {
+pub(crate) fn human_bytes(n: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
     let mut x = n as f64;
     let mut u = 0;
@@ -835,6 +844,52 @@ fn human_bytes(n: u64) -> String {
     } else {
         format!("{x:.1} {}", UNITS[u])
     }
+}
+
+/// The disk budgets `lib` sets, bytes (`None`: the store sizes it to its disk).
+pub(crate) fn explicit_budgets(
+    lib: &bunko_core::config::LibraryConfig,
+) -> bunko_remote::room::Explicit {
+    bunko_remote::room::Explicit {
+        cache: lib.cache_mb.map(|m| u64::from(m) << 20),
+        spool: lib.spool_gb.map(|g| u64::from(g) << 30),
+        outbox_hold: lib.outbox_hold_mb.map(|m| u64::from(m) << 20),
+        outbox_max: lib.outbox_max_gb.map(|g| u64::from(g) << 30),
+    }
+}
+
+/// The store's disk in the status: the filesystem's size and free bytes, the floor
+/// Bunko keeps free, `state` (`ok`, `low`: under the floor, `full`: a write failed for
+/// lack of room) and each part's bytes against its budget (`null`: none of its own).
+pub(crate) fn disk_json(d: &bunko_remote::room::DiskReport) -> Value {
+    use bunko_remote::room::{DiskState, Part};
+    let part = |p: &Part| json!({"bytes": p.bytes, "budget_bytes": p.budget});
+    let detail = match d.state {
+        DiskState::Ok => None,
+        DiskState::Low => Some(format!(
+            "Less than {} is free on the disk that holds Bunko's data: it has emptied its caches, serves the library without caching new files, and refuses uploads until there is room.",
+            human_bytes(d.floor)
+        )),
+        DiskState::Full => Some(
+            "The disk that holds Bunko's data is full: it serves the library without caching and refuses uploads until there is room."
+                .to_string(),
+        ),
+    };
+    json!({
+        "total_bytes": d.total,
+        "free_bytes": d.available,
+        "floor_bytes": d.floor,
+        "state": d.state.as_str(),
+        "detail": detail,
+        "parts": {
+            "blobs": part(&d.blobs),
+            "spool": part(&d.spool),
+            "directories": part(&d.zipdir),
+            "index_file": part(&d.index_file),
+            "outbox": part(&d.outbox),
+        },
+        "outbox_hold_bytes": d.outbox_hold,
+    })
 }
 
 /// `index.sqlite` in the status: its size, the part of it a compaction gives back,
@@ -978,10 +1033,11 @@ pub fn open_library_store(
         let (active, idle) = poll_intervals(lib);
         let mut rc = RemoteStoreConfig::new(root.clone(), dir, lib.folder.clone());
         // Not set: the store sizes them to its disk.
-        rc.cache_bytes = lib.cache_mb.map(|m| u64::from(m) << 20);
-        rc.spool_bytes = lib.spool_gb.map(|g| u64::from(g) << 30);
-        rc.outbox_hold_bytes = lib.outbox_hold_mb.map(|m| u64::from(m) << 20);
-        rc.outbox_max_bytes = lib.outbox_max_gb.map(|g| u64::from(g) << 30);
+        let e = explicit_budgets(lib);
+        rc.cache_bytes = e.cache;
+        rc.spool_bytes = e.spool;
+        rc.outbox_hold_bytes = e.outbox_hold;
+        rc.outbox_max_bytes = e.outbox_max;
         rc.quiet = Duration::from_secs(u64::from(lib.quiet_s));
         rc.poll_active = active;
         rc.poll_idle = idle;

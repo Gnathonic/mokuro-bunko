@@ -64,9 +64,60 @@ impl fmt::Debug for DiskProbe {
     }
 }
 
+/// Whether SQLite stopped for lack of room (`SQLITE_FULL`).
+pub fn sqlite_full(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::DiskFull
+    )
+}
+
+/// Whether `e` says the disk has no room: the OS's "no space" or "quota exceeded",
+/// or SQLite's `SQLITE_FULL` carried inside.
+pub fn no_space(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    ) || e
+        .get_ref()
+        .and_then(|i| i.downcast_ref::<rusqlite::Error>())
+        .is_some_and(sqlite_full)
+}
+
+/// A SQLite error as an `io::Error`: `SQLITE_FULL` is `StorageFull` (507 to a
+/// client, not 500), everything else `Other`.
+pub(crate) fn sql_io(e: rusqlite::Error) -> io::Error {
+    if sqlite_full(&e) {
+        io::Error::new(io::ErrorKind::StorageFull, e)
+    } else {
+        io::Error::other(e)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_database_reads_as_no_space() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE t(x BLOB)").unwrap();
+        let pages: i64 = c.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+        c.pragma_update(None, "max_page_count", pages + 2).unwrap();
+        let e = (0..100)
+            .find_map(|_| c.execute("INSERT INTO t VALUES(zeroblob(4096))", []).err())
+            .expect("the database fills");
+        assert!(sqlite_full(&e), "{e:?}");
+        let io = sql_io(e);
+        assert_eq!(io.kind(), io::ErrorKind::StorageFull);
+        assert!(no_space(&io));
+        assert!(!no_space(&sql_io(rusqlite::Error::InvalidQuery)));
+        assert!(no_space(&io::Error::from(io::ErrorKind::QuotaExceeded)));
+        assert!(no_space(&io::Error::other(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+            None
+        ))));
+    }
 
     #[test]
     fn the_os_reports_a_filesystem_with_room_in_it() {

@@ -75,10 +75,9 @@ pub fn checks(config: &Config) -> Vec<Row> {
     let mut out = Vec::new();
     if lib.backend == LibraryBackend::Folder {
         out.extend(folder_rows(config, &offline));
-        out.push(spool_row(
-            config,
-            offline["store_id"].as_str().map(|id| cloud.join(id)),
-        ));
+        let store_dir = offline["store_id"].as_str().map(|id| cloud.join(id));
+        out.push(spool_row(config, store_dir.clone()));
+        out.push(disk_row(config, store_dir));
         out.extend(credentials_row(&cloud));
         return out;
     }
@@ -128,10 +127,9 @@ pub fn checks(config: &Config) -> Vec<Row> {
             )),
         }
     }
-    out.push(spool_row(
-        config,
-        offline["store_id"].as_str().map(|id| cloud.join(id)),
-    ));
+    let store_dir = offline["store_id"].as_str().map(|id| cloud.join(id));
+    out.push(spool_row(config, store_dir.clone()));
+    out.push(disk_row(config, store_dir));
     out.extend(credentials_row(&cloud));
     out
 }
@@ -579,6 +577,90 @@ fn spool_row(config: &Config, store_dir: Option<std::path::PathBuf>) -> Row {
             )),
         )
     }
+}
+
+/// The disk under the store's folder (else under `storage.base_path`): its free space
+/// against the floor Bunko keeps, and the budgets against its size.
+fn disk_row(config: &Config, store_dir: Option<std::path::PathBuf>) -> Row {
+    use bunko_remote::disk::DiskSpace;
+    let space = store_dir
+        .iter()
+        .chain([&config.storage.base_path])
+        .find_map(|d| bunko_remote::disk::OsDisk.space(d).ok());
+    let used = store_dir.as_deref().map_or(0, dir_bytes);
+    disk_verdict(
+        space,
+        super::explicit_budgets(&config.storage.library),
+        used,
+    )
+}
+
+/// [`disk_row`] for a reading of the disk (`None`: it cannot be read) and the bytes
+/// the store's folder holds.
+fn disk_verdict(
+    space: Option<bunko_remote::disk::Space>,
+    e: bunko_remote::room::Explicit,
+    used: u64,
+) -> Row {
+    let h = super::human_bytes;
+    let Some(s) = space else {
+        return row(
+            Verdict::Warn,
+            "Disk",
+            "the size and free space of the disk under Bunko's data cannot be read: the library budgets are their former defaults and no free space is kept",
+            None,
+        );
+    };
+    let b = bunko_remote::room::Budgets::resolve(e, Some(s.total));
+    let detail = format!(
+        "{} free of {} (Bunko keeps {} free); the library's data here: {}; budgets: small files {}, archives {}, archive directories {}, uploads {}",
+        h(s.available),
+        h(s.total),
+        h(b.floor),
+        h(used),
+        h(b.cache),
+        h(b.spool),
+        h(b.zipdir),
+        h(b.outbox_max),
+    );
+    let sum = b.cache + b.spool + b.zipdir + b.outbox_max + b.floor;
+    if s.available < b.floor {
+        row(
+            Verdict::Warn,
+            "Disk",
+            detail,
+            Some(
+                "Free space on this disk: under the floor Bunko empties its caches, serves without caching and refuses uploads."
+                    .into(),
+            ),
+        )
+    } else if sum > s.total {
+        row(
+            Verdict::Warn,
+            "Disk",
+            detail,
+            Some(format!(
+                "The library budgets set in the config add up to {}, more than this disk: lower storage.library cache_mb, spool_gb or outbox_max_gb, or remove them so Bunko sizes them to the disk.",
+                h(sum)
+            )),
+        )
+    } else {
+        row(Verdict::Pass, "Disk", detail, None)
+    }
+}
+
+/// The bytes under `dir`.
+fn dir_bytes(dir: &Path) -> u64 {
+    let Ok(rd) = bunko_store::fs::read_dir(dir) else {
+        return 0;
+    };
+    rd.flatten()
+        .map(|e| match bunko_store::fs::symlink_metadata(e.path()) {
+            Ok(m) if m.is_dir() => dir_bytes(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
 }
 
 fn largest_file(dir: &Path) -> u64 {
@@ -1047,6 +1129,41 @@ mod tests {
 
     // A sparse fixture file is made with std::fs on purpose.
     #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn the_disk_row_warns_under_the_floor_and_for_budgets_larger_than_the_disk() {
+        use bunko_remote::disk::Space;
+        use bunko_remote::room::Explicit;
+        const GB: u64 = 1_000_000_000;
+        let ten = |available| {
+            Some(Space {
+                total: 10 * GB,
+                available,
+            })
+        };
+        let r = disk_verdict(ten(5 * GB), Explicit::default(), 1 << 30);
+        assert_eq!(r.verdict, Verdict::Pass, "{r:?}");
+        assert!(
+            r.detail.contains("Bunko keeps 476.8 MiB free"),
+            "{}",
+            r.detail
+        );
+        let r = disk_verdict(ten(GB / 4), Explicit::default(), 0);
+        assert_eq!(r.verdict, Verdict::Warn, "{r:?}");
+        assert!(
+            r.hint.as_deref().unwrap().contains("refuses uploads"),
+            "{r:?}"
+        );
+        let set = Explicit {
+            spool: Some(8 << 30),
+            ..Explicit::default()
+        };
+        let r = disk_verdict(ten(5 * GB), set, 0);
+        assert_eq!(r.verdict, Verdict::Warn, "{r:?}");
+        assert!(r.hint.as_deref().unwrap().contains("spool_gb"), "{r:?}");
+        let r = disk_verdict(None, Explicit::default(), 0);
+        assert_eq!(r.verdict, Verdict::Warn, "{r:?}");
+    }
+
     #[test]
     fn spool_needs_two_archives_per_lane() {
         let dir = tempfile::tempdir().unwrap();

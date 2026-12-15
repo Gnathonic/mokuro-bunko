@@ -1867,3 +1867,224 @@ fn an_upload_under_the_floor_is_refused_as_storage_full() {
     disk.roomy();
     fs::publish(&src, t.abs("S/b.mokuro"), &w).unwrap();
 }
+
+// ---- a full disk ---------------------------------------------------------------------
+
+/// A [`bunko_remote::room::DiskFault`] that fails the writes named in `only` (all of
+/// them when empty) while `on`, counting the tries it saw.
+struct Fault {
+    on: Arc<std::sync::atomic::AtomicBool>,
+    /// Fail only this many tries (`usize::MAX`: every one).
+    failures: usize,
+    /// The failing tries so far.
+    budget: Arc<std::sync::atomic::AtomicUsize>,
+    tries: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Fault {
+    fn new(failures: usize) -> Fault {
+        Fault {
+            on: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            failures,
+            budget: Arc::default(),
+            tries: Arc::default(),
+        }
+    }
+
+    fn hook(&self, only: &'static [&'static str]) -> bunko_remote::room::DiskFault {
+        let (on, budget, tries) = (self.on.clone(), self.budget.clone(), self.tries.clone());
+        let failures = self.failures;
+        Arc::new(move |what: &str| {
+            use std::sync::atomic::Ordering::SeqCst;
+            if !only.is_empty() && !only.contains(&what) {
+                return false;
+            }
+            tries.lock().unwrap().push(what.to_string());
+            on.load(SeqCst) && budget.fetch_add(1, SeqCst) < failures
+        })
+    }
+
+    fn tries(&self, what: &str) -> usize {
+        self.tries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|w| *w == what)
+            .count()
+    }
+}
+
+/// A write that finds no room evicts (unpinned spool files first, a pinned one
+/// never) and tries once more; the second try succeeds and nothing reads as full.
+#[test]
+fn a_write_without_room_evicts_and_tries_once_more() {
+    let (a, _) = archive(3, 2 << 20, 190);
+    let (b, _) = archive(3, 2 << 20, 191);
+    let small = noise(1 << 20, 192);
+    let t = start(
+        FakeBackend::drive_like(),
+        &[("S/a.cbz", &a), ("S/b.cbz", &b), ("S/s.mokuro", &small)],
+        |_| {},
+    );
+    drop(t.store.local_path(&t.abs("S/a.cbz"), None).unwrap());
+    let held_b = t.store.local_path(&t.abs("S/b.cbz"), None).unwrap();
+    assert_eq!(t.store.cache_stats().spools, 2);
+
+    let fault = Fault::new(1);
+    t.store
+        .set_disk_fault(Some(fault.hook(&["blob cache insert"])));
+    assert_eq!(fs::read(t.abs("S/s.mokuro")).unwrap(), small);
+    assert_eq!(fault.tries("blob cache insert"), 2, "one retry");
+    let st = t.store.cache_stats();
+    assert_eq!(
+        (st.spools, st.blobs),
+        (1, 1),
+        "a went for the retry, b is pinned: {st:?}"
+    );
+    assert!(held_b.path().exists());
+    assert_eq!(
+        t.store.disk_report().state,
+        bunko_remote::room::DiskState::Ok
+    );
+}
+
+/// A disk that stays full is a state, not a crash: reads are served without caching
+/// (archives by ranged reads), a whole-file `local_path` and an upload fail with
+/// `StorageFull` (507, not 500), each write is tried twice and no more, the status
+/// reads "full"; once there is room again it all works and reads "ok", with no
+/// restart.
+#[test]
+fn a_full_disk_serves_reads_refuses_writes_and_recovers_without_a_restart() {
+    use bunko_remote::room::DiskState;
+    use bunko_store::{Durability, Mode, Origin, WriteIntent};
+    let (a, _) = archive(3, 2 << 20, 200);
+    let small = noise(1 << 20, 201);
+    let t = start(
+        FakeBackend::drive_like(),
+        &[("S/a.cbz", &a), ("S/s.mokuro", &small)],
+        |_| {},
+    );
+    let base = store_dir(&t)
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let src = base.join("upload.mokuro");
+    std::fs::write(&src, b"{}").unwrap();
+    let w = WriteIntent::new(
+        Mode::CreateNew,
+        Origin::Ocr { claim: "c".into() },
+        Durability::Deferred,
+    );
+
+    let fault = Fault::new(usize::MAX);
+    t.store.set_disk_fault(Some(fault.hook(&[])));
+    assert_eq!(fs::read(t.abs("S/s.mokuro")).unwrap(), small);
+    assert_eq!(fault.tries("blob cache insert"), 2);
+    assert_eq!(t.store.disk_report().state, DiskState::Full);
+    assert_eq!(fs::read(t.abs("S/a.cbz")).unwrap(), a, "streamed");
+    let st = t.store.cache_stats();
+    assert_eq!((st.blobs, st.spools), (0, 0), "{st:?}");
+    let Err(e) = t.store.local_path(&t.abs("S/a.cbz"), None) else {
+        panic!("spooled on a full disk")
+    };
+    assert_eq!(e.kind(), std::io::ErrorKind::StorageFull, "{e}");
+    let e = fs::publish(&src, t.abs("S/b.mokuro"), &w).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::StorageFull, "{e}");
+    assert!(src.exists(), "the caller keeps its bytes");
+    // Asked again, the same answers: still no 500, still no crash.
+    assert_eq!(fs::read(t.abs("S/s.mokuro")).unwrap(), small);
+    assert_eq!(fault.tries("blob cache insert"), 4);
+    let r = t.store.disk_report();
+    assert_eq!(r.state, DiskState::Full, "{r:?}");
+
+    // Room again.
+    fault.on.store(false, std::sync::atomic::Ordering::SeqCst);
+    let r = t.store.disk_report();
+    assert_eq!(r.state, DiskState::Ok, "{r:?}");
+    assert_eq!(fs::read(t.abs("S/s.mokuro")).unwrap(), small);
+    assert_eq!(t.store.cache_stats().blobs, 1);
+    let held = t.store.local_path(&t.abs("S/a.cbz"), None).unwrap();
+    assert_eq!(std::fs::read(held.path()).unwrap(), a);
+    fs::publish(&src, t.abs("S/b.mokuro"), &w).unwrap();
+}
+
+/// The disk report: the filesystem against the floor, each part against its budget.
+#[test]
+fn the_disk_report_shows_each_part_against_its_budget() {
+    use bunko_remote::room::DiskState;
+    let (a, _) = archive(3, 2 << 20, 210);
+    let small = noise(300_000, 211);
+    let disk = FakeDisk::new(10 * GB);
+    let d = disk.clone();
+    let t = start(
+        FakeBackend::drive_like(),
+        &[("S/a.cbz", &a), ("S/s.mokuro", &small)],
+        move |c| {
+            c.disk = bunko_remote::disk::DiskProbe::new(DiskOf(d));
+            c.outbox_max_bytes = Some(3 << 30);
+        },
+    );
+    drop(t.store.local_path(&t.abs("S/a.cbz"), None).unwrap());
+    fs::read(t.abs("S/s.mokuro")).unwrap();
+    let b = t.store.budgets();
+    let r = t.store.disk_report();
+    assert_eq!(r.total, Some(10 * GB));
+    assert_eq!((r.floor, r.state), (b.floor, DiskState::Ok));
+    assert_eq!(r.blobs.bytes, small.len() as u64);
+    assert_eq!(r.blobs.budget, Some(b.cache));
+    assert_eq!(r.spool.bytes, a.len() as u64);
+    assert_eq!(r.spool.budget, Some(b.spool));
+    assert_eq!(r.zipdir.bytes, t.store.cache_stats().zipdir_bytes);
+    assert_eq!(r.zipdir.budget, Some(b.zipdir));
+    assert!(
+        r.index_file.bytes > 0 && r.index_file.budget.is_none(),
+        "{r:?}"
+    );
+    assert_eq!((r.outbox.bytes, r.outbox.budget), (0, Some(3 << 30)));
+    assert_eq!(r.outbox_hold, b.outbox_hold);
+    disk.set_free(&store_dir(&t), b.floor - 1);
+    let r = t.store.disk_report();
+    assert_eq!(r.state, DiskState::Low, "{r:?}");
+    assert!(r.available.is_some_and(|a| a < b.floor), "{r:?}");
+}
+
+/// An upload the disk refuses after all (no room to take the file in) is answered
+/// with `StorageFull` (507), evicts for the next try and leaves the store reading
+/// "full"; the next upload with room goes through and the store reads "ok".
+#[test]
+fn an_upload_the_disk_refuses_evicts_and_is_answered_storage_full() {
+    use bunko_remote::room::DiskState;
+    use bunko_store::{Durability, Mode, Origin, WriteIntent};
+    let (a, _) = archive(3, 2 << 20, 220);
+    let t = start(
+        FakeBackend::drive_like(),
+        &[("S/a.cbz", &a), ("S/a.mokuro", SIDECAR)],
+        |_| {},
+    );
+    drop(t.store.local_path(&t.abs("S/a.cbz"), None).unwrap());
+    let src = store_dir(&t)
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("upload.mokuro");
+    std::fs::write(&src, b"{}").unwrap();
+    let w = WriteIntent::new(
+        Mode::CreateNew,
+        Origin::Ocr { claim: "c".into() },
+        Durability::Deferred,
+    );
+    let fault = Fault::new(usize::MAX);
+    t.store
+        .set_disk_fault(Some(fault.hook(&["upload", "disk test write"])));
+    let e = fs::publish(&src, t.abs("S/b.mokuro"), &w).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::StorageFull, "{e}");
+    assert!(src.exists(), "the caller keeps its bytes");
+    assert_eq!(t.store.cache_stats().spools, 0, "evicted for the next try");
+    assert_eq!(t.store.disk_report().state, DiskState::Full);
+    fault.on.store(false, std::sync::atomic::Ordering::SeqCst);
+    fs::publish(&src, t.abs("S/b.mokuro"), &w).unwrap();
+    assert_eq!(t.store.disk_report().state, DiskState::Ok);
+}

@@ -770,10 +770,21 @@ impl<B: Backend> Core<B> {
         e: &crate::cache::SpoolEntry,
         v: &Ver,
     ) -> Result<[u8; 32], BErr> {
-        use std::io::Write;
-        let local =
-            |err: io::Error| BErr::Transient(format!("spool file {}: {err}", e.path.display()));
-        let mut f = std::fs::File::create(&e.path).map_err(local)?;
+        use std::io::{Seek, SeekFrom, Write};
+        // No room even after evicting: `StorageFull` (a `local_path` caller gets 507,
+        // an archive reader goes on by ranged reads).
+        let local = |err: io::Error| {
+            if crate::disk::no_space(&err) {
+                tracing::warn!("spool file {}: {err}", e.path.display());
+                BErr::StorageFull
+            } else {
+                BErr::Transient(format!("spool file {}: {err}", e.path.display()))
+            }
+        };
+        let mut f = self
+            .room
+            .attempt("spool create", v.size, || std::fs::File::create(&e.path))
+            .map_err(local)?;
         let pinned = self.caps.pinned_read && v.pin.is_some();
         let pin = if pinned { v.pin.as_deref() } else { None };
         let mut body = self.backend.read(&v.pid, pin, None).await?;
@@ -788,7 +799,14 @@ impl<B: Backend> Core<B> {
                     v.size
                 )));
             }
-            f.write_all(&chunk).map_err(local)?;
+            // A try that failed half-way is written again from the chunk's start.
+            let at = n - chunk.len() as u64;
+            self.room
+                .attempt("spool write", v.size - at, || {
+                    f.seek(SeekFrom::Start(at))?;
+                    f.write_all(&chunk)
+                })
+                .map_err(local)?;
             h.update(&chunk);
             // An unpinned read's bytes are not the indexed version until the re-stat
             // below: readers see them only once it passes.
@@ -956,6 +974,14 @@ impl<B: Backend> RemoteStore<B> {
                 Arc::new(move || {
                     if let Some(l) = lease.get() {
                         l.check_now();
+                    }
+                })
+            })
+            .on_disk_full({
+                let room = Arc::downgrade(&room);
+                Arc::new(move || {
+                    if let Some(r) = room.upgrade() {
+                        r.hit_full("feed: index write");
                     }
                 })
             });
@@ -1426,6 +1452,50 @@ impl<B: Backend> RemoteStore<B> {
     pub fn recheck_disk(&self) {
         self.core.room.above_floor();
         self.core.spool.wake();
+    }
+
+    /// The store's disk: free space against the floor, the state (ok, low, full) and
+    /// each part's bytes against its budget.
+    pub fn disk_report(&self) -> crate::room::DiskReport {
+        use crate::room::Part;
+        let b = self.core.budgets;
+        let (state, space) = self.core.room.state();
+        let index_path = self.cfg.dir.join("index.sqlite");
+        let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+        let index_file = len(&index_path) + len(&self.cfg.dir.join("index.sqlite-wal"));
+        crate::room::DiskReport {
+            total: space.map(|s| s.total),
+            available: space.map(|s| s.available),
+            floor: b.floor,
+            state,
+            blobs: Part {
+                bytes: self.core.blobs.stats().1,
+                budget: Some(b.cache),
+            },
+            spool: Part {
+                bytes: self.core.spool.stats().1,
+                budget: Some(b.spool),
+            },
+            zipdir: Part {
+                bytes: self.core.zipdir.stats().1,
+                budget: Some(b.zipdir),
+            },
+            index_file: Part {
+                bytes: index_file,
+                budget: None,
+            },
+            outbox: Part {
+                bytes: self.core.outbox_bytes(),
+                budget: Some(b.outbox_max),
+            },
+            outbox_hold: b.outbox_hold,
+        }
+    }
+
+    /// A test's injected "no space" for the store's writes (`None`: off).
+    #[doc(hidden)]
+    pub fn set_disk_fault(&self, f: Option<crate::room::DiskFault>) {
+        self.core.room.set_fault(f);
     }
 
     /// What the caches hold.

@@ -59,19 +59,18 @@ pub(crate) fn now_ms() -> i64 {
 }
 
 fn db_io(e: rusqlite::Error) -> io::Error {
-    io::Error::other(e)
+    crate::disk::sql_io(e)
 }
 
 /// Write `data` to `path` through a temporary sibling and a rename.
 fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(data)?;
-    }
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    std::fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(data))
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
 }
 
 /// The WAL size SQLite cuts `index.sqlite-wal` back to after a checkpoint.
@@ -248,36 +247,46 @@ impl BlobCache {
         sha: [u8; 32],
     ) -> io::Result<()> {
         let path = self.path(&sha);
-        if std::fs::metadata(&path).ok().map(|m| m.len()) != Some(data.len() as u64) {
-            if !self.room.make(data.len() as u64, None) {
-                return Err(io::Error::new(
-                    io::ErrorKind::StorageFull,
-                    "not cached: the disk is at the store's free-space floor",
-                ));
-            }
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            write_atomic(&path, data)?;
+        let len = data.len() as u64;
+        let wrote = std::fs::metadata(&path).ok().map(|m| m.len()) != Some(len);
+        if wrote && !self.room.make(len, None) {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "not cached: the disk is at the store's free-space floor",
+            ));
         }
         let h = hex::encode(sha);
-        self.db
-            .with("insert", |c| {
-                c.execute(
-                    "INSERT INTO blob(sha256, size, last_access) VALUES(?1, ?2, ?3) \
-                     ON CONFLICT(sha256) DO UPDATE SET last_access = excluded.last_access",
-                    params![h, data.len() as i64, now_ms()],
-                )?;
-                c.execute(
-                    "DELETE FROM cached WHERE pid = ?1 AND cver != ?2",
-                    params![pid, cver],
-                )?;
-                c.execute(
-                    "INSERT OR REPLACE INTO cached(pid, cver, sha256) VALUES(?1, ?2, ?3)",
-                    params![pid, cver, h],
-                )
-            })
-            .ok_or_else(|| io::Error::other("blob cache: database write failed"))?;
+        self.room.attempt("blob cache insert", len, || {
+            if wrote {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                write_atomic(&path, data)?;
+            }
+            self.db
+                .try_with(|c| {
+                    c.execute(
+                        "INSERT INTO blob(sha256, size, last_access) VALUES(?1, ?2, ?3) \
+                         ON CONFLICT(sha256) DO UPDATE SET last_access = excluded.last_access",
+                        params![h, len as i64, now_ms()],
+                    )?;
+                    c.execute(
+                        "DELETE FROM cached WHERE pid = ?1 AND cver != ?2",
+                        params![pid, cver],
+                    )?;
+                    c.execute(
+                        "INSERT OR REPLACE INTO cached(pid, cver, sha256) VALUES(?1, ?2, ?3)",
+                        params![pid, cver, h],
+                    )
+                })
+                .map_err(|e| {
+                    // A file without its row would never be counted or evicted.
+                    if wrote {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    db_io(e)
+                })
+        })?;
         self.evict(&sha);
         Ok(())
     }
@@ -581,19 +590,27 @@ impl ZipDirCache {
     pub(crate) fn put(&self, pid: &str, cver: &str, t: &ZipTail) {
         let t = Arc::new(trimmed(t));
         let eocd = t.eocd_off.map_or(-1, |o| o as i64);
-        if self.room.make(t.bytes.len() as u64, None) {
-            self.db.with("zipdir put", |c| {
-                c.execute(
-                    "DELETE FROM zipdir WHERE pid = ?1 AND cver != ?2",
-                    params![pid, cver],
-                )?;
-                c.execute(
-                    "INSERT OR REPLACE INTO zipdir(pid, cver, eocd_off, cd, last_access) \
-                     VALUES(?1, ?2, ?3, ?4, ?5)",
-                    params![pid, cver, eocd, t.bytes, now_ms()],
-                )
+        let len = t.bytes.len() as u64;
+        if self.room.make(len, None) {
+            let put = self.room.attempt("zipdir put", len, || {
+                self.db
+                    .try_with(|c| {
+                        c.execute(
+                            "DELETE FROM zipdir WHERE pid = ?1 AND cver != ?2",
+                            params![pid, cver],
+                        )?;
+                        c.execute(
+                            "INSERT OR REPLACE INTO zipdir(pid, cver, eocd_off, cd, last_access) \
+                             VALUES(?1, ?2, ?3, ?4, ?5)",
+                            params![pid, cver, eocd, t.bytes, now_ms()],
+                        )
+                    })
+                    .map_err(db_io)
             });
-            self.evict(Some((pid, cver)));
+            match put {
+                Ok(_) => self.evict(Some((pid, cver))),
+                Err(e) => tracing::warn!("zipdir put: {e}"),
+            }
         }
         self.mem.lock().retain(|k, _| k.0 != pid);
         self.remember((pid.to_string(), cver.to_string()), t);

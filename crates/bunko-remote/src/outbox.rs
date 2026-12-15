@@ -1009,7 +1009,7 @@ impl<B: Backend> Core<B> {
             .index
             .lock()
             .set_pending(&op.dest, &op.op_id())
-            .map_err(io::Error::other)?;
+            .map_err(crate::disk::sql_io)?;
         if let Some(c) = change {
             self.emit_changes(&[c]);
         }

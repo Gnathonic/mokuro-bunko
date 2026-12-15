@@ -541,11 +541,26 @@ impl<B: Backend> RemoteStore<B> {
         if w.durability == Durability::Sync && !self.core.fence_open() {
             return Err(self.core.fence_refusal());
         }
-        let op = self.core.stage_put(&src, rel, w)?;
+        // No room to take the file in after all (another program filled the disk):
+        // evict for the next try and answer 507, not 500.
+        let no_room = |e: io::Error| {
+            if crate::disk::no_space(&e) {
+                self.core.room.hit_full("upload");
+                self.core.room.full("upload", e)
+            } else {
+                e
+            }
+        };
+        let op = self
+            .core
+            .room
+            .injected("upload")
+            .and_then(|()| self.core.stage_put(&src, rel, w))
+            .map_err(no_room)?;
         forget_staging(self);
         match w.durability {
             Durability::Deferred => {
-                let op = self.core.stage_deferred(op)?;
+                let op = self.core.stage_deferred(op).map_err(no_room)?;
                 self.core.fail_at("STAGED")?;
                 Ok(Published {
                     version: None,

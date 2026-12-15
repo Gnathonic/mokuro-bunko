@@ -2176,3 +2176,37 @@ fn layers_written_again_in_place_wait_while_this_bunko_claims_the_cloud_library(
         "{pending:?}"
     );
 }
+
+/// The library budgets set in `config.yaml` reach the store, the outbox ones too, and
+/// the admin status shows each part against them.
+#[test]
+fn library_budgets_from_the_config_reach_the_store_and_its_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("storage");
+    let (fake, _lib) = fake_library();
+    bunko_server::storage::testing::register_tuned(&base, fake, Some(no_lease));
+    let mut config = cloud_config(base.clone(), true);
+    let lib = &mut config.storage.library;
+    (lib.cache_mb, lib.spool_gb) = (Some(100), Some(3));
+    (lib.outbox_hold_mb, lib.outbox_max_gb) = (Some(300), Some(2));
+    let layout = config.storage.layout();
+    layout.ensure_directories().unwrap();
+    let (_store, _mount, handle) = bunko_server::storage::open_library_store(&config, &layout)
+        .unwrap()
+        .unwrap();
+    assert!(handle.wait_steady(Duration::from_secs(20)));
+    let disk = &handle.status_json()["disk"];
+    let budget = |k: &str| disk["parts"][k]["budget_bytes"].as_u64();
+    assert_eq!(budget("blobs"), Some(100 << 20), "{disk}");
+    assert_eq!(budget("spool"), Some(3 << 30), "{disk}");
+    assert_eq!(budget("outbox"), Some(2 << 30), "{disk}");
+    assert_eq!(
+        disk["outbox_hold_bytes"].as_u64(),
+        Some(300 << 20),
+        "{disk}"
+    );
+    assert!(
+        disk["parts"]["index_file"]["bytes"].as_u64() > Some(0),
+        "{disk}"
+    );
+}
