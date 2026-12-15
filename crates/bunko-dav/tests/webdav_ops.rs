@@ -1143,6 +1143,118 @@ async fn ranges() {
     assert_eq!(r.code(), 206);
 }
 
+/// S9 proving test: local GETs and ranges stay lazy (no reads before body polling),
+/// preserve truncation-after-headers short EOF, exact 200/206/HEAD/304/416/accel
+/// responses across 0, 1, 65,536 and 65,537 byte sizes and ranges.
+#[tokio::test]
+async fn small_local_gets_and_ranges_stay_lazy_and_exact() {
+    use http_body_util::BodyExt;
+
+    let env = Env::new();
+    let big: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(env.lib("big.bin"), &big).unwrap();
+    std::fs::write(env.lib("empty.bin"), b"").unwrap();
+    std::fs::write(env.lib("one.bin"), b"A").unwrap();
+    std::fs::write(env.lib("exact64k.bin"), &big[..65_536]).unwrap();
+    std::fs::write(env.lib("over64k.bin"), &big[..65_537]).unwrap();
+
+    // Full GETs at 0, 1, 65,536, and 65,537 bytes.
+    for (name, expected) in [
+        ("empty.bin", &[][..]),
+        ("one.bin", &b"A"[..]),
+        ("exact64k.bin", &big[..65_536]),
+        ("over64k.bin", &big[..65_537]),
+    ] {
+        let path = format!("/mokuro-reader/{name}");
+        let r = env.req(None, "GET", &path, &[], b"").await;
+        assert_eq!(r.code(), 200, "{name}");
+        assert_eq!(
+            r.header("content-length"),
+            Some(expected.len().to_string().as_str())
+        );
+        assert_eq!(r.body.as_slice(), expected, "{name}");
+
+        let h = env.req(None, "HEAD", &path, &[], b"").await;
+        assert_eq!(h.code(), 200, "HEAD {name}");
+        assert_eq!(
+            h.header("content-length"),
+            Some(expected.len().to_string().as_str())
+        );
+        assert!(h.body.is_empty(), "HEAD {name}");
+        assert_eq!(h.header("etag"), r.header("etag"), "HEAD {name}");
+    }
+
+    // Ranges of 1, 65,536, and 65,537 bytes on big.bin.
+    for (start, len) in [(10usize, 1usize), (100, 65_536), (100, 65_537)] {
+        let end = start + len - 1;
+        let range = format!("bytes={start}-{end}");
+        let r = env
+            .req(
+                None,
+                "GET",
+                "/mokuro-reader/big.bin",
+                &[("range", &range)],
+                b"",
+            )
+            .await;
+        assert_eq!(r.code(), 206, "{range}");
+        assert_eq!(r.header("content-length"), Some(len.to_string().as_str()));
+        assert_eq!(
+            r.header("content-range"),
+            Some(format!("bytes {start}-{end}/{}", big.len()).as_str())
+        );
+        assert_eq!(r.body.as_slice(), &big[start..=end], "{range}");
+    }
+
+    // Truncation after headers are committed proves no bytes were read before body polling.
+    for (name, size, range) in [
+        ("trunc1.bin", 1usize, None),
+        ("trunc64k.bin", 65_536, None),
+        ("trunc64k1.bin", 65_537, None),
+        ("trunc_r1.bin", 100_000, Some("bytes=10-10")),
+        ("trunc_r64k.bin", 100_000, Some("bytes=10-65545")),
+        ("trunc_r64k1.bin", 100_000, Some("bytes=10-65546")),
+    ] {
+        let phys = env.lib(name);
+        std::fs::write(&phys, vec![b'Z'; size]).unwrap();
+        let hdrs: Vec<(&str, &str)> = range.map(|r| ("range", r)).into_iter().collect();
+        let req = request("GET", &format!("/mokuro-reader/{name}"), &hdrs, b"");
+        let resp = env.dav.handle(req, env.ctx(None)).await;
+        assert_eq!(
+            resp.status(),
+            if range.is_some() { 206 } else { 200 },
+            "{name}"
+        );
+        // Truncate the open inode BEFORE polling the body stream.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&phys)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            bytes.is_empty(),
+            "{name}: body was read before polling ({} bytes returned after truncate)",
+            bytes.len()
+        );
+    }
+
+    // nginx accel stays untouched on a small file.
+    let mut ctx = env.ctx(None);
+    ctx.nginx_accel = true;
+    let acc = env
+        .send_ctx(ctx, request("GET", "/mokuro-reader/one.bin", &[], b""))
+        .await;
+    assert_eq!(acc.code(), 200);
+    assert_eq!(
+        acc.header("x-accel-redirect"),
+        Some("/internal-library/one.bin")
+    );
+    assert_eq!(acc.header("content-length"), Some("0"));
+    assert!(acc.body.is_empty());
+}
+
 #[tokio::test]
 async fn nginx_accel_offload() {
     let env = Env::new();

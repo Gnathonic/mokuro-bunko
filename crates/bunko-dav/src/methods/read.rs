@@ -329,6 +329,13 @@ async fn injected_tail(
     Ok(out)
 }
 
+/// Right-size a local GET/range `ReaderStream` buffer to `min(len, 64 KiB)` so small
+/// JSON and cover reads allocate their own size instead of 64 KiB, while keeping reads
+/// lazy until the body stream is polled.
+fn local_stream_capacity(len: u64) -> usize {
+    len.clamp(1, 64 * 1024) as usize
+}
+
 /// A GET's failed open or first read: a gone (or locally unreadable) file is a 404, a
 /// file changed behind the index a 503 retry ([`DavError::from_read_io`], never 412).
 fn read_error(e: std::io::Error) -> DavError {
@@ -560,7 +567,7 @@ pub(crate) async fn get(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
             len,
         } => {
             let file = tokio::fs::File::from_std(file);
-            let stream = ReaderStream::with_capacity(file.take(len), 64 * 1024);
+            let stream = ReaderStream::with_capacity(file.take(len), local_stream_capacity(len));
             *resp.body_mut() = Body::from_stream(stream);
             return Ok(resp);
         }
@@ -730,11 +737,14 @@ pub(crate) async fn get(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
     }
     match file {
         bunko_store::afs::File::Tokio(mut file) => {
-            if start > 0 {
-                file.seek(SeekFrom::Start(start)).await?;
+            if len > 0 {
+                if start > 0 {
+                    file.seek(SeekFrom::Start(start)).await?;
+                }
+                let stream =
+                    ReaderStream::with_capacity(file.take(len), local_stream_capacity(len));
+                *resp.body_mut() = Body::from_stream(stream);
             }
-            let stream = ReaderStream::with_capacity(file.take(len), 64 * 1024);
-            *resp.body_mut() = Body::from_stream(stream);
         }
         remote => {
             use futures_util::StreamExt;
@@ -754,4 +764,120 @@ pub(crate) async fn get(inner: &Arc<Inner>, req: &Req) -> DavResult<Resp> {
         }
     }
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+
+    use futures_util::StreamExt;
+    use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+    use tokio_util::io::ReaderStream;
+
+    use super::local_stream_capacity;
+
+    /// Fault-injecting `AsyncRead` for S9: counts polls, optionally fails on the first
+    /// read, or yields short chunks / early EOF.
+    struct FaultReader {
+        data: Vec<u8>,
+        pos: usize,
+        max_chunk: usize,
+        fail_first: bool,
+        polls: Arc<AtomicUsize>,
+    }
+
+    impl AsyncRead for FaultReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let n = self.polls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_first && n == 0 {
+                return Poll::Ready(Err(io::Error::other("injected read error")));
+            }
+            let avail = self.data.len().saturating_sub(self.pos);
+            let take = avail.min(self.max_chunk).min(buf.remaining());
+            if take > 0 {
+                buf.put_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn local_stream_capacity_preserves_lazy_first_read_error_and_short_reads() {
+        assert_eq!(local_stream_capacity(1), 1);
+        assert_eq!(local_stream_capacity(1024), 1024);
+        assert_eq!(local_stream_capacity(65_536), 65_536);
+        assert_eq!(local_stream_capacity(65_537), 65_536);
+
+        for len in [1u64, 65_536, 65_537] {
+            // 1. First-read failure: zero reads before polling, error yielded on first poll.
+            let polls = Arc::new(AtomicUsize::new(0));
+            let reader = FaultReader {
+                data: vec![b'x'; len as usize],
+                pos: 0,
+                max_chunk: usize::MAX,
+                fail_first: true,
+                polls: Arc::clone(&polls),
+            };
+            let mut stream =
+                ReaderStream::with_capacity(reader.take(len), local_stream_capacity(len));
+            assert_eq!(polls.load(Ordering::SeqCst), 0, "no read before poll");
+            let first = stream.next().await.expect("first item");
+            assert!(first.is_err(), "len={len} must yield stream error");
+            assert_eq!(polls.load(Ordering::SeqCst), 1);
+
+            // 2. Short EOF before `len`: matches 64 KiB stream outcome identically.
+            let short_data: Vec<u8> = (0..(len as usize / 2)).map(|i| (i % 251) as u8).collect();
+            let run = |cap: usize| {
+                let data = short_data.clone();
+                async move {
+                    let reader = FaultReader {
+                        data,
+                        pos: 0,
+                        max_chunk: 13,
+                        fail_first: false,
+                        polls: Arc::new(AtomicUsize::new(0)),
+                    };
+                    let mut stream = ReaderStream::with_capacity(reader.take(len), cap);
+                    let mut out = Vec::new();
+                    while let Some(chunk) = stream.next().await {
+                        out.extend_from_slice(&chunk.unwrap());
+                    }
+                    out
+                }
+            };
+            assert_eq!(
+                run(local_stream_capacity(len)).await,
+                run(64 * 1024).await,
+                "short EOF outcome mismatch at len={len}"
+            );
+
+            // 3. Full data with short chunked reads: exact bytes reassembled.
+            let full_data: Vec<u8> = (0..len as usize).map(|i| (i % 251) as u8).collect();
+            let polls = Arc::new(AtomicUsize::new(0));
+            let reader = FaultReader {
+                data: full_data.clone(),
+                pos: 0,
+                max_chunk: 4093,
+                fail_first: false,
+                polls: Arc::clone(&polls),
+            };
+            let mut stream =
+                ReaderStream::with_capacity(reader.take(len), local_stream_capacity(len));
+            assert_eq!(polls.load(Ordering::SeqCst), 0);
+            let mut got = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                got.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(got, full_data, "full short-read mismatch at len={len}");
+        }
+    }
 }
