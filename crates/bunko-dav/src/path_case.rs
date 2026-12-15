@@ -370,7 +370,12 @@ pub(crate) fn on_disk_name(parent: &Path, name: &str, top: bool) -> Option<Strin
                     let is_target = match slot {
                         None => false,
                         Some(FoldSlot::One(idx)) => matched == *idx,
-                        Some(FoldSlot::Many(indices)) => indices.contains(&matched),
+                        // `indices` is built in ascending order and `matched` advances
+                        // monotonically, so the next matching index is always at
+                        // `many_variants.len()` (O(1) per entry instead of O(N^2)).
+                        Some(FoldSlot::Many(indices)) => {
+                            indices.get(many_variants.len()) == Some(&matched)
+                        }
                     };
                     if is_target {
                         let dir = entry_file_type(&entry).is_ok_and(|t| t.is_dir());
@@ -400,6 +405,9 @@ pub(crate) fn on_disk_name(parent: &Path, name: &str, top: bool) -> Option<Strin
                 break;
             }
             if exact && matched == cached.names.len() {
+                // Release the first directory handle before opening a second `listing`
+                // so a single spare file descriptor suffices, matching trunk.
+                drop(iter);
                 return match slot {
                     None => None,
                     Some(FoldSlot::One(idx)) => {

@@ -804,3 +804,263 @@ fn warm_local_fold_cache_skips_non_matching_file_type_and_evicts_over_cap() {
         "stale Ready slot must be evicted when directory grows past FOLD_CACHE_MAX_ENTRIES"
     );
 }
+
+/// Local (`caps().remote == false`) store backed by real `std::fs::read_dir` that injects
+/// `EMFILE` whenever a second directory handle is opened while an earlier `ReadDir::Std`
+/// handle for the same directory is still open in `/proc/self/fd` (Linux).
+#[cfg(target_os = "linux")]
+struct SingleDirHandleStore {
+    root: std::path::PathBuf,
+    emfile_hits: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(target_os = "linux")]
+impl SingleDirHandleStore {
+    fn open_fds_for(dir: &Path) -> usize {
+        let Ok(target) = std::fs::canonicalize(dir) else {
+            return 0;
+        };
+        let Ok(fds) = std::fs::read_dir("/proc/self/fd") else {
+            return 0;
+        };
+        fds.flatten()
+            .filter(|e| std::fs::read_link(e.path()).ok().as_deref() == Some(target.as_path()))
+            .count()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl bunko_store::LibraryStore for SingleDirHandleStore {
+    fn root(&self) -> &Path {
+        &self.root
+    }
+    fn caps(&self) -> bunko_store::Caps {
+        bunko_store::LocalStore::new(&self.root).caps()
+    }
+    fn metadata(&self, p: &Path) -> std::io::Result<bunko_store::Meta> {
+        bunko_store::LocalStore::new(&self.root).metadata(p)
+    }
+    fn symlink_metadata(&self, p: &Path) -> std::io::Result<bunko_store::Meta> {
+        bunko_store::LocalStore::new(&self.root).symlink_metadata(p)
+    }
+    fn read_dir(&self, p: &Path) -> std::io::Result<bunko_store::fs::ReadDir> {
+        if Self::open_fds_for(p) > 0 {
+            self.emfile_hits
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Err(std::io::Error::from_raw_os_error(24));
+        }
+        std::fs::read_dir(p).map(bunko_store::fs::ReadDir::Std)
+    }
+    fn canonicalize(&self, p: &Path) -> std::io::Result<std::path::PathBuf> {
+        std::fs::canonicalize(p)
+    }
+    fn read_link(&self, p: &Path) -> std::io::Result<std::path::PathBuf> {
+        std::fs::read_link(p)
+    }
+    fn open(&self, p: &Path) -> std::io::Result<bunko_store::File> {
+        bunko_store::LocalStore::new(&self.root).open(p)
+    }
+    fn local_path(
+        &self,
+        p: &Path,
+        v: Option<&bunko_store::Version>,
+    ) -> std::io::Result<bunko_store::LocalPath> {
+        bunko_store::LocalStore::new(&self.root).local_path(p, v)
+    }
+    fn open_with(
+        &self,
+        p: &Path,
+        o: &bunko_store::OpenOptions,
+    ) -> std::io::Result<bunko_store::File> {
+        bunko_store::LocalStore::new(&self.root).open_with(p, o)
+    }
+    fn publish(
+        &self,
+        s: &Path,
+        d: &Path,
+        w: &bunko_store::WriteIntent,
+    ) -> std::io::Result<bunko_store::Published> {
+        bunko_store::LocalStore::new(&self.root).publish(s, d, w)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        bunko_store::LocalStore::new(&self.root).rename(from, to)
+    }
+    fn copy(&self, from: &Path, to: &Path) -> std::io::Result<u64> {
+        bunko_store::LocalStore::new(&self.root).copy(from, to)
+    }
+    fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+        bunko_store::LocalStore::new(&self.root).remove_file(p)
+    }
+    fn remove_dir(&self, p: &Path) -> std::io::Result<()> {
+        bunko_store::LocalStore::new(&self.root).remove_dir(p)
+    }
+    fn remove_dir_all(&self, p: &Path) -> std::io::Result<()> {
+        bunko_store::LocalStore::new(&self.root).remove_dir_all(p)
+    }
+    fn create_dir(&self, p: &Path) -> std::io::Result<()> {
+        bunko_store::LocalStore::new(&self.root).create_dir(p)
+    }
+    fn create_dir_all(&self, p: &Path) -> std::io::Result<()> {
+        bunko_store::LocalStore::new(&self.root).create_dir_all(p)
+    }
+    fn watch(&self, sink: bunko_store::WatchSink) -> std::io::Result<bunko_store::WatchGuard> {
+        bunko_store::LocalStore::new(&self.root).watch(sink)
+    }
+}
+
+/// I5: A warmed (`Ready`) local lookup that needs a second `listing(parent, top)` (both
+/// visible sidecars beside an archive and multi-variant collisions) must drop its first
+/// `ReadDir` handle before opening the second one, so one spare descriptor suffices just
+/// as on a cold lookup.
+#[cfg(target_os = "linux")]
+#[test]
+fn warm_local_lookup_drops_first_dir_handle_before_second_listing() {
+    let _serial = TEST_MOUNT_LOCK.lock();
+    let _remote = bunko_store::mount(std::sync::Arc::new(ScriptDummyRemote(
+        std::path::PathBuf::from("/unrelated-remote-i5"),
+    )));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(SingleDirHandleStore {
+        root: tmp.path().to_path_buf(),
+        emfile_hits: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let _local = bunko_store::mount(store.clone());
+
+    // 1. Visible cover beside its archive (`FoldSlot::One` sidecar fallback).
+    let cover_dir = tmp.path().join("cover_series");
+    std::fs::create_dir_all(&cover_dir).unwrap();
+    for i in 0..10 {
+        std::fs::create_dir(cover_dir.join(format!("巻_{i:02}"))).unwrap();
+    }
+    std::fs::write(cover_dir.join("v.cbz"), b"archive").unwrap();
+    std::fs::write(cover_dir.join("v.webp"), b"cover").unwrap();
+
+    // Cold (Miss) and Promote succeed with a single directory descriptor at a time.
+    assert_eq!(
+        on_disk_name(&cover_dir, "v.webp", false).as_deref(),
+        Some("v.webp")
+    );
+    assert_eq!(
+        on_disk_name(&cover_dir, "巻_00", false).as_deref(),
+        Some("巻_00")
+    );
+    assert!(matches!(
+        super::lookup_fold_dir_cache(&cover_dir, false),
+        super::CacheLookup::Ready(_)
+    ));
+    // Ready lookup of `v.webp` must drop the first ReadDir before reopening for `listing`.
+    assert_eq!(
+        on_disk_name(&cover_dir, "v.webp", false).as_deref(),
+        Some("v.webp"),
+        "Ready cover lookup must succeed with one spare directory handle"
+    );
+    assert_eq!(
+        store.emfile_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "first directory handle was still open when second listing opened"
+    );
+
+    // 2. Multi-variant collision (`FoldSlot::Many` fallback).
+    let coll_dir = tmp.path().join("coll_series");
+    std::fs::create_dir_all(&coll_dir).unwrap();
+    for i in 0..10 {
+        std::fs::create_dir(coll_dir.join(format!("巻_{i:02}"))).unwrap();
+    }
+    if create(
+        &coll_dir,
+        &[("V.cbz".into(), false), ("v.cbz".into(), false)],
+    ) == 0
+    {
+        assert_eq!(
+            on_disk_name(&coll_dir, "巻_00", false).as_deref(),
+            Some("巻_00")
+        );
+        assert_eq!(
+            on_disk_name(&coll_dir, "巻_01", false).as_deref(),
+            Some("巻_01")
+        );
+        assert!(matches!(
+            super::lookup_fold_dir_cache(&coll_dir, false),
+            super::CacheLookup::Ready(_)
+        ));
+        assert_eq!(
+            on_disk_name(&coll_dir, "v.cbz", false).as_deref(),
+            Some("V.cbz"),
+            "Ready collision lookup must drop first handle before second listing"
+        );
+        assert_eq!(
+            store.emfile_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "first directory handle was still open on Ready collision fallback"
+        );
+    }
+}
+
+/// M5: Looking up a large group of case variants on a Ready local directory must advance
+/// through the ascending index list in O(1) per entry rather than O(N^2) via `contains`.
+#[test]
+fn warm_local_many_variants_lookup_stays_linear_and_exact() {
+    let _serial = TEST_MOUNT_LOCK.lock();
+    let _remote = bunko_store::mount(std::sync::Arc::new(ScriptDummyRemote(
+        std::path::PathBuf::from("/unrelated-remote-m5"),
+    )));
+
+    // 16,384 (2^14) case permutations of "漫abcdefghijklmn" as subdirectories.
+    let base_letters = b"abcdefghijklmn";
+    let mut scan: ScriptedScan = Vec::with_capacity(1 << base_letters.len());
+    for mask in 0u32..(1u32 << base_letters.len()) {
+        let mut s = String::with_capacity(3 + base_letters.len());
+        s.push('漫');
+        for (bit, &ch) in base_letters.iter().enumerate() {
+            let c = if (mask & (1 << bit)) != 0 {
+                ch.to_ascii_lowercase()
+            } else {
+                ch.to_ascii_uppercase()
+            };
+            s.push(c as char);
+        }
+        scan.push(Ok((s, true)));
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("many_variants");
+    let store = std::sync::Arc::new(ScriptedLocalStore::new(dir.clone(), scan.clone()));
+    let _local = bunko_store::mount(store.clone());
+
+    // Measure a cold (`Miss`) lookup on the same 16,384-variant directory as a
+    // machine-speed baseline, then promote to `Ready` and time the `Ready` lookup.
+    let t_cold = std::time::Instant::now();
+    assert_eq!(
+        on_disk_name(&dir, "漫abcdefghijklmn", false).as_deref(),
+        Some("漫ABCDEFGHIJKLMN")
+    );
+    let cold_elapsed = t_cold.elapsed();
+    // Second lookup promotes `Seen` -> `Ready`.
+    assert_eq!(on_disk_name(&dir, "absent", false), None);
+    assert!(matches!(
+        super::lookup_fold_dir_cache(&dir, false),
+        super::CacheLookup::Ready(_)
+    ));
+
+    let t_ready = std::time::Instant::now();
+    let got = on_disk_name(&dir, "漫abcdefghijklmn", false);
+    let ready_elapsed = t_ready.elapsed();
+    assert_eq!(got.as_deref(), Some("漫ABCDEFGHIJKLMN"));
+    let budget = cold_elapsed.saturating_mul(3) + std::time::Duration::from_millis(250);
+    assert!(
+        ready_elapsed <= budget,
+        "Ready lookup over 16,384 case variants took {ready_elapsed:?} vs cold {cold_elapsed:?} (budget {budget:?})"
+    );
+
+    // Also verify mid-stream divergence still carries forward matched `many_variants`
+    // accurately when an entry changes partway through the scan.
+    let mut diverged = scan[..100].to_vec();
+    diverged.push(Ok(("別フォルダ".into(), true)));
+    store.push_scan(diverged.clone());
+    store.push_scan(diverged);
+    assert_eq!(
+        on_disk_name(&dir, "漫abcdefghijklmn", false).as_deref(),
+        Some("漫ABCDEFGHIJKLMN")
+    );
+}
