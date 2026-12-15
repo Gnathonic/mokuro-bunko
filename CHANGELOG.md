@@ -19,17 +19,10 @@
   - The admin, login and queue pages and the desktop app's pages now carry an `ETag`,
     and `Vary: Accept-Encoding` on those four file types. They are still sent whole,
     uncompressed and without 304.
-- **The catalog page does less work while filtering, sorting, and sitting idle.**
-  - Filtering, sorting, and returning from a series reuse existing series card
-    elements in place while still rendering every matching card immediately, and
-    series/volume search precomputes lowercase search fields per item without
-    adding input delay.
-  - The catalog's 1-second OCR ETA ticker skips updates while the tab is hidden
-    and recomputes immediately when the tab becomes visible.
-  - The catalog pauses `/catalog/api/ocr-status` polling on the root series grid
-    and in hidden tabs, fetches status in parallel when opening a series, and
-    keeps live OCR progress badges absent after a pause until a fresh status
-    response loads.
+- **The catalog does less work when you search, sort or return to the series
+  list.** All matches appear immediately. OCR progress checks pause on the
+  series list and in hidden tabs. When you open a series or return to its tab,
+  progress and time remaining appear once the latest status arrives.
 - **The main database's write-ahead log is held to 8 MiB** after each checkpoint,
   as the analytics database's already was, instead of keeping the largest size it
   ever reached.

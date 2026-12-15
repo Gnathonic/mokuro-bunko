@@ -45,6 +45,8 @@ jobs:
         run: |
           npm ci
           npx playwright install --with-deps chromium
+      - name: catalog UI tests
+        run: node interop/e2e/catalog.mjs
       - name: catalog-perf
         run: cargo xtask interop catalog-perf --bin target/release/mokuro-bunko --browser
       - name: results
