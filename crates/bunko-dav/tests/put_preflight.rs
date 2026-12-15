@@ -223,8 +223,9 @@ static MOUNT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 async fn put_observes_post_lock_removal_creation_and_case_variant() {
     let _serial = MOUNT_LOCK.lock().await;
     let env = Env::new();
-    let series_dir = env.lib("series");
-    let local = Arc::new(TestLocalMount::new(env.base.clone()));
+    let canon_base = std::fs::canonicalize(&env.base).unwrap();
+    let series_dir = canon_base.join("library").join("series");
+    let local = Arc::new(TestLocalMount::new(canon_base));
     let remote = Arc::new(DummyRemote {
         root: PathBuf::from("/unrelated-remote-s11"),
     });
@@ -232,7 +233,7 @@ async fn put_observes_post_lock_removal_creation_and_case_variant() {
     let _g_remote = bunko_store::mount(remote);
 
     // 1. Existing file removed between initial lookup and lock acquisition -> 201 + upload.
-    let existing = env.lib("series/vanish.txt");
+    let existing = series_dir.join("vanish.txt");
     std::fs::write(&existing, b"old").unwrap();
     let existing2 = existing.clone();
     local.arm_on_meta(series_dir.clone(), move || {
@@ -258,7 +259,7 @@ async fn put_observes_post_lock_removal_creation_and_case_variant() {
     assert_eq!(audit.details.unwrap()["existed_before"], false);
 
     // 2. Missing file created with exact spelling between lookup and lock -> 204 + edit.
-    let appeared = env.lib("series/exact.txt");
+    let appeared = series_dir.join("exact.txt");
     let appeared2 = appeared.clone();
     local.arm_on_meta(series_dir.clone(), move || {
         std::fs::write(&appeared2, b"racer").unwrap();
@@ -284,7 +285,7 @@ async fn put_observes_post_lock_removal_creation_and_case_variant() {
     assert_eq!(std::fs::read(&appeared).unwrap(), b"mine");
 
     // 3. Missing file gets a differently spelled sibling between lookup and lock -> 409.
-    let sibling = env.lib("series/CaseRace.txt");
+    let sibling = series_dir.join("CaseRace.txt");
     let sibling2 = sibling.clone();
     local.arm_on_meta(series_dir.clone(), move || {
         std::fs::write(&sibling2, b"racer").unwrap();
@@ -328,7 +329,8 @@ async fn put_consults_rejecting_local_mount_before_polling_body() {
             ..Default::default()
         },
     );
-    let local = Arc::new(TestLocalMount::new(env.base.clone()));
+    let canon_base = std::fs::canonicalize(&env.base).unwrap();
+    let local = Arc::new(TestLocalMount::new(canon_base.clone()));
     local.reject_writable.store(true, Ordering::SeqCst);
     let remote = Arc::new(DummyRemote {
         root: PathBuf::from("/unrelated-remote-s12"),
@@ -389,12 +391,9 @@ async fn put_consults_rejecting_local_mount_before_polling_body() {
     // Drop the unrelated remote mount: `!has_remote()` makes both `afs::writable` and
     // `fs::writable` no-ops (Ok(())), and PUT succeeds without calling `writable()`.
     drop(g_remote);
-    assert!(bunko_store::fs::writable(env.lib("series/ok.txt")).is_ok());
-    assert!(
-        bunko_store::afs::writable(env.lib("series/ok.txt"))
-            .await
-            .is_ok()
-    );
+    let ok_path = canon_base.join("library").join("series").join("ok.txt");
+    assert!(bunko_store::fs::writable(&ok_path).is_ok());
+    assert!(bunko_store::afs::writable(&ok_path).await.is_ok());
     let r = env
         .req(
             Some("admin"),
@@ -544,7 +543,8 @@ async fn put_chooses_etag_backend_after_hook_mounts_remote() {
         own: true,
         sha256: None,
     });
-    let remote = Arc::new(FaultRemote::new(env.lib("")));
+    let canon_lib = std::fs::canonicalize(env.lib("")).unwrap();
+    let remote = Arc::new(FaultRemote::new(canon_lib.clone()));
     *remote.fixed_meta.lock() = Some(remote_meta);
 
     let hook = Arc::new(MountingHook {
@@ -563,7 +563,7 @@ async fn put_chooses_etag_backend_after_hook_mounts_remote() {
     assert_eq!(r.code(), 201, "{}", r.text());
     // Must match the remote mount's metadata, not the underlying local file's ETag.
     let expected_local_etag = {
-        let m = std::fs::metadata(env.lib("series/hookmount.cbz")).unwrap();
+        let m = std::fs::metadata(canon_lib.join("series").join("hookmount.cbz")).unwrap();
         let mtime_ms = m
             .modified()
             .unwrap()
@@ -595,12 +595,16 @@ async fn put_preserves_panic_error_boundaries_in_preflight() {
     let env = Env::new();
     std::fs::create_dir_all(env.base.join("users/reader/history/dev")).unwrap();
 
-    let remote = Arc::new(FaultRemote::new(env.base.clone()));
+    let canon_base = std::fs::canonicalize(&env.base).unwrap();
+    let remote = Arc::new(FaultRemote::new(canon_base.clone()));
     let _g = bunko_store::mount(remote.clone());
 
     // 1. Non-history PUT: panic on post-lock metadata + 503 on writable -> must answer 503
     //    with Retry-After: 7 (not 500 from an unwound fused job).
-    let dest = env.lib("series/meta-panic.txt");
+    let dest = canon_base
+        .join("library")
+        .join("series")
+        .join("meta-panic.txt");
     *remote.panic_on_meta_for.lock() = Some(dest);
     remote.reject_writable.store(true, Ordering::SeqCst);
     let r = env

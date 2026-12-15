@@ -908,7 +908,8 @@ mod tests {
         let dav =
             crate::Dav::new(&bunko_core::StorageLayout::new(&base), Default::default()).unwrap();
 
-        let local = Arc::new(RejectingLocalMount::new(base.clone()));
+        let canon_base = std::fs::canonicalize(&base).unwrap();
+        let local = Arc::new(RejectingLocalMount::new(canon_base));
         let _g_local = bunko_store::mount(local.clone());
         assert!(!bunko_store::mount::has_remote());
 
@@ -918,7 +919,7 @@ mod tests {
         let remote_guard2 = Arc::clone(&remote_guard);
         *POST_LOCK_STAT_HOOK.lock() = Some(Box::new(move |dest| {
             assert!(
-                dest.ends_with("series/race.txt"),
+                dest.ends_with(Path::new("series").join("race.txt")),
                 "hook fired on unexpected path: {}",
                 dest.display()
             );
