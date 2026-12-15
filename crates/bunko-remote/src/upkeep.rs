@@ -15,18 +15,23 @@
 //! reader still uses them) is over [`WAL_BACKLOG_MAX`], no new batch is written: the
 //! upkeep waits for the readers ([`Step::Wait`]).
 //!
-//! When the marker is written the archive-directory bound applies
-//! ([`crate::cache::ZipDirCache::rule_done`]): never before, so rows that are about
-//! to shrink are not deleted (and read again from the provider) to meet it.
+//! Once the marker is there the archive-directory bound applies
+//! ([`crate::cache::ZipDirCache::settle`], called by every step until it is done,
+//! its eviction batches behind the same WAL guard): never before, so rows that are
+//! about to shrink are not deleted (and read again from the provider) to meet it. A
+//! step that fails there (a count, a delete) is tried again later, like a batch.
 //!
 //! **Compaction** (`VACUUM`) is the migration's last step and runs once: it makes
 //! the file smaller by rewriting the live data (into the WAL, and possibly a
 //! temporary file), so it waits until the filesystem has three times the live data
 //! free plus [`COMPACT_SLACK`] ([`IndexUpkeep::WaitingForRoom`], in the store's
-//! status). It counts as done only when the truncating checkpoint that follows ran,
-//! and then writes its own marker (`zipdir_compacted`). After it every table that
-//! can shed rows has a bound, so the pages freed later are reused and the file does
-//! not grow again.
+//! status). Its marker (`zipdir_compacted`) is written as soon as the rewrite
+//! succeeded, so it never runs twice. The file shrinks at the truncating checkpoint
+//! that follows; while a reader holds the log that waits
+//! ([`IndexUpkeep::CheckpointPending`]), each attempt waiting at most
+//! [`CHECKPOINT_WAIT`] with the cache connection's lock held. After it every table
+//! that can shed rows has a bound, so the pages freed later are reused and the file
+//! does not grow again.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -34,7 +39,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-use crate::cache::{CacheDb, row_trim};
+use crate::cache::{BUSY_TIMEOUT, BatchGuard, CacheDb, row_trim};
 use crate::disk::DiskProbe;
 
 /// The `zipdir` rule in force: 2, rows hold the directory only.
@@ -51,6 +56,9 @@ pub(crate) const TRIM_BATCH: usize = 16;
 pub(crate) const COMPACT_SLACK: u64 = 64 << 20;
 /// Free pages below this many bytes are not worth a compaction.
 pub(crate) const COMPACT_MIN: u64 = 8 << 20;
+/// How long one attempt at the checkpoint after the rewrite waits for the log's
+/// readers (the cache connection's lock is held meanwhile).
+pub(crate) const CHECKPOINT_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// What one trimming batch left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,9 +160,9 @@ pub(crate) enum Compaction {
     Done(u64, u64),
     /// Not run: it needs `need` bytes free.
     NoRoom { need: u64 },
-    /// The truncating checkpoint could not finish (a reader holds the WAL): tried
-    /// again.
-    Busy,
+    /// The file is rewritten, but the truncating checkpoint that shrinks it could not
+    /// finish (a reader holds the WAL): tried again.
+    CheckpointPending,
 }
 
 /// `PRAGMA wal_checkpoint(mode)`: `(busy, frames in the log, frames checkpointed)`.
@@ -164,18 +172,27 @@ pub(crate) fn checkpoint(c: &Connection, mode: &str) -> rusqlite::Result<(i64, i
     })
 }
 
-/// Whether the migration's compaction has run.
+/// Whether the migration's rewrite has run.
 pub(crate) fn compacted(c: &Connection) -> rusqlite::Result<bool> {
     Ok(meta_get(c, COMPACTED_KEY)?.is_some())
 }
 
-/// The migration's compaction (see the module docs), once: the file is rewritten
+/// The migration's compaction (see the module docs): the file is rewritten, once,
 /// when it holds [`COMPACT_MIN`] or more of free pages and `available` bytes are free
-/// on its filesystem; done when a truncating checkpoint then ran.
+/// on its filesystem; done when a truncating checkpoint then gave the file its size.
 pub(crate) fn compact(c: &Connection, available: u64) -> rusqlite::Result<Compaction> {
     let p = Pages::read(c)?;
     if compacted(c)? {
-        return Ok(Compaction::Done(p.count * p.size, p.count * p.size));
+        // Rewritten: what is left is the checkpoint, while the file is larger than
+        // its pages.
+        let file = c
+            .path()
+            .and_then(|f| std::fs::metadata(f).ok())
+            .map_or(0, |m| m.len());
+        if file <= p.count * p.size {
+            return Ok(Compaction::Done(p.count * p.size, p.count * p.size));
+        }
+        return cut_back(c, p);
     }
     if p.free_bytes() >= COMPACT_MIN {
         let need = p
@@ -194,12 +211,24 @@ pub(crate) fn compact(c: &Connection, available: u64) -> rusqlite::Result<Compac
         c.execute_batch("VACUUM")?;
         tracing::info!("index upkeep: index.sqlite rewritten in {:?}", t0.elapsed());
     }
-    if checkpoint(c, "TRUNCATE")?.0 != 0 {
-        return Ok(Compaction::Busy);
-    }
     meta_set(c, COMPACTED_KEY, "1")?;
+    cut_back(c, p)
+}
+
+/// The truncating checkpoint after the rewrite, waiting at most [`CHECKPOINT_WAIT`]
+/// for the log's readers; `before`: the pages before the rewrite.
+fn cut_back(c: &Connection, before: Pages) -> rusqlite::Result<Compaction> {
+    c.busy_timeout(CHECKPOINT_WAIT)?;
+    let r = checkpoint(c, "TRUNCATE");
+    c.busy_timeout(BUSY_TIMEOUT)?;
+    if r?.0 != 0 {
+        return Ok(Compaction::CheckpointPending);
+    }
     let after = Pages::read(c)?;
-    Ok(Compaction::Done(p.count * p.size, after.count * after.size))
+    Ok(Compaction::Done(
+        before.count * before.size,
+        after.count * after.size,
+    ))
 }
 
 /// The state of the index's upkeep, for the store's status.
@@ -214,6 +243,8 @@ pub enum IndexUpkeep {
     WaitingForRoom { need: u64 },
     /// The last attempt failed (a full disk, a busy database): tried again later.
     Retrying,
+    /// The index is rewritten; its file shrinks when a reader lets go of the log.
+    CheckpointPending,
 }
 
 /// The index file, for the store's status.
@@ -244,13 +275,18 @@ pub(crate) enum Step {
     Wait,
 }
 
+/// The archive-directory cache's step ([`crate::cache::ZipDirCache::settle`]): is
+/// the rule done, and the guard for its eviction batches.
+pub(crate) type Settle = Box<dyn Fn(bool, BatchGuard) -> rusqlite::Result<bool> + Send + Sync>;
+
 /// The index upkeep of one store.
 pub(crate) struct Upkeep {
     db: Arc<CacheDb>,
     path: PathBuf,
     disk: DiskProbe,
-    /// Called when the trimming is done (the archive-directory bound applies).
-    on_trimmed: Box<dyn Fn() + Send + Sync>,
+    /// Called by every step: the archive-directory bound applies once trimming is
+    /// done.
+    settle: Settle,
     /// [`WAL_BACKLOG_MAX`] (a test sets less).
     backlog_max: std::sync::atomic::AtomicU64,
     state: Mutex<IndexUpkeep>,
@@ -259,17 +295,12 @@ pub(crate) struct Upkeep {
 }
 
 impl Upkeep {
-    pub(crate) fn new(
-        db: Arc<CacheDb>,
-        path: PathBuf,
-        disk: DiskProbe,
-        on_trimmed: Box<dyn Fn() + Send + Sync>,
-    ) -> Upkeep {
+    pub(crate) fn new(db: Arc<CacheDb>, path: PathBuf, disk: DiskProbe, settle: Settle) -> Upkeep {
         Upkeep {
             db,
             path,
             disk,
-            on_trimmed,
+            settle,
             backlog_max: std::sync::atomic::AtomicU64::new(WAL_BACKLOG_MAX),
             state: Mutex::new(IndexUpkeep::Trimming),
             batches: Mutex::new(0),
@@ -287,10 +318,18 @@ impl Upkeep {
 
     /// One trimming batch, or (once trimming is done) one compaction attempt.
     pub(crate) fn step(&self) -> Step {
+        let guard = |c: &Connection| self.log_has_room(c);
         let r = match self.db.try_with(trimmed) {
             Ok(true) => Ok(Some(Batch::Done)),
-            Ok(false) => self.trim_step(),
+            Ok(false) => (self.settle)(false, &guard).and_then(|_| self.trim_step()),
             Err(e) => Err(e),
+        };
+        // The rule is done (by this step or an earlier one): the bound applies.
+        let r = match r {
+            Ok(Some(Batch::Done)) => {
+                (self.settle)(true, &guard).map(|settled| settled.then_some(Batch::Done))
+            }
+            r => r,
         };
         match r {
             Ok(Some(Batch::More)) => {
@@ -304,7 +343,7 @@ impl Upkeep {
             }
             Err(e) => {
                 tracing::warn!(
-                    "index upkeep: trimming archive directories: {e}; tried again later"
+                    "index upkeep: trimming archive directories or applying their bound: {e}; tried again later"
                 );
                 self.set(IndexUpkeep::Retrying);
                 return Step::Later;
@@ -335,11 +374,11 @@ impl Upkeep {
                 self.set(IndexUpkeep::WaitingForRoom { need });
                 Step::Later
             }
-            Ok(Compaction::Busy) => {
-                tracing::info!(
+            Ok(Compaction::CheckpointPending) => {
+                tracing::debug!(
                     "index upkeep: index.sqlite rewritten, its log not yet cut back (a reader holds it)"
                 );
-                self.set(IndexUpkeep::Trimming);
+                self.set(IndexUpkeep::CheckpointPending);
                 Step::Wait
             }
             Err(e) => {
@@ -357,14 +396,7 @@ impl Upkeep {
             *b += 1;
             *b - 1
         };
-        // Copy back what the readers allow; while too much is left, write nothing.
-        let (_, log, done) = self.db.try_with(|c| checkpoint(c, "PASSIVE"))?;
-        let page = self
-            .db
-            .try_with(|c| c.query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0)))?;
-        let backlog = (log - done).max(0) as u64 * page as u64;
-        if backlog > self.backlog_max.load(std::sync::atomic::Ordering::Relaxed) {
-            tracing::debug!("index upkeep: {backlog} bytes of log wait for readers");
+        if !self.db.try_with(|c| self.log_has_room(c))? {
             return Ok(None);
         }
         // The hook runs without the cache connection's lock, as anything between two
@@ -372,11 +404,25 @@ impl Upkeep {
         if let Some(e) = self.hook.lock().clone().and_then(|h| h(n)) {
             return Err(e);
         }
-        let b = self.db.try_with(|c| trim_batch(c, TRIM_BATCH))?;
-        if b == Batch::Done {
-            (self.on_trimmed)();
+        Ok(Some(self.db.try_with(|c| trim_batch(c, TRIM_BATCH))?))
+    }
+
+    /// The guard before a batch: a passive checkpoint copies back what the readers
+    /// allow; `false` (write nothing now) while what is left is over the bound, or
+    /// unknown (the checkpoint was busy, or gave no counts).
+    fn log_has_room(&self, c: &Connection) -> rusqlite::Result<bool> {
+        let (busy, log, done) = checkpoint(c, "PASSIVE")?;
+        if busy != 0 || log < 0 || done < 0 {
+            tracing::debug!("index upkeep: the log's backlog is unknown ({busy}, {log}, {done})");
+            return Ok(false);
         }
-        Ok(Some(b))
+        let page: i64 = c.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+        let backlog = (log - done) as u64 * page as u64;
+        if backlog > self.backlog_max.load(std::sync::atomic::Ordering::Relaxed) {
+            tracing::debug!("index upkeep: {backlog} bytes of log wait for readers");
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// Steps until done or told to wait: `true` when nothing is left to do.
@@ -506,7 +552,7 @@ mod tests {
             Arc::new(CacheDb::open(&path).unwrap()),
             path.clone(),
             DiskProbe::new(Fixed(u64::MAX)),
-            Box::new(|| {}),
+            Box::new(|_, _| Ok(true)),
         );
         up.set_hook(Some(Arc::new(|n| {
             (n == 1).then(|| {
@@ -545,7 +591,7 @@ mod tests {
             cache.clone(),
             path.clone(),
             DiskProbe::new(Fixed(0)),
-            Box::new(|| {}),
+            Box::new(|_, _| Ok(true)),
         );
         let max_wal = Arc::new(Mutex::new(0u64));
         let (m, d, c2) = (max_wal.clone(), tmp.path().to_path_buf(), cache.clone());
@@ -623,8 +669,11 @@ mod tests {
             Arc::new(CacheDb::open(&path).unwrap()),
             path.clone(),
             DiskProbe::new(Fixed(u64::MAX)),
-            Box::new(move || {
-                t.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::new(move |rule_done, _| {
+                if rule_done {
+                    t.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(true)
             }),
         );
         let max = 256 << 10;
@@ -674,8 +723,11 @@ mod tests {
         let _: i64 = reader
             .query_row("SELECT COUNT(*) FROM zipdir", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(compact(&c, u64::MAX).unwrap(), Compaction::Busy);
-        assert!(!compacted(&c).unwrap());
+        assert_eq!(
+            compact(&c, u64::MAX).unwrap(),
+            Compaction::CheckpointPending
+        );
+        assert!(compacted(&c).unwrap(), "the rewrite is done and marked");
         reader.execute_batch("COMMIT").unwrap();
         // The rewrite ran on the first try; this one cuts the log back.
         assert!(matches!(
@@ -737,6 +789,291 @@ mod tests {
         crate::index::add_zipdir_stamp(&a).unwrap();
         crate::index::add_zipdir_stamp(&b).unwrap();
         drop(crate::index::Index::open(&path).unwrap());
+    }
+
+    /// A reader holds the log and another connection's truncating checkpoint waits
+    /// for it (holding the checkpoint lock): a passive checkpoint answers busy, with
+    /// no counts, and no batch is written.
+    #[test]
+    fn a_busy_checkpoint_writes_no_batch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("index.sqlite");
+        let c = db(tmp.path());
+        fill_old(&c, 40);
+        let up = Upkeep::new(
+            Arc::new(CacheDb::open(&path).unwrap()),
+            path.clone(),
+            DiskProbe::new(Fixed(u64::MAX)),
+            Box::new(|_, _| Ok(true)),
+        );
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = reader
+            .query_row("SELECT COUNT(*) FROM zipdir", [], |r| r.get(0))
+            .unwrap();
+        let (p, (started, waiting)) = (path.clone(), std::sync::mpsc::channel());
+        let other = std::thread::spawn(move || {
+            let o = Connection::open(&p).unwrap();
+            o.busy_timeout(std::time::Duration::from_secs(3)).unwrap();
+            started.send(()).unwrap();
+            checkpoint(&o, "TRUNCATE").unwrap()
+        });
+        waiting.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(up.step(), Step::Wait, "the backlog is unknown");
+        assert_eq!(meta_get(&c, CURSOR_KEY).unwrap(), None, "no batch");
+        assert!(rows(&c).iter().all(|(_, cd)| cd.len() == TAIL));
+        reader.execute_batch("COMMIT").unwrap();
+        other.join().unwrap();
+        while up.step() == Step::More {}
+        assert!(trimmed(&c).unwrap());
+    }
+
+    /// A store whose cache, and its upkeep driving the cache's bound.
+    fn with_cache(
+        path: &std::path::Path,
+        budget: u64,
+        available: u64,
+    ) -> (Arc<crate::cache::ZipDirCache>, Upkeep) {
+        let cache = Arc::new(CacheDb::open(path).unwrap());
+        let room = Arc::new(crate::room::Room::new(
+            DiskProbe::new(Fixed(u64::MAX)),
+            path.parent().unwrap().to_path_buf(),
+            0,
+            true,
+        ));
+        let z = Arc::new(crate::cache::ZipDirCache::new(cache.clone(), budget, room));
+        let zz = z.clone();
+        let up = Upkeep::new(
+            cache,
+            path.to_path_buf(),
+            DiskProbe::new(Fixed(available)),
+            Box::new(move |rule_done, guard| zz.settle(rule_done, guard)),
+        );
+        (z, up)
+    }
+
+    /// `(rows, bytes)` of the table, as SQL counts them.
+    fn sql_totals(c: &Connection) -> (u64, u64) {
+        c.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(length(cd)), 0) FROM zipdir",
+            [],
+            |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+        )
+        .unwrap()
+    }
+
+    /// The bound's eviction at the switch writes no batch while a reader holds more
+    /// log than the bound allows; it goes on when the reader lets go.
+    #[test]
+    fn the_bounds_eviction_at_the_switch_waits_for_the_logs_readers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("index.sqlite");
+        let c = db(tmp.path());
+        fill_old(&c, 40);
+        checkpoint(&c, "TRUNCATE").unwrap();
+        // One byte: every row goes once the rule is done.
+        let (z, up) = with_cache(&path, 1, 0);
+        up.backlog_max
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        // A reader starts just before the last trimming batch.
+        let reader = Arc::new(Mutex::new(Connection::open(&path).unwrap()));
+        let r = reader.clone();
+        let last = (40 / TRIM_BATCH) as u32;
+        up.set_hook(Some(Arc::new(move |n| {
+            if n == last {
+                let r = r.lock();
+                r.execute_batch("BEGIN").unwrap();
+                r.query_row("SELECT COUNT(*) FROM zipdir", [], |_| Ok(()))
+                    .unwrap();
+            }
+            None
+        })));
+        let step = loop {
+            match up.step() {
+                Step::More => {}
+                s => break s,
+            }
+        };
+        assert_eq!(step, Step::Wait);
+        assert!(trimmed(&c).unwrap());
+        assert_eq!(rows(&c).len(), 40, "no eviction batch past the log's bound");
+        assert_eq!(up.step(), Step::Wait, "still held");
+        reader.lock().execute_batch("COMMIT").unwrap();
+        // No room to compact: the step ends there, the bound applied.
+        assert_eq!(up.step(), Step::Later);
+        assert_eq!(sql_totals(&c), (0, 0));
+        assert_eq!(z.stats(), (0, 0));
+    }
+
+    /// After the rewrite a reader holds the log: each attempt at the checkpoint waits
+    /// briefly (a lookup alongside is never held up for long), pages freed meanwhile
+    /// do not start a second rewrite, and the file shrinks when the reader lets go.
+    #[test]
+    fn a_pending_checkpoint_waits_briefly_and_never_rewrites_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("index.sqlite");
+        let c = db(tmp.path());
+        fill_old(&c, 100);
+        while trim_batch(&c, TRIM_BATCH).unwrap() == Batch::More {}
+        let cache = Arc::new(CacheDb::open(&path).unwrap());
+        let up = Upkeep::new(
+            cache.clone(),
+            path.clone(),
+            DiskProbe::new(Fixed(u64::MAX)),
+            Box::new(|_, _| Ok(true)),
+        );
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = reader
+            .query_row("SELECT COUNT(*) FROM zipdir", [], |r| r.get(0))
+            .unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (s, l) = (stop.clone(), cache.clone());
+        let lookups = std::thread::spawn(move || {
+            let mut worst = std::time::Duration::ZERO;
+            while !s.load(std::sync::atomic::Ordering::SeqCst) {
+                let t0 = std::time::Instant::now();
+                l.try_with(|c| {
+                    c.query_row("SELECT cd FROM zipdir WHERE pid = 'p1'", [], |_| Ok(()))
+                })
+                .unwrap();
+                worst = worst.max(t0.elapsed());
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            worst
+        });
+        let mut slowest = std::time::Duration::ZERO;
+        let mut timed = |up: &Upkeep| {
+            let t0 = std::time::Instant::now();
+            let s = up.step();
+            slowest = slowest.max(t0.elapsed());
+            s
+        };
+        assert_eq!(timed(&up), Step::Wait);
+        assert_eq!(up.stats().upkeep, IndexUpkeep::CheckpointPending);
+        assert!(compacted(&c).unwrap());
+        // More than a rewrite's worth of pages freed while the checkpoint waits.
+        for i in 0..60 {
+            c.execute(
+                "INSERT INTO zipdir(pid, cver, eocd_off, cd) VALUES(?1, 'c', 0, zeroblob(?2))",
+                params![format!("x{i}"), TAIL as i64],
+            )
+            .unwrap();
+        }
+        c.execute("DELETE FROM zipdir WHERE pid LIKE 'x%'", [])
+            .unwrap();
+        assert!(Pages::read(&c).unwrap().free_bytes() >= COMPACT_MIN);
+        for _ in 0..3 {
+            assert_eq!(timed(&up), Step::Wait);
+            assert_eq!(up.stats().upkeep, IndexUpkeep::CheckpointPending);
+        }
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let worst = lookups.join().unwrap();
+        assert!(slowest < std::time::Duration::from_secs(2), "{slowest:?}");
+        assert!(worst < std::time::Duration::from_secs(2), "{worst:?}");
+        assert!(
+            Pages::read(&c).unwrap().free_bytes() >= COMPACT_MIN,
+            "not rewritten again"
+        );
+        reader.execute_batch("COMMIT").unwrap();
+        assert!(up.run());
+        assert_eq!(up.stats().upkeep, IndexUpkeep::Done);
+        let p = Pages::read(&c).unwrap();
+        assert!(p.free_bytes() >= COMPACT_MIN, "not rewritten again");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), p.count * p.size);
+    }
+
+    /// The rule is done, but the marker cannot be read at open: the totals are
+    /// unknown and nothing new is stored, until an upkeep step reads the marker and
+    /// counts; the bound then holds as puts go past it.
+    #[test]
+    fn a_failed_read_at_open_stores_nothing_until_a_step_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("index.sqlite");
+        let c = db(tmp.path());
+        fill_old(&c, 20);
+        while trim_batch(&c, TRIM_BATCH).unwrap() == Batch::More {}
+        let (_, bytes) = sql_totals(&c);
+        c.execute_batch("ALTER TABLE meta RENAME TO meta_away")
+            .unwrap();
+        let (z, up) = with_cache(&path, bytes / 2, u64::MAX);
+        let tail = |seed: u8| {
+            let t = archive(seed);
+            crate::cache::ZipTail {
+                start: 0,
+                eocd_off: Some(t.len() as u64 - 22),
+                bytes: t,
+            }
+        };
+        z.put("new", "c", &tail(200));
+        assert_eq!(
+            sql_totals(&c).0,
+            20,
+            "not stored while the totals are unknown"
+        );
+        assert!(
+            z.get("new", "c", archive(200).len() as u64).is_some(),
+            "from memory"
+        );
+        c.execute_batch("ALTER TABLE meta_away RENAME TO meta")
+            .unwrap();
+        while up.step() == Step::More {}
+        let sql = sql_totals(&c);
+        assert!(sql.1 <= bytes / 2, "{sql:?}");
+        assert_eq!(z.stats(), sql);
+        for i in 0..20 {
+            z.put(&format!("n{i}"), "c", &tail(100 + i));
+        }
+        let sql = sql_totals(&c);
+        assert!(sql.1 <= bytes / 2, "{sql:?}");
+        assert_eq!(z.stats(), sql);
+
+        // The next start cannot count the rows: unknown, not zero, until a step counts.
+        c.execute_batch("ALTER TABLE zipdir RENAME TO zipdir_away")
+            .unwrap();
+        let (z, up) = with_cache(&path, bytes / 2, u64::MAX);
+        c.execute_batch("ALTER TABLE zipdir_away RENAME TO zipdir")
+            .unwrap();
+        let before = sql_totals(&c);
+        z.put("later", "c", &tail(201));
+        assert_eq!(
+            sql_totals(&c),
+            before,
+            "not stored while the totals are unknown"
+        );
+        while up.step() == Step::More {}
+        assert_eq!(z.stats(), sql_totals(&c));
+    }
+
+    /// A delete refused at the bound's switch: the step fails (not done) and is tried
+    /// again; once deletes work the bound holds, without reopening.
+    #[test]
+    fn a_refused_delete_at_the_switch_is_tried_again_without_reopening() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("index.sqlite");
+        let c = db(tmp.path());
+        fill_old(&c, 40);
+        let (z, up) = with_cache(&path, 4 << 10, 0);
+        c.execute_batch(
+            "CREATE TRIGGER refuse BEFORE DELETE ON zipdir BEGIN
+               SELECT RAISE(ABORT, 'disk I/O error');
+             END;",
+        )
+        .unwrap();
+        assert!(!up.run());
+        assert!(trimmed(&c).unwrap());
+        assert_eq!(up.stats().upkeep, IndexUpkeep::Retrying);
+        assert_eq!(sql_totals(&c).0, 40);
+        assert_eq!(z.stats(), sql_totals(&c));
+        // Still refused: still not done.
+        assert_eq!(up.step(), Step::Later);
+        c.execute_batch("DROP TRIGGER refuse").unwrap();
+        // No room to compact: the step ends there, the bound applied.
+        assert_eq!(up.step(), Step::Later);
+        let sql = sql_totals(&c);
+        assert!(sql.1 <= 4 << 10, "{sql:?}");
+        assert_eq!(z.stats(), sql);
     }
 
     struct Fixed(u64);

@@ -2184,7 +2184,7 @@ fn the_disk_report_shows_each_part_against_its_budget() {
     let b = t.store.budgets();
     let r = t.store.disk_report();
     assert_eq!(r.total, Some(10 * GB));
-    assert_eq!((r.floor, r.state), (b.floor, DiskState::Ok));
+    assert_eq!((r.floor, r.state), (Some(b.floor), DiskState::Ok));
     assert_eq!(r.blobs.bytes, small.len() as u64);
     assert_eq!(r.blobs.budget, Some(b.cache));
     assert_eq!(r.spool.bytes, a.len() as u64);
@@ -2304,6 +2304,52 @@ fn a_store_on_a_full_disk_removes_its_spool_and_opens() {
     assert!(dir.join("index.sqlite").is_file() && dir.join("state.sqlite").is_file());
     let r = s.disk_report();
     assert!(r.available.unwrap() >= floor, "{r:?}");
+}
+
+/// A restored store missing an empty folder, on a disk too full to make it: the
+/// spool goes first, the folder is made on the second try, and nothing outside the
+/// spool is touched.
+#[test]
+fn a_missing_folder_on_a_full_disk_is_made_once_the_spool_is_gone() {
+    let (a, _) = archive(3, 2 << 20, 240);
+    let fake = Arc::new(FakeBackend::drive_like());
+    fake.reader_put(&format!("{FOLDER}/S/a.cbz"), &a);
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("cloud/s");
+    // The spool's bytes at each attempt to make the folders; the first fails.
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let open = |fake: Arc<FakeBackend>| {
+        let mut c = config(&tmp);
+        c.disk = bunko_remote::disk::DiskProbe::roomy();
+        let (seen, spool) = (seen.clone(), dir.join("spool"));
+        c.index_fault = Some(bunko_remote::index::IndexFault(Arc::new(move |what| {
+            if what != "store folders" {
+                return false;
+            }
+            let mut s = seen.lock().unwrap();
+            s.push(du(&spool));
+            s.len() == 2
+        })));
+        let s = RemoteStore::open_shared(c, fake).unwrap();
+        assert!(s.wait_steady(WAIT));
+        s
+    };
+    {
+        let s = open(fake.clone());
+        drop(s.local_path(&s.root().join("S/a.cbz"), None).unwrap());
+        assert_eq!(s.cache_stats().spools, 1);
+    }
+    std::fs::remove_dir(dir.join("staging")).unwrap();
+    std::fs::write(dir.join("keep"), b"not the spool's").unwrap();
+    let s = open(fake);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert!(seen[1] >= a.len() as u64, "{seen:?}");
+    assert_eq!(seen[2], 0, "the spool went before the second try");
+    assert!(dir.join("staging").is_dir());
+    assert_eq!(std::fs::read(dir.join("keep")).unwrap(), b"not the spool's");
+    assert_eq!(s.cache_stats().spools, 0);
+    assert!(dir.join("index.sqlite").is_file() && dir.join("state.sqlite").is_file());
 }
 
 /// An index from before the rows' stamp, on a disk too full for the schema change:
@@ -2434,11 +2480,14 @@ fn a_reader_of_a_download_that_failed_after_one_chunk_reads_ranged() {
 }
 
 /// Under the floor, with a blob whose row cannot be deleted (a full disk can refuse
-/// the DELETE): eviction stops instead of picking the same blob forever; the read is
-/// served without caching, and an archive's tail just read is handed to its reader
-/// from memory.
+/// the DELETE): eviction stops at the first refusal instead of picking the same blob
+/// again; the read is served without caching, and an archive's tail just read is
+/// handed to its reader from memory (one provider read for the archive, with no
+/// block cache to fall back on).
 #[test]
 fn eviction_stops_when_a_row_cannot_be_deleted() {
+    use std::io::SeekFrom;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let (a, members) = archive(3, 2 << 20, 260);
     let small: Vec<Vec<u8>> = (0..2).map(|i| noise(1 << 20, 261 + i)).collect();
     let disk = FakeDisk::new(10 * GB);
@@ -2451,10 +2500,21 @@ fn eviction_stops_when_a_row_cannot_be_deleted() {
             ("S/s0.mokuro", &small[0]),
             ("S/s1.mokuro", &small[1]),
         ],
-        move |c| c.disk = bunko_remote::disk::DiskProbe::new(DiskOf(d)),
+        move |c| {
+            c.disk = bunko_remote::disk::DiskProbe::new(DiskOf(d));
+            c.block_cache_bytes = 0;
+        },
     );
     let dir = store_dir(&t);
     assert_eq!(fs::read(t.abs("S/s0.mokuro")).unwrap(), small[0]);
+    let deletes = Arc::new(AtomicUsize::new(0));
+    let n = deletes.clone();
+    t.store.set_disk_fault(Some(Arc::new(move |what| {
+        if what == "blob delete" {
+            n.fetch_add(1, Ordering::SeqCst);
+        }
+        false
+    })));
     rusqlite::Connection::open(dir.join("index.sqlite"))
         .unwrap()
         .execute_batch(
@@ -2466,6 +2526,10 @@ fn eviction_stops_when_a_row_cannot_be_deleted() {
     // Far enough under the floor that the blob file the first eviction unlinks (its
     // row stays) does not make room either.
     disk.set_free(&dir, floor - (2 << 20));
+    let pid = t.fake().node_at(&format!("{FOLDER}/S/a.cbz")).unwrap().pid;
+    t.fake().reset_calls();
+    // A byte near the start of the tail the listing fetched.
+    let at = a.len() as u64 - bunko_remote::cache::TAIL + 10;
     let (tx, rx) = mpsc::channel();
     let (store, s1, arc) = (t.store.clone(), t.abs("S/s1.mokuro"), t.abs("S/a.cbz"));
     std::thread::spawn(move || {
@@ -2473,17 +2537,64 @@ fn eviction_stops_when_a_row_cannot_be_deleted() {
         let listed = store
             .open(&arc)
             .map_err(|e| e.to_string())
-            .and_then(|mut f| read_central_directory(&mut f).map_err(|e| e.to_string()))
-            .map(|e| e.len());
+            .and_then(|mut f| {
+                let n = read_central_directory(&mut f)
+                    .map_err(|e| e.to_string())?
+                    .len();
+                let mut b = [0u8];
+                f.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
+                f.read_exact(&mut b).map_err(|e| e.to_string())?;
+                Ok((n, b[0]))
+            });
         let _ = tx.send((read, listed));
     });
     let (read, listed) = rx
         .recv_timeout(Duration::from_secs(20))
         .expect("eviction did not stop");
     assert_eq!(read.unwrap(), small[1]);
-    assert_eq!(listed.unwrap(), members.len());
+    assert_eq!(listed.unwrap(), (members.len(), a[at as usize]));
+    let reads: Vec<_> = t
+        .fake()
+        .read_log()
+        .into_iter()
+        .filter(|r| r.pid == pid)
+        .collect();
+    assert_eq!(reads.len(), 1, "the tail, once: {reads:?}");
     let st = t.store.cache_stats();
     assert_eq!((st.blobs, st.zipdirs), (1, 0), "nothing new cached: {st:?}");
+    // One refused delete per write that needed room (the read's blob, the listing's
+    // row), not one per retry.
+    assert_eq!(deletes.load(Ordering::SeqCst), 2);
+}
+
+/// A stated length larger than the whole disk holds above its floor is refused before
+/// anything is evicted; one that fits once the cache goes still evicts.
+#[test]
+fn a_length_no_eviction_could_fit_is_refused_before_evicting() {
+    let (a, _) = archive(3, 2 << 20, 280);
+    let small = noise(1 << 20, 281);
+    let disk = FakeDisk::new(10 * GB);
+    let floor = 10 * GB / 100 * 5;
+    let d = disk.clone();
+    let t = start(
+        FakeBackend::drive_like(),
+        &[("S/a.cbz", &a), ("S/s.mokuro", &small)],
+        move |c| c.disk = bunko_remote::disk::DiskProbe::new(DiskOf(d)),
+    );
+    drop(t.store.local_path(&t.abs("S/a.cbz"), None).unwrap());
+    assert_eq!(fs::read(t.abs("S/s.mokuro")).unwrap(), small);
+    let cached = |t: &T| {
+        let st = t.store.cache_stats();
+        (st.spools, st.blobs)
+    };
+    assert_eq!(cached(&t), (1, 1));
+    disk.set_free(&store_dir(&t), floor);
+    let p = t.abs("S/new.cbz");
+    let e = t.store.room_for(&p, 10 * GB - floor + 1).unwrap_err();
+    assert!(bunko_store::is_local_disk_full(&e), "{e}");
+    assert_eq!(cached(&t), (1, 1), "nothing evicted for it");
+    t.store.room_for(&p, 1 << 20).unwrap();
+    assert_eq!(cached(&t).0, 0, "the spool made room");
 }
 
 /// A disk that reports a size of 0 (or cannot be read) is an unknown one: the
@@ -2517,6 +2628,7 @@ fn a_disk_of_unknown_size_keeps_the_former_defaults_and_no_floor() {
         (r.state, r.total, r.available),
         (DiskState::Unknown, None, None)
     );
+    assert_eq!((r.floor, r.sized_to), (None, None), "no floor, not sized");
 
     // A disk that could be measured at open and reads as size 0 later: unknown from
     // then on (no floor), with the budgets sized at open.
@@ -2543,6 +2655,12 @@ fn a_disk_of_unknown_size_keeps_the_former_defaults_and_no_floor() {
         (DiskState::Unknown, None, None),
         "{r:?}"
     );
+    assert_eq!(
+        (r.floor, r.sized_to),
+        (None, Some(10 * GB)),
+        "no floor now; the budgets as sized at open"
+    );
+    assert_eq!(t.store.budgets().disk_total, Some(10 * GB));
     assert_eq!(fs::read(t.abs("S/s.mokuro")).unwrap(), small);
     assert_eq!(t.store.cache_stats().blobs, 1, "no floor: cached");
 
@@ -2565,5 +2683,8 @@ fn a_disk_of_unknown_size_keeps_the_former_defaults_and_no_floor() {
     // The fake disk counts the folder's own bytes: a checkpoint since can have given
     // a little back, so "under the floor", not exactly zero.
     assert_eq!(r.state, DiskState::Low, "{r:?}");
-    assert!(r.available.is_some_and(|a| a < r.floor), "{r:?}");
+    assert!(
+        r.available.zip(r.floor).is_some_and(|(a, f)| a < f),
+        "{r:?}"
+    );
 }

@@ -44,6 +44,9 @@ pub const ZIPDIR_DEFAULT: u64 = 256 * MIB;
 /// The floor's bounds.
 pub const FLOOR_MIN: u64 = 256 * MIB;
 pub const FLOOR_MAX: u64 = 2 * GIB;
+/// A disk that reports a size under this is read as one of unknown size: shares of it
+/// would come out at or near 0.
+pub const SIZED_MIN: u64 = 64 * MIB;
 
 /// The budgets an owner set (`None`: sized to the disk).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -78,9 +81,10 @@ impl Budgets {
     /// smaller of the former default and a share of `total` (blobs 5 %, spool 15 %,
     /// outbox 15 % with its hold a quarter of that, directory rows 2 %); the floor
     /// is 5 % of `total` within [`FLOOR_MIN`], [`FLOOR_MAX`].
-    /// A total of 0 is an unreadable disk, as `None`: no budget is ever sized to 0.
+    /// A total under [`SIZED_MIN`] (0 included) is an unreadable disk, as `None`: no
+    /// budget is ever sized to 0.
     pub fn resolve(e: Explicit, total: Option<u64>) -> Budgets {
-        let total = total.filter(|&t| t > 0);
+        let total = total.filter(|&t| t >= SIZED_MIN);
         let share = |default: u64, pct: u64| total.map_or(default, |t| default.min(t / 100 * pct));
         let outbox_max = e.outbox_max.unwrap_or(share(OUTBOX_MAX_DEFAULT, 15));
         let outbox_hold = e
@@ -109,8 +113,9 @@ pub enum DiskState {
     Low,
     /// A write failed for lack of room even after evicting.
     Full,
-    /// The disk's size or free space cannot be read: the budgets are the former
-    /// defaults and no floor is kept.
+    /// The disk's size or free space cannot be read: no floor is kept. The budgets
+    /// stay as they were sized at open ([`DiskReport::sized_to`]), or are the former
+    /// defaults when the disk could not be read then either.
     Unknown,
 }
 
@@ -139,8 +144,11 @@ pub struct DiskReport {
     /// The filesystem's size and free bytes (`None`: they cannot be read).
     pub total: Option<u64>,
     pub available: Option<u64>,
-    /// Free space the store keeps.
-    pub floor: u64,
+    /// Free space the store keeps (`None`: none while the disk cannot be read).
+    pub floor: Option<u64>,
+    /// The disk size the budgets were sized to at open (`None`: they are the former
+    /// defaults where the config sets none).
+    pub sized_to: Option<u64>,
     pub state: DiskState,
     /// Small-file blobs.
     pub blobs: Part,
@@ -322,15 +330,15 @@ impl Room {
     }
 
     /// The disk now: `None` when it was not measured at open, or cannot be read (a
-    /// failed probe, a total of 0) now. A free count of 0 with a real total is a
+    /// failed probe, a total under [`SIZED_MIN`]) now. A free count of 0 with a real total is a
     /// full disk, not an unknown one.
     fn space(&self) -> Option<crate::disk::Space> {
         if !self.measured {
             return None;
         }
         let r = match self.probe.space(&self.dir) {
-            Ok(s) if s.total > 0 => Ok(s),
-            Ok(_) => Err("its size reads as 0".to_string()),
+            Ok(s) if s.total >= SIZED_MIN => Ok(s),
+            Ok(s) => Err(format!("its size reads as {} bytes", s.total)),
             Err(e) => Err(e.to_string()),
         };
         match r {
@@ -350,6 +358,13 @@ impl Room {
                 None
             }
         }
+    }
+
+    /// Whether `len` bytes are more than the whole disk holds above the floor: no
+    /// eviction could make room for them. `false` when the disk is not measured.
+    pub(crate) fn never_fits(&self, len: u64) -> bool {
+        self.space()
+            .is_some_and(|s| len > s.total.saturating_sub(self.floor))
     }
 
     /// Whether the floor is free now, or would be once every unpinned complete spool
@@ -401,8 +416,10 @@ impl Room {
     /// may still show room: a quota, blocks kept for the administrator) and then down
     /// to the floor plus `need`.
     fn make_after_refusal(&self, need: u64) {
-        self.evict_one(None);
-        self.make(need, None);
+        // An eviction that failed would pick the same item again.
+        if self.evict_one(None) {
+            self.make(need, None);
+        }
     }
 
     /// Make room for `need` more bytes above the floor: evict unpinned complete spool
@@ -491,10 +508,28 @@ mod tests {
 
         let tiny = Budgets::resolve(Explicit::default(), Some(gb(2.0)));
         assert_eq!(tiny.floor, FLOOR_MIN);
-        // A disk that reports a size of 0 is an unknown one: never a budget of 0.
-        assert_eq!(
-            Budgets::resolve(Explicit::default(), Some(0)),
-            Budgets::resolve(Explicit::default(), None)
+        // A disk that reports a size of 0, or one too small for its shares to come
+        // out above 0, is an unknown one: never a budget of 0.
+        for t in [0, 99, SIZED_MIN - 1] {
+            assert_eq!(
+                Budgets::resolve(Explicit::default(), Some(t)),
+                Budgets::resolve(Explicit::default(), None),
+                "{t}"
+            );
+        }
+        let least = Budgets::resolve(Explicit::default(), Some(SIZED_MIN));
+        assert_eq!(least.disk_total, Some(SIZED_MIN));
+        assert!(
+            [
+                least.cache,
+                least.spool,
+                least.outbox_max,
+                least.outbox_hold,
+                least.zipdir
+            ]
+            .iter()
+            .all(|&b| b > 0),
+            "{least:?}"
         );
         // Unknown size: the former defaults, the smallest floor.
         let unknown = Budgets::resolve(Explicit::default(), None);

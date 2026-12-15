@@ -545,11 +545,8 @@ fn spool_row(config: &Config, store_dir: Option<std::path::PathBuf>) -> Row {
         Some(g) => (u64::from(g) << 30, format!("spool_gb {g}")),
         None => {
             // Not set: the store sizes it to the disk it is on.
-            use bunko_remote::disk::DiskSpace;
-            let total = store_dir
-                .iter()
-                .chain([&config.storage.base_path])
-                .find_map(|d| bunko_remote::disk::OsDisk.space(d).ok())
+            let total = store_disk(config, store_dir.as_deref(), &bunko_remote::disk::OsDisk)
+                .ok()
                 .map(|s| s.total);
             let b = bunko_remote::room::Budgets::resolve(Default::default(), total);
             (
@@ -583,14 +580,31 @@ fn spool_row(config: &Config, store_dir: Option<std::path::PathBuf>) -> Row {
     }
 }
 
+/// The disk the store is on, measured at the store's folder; at `storage.base_path`
+/// only while there is no store folder yet. `Err`: why it cannot be read.
+fn store_disk(
+    config: &Config,
+    store_dir: Option<&Path>,
+    probe: &dyn bunko_remote::disk::DiskSpace,
+) -> Result<bunko_remote::disk::Space, String> {
+    let at = match store_dir {
+        Some(d)
+            if !matches!(bunko_store::fs::symlink_metadata(d),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            d
+        }
+        _ => config.storage.base_path.as_path(),
+    };
+    probe
+        .space(at)
+        .map_err(|e| format!("{}: {e}", at.display()))
+}
+
 /// The disk under the store's folder (else under `storage.base_path`): its free space
 /// against the floor Bunko keeps, and the budgets against its size.
 fn disk_row(config: &Config, store_dir: Option<std::path::PathBuf>) -> Row {
-    use bunko_remote::disk::DiskSpace;
-    let space = store_dir
-        .iter()
-        .chain([&config.storage.base_path])
-        .find_map(|d| bunko_remote::disk::OsDisk.space(d).ok());
+    let space = store_disk(config, store_dir.as_deref(), &bunko_remote::disk::OsDisk);
     let used = store_dir.as_deref().map_or(0, dir_bytes);
     disk_verdict(
         space,
@@ -599,21 +613,28 @@ fn disk_row(config: &Config, store_dir: Option<std::path::PathBuf>) -> Row {
     )
 }
 
-/// [`disk_row`] for a reading of the disk (`None`: it cannot be read) and the bytes
-/// the store's folder holds.
+/// [`disk_row`] for a reading of the disk (`Err`: why it cannot be read) and the
+/// bytes the store's folder holds.
 fn disk_verdict(
-    space: Option<bunko_remote::disk::Space>,
+    space: Result<bunko_remote::disk::Space, String>,
     e: bunko_remote::room::Explicit,
     used: u64,
 ) -> Row {
     let h = super::human_bytes;
-    let Some(s) = space.filter(|s| s.total > 0) else {
-        return row(
-            Verdict::Warn,
-            "Disk",
-            "the size and free space of the disk under Bunko's data cannot be read: the library budgets are their former defaults and no free space is kept",
-            None,
-        );
+    let s = match space {
+        Ok(s) if s.total >= bunko_remote::room::SIZED_MIN => s,
+        r => {
+            let why = r.map_or_else(|e| e, |s| format!("its size reads as {} bytes", s.total));
+            return row(
+                Verdict::Warn,
+                "Disk",
+                format!(
+                    "the size and free space of the disk under Bunko's data cannot be read ({why}): {}",
+                    super::unknown_disk_text(None)
+                ),
+                None,
+            );
+        }
     };
     let b = bunko_remote::room::Budgets::resolve(e, Some(s.total));
     let detail = format!(
@@ -1137,7 +1158,7 @@ mod tests {
         use bunko_remote::room::Explicit;
         const GB: u64 = 1_000_000_000;
         let ten = |available| {
-            Some(Space {
+            Ok(Space {
                 total: 10 * GB,
                 available,
             })
@@ -1162,10 +1183,12 @@ mod tests {
         let r = disk_verdict(ten(5 * GB), set, 0);
         assert_eq!(r.verdict, Verdict::Warn, "{r:?}");
         assert!(r.hint.as_deref().unwrap().contains("spool_gb"), "{r:?}");
-        let r = disk_verdict(None, Explicit::default(), 0);
+        let r = disk_verdict(Err("denied".into()), Explicit::default(), 0);
         assert_eq!(r.verdict, Verdict::Warn, "{r:?}");
+        assert!(r.detail.contains("(denied)"), "{r:?}");
+        assert!(!r.detail.contains("keeps"), "no floor figure: {r:?}");
         // A size of 0 is an unreadable disk, not a full one.
-        let zero = Some(Space {
+        let zero = Ok(Space {
             total: 0,
             available: 0,
         });
@@ -1178,6 +1201,42 @@ mod tests {
             r.hint.as_deref().unwrap().contains("refuses uploads"),
             "{r:?}"
         );
+    }
+
+    /// The store's folder exists but its disk cannot be read: that is the verdict,
+    /// even when the folder above it can be read. Without a store folder yet, the
+    /// base folder is measured.
+    #[test]
+    fn the_disk_row_reports_an_unreadable_store_folder() {
+        use bunko_remote::disk::{DiskSpace, Space};
+        struct OnlyBase(std::path::PathBuf);
+        impl DiskSpace for OnlyBase {
+            fn space(&self, d: &Path) -> std::io::Result<Space> {
+                if d == self.0 {
+                    Ok(Space {
+                        total: 1 << 40,
+                        available: 1 << 39,
+                    })
+                } else {
+                    Err(std::io::Error::other("permission denied"))
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let c = cloud_config(dir.path(), LibraryBackend::WebDav);
+        let probe = OnlyBase(c.storage.base_path.clone());
+        let store = dir.path().join("store");
+        bunko_store::fs::create_dir_all(&store).unwrap();
+        let r = disk_verdict(store_disk(&c, Some(&store), &probe), Default::default(), 0);
+        assert_eq!(r.verdict, Verdict::Warn, "{r:?}");
+        assert!(r.detail.contains("permission denied"), "{r:?}");
+        let missing = dir.path().join("not-yet");
+        let r = disk_verdict(
+            store_disk(&c, Some(&missing), &probe),
+            Default::default(),
+            0,
+        );
+        assert_eq!(r.verdict, Verdict::Pass, "{r:?}");
     }
 
     // A sparse fixture file is made with std::fs on purpose.

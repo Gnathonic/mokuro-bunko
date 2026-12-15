@@ -858,9 +858,22 @@ pub(crate) fn explicit_budgets(
     }
 }
 
+/// What a disk that cannot be read means for the store, from the sizing in force
+/// (`sized_to`: the disk size the budgets were sized to at start).
+pub(crate) fn unknown_disk_text(sized_to: Option<u64>) -> String {
+    match sized_to {
+        Some(t) => format!(
+            "the library budgets stay as they were sized at start (to a {} disk) and no free space is kept until it can be read again",
+            human_bytes(t)
+        ),
+        None => "the library budgets not set in the config are their former defaults and no free space is kept".to_string(),
+    }
+}
+
 /// The store's disk in the status: the filesystem's size and free bytes, the floor
-/// Bunko keeps free, `state` (`ok`, `low`: under the floor, `full`: a write failed for
-/// lack of room) and each part's bytes against its budget (`null`: none of its own).
+/// Bunko keeps free (`null`: none while the disk cannot be read), `state` (`ok`,
+/// `low`: under the floor, `full`: a write failed for lack of room, `unknown`) and
+/// each part's bytes against its budget (`null`: none of its own).
 pub(crate) fn disk_json(d: &bunko_remote::room::DiskReport) -> Value {
     use bunko_remote::room::{DiskState, Part};
     let part = |p: &Part| json!({"bytes": p.bytes, "budget_bytes": p.budget});
@@ -868,16 +881,16 @@ pub(crate) fn disk_json(d: &bunko_remote::room::DiskReport) -> Value {
         DiskState::Ok => None,
         DiskState::Low => Some(format!(
             "Less than {} is free on the disk that holds Bunko's data. Before it writes, Bunko deletes cached archives, then cached small files; what still does not fit is served without caching, new OCR work waits and uploads are refused until there is room.",
-            human_bytes(d.floor)
+            human_bytes(d.floor.unwrap_or_default())
         )),
         DiskState::Full => Some(
             "The disk that holds Bunko's data is full: it serves the library without caching and refuses uploads until there is room."
                 .to_string(),
         ),
-        DiskState::Unknown => Some(
-            "The size and free space of the disk that holds Bunko's data cannot be read: the library budgets are their former defaults and no free space is kept."
-                .to_string(),
-        ),
+        DiskState::Unknown => Some(format!(
+            "The size and free space of the disk that holds Bunko's data cannot be read: {}.",
+            unknown_disk_text(d.sized_to)
+        )),
     };
     json!({
         "total_bytes": d.total,
@@ -906,6 +919,7 @@ fn index_json(i: &bunko_remote::upkeep::IndexStats) -> Value {
         U::Trimming => ("trimming", None),
         U::WaitingForRoom { need } => ("waiting-for-room", Some(need)),
         U::Retrying => ("retrying", None),
+        U::CheckpointPending => ("checkpoint-pending", None),
     };
     let detail = match i.upkeep {
         U::WaitingForRoom { need } => Some(format!(
@@ -918,6 +932,10 @@ fn index_json(i: &bunko_remote::upkeep::IndexStats) -> Value {
         }
         U::Retrying => Some(
             "Trimming or compacting the library index could not finish (the disk may be full); it is tried again in a few minutes."
+                .to_string(),
+        ),
+        U::CheckpointPending => Some(
+            "The library index is rewritten; its file shrinks when a reader lets go of it."
                 .to_string(),
         ),
         U::Done => None,
@@ -1056,6 +1074,11 @@ pub fn open_library_store(
         rc.dedup = lib.dedup;
         // Each series' OCR queue file and the marker's queue block (queue file v2 §6.10).
         rc.status_files = lib.status_files;
+        // A unit test's store never reads the real disk (its tune may set another).
+        #[cfg(test)]
+        {
+            rc.disk = bunko_remote::disk::DiskProbe::roomy();
+        }
         test_cloud::StoreTune::current().apply(&mut rc);
         #[cfg(feature = "testing")]
         test_cloud::apply_tune(&layout.base, &mut rc);
@@ -1582,6 +1605,47 @@ impl bunko_remote::token_dyn::TokenSourceDyn for DynToken {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An unreadable disk keeps no floor and shows none; the text follows the sizing
+    /// in force: as sized at start when the disk could be read then, else the former
+    /// defaults.
+    #[test]
+    fn an_unreadable_disk_says_which_budgets_are_in_force() {
+        use bunko_remote::room::{DiskReport, DiskState, Part};
+        let part = Part {
+            bytes: 0,
+            budget: Some(1),
+        };
+        let report = |sized_to| DiskReport {
+            total: None,
+            available: None,
+            floor: None,
+            sized_to,
+            state: DiskState::Unknown,
+            blobs: part,
+            spool: part,
+            zipdir: part,
+            index_file: part,
+            outbox: part,
+            outbox_hold: 0,
+        };
+        let later = disk_json(&report(Some(10_000_000_000)));
+        assert!(later["floor_bytes"].is_null(), "{later}");
+        let detail = later["detail"].as_str().unwrap();
+        assert!(
+            detail.contains("sized at start (to a 9.3 GiB disk)"),
+            "{detail}"
+        );
+        assert!(!detail.contains("former defaults"), "{detail}");
+        let never = disk_json(&report(None));
+        assert!(
+            never["detail"]
+                .as_str()
+                .unwrap()
+                .contains("former defaults"),
+            "{never}"
+        );
+    }
 
     /// Regression: the Storage panel's Lease showed Epoch and Last seen as "-" while
     /// this Bunko held the lease: they came only from another holder's marker.

@@ -295,6 +295,32 @@ impl Server {
         self.dav("PUT", path, headers, Some(bytes.to_vec())).await
     }
 
+    /// A PUT stating `len` bytes whose body is never sent: the first poll of it waits
+    /// half a minute and then fails. Answered within ten seconds, or the test fails.
+    async fn put_unread(&self, path: &str, len: u64) -> Resp {
+        let auth = base64::engine::general_purpose::STANDARD.encode("boss:pass1234");
+        let body = futures_util::stream::once(async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Err::<bytes::Bytes, _>(std::io::Error::other("the body was read"))
+        });
+        let send = self
+            .http
+            .put(format!("{}{path}", self.url))
+            .header("authorization", format!("Basic {auth}"))
+            .header("content-length", len.to_string())
+            .body(reqwest::Body::wrap_stream(body))
+            .send();
+        let r = tokio::time::timeout(Duration::from_secs(10), send)
+            .await
+            .expect("answered without the body")
+            .unwrap();
+        Resp {
+            status: r.status().as_u16(),
+            headers: r.headers().clone(),
+            body: r.bytes().await.unwrap().to_vec(),
+        }
+    }
+
     async fn admin_storage(&self) -> Value {
         let r = self
             .http
@@ -544,8 +570,10 @@ async fn a_put_longer_than_the_room_above_the_floor_is_507_before_its_body() {
     assert!(body.len() > 100, "{}", body.len());
     // 100 bytes above the floor (5 % of the disk): less than the body.
     SHORT_DISK_FREE.store((10u64 << 30) / 100 * 5 + 100, SeqCst);
+    // The body is never there to read (its first poll waits, then fails): the answer
+    // comes from the stated length alone.
     let r = server
-        .put("/mokuro-reader/Series/Vol%206.cbz", &body, &[])
+        .put_unread("/mokuro-reader/Series/Vol%206.cbz", body.len() as u64)
         .await;
     assert_eq!(r.status, 507, "{}", r.text());
     assert!(

@@ -102,6 +102,8 @@ bunko-dav.workspace = true
 axum.workspace = true
 http.workspace = true
 time.workspace = true
+# The archive-directory unit test reads the plans of the statements it traces.
+rusqlite = { workspace = true, features = ["trace"] }
 # tests/read_path.rs: real zips, parsed by the library's own reader.
 zip.workspace = true
 bunko-library.workspace = true

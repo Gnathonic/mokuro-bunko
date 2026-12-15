@@ -338,9 +338,10 @@ pub(crate) fn add_zipdir_stamp(conn: &Connection) -> rusqlite::Result<()> {
     }
 }
 
-/// A test's injected "no space" in the index: called with `"index open"` (before
-/// the file is opened), `"index schema"` (the schema change at open) and
-/// `"clear pending"`; `true` fails it as `SQLITE_FULL`.
+/// A test's injected "no space" in the index: called with `"store folders"` (before
+/// the store's folders are made), `"index open"` (before the file is opened),
+/// `"index schema"` (the schema change at open) and `"clear pending"`; `true` fails
+/// it for lack of room.
 #[derive(Clone)]
 pub struct IndexFault(pub std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>);
 

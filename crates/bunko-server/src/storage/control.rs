@@ -734,7 +734,7 @@ pub fn storage_problems(
     }
     // The disk under Bunko's own data (its caches, index and outbox), not the
     // provider's storage.
-    match disk.map(|d| (d.state, d.floor)) {
+    match disk.map(|d| (d.state, d.floor.unwrap_or_default())) {
         Some((bunko_remote::room::DiskState::Full, _)) => push(
             "storage-disk-full",
             "fail",
@@ -753,7 +753,10 @@ pub fn storage_problems(
         Some((bunko_remote::room::DiskState::Unknown, _)) => push(
             "storage-disk-unknown",
             "warn",
-            "The size of the server's disk cannot be read: the library's budgets are their former defaults and no free space is kept".into(),
+            format!(
+                "The size of the server's disk cannot be read: {}",
+                super::unknown_disk_text(disk.and_then(|d| d.sized_to))
+            ),
             Some("Bunko reads the disk that holds its data folder; a network volume that does not report its size has no free-space floor.".into()),
         ),
         _ => {}

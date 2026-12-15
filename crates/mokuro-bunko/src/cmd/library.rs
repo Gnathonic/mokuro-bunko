@@ -293,10 +293,13 @@ fn disk_line(d: &Value) -> Option<String> {
     .iter()
     .filter_map(|(k, l)| part(k, l))
     .collect();
+    // No floor figure while the disk cannot be read: none is kept.
+    let kept = n(&d["floor_bytes"]).map_or("no free space kept".to_string(), |f| {
+        format!("{} kept free", bytes(f))
+    });
     let mut line = format!(
-        "Disk:    {} ({free}, {} kept free); {}",
+        "Disk:    {} ({free}, {kept}); {}",
         text(&d["state"]).unwrap_or_else(|| "unknown".into()),
-        bytes(n(&d["floor_bytes"]).unwrap_or(0)),
         parts.join(", ")
     );
     if let Some(detail) = text(&d["detail"]) {

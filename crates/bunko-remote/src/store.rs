@@ -196,7 +196,8 @@ pub struct RemoteStoreConfig {
     /// How long the background upkeep waits after an attempt that could not finish
     /// (a full disk, no room to compact) before the next (default 10 min).
     pub upkeep_retry: Duration,
-    /// A test's injected "no space" in the index (at open, and clearing a pending op).
+    /// A test's injected "no space" at open (the store's folders, the index) and
+    /// clearing a pending op.
     #[doc(hidden)]
     pub index_fault: Option<crate::index::IndexFault>,
 }
@@ -840,9 +841,19 @@ impl<B: Backend> Core<B> {
 /// The store's databases: `state.sqlite`, the index, the cache tables' connection.
 type Databases = (Arc<StateDb>, Arc<Mutex<Index>>, Arc<CacheDb>);
 
-/// Open the store's databases: `state.sqlite`, then `index.sqlite` (the index and the
-/// cache tables' connection). `SQLITE_FULL` is `StorageFull`.
+/// Make the store's folders, then open its databases: `state.sqlite`, then
+/// `index.sqlite` (the index and the cache tables' connection). `SQLITE_FULL` is
+/// `StorageFull`.
 fn open_databases(dir: &Path, fault: Option<&crate::index::IndexFault>) -> io::Result<Databases> {
+    if fault.is_some_and(|f| (f.0)("store folders")) {
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            "making the store's folders: no space left on device (injected)",
+        ));
+    }
+    for d in ["outbox", "staging", "submissions", "lease"] {
+        std::fs::create_dir_all(dir.join(d))?;
+    }
     let state = Arc::new(StateDb::open(&dir.join("state.sqlite"))?);
     let index_path = dir.join("index.sqlite");
     let index = Index::open_with(&index_path, fault).map_err(crate::disk::sql_io)?;
@@ -895,18 +906,18 @@ impl<B: Backend> RemoteStore<B> {
 
     /// [`RemoteStore::open`] over a backend the caller keeps a handle to.
     pub fn open_shared(cfg: RemoteStoreConfig, backend: Arc<B>) -> io::Result<Arc<RemoteStore<B>>> {
+        // The store's folder only: its disk is measured, and the spool purged when it
+        // is under the floor, before anything else is made in it.
         std::fs::create_dir_all(&cfg.dir)?;
-        for d in ["outbox", "staging", "submissions", "lease"] {
-            std::fs::create_dir_all(cfg.dir.join(d))?;
-        }
-        // The disk's size (a failed probe, or a total of 0: unknown; the budgets are
-        // then the former defaults and no floor is kept).
+        // The disk's size (a failed probe, or a total under `SIZED_MIN`: unknown; the
+        // budgets are then the former defaults and no floor is kept).
         let space = match cfg.disk.space(&cfg.dir) {
-            Ok(s) if s.total > 0 => Some(s),
-            Ok(_) => {
+            Ok(s) if s.total >= crate::room::SIZED_MIN => Some(s),
+            Ok(s) => {
                 tracing::warn!(
-                    "{}'s disk reports a size of 0: the former default budgets, no free-space floor",
-                    cfg.dir.display()
+                    "{}'s disk reports a size of {} bytes: the former default budgets, no free-space floor",
+                    cfg.dir.display(),
+                    s.total
                 );
                 None
             }
@@ -928,7 +939,8 @@ impl<B: Backend> RemoteStore<B> {
             space.map(|s| s.total),
         );
         tracing::info!(?budgets, "cloud store disk budgets");
-        // A disk already under the floor, or too full to open the databases: the spool
+        // A disk already under the floor, or too full to make the store's folders or
+        // open its databases: the spool
         // (whole archives, downloads under way, all of it fetchable again) goes before
         // anything else. Never the outbox, staging or a database.
         let spool_dir = cfg.dir.join("spool");
@@ -1114,10 +1126,8 @@ impl<B: Backend> RemoteStore<B> {
                 cfg.disk.clone(),
                 {
                     let z = Arc::downgrade(&zipdir);
-                    Box::new(move || {
-                        if let Some(z) = z.upgrade() {
-                            z.rule_done();
-                        }
+                    Box::new(move |rule_done, guard| {
+                        z.upgrade().map_or(Ok(true), |z| z.settle(rule_done, guard))
                     })
                 },
             )),
@@ -1556,7 +1566,8 @@ impl<B: Backend> RemoteStore<B> {
         crate::room::DiskReport {
             total: space.map(|s| s.total),
             available: space.map(|s| s.available),
-            floor: b.floor,
+            floor: space.map(|_| b.floor),
+            sized_to: b.disk_total,
             state,
             blobs: Part {
                 bytes: self.core.blobs.stats().1,
@@ -2228,10 +2239,12 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
     }
 
     /// Room for `len` bytes above the free-space floor, after evicting the spool and
-    /// the blobs: a PUT that states its length is refused (507) before its body.
+    /// the blobs: a PUT that states its length is refused (507) before its body. A
+    /// length the disk could not hold above its floor even empty is refused before
+    /// anything is evicted.
     fn room_for(&self, p: &Path, len: u64) -> io::Result<()> {
         self.rel(p)?;
-        if self.core.room.make(len, None) {
+        if !self.core.room.never_fits(len) && self.core.room.make(len, None) {
             Ok(())
         } else {
             Err(bunko_store::local_disk_full(format!(
