@@ -22,6 +22,8 @@
 - **The main database's write-ahead log is held to 8 MiB** after each checkpoint,
   as the analytics database's already was, instead of keeping the largest size it
   ever reached.
+- **Compiling a long series resolves volume covers once per folder** instead of
+  rescanning the folder listing and rebuilding sidecar ownership for each volume.
 - **Dependencies are up to date.** bcrypt 0.19 (passwords set with any earlier
   release, 0.5.x included, sign in as before) and nine smaller updates, plus the image
   the libtorch packs are built in.
