@@ -1656,6 +1656,11 @@ async function saveUpgrade() {
 let genLoadSeq = 0;
 let genEpoch = 0;
 let genInFlight = 0;
+// A benchmark's "Apply these settings" waiting for the server's confirmation: the
+// refresh asks nothing meanwhile and drops an answer that arrives then (its own
+// guard: it supersedes no load, Save or Apply). The confirmation finds its row again
+// by id, so a list taken whole around it is no harm either.
+let genBenchApplying = 0;
 
 function genRequestStart() {
     genInFlight += 1;
@@ -1733,21 +1738,28 @@ function adoptGenerations(data) {
 let genStatsTimer = null;
 // True while the rows' volume counts are still being worked out.
 let genStatsPending = false;
+// Moves whenever a generations answer brings volume counts: a stats answer asked
+// before then is older than what is shown, and is dropped.
+let genCountsSeq = 0;
 
 // Fill in the rows' volume counts (done / total / skipped / by machine) once
 // the server has them. Only those fields are touched, so nothing being
 // edited is disturbed; asks again every few seconds while they are pending.
-async function loadGenerationStats(attempt) {
+// `background`: asked by the presets' refresh, which only shows: the status lines are
+// redrawn, not the editor.
+async function loadGenerationStats(attempt, background) {
     clearTimeout(genStatsTimer);
     const tries = attempt || 0;
+    const seq = genCountsSeq;
     let data;
     try {
         data = await apiGet('/ocr/generations/stats');
     } catch (err) {
         return;
     }
+    if (seq !== genCountsSeq) return;
     if (data.stats_pending) {
-        if (tries < 60) genStatsTimer = setTimeout(() => loadGenerationStats(tries + 1), 3000);
+        if (tries < 60) genStatsTimer = setTimeout(() => loadGenerationStats(tries + 1, background), 3000);
         return;
     }
     genStatsPending = false;
@@ -1761,7 +1773,8 @@ async function loadGenerationStats(attempt) {
         row.volumesByMachine = Object.assign({}, stats.volumes_by_machine);
     });
     if (typeof presetsCounts === 'function') presetsCounts(byId);
-    renderGenerations();
+    if (background && typeof presetsRenderStatus === 'function') presetsRenderStatus();
+    else renderGenerations();
 }
 
 function genRowFromServer(g, openById, machineById) {
@@ -1846,6 +1859,20 @@ function genRowFromServer(g, openById, machineById) {
 // processor's pools are filed under the row's id).
 const GEN_ALL = 'all';
 const GEN_MACHINES_CHANGED = 'The machines changed since this list was loaded. Reload to benchmark.';
+// The targets each such refusal was about, by its note's slot.
+const genBenchGone = {};
+
+// A refusal whose machines are all listed again is withdrawn. Whether any was.
+function genBenchGoneRecheck() {
+    let cleared = false;
+    Object.keys(genBenchGone).forEach((slot) => {
+        if (presetsUnlisted(genBenchGone[slot]).length) return;
+        if (genBenchNote[slot] === GEN_MACHINES_CHANGED) delete genBenchNote[slot];
+        delete genBenchGone[slot];
+        cleared = true;
+    });
+    return cleared;
+}
 
 function genHasMachineChoice(row) {
     return genProcessors.length > 0 && !!(row && row.id);
@@ -3418,6 +3445,13 @@ async function saveMachinePools(index) {
 
 function revertGenerations() {
     genServerError = null;
+    // An explicit Revert also leaves the preset preview (an Apply this load overtakes
+    // would otherwise leave it open, and the refresh paused behind it).
+    if (typeof presetState !== 'undefined') {
+        presetState.selected = null;
+        presetState.preview = null;
+        presetState.previewError = null;
+    }
     loadGenerations();
 }
 
@@ -3777,7 +3811,9 @@ async function startBench(index) {
     // the server's last answer): reload first.
     const gone = typeof presetsUnlisted === 'function' ? presetsUnlisted(targets) : [];
     if (gone.length) {
-        genBenchNote[benchSlot(key, all ? GEN_ALL : targets[0])] = GEN_MACHINES_CHANGED;
+        const noteSlot = benchSlot(key, all ? GEN_ALL : targets[0]);
+        genBenchNote[noteSlot] = GEN_MACHINES_CHANGED;
+        genBenchGone[noteSlot] = targets;
         benchRefreshAll();
         return;
     }
@@ -3849,7 +3885,7 @@ async function cancelBench(index) {
 // saved, same as any other edit (ADDENDUM 5: "Apply never saves by itself
 // any more").
 async function applyBench(index) {
-    const row = genRows[index];
+    let row = genRows[index];
     if (!row) return;
     const shown = benchResult(row);
     if (!shown || !shown.best) return;
@@ -3864,11 +3900,23 @@ async function applyBench(index) {
     const key = benchKeyFor(row);
     const measured = benchMeasuredOn(shown);
     const slot = benchSlot(key, measured);
+    const asked = row;
     let result;
+    genBenchApplying += 1;
     try {
         result = await apiGet(benchPath(key, measured));
     } catch (err) {
         genBenchNote[slot] = 'Could not confirm these settings: ' + err.message;
+        benchRefreshAll();
+        return;
+    } finally {
+        genBenchApplying -= 1;
+    }
+    // The list may have been loaded again meanwhile: the row as it is now, by id (a
+    // row not saved yet only while it is still the same row), its recipe checked again.
+    row = asked.id ? genRows.find((r) => r.id === asked.id) : (genRows.indexOf(asked) >= 0 ? asked : null);
+    if (!row) {
+        genBenchNote[slot] = 'Not applied: the model is no longer in the list.';
         benchRefreshAll();
         return;
     }

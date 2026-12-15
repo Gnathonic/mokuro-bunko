@@ -60,7 +60,15 @@ const gate = () => {
 // What the server answers now; tests change it as the server would. A GET takes the
 // answer as it is when asked and waits for the next gate in `getGates`, if any; Save
 // and Apply wait for theirs.
-const server = { list: answer(two, 'cpu-pair', ['g-2', 'g-1']), afterPut: null, getGates: [], putGate: null, applyGate: null, applyAnswer: null };
+const server = {
+    list: answer(two, 'cpu-pair', ['g-2', 'g-1']), afterPut: null, getGates: [], putGate: null, applyGate: null, applyAnswer: null,
+    // A dry run's change of the main file, when a test wants one.
+    primaryChange: null,
+    // A benchmark's confirmation (GET of a row's bench), held while `benchGate` is.
+    benchAnswer: null, benchGate: null,
+    // The volume counts answer, each request held by the next gate in `statsGates`.
+    stats: { generations: {} }, statsGates: [],
+};
 const queueStatus = {
     pending_count: 0, queue_order: 'generation', run_order: 'measured', level: 'detailed',
     generations: [{ id: 'g-2', name: 'charspot-small' }, { id: 'g-1', name: 'ppocr-manga' }],
@@ -100,7 +108,7 @@ try {
             if (body.dry_run) {
                 return route.fulfill({ json: { preview: {
                     preset: body.preset, label: 'Comprehensive', added: [], kept: [], turned_on: [], turned_off: [],
-                    downloads: [], primary_change: null, order: ['ppocr-manga', 'charspot-small', 'hayai-nova', 'nar-small'],
+                    downloads: [], primary_change: server.primaryChange, order: ['ppocr-manga', 'charspot-small', 'hayai-nova', 'nar-small'],
                     order_ids: ['g-1', 'g-2', 'g-3', 'g-4'], primary: 'g-1', order_reason: 'waiting',
                     configured_order: ['ppocr-manga', 'charspot-small', 'hayai-nova', 'nar-small'], changes: true,
                 } } });
@@ -111,9 +119,23 @@ try {
             if (server.applyGate) await server.applyGate.held;
             return route.fulfill({ json: now });
         }
+        if (/\/ocr\/generations\/[^/]+\/bench$/.test(path) && request.method() === 'GET' && server.benchAnswer) {
+            const now = server.benchAnswer;
+            if (server.benchGate) await server.benchGate.held;
+            return route.fulfill({ json: now });
+        }
+        if (path === '/_admin/api/ocr/generations/derive') {
+            // One stage, the one the tests' pools name.
+            return route.fulfill({ json: { stages: [{ key: 'engine', name: 'Engine', device: 'cpu', derived_workers: 1, derived_capacity: 2, max_workers: 8 }] } });
+        }
+        if (path === '/_admin/api/ocr/generations/stats') {
+            const now = server.stats;
+            const held = server.statsGates.shift();
+            if (held) await held.held;
+            return route.fulfill({ json: now });
+        }
         if (path.includes('/api/')) {
             if (request.method() === 'POST') posts.push(path);
-            if (path === '/_admin/api/ocr/generations/stats') return route.fulfill({ json: { generations: {} } });
             if (path === '/queue/api/status') return route.fulfill({ json: queueStatus });
             return route.fulfill({ json: {} });
         }
@@ -204,10 +226,19 @@ try {
     await run(() => presetsRefresh());
     assert.ok(!(await benchButton('charspot-small').isDisabled()), 'listed again');
 
-    // Saved elsewhere meanwhile (another preset, four models): said, not taken.
+    // Saved elsewhere meanwhile (another preset, four models): said beside Save, with
+    // the progress section closed and during a preview; not taken.
+    await run(() => { document.querySelector('.preset-status').open = false; });
     server.list = answer(four, 'compare', ['g-1', 'g-2', 'g-3', 'g-4']);
     await run(() => presetsRefresh());
-    assert.match(await page.locator('#preset-conflict').textContent(), /The saved models changed elsewhere\. Reload to see them; saving now would replace them\./);
+    const conflict = page.locator('#gen-conflict');
+    assert.ok(await conflict.isVisible(), 'the notice shows beside Save');
+    assert.equal(await conflict.textContent(), 'Saved OCR settings changed elsewhere. Reload to see them, or save to replace the settings you\u2019re editing.');
+    await page.locator('input[name="ocr-preset"][value="compare"]').check({ force: true, ...WAIT });
+    await until(() => presetState.selected === 'compare' && !!presetState.preview);
+    assert.ok(await conflict.isVisible(), 'and during a preview');
+    await page.locator('input[name="ocr-preset"][value="cpu-pair"]').check({ force: true, ...WAIT });
+    await until(() => presetState.selected === presetState.active);
     assert.equal(await run(() => genRows.length), 2, 'the editor is untouched');
     assert.equal(await run(() => presetState.active), 'cpu-pair');
     assert.deepEqual(await statusNames(), ['ppocr-manga', 'charspot-small'], 'the saved models this tab knows');
@@ -316,10 +347,171 @@ try {
     assert.equal(await run(() => presetState.selected), 'compare', 'the picker shows the active preset');
     assert.ok(await page.locator('input[name="ocr-preset"][value="compare"]').isChecked());
     const polled = gets;
-    await run(() => presetsRefresh());
-    assert.equal(gets, polled + 1, 'the refresh still asks');
+    await run(() => presetsPollTick());
+    await waitGets(polled + 1);
+    await until(() => presetState.pollSeq > 0 && genInFlight === 0);
     await run(() => saveGenerations());
     assert.deepEqual(puts.at(-1).generations.map((g) => g.id), ['g-2', 'g-1', 'g-3', 'g-4']);
+
+    // An Apply overtaken by a Revert that still reads the list from before it: the
+    // preview goes with the Revert and the timer's refresh asks again.
+    server.list = answer(two, 'cpu-pair', ['g-2', 'g-1']);
+    await run(() => loadGenerations());
+    server.applyAnswer = answer(four, 'compare', ['g-1', 'g-2', 'g-3', 'g-4']);
+    server.applyGate = gate();
+    await page.locator('input[name="ocr-preset"][value="compare"]').check({ force: true, ...WAIT });
+    await until(() => presetState.selected === 'compare' && !!presetState.preview);
+    const appliedEarly = page.waitForRequest((r) => r.url().endsWith('/ocr/generations/preset') && !r.postDataJSON().dry_run, WAIT);
+    await page.locator('[data-preset-act="apply"]').click(WAIT);
+    await appliedEarly;
+    await run(() => revertGenerations());
+    await until(() => genInFlight === 1);
+    server.applyGate.open();
+    server.applyGate = null;
+    server.applyAnswer = null;
+    await until(() => !presetState.applying);
+    assert.equal(await run(() => presetState.selected), 'cpu-pair', 'the preview went with the Revert');
+    const ticked = gets;
+    await run(() => presetsPollTick());
+    await waitGets(ticked + 1);
+
+    // A benchmark's "Apply these settings" waiting for its confirmation: the refresh
+    // asks nothing meanwhile, and the settings land on the row as it is now.
+    server.list = answer(two, 'cpu-pair', ['g-2', 'g-1']);
+    await run(() => loadGenerations());
+    const tuning = (spec) => ({
+        state: 'done', started_at: '2026-12-01T00:00:00Z', finished_at: '2026-12-01T00:05:00Z',
+        can_apply: true, processor: 'local', spec,
+        best: { stage_workers: { engine: 2 }, queue_capacity: {}, stage_device: {} },
+    });
+    const confirmApply = async (between) => {
+        server.benchAnswer = await run((r) => {
+            const row = genRows.find((g) => g.id === 'g-1');
+            const result = Object.assign({}, r, { spec: genSpecFor(row, 'local') });
+            genBenchLast[benchSlot('g-1', 'local')] = result;
+            return result;
+        }, tuning(null));
+        server.benchGate = gate();
+        const asked = page.waitForRequest((r) => r.method() === 'GET' && new URL(r.url()).pathname.endsWith('/ocr/generations/g-1/bench'), WAIT);
+        await run(() => { window.applying = applyBench(genRows.findIndex((g) => g.id === 'g-1')); });
+        await asked;
+        await between();
+        server.benchGate.open();
+        await run(() => window.applying);
+        server.benchAnswer = null;
+        server.benchGate = null;
+    };
+    await confirmApply(async () => {
+        const quiet = gets;
+        await run(() => presetsRefresh());
+        assert.equal(gets, quiet, 'no refresh while a confirmation is out');
+    });
+    await until(() => !genRows.find((g) => g.id === 'g-1').stagesStale);
+    assert.deepEqual(await run(() => genRows.find((g) => g.id === 'g-1').pools.stage_workers), { engine: 2 });
+    assert.equal(await run(() => genIsDirty()), true, 'applied in the editor, waiting for Save');
+    // The list loaded again meanwhile (a Revert): the settings land on the row by id.
+    await run(() => loadGenerations());
+    await confirmApply(() => run(() => loadGenerations()));
+    assert.deepEqual(await run(() => genRows.find((g) => g.id === 'g-1').pools.stage_workers), { engine: 2 }, 'on the row loaded since');
+    // Loaded again with another recipe for the row: nothing is applied.
+    await run(() => loadGenerations());
+    const otherRecipe = two.map((g) => (g.id === 'g-1' ? Object.assign({}, g, { engine: 'nar-small', detector: 'animetext-blocks', effective_detector: 'animetext-blocks' }) : g));
+    await confirmApply(async () => {
+        server.list = answer(otherRecipe, 'custom', ['g-1', 'g-2']);
+        await run(() => loadGenerations());
+    });
+    assert.deepEqual(await run(() => genRows.find((g) => g.id === 'g-1').pools.stage_workers), {}, 'another recipe: not applied');
+    assert.match(await run(() => genBenchNote[benchSlot('g-1', 'local')]), /^Not applied: /);
+    assert.equal(await run(() => genIsDirty()), false);
+
+    // A refresh answered after a preview opened leaves the preview, and its main-file
+    // confirmation, as the owner has them.
+    server.list = answer(two, 'cpu-pair', ['g-2', 'g-1']);
+    await run(() => loadGenerations());
+    await run(() => { document.getElementById('gen-custom').open = true; });
+    await page.locator('[data-act="up"][data-idx="1"]').click(WAIT);
+    const lateReply = gate();
+    server.getGates.push(lateReply);
+    const beforePreview = gets;
+    await run(() => { window.lateForPreview = presetsRefresh(); });
+    await waitGets(beforePreview + 1);
+    server.primaryChange = { text: 'New volumes get their main file from hayai-nova.' };
+    await page.locator('input[name="ocr-preset"][value="compare"]').check({ force: true, ...WAIT });
+    await page.locator('#preset-confirm-primary').check(WAIT);
+    lateReply.open();
+    await run(() => window.lateForPreview);
+    assert.ok(await page.locator('#preset-confirm-primary').isChecked(), 'still confirmed');
+    server.primaryChange = null;
+    await page.locator('input[name="ocr-preset"][value="cpu-pair"]').check({ force: true, ...WAIT });
+    await until(() => presetState.selected === presetState.active);
+
+    // A volume counts answer asked before newer counts arrived never takes them back.
+    await run(() => {
+        const ask = apiGet;
+        window.statsSettled = 0;
+        // Counted after the caller's own continuation: a later task.
+        apiGet = async (path) => {
+            try {
+                return await ask(path);
+            } finally {
+                if (path === '/ocr/generations/stats') setTimeout(() => { window.statsSettled += 1; }, 0);
+            }
+        };
+    });
+    const oldStats = gate();
+    server.statsGates.push(oldStats);
+    server.stats = { generations: { 'g-1': { volumes_done: 1, volumes_total: 10 } } };
+    server.list = answer(two, 'cpu-pair', ['g-2', 'g-1'], { stats_pending: true });
+    const statsAsked = page.waitForRequest((r) => r.url().endsWith('/ocr/generations/stats'), WAIT);
+    await run(() => { genStatsPending = false; return presetsRefresh(); });
+    await statsAsked;
+    server.list = answer(counted, 'cpu-pair', ['g-2', 'g-1']);
+    await run(() => presetsRefresh());
+    assert.match(await statusItem('ppocr-manga').textContent(), /6 of 10 volumes/);
+    oldStats.open();
+    await until(() => window.statsSettled >= 1);
+    assert.match(await statusItem('ppocr-manga').textContent(), /6 of 10 volumes/, 'not rolled back');
+    // A current one, asked by the refresh while the editor is edited: the progress
+    // lines take it, the editor is not drawn again.
+    assert.equal(await run(() => genIsDirty()), true);
+    await run(() => { document.querySelector('.gen[data-idx="0"]').dataset.drawn = 'before the counts'; });
+    server.stats = { generations: { 'g-1': { volumes_done: 7, volumes_total: 10 } } };
+    server.list = answer(two, 'cpu-pair', ['g-2', 'g-1'], { stats_pending: true });
+    await run(() => { genStatsPending = false; return presetsRefresh(); });
+    await until(() => window.statsSettled >= 2);
+    assert.match(await statusItem('ppocr-manga').textContent(), /7 of 10 volumes/);
+    assert.equal(await run(() => document.querySelector('.gen[data-idx="0"]').dataset.drawn), 'before the counts');
+    server.stats = { generations: {} };
+    await run(() => revertGenerations());
+    await until(() => genInFlight === 0 && !genIsDirty());
+
+    // The editor's own Benchmark & tune all: a processor the server stopped listing is
+    // never asked, the reason is shown, and it goes once the processor is back.
+    const box = { name: 'box', local: false, catalog: { engines: ['ppocr-manga', 'charspot-small'], devices: [{ id: 'cpu', label: 'CPU' }] } };
+    server.list = answer(two, 'cpu-pair', ['g-2', 'g-1'], { processors: [box] });
+    await run(() => loadGenerations());
+    await run((p) => {
+        document.getElementById('gen-custom').open = true;
+        const row = genRows.find((g) => g.id === 'g-1');
+        row.machinePools.box = p;
+        row.machine = GEN_ALL;
+        row.open = true;
+        renderGenerations();
+    }, pools);
+    server.list = answer(two, 'cpu-pair', ['g-2', 'g-1'], { processors: [] });
+    await run(() => presetsRefresh());
+    const benchPosts = posts.length;
+    const editorBench = page.locator('.gen[data-idx="0"] [data-act="bench-start"]');
+    assert.match(await editorBench.textContent(), / all$/);
+    await editorBench.click(WAIT);
+    assert.equal(posts.slice(benchPosts).filter((p) => p.endsWith('/bench')).length, 0, 'nothing posted: ' + JSON.stringify(posts.slice(benchPosts)));
+    const gone = page.locator('.gen[data-idx="0"] .bench-bar__note').filter({ hasText: 'The machines changed since this list was loaded' });
+    assert.ok(await gone.isVisible(), 'the reason is shown');
+    server.list = answer(two, 'cpu-pair', ['g-2', 'g-1'], { processors: [box] });
+    await run(() => presetsRefresh());
+    assert.equal(await gone.count(), 0, 'withdrawn once the processor is back');
+    server.list = answer(two, 'cpu-pair', ['g-2', 'g-1']);
+    await run(() => revertGenerations());
 
     await page.goto('http://localhost/queue/');
     await page.waitForSelector('#run-order:not([hidden])', WAIT);

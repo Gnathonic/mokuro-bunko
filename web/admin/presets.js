@@ -15,7 +15,7 @@
 // ============================================
 
 const PRESET_POLL_MS = 15000;
-const PRESET_CONFLICT = 'The saved models changed elsewhere. Reload to see them; saving now would replace them.';
+const PRESET_CONFLICT = 'Saved OCR settings changed elsewhere. Reload to see them, or save to replace the settings you\u2019re editing.';
 
 const presetState = {
     active: null,      // `preset` of the last generations answer
@@ -54,6 +54,8 @@ function presetsAdopt(data) {
     presetState.savedPreset = data.preset || null;
     presetState.savedKey = presetsKeyOf(presetState.savedPreset, presetState.savedRows);
     presetState.conflict = false;
+    genCountsSeq += 1;
+    genBenchGoneRecheck();
     if (!presetState.selected || changed) {
         presetState.selected = presetState.active;
         presetState.preview = null;
@@ -149,7 +151,17 @@ function presetsSyncCustom() {
 
 // ---- rendering ------------------------------------------------------------
 
+// The notice that the saved settings changed elsewhere: beside Save models, outside
+// the progress section and any preview.
+function presetsShowConflict() {
+    const note = document.getElementById('gen-conflict');
+    if (!note) return;
+    note.hidden = !presetState.conflict;
+    note.textContent = presetState.conflict ? PRESET_CONFLICT : '';
+}
+
 function presetsRender() {
+    presetsShowConflict();
     const mount = document.getElementById('ocr-preset-mount');
     if (!mount || !presetState.catalog) return;
     const estimates = presetsList().map(presetEstimate);
@@ -448,7 +460,6 @@ function presetStatusHtml() {
     return (
         '<details class="preset-status fold-tech"' + (running ? ' open' : '') + '>' +
         '<summary>Model progress and benchmarks' + (running ? ' · Benchmark running' : '') + '</summary>' +
-        (presetState.conflict ? '<p class="preset-warn" role="status" id="preset-conflict">' + escapeHtml(PRESET_CONFLICT) + '</p>' : '') +
         '<p class="form-hint">' + presetRunOrderHint() + ' When several processors have tested a model, its speed is their combined rate. ' +
         'Benchmarking pauses the OCR queue while Bunko tests pages from your library.</p>' +
         '<ol class="preset-status__list">' + items.join('') + '</ol></details>'
@@ -612,7 +623,7 @@ document.addEventListener('keydown', (event) => {
 // by row id; nothing a Save, Apply or Benchmark is built from, and the editor is never
 // marked clean. A saved configuration changed elsewhere meanwhile is said, not taken.
 async function presetsRefresh() {
-    if (genInFlight > 0) return;
+    if (genInFlight > 0 || genBenchApplying > 0) return;
     const epoch = genEpoch;
     const mine = ++presetState.pollSeq;
     let data;
@@ -621,7 +632,11 @@ async function presetsRefresh() {
     } catch (err) {
         return;
     }
-    if (epoch !== genEpoch || mine !== presetState.pollSeq || genInFlight > 0) return;
+    if (epoch !== genEpoch || mine !== presetState.pollSeq ||
+        genInFlight > 0 || genBenchApplying > 0) return;
+    // A preview opened meanwhile is left as the owner has it (its confirmation box
+    // included): the next refresh, once it is closed, brings this news.
+    if (presetState.selected !== presetState.active) return;
     if (!data || !data.preset_catalog) return;
     if (!genIsDirty() && !genProcessorDraftsDirty()) {
         adoptGenerations(data);
@@ -629,13 +644,16 @@ async function presetsRefresh() {
     }
     presetState.rates = data.layer_rates || {};
     presetState.runOrder = data.run_order || null;
-    Object.assign(presetState.counts, presetsCountsOf(data.generations));
+    const counts = presetsCountsOf(data.generations);
+    if (Object.keys(counts).length) genCountsSeq += 1;
+    Object.assign(presetState.counts, counts);
     presetState.listed = presetsListedOf(data);
     presetState.conflict = presetsKeyOf(data.preset, presetsSavedRowsOf(data)) !== presetState.savedKey;
     if (data.stats_pending && !genStatsPending) {
         genStatsPending = true;
-        loadGenerationStats();
+        loadGenerationStats(0, true);
     }
+    if (genBenchGoneRecheck()) benchRefreshAll();
     presetsRender();
     // The editor's speed lines, in place.
     document.querySelectorAll('.gen[data-idx]').forEach((item) => {
@@ -647,10 +665,12 @@ async function presetsRefresh() {
 
 // While a preset is active and the section is on screen, it is refreshed now and
 // then: the rates and the run order change as measurements arrive.
-window.setInterval(() => {
+function presetsPollTick() {
     if (document.hidden || !presetState.active || presetState.active === 'custom') return;
     const mount = document.getElementById('ocr-preset-mount');
     if (!mount || mount.offsetParent === null) return;
     if (presetState.selected !== presetState.active) return;
     presetsRefresh();
-}, PRESET_POLL_MS);
+}
+
+window.setInterval(presetsPollTick, PRESET_POLL_MS);

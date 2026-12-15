@@ -2352,6 +2352,17 @@ details[open] > .bench-res__summary::before {
     color: var(--text-muted);
 }
 
+/* The saved settings changed in another tab: beside Save models. */
+.gen-conflict {
+    margin: 0.5rem 0 0;
+    font-size: 0.8125rem;
+    color: var(--warning);
+}
+
+.gen-conflict[hidden] {
+    display: none;
+}
+
 .preset-warn {
     display: block;
     font-size: 0.75rem;
