@@ -21,7 +21,7 @@ const presetState = {
     catalog: null,     // `preset_catalog`
     rates: {},         // `layer_rates`, by row id
     runOrder: null,    // `run_order`: {ids, names, configured_ids, reason}
-    generations: [],   // the rows as the server sent them
+    generations: [],   // the rows as the server sent them (saved, not the editor's)
     selected: null,    // the card picked here (may differ from `active`)
     preview: null,     // the dry run of `selected`
     previewError: null,
@@ -120,7 +120,7 @@ function presetsRenderStatus() {
     if (status && expanded) status.open = true;
     if (status && focus) {
         const action = focus.dataset.presetAct;
-        const target = action && status.querySelector('[data-preset-act="' + action + '"][data-idx="' + focus.dataset.idx + '"]');
+        const target = action && focus.dataset.id && status.querySelector('[data-preset-act="' + action + '"][data-id="' + CSS.escape(focus.dataset.id) + '"]');
         (target || status.querySelector('summary')).focus({ preventScroll: true });
     }
     panel.querySelectorAll('[data-preset-act]').forEach((el) => {
@@ -219,8 +219,8 @@ function presetPanelHtml() {
 function presetCustomSwitchHtml() {
     return (
         '<div class="preset-preview">' +
-        '<p>Keep these models and switch to <strong>Custom</strong>? They will run in the order you list them ' +
-        'instead of fastest first by measured speed.</p>' +
+        '<p>Keep these models and switch to <strong>Custom</strong>? They will run in the order you list them, ' +
+        'whatever is measured, instead of fastest first by measured speed.</p>' +
         '<div class="gen-actions">' +
         '<button type="button" class="btn btn--primary btn--sm" data-preset-act="apply"' + (presetState.applying ? ' disabled' : '') + '>Switch to Custom</button>' +
         '<button type="button" class="btn btn--secondary btn--sm" data-preset-act="cancel">Cancel</button>' +
@@ -265,10 +265,12 @@ function presetChangesHtml(pv, checkboxId) {
             pv.downloads.map((d) => escapeHtml(d.model + ' ' + d.size)).join(', ') + '.</p></details>');
     }
     if (pv.order && pv.order.length > 1) {
-        parts.push('<p class="form-hint">Run order: ' + escapeHtml(pv.order.join(' → ')) + ' (' +
+        const ids = pv.order_ids || [];
+        const names = pv.order.map((n, i) => (pv.primary && ids[i] === pv.primary ? n + ' (main file)' : n));
+        parts.push('<p class="form-hint">Run order with the speeds measured now: ' + escapeHtml(names.join(' → ')) + ' (' +
             (pv.order_reason === 'measured'
-                ? 'fastest first, by measured speed'
-                : 'the starting order until every model has a measured speed, then fastest first') +
+                ? 'fastest first, by measured speed; it follows new measurements'
+                : 'the configured order until every model has a measured speed, then fastest first') +
             ').</p>');
     }
     if (!pv.changes) parts.push('<p class="form-hint">The list already holds this preset; applying it only marks it active.</p>');
@@ -305,8 +307,8 @@ function presetRunRows(rows) {
 // What the order of the list below means.
 function presetRunOrderHint() {
     const why = presetState.runOrder && presetState.runOrder.reason;
-    if (why === 'measured') return 'Models appear in the order they run: fastest first, by measured speed.';
-    if (why === 'waiting') return 'Models appear in the order they run: as listed until every model has a measured speed, then fastest first.';
+    if (why === 'measured') return 'Models appear in the order they run: fastest first, by measured speed (models within about a tenth of each other\'s speed keep their places).';
+    if (why === 'waiting') return 'Models appear in the order they run: their configured order until every model has a measured speed, then fastest first.';
     return 'Models appear in the order they run.';
 }
 
@@ -314,19 +316,27 @@ function presetRunOrderHint() {
 // Benchmark & tune (the editor's own, run on the row's machine) with its live
 // progress.
 function presetStatusHtml() {
-    const rows = presetRunRows((typeof genRows !== 'undefined' ? genRows : []).filter((r) => r.enabled && !r.retired && r.id));
-    if (!rows.length) return '';
+    // The saved rows (what runs), not the editor's: an unsaved edit changes nothing here
+    // until it is saved.
+    const saved = presetRunRows(presetState.generations.filter((g) => g.id && g.enabled !== false && !g.retired));
+    if (!saved.length) return '';
     let running = false;
-    const items = rows.map((row) => {
-        const index = genRows.indexOf(row);
-        const rate = presetRateOf(row.id);
-        const live = typeof benchLive === 'function' && !genIsAll(row) ? benchLive(row) : null;
-        const active = typeof genIsAll === 'function' && genIsAll(row)
+    const items = saved.map((g) => {
+        // The editor's row of the same id: its live benchmark and its volume counts. An
+        // action needs one (a row deleted in the editor, not yet saved, has none).
+        const row = (typeof genRows !== 'undefined' ? genRows : []).find((r) => r.id === g.id) || null;
+        const rate = presetRateOf(g.id);
+        const live = row && typeof benchLive === 'function' && !genIsAll(row) ? benchLive(row) : null;
+        const active = row && typeof genIsAll === 'function' && genIsAll(row)
             ? benchActiveMachines(row).length > 0 : benchIsActive(live);
+        const hold = typeof g.precision_hold === 'string' && g.precision_hold ? g.precision_hold : null;
+        const done = row ? row.volumesDone : g.volumes_done;
+        const total = row ? row.volumesTotal : g.volumes_total;
         let state;
-        if (row.precisionHold) state = 'on hold: ' + row.precisionHold;
-        else if (row.volumesTotal !== null && row.volumesTotal !== undefined) state = (row.volumesDone || 0) + ' of ' + row.volumesTotal + ' volumes';
+        if (hold) state = 'on hold: ' + hold;
+        else if (total !== null && total !== undefined) state = (done || 0) + ' of ' + total + ' volumes';
         else state = genStatsPending ? 'Counting volumes…' : 'Progress unavailable';
+        const off = row ? '' : ' disabled title="Removed in the editor: save or revert the editor first"';
         let bench;
         if (active) {
             running = true;
@@ -334,21 +344,22 @@ function presetStatusHtml() {
             bench = '<span class="preset-bench" role="status"><span class="bench-run__spin" aria-hidden="true"></span>' +
                 escapeHtml(where.head + (where.time ? ' (' + where.time + ')' : '')) +
                 (live && live.progress && live.progress.rate_text ? escapeHtml(' · ' + live.progress.rate_text + ' so far') : '') +
-                '</span> <button type="button" class="btn btn--secondary btn--sm" data-preset-act="bench-cancel" data-idx="' + index + '">Cancel</button>' +
+                '</span> <button type="button" class="btn btn--secondary btn--sm" data-preset-act="bench-cancel" data-id="' + escapeHtml(g.id) + '"' + off + '>Cancel</button>' +
                 (live && where.note ? '<span class="preset-dim preset-bench__note">' + escapeHtml(where.note) + '</span>' : '');
         } else {
-            bench = '<button type="button" class="btn btn--secondary btn--sm" data-preset-act="bench" data-idx="' + index + '"' +
-                ' title="Times this layer on real pages from your library, then tunes its pools; the OCR queue pauses meanwhile">Benchmark &amp; tune</button>';
+            bench = '<button type="button" class="btn btn--secondary btn--sm" data-preset-act="bench" data-id="' + escapeHtml(g.id) + '"' +
+                (off || ' title="Times this layer on real pages from your library, then tunes its pools; the OCR queue pauses meanwhile"') + '>Benchmark &amp; tune</button>';
         }
         return (
             '<li class="preset-status__item">' +
-            '<span class="preset-status__name">' + escapeHtml(row.name) +
+            '<span class="preset-status__name">' + escapeHtml(g.name) +
+            (g.primary ? ' <span class="preset-dim">writes the main file</span>' : '') +
             '</span>' +
             '<span class="preset-status__state">' + escapeHtml(state) + '</span>' +
             '<span class="preset-rate">' + escapeHtml(rate.rate || rate.text) +
             (rate.basis ? ' <span class="preset-dim">' + escapeHtml(rate.basis) + '</span>' : '') + '</span>' +
             '<span class="preset-status__bench">' + bench + '</span>' +
-            presetMemoryOf(row.engine).map((w) => '<span class="preset-warn" role="note">' + escapeHtml(w) + '</span>').join('') +
+            presetMemoryOf(g.engine).map((w) => '<span class="preset-warn" role="note">' + escapeHtml(w) + '</span>').join('') +
             '</li>'
         );
     });
@@ -399,6 +410,7 @@ async function presetApply() {
     }
     presetState.applying = true;
     presetsRender();
+    const seq = ++genLoadSeq;
     try {
         const result = await apiPost('/ocr/generations/preset', {
             preset: id,
@@ -406,7 +418,7 @@ async function presetApply() {
         });
         presetState.selected = null;
         presetState.preview = null;
-        adoptGenerations(result);
+        if (seq === genLoadSeq) adoptGenerations(result);
         const label = (presetById(id) || { label: id }).label;
         showToast(liveApplyMessage(result, 'Preset ' + label + ' saved'), result?.restart_required ? 'warning' : 'success');
         if (typeof loadUpgrade === 'function') loadUpgrade();
@@ -429,8 +441,14 @@ function onPresetAction(event) {
         presetState.preview = null;
         presetState.previewError = null;
         presetsRender();
-    } else if (act === 'bench') startBench(parseInt(el.dataset.idx, 10));
-    else if (act === 'bench-cancel') cancelBench(parseInt(el.dataset.idx, 10));
+    } else if (act === 'bench' || act === 'bench-cancel') {
+        // The saved row's place in the editor, found by its id now: the editor may have
+        // moved since this list was drawn.
+        const index = genRows.findIndex((r) => r.id && r.id === el.dataset.id);
+        if (index < 0) return;
+        if (act === 'bench') startBench(index);
+        else cancelBench(index);
+    }
 }
 
 // ---- the editor's rows and its Add menu -------------------------------------
@@ -498,14 +516,44 @@ document.addEventListener('keydown', (event) => {
     }
 });
 
-// While a preset is active and the section is on screen, the list is read again
-// now and then: the rates and the run order change as measurements arrive (the
-// list itself does not; an editor with unsaved edits is left alone).
+// The background refresh: the rates, the run order and the saved rows' state, by id.
+// It never rebuilds the editor (whatever is being edited there stays as it is), and
+// its answer is dropped when a load, Save or Apply started after it was asked
+// (genLoadSeq): theirs is newer. Only a list changed elsewhere, with nothing edited
+// here, is taken whole.
+async function presetsRefresh() {
+    const seq = genLoadSeq;
+    let data;
+    try {
+        data = await apiGet('/ocr/generations');
+    } catch (err) {
+        return;
+    }
+    if (seq !== genLoadSeq || !data || !data.preset_catalog) return;
+    const active = presetById(data.preset) ? data.preset : 'custom';
+    if (active !== presetState.active) {
+        if (typeof genIsDirty === 'function' && !genIsDirty()) adoptGenerations(data);
+        return;
+    }
+    presetState.catalog = data.preset_catalog;
+    presetState.rates = data.layer_rates || {};
+    presetState.runOrder = data.run_order || null;
+    presetState.generations = data.generations || [];
+    presetsRender();
+    // The editor's speed lines, in place.
+    document.querySelectorAll('.gen[data-idx]').forEach((item) => {
+        const row = genRows[parseInt(item.dataset.idx, 10)];
+        const line = item.querySelector('.gen__rate');
+        if (row && line) line.outerHTML = presetsRowRateHtml(row);
+    });
+}
+
+// While a preset is active and the section is on screen, it is refreshed now and
+// then: the rates and the run order change as measurements arrive.
 window.setInterval(() => {
     if (document.hidden || !presetState.active || presetState.active === 'custom') return;
     const mount = document.getElementById('ocr-preset-mount');
     if (!mount || mount.offsetParent === null) return;
     if (presetState.selected !== presetState.active) return;
-    if (typeof genIsDirty === 'function' && genIsDirty()) return;
-    loadGenerations();
+    presetsRefresh();
 }, PRESET_POLL_MS);

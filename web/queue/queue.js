@@ -844,9 +844,8 @@
   // most layers they can be reading at once), whatever the server has to
   // report this second. Between two volumes it reports nothing for their
   // layer -- a volume still starting has delivered no pages -- so a layer a
-  // machine is still holding keeps its last known line, and in the row it
-  // had. A row with nothing to say says so with a dash.
-  var speedRows = [];
+  // machine is still holding keeps its last known line. The lines come in
+  // the order the layers run. A row with nothing to say says so with a dash.
   var speedKnown = {};
 
   function renderSpeed(data) {
@@ -871,17 +870,16 @@
       lines = 0;
     }
     speedKnown = known;
-    var rows = [];
-    for (var i = 0; i < lines; i++) {
-      var had = speedRows[i];
-      rows.push(had != null && had in known ? had : null);
-    }
-    Object.keys(known).forEach(function (name) {
-      if (rows.indexOf(name) >= 0) return;
-      var free = rows.indexOf(null);
-      if (free >= 0) rows[free] = name;
+    // The lines are filled in the order the layers run (`generations`), a layer the
+    // list does not name after them; the number of lines stays.
+    var order = (data.generations || []).map(function (gen) { return gen.name || ""; });
+    var named = Object.keys(known).sort(function (a, b) {
+      var i = order.indexOf(a);
+      var j = order.indexOf(b);
+      return (i < 0 ? order.length : i) - (j < 0 ? order.length : j);
     });
-    speedRows = rows;
+    var rows = [];
+    for (var i = 0; i < lines; i++) rows.push(i < named.length ? named[i] : null);
     reconcile(
       $speedList,
       rows.map(function (name) { return name == null ? null : known[name]; }),
@@ -1096,14 +1094,14 @@
       : "in their configured order";
     if (order === "volume") {
       return (
-        "Next job first. Each volume runs on one machine, its jobs back to back" +
+        "Next job first. Each volume usually runs on one machine, its jobs back to back" +
         (generations.length > 1 ? " through its generations " + how : "") +
         "; volumes start in the order their first job would come, series taking turns, each in reading order."
       );
     }
     return (
       "Next job first." +
-      (generations.length > 1 ? " Generations run " + how + ";" : "") +
+      (generations.length > 1 ? " Among the jobs a machine can run, generations come " + how + ";" : "") +
       " series take turns, each in reading order."
     );
   }

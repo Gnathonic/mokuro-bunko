@@ -1647,12 +1647,21 @@ async function saveUpgrade() {
     }
 }
 
+// Every intentional read or write of the list (a load, Save, a preset applied) takes
+// the next number; an answer that arrives after a later one started is dropped, so a
+// slow reply never puts back an older list. The presets' background refresh takes no
+// number and never rebuilds the editor (presetsRefresh).
+let genLoadSeq = 0;
+
 async function loadGenerations() {
+    const seq = ++genLoadSeq;
     try {
         const data = await apiGet('/ocr/generations');
+        if (seq !== genLoadSeq) return;
         genLoadError = null;
         adoptGenerations(data);
     } catch (err) {
+        if (seq !== genLoadSeq) return;
         genLoadError = err.message;
         renderGenerations();
     }
@@ -2192,8 +2201,8 @@ function genRowHtml(row, index) {
 
 // What the order means, on the arrows that change it: the one-line intro
 // above the list leaves it to them.
-const GEN_ORDER_TIP = 'In Custom, generations run in list order: every volume gets the top row before any gets the next, ' +
-    'and the top row runs at full priority, the rest behind it. Moving a row makes the list Custom.';
+const GEN_ORDER_TIP = 'In Custom, generations run in list order: among the jobs a machine can run, the top row\'s come first ' +
+    '(in volume order, within each volume), the rest behind it. Moving a row makes the list Custom.';
 
 function genIconButton(act, index, glyph, label, disabled, tip) {
     return (
@@ -3363,9 +3372,10 @@ function revertGenerations() {
 
 async function saveGenerations() {
     const note = document.getElementById('gen-save-note');
+    const seq = ++genLoadSeq;
     try {
         const result = await apiPut('/ocr/generations', { generations: genPutRows() });
-        adoptGenerations(result);
+        if (seq === genLoadSeq) adoptGenerations(result);
         const message = liveApplyMessage(result, 'OCR models saved');
         note.textContent = message + '.';
         note.hidden = false;
