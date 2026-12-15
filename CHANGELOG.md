@@ -10,6 +10,15 @@
   an installed 0.8.0-beta.2 pack keeps working and an update downloads no new pack.
   The speed-ups inside the pack (the libtorch and Vulkan recognizers) reach a pack
   installed with this release: a new install, or `mokuro-bunko install-ocr --force`.
+  - CharSpot NMS skips IoU calculation for boxes separated on either axis when all
+    batch coordinates lie within the finite non-overflowing bound, falling back to
+    the full reference path otherwise.
+  - AnimeText area downscaling uses exact checked integer accumulation on unit-weight
+    spans and peeled four-column `f64x4` accumulation on fractional scales, keeping
+    bit-identical canvas bytes.
+  - PP-OCR CTC row argmax scans blocks with ordered greater-than masks against the
+    current maximum instead of per-block horizontal reductions, keeping exact class
+    and probability bits while staying compatible with the browser package.
 - **The server's web pages and their scripts revalidate instead of downloading
   again.**
   - `/_static` and `/catalog` answer with an `ETag` and send 304 for a matching
