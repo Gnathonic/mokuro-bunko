@@ -369,11 +369,14 @@ impl PropfindCache {
         &self,
         body: impl FnOnce(&mut dyn FnMut(&str)) + Send + 'static,
     ) -> Option<Hit> {
-        let _slot = self.slots.clone().acquire_owned().await.ok()?;
-        let entry = bunko_core::mem::spawn_blocking(move || compress(Compression::fast(), body))
-            .await
-            .ok()
-            .flatten()?;
+        let slot = self.slots.clone().acquire_owned().await.ok()?;
+        let entry = bunko_core::mem::spawn_blocking(move || {
+            let _slot = slot;
+            compress(Compression::fast(), body)
+        })
+        .await
+        .ok()
+        .flatten()?;
         Some(Hit { entry })
     }
 
@@ -390,11 +393,14 @@ impl PropfindCache {
             let hit = self.live(body).await?;
             return Some(respond(hit, String::new(), true));
         }
-        let _slot = self.slots.clone().acquire_owned().await.ok()?;
-        let out = bunko_core::mem::spawn_blocking(move || compress_identity(body))
-            .await
-            .ok()
-            .flatten()?;
+        let slot = self.slots.clone().acquire_owned().await.ok()?;
+        let out = bunko_core::mem::spawn_blocking(move || {
+            let _slot = slot;
+            compress_identity(body)
+        })
+        .await
+        .ok()
+        .flatten()?;
         match out {
             LiveIdentity::Raw(xml) => {
                 let total = xml.len() as u64;
@@ -460,11 +466,13 @@ impl PropfindCache {
         let epoch = self.state.lock().epoch;
         let roots = self.roots.clone();
         let k = key.to_string();
-        let entry = bunko_core::mem::spawn_blocking(move || Self::generate(&roots, &k))
-            .await
-            .ok()
-            .flatten();
-        drop(slot);
+        let entry = bunko_core::mem::spawn_blocking(move || {
+            let _slot = slot;
+            Self::generate(&roots, &k)
+        })
+        .await
+        .ok()
+        .flatten();
         if let Some(e) = &entry {
             self.insert(key, e.clone(), epoch);
         }
@@ -503,12 +511,14 @@ impl PropfindCache {
             let epoch = this.state.lock().epoch;
             let roots = this.roots.clone();
             let k = key.clone();
-            if let Ok(Some(entry)) =
-                bunko_core::mem::spawn_blocking(move || Self::generate(&roots, &k)).await
+            if let Ok(Some(entry)) = bunko_core::mem::spawn_blocking(move || {
+                let _slot = slot;
+                Self::generate(&roots, &k)
+            })
+            .await
             {
                 this.insert(&key, entry, epoch);
             }
-            drop(slot);
             this.state.lock().refreshing.remove(&key);
         });
     }

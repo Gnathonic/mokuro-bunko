@@ -428,3 +428,96 @@ async fn live_respond_matches_old_across_cap_boundaries_and_concurrent_permits()
     );
     assert_eq!(cache.usage().0, 0);
 }
+
+/// I3: Dropping/cancelling `GENERATION_SLOTS` awaiting `live_respond` futures (both
+/// identity and gzip) while their blocking walks are still running must NOT release the
+/// generation permits until those blocking workers finish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_live_requests_hold_generation_permits_until_workers_exit() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Barrier, mpsc};
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let roots = Roots {
+        library: tmp.path().to_path_buf(),
+        users: tmp.path().to_path_buf(),
+        history: Default::default(),
+    };
+    let cache = PropfindCache::new(CacheConfig::default(), roots);
+
+    for gzip in [false, true] {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let release = Arc::new(Barrier::new(GENERATION_SLOTS + 1));
+
+        let mut tasks = Vec::new();
+        for _ in 0..GENERATION_SLOTS {
+            let cache = Arc::clone(&cache);
+            let tx = entered_tx.clone();
+            let barrier = Arc::clone(&release);
+            tasks.push(tokio::spawn(async move {
+                let _ = cache
+                    .live_respond(gzip, move |feed| {
+                        let _ = tx.send(());
+                        barrier.wait();
+                        feed("<D:response><D:href>/slow</D:href></D:response>");
+                    })
+                    .await;
+            }));
+        }
+
+        // Wait until all GENERATION_SLOTS blocking workers are actively inside their walks.
+        bunko_core::mem::spawn_blocking(move || {
+            for _ in 0..GENERATION_SLOTS {
+                entered_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("worker did not enter");
+            }
+        })
+        .await
+        .unwrap();
+
+        // Cancel every awaiting request future while the blocking workers are still blocked.
+        for t in &tasks {
+            t.abort();
+        }
+        for t in tasks {
+            let _ = t.await;
+        }
+
+        // Start a fifth request: it must NOT enter its blocking walk while the four
+        // cancelled workers are still running.
+        let fifth_entered = Arc::new(AtomicUsize::new(0));
+        let fifth_entered2 = Arc::clone(&fifth_entered);
+        let cache5 = Arc::clone(&cache);
+        let fifth = tokio::spawn(async move {
+            cache5
+                .live_respond(gzip, move |feed| {
+                    fifth_entered2.fetch_add(1, Ordering::SeqCst);
+                    feed("<D:response><D:href>/fifth</D:href></D:response>");
+                })
+                .await
+                .unwrap()
+        });
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let entered_early = fifth_entered.load(Ordering::SeqCst);
+
+        // Always release the barrier before asserting so blocked workers exit cleanly even
+        // on failure.
+        let release2 = Arc::clone(&release);
+        bunko_core::mem::spawn_blocking(move || {
+            release2.wait();
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            entered_early, 0,
+            "gzip={gzip}: fifth worker entered while {GENERATION_SLOTS} cancelled walks were still running"
+        );
+        let resp = fifth.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::MULTI_STATUS);
+        assert_eq!(fifth_entered.load(Ordering::SeqCst), 1);
+    }
+}
