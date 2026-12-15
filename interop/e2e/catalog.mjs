@@ -1012,6 +1012,95 @@ async function runTests() {
             await context.close();
         }
 
+        // --- S30 reveal guard: revealing while next series is loading or errored must not rebuild previous series ---
+        {
+            const baseNowMs = 1_700_000_000_000;
+            const baseNowSec = Math.floor(baseNowMs / 1000);
+            const seriesA = largeLibrary[0].name;
+            const seriesB = largeLibrary[1].name;
+            let seriesBSeenResolve = null;
+            const seriesBSeen = new Promise((r) => { seriesBSeenResolve = r; });
+            let releaseSeriesB = null;
+            const seriesBHold = new Promise((r) => { releaseSeriesB = r; });
+
+            const { context, page, errors } = await createStubContext(browser, REPO_WEB, {
+                seriesList: largeLibrary.slice(0, 10),
+                volumeCount: 5,
+                initialOcrStatus: {
+                    active: true,
+                    series: seriesA,
+                    volume: 'Volume 02',
+                    percent: 42,
+                    eta_seconds: 120,
+                    updated_at: baseNowSec,
+                },
+                seriesHandler: async (route, name) => {
+                    if (name === seriesB) {
+                        seriesBSeenResolve();
+                        await seriesBHold;
+                        return route.fulfill({ status: 404, body: '' });
+                    }
+                    return route.fulfill({ json: { name, volumes: buildStubVolumes(name, 5) } });
+                },
+            });
+
+            await page.clock.install({ time: baseNowMs - 100 });
+            await page.clock.pauseAt(baseNowMs);
+            await page.addInitScript(() => {
+                let hidden = false;
+                Object.defineProperty(document, 'hidden', { get: () => hidden, configurable: true });
+                Object.defineProperty(document, 'visibilityState', { get: () => (hidden ? 'hidden' : 'visible'), configurable: true });
+                window.__setHidden = (next) => {
+                    hidden = next;
+                    document.dispatchEvent(new Event('visibilitychange'));
+                };
+            });
+
+            await page.goto('http://localhost/catalog/#' + encodeURIComponent(seriesA));
+            await page.waitForSelector('.volume-card[data-volume="Volume 02"] .volume-card__badge--progress');
+
+            // Navigate by hash to B with B's /series response held; hide and reveal before B settles.
+            await page.evaluate((b) => { window.location.hash = '#' + encodeURIComponent(b); }, seriesB);
+            await seriesBSeen;
+            assert.match(await page.textContent('#catalog-grid'), /Loading/);
+            assert.equal(await page.locator('.volume-card[data-volume]').count(), 0);
+
+            await page.evaluate(() => {
+                window.__setHidden(true);
+                window.__setHidden(false);
+            });
+            assert.match(
+                await page.textContent('#catalog-grid'),
+                /Loading/,
+                'reveal while next series is loading must keep Loading visible',
+            );
+            assert.equal(
+                await page.locator('.volume-card[data-volume]').count(),
+                0,
+                'reveal while next series is loading must not rebuild previous series cards',
+            );
+
+            // Let B return 404; hide and reveal again -> error must remain with zero volume cards.
+            releaseSeriesB();
+            await page.waitForFunction(() => /Error: Series not found/.test(document.getElementById('catalog-grid')?.textContent || ''));
+            await page.evaluate(() => {
+                window.__setHidden(true);
+                window.__setHidden(false);
+            });
+            assert.match(
+                await page.textContent('#catalog-grid'),
+                /Error: Series not found/,
+                'reveal after failed navigation must keep error visible',
+            );
+            assert.equal(
+                await page.locator('.volume-card[data-volume]').count(),
+                0,
+                'reveal after failed navigation must not rebuild previous series cards',
+            );
+
+            assert.deepEqual(errors, [], 'no page errors');
+            await context.close();
+        }
 
         console.log('catalog.mjs: all tests passed');
     } finally {

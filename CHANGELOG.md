@@ -20,8 +20,8 @@
     and `Vary: Accept-Encoding` on those four file types. They are still sent whole,
     uncompressed and without 304.
 - **The catalog does less work when you search, sort or return to the series
-  list.** All matches appear immediately. The time-remaining display stops
-  updating in hidden tabs and catches up when you return.
+  list.** All matches appear immediately. The catalog skips one-second ETA
+  updates in hidden tabs and refreshes the estimate when you return.
 - **The main database's write-ahead log is held to 8 MiB** after each checkpoint,
   as the analytics database's already was, instead of keeping the largest size it
   ever reached.

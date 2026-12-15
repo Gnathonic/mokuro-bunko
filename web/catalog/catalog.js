@@ -63,7 +63,8 @@ document.addEventListener('DOMContentLoaded', () => {
     startOcrStatusPolling();
     startEtaTicker();
     document.addEventListener('visibilitychange', () => {
-        if (!document.hidden && currentView === 'series' && ocrStatus && ocrStatus.active) {
+        if (!document.hidden && currentView === 'series' && ocrStatus && ocrStatus.active
+            && grid.querySelector('.volume-card[data-volume]')) {
             updateVolumeOcrBadges();
         }
     });
