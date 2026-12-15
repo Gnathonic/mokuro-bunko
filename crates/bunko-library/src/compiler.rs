@@ -700,8 +700,12 @@ pub fn compile_series_volumes(
     let gen_before = backing_store
         .as_ref()
         .and_then(|s| s.listing_generation(&series.path));
-    let scan = sidecar::Listed::scan_complete(&series.path);
-    let listing = scan.listed;
+    let (listing, complete_entries) = if gen_before.is_some() {
+        let scan = sidecar::Listed::scan_complete(&series.path);
+        (scan.listed, scan.entries)
+    } else {
+        (sidecar::Listed::of(&series.path).unwrap_or_default(), None)
+    };
     let listed_ctx = sidecar::ListedContext::new(&listing);
     let folder = listed_ctx.folder();
     // The freeze: the series folder a member of a group at the root, or the volume of
@@ -710,17 +714,22 @@ pub fn compile_series_volumes(
         fsutil::listed_groups(root, true).is_some_and(|(_, groups)| groups.is_frozen(&series.title))
     });
     let groups = fsutil::fold_groups(&series.path, listing.entries());
-    // Reuse the complete listing only when the backing store certifies that neither
-    // its directory entries, staging overlay, nor case winners changed since the scan
-    // (remote indexed stores; plain local folders return None and keep the second scan).
-    let archives = match (gen_before, scan.entries) {
-        (Some(before), Some(entries))
-            if backing_store
-                .as_ref()
-                .and_then(|s| s.listing_generation(&series.path))
-                == Some(before) =>
-        {
-            reachable_archive_names(&series.path, entries)
+    // Reuse the complete listing only when the same mounted store certifies that neither
+    // its directory entries, staging overlay, nor case winners changed across the scan
+    // and live winner/file-type selection (remote indexed stores; plain local folders
+    // return None, skip RawEntry allocation, and keep the second scan).
+    let archives = match (backing_store.as_ref(), gen_before, complete_entries) {
+        (Some(store_before), Some(before), Some(entries)) => {
+            let candidates = reachable_archive_names(&series.path, entries);
+            let still_stable = bunko_store::store_for(&series.path).is_some_and(|store_after| {
+                std::sync::Arc::ptr_eq(store_before, &store_after)
+                    && store_after.listing_generation(&series.path) == Some(before)
+            });
+            if still_stable {
+                candidates
+            } else {
+                archive_names(&series.path)
+            }
         }
         _ => archive_names(&series.path),
     };
@@ -1233,8 +1242,12 @@ mod tests {
         fn case_winner(&self, _parent: &Path, fold: &str) -> Option<String> {
             self.winners.lock().unwrap().get(fold).cloned()
         }
-        fn listing_generation(&self, _dir: &Path) -> Option<u64> {
-            *self.generation.lock().unwrap()
+        fn listing_generation(&self, _dir: &Path) -> Option<bunko_store::ListingStamp> {
+            (*self.generation.lock().unwrap()).map(|own_changes| bunko_store::ListingStamp {
+                data_version: 1,
+                own_changes,
+                staging_gen: 0,
+            })
         }
     }
 
@@ -1365,6 +1378,159 @@ mod tests {
         let renamed = compile_series_volumes(&folder, None, false).unwrap();
         assert!(renamed.iter().any(|e| e.volume_title == "v1"));
         assert!(!renamed.iter().any(|e| e.volume_title == "V1"));
+    }
+
+    /// I2 regression test: initially `A.cbz` and `a.cbz` are both files (`A.cbz` wins).
+    /// When a concurrent mutation fires during the live `case_winner` lookup — removing
+    /// `A.cbz`, replacing `a.cbz` with a directory, and advancing the generation — the
+    /// compiler must detect the post-winner generation change, fall back to
+    /// `archive_names`, and never compile the directory `a.cbz` as an archive.
+    #[test]
+    fn post_winner_mutation_never_compiles_directory_from_stale_file_type() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let series = dir.path().join("S");
+        bunko_store::fs::create_dir(&series).unwrap();
+        let zip = stored_zip(&["001.jpg"]);
+        bunko_store::fs::write(series.join("A.cbz"), &zip).unwrap();
+        if bunko_store::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(series.join("a.cbz"))
+            .is_err()
+        {
+            // Case-insensitive filesystem cannot hold both `A.cbz` and `a.cbz`.
+            return;
+        }
+        bunko_store::fs::write(series.join("a.cbz"), &zip).unwrap();
+
+        struct RacingWinnerStore {
+            inner: bunko_store::LocalStore,
+            series: PathBuf,
+            generation: std::sync::Mutex<u64>,
+            armed: AtomicBool,
+            winner_calls: std::sync::atomic::AtomicUsize,
+        }
+
+        impl bunko_store::LibraryStore for RacingWinnerStore {
+            fn root(&self) -> &Path {
+                self.inner.root()
+            }
+            fn caps(&self) -> bunko_store::Caps {
+                let mut caps = self.inner.caps();
+                caps.remote = true;
+                caps
+            }
+            fn metadata(&self, p: &Path) -> std::io::Result<Meta> {
+                self.inner.metadata(p)
+            }
+            fn symlink_metadata(&self, p: &Path) -> std::io::Result<Meta> {
+                self.inner.symlink_metadata(p)
+            }
+            fn read_dir(&self, p: &Path) -> std::io::Result<bunko_store::ReadDir> {
+                self.inner.read_dir(p)
+            }
+            fn canonicalize(&self, p: &Path) -> std::io::Result<PathBuf> {
+                self.inner.canonicalize(p)
+            }
+            fn read_link(&self, p: &Path) -> std::io::Result<PathBuf> {
+                self.inner.read_link(p)
+            }
+            fn open(&self, p: &Path) -> std::io::Result<bunko_store::fs::File> {
+                self.inner.open(p)
+            }
+            fn local_path(
+                &self,
+                p: &Path,
+                expect: Option<&bunko_store::Version>,
+            ) -> std::io::Result<bunko_store::LocalPath> {
+                self.inner.local_path(p, expect)
+            }
+            fn open_with(
+                &self,
+                p: &Path,
+                o: &bunko_store::fs::OpenOptions,
+            ) -> std::io::Result<bunko_store::fs::File> {
+                self.inner.open_with(p, o)
+            }
+            fn publish(
+                &self,
+                staged: &Path,
+                dest: &Path,
+                w: &bunko_store::WriteIntent,
+            ) -> std::io::Result<bunko_store::Published> {
+                self.inner.publish(staged, dest, w)
+            }
+            fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+                self.inner.rename(from, to)
+            }
+            fn copy(&self, from: &Path, to: &Path) -> std::io::Result<u64> {
+                self.inner.copy(from, to)
+            }
+            fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+                self.inner.remove_file(p)
+            }
+            fn remove_dir(&self, p: &Path) -> std::io::Result<()> {
+                self.inner.remove_dir(p)
+            }
+            fn remove_dir_all(&self, p: &Path) -> std::io::Result<()> {
+                self.inner.remove_dir_all(p)
+            }
+            fn create_dir(&self, p: &Path) -> std::io::Result<()> {
+                self.inner.create_dir(p)
+            }
+            fn create_dir_all(&self, p: &Path) -> std::io::Result<()> {
+                self.inner.create_dir_all(p)
+            }
+            fn watch(
+                &self,
+                sink: bunko_store::WatchSink,
+            ) -> std::io::Result<bunko_store::WatchGuard> {
+                self.inner.watch(sink)
+            }
+            fn case_winner(&self, parent: &Path, fold: &str) -> Option<String> {
+                if parent == self.series && fold == "a.cbz" {
+                    // First call is `fold_groups`; second call is inside `reachable_archive_names`.
+                    let n = self.winner_calls.fetch_add(1, Ordering::SeqCst);
+                    if n == 1 && self.armed.swap(false, Ordering::SeqCst) {
+                        // Simulate a concurrent feed commit removing A.cbz, replacing a.cbz
+                        // with a directory, and bumping the generation.
+                        let _ = self.inner.remove_file(&self.series.join("A.cbz"));
+                        let _ = self.inner.remove_file(&self.series.join("a.cbz"));
+                        let _ = self.inner.create_dir(&self.series.join("a.cbz"));
+                        *self.generation.lock().unwrap() += 1;
+                        return Some("a.cbz".into());
+                    }
+                }
+                None
+            }
+            fn listing_generation(&self, _dir: &Path) -> Option<bunko_store::ListingStamp> {
+                Some(bunko_store::ListingStamp {
+                    data_version: 1,
+                    own_changes: *self.generation.lock().unwrap(),
+                    staging_gen: 0,
+                })
+            }
+        }
+
+        let store = std::sync::Arc::new(RacingWinnerStore {
+            inner: bunko_store::LocalStore::new(dir.path()),
+            series: series.clone(),
+            generation: std::sync::Mutex::new(1),
+            armed: AtomicBool::new(true),
+            winner_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let _mount = bunko_store::mount(store);
+        let folder = SeriesFolder {
+            title: "S".into(),
+            path: series,
+        };
+        let compiled = compile_series_volumes(&folder, None, false).unwrap();
+        assert!(
+            compiled.is_empty(),
+            "directory `a.cbz` must never be compiled as an archive, got: {compiled:?}"
+        );
     }
 
     fn stored_zip(entries: &[&str]) -> Vec<u8> {

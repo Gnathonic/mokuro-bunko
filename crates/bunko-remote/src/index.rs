@@ -326,10 +326,18 @@ fn soft<T>(r: rusqlite::Result<T>, what: &str) -> Option<T> {
 }
 
 impl Index {
-    /// Total DML row changes applied through this connection since open: strictly
-    /// increases on every committed index mutation (entries, nodes, winners).
-    pub fn total_changes(&self) -> u64 {
-        self.conn.total_changes()
+    /// `(PRAGMA data_version, total_changes)` on this persistent connection:
+    /// `data_version` changes whenever another connection or process commits to
+    /// `index.sqlite`, while `total_changes` strictly increases on every DML row
+    /// modification made through this connection. Returns `None` if `data_version`
+    /// cannot be queried.
+    pub fn change_stamp(&self) -> Option<(i64, u64)> {
+        let data_version = soft(
+            self.conn
+                .pragma_query_value(None, "data_version", |r| r.get::<_, i64>(0)),
+            "data_version",
+        )?;
+        Some((data_version, self.conn.total_changes()))
     }
 
     /// Open (or create) the index at `path`, in WAL mode.
@@ -667,9 +675,15 @@ impl Index {
 
     /// The entries directly under `eid`, by name.
     pub fn children(&self, eid: i64) -> Vec<Entry> {
+        soft(self.try_children(eid), "children").unwrap_or_default()
+    }
+
+    /// Fallible version of [`Index::children`] for callers that must distinguish an
+    /// empty folder from a SQLite read or row-decoding error.
+    pub fn try_children(&self, eid: i64) -> rusqlite::Result<Vec<Entry>> {
         let sql =
             format!("SELECT {ENTRY_COLS} FROM entry e WHERE e.parent_eid = ?1 ORDER BY e.name");
-        self.entries(&sql, params![eid], "children")
+        self.try_entries(&sql, params![eid])
     }
 
     /// The case variants under `parent_eid` whose fold is `fold`, oldest created
@@ -976,15 +990,15 @@ impl Index {
         .unwrap_or_default()
     }
 
+    fn try_entries(&self, sql: &str, p: impl rusqlite::Params) -> rusqlite::Result<Vec<Entry>> {
+        self.conn.prepare_cached(sql).and_then(|mut s| {
+            s.query_map(p, entry_from_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+    }
+
     fn entries(&self, sql: &str, p: impl rusqlite::Params, what: &str) -> Vec<Entry> {
-        soft(
-            self.conn.prepare_cached(sql).and_then(|mut s| {
-                s.query_map(p, entry_from_row)?
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            }),
-            what,
-        )
-        .unwrap_or_default()
+        soft(self.try_entries(sql, p), what).unwrap_or_default()
     }
 
     /// The entry a node is part of (as winner, member or shadowed duplicate).
