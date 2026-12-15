@@ -70,6 +70,12 @@ async fn a_remote_processor_is_benchmarked_through_the_admin_api() {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let stop = services.stop.clone();
     services.ocr.start(stop.child_token());
+    // This test runs a fast fake processor configured with a 0.3 s window.
+    services
+        .ocr
+        .ask(|s| s.bench_min_window_seconds = 0.3)
+        .await
+        .unwrap();
     let server = tokio::spawn(bunko_server::serve::serve(
         listener,
         app,

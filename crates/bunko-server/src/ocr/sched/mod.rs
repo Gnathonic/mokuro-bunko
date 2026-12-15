@@ -464,6 +464,9 @@ pub struct Scheduler {
     pub claim_seq: u64,
     pub autobench: AutobenchState,
     pub bench: BenchState,
+    /// Minimum emission window required to certify a full benchmark trial (20 s in production;
+    /// test harnesses running short-window fake processors override this explicitly).
+    pub bench_min_window_seconds: f64,
     pub internal: VecDeque<Msg>,
     pub stopping: bool,
     pub pending_cache: PendingCache,
@@ -587,6 +590,7 @@ impl Scheduler {
             claim_seq: 0,
             autobench: AutobenchState::default(),
             bench: BenchState::default(),
+            bench_min_window_seconds: bunko_sched::bench::BENCH_MIN_WINDOW_SECONDS,
             internal: VecDeque::new(),
             stopping: false,
             pending_cache: None,

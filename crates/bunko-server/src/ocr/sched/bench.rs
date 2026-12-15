@@ -5,7 +5,7 @@
 //! holds and pre-empts that machine's OCR while its line runs, follows the `bench_*`
 //! events, completes the result the way `_read_composed` did and stores it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use bunko_core::generations::{Generation, parse_bench_spec};
@@ -494,13 +494,14 @@ fn table_to_apply(
 }
 
 /// Verified whole-table projection for Apply: preserves every pin whose key was not
-/// searched or omitted by the runner, only resetting a pin to `"auto"` when the search
-/// ran that key and the winning trial actually ran at a different width.
+/// actually searched (or omitted by the runner), only resetting a pin to `"auto"` when
+/// that specific key was verified as searched and the winning trial actually ran at a
+/// different width.
 fn table_to_apply_verified(
     best: Option<&Value>,
     pins: &std::collections::BTreeMap<String, u32>,
     ran: Option<&Value>,
-    searched: bool,
+    searched_keys: &HashSet<String>,
 ) -> Map<String, Value> {
     let mut table: Map<String, Value> = best
         .and_then(Value::as_object)
@@ -514,7 +515,7 @@ fn table_to_apply_verified(
         if table.contains_key(key) {
             continue;
         }
-        if !searched {
+        if !searched_keys.contains(key) {
             table.insert(key.clone(), json!(pin));
             continue;
         }
@@ -586,11 +587,13 @@ fn whitelist_width_coverage(v: Option<&Value>) -> Option<Value> {
     let performed = obj.get("performed").and_then(Value::as_bool)?;
     let completed = obj.get("completed").and_then(Value::as_bool)?;
     let stop_reason = whitelist_reason(obj.get("stop_reason")).unwrap_or_default();
+    let searched_keys = whitelist_string_vec(obj.get("searched_keys")).unwrap_or_default();
     Some(json!({
         "required": required,
         "performed": performed,
         "completed": completed,
         "stop_reason": stop_reason,
+        "searched_keys": searched_keys,
     }))
 }
 
@@ -613,37 +616,91 @@ fn whitelist_coverage(v: Option<&Value>) -> Option<Map<String, Value>> {
     (!out.is_empty()).then_some(out)
 }
 
-fn validate_full_coverage(cov: &Map<String, Value>, precision_only: bool) -> bool {
-    for phase in ["precision", "engine_placement", "detect_placement"] {
+fn phase_stop_is_failure(reason: &str) -> bool {
+    matches!(
+        reason,
+        "deadline"
+            | "measurement_failed"
+            | "failed_emissions"
+            | "short_window"
+            | "zero_span"
+            | "timeout"
+            | "no_emissions"
+            | "insufficient_data"
+            | "all_load_failed"
+            | "no_candidates"
+            | "quick_preview"
+    )
+}
+
+fn validate_full_coverage(
+    cov: &Map<String, Value>,
+    precision_only: bool,
+    min_window: f64,
+    req_precision: &[String],
+    req_engine: &[String],
+    req_detect: &[String],
+) -> bool {
+    let min_w = (min_window - 1e-3).max(0.0);
+    let measured_ok =
+        as_float(cov.get("measured_window_seconds")).is_some_and(|w| w.is_finite() && w >= min_w);
+    let target_ok =
+        as_float(cov.get("target_window_seconds")).is_some_and(|w| w.is_finite() && w >= min_w);
+    if !measured_ok || !target_ok {
+        return false;
+    }
+
+    for (phase, req) in [
+        ("precision", req_precision),
+        ("engine_placement", req_engine),
+        ("detect_placement", req_detect),
+    ] {
         let Some(p) = cov.get(phase).and_then(Value::as_object) else {
             return false;
         };
+        let required = p.get("required").and_then(Value::as_bool).unwrap_or(false);
         let done = p.get("done").and_then(Value::as_bool).unwrap_or(false);
         let skipped_empty = p
             .get("skipped")
             .and_then(Value::as_array)
             .is_some_and(Vec::is_empty);
         let stop_reason = p.get("stop_reason").and_then(Value::as_str).unwrap_or("");
-        if !done || !skipped_empty || stop_reason == "deadline" {
+        if !done || !skipped_empty || phase_stop_is_failure(stop_reason) {
             return false;
         }
-        let expected = p
+        let expected: Vec<&str> = p
             .get("expected")
             .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let tried = p
-            .get("tried")
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let completed: Vec<&str> = p
+            .get("completed")
             .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let load_failed = p
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let load_failed: Vec<&str> = p
             .get("load_failed")
             .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        for cand in expected {
-            if !tried.contains(cand) && !load_failed.contains(cand) {
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        if !req.is_empty() {
+            if !required || completed.is_empty() {
+                return false;
+            }
+            for cand in req {
+                if !expected.contains(&cand.as_str()) {
+                    return false;
+                }
+            }
+        }
+        if required && (expected.is_empty() || completed.is_empty()) {
+            return false;
+        }
+        for cand in &expected {
+            let in_completed = completed.contains(cand);
+            let in_load_failed = load_failed.contains(cand);
+            if in_completed == in_load_failed {
+                // Must be in exactly one of `completed` or `load_failed` — never merely `tried`.
                 return false;
             }
         }
@@ -654,13 +711,140 @@ fn validate_full_coverage(cov: &Map<String, Value>, precision_only: bool) -> boo
     let completed = w.get("completed").and_then(Value::as_bool).unwrap_or(false);
     let performed = w.get("performed").and_then(Value::as_bool).unwrap_or(false);
     let stop_reason = w.get("stop_reason").and_then(Value::as_str).unwrap_or("");
-    if !completed || stop_reason == "deadline" {
+    if !completed || phase_stop_is_failure(stop_reason) {
         return false;
     }
     if precision_only && performed {
         return false;
     }
     true
+}
+
+fn rate_matches(a: f64, b: f64) -> bool {
+    a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-3 * b.abs().max(1.0)
+}
+
+fn trial_matches_full_window(t: &Map<String, Value>, min_window: f64) -> bool {
+    trial_is_clean(t)
+        && t.get("short_window") != Some(&json!(true))
+        && as_float(t.get("window_seconds"))
+            .is_some_and(|w| w.is_finite() && w >= (min_window - 1e-3).max(0.0))
+}
+
+fn trial_matches_pools(t: &Map<String, Value>, pools: &bunko_core::generations::Pools) -> bool {
+    if let Some(sw) = t.get("stage_workers").and_then(Value::as_object) {
+        for (k, pin) in &pools.stage_workers {
+            if let Some(v) = sw.get(k)
+                && int_of(v) != Some(i64::from(*pin))
+            {
+                return false;
+            }
+        }
+    }
+    if let Some(qc) = t.get("queue_capacity").and_then(Value::as_object) {
+        for (k, pin) in &pools.queue_capacity {
+            if let Some(v) = qc.get(k)
+                && int_of(v) != Some(i64::from(*pin))
+            {
+                return false;
+            }
+        }
+    }
+    if let Some(sd) = t.get("stage_device").and_then(Value::as_object) {
+        for (k, pin) in &pools.stage_device {
+            if pin.is_empty() || pin == "auto" {
+                continue;
+            }
+            if let Some(v) = sd.get(k).and_then(Value::as_str)
+                && v != pin
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn best_tables_match_winner(best_in: &Map<String, Value>, winner: &Map<String, Value>) -> bool {
+    for table_key in ["stage_workers", "queue_capacity"] {
+        if let Some(best_tbl) = best_in.get(table_key).and_then(Value::as_object)
+            && !best_tbl.is_empty()
+        {
+            let Some(win_tbl) = winner.get(table_key).and_then(Value::as_object) else {
+                return false;
+            };
+            for (k, v) in best_tbl {
+                let Some(n) = int_of(v).filter(|n| *n > 0) else {
+                    return false;
+                };
+                if win_tbl.get(k).and_then(int_of) != Some(n) {
+                    return false;
+                }
+            }
+        }
+    }
+    if let Some(best_dev) = best_in.get("stage_device").and_then(Value::as_object)
+        && !best_dev.is_empty()
+    {
+        let Some(win_dev) = winner.get("stage_device").and_then(Value::as_object) else {
+            return false;
+        };
+        for (k, v) in best_dev {
+            let Some(dev) = v.as_str().filter(|s| !s.is_empty()) else {
+                return false;
+            };
+            if win_dev.get(k).and_then(Value::as_str) != Some(dev) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn verified_searched_keys(
+    cov_map: &Map<String, Value>,
+    trials: &[Map<String, Value>],
+    best_in: &Map<String, Value>,
+    min_window: f64,
+) -> HashSet<String> {
+    let declared: HashSet<String> = cov_map
+        .get("width_search")
+        .and_then(|w| w.get("searched_keys"))
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if declared.is_empty() {
+        return HashSet::new();
+    }
+    let mut widths_seen: HashMap<String, HashSet<i64>> = HashMap::new();
+    for t in trials {
+        if !trial_matches_full_window(t, min_window) {
+            continue;
+        }
+        if let Some(sw) = t.get("stage_workers").and_then(Value::as_object) {
+            for (k, v) in sw {
+                if let Some(n) = int_of(v).filter(|n| *n > 0) {
+                    widths_seen.entry(k.clone()).or_default().insert(n);
+                }
+            }
+        }
+    }
+    let best_keys: HashSet<&str> = best_in
+        .get("stage_workers")
+        .and_then(Value::as_object)
+        .map(|o| o.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    declared
+        .into_iter()
+        .filter(|k| {
+            widths_seen.get(k).is_some_and(|s| s.len() >= 2) || best_keys.contains(k.as_str())
+        })
+        .collect()
 }
 
 fn whitelist_numeric_table(v: Option<&Value>) -> Map<String, Value> {
@@ -1986,27 +2170,36 @@ impl Scheduler {
             return reject(out, "capability_mismatch", Value::Null);
         }
 
-        // 2. Check mode and spec_echo when supplied by the processor.
-        if let Some(m) = event.get("mode").and_then(Value::as_str)
+        // 2. Check mode and spec_echo: required on CAP_BENCH_MODES machines, checked whenever supplied.
+        let reported_mode = event.get("mode").and_then(Value::as_str);
+        if supports_modes {
+            if reported_mode != Some(run.mode.as_str()) {
+                return reject(out, "mode_mismatch", Value::Null);
+            }
+        } else if let Some(m) = reported_mode
             && m != run.mode.as_str()
         {
             return reject(out, "mode_mismatch", Value::Null);
         }
-        if let Some(echo) = event.get("spec_echo").and_then(Value::as_object) {
+        let expected_prec_norm =
+            policy::normalize_mode(Some(&run.row.precision)).unwrap_or(policy::DEFAULT_MODE);
+        let spec_echo_obj = event.get("spec_echo").and_then(Value::as_object);
+        if supports_modes && spec_echo_obj.is_none() {
+            return reject(out, "missing_spec_echo", Value::Null);
+        }
+        if let Some(echo) = spec_echo_obj {
             let engine_ok =
                 echo.get("engine").and_then(Value::as_str) == Some(run.row.engine.as_str());
-            let det_ok =
-                echo.get("detector").and_then(Value::as_str) == run.row.detector.as_deref();
+            let det_ok = echo.contains_key("detector")
+                && echo.get("detector").and_then(Value::as_str) == run.row.detector.as_deref();
             let pb_ok = echo.get("patch_budget").and_then(int_of).map(|n| n as u32)
                 == Some(run.row.patch_budget);
+            let prec_val = echo.get("precision").and_then(Value::as_str);
             let prec_ok =
-                echo.get("precision").and_then(Value::as_str) == Some(run.row.precision.as_str());
+                prec_val == Some(run.row.precision.as_str()) || prec_val == Some(expected_prec_norm);
             let po_ok =
                 echo.get("precision_only").and_then(Value::as_bool) == Some(run.precision_only);
-            let mode_ok = echo
-                .get("mode")
-                .and_then(Value::as_str)
-                .is_none_or(|m| m == run.mode.as_str());
+            let mode_ok = echo.get("mode").and_then(Value::as_str) == Some(run.mode.as_str());
             if !(engine_ok && det_ok && pb_ok && prec_ok && po_ok && mode_ok) {
                 return reject(out, "spec_mismatch", Value::Null);
             }
@@ -2150,7 +2343,7 @@ impl Scheduler {
             return (out, false);
         }
 
-        // 6. Full mode with explicit outcome & coverage verification.
+        // 6. Full mode with independent server-side coverage & trial verification.
         let reported_outcome = event.get("outcome").and_then(Value::as_str);
         if reported_outcome != Some("complete") {
             let reason =
@@ -2168,12 +2361,115 @@ impl Scheduler {
                 whitelist_partial(event.get("best")),
             );
         };
-        if !validate_full_coverage(cov_map, run.precision_only) {
+
+        // Independently derive required phases and candidates from the request, row, and catalog.
+        let min_window = self.bench_min_window_seconds;
+        let supported_formats = if run.row.precision_applies() {
+            self.machine_formats(machine, &run.row)
+        } else {
+            None
+        };
+        let resolved_precision = run.row.precision_applies().then(|| {
+            policy::resolve_mode(
+                &run.row.engine,
+                &run.row.precision,
+                supported_formats.as_ref(),
+                None,
+                "",
+            )
+        });
+        let req_precision: Vec<String> = match (&supported_formats, &resolved_precision) {
+            (Some(_), Some(resolved))
+                if policy::needs_bench(&run.row.precision, &resolved.usable) =>
+            {
+                resolved.usable.clone()
+            }
+            _ => Vec::new(),
+        };
+        let ready_devices = run
+            .data
+            .get("host")
+            .and_then(|h| h.get("devices"))
+            .and_then(Value::as_object);
+        let has_cpu_dev = mach.catalog.devices.iter().any(|d| d.id == "cpu");
+        let first_gpu_dev = mach
+            .catalog
+            .devices
+            .iter()
+            .find(|d| d.id.starts_with("gpu"))
+            .map(|d| d.id.as_str());
+        let engine_unpinned = run
+            .row
+            .pools
+            .stage_device
+            .get("engine")
+            .is_none_or(|a| a.is_empty() || a == "auto");
+        let placed_engine = ready_devices
+            .and_then(|d| d.get("engine"))
+            .and_then(Value::as_str)
+            .or(first_gpu_dev);
+        let req_engine: Vec<String> = if !run.precision_only
+            && matches!(run.row.engine.as_str(), "charspot-small" | "nar-small")
+            && engine_unpinned
+            && has_cpu_dev
+            && let Some(gpu) = placed_engine.filter(|d| d.starts_with("gpu"))
+        {
+            vec![gpu.to_string(), "cpu".to_string()]
+        } else {
+            Vec::new()
+        };
+        let detect_unpinned = run
+            .row
+            .pools
+            .stage_device
+            .get("detect")
+            .is_none_or(|a| a.is_empty() || a == "auto");
+        let placed_detect = ready_devices
+            .and_then(|d| d.get("detect"))
+            .and_then(Value::as_str);
+        let req_detect: Vec<String> = if !run.precision_only
+            && run.row.detector.as_deref() == Some("animetext-blocks")
+            && detect_unpinned
+            && has_cpu_dev
+            && let Some(gpu) = placed_detect.filter(|d| d.starts_with("gpu"))
+        {
+            vec![gpu.to_string(), "cpu".to_string()]
+        } else {
+            Vec::new()
+        };
+
+        if !validate_full_coverage(
+            cov_map,
+            run.precision_only,
+            min_window,
+            &req_precision,
+            &req_engine,
+            &req_detect,
+        ) {
             return reject(
                 out,
                 "incomplete_coverage",
                 whitelist_partial(event.get("partial").or_else(|| event.get("best"))),
             );
+        }
+
+        // Every recorded trial must carry a unique positive trial number `n`.
+        let mut seen_trial_ns = HashSet::with_capacity(trials.len());
+        for t in &trials {
+            let Some(n) = t.get("n").and_then(int_of).filter(|n| *n >= 1) else {
+                return reject(
+                    out,
+                    "invalid_trial_number",
+                    whitelist_partial(event.get("best")),
+                );
+            };
+            if !seen_trial_ns.insert(n) {
+                return reject(
+                    out,
+                    "duplicate_trial_number",
+                    whitelist_partial(event.get("best")),
+                );
+            }
         }
 
         let Some(best_in) = event
@@ -2188,9 +2484,16 @@ impl Scheduler {
         else {
             return reject(out, "invalid_rate", whitelist_partial(event.get("best")));
         };
+        let Some(best_trial_n) = best_in.get("trial").and_then(int_of).filter(|n| *n >= 1) else {
+            return reject(
+                out,
+                "missing_winning_trial",
+                whitelist_partial(event.get("best")),
+            );
+        };
         let Some(winner) = trials
             .iter()
-            .find(|t| t.get("n").is_some() && t.get("n") == best_in.get("trial"))
+            .find(|t| t.get("n").and_then(int_of) == Some(best_trial_n))
         else {
             return reject(
                 out,
@@ -2207,25 +2510,42 @@ impl Scheduler {
         }
         let short_window = best_in.get("short_window") == Some(&json!(true))
             || winner.get("short_window") == Some(&json!(true));
-        if short_window {
+        if short_window || !trial_matches_full_window(winner, min_window) {
             return reject(out, "short_window", whitelist_partial(event.get("best")));
         }
+        let Some(winner_pps) = as_float(winner.get("pages_per_second")) else {
+            return reject(out, "invalid_rate", whitelist_partial(event.get("best")));
+        };
+        if !rate_matches(pps, winner_pps) {
+            return reject(out, "winner_mismatch", whitelist_partial(event.get("best")));
+        }
+        if let Some(best_win) = best_in.get("window_seconds") {
+            let Some(bw) = as_float(Some(best_win)) else {
+                return reject(out, "winner_mismatch", whitelist_partial(event.get("best")));
+            };
+            let ww = as_float(winner.get("window_seconds")).unwrap_or(0.0);
+            if bw < (min_window - 1e-3).max(0.0) || (bw - ww).abs() > 0.01 {
+                return reject(out, "winner_mismatch", whitelist_partial(event.get("best")));
+            }
+        }
+        if !best_tables_match_winner(best_in, winner) {
+            return reject(out, "winner_mismatch", whitelist_partial(event.get("best")));
+        }
+        if run.precision_only && !trial_matches_pools(winner, &run.row.pools) {
+            return reject(out, "pool_mismatch", whitelist_partial(event.get("best")));
+        }
+        if run.precision_only && !trial_matches_pools(best_in, &run.row.pools) {
+            return reject(out, "pool_mismatch", whitelist_partial(event.get("best")));
+        }
 
-        // 7. Validate precision against current device capabilities when precision applies.
+        // 7. Validate precision against current device capabilities and recorded trials.
         let ran = event
             .get("precision")
             .or_else(|| best_in.get("precision"))
             .and_then(Value::as_str)
             .map(str::to_string);
         if run.row.precision_applies() {
-            let supported = self.machine_formats(machine, &run.row);
-            let resolved = policy::resolve_mode(
-                &run.row.engine,
-                &run.row.precision,
-                supported.as_ref(),
-                None,
-                "",
-            );
+            let resolved = resolved_precision.as_ref().expect("precision applies");
             if let Some(ref r) = ran {
                 if !policy::is_format(r) {
                     return reject(
@@ -2234,15 +2554,35 @@ impl Scheduler {
                         whitelist_partial(event.get("best")),
                     );
                 }
-                if supported.is_some() && !resolved.usable.contains(r) {
+                if supported_formats.is_some() && !resolved.usable.contains(r) {
                     return reject(
                         out,
                         "unsupported_precision",
                         whitelist_partial(event.get("best")),
                     );
                 }
+                let winner_engine_is_cpu = winner
+                    .get("stage_device")
+                    .and_then(|d| d.get("engine"))
+                    .and_then(Value::as_str)
+                    == Some("cpu")
+                    || best_in
+                        .get("stage_device")
+                        .and_then(|d| d.get("engine"))
+                        .and_then(Value::as_str)
+                        == Some("cpu");
+                if !winner_engine_is_cpu
+                    && let Some(wp) = winner.get("precision").and_then(Value::as_str)
+                    && wp != r.as_str()
+                {
+                    return reject(
+                        out,
+                        "winner_mismatch",
+                        whitelist_partial(event.get("best")),
+                    );
+                }
             }
-            if supported.is_some() && policy::needs_bench(&run.row.precision, &resolved.usable) {
+            if !req_precision.is_empty() {
                 let Some(ref chosen) = ran else {
                     return reject(
                         out,
@@ -2252,6 +2592,7 @@ impl Scheduler {
                 };
                 if let Some(pm) = event.get("precision_mode").and_then(Value::as_str)
                     && pm != run.row.precision
+                    && pm != expected_prec_norm
                 {
                     return reject(
                         out,
@@ -2266,13 +2607,106 @@ impl Scheduler {
                         whitelist_partial(event.get("best")),
                     );
                 };
-                let valid_chosen = tried.iter().any(|t| {
-                    t.get("precision").and_then(Value::as_str) == Some(chosen.as_str())
-                        && t.get("chosen") == Some(&json!(true))
-                        && as_float(t.get("pages_per_second"))
-                            .is_some_and(|p| p.is_finite() && p > 0.0)
-                });
-                if !valid_chosen {
+                let cov_prec = cov_map
+                    .get("precision")
+                    .and_then(Value::as_object)
+                    .expect("validated precision coverage");
+                let cov_completed: HashSet<&str> = cov_prec
+                    .get("completed")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let cov_load_failed: HashSet<&str> = cov_prec
+                    .get("load_failed")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                if !cov_completed.contains(chosen.as_str()) {
+                    return reject(
+                        out,
+                        "invalid_precision_trials",
+                        whitelist_partial(event.get("best")),
+                    );
+                }
+                let mut seen_formats: HashSet<&str> = HashSet::new();
+                let mut chosen_count = 0usize;
+                for entry in tried {
+                    let Some(obj) = entry.as_object() else {
+                        return reject(
+                            out,
+                            "invalid_precision_trials",
+                            whitelist_partial(event.get("best")),
+                        );
+                    };
+                    let Some(fmt) = obj.get("precision").and_then(Value::as_str) else {
+                        return reject(
+                            out,
+                            "invalid_precision_trials",
+                            whitelist_partial(event.get("best")),
+                        );
+                    };
+                    if !resolved.usable.iter().any(|u| u == fmt) || !seen_formats.insert(fmt) {
+                        return reject(
+                            out,
+                            "invalid_precision_trials",
+                            whitelist_partial(event.get("best")),
+                        );
+                    }
+                    let is_chosen = obj.get("chosen") == Some(&json!(true));
+                    let Some(entry_pps) = as_float(obj.get("pages_per_second")) else {
+                        return reject(
+                            out,
+                            "invalid_precision_trials",
+                            whitelist_partial(event.get("best")),
+                        );
+                    };
+                    if cov_load_failed.contains(fmt) {
+                        if is_chosen || entry_pps != 0.0 {
+                            return reject(
+                                out,
+                                "invalid_precision_trials",
+                                whitelist_partial(event.get("best")),
+                            );
+                        }
+                        continue;
+                    }
+                    if !cov_completed.contains(fmt) || !entry_pps.is_finite() || entry_pps <= 0.0 {
+                        return reject(
+                            out,
+                            "invalid_precision_trials",
+                            whitelist_partial(event.get("best")),
+                        );
+                    }
+                    let matching_trial = trials.iter().find(|t| {
+                        trial_matches_full_window(t, min_window)
+                            && t.get("precision").and_then(Value::as_str) == Some(fmt)
+                            && as_float(t.get("pages_per_second"))
+                                .is_some_and(|tp| rate_matches(entry_pps, tp))
+                            && (!run.precision_only || trial_matches_pools(t, &run.row.pools))
+                    });
+                    if matching_trial.is_none() {
+                        return reject(
+                            out,
+                            "unbacked_precision_trial",
+                            whitelist_partial(event.get("best")),
+                        );
+                    }
+                    if is_chosen {
+                        if fmt != chosen.as_str() {
+                            return reject(
+                                out,
+                                "invalid_precision_trials",
+                                whitelist_partial(event.get("best")),
+                            );
+                        }
+                        chosen_count += 1;
+                    }
+                }
+                if chosen_count != 1
+                    || !req_precision
+                        .iter()
+                        .all(|req| seen_formats.contains(req.as_str()))
+                {
                     return reject(
                         out,
                         "invalid_precision_trials",
@@ -2282,14 +2716,10 @@ impl Scheduler {
             }
         }
 
-        // 8. Build verified `best` tables without inferring resets from omitted/unsearched keys.
+        // 8. Build verified `best` tables without inferring resets from unsearched keys.
         let mut best = best_in.clone();
         let pools = &run.row.pools;
-        let width_performed = cov_map
-            .get("width_search")
-            .and_then(|w| w.get("performed"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let searched_keys = verified_searched_keys(cov_map, &trials, best_in, min_window);
         if run.precision_only {
             best.insert(
                 "stage_workers".into(),
@@ -2308,7 +2738,7 @@ impl Scheduler {
                 best.get("stage_workers"),
                 &pools.stage_workers,
                 winner.get("stage_workers"),
-                width_performed,
+                &searched_keys,
             );
             best.insert("stage_workers".into(), Value::Object(workers));
             let placement = placement_to_apply(
@@ -2319,11 +2749,12 @@ impl Scheduler {
             best.insert("stage_device".into(), Value::Object(placement));
             // `queue_capacity` is not searched by width tuning; preserve pins rather than
             // turning omitted keys into `"auto"`.
+            let no_keys = HashSet::new();
             let capacity = table_to_apply_verified(
                 best.get("queue_capacity"),
                 &pools.queue_capacity,
                 winner.get("queue_capacity"),
-                false,
+                &no_keys,
             );
             best.insert("queue_capacity".into(), Value::Object(capacity));
         }
@@ -3234,6 +3665,23 @@ mod tests {
             Some(&json!({"engine": "cpu"})),
         );
         assert_eq!(Value::Object(t), json!({"engine": "cpu"}));
+    }
+
+    #[test]
+    fn s3_table_to_apply_verified_preserves_unsearched_pins_when_another_key_searched() {
+        let pins = BTreeMap::from([("detect".to_string(), 2u32), ("post".to_string(), 3)]);
+        let searched = HashSet::from(["detect".to_string()]);
+        let t = table_to_apply_verified(
+            Some(&json!({})),
+            &pins,
+            Some(&json!({"detect": 1, "post": 1})),
+            &searched,
+        );
+        assert_eq!(
+            Value::Object(t),
+            json!({"detect": "auto", "post": 3}),
+            "searched key resets to auto; unsearched pin is preserved"
+        );
     }
 
     /// A stored `.cbz` of `pages` members `NNN.<suffix>`.

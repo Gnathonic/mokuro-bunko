@@ -874,6 +874,7 @@ fn bench_preempts_and_holds_its_machine() {
                 "mode": "full",
                 "outcome": "complete",
                 "reason": "complete",
+                "spec_echo": spec_echo_for(&primary(), false, "full"),
                 "coverage": full_coverage(false, true),
                 "baseline": {"pages_per_second": 4.0},
                 "best": {"trial": 1, "pages_per_second": 5.0, "stage_workers": {}, "queue_capacity": {}, "stage_device": {}},
@@ -1032,6 +1033,24 @@ fn bench_done_is_completed_and_stored_as_0_5_2_did() {
             },
         );
     }
+    // Trial 3 actually compares `post: 2` against `post: 1` (rejected), proving `post` was searched.
+    h.event(
+        &p,
+        Event::BenchTrial {
+            bid: bid.clone(),
+            detail: detail(serde_json::json!({
+                "n": 3, "note": "widen post to 2",
+                "stage_workers": {"detect": 3, "engine": 1, "post": 2},
+                "queue_capacity": {"detect": 4, "engine": 1, "post": 1},
+                "stage_device": {"detect": "cpu", "engine": "gpu:0"},
+                "seconds": 35.155, "pages_per_second": 5.05, "window_seconds": 27.758,
+                "pages_measured": 140, "passes": 5, "short_window": false,
+                "accepted": false, "verdict": null, "bottleneck": "engine",
+                "stages": [], "queues": [], "precision": "bf16",
+                "gpu_busy_pct": 80.5, "cpu_busy_pct": 55.0,
+            })),
+        },
+    );
     h.event(
         &p,
         Event::BenchDone {
@@ -1040,7 +1059,8 @@ fn bench_done_is_completed_and_stored_as_0_5_2_did() {
                 "mode": "full",
                 "outcome": "complete",
                 "reason": "complete",
-                "coverage": full_coverage(false, true),
+                "spec_echo": spec_echo_for(&row, false, "full"),
+                "coverage": full_coverage_with_precision(false, true, &["bf16", "fp32"], &["post"]),
                 "baseline": {"pages_per_second": 5.1157, "seconds_per_page": 0.1955, "window_seconds": 27.758},
                 "best": {"trial": 1, "stage_workers": {}, "queue_capacity": {}, "stage_device": {},
                          "pages_per_second": 5.1157, "seconds_per_page": 0.1955, "speedup": 1.0,
@@ -1271,6 +1291,7 @@ fn autobench_applies_best_where_nobody_set_pools_and_then_offers_the_row() {
                 "mode": "full",
                 "outcome": "complete",
                 "reason": "complete",
+                "spec_echo": spec_echo_for(&primary(), false, "full"),
                 "coverage": full_coverage(false, true),
                 "baseline": {"pages_per_second": 4.0},
                 "best": {"trial": 2, "stage_workers": {"detect": 2}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 5.0},
@@ -1351,8 +1372,19 @@ fn hand_set_pools_get_a_precision_only_autobench_and_keep_their_pools() {
         Event::BenchTrial {
             bid: op.bid.clone(),
             detail: detail(serde_json::json!({
-                "n": 1, "stage_workers": {"detect": 1}, "pages_per_second": 5.0,
+                "n": 1, "precision": "bf16", "stage_workers": {"detect": 1}, "pages_per_second": 5.0,
                 "window_seconds": 20.0, "pages_measured": 100, "passes": 2,
+                "short_window": false, "failed_emissions": 0,
+            })),
+        },
+    );
+    h.event(
+        &p,
+        Event::BenchTrial {
+            bid: op.bid.clone(),
+            detail: detail(serde_json::json!({
+                "n": 2, "precision": "fp32", "stage_workers": {"detect": 1}, "pages_per_second": 2.0,
+                "window_seconds": 20.0, "pages_measured": 40, "passes": 2,
                 "short_window": false, "failed_emissions": 0,
             })),
         },
@@ -1365,7 +1397,8 @@ fn hand_set_pools_get_a_precision_only_autobench_and_keep_their_pools() {
                 "mode": "full",
                 "outcome": "complete",
                 "reason": "complete",
-                "coverage": full_coverage(true, false),
+                "spec_echo": spec_echo_for(&row, true, "full"),
+                "coverage": full_coverage_with_precision(true, false, &["bf16", "fp32"], &[]),
                 "baseline": {"pages_per_second": 5.0},
                 "best": {"trial": 1, "stage_workers": {}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 5.0},
                 "precision": "bf16", "precision_mode": "auto-balanced",
@@ -1576,6 +1609,7 @@ fn this_servers_autobench_lands_in_its_own_profile_and_bench_file() {
                 "mode": "quick",
                 "outcome": "estimate",
                 "reason": "stable",
+                "spec_echo": spec_echo_for(&row, false, "quick"),
                 "baseline": {"pages_per_second": 8.0},
                 "best": null,
                 "estimate": {
@@ -1630,12 +1664,25 @@ fn this_servers_autobench_lands_in_its_own_profile_and_bench_file() {
     h.at(2.0);
     let op = bench_op(&drain_rx(&mut ops)).expect("idle full confirmation");
     assert_eq!(op.mode, Some(bunko_proto::BenchMode::Full));
+    for (n, fmt, pps) in [(1, "bf16", 8.1), (2, "fp16", 8.6), (3, "fp32", 1.9)] {
+        event(
+            &mut h,
+            Event::BenchTrial {
+                bid: op.bid.clone(),
+                detail: detail(serde_json::json!({
+                    "n": n, "precision": fmt, "stage_workers": {"detect": 2}, "pages_per_second": pps,
+                    "window_seconds": 21.0, "pages_measured": 160, "passes": 4,
+                    "short_window": false, "failed_emissions": 0,
+                })),
+            },
+        );
+    }
     event(
         &mut h,
         Event::BenchTrial {
             bid: op.bid.clone(),
             detail: detail(serde_json::json!({
-                "n": 4, "stage_workers": {"detect": 8}, "pages_per_second": 10.0,
+                "n": 4, "precision": "fp16", "stage_workers": {"detect": 8}, "pages_per_second": 10.0,
                 "window_seconds": 21.0, "pages_measured": 210, "passes": 4,
                 "short_window": false, "failed_emissions": 0,
             })),
@@ -1649,7 +1696,8 @@ fn this_servers_autobench_lands_in_its_own_profile_and_bench_file() {
                 "mode": "full",
                 "outcome": "complete",
                 "reason": "complete",
-                "coverage": full_coverage(false, true),
+                "spec_echo": spec_echo_for(&row, false, "full"),
+                "coverage": full_coverage_with_precision(false, true, &["fp16", "bf16", "fp32"], &["detect"]),
                 "baseline": {"pages_per_second": 8.0},
                 "best": {"trial": 4, "stage_workers": {"detect": 8}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 10.0},
                 "precision": "fp16", "precision_mode": "auto-speed",
@@ -1761,6 +1809,7 @@ fn a_benchmark_by_hand_on_this_server_is_not_run_again_before_its_first_volume()
                 "mode": "full",
                 "outcome": "complete",
                 "reason": "complete",
+                "spec_echo": spec_echo_for(&row, false, "full"),
                 "coverage": full_coverage(false, true),
                 "baseline": {"pages_per_second": 8.0},
                 "best": {"trial": 2, "stage_workers": {"detect": 5}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 8.9},
@@ -1867,6 +1916,7 @@ fn fp32_device_autobenches_once(device: serde_json::Value) {
                 "mode": "full",
                 "outcome": "complete",
                 "reason": "complete",
+                "spec_echo": spec_echo_for(&row, false, "full"),
                 "coverage": full_coverage(false, true),
                 "baseline": {"pages_per_second": 2.7},
                 "best": {"trial": 1, "stage_workers": {}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 2.7},
@@ -2870,15 +2920,35 @@ fn ended_sessions_keep_at_most_the_newest_few_thousand() {
     );
 }
 
-fn full_coverage(precision_only: bool, width_performed: bool) -> serde_json::Value {
-    let phase_done = |required: bool| {
+fn spec_echo_for(
+    row: &bunko_core::generations::Generation,
+    precision_only: bool,
+    mode: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "engine": row.engine,
+        "detector": row.detector,
+        "patch_budget": row.patch_budget,
+        "precision": row.precision,
+        "precision_only": precision_only,
+        "mode": mode,
+    })
+}
+
+fn full_coverage_with_precision(
+    precision_only: bool,
+    width_performed: bool,
+    precision_cands: &[&str],
+    searched_keys: &[&str],
+) -> serde_json::Value {
+    let phase_done = |required: bool, cands: &[&str]| {
         serde_json::json!({
             "required": required,
-            "expected": [],
-            "tried": [],
+            "expected": cands,
+            "tried": cands,
             "load_failed": [],
             "skipped": [],
-            "completed": [],
+            "completed": cands,
             "done": true,
             "stop_reason": if required { "completed" } else { "not_applicable" },
         })
@@ -2886,19 +2956,33 @@ fn full_coverage(precision_only: bool, width_performed: bool) -> serde_json::Val
     serde_json::json!({
         "measured_window_seconds": 20.0,
         "target_window_seconds": 20.0,
-        "precision": phase_done(false),
-        "engine_placement": phase_done(false),
-        "detect_placement": phase_done(false),
+        "precision": phase_done(!precision_cands.is_empty(), precision_cands),
+        "engine_placement": phase_done(false, &[]),
+        "detect_placement": phase_done(false, &[]),
         "width_search": {
             "required": !precision_only,
             "performed": width_performed && !precision_only,
             "completed": true,
             "stop_reason": if precision_only { "precision_only" } else { "completed" },
+            "searched_keys": searched_keys,
         },
     })
 }
 
+fn full_coverage(precision_only: bool, width_performed: bool) -> serde_json::Value {
+    full_coverage_with_precision(precision_only, width_performed, &[], &[])
+}
+
 fn emit_quick_estimate(h: &mut H, p: &Proc, bid: &str, pps: f64) {
+    let echo = h
+        .s
+        .bench
+        .lines
+        .values()
+        .flatten()
+        .find(|r| r.bid == bid)
+        .map(|r| spec_echo_for(&r.row, r.precision_only, "quick"))
+        .unwrap_or_else(|| spec_echo_for(&primary(), false, "quick"));
     h.event(
         p,
         Event::BenchTrial {
@@ -2923,6 +3007,7 @@ fn emit_quick_estimate(h: &mut H, p: &Proc, bid: &str, pps: f64) {
                 "mode": "quick",
                 "outcome": "estimate",
                 "reason": "stable",
+                "spec_echo": echo,
                 "baseline": {"pages_per_second": pps},
                 "best": null,
                 "estimate": {
@@ -3276,7 +3361,8 @@ mod b1_server_proving {
                 bid: op.bid.clone(),
                 detail: detail(serde_json::json!({
                     "mode": "full", "outcome": "complete", "reason": "complete",
-                    "coverage": full_coverage(false, true),
+                    "spec_echo": spec_echo_for(&row, false, "full"),
+                    "coverage": full_coverage_with_precision(false, true, &["bf16", "fp32"], &[]),
                     "best": {"trial": 1, "stage_workers": {"detect": 7}, "pages_per_second": 15.0},
                     "precision": "bf16", "precision_mode": "auto-balanced",
                     "precision_trials": [{"precision": "bf16", "pages_per_second": 15.0, "chosen": true}],
@@ -3316,8 +3402,19 @@ mod b1_server_proving {
             Event::BenchTrial {
                 bid: op.bid.clone(),
                 detail: detail(serde_json::json!({
-                    "n": 1, "stage_workers": {"detect": 3, "engine": 1},
+                    "n": 1, "precision": "bf16", "stage_workers": {"detect": 3, "engine": 1},
                     "pages_per_second": 8.0, "window_seconds": 20.0, "pages_measured": 160,
+                    "short_window": false, "failed_emissions": 0,
+                })),
+            },
+        );
+        h.event(
+            &p,
+            Event::BenchTrial {
+                bid: op.bid.clone(),
+                detail: detail(serde_json::json!({
+                    "n": 2, "precision": "fp32", "stage_workers": {"detect": 3, "engine": 1},
+                    "pages_per_second": 2.0, "window_seconds": 20.0, "pages_measured": 40,
                     "short_window": false, "failed_emissions": 0,
                 })),
             },
@@ -3328,7 +3425,8 @@ mod b1_server_proving {
                 bid: op.bid.clone(),
                 detail: detail(serde_json::json!({
                     "mode": "full", "outcome": "complete", "reason": "complete",
-                    "coverage": full_coverage(false, true),
+                    "spec_echo": spec_echo_for(&row, false, "full"),
+                    "coverage": full_coverage_with_precision(false, true, &["bf16", "fp32"], &[]),
                     "baseline": {"pages_per_second": 8.0},
                     "best": {"trial": 1, "stage_workers": {}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 8.0},
                     "precision": "bf16", "precision_mode": "auto-balanced",
@@ -3356,7 +3454,7 @@ mod b1_server_proving {
         );
         assert_eq!(got["best"]["same_as_spec"], true);
 
-        // Precision-only complete run: updates pick without changing pools, can_apply == false.
+        // Precision-only run that ran at wrong pools (detect: 1 instead of pin 3) MUST be rejected!
         h.s.bench_enqueue(BenchRequest {
             key: "g-1".into(),
             processor: "gpubox".into(),
@@ -3372,8 +3470,19 @@ mod b1_server_proving {
             Event::BenchTrial {
                 bid: op.bid.clone(),
                 detail: detail(serde_json::json!({
-                    "n": 1, "stage_workers": {"detect": 1}, // intentionally differs from pin 3
+                    "n": 1, "precision": "fp32", "stage_workers": {"detect": 1},
                     "pages_per_second": 9.0, "window_seconds": 20.0, "pages_measured": 180,
+                    "short_window": false, "failed_emissions": 0,
+                })),
+            },
+        );
+        h.event(
+            &p,
+            Event::BenchTrial {
+                bid: op.bid.clone(),
+                detail: detail(serde_json::json!({
+                    "n": 2, "precision": "bf16", "stage_workers": {"detect": 1},
+                    "pages_per_second": 4.0, "window_seconds": 20.0, "pages_measured": 80,
                     "short_window": false, "failed_emissions": 0,
                 })),
             },
@@ -3384,7 +3493,65 @@ mod b1_server_proving {
                 bid: op.bid.clone(),
                 detail: detail(serde_json::json!({
                     "mode": "full", "outcome": "complete", "reason": "complete",
-                    "coverage": full_coverage(true, false),
+                    "spec_echo": spec_echo_for(&row, true, "full"),
+                    "coverage": full_coverage_with_precision(true, false, &["bf16", "fp32"], &[]),
+                    "baseline": {"pages_per_second": 9.0},
+                    "best": {"trial": 1, "stage_workers": {}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 9.0},
+                    "precision": "fp32", "precision_mode": "auto-balanced",
+                    "precision_trials": [
+                        {"precision": "bf16", "pages_per_second": 4.0, "chosen": false},
+                        {"precision": "fp32", "pages_per_second": 9.0, "chosen": true},
+                    ],
+                })),
+            },
+        );
+        let bad = h.s.bench_get("g-1", "gpubox");
+        assert_eq!(bad["outcome"], "incomplete");
+        assert_eq!(bad["reason"], "pool_mismatch");
+        assert_eq!(bad["can_apply"], false);
+
+        // Precision-only complete run at matching pinned pools (detect: 3): updates pick
+        // without changing pools, can_apply == false.
+        h.s.bench_enqueue(BenchRequest {
+            key: "g-1".into(),
+            processor: "gpubox".into(),
+            precision_only: true,
+            ..Default::default()
+        })
+        .unwrap();
+        h.at(2.0);
+        let op = bench_op(&p.drain()).unwrap();
+        assert!(op.precision_only);
+        h.event(
+            &p,
+            Event::BenchTrial {
+                bid: op.bid.clone(),
+                detail: detail(serde_json::json!({
+                    "n": 1, "precision": "fp32", "stage_workers": {"detect": 3},
+                    "pages_per_second": 9.0, "window_seconds": 20.0, "pages_measured": 180,
+                    "short_window": false, "failed_emissions": 0,
+                })),
+            },
+        );
+        h.event(
+            &p,
+            Event::BenchTrial {
+                bid: op.bid.clone(),
+                detail: detail(serde_json::json!({
+                    "n": 2, "precision": "bf16", "stage_workers": {"detect": 3},
+                    "pages_per_second": 4.0, "window_seconds": 20.0, "pages_measured": 80,
+                    "short_window": false, "failed_emissions": 0,
+                })),
+            },
+        );
+        h.event(
+            &p,
+            Event::BenchDone {
+                bid: op.bid.clone(),
+                detail: detail(serde_json::json!({
+                    "mode": "full", "outcome": "complete", "reason": "complete",
+                    "spec_echo": spec_echo_for(&row, true, "full"),
+                    "coverage": full_coverage_with_precision(true, false, &["bf16", "fp32"], &[]),
                     "baseline": {"pages_per_second": 9.0},
                     "best": {"trial": 1, "stage_workers": {}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 9.0},
                     "precision": "fp32", "precision_mode": "auto-balanced",
@@ -3534,7 +3701,18 @@ mod b1_server_proving {
             Event::BenchTrial {
                 bid: cop3.bid.clone(),
                 detail: detail(serde_json::json!({
-                    "n": 2, "stage_workers": {"detect": 4}, "pages_per_second": 11.0,
+                    "n": 1, "precision": "fp32", "stage_workers": {"detect": 1}, "pages_per_second": 3.0,
+                    "window_seconds": 20.0, "pages_measured": 60, "short_window": false,
+                    "failed_emissions": 0,
+                })),
+            },
+        );
+        h.event(
+            &p,
+            Event::BenchTrial {
+                bid: cop3.bid.clone(),
+                detail: detail(serde_json::json!({
+                    "n": 2, "precision": "bf16", "stage_workers": {"detect": 4}, "pages_per_second": 11.0,
                     "window_seconds": 20.0, "pages_measured": 220, "short_window": false,
                     "failed_emissions": 0,
                 })),
@@ -3546,7 +3724,8 @@ mod b1_server_proving {
                 bid: cop3.bid.clone(),
                 detail: detail(serde_json::json!({
                     "mode": "full", "outcome": "complete", "reason": "complete",
-                    "coverage": full_coverage(false, true),
+                    "spec_echo": spec_echo_for(&row, false, "full"),
+                    "coverage": full_coverage_with_precision(false, true, &["bf16", "fp32"], &["detect"]),
                     "baseline": {"pages_per_second": 6.0},
                     "best": {"trial": 2, "stage_workers": {"detect": 4}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 11.0},
                     "precision": "bf16", "precision_mode": "auto-balanced",
@@ -3802,6 +3981,520 @@ mod b1_server_proving {
                 .as_str()
                 .unwrap_or("")
                 .contains("stopped reporting progress")
+        );
+    }
+
+    fn valid_spec_echo(row: &Generation, precision_only: bool, mode: &str) -> serde_json::Value {
+        serde_json::json!({
+            "engine": row.engine,
+            "detector": row.detector,
+            "patch_budget": row.patch_budget,
+            "precision": row.precision,
+            "precision_only": precision_only,
+            "mode": mode,
+        })
+    }
+
+    #[test]
+    fn s1_server_independently_verifies_window_spec_echo_mode_and_required_phases() {
+        let mut row = primary();
+        row.precision = "auto-balanced".into();
+        let mut h = harness(vec![row.clone()]);
+        h.add("A/V1.cbz", 8);
+        seed_confirmed_settings(&h, &row);
+        h.at(0.0);
+        let mut p = h.connect_gpu("gpubox", &["fp32", "fp16", "bf16"]);
+        p.drain();
+
+        let run_case = |h: &mut H,
+                        p: &mut Proc,
+                        trials: Vec<serde_json::Value>,
+                        done: serde_json::Value|
+         -> serde_json::Value {
+            let op = bench_on(h, p, "g-1", None);
+            for t in trials {
+                h.event(
+                    p,
+                    Event::BenchTrial {
+                        bid: op.bid.clone(),
+                        detail: detail(t),
+                    },
+                );
+            }
+            h.event(
+                p,
+                Event::BenchDone {
+                    bid: op.bid,
+                    detail: detail(done),
+                },
+            );
+            h.s.bench_get("g-1", "gpubox")
+        };
+
+        let good_trials = || {
+            vec![
+                serde_json::json!({
+                    "n": 1, "precision": "bf16", "stage_workers": {"detect": 2, "engine": 1},
+                    "pages_per_second": 12.0, "window_seconds": 20.0, "pages_measured": 240,
+                    "short_window": false, "failed_emissions": 0,
+                }),
+                serde_json::json!({
+                    "n": 2, "precision": "fp32", "stage_workers": {"detect": 2, "engine": 1},
+                    "pages_per_second": 4.0, "window_seconds": 20.0, "pages_measured": 80,
+                    "short_window": false, "failed_emissions": 0,
+                }),
+            ]
+        };
+        let good_cov = || {
+            serde_json::json!({
+                "measured_window_seconds": 20.0,
+                "target_window_seconds": 20.0,
+                "precision": {
+                    "required": true,
+                    "expected": ["bf16", "fp32"],
+                    "tried": ["bf16", "fp32"],
+                    "load_failed": [],
+                    "skipped": [],
+                    "completed": ["bf16", "fp32"],
+                    "done": true,
+                    "stop_reason": "completed",
+                },
+                "engine_placement": {
+                    "required": false, "expected": [], "tried": [], "load_failed": [],
+                    "skipped": [], "completed": [], "done": true, "stop_reason": "not_applicable",
+                },
+                "detect_placement": {
+                    "required": false, "expected": [], "tried": [], "load_failed": [],
+                    "skipped": [], "completed": [], "done": true, "stop_reason": "not_applicable",
+                },
+                "width_search": {
+                    "required": true, "performed": true, "completed": true,
+                    "stop_reason": "completed", "searched_keys": [],
+                },
+            })
+        };
+
+        // 1A: 12s window with short_window: false must be rejected against 20s target.
+        let mut short_cov = good_cov();
+        short_cov["measured_window_seconds"] = serde_json::json!(12.0);
+        let got = run_case(
+            &mut h,
+            &mut p,
+            vec![
+                serde_json::json!({
+                    "n": 1, "precision": "bf16", "stage_workers": {"detect": 2},
+                    "pages_per_second": 12.0, "window_seconds": 12.0, "pages_measured": 144,
+                    "short_window": false, "failed_emissions": 0,
+                }),
+                serde_json::json!({
+                    "n": 2, "precision": "fp32", "stage_workers": {"detect": 2},
+                    "pages_per_second": 4.0, "window_seconds": 20.0, "pages_measured": 80,
+                    "short_window": false, "failed_emissions": 0,
+                }),
+            ],
+            serde_json::json!({
+                "mode": "full", "outcome": "complete", "reason": "complete",
+                "spec_echo": valid_spec_echo(&row, false, "full"),
+                "coverage": short_cov,
+                "baseline": {"pages_per_second": 12.0},
+                "best": {"trial": 1, "stage_workers": {"detect": 2}, "pages_per_second": 12.0, "window_seconds": 12.0, "short_window": false},
+                "precision": "bf16", "precision_mode": "auto-balanced",
+                "precision_trials": [
+                    {"precision": "bf16", "pages_per_second": 12.0, "chosen": true},
+                    {"precision": "fp32", "pages_per_second": 4.0, "chosen": false},
+                ],
+            }),
+        );
+        assert_eq!(got["outcome"], "incomplete", "12s window must be rejected: {got}");
+        assert_eq!(got["can_apply"], false);
+
+        // 1B: missing spec_echo on CAP_BENCH_MODES machine must be rejected.
+        let got = run_case(
+            &mut h,
+            &mut p,
+            good_trials(),
+            serde_json::json!({
+                "mode": "full", "outcome": "complete", "reason": "complete",
+                "coverage": good_cov(),
+                "baseline": {"pages_per_second": 12.0},
+                "best": {"trial": 1, "stage_workers": {"detect": 2}, "pages_per_second": 12.0, "window_seconds": 20.0},
+                "precision": "bf16", "precision_mode": "auto-balanced",
+                "precision_trials": [
+                    {"precision": "bf16", "pages_per_second": 12.0, "chosen": true},
+                    {"precision": "fp32", "pages_per_second": 4.0, "chosen": false},
+                ],
+            }),
+        );
+        assert_eq!(got["outcome"], "incomplete", "missing spec_echo must be rejected: {got}");
+
+        // 1C: missing mode on CAP_BENCH_MODES machine must be rejected.
+        let got = run_case(
+            &mut h,
+            &mut p,
+            good_trials(),
+            serde_json::json!({
+                "outcome": "complete", "reason": "complete",
+                "spec_echo": valid_spec_echo(&row, false, "full"),
+                "coverage": good_cov(),
+                "baseline": {"pages_per_second": 12.0},
+                "best": {"trial": 1, "stage_workers": {"detect": 2}, "pages_per_second": 12.0, "window_seconds": 20.0},
+                "precision": "bf16", "precision_mode": "auto-balanced",
+                "precision_trials": [
+                    {"precision": "bf16", "pages_per_second": 12.0, "chosen": true},
+                    {"precision": "fp32", "pages_per_second": 4.0, "chosen": false},
+                ],
+            }),
+        );
+        assert_eq!(got["outcome"], "incomplete", "missing mode must be rejected: {got}");
+
+        // 1D: empty precision phase on a GPU auto-balanced row must be rejected.
+        let mut empty_prec_cov = good_cov();
+        empty_prec_cov["precision"] = serde_json::json!({
+            "required": false, "expected": [], "tried": [], "load_failed": [],
+            "skipped": [], "completed": [], "done": true, "stop_reason": "not_applicable",
+        });
+        let got = run_case(
+            &mut h,
+            &mut p,
+            good_trials(),
+            serde_json::json!({
+                "mode": "full", "outcome": "complete", "reason": "complete",
+                "spec_echo": valid_spec_echo(&row, false, "full"),
+                "coverage": empty_prec_cov,
+                "baseline": {"pages_per_second": 12.0},
+                "best": {"trial": 1, "stage_workers": {"detect": 2}, "pages_per_second": 12.0, "window_seconds": 20.0},
+                "precision": "bf16", "precision_mode": "auto-balanced",
+                "precision_trials": [
+                    {"precision": "bf16", "pages_per_second": 12.0, "chosen": true},
+                    {"precision": "fp32", "pages_per_second": 4.0, "chosen": false},
+                ],
+            }),
+        );
+        assert_eq!(got["outcome"], "incomplete", "empty required precision phase must be rejected: {got}");
+
+        // 1E: candidate in `tried` but NOT in `completed` or `load_failed` must be rejected.
+        let mut uncompleted_cov = good_cov();
+        uncompleted_cov["precision"]["completed"] = serde_json::json!(["bf16"]);
+        let got = run_case(
+            &mut h,
+            &mut p,
+            good_trials(),
+            serde_json::json!({
+                "mode": "full", "outcome": "complete", "reason": "complete",
+                "spec_echo": valid_spec_echo(&row, false, "full"),
+                "coverage": uncompleted_cov,
+                "baseline": {"pages_per_second": 12.0},
+                "best": {"trial": 1, "stage_workers": {"detect": 2}, "pages_per_second": 12.0, "window_seconds": 20.0},
+                "precision": "bf16", "precision_mode": "auto-balanced",
+                "precision_trials": [
+                    {"precision": "bf16", "pages_per_second": 12.0, "chosen": true},
+                    {"precision": "fp32", "pages_per_second": 4.0, "chosen": false},
+                ],
+            }),
+        );
+        assert_eq!(got["outcome"], "incomplete", "tried-without-completed must be rejected: {got}");
+
+        assert_seeded_unchanged(&h, &row, "after all S1 forged completions");
+    }
+
+    #[test]
+    fn s2_server_cross_checks_winner_precision_trials_unique_n_and_precision_only_pools() {
+        let mut row = primary();
+        row.precision = "auto-balanced".into();
+        row.pools.stage_workers.insert("detect".into(), 3);
+        let mut h = harness(vec![row.clone()]);
+        h.add("A/V1.cbz", 8);
+        seed_confirmed_settings(&h, &row);
+        h.at(0.0);
+        let mut p = h.connect_gpu("gpubox", &["fp32", "fp16", "bf16"]);
+        p.drain();
+
+        let good_cov = |precision_only: bool| {
+            serde_json::json!({
+                "measured_window_seconds": 20.0,
+                "target_window_seconds": 20.0,
+                "precision": {
+                    "required": true,
+                    "expected": ["bf16", "fp32"],
+                    "tried": ["bf16", "fp32"],
+                    "load_failed": [],
+                    "skipped": [],
+                    "completed": ["bf16", "fp32"],
+                    "done": true,
+                    "stop_reason": "completed",
+                },
+                "engine_placement": {
+                    "required": false, "expected": [], "tried": [], "load_failed": [],
+                    "skipped": [], "completed": [], "done": true, "stop_reason": "not_applicable",
+                },
+                "detect_placement": {
+                    "required": false, "expected": [], "tried": [], "load_failed": [],
+                    "skipped": [], "completed": [], "done": true, "stop_reason": "not_applicable",
+                },
+                "width_search": {
+                    "required": !precision_only, "performed": !precision_only, "completed": true,
+                    "stop_reason": if precision_only { "precision_only" } else { "completed" },
+                    "searched_keys": [],
+                },
+            })
+        };
+
+        let send = |h: &mut H,
+                    p: &mut Proc,
+                    precision_only: bool,
+                    trials: Vec<serde_json::Value>,
+                    done: serde_json::Value|
+         -> serde_json::Value {
+            h.s.bench_enqueue(BenchRequest {
+                key: "g-1".into(),
+                processor: "gpubox".into(),
+                precision_only,
+                ..Default::default()
+            })
+            .unwrap();
+            h.at(h.s.mono() + 1.0);
+            let op = bench_op(&p.drain()).unwrap();
+            for t in trials {
+                h.event(
+                    p,
+                    Event::BenchTrial {
+                        bid: op.bid.clone(),
+                        detail: detail(t),
+                    },
+                );
+            }
+            h.event(
+                p,
+                Event::BenchDone {
+                    bid: op.bid,
+                    detail: detail(done),
+                },
+            );
+            h.s.bench_get("g-1", "gpubox")
+        };
+
+        // 2A: duplicate trial number `n: 1` must be rejected.
+        let got = send(
+            &mut h,
+            &mut p,
+            false,
+            vec![
+                serde_json::json!({
+                    "n": 1, "precision": "bf16", "stage_workers": {"detect": 3},
+                    "pages_per_second": 12.0, "window_seconds": 20.0, "pages_measured": 240,
+                    "short_window": false, "failed_emissions": 0,
+                }),
+                serde_json::json!({
+                    "n": 1, "precision": "fp32", "stage_workers": {"detect": 3},
+                    "pages_per_second": 4.0, "window_seconds": 20.0, "pages_measured": 80,
+                    "short_window": false, "failed_emissions": 1,
+                }),
+            ],
+            serde_json::json!({
+                "mode": "full", "outcome": "complete", "reason": "complete",
+                "spec_echo": valid_spec_echo(&row, false, "full"),
+                "coverage": good_cov(false),
+                "baseline": {"pages_per_second": 12.0},
+                "best": {"trial": 1, "stage_workers": {"detect": 3}, "pages_per_second": 12.0, "window_seconds": 20.0},
+                "precision": "bf16", "precision_mode": "auto-balanced",
+                "precision_trials": [
+                    {"precision": "bf16", "pages_per_second": 12.0, "chosen": true},
+                    {"precision": "fp32", "pages_per_second": 4.0, "chosen": false},
+                ],
+            }),
+        );
+        assert_eq!(got["outcome"], "incomplete", "duplicate trial n must be rejected: {got}");
+
+        // 2B: best.stage_workers claims detect: 9 while trial 1 ran detect: 3.
+        let got = send(
+            &mut h,
+            &mut p,
+            false,
+            vec![
+                serde_json::json!({
+                    "n": 1, "precision": "bf16", "stage_workers": {"detect": 3},
+                    "pages_per_second": 12.0, "window_seconds": 20.0, "pages_measured": 240,
+                    "short_window": false, "failed_emissions": 0,
+                }),
+                serde_json::json!({
+                    "n": 2, "precision": "fp32", "stage_workers": {"detect": 3},
+                    "pages_per_second": 4.0, "window_seconds": 20.0, "pages_measured": 80,
+                    "short_window": false, "failed_emissions": 0,
+                }),
+            ],
+            serde_json::json!({
+                "mode": "full", "outcome": "complete", "reason": "complete",
+                "spec_echo": valid_spec_echo(&row, false, "full"),
+                "coverage": good_cov(false),
+                "baseline": {"pages_per_second": 12.0},
+                "best": {"trial": 1, "stage_workers": {"detect": 9}, "pages_per_second": 12.0, "window_seconds": 20.0},
+                "precision": "bf16", "precision_mode": "auto-balanced",
+                "precision_trials": [
+                    {"precision": "bf16", "pages_per_second": 12.0, "chosen": true},
+                    {"precision": "fp32", "pages_per_second": 4.0, "chosen": false},
+                ],
+            }),
+        );
+        assert_eq!(got["outcome"], "incomplete", "best.stage_workers mismatch must be rejected: {got}");
+
+        // 2C: best.pages_per_second disagrees with recorded winning trial.
+        let got = send(
+            &mut h,
+            &mut p,
+            false,
+            vec![
+                serde_json::json!({
+                    "n": 1, "precision": "bf16", "stage_workers": {"detect": 3},
+                    "pages_per_second": 12.0, "window_seconds": 20.0, "pages_measured": 240,
+                    "short_window": false, "failed_emissions": 0,
+                }),
+                serde_json::json!({
+                    "n": 2, "precision": "fp32", "stage_workers": {"detect": 3},
+                    "pages_per_second": 4.0, "window_seconds": 20.0, "pages_measured": 80,
+                    "short_window": false, "failed_emissions": 0,
+                }),
+            ],
+            serde_json::json!({
+                "mode": "full", "outcome": "complete", "reason": "complete",
+                "spec_echo": valid_spec_echo(&row, false, "full"),
+                "coverage": good_cov(false),
+                "baseline": {"pages_per_second": 12.0},
+                "best": {"trial": 1, "stage_workers": {"detect": 3}, "pages_per_second": 99.0, "window_seconds": 20.0},
+                "precision": "bf16", "precision_mode": "auto-balanced",
+                "precision_trials": [
+                    {"precision": "bf16", "pages_per_second": 12.0, "chosen": true},
+                    {"precision": "fp32", "pages_per_second": 4.0, "chosen": false},
+                ],
+            }),
+        );
+        assert_eq!(got["outcome"], "incomplete", "best rate mismatch must be rejected: {got}");
+
+        // 2D: precision_trials cites fp32 with NO recorded trial for fp32.
+        let got = send(
+            &mut h,
+            &mut p,
+            false,
+            vec![serde_json::json!({
+                "n": 1, "precision": "bf16", "stage_workers": {"detect": 3},
+                "pages_per_second": 12.0, "window_seconds": 20.0, "pages_measured": 240,
+                "short_window": false, "failed_emissions": 0,
+            })],
+            serde_json::json!({
+                "mode": "full", "outcome": "complete", "reason": "complete",
+                "spec_echo": valid_spec_echo(&row, false, "full"),
+                "coverage": good_cov(false),
+                "baseline": {"pages_per_second": 12.0},
+                "best": {"trial": 1, "stage_workers": {"detect": 3}, "pages_per_second": 12.0, "window_seconds": 20.0},
+                "precision": "bf16", "precision_mode": "auto-balanced",
+                "precision_trials": [
+                    {"precision": "bf16", "pages_per_second": 12.0, "chosen": true},
+                    {"precision": "fp32", "pages_per_second": 4.0, "chosen": false},
+                ],
+            }),
+        );
+        assert_eq!(got["outcome"], "incomplete", "unbacked precision candidate must be rejected: {got}");
+
+        // 2E: precision_only run whose trials used detect: 1 instead of pinned detect: 3 must be rejected.
+        let got = send(
+            &mut h,
+            &mut p,
+            true,
+            vec![
+                serde_json::json!({
+                    "n": 1, "precision": "bf16", "stage_workers": {"detect": 1},
+                    "pages_per_second": 12.0, "window_seconds": 20.0, "pages_measured": 240,
+                    "short_window": false, "failed_emissions": 0,
+                }),
+                serde_json::json!({
+                    "n": 2, "precision": "fp32", "stage_workers": {"detect": 1},
+                    "pages_per_second": 4.0, "window_seconds": 20.0, "pages_measured": 80,
+                    "short_window": false, "failed_emissions": 0,
+                }),
+            ],
+            serde_json::json!({
+                "mode": "full", "outcome": "complete", "reason": "complete",
+                "spec_echo": valid_spec_echo(&row, true, "full"),
+                "coverage": good_cov(true),
+                "baseline": {"pages_per_second": 12.0},
+                "best": {"trial": 1, "stage_workers": {}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 12.0, "window_seconds": 20.0},
+                "precision": "bf16", "precision_mode": "auto-balanced",
+                "precision_trials": [
+                    {"precision": "bf16", "pages_per_second": 12.0, "chosen": true},
+                    {"precision": "fp32", "pages_per_second": 4.0, "chosen": false},
+                ],
+            }),
+        );
+        assert_eq!(got["outcome"], "incomplete", "precision_only pool mismatch must be rejected: {got}");
+
+        assert_seeded_unchanged(&h, &row, "after all S2 forged completions");
+    }
+
+    #[test]
+    fn s3_server_preserves_unsearched_pool_pin_when_only_another_stage_was_searched() {
+        let mut row = primary();
+        row.precision = "fp32".into();
+        row.pools.stage_workers.insert("detect".into(), 3);
+        row.pools.stage_workers.insert("post".into(), 2);
+        let mut h = harness(vec![row.clone()]);
+        h.add("A/V1.cbz", 8);
+        h.at(0.0);
+        let mut p = h.connect("cpubox", 1);
+        p.drain();
+
+        let op = bench_on(&mut h, &mut p, "g-1", None);
+        // Only `detect` was varied (2 vs 4); `post` stayed at 1 and was never searched.
+        h.event(
+            &p,
+            Event::BenchTrial {
+                bid: op.bid.clone(),
+                detail: detail(serde_json::json!({
+                    "n": 1, "stage_workers": {"detect": 2, "post": 1},
+                    "pages_per_second": 8.0, "window_seconds": 20.0, "pages_measured": 160,
+                    "short_window": false, "failed_emissions": 0,
+                })),
+            },
+        );
+        h.event(
+            &p,
+            Event::BenchTrial {
+                bid: op.bid.clone(),
+                detail: detail(serde_json::json!({
+                    "n": 2, "stage_workers": {"detect": 4, "post": 1},
+                    "pages_per_second": 7.5, "window_seconds": 20.0, "pages_measured": 150,
+                    "short_window": false, "failed_emissions": 0,
+                })),
+            },
+        );
+        h.event(
+            &p,
+            Event::BenchDone {
+                bid: op.bid,
+                detail: detail(serde_json::json!({
+                    "mode": "full", "outcome": "complete", "reason": "complete",
+                    "spec_echo": valid_spec_echo(&row, false, "full"),
+                    "coverage": {
+                        "measured_window_seconds": 20.0,
+                        "target_window_seconds": 20.0,
+                        "precision": {"required": false, "expected": [], "tried": [], "load_failed": [], "skipped": [], "completed": [], "done": true, "stop_reason": "not_applicable"},
+                        "engine_placement": {"required": false, "expected": [], "tried": [], "load_failed": [], "skipped": [], "completed": [], "done": true, "stop_reason": "not_applicable"},
+                        "detect_placement": {"required": false, "expected": [], "tried": [], "load_failed": [], "skipped": [], "completed": [], "done": true, "stop_reason": "not_applicable"},
+                        "width_search": {"required": true, "performed": true, "completed": true, "stop_reason": "no_gain", "searched_keys": ["detect"]},
+                    },
+                    "baseline": {"pages_per_second": 8.0},
+                    "best": {"trial": 1, "stage_workers": {}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 8.0, "window_seconds": 20.0},
+                })),
+            },
+        );
+        let got = h.s.bench_get("g-1", "cpubox");
+        assert_eq!(got["outcome"], "complete", "valid full run: {got}");
+        assert_eq!(got["can_apply"], true);
+        assert_eq!(
+            got["best"]["stage_workers"]["detect"], "auto",
+            "searched key `detect` that won at derived 2 != pin 3 resets to auto"
+        );
+        assert_eq!(
+            got["best"]["stage_workers"]["post"], 2,
+            "unsearched pin `post: 2` MUST be preserved, not reset to auto"
         );
     }
 }
