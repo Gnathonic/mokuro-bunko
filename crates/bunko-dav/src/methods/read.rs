@@ -938,6 +938,12 @@ mod tests {
         .unwrap();
         let modes = [Mode::AllProp, Mode::PropName, named_mode];
 
+        let now_sec = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
         for (label, res) in [
             ("file", &file_res),
             ("folder", &folder_res),
@@ -945,19 +951,32 @@ mod tests {
             ("virtual_reader", &virtual_reader),
         ] {
             for mode in &modes {
-                let got = render_single_propfind(inner, &dctx, res, mode);
-                let ctx = PropCtx {
-                    caller: dctx.caller(),
-                    locks: Some(&inner.locks),
-                    dead: Some(&inner.dead),
-                    hidden_personal: None,
-                };
-                let mut want = String::from(MULTISTATUS_OPEN);
-                propfind::walk(&inner.roots, res, Some(0), mode, &ctx, &mut |chunk| {
-                    want.push_str(chunk)
-                });
-                want.push_str(MULTISTATUS_CLOSE);
-                assert_eq!(got, want, "{label} {mode:?}");
+                let mut attempts = 0usize;
+                loop {
+                    let t0 = now_sec();
+                    let got = render_single_propfind(inner, &dctx, res, mode);
+                    let ctx = PropCtx {
+                        caller: dctx.caller(),
+                        locks: Some(&inner.locks),
+                        dead: Some(&inner.dead),
+                        hidden_personal: None,
+                    };
+                    let mut want = String::from(MULTISTATUS_OPEN);
+                    propfind::walk(&inner.roots, res, Some(0), mode, &ctx, &mut |chunk| {
+                        want.push_str(chunk)
+                    });
+                    want.push_str(MULTISTATUS_CLOSE);
+                    let t1 = now_sec();
+                    if t0 == t1 {
+                        assert_eq!(got, want, "{label} {mode:?}");
+                        break;
+                    }
+                    attempts += 1;
+                    assert!(
+                        attempts < 5,
+                        "{label} {mode:?}: wall-clock second rolled over on every retry"
+                    );
+                }
             }
         }
     }
