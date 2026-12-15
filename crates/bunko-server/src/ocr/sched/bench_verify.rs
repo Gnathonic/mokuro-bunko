@@ -589,11 +589,25 @@ pub fn verify_estimate(
     {
         return Err("the estimate's window is not one a first estimate rests on".into());
     }
-    // The rate is its window's: (pages - 1) over its seconds (four decimals on the wire).
-    let derived = (pages - 1) as f64 / window;
+    // The pauses between passes over the sample (feed boundaries) are no part of the
+    // rate: it is the window's intervals inside feeds over their seconds. Absent: none.
+    let boundaries = match estimate.get("boundaries") {
+        None => Some(0),
+        Some(b) => b.as_u64().filter(|b| *b < pages - 1),
+    };
+    let boundary_seconds = match estimate.get("boundary_seconds") {
+        None => Some(0.0),
+        Some(_) => number("boundary_seconds").filter(|s| (0.0..window).contains(s)),
+    };
+    let (Some(boundaries), Some(boundary_seconds)) = (boundaries, boundary_seconds) else {
+        return Err("the estimate's feed boundaries are not its window's".into());
+    };
+    // Four decimals on the wire for the rate, a millisecond for the seconds.
+    let derived = (pages - 1 - boundaries) as f64 / (window - boundary_seconds);
     if (rate - derived).abs() > 0.01 * derived + 1e-4 {
         return Err("the estimate's rate is not its window's".into());
     }
+    let feeds = done.get("feeds").and_then(Value::as_u64);
     let precision = done
         .get("precision")
         .and_then(Value::as_str)
@@ -602,6 +616,9 @@ pub fn verify_estimate(
     kept.insert("pages_per_second".into(), json!(rate));
     kept.insert("window_seconds".into(), json!(window));
     kept.insert("pages_measured".into(), json!(pages));
+    kept.insert("boundaries".into(), json!(boundaries));
+    kept.insert("boundary_seconds".into(), json!(boundary_seconds));
+    kept.insert("feeds".into(), json!(feeds));
     kept.insert("precision".into(), json!(precision));
     Ok(kept)
 }

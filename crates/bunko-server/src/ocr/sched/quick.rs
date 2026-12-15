@@ -233,10 +233,16 @@ impl Scheduler {
             machine.to_string()
         };
         match (&estimate, &reason) {
-            (Some(e), _) => self.log(format!(
-                "First estimate of {name} on {on}: about {:.0} pages a minute; full tuning follows after its first volume",
-                e.get("pages_per_second").and_then(Value::as_f64).unwrap_or(0.0) * 60.0
-            )),
+            (Some(e), _) => {
+                let n = |k: &str| e.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+                self.log(format!(
+                    "First estimate of {name} on {on}: about {:.0} pages a minute ({} pages over {:.1} s, {} feed boundary(ies) left out); full tuning follows after its first volume",
+                    n("pages_per_second") * 60.0,
+                    n("pages_measured"),
+                    n("window_seconds"),
+                    n("boundaries"),
+                ))
+            }
             (None, why) => self.log(format!(
                 "No first estimate of {name} on {on} ({}); OCR starts, and its speed is known after the first volume",
                 why.as_deref().unwrap_or("not measured")
@@ -462,7 +468,14 @@ impl Scheduler {
                     .unwrap_or(0.0);
                 out.insert("pages_per_second".into(), json!(rate));
                 out.insert("pages_per_minute".into(), json!((rate * 60.0).round()));
-                for k in ["window_seconds", "pages_measured", "precision"] {
+                for k in [
+                    "window_seconds",
+                    "pages_measured",
+                    "boundaries",
+                    "boundary_seconds",
+                    "feeds",
+                    "precision",
+                ] {
                     out.insert(k.into(), e.get(k).cloned().unwrap_or(Value::Null));
                 }
             }
@@ -479,13 +492,12 @@ impl Scheduler {
         Some(Value::Object(out))
     }
 
-    /// Where the full search after an estimate is: `queued` or `running` in the line,
-    /// `waiting` for a backoff after it failed, else `after_first_volume`.
+    /// Where the full search after an estimate is: `queued` or `running` in the line
+    /// (the automatic one, or one started by hand), `waiting` for a backoff after it
+    /// failed, else `after_first_volume`.
     fn quick_full_state(&self, gid: &str, machine: &str) -> &'static str {
         if let Some(line) = self.bench.lines.get(machine)
-            && let Some(run) = line
-                .iter()
-                .find(|r| r.key == gid && r.autobench && !r.quick)
+            && let Some(run) = line.iter().find(|r| r.key == gid && !r.quick)
         {
             return if run.sent { "running" } else { "queued" };
         }

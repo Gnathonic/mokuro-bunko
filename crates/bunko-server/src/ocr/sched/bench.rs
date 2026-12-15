@@ -824,14 +824,24 @@ impl Scheduler {
             ready_mono: None,
             sent_spec: None,
         };
-        self.bench
-            .lines
-            .entry(machine.clone())
-            .or_default()
-            .push_back(run);
-        self.bench.order.push((req.key.clone(), machine.clone()));
-        if let Some(pos) = replaces {
-            self.quick_replaced(&machine, pos);
+        let entry = (req.key.clone(), machine.clone());
+        let line = self.bench.lines.entry(machine.clone()).or_default();
+        match replaces {
+            // In the estimate's place, in its line and in the global order: right
+            // behind it, which then goes (the first match of the pair is the estimate).
+            Some(pos) => {
+                line.insert(pos + 1, run);
+                let at = self.bench.order.iter().position(|e| *e == entry);
+                match at {
+                    Some(i) => self.bench.order.insert(i + 1, entry),
+                    None => self.bench.order.push(entry),
+                }
+                self.quick_replaced(&machine, pos);
+            }
+            None => {
+                line.push_back(run);
+                self.bench.order.push(entry);
+            }
         }
         self.bump_page();
         self.bench_advance(&machine);
@@ -1225,6 +1235,13 @@ impl Scheduler {
             // Gone: sending says so.
             return true;
         };
+        // Paused: only a row disabled or gone is retired now (no profile is read for
+        // it); the rest is decided again when the machine resumes. A paused head is
+        // looked at after every message, from any machine.
+        let paused = self.machine_paused(&pid);
+        if paused && self.row(&run.row.id).is_some() {
+            return false;
+        }
         if let Some(why) = self.autobench_obsolete(&pid, &run) {
             self.log(format!(
                 "Benchmark of {}: not started ({why})",
@@ -1236,7 +1253,7 @@ impl Scheduler {
             self.bench_finish(machine, 0, "cancelled", Some(why));
             return false;
         }
-        !self.machine_paused(&pid)
+        !paused
     }
 
     /// Why an automatic benchmark that has not started is not the one a fresh decision
