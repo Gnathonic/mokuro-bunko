@@ -54,16 +54,19 @@ crate's** `Cargo.toml` with an explicit version; do not edit the root manifest (
 agents work in parallel — tell the orchestrator in your report instead). Licences must
 be MIT/Apache-2.0/BSD/ISC/Zlib/MPL-2.0/Unicode/IJG — no GPL/LGPL/AGPL.
 
-## Building in parallel
+## Building and testing
 
-Several agents build at once. Always use your own target dir to avoid lock contention:
+Each worker has its own worktree, and so its own build folder. Do not set a
+per-agent `CARGO_TARGET_DIR`.
 
-```
-CARGO_TARGET_DIR=target/agent-<crate> cargo test -p <crate>
-```
+- While editing, run what the change touches: `cargo xtask suite -p <crate>` (repeat
+  `-p` for more than one crate).
+- The whole suite is `cargo xtask suite`. The `pre-commit` hook runs it at commit.
+- `cargo xtask suite install` fetches the pinned runner (cargo-nextest) into
+  `target/tools`. `cargo xtask suite setup` turns the hook on in a clone.
 
-Never touch another crate's files except to read them. Do not commit; the orchestrator
-reviews and commits.
+The time limits, the flags and the reasoning are in `docs/design/0.8.1-test-cycle.md`.
+The rules for contributors and agents are in `CLAUDE.md`.
 
 ## Tests and golden data
 

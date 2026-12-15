@@ -38,3 +38,22 @@ one never goes in, not even in a test.
 
 The only real addresses the repo carries are Mokuro Reader's own origins. They
 are the default client, CORS origin and reader link (`crates/bunko-core/src/config.rs`).
+
+## Tests and the time limit
+
+- While editing, run what the change touches: `cargo xtask suite -p <crate>`. More
+  than one `-p` is fine.
+- The whole suite is `cargo xtask suite`. It belongs to the commit: the `pre-commit`
+  hook runs it. Do not run it after every edit, and never in a loop.
+- `cargo xtask suite setup` turns the hook on in a clone. Add `--enforce` on a machine
+  fast enough to hold the limits.
+- The limits: a warning over 3 minutes (build and tests together), a stop at 4 minutes
+  of test time. A test is reported at 20 s and failed at 60 s.
+- A `SLOW` warning after a cold build is expected. A warm run that warns is a
+  regression: find the slow test in the output and fix it, or say so in the report.
+- A `STOPPED` run: read the load in the summary. One retry is allowed. A second stop is
+  reported, not retried.
+- `git commit --no-verify` is the owner's. An agent whose commit is blocked by
+  something it did not change stops and reports it.
+- A new test that waits on a production timer gets a test setting for that timer, not a
+  longer limit.
