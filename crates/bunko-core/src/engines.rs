@@ -123,7 +123,7 @@ impl Road {
 
 /// paddle-manga on the CPU (it runs there, as in 0.5.2): what to know before picking it.
 /// web/app/app.js carries the same text for the setup and settings pages.
-pub const PADDLE_CPU_NOTE: &str = "paddle-manga on the CPU is slow (about 40 s a page on 16 threads) and downloads 3.6 GB of weights; hayai-nova is the CPU engine of choice.";
+pub const PADDLE_CPU_NOTE: &str = "paddle-manga is slow on the CPU and downloads 3.6 GB of weights. For faster CPU reading, choose hayai-nova.";
 
 pub const ENGINES: &[EngineSpec] = &[
     EngineSpec {

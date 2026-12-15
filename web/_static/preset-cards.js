@@ -18,20 +18,46 @@
             ' <span class="chip ' + (String(l).indexOf('GPL') >= 0 ? 'chip--gpl' : 'chip--nc') + '">' + esc(l) + '</span>').join('');
     }
 
-    // Paired results and timing methodology in docs/configuration.md.
-    const benchmarks = {
-        'cpu-pair': { exact: 7299, cpu: '1 min 26 s', gpu: '56 s' },
-        compare: { exact: 7543, previous: 'cpu-pair', cpu: '26 min', gpu: '1 min 54 s' },
-        handwriting: { exact: 7584, previous: 'compare', cpu: '58 min', gpu: '14 min' },
+    // What each tier adds, and how long it takes compared with the other tiers: a step
+    // on a scale of five, one scale for CPU and GPU together. Relative on purpose: the
+    // only times shown are this computer's own (the admin panel's "This computer").
+    const STEPS = 5;
+    const effortWords = ['Quickest', 'Short', 'Medium', 'Long', 'Longest'];
+    const tiers = {
+        'cpu-pair': {
+            bestFor: 'A quick start: line reading and precise character placement',
+            adds: 'PP-OCR reads lines and CharSpot places individual characters. A good starting point on CPU or GPU.',
+            cpu: 1, gpu: 1,
+        },
+        compare: {
+            bestFor: 'Adds NAR-small and Hayai: more readings to choose from',
+            adds: 'NAR-small and Hayai can catch words the first two miss. Allow considerably more time on CPU; a graphics card helps.',
+            cpu: 4, gpu: 2,
+        },
+        handwriting: {
+            bestFor: 'Adds Paddle for difficult handwriting: a smaller additional gain',
+            adds: 'Paddle with AnimeText offers another reading for difficult handwriting. Expect a smaller additional gain and a longer wait, even on a graphics card.',
+            cpu: 5, gpu: 4,
+        },
     };
     const modelNames = {
         'ppocr-manga': 'PP-OCR', 'charspot-small': 'CharSpot', 'nar-small': 'NAR-small',
         'hayai-nova': 'Hayai', 'paddle-manga': 'Paddle',
     };
+    const isTier = p => Object.hasOwn(tiers, p.id);
+
+    // Filled steps for the eye, the word for everyone (the steps are hidden from
+    // screen readers, the word is not).
+    function effortHtml(step) {
+        let dots = '';
+        for (let i = 1; i <= STEPS; i++) dots += '<i' + (i <= step ? ' class="on"' : '') + '></i>';
+        return '<span class="preset-effort" data-step="' + step + '"><span class="preset-effort__steps" aria-hidden="true">' +
+            dots + '</span>' + esc(effortWords[step - 1]) + '</span>';
+    }
 
     function comparisonHtml(presets, rateFor) {
-        const tiers = presets.filter(p => Object.hasOwn(benchmarks, p.id));
-        if (!tiers.length) return '';
+        const shown = presets.filter(isTier);
+        if (!shown.length) return '';
         const table = (caption, headers, rows) =>
             '<table><caption>' + caption + '</caption><thead><tr>' +
             headers.map(h => '<th scope="col">' + h + '</th>').join('') +
@@ -39,15 +65,13 @@
                 '<tr><th scope="row">' + esc(label) + '</th>' +
                 values.map((v, i) => '<td data-label="' + headers[i + 1] + '">' + v + '</td>').join('') +
                 '</tr>').join('') + '</tbody></table>';
-        const results = tiers.map(p => {
-            const b = benchmarks[p.id];
-            const gain = b.previous ? '+' + (b.exact - benchmarks[b.previous].exact) : 'Baseline';
-            const coverage = matchRate(b);
-            return [p.label, b.exact.toLocaleString('en-US') + ' (' + coverage + ')', gain, b.cpu, b.gpu];
+        const adds = shown.map(p => {
+            const t = tiers[p.id];
+            return [p.label, esc(t.adds), effortHtml(t.cpu), effortHtml(t.gpu)];
         });
         const seen = new Set();
         const models = [];
-        for (const p of tiers) {
+        for (const p of shown) {
             for (const layer of p.layers || []) {
                 const key = layer.engine + '/' + layer.detector;
                 if (seen.has(key)) continue;
@@ -61,43 +85,42 @@
             }
         }
         return '<div class="ocr-comparison">' +
-            table('7,789 Japanese text boxes · Estimated total time per 200 pages', ['Tier', 'Exact matches', 'Extra matches', 'CPU', 'GPU'], results) +
-            '<p><strong>Everything</strong> includes Paddle with AnimeText. This additional model takes about 32 min on CPU or 12 min on GPU per 200 pages.</p>' +
-            '<p><strong>Test hardware</strong> · Ryzen 9 7950X and RX 9070 XT. Estimates exclude startup. Pages with more text can take longer.</p>' +
-            '<p>Extra matches count boxes that all models in the previous tier missed.</p>' +
-            '<details><summary>How we measured accuracy and speed</summary>' +
-            '<p>We timed each model on pages from one manga volume and added the times for each tier. Paddle estimates use 6 pages on CPU and 32 on GPU, so treat them as rough guides.</p>' +
-            '<p>We used all 7,789 text boxes from 1,847 pages in JMangaBench Read. About three quarters were printed. Each tier was scored against the same normalized Japanese text.</p>' +
-            '<p>These scores exclude page detection and character placement. NAR-small and Paddle may reflow text on small screens.</p></details>' +
+            table('What each preset adds', ['Preset', 'Adds', 'Time on CPU', 'Time on GPU'], adds) +
+            '<p>Extra models give you more readings to choose from in Mokuro Reader. Times compare the presets with each other; ' +
+            'how long a volume takes depends on your hardware and the amount of text.</p>' +
             table('Models and licenses', ['Model', 'Included from', 'Detector', 'Model license'], models) +
-            '<p>Higher tiers include all models from earlier tiers. CC-BY-NC-SA-4.0 limits use to noncommercial purposes. The AnimeText detector uses GPL-3.0 and the PP-OCR detector uses Apache-2.0.</p></div>';
+            '<p>Higher tiers include all models from earlier tiers. CC-BY-NC-SA-4.0 limits use to noncommercial purposes. The AnimeText detector uses GPL-3.0 and the PP-OCR detector uses Apache-2.0.</p>' +
+            '<h4 class="ocr-comparison__h">What affects results?</h4>' +
+            '<p>Different models can miss different words, so a word one model misses may be in another’s reading. ' +
+            'Page layout matters too. NAR-small and Paddle may reflow text on small screens.</p></div>';
     }
 
-    const matchRate = b => (100 * b.exact / 7789).toFixed(2) + '%';
-    const labels = ['OCR models', 'Exact matches', 'CPU / 200 pages', 'GPU / 200 pages'];
+    const labels = ['Models', 'Best for', 'Time on CPU', 'Time on GPU'];
     const noncommercial = p => p.layers?.some(l => l.licences?.includes('CC-BY-NC-SA-4.0'));
-    function choicesHtml(presets, cards) {
-        const tiers = presets.filter(p => Object.hasOwn(benchmarks, p.id));
-        if (!tiers.length) return cards;
-        const restricted = tiers.filter(noncommercial);
-        const licence = restricted.length === 0 ? '' : (restricted.length === tiers.length && tiers.length > 1
-            ? (tiers.length === 3 ? 'All three tiers' : 'These presets') : restricted.map(p => esc(p.label)).join(', ')) +
+    // `note`: the page's own line under the cards (where its local times come from).
+    function choicesHtml(presets, cards, note) {
+        const shown = presets.filter(isTier);
+        if (!shown.length) return cards;
+        const restricted = shown.filter(noncommercial);
+        const licence = restricted.length === 0 ? '' : (restricted.length === shown.length && shown.length > 1
+            ? (shown.length === 3 ? 'All three tiers' : 'These presets') : restricted.map(p => esc(p.label)).join(', ')) +
             (restricted.length === 1 ? ' includes' : ' include') + ' models for noncommercial use only.';
         return '<div class="preset-heading" aria-hidden="true"><span>Preset</span>' +
             labels.map(label => '<span>' + label + '</span>').join('') + '</div>' + cards +
-            '<div class="preset-context">An exact match means at least one model read the entire text box correctly. We tested 7,789 Japanese text boxes. ' +
-            'Time estimates use a Ryzen 9 7950X and an RX 9070 XT.</div>' +
+            '<div class="preset-context">If one model misses a word, switch readings in Mokuro Reader. More models take longer. ' +
+            'Times compare the presets with each other.' + (note ? ' ' + esc(note) : '') + '</div>' +
             (licence ? '<div class="preset-context">' + licence + '</div>' : '');
     }
 
     function cardHtml(p, o) {
         o = o || {};
-        const b = benchmarks[p.id];
+        const t = tiers[p.id];
         const custom = o.name === 'ocr-preset' ? 'Edit individual models and detectors below.'
             : o.name === 'return-preset' ? 'Keep your current models. Edit them in Settings → OCR models.'
             : 'Keep the configured models. Edit them in Settings → OCR models after setup.';
-        const metrics = b ? [p.layers.length, matchRate(b), b.cpu, b.gpu].map((v, i) =>
-            '<span class="preset-metric"><span>' + labels[i] + '</span>' + esc(v) + '</span>').join('')
+        const metric = (i, html) => '<span class="preset-metric"><span class="preset-metric__label">' + labels[i] + '</span>' + html + '</span>';
+        const metrics = t ? metric(0, esc(p.layers.length)) + metric(1, '<span class="preset-best">' + esc(t.bestFor) + '</span>') +
+            metric(2, effortHtml(t.cpu)) + metric(3, effortHtml(t.gpu))
             : '<span class="choice__desc">' + esc(p.id === 'custom' ? custom : p.blurb) + '</span>';
         const warnings = o.warnings || (function () {
             const out = [];
@@ -113,8 +136,9 @@
             '<span class="choice__body"><span class="choice__title">' + esc(p.label) +
             (o.active ? ' <small>Current</small>' : o.suggested ? ' <small>Recommended</small>' : '') + '</span>' +
             metrics +
-            (!b && noncommercial(p) ? '<span class="preset-warn">Noncommercial use only</span>' : '') +
+            (!t && noncommercial(p) ? '<span class="preset-warn">Noncommercial use only</span>' : '') +
             (o.estimate ? '<span class="preset-cost">This computer · ' + esc(o.estimate) + '</span>' : '') +
+            (o.untimed ? '<span class="preset-cost preset-cost--none">This computer · ' + esc(o.untimed) + '</span>' : '') +
             (p.why_not ? '<span class="preset-card__why">' + esc(p.why_not) + '</span>' : '') +
             warnings.map((w) => '<span class="preset-warn" role="note">' + esc(w) + '</span>').join('') +
             '</span></label>'

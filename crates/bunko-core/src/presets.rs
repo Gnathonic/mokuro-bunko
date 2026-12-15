@@ -56,7 +56,9 @@ pub const PRIMARY_FIRST: bool = true;
 pub struct Preset {
     pub id: &'static str,
     pub label: &'static str,
-    /// One plain line: what it is for.
+    /// One plain line: what it is for. Relative words only ("more readings", "slower"):
+    /// never a figure from the project's own benchmarks (the picker shows no such
+    /// figure; the only times it shows are the user's own computer's).
     pub blurb: &'static str,
     /// Its layers (recipe ids), preferred primary first.
     pub layers: &'static [&'static str],
@@ -74,13 +76,13 @@ pub const PRESETS: &[Preset] = &[
     Preset {
         id: "compare",
         label: "Comprehensive",
-        blurb: "Two additional OCR models recognized about half the text boxes Essential missed in our test.",
+        blurb: "Adds NAR-small and Hayai: more readings to choose from. Considerably slower on a CPU; a graphics card helps.",
         layers: &["hayai-nova", "ppocr-manga", "charspot-small", "nar-small"],
     },
     Preset {
         id: "handwriting",
         label: "Everything",
-        blurb: "The fifth OCR model recognized 41 of the 246 boxes Comprehensive missed. Text may reflow on small screens.",
+        blurb: "Adds Paddle for difficult handwriting: a smaller additional gain and the longest wait. Text may reflow on small screens.",
         layers: &[
             "hayai-nova",
             "ppocr-manga",
@@ -109,7 +111,7 @@ const LEGACY: &[Preset] = &[
     Preset {
         id: "everything",
         label: "Five models with Paddle lines",
-        blurb: "Paddle adds 20 more boxes over four models at the highest time cost. Includes noncommercial Japanese models.",
+        blurb: "Adds a slower Paddle line reading to four models. Includes noncommercial Japanese models.",
         layers: &[
             "hayai-nova",
             "ppocr-manga",
@@ -133,7 +135,7 @@ const LEGACY: &[Preset] = &[
     Preset {
         id: "cpu-single",
         label: "Quick CPU",
-        blurb: "PP-OCR alone. The fastest CPU option in our test.",
+        blurb: "PP-OCR alone: a quick CPU-only line reading.",
         layers: &["ppocr-manga"],
     },
     Preset {
@@ -145,13 +147,13 @@ const LEGACY: &[Preset] = &[
     Preset {
         id: "gpu-pair",
         label: "GPU pair",
-        blurb: "PP-OCR places text by line for mobile reading. Switch to NAR-small for 605 more boxes. Japanese, noncommercial.",
+        blurb: "PP-OCR places text by line for mobile reading; NAR-small adds a whole-block reading. Japanese, noncommercial.",
         layers: &["ppocr-manga", "nar-small"],
     },
     Preset {
         id: "trio",
         label: "Three complementary readings",
-        blurb: "Adds 196 boxes over the CPU pair or 60 over the GPU pair. Includes noncommercial Japanese models.",
+        blurb: "Three complementary readings. Includes noncommercial Japanese models.",
         layers: &["ppocr-manga", "charspot-small", "nar-small"],
     },
 ];
@@ -754,6 +756,25 @@ mod tests {
         generations::enabled_generations(rows)
             .map(|r| r.engine.as_str())
             .collect()
+    }
+
+    /// What a card says about a preset or a recipe compares in words: no count, score
+    /// or time from the project's own benchmarks (the picker's only times are the
+    /// user's own computer's), in the three tiers, the old presets and the recipes.
+    #[test]
+    fn blurbs_carry_no_project_measurements() {
+        let blurbs = PRESETS
+            .iter()
+            .chain(LEGACY)
+            .map(|p| (p.id, p.blurb))
+            .chain(TEMPLATES.iter().map(|t| (t.id, t.blurb)))
+            .chain([(CUSTOM, CUSTOM_BLURB)]);
+        for (id, blurb) in blurbs {
+            assert!(!blurb.chars().any(|c| c.is_ascii_digit()), "{id}: {blurb}");
+            for phrase in ["our test", "boxes", "missed", "%"] {
+                assert!(!blurb.contains(phrase), "{id}: {blurb}");
+            }
+        }
     }
 
     #[test]

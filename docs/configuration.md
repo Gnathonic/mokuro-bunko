@@ -1235,51 +1235,29 @@ The saved IDs keep earlier configurations working. In particular, the old
 tiers appear under Custom. Switching to the new Everything tier creates a
 separate file for Paddle’s results and keeps the previous files.
 
-**How often does another model help?** Each box counts once if at least one
-model reads its entire text correctly. You choose which model’s results to use in Mokuro Reader.
-The [full benchmark](rust-port/MODELS.md#complementary-readings-and-nar-small-crops)
-includes 5,877 printed boxes among 7,789 boxes from 1,847 pages.
+**What each tier adds.** More models give you more readings to choose from: if
+one model misses a word, switch to another model's reading in Mokuro Reader. Each
+tier includes the models of the tiers before it.
 
-| Tier | Exact matches | Coverage | Additional matches |
-|---|---:|---:|---:|
-| Essential | 7,299 | 93.71% | Baseline |
-| Comprehensive | 7,543 | 96.84% | 244 |
-| Everything | 7,584 | 97.37% | 41 |
+| Tier | Adds | Time on a CPU | Time on a GPU |
+|---|---|---|---|
+| Essential | PP-OCR reads lines and CharSpot places individual characters. A good starting point on a CPU or a GPU. | quickest | quickest |
+| Comprehensive | NAR-small and Hayai can catch words the first two miss. | considerably longer | a little longer |
+| Everything | Paddle with AnimeText offers another reading for difficult handwriting: a smaller additional gain. | the longest | considerably longer |
 
-Estimated time per 200 pages, excluding startup
-
-| Tier | Ryzen 9 7950X | RX 9070 XT |
-|---|---:|---:|
-| Essential | 1 min 26 s | 56 s |
-| Comprehensive | 26 min | 1 min 54 s |
-| Everything | 58 min | 14 min |
-
-Everything includes a Paddle pass with AnimeText. That pass alone adds
-about 32 min on CPU or 12 min on GPU. Totals and increments are rounded
-separately. Paddle and NAR-small may reflow text on narrow screens when
-line spacing is unclear.
-
-The comparison uses the same 7,789 Japanese JMangaBench_Read boxes with 32 pixels
-of padding and RIN 1.2 normalization. It measures exact text on crops. Page
-detection, layout and model errors on your books may differ. Timings come from a
-separate 0.8 beta test on one volume with a Ryzen 9 7950X and an RX 9070 XT.
-For each tier we summed the warm seconds per page of its models. PP-OCR runs
-on CPU in both cases. In model order (PP-OCR, CharSpot, NAR-small and Hayai),
-median tuned rates in pages per second were 4.861, 4.512, 1.839 and 0.145 on
-CPU and 5.524, 9.768, 17.331 and 4.318 with GPU. Each had three runs of 32
-CPU or 100 GPU pages.
-
-For Paddle with AnimeText we ran the 0.8 `ocr_volume` example separately
-on each device with `--detector animetext-blocks --precision auto-accuracy`.
-We sampled the middle page of each of 6 equal sections on CPU and 32 on
-GPU from the same 225-page volume. After the first page the average was
-9.54 seconds per page on CPU and 3.73 on GPU. Each estimate uses one
-isolated run, so the Everything times are especially sensitive to page
-content. Use Benchmark & tune to check your own machine.
+The times compare the tiers with each other. How long a volume takes depends on your
+hardware and the amount of text, so the picker shows no times of its own: once this
+computer has benchmarked every model of a tier (automatically before its first
+volume, or with Benchmark & tune), the admin page's card shows the time for this
+computer. Different models can miss different words, and page layout matters too.
+Paddle and NAR-small may reflow text on narrow screens when line spacing is unclear.
+The engineering notes keep the benchmark these comparisons come from
+([MODELS.md](rust-port/MODELS.md#complementary-readings-and-nar-small-crops)).
 
 `nar-small` and `charspot-small` read with the `animetext-blocks` block detector in
-presets and in the Add-generation recipes (nar-small reads 96.73 on JMangaBench_Read
-with it, 95.84 with `ppocr-manga`; charspot-small builds real lines from its blocks).
+presets and in the Add-generation recipes (nar-small reads Japanese text blocks in one
+pass and works particularly well with AnimeText; charspot-small builds real lines from
+its blocks).
 A card names the licence of each layer that is not Apache-2.0 (`CC-BY-NC-SA-4.0`,
 `GPL-3.0`). A preset whose models no machine of the library runs (a build without
 `gpl-models` or `nc-models`, and no processor that has them) is shown but cannot be
@@ -1311,10 +1289,11 @@ hayai-nova, ppocr-manga, charspot-small, nar-small, paddle-manga. The primary st
 first whatever is measured, so every volume gets its main file before any extra layer.
 The server checks the order every 20 s while a preset is active and saves a new one
 when results change. Only the order changes: no name, no primary, nothing read again.
-A slow layer, such as paddle-manga at about 40 s a page on a CPU, simply runs last.
+A slower model runs later once all speeds are measured: paddle-manga on a CPU, for
+example, runs last.
 
 **Estimating the time for a library.** Setup shows relative speeds. Expand
-the details for model names, licences, reference benchmarks and download sizes.
+the details for relative speeds, models, licences and downloads.
 Once this computer has measured every pass in a tier, the admin card estimates
 its time per 200 pages by adding the time for each pass. It also shows how many
 such volumes could run in a day, assuming continuous sequential processing.
@@ -1562,10 +1541,10 @@ CPU. Nothing that runs on ONNX Runtime needs a backend pack.
 | Engine | What it is | Runs on | Use it for |
 |--------|-----------|---------|------------|
 | `hayai-nova` | [hayai-ocr v2.5 "Nova"](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.5-nova) | card or CPU | The default. Better text than 0.5's mokuro engine, especially display lettering, sound effects and colour pages. Reads at the row's `patch_budget`. Needs a detector. |
-| `paddle-manga` | [PaddleOCR-VL 1.6 + manga LoRA](https://huggingface.co/sorryhyun/paddleocr-vl-1.6-manga-lora) | card recommended | A slower option for display text and sound effects. About 1.8 GB of model files in bf16/fp16, 3.6 GB in fp32, which the CPU and the default `auto-accuracy` mode run. Needs a detector. On the CPU about 40 s a page on 16 threads: there hayai-nova is the engine of choice. |
+| `paddle-manga` | [PaddleOCR-VL 1.6 + manga LoRA](https://huggingface.co/sorryhyun/paddleocr-vl-1.6-manga-lora) | card recommended | A slower option for display text and sound effects. About 1.8 GB of model files in bf16/fp16, 3.6 GB in fp32, which the CPU and the default `auto-accuracy` mode run. Needs a detector. Much slower on the CPU: prefer hayai-nova for everyday CPU reading and add paddle-manga for difficult pages. |
 | `ppocr-manga` | [PP-OCRv6 manga](https://huggingface.co/Kellenok/PP-OCRv6_manga) line detector + CTC recognizer, 23 MB | CPU only | Reads lines rather than bubbles, removes furigana, and reads scanned **novel** pages (as do the other engines on the `ppocr-manga` detector). Brings its own detector. |
-| `charspot-small` | [manga-ocr-charspot-small](https://huggingface.co/muscgab/manga-ocr-charspot-small), 44 MB | card or CPU | Detects and classifies each character of a text block; no decoder, so it is fast on a CPU (over twenty times hayai-nova there, measured on a 16-core desktop), and it leaves furigana out by itself. Japanese only. On an NVIDIA or AMD card with the libtorch backend pack it reads in fp32 with the same characters and reading order as on the CPU, all of a page's blocks in one call, from two compiled graphs of this project's `textbox-torch-v1` release (no weights in them) bound to the authors' 44 MB `model.safetensors`, which a card fetches instead of the ONNX file; a block with more than 1,024 characters is read on the CPU. Elsewhere it reads on the CPU. Needs a detector, a line or a block one. Weights CC BY-NC-SA 4.0. |
-| `nar-small` | [manga-ocr-nar-small](https://huggingface.co/muscgab/manga-ocr-nar-small) `r16`: the author's 217 MB weights and a 0.7 MB graph from this project's `textbox-graphs-v1` release | card or CPU | Writes a text block in one pass (at most 160 characters). Japanese only. On an NVIDIA or AMD card with the libtorch backend pack it reads all of a page's blocks in one call, from a compiled graph of this project's `textbox-torch-v1` release (about 4 MB, no weights) bound to the same author's weights: at fp16 in every auto mode, the default included, or at fp32 with the same text as on the CPU when the row says `fp32` (see [Precision modes](#precision-modes)); elsewhere it reads on the CPU, at fp32. Needs a detector, a line or a block one. The most accurate engine on JMangaBench_Read through Bunko's pipeline: 95.84 (90.6% of the boxes exact) on the `ppocr-manga` detector, 96.73 (92.1%) on `animetext-blocks`, where hayai-nova reads 94.58 (86.2%); see [MODELS.md](rust-port/MODELS.md) §8. Weights CC BY-NC-SA 4.0. |
+| `charspot-small` | [manga-ocr-charspot-small](https://huggingface.co/muscgab/manga-ocr-charspot-small), 44 MB | card or CPU | Detects and classifies each character of a text block; no decoder, so it is fast on a CPU (much faster than hayai-nova there), and it leaves furigana out by itself. Japanese only. On an NVIDIA or AMD card with the libtorch backend pack it reads in fp32 with the same characters and reading order as on the CPU, all of a page's blocks in one call, from two compiled graphs of this project's `textbox-torch-v1` release (no weights in them) bound to the authors' 44 MB `model.safetensors`, which a card fetches instead of the ONNX file; a block with more than 1,024 characters is read on the CPU. Elsewhere it reads on the CPU. Needs a detector, a line or a block one. Weights CC BY-NC-SA 4.0. |
+| `nar-small` | [manga-ocr-nar-small](https://huggingface.co/muscgab/manga-ocr-nar-small) `r16`: the author's 217 MB weights and a 0.7 MB graph from this project's `textbox-graphs-v1` release | card or CPU | Writes a text block in one pass (at most 160 characters). Japanese only. On an NVIDIA or AMD card with the libtorch backend pack it reads all of a page's blocks in one call, from a compiled graph of this project's `textbox-torch-v1` release (about 4 MB, no weights) bound to the same author's weights: at fp16 in every auto mode, the default included, or at fp32 with the same text as on the CPU when the row says `fp32` (see [Precision modes](#precision-modes)); elsewhere it reads on the CPU, at fp32. Needs a detector, a line or a block one. Works particularly well with `animetext-blocks`; it often catches words a line reader misses, though no model wins on every book. Weights CC BY-NC-SA 4.0. |
 
 **Licences.** `hayai-nova`, `paddle-manga`, `ppocr-manga` and the `ppocr-manga`
 detector are Apache-2.0 and are what a default configuration uses. The other models
@@ -1636,7 +1615,7 @@ merged line by line; the same layout groups the lines into blocks and orders the
 |---|---|---|
 | `ppocr-manga` (default) | The PP-OCRv6 manga line detector (Apache-2.0) | Rotated per-line boxes with furigana separated, sound effects included. The pairing to use for **novels**. |
 | `ctd-lines` | The line map of [comic-text-detector](https://github.com/dmMaze/comic-text-detector) (weights GPL-3.0, 95 MB) | Tight boxes on dialogue; leaves most sound effects and furigana out, so it finds fewer lines. Looks at the page at 1024 px, so small text on large pages can be missed. Opt-in; see [Licences](#ocr-engines). |
-| `animetext-blocks` | [AnimeText YOLO12-x](https://huggingface.co/deepghs/AnimeText_yolo) (weights GPL-3.0, 237 MB) | A **block** detector: it boxes whole pieces of text (a balloon's lines together, a sound effect). For `charspot-small`, `nar-small` and `paddle-manga`, which read a block at once. The slowest of the three on a CPU (about a third of a second a page). Opt-in. |
+| `animetext-blocks` | [AnimeText YOLO12-x](https://huggingface.co/deepghs/AnimeText_yolo) (weights GPL-3.0, 237 MB) | A **block** detector: it boxes whole pieces of text (a balloon's lines together, a sound effect). For `charspot-small`, `nar-small` and `paddle-manga`, which read a block at once. It takes longer on a CPU than the line detectors. Opt-in. |
 
 `ppocr-manga` and `ctd-lines` run on the CPU. `animetext-blocks` also runs on an
 NVIDIA or AMD card with the libtorch backend pack (fp32, the same blocks as on the

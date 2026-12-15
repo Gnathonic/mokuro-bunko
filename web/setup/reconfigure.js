@@ -517,7 +517,8 @@ window.bunkoReconfigure = function (wizard) {
             const cards = presets.map(p => window.BunkoPresets.cardHtml(p, {
                 name:'return-preset', active:p.id === active, checked:p.id === active,
             })).join('');
-            $('ocr-presets').innerHTML = window.BunkoPresets.choicesHtml(presets, cards);
+            $('ocr-presets').innerHTML = window.BunkoPresets.choicesHtml(presets, cards,
+                'Bunko benchmarks new models on this computer. The OCR section of the admin page shows how long a volume takes here.');
             $('ocr-model-info').innerHTML = window.BunkoPresets.comparisonHtml(presets);
             bind();
             notice('');

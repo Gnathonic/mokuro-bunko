@@ -560,3 +560,114 @@ async fn starter_changes_primary_only_after_confirmation() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(enabled_engines(&body), ["nar-small"]);
 }
+
+/// Figures and test machines the preset picker used to show (the project's own
+/// benchmark: matches out of 7,789 text boxes, minutes per 200 pages, the desktop they
+/// were timed on). The picker compares presets in words and steps; its only times are
+/// the user's own computer's.
+const REMOVED_FIGURES: &[&str] = &[
+    "7,789",
+    "7789",
+    "7,299",
+    "7299",
+    "7,543",
+    "7543",
+    "7,584",
+    "7584",
+    "1,847",
+    "93.71",
+    "96.84",
+    "97.37",
+    "1 min 26 s",
+    "1 min 54 s",
+    "26 min",
+    "58 min",
+    "14 min",
+    "32 min",
+    "12 min",
+    "+244",
+    "+41",
+    "Ryzen",
+    "7950X",
+    "9070",
+    "JMangaBench",
+    "Test hardware",
+    "How we measured",
+    "Exact matches",
+    "Extra matches",
+    "in our test",
+];
+
+/// The picker's own files: the shared cards, the admin panel's presets, both setups.
+const PICKER_FILES: &[(&str, &str)] = &[
+    (
+        "web/_static/preset-cards.js",
+        include_str!("../../../web/_static/preset-cards.js"),
+    ),
+    (
+        "web/admin/presets.js",
+        include_str!("../../../web/admin/presets.js"),
+    ),
+    (
+        "web/setup/setup.js",
+        include_str!("../../../web/setup/setup.js"),
+    ),
+    (
+        "web/setup/reconfigure.js",
+        include_str!("../../../web/setup/reconfigure.js"),
+    ),
+    (
+        "web/setup/index.html",
+        include_str!("../../../web/setup/index.html"),
+    ),
+];
+
+/// A project measurement does not come back into the preset picker: not in the
+/// server's catalog (blurbs a fallback card would show), not in the picker's pages,
+/// and the shared card code holds no table of reference numbers (its only numbers are
+/// the five steps of the relative scale and the byte units of a download size).
+#[tokio::test]
+async fn the_picker_shows_no_project_measurements() {
+    let h = harness(Facts::default(), None);
+    let body = listed(&h).await;
+    let catalog = body["preset_catalog"].to_string();
+    for (name, text) in [("preset_catalog", catalog.as_str())]
+        .into_iter()
+        .chain(PICKER_FILES.iter().copied())
+    {
+        for figure in REMOVED_FIGURES {
+            assert!(!text.contains(figure), "{name} shows {figure:?}");
+        }
+    }
+    for p in body["preset_catalog"]["presets"].as_array().unwrap() {
+        let blurb = p["blurb"].as_str().unwrap();
+        assert!(!blurb.chars().any(|c| c.is_ascii_digit()), "{blurb}");
+    }
+    let cards = PICKER_FILES[0].1;
+    // Its code without comments and licence names (`GPL-3.0`) or the `&#39;` entity.
+    let code: String = cards
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("CC-BY-NC-SA-4.0", "")
+        .replace("GPL-3.0", "")
+        .replace("Apache-2.0", "")
+        .replace("&#39;", "");
+    let numbers: Vec<&str> = code
+        .split(|c: char| !c.is_ascii_digit() && c != '.' && c != ',')
+        .map(|t| t.trim_matches(|c| c == '.' || c == ','))
+        .filter(|t| t.starts_with(|c: char| c.is_ascii_digit()))
+        .collect();
+    let stray: Vec<&&str> = numbers
+        .iter()
+        .filter(|t| !matches!(t.parse::<u32>(), Ok(0..=10 | 1024)))
+        .collect();
+    assert!(
+        stray.is_empty(),
+        "preset-cards.js holds numbers beyond its scale and units: {stray:?}"
+    );
+    for gone in ["benchmarks", "matchRate", "exact:"] {
+        assert!(!cards.contains(gone), "preset-cards.js has {gone:?} again");
+    }
+}

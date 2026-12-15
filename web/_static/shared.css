@@ -1127,6 +1127,7 @@ body.ff-sheet-open { overflow: hidden; }
     border-bottom: 1px solid var(--border-subtle);
     overflow-wrap: anywhere;
 }
+.ocr-comparison tbody th { overflow-wrap: normal; }
 .ocr-comparison thead th {
     background: var(--bg-tertiary);
     color: var(--text-secondary);
@@ -1152,6 +1153,9 @@ body.ff-sheet-open { overflow: hidden; }
         text-align: right;
     }
     .ocr-comparison td::before { content: attr(data-label); color: var(--text-secondary); text-align: left; }
+    /* A sentence, not a value: its label above it. */
+    .ocr-comparison td[data-label="Adds"] { display: block; text-align: left; }
+    .ocr-comparison td[data-label="Adds"]::before { display: block; margin-bottom: .2rem; }
 }
 
 
@@ -1159,7 +1163,7 @@ body.ff-sheet-open { overflow: hidden; }
 .preset-options[role="radiogroup"] {
     container-type: inline-size;
     grid-template-columns: minmax(0, 1fr);
-    --preset-columns: minmax(10rem, 1.45fr) .7fr 1fr 1fr 1fr;
+    --preset-columns: minmax(8rem, 1.1fr) .55fr minmax(9rem, 1.9fr) minmax(6.5rem, .95fr) minmax(6.5rem, .95fr);
 }
 .preset-options .preset-heading,
 .preset-options .preset-card .choice__body {
@@ -1184,8 +1188,9 @@ body.ff-sheet-open { overflow: hidden; }
 .preset-options .preset-card input { margin: 0; accent-color: var(--accent-primary); }
 .preset-options .preset-card .choice__title { display: block; font-weight: 600; }
 .preset-options .choice__title small { display: block; color: var(--accent-primary); font-weight: 500; }
-.preset-options .preset-metric { font-variant-numeric: tabular-nums; white-space: nowrap; }
-.preset-options .preset-metric span { position: absolute; clip-path: inset(50%); }
+.preset-options .preset-metric { font-variant-numeric: tabular-nums; }
+.preset-options .preset-metric__label { position: absolute; clip-path: inset(50%); }
+.preset-options .preset-best { color: var(--text-secondary); font-size: .88rem; line-height: 1.35; }
 .preset-options .choice__desc { grid-column: 2 / -1; }
 .preset-options :is(.preset-cost, .preset-card__why, .preset-warn) { grid-column: 1 / -1; }
 .preset-options .preset-context { color: var(--text-secondary); line-height: 1.45; font-size: .88rem; }
@@ -1194,5 +1199,25 @@ body.ff-sheet-open { overflow: hidden; }
     .preset-options .preset-card .choice__body { grid-template-columns: 1fr 1fr; gap: .45rem .6rem; }
     .preset-options .preset-card :is(.choice__title, .choice__desc) { grid-column: 1 / -1; }
     .preset-options .choice__title small { display: inline; }
-    .preset-options .preset-metric span { position: static; clip-path: none; display: block; font-size: .8rem; color: var(--text-secondary); white-space: normal; }
+    .preset-options .preset-metric__label { position: static; clip-path: none; display: block; font-size: .8rem; color: var(--text-secondary); white-space: normal; }
+    /* The phrase under the title, then the count and the two times. */
+    .preset-options .preset-card .choice__body > * { order: 2; }
+    .preset-options .preset-card .choice__title { order: 0; }
+    .preset-options .preset-metric:has(.preset-best) { grid-column: 1 / -1; order: 1; }
+    .preset-options .preset-metric:has(.preset-best) .preset-metric__label { position: absolute; clip-path: inset(50%); }
 }
+
+/* Relative processing time: five steps, filled up to the preset's step. The word
+   beside them carries the meaning; the steps are decoration (aria-hidden). */
+.preset-effort { display: inline-flex; align-items: center; gap: .4rem; white-space: nowrap; }
+.preset-effort__steps { display: inline-flex; gap: 2px; }
+.preset-effort__steps i {
+    display: block;
+    width: .5rem;
+    height: .75rem;
+    border-radius: 2px;
+    border: 1px solid var(--text-secondary);
+    opacity: .45;
+}
+.preset-effort__steps i.on { background: var(--accent-primary); border-color: var(--accent-primary); opacity: 1; }
+.ocr-comparison__h { margin: 1rem 0 .25rem; font-size: .9rem; color: var(--text-primary); }
