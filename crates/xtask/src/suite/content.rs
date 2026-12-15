@@ -11,7 +11,7 @@ use crate::util;
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 /// The documentation files tests read, next to the hook.
@@ -42,19 +42,66 @@ pub fn is_docs(path: &str, read_by_tests: &[String]) -> bool {
     path.starts_with("docs/") || (path.ends_with(".md") && !path.contains('/'))
 }
 
+/// A path as git names it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GitName {
+    Utf8(String),
+    /// A name that is not valid UTF-8, kept only to be shown (lossy): two such names may
+    /// look the same, so it is never documentation and never fingerprinted.
+    NotUtf8(String),
+}
+
+impl GitName {
+    /// [`is_docs`] for a UTF-8 name; a name that is not UTF-8 is tested content.
+    pub fn is_docs(&self, read_by_tests: &[String]) -> bool {
+        match self {
+            GitName::Utf8(p) => is_docs(p, read_by_tests),
+            GitName::NotUtf8(_) => false,
+        }
+    }
+
+    /// The name, or an error saying it is not UTF-8.
+    fn exact(&self) -> Result<&str> {
+        match self {
+            GitName::Utf8(p) => Ok(p),
+            GitName::NotUtf8(p) => bail!("a file name is not UTF-8 ({p:?})"),
+        }
+    }
+}
+
+impl std::fmt::Display for GitName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GitName::Utf8(p) | GitName::NotUtf8(p) => f.write_str(p),
+        }
+    }
+}
+
+impl GitName {
+    fn from_bytes(name: &[u8]) -> GitName {
+        match std::str::from_utf8(name) {
+            Ok(p) => GitName::Utf8(p.to_string()),
+            Err(_) => GitName::NotUtf8(String::from_utf8_lossy(name).into_owned()),
+        }
+    }
+}
+
 /// The names in git's `-z` output (each ends in a NUL; names may hold any other byte).
-pub fn split_names(nul_separated: &[u8]) -> Vec<String> {
+pub fn split_names(nul_separated: &[u8]) -> Vec<GitName> {
     nul_separated
         .split(|b| *b == 0)
         .filter(|n| !n.is_empty())
-        .map(|n| String::from_utf8_lossy(n).into_owned())
+        .map(GitName::from_bytes)
         .collect()
 }
 
-/// `git <args>` in `root` with the caller's environment; its output.
+/// `git <args>` in `root` with the caller's environment; its output. A read only: git
+/// takes no optional lock (`GIT_OPTIONAL_LOCKS=0`), so `git status` refreshes the index
+/// in memory and never writes it.
 fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let out = Command::new("git")
         .current_dir(root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .args(args)
         .output()
         .with_context(|| format!("starting git {}", args.join(" ")))?;
@@ -70,27 +117,62 @@ fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
 
 /// The names the commit changes: `git diff --cached --name-only -z`. Renames are listed
 /// as both names, so a file moved into `docs/` is not a documentation-only change.
-pub fn staged(root: &Path) -> Result<Vec<String>> {
+pub fn staged(root: &Path) -> Result<Vec<GitName>> {
     Ok(split_names(&git(
         root,
         &["diff", "--cached", "--name-only", "--no-renames", "-z"],
     )?))
 }
 
-/// The files with changes that are not staged (`git diff --name-only -z`), documentation
-/// removed: the run tests them as they are in the working tree.
-pub fn unstaged_tested(root: &Path, read_by_tests: &[String]) -> Result<Vec<String>> {
-    let names = split_names(&git(root, &["diff", "--name-only", "--no-renames", "-z"])?);
-    Ok(names
+/// The working tree against the index: the files with changes that are not staged (what
+/// `git diff --name-only` lists) and the untracked files that are not ignored (what
+/// `git ls-files --others --exclude-standard` lists).
+///
+/// Read from one `git status --porcelain=v1 -z --no-renames --untracked-files=all`:
+/// porcelain `git diff` either rewrites the index after a change of a file's times alone
+/// (its automatic refresh) or, with that refresh off, lists such a file as changed;
+/// `git status` without optional locks compares the content in memory and writes nothing.
+fn worktree(root: &Path) -> Result<(Vec<GitName>, Vec<GitName>)> {
+    let args = [
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--no-renames",
+        "--untracked-files=all",
+    ];
+    let out = git(root, &args)?;
+    let (mut unstaged, mut untracked) = (Vec::new(), Vec::new());
+    for entry in out.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        // `XY <path>`: X the index against HEAD, Y the working tree against the index.
+        let (Some(xy), Some(path)) = (entry.get(..2), entry.get(3..)) else {
+            bail!("git status: {:?}", String::from_utf8_lossy(entry));
+        };
+        let name = GitName::from_bytes(path);
+        match xy {
+            b"??" => untracked.push(name),
+            b"!!" => {}
+            [_, b' '] => {}
+            _ => unstaged.push(name),
+        }
+    }
+    Ok((unstaged, untracked))
+}
+
+/// The files with changes that are not staged, documentation removed: the run tests them
+/// as they are in the working tree.
+pub fn unstaged_tested(root: &Path, read_by_tests: &[String]) -> Result<Vec<GitName>> {
+    Ok(worktree(root)?
+        .0
         .into_iter()
-        .filter(|n| !is_docs(n, read_by_tests))
+        .filter(|n| !n.is_docs(read_by_tests))
         .collect())
 }
 
 /// The fingerprint of the content a run tests (hex SHA-256): the salt; every index entry
 /// that is not documentation (mode, blob id, path); then, sorted, every path that is not
 /// documentation and differs from the index or is untracked (not ignored), each with the
-/// SHA-256 of its content or `missing`.
+/// SHA-256 of its content or `missing`. A name that is not UTF-8 is an error: its lossy
+/// form could stand for another file, so there is no faithful fingerprint.
 pub fn fingerprint(root: &Path, salt: &str) -> Result<String> {
     let ex = read_exceptions(root)?;
     let mut h = Sha256::new();
@@ -104,8 +186,9 @@ pub fn fingerprint(root: &Path, salt: &str) -> Result<String> {
             .iter()
             .position(|b| *b == b'\t')
             .with_context(|| format!("git ls-files -s: {:?}", String::from_utf8_lossy(entry)))?;
-        let path = String::from_utf8_lossy(&entry[tab + 1..]);
-        if is_docs(&path, &ex) {
+        let name = GitName::from_bytes(&entry[tab + 1..]);
+        let path = name.exact()?;
+        if is_docs(path, &ex) {
             continue;
         }
         let meta = String::from_utf8_lossy(&entry[..tab]);
@@ -113,22 +196,19 @@ pub fn fingerprint(root: &Path, salt: &str) -> Result<String> {
         let (Some(mode), Some(blob)) = (fields.next(), fields.next()) else {
             bail!("git ls-files -s: {:?}", String::from_utf8_lossy(entry));
         };
-        for part in [mode, blob, &path] {
+        for part in [mode, blob, path] {
             h.update(part.as_bytes());
             h.update(b"\0");
         }
     }
 
     let mut changed = BTreeSet::new();
-    for args in [
-        &["diff", "--name-only", "--no-renames", "-z"][..],
-        &["ls-files", "--others", "--exclude-standard", "-z"][..],
-    ] {
-        changed.extend(
-            split_names(&git(root, args)?)
-                .into_iter()
-                .filter(|n| !is_docs(n, &ex)),
-        );
+    let (unstaged, untracked) = worktree(root)?;
+    for name in unstaged.iter().chain(&untracked) {
+        let path = name.exact()?;
+        if !is_docs(path, &ex) {
+            changed.insert(path.to_string());
+        }
     }
     for path in changed {
         let content = util::sha256_file(&root.join(&path))
@@ -140,11 +220,6 @@ pub fn fingerprint(root: &Path, salt: &str) -> Result<String> {
         h.update(b"\n");
     }
     Ok(hex::encode(h.finalize()))
-}
-
-/// The record of the content that passed: `<target>/suite/passed`.
-pub fn record_path(root: &Path) -> PathBuf {
-    util::target_dir(root).join("suite").join("passed")
 }
 
 /// When the content with fingerprint `fp` passed (the newest such line), if recorded.
@@ -163,7 +238,11 @@ pub fn record(record: &Path, fp: &str, verdict: &Verdict, when: &str) -> Result<
     if !verdict.passed() {
         return Ok(());
     }
-    let old = std::fs::read_to_string(record).unwrap_or_default();
+    let old = match std::fs::read_to_string(record) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", record.display())),
+    };
     let mut lines: Vec<&str> = old.lines().filter(|l| !l.trim().is_empty()).collect();
     let new = format!("{fp} {when}");
     lines.push(&new);
@@ -231,6 +310,96 @@ mod tests {
                 "crates/x/tests/Stra\u{df}e.cbz",
                 "docs/two\nlines.md"
             ]
+            .map(|n| GitName::Utf8(n.to_string()))
+        );
+    }
+
+    #[test]
+    fn a_name_that_is_not_utf8_is_never_documentation() {
+        let names = split_names(b"ok.rs\0docs/bad\xff.md\0bad\xfe.md\0");
+        assert_eq!(names[0], GitName::Utf8("ok.rs".to_string()));
+        assert!(matches!(&names[1], GitName::NotUtf8(n) if n.starts_with("docs/bad")));
+        for n in &names {
+            assert!(!n.is_docs(&[]), "{n:?}");
+        }
+        assert!(GitName::Utf8("docs/x.md".to_string()).is_docs(&[]));
+    }
+
+    /// A file named `name` (raw bytes) under `repo`; `false` where the file system
+    /// refuses a name that is not UTF-8.
+    #[cfg(unix)]
+    fn write_raw(repo: &Path, name: &[u8], text: &str) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let path = repo.join(std::ffi::OsStr::from_bytes(name));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        match std::fs::write(&path, text) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("skipped: this file system refuses a name that is not UTF-8: {e}");
+                false
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_is_not_utf8_leaves_no_fingerprint_and_counts_as_tested() {
+        if !have_git() {
+            return;
+        }
+        // Staged: a documentation-looking name that is not UTF-8.
+        let s = scratch(&[("src.rs", "fn a() {}\n")]);
+        if !write_raw(s.repo(), b"docs/bad\xff.md", "x\n") {
+            return;
+        }
+        let add = super::testing::scratch_git(s.repo())
+            .args(["add", "-A"])
+            .status()
+            .unwrap();
+        assert!(add.success());
+        let staged = staged(s.repo()).unwrap();
+        let odd: Vec<_> = staged
+            .iter()
+            .filter(|n| matches!(n, GitName::NotUtf8(_)))
+            .collect();
+        assert_eq!(odd.len(), 1, "{staged:?}");
+        assert!(!odd[0].is_docs(&[]));
+        let e = fingerprint(s.repo(), "salt").unwrap_err().to_string();
+        assert!(e.contains("UTF-8"), "{e}");
+
+        // Untracked: another such name next to tracked content.
+        let s = scratch(&[("src.rs", "fn a() {}\n")]);
+        fingerprint(s.repo(), "salt").unwrap();
+        assert!(write_raw(s.repo(), b"bad\xfe.rs", "fn b() {}\n"));
+        let e = fingerprint(s.repo(), "salt").unwrap_err().to_string();
+        assert!(e.contains("UTF-8"), "{e}");
+    }
+
+    #[test]
+    fn reading_git_never_writes_the_index() {
+        if !have_git() {
+            return;
+        }
+        let s = scratch(&[("src.rs", "fn a() {}\n"), ("README.md", "read me\n")]);
+        let index = s.repo().join(".git").join("index");
+        let before = std::fs::read(&index).unwrap();
+        // A change of the file's times only: git would refresh its cached stat data.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        for f in ["src.rs", "README.md"] {
+            std::fs::File::options()
+                .write(true)
+                .open(s.repo().join(f))
+                .unwrap()
+                .set_modified(later)
+                .unwrap();
+        }
+        staged(s.repo()).unwrap();
+        assert!(unstaged_tested(s.repo(), &[]).unwrap().is_empty());
+        fingerprint(s.repo(), "salt").unwrap();
+        assert!(!s.repo().join(".git").join("index.lock").exists());
+        assert!(
+            std::fs::read(&index).unwrap() == before,
+            "a read of git's names rewrote the index"
         );
     }
 
@@ -280,12 +449,17 @@ mod tests {
         }
         let s = scratch(&[("src.rs", "fn a() {}\n"), ("README.md", "read me\n")]);
         assert!(unstaged_tested(s.repo(), &[]).unwrap().is_empty());
+        let src = [GitName::Utf8("src.rs".to_string())];
         write(s.repo(), "src.rs", "fn b() {}\n");
-        assert_eq!(unstaged_tested(s.repo(), &[]).unwrap(), ["src.rs"]);
+        assert_eq!(unstaged_tested(s.repo(), &[]).unwrap(), src);
         write(s.repo(), "README.md", "read me, edited\n");
-        assert_eq!(unstaged_tested(s.repo(), &[]).unwrap(), ["src.rs"]);
+        assert_eq!(unstaged_tested(s.repo(), &[]).unwrap(), src);
         // The staged names are what the scratch repository's `git add` staged.
-        let mut staged = staged(s.repo()).unwrap();
+        let mut staged: Vec<String> = staged(s.repo())
+            .unwrap()
+            .into_iter()
+            .map(|n| n.to_string())
+            .collect();
         staged.sort();
         assert_eq!(
             staged,
@@ -322,6 +496,24 @@ mod tests {
         assert_eq!(passed(&rec, &format!("{:064}", 24)).as_deref(), Some("t"));
         assert_eq!(passed(&rec, &format!("{:064}", 5)).as_deref(), Some("t"));
         assert_eq!(passed(&rec, &format!("{:064}", 4)), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_record_that_cannot_be_read_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let rec = tmp.path().join("passed");
+        record(&rec, &"a".repeat(64), &Verdict::Pass, "t").unwrap();
+        std::fs::set_permissions(&rec, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&rec).is_ok() {
+            eprintln!("skipped: an unreadable file is readable here (root)");
+            return;
+        }
+        let r = record(&rec, &"b".repeat(64), &Verdict::Pass, "t");
+        std::fs::set_permissions(&rec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(r.is_err(), "an unreadable record was replaced");
+        assert_eq!(passed(&rec, &"a".repeat(64)).as_deref(), Some("t"));
     }
 }
 

@@ -6,6 +6,7 @@
 
 use crate::util;
 use anyhow::{Context, Result, bail};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -53,8 +54,8 @@ impl Homes {
 /// The variables git gives a hook that would point a child's own `git` at the commit
 /// being made (its repository, its index, its author, the `git -c` settings of the
 /// commit command): removed from every child that builds or runs the tests, so a test's
-/// scratch repository is its own. Without `GIT_CONFIG_COUNT` git ignores the
-/// `GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>` pairs.
+/// scratch repository is its own. [`scrub_git_env`] removes every other `GIT_` variable
+/// too.
 const GIT_HOOK_VARS: [&str; 15] = [
     "GIT_DIR",
     "GIT_INDEX_FILE",
@@ -73,10 +74,37 @@ const GIT_HOOK_VARS: [&str; 15] = [
     "GIT_CONFIG_COUNT",
 ];
 
-/// Remove git's hook variables ([`GIT_HOOK_VARS`]) from `cmd`'s environment.
+/// Remove from `cmd`'s environment git's hook variables ([`GIT_HOOK_VARS`], named so
+/// the removal is explicit even where xtask did not inherit them) and every other
+/// variable whose name starts with `GIT_`, inherited or set on `cmd`.
 pub fn scrub_git_env(cmd: &mut Command) {
-    for var in GIT_HOOK_VARS {
-        cmd.env_remove(var);
+    scrub_git_env_from(cmd, std::env::vars_os().map(|(name, _)| name));
+}
+
+/// [`scrub_git_env`] with `inherited` as the names of xtask's own environment.
+fn scrub_git_env_from(cmd: &mut Command, inherited: impl IntoIterator<Item = OsString>) {
+    let set_on_cmd: Vec<OsString> = cmd
+        .get_envs()
+        .filter(|(_, value)| value.is_some())
+        .map(|(name, _)| name.to_os_string())
+        .collect();
+    let names = GIT_HOOK_VARS
+        .iter()
+        .map(OsString::from)
+        .chain(inherited)
+        .chain(set_on_cmd);
+    for name in names.filter(|n| is_git_var(n)) {
+        cmd.env_remove(name);
+    }
+}
+
+/// Whether `name` starts with `GIT_` (in any case on Windows, whose names ignore case).
+fn is_git_var(name: &OsStr) -> bool {
+    let name = name.to_string_lossy();
+    if cfg!(windows) {
+        name.to_ascii_uppercase().starts_with("GIT_")
+    } else {
+        name.starts_with("GIT_")
     }
 }
 
@@ -611,6 +639,51 @@ mod tests {
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&listed.stdout), "f\n");
         assert_eq!(std::fs::read(&second_index).unwrap(), index_before);
+    }
+
+    #[test]
+    fn every_git_variable_is_scrubbed() {
+        use std::ffi::{OsStr, OsString};
+        let mut cmd = Command::new("git");
+        cmd.env("GIT_CONFIG", "/elsewhere/config")
+            .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+            .env("GIT_CONFIG_VALUE_0", "elsewhere")
+            .env("GITHUB_TOKEN_LIKE", "kept")
+            .env("NOT_GIT_DIR", "kept");
+        // What xtask itself inherited.
+        let inherited = ["GIT_TRACE", "GIT_SSH_COMMAND", "PATH", "GITHUB_ACTIONS"];
+        scrub_git_env_from(&mut cmd, inherited.map(OsString::from));
+        let env: Vec<_> = cmd.get_envs().collect();
+        for name in [
+            "GIT_CONFIG",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "GIT_TRACE",
+            "GIT_SSH_COMMAND",
+            "GIT_DIR",
+        ] {
+            assert!(env.contains(&(OsStr::new(name), None)), "{name}: {env:?}");
+        }
+        for (name, value) in [("GITHUB_TOKEN_LIKE", "kept"), ("NOT_GIT_DIR", "kept")] {
+            assert!(env.contains(&(OsStr::new(name), Some(OsStr::new(value)))));
+        }
+        for name in ["PATH", "GITHUB_ACTIONS"] {
+            assert!(!env.iter().any(|(k, _)| *k == OsStr::new(name)), "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_sees_no_git_variable() {
+        let mut cmd = Command::new("env");
+        cmd.env("GIT_CONFIG_KEY_0", "core.hooksPath")
+            .env("GIT_CONFIG_VALUE_0", "elsewhere")
+            .env("GIT_SOMETHING_NEW", "x");
+        scrub_git_env(&mut cmd);
+        let out = cmd.output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let git: Vec<_> = text.lines().filter(|l| l.starts_with("GIT_")).collect();
+        assert!(git.is_empty(), "{git:?}");
     }
 
     #[cfg(unix)]

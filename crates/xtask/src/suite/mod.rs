@@ -8,8 +8,9 @@ mod runner;
 use crate::util;
 use anyhow::{Context, Result, bail};
 use clock::{DOC_TESTS, EXTRA_RUNS, FAIL, Mode, TESTS, Times, Verdict};
+use content::GitName;
 use std::fs::{File, TryLockError};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -75,7 +76,7 @@ pub fn run(a: &SuiteArgs) -> Result<()> {
         None => {
             let mode = resolve_mode(&root, a.report_only, a.enforce);
             if a.packages.is_empty() {
-                run_full(&root, mode, a.fresh, || fingerprint(&root, mode))?
+                run_full(&root, mode, a.fresh)?
             } else {
                 run_suite(&root, &a.packages, mode)?.1.passed()
             }
@@ -121,18 +122,42 @@ fn fingerprint(root: &Path, mode: Mode) -> Option<String> {
     }
 }
 
-/// `cargo xtask suite hook`. Git's names and the fingerprint are read first, with the
-/// environment git gave the hook; every child after that is scrubbed. Whether it passed.
+/// Why the hook skips the suite, if it does: nothing staged against HEAD (an amended
+/// message, an empty commit), or documentation only.
+fn skip_reason(staged: &[GitName], read_by_tests: &[String]) -> Option<&'static str> {
+    if staged.is_empty() {
+        Some("nothing staged")
+    } else if staged.iter().all(|n| n.is_docs(read_by_tests)) {
+        Some("documentation only")
+    } else {
+        None
+    }
+}
+
+/// `cargo xtask suite hook`. Whether it passed.
 fn hook(root: &Path) -> Result<bool> {
+    hook_in(root, &suite_dir(root), waiting_line, |mode, waited| {
+        Ok(run_locked(root, &[], mode, waited)?.1)
+    })
+}
+
+/// [`hook`] with the worktree's suite folder `dir` (lock and record), the wait notice
+/// and the run. Every `git` read here, the fingerprint's included, has the environment
+/// git gave the hook; every child the run starts is scrubbed.
+fn hook_in(
+    root: &Path,
+    dir: &Path,
+    on_wait: impl FnOnce(),
+    run: impl FnOnce(Mode, Duration) -> Result<Verdict>,
+) -> Result<bool> {
     let read_by_tests = content::read_exceptions(root)?;
     let staged = content::staged(root)?;
-    if staged.iter().all(|p| content::is_docs(p, &read_by_tests)) {
-        println!("suite: skipped (documentation only)");
+    if let Some(why) = skip_reason(&staged, &read_by_tests) {
+        println!("suite: skipped ({why})");
         return Ok(true);
     }
     let unstaged = content::unstaged_tested(root, &read_by_tests)?;
     let mode = resolve_mode(root, false, false);
-    let fp = fingerprint(root, mode);
     if !unstaged.is_empty() {
         println!(
             "suite: note: the working tree is tested as it is, including {} file(s) with \
@@ -140,7 +165,15 @@ fn hook(root: &Path) -> Result<bool> {
             unstaged.len()
         );
     }
-    run_full(root, mode, false, || fp)
+    // The fingerprint is taken under the lock: of the content the run tests, even when
+    // the worktree changed while another run held the lock.
+    run_full_in(
+        dir,
+        false,
+        on_wait,
+        || fingerprint(root, mode),
+        |waited| run(mode, waited),
+    )
 }
 
 /// `cargo xtask suite setup`: turn the hook on in the clone at `root`, record the mode
@@ -154,44 +187,69 @@ fn setup(
     git: impl Fn() -> Command,
     install: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
+    // `git config` writes go through this too: GIT_OPTIONAL_LOCKS only drops the
+    // optional locks of reads.
     let read = |args: &[&str]| -> Result<std::process::Output> {
         git()
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .args(args)
             .output()
             .with_context(|| format!("starting git {}", args.join(" ")))
     };
+    // Nothing is written until both checks are conclusive.
     let hooks_path = read(&["config", "--get", "core.hooksPath"])?;
-    if hooks_path.status.success() {
-        let current = String::from_utf8_lossy(&hooks_path.stdout)
-            .trim()
-            .to_string();
-        if current != HOOKS {
-            bail!(
-                "suite setup changed nothing: core.hooksPath is already set to {current:?}, \
-                 and the suite's hook would replace those hooks"
-            );
+    match hooks_path.status.code() {
+        Some(0) => {
+            // Compared as written: only the line end git adds is dropped.
+            let raw = String::from_utf8_lossy(&hooks_path.stdout);
+            let current = raw.strip_suffix('\n').unwrap_or(&raw);
+            if current != HOOKS {
+                bail!(
+                    "suite setup changed nothing: core.hooksPath is already set to \
+                     {current:?}, and the suite's hook would replace those hooks"
+                );
+            }
         }
+        // Not set.
+        Some(1) => {}
+        _ => bail!(
+            "suite setup changed nothing: git could not read core.hooksPath ({})",
+            String::from_utf8_lossy(&hooks_path.stderr).trim()
+        ),
     }
     let common = read(&["rev-parse", "--git-common-dir"])?;
     if !common.status.success() {
         bail!(
-            "suite setup: git rev-parse --git-common-dir failed: {}",
+            "suite setup changed nothing: git rev-parse --git-common-dir failed: {}",
             String::from_utf8_lossy(&common.stderr).trim()
         );
     }
+    let common = String::from_utf8_lossy(&common.stdout);
     let hooks = root
-        .join(String::from_utf8_lossy(&common.stdout).trim())
+        .join(common.strip_suffix('\n').unwrap_or(&common))
         .join("hooks");
-    if let Ok(entries) = std::fs::read_dir(&hooks) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-            if !is_dir && !name.ends_with(".sample") {
-                bail!(
-                    "suite setup changed nothing: {} is a hook of this clone, and \
-                     core.hooksPath would turn it off",
-                    hooks.join(&name).display()
-                );
+    let unlisted = |e: std::io::Error| {
+        anyhow::anyhow!(
+            "suite setup changed nothing: {} cannot be listed ({e}), and may hold hooks of \
+             this clone that core.hooksPath would turn off",
+            hooks.display()
+        )
+    };
+    match std::fs::read_dir(&hooks) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(unlisted(e)),
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(unlisted)?;
+                let is_dir = entry.file_type().map_err(unlisted)?.is_dir();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !is_dir && !name.ends_with(".sample") {
+                    bail!(
+                        "suite setup changed nothing: {} is a hook of this clone, and \
+                         core.hooksPath would turn it off",
+                        hooks.join(&name).display()
+                    );
+                }
             }
         }
     }
@@ -221,6 +279,7 @@ fn git_setting(root: &Path, key: &str) -> Option<String> {
     // user's own configuration (its global file may live in their XDG config home).
     let out = Command::new("git")
         .current_dir(root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .args(["config", "--get", key])
         .output()
         .ok()?;
@@ -252,25 +311,37 @@ pub(crate) fn run_suite(root: &Path, packages: &[String], mode: Mode) -> Result<
     run_locked(root, packages, mode, waited)
 }
 
-/// The full run with the record of passes: under the worktree's lock, a content that
-/// already passed (`fingerprint`, asked for once the lock is held) is not tested again
-/// unless `fresh`; a pass is recorded. Whether it passed.
-fn run_full(
-    root: &Path,
-    mode: Mode,
+/// The full run with the record of passes. Whether it passed.
+fn run_full(root: &Path, mode: Mode, fresh: bool) -> Result<bool> {
+    run_full_in(
+        &suite_dir(root),
+        fresh,
+        waiting_line,
+        || fingerprint(root, mode),
+        |waited| Ok(run_locked(root, &[], mode, waited)?.1),
+    )
+}
+
+/// Under the lock in `dir` (`<target>/suite`), the content's `fingerprint` is taken; a
+/// content that already passed (the record, `<dir>/passed`) is not tested again unless
+/// `fresh`; otherwise `run` (told the wait) runs it and a pass is recorded.
+fn run_full_in(
+    dir: &Path,
     fresh: bool,
+    on_wait: impl FnOnce(),
     fingerprint: impl FnOnce() -> Option<String>,
+    run: impl FnOnce(Duration) -> Result<Verdict>,
 ) -> Result<bool> {
-    let (_lock, waited) = lock(root)?;
+    let (_lock, waited) = lock_with(dir, on_wait)?;
     let fp = fingerprint();
-    let record = content::record_path(root);
+    let record = dir.join("passed");
     if let Some(fp) = fp.as_deref().filter(|_| !fresh)
         && let Some(when) = content::passed(&record, fp)
     {
         println!("suite: PASS (reused: this content passed at {when})");
         return Ok(true);
     }
-    let (_, verdict) = run_locked(root, &[], mode, waited)?;
+    let verdict = run(waited)?;
     if let Some(fp) = &fp {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -283,11 +354,18 @@ fn run_full(
     Ok(verdict.passed())
 }
 
+/// The worktree's suite folder: its run lock and its record of passes.
+fn suite_dir(root: &Path) -> PathBuf {
+    util::target_dir(root).join("suite")
+}
+
+fn waiting_line() {
+    println!("suite: waiting for another run in this worktree");
+}
+
 /// The worktree's run lock, `<target>/suite/lock`, and how long it took to get it.
 fn lock(root: &Path) -> Result<(File, Duration)> {
-    lock_with(&util::target_dir(root).join("suite"), || {
-        println!("suite: waiting for another run in this worktree")
-    })
+    lock_with(&suite_dir(root), waiting_line)
 }
 
 /// The run itself, the worktree's lock held (`waited` for it).
@@ -507,6 +585,133 @@ mod tests {
             "{e}"
         );
         assert!(!installed);
+    }
+
+    #[test]
+    fn the_hook_skips_only_documentation_or_nothing() {
+        use content::GitName::{NotUtf8, Utf8};
+        let ex = vec!["docs/rust-port/GUI-COVERAGE.md".to_string()];
+        let u = |n: &str| Utf8(n.to_string());
+        assert_eq!(skip_reason(&[], &ex), Some("nothing staged"));
+        assert_eq!(
+            skip_reason(&[u("docs/a.md"), u("README.md")], &ex),
+            Some("documentation only")
+        );
+        assert_eq!(skip_reason(&[u("docs/a.md"), u("src.rs")], &ex), None);
+        assert_eq!(
+            skip_reason(&[u("docs/rust-port/GUI-COVERAGE.md")], &ex),
+            None
+        );
+        assert_eq!(
+            skip_reason(&[NotUtf8("docs/bad\u{fffd}.md".to_string())], &ex),
+            None
+        );
+    }
+
+    #[test]
+    fn the_hook_fingerprints_the_content_it_tests_after_the_wait() {
+        if !have_git() {
+            return;
+        }
+        let s = scratch(&[("src.rs", "fn a() {}\n")]);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("suite");
+        let record = dir.join("passed");
+        let mode = resolve_mode(s.repo(), false, false);
+        let earlier = fingerprint(s.repo(), mode).unwrap();
+        content::record(&record, &earlier, &Verdict::Pass, "earlier").unwrap();
+
+        // Another run holds the worktree's lock; the hook waits for it.
+        let (held, _) = lock_with(&dir, || panic!("the first run waited")).unwrap();
+        let (waiting, is_waiting) = std::sync::mpsc::channel();
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let passed = std::thread::scope(|scope| {
+            let hook = scope.spawn(|| {
+                hook_in(
+                    s.repo(),
+                    &dir,
+                    move || waiting.send(()).unwrap(),
+                    |_, _| {
+                        ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                        Ok(Verdict::Pass)
+                    },
+                )
+            });
+            is_waiting.recv().unwrap();
+            // The content changes while the hook waits.
+            content::testing::write(s.repo(), "src.rs", "fn b() {}\n");
+            drop(held);
+            hook.join().unwrap().unwrap()
+        });
+        assert!(passed);
+        assert!(
+            ran.load(std::sync::atomic::Ordering::SeqCst),
+            "a pass of the earlier content was reused"
+        );
+        let tested = fingerprint(s.repo(), mode).unwrap();
+        assert_ne!(tested, earlier);
+        assert!(
+            content::passed(&record, &tested).is_some(),
+            "the content tested was not recorded"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_refuses_when_it_cannot_tell_whether_the_clone_has_hooks() {
+        use std::os::unix::fs::PermissionsExt;
+        if !have_git() {
+            return;
+        }
+        // A hooks folder that can be entered but not listed: its hooks still run.
+        let s = scratch(&[]);
+        let hooks = s.repo().join(".git").join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let mode = |m| std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(m));
+        mode(0o311).unwrap();
+        if std::fs::read_dir(&hooks).is_ok() {
+            mode(0o755).unwrap();
+            eprintln!("skipped: an unlistable folder is listable here (root)");
+            return;
+        }
+        let (r, installed) = setup_scratch(&s, true, Some("w"));
+        mode(0o755).unwrap();
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains("changed nothing") && !e.contains('\n'), "{e}");
+        assert!(!installed);
+        assert_eq!(setting(&s, "core.hooksPath"), None);
+        assert_eq!(setting(&s, "bunko.suite.enforce"), None);
+
+        // A configuration git cannot read.
+        let s = scratch(&[]);
+        std::fs::write(s.repo().join(".git").join("config"), "[core\nnot a line\n").unwrap();
+        let (r, installed) = setup_scratch(&s, true, None);
+        let e = r.unwrap_err().to_string();
+        assert!(
+            e.contains("changed nothing") && e.contains("core.hooksPath"),
+            "{e}"
+        );
+        assert!(!installed);
+    }
+
+    #[test]
+    fn setup_compares_the_hooks_path_as_written() {
+        if !have_git() {
+            return;
+        }
+        let s = scratch(&[]);
+        assert!(
+            scratch_git(s.repo())
+                .args(["config", "core.hooksPath", ".githooks "])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (r, installed) = setup_scratch(&s, true, None);
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains("\".githooks \""), "{e}");
+        assert!(!installed);
+        assert_eq!(setting(&s, "bunko.suite.enforce"), None);
     }
 
     #[test]

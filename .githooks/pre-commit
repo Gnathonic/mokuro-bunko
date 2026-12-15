@@ -6,6 +6,6 @@ cd "$root" || exit 1
 wrapper=${BUNKO_SUITE_WRAPPER:-$(git config --get bunko.suite.wrapper)}
 if [ -n "$wrapper" ]; then
   # A machine's own sandbox: <wrapper> <worktree> <command...>.
-  exec $wrapper "$root" cargo xtask suite hook
+  exec $wrapper "$root" cargo run --locked -p xtask -- suite hook
 fi
-exec cargo xtask suite hook
+exec cargo run --locked -p xtask -- suite hook
