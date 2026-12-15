@@ -317,6 +317,31 @@ fn volumes_run_are_a_rate_and_a_benchmark_wins() {
     assert_eq!(order(&h), (ids(&["g-1", "g-2"]), RunOrderReason::Measured));
 }
 
+/// A volume finishing gives its machine a rate of the row, and the order is decided
+/// again then.
+#[test]
+fn a_finished_volume_decides_the_order_again() {
+    let mut h = pair_harness();
+    h.add("A/V1.cbz", 2);
+    h.at(0.0);
+    let mut p = h.connect("box", 1);
+    bench(&mut h, "box", "g-2", 2.0);
+    assert_eq!(order(&h), (ids(&["g-1", "g-2"]), RunOrderReason::Waiting));
+    let ops = p.drain();
+    let sid = opened(&ops)[0].clone();
+    let claim = volumes(&ops)[0].1.clone();
+    assert!(h.s.claims.keys().all(|j| &*j.gid == "g-1"));
+    h.event(&p, ready(&sid));
+    h.event(&p, started(&sid, &claim, 2));
+    // Two pages in two seconds: one a second, slower than g-2's benchmark.
+    h.done(&p, &sid, &claim, "V1.mokuro", 2, 2.0);
+    assert_eq!(
+        rate_of(&h.s, "box", "g-1").map(|r| r.1),
+        Some(RateBasis::Processing)
+    );
+    assert_eq!(order(&h), (ids(&["g-2", "g-1"]), RunOrderReason::Measured));
+}
+
 /// This server's own results count only while it runs OCR of its own.
 #[test]
 fn local_results_count_only_with_local_processing() {

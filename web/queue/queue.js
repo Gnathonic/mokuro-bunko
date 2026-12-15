@@ -34,6 +34,7 @@
   var $failedList = $("failed-list");
   var $runOrder = $("run-order");
   var $runOrderList = $("run-order-list");
+  var $runOrderWhy = $("run-order-why");
   var $processingHold = $("processing-hold");
   var $processingHoldText = $("processing-hold-text");
   var $heldRows = $("held-rows");
@@ -938,8 +939,16 @@
     setHidden($heldRows, lines.length === 0);
   }
 
-  // The configured generations, in the order the worker runs them.
-  function renderRunOrder(generations) {
+  // Why the generations run in the order they do (`run_order` of the status):
+  // `measured` once every model of the preset has a measured speed.
+  function runOrderWhy(why) {
+    if (why === "measured") return "fastest first, by measured speed";
+    if (why === "waiting") return "as configured until every model has a measured speed, then fastest first";
+    return "as configured";
+  }
+
+  // The generations, in the order the worker runs them, and why.
+  function renderRunOrder(generations, why) {
     var names = (generations || [])
       .map(function (gen) { return gen.name || ""; })
       .filter(Boolean);
@@ -958,6 +967,7 @@
       $runOrderList.dataset.html = html;
       $runOrderList.innerHTML = html;
     }
+    setText($runOrderWhy, names.length > 1 ? "(" + runOrderWhy(why) + ")" : "");
   }
 
   // --- pending -------------------------------------------------------------
@@ -1060,7 +1070,7 @@
     setHidden($pendingOcrEmpty, list.length > 0 || !!data.initial_scan);
     setHidden($pendingOcrList, !list.length);
     setHidden($pendingOcrOrder, compact || !list.length);
-    setText($pendingOcrOrder, pendingOrderSentence(data.generations || [], data.queue_order));
+    setText($pendingOcrOrder, pendingOrderSentence(data.generations || [], data.queue_order, data.run_order));
     $pendingOcrList.classList.toggle("pending-compact", compact);
     reconcile(
       $pendingOcrList,
@@ -1080,17 +1090,20 @@
     setText($queueDone, at ? "Estimated finish " + at : "");
   }
 
-  function pendingOrderSentence(generations, order) {
+  function pendingOrderSentence(generations, order, why) {
+    var how = why === "measured" ? "fastest first, by measured speed"
+      : why === "waiting" ? "in their configured order until every one has a measured speed"
+      : "in their configured order";
     if (order === "volume") {
       return (
         "Next job first. Each volume runs on one machine, its jobs back to back" +
-        (generations.length > 1 ? " through its generations in their configured order" : "") +
+        (generations.length > 1 ? " through its generations " + how : "") +
         "; volumes start in the order their first job would come, series taking turns, each in reading order."
       );
     }
     return (
       "Next job first." +
-      (generations.length > 1 ? " Generations run in their configured order;" : "") +
+      (generations.length > 1 ? " Generations run " + how + ";" : "") +
       " series take turns, each in reading order."
     );
   }
@@ -1393,7 +1406,7 @@
     }
     setHidden($backendLine, !data.backend);
     setText($backend, backendLabel(data.backend) + (data.backend_installing ? " (installing)" : ""));
-    renderRunOrder(data.generations);
+    renderRunOrder(data.generations, data.run_order);
     renderMachines(data);
     renderHeldRows(data.held_rows);
     renderSpeed(data);

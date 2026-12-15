@@ -4,9 +4,11 @@
 // A preset is a named set of layers; picking one shows what applying it does (layers
 // added, kept, turned off, downloads, a primary change) and Apply sends it to
 // POST /ocr/generations/preset. "Custom" is the generations editor below, folded
-// away while a preset is active. For a preset, a compact list of its layers in queue
-// order keeps each layer's state, speed and Benchmark & tune at hand. The Add
-// generation button of the editor offers the server's recipes (templates).
+// away while a preset is active. For a preset, a compact list of its layers in the
+// order they run (`run_order`: fastest first once every layer is measured) keeps each
+// layer's state, speed and Benchmark & tune at hand; the editor keeps the configured
+// order. The Add generation button of the editor offers the server's recipes
+// (templates).
 //
 // Show individual model throughput in pages per minute. Only the preset
 // estimates use local speeds to calculate daily volume counts.
@@ -18,6 +20,7 @@ const presetState = {
     active: null,      // `preset` of the last generations answer
     catalog: null,     // `preset_catalog`
     rates: {},         // `layer_rates`, by row id
+    runOrder: null,    // `run_order`: {ids, names, configured_ids, reason}
     generations: [],   // the rows as the server sent them
     selected: null,    // the card picked here (may differ from `active`)
     preview: null,     // the dry run of `selected`
@@ -35,6 +38,7 @@ function presetsAdopt(data) {
     const changed = presetState.active !== active;
     presetState.active = active;
     presetState.rates = data.layer_rates || {};
+    presetState.runOrder = data.run_order || null;
     presetState.generations = data.generations || [];
     if (!presetState.selected || changed) {
         presetState.selected = presetState.active;
@@ -215,8 +219,8 @@ function presetPanelHtml() {
 function presetCustomSwitchHtml() {
     return (
         '<div class="preset-preview">' +
-        '<p>Keep these models and switch to <strong>Custom</strong>? You’ll control the processing order ' +
-        'instead of letting Bunko sort by measured speed.</p>' +
+        '<p>Keep these models and switch to <strong>Custom</strong>? They will run in the order you list them ' +
+        'instead of fastest first by measured speed.</p>' +
         '<div class="gen-actions">' +
         '<button type="button" class="btn btn--primary btn--sm" data-preset-act="apply"' + (presetState.applying ? ' disabled' : '') + '>Switch to Custom</button>' +
         '<button type="button" class="btn btn--secondary btn--sm" data-preset-act="cancel">Cancel</button>' +
@@ -260,9 +264,12 @@ function presetChangesHtml(pv, checkboxId) {
         parts.push('<details><summary>Download details</summary><p class="form-hint">Only missing files are downloaded. ' +
             pv.downloads.map((d) => escapeHtml(d.model + ' ' + d.size)).join(', ') + '.</p></details>');
     }
-    if (pv.order && pv.order.length) {
-        parts.push('<p class="form-hint">Queue order: ' + escapeHtml(pv.order.join(' → ')) +
-            ' (fastest first by measurement; a layer not measured yet keeps the starting order).</p>');
+    if (pv.order && pv.order.length > 1) {
+        parts.push('<p class="form-hint">Run order: ' + escapeHtml(pv.order.join(' → ')) + ' (' +
+            (pv.order_reason === 'measured'
+                ? 'fastest first, by measured speed'
+                : 'the starting order until every model has a measured speed, then fastest first') +
+            ').</p>');
     }
     if (!pv.changes) parts.push('<p class="form-hint">The list already holds this preset; applying it only marks it active.</p>');
     return parts.join('');
@@ -281,10 +288,33 @@ function presetPreviewHtml(pv) {
     );
 }
 
-// The active preset's layers in queue order: state, speed, memory, and Benchmark &
-// tune (the editor's own, run on the row's machine) with its live progress.
+// The rows in the order they run (`run_order.ids`), a sorted copy: the editor's own
+// list (`genRows`) keeps the configured order, and actions go to a row by its index
+// there.
+function presetRunRows(rows) {
+    const ids = (presetState.runOrder && presetState.runOrder.ids) || [];
+    const at = (row) => {
+        const i = ids.indexOf(row.id);
+        return i < 0 ? ids.length : i;
+    };
+    return rows.map((row, i) => [at(row), i, row])
+        .sort((a, b) => a[0] - b[0] || a[1] - b[1])
+        .map((entry) => entry[2]);
+}
+
+// What the order of the list below means.
+function presetRunOrderHint() {
+    const why = presetState.runOrder && presetState.runOrder.reason;
+    if (why === 'measured') return 'Models appear in the order they run: fastest first, by measured speed.';
+    if (why === 'waiting') return 'Models appear in the order they run: as listed until every model has a measured speed, then fastest first.';
+    return 'Models appear in the order they run.';
+}
+
+// The active preset's layers in the order they run: state, speed, memory, and
+// Benchmark & tune (the editor's own, run on the row's machine) with its live
+// progress.
 function presetStatusHtml() {
-    const rows = (typeof genRows !== 'undefined' ? genRows : []).filter((r) => r.enabled && !r.retired && r.id);
+    const rows = presetRunRows((typeof genRows !== 'undefined' ? genRows : []).filter((r) => r.enabled && !r.retired && r.id));
     if (!rows.length) return '';
     let running = false;
     const items = rows.map((row) => {
@@ -325,7 +355,7 @@ function presetStatusHtml() {
     return (
         '<details class="preset-status fold-tech"' + (running ? ' open' : '') + '>' +
         '<summary>Model progress and benchmarks' + (running ? ' · Benchmark running' : '') + '</summary>' +
-        '<p class="form-hint">Models appear in processing order. When several processors have tested a model, its speed is their combined rate. ' +
+        '<p class="form-hint">' + presetRunOrderHint() + ' When several processors have tested a model, its speed is their combined rate. ' +
         'Benchmarking pauses the OCR queue while Bunko tests pages from your library.</p>' +
         '<ol class="preset-status__list">' + items.join('') + '</ol></details>'
     );

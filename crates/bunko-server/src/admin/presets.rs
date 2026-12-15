@@ -177,6 +177,30 @@ pub fn merge_payload(body: &mut Map<String, Value>, ocr: &dyn OcrAdmin, config: 
             })
         })
         .collect();
+    // A legacy preset of several layers the list still holds is still that preset (its
+    // layers run fastest first once measured): shown as itself, marked as an older one,
+    // beside Custom. A one-layer one (a fresh install's `default`) has no order to
+    // decide and is shown as Custom, as always.
+    if let Some(p) = presets::preset(&config.ocr.preset)
+        .filter(|p| !presets::PRESETS.iter().any(|q| q.id == p.id))
+        .filter(|p| p.layers.len() > 1)
+        .filter(|p| presets::list_matches(p, &config.ocr.generations))
+    {
+        let layers: Vec<Value> = p
+            .layers
+            .iter()
+            .map(|l| layer_value(l, &offered, &machines))
+            .collect();
+        list.push(json!({
+            "id": p.id,
+            "label": format!("{} (older preset)", p.label),
+            "blurb": p.blurb,
+            "layers": layers,
+            "offered": true,
+            "why_not": null,
+            "legacy": true,
+        }));
+    }
     list.push(json!({
         "id": presets::CUSTOM,
         "label": presets::CUSTOM_LABEL,

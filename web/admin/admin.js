@@ -1507,8 +1507,10 @@ async function saveQueueSettings() {
 // OCR generations
 //
 // A generation is one sidecar file per volume: a name, an engine, a detector,
-// and the pool widths the staged runner uses to produce it. The list IS the
-// run order, so reordering is a first-class edit and not a display option.
+// and the pool widths the staged runner uses to produce it. In Custom the list
+// IS the run order, so reordering is a first-class edit and not a display
+// option (a preset runs its models fastest first once each is measured; the
+// list, its files and the reader keep this order either way).
 //
 // Interaction model follows the CORS origins list above: a module-level array,
 // a render() that writes innerHTML, mutating helpers, one Save that PUTs the
@@ -2190,8 +2192,8 @@ function genRowHtml(row, index) {
 
 // What the order means, on the arrows that change it: the one-line intro
 // above the list leaves it to them.
-const GEN_ORDER_TIP = 'Generations run in list order: every volume gets the top row before any gets the next, ' +
-    'and the top row runs at full priority, the rest behind it.';
+const GEN_ORDER_TIP = 'In Custom, generations run in list order: every volume gets the top row before any gets the next, ' +
+    'and the top row runs at full priority, the rest behind it. Moving a row makes the list Custom.';
 
 function genIconButton(act, index, glyph, label, disabled, tip) {
     return (

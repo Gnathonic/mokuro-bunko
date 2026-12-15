@@ -389,6 +389,68 @@ async fn a_hand_edit_makes_the_list_custom() {
     assert_eq!(*told.lock(), ["custom", "everything"]);
 }
 
+/// A legacy preset the list still holds is shown as itself, marked as older, and its
+/// run order follows the measurements like any preset's.
+#[tokio::test]
+async fn a_legacy_preset_is_shown_as_itself() {
+    let rates = vec![MachineRates {
+        machine: "local".into(),
+        local: true,
+        remembered: false,
+        rates: [("g-1", 1.0), ("g-2", 2.0)]
+            .iter()
+            .map(|(k, v)| (k.to_string(), RowRate::benchmark(*v)))
+            .collect(),
+    }];
+    let h = harness(
+        Facts {
+            rates,
+            ..Facts::default()
+        },
+        None,
+    );
+    let (status, body) = preset(&h, json!({"preset": "light-pair"})).await;
+    assert_eq!(status, 200, "{body}");
+    let body = listed(&h).await;
+    assert_eq!(body["preset"], "light-pair");
+    let shown: Vec<(String, bool)> = body["preset_catalog"]["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["id"].as_str().unwrap().to_string(), p["legacy"] == true))
+        .collect();
+    assert!(
+        shown.contains(&("light-pair".to_string(), true)),
+        "{shown:?}"
+    );
+    assert_eq!(shown.last().unwrap().0, "custom");
+    let legacy = body["preset_catalog"]["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "light-pair")
+        .unwrap()
+        .clone();
+    assert!(
+        legacy["label"]
+            .as_str()
+            .unwrap()
+            .ends_with("(older preset)")
+    );
+    assert_eq!(body["run_order"]["reason"], "measured");
+    assert_eq!(body["run_order"]["ids"], json!(["g-2", "g-1"]));
+    // Custom from the picker: no longer listed, the configured order.
+    let (_, body) = preset(&h, json!({"preset": "custom"})).await;
+    let ids: Vec<&str> = body["preset_catalog"]["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert!(!ids.contains(&"light-pair"));
+    assert_eq!(body["run_order"]["reason"], "configured");
+}
+
 /// A preset whose models no machine of the library runs is shown but not offered, and
 /// applying it is refused.
 #[tokio::test]
