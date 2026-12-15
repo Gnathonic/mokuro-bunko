@@ -1228,6 +1228,7 @@ async function loadSettings() {
         document.getElementById('settings-queue-display').value = data.queue?.display || 'normal';
         // OCR
         document.getElementById('settings-ocr-interval').value = data.ocr?.poll_interval || 30;
+        document.getElementById('settings-ocr-live-tune').checked = data.ocr?.live_tune === true;
         showQueueOrder(data.ocr || {});
         renderOcrRuntimeStatus(data.ocr_runtime || {}, data.ocr || {});
     } catch (err) {
@@ -1455,8 +1456,9 @@ function showQueueOrder(ocr) {
     }[ocr.queue_order_effective] || '';
 }
 
-// The queue order and the scan interval are what `PUT /settings/ocr` carries;
-// engines, detector and patch budget moved into the generation rows above.
+// The queue order, the scan interval and live detector tuning (`ocr.live_tune`,
+// sent as a boolean either way) are what `PUT /settings/ocr` carries; engines,
+// detector and patch budget moved into the generation rows above.
 async function saveOcrSettings() {
     const interval = document.getElementById('settings-ocr-interval');
     if (!interval.reportValidity()) return;
@@ -1464,8 +1466,12 @@ async function saveOcrSettings() {
         const result = await apiPut('/settings/ocr', {
             queue_order: document.getElementById('settings-ocr-queue-order').value,
             poll_interval: interval.valueAsNumber,
+            live_tune: document.getElementById('settings-ocr-live-tune').checked,
         });
         if (result?.ocr) showQueueOrder(result.ocr);
+        if (typeof result?.ocr?.live_tune === 'boolean') {
+            document.getElementById('settings-ocr-live-tune').checked = result.ocr.live_tune;
+        }
         showToast(liveApplyMessage(result, 'Queue settings saved'), result?.restart_required ? 'warning' : 'success');
     } catch (err) {
         showToast(err.message, 'error');

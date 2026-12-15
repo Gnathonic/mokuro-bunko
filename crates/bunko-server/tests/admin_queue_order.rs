@@ -183,3 +183,61 @@ async fn put_rejects_other_values() {
     assert_eq!(h.saved_config().ocr.queue_order, None);
     assert!(applies.0.lock().is_empty());
 }
+
+/// A request with one bad field changes nothing (N2): not the settings GET shows,
+/// not the saved file, and nothing reaches the scheduler. Retrying the valid part
+/// then saves it and applies it, because nothing was half-written before.
+#[tokio::test]
+async fn a_rejected_edit_changes_nothing_and_its_retry_applies() {
+    let (h, applies) = harness(LibraryBackend::Local);
+    let before = h.saved_config().ocr;
+    let ocr = |v: Value| {
+        (
+            v["ocr"]["poll_interval"].clone(),
+            v["ocr"]["queue_order"].clone(),
+            v["ocr"]["live_tune"].clone(),
+        )
+    };
+    let get = || async {
+        let r =
+            h.h.call("GET", "/_admin/api/settings", Some(&h.token), None)
+                .await;
+        assert_eq!(r.status, 200);
+        ocr(r.json())
+    };
+    let shown_before = get().await;
+    let first = json!(before.poll_interval + 1);
+    for bad in [
+        json!({"poll_interval": first, "queue_order": "volume", "live_tune": "yes"}),
+        json!({"live_tune": !before.live_tune, "queue_order": "sideways"}),
+        json!({"queue_order": "volume", "upgrade": 5}),
+        json!({"queue_order": "volume", "poll_interval": 0}),
+    ] {
+        let r = put(&h, bad.clone()).await;
+        assert_eq!(r.status, 400, "{bad}: {}", r.text());
+        assert_eq!(get().await, shown_before, "{bad}");
+        assert_eq!(h.saved_config().ocr, before, "{bad}");
+        assert!(applies.0.lock().is_empty(), "{bad}");
+    }
+    let r = put(
+        &h,
+        json!({"poll_interval": first, "queue_order": "volume", "live_tune": !before.live_tune}),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.json()["applied"], true);
+    assert_eq!(*applies.0.lock(), [QueueOrder::Volume]);
+    let saved = h.saved_config().ocr;
+    assert_eq!(
+        (saved.poll_interval, saved.queue_order, saved.live_tune),
+        (
+            before.poll_interval + 1,
+            Some(QueueOrder::Volume),
+            !before.live_tune
+        )
+    );
+    assert_eq!(
+        get().await,
+        (first, json!("volume"), json!(!before.live_tune))
+    );
+}

@@ -2633,37 +2633,53 @@ fn ended_sessions_keep_at_most_the_newest_few_thousand() {
     );
 }
 
+/// `ocr.live_tune` reaches the processor in each `open_session`, and a change made
+/// on a running scheduler (`apply_settings`, what a saved admin edit calls) holds
+/// from the next open on, both ways, with no restart.
 #[test]
-fn open_session_sends_live_tune_flag_according_to_settings() {
+fn a_live_tune_change_reaches_the_next_open_without_a_restart() {
+    fn opened(p: &mut Proc) -> Option<bool> {
+        p.drain().iter().find_map(|o| match o {
+            Op::OpenSession { live_tune, .. } => Some(*live_tune),
+            _ => None,
+        })
+    }
+    fn set(h: &mut H, on: bool) {
+        h.run(move |s| {
+            let mut next = s.settings().clone();
+            next.live_tune = on;
+            s.apply_settings(next);
+        });
+    }
     let mut h = harness(vec![primary()]);
-    h.add("Series/Vol 1.cbz", 4);
-    h.s.settings.live_tune = true;
+    h.s.settings.live_tune = false;
+    // Enough separate series that each new processor finds work to open for.
+    for series in ["A", "B", "C", "D", "E", "F"] {
+        h.add(&format!("{series}/V1.cbz"), 400);
+    }
     h.at(0.0);
-    let mut p1 = h.connect("box-on", 1);
-    let ops1 = p1.drain();
-    let open1 = ops1.iter().find_map(|o| match o {
-        Op::OpenSession { live_tune, .. } => Some(*live_tune),
-        _ => None,
-    });
+    let mut first = h.connect("box-1", 1);
     assert_eq!(
-        open1,
-        Some(true),
-        "live_tune=true must be sent when enabled"
+        opened(&mut first),
+        Some(false),
+        "off: the session opens fixed"
     );
 
-    let mut h2 = harness(vec![primary()]);
-    h2.add("Series/Vol 1.cbz", 4);
-    h2.s.settings.live_tune = false;
-    h2.at(0.0);
-    let mut p2 = h2.connect("box-off", 1);
-    let ops2 = p2.drain();
-    let open2 = ops2.iter().find_map(|o| match o {
-        Op::OpenSession { live_tune, .. } => Some(*live_tune),
-        _ => None,
-    });
+    set(&mut h, true);
+    assert_eq!(opened(&mut first), None, "an open session is not reopened");
+    let mut second = h.connect("box-2", 1);
     assert_eq!(
-        open2,
+        opened(&mut second),
+        Some(true),
+        "on: the next open asks for live widths ({} claims)",
+        h.s.claims.len()
+    );
+
+    set(&mut h, false);
+    let mut third = h.connect("box-3", 1);
+    assert_eq!(
+        opened(&mut third),
         Some(false),
-        "live_tune=false must be sent when disabled"
+        "off again, still without a restart"
     );
 }

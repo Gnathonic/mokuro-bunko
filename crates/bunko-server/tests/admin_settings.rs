@@ -23,7 +23,7 @@ async fn settings_get_masks_the_token_and_reports_no_ocr() {
     assert_eq!(s["ocr_runtime"]["available"], false);
     assert_eq!(s["ocr_runtime"]["local_processing"], false);
     assert_eq!(s["ocr"]["poll_interval"], 30);
-    assert_eq!(s["ocr"]["live_tune"], true);
+    assert_eq!(s["ocr"]["live_tune"], false, "opt-in: off by default");
     assert_eq!(s["update"]["check"], true);
     assert!(s["config_warnings"].is_array());
 }
@@ -274,14 +274,14 @@ async fn ocr_settings_refuse_moved_keys_and_save_the_interval() {
             "PUT",
             "/_admin/api/settings/ocr",
             Some(&admin),
-            Some(json!({"live_tune": false})),
+            Some(json!({"live_tune": true})),
         )
         .await;
     let body = r.json();
     assert_eq!(body["success"], true);
-    assert_eq!(body["ocr"]["live_tune"], false);
-    assert!(!h.core.config.read().ocr.live_tune);
-    assert!(!h.saved_config().ocr.live_tune);
+    assert_eq!(body["ocr"]["live_tune"], true);
+    assert!(h.core.config.read().ocr.live_tune);
+    assert!(h.saved_config().ocr.live_tune);
 }
 
 #[tokio::test]

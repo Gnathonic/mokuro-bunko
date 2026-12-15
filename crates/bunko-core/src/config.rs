@@ -390,9 +390,9 @@ pub struct OcrConfig {
     pub sessions: bool,
     pub local_processing: bool,
     pub autobench: bool,
-    /// `ocr.live_tune` (`MOKURO_OCR_LIVE_TUNE`): adapt an unpinned CPU detector pool
-    /// width live during eligible GPU OCR sessions (default `true`; benchmarks stay
-    /// fixed-width).
+    /// `ocr.live_tune` (`MOKURO_OCR_LIVE_TUNE`): let an eligible GPU session adjust
+    /// its unpinned CPU detector pool width live. Off by default (opt-in); a session
+    /// opened without it, and every benchmark, is the fixed-width pipeline.
     pub live_tune: bool,
     pub generations: Vec<Generation>,
     pub upgrade: UpgradeConfig,
@@ -420,7 +420,7 @@ impl Default for OcrConfig {
             sessions: true,
             local_processing: true,
             autobench: true,
-            live_tune: true,
+            live_tune: false,
             generations: generations::default_generations(),
             upgrade: UpgradeConfig::default(),
             vulkan_backends: VULKAN_RUNTIMES.iter().map(|s| s.to_string()).collect(),
@@ -1497,7 +1497,7 @@ impl Config {
         c.ocr.sessions = get_bool(&s, "ocr", "sessions", true)?;
         c.ocr.local_processing = get_bool(&s, "ocr", "local_processing", true)?;
         c.ocr.autobench = get_bool(&s, "ocr", "autobench", true)?;
-        c.ocr.live_tune = get_bool(&s, "ocr", "live_tune", true)?;
+        c.ocr.live_tune = get_bool(&s, "ocr", "live_tune", false)?;
         let parsed =
             generations::parse_generation_list(s.get("generations").unwrap_or(&Value::Null))?;
         c.apply_parsed_generations(parsed);
@@ -3281,19 +3281,19 @@ mod tests {
     }
 
     #[test]
-    fn ocr_live_tune_defaults_on_and_round_trips() {
-        assert!(Config::default().ocr.live_tune);
+    fn ocr_live_tune_defaults_off_and_round_trips() {
+        // Opt-in (B2): a new install and a file without the key stay fixed-width.
+        assert!(!Config::default().ocr.live_tune);
         assert!(Config::KEYS.contains(&"ocr.live_tune"));
-
-        let c = Config::from_value(&yaml("ocr:\n  live_tune: false\n")).unwrap();
-        assert!(!c.ocr.live_tune);
-        let v = c.to_value();
-        assert_eq!(v["ocr"]["live_tune"], json!(false));
-        assert!(!Config::from_value(&v).unwrap().ocr.live_tune);
-
         let c_default = Config::from_value(&yaml("ocr: {}\n")).unwrap();
-        assert!(c_default.ocr.live_tune);
-        assert_eq!(c_default.to_value()["ocr"]["live_tune"], json!(true));
+        assert!(!c_default.ocr.live_tune);
+        assert_eq!(c_default.to_value()["ocr"]["live_tune"], json!(false));
+
+        let c = Config::from_value(&yaml("ocr:\n  live_tune: true\n")).unwrap();
+        assert!(c.ocr.live_tune);
+        let v = c.to_value();
+        assert_eq!(v["ocr"]["live_tune"], json!(true));
+        assert!(Config::from_value(&v).unwrap().ocr.live_tune);
 
         assert!(
             Config::from_value(&yaml("ocr:\n  live_tune: sometimes\n")).is_err(),
@@ -3301,14 +3301,14 @@ mod tests {
         );
 
         let mut c = Config::default();
-        c.set_by_dotted_key("ocr.live_tune", "false").unwrap();
-        assert!(!c.ocr.live_tune);
         c.set_by_dotted_key("ocr.live_tune", "true").unwrap();
         assert!(c.ocr.live_tune);
+        c.set_by_dotted_key("ocr.live_tune", "false").unwrap();
+        assert!(!c.ocr.live_tune);
         assert!(c.set_by_dotted_key("ocr.live_tune", "maybe").is_err());
 
-        c.apply_env_overrides(|k: &str| (k == "MOKURO_OCR_LIVE_TUNE").then(|| "false".to_string()))
+        c.apply_env_overrides(|k: &str| (k == "MOKURO_OCR_LIVE_TUNE").then(|| "true".to_string()))
             .unwrap();
-        assert!(!c.ocr.live_tune);
+        assert!(c.ocr.live_tune);
     }
 }

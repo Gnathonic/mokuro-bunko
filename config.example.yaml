@@ -236,11 +236,10 @@ ocr:
   # machine has more than one format to choose from. Off means "run with
   # the derived settings and benchmark by hand". At startup.
   autobench: true
-  # Adapt an unpinned CPU detector pool's width live during eligible GPU OCR
-  # sessions when the detector starves the GPU or stays blocked (within the
-  # host budget, resource limits and stage ceilings). Benchmarks always run
-  # fixed-width. Set false to keep every session fixed at its planned widths.
-  live_tune: true
+  # Let a GPU session adjust its CPU detector pool one worker at a time,
+  # keeping a change only when pages come out faster. Off: every session runs
+  # at its planned widths. Benchmarks always do. Applies from the next session.
+  live_tune: false
 
   # How the queue takes work. generation: each generation runs across the
   # library in the order of `generations` below, downloading a volume's archive
