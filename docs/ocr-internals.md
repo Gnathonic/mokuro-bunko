@@ -376,7 +376,10 @@ trials of one placement and format differ in its width alone, and builds the
 kept tables from that: a searched width that changed, a pin reset to auto only
 by its own pool's search, every queue pin kept, a device moved only by a
 placement trial. A precision-only result must show the machine's pinned
-widths, queues and devices in every trial. Only such a result is stored
+widths, queues and devices in every trial. The library holds at most one trial
+past `TRIAL_LIMIT` (64, far more than a search makes) and refuses a result that
+rests on more trials, or names more than `STAGE_KEY_LIMIT` stage keys, before
+any pairwise check. Only such a result is stored
 (`.ocr-bench.json`, the machine's profile) or answers the autobench. Whether it
 may be applied (`can_apply`) is decided each time it is read: complete, checked
 by these rules (`verified_by`), the row's recipe unchanged, the machine

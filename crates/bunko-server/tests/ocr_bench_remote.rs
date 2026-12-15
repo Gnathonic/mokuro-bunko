@@ -252,7 +252,10 @@ async fn a_remote_processor_is_benchmarked_through_the_admin_api() {
         ("processor", json!("local")),
         ("outcome", json!("complete")),
         ("can_apply", json!(true)),
-        ("best", json!({"trial": 1, "stage_workers": {"detect": 2}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 5.0})),
+        (
+            "best",
+            json!({"trial": 1, "stage_workers": {"detect": 2}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 5.0}),
+        ),
     ] {
         claimed.insert(k.into(), v);
     }

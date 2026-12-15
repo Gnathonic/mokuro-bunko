@@ -1465,7 +1465,11 @@ impl Scheduler {
                     run.progress_mono = now;
                     // A trial carries the busy percentages sampled on the machine that
                     // ran it (the processor samples them, local or remote).
-                    if let Some(Value::Array(trials)) = run.data.get_mut("trials") {
+                    // Held up to one past the limit: enough for the check to see a
+                    // flood and refuse it, never a flood itself.
+                    if let Some(Value::Array(trials)) = run.data.get_mut("trials")
+                        && trials.len() <= super::bench_verify::TRIAL_LIMIT
+                    {
                         trials.push(Value::Object(detail));
                     }
                 }

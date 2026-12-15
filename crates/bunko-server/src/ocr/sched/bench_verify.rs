@@ -23,6 +23,15 @@ use serde_json::{Map, Value};
 /// another (an earlier release's) is shown and never applied.
 pub const VERIFIED_BY: u64 = 1;
 
+/// The most trials a result may rest on. A full search makes its width trials
+/// (`BENCH_MAX_TRIALS`) plus a few format and placement trials, far fewer than this.
+/// The server holds one more than this, so a flood is seen and refused. The checks
+/// compare trials pairwise, so they are bounded before they start.
+pub const TRIAL_LIMIT: usize = 64;
+
+/// The most stage keys a result may name: a road has a handful.
+pub const STAGE_KEY_LIMIT: usize = 16;
+
 /// Two rates (or windows) are the same number when they differ by less than this: both
 /// sides read the same four-decimal (three for windows) figure off the same trial.
 const SAME: f64 = 1e-9;
@@ -204,6 +213,11 @@ fn pinned(pin: Option<&String>) -> Option<&str> {
 }
 
 fn check(asked: &Asked<'_>, heard: &Heard<'_>) -> Result<Verified, String> {
+    if heard.trials.len() > TRIAL_LIMIT {
+        return Err(format!(
+            "the processor sent more than {TRIAL_LIMIT} trials, more than any search makes"
+        ));
+    }
     let row = asked.row;
     let done = heard.done;
     let ready = heard
@@ -229,6 +243,12 @@ fn check(asked: &Asked<'_>, heard: &Heard<'_>) -> Result<Verified, String> {
             .map(|w| w.keys().cloned().collect())
             .unwrap_or_default(),
     };
+    if stage_keys.len() > STAGE_KEY_LIMIT {
+        return Err(format!(
+            "the processor named {} stage keys, more than any road has",
+            stage_keys.len()
+        ));
+    }
 
     // Every trial once, by its number.
     let mut by_n: BTreeMap<u64, &Map<String, Value>> = BTreeMap::new();

@@ -2922,6 +2922,47 @@ fn an_honest_full_search_is_kept_on_every_row_shape() {
     );
 }
 
+/// A processor that floods the server with trials or stage keys gets an unproven
+/// result, and the server holds only a bounded number of them.
+#[test]
+fn a_flood_of_trials_or_stage_keys_is_refused_and_never_held() {
+    // A processor that sends far more trials than any search makes: the server keeps
+    // a bounded number and the result is unproven, before any pairwise work.
+    let (mut h, mut p, row) = balanced_harness();
+    let mut said = balanced_search();
+    let copy = said.trial_mut(1).clone();
+    for n in 0..5000u64 {
+        let mut t = copy.clone();
+        t.insert("n".into(), serde_json::json!(1000 + n));
+        said.trials.push(t);
+    }
+    let got = bench_said(&mut h, &mut p, "g-1", &said);
+    assert_eq!(got["outcome"], "unverified", "{:#}", got["reason"]);
+    assert!(
+        got["reason"].as_str().unwrap().contains("trials"),
+        "{:#}",
+        got["reason"]
+    );
+    let held = got["trials"].as_array().map_or(0, Vec::len);
+    assert!(held <= 65, "the server held {held} trials");
+    assert!(kept(&h, "box", &row).is_none());
+
+    // Stage keys no row has that many of.
+    let (mut h, mut p, row) = balanced_harness();
+    let mut said = balanced_search();
+    let keys: Vec<String> = (0..5000).map(|i| format!("k{i}")).collect();
+    said.ready
+        .insert("stage_keys".into(), serde_json::json!(keys));
+    let got = bench_said(&mut h, &mut p, "g-1", &said);
+    assert_eq!(got["outcome"], "unverified", "{:#}", got["reason"]);
+    assert!(
+        got["reason"].as_str().unwrap().contains("stage"),
+        "{:#}",
+        got["reason"]
+    );
+    assert!(kept(&h, "box", &row).is_none());
+}
+
 /// Finding 1 (#163): a search cut short, or one whose evidence does not hold up, is
 /// shown for what it is and never kept: not in the profile, not offered for Apply.
 #[test]
