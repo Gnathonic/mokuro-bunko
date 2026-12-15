@@ -27,6 +27,24 @@ pub struct MachineInfo {
     pub catalog: Catalog,
 }
 
+/// Why a session is being opened. The engine decides once, at open, whether any
+/// stage width may change during the session; nothing later can turn it on.
+///
+/// Every benchmark open must pass [`SessionPurpose::Benchmark`] (through
+/// `open_with_purpose(spec, SessionPurpose::Benchmark)`): its widths are what it
+/// measures. A volume session passes [`SessionPurpose::Volume`] only when the library
+/// asked for live tuning (`ocr.live_tune`); otherwise [`SessionPurpose::VolumeFixed`],
+/// which is exactly the fixed-width pipeline. There is deliberately no default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionPurpose {
+    /// An ordinary volume-processing session with live tuning allowed (when eligible).
+    Volume,
+    /// An ordinary volume-processing session with live tuning disabled.
+    VolumeFixed,
+    /// A benchmark trial (all stage widths stay fixed for the life of the session).
+    Benchmark,
+}
+
 /// The OCR engine side of a processor. One instance serves every session of a
 /// processor; [`PagePipeline::open`] is called once per `open_session`, on a dedicated
 /// OS thread (never a tokio worker), and may block for as long as model loading takes.
@@ -44,6 +62,22 @@ pub trait PagePipeline: Send + Sync {
     /// a failure record, as 0.5.2 did. (A server's OCR worker that never came up says
     /// `spawn_failed` instead, which only backs the start off.)
     fn open(&self, spec: &RowSpec) -> Result<Box<dyn VolumeRunner>, String>;
+
+    /// Load the models for one generation row with an explicit [`SessionPurpose`].
+    ///
+    /// This is the one switch for stage widths: every benchmark open calls
+    /// `open_with_purpose(spec, SessionPurpose::Benchmark)`, a volume session passes
+    /// [`SessionPurpose::Volume`] only when the library sent `live_tune`, and
+    /// [`PagePipeline::open`] is always fixed-width. A pipeline without live widths
+    /// ignores the purpose.
+    fn open_with_purpose(
+        &self,
+        spec: &RowSpec,
+        purpose: SessionPurpose,
+    ) -> Result<Box<dyn VolumeRunner>, String> {
+        let _ = purpose;
+        self.open(spec)
+    }
 
     /// A session ended (closed, cancelled, failed, or its models never loaded): its
     /// runner and models are dropped by now. Called once per `open`, on the session's
@@ -198,7 +232,12 @@ pub struct StageReport {
     pub busy_seconds: f64,
     pub blocked_seconds: f64,
     pub starved_seconds: f64,
-    /// busy / (max(workers,1) × elapsed).
+    /// Cumulative integral of active worker count over elapsed time, emitted when a
+    /// stage's width changed live. Absent (`None`) on fixed-width runs so the wire
+    /// shape stays unchanged and readers fall back to `max(workers, 1) × elapsed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_seconds: Option<f64>,
+    /// busy / pool_seconds (`worker_seconds` when present, else max(workers,1) × elapsed).
     pub utilisation: f64,
     #[serde(default)]
     pub device_bound: bool,
@@ -278,18 +317,40 @@ impl PipelineReport {
             .iter()
             .zip(&earlier.stages)
             .map(|(now, was)| {
-                let busy = now.busy_seconds - was.busy_seconds;
-                let workers = f64::from(now.workers.max(1));
+                let Some(now_ws) = now.worker_seconds else {
+                    // Fixed width: exactly the trunk arithmetic, unclamped.
+                    let busy = now.busy_seconds - was.busy_seconds;
+                    let workers = f64::from(now.workers.max(1));
+                    return StageReport {
+                        items: now.items.saturating_sub(was.items),
+                        busy_seconds: busy,
+                        blocked_seconds: now.blocked_seconds - was.blocked_seconds,
+                        starved_seconds: now.starved_seconds - was.starved_seconds,
+                        utilisation: if elapsed > 0.0 {
+                            busy / (workers * elapsed)
+                        } else {
+                            0.0
+                        },
+                        ..now.clone()
+                    };
+                };
+                // Live width: the pool is the integral of active workers.
+                let busy = (now.busy_seconds - was.busy_seconds).max(0.0);
+                let was_ws = was.worker_seconds.unwrap_or_else(|| {
+                    f64::from(was.workers.max(1)) * earlier.elapsed_seconds.max(0.0)
+                });
+                let pool = if elapsed > 0.0 {
+                    (now_ws - was_ws).max(0.0)
+                } else {
+                    0.0
+                };
                 StageReport {
                     items: now.items.saturating_sub(was.items),
                     busy_seconds: busy,
-                    blocked_seconds: now.blocked_seconds - was.blocked_seconds,
-                    starved_seconds: now.starved_seconds - was.starved_seconds,
-                    utilisation: if elapsed > 0.0 {
-                        busy / (workers * elapsed)
-                    } else {
-                        0.0
-                    },
+                    blocked_seconds: (now.blocked_seconds - was.blocked_seconds).max(0.0),
+                    starved_seconds: (now.starved_seconds - was.starved_seconds).max(0.0),
+                    worker_seconds: Some(pool),
+                    utilisation: if pool > 0.0 { busy / pool } else { 0.0 },
                     ..now.clone()
                 }
             })
@@ -332,12 +393,17 @@ impl PipelineReport {
             .stages
             .iter()
             .map(|s| {
-                serde_json::json!({
+                let mut v = serde_json::json!({
                     "key": s.key, "name": s.name, "device": s.device, "workers": s.workers,
                     "items": s.items, "busy_seconds": s.busy_seconds,
                     "blocked_seconds": s.blocked_seconds, "starved_seconds": s.starved_seconds,
                     "utilisation": round3(s.utilisation), "device_bound": s.device_bound,
-                })
+                });
+                // Only a live-width stage carries its pool; a fixed one is the trunk shape.
+                if let Some(ws) = s.worker_seconds {
+                    v["worker_seconds"] = serde_json::json!(ws);
+                }
+                v
             })
             .collect();
         let queues: Vec<Value> = self
@@ -354,8 +420,18 @@ impl PipelineReport {
                 })
             })
             .collect();
+        // A live interval shorter than the rounding step keeps its exact length, so
+        // its `worker_seconds` still has a positive elapsed beside it (M3). A fixed
+        // report always rounds, as the trunk does.
+        let live = self.stages.iter().any(|s| s.worker_seconds.is_some());
+        let rounded = round3(self.elapsed_seconds);
+        let elapsed_seconds = if live && self.elapsed_seconds > 0.0 && rounded == 0.0 {
+            self.elapsed_seconds
+        } else {
+            rounded
+        };
         serde_json::json!({
-            "elapsed_seconds": round3(self.elapsed_seconds),
+            "elapsed_seconds": elapsed_seconds,
             "items": self.items,
             "stages": stages,
             "queues": queues,
@@ -413,5 +489,182 @@ mod tests {
         let mut b = report(20.0, 30, 18.0, 30.0);
         b.stages[0].key = "engine".into();
         assert_eq!(b.since(Some(&a)), b);
+    }
+
+    /// The trunk's stage window and stage JSON, copied verbatim from before live
+    /// widths existed: a fixed report must reproduce them field for field.
+    fn trunk_stage(now: &StageReport, was: &StageReport, elapsed: f64) -> StageReport {
+        let busy = now.busy_seconds - was.busy_seconds;
+        let workers = f64::from(now.workers.max(1));
+        StageReport {
+            items: now.items.saturating_sub(was.items),
+            busy_seconds: busy,
+            blocked_seconds: now.blocked_seconds - was.blocked_seconds,
+            starved_seconds: now.starved_seconds - was.starved_seconds,
+            utilisation: if elapsed > 0.0 {
+                busy / (workers * elapsed)
+            } else {
+                0.0
+            },
+            ..now.clone()
+        }
+    }
+
+    fn trunk_stage_json(s: &StageReport) -> Value {
+        serde_json::json!({
+            "key": s.key, "name": s.name, "device": s.device, "workers": s.workers,
+            "items": s.items, "busy_seconds": s.busy_seconds,
+            "blocked_seconds": s.blocked_seconds, "starved_seconds": s.starved_seconds,
+            "utilisation": round3(s.utilisation), "device_bound": s.device_bound,
+        })
+    }
+
+    /// Property 1 at the report layer: a fixed-width report (no `worker_seconds`)
+    /// goes through the trunk arithmetic unchanged, unclamped, including a counter
+    /// that went backwards and a sub-millisecond window, and serialises to the trunk
+    /// shape with the trunk's rounding.
+    #[test]
+    fn a_fixed_report_keeps_the_trunk_arithmetic_and_shape() {
+        let a = report(10.0, 10, 8.0, 20.0);
+        let mut pairs = vec![
+            (a.clone(), report(20.0, 30, 18.0, 30.0)),
+            (a.clone(), report(10.0004, 11, 8.0003, 20.0)),
+            (a.clone(), a.clone()),
+        ];
+        let mut back = report(20.0, 30, 7.5, 30.0);
+        back.stages[0].blocked_seconds = -1.0;
+        back.stages[0].starved_seconds = 0.25;
+        pairs.push((a.clone(), back));
+        for (was, now) in pairs {
+            let w = now.since(Some(&was));
+            let elapsed = (now.elapsed_seconds - was.elapsed_seconds).max(0.0);
+            assert_eq!(w.elapsed_seconds, elapsed);
+            for (got, (n, e)) in w.stages.iter().zip(now.stages.iter().zip(&was.stages)) {
+                assert_eq!(*got, trunk_stage(n, e, elapsed));
+                assert_eq!(got.worker_seconds, None);
+            }
+            let v = w.to_value();
+            assert_eq!(v["elapsed_seconds"], serde_json::json!(round3(elapsed)));
+            for (j, s) in v["stages"].as_array().unwrap().iter().zip(&w.stages) {
+                assert_eq!(*j, trunk_stage_json(s));
+            }
+        }
+    }
+
+    #[test]
+    fn since_and_to_value_respect_worker_seconds_across_width_changes() {
+        // Fixed-width wire shape omits `worker_seconds`.
+        let fixed = report(10.0, 10, 8.0, 20.0);
+        let fv = fixed.to_value();
+        assert!(fv["stages"][0].get("worker_seconds").is_none());
+
+        // 1 worker for 9 s then 4 for 1 s => 13 worker-seconds; 13 busy => 100%.
+        // Mark at 8 s (still 1 worker, worker_seconds=None or Some(8.0)):
+        // delta over [8, 10] has 5 worker-seconds; 3 busy, 1 blocked, 1 starved => 60/20/20%.
+        for mark_ws in [None, Some(8.0)] {
+            let mark = PipelineReport {
+                elapsed_seconds: 8.0,
+                items: 16,
+                stages: vec![StageReport {
+                    key: "detect".into(),
+                    name: "detect".into(),
+                    device: "cpu".into(),
+                    workers: 1,
+                    items: 16,
+                    busy_seconds: 8.0,
+                    blocked_seconds: 0.0,
+                    starved_seconds: 0.0,
+                    worker_seconds: mark_ws,
+                    utilisation: 1.0,
+                    device_bound: false,
+                }],
+                queues: vec![],
+            };
+            let end = PipelineReport {
+                elapsed_seconds: 10.0,
+                items: 24,
+                stages: vec![StageReport {
+                    key: "detect".into(),
+                    name: "detect".into(),
+                    device: "cpu".into(),
+                    workers: 4,
+                    items: 24,
+                    busy_seconds: 11.0,
+                    blocked_seconds: 1.0,
+                    starved_seconds: 1.0,
+                    worker_seconds: Some(13.0),
+                    utilisation: 11.0 / 13.0,
+                    device_bound: false,
+                }],
+                queues: vec![],
+            };
+            let delta = end.since(Some(&mark));
+            assert!((delta.elapsed_seconds - 2.0).abs() < 1e-9);
+            assert_eq!(delta.stages[0].workers, 4);
+            assert_eq!(delta.stages[0].worker_seconds, Some(5.0));
+            assert!((delta.stages[0].busy_seconds - 3.0).abs() < 1e-9);
+            assert!((delta.stages[0].blocked_seconds - 1.0).abs() < 1e-9);
+            assert!((delta.stages[0].starved_seconds - 1.0).abs() < 1e-9);
+            assert!((delta.stages[0].utilisation - 0.6).abs() < 1e-9);
+            let v = delta.to_value();
+            assert_eq!(v["stages"][0]["worker_seconds"], serde_json::json!(5.0));
+            assert_eq!(v["stages"][0]["utilisation"], serde_json::json!(0.6));
+            // Also verify full round-trip through serde JSON.
+            let rt: PipelineReport =
+                serde_json::from_str(&serde_json::to_string(&delta).unwrap()).unwrap();
+            assert_eq!(rt.stages[0].worker_seconds, Some(5.0));
+        }
+
+        // Narrowed 4 -> 1 over [0, 10]: 4*1 + 1*9 = 13 worker-seconds; 6.5 busy => 50%.
+        let narrowed = PipelineReport {
+            elapsed_seconds: 10.0,
+            items: 20,
+            stages: vec![StageReport {
+                key: "detect".into(),
+                name: "detect".into(),
+                device: "cpu".into(),
+                workers: 1,
+                items: 20,
+                busy_seconds: 6.5,
+                blocked_seconds: 0.0,
+                starved_seconds: 6.5,
+                worker_seconds: Some(13.0),
+                utilisation: 0.5,
+                device_bound: false,
+            }],
+            queues: vec![],
+        };
+        let zero_delta = narrowed.since(Some(&narrowed));
+        assert_eq!(zero_delta.elapsed_seconds, 0.0);
+        assert_eq!(zero_delta.stages[0].worker_seconds, Some(0.0));
+        assert_eq!(zero_delta.stages[0].utilisation, 0.0);
+
+        // M3: a positive short live interval (< 0.5 ms) must not round elapsed_seconds to
+        // 0.0 and erase a valid positive worker_seconds denominator.
+        let short_live = PipelineReport {
+            elapsed_seconds: 0.0004,
+            items: 1,
+            stages: vec![StageReport {
+                key: "detect".into(),
+                name: "detect".into(),
+                device: "cpu".into(),
+                workers: 1,
+                items: 1,
+                busy_seconds: 0.0004,
+                blocked_seconds: 0.0,
+                starved_seconds: 0.0,
+                worker_seconds: Some(0.0004),
+                utilisation: 1.0,
+                device_bound: false,
+            }],
+            queues: vec![],
+        };
+        let sv = short_live.to_value();
+        assert!(
+            sv["elapsed_seconds"].as_f64().unwrap() > 0.0,
+            "short positive live elapsed rounded to zero: {sv}"
+        );
+        let summary = bunko_sched::congestion::summarize(&sv).unwrap();
+        assert_eq!(summary["stages"][0]["busy_pct"], serde_json::json!(100.0));
     }
 }

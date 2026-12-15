@@ -33,8 +33,12 @@ Proxies: Caddy forwards WebSockets as-is. The bundled nginx template sets
    in v2.
 3. The processor opens the socket. A second socket for the same `pid` drops the entry
    (409, register again).
-4. The library sends `open_session{sid, generation}`. The processor loads the models and
-   answers `ready{sid, …}`, or `fatal` and then `exit`.
+4. The library sends `open_session{sid, generation, live_tune?}`. `live_tune` (optional
+   boolean, omitted when false) is the library's opt-in for live CPU detector tuning on
+   eligible GPU sessions (`ocr.live_tune`): absent (an older library) defaults to false so
+   a processor never sends varying-width `worker_seconds` accounting to a library that
+   would misread it; older processors ignore it and run fixed-width. The processor loads
+   the models and answers `ready{sid, …}`, or `fatal` and then `exit`.
 5. The library sends `volume{…}` ops, at most 2 outstanding per session. For each one the
    processor fetches the archive (`GET` with `Range`/`If-Range` against the strong
    `ETag`), sending `fetch{state:"downloading"…}` progress and then

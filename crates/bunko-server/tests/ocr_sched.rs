@@ -2632,3 +2632,54 @@ fn ended_sessions_keep_at_most_the_newest_few_thousand() {
             .contains_key(&format!("s{}", ENDED_SESSIONS_MAX + extra - 1))
     );
 }
+
+/// `ocr.live_tune` reaches the processor in each `open_session`, and a change made
+/// on a running scheduler (`apply_settings`, what a saved admin edit calls) holds
+/// from the next open on, both ways, with no restart.
+#[test]
+fn a_live_tune_change_reaches_the_next_open_without_a_restart() {
+    fn opened(p: &mut Proc) -> Option<bool> {
+        p.drain().iter().find_map(|o| match o {
+            Op::OpenSession { live_tune, .. } => Some(*live_tune),
+            _ => None,
+        })
+    }
+    fn set(h: &mut H, on: bool) {
+        h.run(move |s| {
+            let mut next = s.settings().clone();
+            next.live_tune = on;
+            s.apply_settings(next);
+        });
+    }
+    let mut h = harness(vec![primary()]);
+    h.s.settings.live_tune = false;
+    // Enough separate series that each new processor finds work to open for.
+    for series in ["A", "B", "C", "D", "E", "F"] {
+        h.add(&format!("{series}/V1.cbz"), 400);
+    }
+    h.at(0.0);
+    let mut first = h.connect("box-1", 1);
+    assert_eq!(
+        opened(&mut first),
+        Some(false),
+        "off: the session opens fixed"
+    );
+
+    set(&mut h, true);
+    assert_eq!(opened(&mut first), None, "an open session is not reopened");
+    let mut second = h.connect("box-2", 1);
+    assert_eq!(
+        opened(&mut second),
+        Some(true),
+        "on: the next open asks for live widths ({} claims)",
+        h.s.claims.len()
+    );
+
+    set(&mut h, false);
+    let mut third = h.connect("box-3", 1);
+    assert_eq!(
+        opened(&mut third),
+        Some(false),
+        "off again, still without a restart"
+    );
+}

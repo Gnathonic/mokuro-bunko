@@ -116,6 +116,9 @@ pub struct StagePlan {
     pub capacity: u32,
     /// Seconds a page costs here (sizing only).
     pub seconds: f64,
+    /// True when `pools.stage_workers` explicitly pinned this stage's width (including
+    /// numeric widths stored in a machine profile after `machine_pools`/`runner_pools`).
+    pub pinned: bool,
 }
 
 /// `ENGINE_STAGE_SECONDS` (GPU figures), the CPU engine figures, else the road's.
@@ -575,6 +578,7 @@ pub fn plan(
                 workers,
                 capacity: 1,
                 seconds: cost,
+                pinned: explicit.is_some(),
             }
         })
         .collect();

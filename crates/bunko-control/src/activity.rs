@@ -131,7 +131,9 @@ impl Activity {
     pub fn op(&self, op: &Op) {
         let mut a = self.inner.lock();
         match op {
-            Op::OpenSession { sid, generation } => {
+            Op::OpenSession {
+                sid, generation, ..
+            } => {
                 a.sessions.insert(
                     sid.clone(),
                     SessionInfo {
@@ -397,6 +399,7 @@ mod tests {
         a.op(&Op::OpenSession {
             sid: "s".into(),
             generation: row(),
+            live_tune: false,
         });
         a.op(&vol("v1"));
         a.op(&vol("v2"));

@@ -313,46 +313,73 @@ pub(super) async fn ocr(s: &AdminState, req: &ApiRequest) -> Response {
             if !moved.is_empty() {
                 return error(400, format!("{} moved into the generations list; PUT them to /api/ocr/generations", moved.join(", ")));
             }
-            let mut changed = false;
-            if let Some(v) = data.get("poll_interval") {
-                match py_int_value(v).filter(|n| *n >= 1 && *n <= u32::MAX as i64) {
-                    Some(n) => {
-                        let mut cfg = s2.core().config.write();
-                        changed = n as u32 != cfg.ocr.poll_interval;
-                        cfg.ocr.poll_interval = n as u32;
-                    }
+            // The whole edit is parsed and checked before anything is written: a
+            // request with one bad field changes nothing, in memory, on disk or in
+            // the scheduler (N2).
+            let poll_interval = match data.get("poll_interval") {
+                None => None,
+                Some(v) => match py_int_value(v).filter(|n| *n >= 1 && *n <= u32::MAX as i64) {
+                    Some(n) => Some(n as u32),
                     None => return error(400, "poll_interval must be a positive integer"),
-                }
-            }
-            if let Some(v) = data.get("upgrade") {
-                match parse_upgrade(v) {
-                    Ok(up) => {
-                        let mut cfg = s2.core().config.write();
-                        changed |= cfg.ocr.upgrade != up;
-                        cfg.ocr.upgrade = up;
-                    }
+                },
+            };
+            let upgrade = match data.get("upgrade") {
+                None => None,
+                Some(v) => match parse_upgrade(v) {
+                    Ok(up) => Some(up),
                     Err(m) => return error(400, m),
-                }
-            }
-            if let Some(v) = data.get("queue_order") {
-                let parsed = match v {
-                    Value::Null => Ok(None),
-                    Value::String(t) => bunko_core::config::parse_queue_order(Some(t)).map_err(|_| ()),
-                    _ => Err(()),
-                };
-                match parsed {
-                    Ok(order) => {
-                        let mut cfg = s2.core().config.write();
-                        // A change of the setting that leaves the order as it was
-                        // (auto to its default) applies nothing.
-                        let before = cfg.queue_order();
-                        cfg.ocr.queue_order = order;
-                        changed |= cfg.queue_order() != before;
+                },
+            };
+            let queue_order = match data.get("queue_order") {
+                None => None,
+                Some(v) => {
+                    let parsed = match v {
+                        Value::Null => Ok(None),
+                        Value::String(t) => bunko_core::config::parse_queue_order(Some(t)).map_err(|_| ()),
+                        _ => Err(()),
+                    };
+                    match parsed {
+                        Ok(order) => Some(order),
+                        Err(()) => return error(400, "queue_order must be auto, generation or volume"),
                     }
-                    Err(()) => return error(400, "queue_order must be auto, generation or volume"),
                 }
-            }
+            };
+            let live_tune = match data.get("live_tune") {
+                None => None,
+                Some(v) => match v.as_bool() {
+                    Some(enabled) => Some(enabled),
+                    None => return error(400, "live_tune must be a boolean"),
+                },
+            };
+            // One write commits the edit; a failed save puts these fields back.
+            let (changed, before) = {
+                let mut cfg = s2.core().config.write();
+                let before = (cfg.ocr.poll_interval, cfg.ocr.upgrade.clone(), cfg.ocr.queue_order, cfg.ocr.live_tune);
+                let mut changed = false;
+                if let Some(n) = poll_interval {
+                    changed |= n != cfg.ocr.poll_interval;
+                    cfg.ocr.poll_interval = n;
+                }
+                if let Some(up) = upgrade {
+                    changed |= cfg.ocr.upgrade != up;
+                    cfg.ocr.upgrade = up;
+                }
+                if let Some(order) = queue_order {
+                    // A change of the setting that leaves the order as it was
+                    // (auto to its default) applies nothing.
+                    let was = cfg.queue_order();
+                    cfg.ocr.queue_order = order;
+                    changed |= cfg.queue_order() != was;
+                }
+                if let Some(enabled) = live_tune {
+                    changed |= cfg.ocr.live_tune != enabled;
+                    cfg.ocr.live_tune = enabled;
+                }
+                (changed, before)
+            };
             if let Err(r) = save_config(&s2) {
+                let mut cfg = s2.core().config.write();
+                (cfg.ocr.poll_interval, cfg.ocr.upgrade, cfg.ocr.queue_order, cfg.ocr.live_tune) = before;
                 return r;
             }
             let snapshot = s2.core().config.read().clone();
@@ -375,6 +402,11 @@ pub(super) async fn ocr(s: &AdminState, req: &ApiRequest) -> Response {
             && let Some(Value::Object(o)) = body.get_mut("ocr")
         {
             insert_queue_order(o, &snapshot);
+        }
+        if data.contains_key("live_tune")
+            && let Some(Value::Object(o)) = body.get_mut("ocr")
+        {
+            o.insert("live_tune".into(), json!(snapshot.ocr.live_tune));
         }
         merge(&mut body, outcome);
         body.insert("ocr_runtime".into(), ocr.runtime_status(&snapshot));

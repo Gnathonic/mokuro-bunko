@@ -3,6 +3,30 @@
 ## [Unreleased]
 
 ### Changed
+- **A GPU OCR session can adjust its CPU detector pool live (`ocr.live_tune`, off
+  by default).** With the setting on (Admin → Settings → Processing schedule,
+  `ocr.live_tune: true` or `MOKURO_OCR_LIVE_TUNE=true`), a session whose unpinned
+  CPU detector feeds a GPU engine can give back one detector worker at a time while
+  the detector waits on a busy GPU, and take workers back when the GPU waits for
+  it. It never runs more detector workers than planned. It measures only pages
+  started once every requested worker is running. A step down is kept if pages come
+  out no more than 2% slower, and a step back up if they come out at least 3%
+  faster. Otherwise it goes back and waits longer before trying again. A failed,
+  lost or cancelled page, an empty pipeline or a stall ends a trial at once.
+  Benchmarks, other plans and sessions opened by older servers run the same
+  fixed-width pipeline code as before. The change applies from the next session
+  without a restart.
+- **History averages keep a share no run measured empty.** A fused stage's
+  blocked and starved shares were averaged to 0%; they now stay empty in the OCR
+  history and in benchmark trial rows, and a stage's GPU binding is read from the
+  same run as its device, so the history no longer suggests widening a GPU stage.
+- **A rejected OCR settings edit changes nothing.** A request with one invalid
+  field used to keep the valid fields before it in memory without saving or
+  applying them; the whole edit is now checked first.
+- **A pipeline's worker threads are joined on every way out.** A session that
+  could not start one of its threads, and a pipeline dropped by its owner, now
+  wait for every worker already started to exit; before, they could leave them
+  running detached.
 - **OCR and the server use less memory, and some paths are faster.** This is a
   memory and speed pass over the PP-OCR, VLM, Torch and ncnn pipelines, WebDAV, the
   library index, the OCR queue, analytics and the catalog. It gives the same OCR

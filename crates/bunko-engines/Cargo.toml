@@ -57,6 +57,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 
 [dev-dependencies]
 anyhow.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 zip.workspace = true
 image.workspace = true

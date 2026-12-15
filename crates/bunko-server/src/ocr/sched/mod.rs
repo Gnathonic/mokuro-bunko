@@ -84,6 +84,8 @@ pub struct Settings {
     pub local_processing: bool,
     pub concurrency: u32,
     pub autobench: bool,
+    /// `ocr.live_tune`: opt eligible GPU sessions into live CPU detector tuning.
+    pub live_tune: bool,
     pub upgrade: UpgradeConfig,
     /// Take work by volume (`ocr.queue_order`, [`bunko_core::Config::queue_order`]):
     /// one lane runs every job of a volume it can, back to back, from one copy of its

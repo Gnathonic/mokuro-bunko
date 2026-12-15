@@ -122,6 +122,7 @@ impl Scheduler {
             m.send(Op::OpenSession {
                 sid: sid.clone(),
                 generation: spec,
+                live_tune: self.settings.live_tune,
             })
         });
         if !sent {

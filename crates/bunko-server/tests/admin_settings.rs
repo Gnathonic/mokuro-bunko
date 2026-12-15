@@ -23,6 +23,7 @@ async fn settings_get_masks_the_token_and_reports_no_ocr() {
     assert_eq!(s["ocr_runtime"]["available"], false);
     assert_eq!(s["ocr_runtime"]["local_processing"], false);
     assert_eq!(s["ocr"]["poll_interval"], 30);
+    assert_eq!(s["ocr"]["live_tune"], false, "opt-in: off by default");
     assert_eq!(s["update"]["check"], true);
     assert!(s["config_warnings"].is_array());
 }
@@ -254,6 +255,33 @@ async fn ocr_settings_refuse_moved_keys_and_save_the_interval() {
     assert!(body["reason"].is_string());
     assert_eq!(body["ocr_runtime"]["available"], false);
     assert_eq!(h.saved_config().ocr.poll_interval, 45);
+
+    // `live_tune` validates boolean input, saves, and is returned only when sent.
+    let bad = h
+        .call(
+            "PUT",
+            "/_admin/api/settings/ocr",
+            Some(&admin),
+            Some(json!({"live_tune": "yes"})),
+        )
+        .await;
+    assert_eq!(
+        (bad.status.as_u16(), bad.json()),
+        (400, json!({"error": "live_tune must be a boolean"}))
+    );
+    let r = h
+        .call(
+            "PUT",
+            "/_admin/api/settings/ocr",
+            Some(&admin),
+            Some(json!({"live_tune": true})),
+        )
+        .await;
+    let body = r.json();
+    assert_eq!(body["success"], true);
+    assert_eq!(body["ocr"]["live_tune"], true);
+    assert!(h.core.config.read().ocr.live_tune);
+    assert!(h.saved_config().ocr.live_tune);
 }
 
 #[tokio::test]

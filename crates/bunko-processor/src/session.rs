@@ -47,8 +47,8 @@ use crate::client::{LibraryClient, sha256_file};
 use crate::fetch::{ArchiveFetcher, FetchError, FetchedArchive, TransferFault};
 use crate::hostload::{HostMeter, HostSample, cpu_pressure, other_cpu_share};
 use crate::pipeline::{
-    CancelToken, PagePipeline, PageProgress, PipelineReport, ReadyInfo, RunError, VolumeMeta,
-    VolumeOutcome, VolumeRunner,
+    CancelToken, PagePipeline, PageProgress, PipelineReport, ReadyInfo, RunError, SessionPurpose,
+    VolumeMeta, VolumeOutcome, VolumeRunner,
 };
 
 /// How often `stats` may go out while pages flow.
@@ -761,7 +761,11 @@ impl Hub {
         }
         match op {
             Op::Heartbeat => {}
-            Op::OpenSession { sid, generation } => self.open_session(sid, generation),
+            Op::OpenSession {
+                sid,
+                generation,
+                live_tune,
+            } => self.open_session(sid, generation, live_tune),
             Op::Volume(volume) => match self.session(&volume.sid) {
                 Some(session) => session.offer(volume),
                 None => tracing::warn!(
@@ -973,7 +977,7 @@ impl Hub {
         })
     }
 
-    fn open_session(self: &Arc<Self>, sid: String, generation: RowSpec) {
+    fn open_session(self: &Arc<Self>, sid: String, generation: RowSpec, live_tune: bool) {
         if self.leaving.load(Ordering::SeqCst) {
             return;
         }
@@ -1012,6 +1016,7 @@ impl Hub {
             session: session.clone(),
             pipeline: self.pipeline.clone(),
             spec: generation,
+            live_tune,
             jobs: jobs_rx,
             reports: reports_tx.clone(),
             opened_at,
@@ -1498,6 +1503,7 @@ struct RunnerCtx {
     session: Arc<Session>,
     pipeline: Arc<dyn PagePipeline>,
     spec: RowSpec,
+    live_tune: bool,
     jobs: std::sync::mpsc::Receiver<Job>,
     reports: mpsc::UnboundedSender<Msg>,
     opened_at: Instant,
@@ -1529,12 +1535,20 @@ impl RunnerCtx {
             session,
             pipeline,
             spec,
+            live_tune,
             jobs,
             reports,
             opened_at,
         } = self;
-        let opened = std::panic::catch_unwind(AssertUnwindSafe(|| pipeline.open(&spec)))
-            .unwrap_or_else(|p| Err(format!("loading the models panicked: {}", panic_text(&*p))));
+        let purpose = if live_tune {
+            SessionPurpose::Volume
+        } else {
+            SessionPurpose::VolumeFixed
+        };
+        let opened = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            pipeline.open_with_purpose(&spec, purpose)
+        }))
+        .unwrap_or_else(|p| Err(format!("loading the models panicked: {}", panic_text(&*p))));
         let runner: Arc<dyn VolumeRunner> = match opened {
             Ok(r) => Arc::from(r),
             Err(error) => {

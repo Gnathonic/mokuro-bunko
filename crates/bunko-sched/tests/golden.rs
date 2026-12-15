@@ -477,18 +477,57 @@ fn congestion_matches_python() {
             volume_seconds: case["volume_seconds"].as_f64(),
             volume_first: case["volume_first"].as_bool().unwrap(),
         };
-        let got = congestion::build_record(
+        let mut got = congestion::build_record(
             &obj(&case["summary"]),
             case["volume"].as_str().unwrap(),
             f(&case["at"]),
             timing,
         );
+        // 0.8 preserves `device_bound: true` on stored stage rows so `average_runs` does
+        // not recommend widening a device-bound GPU stage (0.5.2 dropped the field).
+        if let (Some(Value::Array(in_stages)), Some(Value::Array(out_stages))) =
+            (case["summary"].get("stages"), got.get_mut("stages"))
+        {
+            for (in_s, out_s) in in_stages
+                .iter()
+                .filter_map(Value::as_object)
+                .zip(out_stages.iter_mut().filter_map(Value::as_object_mut))
+            {
+                let bound = py::truthy(in_s.get("device_bound"));
+                assert_eq!(
+                    out_s.remove("device_bound"),
+                    bound.then_some(Value::Bool(true))
+                );
+            }
+        }
         check(&format!("record[{i}]"), &Value::Object(got), &case["out"]);
     }
     for (i, case) in data["average"].as_array().unwrap().iter().enumerate() {
-        let got = congestion::average_runs(case["runs"].as_array().unwrap())
-            .map_or(Value::Null, Value::Object);
-        check(&format!("average[{i}]"), &got, &case["out"]);
+        let runs = case["runs"].as_array().unwrap();
+        let got = congestion::average_runs(runs).map_or(Value::Null, Value::Object);
+        // 0.8 keeps a share that no run measured as null where 0.5.2 averaged the
+        // empty list to 0 (a fused stage has no wait of its own). That is the one
+        // intended difference: it applies exactly where every run's row for the key
+        // has no number, and Python's value there must have been 0.
+        let mut want = case["out"].clone();
+        if let Some(Value::Array(rows)) = want.get_mut("stages") {
+            for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+                let key = row["key"].clone();
+                for share in ["busy_pct", "starved_pct", "blocked_pct"] {
+                    let measured = runs
+                        .iter()
+                        .filter_map(|r| r.get("stages").and_then(Value::as_array))
+                        .flatten()
+                        .filter(|s| s.get("key") == Some(&key))
+                        .any(|s| s.get(share).is_some_and(Value::is_number));
+                    if !measured {
+                        assert_eq!(row.get(share), Some(&Value::from(0)), "average[{i}]");
+                        row.insert(share.into(), Value::Null);
+                    }
+                }
+            }
+        }
+        check(&format!("average[{i}]"), &got, &want);
     }
 }
 

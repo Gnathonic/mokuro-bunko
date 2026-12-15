@@ -144,6 +144,7 @@ impl Scale {
                 local_processing: true,
                 concurrency: 2,
                 autobench: true,
+                live_tune: true,
                 upgrade: Default::default(),
                 by_volume: false,
             },

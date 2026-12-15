@@ -1228,6 +1228,7 @@ async function loadSettings() {
         document.getElementById('settings-queue-display').value = data.queue?.display || 'normal';
         // OCR
         document.getElementById('settings-ocr-interval').value = data.ocr?.poll_interval || 30;
+        document.getElementById('settings-ocr-live-tune').checked = data.ocr?.live_tune === true;
         showQueueOrder(data.ocr || {});
         renderOcrRuntimeStatus(data.ocr_runtime || {}, data.ocr || {});
     } catch (err) {
@@ -1455,8 +1456,9 @@ function showQueueOrder(ocr) {
     }[ocr.queue_order_effective] || '';
 }
 
-// The queue order and the scan interval are what `PUT /settings/ocr` carries;
-// engines, detector and patch budget moved into the generation rows above.
+// The queue order, the scan interval and live detector tuning (`ocr.live_tune`,
+// sent as a boolean either way) are what `PUT /settings/ocr` carries; engines,
+// detector and patch budget moved into the generation rows above.
 async function saveOcrSettings() {
     const interval = document.getElementById('settings-ocr-interval');
     if (!interval.reportValidity()) return;
@@ -1464,8 +1466,12 @@ async function saveOcrSettings() {
         const result = await apiPut('/settings/ocr', {
             queue_order: document.getElementById('settings-ocr-queue-order').value,
             poll_interval: interval.valueAsNumber,
+            live_tune: document.getElementById('settings-ocr-live-tune').checked,
         });
         if (result?.ocr) showQueueOrder(result.ocr);
+        if (typeof result?.ocr?.live_tune === 'boolean') {
+            document.getElementById('settings-ocr-live-tune').checked = result.ocr.live_tune;
+        }
         showToast(liveApplyMessage(result, 'Queue settings saved'), result?.restart_required ? 'warning' : 'success');
     } catch (err) {
         showToast(err.message, 'error');
@@ -2535,7 +2541,12 @@ function genStageRowHtml(stage, isBottleneck) {
     // is never allowed to be wider than itself.
     const blockedWidth = Math.min(blocked, 100 - busy);
     const starvedWidth = Math.min(starved, 100 - busy - blockedWidth);
-    const numbers = 'busy ' + busy + '%, blocked ' + blocked + '%, starved ' + starved + '%';
+    // A share no run measured (a fused stage's waits) is null: shown as a dash,
+    // never as 0%.
+    const share = (value, shown) => (typeof value === 'number' ? shown + '%' : '\u2014');
+    const numbers = 'busy ' + share(stage.busy_pct, busy) +
+        ', blocked ' + share(stage.blocked_pct, blocked) +
+        ', starved ' + share(stage.starved_pct, starved);
     return (
         '<li class="cong__stage' + (isBottleneck ? ' cong__stage--worst' : '') + '">' +
         '<span class="cong__stage-name">' + escapeHtml(stage.key) + '</span>' +

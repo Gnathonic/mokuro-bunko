@@ -34,6 +34,7 @@
 //! own tooling; the protocol carries progress).
 
 mod block_layout;
+pub mod live;
 pub mod models;
 pub mod page;
 pub mod plan;
@@ -41,10 +42,21 @@ pub mod precision;
 pub mod runtime;
 pub mod session;
 pub mod stages;
+#[cfg(test)]
+mod testkit;
+// The trunk's `stages.rs`, verbatim but for four marked lines, compiled only to be
+// compared against (`trunk_equivalence`).
+#[cfg(test)]
+#[rustfmt::skip]
+#[allow(dead_code, unused, clippy::all)]
+#[path = "trunk_fixture.rs"]
+mod trunk_fixture;
 #[cfg(feature = "nc-models")]
 pub mod textbox;
 #[cfg(feature = "torch")]
 pub mod torch;
+#[cfg(all(test, target_os = "linux"))]
+mod trunk_equivalence;
 #[cfg(feature = "torch")]
 pub mod vulkan;
 
@@ -55,7 +67,7 @@ use std::time::Instant;
 use bunko_ocr::models::{Manifest, ModelStore, StoreOptions};
 use bunko_ocr::ppocr::{PpOcr, PpocrPageReader};
 use bunko_ocr::runtime::{ExecutionTarget, RuntimeOptions};
-use bunko_processor::{MachineInfo, PagePipeline, ReadyInfo, VolumeRunner};
+use bunko_processor::{MachineInfo, PagePipeline, ReadyInfo, SessionPurpose, VolumeRunner};
 use bunko_proto::Device;
 use bunko_proto::{Catalog, RowSpec};
 /// The precision an engine runs at (an [`EngineNeed`]'s).
@@ -2146,7 +2158,11 @@ impl EnginePipeline {
         self.recognizer(&spec, &placement, precision, None)
     }
 
-    fn open_session(&self, spec: &RowSpec) -> Result<EngineRunner, String> {
+    fn open_session(
+        &self,
+        spec: &RowSpec,
+        purpose: SessionPurpose,
+    ) -> Result<EngineRunner, String> {
         let started = Instant::now();
         let engine = spec.engine.as_str();
         let road = Road::of(engine).ok_or_else(|| {
@@ -2493,7 +2509,7 @@ impl EnginePipeline {
         });
         let source = detect_workers as u32 + SOURCE_EXTRA;
         let ceilings = plan::width_ceilings(&stages, &host);
-        let runner = EngineRunner::start(info, engines, road, &stages, source, ceilings)?;
+        let runner = EngineRunner::start(info, engines, road, &stages, source, ceilings, purpose)?;
         info!(
             "{} ({engine}) ready in {:.1}s: {pipeline}",
             spec.name,
@@ -2554,8 +2570,18 @@ impl PagePipeline for EnginePipeline {
         }
     }
 
+    /// Without a stated purpose a session runs at fixed widths: only a caller that
+    /// asks for live widths ([`SessionPurpose::Volume`]) can get them.
     fn open(&self, spec: &RowSpec) -> Result<Box<dyn VolumeRunner>, String> {
-        self.open_session(spec)
+        self.open_with_purpose(spec, SessionPurpose::VolumeFixed)
+    }
+
+    fn open_with_purpose(
+        &self,
+        spec: &RowSpec,
+        purpose: SessionPurpose,
+    ) -> Result<Box<dyn VolumeRunner>, String> {
+        self.open_session(spec, purpose)
             .map(|r| Box::new(r) as Box<dyn VolumeRunner>)
     }
 

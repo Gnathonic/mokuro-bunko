@@ -297,6 +297,7 @@ pub fn settings_from_config(config: &Config, local_available: bool) -> Settings 
         local_processing: config.processes_locally(local_available),
         concurrency: config.ocr.concurrency.max(1),
         autobench: config.ocr.autobench,
+        live_tune: config.ocr.live_tune,
         upgrade: config.ocr.upgrade.clone(),
         by_volume: config.queue_order() == bunko_core::config::QueueOrder::Volume,
     }
