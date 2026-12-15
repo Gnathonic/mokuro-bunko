@@ -787,8 +787,8 @@ impl From<std::io::Error> for Attempt {
 
 /// One request for `url`: continues `part` from byte `have` with a `Range` request
 /// (starts over when the server answers 200 instead of 206; a 206 must start at
-/// `have` and, when it says, be of `size` bytes in all). The bytes that arrived before
-/// a failure stay in `part` for the next attempt.
+/// `have` and, when it says, be of `size` bytes in all; any other status leaves `part`
+/// alone). The bytes that arrived before a failure stay in `part` for the next attempt.
 async fn fetch_part(
     client: &reqwest::Client,
     url: &str,
@@ -832,6 +832,14 @@ async fn fetch_part(
                 retry_after: None,
             }));
         }
+    } else if resp.status() != reqwest::StatusCode::OK {
+        // Only a whole file may replace the saved bytes: a 204, a 203... is a failed
+        // attempt that leaves them as they are.
+        return Err(Attempt::Failed(Failure {
+            message: format!("{url}: answered {}, not 200 or 206", resp.status()),
+            transient: true,
+            retry_after: None,
+        }));
     }
     let mut file = std::fs::OpenOptions::new()
         .create(true)

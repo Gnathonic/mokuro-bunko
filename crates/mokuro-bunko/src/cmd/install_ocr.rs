@@ -1572,19 +1572,6 @@ mod full {
         }
     }
 
-    /// The attempts of the release reads (the signed manifest, the pack's parts, the
-    /// NVIDIA wheels). `$MOKURO_TEST_RETRY_WAIT_MS` is a test setting: the wait between
-    /// attempts, so a test that drives a failing install does not sleep 13 s.
-    fn retry_policy() -> Retry {
-        match std::env::var("MOKURO_TEST_RETRY_WAIT_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-        {
-            Some(ms) => Retry::every(std::time::Duration::from_millis(ms)),
-            None => Retry::default(),
-        }
-    }
-
     /// A size as the setup page writes it (1 MB = 1024 x 1024 bytes).
     pub(crate) fn mb(n: u64) -> String {
         format!("{:.0} MB", n as f64 / (1024.0 * 1024.0))
@@ -1649,7 +1636,9 @@ mod full {
             .read_timeout(std::time::Duration::from_secs(60))
             .build()
             .map_err(PackFailure::retry)?;
-        let retry = retry_policy();
+        // The attempts of the release reads: the signed manifest, the pack's parts, the
+        // NVIDIA wheels.
+        let retry = Retry::default();
         let hw = hwdetect::detect();
 
         // The archive parts and, when signed, the whole-archive checksum.

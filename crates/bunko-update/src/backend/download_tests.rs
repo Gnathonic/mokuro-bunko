@@ -315,3 +315,26 @@ async fn retry_after_is_honoured_up_to_30_s() {
         assert_eq!(*waited.lock().unwrap(), want);
     }
 }
+
+/// Only a 200 replaces the saved bytes: a malformed 206 and then another success
+/// status (204 here) leave them as they were.
+#[tokio::test]
+async fn only_a_200_replaces_the_saved_prefix() {
+    let body = file_body();
+    let half = body.len() / 2;
+    let server = Server::file(body.clone(), vec![Reply::WrongRange, Reply::Status(204)]).await;
+    let (_tmp, dest) = setup(Some(&body[..half]));
+    let err = fetch(&server, &dest, &body, &sha(&body), &no_waits())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().starts_with("download failed"), "{err}");
+    assert!(err.to_string().contains("204"), "{err}");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(
+        range_start(&requests[1]),
+        None,
+        "the whole file after the bad 206"
+    );
+    assert_eq!(std::fs::read(part_of(&dest)).unwrap(), &body[..half]);
+}

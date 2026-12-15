@@ -53,12 +53,6 @@ impl Retry {
         Self::with_waits(Vec::new())
     }
 
-    /// The default number of attempts, each wait `wait` (a test setting: 0 makes a
-    /// test that drives a failing install not sleep).
-    pub fn every(wait: Duration) -> Self {
-        Self::with_waits(vec![wait; WAITS.len()])
-    }
-
     /// `waits` with a clock that only records what it was asked to wait (tests).
     #[cfg(test)]
     pub(crate) fn recorded(
