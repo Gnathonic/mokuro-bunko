@@ -448,7 +448,7 @@ fn a_sidecar_suffix_spelled_by_the_fold_is_still_hidden() {
     );
 }
 
-static TEST_MOUNT_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+pub(crate) static TEST_MOUNT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Dummy remote store mounted on an unrelated path so `mount::route` dispatches to our
 /// scripted local store (`caps().remote == false`) while `mount::is_remote(dir)` stays false.
@@ -671,7 +671,7 @@ fn non_ascii_base_entries(n: usize) -> ScriptedScan {
 /// trunk's `on_disk_name` does.
 #[test]
 fn warm_local_lookup_takes_fresh_listing_for_sidecar_and_fault_in_promote_and_ready() {
-    let _serial = TEST_MOUNT_LOCK.lock();
+    let _serial = TEST_MOUNT_LOCK.blocking_lock();
     let _remote = bunko_store::mount(std::sync::Arc::new(ScriptDummyRemote(
         std::path::PathBuf::from("/unrelated-remote-c2"),
     )));
@@ -735,7 +735,7 @@ fn warm_local_lookup_takes_fresh_listing_for_sidecar_and_fault_in_promote_and_re
 /// growing past `FOLD_CACHE_MAX_ENTRIES` must stop collecting and evict the stale slot.
 #[test]
 fn warm_local_fold_cache_skips_non_matching_file_type_and_evicts_over_cap() {
-    let _serial = TEST_MOUNT_LOCK.lock();
+    let _serial = TEST_MOUNT_LOCK.blocking_lock();
 
     // Part 1: real local directory with 20 non-ASCII subdirectories and no archives.
     let tmp = tempfile::tempdir().unwrap();
@@ -921,7 +921,7 @@ impl bunko_store::LibraryStore for SingleDirHandleStore {
 #[cfg(target_os = "linux")]
 #[test]
 fn warm_local_lookup_drops_first_dir_handle_before_second_listing() {
-    let _serial = TEST_MOUNT_LOCK.lock();
+    let _serial = TEST_MOUNT_LOCK.blocking_lock();
     let _remote = bunko_store::mount(std::sync::Arc::new(ScriptDummyRemote(
         std::path::PathBuf::from("/unrelated-remote-i5"),
     )));
@@ -1037,7 +1037,7 @@ fn warm_local_lookup_drops_first_dir_handle_before_second_listing() {
 /// entry rather than O(N^2) via `contains`, verified by deterministic probe count.
 #[test]
 fn warm_local_many_variants_lookup_stays_linear_and_exact() {
-    let _serial = TEST_MOUNT_LOCK.lock();
+    let _serial = TEST_MOUNT_LOCK.blocking_lock();
     let _remote = bunko_store::mount(std::sync::Arc::new(ScriptDummyRemote(
         std::path::PathBuf::from("/unrelated-remote-m5"),
     )));
