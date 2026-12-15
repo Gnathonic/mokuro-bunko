@@ -105,12 +105,16 @@ pub fn seal_sidecar_file(path: &Path) -> Result<bool, SidecarError> {
 /// Necessary lexical condition for [`Value::parse`] to decode a JSON string key equal
 /// to [`SEAL_KEY`] (`"seal"`).
 ///
-/// In `crate::json`, string contents copy raw bytes verbatim except for `\` escapes,
-/// and only `\u00XX` can produce `'s'` (`0x73`), `'e'` (`0x65`), `'a'` (`0x61`), or
-/// `'l'` (`0x6c`). Therefore a document carrying a `"seal"` key must contain either the
-/// literal `"seal"` or one of `\u0073`, `\u0065`, `\u0061`, `\u006c`, `\u006C`.
-/// Returning `false` proves `is_sealed` must be `false` without parsing the JSON tree,
-/// even on legacy unsealed sidecars whose manga text contains `\"`, `\n`, or `\u3042`.
+/// In `crate::json::Parser::string`, string contents copy raw bytes verbatim except for
+/// `\` escapes: single-character escapes (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`,
+/// `\t`) never emit `'s'`, `'e'`, `'a'`, or `'l'`, surrogate pairs emit code points
+/// `>= 0x10000`, and `\u` decodes the next 4 bytes with `u32::from_str_radix(h, 16)`
+/// (which accepts both hex cases and a leading `+`, e.g. `\u+073`). Therefore a
+/// document carrying a `"seal"` key must contain either the literal `"seal"` or a `\u`
+/// followed by 4 UTF-8 bytes that `u32::from_str_radix(..., 16)` decodes to `0x73`,
+/// `0x65`, `0x61`, or `0x6c`. Returning `false` proves `is_sealed` must be `false`
+/// without parsing the JSON tree, even on unsealed legacy sidecars whose text contains
+/// `\"`, `\n`, or `\u3042`.
 fn may_contain_seal_key(bytes: &[u8]) -> bool {
     let len = bytes.len();
     if len < 6 {
@@ -121,8 +125,11 @@ fn may_contain_seal_key(bytes: &[u8]) -> bool {
     while i < limit {
         match bytes[i] {
             b'"' if bytes[i + 1..i + 6] == *b"seal\"" => return true,
-            b'\\' if bytes[i + 1..i + 4] == *b"u00" => {
-                if matches!(&bytes[i + 4..i + 6], b"73" | b"65" | b"61" | b"6c" | b"6C") {
+            b'\\' if bytes[i + 1] == b'u' => {
+                if let Ok(hex) = std::str::from_utf8(&bytes[i + 2..i + 6])
+                    && let Ok(cp) = u32::from_str_radix(hex, 16)
+                    && matches!(cp, 0x73 | 0x65 | 0x61 | 0x6c)
+                {
                     return true;
                 }
             }
@@ -474,24 +481,67 @@ mod tests {
     #[test]
     fn lexical_prescan_matches_ungated_seal_reader() {
         let sealed = sealed_text();
-        for escaped in [
-            r#""\u0073eal""#,
-            r#""s\u0065al""#,
-            r#""se\u0061l""#,
-            r#""sea\u006c""#,
-            r#""sea\u006C""#,
-            r#""\u0073\u0065\u0061\u006C""#,
-        ] {
-            let text = sealed.replacen(r#""seal""#, escaped, 1);
-            assert_ne!(text, sealed, "{escaped}");
-            assert!(may_contain_seal_key(text.as_bytes()), "{escaped}");
-            assert!(is_sealed(text.as_bytes()), "{escaped}");
-            assert_eq!(
-                is_sealed(text.as_bytes()),
-                reference_is_sealed_ungated(text.as_bytes()),
-                "{escaped}"
-            );
+        // Enumerate every 4-byte ASCII token that `crate::json::Parser::hex4`
+        // (`u32::from_str_radix(h, 16)`) decodes to any character of `"seal"` (including
+        // leading `+` and both hex cases), plus all-escaped spellings.
+        const ALPHABET: &[u8] = b"+-0123456789abcdefABCDEF";
+        let mut by_char: [Vec<String>; 4] = Default::default();
+        for &a in ALPHABET {
+            for &b in ALPHABET {
+                for &c in ALPHABET {
+                    for &d in ALPHABET {
+                        let buf = [a, b, c, d];
+                        let s = std::str::from_utf8(&buf).unwrap();
+                        if let Ok(cp) = u32::from_str_radix(s, 16) {
+                            match cp {
+                                0x73 => by_char[0].push(format!("\\u{s}")),
+                                0x65 => by_char[1].push(format!("\\u{s}")),
+                                0x61 => by_char[2].push(format!("\\u{s}")),
+                                0x6c => by_char[3].push(format!("\\u{s}")),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
         }
+        // Confirm signed `+073`, `+065`, `+061`, `+06c`, `+06C` are all covered.
+        assert!(by_char[0].iter().any(|e| e == "\\u+073"));
+        assert!(by_char[1].iter().any(|e| e == "\\u+065"));
+        assert!(by_char[2].iter().any(|e| e == "\\u+061"));
+        assert!(by_char[3].iter().any(|e| e == "\\u+06c"));
+        assert!(by_char[3].iter().any(|e| e == "\\u+06C"));
+
+        let literals = ["s", "e", "a", "l"];
+        for (pos, escapes) in by_char.iter().enumerate() {
+            for esc in escapes {
+                let mut key = String::from("\"");
+                for (i, lit) in literals.iter().enumerate() {
+                    if i == pos {
+                        key.push_str(esc);
+                    } else {
+                        key.push_str(lit);
+                    }
+                }
+                key.push('"');
+                let text = sealed.replacen(r#""seal""#, &key, 1);
+                assert_ne!(text, sealed, "{key}");
+                assert!(may_contain_seal_key(text.as_bytes()), "{key}");
+                assert_eq!(
+                    is_sealed(text.as_bytes()),
+                    reference_is_sealed_ungated(text.as_bytes()),
+                    "{key}"
+                );
+                assert!(is_sealed(text.as_bytes()), "{key}");
+            }
+        }
+        // Fully escaped spelling using signed + uppercase hex.
+        let all_escaped = sealed.replacen(r#""seal""#, r#""\u+073\u0065\u+061\u+06C""#, 1);
+        assert!(is_sealed(all_escaped.as_bytes()));
+        assert_eq!(
+            is_sealed(all_escaped.as_bytes()),
+            reference_is_sealed_ungated(all_escaped.as_bytes())
+        );
         // Repeated ocr_engine blocks in both orders + NaN + BOM.
         let unsealed_then_sealed = sealed.replacen('{', r#"{"ocr_engine":{"id":"x"},"#, 1);
         let sealed_then_unsealed = format!(

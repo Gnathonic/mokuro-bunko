@@ -953,6 +953,8 @@ mod tests {
         let sealed_v2 = sealed_own_output("2");
         let sealed_escaped_key = sealed_v1.replacen(r#""seal""#, r#""\u0073eal""#, 1);
         assert_ne!(sealed_escaped_key, sealed_v1);
+        let sealed_signed_escaped_key = sealed_v1.replacen(r#""seal""#, r#""\u+073eal""#, 1);
+        assert_ne!(sealed_signed_escaped_key, sealed_v1);
         let sealed_escaped_engine =
             sealed_v1.replacen(r#""ocr_engine""#, r#""\u006fcr_engine""#, 1);
         let sealed_bom = format!("\u{feff}{sealed_v1}");
@@ -980,6 +982,10 @@ mod tests {
             ("sealed_v1", sealed_v1.into_bytes()),
             ("sealed_v2", sealed_v2.into_bytes()),
             ("sealed_escaped_seal_key", sealed_escaped_key.into_bytes()),
+            (
+                "sealed_signed_escaped_seal_key",
+                sealed_signed_escaped_key.into_bytes(),
+            ),
             (
                 "sealed_escaped_engine_key",
                 sealed_escaped_engine.into_bytes(),
