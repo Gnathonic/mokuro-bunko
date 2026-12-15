@@ -1173,6 +1173,9 @@ impl Scheduler {
             budget_seconds: row
                 .2
                 .then_some(bunko_sched::bench::BENCH_FIRST_RUN_BUDGET_SECONDS),
+            // This library does not check a result's evidence yet: a search that did
+            // not finish is a failure, never a result.
+            evidence: 0,
         });
         let sent = self.machines.get(&target.0).is_some_and(|m| m.send(op));
         let mono = self.mono();

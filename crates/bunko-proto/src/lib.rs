@@ -578,6 +578,24 @@ pub struct BenchOp {
     /// the best measured so far is the result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_seconds: Option<f64>,
+    /// The `bench_done` evidence this library checks before it stores a result
+    /// ([`BENCH_EVIDENCE`]); 0: a library that predates the check, which stores every
+    /// `bench_done` as a finished search. To such a library a processor never says
+    /// `bench_done` for a search it did not finish: it says `fatal` with the reason, so
+    /// the library keeps what it had.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub evidence: u32,
+}
+
+/// The version of the benchmark evidence a library verifies (`BenchOp.evidence`): a
+/// `bench_done` says its `outcome` (`complete` or `incomplete`), its `reason`, its
+/// `coverage` of each phase and the measured window, and every decision it names rests
+/// on `bench_trial`s the library recorded. A later version (a quick estimate beside the
+/// full search) raises it.
+pub const BENCH_EVIDENCE: u32 = 1;
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 // --- events: processor → library ---------------------------------------------------------

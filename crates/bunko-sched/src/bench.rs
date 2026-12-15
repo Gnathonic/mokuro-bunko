@@ -44,6 +44,54 @@ pub const BENCH_WINDOW_IS_THE_FEED: f64 = 0.25;
 /// Under this the number is reported, flagged and never decided on.
 pub const BENCH_SHORT_WINDOW_SECONDS: f64 = 10.0;
 
+/// The words of a finished benchmark's evidence (`bench_done`'s `outcome`, `reason` and
+/// `coverage`; `BenchOp.evidence` 1), shared by the processor that writes them and the
+/// library that checks them. The library never takes a processor's word that a search
+/// finished: it derives what the row needed from the request it sent and checks the
+/// recorded trials ([`evidence::finished`] only names the stops that can end a phase
+/// whole).
+pub mod evidence {
+    pub const COMPLETE: &str = "complete";
+    pub const INCOMPLETE: &str = "incomplete";
+
+    /// `coverage`'s phases.
+    pub const PRECISION: &str = "precision";
+    pub const ENGINE_PLACEMENT: &str = "engine_placement";
+    pub const DETECT_PLACEMENT: &str = "detect_placement";
+    pub const WIDTH: &str = "width";
+
+    // Why a phase ended. A whole phase:
+    /// Every candidate measured on a full window, or would not run here.
+    pub const DONE: &str = "done";
+    /// Nothing to try for this row on this machine.
+    pub const NOT_APPLICABLE: &str = "not_applicable";
+    /// The width search: its documented trial cap ended it.
+    pub const TRIAL_CAP: &str = "trial_cap";
+    /// The width search: nothing on the road can be widened (one trial).
+    pub const NOT_TUNABLE: &str = "not_tunable";
+    // A cut one:
+    /// The search's time ran out first.
+    pub const DEADLINE: &str = "deadline";
+    /// A trial's window was shorter than the target.
+    pub const SHORT_WINDOW: &str = "short_window";
+    /// A page failed inside a trial.
+    pub const FAILED_PAGES: &str = "failed_pages";
+    /// A trial measured no rate (no span between its pages).
+    pub const NO_RATE: &str = "no_rate";
+    /// A candidate loaded, then its measurement failed.
+    pub const MEASUREMENT_FAILED: &str = "measurement_failed";
+    /// The runner did not say what it ran (its format or device), so no trial of it
+    /// can be credited.
+    pub const UNVERIFIED: &str = "unverified";
+    /// An earlier phase ended the search before this one.
+    pub const NOT_REACHED: &str = "not_reached";
+
+    /// A phase that ended this way covered everything it had to.
+    pub fn finished(stop: &str) -> bool {
+        matches!(stop, DONE | NOT_APPLICABLE | TRIAL_CAP | NOT_TUNABLE)
+    }
+}
+
 /// `bench_fill(pages)`: emissions discarded as pipeline fill, `min(8, N/4)`, taken
 /// off the head of the first pass only.
 pub fn bench_fill(pages: usize) -> usize {

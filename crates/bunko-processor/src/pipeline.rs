@@ -130,6 +130,10 @@ pub enum PageProgress {
     Started { pages: u32 },
     /// A page left the pipeline (`done` counts failed pages too).
     Page { done: u32, total: u32 },
+    /// A page left the pipeline failed (written blank; `done` counts it). A session
+    /// treats it as a page; a benchmark counts it where it happens, before a cancel can
+    /// hide the volume's own failure count.
+    PageFailed { done: u32, total: u32 },
 }
 
 /// A finished volume. The sidecar is at `out`.

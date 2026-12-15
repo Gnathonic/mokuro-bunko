@@ -421,6 +421,7 @@ fn sink(
             }
         }
         while let Some(f) = held.remove(&next) {
+            let mut page_failed = false;
             match f.outcome {
                 Ok(page) => {
                     debug!(
@@ -436,6 +437,7 @@ fn sink(
                 }
                 Err(failure) => {
                     failed += 1;
+                    page_failed = true;
                     error!(claim = %vol.claim, "page {}: {}", f.rel, failure.error);
                     if let Some((w, h)) = failure.size {
                         results.push((f.rel, Page::blank(w, h)));
@@ -444,9 +446,11 @@ fn sink(
             }
             page_started = Instant::now();
             next += 1;
-            progress(PageProgress::Page {
-                done: next as u32,
-                total: total as u32,
+            let (done, total) = (next as u32, total as u32);
+            progress(if page_failed {
+                PageProgress::PageFailed { done, total }
+            } else {
+                PageProgress::Page { done, total }
             });
         }
     }

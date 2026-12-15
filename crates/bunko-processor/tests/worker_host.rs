@@ -216,6 +216,7 @@ fn bench(bid: &str) -> Op {
         pages: 4,
         precision_only: false,
         budget_seconds: None,
+        evidence: bunko_proto::BENCH_EVIDENCE,
     })
 }
 
