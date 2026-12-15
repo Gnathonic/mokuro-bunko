@@ -16,7 +16,9 @@
 //! `version` strings of such a (hand-damaged) sidecar can differ from 0.5.2's
 //! output; the sidecar hash is taken over the raw bytes and is unaffected.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 /// A JSON number as Python holds it: `int` (arbitrary precision) or `float`.
@@ -303,6 +305,57 @@ pub fn strip_bom(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
+/// Streaming summary of a sidecar's `"pages"` array, accumulating page count, naming
+/// completeness, and distinct `img_path` strings directly without a per-page vector.
+#[derive(Debug, Clone)]
+pub struct SidecarPagesView {
+    pub count: usize,
+    pub all_named: bool,
+    pub distinct: BTreeSet<String>,
+}
+
+/// Fields extracted from a top-level sidecar JSON object by [`parse_sidecar_object`]
+/// without materializing `pages[*].blocks` or unrelated keys.
+#[derive(Debug, Clone)]
+pub struct SidecarObjectView {
+    /// Whether the final top-level `"edited"` value is a JSON object.
+    pub edited_is_object: bool,
+    /// The final top-level `"ocr_engine"` value when it is a JSON object.
+    pub ocr_engine: Option<JsonObject>,
+    /// Whether the final top-level `"version"` value is a non-empty string.
+    pub has_non_empty_version: bool,
+    /// When the final top-level `"pages"` value is a JSON array, its accumulated summary.
+    pub pages: Option<SidecarPagesView>,
+}
+
+/// Stream a Python-JSON document with the exact grammar of [`parse`], returning
+/// `Ok(Some(view))` when the root is a valid JSON object and `Ok(None)` when the root
+/// is another valid JSON value, without allocating DOM trees for skipped subtrees.
+pub fn parse_sidecar_object(text: &str) -> Result<Option<SidecarObjectView>, JsonError> {
+    let mut parser = Parser {
+        bytes: text.as_bytes(),
+        text,
+        pos: 0,
+        options: ParseOptions::default(),
+        depth: 0,
+    };
+    parser.skip_ws();
+    let Some(&byte) = parser.bytes.get(parser.pos) else {
+        return Err(parser.error("Expecting value"));
+    };
+    let out = if byte == b'{' {
+        Some(parser.sidecar_root_object()?)
+    } else {
+        parser.skip_value()?;
+        None
+    };
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err(parser.error("Extra data"));
+    }
+    Ok(out)
+}
+
 /// `json.loads(text)` with Python's default leniency.
 pub fn parse(text: &str) -> Result<JsonValue, JsonError> {
     parse_with(text, ParseOptions::default())
@@ -334,7 +387,7 @@ struct Parser<'a> {
     depth: usize,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
     fn error(&self, message: &'static str) -> JsonError {
         JsonError {
             position: self.pos,
@@ -602,6 +655,389 @@ impl Parser<'_> {
             return Ok(JsonValue::Num(JsonNum::Float(value)));
         }
         Ok(JsonValue::Num(int_from_literal(literal)))
+    }
+
+    fn string_cow(&mut self) -> Result<Cow<'a, str>, JsonError> {
+        self.pos += 1; // opening quote
+        let start = self.pos;
+        while let Some(&byte) = self.bytes.get(self.pos) {
+            if byte == b'"' {
+                let s = &self.text[start..self.pos];
+                self.pos += 1;
+                return Ok(Cow::Borrowed(s));
+            }
+            if byte == b'\\' || byte < 0x20 {
+                self.pos = start - 1;
+                return self.string().map(Cow::Owned);
+            }
+            self.pos += 1;
+        }
+        Err(self.error("Unterminated string starting at"))
+    }
+
+    fn skip_string(&mut self) -> Result<(), JsonError> {
+        self.pos += 1; // opening quote
+        loop {
+            while let Some(&byte) = self.bytes.get(self.pos) {
+                if byte == b'"' || byte == b'\\' || byte < 0x20 {
+                    break;
+                }
+                self.pos += 1;
+            }
+            match self.bytes.get(self.pos) {
+                None => return Err(self.error("Unterminated string starting at")),
+                Some(b'"') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                Some(b'\\') => {
+                    self.pos += 1;
+                    let Some(&escape) = self.bytes.get(self.pos) else {
+                        return Err(self.error("Unterminated string starting at"));
+                    };
+                    self.pos += 1;
+                    match escape {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                        b'u' => {
+                            let unit = self.hex4()?;
+                            if (0xD800..0xDC00).contains(&unit) && self.starts_with("\\u") {
+                                let save = self.pos;
+                                self.pos += 2;
+                                let low = self.hex4()?;
+                                if !(0xDC00..0xE000).contains(&low) {
+                                    self.pos = save;
+                                }
+                            }
+                        }
+                        _ => {
+                            self.pos -= 1;
+                            return Err(self.error("Invalid \\escape"));
+                        }
+                    }
+                }
+                Some(_) => return Err(self.error("Invalid control character at")),
+            }
+        }
+    }
+
+    fn skip_number(&mut self) -> Result<(), JsonError> {
+        let start = self.pos;
+        if self.bytes[self.pos] == b'-' {
+            self.pos += 1;
+        }
+        match self.bytes.get(self.pos) {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                while let Some(b'0'..=b'9') = self.bytes.get(self.pos) {
+                    self.pos += 1;
+                }
+            }
+            _ => {
+                self.pos = start;
+                return Err(self.error("Expecting value"));
+            }
+        }
+        if self.bytes.get(self.pos) == Some(&b'.')
+            && matches!(self.bytes.get(self.pos + 1), Some(b'0'..=b'9'))
+        {
+            self.pos += 1;
+            while let Some(b'0'..=b'9') = self.bytes.get(self.pos) {
+                self.pos += 1;
+            }
+        }
+        if let Some(b'e' | b'E') = self.bytes.get(self.pos) {
+            let mut probe = self.pos + 1;
+            if let Some(b'+' | b'-') = self.bytes.get(probe) {
+                probe += 1;
+            }
+            if matches!(self.bytes.get(probe), Some(b'0'..=b'9')) {
+                self.pos = probe;
+                while let Some(b'0'..=b'9') = self.bytes.get(self.pos) {
+                    self.pos += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn skip_constant(&mut self, len: usize) -> Result<(), JsonError> {
+        if !self.options.allow_constants {
+            return Err(self.error("unsupported JSON constant"));
+        }
+        self.pos += len;
+        Ok(())
+    }
+
+    fn skip_value(&mut self) -> Result<(), JsonError> {
+        let Some(&byte) = self.bytes.get(self.pos) else {
+            return Err(self.error("Expecting value"));
+        };
+        match byte {
+            b'"' => self.skip_string(),
+            b'{' => self.skip_object(),
+            b'[' => self.skip_array(),
+            b'n' if self.starts_with("null") => {
+                self.pos += 4;
+                Ok(())
+            }
+            b't' if self.starts_with("true") => {
+                self.pos += 4;
+                Ok(())
+            }
+            b'f' if self.starts_with("false") => {
+                self.pos += 5;
+                Ok(())
+            }
+            b'N' if self.starts_with("NaN") => self.skip_constant(3),
+            b'I' if self.starts_with("Infinity") => self.skip_constant(8),
+            b'-' if self.starts_with("-Infinity") => self.skip_constant(9),
+            b'-' | b'0'..=b'9' => self.skip_number(),
+            _ => Err(self.error("Expecting value")),
+        }
+    }
+
+    fn skip_object(&mut self) -> Result<(), JsonError> {
+        self.enter()?;
+        self.pos += 1;
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(());
+        }
+        loop {
+            if self.bytes.get(self.pos) != Some(&b'"') {
+                return Err(self.error("Expecting property name enclosed in double quotes"));
+            }
+            self.skip_string()?;
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b':') {
+                return Err(self.error("Expecting ':' delimiter"));
+            }
+            self.pos += 1;
+            self.skip_ws();
+            self.skip_value()?;
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(b',') => {
+                    self.pos += 1;
+                    self.skip_ws();
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err(self.error("Expecting ',' delimiter")),
+            }
+        }
+        self.depth -= 1;
+        Ok(())
+    }
+
+    fn skip_array(&mut self) -> Result<(), JsonError> {
+        self.enter()?;
+        self.pos += 1;
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b']') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(());
+        }
+        loop {
+            self.skip_value()?;
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(b',') => {
+                    self.pos += 1;
+                    self.skip_ws();
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err(self.error("Expecting ',' delimiter")),
+            }
+        }
+        self.depth -= 1;
+        Ok(())
+    }
+
+    fn sidecar_pages_array(&mut self) -> Result<SidecarPagesView, JsonError> {
+        self.enter()?;
+        self.pos += 1; // '['
+        let mut count = 0usize;
+        let mut all_named = true;
+        let mut distinct = BTreeSet::new();
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b']') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(SidecarPagesView {
+                count,
+                all_named,
+                distinct,
+            });
+        }
+        loop {
+            let img_path = if self.bytes.get(self.pos) == Some(&b'{') {
+                self.sidecar_page_object()?
+            } else {
+                self.skip_value()?;
+                None
+            };
+            count += 1;
+            match img_path {
+                Some(name) => {
+                    distinct.insert(name);
+                }
+                None => {
+                    all_named = false;
+                }
+            }
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(b',') => {
+                    self.pos += 1;
+                    self.skip_ws();
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err(self.error("Expecting ',' delimiter")),
+            }
+        }
+        self.depth -= 1;
+        Ok(SidecarPagesView {
+            count,
+            all_named,
+            distinct,
+        })
+    }
+
+    fn sidecar_page_object(&mut self) -> Result<Option<String>, JsonError> {
+        self.enter()?;
+        self.pos += 1; // '{'
+        let mut img_path: Option<String> = None;
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(None);
+        }
+        loop {
+            if self.bytes.get(self.pos) != Some(&b'"') {
+                return Err(self.error("Expecting property name enclosed in double quotes"));
+            }
+            let key = self.string_cow()?;
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b':') {
+                return Err(self.error("Expecting ':' delimiter"));
+            }
+            self.pos += 1;
+            self.skip_ws();
+            if key == "img_path" {
+                if self.bytes.get(self.pos) == Some(&b'"') {
+                    img_path = Some(self.string()?);
+                } else {
+                    img_path = None;
+                    self.skip_value()?;
+                }
+            } else {
+                self.skip_value()?;
+            }
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(b',') => {
+                    self.pos += 1;
+                    self.skip_ws();
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err(self.error("Expecting ',' delimiter")),
+            }
+        }
+        self.depth -= 1;
+        Ok(img_path)
+    }
+
+    fn sidecar_root_object(&mut self) -> Result<SidecarObjectView, JsonError> {
+        self.enter()?;
+        self.pos += 1; // '{'
+        let mut view = SidecarObjectView {
+            edited_is_object: false,
+            ocr_engine: None,
+            has_non_empty_version: false,
+            pages: None,
+        };
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(view);
+        }
+        loop {
+            if self.bytes.get(self.pos) != Some(&b'"') {
+                return Err(self.error("Expecting property name enclosed in double quotes"));
+            }
+            let key = self.string_cow()?;
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b':') {
+                return Err(self.error("Expecting ':' delimiter"));
+            }
+            self.pos += 1;
+            self.skip_ws();
+            match key.as_ref() {
+                "edited" => {
+                    view.edited_is_object = self.bytes.get(self.pos) == Some(&b'{');
+                    self.skip_value()?;
+                }
+                "ocr_engine" => {
+                    if self.bytes.get(self.pos) == Some(&b'{') {
+                        if let JsonValue::Object(obj) = self.object()? {
+                            view.ocr_engine = Some(obj);
+                        }
+                    } else {
+                        view.ocr_engine = None;
+                        self.skip_value()?;
+                    }
+                }
+                "version" => {
+                    if self.bytes.get(self.pos) == Some(&b'"') {
+                        let s = self.string_cow()?;
+                        view.has_non_empty_version = !s.is_empty();
+                    } else {
+                        view.has_non_empty_version = false;
+                        self.skip_value()?;
+                    }
+                }
+                "pages" => {
+                    if self.bytes.get(self.pos) == Some(&b'[') {
+                        view.pages = Some(self.sidecar_pages_array()?);
+                    } else {
+                        view.pages = None;
+                        self.skip_value()?;
+                    }
+                }
+                _ => self.skip_value()?,
+            }
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(b',') => {
+                    self.pos += 1;
+                    self.skip_ws();
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err(self.error("Expecting ',' delimiter")),
+            }
+        }
+        self.depth -= 1;
+        Ok(view)
     }
 }
 
