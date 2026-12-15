@@ -146,6 +146,7 @@ impl Scale {
                 autobench: true,
                 upgrade: Default::default(),
                 by_volume: false,
+                preset: bunko_core::presets::CUSTOM.into(),
             },
         );
         let (_, local) = mpsc::unbounded_channel();

@@ -20,14 +20,53 @@ use bunko_core::generations::{self, Generation, GenerationError, ParsedGeneratio
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
-/// One machine's measured speed of each row (row id → pages a second): its benchmark,
-/// else what its recent volumes really ran at. `machine` is the processor's name,
-/// `local` for this server's own OCR.
+/// One machine's measured speed of each row: its confirmed benchmark, else what its
+/// recent volumes really ran at ([`crate::ocr::sched::run_order`]). `machine` is the
+/// processor's name, `local` for this server's own OCR. The scheduler's run order and
+/// the admin panel read the same list.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MachineRates {
     pub machine: String,
     pub local: bool,
-    pub rates: HashMap<String, f64>,
+    /// Not connected now: what its profile remembers.
+    pub remembered: bool,
+    pub rates: HashMap<String, RowRate>,
+}
+
+/// One row's measured speed on one machine, in pages a second, unrounded.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RowRate {
+    pub pages_per_second: f64,
+    pub basis: RateBasis,
+}
+
+/// Where a [`RowRate`] comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateBasis {
+    /// A confirmed benchmark: proven, complete, of the row's recipe and mode, on the
+    /// machine as it is.
+    Benchmark,
+    /// The machine's recent volumes of the row, as they really ran.
+    Processing,
+}
+
+impl RowRate {
+    pub fn benchmark(pages_per_second: f64) -> RowRate {
+        RowRate {
+            pages_per_second,
+            basis: RateBasis::Benchmark,
+        }
+    }
+    pub fn processing(pages_per_second: f64) -> RowRate {
+        RowRate {
+            pages_per_second,
+            basis: RateBasis::Processing,
+        }
+    }
+    /// A finite rate above 0: anything else is no measurement.
+    pub fn usable(&self) -> Option<f64> {
+        Some(self.pages_per_second).filter(|r| r.is_finite() && *r > 0.0)
+    }
 }
 
 /// An OCR endpoint's refusal: the status and the whole JSON body (`{"error", ...}`;
@@ -136,6 +175,12 @@ pub trait OcrAdmin: Send + Sync + 'static {
     /// to push into" and the caller answers `restart_required: <changed>`.
     fn apply(&self, config: &Config) -> Option<Value>;
 
+    /// `ocr.preset` was saved and the rows were not changed: the scheduler decides only
+    /// its run order again. The default: nothing to tell.
+    fn preset_changed(&self, config: &Config) {
+        let _ = config;
+    }
+
     /// Called from a blocking thread after OCR on this machine was turned off (through
     /// [`Self::apply`]): wait, bounded, until it has stopped (its sessions ended, its
     /// engine freed, its scratch swept), so that its files may go.
@@ -191,8 +236,8 @@ pub trait OcrAdmin: Send + Sync + 'static {
         ]
     }
 
-    /// Each machine's measured speed of the rows (what orders a preset's layers and
-    /// labels their rates). The default: nothing measured.
+    /// Each machine's measured speed of the rows: the scheduler's own snapshot, the one
+    /// its run order is decided from. The default: nothing measured.
     fn layer_rates(&self, config: &Config) -> Vec<MachineRates> {
         let _ = config;
         Vec::new()

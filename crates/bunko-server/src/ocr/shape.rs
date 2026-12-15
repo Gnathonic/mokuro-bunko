@@ -767,6 +767,10 @@ pub fn shape_status(
     if let Some(order) = raw.get("queue_order").filter(|v| v.is_string()) {
         payload.insert("queue_order".into(), order.clone());
     }
+    // Why `generations` are in that order: `configured`, `waiting` or `measured`.
+    if let Some(why) = raw.get("run_order").filter(|v| v.is_string()) {
+        payload.insert("run_order".into(), why.clone());
+    }
     if detailed {
         let mut speed = Vec::new();
         for entry in objects(raw.get("speed")) {

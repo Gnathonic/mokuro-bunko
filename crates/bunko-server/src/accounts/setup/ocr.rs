@@ -331,11 +331,7 @@ async fn choose(
         }
         if pinned.is_none() {
             if let Some(preset) = preset {
-                let plan = presets::apply_preset(
-                    preset,
-                    &c.ocr.generations,
-                    &std::collections::HashMap::new(),
-                );
+                let plan = presets::apply_preset(preset, &c.ocr.generations);
                 c.ocr.generations = plan.rows;
             }
             c.ocr.preset = asked.to_string();

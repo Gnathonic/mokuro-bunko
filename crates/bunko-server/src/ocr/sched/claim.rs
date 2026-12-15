@@ -261,12 +261,13 @@ impl Scheduler {
         }
     }
 
-    /// The rank of every order group: enabled row i's missing files 2i, its upgrades
-    /// 2i+1. Each generation's upgrades run at its place in the run order, after its
-    /// missing files and before the next generation's.
+    /// The rank of every order group: row i of the run order ([`Self::run_rows`])
+    /// ranks its missing files 2i, its upgrades 2i+1. Each generation's upgrades run at
+    /// its place in the run order, after its missing files and before the next
+    /// generation's.
     pub fn order_rank(&self) -> HashMap<String, usize> {
         let mut rank = HashMap::new();
-        for (i, r) in self.enabled_rows().iter().enumerate() {
+        for (i, r) in self.run_rows().iter().enumerate() {
             rank.insert(r.id.clone(), 2 * i);
             rank.insert(format!("{}{UPGRADE_CLASS}", r.id), 2 * i + 1);
         }

@@ -516,7 +516,7 @@ impl Scheduler {
 
     pub fn speed(&self, running: &[Map<String, Value>]) -> Vec<Value> {
         let rows: Vec<RowRef> = self
-            .enabled_rows()
+            .run_rows()
             .iter()
             .map(|r| RowRef {
                 id: r.id.clone(),
@@ -585,9 +585,10 @@ impl Scheduler {
         out
     }
 
-    /// The enabled rows in run order: `[{id, name, engine, detector}]`.
+    /// The enabled rows in run order ([`Self::run_rows`]): `[{id, name, engine,
+    /// detector}]`.
     pub fn generation_order(&self) -> Vec<Value> {
-        self.enabled_rows().iter().map(|r| json!({"id": r.id, "name": r.name, "engine": r.engine, "detector": r.effective_detector()})).collect()
+        self.run_rows().iter().map(|r| json!({"id": r.id, "name": r.name, "engine": r.engine, "detector": r.effective_detector()})).collect()
     }
 
     /// `QueueAPI.raw_status` (the input of the queue page's shaping).
@@ -621,6 +622,9 @@ impl Scheduler {
         raw.insert("failed".into(), Value::Array(self.failed_list()));
         raw.insert("backend".into(), json!(self.backend_label()));
         raw.insert("generations".into(), Value::Array(self.generation_order()));
+        // Why `generations` are in the order they are: configured, waiting (for every
+        // layer of the preset to be measured) or measured (fastest first).
+        raw.insert("run_order".into(), json!(self.run_order_reason().as_str()));
         raw.insert(
             "queue_order".into(),
             json!(if self.settings.by_volume {
@@ -1085,22 +1089,12 @@ impl Scheduler {
     /// (real throughput) beside its own benchmark — this server first (while it does
     /// OCR), then every connected processor, then every remembered one.
     pub fn admin_speed(&self, local_host: Option<&Value>) -> Vec<Value> {
-        self.row_speeds(local_host, false)
-    }
-
-    /// An upgrade can re-enable a previously measured model. Keep those rates
-    /// available to the picker without adding disabled rows to activity reports.
-    pub(crate) fn preset_speeds(&self) -> Vec<Value> {
-        self.row_speeds(None, true)
-    }
-
-    fn row_speeds(&self, local_host: Option<&Value>, include_disabled: bool) -> Vec<Value> {
         use bunko_sched::throughput::{RECENT_VOLUMES, profile_throughput, records_throughput};
         let rows: Vec<Generation> = self
             .settings
             .rows
             .iter()
-            .filter(|r| r.enabled || (include_disabled && r.retired.is_none()))
+            .filter(|r| r.enabled)
             .cloned()
             .collect();
         if rows.is_empty() {

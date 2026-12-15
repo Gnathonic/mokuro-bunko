@@ -44,7 +44,8 @@ async fn no_ocr_generations_payload_and_catalog() {
             "autobench",
             "preset",
             "preset_catalog",
-            "layer_rates"
+            "layer_rates",
+            "run_order"
         ]
     );
     assert_eq!(body["local_processing"], false);

@@ -17,6 +17,7 @@ pub mod bench_verify;
 mod by_volume;
 mod claim;
 mod registry;
+pub mod run_order;
 mod session;
 mod settle;
 mod status;
@@ -93,6 +94,9 @@ pub struct Settings {
     /// one lane runs every job of a volume it can, back to back, from one copy of its
     /// archive.
     pub by_volume: bool,
+    /// `ocr.preset` as saved: what [`run_order`] reads to decide whether the rows may
+    /// run fastest first (a named preset the list still holds) or as configured.
+    pub preset: String,
 }
 
 /// Where helper-thread work runs.
@@ -376,6 +380,8 @@ pub type PendingCache = Option<(u64, Arc<Vec<Map<String, Value>>>)>;
 pub struct Scheduler {
     pub deps: SchedDeps,
     pub settings: Settings,
+    /// The order the rows run in and the rates it was decided from ([`run_order`]).
+    pub run_order: run_order::RunOrder,
     pub rates: Arc<RateModel>,
     pub profiles: Profiles,
     pub congestion: CongestionHistory,
@@ -517,7 +523,8 @@ impl Scheduler {
         let failure_store = FailureStore::new(&storage);
         let failures = failure_store.load();
         let started_at = deps.clock.time();
-        Scheduler {
+        let mut s = Scheduler {
+            run_order: run_order::RunOrder::default(),
             profiles: Profiles::new(&storage),
             congestion: CongestionHistory::new(&storage),
             failure_store,
@@ -588,7 +595,9 @@ impl Scheduler {
             recent_finished: IndexMap::new(),
             local_scratch: HashSet::new(),
             deps,
-        }
+        };
+        s.settle_run_order();
+        s
     }
 
     // --- clocks and small helpers ----------------------------------------------------------
@@ -689,6 +698,8 @@ impl Scheduler {
             while let Some(next) = self.internal.pop_front() {
                 self.dispatch(next);
             }
+            // One decision per message, before any lane takes work.
+            self.settle_run_order();
             self.pump();
             if self.internal.is_empty() {
                 break;
@@ -1175,7 +1186,7 @@ impl Scheduler {
         let jobs = self.candidates(&HashSet::new(), true);
         if !jobs.is_empty() {
             let volumes: HashSet<&str> = jobs.iter().map(|j| &*j.rel).collect();
-            let order: Vec<String> = self.enabled_rows().iter().map(|r| r.name.clone()).collect();
+            let order: Vec<String> = self.run_rows().iter().map(|r| r.name.clone()).collect();
             let how = if self.settings.by_volume {
                 "volume by volume, each through its generations in run order"
             } else {
@@ -1308,6 +1319,8 @@ impl Scheduler {
         }
         self.autobench.asked.clear();
         self.autobench.failed.clear();
+        self.run_order_changed();
+        self.settle_run_order();
         self.bump();
         self.bump_page();
         // Cancel what a removed / disabled / recipe-changed row is running.
@@ -1339,7 +1352,7 @@ impl Scheduler {
         self.walk_cancel.cancel();
         self.prune_failures();
         self.start_walk();
-        let order: Vec<String> = self.enabled_rows().iter().map(|r| r.name.clone()).collect();
+        let order: Vec<String> = self.run_rows().iter().map(|r| r.name.clone()).collect();
         self.log(format!(
             "OCR settings applied (work taken {}; generations, in run order: {})",
             if self.settings.by_volume {

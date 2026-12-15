@@ -1539,6 +1539,7 @@ impl Scheduler {
             }
         }
         self.persist_profile(run);
+        self.run_order_changed();
     }
 
     /// `_persist_remote`: the bench summary into that machine's profile, and — for an
@@ -1579,6 +1580,14 @@ impl Scheduler {
                 .filter(|v| bunko_sched::py::truthy(Some(v)))
                 .cloned()
         };
+        // What makes it a confirmed measurement where the run order reads it
+        // ([`super::run_order`]): the rules it was proven by, its outcome, and the
+        // machine it was measured on. Only a proven result is ever stored here.
+        for k in ["verified_by", "outcome", "hardware"] {
+            if let Some(v) = run.data.get(k) {
+                bench.insert(k.into(), v.clone());
+            }
+        }
         if let Some(p) = truthy("precision") {
             bench.insert("precision".into(), p);
         }
@@ -1953,7 +1962,7 @@ impl Scheduler {
     /// The machine as a result is tied to: its devices and their formats, and its host,
     /// as it registered them (`null` when it is not connected). Compared when a run is
     /// sent, when it finishes and whenever its result is read.
-    fn bench_hardware(&self, machine: &str) -> Value {
+    pub fn bench_hardware(&self, machine: &str) -> Value {
         self.machine_by_name(machine)
             .filter(|m| m.connected())
             .map(|m| {

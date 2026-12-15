@@ -8,7 +8,7 @@ use admin_support::{Harness, Options};
 use bunko_core::Config;
 use bunko_core::engines::{LicenseClass, MachineMemory};
 use bunko_core::generations::Generation;
-use bunko_server::admin::ocr::{BenchRequest, MachineRates, NoOcr, OcrAdmin, OcrError};
+use bunko_server::admin::ocr::{BenchRequest, MachineRates, NoOcr, OcrAdmin, OcrError, RowRate};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,6 +19,8 @@ struct Facts {
     classes: Option<Vec<LicenseClass>>,
     rates: Vec<MachineRates>,
     memory: Vec<(String, MachineMemory)>,
+    /// Every `ocr.preset` the scheduler was told of without a change of rows.
+    told: Arc<parking_lot::Mutex<Vec<String>>>,
 }
 
 impl OcrAdmin for Facts {
@@ -36,6 +38,9 @@ impl OcrAdmin for Facts {
     }
     fn apply(&self, c: &Config) -> Option<Value> {
         NoOcr.apply(c)
+    }
+    fn preset_changed(&self, c: &Config) {
+        self.told.lock().push(c.ocr.preset.clone());
     }
     fn derive(&self, c: &Config, spec: &Value, p: Option<&str>) -> Result<Value, OcrError> {
         NoOcr.derive(c, spec, p)
@@ -303,10 +308,36 @@ async fn switching_presets_keeps_ids_and_names() {
 }
 
 /// A list edited by hand in the editor is custom; a pools edit (tuning) is not such an
-/// edit. Custom chosen in the picker keeps the list.
+/// edit. Custom chosen in the picker keeps the list and its configured order, and the
+/// scheduler is told without the rows being applied again.
 #[tokio::test]
 async fn a_hand_edit_makes_the_list_custom() {
-    let h = harness(Facts::default(), None);
+    let told = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    // Everything measured (the ids an Everything preset gets after the edits below):
+    // nar-small (g-2) fastest.
+    let rates = vec![MachineRates {
+        machine: "local".into(),
+        local: true,
+        remembered: false,
+        rates: [
+            ("g-1", 1.0),
+            ("g-2", 5.0),
+            ("g-3", 2.0),
+            ("g-4", 3.0),
+            ("g-5", 0.5),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), RowRate::benchmark(*v)))
+        .collect(),
+    }];
+    let h = harness(
+        Facts {
+            rates,
+            told: told.clone(),
+            ..Facts::default()
+        },
+        None,
+    );
     let admin = h.admin.clone();
     let (_, body) = preset(&h, json!({"preset": "default-then-accurate"})).await;
     let mut list: Vec<Value> = body["generations"].as_array().unwrap().clone();
@@ -336,10 +367,26 @@ async fn a_hand_edit_makes_the_list_custom() {
     // Custom from the picker: the list stays as it is.
     let (_, body) = preset(&h, json!({"preset": "everything"})).await;
     let before = rows(&body);
+    assert_eq!(body["run_order"]["reason"], "measured");
+    assert_eq!(body["run_order"]["ids"][0], "g-2");
+    let configured = body["run_order"]["configured_ids"].clone();
+    assert_ne!(body["run_order"]["ids"], configured);
+    let generations = h.saved_config().ocr.generations;
+    told.lock().clear();
     let (status, body) = preset(&h, json!({"preset": "custom"})).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["preset"], "custom");
     assert_eq!(rows(&body), before);
+    assert_eq!(h.saved_config().ocr.generations, generations);
+    assert_eq!(body["run_order"]["reason"], "configured");
+    assert_eq!(body["run_order"]["ids"], configured);
+    assert_eq!(*told.lock(), ["custom"]);
+    // The preset again, rows unchanged: told again, and fastest first again.
+    let (status, body) = preset(&h, json!({"preset": "everything"})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(h.saved_config().ocr.generations, generations);
+    assert_eq!(body["run_order"]["reason"], "measured");
+    assert_eq!(*told.lock(), ["custom", "everything"]);
 }
 
 /// A preset whose models no machine of the library runs is shown but not offered, and
@@ -468,16 +515,19 @@ async fn a_primary_change_needs_a_confirmation() {
     );
 }
 
-/// The order of a preset's layers follows the measured rates (combined over the
-/// machines), the primary first; the rates come labelled.
+/// Applying a preset saves its layers in the starting order (primary first) whatever
+/// is measured; they run fastest first by the measured rates combined over the
+/// machines, which the answer says apart from the configured order. The rates come
+/// labelled.
 #[tokio::test]
 async fn the_order_follows_measured_speed() {
     let machine = |name: &str, local: bool, rates: &[(&str, f64)]| MachineRates {
         machine: name.into(),
         local,
+        remembered: false,
         rates: rates
             .iter()
-            .map(|(k, v)| (k.to_string(), *v))
+            .map(|(k, v)| (k.to_string(), RowRate::benchmark(*v)))
             .collect::<HashMap<_, _>>(),
     };
     // Ids an Everything preset gets from a fresh install: g-1 hayai-nova, g-2
@@ -509,18 +559,43 @@ async fn the_order_follows_measured_speed() {
         },
         None,
     );
+    let (status, body) = preset(&h, json!({"preset": "everything", "dry_run": true})).await;
+    assert_eq!(status, 200, "{body}");
+    let run = [
+        "nar-small",
+        "charspot-small",
+        "hayai-nova",
+        "ppocr-manga",
+        "paddle-manga",
+    ];
+    let configured = [
+        "hayai-nova",
+        "ppocr-manga",
+        "charspot-small",
+        "nar-small",
+        "paddle-manga",
+    ];
+    assert_eq!(body["preview"]["order"], json!(run));
+    assert_eq!(body["preview"]["order_reason"], "measured");
+    assert_eq!(body["preview"]["configured_order"], json!(configured));
     let (status, body) = preset(&h, json!({"preset": "everything"})).await;
     assert_eq!(status, 200, "{body}");
+    // Saved in the starting order; run fastest first.
     let order: Vec<String> = rows(&body).into_iter().map(|r| r.1).collect();
+    assert_eq!(order, configured);
+    let saved: Vec<String> = h
+        .saved_config()
+        .ocr
+        .generations
+        .iter()
+        .map(|g| g.name.clone())
+        .collect();
+    assert_eq!(saved, configured);
+    assert_eq!(body["run_order"]["names"], json!(run));
+    assert_eq!(body["run_order"]["reason"], "measured");
     assert_eq!(
-        order,
-        [
-            "hayai-nova",
-            "nar-small",
-            "charspot-small",
-            "ppocr-manga",
-            "paddle-manga"
-        ]
+        body["run_order"]["configured_ids"],
+        json!(["g-1", "g-2", "g-3", "g-4", "g-5"])
     );
     assert_eq!(
         body["layer_rates"]["g-5"]["text"],

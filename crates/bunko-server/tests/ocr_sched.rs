@@ -1058,12 +1058,19 @@ fn bench_done_is_completed_and_stored_as_0_5_2_did() {
     assert_eq!(got["can_apply"], true, "{got:#}");
     assert_eq!(got["estimates"]["remaining_pages"], 12);
     assert_eq!(got["estimates"]["remaining_seconds"], 2);
-    // The machine's profile: the 0.5.2 bench summary.
+    // The machine's profile: the 0.5.2 bench summary, with what makes it a confirmed
+    // measurement for the run order (the rules, the outcome, the machine).
     let prof = bunko_server::ocr::profiles::Profiles::new(&h.storage());
     let stored = prof
         .row("box", "g-1", Some(&row.output_affecting()))
         .unwrap();
     let bench = stored.bench.unwrap();
+    assert_eq!(
+        bench["verified_by"],
+        bunko_server::ocr::sched::bench_verify::VERIFIED_BY
+    );
+    assert_eq!(bench["outcome"], "complete");
+    assert_eq!(bench["hardware"], h.s.bench_hardware("box"));
     let keys: Vec<&str> = bench.keys().map(String::as_str).collect();
     assert_eq!(
         keys,
@@ -1075,6 +1082,9 @@ fn bench_done_is_completed_and_stored_as_0_5_2_did() {
             "startup_seconds",
             "host",
             "at",
+            "verified_by",
+            "outcome",
+            "hardware",
             "precision",
             "precision_mode",
             "precision_trials",

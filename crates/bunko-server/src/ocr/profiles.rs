@@ -251,6 +251,20 @@ impl Profiles {
         self.read_row(name, generation_id, recipe, Some((mode, formats)))
     }
 
+    /// [`Self::row_for`] on a profile already read ([`Self::load`]): one read of a
+    /// machine's file serves every row of it.
+    pub fn row_in(
+        &self,
+        profile: &Map<String, Value>,
+        name: &str,
+        generation_id: &str,
+        recipe: Option<&(String, String, Option<u32>)>,
+        mode: &str,
+        formats: Formats<'_>,
+    ) -> Option<RowProfile> {
+        self.read_row_in(profile, name, generation_id, recipe, Some((mode, formats)))
+    }
+
     fn read_row(
         &self,
         name: &str,
@@ -259,6 +273,17 @@ impl Profiles {
         judge: Option<(&str, Formats<'_>)>,
     ) -> Option<RowProfile> {
         let profile = self.load(name);
+        self.read_row_in(&profile, name, generation_id, recipe, judge)
+    }
+
+    fn read_row_in(
+        &self,
+        profile: &Map<String, Value>,
+        name: &str,
+        generation_id: &str,
+        recipe: Option<&(String, String, Option<u32>)>,
+        judge: Option<(&str, Formats<'_>)>,
+    ) -> Option<RowProfile> {
         let entry = profile
             .get("rows")?
             .get(generation_id)?
@@ -287,7 +312,7 @@ impl Profiles {
             let supported = match formats {
                 Formats::Known(s) => s,
                 Formats::Recorded => {
-                    recorded = recorded_formats(b, &profile, wanted, engine.as_deref());
+                    recorded = recorded_formats(b, profile, wanted, engine.as_deref());
                     recorded.as_ref()
                 }
             };

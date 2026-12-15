@@ -305,12 +305,7 @@ async fn choosing_a_preset_saves_its_layers_and_starts_the_install() {
     assert_eq!(a["preset"], "handwriting");
     assert_eq!(a["started"]["installing"], true);
     assert_eq!(a["status"], status());
-    let expected = presets::apply_preset(
-        presets::preset("handwriting").unwrap(),
-        &before,
-        &std::collections::HashMap::new(),
-    )
-    .rows;
+    let expected = presets::apply_preset(presets::preset("handwriting").unwrap(), &before).rows;
     let c = env.deps.core.config.read().clone();
     assert_eq!(c.ocr.generations, expected);
     assert_eq!(c.ocr.preset, "handwriting");

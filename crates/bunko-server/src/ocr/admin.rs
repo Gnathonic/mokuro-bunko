@@ -489,6 +489,10 @@ impl OcrAdmin for OcrControl {
         Some(self.apply_config(config))
     }
 
+    fn preset_changed(&self, config: &Config) {
+        self.set_preset(&config.ocr.preset);
+    }
+
     fn wait_local_stopped(&self) {
         OcrControl::wait_local_stopped(self, "its OCR backend is being removed");
     }
@@ -703,41 +707,11 @@ impl OcrAdmin for OcrControl {
         out
     }
 
-    /// From the Processors card's speed list: per machine and row, its benchmark (pages
-    /// a minute, made pages a second), else its recent volumes' real rate.
+    /// The scheduler's own rates snapshot: what its run order is decided from.
     fn layer_rates(&self, _config: &Config) -> Vec<MachineRates> {
-        let speed = ask(self, |s| s.preset_speeds()).unwrap_or_default();
-        speed
-            .iter()
-            .map(|entry| {
-                let rates = entry
-                    .get("layers")
-                    .and_then(Value::as_array)
-                    .map(|layers| {
-                        layers
-                            .iter()
-                            .filter_map(|l| {
-                                let id = l.get("generation_id")?.as_str()?.to_string();
-                                let per_minute =
-                                    |k: &str| l.get(k).and_then(Value::as_f64).filter(|v| *v > 0.0);
-                                let ppm = per_minute("bench_pages_per_minute")
-                                    .or_else(|| per_minute("pages_per_minute"))?;
-                                Some((id, ppm / 60.0))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                MachineRates {
-                    machine: entry
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    local: entry.get("local") == Some(&json!(true)),
-                    rates,
-                }
-            })
-            .collect()
+        ask(self, |s| s.rate_snapshot())
+            .map(|r| r.as_ref().clone())
+            .unwrap_or_default()
     }
 
     /// This server (while it does OCR) and every connected processor: the memory each
