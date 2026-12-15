@@ -20,9 +20,8 @@
     and `Vary: Accept-Encoding` on those four file types. They are still sent whole,
     uncompressed and without 304.
 - **The catalog does less work when you search, sort or return to the series
-  list.** All matches appear immediately. OCR progress checks pause on the
-  series list and in hidden tabs. When you open a series or return to its tab,
-  progress and time remaining appear once the latest status arrives.
+  list.** All matches appear immediately. The time-remaining display stops
+  updating in hidden tabs and catches up when you return.
 - **The main database's write-ahead log is held to 8 MiB** after each checkpoint,
   as the analytics database's already was, instead of keeping the largest size it
   ever reached.
