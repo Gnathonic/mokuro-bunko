@@ -1255,3 +1255,144 @@ fn streaming_sidecar_compile_is_one_provider_read_on_a_remote_store() {
     );
     assert_eq!(t_full.store.cache_stats().spools, 0);
 }
+
+// ---- the zipdir table keeps directories only -----------------------------------------
+
+/// The last read of an archive's first listing.
+const TAIL: usize = 256 << 10;
+
+fn u32_le(b: &[u8], at: usize) -> u64 {
+    u64::from(u32::from_le_bytes(b[at..at + 4].try_into().unwrap()))
+}
+
+/// Where the central directory of a plain zip (no comment) starts.
+fn cd_offset(zip: &[u8]) -> usize {
+    u32_le(zip, zip.len() - 6) as usize
+}
+
+/// `zip` with a comment of `n` bytes.
+fn with_comment(zip: &[u8], n: usize) -> Vec<u8> {
+    let mut z = zip.to_vec();
+    let at = z.len() - 2;
+    z[at..].copy_from_slice(&(n as u16).to_le_bytes());
+    z.extend(std::iter::repeat_n(b'c', n));
+    z
+}
+
+/// `zip` with zip64 end records before its end record (a writer may add them
+/// whatever the sizes), the plain record's fields saturated.
+fn with_zip64_records(zip: &[u8]) -> Vec<u8> {
+    let n = zip.len();
+    let e = &zip[n - 22..];
+    let entries = u64::from(u16::from_le_bytes([e[10], e[11]]));
+    let (cd_size, cd_off) = (u32_le(e, 12), u32_le(e, 16));
+    let mut out = zip[..n - 22].to_vec();
+    let rec_at = out.len() as u64;
+    out.extend_from_slice(b"PK\x06\x06");
+    out.extend_from_slice(&44u64.to_le_bytes());
+    out.extend_from_slice(&[45, 0, 45, 0]);
+    out.extend_from_slice(&[0; 8]);
+    for v in [entries, entries, cd_size, cd_off] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(b"PK\x06\x07");
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&rec_at.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&[0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF]);
+    out.extend_from_slice(&[0xFF; 8]);
+    out.extend_from_slice(&[0, 0]);
+    out
+}
+
+/// Read `[from, end)` of `p` through a new handle.
+fn read_from(p: &Path, from: u64) -> Vec<u8> {
+    let mut f = fs::File::open(p).unwrap();
+    f.seek(std::io::SeekFrom::Start(from)).unwrap();
+    let mut out = Vec::new();
+    f.read_to_end(&mut out).unwrap();
+    out
+}
+
+/// The row of a listed archive is its central directory to the end, not the whole
+/// 256 KiB read; a new handle lists it again and reads its last block with no
+/// provider read (the block came with the tail read).
+#[test]
+fn an_archive_row_holds_its_directory_only() {
+    let (zip, members) = archive(4, (3 << 20) / 2, 90);
+    let cd = cd_offset(&zip);
+    for (name, mk) in profiles() {
+        let t = start(mk(), &[("S/v.cbz", &zip)], |_| {});
+        let p = t.abs("S/v.cbz");
+        let mut f = fs::File::open(&p).unwrap();
+        assert_eq!(read_central_directory(&mut f).unwrap().len(), members.len());
+        drop(f);
+        let st = t.store.cache_stats();
+        assert_eq!(st.zipdirs, 1, "{name}");
+        assert_eq!(
+            st.zipdir_bytes,
+            (zip.len() - cd) as u64,
+            "{name}: the directory and the end record, of a {TAIL}-byte read"
+        );
+        t.fake().reset_calls();
+        let mut f = fs::File::open(&p).unwrap();
+        assert_eq!(read_central_directory(&mut f).unwrap().len(), members.len());
+        let last_block = (zip.len() as u64 - 1) / (256 << 10) * (256 << 10);
+        assert_eq!(read_from(&p, last_block), &zip[last_block as usize..]);
+        assert_eq!(
+            t.fake().calls(FakeOp::Read),
+            0,
+            "{name}: {:?}",
+            t.fake().read_log()
+        );
+    }
+}
+
+/// An end record that is not the file's last 22 bytes (a comment, trailing bytes)
+/// makes a reader search the last 64 KiB: the row keeps that much, and listing the
+/// archive again reads nothing. A zip64 archive keeps its directory and records.
+#[test]
+fn rows_keep_what_an_end_record_search_reads() {
+    let (zip, members) = archive(3, 2 << 20, 100);
+    let mut trailing = zip.clone();
+    trailing.extend(std::iter::repeat_n(0u8, 3000));
+    let cases = [
+        ("comment", with_comment(&zip, 1000), true),
+        ("trailing", trailing, true),
+        ("zip64", with_zip64_records(&zip), false),
+    ];
+    for (name, bytes, searched) in cases {
+        let t = start(FakeBackend::drive_like(), &[("S/v.cbz", &bytes)], |_| {});
+        let p = t.abs("S/v.cbz");
+        // The first listing fetches the tail; then the row is all a reader needs.
+        let mut f = fs::File::open(&p).unwrap();
+        let first = read_central_directory(&mut f).map(|e| e.len());
+        drop(f);
+        let size = bytes.len() as u64;
+        let keep = if searched {
+            (cd_offset(&zip) as u64).min(size - (22 + 0xFFFF + 20))
+        } else {
+            cd_offset(&zip) as u64
+        };
+        assert_eq!(
+            t.store.cache_stats().zipdir_bytes,
+            size - keep,
+            "{name}: {first:?}"
+        );
+        t.fake().reset_calls();
+        let mut f = fs::File::open(&p).unwrap();
+        let again = read_central_directory(&mut f).map(|e| e.len());
+        assert_eq!(again.as_ref().ok(), first.as_ref().ok(), "{name}");
+        if searched {
+            assert_eq!(again.unwrap(), members.len(), "{name}");
+        }
+        assert_eq!(read_from(&p, keep), &bytes[keep as usize..], "{name}");
+        assert_eq!(
+            t.fake().calls(FakeOp::Read),
+            0,
+            "{name}: {:?}",
+            t.fake().read_log()
+        );
+    }
+}

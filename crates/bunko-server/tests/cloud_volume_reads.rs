@@ -182,6 +182,24 @@ fn cloud_page_counts_and_catalog_entries_cost_the_directory_only() {
     assert_eq!(t.store.cache_stats().spools, 0, "no download");
 }
 
+/// The analytics page count of an archive whose directory is cached reads nothing
+/// more (it reads the end record before any comment window).
+#[test]
+fn an_analytics_page_count_after_a_listing_costs_nothing() {
+    let (a, _) = volume(400);
+    let t = T::start(&[("S/a.cbz", &a)]);
+    let p = t.root.join("S/a.cbz");
+    let (pages, log) = t.measure(|| bunko_server::ocr::owed::archive_pages(&p));
+    assert_eq!(pages, Some(40));
+    assert!(!log.is_empty(), "the first listing fetches the tail");
+    let (counted, log) = t.measure(|| {
+        let mut f = bunko_store::fs::File::open(&p).unwrap();
+        bunko_server::analytics::library::pages::count_pages(&mut f).unwrap()
+    });
+    assert_eq!(counted.pages, 40);
+    assert!(log.is_empty(), "{log:?}");
+}
+
 /// The cloud cover is the member a local library picks: names out of order, a
 /// duplicate name (the last entry wins), a non-image member sorting first.
 #[test]
@@ -522,4 +540,75 @@ fn the_ocr_walk_of_a_cloud_library_opens_no_archive() {
     let (index, log) = t.measure(|| owed::walk(&t.root, &rows, &Cached, None, &Default::default()));
     assert!(log.is_empty(), "{log:?}");
     assert!(index.volumes.values().all(|v| v.pages == Some(40)));
+}
+
+/// Measurement, run by hand (`--run-ignored only`): provider reads of a listing, a
+/// cover, an analytics page count and the archive's last member, the first time, again,
+/// and after a restart (the directory from `index.sqlite`).
+#[test]
+#[ignore = "a measurement: prints the reads"]
+fn measure_read_costs() {
+    let (a, _) = volume(500);
+    let size = a.len() as u64;
+    // The member that ends nearest the end of the file.
+    let entries =
+        bunko_library::archive::zipdir::read_central_directory(&mut Cursor::new(&a)).unwrap();
+    let last = entries
+        .iter()
+        .max_by_key(|e| e.header_offset)
+        .unwrap()
+        .filename
+        .clone();
+    let tmp = TempDir::new().unwrap();
+    let open = || {
+        let fake = FakeBackend::drive_like();
+        fake.reader_put(&format!("{FOLDER}/S/a.cbz"), &a);
+        let mut cfg = RemoteStoreConfig::new(
+            tmp.path().join("cloud/s/library"),
+            tmp.path().join("cloud/s"),
+            FOLDER,
+        );
+        cfg.poll_active = Duration::from_secs(3600);
+        cfg.poll_idle = Duration::from_secs(3600);
+        cfg.lease = false;
+        let store = RemoteStore::open(cfg, fake).unwrap();
+        assert!(store.wait_steady(WAIT));
+        let mount = bunko_store::mount(store.clone() as Arc<dyn LibraryStore>);
+        (store, mount)
+    };
+    let round = |store: &Arc<RemoteStore<FakeBackend>>, label: &str| {
+        let p = store.root().join("S/a.cbz");
+        let measure = |f: &dyn Fn()| {
+            store.backend().reset_calls();
+            f();
+            let l = store.backend().read_log();
+            (l.len(), fetched(label, &l, size))
+        };
+        let listing = measure(&|| {
+            bunko_server::ocr::owed::archive_pages(&p);
+        });
+        let count = measure(&|| {
+            let mut f = bunko_store::fs::File::open(&p).unwrap();
+            bunko_server::analytics::library::pages::count_pages(&mut f).unwrap();
+        });
+        let last_member = measure(&|| {
+            let entries = bunko_library::archive::zipdir::list_entries(&p).unwrap();
+            let e = entries.iter().find(|e| e.filename == last).unwrap();
+            let mut m = bunko_library::archive::zipdir::open_member(&p, e).unwrap();
+            std::io::copy(&mut m, &mut std::io::sink()).unwrap();
+        });
+        let cover = measure(&|| {
+            cover_image(&p);
+        });
+        eprintln!(
+            "MEASURE {label}: listing {listing:?} cover {cover:?} page_count {count:?} last_member {last_member:?} (reads, bytes)"
+        );
+    };
+    {
+        let (store, _mount) = open();
+        round(&store, "first");
+        round(&store, "again");
+    }
+    let (store, _mount) = open();
+    round(&store, "after a restart");
 }

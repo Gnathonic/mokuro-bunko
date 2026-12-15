@@ -1329,10 +1329,12 @@ impl<B: Backend> RemoteStore<B> {
         let (blobs, blob_bytes) = self.core.blobs.stats();
         let (blocks, block_bytes) = self.core.blocks.stats();
         let (spools, spool_bytes) = self.core.spool.stats();
+        let (zipdirs, zipdir_bytes) = self.core.zipdir.stats();
         CacheStats {
             blobs,
             blob_bytes,
-            zipdirs: self.core.zipdir.count(),
+            zipdirs,
+            zipdir_bytes,
             blocks,
             block_bytes,
             spools,

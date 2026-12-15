@@ -448,6 +448,7 @@ impl StoreHandle {
                 "blobs": c.blobs,
                 "blob_bytes": c.blob_bytes,
                 "zipdirs": c.zipdirs,
+                "zipdir_bytes": c.zipdir_bytes,
                 "blocks": c.blocks,
                 "block_bytes": c.block_bytes,
                 "spools": c.spools,

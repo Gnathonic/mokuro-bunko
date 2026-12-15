@@ -9,9 +9,9 @@
 //!   download per `(pid, cver)`; readers wait for their bytes; size and provider hash
 //!   are verified on completion; pins keep a file alive; admission against a byte
 //!   budget (§5.6 "Budget").
-//! - [`ZipDirCache`]: the tail of an archive (central directory, zip64 records, end
-//!   record, comment) per `(pid, cver)` in the `zipdir` table, so listing an archive
-//!   again costs no network.
+//! - [`ZipDirCache`]: the end of an archive a zip reader needs (central directory,
+//!   zip64 records, end record, comment: [`directory_start`]) per `(pid, cver)` in the
+//!   `zipdir` table, so listing an archive again costs no network.
 //! - [`BlockCache`]: 256 KiB blocks of large files keyed `(pid, cver, block)`, in
 //!   memory, LRU within a byte budget.
 //!
@@ -44,6 +44,9 @@ pub const TAIL: u64 = 256 << 10;
 pub const SPOOL_AHEAD: u64 = 4 << 20;
 /// A central directory larger than this is not cached beyond the tail read.
 pub const MAX_CD: u64 = 16 << 20;
+/// How far from the end a zip reader looks for the end record when it is not the
+/// file's last 22 bytes: the record, a comment of up to 64 KiB, the zip64 locator.
+pub const EOCD_SEARCH: u64 = 22 + 0xFFFF + 20;
 
 /// `(pid, cver)`.
 pub(crate) type Key = (String, String);
@@ -89,6 +92,7 @@ impl CacheDb {
             .map_err(|e| tracing::warn!("cache db {what}: {e}"))
             .ok()
     }
+
 }
 
 // ---- hashing ----------------------------------------------------------------------
@@ -359,8 +363,40 @@ pub fn locate_central_directory(tail: &[u8], tail_start: u64) -> (Option<u64>, O
     (Some(eocd_off), cd_start)
 }
 
-/// Archive tails per `(pid, cver)` in the `zipdir` table, with a small in-memory
-/// front.
+/// Where the bytes a zip reader needs from the end of a file start, given `tail`, the
+/// file's bytes from `tail_start` to its end: the start of the central directory when
+/// the end record is the file's last 22 bytes (no comment, nothing after it); else
+/// (a comment, trailing bytes, not a zip at all) also the whole window an end-record
+/// search reads ([`EOCD_SEARCH`]). Never before `tail_start`: a directory that starts
+/// before the tail keeps the whole tail.
+pub fn directory_start(tail: &[u8], tail_start: u64) -> u64 {
+    let size = tail_start + tail.len() as u64;
+    let (eocd, cd) = locate_central_directory(tail, tail_start);
+    let at_end = size >= 22
+        && eocd == Some(size - 22)
+        && tail.len() >= 2
+        && tail[tail.len() - 2..] == [0, 0];
+    let search = size.saturating_sub(EOCD_SEARCH);
+    let want = match (at_end, cd) {
+        (true, Some(cd)) => cd,
+        (_, Some(cd)) => cd.min(search),
+        (_, None) => search,
+    };
+    want.max(tail_start)
+}
+
+/// The part of `t` the `zipdir` table keeps ([`directory_start`]).
+fn trimmed(t: &ZipTail) -> ZipTail {
+    let keep = directory_start(&t.bytes, t.start);
+    ZipTail {
+        start: keep,
+        eocd_off: t.eocd_off,
+        bytes: t.bytes[(keep - t.start) as usize..].to_vec(),
+    }
+}
+
+/// Archive directories per `(pid, cver)` in the `zipdir` table, with a small
+/// in-memory front.
 pub struct ZipDirCache {
     db: Arc<CacheDb>,
     mem: Mutex<HashMap<Key, Arc<ZipTail>>>,
@@ -411,8 +447,10 @@ impl ZipDirCache {
         m.insert(key, t);
     }
 
-    /// Store a verified tail; older versions of `pid` are dropped.
-    pub(crate) fn put(&self, pid: &str, cver: &str, t: Arc<ZipTail>) {
+    /// Store the directory part of a verified tail ([`directory_start`]); older
+    /// versions of `pid` are dropped.
+    pub(crate) fn put(&self, pid: &str, cver: &str, t: &ZipTail) {
+        let t = Arc::new(trimmed(t));
         let eocd = t.eocd_off.map_or(-1, |o| o as i64);
         self.db.with("zipdir put", |c| {
             c.execute(
@@ -428,12 +466,17 @@ impl ZipDirCache {
         self.remember((pid.to_string(), cver.to_string()), t);
     }
 
-    pub(crate) fn count(&self) -> u64 {
+    /// `(rows, bytes)`.
+    pub(crate) fn stats(&self) -> (u64, u64) {
         self.db
-            .with("zipdir count", |c| {
-                c.query_row("SELECT COUNT(*) FROM zipdir", [], |r| r.get::<_, i64>(0))
+            .with("zipdir stats", |c| {
+                c.query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(length(cd)), 0) FROM zipdir",
+                    [],
+                    |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+                )
             })
-            .unwrap_or(0) as u64
+            .unwrap_or((0, 0))
     }
 }
 
@@ -867,52 +910,54 @@ pub struct CacheStats {
     pub blobs: u64,
     pub blob_bytes: u64,
     pub zipdirs: u64,
+    pub zipdir_bytes: u64,
     pub blocks: u64,
     pub block_bytes: u64,
     pub spools: u64,
     pub spool_bytes: u64,
 }
 
+/// A minimal stored zip of `members` (tests).
+#[cfg(test)]
+pub(crate) fn zip_of(members: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut cd = Vec::new();
+    for (name, data) in members {
+        let off = out.len() as u32;
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+        cd.extend_from_slice(b"PK\x01\x02");
+        cd.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        cd.extend_from_slice(&[0; 4]);
+        cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&[0; 12]);
+        cd.extend_from_slice(&off.to_le_bytes());
+        cd.extend_from_slice(name.as_bytes());
+    }
+    let cd_off = out.len() as u32;
+    out.extend_from_slice(&cd);
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&(members.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(members.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(cd.len() as u32).to_le_bytes());
+    out.extend_from_slice(&cd_off.to_le_bytes());
+    out.extend_from_slice(&[0, 0]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn zip_of(members: &[(&str, &[u8])]) -> Vec<u8> {
-        // A minimal stored zip: local headers, central directory, end record.
-        let mut out = Vec::new();
-        let mut cd = Vec::new();
-        for (name, data) in members {
-            let off = out.len() as u32;
-            out.extend_from_slice(b"PK\x03\x04");
-            out.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-            out.extend_from_slice(&[0; 4]);
-            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            out.extend_from_slice(&[0, 0]);
-            out.extend_from_slice(name.as_bytes());
-            out.extend_from_slice(data);
-            cd.extend_from_slice(b"PK\x01\x02");
-            cd.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-            cd.extend_from_slice(&[0; 4]);
-            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            cd.extend_from_slice(&[0; 12]);
-            cd.extend_from_slice(&off.to_le_bytes());
-            cd.extend_from_slice(name.as_bytes());
-        }
-        let cd_off = out.len() as u32;
-        out.extend_from_slice(&cd);
-        out.extend_from_slice(b"PK\x05\x06");
-        out.extend_from_slice(&[0; 4]);
-        out.extend_from_slice(&(members.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(members.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(cd.len() as u32).to_le_bytes());
-        out.extend_from_slice(&cd_off.to_le_bytes());
-        out.extend_from_slice(&[0, 0]);
-        out
-    }
 
     #[test]
     fn central_directory_is_located_from_the_end_record() {
