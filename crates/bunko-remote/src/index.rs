@@ -269,6 +269,8 @@ pub struct Index {
     /// Folders created during this full sync: their children's arrival is not a
     /// change, so their listed mtime stands.
     fresh: RefCell<HashSet<i64>>,
+    /// A test's injected "no space" ([`IndexFault`]).
+    fault: Option<IndexFault>,
 }
 
 const ENTRY_COLS: &str = "e.eid, e.parent_eid, e.name, e.kind, e.size, e.mtime_ns, e.cver, e.own, \
@@ -325,9 +327,43 @@ fn soft<T>(r: rusqlite::Result<T>, what: &str) -> Option<T> {
     r.map_err(|e| tracing::warn!("index {what}: {e}")).ok()
 }
 
+/// Add `zipdir.last_access` (the rows' LRU stamp) to an index from before it. A
+/// second opener that saw the old table too finds the column already there: not an
+/// error.
+pub(crate) fn add_zipdir_stamp(conn: &Connection) -> rusqlite::Result<()> {
+    match conn.execute_batch("ALTER TABLE zipdir ADD COLUMN last_access INTEGER NOT NULL DEFAULT 0")
+    {
+        Err(rusqlite::Error::SqliteFailure(_, Some(m))) if m.contains("duplicate column") => Ok(()),
+        r => r,
+    }
+}
+
+/// A test's injected "no space" in the index: called with `"index open"` (before
+/// the file is opened), `"index schema"` (the schema change at open) and
+/// `"clear pending"`; `true` fails it as `SQLITE_FULL`.
+#[derive(Clone)]
+pub struct IndexFault(pub std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>);
+
+impl std::fmt::Debug for IndexFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("IndexFault")
+    }
+}
+
 impl Index {
     /// Open (or create) the index at `path`, in WAL mode.
     pub fn open(path: &Path) -> rusqlite::Result<Index> {
+        Self::open_with(path, None)
+    }
+
+    /// [`Index::open`] with a test's injected fault for its schema change.
+    pub fn open_with(path: &Path, fault: Option<&IndexFault>) -> rusqlite::Result<Index> {
+        if fault.is_some_and(|f| (f.0)("index open")) {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                Some("database or disk is full (injected)".into()),
+            ));
+        }
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -339,16 +375,23 @@ impl Index {
             .prepare("SELECT 1 FROM pragma_table_info('zipdir') WHERE name = 'last_access'")?
             .exists([])?;
         if !has_stamp {
-            conn.execute_batch(
-                "ALTER TABLE zipdir ADD COLUMN last_access INTEGER NOT NULL DEFAULT 0",
-            )?;
+            if fault.is_some_and(|f| (f.0)("index schema")) {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                    Some("database or disk is full (injected)".into()),
+                ));
+            }
+            add_zipdir_stamp(&conn)?;
         }
+        // The rows' eviction order.
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS zipdir_lru ON zipdir(last_access)")?;
         let idx = Index {
             conn,
             generation: Cell::new(0),
             granularity_ns: Cell::new(DEFAULT_GRANULARITY_NS),
             full_sync: Cell::new(false),
             fresh: RefCell::new(HashSet::new()),
+            fault: fault.cloned(),
         };
         if let Some(g) = idx.meta_get("generation").and_then(|v| v.parse().ok()) {
             idx.generation.set(g);
@@ -1139,6 +1182,12 @@ impl Index {
 
     /// Drop the marker of op `op`; a local-only entry it held goes (`Removed`).
     pub fn clear_pending(&self, op: &str) -> rusqlite::Result<Vec<IndexChange>> {
+        if self.fault.as_ref().is_some_and(|f| (f.0)("clear pending")) {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                Some("database or disk is full (injected)".into()),
+            ));
+        }
         self.savepoint(|c| {
             let eids: Vec<i64> = c
                 .prepare_cached("SELECT eid FROM entry WHERE pending_op = ?1")?

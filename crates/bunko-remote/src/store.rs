@@ -37,7 +37,8 @@
 //! `bunko_store::unavailable_for` instead of waiting out a pause longer than 2 s;
 //! bridge writes (`Origin::Dav`) wait up to 60 s. `health()` reports the governor's
 //! `NeedsReauth`, `Blocked(..)` and `Degraded{retry_at}` first;
-//! [`RemoteStore::accepting_claims`] adds the `outbox_hold_mb` threshold, and a
+//! [`RemoteStore::claims_held`] adds the `outbox_hold_mb` threshold and the disk's
+//! free-space floor (the OCR scheduler holds new claims on either), and a
 //! Deferred write past `outbox_max_gb` fails with `StorageFull`.
 
 use std::cell::Cell;
@@ -120,6 +121,9 @@ pub struct RemoteStoreConfig {
     pub spool_bytes: Option<u64>,
     /// How long `local_path` waits for spool budget before `StorageFull`.
     pub spool_wait: Duration,
+    /// How often a `local_path` waiting for room looks at the free space again, even
+    /// when nothing in the store freed any (default 15 s).
+    pub room_recheck: Duration,
     /// The in-memory 256 KiB block cache budget, bytes.
     pub block_cache_bytes: u64,
     /// `quiet_s` (§5.4).
@@ -192,6 +196,9 @@ pub struct RemoteStoreConfig {
     /// How long the background upkeep waits after an attempt that could not finish
     /// (a full disk, no room to compact) before the next (default 10 min).
     pub upkeep_retry: Duration,
+    /// A test's injected "no space" in the index (at open, and clearing a pending op).
+    #[doc(hidden)]
+    pub index_fault: Option<crate::index::IndexFault>,
 }
 
 impl RemoteStoreConfig {
@@ -223,6 +230,7 @@ impl RemoteStoreConfig {
             cache_bytes: None,
             spool_bytes: None,
             spool_wait: Duration::from_secs(600),
+            room_recheck: Duration::from_secs(15),
             block_cache_bytes: 64 << 20,
             quiet: feed.quiet,
             poll_active: feed.poll_active,
@@ -250,6 +258,7 @@ impl RemoteStoreConfig {
             disk: crate::disk::DiskProbe::default(),
             upkeep: true,
             upkeep_retry: Duration::from_secs(600),
+            index_fault: None,
         }
     }
 
@@ -519,7 +528,7 @@ pub(crate) struct Core<B: Backend> {
     pub caps: BackendCaps,
     pub index: Arc<Mutex<Index>>,
     pub blobs: Arc<BlobCache>,
-    pub zipdir: ZipDirCache,
+    pub zipdir: Arc<ZipDirCache>,
     /// The disk budgets in force.
     pub(crate) budgets: crate::room::Budgets,
     /// The free space the store keeps.
@@ -828,6 +837,39 @@ impl<B: Backend> Core<B> {
     }
 }
 
+/// The store's databases: `state.sqlite`, the index, the cache tables' connection.
+type Databases = (Arc<StateDb>, Arc<Mutex<Index>>, Arc<CacheDb>);
+
+/// Open the store's databases: `state.sqlite`, then `index.sqlite` (the index and the
+/// cache tables' connection). `SQLITE_FULL` is `StorageFull`.
+fn open_databases(
+    dir: &Path,
+    fault: Option<&crate::index::IndexFault>,
+) -> io::Result<Databases> {
+    let state = Arc::new(StateDb::open(&dir.join("state.sqlite"))?);
+    let index_path = dir.join("index.sqlite");
+    let index = Index::open_with(&index_path, fault).map_err(crate::disk::sql_io)?;
+    let db = Arc::new(CacheDb::open(&index_path)?);
+    Ok((state, Arc::new(Mutex::new(index)), db))
+}
+
+/// Delete every file in the spool folder (`why`: logged). Their rows go when the spool
+/// opens and finds the files missing.
+fn purge_spool(dir: &Path, why: &str) {
+    let mut freed = 0u64;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for f in rd.flatten() {
+            let len = f
+                .metadata()
+                .map_or(0, |m| if m.is_file() { m.len() } else { 0 });
+            if f.file_type().is_ok_and(|t| t.is_file()) && std::fs::remove_file(f.path()).is_ok() {
+                freed += len;
+            }
+        }
+    }
+    tracing::warn!("{why}: spool files removed, {freed} bytes freed");
+}
+
 // ---- the store ----------------------------------------------------------------------
 
 /// A library on a cloud provider (spec §5). Open it with [`RemoteStore::open`], mount
@@ -860,19 +902,20 @@ impl<B: Backend> RemoteStore<B> {
         for d in ["outbox", "staging", "submissions", "lease"] {
             std::fs::create_dir_all(cfg.dir.join(d))?;
         }
-        let state = Arc::new(StateDb::open(&cfg.dir.join("state.sqlite"))?);
-        let instance_id = state.instance_id()?;
-        let ops: Arc<Mutex<BTreeMap<u64, Op>>> = Arc::default();
-        let echoed: Arc<Mutex<HashSet<(String, String)>>> = Arc::default();
-        let index_path = cfg.dir.join("index.sqlite");
-        let index = Index::open(&index_path).map_err(io::Error::other)?;
-        let index = Arc::new(Mutex::new(index));
-        let db = Arc::new(CacheDb::open(&index_path)?);
-        let total = match cfg.disk.space(&cfg.dir) {
-            Ok(s) => Some(s.total),
+        // The disk's size (a failed probe, or a total of 0: unknown; the budgets are
+        // then the former defaults and no floor is kept).
+        let space = match cfg.disk.space(&cfg.dir) {
+            Ok(s) if s.total > 0 => Some(s),
+            Ok(_) => {
+                tracing::warn!(
+                    "{}'s disk reports a size of 0: the former default budgets, no free-space floor",
+                    cfg.dir.display()
+                );
+                None
+            }
             Err(e) => {
                 tracing::warn!(
-                    "the size of {}'s disk: {e}; the former default budgets",
+                    "the size of {}'s disk: {e}; the former default budgets, no free-space floor",
                     cfg.dir.display()
                 );
                 None
@@ -885,13 +928,40 @@ impl<B: Backend> RemoteStore<B> {
                 outbox_hold: cfg.outbox_hold_bytes,
                 outbox_max: cfg.outbox_max_bytes,
             },
-            total,
+            space.map(|s| s.total),
         );
         tracing::info!(?budgets, "cloud store disk budgets");
+        // A disk already under the floor, or too full to open the databases: the spool
+        // (whole archives, downloads under way, all of it fetchable again) goes before
+        // anything else. Never the outbox, staging or a database.
+        let spool_dir = cfg.dir.join("spool");
+        let mut purged = false;
+        if let Some(s) = space
+            && s.available < budgets.floor
+        {
+            purge_spool(
+                &spool_dir,
+                "the disk is under the free-space floor at start",
+            );
+            purged = true;
+        }
+        let fault = cfg.index_fault.as_ref();
+        let (state, index, db) = match open_databases(&cfg.dir, fault) {
+            Err(e) if crate::disk::no_space(&e) && !purged => {
+                purge_spool(&spool_dir, &format!("opening the databases: {e}"));
+                open_databases(&cfg.dir, fault)?
+            }
+            r => r?,
+        };
+        let instance_id = state.instance_id()?;
+        let ops: Arc<Mutex<BTreeMap<u64, Op>>> = Arc::default();
+        let echoed: Arc<Mutex<HashSet<(String, String)>>> = Arc::default();
+        let index_path = cfg.dir.join("index.sqlite");
         let room = Arc::new(crate::room::Room::new(
             cfg.disk.clone(),
             cfg.dir.clone(),
             budgets.floor,
+            space.is_some(),
         ));
         let blobs = Arc::new(BlobCache::open(
             cfg.dir.join("blobs"),
@@ -904,9 +974,14 @@ impl<B: Backend> RemoteStore<B> {
             db.clone(),
             budgets.spool,
             cfg.spool_wait,
+            cfg.room_recheck,
             room.clone(),
         )?);
         room.attach(&spool, &blobs);
+        let zipdir = Arc::new(ZipDirCache::new(db.clone(), budgets.zipdir, room.clone()));
+        // Under the floor now (the caches fit their budgets, the disk is still short):
+        // one pass, spool then blobs.
+        room.make(0, None);
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("bunko-store")
@@ -1033,13 +1108,21 @@ impl<B: Backend> RemoteStore<B> {
             caps,
             index,
             blobs,
-            zipdir: ZipDirCache::new(db.clone(), budgets.zipdir, room.clone()),
+            zipdir: zipdir.clone(),
             budgets,
             room,
             upkeep: Arc::new(crate::upkeep::Upkeep::new(
                 db.clone(),
                 index_path.clone(),
                 cfg.disk.clone(),
+                {
+                    let z = Arc::downgrade(&zipdir);
+                    Box::new(move || {
+                        if let Some(z) = z.upgrade() {
+                            z.rule_done();
+                        }
+                    })
+                },
             )),
             blocks: BlockCache::new(cfg.block_cache_bytes),
             spool,
@@ -1087,6 +1170,9 @@ impl<B: Backend> RemoteStore<B> {
                         Ok(crate::upkeep::Step::More) => {}
                         Ok(crate::upkeep::Step::Done) | Err(_) => return,
                         Ok(crate::upkeep::Step::Later) => tokio::time::sleep(retry).await,
+                        Ok(crate::upkeep::Step::Wait) => {
+                            tokio::time::sleep(Duration::from_secs(1)).await
+                        }
                     }
                 }
             });
@@ -1405,9 +1491,22 @@ impl<B: Backend> RemoteStore<B> {
     /// outbox holds no more than `outbox_hold_mb`. Running jobs finish into the outbox
     /// either way.
     pub fn accepting_claims(&self) -> bool {
-        self.health() == Health::Online
-            && self.outbox_bytes() <= self.core.budgets.outbox_hold
-            && self.core.room.above_floor()
+        self.health() == Health::Online && self.claims_held().is_none()
+    }
+
+    /// Why new OCR work waits though the store is reachable (the scheduler's hold
+    /// reason): the disk is under the free-space floor and evicting the spool and the
+    /// blobs did not lift it (`storage-disk-low`), or Deferred writes waiting in the
+    /// outbox exceed `outbox_hold_mb` (`storage-outbox-full`). Checked on every
+    /// scheduler tick, so claims resume within a second of space returning.
+    pub fn claims_held(&self) -> Option<&'static str> {
+        if !self.core.room.make(0, None) {
+            Some("storage-disk-low")
+        } else if self.outbox_bytes() > self.core.budgets.outbox_hold {
+            Some("storage-outbox-full")
+        } else {
+            None
+        }
     }
 
     /// New credentials are in place after `NeedsReauth`: provider calls resume, the
@@ -1445,13 +1544,6 @@ impl<B: Backend> RemoteStore<B> {
     /// The disk budgets in force (explicit, or sized to the disk at open).
     pub fn budgets(&self) -> crate::room::Budgets {
         self.core.budgets
-    }
-
-    /// Look at the free space again now: admissions waiting for room retry (they
-    /// also do every 15 s on their own).
-    pub fn recheck_disk(&self) {
-        self.core.room.above_floor();
-        self.core.spool.wake();
     }
 
     /// The store's disk: free space against the floor, the state (ok, low, full) and
@@ -2137,10 +2229,28 @@ impl<B: Backend> LibraryStore for RemoteStore<B> {
         }
     }
 
+    /// Room for `len` bytes above the free-space floor, after evicting the spool and
+    /// the blobs: a PUT that states its length is refused (507) before its body.
+    fn room_for(&self, p: &Path, len: u64) -> io::Result<()> {
+        self.rel(p)?;
+        if self.core.room.make(len, None) {
+            Ok(())
+        } else {
+            Err(bunko_store::local_disk_full(format!(
+                "not enough free disk space on the server for {len} bytes: it keeps {} bytes free",
+                self.core.room.floor
+            )))
+        }
+    }
+
     /// The fence is shut because this Bunko is still claiming the library (§9.2): its
     /// first sync, or the claim's marker write.
     fn claiming(&self) -> bool {
         self.core.claiming()
+    }
+
+    fn claims_held(&self) -> Option<&'static str> {
+        RemoteStore::claims_held(self)
     }
 
     fn case_winner(&self, parent: &Path, fold: &str) -> Option<String> {

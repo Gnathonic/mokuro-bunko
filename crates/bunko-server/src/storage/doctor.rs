@@ -573,7 +573,11 @@ fn spool_row(config: &Config, store_dir: Option<std::path::PathBuf>) -> Row {
             detail,
             Some(format!(
                 "Raise storage.library.spool_gb to {} or more: OCR waits for spool room otherwise.",
-                need.div_ceil(1 << 30)
+                // The former default reads as "sized to the disk": the step above it.
+                bunko_core::config::settable(
+                    "spool_gb",
+                    u32::try_from(need.div_ceil(1 << 30)).unwrap_or(u32::MAX)
+                )
             )),
         )
     }
@@ -603,7 +607,7 @@ fn disk_verdict(
     used: u64,
 ) -> Row {
     let h = super::human_bytes;
-    let Some(s) = space else {
+    let Some(s) = space.filter(|s| s.total > 0) else {
         return row(
             Verdict::Warn,
             "Disk",
@@ -630,7 +634,7 @@ fn disk_verdict(
             "Disk",
             detail,
             Some(
-                "Free space on this disk: under the floor Bunko empties its caches, serves without caching and refuses uploads."
+                "Free space on this disk: under the floor Bunko deletes cached archives, then cached small files, before it writes; what does not fit is served without caching, new OCR work waits and Bunko refuses uploads."
                     .into(),
             ),
         )
@@ -1160,6 +1164,20 @@ mod tests {
         assert!(r.hint.as_deref().unwrap().contains("spool_gb"), "{r:?}");
         let r = disk_verdict(None, Explicit::default(), 0);
         assert_eq!(r.verdict, Verdict::Warn, "{r:?}");
+        // A size of 0 is an unreadable disk, not a full one.
+        let zero = Some(Space {
+            total: 0,
+            available: 0,
+        });
+        let r = disk_verdict(zero, Explicit::default(), 0);
+        assert_eq!(r.verdict, Verdict::Warn, "{r:?}");
+        assert!(r.detail.contains("cannot be read"), "{r:?}");
+        // No free space on a disk of known size is a full one: under the floor.
+        let r = disk_verdict(ten(0), Explicit::default(), 0);
+        assert!(
+            r.hint.as_deref().unwrap().contains("refuses uploads"),
+            "{r:?}"
+        );
     }
 
     // A sparse fixture file is made with std::fs on purpose.
@@ -1183,6 +1201,15 @@ mod tests {
         let r = spool_row(&c, Some(store));
         assert_eq!(r.verdict, Verdict::Warn, "{r:?}");
         assert!(r.hint.unwrap().contains("12"));
+        // Four lanes of the default estimate need 4 GiB, the former default, which
+        // would read as not set: the hint says 5.
+        let mut c = cloud_config(dir.path(), LibraryBackend::WebDav);
+        c.storage.library.spool_gb = Some(1);
+        c.ocr.concurrency = 4;
+        let r = spool_row(&c, None);
+        assert!(r.detail.contains("needs at least 4.0 GiB"), "{}", r.detail);
+        let hint = r.hint.unwrap();
+        assert!(hint.contains("spool_gb to 5 or more"), "{hint}");
     }
 
     #[cfg(unix)]

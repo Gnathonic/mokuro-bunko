@@ -806,7 +806,14 @@ impl Scheduler {
         let was = std::mem::replace(&mut self.storage_held, now);
         match now {
             Some(reason) => self.log(format!(
-                "OCR holds new work: the library storage is unavailable ({reason})"
+                "OCR holds new work: {} ({reason})",
+                match reason {
+                    "storage-outbox-full" =>
+                        "too many results are still waiting to be uploaded to the library storage",
+                    "storage-disk-low" =>
+                        "the disk under the library's local store is short of free space",
+                    _ => "the library storage is unavailable",
+                }
             )),
             None => {
                 self.log(format!(

@@ -11,6 +11,9 @@
 //! recently used first, and when that is not enough the content is not admitted:
 //! a read is served without caching it, a sequential read streams by ranged reads, a
 //! waiting `local_path` waits, and an upload is refused with `StorageFull` (507).
+//! Directory rows are never evicted for the floor (deleting index rows gives no disk
+//! space back); they keep their own bound. The floor acts once when the store opens
+//! and then only when the store is about to write: there is no background pass.
 //!
 //! **A full disk.** A write that fails for lack of room anyway (another program
 //! filled the disk, `SQLITE_FULL`) goes through [`Room::attempt`]: the store evicts as
@@ -75,7 +78,9 @@ impl Budgets {
     /// smaller of the former default and a share of `total` (blobs 5 %, spool 15 %,
     /// outbox 15 % with its hold a quarter of that, directory rows 2 %); the floor
     /// is 5 % of `total` within [`FLOOR_MIN`], [`FLOOR_MAX`].
+    /// A total of 0 is an unreadable disk, as `None`: no budget is ever sized to 0.
     pub fn resolve(e: Explicit, total: Option<u64>) -> Budgets {
+        let total = total.filter(|&t| t > 0);
         let share = |default: u64, pct: u64| total.map_or(default, |t| default.min(t / 100 * pct));
         let outbox_max = e.outbox_max.unwrap_or(share(OUTBOX_MAX_DEFAULT, 15));
         let outbox_hold = e
@@ -104,6 +109,9 @@ pub enum DiskState {
     Low,
     /// A write failed for lack of room even after evicting.
     Full,
+    /// The disk's size or free space cannot be read: the budgets are the former
+    /// defaults and no floor is kept.
+    Unknown,
 }
 
 impl DiskState {
@@ -112,6 +120,7 @@ impl DiskState {
             DiskState::Ok => "ok",
             DiskState::Low => "low",
             DiskState::Full => "full",
+            DiskState::Unknown => "unknown",
         }
     }
 }
@@ -158,6 +167,11 @@ pub(crate) struct Room {
     pub(crate) floor: u64,
     spool: OnceLock<Weak<Spool>>,
     blobs: OnceLock<Weak<BlobCache>>,
+    /// The disk's size was read at open: the floor is kept. Otherwise not (the
+    /// budgets are the former defaults).
+    measured: bool,
+    /// The last probe failed (logged once until it reads again).
+    unreadable: AtomicBool,
     /// Under the floor at the last look.
     low: AtomicBool,
     /// A write failed for lack of room after evicting, and none succeeded since.
@@ -166,11 +180,13 @@ pub(crate) struct Room {
 }
 
 impl Room {
-    pub(crate) fn new(probe: DiskProbe, dir: PathBuf, floor: u64) -> Room {
+    pub(crate) fn new(probe: DiskProbe, dir: PathBuf, floor: u64, measured: bool) -> Room {
         Room {
             probe,
             dir,
             floor,
+            measured,
+            unreadable: AtomicBool::new(false),
             spool: OnceLock::new(),
             blobs: OnceLock::new(),
             low: AtomicBool::new(false),
@@ -181,6 +197,15 @@ impl Room {
 
     pub(crate) fn set_fault(&self, f: Option<DiskFault>) {
         *self.fault.write() = f;
+    }
+
+    /// A test's pause point: the injected hook is called with `what` (outside the
+    /// lock, so it may block) and its answer is ignored.
+    pub(crate) fn pause_point(&self, what: &str) {
+        let f = self.fault.read().clone();
+        if let Some(f) = f {
+            f(what);
+        }
     }
 
     /// The injected "no space" for `what`, if a test set one.
@@ -233,10 +258,14 @@ impl Room {
         if !self.full.swap(true, Ordering::Relaxed) {
             tracing::error!("{what}: the disk is full ({e}); the store serves without caching");
         }
-        if e.kind() == io::ErrorKind::StorageFull {
+        // The server's own disk, not the library storage: an OS error says so by
+        // itself; anything else is marked.
+        if e.kind() == io::ErrorKind::StorageFull
+            && (e.raw_os_error().is_some() || bunko_store::is_local_disk_full(&e))
+        {
             e
         } else {
-            io::Error::new(io::ErrorKind::StorageFull, format!("{what}: {e}"))
+            bunko_store::local_disk_full(format!("{what}: {e}"))
         }
     }
 
@@ -252,7 +281,7 @@ impl Room {
     /// small test write, so freeing space elsewhere ends it without waiting for the
     /// next cache fill); low under the floor.
     pub(crate) fn state(&self) -> (DiskState, Option<crate::disk::Space>) {
-        let space = self.probe.space(&self.dir).ok();
+        let space = self.space();
         let above = space.is_none_or(|s| s.available >= self.floor);
         self.low.store(!above, Ordering::Relaxed);
         if self.full.load(Ordering::Relaxed) && self.test_write().is_ok() {
@@ -263,6 +292,8 @@ impl Room {
             DiskState::Full
         } else if !above {
             DiskState::Low
+        } else if space.is_none() {
+            DiskState::Unknown
         } else {
             DiskState::Ok
         };
@@ -287,10 +318,35 @@ impl Room {
     /// The free bytes on the filesystem (`None`: it cannot be read; the floor is
     /// then not enforced).
     pub(crate) fn available(&self) -> Option<u64> {
-        match self.probe.space(&self.dir) {
-            Ok(s) => Some(s.available),
+        self.space().map(|s| s.available)
+    }
+
+    /// The disk now: `None` when it was not measured at open, or cannot be read (a
+    /// failed probe, a total of 0) now. A free count of 0 with a real total is a
+    /// full disk, not an unknown one.
+    fn space(&self) -> Option<crate::disk::Space> {
+        if !self.measured {
+            return None;
+        }
+        let r = match self.probe.space(&self.dir) {
+            Ok(s) if s.total > 0 => Ok(s),
+            Ok(_) => Err("its size reads as 0".to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        match r {
+            Ok(s) => {
+                if self.unreadable.swap(false, Ordering::Relaxed) {
+                    tracing::info!("{}'s disk can be read again", self.dir.display());
+                }
+                Some(s)
+            }
             Err(e) => {
-                tracing::debug!("free space of {}: {e}", self.dir.display());
+                if !self.unreadable.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        "{}'s disk cannot be read ({e}): no free-space floor until it can",
+                        self.dir.display()
+                    );
+                }
                 None
             }
         }
@@ -299,14 +355,6 @@ impl Room {
     /// Whether the free space was under the floor at the last look.
     pub(crate) fn low(&self) -> bool {
         self.low.load(Ordering::Relaxed)
-    }
-
-    /// Whether the filesystem has the floor free now (no eviction).
-    pub(crate) fn above_floor(&self) -> bool {
-        let a = self.available();
-        let ok = a.is_none_or(|a| a >= self.floor);
-        self.low.store(!ok, Ordering::Relaxed);
-        ok
     }
 
     /// Evict the least recently used unpinned complete spool file, else the least
@@ -351,12 +399,14 @@ impl Room {
                 return true;
             }
             if !self.evict_one(held.as_deref_mut()) {
-                self.low.store(true, Ordering::Relaxed);
-                tracing::warn!(
-                    "{} bytes do not fit: {a} bytes free, {} kept free, nothing left to evict",
-                    need,
-                    self.floor
-                );
+                // Once per stay under the floor: the scheduler asks every second.
+                if !self.low.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        "{} bytes do not fit: {a} bytes free, {} kept free, nothing left to evict",
+                        need,
+                        self.floor
+                    );
+                }
                 return false;
             }
         }
@@ -418,6 +468,11 @@ mod tests {
 
         let tiny = Budgets::resolve(Explicit::default(), Some(gb(2.0)));
         assert_eq!(tiny.floor, FLOOR_MIN);
+        // A disk that reports a size of 0 is an unknown one: never a budget of 0.
+        assert_eq!(
+            Budgets::resolve(Explicit::default(), Some(0)),
+            Budgets::resolve(Explicit::default(), None)
+        );
         // Unknown size: the former defaults, the smallest floor.
         let unknown = Budgets::resolve(Explicit::default(), None);
         assert_eq!((unknown.spool, unknown.floor), (SPOOL_DEFAULT, FLOOR_MIN));

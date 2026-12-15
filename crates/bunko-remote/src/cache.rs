@@ -27,7 +27,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use parking_lot::Mutex;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, watch};
 
@@ -227,18 +227,23 @@ impl BlobCache {
         }
     }
 
-    fn forget(&self, sha: &[u8; 32]) {
+    /// Drop the blob `sha`: its file and its rows. `false`: its row could not be
+    /// deleted (a full disk can refuse a DELETE), so it is still counted.
+    fn forget(&self, sha: &[u8; 32]) -> bool {
         let h = hex::encode(sha);
         let _ = std::fs::remove_file(self.path(sha));
-        self.db.with("forget", |c| {
-            c.execute("DELETE FROM cached WHERE sha256 = ?1", [&h])?;
-            c.execute("DELETE FROM blob WHERE sha256 = ?1", [&h])
-        });
+        self.db
+            .with("forget", |c| {
+                c.execute("DELETE FROM cached WHERE sha256 = ?1", [&h])?;
+                c.execute("DELETE FROM blob WHERE sha256 = ?1", [&h])
+            })
+            .is_some()
     }
 
     /// Store `data` (whose sha256 is `sha`) as the bytes of `(pid, cver)`; older
     /// versions of `pid` lose their `cached` row. Evicts down to the budget. Refused
-    /// (`StorageFull`) when the bytes do not fit above the store's free-space floor.
+    /// (`StorageFull`) when the bytes do not fit above the store's free-space floor;
+    /// skipped (`Ok`, nothing cached) when they are more than the whole budget.
     pub(crate) fn insert(
         &self,
         pid: &str,
@@ -248,6 +253,15 @@ impl BlobCache {
     ) -> io::Result<()> {
         let path = self.path(&sha);
         let len = data.len() as u64;
+        // Larger than the whole budget: not cached (it would push out everything
+        // else and still be over); the caller serves the bytes it has.
+        if len > self.budget {
+            tracing::debug!(
+                "blob cache: {len} bytes is more than its {} budget",
+                self.budget
+            );
+            return Ok(());
+        }
         let wrote = std::fs::metadata(&path).ok().map(|m| m.len()) != Some(len);
         if wrote && !self.room.make(len, None) {
             return Err(io::Error::new(
@@ -291,7 +305,9 @@ impl BlobCache {
         Ok(())
     }
 
-    /// Drop the least recently used blob (free-space floor). `false`: there is none.
+    /// Drop the least recently used blob (free-space floor). `false`: there is none,
+    /// or its row could not be deleted (the next call would pick it again: the caller
+    /// stops instead of looping).
     pub(crate) fn evict_lru(&self) -> bool {
         let victim: Option<String> = self
             .db
@@ -308,10 +324,7 @@ impl BlobCache {
             .and_then(|v| hex::decode(v).ok())
             .and_then(|b| <[u8; 32]>::try_from(b).ok())
         {
-            Some(sha) => {
-                self.forget(&sha);
-                true
-            }
+            Some(sha) => self.forget(&sha),
             None => false,
         }
     }
@@ -441,6 +454,12 @@ pub fn locate_central_directory(tail: &[u8], tail_start: u64) -> (Option<u64>, O
 /// before the tail keeps the whole tail.
 pub fn directory_start(tail: &[u8], tail_start: u64) -> u64 {
     let size = tail_start + tail.len() as u64;
+    // ZIP64 (a saturated end-record field, or a ZIP64 locator before it): the whole
+    // tail, as before the directory-only rule; the listing reader's ZIP64 handling
+    // reads before the directory.
+    if says_zip64(tail) {
+        return tail_start;
+    }
     let (eocd, cd) = locate_central_directory(tail, tail_start);
     let at_end = size >= 22
         && eocd == Some(size - 22)
@@ -453,6 +472,28 @@ pub fn directory_start(tail: &[u8], tail_start: u64) -> u64 {
         (_, None) => search,
     };
     want.max(tail_start)
+}
+
+/// Whether the last end record in `tail` is a ZIP64 one: a saturated field, or a
+/// ZIP64 locator right before it.
+fn says_zip64(tail: &[u8]) -> bool {
+    let Some(at) = tail
+        .windows(4)
+        .enumerate()
+        .rev()
+        .find(|(i, w)| *w == b"PK\x05\x06" && tail.len() - i >= 22)
+        .map(|(i, _)| i)
+    else {
+        return false;
+    };
+    let rec = &tail[at..];
+    u32_at(rec, 12) == 0xFFFF_FFFF
+        || u32_at(rec, 16) == 0xFFFF_FFFF
+        || u16_at(rec, 10) == 0xFFFF
+        || u16_at(rec, 8) == 0xFFFF
+        || u16_at(rec, 6) == 0xFFFF
+        || u16_at(rec, 4) == 0xFFFF
+        || (at >= 20 && &tail[at - 20..at - 16] == b"PK\x06\x07")
 }
 
 /// The part of `t` the `zipdir` table keeps ([`directory_start`]).
@@ -475,68 +516,131 @@ pub(crate) fn row_trim(cd: &[u8]) -> usize {
 
 /// Archive directories per `(pid, cver)` in the `zipdir` table, with a small
 /// in-memory front.
+///
+/// **The bound.** The rows' bytes stay within `budget`, least recently used rows out
+/// first, but only once every row follows the directory-only rule (the upkeep's
+/// marker, [`crate::upkeep::trimmed`]): rows from an older version are mostly bytes
+/// the trimming drops, and deleting them first would cost a provider read each to
+/// list their archives again for nothing. The marker's batch calls
+/// [`ZipDirCache::rule_done`], which applies the bound from then on.
+///
+/// **The totals** (rows, bytes) are kept in memory: counted at open and when the
+/// rule is done, adjusted by every put and eviction; no write sums the table.
 pub struct ZipDirCache {
     db: Arc<CacheDb>,
     mem: Mutex<HashMap<Key, Arc<ZipTail>>>,
     /// The rows' bytes at most; least recently used rows go first.
     budget: u64,
     room: Arc<Room>,
+    /// The bound is in force (every row follows the rule).
+    enforce: std::sync::atomic::AtomicBool,
+    /// `(rows, bytes)` of the table.
+    totals: Mutex<(u64, u64)>,
+    /// Times the totals were counted from the table (tests).
+    counted: AtomicUsize,
 }
 
 const ZIPDIR_MEM: usize = 256;
+/// A row read from disk has its access stamp rewritten only when it is older than
+/// this: a walk over the library does not write one row per archive.
+const TOUCH_STEP_MS: i64 = 3_600_000;
+/// Rows deleted per transaction when the bound is applied.
+const EVICT_BATCH: usize = 64;
 
 impl ZipDirCache {
-    /// The table's cache, evicting down to `budget` (which may have shrunk).
+    /// The table's cache; the bound applies at once when the rows follow the rule.
     pub(crate) fn new(db: Arc<CacheDb>, budget: u64, room: Arc<Room>) -> ZipDirCache {
+        let enforce = db.try_with(crate::upkeep::trimmed).unwrap_or(false);
         let z = ZipDirCache {
             db,
             mem: Mutex::new(HashMap::new()),
             budget,
             room,
+            enforce: std::sync::atomic::AtomicBool::new(enforce),
+            totals: Mutex::new((0, 0)),
+            counted: AtomicUsize::new(0),
         };
+        z.count();
         z.evict(None);
         z
     }
 
-    /// Drop least recently used rows (never `keep`) until the table fits its budget.
-    fn evict(&self, keep: Option<(&str, &str)>) {
-        let (kp, kc) = keep.unwrap_or(("", ""));
-        let dropped = self
+    /// Count the table's rows and bytes.
+    fn count(&self) {
+        self.counted.fetch_add(1, Ordering::Relaxed);
+        let t = self
             .db
-            .with("zipdir evict", |c| {
-                let total: i64 =
-                    c.query_row("SELECT COALESCE(SUM(length(cd)), 0) FROM zipdir", [], |r| {
-                        r.get(0)
-                    })?;
-                let mut over = total.saturating_sub(i64::try_from(self.budget).unwrap_or(i64::MAX));
-                if over <= 0 {
-                    return Ok(0);
-                }
-                let victims: Vec<i64> = {
-                    let mut st = c.prepare(
-                        "SELECT rowid, length(cd) FROM zipdir WHERE NOT (pid = ?1 AND cver = ?2) \
-                         ORDER BY last_access, rowid",
-                    )?;
-                    let rows = st.query_map(params![kp, kc], |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-                    })?;
-                    let mut out = Vec::new();
-                    for row in rows {
-                        let (rowid, len) = row?;
-                        out.push(rowid);
-                        over -= len;
-                        if over <= 0 {
-                            break;
-                        }
-                    }
-                    out
-                };
-                for rowid in &victims {
-                    c.execute("DELETE FROM zipdir WHERE rowid = ?1", [rowid])?;
-                }
-                Ok(victims.len())
+            .with("zipdir count", |c| {
+                c.query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(length(cd)), 0) FROM zipdir",
+                    [],
+                    |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+                )
             })
-            .unwrap_or(0);
+            .unwrap_or((0, 0));
+        *self.totals.lock() = t;
+    }
+
+    /// Every row follows the rule now (the upkeep wrote its marker): count the table
+    /// again and apply the bound from now on.
+    pub(crate) fn rule_done(&self) {
+        self.count();
+        self.enforce.store(true, Ordering::Relaxed);
+        self.evict(None);
+    }
+
+    /// Times the totals were counted from the table (tests).
+    #[doc(hidden)]
+    pub fn counted(&self) -> usize {
+        self.counted.load(Ordering::Relaxed)
+    }
+
+    /// Drop least recently used rows (never `keep`) until the table fits its budget,
+    /// [`EVICT_BATCH`] rows per transaction. Nothing while the rule is not done.
+    fn evict(&self, keep: Option<(&str, &str)>) {
+        if !self.enforce.load(Ordering::Relaxed) {
+            return;
+        }
+        let (kp, kc) = keep.unwrap_or(("", ""));
+        let mut dropped = 0usize;
+        loop {
+            let over = self.totals.lock().1.saturating_sub(self.budget);
+            if over == 0 {
+                break;
+            }
+            let r = self.db.with("zipdir evict", |c| {
+                let tx = Transaction::new_unchecked(c, rusqlite::TransactionBehavior::Immediate)?;
+                let victims: Vec<(i64, i64)> = tx
+                    .prepare(
+                        "SELECT rowid, length(cd) FROM zipdir WHERE NOT (pid = ?1 AND cver = ?2) \
+                         ORDER BY last_access, rowid LIMIT ?3",
+                    )?
+                    .query_map(params![kp, kc, EVICT_BATCH as i64], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?
+                    .collect::<rusqlite::Result<_>>()?;
+                let (mut n, mut freed) = (0u64, 0u64);
+                for (rowid, len) in victims {
+                    if freed >= over {
+                        break;
+                    }
+                    tx.execute("DELETE FROM zipdir WHERE rowid = ?1", [rowid])?;
+                    n += 1;
+                    freed += len as u64;
+                }
+                tx.commit()?;
+                Ok((n, freed))
+            });
+            match r {
+                Some((n, freed)) if n > 0 => {
+                    let mut t = self.totals.lock();
+                    *t = (t.0.saturating_sub(n), t.1.saturating_sub(freed));
+                    dropped += n as usize;
+                }
+                // Nothing left to drop, or the delete failed: stop.
+                _ => break,
+            }
+        }
         if dropped > 0 {
             self.mem.lock().clear();
             tracing::debug!("zipdir: {dropped} least recently used rows dropped (budget)");
@@ -549,24 +653,27 @@ impl ZipDirCache {
         if let Some(t) = self.mem.lock().get(&key) {
             return Some(t.clone());
         }
-        let (eocd, cd): (i64, Vec<u8>) = self
+        let (eocd, cd, stamp): (i64, Vec<u8>, i64) = self
             .db
             .with("zipdir get", |c| {
                 c.query_row(
-                    "SELECT eocd_off, cd FROM zipdir WHERE pid = ?1 AND cver = ?2",
+                    "SELECT eocd_off, cd, last_access FROM zipdir WHERE pid = ?1 AND cver = ?2",
                     params![pid, cver],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
             })
             .flatten()?;
         let start = size.checked_sub(cd.len() as u64)?;
-        self.db.with("zipdir touch", |c| {
-            c.execute(
-                "UPDATE zipdir SET last_access = ?3 WHERE pid = ?1 AND cver = ?2",
-                params![pid, cver, now_ms()],
-            )
-        });
+        let now = now_ms();
+        if now.saturating_sub(stamp) >= TOUCH_STEP_MS {
+            self.db.with("zipdir touch", |c| {
+                c.execute(
+                    "UPDATE zipdir SET last_access = ?3 WHERE pid = ?1 AND cver = ?2",
+                    params![pid, cver, now],
+                )
+            });
+        }
         let t = Arc::new(ZipTail {
             start,
             eocd_off: u64::try_from(eocd).ok(),
@@ -585,30 +692,52 @@ impl ZipDirCache {
     }
 
     /// Store the directory part of a verified tail ([`directory_start`]); older
-    /// versions of `pid` are dropped.
-    /// Under the store's free-space floor the row is kept in memory only.
+    /// versions of `pid` are dropped. Kept in memory only when it does not fit: under
+    /// the store's free-space floor, or larger than the whole bound.
     pub(crate) fn put(&self, pid: &str, cver: &str, t: &ZipTail) {
         let t = Arc::new(trimmed(t));
         let eocd = t.eocd_off.map_or(-1, |o| o as i64);
         let len = t.bytes.len() as u64;
-        if self.room.make(len, None) {
+        if len > self.budget {
+            tracing::debug!("zipdir: a {len}-byte directory is larger than the table's bound");
+        } else if self.room.make(len, None) {
             let put = self.room.attempt("zipdir put", len, || {
                 self.db
                     .try_with(|c| {
-                        c.execute(
+                        let tx = Transaction::new_unchecked(
+                            c,
+                            rusqlite::TransactionBehavior::Immediate,
+                        )?;
+                        let (n, bytes): (i64, i64) = tx.query_row(
+                            "SELECT COUNT(*), COALESCE(SUM(length(cd)), 0) FROM zipdir WHERE pid = ?1",
+                            [pid],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )?;
+                        tx.execute(
                             "DELETE FROM zipdir WHERE pid = ?1 AND cver != ?2",
                             params![pid, cver],
                         )?;
-                        c.execute(
+                        tx.execute(
                             "INSERT OR REPLACE INTO zipdir(pid, cver, eocd_off, cd, last_access) \
                              VALUES(?1, ?2, ?3, ?4, ?5)",
                             params![pid, cver, eocd, t.bytes, now_ms()],
-                        )
+                        )?;
+                        tx.commit()?;
+                        Ok((n as u64, bytes as u64))
                     })
                     .map_err(db_io)
             });
             match put {
-                Ok(_) => self.evict(Some((pid, cver))),
+                Ok((n, bytes)) => {
+                    {
+                        let mut tot = self.totals.lock();
+                        *tot = (
+                            tot.0.saturating_sub(n) + 1,
+                            tot.1.saturating_sub(bytes) + len,
+                        );
+                    }
+                    self.evict(Some((pid, cver)));
+                }
                 Err(e) => tracing::warn!("zipdir put: {e}"),
             }
         }
@@ -616,17 +745,9 @@ impl ZipDirCache {
         self.remember((pid.to_string(), cver.to_string()), t);
     }
 
-    /// `(rows, bytes)`.
+    /// `(rows, bytes)`, from memory (see the type's docs).
     pub(crate) fn stats(&self) -> (u64, u64) {
-        self.db
-            .with("zipdir stats", |c| {
-                c.query_row(
-                    "SELECT COUNT(*), COALESCE(SUM(length(cd)), 0) FROM zipdir",
-                    [],
-                    |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
-                )
-            })
-            .unwrap_or((0, 0))
+        *self.totals.lock()
     }
 }
 
@@ -815,14 +936,13 @@ pub struct Spool {
     db: Arc<CacheDb>,
     budget: u64,
     wait: Duration,
+    /// A waiting admission looks at the free space again this often, even when
+    /// nothing in the store freed any (another program may have).
+    recheck: Duration,
     entries: Mutex<HashMap<Key, Arc<SpoolEntry>>>,
     freed: Notify,
     room: Arc<Room>,
 }
-
-/// A waiting admission looks at the free space again this often, even when nothing
-/// in the store freed any (another program may have).
-const ROOM_RECHECK: Duration = Duration::from_secs(15);
 
 fn spool_name(key: &Key) -> String {
     let mut h = Sha256::new();
@@ -840,6 +960,7 @@ impl Spool {
         db: Arc<CacheDb>,
         budget: u64,
         wait: Duration,
+        recheck: Duration,
         room: Arc<Room>,
     ) -> io::Result<Spool> {
         std::fs::create_dir_all(&dir)?;
@@ -890,6 +1011,7 @@ impl Spool {
             db,
             budget,
             wait,
+            recheck,
             entries: Mutex::new(entries),
             freed: Notify::new(),
             room,
@@ -987,7 +1109,9 @@ impl Spool {
             if !wait {
                 return Ok(None);
             }
-            let next = deadline.min(tokio::time::Instant::now() + ROOM_RECHECK);
+            // A test's sign that this admission was refused and waits.
+            self.room.pause_point("spool wait");
+            let next = deadline.min(tokio::time::Instant::now() + self.recheck);
             if tokio::time::timeout_at(next, notified).await.is_err()
                 && tokio::time::Instant::now() >= deadline
             {
@@ -1049,11 +1173,6 @@ impl Spool {
     /// [`Spool::evict_lru_in`] on the entries.
     pub(crate) fn evict_lru(&self) -> bool {
         self.evict_lru_in(&mut self.entries.lock())
-    }
-
-    /// Wake admissions waiting for room (the free space changed).
-    pub(crate) fn wake(&self) {
-        self.freed.notify_waiters();
     }
 
     /// The download of `e` finished and verified.
@@ -1199,6 +1318,7 @@ mod tests {
             crate::disk::DiskProbe::new(Free(free.clone())),
             tmp.path().to_path_buf(),
             1 << 20,
+            true,
         ));
         let tail = |i: u8| {
             let z = zip_of(&[(&format!("{i:03}.jpg"), &[i; 100][..])]);
@@ -1210,16 +1330,59 @@ mod tests {
         };
         // What the table keeps of one (its directory).
         let row = trimmed(&tail(0)).bytes.len() as u64;
+        // Every row follows the rule (the upkeep's marker): the bound applies.
+        db.with("rule", |c| {
+            c.execute("INSERT INTO meta(k, v) VALUES('zipdir_rule', '2')", [])
+        });
         let z = ZipDirCache::new(db.clone(), 3 * row, room.clone());
         for i in 0..3 {
             z.put(&format!("p{i}"), "c", &tail(i));
         }
+        // Puts under the bound adjust the totals in memory: the table was counted
+        // once, at open, and the eviction order reads an index.
+        assert_eq!(z.counted(), 1);
+        assert_eq!(z.stats(), (3, 3 * row));
+        let plan: Vec<String> = db
+            .with("plan", |c| {
+                c.prepare(
+                    "EXPLAIN QUERY PLAN SELECT rowid, length(cd) FROM zipdir \
+                     WHERE NOT (pid = 'a' AND cver = 'b') ORDER BY last_access, rowid LIMIT 64",
+                )?
+                .query_map([], |r| r.get(3))?
+                .collect()
+            })
+            .unwrap();
+        assert!(
+            plan.iter().any(|p| p.contains("INDEX zipdir_lru"))
+                && !plan.iter().any(|p| p.contains("TEMP B-TREE")),
+            "{plan:?}"
+        );
         // p0 is read (from the table), so p1 is the least recently used.
         z.mem.lock().clear();
         db.with("age", |c| {
             c.execute("UPDATE zipdir SET last_access = 1", [])
         });
         assert!(z.get("p0", "c", row).is_some());
+        // A stamp less than an hour old is not written again by a read from disk.
+        let recent = now_ms() - 600_000;
+        db.with("recent", |c| {
+            c.execute(
+                "UPDATE zipdir SET last_access = ?1 WHERE pid = 'p2'",
+                [recent],
+            )
+        });
+        z.mem.lock().clear();
+        assert!(z.get("p2", "c", row).is_some());
+        let stamp: i64 = db
+            .with("stamp", |c| {
+                c.query_row(
+                    "SELECT last_access FROM zipdir WHERE pid = 'p2'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(stamp, recent, "not rewritten within the hour");
         z.put("p3", "c", &tail(3));
         let pids: Vec<String> = db
             .with("pids", |c| {
@@ -1235,6 +1398,35 @@ mod tests {
         z.put("p4", "c", &tail(4));
         assert_eq!(z.stats().0, 3);
         assert!(z.get("p4", "c", row).is_some());
+        // A directory larger than the whole bound: kept in memory only, and the rows
+        // already there stay.
+        free.store(u64::MAX / 4, Ordering::SeqCst);
+        let names: Vec<String> = (0..40)
+            .map(|i| format!("{i:03}-a-long-member-name.jpg"))
+            .collect();
+        let members: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"x"[..])).collect();
+        let big = zip_of(&members);
+        assert!(
+            trimmed(&ZipTail {
+                start: 0,
+                eocd_off: None,
+                bytes: big.clone()
+            })
+            .bytes
+            .len() as u64
+                > 3 * row
+        );
+        z.put(
+            "big",
+            "c",
+            &ZipTail {
+                start: 0,
+                eocd_off: Some(big.len() as u64 - 22),
+                bytes: big.clone(),
+            },
+        );
+        assert_eq!(z.stats(), (3, 3 * row), "not stored, nothing evicted");
+        assert!(z.get("big", "c", big.len() as u64).is_some(), "from memory");
         // A smaller budget at the next start.
         let z = ZipDirCache::new(db, row, room);
         assert_eq!(z.stats().0, 1);

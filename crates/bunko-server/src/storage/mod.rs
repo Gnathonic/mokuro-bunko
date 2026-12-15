@@ -867,11 +867,15 @@ pub(crate) fn disk_json(d: &bunko_remote::room::DiskReport) -> Value {
     let detail = match d.state {
         DiskState::Ok => None,
         DiskState::Low => Some(format!(
-            "Less than {} is free on the disk that holds Bunko's data: it has emptied its caches, serves the library without caching new files, and refuses uploads until there is room.",
+            "Less than {} is free on the disk that holds Bunko's data. Before it writes, Bunko deletes cached archives, then cached small files; what still does not fit is served without caching, new OCR work waits and uploads are refused until there is room.",
             human_bytes(d.floor)
         )),
         DiskState::Full => Some(
             "The disk that holds Bunko's data is full: it serves the library without caching and refuses uploads until there is room."
+                .to_string(),
+        ),
+        DiskState::Unknown => Some(
+            "The size and free space of the disk that holds Bunko's data cannot be read: the library budgets are their former defaults and no free space is kept."
                 .to_string(),
         ),
     };
@@ -1217,6 +1221,8 @@ pub fn open_library_store(
         #[cfg(feature = "testing")]
         Plan::Fake { id, fake, tune } => {
             let (root, mut rc) = open_remote(&id);
+            // No test depends on the real disk: a roomy one unless its tune sets one.
+            rc.disk = bunko_remote::disk::DiskProbe::roomy();
             if let Some(tune) = tune {
                 tune(&mut rc);
             }

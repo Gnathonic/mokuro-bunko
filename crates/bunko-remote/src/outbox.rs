@@ -1140,7 +1140,11 @@ impl<B: Backend> Core<B> {
         let d = after.unwrap_or(exp) + jitter;
         op.next_at = now_ms() + d.as_millis() as i64;
         op.last_error = Some(msg.clone());
-        let _ = self.save_op(op);
+        if self.save_op(op).is_err() {
+            // Not saved (a full disk): the delay holds in memory all the same, so the
+            // worker does not send it again at once.
+            self.ops.lock().insert(op.id, op.clone());
+        }
         Step::Retry(msg, after)
     }
 
@@ -2478,7 +2482,19 @@ impl<B: Backend> Core<B> {
         let name = id.to_string();
         let dst = dir.join(&name);
         if std::fs::rename(src, &dst).is_err() {
-            std::fs::copy(src, &dst)?;
+            // A copy (another filesystem) takes its whole length again: room for it
+            // above the floor first.
+            let len = std::fs::metadata(src)?.len();
+            if !self.room.make(len, None) {
+                return Err(bunko_store::local_disk_full(format!(
+                    "not enough free disk space on the server to copy {len} bytes: it keeps {} bytes free",
+                    self.room.floor
+                )));
+            }
+            if let Err(e) = std::fs::copy(src, &dst) {
+                let _ = std::fs::remove_file(&dst);
+                return Err(e);
+            }
             std::fs::remove_file(src)?;
         }
         let mut f = std::fs::File::open(&dst)?;

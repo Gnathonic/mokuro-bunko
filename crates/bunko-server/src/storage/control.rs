@@ -745,10 +745,16 @@ pub fn storage_problems(
             "storage-disk-low",
             "warn",
             format!(
-                "The server's disk has less than {} free: Bunko emptied its caches and refuses uploads",
+                "The server's disk has less than {} free: before it writes, Bunko deletes cached archives, then cached small files; while that is not enough, new OCR work waits and uploads are refused",
                 super::human_bytes(floor)
             ),
             Some("Free space on the disk that holds Bunko's data folder, or lower the library's cache budgets (see docs/configuration.md).".into()),
+        ),
+        Some((bunko_remote::room::DiskState::Unknown, _)) => push(
+            "storage-disk-unknown",
+            "warn",
+            "The size of the server's disk cannot be read: the library's budgets are their former defaults and no free space is kept".into(),
+            Some("Bunko reads the disk that holds its data folder; a network volume that does not report its size has no free-space floor.".into()),
         ),
         _ => {}
     }

@@ -695,7 +695,20 @@ pub const FORMER_DEFAULTS: [(&str, u32); 4] = [
 
 /// `v` unless it is `key`'s former default ([`FORMER_DEFAULTS`]).
 fn unless_former_default(key: &str, v: Option<u32>) -> Option<u32> {
-    v.filter(|v| !FORMER_DEFAULTS.contains(&(key, *v)))
+    v.filter(|v| !is_former_default(key, *v))
+}
+
+/// Whether `v` is `key`'s former default (`key`: `cache_mb`, `spool_gb`, ... or its
+/// dotted `storage.library.` form): setting it means "sized to the disk".
+pub fn is_former_default(key: &str, v: u32) -> bool {
+    let key = key.strip_prefix("storage.library.").unwrap_or(key);
+    FORMER_DEFAULTS.contains(&(key, v))
+}
+
+/// The value to recommend for `key` when at least `v` is needed: `v`, or the next
+/// whole step up when `v` is the former default (which would read as not set).
+pub fn settable(key: &str, v: u32) -> u32 {
+    if is_former_default(key, v) { v + 1 } else { v }
 }
 
 /// The `storage.library` variables, beside the dotted keys they set.

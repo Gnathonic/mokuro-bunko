@@ -280,24 +280,42 @@ impl<B: Backend> ArchiveFile<B> {
                 return Ok(None);
             };
             let entry = pin.entry.clone();
+            self.store.core.room.pause_point("spool read");
             let fill = entry.fill();
+            // A failed download first: its file is gone, whatever it had filled. A
+            // version conflict is the reader's answer; any other failure: ranged.
+            match &fill.done {
+                Some(Err(BErr::PreconditionFailed)) => {
+                    self.spool = None;
+                    return Err(berr_to_io(BErr::PreconditionFailed));
+                }
+                Some(Err(_)) => {
+                    self.spool = None;
+                    return Ok(None);
+                }
+                _ => {}
+            }
             if pos < fill.filled {
                 let n = (buf.len() as u64).min(fill.filled - pos) as usize;
                 let (_, file) = self.spool.as_mut().expect("checked above");
                 if file.is_none() {
-                    *file = Some(std::fs::File::open(&entry.path)?);
+                    match std::fs::File::open(&entry.path) {
+                        Ok(f) => *file = Some(f),
+                        // The download failed since (its file went): ranged.
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            self.spool = None;
+                            return Ok(None);
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
                 let f = file.as_mut().expect("opened above");
                 f.seek(SeekFrom::Start(pos))?;
                 return f.read(&mut buf[..n]).map(Some);
             }
             match fill.done {
-                Some(Err(BErr::PreconditionFailed)) => {
-                    self.spool = None;
-                    return Err(berr_to_io(BErr::PreconditionFailed));
-                }
                 Some(_) => {
-                    // Failed otherwise (or complete, so `pos` is past the end): ranged.
+                    // Complete, so `pos` is past the end: ranged.
                     self.spool = None;
                     return Ok(None);
                 }

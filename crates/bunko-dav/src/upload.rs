@@ -161,7 +161,9 @@ impl Rejection {
     pub fn from_io(e: &io::Error, doing: &str) -> Self {
         // An OS error (a local disk) carries no payload; a full cloud account comes
         // from the library store with its provider's error inside.
+        // The store's own disk (its free-space floor) is the server's disk.
         let cloud_full = e.get_ref().is_some()
+            && !bunko_store::is_local_disk_full(e)
             && bunko_store::classify(e) == bunko_store::ErrorClass::StorageFull;
         if cloud_full {
             return Rejection::new(
