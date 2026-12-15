@@ -65,6 +65,25 @@ per-agent `CARGO_TARGET_DIR`.
 - `cargo xtask suite install` fetches the pinned runner (cargo-nextest) into
   `target/tools`. `cargo xtask suite setup` turns the hook on in a clone.
 
+The interface:
+
+- Four commands. `cargo xtask suite`: the whole suite (the workspace, the extra feature
+  runs, the doc tests). `cargo xtask suite install`: the pinned runner. `cargo xtask
+  suite setup [--enforce] [--wrapper <path>]`: turns the hook on in a clone; run it
+  outside any sandbox, it writes the clone's git configuration. `cargo xtask suite
+  hook`: what the hook runs.
+- The flags of a run. `-p <crate>` (repeatable) tests only those crates. `--enforce`
+  stops the run at 240 s of test time and fails a test at 60 s. `--report-only` reports
+  the limits without enforcing them. `--fresh` tests content that already passed again.
+- The mode, in this order: `--report-only`, `--enforce`, the `BUNKO_SUITE_ENFORCE`
+  environment variable, the clone's `bunko.suite.enforce` (git configuration);
+  report-only when none is set.
+- The wrapper: the clone's `bunko.suite.wrapper` (written by `setup --wrapper`), or
+  `BUNKO_SUITE_WRAPPER` for one command, which comes first. It is one executable path
+  (spaces allowed), not a command line, called as `<wrapper> <worktree> <command…>`: a
+  machine's own sandbox. Its value is local to a machine and never goes in the
+  repository.
+
 The time limits, the flags and the reasoning are in `docs/design/0.8.1-test-cycle.md`.
 The rules for contributors and agents are in `CLAUDE.md`.
 

@@ -48,9 +48,14 @@ are the default client, CORS origin and reader link (`crates/bunko-core/src/conf
 - `cargo xtask suite setup` turns the hook on in a clone. Add `--enforce` on a machine
   fast enough to hold the limits.
 - The limits: a warning over 3 minutes (build and tests together), a stop at 4 minutes
-  of test time. A test is reported at 20 s and failed at 60 s.
-- A `SLOW` warning after a cold build is expected. A warm run that warns is a
-  regression: find the slow test in the output and fix it, or say so in the report.
+  of test time. A test is reported at 20 s and failed at 60 s. The stop and the 60 s
+  failure apply where a clone has turned enforcement on (`suite setup --enforce`);
+  elsewhere they are reported, not enforced.
+- A `SLOW` summary line means the whole command took over 3 minutes. After a cold
+  build it is expected. A warm run that warns is a regression: find the slow test in
+  the output and fix it, or say so in the report.
+- In a clone where the hook is not on, run `cargo xtask suite` once yourself before
+  committing.
 - A `STOPPED` run: read the load in the summary. One retry is allowed. A second stop is
   reported, not retried.
 - `git commit --no-verify` is the owner's. An agent whose commit is blocked by

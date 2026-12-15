@@ -104,12 +104,12 @@ jobs:
         with:
           toolchain: "1.99.1" # not stable: see the note in ci.yml
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-nextest@0.9.152
       # The whole suite, the extra feature runs and the doc tests, as at a commit
       # (docs/design/0.8.1-test-cycle.md). Report-only here: the time is printed, not enforced.
-      - run: cargo run --locked -p xtask -- suite
+      - run: cargo run --locked -p xtask -- suite --report-only --fresh
 
   # The browser OCR package Mokuro Reader vendors (crates/bunko-web, `xtask web-pack`,
   # a file of every release): the wasm32 build with std rebuilt without reference types
