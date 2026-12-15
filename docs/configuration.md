@@ -1862,32 +1862,37 @@ the result.
 - Benchmarks queue: several can be requested at once and run one at a time
   per machine; different machines' benchmarks run side by side.
 
-The last result of each saved row on this server is kept in
-`<storage>/.ocr-bench.json`; a processor's results are kept in its profile
-(`<storage>/processors/`). A benchmark of an unsaved row is kept in memory
-only, until a restart.
+The last complete full benchmark of each saved row on this server is kept in
+`<storage>/.ocr-bench.json`; a processor's complete results are kept in its profile
+(`<storage>/processors/`). A benchmark of an unsaved row, a quick estimate, or an
+incomplete run is kept in memory only and never overwrites saved settings or enables
+**Apply**.
 
 With `ocr.autobench: true`, a row is benchmarked on a machine automatically,
 before that machine is offered its volumes, when the machine has no entry for
 the row's current recipe (engine, detector, patch budget), or when the stored
 measurement no longer matches the row's precision mode or the formats the
-machine's card supports. A machine that already has an entry without a
-benchmark (it ran the row with autobench off, or pools were saved for it)
-gets no width benchmark. The widths found are kept in that machine's profile
-(`<storage>/processors/`), never in `config.yaml`. On this server the width
-benchmark runs only for a row whose pools table is empty, though widths an
-earlier automatic benchmark saved (`@local.json`) keep precedence over the
-table until the row's recipe changes. In every case a balanced/speed row still
-gets its precision-only benchmark. A machine whose automatic benchmark fails
-runs the row untuned (and on its first supported format) rather than never.
+machine's card supports. On a processor that supports negotiated benchmark modes,
+first use runs a single fixed-width **Quick estimate** on the machine's existing
+settings (excluding disposable sidecar writes, so it is labelled as an estimate and
+may read slightly faster than complete volume processing) and releases the machine
+hold so OCR starts on existing settings right away. The full search (or
+precision-only search where pools are already set) is scheduled for idle time, yields
+without penalty when new OCR work arrives, backs off on failure, and writes the
+authoritative result to `<storage>/processors/` (and `<storage>/.ocr-bench.json` on
+this server) once it completes with full coverage. A machine that already has hand-set
+pools gets no width benchmark; a balanced/speed row still gets its precision-only
+benchmark. A machine whose automatic benchmark fails runs the row untuned (and on its
+first supported format) rather than never.
 
-An automatic benchmark holds that machine's volumes until it ends, so it is
-bounded: no trial starts more than 120 seconds after it began, and the best
-setting measured by then is used (the trial running at that moment finishes,
-about 20 seconds more). A benchmark asked for by hand keeps the full budget
-(900 seconds). Each trial measures a window of at least 20 seconds; the sample
-is fed as one run sized from the rate measured so far (with a margin), the
-next trial starts at that size, and a run stops as soon as its window is full.
+In the admin panel, **Quick estimate** runs a single fixed-width preview on current
+settings without tuning or saving, while **Full benchmark & tune** (and manual API
+requests without `mode: "quick"`) runs the complete search with the full budget
+(900 seconds). Each full trial measures a window of at least 20 seconds; the sample
+is fed as one run sized from the rate measured so far (with a margin), the next trial
+starts at that size, and a run stops as soon as its window is full. If a full search
+hits its time budget before every required phase completes, it is marked incomplete
+and leaves existing saved settings untouched.
 
 #### Concurrency
 
@@ -2003,8 +2008,8 @@ processor is connected, a saved generation's card has a **Machine** select:
 All machines (the default), this server, and each connected processor. Pick
 a machine and its Device select lists that machine's cards, **Save for …**
 stores the pools in that machine's profile (never in `config.yaml`), and
-**Benchmark & tune** runs on it; with All machines the table is the row's
-own and **Benchmark & tune** benchmarks every machine. A processor with no saved values uses the
+**Quick estimate** / **Full benchmark & tune** runs on it; with All machines the table is the row's
+own and those actions run on every eligible machine. A processor with no saved values uses the
 generation's own table (or what autobench found). Changing a row's engine,
 detector or patch budget makes every machine measure it afresh.
 

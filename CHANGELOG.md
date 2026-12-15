@@ -3,6 +3,20 @@
 ## [Unreleased]
 
 ### Changed
+- **First-use benchmarks start with a quick estimate and confirm in full when idle.**
+  With `ocr.autobench` enabled on a processor that negotiates `bench-modes-v1`, first
+  use runs a single fixed-width quick estimate on existing settings (excluding
+  disposable sidecar writes, labelled as an estimate) and releases the machine so OCR
+  starts right away. The full search (or precision-only search where pools are set)
+  runs when the machine is idle, yields immediately to arriving OCR work, and stores
+  the confirmed settings only once every required phase completes. The admin panel now
+  offers **Quick estimate** alongside **Full benchmark & tune**, and server-side
+  validation prevents partial, quick, precision-only or unverified legacy results from
+  overwriting saved settings or enabling **Apply**.
+- **Volume ETA estimation borrows the pending queue without deep-copying it.**
+  Per-volume outlook and queue planning pass borrowed pending entries to the planner so
+  the queue's median page count still covers every waiting volume while cloning only
+  the entries emitted up to the target.
 - **OCR and the server use less memory, and some paths are faster.** This is a
   memory and speed pass over the PP-OCR, VLM, Torch and ncnn pipelines, WebDAV, the
   library index, the OCR queue, analytics and the catalog. It gives the same OCR

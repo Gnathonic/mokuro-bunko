@@ -356,28 +356,50 @@ and then reads every queued volume of that generation.
 Benchmarks **queue**: each request is accepted with its position in its
 machine's line and they run one at a time per machine. A row that has never
 been saved is benchmarked under a `draft-*` key whose result lives in memory
-only. `.ocr-bench.json` keeps the last full benchmark of each saved row on
-the library's own hardware; applying it is `pools = best`, and `{}` means
-the derivation already wins. Every benchmark of a saved row also writes a
-summary (pages/s, startup, host) into that machine's profile; a processor's
-full result is kept in memory only.
+only. `.ocr-bench.json` keeps the last verified complete full benchmark of each
+saved row on the library's own hardware; applying it is `pools = best`, and
+`{}` means the derivation already wins. Every verified complete benchmark of a
+saved row also writes a summary (pages/s, startup, host) into that machine's
+profile; a processor's full result is kept in memory only. A benchmark result
+carries an explicit `outcome` (`complete`, `estimate`, `incomplete` or
+`unverified`) and per-phase `coverage`, validated on the server before storing
+or enabling **Apply**: incomplete runs, quick estimates and precision-only runs
+never overwrite saved pools or enable **Apply**, and omitted or unsearched pool
+keys are never turned into `"auto"` resets.
+
+**Quick previews and idle confirmation.** Processors negotiate benchmark mode
+support (`bench-modes-v1`) at registration so older processors and servers stay
+compatible. A `quick` run measures one fixed-width baseline on the machine's
+current pools, pins, resolved placement and supported pick (targeting a 5 s
+stable post-fill window with at least 16 emissions, extending up to 20 s on
+noisy or sparse samples), skips disposable sidecar writes in the preview path
+only, and produces a labelled estimate that is never stored as an authoritative
+result. With `ocr.autobench` on, first use on a capable machine runs a quick
+preview, releases the machine hold once so OCR starts immediately on existing
+settings, and schedules the required full (or precision-only) confirmation for
+the next idle window. Idle confirmation yields without backoff when new OCR
+work arrives, backs off exponentially on failure, and replaces the preview once
+its full search completes. Separate watchdogs bound model loading/warm-up,
+quick measurement and silent stalls. On legacy processors without
+`bench-modes-v1`, quick mode is not sent and ambiguous completions without
+explicit coverage do not auto-promote pools or overwrite existing saved
+settings.
 
 **Autobench.** With `ocr.autobench` on, a `(row, machine)` pair that has
-never been measured is benchmarked before that machine is offered the row's
-volumes, and the widths found are stored in that machine's profile
-(`processors/<name>.json`, or `processors/@local.json` for the library's own
-hardware), never in `config.yaml`. On the library's own hardware a row with
-hand-set pools is not width-tuned; it still gets a precision-only autobench
-when its mode needs a precision pick. A pair whose benchmark cannot be had
-runs untuned rather than never. Until a pair is measured, the machine's claims
-pass over that row's volumes without reading the library for them, so a
-processor waiting for its benchmarks costs a large queue nothing. A processor
-that drops off keeps its queued autobench runs for 10 minutes: back with the
-same host and catalog, it carries on where it was, with the sample already
-packed, and no benchmark is asked for again. Back changed, or later, it is
-measured afresh. While a run waits for its machine, the benchmark API shows it
-as queued (`waiting_for_machine`) and cancels it, and a server that stops ends
-every such run and removes its sample.
+never been measured gets its preview and idle full confirmation (with widths
+stored in `processors/<name>.json`, or `processors/@local.json` for the
+library's own hardware, never in `config.yaml`). On the library's own hardware
+a row with hand-set pools is not width-tuned; it still gets a precision-only
+confirmation when its mode needs a precision pick. A pair whose benchmark
+cannot be had runs untuned rather than never. Until a pair is previewed or
+measured, the machine's claims pass over that row's volumes without reading the
+library for them, so a processor waiting for its benchmarks costs a large queue
+nothing. A processor that drops off keeps its queued first-use autobench runs
+for 10 minutes: back with the same host and catalog, it carries on where it
+was, with the sample already packed, and no benchmark is asked for again. Back
+changed, or later, it is measured afresh. While a run waits for its machine,
+the benchmark API shows it as queued (`waiting_for_machine`) and cancels it,
+and a server that stops ends every such run and removes its sample.
 
 ## Remote processors
 
