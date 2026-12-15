@@ -41,6 +41,9 @@
 - **Unsealed sidecars skip full seal JSON parsing** via a sound lexical pre-scan
   inside the seal reader itself, preserving exact handling of Unicode-escaped
   keys, BOMs, non-standard JSON numbers, and duplicate blocks.
+- **Sidecar facts extraction streams both JSON readers** without building page
+  block trees in memory, while validating every skipped token with each reader's
+  own grammar, numeric bounds, and nesting limits.
 - **Dependencies are up to date.** bcrypt 0.19 (passwords set with any earlier
   release, 0.5.x included, sign in as before) and nine smaller updates, plus the image
   the libtorch packs are built in.

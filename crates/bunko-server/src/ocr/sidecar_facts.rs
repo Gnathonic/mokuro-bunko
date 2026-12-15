@@ -41,7 +41,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bunko_db::{Database, SidecarFactsKey};
-use bunko_library::pyjson::{self, JsonNum, JsonObject, JsonValue};
+use bunko_library::pyjson::{self, JsonNum, JsonObject, SidecarObjectView};
 use bunko_store::{Meta, Version, fs};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -129,7 +129,8 @@ fn names_digest<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
 }
 
 impl PageFacts {
-    fn of(pages: &[JsonValue]) -> PageFacts {
+    #[cfg(test)]
+    fn of(pages: &[bunko_library::pyjson::JsonValue]) -> PageFacts {
         let named: Vec<Option<&str>> = pages
             .iter()
             .map(|p| {
@@ -138,13 +139,22 @@ impl PageFacts {
                     .and_then(|v| v.as_str())
             })
             .collect();
+        PageFacts::from_names(&named)
+    }
+
+    fn from_owned_names(pages: &[Option<String>]) -> PageFacts {
+        let named: Vec<Option<&str>> = pages.iter().map(Option::as_deref).collect();
+        PageFacts::from_names(&named)
+    }
+
+    fn from_names(named: &[Option<&str>]) -> PageFacts {
         let distinct: BTreeSet<&str> = named.iter().flatten().copied().collect();
         PageFacts {
-            count: pages.len(),
+            count: named.len(),
             all_named: named.iter().all(Option::is_some),
             distinct: distinct.len(),
             digest: names_digest(distinct.iter().copied()),
-            repeated: (distinct.len() < pages.len())
+            repeated: (distinct.len() < named.len())
                 .then(|| distinct.iter().map(|n| n.to_string()).collect()),
         }
     }
@@ -191,6 +201,7 @@ impl BlockFacts {
 }
 
 impl ObjectFacts {
+    #[cfg(test)]
     pub fn of(data: &JsonObject) -> ObjectFacts {
         ObjectFacts {
             edited: data.get("edited").and_then(|v| v.as_object()).is_some(),
@@ -208,14 +219,211 @@ impl ObjectFacts {
                 .map(PageFacts::of),
         }
     }
+
+    fn from_view(view: SidecarObjectView) -> ObjectFacts {
+        ObjectFacts {
+            edited: view.edited_is_object,
+            block: view.ocr_engine.as_ref().map(BlockFacts::of),
+            version: view.has_non_empty_version,
+            pages: view.pages.as_deref().map(PageFacts::from_owned_names),
+        }
+    }
 }
 
 impl JsonFacts {
+    #[cfg(test)]
     fn of(data: &Value) -> JsonFacts {
         JsonFacts {
             edited: data.get("edited").is_some(),
             engine: super::upgrade::engine_of(data),
         }
+    }
+
+    /// Parse `JsonFacts` via `serde_json` without allocating a `Value` DOM for `pages`
+    /// or other discarded subtrees. Every skipped value is consumed through
+    /// `deserialize_any` (never `IgnoredAny`), preserving `serde_json::Value`'s exact
+    /// number range checks (`1e999`, `NaN`), string escapes, nesting limit (128), and
+    /// trailing-token checks.
+    fn parse_streamed(bytes: &[u8]) -> Option<JsonFacts> {
+        struct ValidatingKey;
+        impl<'de> serde::Deserialize<'de> for ValidatingKey {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct KeyVisitor;
+                impl<'de> serde::de::Visitor<'de> for KeyVisitor {
+                    type Value = ValidatingKey;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("a JSON object key")
+                    }
+                    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                        Ok(ValidatingKey)
+                    }
+                    fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+                        Ok(ValidatingKey)
+                    }
+                }
+                d.deserialize_str(KeyVisitor)
+            }
+        }
+
+        struct ValidatingDiscard;
+        impl<'de> serde::Deserialize<'de> for ValidatingDiscard {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct DiscardVisitor;
+                impl<'de> serde::de::Visitor<'de> for DiscardVisitor {
+                    type Value = ValidatingDiscard;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("any valid JSON value")
+                    }
+                    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                        Ok(ValidatingDiscard)
+                    }
+                    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                        Ok(ValidatingDiscard)
+                    }
+                    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                        Ok(ValidatingDiscard)
+                    }
+                    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                        Ok(ValidatingDiscard)
+                    }
+                    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                        Ok(ValidatingDiscard)
+                    }
+                    fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+                        Ok(ValidatingDiscard)
+                    }
+                    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                        Ok(ValidatingDiscard)
+                    }
+                    fn visit_none<E>(self) -> Result<Self::Value, E> {
+                        Ok(ValidatingDiscard)
+                    }
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while seq.next_element::<ValidatingDiscard>()?.is_some() {}
+                        Ok(ValidatingDiscard)
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while map
+                            .next_entry::<ValidatingKey, ValidatingDiscard>()?
+                            .is_some()
+                        {}
+                        Ok(ValidatingDiscard)
+                    }
+                }
+                d.deserialize_any(DiscardVisitor)
+            }
+        }
+
+        struct RootKey<'de>(std::borrow::Cow<'de, str>);
+        impl<'de> serde::Deserialize<'de> for RootKey<'de> {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct RootKeyVisitor;
+                impl<'de> serde::de::Visitor<'de> for RootKeyVisitor {
+                    type Value = RootKey<'de>;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("a top-level JSON key")
+                    }
+                    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+                        Ok(RootKey(std::borrow::Cow::Borrowed(v)))
+                    }
+                    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                        Ok(RootKey(std::borrow::Cow::Owned(v.to_owned())))
+                    }
+                    fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                        Ok(RootKey(std::borrow::Cow::Owned(v)))
+                    }
+                }
+                d.deserialize_str(RootKeyVisitor)
+            }
+        }
+
+        struct StreamedJson(JsonFacts);
+        impl<'de> serde::Deserialize<'de> for StreamedJson {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct RootVisitor;
+                impl<'de> serde::de::Visitor<'de> for RootVisitor {
+                    type Value = StreamedJson;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("any valid JSON value")
+                    }
+                    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                        Ok(StreamedJson(JsonFacts::default()))
+                    }
+                    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                        Ok(StreamedJson(JsonFacts::default()))
+                    }
+                    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                        Ok(StreamedJson(JsonFacts::default()))
+                    }
+                    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                        Ok(StreamedJson(JsonFacts::default()))
+                    }
+                    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                        Ok(StreamedJson(JsonFacts::default()))
+                    }
+                    fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+                        Ok(StreamedJson(JsonFacts::default()))
+                    }
+                    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                        Ok(StreamedJson(JsonFacts::default()))
+                    }
+                    fn visit_none<E>(self) -> Result<Self::Value, E> {
+                        Ok(StreamedJson(JsonFacts::default()))
+                    }
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        while seq.next_element::<ValidatingDiscard>()?.is_some() {}
+                        Ok(StreamedJson(JsonFacts::default()))
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let mut edited = false;
+                        let mut ocr_engine: Option<Value> = None;
+                        while let Some(RootKey(key)) = map.next_key::<RootKey<'de>>()? {
+                            match key.as_ref() {
+                                "edited" => {
+                                    edited = true;
+                                    let _ = map.next_value::<ValidatingDiscard>()?;
+                                }
+                                "ocr_engine" => {
+                                    ocr_engine = Some(map.next_value::<Value>()?);
+                                }
+                                _ => {
+                                    let _ = map.next_value::<ValidatingDiscard>()?;
+                                }
+                            }
+                        }
+                        let engine = ocr_engine
+                            .as_ref()
+                            .and_then(Value::as_object)
+                            .and_then(|b| {
+                                let id = b
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .filter(|id| !id.is_empty())?
+                                    .to_string();
+                                Some((id, super::upgrade::block_revision(b)))
+                            });
+                        Ok(StreamedJson(JsonFacts { edited, engine }))
+                    }
+                }
+                d.deserialize_any(RootVisitor)
+            }
+        }
+
+        serde_json::from_slice::<StreamedJson>(super::upgrade::strip_bom(bytes))
+            .ok()
+            .map(|s| s.0)
     }
 }
 
@@ -224,14 +432,10 @@ impl SidecarFacts {
     pub fn of(bytes: &[u8]) -> SidecarFacts {
         let object = std::str::from_utf8(bytes)
             .ok()
-            .and_then(|text| pyjson::parse(pyjson::strip_bom(text)).ok())
-            .and_then(|v| match v {
-                JsonValue::Object(data) => Some(ObjectFacts::of(&data)),
-                _ => None,
-            });
-        let json = serde_json::from_slice::<Value>(super::upgrade::strip_bom(bytes))
-            .ok()
-            .map(|d| JsonFacts::of(&d));
+            .and_then(|text| pyjson::parse_sidecar_object(pyjson::strip_bom(text)).ok())
+            .flatten()
+            .map(ObjectFacts::from_view);
+        let json = JsonFacts::parse_streamed(bytes);
         SidecarFacts {
             object,
             json,
@@ -900,7 +1104,7 @@ mod tests {
             .ok()
             .and_then(|text| pyjson::parse(pyjson::strip_bom(text)).ok())
             .and_then(|v| match v {
-                JsonValue::Object(data) => Some(ObjectFacts::of(&data)),
+                bunko_library::pyjson::JsonValue::Object(data) => Some(ObjectFacts::of(&data)),
                 _ => None,
             });
         let json = serde_json::from_slice::<Value>(super::super::upgrade::strip_bom(bytes))
@@ -972,8 +1176,27 @@ mod tests {
             ),
             ("sealed_tampered", sealed_tampered.into_bytes()),
             ("deep_120", deep(120).into_bytes()),
+            ("deep_126", deep(126).into_bytes()),
+            ("deep_127", deep(127).into_bytes()),
+            ("deep_128", deep(128).into_bytes()),
+            ("deep_129", deep(129).into_bytes()),
             ("deep_135_past_serde", deep(135).into_bytes()),
+            ("deep_510", deep(510).into_bytes()),
+            ("deep_511", deep(511).into_bytes()),
+            ("deep_512", deep(512).into_bytes()),
             ("deep_520_past_pyjson", deep(520).into_bytes()),
+            (
+                "bad_high_surrogate_follow",
+                br#"{"version":"0.2.4","extra":"\ud800\uZZZZ","pages":[]}"#.to_vec(),
+            ),
+            (
+                "valid_surrogate_pair_skipped",
+                br#"{"version":"0.2.4","extra":"\ud83d\ude00","pages":[]}"#.to_vec(),
+            ),
+            (
+                "overflow_in_pages_blocks",
+                br#"{"version":"0.2.4","ocr_engine":{"id":"hayai-nova","revision":1},"pages":[{"img_path":"001.jpg","blocks":[{"font_size":1e999}]}]}"#.to_vec(),
+            ),
             ("empty", b"".to_vec()),
             ("invalid_utf8", b"{\"version\":\"\xff\"}".to_vec()),
             ("top_array", b"[1,2,3]".to_vec()),
