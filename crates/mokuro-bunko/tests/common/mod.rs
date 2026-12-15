@@ -54,6 +54,8 @@ impl Env {
             // counts as a package-managed install, which never self-updates whatever
             // the config says. A test about install kinds sets its own value later.
             .env("MOKURO_INSTALL_KIND", "test-harness")
+            // The waits between the attempts of a failing release read (13 s): none.
+            .env("MOKURO_TEST_RETRY_WAIT_MS", "0")
             .current_dir(self.root());
         if cfg!(windows) {
             // Windows' counterparts of HOME and XDG_DATA_HOME, and SYSTEMROOT, without

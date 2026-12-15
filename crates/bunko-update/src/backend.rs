@@ -22,6 +22,8 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
+use crate::retry::{self, Failure, Retry};
+
 /// `pack.json` format version this build reads and writes.
 pub const PACK_FORMAT: u32 = 1;
 /// The manifest's file name at the top of a pack.
@@ -624,12 +626,9 @@ pub fn installed(root: &Path) -> Vec<(PathBuf, PackManifest)> {
 }
 
 /// Download `url` into `dest`, resuming a partial file, and check size + sha256.
-/// `file://` URLs and plain paths are copied (offline installs, tests).
-///
-/// A transient failure (the connection, the body, a timeout, HTTP 408/429/500/502/503/
-/// 504) is tried again after each of [`RETRY_WAITS`], from where the `.part` file
-/// ends: one dropped connection must not end a multi-gigabyte install. Each retry is
-/// logged as a warning.
+/// `file://` URLs and plain paths are copied (offline installs, tests). Transient
+/// failures are tried again ([`crate::retry`]): [`download_with`] with the default
+/// [`Retry`].
 pub async fn download(
     client: &reqwest::Client,
     url: &str,
@@ -638,25 +637,22 @@ pub async fn download(
     size: u64,
     progress: impl FnMut(u64, u64),
 ) -> Result<()> {
-    download_with_waits(client, url, dest, sha256, size, progress, &RETRY_WAITS).await
+    download_with(client, url, dest, sha256, size, progress, &Retry::default()).await
 }
 
-/// The waits between the attempts of a [`download`]: four attempts in all.
-pub const RETRY_WAITS: [std::time::Duration; 3] = [
-    std::time::Duration::from_secs(1),
-    std::time::Duration::from_secs(3),
-    std::time::Duration::from_secs(9),
-];
-
-/// [`download`] with the waits between attempts given (none in tests).
-async fn download_with_waits(
+/// [`download`] with the attempts and waits of `retry`.
+///
+/// A transient failure (the connection, the body, a timeout, HTTP 408/429/500/502/503/
+/// 504) is tried again from where the `.part` file ends: one dropped connection must
+/// not end a multi-gigabyte install. Each retry is logged as a warning.
+pub async fn download_with(
     client: &reqwest::Client,
     url: &str,
     dest: &Path,
     sha256: &str,
     size: u64,
     mut progress: impl FnMut(u64, u64),
-    waits: &[std::time::Duration],
+    retry: &Retry,
 ) -> Result<()> {
     if dest.is_file()
         && let Ok(got) = sha256_file(dest)
@@ -684,35 +680,77 @@ async fn download_with_waits(
             .map(|e| format!("{}.", e.to_string_lossy()))
             .unwrap_or_default()
     ));
-    let total = waits.len() as u32 + 1;
-    let mut attempts = 0u32;
+    // A whole part left by an earlier run that stopped before checking it: checked,
+    // not asked for (`Range: bytes=<size>-` gets 416, run after run). With the wrong
+    // bytes it is deleted and the file is downloaded afresh.
+    if saved_len(&part)? == size {
+        match finish(url, &part, dest, sha256, size) {
+            Ok(()) => {
+                progress(size, size);
+                return Ok(());
+            }
+            Err(PackError::Checksum { .. } | PackError::Size { .. }) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let mut attempts = retry.start();
+    // The previous answer to a resume did not fit the saved bytes: ask for the whole
+    // file once (the saved bytes stay until a 200 replaces them).
+    let mut from_zero = false;
     loop {
-        attempts += 1;
-        let e = match fetch_part(client, url, &part, size, &mut progress).await {
+        let have = saved_len(&part)?;
+        if have == size {
+            break;
+        }
+        attempts.begin();
+        let from = if std::mem::take(&mut from_zero) {
+            0
+        } else {
+            have
+        };
+        let failure = match fetch_part(client, url, &part, from, size, &mut progress).await {
             Ok(()) => break,
             Err(Attempt::Local(e)) => return Err(e),
-            Err(Attempt::Http(e)) => e,
+            Err(Attempt::Failed(f)) => f,
+            Err(Attempt::Restart(f)) => {
+                from_zero = true;
+                f
+            }
         };
-        let message = with_causes(&e);
-        let Some(wait) = waits
-            .get(attempts as usize - 1)
-            .filter(|_| is_transient(&e))
-        else {
-            return Err(PackError::Http { message, attempts });
-        };
-        tracing::warn!(
-            "download attempt {attempts} of {total} failed: {message}; trying again in {} s",
-            wait.as_secs()
-        );
-        tokio::time::sleep(*wait).await;
+        // Every byte arrived before the failure: check the part, ask for nothing more.
+        if saved_len(&part)? == size {
+            break;
+        }
+        if !attempts.again("download", &failure).await {
+            return Err(PackError::Http {
+                message: failure.message,
+                attempts: attempts.made(),
+            });
+        }
     }
-    let got = sha256_file(&part)?;
+    finish(url, &part, dest, sha256, size)
+}
+
+/// Checks a complete `part` and renames it to `dest`; a part that fails the check is
+/// deleted.
+fn finish(url: &str, part: &Path, dest: &Path, sha256: &str, size: u64) -> Result<()> {
+    let got = sha256_file(part)?;
     if let Err(e) = check(url, got, sha256, size) {
-        let _ = std::fs::remove_file(&part);
+        let _ = std::fs::remove_file(part);
         return Err(e);
     }
-    std::fs::rename(&part, dest)?;
+    std::fs::rename(part, dest)?;
     Ok(())
+}
+
+/// The bytes of `part` saved so far. Only a missing part means none: any other error
+/// reading it is a local error, not a reason to download again.
+fn saved_len(part: &Path) -> std::io::Result<u64> {
+    match std::fs::metadata(part) {
+        Ok(m) => Ok(m.len()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e),
+    }
 }
 
 /// Why one attempt of a download ended early.
@@ -720,7 +758,25 @@ enum Attempt {
     /// A local file error: never tried again.
     Local(PackError),
     /// The request or the transfer failed.
-    Http(reqwest::Error),
+    Failed(Failure),
+    /// The answer to a resume does not continue the saved bytes; nothing was written.
+    /// The next attempt asks for the whole file.
+    Restart(Failure),
+}
+
+/// The start and the total (when given) of a `Content-Range: bytes S-E/T` header.
+fn content_range(value: &str) -> Option<(u64, Option<u64>)> {
+    let (span, total) = value.trim().strip_prefix("bytes ")?.split_once('/')?;
+    let (start, end) = span.split_once('-')?;
+    let (start, end): (u64, u64) = (start.trim().parse().ok()?, end.trim().parse().ok()?);
+    if end < start {
+        return None;
+    }
+    let total = match total.trim() {
+        "*" => None,
+        t => Some(t.parse().ok()?),
+    };
+    Some((start, total))
 }
 
 impl From<std::io::Error> for Attempt {
@@ -729,17 +785,18 @@ impl From<std::io::Error> for Attempt {
     }
 }
 
-/// One request for `url`: continues `part` with a `Range` request when it holds a
-/// beginning (starts over when the server answers 200 instead of 206). The bytes that
-/// arrived before a failure stay in `part` for the next attempt.
+/// One request for `url`: continues `part` from byte `have` with a `Range` request
+/// (starts over when the server answers 200 instead of 206; a 206 must start at
+/// `have` and, when it says, be of `size` bytes in all). The bytes that arrived before
+/// a failure stay in `part` for the next attempt.
 async fn fetch_part(
     client: &reqwest::Client,
     url: &str,
     part: &Path,
+    mut have: u64,
     size: u64,
     progress: &mut impl FnMut(u64, u64),
 ) -> std::result::Result<(), Attempt> {
-    let mut have = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
     if have > size {
         std::fs::remove_file(part)?;
         have = 0;
@@ -748,12 +805,34 @@ async fn fetch_part(
     if have > 0 {
         req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
     }
-    let mut resp = req
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(Attempt::Http)?;
-    let resumed = have > 0 && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+    let failed = |e: reqwest::Error, after| Attempt::Failed(Failure::http(&e, after));
+    let mut resp = req.send().await.map_err(|e| failed(e, None))?;
+    let after = retry::retry_after(&resp);
+    if let Err(e) = resp.error_for_status_ref() {
+        return Err(failed(e, after));
+    }
+    let resumed = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+    if resumed {
+        let header = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok());
+        let fits = header
+            .and_then(content_range)
+            .is_some_and(|(start, total)| {
+                have > 0 && start == have && total.is_none_or(|t| t == size)
+            });
+        if !fits {
+            return Err(Attempt::Restart(Failure {
+                message: format!(
+                    "{url}: asked for the bytes from {have} on, answered 206 with Content-Range {}",
+                    header.unwrap_or("(none)")
+                ),
+                transient: true,
+                retry_after: None,
+            }));
+        }
+    }
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(resumed)
@@ -770,39 +849,12 @@ async fn fetch_part(
                 progress(done, size);
             }
             Ok(None) => break Ok(()),
-            Err(e) => break Err(Attempt::Http(e)),
+            Err(e) => break Err(failed(e, None)),
         }
     };
     // Also after a failure: what arrived is where the next attempt continues.
     out.flush()?;
     read
-}
-
-/// Whether another attempt may succeed: a failed connection, request, body or
-/// timeout, or a status that says "later" (408, 429, 500, 502, 503, 504). Not another
-/// 4xx (a missing asset stays missing), nor a bad URL or redirect loop.
-fn is_transient(e: &reqwest::Error) -> bool {
-    if let Some(status) = e.status() {
-        return matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504);
-    }
-    !e.is_builder()
-        && !e.is_redirect()
-        && (e.is_connect() || e.is_request() || e.is_body() || e.is_decode() || e.is_timeout())
-}
-
-/// `e` and its sources, `: `-separated (a source a level already prints is skipped).
-fn with_causes(e: &dyn std::error::Error) -> String {
-    let mut text = e.to_string();
-    let mut next = e.source();
-    while let Some(cause) = next {
-        let t = cause.to_string();
-        if !t.is_empty() && !text.contains(&t) {
-            text.push_str(": ");
-            text.push_str(&t);
-        }
-        next = cause.source();
-    }
-    text
 }
 
 /// Swap a verified staging directory into place as `<root>/<name>`.
