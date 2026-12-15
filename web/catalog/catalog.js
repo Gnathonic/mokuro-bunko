@@ -18,6 +18,12 @@ let lastOcrStatusReceivedAtMs = 0;
 // Root-view state, preserved across a series visit and restored on the way back.
 let rootSearchQuery = '';
 let rootScrollY = 0;
+// Precomputed per-item lowercase search fields, invalidated whenever the backing list reloads.
+let seriesSearchTerms = new Map();
+let volumeSearchNames = new Map();
+// Retained root series card nodes, bounded to the current series list and title preference.
+let rootCardCache = new Map();
+let rootCardCachePref = null;
 
 // DOM
 const grid = document.getElementById('catalog-grid');
@@ -397,6 +403,8 @@ async function loadCatalog() {
         const userOverride = localStorage.getItem('mokuro_reader_url');
         readerUrl = userOverride || serverReaderUrl;
         series = data.series || [];
+        rebuildSeriesSearchIndex();
+        invalidateRootCardCache();
         syncPopularOption();
         sortSeries();
         filtered = series;
@@ -453,20 +461,60 @@ function getSeriesFromHash() {
     }
 }
 
+function buildSeriesSearchFields(s) {
+    const terms = [s.name.toLowerCase()];
+    if (s.titles) {
+        const values = Object.values(s.titles);
+        for (let i = 0; i < values.length; i++) {
+            terms.push(String(values[i]).toLowerCase());
+        }
+    }
+    if (s.tag) {
+        terms.push(s.tag.toLowerCase());
+    }
+    const genres = seriesGenres(s);
+    for (let i = 0; i < genres.length; i++) {
+        terms.push(genres[i].toLowerCase());
+    }
+    return terms;
+}
+
+function rebuildSeriesSearchIndex() {
+    seriesSearchTerms = new Map();
+    for (let i = 0; i < series.length; i++) {
+        seriesSearchTerms.set(series[i], buildSeriesSearchFields(series[i]));
+    }
+}
+
+function invalidateRootCardCache() {
+    rootCardCache.clear();
+    rootCardCachePref = null;
+}
+
+function seriesMatchesQuery(s, query) {
+    if (!query) return true;
+    let terms = seriesSearchTerms.get(s);
+    if (!terms) {
+        terms = buildSeriesSearchFields(s);
+        seriesSearchTerms.set(s, terms);
+    }
+    for (let i = 0; i < terms.length; i++) {
+        if (terms[i].includes(query)) return true;
+    }
+    return false;
+}
+
 // Filter series (root view) — matches the folder name and every known title
 function filterSeries(query) {
-    const matchesQuery = s => {
-        if (!query) return true;
-        if (s.name.toLowerCase().includes(query)) return true;
-        if (s.titles && Object.values(s.titles).some(t => String(t).toLowerCase().includes(query))) {
-            return true;
-        }
-        if (s.tag && s.tag.toLowerCase().includes(query)) return true;
-        return seriesGenres(s).some(g => g.toLowerCase().includes(query));
-    };
-    const matchesGenre = s => !activeGenre || seriesGenres(s).includes(activeGenre);
-    const matchesDamage = s => !damagedOnly || seriesDamagedVolumes(s) > 0;
-    filtered = series.filter(s => matchesQuery(s) && matchesGenre(s) && matchesDamage(s));
+    const out = [];
+    for (let i = 0; i < series.length; i++) {
+        const s = series[i];
+        if (!seriesMatchesQuery(s, query)) continue;
+        if (activeGenre && !seriesGenres(s).includes(activeGenre)) continue;
+        if (damagedOnly && seriesDamagedVolumes(s) <= 0) continue;
+        out.push(s);
+    }
+    filtered = out;
     renderRoot();
 }
 
@@ -475,7 +523,17 @@ function filterVolumes(query) {
     if (!query) {
         filteredVolumes = currentVolumes;
     } else {
-        filteredVolumes = currentVolumes.filter(v => v.name.toLowerCase().includes(query));
+        const out = [];
+        for (let i = 0; i < currentVolumes.length; i++) {
+            const v = currentVolumes[i];
+            let lower = volumeSearchNames.get(v);
+            if (lower === undefined) {
+                lower = v.name.toLowerCase();
+                volumeSearchNames.set(v, lower);
+            }
+            if (lower.includes(query)) out.push(v);
+        }
+        filteredVolumes = out;
     }
     renderVolumes();
 }
@@ -517,6 +575,10 @@ async function openSeries(seriesName, fromPopState) {
         currentView = 'series';
         currentSeries = data;
         currentVolumes = data.volumes || [];
+        volumeSearchNames = new Map();
+        for (let i = 0; i < currentVolumes.length; i++) {
+            volumeSearchNames.set(currentVolumes[i], currentVolumes[i].name.toLowerCase());
+        }
         filteredVolumes = currentVolumes;
         renderBreadcrumb();
         updateToolbarForView();
@@ -570,17 +632,185 @@ function renderSeriesCardHtml(s, chain) {
         '</div></div>';
 }
 
+function reconcileRootGrid(nextNodes, nextSet) {
+    const curChildren = grid.children;
+    if (curChildren.length === nextNodes.length) {
+        let same = true;
+        for (let i = 0; i < nextNodes.length; i++) {
+            if (curChildren[i] !== nextNodes[i]) {
+                same = false;
+                break;
+            }
+        }
+        if (same) return;
+    }
+
+    // If the grid does not currently hold root series cards (empty, loading, or volume cards),
+    // swap in all cached/new cards in one fragment operation.
+    if (curChildren.length === 0
+        || !curChildren[0].classList.contains('volume-card')
+        || curChildren[0].dataset.volume !== undefined) {
+        const frag = document.createDocumentFragment();
+        for (let i = 0; i < nextNodes.length; i++) {
+            frag.appendChild(nextNodes[i]);
+        }
+        grid.replaceChildren(frag);
+        return;
+    }
+
+    // Remove cards that no longer match while leaving surviving cards attached.
+    let child = grid.firstElementChild;
+    while (child) {
+        const next = child.nextElementSibling;
+        if (!nextSet.has(child)) {
+            child.remove();
+        }
+        child = next;
+    }
+
+    if (!grid.firstElementChild) {
+        const frag = document.createDocumentFragment();
+        for (let i = 0; i < nextNodes.length; i++) {
+            frag.appendChild(nextNodes[i]);
+        }
+        grid.appendChild(frag);
+        return;
+    }
+
+    // Sync order in place, batching runs of newly attached cards into a DocumentFragment.
+    let cursor = grid.firstElementChild;
+    let i = 0;
+    while (i < nextNodes.length) {
+        const node = nextNodes[i];
+        if (node === cursor) {
+            cursor = cursor.nextElementSibling;
+            i++;
+        } else if (!node.isConnected) {
+            const frag = document.createDocumentFragment();
+            while (i < nextNodes.length && nextNodes[i] !== cursor && !nextNodes[i].isConnected) {
+                frag.appendChild(nextNodes[i]);
+                i++;
+            }
+            grid.insertBefore(frag, cursor);
+        } else {
+            grid.insertBefore(node, cursor);
+            i++;
+        }
+    }
+}
+
 // Render root (series grid)
 function renderRoot() {
     if (filtered.length === 0) {
-        grid.innerHTML = '';
+        grid.replaceChildren();
         empty.style.display = 'block';
         return;
     }
 
     empty.style.display = 'none';
-    const chain = TITLE_PROGRESSIONS[getTitlePref()];
-    grid.innerHTML = filtered.map(s => renderSeriesCardHtml(s, chain)).join('');
+    const pref = getTitlePref();
+    const chain = TITLE_PROGRESSIONS[pref];
+    if (rootCardCachePref !== pref) {
+        rootCardCache.clear();
+        rootCardCachePref = pref;
+    }
+    if (rootCardCache.size > series.length) {
+        const validNames = new Set();
+        for (let i = 0; i < series.length; i++) validNames.add(series[i].name);
+        for (const key of rootCardCache.keys()) {
+            if (!validNames.has(key)) rootCardCache.delete(key);
+        }
+    }
+
+    if (rootCardCache.size === 0) {
+        const htmlParts = new Array(filtered.length);
+        const metas = new Array(filtered.length);
+        for (let i = 0; i < filtered.length; i++) {
+            const s = filtered[i];
+            const title = displayTitleWithChain(s, chain);
+            const volumeCount = s.volume_count || 0;
+            const cover = s.cover || null;
+            const score = (s.community && typeof s.community.score === 'number') ? s.community.score : null;
+            const damagedVolumes = seriesDamagedVolumes(s);
+            const missingPages = damagedVolumes > 0 ? seriesMissingPages(s) : 0;
+            metas[i] = { name: s.name, title, volumeCount, cover, score, damagedVolumes, missingPages };
+            htmlParts[i] = renderSeriesCardHtml(s, chain);
+        }
+        grid.innerHTML = htmlParts.join('');
+        const children = grid.children;
+        for (let i = 0; i < metas.length && i < children.length; i++) {
+            const m = metas[i];
+            if (!rootCardCache.has(m.name)) {
+                rootCardCache.set(m.name, {
+                    title: m.title,
+                    volumeCount: m.volumeCount,
+                    cover: m.cover,
+                    score: m.score,
+                    damagedVolumes: m.damagedVolumes,
+                    missingPages: m.missingPages,
+                    node: children[i],
+                });
+            }
+        }
+        return;
+    }
+
+    const nextNodes = new Array(filtered.length);
+    const usedNodes = new Set();
+    const missingIndices = [];
+    const missingHtml = [];
+    const missingMetas = [];
+
+    for (let i = 0; i < filtered.length; i++) {
+        const s = filtered[i];
+        const title = displayTitleWithChain(s, chain);
+        const volumeCount = s.volume_count || 0;
+        const cover = s.cover || null;
+        const score = (s.community && typeof s.community.score === 'number') ? s.community.score : null;
+        const damagedVolumes = seriesDamagedVolumes(s);
+        const missingPages = damagedVolumes > 0 ? seriesMissingPages(s) : 0;
+        const cached = rootCardCache.get(s.name);
+        if (cached
+            && !usedNodes.has(cached.node)
+            && cached.title === title
+            && cached.volumeCount === volumeCount
+            && cached.cover === cover
+            && cached.score === score
+            && cached.damagedVolumes === damagedVolumes
+            && cached.missingPages === missingPages) {
+            nextNodes[i] = cached.node;
+            usedNodes.add(cached.node);
+        } else {
+            missingIndices.push(i);
+            missingHtml.push(renderSeriesCardHtml(s, chain));
+            missingMetas.push({ name: s.name, title, volumeCount, cover, score, damagedVolumes, missingPages });
+        }
+    }
+
+    if (missingIndices.length > 0) {
+        const tpl = document.createElement('template');
+        tpl.innerHTML = missingHtml.join('');
+        const created = [...tpl.content.children];
+        for (let j = 0; j < missingIndices.length; j++) {
+            const node = created[j];
+            const m = missingMetas[j];
+            nextNodes[missingIndices[j]] = node;
+            usedNodes.add(node);
+            if (!rootCardCache.has(m.name) || rootCardCache.get(m.name).node !== node) {
+                rootCardCache.set(m.name, {
+                    title: m.title,
+                    volumeCount: m.volumeCount,
+                    cover: m.cover,
+                    score: m.score,
+                    damagedVolumes: m.damagedVolumes,
+                    missingPages: m.missingPages,
+                    node,
+                });
+            }
+        }
+    }
+
+    reconcileRootGrid(nextNodes, usedNodes);
 }
 
 // Open a volume in mokuro-reader
