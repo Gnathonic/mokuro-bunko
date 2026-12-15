@@ -1183,6 +1183,8 @@ impl Scheduler {
             self.autobench.asked.clear();
         }
         self.bump();
+        // The scan is said in the order it runs in: decided now if anything moved it.
+        self.settle_run_order();
         let jobs = self.candidates(&HashSet::new(), true);
         if !jobs.is_empty() {
             let volumes: HashSet<&str> = jobs.iter().map(|j| &*j.rel).collect();
@@ -1319,7 +1321,7 @@ impl Scheduler {
         }
         self.autobench.asked.clear();
         self.autobench.failed.clear();
-        self.run_order_changed();
+        self.decide_run_order_afresh();
         self.settle_run_order();
         self.bump();
         self.bump_page();

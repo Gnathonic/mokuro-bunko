@@ -1133,6 +1133,28 @@ impl Scheduler {
                     && !eft.skip.contains(j)
                     && !self.returned_by.get(j).is_some_and(|by| by.contains(&pid))
             });
+            if preempt {
+                // The session takes no more of its own row: it drains now, for an
+                // earlier job this machine can start. One it may not retry or cannot
+                // read drains nothing (else each reopening drains again); one whose
+                // pages are still being read holds the lane until they are.
+                let earlier: Vec<Job> = proposed
+                    .iter()
+                    .filter(|j| {
+                        rank.get(&self.job_key(j).generation_id)
+                            .copied()
+                            .unwrap_or(rank.len())
+                            < mine
+                            && *j.gid != *g
+                    })
+                    .cloned()
+                    .collect();
+                match self.earlier_ready(&pid, &earlier) {
+                    Some(true) => return (None, true),
+                    None => return (None, false),
+                    Some(false) => preempt = false,
+                }
+            }
         }
         let mut ordered = proposed.clone();
         if gid.is_none() {
@@ -1252,6 +1274,23 @@ impl Scheduler {
                 (None, preempt)
             }
         }
+    }
+
+    /// Whether machine `pid` could start one of `jobs` now: Some(true) when it may try
+    /// one and reads its pages, None when one waits only for its pages to be read.
+    fn earlier_ready(&mut self, pid: &str, jobs: &[Job]) -> Option<bool> {
+        let mut reading = false;
+        for job in jobs {
+            if !self.may_retry_on(pid, job) {
+                continue;
+            }
+            match self.machine_reading(pid, job) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => reading = true,
+            }
+        }
+        (!reading).then_some(false)
     }
 
     fn take(&mut self, lane: &Lane, machine: &str, job: &Job, row: Generation) {

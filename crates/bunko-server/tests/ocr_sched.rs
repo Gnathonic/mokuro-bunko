@@ -1071,6 +1071,18 @@ fn bench_done_is_completed_and_stored_as_0_5_2_did() {
     );
     assert_eq!(bench["outcome"], "complete");
     assert_eq!(bench["hardware"], h.s.bench_hardware("box"));
+    // What it measured, as the run order compares it: the recipe, the mode it was
+    // asked for, the machine, and the devices its winning trial ran on.
+    assert_eq!(bench["identity"]["hardware"], h.s.bench_hardware("box"));
+    assert_eq!(bench["identity"]["mode"], row.precision.as_str());
+    let pinned: serde_json::Map<String, serde_json::Value> = got["best"]["stage_device"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, v)| v.as_str().is_some_and(|d| !d.is_empty() && d != "auto"))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    assert_eq!(bench["identity"]["placement"], serde_json::Value::Object(pinned));
     let keys: Vec<&str> = bench.keys().map(String::as_str).collect();
     assert_eq!(
         keys,
@@ -1085,6 +1097,7 @@ fn bench_done_is_completed_and_stored_as_0_5_2_did() {
             "verified_by",
             "outcome",
             "hardware",
+            "identity",
             "precision",
             "precision_mode",
             "precision_trials",

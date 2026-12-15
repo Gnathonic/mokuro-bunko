@@ -602,6 +602,9 @@ impl OcrAdmin for OcrControl {
             false,
             false,
         );
+        // A rate measured at another placement no longer counts there: the run order
+        // is decided again.
+        let _ = ask(self, |s| s.run_order_changed());
         Ok(json!({"success": true, "pools": stored}))
     }
 
@@ -712,6 +715,13 @@ impl OcrAdmin for OcrControl {
         ask(self, |s| s.rate_snapshot())
             .map(|r| r.as_ref().clone())
             .unwrap_or_default()
+    }
+
+    fn run_order_in_force(&self, _config: &Config) -> Option<Vec<String>> {
+        ask(self, |s| {
+            (!s.run_order.afresh).then(|| s.run_order.ids.clone())
+        })
+        .flatten()
     }
 
     /// This server (while it does OCR) and every connected processor: the memory each

@@ -21,6 +21,8 @@ struct Facts {
     memory: Vec<(String, MachineMemory)>,
     /// Every `ocr.preset` the scheduler was told of without a change of rows.
     told: Arc<parking_lot::Mutex<Vec<String>>>,
+    /// The order the scheduler keeps in force.
+    in_force: Option<Vec<String>>,
 }
 
 impl OcrAdmin for Facts {
@@ -67,6 +69,9 @@ impl OcrAdmin for Facts {
     }
     fn layer_rates(&self, _c: &Config) -> Vec<MachineRates> {
         self.rates.clone()
+    }
+    fn run_order_in_force(&self, _c: &Config) -> Option<Vec<String>> {
+        self.in_force.clone()
     }
     fn machine_memory(&self, _c: &Config) -> Vec<(String, MachineMemory)> {
         self.memory.clone()
@@ -437,6 +442,8 @@ async fn a_legacy_preset_is_shown_as_itself() {
             .unwrap()
             .ends_with("(older preset)")
     );
+    assert_eq!(legacy["blurb"], bunko_core::presets::LEGACY_BLURB);
+    assert_eq!(legacy["offered"], true);
     assert_eq!(body["run_order"]["reason"], "measured");
     assert_eq!(body["run_order"]["ids"], json!(["g-2", "g-1"]));
     // Custom from the picker: no longer listed, the configured order.
@@ -592,8 +599,16 @@ async fn the_order_follows_measured_speed() {
             .map(|(k, v)| (k.to_string(), RowRate::benchmark(*v)))
             .collect::<HashMap<_, _>>(),
     };
-    // Ids an Everything preset gets from a fresh install: g-1 hayai-nova, g-2
-    // ppocr-manga, g-3 charspot-small, g-4 nar-small, g-5 paddle-manga.
+    // The rows are there already, turned off (as the real snapshot has them: rates
+    // only ever exist for rows that exist): g-1 hayai-nova, g-2 ppocr-manga, g-3
+    // charspot-small, g-4 nar-small, g-5 paddle-manga, as Everything makes them.
+    fn everything_turned_off(c: &mut Config) {
+        c.set_preset("everything").unwrap();
+        for r in c.ocr.generations.iter_mut().filter(|r| !r.primary) {
+            r.enabled = false;
+        }
+        c.ocr.preset = bunko_core::presets::CUSTOM.into();
+    }
     let h = harness(
         Facts {
             rates: vec![
@@ -607,7 +622,10 @@ async fn the_order_follows_measured_speed() {
                         ("g-5", 1.0 / 40.0),
                     ],
                 ),
-                machine("attic", false, &[("g-2", 0.2), ("g-4", 3.0)]),
+                MachineRates {
+                    remembered: true,
+                    ..machine("attic", false, &[("g-2", 0.2), ("g-4", 3.0)])
+                },
             ],
             memory: vec![(
                 "this computer".into(),
@@ -619,7 +637,22 @@ async fn the_order_follows_measured_speed() {
             )],
             ..Facts::default()
         },
-        None,
+        Some(everything_turned_off),
+    );
+    let before: Vec<(String, String, bool)> = rows(&listed(&h).await)
+        .into_iter()
+        .map(|(id, name, on, _)| (id, name, on))
+        .collect();
+    assert_eq!(
+        before,
+        [
+            ("g-1", "hayai-nova", true),
+            ("g-2", "ppocr-manga", false),
+            ("g-3", "charspot-small", false),
+            ("g-4", "nar-small", false),
+            ("g-5", "paddle-manga", false),
+        ]
+        .map(|(i, e, on)| (i.to_string(), e.to_string(), on))
     );
     let (status, body) = preset(&h, json!({"preset": "everything", "dry_run": true})).await;
     assert_eq!(status, 200, "{body}");
@@ -638,6 +671,11 @@ async fn the_order_follows_measured_speed() {
         "paddle-manga",
     ];
     assert_eq!(body["preview"]["order"], json!(run));
+    assert_eq!(
+        body["preview"]["order_ids"],
+        json!(["g-4", "g-3", "g-1", "g-2", "g-5"])
+    );
+    assert_eq!(body["preview"]["primary"], "g-1");
     assert_eq!(body["preview"]["order_reason"], "measured");
     assert_eq!(body["preview"]["configured_order"], json!(configured));
     let (status, body) = preset(&h, json!({"preset": "everything"})).await;
@@ -666,9 +704,12 @@ async fn the_order_follows_measured_speed() {
     assert_eq!(body["layer_rates"]["g-5"]["basis"], "on this computer");
     assert_eq!(
         body["layer_rates"]["g-2"]["basis"],
-        "combined over 2 machines"
+        "combined over 2 machines, 1 not connected"
     );
-    assert_eq!(body["layer_rates"]["g-4"]["basis"], "on attic");
+    assert_eq!(
+        body["layer_rates"]["g-4"]["basis"],
+        "on attic (not connected)"
+    );
     assert_eq!(body["layer_rates"]["g-2"]["local_pages_per_second"], 0.2);
     assert!(body["layer_rates"]["g-4"]["local_pages_per_second"].is_null());
     assert_eq!(body["preset_catalog"]["volume_pages"], 200.0);
@@ -680,6 +721,93 @@ async fn the_order_follows_measured_speed() {
     assert_eq!(body["preset_catalog"]["memory"]["hayai-nova"], json!([]));
     // A warning never blocks: the preset applied.
     assert_eq!(h.saved_config().ocr.preset, "everything");
+}
+
+/// The panel shows the order the scheduler keeps in force: layers within a tenth of
+/// each other keep their places there, so they do here.
+#[tokio::test]
+async fn the_panel_shows_the_order_in_force() {
+    let rates = |g1: f64, g2: f64| {
+        vec![MachineRates {
+            machine: "local".into(),
+            local: true,
+            remembered: false,
+            rates: [("g-1", g1), ("g-2", g2)]
+                .iter()
+                .map(|(k, v)| (k.to_string(), RowRate::benchmark(*v)))
+                .collect(),
+        }]
+    };
+    for (in_force, g1, ids) in [
+        (None, 2.1, ["g-1", "g-2"]),
+        (
+            Some(vec!["g-2".to_string(), "g-1".to_string()]),
+            2.1,
+            ["g-2", "g-1"],
+        ),
+        (
+            Some(vec!["g-2".to_string(), "g-1".to_string()]),
+            2.5,
+            ["g-1", "g-2"],
+        ),
+    ] {
+        let h = harness(
+            Facts {
+                rates: rates(g1, 2.0),
+                in_force: in_force.clone(),
+                ..Facts::default()
+            },
+            None,
+        );
+        let (status, _) = preset(&h, json!({"preset": "light-pair"})).await;
+        assert_eq!(status, 200);
+        let body = listed(&h).await;
+        assert_eq!(body["run_order"]["ids"], json!(ids), "{in_force:?} {g1}");
+    }
+}
+
+/// An older preset whose model class no machine of the library runs any more: its card
+/// says so as any other card does, and in words, no figures.
+#[tokio::test]
+async fn an_older_preset_says_what_it_cannot_run() {
+    fn trio(c: &mut Config) {
+        let p = bunko_core::presets::preset("trio").unwrap();
+        c.ocr.generations = bunko_core::presets::apply_preset(p, &c.ocr.generations).rows;
+        c.ocr.preset = "trio".into();
+    }
+    let h = harness(
+        Facts {
+            classes: Some(vec![LicenseClass::Permissive, LicenseClass::Gpl]),
+            ..Facts::default()
+        },
+        Some(trio),
+    );
+    let body = listed(&h).await;
+    assert_eq!(body["preset"], "trio");
+    let card = body["preset_catalog"]["presets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "trio")
+        .unwrap_or_else(|| panic!("{body}"))
+        .clone();
+    assert_eq!(card["legacy"], true);
+    assert_eq!(card["offered"], false, "{card}");
+    assert!(
+        card["why_not"]
+            .as_str()
+            .unwrap()
+            .ends_with("no machine of this library runs one"),
+        "{card}"
+    );
+    let blurb = card["blurb"].as_str().unwrap();
+    assert!(
+        !blurb.chars().any(|c| c.is_ascii_digit()),
+        "no figures: {blurb}"
+    );
+    // Applying it is refused, as its card says.
+    let (status, _) = preset(&h, json!({"preset": "trio"})).await;
+    assert_eq!(status, 400);
 }
 
 #[tokio::test]

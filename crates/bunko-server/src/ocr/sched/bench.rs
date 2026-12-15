@@ -1588,6 +1588,9 @@ impl Scheduler {
                 bench.insert(k.into(), v.clone());
             }
         }
+        if let Some(identity) = super::run_order::bench_identity(&run.row, &run.data) {
+            bench.insert("identity".into(), identity);
+        }
         if let Some(p) = truthy("precision") {
             bench.insert("precision".into(), p);
         }
@@ -1965,21 +1968,7 @@ impl Scheduler {
     pub fn bench_hardware(&self, machine: &str) -> Value {
         self.machine_by_name(machine)
             .filter(|m| m.connected())
-            .map(|m| {
-                // What the machine is, not which release runs on it: its devices and
-                // the host's processor, card, backend, system and cores.
-                let h = &m.host;
-                json!({
-                    "devices": m.catalog.devices,
-                    "host": {
-                        "cpu": h.cpu,
-                        "gpu": h.gpu,
-                        "backend": h.backend,
-                        "os": h.os,
-                        "cores": h.cores,
-                    },
-                })
-            })
+            .map(|m| super::run_order::hardware_of(&m.host, &m.catalog))
             .unwrap_or(Value::Null)
     }
 

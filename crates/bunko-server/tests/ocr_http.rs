@@ -3250,3 +3250,62 @@ async fn a_start_of_this_servers_ocr_that_fails_is_tried_again_later() {
     stop.cancel();
     ocr.stop().await;
 }
+
+/// A device placement saved for one processor from the admin page: the run order is
+/// decided again at once, since what was measured at the old placement no longer counts
+/// there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_placement_saved_for_a_processor_decides_the_run_order_again() {
+    use bunko_core::presets::RunOrderReason;
+    use bunko_server::admin::ocr::OcrAdmin;
+    let rows = vec![
+        bunko_core::generations::default_generation("g-1"),
+        bunko_core::presets::layer_row("ppocr-manga", "g-2", "ppocr-manga", false),
+    ];
+    let e = env(|c| {
+        c.ocr.generations = rows.clone();
+        c.ocr.preset = "light-pair".into();
+    });
+    let _ops = fake_processor(&e.ocr, "box").await;
+    let reason = e
+        .ocr
+        .ask(|s| {
+            for (id, pps) in [("g-1", 1.0), ("g-2", 2.0)] {
+                let row = s.row(id).unwrap().clone();
+                let bench = json!({"pages_per_second": pps,
+                    "verified_by": bunko_server::ocr::sched::bench_verify::VERIFIED_BY,
+                    "outcome": "complete",
+                    "identity": s.order_identity_of("box", &row)});
+                s.profiles.set_bench(
+                    "box",
+                    id,
+                    bench.as_object().unwrap(),
+                    Some(&row.output_affecting()),
+                );
+            }
+            s.run_order_changed();
+        })
+        .await
+        .and(e.ocr.ask(|s| s.run_order_reason()).await);
+    assert_eq!(reason, Some(RunOrderReason::Measured));
+    let ocr = e.ocr.clone();
+    let config = e.core.config.read().clone();
+    let row = rows[0].clone();
+    tokio::task::spawn_blocking(move || {
+        ocr.set_pools(
+            &config,
+            &row,
+            "box",
+            &json!({"stage_device": {"engine": "cpu"}}),
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        e.ocr.ask(|s| s.run_order_reason()).await,
+        Some(RunOrderReason::Waiting)
+    );
+    e.stop.cancel();
+    e.ocr.stop().await;
+}

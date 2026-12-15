@@ -42,8 +42,17 @@ fn machine_label(m: &MachineRates) -> String {
 /// `run_order`: the rows' ids and names in the order they run, the configured order's,
 /// and why (`configured`, `waiting` for every layer of the preset to be measured, or
 /// `measured`: fastest first).
-pub fn run_order_value(stored: &str, rows: &[Generation], rates: &[MachineRates]) -> Value {
-    let (ids, reason) = presets::effective_order(stored, rows, &combined_rates(rates));
+///
+/// `current` is the order in force, as the scheduler keeps it (None for a list that is
+/// not in force yet, a preview).
+pub fn run_order_value(
+    stored: &str,
+    rows: &[Generation],
+    rates: &[MachineRates],
+    current: Option<&[String]>,
+) -> Value {
+    let (ids, reason) =
+        presets::effective_order_from(stored, rows, &combined_rates(rates), current);
     let name = |id: &String| {
         rows.iter()
             .find(|r| &r.id == id)
@@ -76,7 +85,18 @@ pub fn rate_entry(id: &str, list: &[MachineRates]) -> Value {
     };
     let basis = match measured.as_slice() {
         [(m, _, _)] => format!("on {}", machine_label(m)),
-        many => format!("combined over {} machines", many.len()),
+        many => {
+            // A machine that is not connected still counts: say so.
+            let away = many.iter().filter(|(m, _, _)| m.remembered).count();
+            if away == 0 {
+                format!("combined over {} machines", many.len())
+            } else {
+                format!(
+                    "combined over {} machines, {away} not connected",
+                    many.len()
+                )
+            }
+        }
     };
     let machines: Vec<Value> = measured
         .iter()
@@ -155,51 +175,41 @@ pub fn merge_payload(body: &mut Map<String, Value>, ocr: &dyn OcrAdmin, config: 
     let offered = ocr.license_classes(config);
     let machines = ocr.machine_memory(config);
     let rates = ocr.layer_rates(config);
-    let mut list: Vec<Value> = presets::PRESETS
-        .iter()
-        .map(|p| {
-            let layers: Vec<Value> = p
-                .layers
-                .iter()
-                .map(|l| layer_value(l, &offered, &machines))
-                .collect();
-            let why_not = p
-                .layers
-                .iter()
-                .find_map(|l| presets::class_refusal(l, &offered));
-            json!({
-                "id": p.id,
-                "label": p.label,
-                "blurb": p.blurb,
-                "layers": layers,
-                "offered": why_not.is_none(),
-                "why_not": why_not.map(|w| format!("{w}; no machine of this library runs one")),
-            })
-        })
-        .collect();
-    // A legacy preset of several layers the list still holds is still that preset (its
-    // layers run fastest first once measured): shown as itself, marked as an older one,
-    // beside Custom. A one-layer one (a fresh install's `default`) has no order to
-    // decide and is shown as Custom, as always.
-    if let Some(p) = presets::preset(&config.ocr.preset)
-        .filter(|p| !presets::PRESETS.iter().any(|q| q.id == p.id))
-        .filter(|p| p.layers.len() > 1)
-        .filter(|p| presets::list_matches(p, &config.ocr.generations))
-    {
+    let card = |p: &presets::Preset, label: String, blurb: &str| {
         let layers: Vec<Value> = p
             .layers
             .iter()
             .map(|l| layer_value(l, &offered, &machines))
             .collect();
-        list.push(json!({
+        let why_not = p
+            .layers
+            .iter()
+            .find_map(|l| presets::class_refusal(l, &offered));
+        json!({
             "id": p.id,
-            "label": format!("{} (older preset)", p.label),
-            "blurb": p.blurb,
+            "label": label,
+            "blurb": blurb,
             "layers": layers,
-            "offered": true,
-            "why_not": null,
-            "legacy": true,
-        }));
+            "offered": why_not.is_none(),
+            "why_not": why_not.map(|w| format!("{w}; no machine of this library runs one")),
+        })
+    };
+    let mut list: Vec<Value> = presets::PRESETS
+        .iter()
+        .map(|p| card(p, p.label.to_string(), p.blurb))
+        .collect();
+    // A legacy preset of several layers the list still holds is still that preset (its
+    // layers run fastest first once measured): shown as itself, marked as an older one,
+    // beside Custom, judged like any other card. A one-layer one (a fresh install's
+    // `default`) has no order to decide and is shown as Custom, as always.
+    if let Some(p) = presets::active_legacy(&config.ocr.preset, &config.ocr.generations) {
+        let mut legacy = card(
+            p,
+            format!("{} (older preset)", p.label),
+            presets::LEGACY_BLURB,
+        );
+        legacy["legacy"] = json!(true);
+        list.push(legacy);
     }
     list.push(json!({
         "id": presets::CUSTOM,
@@ -246,7 +256,12 @@ pub fn merge_payload(body: &mut Map<String, Value>, ocr: &dyn OcrAdmin, config: 
     body.insert("layer_rates".into(), Value::Object(layer_rates));
     body.insert(
         "run_order".into(),
-        run_order_value(&config.ocr.preset, &config.ocr.generations, &rates),
+        run_order_value(
+            &config.ocr.preset,
+            &config.ocr.generations,
+            &rates,
+            ocr.run_order_in_force(config).as_deref(),
+        ),
     );
 }
 
@@ -319,7 +334,12 @@ fn preview(
     let configured: Vec<&str> = bunko_core::generations::enabled_generations(&plan.rows)
         .map(|r| r.name.as_str())
         .collect();
-    let run = run_order_value(p.id, &plan.rows, rates);
+    let run = run_order_value(p.id, &plan.rows, rates, None);
+    let primary_id = plan
+        .rows
+        .iter()
+        .find(|r| r.primary && r.runnable())
+        .map(|r| r.id.clone());
     json!({
         "preset": p.id,
         "label": p.label,
@@ -330,6 +350,8 @@ fn preview(
         "downloads": downloads,
         "primary_change": primary,
         "order": run["names"],
+        "order_ids": run["ids"],
+        "primary": primary_id,
         "order_reason": run["reason"],
         "configured_order": configured,
         "changes": !plan.added.is_empty() || !plan.turned_on.is_empty() || !plan.turned_off.is_empty()

@@ -251,20 +251,6 @@ impl Profiles {
         self.read_row(name, generation_id, recipe, Some((mode, formats)))
     }
 
-    /// [`Self::row_for`] on a profile already read ([`Self::load`]): one read of a
-    /// machine's file serves every row of it.
-    pub fn row_in(
-        &self,
-        profile: &Map<String, Value>,
-        name: &str,
-        generation_id: &str,
-        recipe: Option<&(String, String, Option<u32>)>,
-        mode: &str,
-        formats: Formats<'_>,
-    ) -> Option<RowProfile> {
-        self.read_row_in(profile, name, generation_id, recipe, Some((mode, formats)))
-    }
-
     fn read_row(
         &self,
         name: &str,
@@ -273,17 +259,6 @@ impl Profiles {
         judge: Option<(&str, Formats<'_>)>,
     ) -> Option<RowProfile> {
         let profile = self.load(name);
-        self.read_row_in(&profile, name, generation_id, recipe, judge)
-    }
-
-    fn read_row_in(
-        &self,
-        profile: &Map<String, Value>,
-        name: &str,
-        generation_id: &str,
-        recipe: Option<&(String, String, Option<u32>)>,
-        judge: Option<(&str, Formats<'_>)>,
-    ) -> Option<RowProfile> {
         let entry = profile
             .get("rows")?
             .get(generation_id)?
@@ -312,7 +287,7 @@ impl Profiles {
             let supported = match formats {
                 Formats::Known(s) => s,
                 Formats::Recorded => {
-                    recorded = recorded_formats(b, profile, wanted, engine.as_deref());
+                    recorded = recorded_formats(b, &profile, wanted, engine.as_deref());
                     recorded.as_ref()
                 }
             };
@@ -347,9 +322,14 @@ impl Profiles {
     }
 
     /// Every processor with a profile, by the name inside the file.
+    pub fn names(&self) -> Vec<String> {
+        self.named().into_iter().map(|(name, _)| name).collect()
+    }
+
+    /// [`Self::names`], each with its profile as read for that: one read of each file.
     // unmounted: processor profiles are config under the storage dir, not the library.
     #[allow(clippy::disallowed_methods)]
-    pub fn names(&self) -> Vec<String> {
+    pub fn named(&self) -> Vec<(String, Map<String, Value>)> {
         let Ok(rd) = std::fs::read_dir(&self.dir) else {
             return Vec::new();
         };
@@ -360,13 +340,14 @@ impl Profiles {
         paths.sort();
         let mut out = Vec::new();
         for p in paths {
-            if let Some(Value::String(name)) = Self::read(&p).get("name")
+            let profile = Self::read(&p);
+            if let Some(Value::String(name)) = profile.get("name")
                 && !name.is_empty()
                 && name != LOCAL_PROFILE
                 && p.file_name()
                     .is_some_and(|f| f.to_string_lossy() == profile_filename(name))
             {
-                out.push(name.clone());
+                out.push((name.clone(), profile));
             }
         }
         out
@@ -570,6 +551,56 @@ impl Profiles {
                 let skip = history.len().saturating_sub(keep);
                 runs.insert("congestion".into(), Value::Array(history.split_off(skip)));
             }
+        });
+    }
+
+    /// One finished, uncontended volume as the run order reads it (`order_runs`): kept
+    /// beside `runs` with what it ran as (`identity`: recipe, precision mode, hardware,
+    /// device placement). A volume that ran as anything else starts the window again,
+    /// so a rate there only ever describes one way of running the row. `runs` (the
+    /// queue's estimates, the pools) is not touched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_order_run(
+        &self,
+        name: &str,
+        generation_id: &str,
+        recipe: Option<&(String, String, Option<u32>)>,
+        identity: &Value,
+        pages: i64,
+        seconds: f64,
+        now: f64,
+    ) {
+        if pages <= 0 || seconds <= 0.0 {
+            return;
+        }
+        self.update(name, true, |p| {
+            let row = Self::row_entry(p, generation_id, recipe);
+            let same = row
+                .get("order_runs")
+                .and_then(|r| r.get("identity"))
+                .is_some_and(|i| i == identity);
+            if !same {
+                row.insert("order_runs".into(), json!({"identity": identity}));
+            }
+            let Some(runs) = row.get_mut("order_runs").and_then(Value::as_object_mut) else {
+                return;
+            };
+            let volumes = runs.get("volumes").and_then(Value::as_i64).unwrap_or(0) + 1;
+            let total_pages = runs.get("pages").and_then(Value::as_i64).unwrap_or(0) + pages;
+            let total_seconds =
+                runs.get("seconds").and_then(Value::as_f64).unwrap_or(0.0) + seconds;
+            runs.insert("volumes".into(), json!(volumes));
+            runs.insert("pages".into(), json!(total_pages));
+            runs.insert("seconds".into(), json!(total_seconds));
+            let mut recent: Vec<Value> = runs
+                .get("recent")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            recent.push(json!({"pages": pages, "seconds": seconds, "at": now}));
+            let skip = recent.len().saturating_sub(RECENT_VOLUMES);
+            runs.insert("recent".into(), Value::Array(recent.split_off(skip)));
+            runs.insert("last_at".into(), json!(now));
         });
     }
 

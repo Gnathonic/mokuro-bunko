@@ -156,6 +156,21 @@ pub fn displayed_preset(id: &str) -> &'static str {
     PRESETS.iter().find(|p| p.id == id).map_or(CUSTOM, |p| p.id)
 }
 
+/// The older preset `stored` names when the list still holds it and it has layers to
+/// order (a one-layer one, a fresh install's `default`, is shown as Custom): the admin
+/// panel and setup show it as itself, so keeping it keeps its order by measured speed.
+pub fn active_legacy(stored: &str, rows: &[Generation]) -> Option<&'static Preset> {
+    LEGACY
+        .iter()
+        .find(|p| p.id == stored)
+        .filter(|p| p.layers.len() > 1)
+        .filter(|p| list_matches(p, rows))
+}
+
+/// What an older preset's card says (in words: an older preset's own description
+/// compared models by figures this release no longer shows).
+pub const LEGACY_BLURB: &str = "The preset these models were set up with in an earlier release. Keep it to keep its models, run fastest first once each is measured; choose another preset or Custom to change them.";
+
 /// What "Custom" says beside the presets.
 pub const CUSTOM_LABEL: &str = "Custom";
 pub const CUSTOM_BLURB: &str = "Choose individual models and detectors in the editor below.";
@@ -471,6 +486,49 @@ impl RunOrderReason {
 /// rewritten: the configuration keeps its order, and so does everything that names
 /// files.
 pub fn effective_order(
+    stored: &str,
+    rows: &[Generation],
+    rates: &HashMap<String, f64>,
+) -> (Vec<String>, RunOrderReason) {
+    effective_order_from(stored, rows, rates, None)
+}
+
+/// How much faster a later layer must be before it overtakes the one ahead of it in an
+/// order already in force: a tenth. Measured speeds wander; two layers within a tenth
+/// of each other keep their places rather than swap at every finished volume.
+pub const OVERTAKE: f64 = 1.10;
+
+/// [`effective_order`], keeping `current` (the order in force, None at startup or after
+/// a settings or preset change) while it is still acceptable: the same rows, every one
+/// measured, and no row more than [`OVERTAKE`] times as fast as the one just ahead of
+/// it. Only when that fails is the order decided again, strictly fastest first.
+pub fn effective_order_from(
+    stored: &str,
+    rows: &[Generation],
+    rates: &HashMap<String, f64>,
+    current: Option<&[String]>,
+) -> (Vec<String>, RunOrderReason) {
+    let (ids, reason) = strict_order(stored, rows, rates);
+    if reason != RunOrderReason::Measured {
+        return (ids, reason);
+    }
+    let Some(current) = current else {
+        return (ids, reason);
+    };
+    let same_rows = current.len() == ids.len() && ids.iter().all(|id| current.contains(id));
+    let rate = |id: &str| rates.get(id).copied().unwrap_or(0.0);
+    let acceptable = same_rows
+        && current
+            .windows(2)
+            .all(|w| rate(&w[1]) <= rate(&w[0]) * OVERTAKE);
+    if acceptable {
+        (current.to_vec(), reason)
+    } else {
+        (ids, reason)
+    }
+}
+
+fn strict_order(
     stored: &str,
     rows: &[Generation],
     rates: &HashMap<String, f64>,
@@ -1117,6 +1175,63 @@ mod tests {
                 &[("g-1", 9.0), ("g-2", 1.0), ("g-3", 2.0)]
             ),
             (vec!["g-3".into(), "g-2".into()], "measured")
+        );
+    }
+
+    fn kept(
+        rows: &[Generation],
+        r: &[(&str, f64)],
+        current: Option<&[&str]>,
+    ) -> (Vec<String>, &'static str) {
+        let current: Option<Vec<String>> =
+            current.map(|c| c.iter().map(|s| s.to_string()).collect());
+        let (order, why) = effective_order_from(ESSENTIAL, rows, &rates(r), current.as_deref());
+        (order, why.as_str())
+    }
+
+    /// An order in force stays while no layer is more than a tenth faster than the one
+    /// just ahead of it; past that it is decided again, strictly. With no order in
+    /// force (startup, a settings or preset change) it is decided strictly at once.
+    #[test]
+    fn layers_within_a_tenth_keep_their_order() {
+        let rows = essential();
+        let primary_first: &[&str] = &["g-2", "g-3"];
+        // ±5% around the same speed: the order in force stays, either way round.
+        for (a, b) in [(1.0, 1.05), (1.05, 1.0), (1.0, 0.95), (0.95, 1.0)] {
+            assert_eq!(
+                kept(&rows, &[("g-2", a), ("g-3", b)], Some(primary_first)),
+                (vec!["g-2".into(), "g-3".into()], "measured"),
+                "{a} {b}"
+            );
+            assert_eq!(
+                kept(&rows, &[("g-2", a), ("g-3", b)], Some(&["g-3", "g-2"])),
+                (vec!["g-3".into(), "g-2".into()], "measured"),
+                "{a} {b}"
+            );
+        }
+        // Exactly a tenth is still within it; a 15% lead is not.
+        assert_eq!(
+            kept(&rows, &[("g-2", 1.0), ("g-3", 1.10)], Some(primary_first)).0,
+            ["g-2", "g-3"]
+        );
+        assert_eq!(
+            kept(&rows, &[("g-2", 1.0), ("g-3", 1.15)], Some(primary_first)),
+            (vec!["g-3".into(), "g-2".into()], "measured")
+        );
+        // No order in force: strictly fastest first, however close.
+        assert_eq!(
+            kept(&rows, &[("g-2", 1.0), ("g-3", 1.05)], None).0,
+            ["g-3", "g-2"]
+        );
+        // An order in force that is not this list's (a row more or less) is no order.
+        assert_eq!(
+            kept(&rows, &[("g-2", 1.0), ("g-3", 1.05)], Some(&["g-2"])).0,
+            ["g-3", "g-2"]
+        );
+        // Waiting is waiting, whatever was in force.
+        assert_eq!(
+            kept(&rows, &[("g-3", 1.05)], Some(&["g-3", "g-2"])),
+            (vec!["g-2".into(), "g-3".into()], "waiting")
         );
     }
 

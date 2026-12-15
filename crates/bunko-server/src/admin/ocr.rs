@@ -243,6 +243,13 @@ pub trait OcrAdmin: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// The order the scheduler runs the rows in now, when one is in force (it is kept
+    /// while measured speeds stay within a tenth of each other). The default: none.
+    fn run_order_in_force(&self, config: &Config) -> Option<Vec<String>> {
+        let _ = config;
+        None
+    }
+
     /// The memory of each machine that runs OCR for this library, by the name the
     /// panel gives it (`this computer`, a processor's name). The default: none known.
     fn machine_memory(&self, config: &Config) -> Vec<(String, engines::MachineMemory)> {
@@ -765,7 +772,7 @@ pub(super) mod http {
         }
     }
 
-    /// `PUT /api/ocr/generations`: the whole list, in run order.
+    /// `PUT /api/ocr/generations`: the whole list, in its configured order.
     pub async fn replace(s: &AdminState, req: &ApiRequest) -> Response {
         let data = match &req.body {
             Ok(d) => d.clone(),
@@ -774,7 +781,7 @@ pub(super) mod http {
         let Some(rows) = data.get("generations").cloned() else {
             return json_response(
                 400,
-                &json!({"error": "generations is required (a list of rows, in run order)", "row": null, "field": null}),
+                &json!({"error": "generations is required (a list of rows, in their configured order)", "row": null, "field": null}),
             );
         };
         let s2 = s.clone();

@@ -109,7 +109,7 @@ fn model_bytes(model: &str, card: bool) -> Option<u64> {
 }
 
 /// Custom keeps the current rows, including any nonstandard detector choices.
-fn preset_cards(facts: &Value, rows: &[Generation]) -> Vec<Value> {
+fn preset_cards(facts: &Value, rows: &[Generation], current: &str) -> Vec<Value> {
     let offered = classes_of(facts);
     let memory = memory_of(facts);
     let card = facts["card"].as_bool().unwrap_or(false);
@@ -135,12 +135,29 @@ fn preset_cards(facts: &Value, rows: &[Generation]) -> Vec<Value> {
         archive + pack["external_bytes"].as_u64().unwrap_or(0)
     };
     let mut cards = Vec::new();
-    for preset in presets::PRESETS.iter().map(Some).chain([None]) {
+    // An older preset the models still hold is offered as itself, beside the others:
+    // keeping it keeps it (and its order by measured speed), where Custom would not.
+    let legacy = presets::active_legacy(current, rows);
+    for preset in presets::PRESETS
+        .iter()
+        .chain(legacy)
+        .map(Some)
+        .chain([None])
+    {
+        let older = legacy.is_some_and(|l| preset.is_some_and(|p| p.id == l.id));
         let (id, label, blurb, recipes): (_, _, _, Vec<(&str, &str)>) = match preset {
             Some(p) => (
                 p.id,
-                p.label,
-                p.blurb,
+                if older {
+                    format!("{} (older preset)", p.label)
+                } else {
+                    p.label.to_string()
+                },
+                if older {
+                    presets::LEGACY_BLURB
+                } else {
+                    p.blurb
+                },
                 p.layers
                     .iter()
                     .map(|l| {
@@ -153,7 +170,7 @@ fn preset_cards(facts: &Value, rows: &[Generation]) -> Vec<Value> {
             ),
             None => (
                 presets::CUSTOM,
-                presets::CUSTOM_LABEL,
+                presets::CUSTOM_LABEL.to_string(),
                 "Keep your current models and edit them individually in the admin panel after setup.",
                 enabled_generations(rows)
                     .map(|r| (r.engine.as_str(), r.effective_detector()))
@@ -201,7 +218,7 @@ fn preset_cards(facts: &Value, rows: &[Generation]) -> Vec<Value> {
             .filter(|m| !present.contains(m))
             .filter_map(|m| model_bytes(m, card))
             .sum();
-        cards.push(json!({
+        let mut entry = json!({
             "id": id, "label": label, "blurb": blurb,
             "layers": layers,
             "offered": why_not.is_none(),
@@ -210,7 +227,11 @@ fn preset_cards(facts: &Value, rows: &[Generation]) -> Vec<Value> {
             "downloads": downloads,
             "models_bytes": model_total,
             "total_bytes": model_total + pack_bytes,
-        }));
+        });
+        if older {
+            entry["legacy"] = json!(true);
+        }
+        cards.push(entry);
     }
     cards
 }
@@ -239,7 +260,7 @@ async fn step(
     }
     let config = d.core.config.read();
     let current = &config.ocr.preset;
-    let cards = preset_cards(&facts, &config.ocr.generations);
+    let cards = preset_cards(&facts, &config.ocr.generations, current);
     let default = cards
         .iter()
         .find(|card| card["offered"] == true)
@@ -251,7 +272,13 @@ async fn step(
             "machine": facts,
             "presets": cards,
             "default": default,
-            "current": if current == presets::DEFAULT_PRESET { current.as_str() } else { presets::displayed_preset(current) },
+            "current": if current == presets::DEFAULT_PRESET
+                || presets::active_legacy(current, &config.ocr.generations).is_some()
+            {
+                current.as_str()
+            } else {
+                presets::displayed_preset(current)
+            },
             "layers_pinned": layers_pinned(),
         }),
     )
