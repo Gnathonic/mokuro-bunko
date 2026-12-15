@@ -341,9 +341,33 @@ impl std::fmt::Debug for SpoolHold {
 #[derive(Default, Debug)]
 pub struct AutobenchState {
     pub asked: HashSet<(String, String)>,
-    pub failed: HashSet<(String, String)>,
+    /// The pairs whose last automatic benchmark failed or was not kept: asked again
+    /// once their backoff has passed ([`AutobenchRetry`]).
+    pub failed: HashMap<(String, String), AutobenchRetry>,
     pub inflight: HashSet<(String, String)>,
     pub wanted: Vec<(String, String)>,
+}
+
+/// The first wait before an automatic benchmark that failed (or whose result was not
+/// kept) is asked for again; it doubles with each failure in a row, up to
+/// [`AUTOBENCH_RETRY_MAX_SECONDS`].
+pub const AUTOBENCH_RETRY_SECONDS: f64 = 600.0;
+pub const AUTOBENCH_RETRY_MAX_SECONDS: f64 = 6.0 * 3600.0;
+
+/// A pair's failed automatic benchmarks in a row, and when it may be asked again (the
+/// scheduler's monotonic clock).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AutobenchRetry {
+    pub failures: u32,
+    pub not_before: f64,
+}
+
+impl AutobenchRetry {
+    /// The wait after `failures` in a row: 10 minutes, doubling, at most 6 hours.
+    pub fn backoff(failures: u32) -> f64 {
+        let doublings = failures.saturating_sub(1).min(16);
+        (AUTOBENCH_RETRY_SECONDS * f64::from(1u32 << doublings)).min(AUTOBENCH_RETRY_MAX_SECONDS)
+    }
 }
 
 /// The cached pending list and the queue generation it was computed at.

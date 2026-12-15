@@ -3775,18 +3775,39 @@ async function cancelBench(index) {
 // This does NOT save -- the settings only take effect once the list is
 // saved, same as any other edit (ADDENDUM 5: "Apply never saves by itself
 // any more").
-function applyBench(index) {
+async function applyBench(index) {
     const row = genRows[index];
     if (!row) return;
-    const result = benchResult(row);
-    const best = result && result.best;
-    if (!best) return;
+    const shown = benchResult(row);
+    if (!shown || !shown.best) return;
     // A processor's widths belong to THAT machine and nowhere else: while it
     // is not connected there is no table of its to put them in, and the
     // row's own -- the config default, and this server's pools -- is never
     // the fallback (the button is not offered then either).
-    if (!benchCanApply(result)) return;
-    const measured = benchMeasuredOn(result);
+    if (!benchCanApply(shown) || !benchRecipeMatches(shown, row)) return;
+    // What is applied is what the server confirms NOW for this very run --
+    // never a decision this page made earlier (the recipe, the machine or its
+    // hardware may have changed since) -- of the row as it is edited now.
+    const key = benchKeyFor(row);
+    const measured = benchMeasuredOn(shown);
+    const slot = benchSlot(key, measured);
+    let result;
+    try {
+        result = await apiGet(benchPath(key, measured));
+    } catch (err) {
+        genBenchNote[slot] = 'Could not confirm these settings: ' + err.message;
+        benchRefreshAll();
+        return;
+    }
+    if (!benchSameRun(result, shown) || !benchCanApply(result) || !benchRecipeMatches(result, row)) {
+        if (result && result.state === 'done') genBenchLast[slot] = result;
+        genBenchNote[slot] = 'Not applied: ' + ((result && result.cannot_apply) ||
+            'the result changed, or does not match this row as it is now') + '.';
+        benchRefreshAll();
+        return;
+    }
+    delete genBenchNote[slot];
+    const best = result.best;
     const applied = {
         stage_workers: Object.assign({}, best.stage_workers),
         queue_capacity: Object.assign({}, best.queue_capacity),
@@ -4141,10 +4162,10 @@ function benchResultHtml(row, index) {
     // A run whose window was too short produced no usable rate, and that is
     // a result worth showing: it says what to do about it (more pages), and
     // hiding it would leave the row looking as though nothing had run.
-    if (!result || (!headline && !benchShortWindow(best))) return benchNoResultHtml(row);
+    if (!result || (!headline && !benchShortWindow(best) && !benchUnproven(result))) return benchNoResultHtml(row);
 
     const unproven = benchUnproven(result);
-    const applied = result.tunable === false ||
+    const applied = result.tunable === false || benchPrecisionOnly(result) ||
         (!unproven && benchAlreadyApplied(row, best, result.processor));
     const tuned = !unproven && result.tunable !== false && benchHasPools(best) &&
         typeof best.speedup === 'number' && best.speedup > 1.005;
@@ -4152,7 +4173,8 @@ function benchResultHtml(row, index) {
     const perDay = unproven ? null : benchVolumesPerDay(rate);
     const sub = [];
     if (perDay) sub.push(perDay);
-    sub.push(unproven ? benchUnprovenLabel(result) : (tuned ? 'with the tuned settings below' : 'as measured'));
+    sub.push(unproven ? benchUnprovenLabel(result)
+        : (benchPrecisionOnly(result) ? 'precision measured' : (tuned ? 'with the tuned settings below' : 'as measured')));
     const busy = benchBusyText(best);
     if (busy) sub.push(busy);
 
@@ -4183,6 +4205,8 @@ function benchSummaryText(result) {
     const bits = [];
     if (benchUnproven(result)) {
         bits.push(benchUnprovenLabel(result));
+    } else if (benchPrecisionOnly(result)) {
+        bits.push('precision ' + (result.precision || 'measured'));
     } else if (benchShortWindow(best)) {
         bits.push('window too short to tune on');
     } else if (result.tunable !== false) {
@@ -4443,19 +4467,25 @@ function benchHostHtml(result) {
 
 // The tuning story: what was tried, what each trial showed, what was kept.
 function benchStoryHtml(result, row, index, applied) {
+    if (benchPrecisionOnly(result)) {
+        return '<p class="bench-res__conclusion">' + escapeHtml(benchConclusion(result, applied)) + '</p>';
+    }
     if (result.tunable === false) {
         return '<p class="bench-res__conclusion">This engine reads a volume in one pass, so it has no pools to tune — this is simply how fast it is here.</p>';
     }
     const best = result.best || {};
     const trials = Array.isArray(result.trials) ? result.trials : [];
     const worthApplying = !benchUnproven(result) && benchHasPools(best) && !applied;
-    const canApply = worthApplying && benchCanApply(result);
+    const sameRecipe = benchRecipeMatches(result, row);
+    const canApply = worthApplying && benchCanApply(result) && sameRecipe;
     const connected = benchMachineConnected(result);
     let gone = '';
     if (worthApplying && !canApply) {
         gone = '<p class="bench-res__gone" role="note">' + escapeHtml(!connected
             ? 'Measured on ' + benchMeasuredOn(result) + ', which is not connected: these settings are that machine’s, and can be applied to its pools once it is back.'
-            : 'These settings cannot be applied: ' + (result.cannot_apply || 'the server did not confirm them') + '.') + '</p>';
+            : !sameRecipe
+                ? 'These settings were measured for another engine, detector, patch budget or mode than this row has now, so they are not offered here.'
+                : 'These settings cannot be applied: ' + (result.cannot_apply || 'the server did not confirm them') + '.') + '</p>';
     }
 
     return (
@@ -4526,6 +4556,10 @@ function benchConclusion(result, applied) {
             : 'This result could not be checked' + (why ? ' (' + why + ')' : '') + ', so none of its settings can be applied.') +
             ' Benchmark again to tune this row.';
     }
+    if (benchPrecisionOnly(result)) {
+        return 'This benchmark chose the precision only' + (result.precision ? ' (' + result.precision + ')' : '') +
+            ', at the pools this machine is set to, so it has no pool settings to apply.';
+    }
     const best = result.best || {};
     if (benchShortWindow(best)) {
         return 'The pages came out in too short a window to compare settings — nothing was ' +
@@ -4580,7 +4614,40 @@ function benchMachineConnected(result) {
 // A finished benchmark whose search did not finish, or whose evidence the
 // server could not check: shown as measured, never applied, never a rate.
 function benchUnproven(result) {
-    return !!result && result.state === 'done' && result.outcome !== 'complete';
+    return !!result && result.state === 'done' && !benchVerified(result);
+}
+
+// Complete, and checked by the server's current rules (`verified_by`): what
+// an older release stored, or a result the server did not accept, is neither.
+function benchVerified(result) {
+    return !!result && result.outcome === 'complete' && typeof result.verified_by === 'number';
+}
+
+// A benchmark that measured the precision only, at the machine's pools as
+// they are: no pool table of it is a setting to apply.
+function benchPrecisionOnly(result) {
+    return !!result && result.precision_only === true;
+}
+
+// The same run as the one on screen: one start, one finish.
+function benchSameRun(a, b) {
+    return !!a && !!b && a.state === 'done' && a.started_at === b.started_at && a.finished_at === b.finished_at;
+}
+
+// Whether a result measured the recipe the row has in the editor NOW
+// (engine, detector, patch budget and mode; its pools are what Apply sets),
+// unsaved edits included.
+function benchRecipeMatches(result, row) {
+    if (!result || !result.spec) return false;
+    const recipe = (spec) => {
+        const out = genSpecWithMode(spec);
+        const shape = { engine: out.engine };
+        if (!genDetectorLocked(shape)) shape.detector = out.detector || null;
+        if (genUsesPatchBudget(shape)) shape.patch_budget = typeof out.patch_budget === 'number' ? out.patch_budget : null;
+        if (out.precision) shape.precision = out.precision;
+        return shape;
+    };
+    return genSpecsEqual(recipe(result.spec), recipe(genSpecFor(row, benchMeasuredOn(result))));
 }
 
 function benchUnprovenLabel(result) {

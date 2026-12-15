@@ -673,8 +673,18 @@ impl Said {
         self
     }
 
-    /// What the processor says, in order.
-    pub fn events(&self, bid: &str) -> Vec<Event> {
+    /// What the processor says, in order, answering `op` (its `bench_done` names the
+    /// request, as a processor of this release does).
+    pub fn events(&self, op: &bunko_proto::BenchOp) -> Vec<Event> {
+        let bid = op.bid.as_str();
+        let mut done = self.done.clone();
+        if !done.is_empty() && !done.contains_key("request") {
+            done.insert(
+                "request".into(),
+                json!({"bid": op.bid, "precision_only": op.precision_only,
+                       "spec": serde_json::to_value(&op.spec).unwrap()}),
+            );
+        }
         let mut out = vec![Event::BenchReady {
             bid: bid.into(),
             detail: self.ready.clone(),
@@ -687,7 +697,7 @@ impl Said {
         }
         out.push(Event::BenchDone {
             bid: bid.into(),
-            detail: self.done.clone(),
+            detail: done,
         });
         out
     }
@@ -695,14 +705,14 @@ impl Said {
 
 impl H {
     /// A processor says `said` for its benchmark `bid`.
-    pub fn say(&mut self, p: &Proc, bid: &str, said: &Said) {
-        for e in said.events(bid) {
+    pub fn say(&mut self, p: &Proc, op: &bunko_proto::BenchOp, said: &Said) {
+        for e in said.events(op) {
             self.event(p, e);
         }
     }
 
     /// This server's own processor says `said`.
-    pub fn say_local(&mut self, bid: &str, said: &Said) {
+    pub fn say_local(&mut self, op: &bunko_proto::BenchOp, said: &Said) {
         let local = self
             .s
             .machines
@@ -711,7 +721,7 @@ impl H {
             .expect("this server's processor is up")
             .pid
             .clone();
-        for event in said.events(bid) {
+        for event in said.events(op) {
             self.s.handle(Msg::Event {
                 pid: local.clone(),
                 event,

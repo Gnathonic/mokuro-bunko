@@ -874,7 +874,7 @@ fn bench_preempts_and_holds_its_machine() {
         5.0,
     );
     said.done(best, Some("fp32"), "auto-accuracy");
-    h.say(&p, &op.bid, &said);
+    h.say(&p, &op, &said);
     let got = h.s.bench_get("g-1", "box");
     assert_eq!(got["state"], "done");
     assert!(!sample.exists(), "the sample is removed with the run");
@@ -1027,7 +1027,7 @@ fn bench_done_is_completed_and_stored_as_0_5_2_did() {
         "precision_why".into(),
         serde_json::json!("benchmark: bf16 5.12 p/s beat fp32 1.54 p/s"),
     );
-    h.say(&p, &bid, &said);
+    h.say(&p, &op, &said);
     let got = h.s.bench_get("g-1", "box");
     assert_eq!(got["state"], "done", "{got:#}");
     assert_eq!(got["outcome"], "complete", "{got:#}");
@@ -1232,7 +1232,7 @@ fn autobench_applies_best_where_nobody_set_pools_and_then_offers_the_row() {
         5.0,
     );
     said.done(best, Some("fp32"), "auto-accuracy");
-    h.say(&p, &op.bid, &said);
+    h.say(&p, &op, &said);
     let prof = bunko_server::ocr::profiles::Profiles::new(&h.storage());
     let stored = prof
         .row("box", "g-1", Some(&primary().output_affecting()))
@@ -1290,7 +1290,7 @@ fn hand_set_pools_get_a_precision_only_autobench_and_keep_their_pools() {
     let bf16 = said.format("bf16", 5.0);
     said.format("fp32", 2.0);
     said.done(bf16, Some("bf16"), "auto-balanced");
-    h.say(&p, &op.bid, &said);
+    h.say(&p, &op, &said);
     let stored = prof
         .row("gpubox", "g-1", Some(&row.output_affecting()))
         .unwrap();
@@ -1478,7 +1478,7 @@ fn this_servers_autobench_lands_in_its_own_profile_and_bench_file() {
         10.0,
     );
     said.done(best, Some("fp16"), "auto-speed");
-    h.say_local(&op.bid, &said);
+    h.say_local(&op, &said);
     let got = h.s.bench_get("g-1", "local");
     assert_eq!(got["state"], "done");
     assert_eq!(
@@ -1577,7 +1577,7 @@ fn a_benchmark_by_hand_on_this_server_is_not_run_again_before_its_first_volume()
         8.9,
     );
     said.done(best, Some("bf16"), "auto-accuracy");
-    h.say_local(&op.bid, &said);
+    h.say_local(&op, &said);
     assert_eq!(h.s.bench_get("g-1", "local")["state"], "done");
     let prof = bunko_server::ocr::profiles::Profiles::new(&h.storage());
     let mine = prof
@@ -1643,7 +1643,7 @@ fn fp32_device_autobenches_once(device: serde_json::Value, runs_on: &str) {
         2.7,
     );
     said.done(best, Some("fp32"), "auto-accuracy");
-    h.say(&p, &op.bid, &said);
+    h.say(&p, &op, &said);
     h.event(&p, exit(&op.bid, None));
     let prof = bunko_server::ocr::profiles::Profiles::new(&h.storage());
     let judged = h.s.machine_profile("box", &row).unwrap();
@@ -2148,6 +2148,7 @@ fn a_processor_back_unchanged_carries_on_with_its_benchmarks() {
         .join(".processing")
         .join(format!("{}.cbz", first.bid));
     assert!(sample.is_file());
+    let mut last = first.bid.clone();
     for _ in 0..3 {
         h.s.handle(Msg::Drop {
             pid: p.pid.clone(),
@@ -2157,7 +2158,20 @@ fn a_processor_back_unchanged_carries_on_with_its_benchmarks() {
         assert!(!h.s.held("box"), "nothing is held for a machine away");
         p = h.connect_gpu("box", &["fp32"]);
         let again = bench_op(&p.drain()).expect("the running benchmark is sent again");
-        assert_eq!(again.bid, first.bid);
+        // The same run, as a new attempt.
+        assert!(
+            again.bid.starts_with(&format!("{}-a", first.bid)),
+            "{}",
+            again.bid
+        );
+        assert!(
+            again
+                .sample
+                .ends_with(&format!("/bench/{}/sample", first.bid)),
+            "the sample it packed: {}",
+            again.sample
+        );
+        last = again.bid;
         assert_eq!(line_bids(&h, "box"), bids, "no benchmark asked for again");
         assert!(sample.is_file(), "its sample is kept");
     }
@@ -2165,7 +2179,7 @@ fn a_processor_back_unchanged_carries_on_with_its_benchmarks() {
     h.event(
         &p,
         Event::BenchDone {
-            bid: first.bid.clone(),
+            bid: last,
             detail: detail(serde_json::json!({"best": {"trial": 1, "pages_per_second": 4.0}, "precision": "fp32", "precision_mode": "auto-accuracy"})),
         },
     );
@@ -2254,7 +2268,11 @@ fn a_processor_back_while_installing_carries_on_once_available() {
         Event::Availability(bunko_proto::Availability::default()),
     );
     let again = bench_op(&p.drain()).expect("its benchmark carries on");
-    assert_eq!(again.bid, first.bid);
+    assert!(
+        again.bid.starts_with(&format!("{}-a", first.bid)),
+        "{}",
+        again.bid
+    );
 }
 
 /// Register `name` again with `host` and `catalog`, paused while it installs, and open
@@ -2649,10 +2667,12 @@ fn ended_sessions_keep_at_most_the_newest_few_thousand() {
     );
 }
 
-// ---- A benchmark's result is checked before it is kept (spec B1; the findings of the
-// reviews of #163). The library derives what a complete search of the row needed from
-// the request it sent and the machine's catalog, and keeps a result only when the
-// trials it recorded prove it.
+// ---- A benchmark's result is checked before it is kept (spec B1; the reviews of #163
+// and #168). A processor is the owner's own machine running this release: it says
+// whether its search finished and what it searched (its own tests prove that). The
+// library keeps a result only when it answers the request it sent that machine, says it
+// is complete, reads within its bounds and is still about the row and machine as they
+// are; then it believes it.
 
 /// A GPU processor that also runs the text-box recognizer and the AnimeText detector.
 fn connect_textbox(h: &mut H, name: &str) -> Proc {
@@ -2678,7 +2698,7 @@ fn textbox_row() -> bunko_core::generations::Generation {
 /// panel reads it.
 fn bench_said(h: &mut H, p: &mut Proc, key: &str, said: &Said) -> serde_json::Value {
     let op = bench_on(h, p, key, None);
-    h.say(p, &op.bid, said);
+    h.say(p, &op, said);
     h.s.bench_get(key, &p.name.clone())
 }
 
@@ -2724,10 +2744,37 @@ fn balanced_harness() -> (H, Proc, bunko_core::generations::Generation) {
     (h, p, row)
 }
 
-/// Every honest shape of a complete search is kept and offered: a CPU-only machine, a
-/// GPU format contest with a format that would not load, a text-box engine whose CPU
-/// side would not load, one whose CPU side wins, a detect placement the GPU keeps, and
-/// a precision-only run on hand-set pools (queue and device pins included).
+/// A truthful search of PP-OCR's own road (`detect` on a device, then `layout`) on a
+/// CPU machine: the auto widths, then a wider layout that pays.
+fn ppocr_search() -> Said {
+    let mut said = Said::new(
+        serde_json::json!({"detect": "cpu"}),
+        serde_json::json!({"detect": 2, "layout": 1}),
+    );
+    said.trial(
+        "auto",
+        None,
+        serde_json::json!({}),
+        serde_json::json!({}),
+        4.0,
+    );
+    let best = said.trial(
+        "widen layout to 2",
+        None,
+        serde_json::json!({"layout": 2}),
+        serde_json::json!({}),
+        5.0,
+    );
+    said.done(best, None, "auto-accuracy");
+    said
+}
+
+/// Every truthful shape of a complete search is kept and offered (R2, R3, #13 of the
+/// #168 review): a CPU-only machine, a GPU format contest with a format that would not
+/// load, PP-OCR's own road (detect and layout, only detect on a device), a text-box
+/// engine whose CPU side would not load, one whose CPU side wins, a detect placement the
+/// GPU keeps, and precision-only runs on hand-set pools (queue and device pins, and a
+/// pin the engine clamps to what the card holds).
 #[test]
 fn an_honest_full_search_is_kept_on_every_row_shape() {
     // CPU only.
@@ -2777,6 +2824,23 @@ fn an_honest_full_search_is_kept_on_every_row_shape() {
     assert_eq!(got["outcome"], "complete", "{got:#}");
     assert_eq!(got["precision"], "bf16");
     assert_eq!(kept(&h, "box", &row).unwrap()["precision"], "bf16");
+
+    // PP-OCR's own road.
+    let mut row = primary();
+    row.engine = "ppocr-manga".into();
+    let mut h = harness(vec![row.clone()]);
+    h.add("A/V1.cbz", 6);
+    h.at(0.0);
+    let mut p = h.connect("box", 1);
+    p.drain();
+    let got = bench_said(&mut h, &mut p, "g-1", &ppocr_search());
+    assert_eq!(got["outcome"], "complete", "{got:#}");
+    assert_eq!(got["can_apply"], true, "{got:#}");
+    assert_eq!(
+        got["best"]["stage_workers"],
+        serde_json::json!({"layout": 2})
+    );
+    assert!(kept(&h, "box", &row).is_some());
 
     // A text-box engine on the GPU whose CPU side would not load.
     let row = textbox_row();
@@ -2909,7 +2973,7 @@ fn an_honest_full_search_is_kept_on_every_row_shape() {
         said.trial_mut(n)["queue_capacity"]["post"] = serde_json::json!(8);
     }
     said.done(bf16, Some("bf16"), "auto-balanced");
-    h.say(&p, &op.bid, &said);
+    h.say(&p, &op, &said);
     let got = h.s.bench_get("g-1", "box");
     assert_eq!(got["outcome"], "complete", "{got:#}");
     assert_eq!(
@@ -2920,208 +2984,12 @@ fn an_honest_full_search_is_kept_on_every_row_shape() {
         got["best"]["queue_capacity"],
         serde_json::json!({"post": 8})
     );
-}
 
-/// A processor that floods the server with trials or stage keys gets an unproven
-/// result, and the server holds only a bounded number of them.
-#[test]
-fn a_flood_of_trials_or_stage_keys_is_refused_and_never_held() {
-    // A processor that sends far more trials than any search makes: the server keeps
-    // a bounded number and the result is unproven, before any pairwise work.
-    let (mut h, mut p, row) = balanced_harness();
-    let mut said = balanced_search();
-    let copy = said.trial_mut(1).clone();
-    for n in 0..5000u64 {
-        let mut t = copy.clone();
-        t.insert("n".into(), serde_json::json!(1000 + n));
-        said.trials.push(t);
-    }
-    let got = bench_said(&mut h, &mut p, "g-1", &said);
-    assert_eq!(got["outcome"], "unverified", "{:#}", got["reason"]);
-    assert!(
-        got["reason"].as_str().unwrap().contains("trials"),
-        "{:#}",
-        got["reason"]
-    );
-    let held = got["trials"].as_array().map_or(0, Vec::len);
-    assert!(held <= 65, "the server held {held} trials");
-    assert!(kept(&h, "box", &row).is_none());
-
-    // Stage keys no row has that many of.
-    let (mut h, mut p, row) = balanced_harness();
-    let mut said = balanced_search();
-    let keys: Vec<String> = (0..5000).map(|i| format!("k{i}")).collect();
-    said.ready
-        .insert("stage_keys".into(), serde_json::json!(keys));
-    let got = bench_said(&mut h, &mut p, "g-1", &said);
-    assert_eq!(got["outcome"], "unverified", "{:#}", got["reason"]);
-    assert!(
-        got["reason"].as_str().unwrap().contains("stage"),
-        "{:#}",
-        got["reason"]
-    );
-    assert!(kept(&h, "box", &row).is_none());
-}
-
-/// Finding 1 (#163): a search cut short, or one whose evidence does not hold up, is
-/// shown for what it is and never kept: not in the profile, not offered for Apply.
-#[test]
-fn a_search_cut_short_or_unproven_is_never_kept() {
-    type Spoil = fn(&mut Said);
-    let cases: [(&str, &str, Spoil); 10] = [
-        ("incomplete", "the processor says so", |s| {
-            s.done
-                .insert("outcome".into(), serde_json::json!("incomplete"));
-            s.done
-                .insert("reason".into(), serde_json::json!("deadline"));
-        }),
-        ("unverified", "a 12 s winner said not short", |s| {
-            s.trial_mut(3)
-                .insert("window_seconds".into(), serde_json::json!(12.0));
-        }),
-        ("unverified", "a winner without a window", |s| {
-            s.trial_mut(3).remove("window_seconds");
-        }),
-        (
-            "unverified",
-            "a format neither measured nor unavailable",
-            |s| {
-                let kept: Vec<serde_json::Value> = s.done["precision_trials"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|t| t["precision"] == "bf16")
-                    .cloned()
-                    .collect();
-                s.done
-                    .insert("precision_trials".into(), serde_json::json!(kept));
-            },
-        ),
-        ("unverified", "a page failed in a trial", |s| {
-            s.trial_mut(2)
-                .insert("failed_pages".into(), serde_json::json!(1));
-        }),
-        ("unverified", "a trial cut by the deadline", |s| {
-            s.trial_mut(1)
-                .insert("cut_by_deadline".into(), serde_json::json!(true));
-        }),
-        (
-            "unverified",
-            "a trial that does not say whether a page failed",
-            |s| {
-                s.trial_mut(1).remove("failed_pages");
-            },
-        ),
-        (
-            "unverified",
-            "a width search that ended at the deadline",
-            |s| {
-                s.done["coverage"]["width"]["stop"] = serde_json::json!("deadline");
-            },
-        ),
-        (
-            "unverified",
-            "a trial cap claimed after 3 of 8 trials",
-            |s| {
-                s.done["coverage"]["width"]["stop"] = serde_json::json!("trial_cap");
-            },
-        ),
-        (
-            "unverified",
-            "a processor that never said it was ready",
-            |s| {
-                s.ready.insert("stage_device".into(), serde_json::json!({}));
-            },
-        ),
-    ];
-    for (outcome, case, spoil) in cases {
-        let (mut h, mut p, row) = balanced_harness();
-        let mut said = balanced_search();
-        spoil(&mut said);
-        let got = bench_said(&mut h, &mut p, "g-1", &said);
-        assert_eq!(got["state"], "done", "{case}: {got:#}");
-        assert_eq!(got["outcome"], outcome, "{case}: {got:#}");
-        assert_eq!(got["can_apply"], false, "{case}");
-        assert!(got["cannot_apply"].is_string(), "{case}");
-        assert_eq!(
-            got["best"]["stage_workers"],
-            serde_json::json!({}),
-            "{case}"
-        );
-        assert!(
-            got.get("precision").is_none_or(|p| p.is_null()),
-            "{case}: {got:#}"
-        );
-        assert!(kept(&h, "box", &row).is_none(), "{case}: kept");
-    }
-
-    // A text-box engine: one GPU trial, both placements said completed.
-    let row = textbox_row();
-    let mut h = harness(vec![row.clone()]);
-    h.add("A/V1.cbz", 6);
-    h.at(0.0);
-    let mut p = connect_textbox(&mut h, "tb");
-    p.drain();
-    let mut said = Said::new(
-        serde_json::json!({"detect": "cpu", "engine": "gpu:0"}),
-        serde_json::json!({"detect": 1, "engine": 1, "post": 1}),
-    );
-    let gpu = said.trial(
-        "engine on gpu:0",
-        Some("fp32"),
-        serde_json::json!({}),
-        serde_json::json!({}),
-        3.0,
-    );
-    said.done(gpu, Some("fp32"), "auto-accuracy");
-    said.done["coverage"]["engine_placement"] = serde_json::json!({
-        "required": true, "expected": ["gpu:0", "cpu"], "completed": ["gpu:0", "cpu"],
-        "unavailable": [], "stop": "done"});
-    let got = bench_said(&mut h, &mut p, "g-1", &said);
-    assert_eq!(got["outcome"], "unverified", "{got:#}");
-    assert!(kept(&h, "tb", &row).is_none());
-}
-
-/// Finding 2 (#163): the winner's settings, its rate and every format's rate are the
-/// recorded trials' own; a precision-only run measured the pools it was asked to.
-#[test]
-fn a_result_is_tied_to_the_trials_it_rests_on() {
-    type Spoil = fn(&mut Said);
-    let cases: [(&str, Spoil); 7] = [
-        ("a width the winner did not run", |s| {
-            s.done["best"]["stage_workers"]["detect"] = serde_json::json!(9);
-        }),
-        ("a pool no trial compared", |s| {
-            s.done["best"]["stage_workers"]["post"] = serde_json::json!(1);
-        }),
-        ("a best rate that is not the winner's", |s| {
-            s.done["best"]["pages_per_second"] = serde_json::json!(7.0);
-        }),
-        ("a format rate that is not its trial's", |s| {
-            s.done["precision_trials"][1]["pages_per_second"] = serde_json::json!(9.9);
-        }),
-        ("a pick the rates do not make", |s| {
-            s.done.insert("precision".into(), serde_json::json!("fp32"));
-        }),
-        ("a trial number reported twice", |s| {
-            s.trial_mut(3).insert("n".into(), serde_json::json!(2));
-        }),
-        ("a format measured on the CPU credited to the GPU", |s| {
-            s.trial_mut(2)["stage_device"]["engine"] = serde_json::json!("cpu");
-        }),
-    ];
-    for (case, spoil) in cases {
-        let (mut h, mut p, row) = balanced_harness();
-        let mut said = balanced_search();
-        spoil(&mut said);
-        let got = bench_said(&mut h, &mut p, "g-1", &said);
-        assert_eq!(got["outcome"], "unverified", "{case}: {got:#}");
-        assert!(kept(&h, "box", &row).is_none(), "{case}");
-    }
-
-    // Precision only: trials that leave a pinned queue out measured something else.
+    // Precision only, with an engine pin of 12 the card runs at 8 (the engine's own
+    // structural limit): what ran is what the processor says, and the pin is the
+    // owner's, kept as set.
     let (mut h, mut p, mut row) = balanced_harness();
-    row.pools.queue_capacity.insert("post".into(), 8);
+    row.pools.stage_workers.insert("engine".into(), 12);
     let req = bunko_server::ocr::sched::BenchRequest {
         key: "g-1".into(),
         processor: "box".into(),
@@ -3134,31 +3002,119 @@ fn a_result_is_tied_to_the_trials_it_rests_on() {
     let op = bench_op(&p.drain()).expect("sent");
     let mut said = Said::new(
         serde_json::json!({"engine": "gpu:0"}),
-        serde_json::json!({"detect": 1, "engine": 1, "post": 1}),
+        serde_json::json!({"detect": 1, "engine": 8, "post": 1}),
     )
     .precision_only();
     let bf16 = said.format("bf16", 5.0);
-    let fp32 = said.format("fp32", 2.0);
-    for n in [bf16, fp32] {
-        said.trial_mut(n)["queue_capacity"]
-            .as_object_mut()
-            .unwrap()
-            .remove("post");
-    }
+    said.format("fp32", 2.0);
     said.done(bf16, Some("bf16"), "auto-balanced");
-    h.say(&p, &op.bid, &said);
+    h.say(&p, &op, &said);
+    let got = h.s.bench_get("g-1", "box");
+    assert_eq!(got["outcome"], "complete", "{got:#}");
+    assert_eq!(got["precision"], "bf16");
+    assert_eq!(
+        got["best"]["stage_workers"],
+        serde_json::json!({"engine": 12})
+    );
+    assert_eq!(kept(&h, "box", &row).unwrap()["precision"], "bf16");
+}
+
+/// A processor that says more than any search does is refused cheaply: trials past the
+/// limit, a report or a `bench_done` over its size bound, a table longer than a road.
+/// Nothing of it is held past its bound, and nothing is kept.
+#[test]
+fn a_flood_of_trials_or_stage_keys_is_refused_and_never_held() {
+    // Far more trials than any search makes: the server holds a bounded number.
+    let (mut h, mut p, row) = balanced_harness();
+    let mut said = balanced_search();
+    let copy = said.trial_mut(1).clone();
+    for n in 0..5000u64 {
+        let mut t = copy.clone();
+        t.insert("n".into(), serde_json::json!(1000 + n));
+        said.trials.push(t);
+    }
+    let got = bench_said(&mut h, &mut p, "g-1", &said);
+    assert_eq!(got["outcome"], "unverified", "{:#}", got["reason"]);
+    let held = got["trials"].as_array().map_or(0, Vec::len);
+    assert!(held <= 64, "the server held {held} trials");
+    assert!(kept(&h, "box", &row).is_none());
+
+    type Spoil = fn(&mut Said);
+    let cases: [(&str, Spoil); 4] = [
+        ("a bench_ready over its bound", |s| {
+            let keys: Vec<String> = (0..5000).map(|i| format!("k{i}")).collect();
+            s.ready.insert("stage_keys".into(), serde_json::json!(keys));
+        }),
+        ("a bench_done over its bound", |s| {
+            s.done.insert(
+                "precision_why".into(),
+                serde_json::json!("x".repeat(100_000)),
+            );
+        }),
+        ("a best table with stages no row has", |s| {
+            let wide: serde_json::Map<String, serde_json::Value> = (0..40)
+                .map(|i| (format!("k{i}"), serde_json::json!(2)))
+                .collect();
+            s.done["best"]["stage_workers"] = serde_json::Value::Object(wide);
+        }),
+        ("a width no machine runs", |s| {
+            s.done["best"]["stage_workers"]["detect"] = serde_json::json!(100_000);
+        }),
+    ];
+    for (case, spoil) in cases {
+        let (mut h, mut p, row) = balanced_harness();
+        let mut said = balanced_search();
+        spoil(&mut said);
+        let got = bench_said(&mut h, &mut p, "g-1", &said);
+        assert_eq!(got["outcome"], "unverified", "{case}: {got:#}");
+        assert_eq!(got["can_apply"], false, "{case}");
+        assert!(kept(&h, "box", &row).is_none(), "{case}: kept");
+        let size = serde_json::to_vec(&got).unwrap().len();
+        assert!(size < 64 * 1024, "{case}: the panel holds {size} bytes");
+    }
+}
+
+/// A search the processor says stopped short, or one from an attempt that never said
+/// it was ready, is shown for what it is and never kept: not in the profile, not
+/// offered for Apply.
+#[test]
+fn a_search_cut_short_or_unproven_is_never_kept() {
+    let (mut h, mut p, row) = balanced_harness();
+    let mut said = balanced_search();
+    said.done
+        .insert("outcome".into(), serde_json::json!("incomplete"));
+    said.done
+        .insert("reason".into(), serde_json::json!("deadline"));
+    let got = bench_said(&mut h, &mut p, "g-1", &said);
+    assert_eq!(got["outcome"], "incomplete", "{got:#}");
+    assert_eq!(got["reason"], "deadline");
+    assert_eq!(got["can_apply"], false);
+    assert_eq!(got["best"]["stage_workers"], serde_json::json!({}));
+    assert!(got.get("precision").is_none_or(|p| p.is_null()), "{got:#}");
+    // The numbers it measured are still shown.
+    assert_eq!(got["best"]["pages_per_second"], 6.0, "{got:#}");
+    assert!(kept(&h, "box", &row).is_none());
+
+    // Trials and a result, but no `bench_ready` from this attempt.
+    let (mut h, mut p, row) = balanced_harness();
+    let said = balanced_search();
+    let op = bench_on(&mut h, &mut p, "g-1", None);
+    for e in said.events(&op).into_iter().skip(1) {
+        h.event(&p, e);
+    }
     let got = h.s.bench_get("g-1", "box");
     assert_eq!(got["outcome"], "unverified", "{got:#}");
     assert!(kept(&h, "box", &row).is_none());
 }
 
-/// Finding 3 (#163): a pin is reset only by its own pool's search. Here the engine
-/// widths differ only between the GPU and CPU placements (the CPU derives its own), the
-/// result claims the engine searched, and only detect was compared on one placement:
-/// the engine's and post's pins stay.
+/// The pin-erasure defect (`cb58e5c8`): a pool changes only where the processor names
+/// it as searched. Here the engine's width differs between the GPU and CPU placements
+/// (the CPU derives its own) and only detect was searched: the engine's and post's pins
+/// stay. A pool it searched whose derivation won goes back to auto.
 #[test]
 fn an_unsearched_pin_is_never_reset_to_auto() {
     let mut row = textbox_row();
+    row.pools.stage_workers.insert("detect".into(), 3);
     row.pools.stage_workers.insert("engine".into(), 3);
     row.pools.stage_workers.insert("post".into(), 3);
     let mut h = harness(vec![row.clone()]);
@@ -3166,25 +3122,29 @@ fn an_unsearched_pin_is_never_reset_to_auto() {
     h.at(0.0);
     let mut p = connect_textbox(&mut h, "tb");
     p.drain();
-    // The runner ran the engine and post at 1, not at their pins.
-    let mut said = Said::new(
-        serde_json::json!({"detect": "cpu", "engine": "gpu:0"}),
-        serde_json::json!({"detect": 1, "engine": 1, "post": 1}),
-    );
-    said.trial(
-        "engine on gpu:0",
-        Some("fp32"),
-        serde_json::json!({}),
-        serde_json::json!({}),
-        5.0,
-    );
-    said.trial(
-        "engine on cpu",
-        Some("fp32"),
-        serde_json::json!({"engine": 4}),
-        serde_json::json!({"engine": "cpu"}),
-        2.0,
-    );
+    // The runner ran each stage at 1, not at its pin.
+    let said_of = || {
+        let mut said = Said::new(
+            serde_json::json!({"detect": "cpu", "engine": "gpu:0"}),
+            serde_json::json!({"detect": 1, "engine": 1, "post": 1}),
+        );
+        said.trial(
+            "engine on gpu:0",
+            Some("fp32"),
+            serde_json::json!({}),
+            serde_json::json!({}),
+            5.0,
+        );
+        said.trial(
+            "engine on cpu",
+            Some("fp32"),
+            serde_json::json!({"engine": 4}),
+            serde_json::json!({"engine": "cpu"}),
+            2.0,
+        );
+        said
+    };
+    let mut said = said_of();
     let best = said.trial(
         "widen detect to 2",
         Some("fp32"),
@@ -3193,16 +3153,30 @@ fn an_unsearched_pin_is_never_reset_to_auto() {
         6.0,
     );
     said.done(best, Some("fp32"), "auto-accuracy");
-    assert_eq!(
-        said.done["coverage"]["width"]["searched_keys"],
-        serde_json::json!(["detect", "engine"]),
-        "the claim the library does not take"
-    );
+    said.done["coverage"]["width"]["searched_keys"] = serde_json::json!(["detect"]);
     let got = bench_said(&mut h, &mut p, "g-1", &said);
     assert_eq!(got["outcome"], "complete", "{got:#}");
     assert_eq!(
         got["best"]["stage_workers"],
         serde_json::json!({"detect": 2, "engine": 3, "post": 3})
+    );
+
+    // Detect searched and the derivation won: its pin goes back to auto.
+    let mut said = said_of();
+    said.trial(
+        "widen detect to 2",
+        Some("fp32"),
+        serde_json::json!({"detect": 2}),
+        serde_json::json!({}),
+        4.0,
+    );
+    said.done(1, Some("fp32"), "auto-accuracy");
+    said.done["coverage"]["width"]["searched_keys"] = serde_json::json!(["detect"]);
+    let got = bench_said(&mut h, &mut p, "g-1", &said);
+    assert_eq!(got["outcome"], "complete", "{got:#}");
+    assert_eq!(
+        got["best"]["stage_workers"],
+        serde_json::json!({"detect": "auto", "engine": 3, "post": 3})
     );
 }
 
@@ -3236,6 +3210,32 @@ fn apply_is_offered_only_for_a_proven_result_of_this_recipe_on_this_hardware() {
     });
     let got = h.s.bench_get("g-1", "box");
     assert_eq!(got["can_apply"], false, "{got:#}");
+    // Registered again with the same hardware, its socket not open yet: not connected.
+    let (reply, mut rx) = tokio::sync::oneshot::channel();
+    let catalog = serde_json::json!({
+        "engines": ENGINES, "detectors": ["ppocr-manga"],
+        "devices": [{"id": "cpu", "label": "CPU"},
+                    {"id": "gpu:0", "label": "GPU 0", "formats": ["fp32", "fp16", "bf16"], "provider": "cuda", "arch": "sm_89"}],
+        "engine_revisions": current_revisions(ENGINES),
+    });
+    h.s.handle(Msg::Register {
+        input: bunko_server::ocr::sched::RegisterInput {
+            username: "acct-box".into(),
+            body: serde_json::json!({"protocol": 3, "name": "box", "max_sessions": 1, "catalog": catalog,
+                "host": {"cpu": "Test CPU (8 cores)", "gpu": "Test GPU", "backend": "cuda"}}),
+            account_stamp: None,
+        },
+        reply,
+    });
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        bunko_server::ocr::sched::RegisterOutcome::Ok(_)
+    ));
+    let got = h.s.bench_get("g-1", "box");
+    assert_eq!(
+        got["can_apply"], false,
+        "registered, not connected: {got:#}"
+    );
     let _p = h.connect_gpu("box", &["fp32", "fp16"]);
     let got = h.s.bench_get("g-1", "box");
     assert_eq!(got["can_apply"], false);
@@ -3245,7 +3245,8 @@ fn apply_is_offered_only_for_a_proven_result_of_this_recipe_on_this_hardware() {
     );
 
     // The engine owns detection: a row that names that detector, or a patch budget the
-    // engine has none of, is the same recipe (N2).
+    // engine has none of, is the same recipe (N2); another engine is not. PP-OCR's own
+    // road: detect (on a device) and layout.
     let mut row = primary();
     row.engine = "ppocr-manga".into();
     let mut h = harness(vec![row]);
@@ -3253,30 +3254,39 @@ fn apply_is_offered_only_for_a_proven_result_of_this_recipe_on_this_hardware() {
     h.at(0.0);
     let mut p = h.connect("box", 1);
     p.drain();
-    let mut said = Said::new(
-        serde_json::json!({"engine": "cpu"}),
-        serde_json::json!({"detect": 1, "engine": 1, "post": 1}),
-    );
-    said.trial(
-        "auto",
-        None,
-        serde_json::json!({}),
-        serde_json::json!({}),
-        4.0,
-    );
-    let best = said.trial(
-        "widen post to 2",
-        None,
-        serde_json::json!({"post": 2}),
-        serde_json::json!({}),
-        5.0,
-    );
-    said.done(best, None, "auto-accuracy");
-    let got = bench_said(&mut h, &mut p, "g-1", &said);
+    let got = bench_said(&mut h, &mut p, "g-1", &ppocr_search());
     assert_eq!(got["can_apply"], true, "{got:#}");
     h.s.settings.rows[0].detector = Some("ppocr-manga".into());
     h.s.settings.rows[0].patch_budget += 128;
     assert_eq!(h.s.bench_get("g-1", "box")["can_apply"], true);
+    h.s.settings.rows[0].engine = "hayai-nova".into();
+    assert_eq!(h.s.bench_get("g-1", "box")["can_apply"], false);
+
+    // A precision-only result measured the machine's pools as they are: nothing of it is
+    // a table to apply.
+    let (mut h, mut p, row) = balanced_harness();
+    let req = bunko_server::ocr::sched::BenchRequest {
+        key: "g-1".into(),
+        processor: "box".into(),
+        spec: Some(row.to_value()),
+        precision_only: true,
+        ..Default::default()
+    };
+    h.s.bench_enqueue(req).expect("bench queued");
+    h.at(0.0);
+    let op = bench_op(&p.drain()).expect("sent");
+    let mut said = Said::new(
+        serde_json::json!({"engine": "gpu:0"}),
+        serde_json::json!({"detect": 1, "engine": 1, "post": 1}),
+    )
+    .precision_only();
+    let bf16 = said.format("bf16", 5.0);
+    said.format("fp32", 2.0);
+    said.done(bf16, Some("bf16"), "auto-balanced");
+    h.say(&p, &op, &said);
+    let got = h.s.bench_get("g-1", "box");
+    assert_eq!(got["outcome"], "complete", "{got:#}");
+    assert_eq!(got["can_apply"], false, "{got:#}");
 
     // This server's result from an earlier release in `.ocr-bench.json`.
     let mut h = harness(vec![primary()]);
@@ -3338,6 +3348,395 @@ fn apply_is_offered_only_for_a_proven_result_of_this_recipe_on_this_hardware() {
     assert_eq!(got["can_apply"], false, "{got:#}");
 }
 
+/// R1: a result that answers another recipe than the saved row's never touches what is
+/// saved for it. Benchmarking an unsaved edit under the saved id, or a save that lands
+/// while the benchmark runs, leaves the machine's profile (its pools, its run history)
+/// and this server's bench file as they were; the result is shown, never applied.
+#[test]
+fn a_result_for_an_edited_or_obsolete_recipe_never_overwrites_what_is_saved() {
+    use bunko_server::ocr::profiles::Profiles;
+    let tuned = || {
+        let mut m = serde_json::Map::new();
+        m.insert("stage_workers".into(), serde_json::json!({"detect": 3}));
+        m.insert("queue_capacity".into(), serde_json::json!({}));
+        m.insert("stage_device".into(), serde_json::json!({}));
+        m
+    };
+    let saved_intact = |h: &H, machine: &str, row: &bunko_core::generations::Generation| {
+        let r = Profiles::new(&h.storage())
+            .row(machine, &row.id, Some(&row.output_affecting()))
+            .expect("the saved recipe's entry is still there");
+        assert_eq!(r.pools["stage_workers"], serde_json::json!({"detect": 3}));
+        assert_eq!(r.runs["volumes"], 1, "{:?}", r.runs);
+        assert!(r.bench.is_none(), "{:?}", r.bench);
+    };
+    let edit = |row: &bunko_core::generations::Generation| {
+        let mut b = row.clone();
+        b.engine = "paddle-manga".into();
+        b
+    };
+
+    // An unsaved edit, benchmarked under the saved id.
+    let (mut h, mut p, row) = balanced_harness();
+    let prof = Profiles::new(&h.storage());
+    prof.set_pools(
+        "box",
+        "g-1",
+        &tuned(),
+        Some(&row.output_affecting()),
+        false,
+        false,
+    );
+    prof.record_run(
+        "box",
+        "g-1",
+        100,
+        50.0,
+        None,
+        Some(&row.output_affecting()),
+        false,
+        0.0,
+    );
+    let op = bench_on(&mut h, &mut p, "g-1", Some(edit(&row).to_value()));
+    h.say(&p, &op, &balanced_search());
+    let got = h.s.bench_get("g-1", "box");
+    assert_eq!(got["outcome"], "complete", "{got:#}");
+    assert_eq!(got["can_apply"], false, "{got:#}");
+    assert!(got["superseded"].is_string(), "{got:#}");
+    saved_intact(&h, "box", &row);
+    assert!(kept(&h, "box", &edit(&row)).is_none());
+
+    // The row saved with another recipe while its benchmark ran.
+    let (mut h, mut p, row) = balanced_harness();
+    let prof = Profiles::new(&h.storage());
+    prof.set_pools(
+        "box",
+        "g-1",
+        &tuned(),
+        Some(&row.output_affecting()),
+        false,
+        false,
+    );
+    prof.record_run(
+        "box",
+        "g-1",
+        100,
+        50.0,
+        None,
+        Some(&row.output_affecting()),
+        false,
+        0.0,
+    );
+    let op = bench_on(&mut h, &mut p, "g-1", None);
+    let events = balanced_search().events(&op);
+    let (done, rest) = events.split_last().unwrap();
+    for e in rest {
+        h.event(&p, e.clone());
+    }
+    h.s.settings.rows[0] = edit(&row);
+    h.event(&p, done.clone());
+    let got = h.s.bench_get("g-1", "box");
+    assert_eq!(got["can_apply"], false, "{got:#}");
+    saved_intact(&h, "box", &row);
+    assert!(kept(&h, "box", &edit(&row)).is_none());
+
+    // The machine's hardware changed while it measured (a card appeared): the result
+    // describes the machine it was sent to, so it is not kept.
+    let (mut h, mut p, row) = balanced_harness();
+    let op = bench_on(&mut h, &mut p, "g-1", None);
+    let events = balanced_search().events(&op);
+    let (done, rest) = events.split_last().unwrap();
+    for e in rest {
+        h.event(&p, e.clone());
+    }
+    let catalog: bunko_proto::Catalog = serde_json::from_value(serde_json::json!({
+        "engines": ENGINES, "detectors": ["ppocr-manga"],
+        "devices": [{"id": "cpu", "label": "CPU"},
+                    {"id": "gpu:0", "label": "GPU 0", "formats": ["fp32", "fp16", "bf16"], "provider": "cuda", "arch": "sm_89"},
+                    {"id": "gpu:1", "label": "GPU 1", "formats": ["fp32"], "provider": "cuda", "arch": "sm_89"}],
+        "engine_revisions": current_revisions(ENGINES),
+    }))
+    .unwrap();
+    h.event(&p, Event::Catalog { catalog });
+    h.event(&p, done.clone());
+    let got = h.s.bench_get("g-1", "box");
+    assert!(got["superseded"].is_string(), "{got:#}");
+    assert!(kept(&h, "box", &row).is_none());
+
+    // This server: an unsaved edit leaves its bench file alone.
+    let mut h = harness(vec![primary()]);
+    h.s.settings.local_processing = true;
+    h.add("A/V1.cbz", 6);
+    h.at(0.0);
+    let mut ops = local_up(&mut h, &["fp32", "bf16"]);
+    h.at(0.0);
+    drain_rx(&mut ops);
+    let mut b = primary();
+    b.engine = "paddle-manga".into();
+    let req = bunko_server::ocr::sched::BenchRequest {
+        key: "g-1".into(),
+        processor: "local".into(),
+        spec: Some(b.to_value()),
+        ..Default::default()
+    };
+    h.s.bench_enqueue(req).expect("bench queued");
+    h.at(0.0);
+    let op = bench_op(&drain_rx(&mut ops)).expect("sent");
+    let mut said = Said::new(
+        serde_json::json!({"engine": "gpu:0"}),
+        serde_json::json!({"detect": 1, "engine": 1, "post": 1}),
+    );
+    said.format("bf16", 5.0);
+    said.format("fp32", 2.0);
+    let best = said.trial(
+        "widen detect to 2",
+        Some("bf16"),
+        serde_json::json!({"detect": 2}),
+        serde_json::json!({}),
+        6.0,
+    );
+    said.done(best, Some("bf16"), "auto-accuracy");
+    h.say_local(&op, &said);
+    let got = h.s.bench_get("g-1", "local");
+    assert_eq!(got["state"], "done", "{got:#}");
+    assert!(got["superseded"].is_string(), "{got:#}");
+    let file = bunko_sched::bench_file::BenchFile::new(&h.storage()).load();
+    assert!(file.get("g-1").is_none(), "{file:?}");
+}
+
+/// The server's own consistency rule: a result that echoes another benchmark id, mode
+/// or spec than the request the server sent that machine is not stored and not offered
+/// for Apply. One truthful cause: a late completion of an earlier request, sent before
+/// the row was edited. One case per echoed field.
+#[test]
+fn a_result_that_answers_another_request_is_never_kept() {
+    // The row as it was before an edit to another engine.
+    let other_spec = |sent: &serde_json::Value| {
+        let mut v = sent.clone();
+        v["engine"] = serde_json::json!("paddle-manga");
+        v
+    };
+    type Echo = fn(&serde_json::Value) -> serde_json::Value;
+    let cases: [(&str, &str, Echo); 3] = [
+        ("benchmark id", "bid", |_| {
+            serde_json::json!("bench-000000000000")
+        }),
+        ("mode", "precision_only", |_| serde_json::json!(true)),
+        ("spec", "spec", |_| serde_json::Value::Null),
+    ];
+    for (case, field, echoed) in cases {
+        let (mut h, mut p, row) = balanced_harness();
+        let op = bench_on(&mut h, &mut p, "g-1", None);
+        let mut events = balanced_search().events(&op);
+        if let Some(Event::BenchDone { detail, .. }) = events.last_mut() {
+            let sent = detail["request"][field].clone();
+            detail["request"][field] = if field == "spec" {
+                other_spec(&sent)
+            } else {
+                echoed(&sent)
+            };
+            assert_ne!(detail["request"][field], sent, "{case}");
+        }
+        for e in events {
+            h.event(&p, e);
+        }
+        let got = h.s.bench_get("g-1", "box");
+        assert_eq!(got["state"], "done", "{case}: {got:#}");
+        assert_eq!(got["outcome"], "unverified", "{case}: {got:#}");
+        assert_eq!(got["can_apply"], false, "{case}");
+        assert_eq!(
+            got["best"]["stage_workers"],
+            serde_json::json!({}),
+            "{case}"
+        );
+        assert!(kept(&h, "box", &row).is_none(), "{case}: kept");
+    }
+}
+
+/// R4: one attempt's words never count for another. A processor that said `fatal` has
+/// failed, whatever it says next; a run sent again after its processor dropped off is a
+/// new attempt, so the old attempt's late result reaches nothing, and the new one
+/// counts only once it says `bench_ready` itself.
+#[test]
+fn a_failed_or_restarted_attempt_is_never_the_result() {
+    // Fatal, then a result, then the exit.
+    let (mut h, mut p, row) = balanced_harness();
+    let op = bench_on(&mut h, &mut p, "g-1", None);
+    let events = balanced_search().events(&op);
+    let (done, rest) = events.split_last().unwrap();
+    for e in rest {
+        h.event(&p, e.clone());
+    }
+    h.event(
+        &p,
+        Event::Fatal {
+            sid: op.bid.clone(),
+            error: "the card fell off the bus".into(),
+        },
+    );
+    h.event(&p, done.clone());
+    h.event(&p, exit(&op.bid, Some(1)));
+    let got = h.s.bench_get("g-1", "box");
+    assert_eq!(got["state"], "failed", "{got:#}");
+    assert!(kept(&h, "box", &row).is_none());
+
+    // An automatic run parked when its processor dropped off, sent again on its return.
+    let mut row = primary();
+    row.precision = "auto-balanced".into();
+    let mut h = harness(vec![row.clone()]);
+    h.s.settings.autobench = true;
+    h.add("A/V1.cbz", 6);
+    h.at(0.0);
+    let mut p = h.connect_gpu("box", &["fp32", "fp16", "bf16"]);
+    let first = bench_op(&p.drain()).expect("an autobench");
+    let old = balanced_search().events(&first);
+    h.event(&p, old[0].clone());
+    h.s.handle(Msg::Drop {
+        pid: p.pid.clone(),
+        reason: "the socket closed".into(),
+    });
+    p = h.connect_gpu("box", &["fp32", "fp16", "bf16"]);
+    let again = bench_op(&p.drain()).expect("sent again");
+    assert_ne!(again.bid, first.bid, "a new attempt has its own id");
+    // The first attempt's result, late.
+    for e in &old[1..] {
+        h.event(&p, e.clone());
+    }
+    assert_eq!(h.s.bench_get("g-1", "box")["state"], "running");
+    assert!(kept(&h, "box", &row).is_none());
+    // The new attempt's trials and result with no `bench_ready` of its own.
+    let new = balanced_search().events(&again);
+    for e in &new[1..] {
+        h.event(&p, e.clone());
+    }
+    let got = h.s.bench_get("g-1", "box");
+    assert_eq!(got["outcome"], "unverified", "{got:#}");
+    assert!(kept(&h, "box", &row).is_none());
+}
+
+/// R5: an automatic benchmark that failed or was not kept is asked for again after a
+/// backoff that doubles (bounded), not never: the machine runs its volumes meanwhile,
+/// and the run statistics they leave in its profile do not stand in for a benchmark. A
+/// processor back as another machine (an upgrade, another card) is asked at once.
+#[test]
+fn a_failed_automatic_benchmark_is_asked_again_after_a_backoff() {
+    let mut h = harness(vec![primary()]);
+    h.s.settings.autobench = true;
+    h.add("A/V1.cbz", 2);
+    h.add("A/V2.cbz", 2);
+    h.at(0.0);
+    let mut p = h.connect("box", 1);
+    h.at(0.0);
+    let older = |h: &mut H, p: &Proc, bid: &str| {
+        h.event(
+            p,
+            Event::BenchDone {
+                bid: bid.into(),
+                detail: detail(serde_json::json!({
+                    "baseline": {"pages_per_second": 4.0},
+                    "best": {"trial": 1, "stage_workers": {}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 4.0},
+                })),
+            },
+        );
+    };
+    let op = bench_op(&p.drain()).expect("autobench sent");
+    older(&mut h, &p, &op.bid);
+    assert_eq!(h.s.bench_get("g-1", "box")["outcome"], "unverified");
+    // The row runs untuned meanwhile, and its run is recorded.
+    bunko_server::ocr::profiles::Profiles::new(&h.storage()).record_run(
+        "box",
+        "g-1",
+        2,
+        4.0,
+        None,
+        Some(&primary().output_affecting()),
+        false,
+        0.0,
+    );
+    let first = bunko_server::ocr::sched::AUTOBENCH_RETRY_SECONDS;
+    let owed = |h: &H, pid: &str| h.s.autobench_kind(pid, &primary());
+    // The processor stays connected throughout (it says something every 30 s).
+    let mut now = 0.0;
+    let mut until = |h: &mut H, p: &Proc, t: f64| {
+        while now < t {
+            now = (now + 30.0).min(t);
+            h.s.handle(Msg::Seen { pid: p.pid.clone() });
+            h.at(now);
+            h.s.handle(Msg::Seen { pid: p.pid.clone() });
+        }
+    };
+    for t in [1.0, 31.0, first - 1.0] {
+        until(&mut h, &p, t);
+        assert_eq!(owed(&h, &p.pid), None, "owed again at {t}s");
+    }
+    until(&mut h, &p, first + 1.0);
+    assert_eq!(owed(&h, &p.pid), Some("full"), "owed after the backoff");
+    // Asked again (here by hand, as a claim would), and failing again: twice as long.
+    let req = bunko_server::ocr::sched::BenchRequest {
+        key: "g-1".into(),
+        processor: "box".into(),
+        autobench: true,
+        ..Default::default()
+    };
+    h.s.bench_enqueue(req).expect("bench queued");
+    until(&mut h, &p, first + 2.0);
+    let op = bench_op(&p.drain()).expect("sent");
+    older(&mut h, &p, &op.bid);
+    for t in [first + 3.0, 3.0 * first] {
+        until(&mut h, &p, t);
+        assert_eq!(owed(&h, &p.pid), None, "owed again at {t}s");
+    }
+    until(&mut h, &p, 3.0 * first + 3.0);
+    assert_eq!(
+        owed(&h, &p.pid),
+        Some("full"),
+        "owed after the longer backoff"
+    );
+    let retry = h.s.autobench.failed.values().next().copied().unwrap();
+    assert_eq!(retry.failures, 2);
+    // Back unchanged: still the same backoff.
+    h.s.handle(Msg::Drop {
+        pid: p.pid.clone(),
+        reason: "the socket closed".into(),
+    });
+    let p = h.connect("box", 1);
+    assert_eq!(h.s.autobench.failed.values().next().copied(), Some(retry));
+    // Back as another machine (a card): owed at once.
+    h.s.handle(Msg::Drop {
+        pid: p.pid.clone(),
+        reason: "the socket closed".into(),
+    });
+    let p = h.connect_gpu("box", &["fp32"]);
+    assert!(h.s.autobench.failed.is_empty());
+    assert_eq!(owed(&h, &p.pid), Some("full"));
+}
+
+/// Finding 9: an update's drain holds a benchmark that was not sent yet, so that one
+/// must not hold the drain: only a benchmark a machine is running does.
+#[test]
+fn a_queued_benchmark_never_holds_an_update_drain() {
+    let mut h = harness(vec![primary()]);
+    h.add("A/V1.cbz", 4);
+    h.at(0.0);
+    h.s.set_update_drain(true);
+    let mut p = h.connect("box", 1);
+    p.drain();
+    let req = bunko_server::ocr::sched::BenchRequest {
+        key: "g-1".into(),
+        processor: "box".into(),
+        ..Default::default()
+    };
+    h.s.bench_enqueue(req).expect("bench queued");
+    h.at(1.0);
+    assert!(bench_op(&p.drain()).is_none(), "held by the drain");
+    assert_eq!(h.s.in_flight(), None, "nothing holds the update");
+    // Once the drain ends it goes out, and then it is what an update waits for.
+    h.s.set_update_drain(false);
+    h.at(2.0);
+    assert!(bench_op(&p.drain()).is_some());
+    assert!(h.s.in_flight().is_some_and(|w| w.contains("benchmark")));
+}
+
 /// N3 (#163): a processor that keeps saying it is loading, then measuring, then
 /// loading, is still stopped at the benchmark's absolute bound, and the machine's hold
 /// is released.
@@ -3396,7 +3795,7 @@ fn a_long_model_open_between_trials_is_no_stall() {
     let (mut h, mut p, row) = balanced_harness();
     let op = bench_on(&mut h, &mut p, "g-1", None);
     let said = balanced_search();
-    let events = said.events(&op.bid);
+    let events = said.events(&op);
     let (ready, rest) = events.split_first().unwrap();
     h.at(5.0);
     h.event(&p, ready.clone());
@@ -3421,8 +3820,9 @@ fn a_long_model_open_between_trials_is_no_stall() {
 }
 
 /// Mixed versions: an older processor's `bench_done` says nothing of its coverage. It is
-/// shown as unverified and never kept; the library does not ask for it again (the row
-/// runs untuned there), and nothing is offered for Apply.
+/// shown as unverified and never kept; the library does not ask for it again at once
+/// (the row runs untuned there; [`a_failed_automatic_benchmark_is_asked_again_after_a_backoff`]),
+/// and nothing is offered for Apply.
 #[test]
 fn an_older_processors_result_is_shown_and_never_kept() {
     let mut h = harness(vec![primary()]);

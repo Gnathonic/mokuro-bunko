@@ -691,7 +691,7 @@ impl Scheduler {
             let key = (profile_key(&machine.name).to_string(), row.id.clone());
             let unpicked = if !self.settings.autobench {
                 "off"
-            } else if self.autobench.failed.contains(&key) {
+            } else if self.autobench.failed.contains_key(&key) {
                 "failed"
             } else {
                 "pending"
@@ -894,7 +894,9 @@ impl Scheduler {
                 self.results.len()
             ));
         }
-        if !self.autobench.inflight.is_empty() || self.paused_for_benchmark().is_some() {
+        // Only a benchmark a machine is running: one still waiting for its turn is
+        // held by the update's drain itself, and would otherwise hold the drain forever.
+        if self.bench_dispatched() {
             parts.push("a benchmark".to_string());
         }
         (!parts.is_empty()).then(|| parts.join(", "))
@@ -944,8 +946,10 @@ impl Scheduler {
     }
 
     /// `autobench_kind`: which benchmark the (row, machine) pair needs before it runs
-    /// there. `"full"`: no profile entry for the row's current recipe, or a stale
-    /// benchmark (widths, and the precision trials of a balanced/speed mode).
+    /// there. `"full"`: no benchmark or pools in the profile for the row's current
+    /// recipe, or a stale benchmark (widths, and the precision trials of a
+    /// balanced/speed mode). A pair whose last automatic benchmark failed waits out its
+    /// backoff ([`super::AutobenchRetry`]) first.
     /// `"precision"`: hand-set pools switch width tuning off but not the pick — a
     /// balanced/speed row with more than one candidate here and no current pick gets a
     /// precision-only benchmark at the machine's pools. None: nothing to measure.
@@ -958,7 +962,12 @@ impl Scheduler {
             return None;
         }
         let key = (profile_key(&machine.name).to_string(), row.id.clone());
-        if self.autobench.failed.contains(&key) {
+        if self
+            .autobench
+            .failed
+            .get(&key)
+            .is_some_and(|r| self.mono() < r.not_before)
+        {
             return None;
         }
         let supported = self.machine_formats(&machine.name, row);
@@ -970,7 +979,12 @@ impl Scheduler {
             Formats::Known(supported.as_ref()),
         );
         let hand_set = machine.local && !row.pools.is_empty();
-        let full = !hand_set && profile.as_ref().is_none_or(|p| p.stale_bench);
+        // An entry with only run statistics (volumes it finished while its benchmark
+        // was failing) is no benchmark: the full one is still owed.
+        let full = !hand_set
+            && profile
+                .as_ref()
+                .is_none_or(|p| p.stale_bench || (p.bench.is_none() && p.pools.is_empty()));
         if full {
             return Some("full");
         }

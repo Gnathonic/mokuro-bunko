@@ -3,10 +3,15 @@
 ## [Unreleased]
 
 ### Changed
-- **A benchmark is kept only when its search finished.** The server checks each
-  finished benchmark against the trials it recorded before it stores it or offers
-  Apply. A search cut short, or a result from an older processor, is shown as
-  measured, labelled, and changes no setting; automatic benchmarks run the full search.
+- **A benchmark is kept only when its search finished.** A processor says whether
+  its search finished and which pools it searched; the server keeps a result only
+  when it answers the benchmark it sent, is complete and well-formed, and is still
+  for the row's recipe and the machine's hardware. A search cut short, a result
+  from an older processor, or one for an edit that was never saved is shown as
+  measured, labelled, and changes no setting; a pin changes only where its own
+  pool was searched. Apply asks the server again when clicked. A failed automatic
+  benchmark is asked for again after a growing wait instead of never, and a
+  benchmark waiting for its turn no longer holds an update.
 - **OCR and the server use less memory, and some paths are faster.** This is a
   memory and speed pass over the PP-OCR, VLM, Torch and ncnn pipelines, WebDAV, the
   library index, the OCR queue, analytics and the catalog. It gives the same OCR

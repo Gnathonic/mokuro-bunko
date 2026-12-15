@@ -1,670 +1,393 @@
-//! A finished benchmark, checked before anything of it is kept (spec B1). The library
-//! never takes a processor's word that its search finished: from the request it sent
-//! and the machine's catalog it derives what a complete search of that row had to
-//! measure (the formats, the two sides of each placement, the width search), and it
-//! accepts the result only when the trials it recorded prove each of them, on full
-//! windows. The winner's settings and every format's rate are tied to those trials; a
-//! width counts as searched only where two trials on the same placement and format
-//! differ in that width alone.
+//! A finished benchmark, checked before anything of it is kept.
 //!
-//! [`verify`] is the one place this is decided. A result that is not proven is shown
-//! for what it is (incomplete, or unverified) and never stored, applied or used to
-//! answer "benchmark before it runs there".
+//! Whom the check is for: a processor is the owner's own machine running this
+//! project's executable, signed in with the processor role. A wrong result can only
+//! mistune that one machine. So the library does not audit the search; the processor
+//! is where its honesty lives (it says `complete` only when the search it ran was, and
+//! names what it searched and what ran; `bunko_processor::bench` proves that with its
+//! tests). The library checks that a result answers the question it asked (the
+//! benchmark id, mode and row it sent that machine), that the processor negotiated the
+//! evidence and says the search is complete, and that every field the storage step
+//! reads is there, well-formed and within fixed bounds, so nothing a processor sends can
+//! make the library loop or store without limit. Then it believes it. Whether a result
+//! is still relevant (the row's recipe, the machine's hardware) is decided where it is
+//! stored and where it is applied ([`super::bench`]).
+//!
+//! [`verify`] is the one place this is decided. A result that does not pass is shown
+//! for what it is (incomplete, or unverified) and is never stored as tuning, applied or
+//! used to answer "benchmark before it runs there".
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use bunko_core::generations::Generation;
-use bunko_proto::Device;
-use bunko_sched::bench::{evidence, phases};
+use bunko_sched::bench::evidence;
 use bunko_sched::precision as policy;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 /// The rules a result kept by this library was checked against. A result checked by
 /// another (an earlier release's) is shown and never applied.
 pub const VERIFIED_BY: u64 = 1;
 
-/// The most trials a result may rest on. A full search makes its width trials
-/// (`BENCH_MAX_TRIALS`) plus a few format and placement trials, far fewer than this.
-/// The server holds one more than this, so a flood is seen and refused. The checks
-/// compare trials pairwise, so they are bounded before they start.
+/// The most trials the library holds for one benchmark (one more than this marks a
+/// flood). A full search makes its width trials plus a few format and placement
+/// trials: 14 at most today.
 pub const TRIAL_LIMIT: usize = 64;
 
-/// The most stage keys a result may name: a road has a handful.
-pub const STAGE_KEY_LIMIT: usize = 16;
+/// The largest trial, `bench_ready` or progress report the library holds, serialized. A
+/// real one is a few kilobytes.
+pub const DETAIL_BYTES: usize = 16 * 1024;
 
-/// Two rates (or windows) are the same number when they differ by less than this: both
-/// sides read the same four-decimal (three for windows) figure off the same trial.
-const SAME: f64 = 1e-9;
+/// The largest `bench_done` the library reads, serialized.
+pub const DONE_BYTES: usize = 64 * 1024;
 
-/// What the library asked for: the row it sent, whether only its precision was
-/// measured, the machine's catalog when the result came, and the window every trial a
-/// decision rests on must span.
+/// The most entries a list or table of a result may have: stage keys, format
+/// candidates, coverage names. A road has three stages; a card five formats.
+pub const LIST_LIMIT: usize = 16;
+
+/// The longest name (a stage key, a device, a format, a reason) a result may use.
+pub const NAME_LIMIT: usize = 64;
+
+/// The widest pool a result may set.
+pub const WIDTH_LIMIT: u64 = 256;
+
+/// The longest explanation of a format pick kept.
+const WHY_LIMIT: usize = 512;
+
+/// The best trial's numbers the library keeps (each a finite number, or absent).
+const BEST_NUMBERS: [&str; 11] = [
+    "trial",
+    "pages_per_second",
+    "seconds_per_page",
+    "speedup",
+    "window_seconds",
+    "pages_measured",
+    "passes",
+    "first_emission_at",
+    "last_emission_at",
+    "gpu_busy_pct",
+    "cpu_busy_pct",
+];
+
+/// What the library asked for: the benchmark id and mode it sent, the row as it was
+/// sent (`spec`, serialized), and that row parsed.
 pub struct Asked<'a> {
-    pub row: &'a Generation,
+    pub bid: &'a str,
     pub precision_only: bool,
-    pub devices: &'a [Device],
-    pub min_window: f64,
+    pub spec: &'a Value,
+    pub row: &'a Generation,
 }
 
-/// What the processor said: its `bench_ready`, the trials it reported one by one, and
-/// its `bench_done`.
+/// What the processor said: its `bench_done`, whether this attempt said `bench_ready`
+/// first, and whether anything it said was over the bounds (then never stored).
 pub struct Heard<'a> {
-    pub ready: Option<&'a Map<String, Value>>,
-    pub trials: &'a [Map<String, Value>],
     pub done: &'a Map<String, Value>,
+    pub ready: bool,
+    pub oversized: bool,
 }
 
 #[derive(Debug, PartialEq)]
 pub enum Verdict {
-    /// Proven complete.
-    Complete(Verified),
+    /// The answer to the request, complete by the processor's account, in a shape the
+    /// library reads.
+    Complete(Box<Accepted>),
     /// The processor says its search stopped short (its reason).
     Incomplete(String),
-    /// Not proven: an older processor that says nothing of its coverage, or evidence
-    /// that does not hold up (why).
+    /// Not accepted (why): an older processor, an answer to another request, or a
+    /// result the library cannot read within its bounds.
     Unverified(String),
 }
 
-/// A proven result: what a stored or applied table may be built from.
+/// An accepted result: what a stored or applied table is built from.
 #[derive(Debug, PartialEq)]
-pub struct Verified {
-    /// The winning trial, as recorded.
-    pub winner: Map<String, Value>,
-    /// The pools a width trial compared (only those may change, or reset to auto).
+pub struct Accepted {
+    /// The best trial's numbers (no tables: [`tables`] builds those).
+    pub best: Map<String, Value>,
+    /// Its widths that differ from the derivation, by stage.
+    pub widths: Map<String, Value>,
+    /// The stages it moved, and where.
+    pub moved: Map<String, Value>,
+    /// The pools the result names as searched: only those may change.
     pub searched: BTreeSet<String>,
-    /// The stages a placement phase moved, and where to.
-    pub moved: BTreeMap<String, String>,
-    /// The precision the search settled on (rows with a precision only).
+    /// The precision the search settled on (rows with a precision only), its mode, the
+    /// format contest as measured and why.
     pub precision: Option<String>,
+    pub precision_mode: Option<String>,
+    pub precision_trials: Option<Value>,
+    pub precision_why: String,
 }
 
 /// `verify(asked, heard)`: the verdict on a finished benchmark.
 pub fn verify(asked: &Asked<'_>, heard: &Heard<'_>) -> Verdict {
-    let done = heard.done;
-    if done.get("evidence").and_then(Value::as_u64).unwrap_or(0) < 1 {
-        return Verdict::Unverified(
-            "the processor does not say what its search covered (an older version): the numbers are shown, nothing is kept"
-                .into(),
-        );
-    }
-    match done.get("outcome").and_then(Value::as_str) {
-        Some(evidence::COMPLETE) => {}
-        Some(evidence::INCOMPLETE) => {
-            return Verdict::Incomplete(
-                done.get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or(evidence::NOT_REACHED)
-                    .to_string(),
-            );
-        }
-        other => {
-            return Verdict::Unverified(format!("the result has no outcome ({other:?})"));
-        }
-    }
     match check(asked, heard) {
-        Ok(v) => Verdict::Complete(v),
+        Ok(Some(accepted)) => Verdict::Complete(Box::new(accepted)),
+        Ok(None) => Verdict::Incomplete(
+            name(heard.done.get("reason"))
+                .unwrap_or(evidence::NOT_REACHED)
+                .to_string(),
+        ),
         Err(why) => Verdict::Unverified(why),
     }
 }
 
-fn str_of<'a>(m: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
-    m.get(key).and_then(Value::as_str)
-}
-
-fn f64_of(m: &Map<String, Value>, key: &str) -> Option<f64> {
-    m.get(key).and_then(Value::as_f64)
-}
-
-fn obj<'a>(m: &'a Map<String, Value>, key: &str) -> Option<&'a Map<String, Value>> {
-    m.get(key).and_then(Value::as_object)
-}
-
-/// A recorded trial.
-#[derive(Clone, Copy)]
-struct Trial<'a>(u64, &'a Map<String, Value>);
-
-impl<'a> Trial<'a> {
-    fn rate(&self) -> f64 {
-        f64_of(self.1, "pages_per_second").unwrap_or(f64::NAN)
+fn check(asked: &Asked<'_>, heard: &Heard<'_>) -> Result<Option<Accepted>, String> {
+    let done = heard.done;
+    if heard.oversized || serialized_len(done) > DONE_BYTES {
+        return Err(
+            "the processor said more than a benchmark ever says, so none of it is kept".into(),
+        );
     }
-
-    fn device(&self, stage: &str) -> Option<&'a str> {
-        obj(self.1, "stage_device").and_then(|d| str_of(d, stage))
+    if done.get("evidence").and_then(Value::as_u64).unwrap_or(0) < 1 {
+        return Err(
+            "the processor does not say what its search covered (an older version): the numbers are shown, nothing is kept"
+                .into(),
+        );
     }
-
-    fn width(&self, key: &str) -> Option<u64> {
-        obj(self.1, "stage_workers").and_then(|w| w.get(key).and_then(Value::as_u64))
+    let request = done
+        .get("request")
+        .and_then(Value::as_object)
+        .ok_or("the result does not say which request it answers")?;
+    if request.get("bid").and_then(Value::as_str) != Some(asked.bid)
+        || request.get("precision_only").and_then(Value::as_bool) != Some(asked.precision_only)
+        || request.get("spec") != Some(asked.spec)
+    {
+        return Err("the result answers another request than the one sent".into());
     }
-
-    fn capacity(&self, key: &str) -> Option<u64> {
-        obj(self.1, "queue_capacity").and_then(|w| w.get(key).and_then(Value::as_u64))
+    match done.get("outcome").and_then(Value::as_str) {
+        Some(evidence::COMPLETE) => {}
+        Some(evidence::INCOMPLETE) => return Ok(None),
+        _ => return Err("the result does not say whether its search finished".into()),
     }
-
-    fn precision(&self) -> Option<&'a str> {
-        str_of(self.1, "precision")
-    }
-
-    /// Where it ran and in what format: two trials alike here measured the same
-    /// placement and format.
-    fn setting(&self) -> (Option<&'a str>, Option<&'a str>, Option<&'a str>) {
-        (
-            self.device("engine"),
-            self.device("detect"),
-            self.precision(),
-        )
-    }
-
-    /// A trial a decision may rest on: every page read, not cut, a rate, the window.
-    fn clean(&self, min_window: f64) -> Result<(), String> {
-        let n = self.0;
-        let m = self.1;
-        match m.get("failed_pages").and_then(Value::as_u64) {
-            Some(0) => {}
-            Some(k) => return Err(format!("trial {n}: {k} pages failed inside its window")),
-            None => return Err(format!("trial {n} does not say whether a page failed")),
-        }
-        if m.get("cut_by_deadline").and_then(Value::as_bool) != Some(false) {
-            return Err(format!("trial {n} was cut by the deadline"));
-        }
-        if m.get("short_window").and_then(Value::as_bool) == Some(true) {
-            return Err(format!("trial {n}'s window was short"));
-        }
-        let window = f64_of(m, "window_seconds").unwrap_or(0.0);
-        if window + 1e-3 < min_window {
-            return Err(format!(
-                "trial {n} measured {window:.1}s, under the {min_window:.0}s a decision needs"
-            ));
-        }
-        let rate = self.rate();
-        if !rate.is_finite() || rate <= 0.0 {
-            return Err(format!("trial {n} measured no rate"));
-        }
-        if m.get("pages_measured").and_then(Value::as_u64).unwrap_or(0) < 2 {
-            return Err(format!("trial {n} measured fewer than two pages"));
-        }
-        Ok(())
-    }
-}
-
-fn same(a: f64, b: f64) -> bool {
-    (a - b).abs() <= SAME
-}
-
-fn unavailable(done: &Map<String, Value>, phase: &str, candidate: &str) -> bool {
-    obj(done, "coverage")
-        .and_then(|c| obj(c, phase))
-        .and_then(|p| p.get("unavailable"))
-        .and_then(Value::as_array)
-        .is_some_and(|l| l.iter().any(|v| v.as_str() == Some(candidate)))
-}
-
-fn device_formats(d: &Device) -> phases::DeviceFormats<'_> {
-    phases::DeviceFormats {
-        formats: &d.formats,
-        format_engines: &d.format_engines,
-        provider: d.provider.as_deref(),
-        arch: d.arch.as_deref(),
-    }
-}
-
-fn pinned(pin: Option<&String>) -> Option<&str> {
-    pin.map(String::as_str)
-        .filter(|p| !p.is_empty() && *p != "auto")
-}
-
-fn check(asked: &Asked<'_>, heard: &Heard<'_>) -> Result<Verified, String> {
-    if heard.trials.len() > TRIAL_LIMIT {
-        return Err(format!(
-            "the processor sent more than {TRIAL_LIMIT} trials, more than any search makes"
-        ));
+    if !heard.ready {
+        return Err("the processor never said it was ready for this benchmark".into());
     }
     let row = asked.row;
-    let done = heard.done;
-    let ready = heard
-        .ready
-        .ok_or("the processor never said it was ready, so nothing says where the row ran")?;
-    let placed: BTreeMap<String, String> = obj(ready, "stage_device")
-        .map(|m| {
-            m.iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                .collect()
-        })
-        .unwrap_or_default();
-    let engine_dev = placed
-        .get("engine")
-        .ok_or("the processor did not say where the engine stage ran")?
-        .clone();
-    let stage_keys: Vec<String> = match ready.get("stage_keys").and_then(Value::as_array) {
-        Some(keys) => keys
-            .iter()
-            .filter_map(|k| k.as_str().map(str::to_string))
-            .collect(),
-        None => obj(ready, "stage_workers")
-            .map(|w| w.keys().cloned().collect())
-            .unwrap_or_default(),
-    };
-    if stage_keys.len() > STAGE_KEY_LIMIT {
-        return Err(format!(
-            "the processor named {} stage keys, more than any road has",
-            stage_keys.len()
-        ));
-    }
-
-    // Every trial once, by its number.
-    let mut by_n: BTreeMap<u64, &Map<String, Value>> = BTreeMap::new();
-    for t in heard.trials {
-        let n = t
-            .get("n")
-            .and_then(Value::as_u64)
-            .ok_or("a trial has no number")?;
-        if by_n.insert(n, t).is_some() {
-            return Err(format!("trial {n} was reported twice"));
+    let best = done
+        .get("best")
+        .and_then(Value::as_object)
+        .ok_or("the result has no best trial")?;
+    let mut numbers = Map::new();
+    for k in BEST_NUMBERS {
+        match best.get(k) {
+            None | Some(Value::Null) => {}
+            Some(v) if v.as_f64().is_some_and(f64::is_finite) => {
+                numbers.insert(k.into(), v.clone());
+            }
+            Some(_) => return Err(format!("the best trial's {k} is not a number")),
         }
     }
-    let trials: Vec<Trial<'_>> = by_n.iter().map(|(n, m)| Trial(*n, m)).collect();
-    let trial = |n: u64| -> Result<Trial<'_>, String> {
-        by_n.get(&n)
-            .map(|m| Trial(n, m))
-            .ok_or(format!("trial {n} was never reported"))
-    };
-    let clean = |n: u64| -> Result<Trial<'_>, String> {
-        let t = trial(n)?;
-        t.clean(asked.min_window)?;
-        Ok(t)
-    };
-    if asked.precision_only {
-        precision_only_pins(row, &stage_keys, &trials)?;
+    if let Some(v) = best.get("short_window") {
+        numbers.insert(
+            "short_window".into(),
+            Value::Bool(
+                v.as_bool()
+                    .ok_or("the best trial's short_window is not a flag")?,
+            ),
+        );
     }
-
-    // 1. Precision: every format the row's mode can take on the device the engine ran
-    // on, measured there in that very format or said unavailable, and the pick is the
-    // one those rates make.
-    let said = str_of(done, "precision");
-    let device = asked.devices.iter().find(|d| d.id == engine_dev);
-    let candidates =
-        phases::row_precision_candidates(&row.engine, &row.precision, device.map(device_formats));
-    let mut picked: Option<(String, u64)> = None;
-    if !candidates.is_empty() {
-        let entries: Vec<&Map<String, Value>> = done
-            .get("precision_trials")
+    if !numbers
+        .get("pages_per_second")
+        .and_then(Value::as_f64)
+        .is_some_and(|r| r > 0.0)
+    {
+        return Err("the best trial has no rate".into());
+    }
+    let widths = table(best, "stage_workers", row.stage_keys(), |v| {
+        v.as_u64()
+            .filter(|w| (1..=WIDTH_LIMIT).contains(w))
+            .map(Value::from)
+    })?;
+    let moved = table(best, "stage_device", row.device_stage_keys(), |v| {
+        v.as_str().filter(|d| device(d)).map(Value::from)
+    })?;
+    let searched: BTreeSet<String> = if asked.precision_only {
+        BTreeSet::new()
+    } else {
+        let keys = done
+            .get("coverage")
+            .and_then(|c| c.get(evidence::WIDTH))
+            .and_then(|w| w.get("searched_keys"))
             .and_then(Value::as_array)
-            .map(|l| l.iter().filter_map(Value::as_object).collect())
-            .unwrap_or_default();
-        if let Some(stray) = entries
-            .iter()
-            .filter_map(|e| str_of(e, "precision"))
-            .find(|p| !candidates.iter().any(|c| c == p))
-        {
-            return Err(format!(
-                "a format trial of {stray}, which the row does not try here"
-            ));
+            .ok_or("the result does not say which pools it searched")?;
+        if keys.len() > LIST_LIMIT {
+            return Err("the result names more searched pools than a road has".into());
         }
-        let mut measured: Vec<(String, f64)> = Vec::new();
-        let mut trial_of: BTreeMap<String, u64> = BTreeMap::new();
-        for c in &candidates {
-            let of_c: Vec<&&Map<String, Value>> = entries
-                .iter()
-                .filter(|e| str_of(e, "precision") == Some(c.as_str()))
-                .collect();
-            let backed: Vec<u64> = of_c
-                .iter()
-                .filter_map(|e| e.get("trial").and_then(Value::as_u64))
-                .collect();
-            match backed.as_slice() {
-                [n] => {
-                    let t = clean(*n)?;
-                    if t.precision() != Some(c.as_str()) {
-                        return Err(format!(
-                            "{c}'s rate is trial {n}'s, which ran {}",
-                            t.precision().unwrap_or("an unnamed format")
-                        ));
-                    }
-                    if t.device("engine") != Some(engine_dev.as_str()) {
-                        return Err(format!(
-                            "{c} was measured on {}, not on {engine_dev} where the row runs",
-                            t.device("engine").unwrap_or("an unnamed device")
-                        ));
-                    }
-                    let entry = of_c
-                        .iter()
-                        .find(|e| e.get("trial").and_then(Value::as_u64) == Some(*n))
-                        .and_then(|e| f64_of(e, "pages_per_second"))
-                        .unwrap_or(f64::NAN);
-                    if !same(entry, t.rate()) {
-                        return Err(format!("{c}'s rate is not trial {n}'s"));
-                    }
-                    measured.push((c.clone(), t.rate()));
-                    trial_of.insert(c.clone(), *n);
+        let mut out = BTreeSet::new();
+        for k in keys {
+            match k.as_str() {
+                Some(k) if row.stage_keys().contains(&k) => {
+                    out.insert(k.to_string());
                 }
-                [] if unavailable(done, evidence::PRECISION, c)
-                    && of_c.iter().all(|e| {
-                        e.get("chosen") != Some(&Value::Bool(true))
-                            && f64_of(e, "pages_per_second").unwrap_or(0.0) == 0.0
-                    }) => {}
-                [] => {
-                    return Err(format!("{c} was neither measured nor found unavailable"));
-                }
-                _ => return Err(format!("{c} has more than one rate")),
-            }
-        }
-        let (pick, _) = policy::pick_precision(&measured, &candidates)
-            .ok_or("no format the row tries here was measured")?;
-        if said != Some(pick.as_str()) {
-            return Err(format!(
-                "the trials pick {pick}, the result says {}",
-                said.unwrap_or("nothing")
-            ));
-        }
-        let n = trial_of[&pick];
-        picked = Some((pick, n));
-    } else if row.precision_applies() {
-        // No contest: the format the row resolves to there, as a trial ran it.
-        let p = said.ok_or("the result does not say its precision")?;
-        if !trials
-            .iter()
-            .any(|t| t.precision() == Some(p) && t.device("engine") == Some(engine_dev.as_str()))
-        {
-            return Err(format!("no trial ran {p} on {engine_dev}"));
-        }
-    }
-    if row.precision_applies() && said.is_some() {
-        let mode = policy::normalize_mode(Some(&row.precision)).unwrap_or(policy::DEFAULT_MODE);
-        if str_of(done, "precision_mode") != Some(mode) {
-            return Err(format!(
-                "the result's precision mode is {:?}, the row's {mode}",
-                str_of(done, "precision_mode")
-            ));
-        }
-    }
-
-    // 2. Placement: the GPU side and the CPU side of each placement the row leaves to
-    // the benchmark, each on a clean trial (a CPU that would not load is unavailable),
-    // the CPU kept only where the shared rule says it wins.
-    let mut moved: BTreeMap<String, String> = BTreeMap::new();
-    let mut settled: Option<u64> = picked.as_ref().map(|(_, n)| *n);
-    if !asked.precision_only {
-        let engine_pin = row.pools.stage_device.get("engine").map(String::as_str);
-        if !phases::engine_candidates(&row.engine, engine_pin, &engine_dev).is_empty() {
-            let gpu_n = match settled {
-                Some(n) => n,
-                None => trials
-                    .iter()
-                    .find(|t| t.device("engine") == Some(engine_dev.as_str()))
-                    .map(|t| t.0)
-                    .ok_or(format!("no trial ran the engine on {engine_dev}"))?,
-            };
-            let gpu = clean(gpu_n)?;
-            match trials.iter().find(|t| t.device("engine") == Some("cpu")) {
-                Some(cpu) => {
-                    cpu.clean(asked.min_window)?;
-                    if phases::cpu_beats_gpu(gpu.rate(), cpu.rate()) {
-                        moved.insert("engine".into(), "cpu".into());
-                        settled = Some(cpu.0);
-                    } else {
-                        settled = Some(gpu_n);
-                    }
-                }
-                None if unavailable(done, evidence::ENGINE_PLACEMENT, "cpu") => {
-                    settled = Some(gpu_n);
-                }
-                None => {
-                    return Err(
-                        "the engine on the CPU was neither measured nor found unavailable".into(),
-                    );
-                }
-            }
-        }
-        if let Some(detect_dev) = placed.get("detect") {
-            let detect_pin = row.pools.stage_device.get("detect").map(String::as_str);
-            let detector = row.detector.as_deref().unwrap_or("");
-            if !phases::detect_candidates(detector, detect_pin, detect_dev).is_empty() {
-                let gpu_n = match settled {
-                    Some(n) => n,
-                    None => trials
-                        .iter()
-                        .find(|t| t.device("detect") == Some(detect_dev.as_str()))
-                        .map(|t| t.0)
-                        .ok_or(format!("no trial detected on {detect_dev}"))?,
-                };
-                let gpu = clean(gpu_n)?;
-                // A settled runner that no longer detects on a GPU has nothing to try.
-                if gpu.device("detect").is_some_and(|d| d.starts_with("gpu")) {
-                    let cpu = trials.iter().find(|t| {
-                        t.device("detect") == Some("cpu")
-                            && t.device("engine") == gpu.device("engine")
-                    });
-                    match cpu {
-                        Some(cpu) => {
-                            cpu.clean(asked.min_window)?;
-                            if phases::cpu_beats_gpu(gpu.rate(), cpu.rate()) {
-                                moved.insert("detect".into(), "cpu".into());
-                                settled = Some(cpu.0);
-                            } else {
-                                settled = Some(gpu_n);
-                            }
-                        }
-                        None if unavailable(done, evidence::DETECT_PLACEMENT, "cpu") => {
-                            settled = Some(gpu_n);
-                        }
-                        None => {
-                            return Err(
-                                "detection on the CPU was neither measured nor found unavailable"
-                                    .into(),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Widths: the search ended whole, and a pool counts as searched only where two
-    // clean trials of the same placement and format differ in its width alone.
-    let mut searched = BTreeSet::new();
-    if !asked.precision_only {
-        let width = obj(done, "coverage")
-            .and_then(|c| obj(c, evidence::WIDTH))
-            .ok_or("the result does not say how its width search ended")?;
-        match str_of(width, "stop") {
-            Some(evidence::DONE | evidence::NOT_TUNABLE) => {}
-            Some(evidence::TRIAL_CAP) => {
-                let cap = ready.get("max_trials").and_then(Value::as_u64).unwrap_or(0);
-                if (trials.len() as u64) < cap {
+                _ => {
                     return Err(format!(
-                        "the width search says it hit its trial cap after {} of {cap} trials",
-                        trials.len()
+                        "the result names a pool {k} this row does not have"
                     ));
                 }
             }
-            other => return Err(format!("the width search ended {other:?}")),
         }
-        let claimed: BTreeSet<&str> = width
-            .get("searched_keys")
-            .and_then(Value::as_array)
-            .map(|l| l.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
-        let fair: Vec<&Trial<'_>> = trials
-            .iter()
-            .filter(|t| t.clean(asked.min_window).is_ok())
-            .collect();
-        for (i, a) in fair.iter().enumerate() {
-            for b in &fair[i + 1..] {
-                if a.setting() != b.setting() {
-                    continue;
-                }
-                let differ: Vec<&String> = stage_keys
-                    .iter()
-                    .filter(|k| a.width(k) != b.width(k))
-                    .collect();
-                if let [k] = differ.as_slice()
-                    && claimed.contains(k.as_str())
-                {
-                    searched.insert((*k).clone());
-                }
-            }
+        out
+    };
+    let (mut precision, mut precision_mode, mut precision_trials, mut precision_why) =
+        (None, None, None, String::new());
+    if row.precision_applies() {
+        let p = name(done.get("precision"))
+            .filter(|p| policy::is_format(p))
+            .ok_or("the result does not say which precision it settled on")?;
+        precision = Some(p.to_string());
+        precision_mode = name(done.get("precision_mode"))
+            .and_then(|m| policy::normalize_mode(Some(m)))
+            .map(str::to_string);
+        if let Some(tried) = done.get("precision_trials") {
+            precision_trials = Some(
+                format_contest(tried, true)
+                    .ok_or("the result's format contest is not one the library reads")?,
+            );
+            precision_why = done
+                .get("precision_why")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .chars()
+                .take(WHY_LIMIT)
+                .collect();
         }
     }
+    Ok(Some(Accepted {
+        best: numbers,
+        widths,
+        moved,
+        searched,
+        precision,
+        precision_mode,
+        precision_trials,
+        precision_why,
+    }))
+}
 
-    // 4. The winner: a clean trial on the settled placement (and format), whose rate
-    // and window the result repeats, and whose widths and devices it changes only
-    // where a phase above proved the change.
-    let best = obj(done, "best").ok_or("the result names no best trial")?;
-    let wn = best
-        .get("trial")
-        .and_then(Value::as_u64)
-        .ok_or("the result's best names no trial")?;
-    let winner = clean(wn)?;
-    if !same(
-        f64_of(best, "pages_per_second").unwrap_or(f64::NAN),
-        winner.rate(),
-    ) {
-        return Err(format!("the best rate is not trial {wn}'s"));
-    }
-    match (
-        f64_of(best, "window_seconds"),
-        f64_of(winner.1, "window_seconds"),
-    ) {
-        (Some(a), Some(b)) if same(a, b) => {}
-        _ => return Err(format!("the best window is not trial {wn}'s")),
-    }
-    match settled {
-        Some(s) => {
-            let s = trial(s)?;
-            if winner.device("engine") != s.device("engine")
-                || winner.device("detect") != s.device("detect")
-                || winner.precision() != s.precision()
-            {
-                return Err(format!(
-                    "the best trial {wn} did not run where (or as) the phases settled"
-                ));
-            }
-        }
-        None => {
-            if winner.device("engine") != Some(engine_dev.as_str()) {
-                return Err(format!("the best trial {wn} did not run on {engine_dev}"));
-            }
-        }
-    }
-    // The format the row keeps is the one its own device ran; only a proven move of
-    // the engine to the CPU runs another (the CPU's own) for it.
-    if row.precision_applies()
-        && !moved.contains_key("engine")
-        && let Some(p) = said
-        && winner.precision() != Some(p)
-    {
-        return Err(format!(
-            "the best trial {wn} ran {:?}, the result keeps {p}",
-            winner.precision()
-        ));
-    }
-    if let Some(workers) = obj(best, "stage_workers") {
-        for (k, v) in workers {
-            let v = v
-                .as_u64()
-                .ok_or(format!("the best width of {k} is not a number"))?;
-            if !searched.contains(k) {
-                return Err(format!("the best changes {k}, which no trial compared"));
-            }
-            if winner.width(k) != Some(v) {
-                return Err(format!("the best says {k} ×{v}, trial {wn} ran otherwise"));
-            }
-        }
-    }
-    if obj(best, "queue_capacity").is_some_and(|q| !q.is_empty()) {
-        return Err("the best changes a queue, which no benchmark searches".into());
-    }
-    if let Some(devices) = obj(best, "stage_device") {
-        for (k, v) in devices {
-            let v = v.as_str().unwrap_or_default();
-            let proven = moved.get(k).is_some_and(|m| m == v)
-                // A stage that moved with the engine (the CPU runner's own placement).
-                || (moved.contains_key("engine") && winner.device(k) == Some(v));
-            if !proven || winner.device(k) != Some(v) {
-                return Err(format!(
-                    "the best puts {k} on {v}, which no placement trial proved"
-                ));
-            }
-        }
-    }
-    for (k, v) in &moved {
-        if obj(best, "stage_device").and_then(|d| str_of(d, k)) != Some(v.as_str()) {
+/// A short string (a name, a reason).
+fn name(v: Option<&Value>) -> Option<&str> {
+    v.and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= NAME_LIMIT)
+}
+
+/// A device id as the processors say them: `cpu`, or `gpu:<n>`.
+fn device(d: &str) -> bool {
+    d == "cpu"
+        || d.strip_prefix("gpu:")
+            .is_some_and(|n| !n.is_empty() && n.len() <= 4 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `best[key]`: a table over `keys` (the row's stages) whose every value `value` reads.
+fn table(
+    best: &Map<String, Value>,
+    key: &str,
+    keys: &[&str],
+    value: impl Fn(&Value) -> Option<Value>,
+) -> Result<Map<String, Value>, String> {
+    let Some(t) = best.get(key) else {
+        return Ok(Map::new());
+    };
+    let t = t
+        .as_object()
+        .filter(|t| t.len() <= LIST_LIMIT)
+        .ok_or_else(|| format!("the best trial's {key} is not a table the library reads"))?;
+    let mut out = Map::new();
+    for (k, v) in t {
+        if !keys.contains(&k.as_str()) {
             return Err(format!(
-                "the trials put {k} on {v}, the best does not say so"
+                "the best trial's {key} names a stage {k} this row does not have"
             ));
         }
+        let v = value(v).ok_or_else(|| format!("the best trial's {key} of {k} is {v}"))?;
+        out.insert(k.clone(), v);
     }
-
-    Ok(Verified {
-        winner: winner.1.clone(),
-        searched,
-        moved,
-        precision: if row.precision_applies() {
-            said.map(str::to_string)
-        } else {
-            None
-        },
-    })
+    Ok(out)
 }
 
-/// A precision-only benchmark measures the machine's pools as they are: every trial ran
-/// each pinned width, queue and device of the row's stages, said positively.
-fn precision_only_pins(
-    row: &Generation,
-    stage_keys: &[String],
-    trials: &[Trial<'_>],
-) -> Result<(), String> {
-    let pools = &row.pools;
-    for t in trials {
-        for (k, pin) in &pools.stage_workers {
-            if stage_keys.contains(k) && t.width(k) != Some(u64::from(*pin)) {
-                return Err(format!("trial {} did not run {k} at its pinned {pin}", t.0));
-            }
+/// The format contest as the library keeps it: at most [`LIST_LIMIT`] entries, each a
+/// format, its rate, whether it was chosen and its trial; `chosen` false throughout
+/// unless `keep` (a result something is taken from). None: not a list of such entries.
+fn format_contest(tried: &Value, keep: bool) -> Option<Value> {
+    let list = tried.as_array().filter(|l| l.len() <= LIST_LIMIT)?;
+    let mut out = Vec::with_capacity(list.len());
+    for t in list {
+        let fmt = name(t.get("precision")).filter(|p| policy::is_format(p))?;
+        let rate = t
+            .get("pages_per_second")
+            .and_then(Value::as_f64)
+            .filter(|r| r.is_finite() && *r >= 0.0)?;
+        let chosen = t.get("chosen").and_then(Value::as_bool)? && keep;
+        let mut entry = json!({"precision": fmt, "pages_per_second": rate, "chosen": chosen});
+        if let Some(n) = t.get("trial").and_then(Value::as_u64) {
+            entry["trial"] = json!(n);
         }
-        for (k, pin) in &pools.queue_capacity {
-            if stage_keys.contains(k) && t.capacity(k) != Some(u64::from(*pin)) {
-                return Err(format!(
-                    "trial {} did not run {k}'s queue at its pinned {pin}",
-                    t.0
-                ));
-            }
-        }
-        for (k, pin) in &pools.stage_device {
-            if let Some(pin) = pinned(Some(pin))
-                && stage_keys.contains(k)
-                && t.device(k) != Some(pin)
-            {
-                return Err(format!("trial {} did not run {k} on its pinned {pin}", t.0));
-            }
-        }
+        out.push(entry);
     }
-    Ok(())
+    Some(Value::Array(out))
 }
 
-/// The pool tables a verified result applies: the searched widths that changed, each
-/// pin kept unless its own pool was searched and the derivation measured best (then
-/// `auto`); every queue pin kept; the device pins (an unhonoured one replaced by where
-/// the row ran) and the proven moves.
+/// What the panel may show of a result nothing is taken from: the best trial's numbers
+/// and the format contest with nothing chosen, read within the bounds (whatever does
+/// not read is left out).
+pub fn display(done: &Map<String, Value>) -> (Map<String, Value>, Option<Value>) {
+    if serialized_len(done) > DONE_BYTES {
+        return (Map::new(), None);
+    }
+    let tried = done
+        .get("precision_trials")
+        .and_then(|t| format_contest(t, false));
+    (numbers(done.get("best")), tried)
+}
+
+/// A trial's (the best's, the baseline's) numbers and its short-window flag, whichever
+/// of them read; nothing else.
+pub fn numbers(trial: Option<&Value>) -> Map<String, Value> {
+    let mut out = Map::new();
+    let Some(t) = trial.and_then(Value::as_object) else {
+        return out;
+    };
+    for k in BEST_NUMBERS {
+        if let Some(v) = t.get(k).filter(|v| v.as_f64().is_some_and(f64::is_finite)) {
+            out.insert(k.into(), v.clone());
+        }
+    }
+    if let Some(v) = t.get("short_window").filter(|v| v.is_boolean()) {
+        out.insert("short_window".into(), v.clone());
+    }
+    out
+}
+
+/// A processor's message, serialized: its size against the bounds.
+pub fn serialized_len(v: &impl serde::Serialize) -> usize {
+    serde_json::to_vec(v).map_or(usize::MAX, |b| b.len())
+}
+
+/// The pool tables an accepted result applies. A pool changes only where the result
+/// names it as searched: to the width it measured best, or back to `auto` when the
+/// derivation won. Every pool it does not name keeps what the row has (a pin, or
+/// nothing). Every queue pin is kept. The device pins (an unhonoured one replaced by
+/// where the row ran, `placed`), then the stages the result moved.
 pub fn tables(
     row: &Generation,
-    v: &Verified,
-    best: &Map<String, Value>,
+    accepted: &Accepted,
     placed: Option<&Value>,
 ) -> (Map<String, Value>, Map<String, Value>, Map<String, Value>) {
-    let mut workers: Map<String, Value> = obj(best, "stage_workers").cloned().unwrap_or_default();
-    let winner = Trial(0, &v.winner);
-    for (k, pin) in &row.pools.stage_workers {
-        if workers.contains_key(k) {
-            continue;
+    let auto = crate::ocr::profiles::POOL_AUTO;
+    let mut workers: Map<String, Value> = row
+        .pools
+        .stage_workers
+        .iter()
+        .map(|(k, v)| (k.clone(), Value::from(*v)))
+        .collect();
+    for k in &accepted.searched {
+        match accepted.widths.get(k) {
+            Some(w) => {
+                workers.insert(k.clone(), w.clone());
+            }
+            // The derivation won: a pin goes back to auto; with no pin, nothing to write.
+            None if row.pools.stage_workers.contains_key(k) => {
+                workers.insert(k.clone(), Value::from(auto));
+            }
+            None => {}
         }
-        let reset = v.searched.contains(k) && winner.width(k) != Some(u64::from(*pin));
-        workers.insert(
-            k.clone(),
-            if reset {
-                Value::from(crate::ocr::profiles::POOL_AUTO)
-            } else {
-                Value::from(*pin)
-            },
-        );
     }
     let capacity: Map<String, Value> = row
         .pools
@@ -672,11 +395,69 @@ pub fn tables(
         .iter()
         .map(|(k, v)| (k.clone(), Value::from(*v)))
         .collect();
-    // The moves [`verify`] proved (the best's devices are exactly those).
-    let moved = best
-        .get("stage_device")
-        .cloned()
-        .unwrap_or_else(|| Value::Object(Map::new()));
+    let moved = Value::Object(accepted.moved.clone());
     let devices = super::bench::placement_to_apply(&row.pools.stage_device, placed, Some(&moved));
     (workers, capacity, devices)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row() -> Generation {
+        let mut r = bunko_core::generations::default_generation("g-1");
+        r.engine = "hayai-nova".into();
+        r.precision = "auto-balanced".into();
+        r
+    }
+
+    fn accepted(searched: &[&str], widths: Value) -> Accepted {
+        Accepted {
+            best: Map::new(),
+            widths: widths.as_object().cloned().unwrap(),
+            moved: Map::new(),
+            searched: searched.iter().map(|s| s.to_string()).collect(),
+            precision: None,
+            precision_mode: None,
+            precision_trials: None,
+            precision_why: String::new(),
+        }
+    }
+
+    /// The pin-erasure defect of the first version of this check (`cb58e5c8`): a pool
+    /// the result does not name as searched keeps the row's value, whatever width the
+    /// best trial shows for it; a searched one takes the measured width, or `auto` when
+    /// the derivation won.
+    #[test]
+    fn only_a_searched_pool_changes() {
+        let mut r = row();
+        r.pools.stage_workers.insert("detect".into(), 3);
+        r.pools.stage_workers.insert("engine".into(), 2);
+        r.pools.stage_workers.insert("post".into(), 2);
+        r.pools.queue_capacity.insert("post".into(), 8);
+        let (workers, capacity, _) = tables(
+            &r,
+            &accepted(&["detect", "engine"], json!({"detect": 4, "post": 1})),
+            None,
+        );
+        assert_eq!(
+            Value::Object(workers),
+            json!({"detect": 4, "engine": "auto", "post": 2})
+        );
+        assert_eq!(Value::Object(capacity), json!({"post": 8}));
+
+        // Nothing pinned, the derivation won: nothing written.
+        let (workers, _, _) = tables(&row(), &accepted(&["engine"], json!({})), None);
+        assert!(workers.is_empty(), "{workers:?}");
+    }
+
+    #[test]
+    fn device_ids_are_read_strictly() {
+        for ok in ["cpu", "gpu:0", "gpu:12"] {
+            assert!(device(ok), "{ok}");
+        }
+        for bad in ["", "gpu:", "gpu:x", "gpu:123456", "vulkan:0", "cpu "] {
+            assert!(!device(bad), "{bad}");
+        }
+    }
 }

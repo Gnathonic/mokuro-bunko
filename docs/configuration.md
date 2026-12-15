@@ -1752,8 +1752,9 @@ the more accurate one. The pick is kept with the machine's benchmark of the
 row; changing the row's mode, or the machine's candidates changing, makes it
 stale and it is measured again. A machine whose pools you set by hand is
 never width-tuned, but still gets this precision-only benchmark. With
-automatic benchmarks off (`ocr.autobench: false`), or after a machine's
-benchmark of the row failed, nothing is measured automatically: a machine
+automatic benchmarks off (`ocr.autobench: false`), or while a machine's failed
+benchmark of the row waits to be asked again, nothing is measured
+automatically: a machine
 keeps its current pick if it has one, else runs the first candidate its card
 supports.
 
@@ -1841,15 +1842,16 @@ the result.
   or at the 15-minute budget. A trial that cannot decide stops the search: one
   measured over less than 20 seconds, one in which a page failed, or one the
   15-minute budget cut. The result then says the search did not finish.
-- The server checks a finished benchmark before it keeps it. From the row and the
-  machine's catalog it works out which formats and placements the search had to
-  measure, and keeps the result only when the trials it recorded show each one
-  measured over a full window (or unable to load there), and the settings found
-  are the ones a trial ran. A setting changes only where a trial compared it: a
-  width you pinned stays as you set it unless its own stage was searched. A
-  search that did not finish, or a result that could not be checked (a processor
-  older than this release says nothing of what it covered), is shown as measured
-  and labelled, never stored, and changes nothing.
+- The server checks a finished benchmark before it keeps it: that it answers the
+  benchmark the server sent that machine, that the machine says its search
+  finished, and that it is well-formed and of a sane size. It does not re-check
+  the search itself: a processor is your own machine running this release, and
+  says a search finished only when it did. A width you pinned stays as you set it
+  unless the result says its own stage was searched. A search that did not
+  finish, or a result that could not be checked (a processor older than this
+  release does not say what it covered), is shown as measured and labelled,
+  never stored, and changes nothing. So is a result for a recipe the row no
+  longer has (an edit benchmarked before it was saved, or a save while it ran).
 - While it runs, the row (and a preset's layer list) says where it is and for how
   long, so a slow one never looks stuck: queued, picking sample pages, getting the
   model ready (the machine downloads it if it has not got it, loads it and reads a few
@@ -1867,9 +1869,10 @@ the result.
   during each trial, the process's peak memory and how far the card's VRAM
   use rose. **Apply** writes the
   widths it found into the row you are editing (or into that processor's
-  settings); you still save. It is offered only for a checked, complete result
-  of the row's current recipe (engine, detector, patch budget, precision mode),
-  while its machine is connected with the hardware it was measured on.
+  settings); you still save. It is offered only for a checked, complete, full
+  (not precision-only) result of the row's recipe as you are editing it (engine,
+  detector, patch budget, precision mode), while its machine is connected with
+  the hardware it was measured on; clicking it asks the server again.
 - Benchmarks queue: several can be requested at once and run one at a time
   per machine; different machines' benchmarks run side by side.
 
@@ -1882,16 +1885,19 @@ With `ocr.autobench: true`, a row is benchmarked on a machine automatically,
 before that machine is offered its volumes, when the machine has no entry for
 the row's current recipe (engine, detector, patch budget), or when the stored
 measurement no longer matches the row's precision mode or the formats the
-machine's card supports. A machine that already has an entry without a
-benchmark (it ran the row with autobench off, or pools were saved for it)
-gets no width benchmark. The widths found are kept in that machine's profile
+machine's card supports. An entry with only the volumes it ran (no benchmark,
+no pools) still gets one; a machine whose pools were saved for the row gets no
+width benchmark. The widths found are kept in that machine's profile
 (`<storage>/processors/`), never in `config.yaml`. On this server the width
 benchmark runs only for a row whose pools table is empty, though widths an
 earlier automatic benchmark saved (`@local.json`) keep precedence over the
 table until the row's recipe changes. In every case a balanced/speed row still
-gets its precision-only benchmark. A machine whose automatic benchmark fails
-runs the row untuned (and on its first supported format) rather than never;
-so does one whose search did not finish, until the settings change.
+gets its precision-only benchmark. A machine whose automatic benchmark fails,
+or whose search did not finish, runs the row untuned (and on its first
+supported format) rather than never, and is asked again after 10 minutes, then
+20, doubling up to 6 hours; at once when the settings change or the processor
+comes back as another machine (another version or card). A benchmark by hand
+always runs.
 
 An automatic benchmark is the same full search as one asked for by hand (up to
 900 seconds), and holds that machine's volumes until it ends. Each trial
