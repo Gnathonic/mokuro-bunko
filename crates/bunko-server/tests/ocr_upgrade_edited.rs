@@ -108,10 +108,16 @@ fn json_of(path: &Path) -> Value {
 }
 
 impl Env {
-    /// The server as `serve` runs it: without the scheduler every archive PUT waits out
-    /// a 1 s deadline.
-    fn new() -> Env {
-        Env::build(true)
+    /// The server as `serve` runs it (without the scheduler every archive PUT waits out
+    /// a 1 s deadline), handed over once the scheduler's first walk is behind it. That
+    /// walk comes 1 s after the start and swaps in every layer the census holds as
+    /// ready, under the main sidecar's write lock: a test still setting up or making
+    /// its own swap at that moment (a slow machine: Windows CI) met "locked by a WebDAV
+    /// write" or a 423 it did not ask for.
+    async fn new() -> Env {
+        let env = Env::build(true);
+        env.scheduler_past_its_first_walk().await;
+        env
     }
 
     /// The scheduler left unstarted, for tests that run the startup sweep
@@ -317,7 +323,7 @@ fn assert_no_copy(env: &Env) {
 /// all leave the volume to the upgrade, which replaces the changed file outright.
 #[tokio::test]
 async fn a_stamp_less_main_sidecar_is_upgraded_with_no_copy() {
-    let env = Env::new();
+    let env = Env::new().await;
     env.add_volume("A").await;
     assert_eq!(env.judge("A/V1.cbz"), Verdict::NeedsOcr);
     assert_eq!(
@@ -375,7 +381,7 @@ async fn a_stamp_less_main_sidecar_is_upgraded_with_no_copy() {
 /// nothing any more.
 #[tokio::test]
 async fn reverts_edit_rows_and_newer_files_no_longer_skip_a_volume() {
-    let env = Env::new();
+    let env = Env::new().await;
     env.add_volume("A").await;
     env.services
         .db
@@ -413,7 +419,7 @@ async fn reverts_edit_rows_and_newer_files_no_longer_skip_a_volume() {
 /// renumbered or deleted by an upgrade, which writes no layer of its own.
 #[tokio::test]
 async fn pre_upgrade_and_previous_ocr_layers_are_left_alone_by_an_upgrade() {
-    let env = Env::new();
+    let env = Env::new().await;
     env.volume_on_disk("A", LEGACY);
     let stray = r#"{"version":"0.2.1","pages":[],"preserved":{"by":"mokuro-bunko","sha256":"00"}}"#;
     std::fs::write(env.lib("A/V1.pre-upgrade.mokuro"), stray).unwrap();
@@ -458,7 +464,7 @@ async fn pre_upgrade_and_previous_ocr_layers_are_left_alone_by_an_upgrade() {
 /// replacement is sealed in turn.
 #[tokio::test]
 async fn a_main_sidecar_proven_bunkos_own_is_replaced_without_a_copy() {
-    let env = Env::new();
+    let env = Env::new().await;
     env.volume_on_disk("A", BUNKO_OLD);
     env.bunko_wrote("A/V1.mokuro", BUNKO_OLD, "mokuro", "ctd");
     env.bunko_layer("A/V1.hayai-nova.mokuro");
@@ -485,7 +491,7 @@ async fn a_main_sidecar_proven_bunkos_own_is_replaced_without_a_copy() {
 /// seal broken, the same way.
 #[tokio::test]
 async fn a_moved_library_is_upgraded_without_any_database_row() {
-    let env = Env::new();
+    let env = Env::new().await;
     // A: Bunko's sealed bytes, copied in from another machine (no row here).
     env.volume_on_disk("A", BUNKO_OLD);
     std::fs::write(env.lib("A/V1.mokuro"), sealed(BUNKO_OLD)).unwrap();
@@ -522,7 +528,7 @@ async fn a_moved_library_is_upgraded_without_any_database_row() {
 /// replaced outright, with no copy.
 #[tokio::test]
 async fn a_forged_or_kept_stamp_on_an_edited_main_sidecar_is_upgraded_with_no_copy() {
-    let env = Env::new();
+    let env = Env::new().await;
     // A: a WebDAV PUT of a stamped file (no row: the PUT forgets it).
     env.mkcol("A");
     assert_eq!(env.put("/mokuro-reader/A/V1.cbz", &cbz(3)).await, 201);
@@ -562,7 +568,7 @@ async fn a_forged_or_kept_stamp_on_an_edited_main_sidecar_is_upgraded_with_no_co
 
 #[tokio::test]
 async fn a_layer_is_swapped_in_only_when_its_own_file_carries_the_stamp() {
-    let env = Env::new();
+    let env = Env::new().await;
     // A: the stamped layer is ready.
     env.volume_on_disk("A", LEGACY);
     env.bunko_layer("A/V1.hayai-nova.mokuro");
@@ -650,7 +656,7 @@ async fn a_layer_is_swapped_in_only_when_its_own_file_carries_the_stamp() {
 
 #[tokio::test]
 async fn an_unknown_main_sidecar_is_never_upgraded() {
-    let env = Env::new();
+    let env = Env::new().await;
     env.volume_on_disk("A", UNKNOWN);
     env.bunko_layer("A/V1.hayai-nova.mokuro");
     assert_eq!(env.judge("A/V1.cbz"), Verdict::Current);
@@ -672,12 +678,10 @@ async fn an_unknown_main_sidecar_is_never_upgraded() {
 /// bypasses the lock, makes the swap skip: only the version judged is ever replaced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_put_during_an_upgrade_is_refused_as_locked_or_makes_the_swap_skip() {
-    let env = Env::new();
-    // Every swap below is one this test makes at a moment it chose. A swap the
-    // scheduler makes after its first walk (each volume here is ready once its layer is
-    // written) would hold the main sidecar's write lock at a moment it did not: where
-    // the test ran past that walk (Windows CI), the PUT in 2. answered 423.
-    env.scheduler_past_its_first_walk().await;
+    let env = Env::new().await;
+    // Every swap below is one this test makes at a moment it chose: `Env::new` hands
+    // the server over past the scheduler's first walk, whose own swap of a ready volume
+    // would hold the main sidecar's write lock at a moment the test did not choose.
     env.add_volume("A").await;
     env.bunko_layer("A/V1.hayai-nova.mokuro");
 
@@ -861,7 +865,7 @@ fn sealed_then_edited(content: &str) -> String {
 /// EDITED layer that carries the primary's stamp is never swapped in.
 #[tokio::test]
 async fn an_edited_main_sidecar_is_never_replaced_and_an_edited_layer_never_swapped_in() {
-    let env = Env::new();
+    let env = Env::new().await;
     let main = sealed_then_edited(BUNKO_OLD);
     assert!(bunko_layout::seal::is_sealed(main.as_bytes()));
     env.volume_on_disk("A", &main);
