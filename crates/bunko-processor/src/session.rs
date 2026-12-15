@@ -1706,7 +1706,7 @@ fn work(shared: &Shared) {
                     });
                 }
             }
-            PageProgress::Page { done, total } => {
+            PageProgress::Page { done, total } | PageProgress::PageFailed { done, total } => {
                 if !started.swap(true, Ordering::SeqCst) {
                     let _ = shared.reports.send(Msg::Started {
                         claim: claim.clone(),

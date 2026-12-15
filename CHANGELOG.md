@@ -12,6 +12,36 @@
   leaves OCR to processors shows only the comparison. The paddle-manga CPU note and the
   Vulkan fallback reasons in the admin page and `doctor` state the rule without test
   figures.
+- **A machine starts OCR after a short first estimate instead of the full
+  benchmark.** The first time a row runs on a processor of this release (or on
+  this server), the machine takes one short measurement at the settings it
+  already has, shows it as "about N pages a minute" (an estimate, with nothing to
+  apply, stored nowhere), and starts the row's volumes. The full benchmark
+  follows after its first volume, or as soon as it has nothing else to do, and
+  replaces the estimate. The estimate is an average over a few seconds of real
+  work, so a pause during those seconds lowers it (the pause between two passes
+  over the sample is not part of the measurement). A pipeline too slow or too
+  uneven for one gets no estimate, and the pages say so and where full tuning
+  is. A benchmark by hand takes the estimate's place.
+  Behaviour change:
+  the machine drains once for that full benchmark after its first volume (the
+  volumes it has out finish, then the benchmark runs). A benchmark by hand, and
+  any processor of an earlier release, get the full benchmark first, as before.
+- **A benchmark is kept only when its search finished.** A processor says whether
+  its search finished and which pools it searched; the server keeps a result only
+  when it answers the benchmark it sent, carries the evidence version the server
+  asked for, is complete, sets only stages of the row, `cpu` or `gpu:<n>` devices,
+  1 to 64 workers a stage and a known precision mode, and is still for the row's
+  recipe and the machine (its devices and host). A search cut short (or one whose
+  GPU runtime changed between trials), a result with a missing or unsupported
+  evidence version, or one for a recipe edit that was not saved when it was asked
+  for is shown as measured, labelled, and changes no setting, for good. A worker
+  pin changes only where its own pool was searched; a device pin is replaced only
+  where the machine could not run the stage there. Apply asks the server again
+  when clicked. A failed automatic benchmark is asked for again after a growing
+  wait instead of never; an automatic benchmark waits for the volumes a machine is
+  reading instead of cancelling them, and is decided again when that wait ends;
+  and a benchmark waiting for its turn no longer holds an update.
 - **OCR and the server use less memory, and some paths are faster.** This is a
   memory and speed pass over the PP-OCR, VLM, Torch and ncnn pipelines, WebDAV, the
   library index, the OCR queue, analytics and the catalog. It gives the same OCR

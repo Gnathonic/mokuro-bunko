@@ -506,6 +506,15 @@ impl Scheduler {
             update: None,
         };
         self.public_names.assign(&name, public_name.as_deref());
+        // A processor back as another machine (an upgrade, another card) has its failed
+        // automatic benchmarks asked for again at once; one back unchanged waits out
+        // their backoff.
+        let before = self.profiles.load(&name);
+        if before.get("host") != Some(&host_value) || before.get("catalog") != Some(&catalog_value)
+        {
+            let profile = crate::ocr::profiles::profile_key(&name).to_string();
+            self.autobench.failed.retain(|(p, _), _| *p != profile);
+        }
         self.profiles
             .set_identity(&name, &host_value, &catalog_value);
         self.machines.insert(pid.clone(), machine);

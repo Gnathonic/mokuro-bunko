@@ -14,10 +14,12 @@ use bunko_sched::precision as policy;
 use bunko_sched::py::as_float;
 use serde_json::{Map, Value, json};
 
+use super::bench_verify;
 use super::claim::catalog_can_run;
 use super::{Msg, Scheduler};
 use crate::ocr::profiles::{POOL_AUTO, profile_key};
 use crate::ocr::types::{Job, LOCAL};
+use bunko_sched::bench::evidence;
 
 pub const BENCH_MAX_TRIALS: i64 = 8;
 pub const BENCH_BUDGET_SECONDS: f64 = 900.0;
@@ -40,6 +42,9 @@ pub struct BenchRequest {
     pub processor: String,
     pub autobench: bool,
     pub precision_only: bool,
+    /// The quick first estimate ([`super::quick`]): asked for by the scheduler alone
+    /// (`autobench`), never through the API, of the saved row as the machine runs it.
+    pub quick: bool,
 }
 
 /// One queued or running benchmark.
@@ -63,12 +68,35 @@ pub struct BenchRun {
     pub sent: bool,
     /// The processor's `fatal`, said before its `exit`.
     pub fatal: Option<String>,
+    /// This attempt's `bench_ready`, as said (shown on the panel; a result is accepted
+    /// only from an attempt that said it, [`super::bench_verify`]).
+    pub ready: Option<Map<String, Value>>,
+    /// Which attempt this is: 0, one more each time the run is sent again after its
+    /// processor dropped off ([`BenchRun::wire_bid`]).
+    pub attempt: u32,
+    /// The processor said more than a benchmark ever says (a report over
+    /// [`super::bench_verify::DETAIL_BYTES`], or trials past
+    /// [`super::bench_verify::TRIAL_LIMIT`]): nothing of it was held, and its result is
+    /// not kept.
+    pub oversized: bool,
+    /// Why its result can never be kept, decided when it was asked for: it measures an
+    /// unsaved edit of a saved row (a save later does not make it the saved row's
+    /// answer: that is benchmarked again).
+    pub unsaved: Option<String>,
     /// When it was asked for, when it entered its `phase`, and when it last said
     /// anything (the scheduler's monotonic clock): what lets the panel show a slow
     /// benchmark is alive ([`BenchRun::clock`]).
     pub enqueued_mono: f64,
     pub phase_mono: f64,
     pub progress_mono: f64,
+    /// A quick first estimate ([`super::quick`]), not the full search.
+    pub quick: bool,
+    /// When this attempt first said `bench_ready`: a quick estimate must end within
+    /// [`super::QUICK_MEASURE_LIMIT_SECONDS`] of it, whatever it says after.
+    pub ready_mono: Option<f64>,
+    /// The row exactly as a quick estimate sent it (the machine's own settings), which
+    /// its answer must echo.
+    pub sent_spec: Option<Value>,
 }
 
 /// `phase` of a benchmark: where it is, in the order it gets there. `queued` (waiting
@@ -78,6 +106,17 @@ pub struct BenchRun {
 /// minutes), `measuring` (trials, with `progress`), then its end state (`done`,
 /// `failed`, `cancelled`).
 impl BenchRun {
+    /// The benchmark id this attempt was sent with: the run's own id, with the attempt
+    /// beside it once it was sent again. A late message of an earlier attempt names
+    /// that attempt's id, so it reaches nothing.
+    pub fn wire_bid(&self) -> String {
+        if self.attempt == 0 {
+            self.bid.clone()
+        } else {
+            format!("{}-a{}", self.bid, self.attempt)
+        }
+    }
+
     /// Enter `phase` (its clock restarts only when the phase changes); either way the
     /// run was heard from at `mono`.
     pub fn set_phase(&mut self, phase: &str, mono: f64) {
@@ -139,6 +178,16 @@ fn bench_error(status: u16, message: impl Into<String>) -> (u16, Value) {
     )
 }
 
+/// Whether two rows are different recipes: engine, detector, patch budget or (where
+/// it applies) precision mode.
+fn recipe_differs(a: &Generation, b: &Generation) -> bool {
+    let mode = |g: &Generation| {
+        g.precision_applies()
+            .then(|| policy::normalize_mode(Some(&g.precision)).unwrap_or(policy::DEFAULT_MODE))
+    };
+    a.output_affecting() != b.output_affecting() || mode(a) != mode(b)
+}
+
 /// `DRAFT_KEY_RE`: `^draft-[a-z0-9-]{1,24}\Z`.
 pub fn is_draft(key: &str) -> bool {
     key.strip_prefix("draft-").is_some_and(|rest| {
@@ -183,6 +232,15 @@ fn spec_payload(row: &Generation) -> Value {
 
 /// The measured row as the `bench` op carries it: its own pools (the processor strips
 /// the widths and capacities unless the run is precision-only), no pick.
+/// A row's device pins, as [`catalog_can_run`] reads them.
+fn stage_devices(row: &Generation) -> Map<String, Value> {
+    row.pools
+        .stage_device
+        .iter()
+        .map(|(k, v)| (k.clone(), json!(v)))
+        .collect()
+}
+
 fn bench_spec(row: &Generation) -> RowSpec {
     RowSpec {
         id: row.id.clone(),
@@ -422,41 +480,9 @@ fn int_of(v: &Value) -> Option<i64> {
     }
 }
 
-/// `_workers_to_apply` / `_capacity_to_apply`: the runner's table, then each width the
-/// spec pins and the search left alone — the pin when the winning trial ran at it,
-/// `"auto"` otherwise (a benchmark never persists what it did not measure).
-fn table_to_apply(
-    best: Option<&Value>,
-    pins: &std::collections::BTreeMap<String, u32>,
-    ran: Option<&Value>,
-) -> Map<String, Value> {
-    let mut table: Map<String, Value> = best
-        .and_then(Value::as_object)
-        .map(|t| {
-            t.iter()
-                .filter_map(|(k, v)| int_of(v).map(|n| (k.clone(), json!(n))))
-                .collect()
-        })
-        .unwrap_or_default();
-    for (key, pin) in pins {
-        if table.contains_key(key) {
-            continue;
-        }
-        let same = ran
-            .and_then(|r| r.get(key))
-            .and_then(int_of)
-            .is_some_and(|n| n == i64::from(*pin));
-        table.insert(
-            key.clone(),
-            if same { json!(pin) } else { json!(POOL_AUTO) },
-        );
-    }
-    table
-}
-
 /// `_placement_to_apply`: the spec's pins (a pin the run did not honour replaced by
 /// where it ran), then what the search moved.
-fn placement_to_apply(
+pub(super) fn placement_to_apply(
     pins: &std::collections::BTreeMap<String, String>,
     placed: Option<&Value>,
     moved: Option<&Value>,
@@ -590,6 +616,9 @@ impl Scheduler {
                 ),
             ));
         }
+        // An unsaved edit of a saved row is measured, never kept: decided now, so a save
+        // later never makes it the saved row's answer.
+        let saved_recipe = saved.clone();
         let row = match &req.spec {
             Some(spec) => match parse_bench_spec(spec) {
                 Ok(mut r) => {
@@ -622,13 +651,18 @@ impl Scheduler {
                 }
             },
         };
-        // Judged on the MEASURED row's own placement, against that machine's catalog.
-        let stage_device: Map<String, Value> = row
-            .pools
-            .stage_device
-            .iter()
-            .map(|(k, v)| (k.clone(), json!(v)))
-            .collect();
+        // Judged on the MEASURED row's own placement, against that machine's catalog. An
+        // automatic estimate measures the row as the machine runs it (the placement its
+        // profile gives it there), and is judged on that.
+        let stage_device = if req.quick && req.autobench && req.spec.is_none() && !draft {
+            self.machine_row_pools(&machine, &row)
+                .get("stage_device")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            stage_devices(&row)
+        };
         if machine == LOCAL {
             if !self.settings.local_processing {
                 return Err(bench_error(
@@ -685,11 +719,20 @@ impl Scheduler {
         if !has_archive(&self.library()) {
             return Err(bench_error(400, EMPTY_LIBRARY));
         }
-        if self
+        // A benchmark by hand takes the place of the row's first estimate there (queued
+        // or running): the estimate goes as it is queued, and the machine stays held.
+        let replaces = self
             .bench
             .lines
             .get(&machine)
-            .is_some_and(|l| l.iter().any(|r| r.key == req.key))
+            .and_then(|l| l.iter().position(|r| r.key == req.key && r.quick))
+            .filter(|_| !req.autobench);
+        if replaces.is_none()
+            && self
+                .bench
+                .lines
+                .get(&machine)
+                .is_some_and(|l| l.iter().any(|r| r.key == req.key))
         {
             let on = if machine == LOCAL {
                 String::new()
@@ -704,6 +747,11 @@ impl Scheduler {
                 ),
             ));
         }
+        let unsaved = saved_recipe
+            .filter(|s| !draft && recipe_differs(&row, s))
+            .map(|_| {
+                "it measured an unsaved edit of the row: save it, then benchmark again".into()
+            });
         let bid = format!("bench-{}", crate::ocr::types::token_hex(6));
         let mono = self.mono();
         let mut data = Map::new();
@@ -714,6 +762,15 @@ impl Scheduler {
         data.insert("processor".into(), json!(machine));
         data.insert("autobench".into(), json!(req.autobench));
         data.insert("precision_only".into(), json!(req.precision_only));
+        let quick = req.quick && req.autobench && req.spec.is_none() && !draft;
+        data.insert(
+            "mode".into(),
+            if quick {
+                json!(bunko_proto::BENCH_QUICK)
+            } else {
+                Value::Null
+            },
+        );
         data.insert("spec".into(), spec_payload(&row));
         data.insert("started_at".into(), json!(self.now_iso()));
         data.insert("finished_at".into(), Value::Null);
@@ -756,16 +813,36 @@ impl Scheduler {
             built: None,
             sent: false,
             fatal: None,
+            ready: None,
+            attempt: 0,
+            oversized: false,
+            unsaved,
             enqueued_mono: mono,
             phase_mono: mono,
             progress_mono: mono,
+            quick,
+            ready_mono: None,
+            sent_spec: None,
         };
-        self.bench
-            .lines
-            .entry(machine.clone())
-            .or_default()
-            .push_back(run);
-        self.bench.order.push((req.key.clone(), machine.clone()));
+        let entry = (req.key.clone(), machine.clone());
+        let line = self.bench.lines.entry(machine.clone()).or_default();
+        match replaces {
+            // In the estimate's place, in its line and in the global order: right
+            // behind it, which then goes (the first match of the pair is the estimate).
+            Some(pos) => {
+                line.insert(pos + 1, run);
+                let at = self.bench.order.iter().position(|e| *e == entry);
+                match at {
+                    Some(i) => self.bench.order.insert(i + 1, entry),
+                    None => self.bench.order.push(entry),
+                }
+                self.quick_replaced(&machine, pos);
+            }
+            None => {
+                line.push_back(run);
+                self.bench.order.push(entry);
+            }
+        }
         self.bump_page();
         self.bench_advance(&machine);
         Ok(self.bench_get(&req.key, &machine))
@@ -774,6 +851,9 @@ impl Scheduler {
     /// `get(key, processor)`: live → recent → saved (local, saved rows) → idle.
     pub fn bench_get(&self, key: &str, machine: &str) -> Value {
         let machine = if machine.is_empty() { LOCAL } else { machine };
+        // Said in every answer (null when there is none), so a page that follows the
+        // row sees it come and go whatever runs.
+        let quick = self.quick_view(key, machine).unwrap_or(Value::Null);
         if let Some(line) = self.bench.lines.get(machine)
             && let Some(pos) = line.iter().position(|r| r.key == key)
         {
@@ -782,8 +862,10 @@ impl Scheduler {
                 data.insert("progress".into(), Value::Null);
             }
             data.extend(line[pos].clock(self.mono()));
+            data.insert("can_apply".into(), json!(false));
             data.insert("position".into(), json!(pos));
             data.insert("queue".into(), self.queue_value());
+            data.insert("quick_estimate".into(), quick);
             return Value::Object(data);
         }
         // Parked for its machine's return: queued, with no place in a line yet.
@@ -799,6 +881,7 @@ impl Scheduler {
             data.insert("waiting_for_machine".into(), json!(true));
             data.extend(run.clock(self.mono()));
             data.insert("queue".into(), self.queue_value());
+            data.insert("quick_estimate".into(), quick);
             return Value::Object(data);
         }
         let mut found = self
@@ -814,11 +897,36 @@ impl Scheduler {
                 .cloned();
         }
         let Some(mut data) = found else {
-            return json!({"state": "idle", "generation": key, "key": key, "queue": self.queue_value()});
+            return json!({"state": "idle", "generation": key, "key": key, "queue": self.queue_value(), "quick_estimate": quick});
         };
+        self.bench_applicability(&mut data, key, machine);
         data.insert("position".into(), Value::Null);
         data.insert("queue".into(), self.queue_value());
+        data.insert("quick_estimate".into(), quick);
         Value::Object(data)
+    }
+
+    /// When the last finished benchmark of `key` on `machine` (the one its bench read
+    /// shows when nothing runs) started: what a page that follows the pair after a pool
+    /// save compares a finished run with, whatever runs meanwhile.
+    pub fn bench_finished(&self, key: &str, machine: &str) -> Option<String> {
+        let machine = if machine.is_empty() { LOCAL } else { machine };
+        let mut found = self
+            .bench
+            .recent
+            .get(&(key.to_string(), machine.to_string()))
+            .cloned();
+        if found.is_none() && machine == LOCAL && !is_draft(key) {
+            found = bunko_sched::bench_file::BenchFile::new(&self.storage())
+                .load()
+                .get(key)
+                .and_then(Value::as_object)
+                .cloned();
+        }
+        found?
+            .get("started_at")
+            .and_then(Value::as_str)
+            .map(str::to_string)
     }
 
     /// `cancel(key, processor)`: a queued run leaves at once; the running one is told
@@ -844,7 +952,7 @@ impl Scheduler {
             ));
         };
         if pos == 0 && self.bench.lines[&machine][0].sent {
-            let bid = self.bench.lines[&machine][0].bid.clone();
+            let bid = self.bench.lines[&machine][0].wire_bid();
             if let Some(m) = self.machine_by_name(&machine) {
                 m.send(Op::Cancel {
                     sid: None,
@@ -887,15 +995,29 @@ impl Scheduler {
         true
     }
 
-    /// `paused_for_benchmark()`: the head of the global line.
+    /// `paused_for_benchmark()`: the head of the global line (`quick`: a first estimate,
+    /// after which the machine's volumes start).
     pub fn paused_for_benchmark(&self) -> Option<Value> {
         let (key, machine) = self.bench.order.first()?;
+        let quick = self
+            .bench
+            .lines
+            .get(machine)
+            .and_then(|l| l.iter().find(|r| &r.key == key))
+            .is_some_and(|r| r.quick);
         Some(json!({
             "key": key,
             "generation": self.bench_display_name(key),
             "queued": self.bench.order.len() - 1,
             "processor": machine,
+            "quick": quick,
         }))
+    }
+
+    /// A benchmark was handed to its machine and has not finished: what an update's
+    /// drain waits for. A queued one waits for the drain instead (never both).
+    pub fn bench_dispatched(&self) -> bool {
+        self.bench.lines.values().flatten().any(|r| r.sent)
     }
 
     /// `configuring()`: `{machine: {key, generation, auto}}` for each line's head.
@@ -937,10 +1059,11 @@ impl Scheduler {
         self.maybe_start_scan();
     }
 
-    /// `preempt_for_bench(machine)`: hold, and cancel everything running there now
-    /// (visible to other machines at once). `[{generation, volume}]` pre-empted.
-    pub fn preempt_for_bench(&mut self, machine: &str) -> Vec<Value> {
-        self.hold_queue(machine);
+    /// Cancel every claim running on `machine` now and close its sessions (visible to
+    /// other machines at once): `[{generation, volume}]` cancelled, for the panel. Only
+    /// the jobs this call cancels: a claim cancelled before and still held (a local one
+    /// fetching its archive outlives its session) is not cancelled, nor listed, again.
+    fn cancel_for_bench(&mut self, machine: &str) -> Vec<Value> {
         let mut jobs: Vec<(Job, String)> = self
             .claims
             .iter()
@@ -949,9 +1072,9 @@ impl Scheduler {
             .collect();
         jobs.sort_by(|a, b| (&a.0.rel, &a.0.gid).cmp(&(&b.0.rel, &b.0.gid)));
         for (job, _) in &jobs {
-            self.cancelled.insert(job.clone());
             self.attempted.remove(job);
         }
+        jobs.retain(|(job, _)| self.cancelled.insert(job.clone()));
         let sids: Vec<String> = self
             .sessions
             .iter()
@@ -1018,20 +1141,50 @@ impl Scheduler {
         if self.update_drain && !run.sent && !run.building {
             return;
         }
-        // Held before anything else: a line back from parking may have its head's sample
-        // still being packed.
-        if !self.bench.holding.contains_key(machine) {
-            let preempted = self.preempt_for_bench(machine);
+        // Held before anything else (once per line, however many heads it starts): a
+        // line back from parking may have its head's sample still being packed. A
+        // benchmark asked for by hand cancels what runs there as it starts, behind
+        // another head too (an automatic one cancelled while it waited for the work to
+        // drain); an automatic one (the first or a retry) only stops new work starting.
+        let holds = self.bench.holding.contains_key(machine);
+        if !holds {
+            self.hold_queue(machine);
+        }
+        let starts = !run.sent && !run.building;
+        if !holds || (!run.autobench && starts) {
+            let preempted = if run.autobench {
+                Vec::new()
+            } else {
+                self.cancel_for_bench(machine)
+            };
             self.bench
                 .holding
-                .insert(machine.to_string(), preempted.clone());
+                .entry(machine.to_string())
+                .or_default()
+                .extend(preempted.iter().cloned());
+            // Added to what it cancelled before (a start held back by an update's
+            // drain starts again, with nothing left to cancel).
             if let Some(head) = self.head_mut(machine) {
-                head.data
-                    .insert("preempted".into(), Value::Array(preempted));
+                match head.data.get_mut("preempted") {
+                    Some(Value::Array(before)) => before.extend(preempted),
+                    _ => {
+                        head.data
+                            .insert("preempted".into(), Value::Array(preempted));
+                    }
+                }
             }
         }
-        if run.sent || run.building {
+        if !starts {
             return;
+        }
+        if run.autobench {
+            // It never cancels a running job: it waits for the machine's claims to
+            // finish ([`Self::bench_start_waiting`] starts it then), and closes only the
+            // sessions left idle.
+            if self.bench_work_in_progress(machine) || !self.autobench_may_start(machine) {
+                return;
+            }
+            self.cancel_for_bench(machine);
         }
         let host = self.bench_host(machine);
         let packed = run
@@ -1076,6 +1229,149 @@ impl Scheduler {
                 result,
             }
         }));
+    }
+
+    /// Claims `machine` holds, settling ones included: work an automatic benchmark
+    /// waits for.
+    fn bench_work_in_progress(&self, machine: &str) -> bool {
+        self.claims.values().any(|c| c.machine == machine)
+    }
+
+    /// Whether the automatic benchmark at the head of `machine`'s line may start now: it
+    /// is decided again, since it may have waited a long time. Its machine paused: not
+    /// yet (it starts once the machine resumes, nothing failed). Not the benchmark a
+    /// fresh decision would ask for now (the row disabled or gone, automatic benchmarks
+    /// off, nothing owed, another kind or another spec): it is retired with no failure,
+    /// the line moves on, and the next claim of the row there asks for what is owed.
+    fn autobench_may_start(&mut self, machine: &str) -> bool {
+        let Some(run) = self
+            .bench
+            .lines
+            .get(machine)
+            .and_then(|l| l.front())
+            .filter(|r| r.autobench && !r.sent)
+            .cloned()
+        else {
+            return true;
+        };
+        let Some(pid) = self.machine_by_name(machine).map(|m| m.pid.clone()) else {
+            // Gone: sending says so.
+            return true;
+        };
+        // Paused: only a row disabled or gone is retired now (no profile is read for
+        // it); the rest is decided again when the machine resumes. A paused head is
+        // looked at after every message, from any machine.
+        let paused = self.machine_paused(&pid);
+        if paused && self.row(&run.row.id).is_some() {
+            return false;
+        }
+        if let Some(why) = self.autobench_obsolete(&pid, &run) {
+            self.log(format!(
+                "Benchmark of {}: not started ({why})",
+                self.bench_display_name(&run.key)
+            ));
+            if let Some(head) = self.head_mut(machine) {
+                head.data.insert("superseded".into(), json!(why));
+            }
+            self.bench_finish(machine, 0, "cancelled", Some(why));
+            return false;
+        }
+        !paused
+    }
+
+    /// Why an automatic benchmark that has not started is not the one a fresh decision
+    /// would ask for of `pid` now ([`Self::drain_autobench_requests`]); None: it is.
+    fn autobench_obsolete(&self, pid: &str, run: &BenchRun) -> Option<String> {
+        let Some(row) = self.row(&run.row.id) else {
+            return Some("its row is disabled or gone".into());
+        };
+        let Some(kind) = self.autobench_kind(pid, row) else {
+            return Some("nothing is owed there any more".into());
+        };
+        if run.quick {
+            let machine = self.machines.get(pid).map(|m| m.name.clone())?;
+            let asked = self
+                .autobench
+                .quick
+                .get(&(profile_key(&machine).to_string(), row.id.clone()))
+                .map(|q| q.signature.clone());
+            return (!self.quick_offered(pid)
+                || asked.is_none()
+                || asked != self.quick_signature(pid, row))
+            .then(|| "the row's settings there changed while it waited".into());
+        }
+        let precision_only = kind == "precision";
+        if precision_only != run.precision_only {
+            return Some(format!("a {kind} benchmark is owed there now"));
+        }
+        let machine = self.machines.get(pid).map(|m| m.name.clone())?;
+        let fresh = match self.autobench_spec(&machine, row, precision_only) {
+            None => row.clone(),
+            Some(spec) => parse_bench_spec(&spec).ok()?,
+        };
+        // What a fresh request would be refused for: a device it pins that the machine's
+        // catalog no longer has, an engine it no longer offers.
+        let refused = self
+            .machines
+            .get(pid)
+            .and_then(|m| catalog_can_run(&m.catalog, &fresh, &stage_devices(&fresh)));
+        if let Some(refusal) = refused {
+            return Some(format!("{machine} cannot run it now: {refusal}"));
+        }
+        let same = |g: &Generation| RowSpec {
+            id: String::new(),
+            name: String::new(),
+            primary: false,
+            ..bench_spec(g)
+        };
+        (same(&fresh) != same(&run.row))
+            .then(|| "the row's settings there changed while it waited".into())
+    }
+
+    /// The spec an automatic benchmark of `row` on `machine` sends: a precision-only one
+    /// measures the machine's pools exactly as it runs them; a whole one (None) starts
+    /// from the saved row.
+    fn autobench_spec(
+        &self,
+        machine: &str,
+        row: &Generation,
+        precision_only: bool,
+    ) -> Option<Value> {
+        precision_only.then(|| {
+            let run = self.row_spec(machine, row);
+            let mut v = row.to_value();
+            if let Value::Object(m) = &mut v {
+                m.insert(
+                    "pools".into(),
+                    json!({
+                        "stage_workers": run.pools.stage_workers,
+                        "queue_capacity": run.pools.queue_capacity,
+                        "stage_device": run.pools.stage_device,
+                    }),
+                );
+            }
+            v
+        })
+    }
+
+    /// Start each automatic benchmark that waited for its machine's work, now that none
+    /// is left there (after every message: claims end in many ways).
+    pub fn bench_start_waiting(&mut self) {
+        let ready: Vec<String> = self
+            .bench
+            .lines
+            .iter()
+            .filter(|(m, l)| {
+                l.front()
+                    .is_some_and(|r| r.autobench && !r.sent && !r.building)
+                    && self.bench.holding.contains_key(*m)
+                    && !self.bench_work_in_progress(m)
+            })
+            .map(|(m, _)| m.clone())
+            .collect();
+        for machine in ready {
+            self.bench_advance(&machine);
+        }
     }
 
     /// The sample of a line's head is packed: hand the benchmark to its machine.
@@ -1134,6 +1430,14 @@ impl Scheduler {
             }
             return;
         }
+        // Packing takes a while: what an automatic one waited on may have changed again.
+        if self
+            .head_mut(machine)
+            .is_some_and(|r| r.autobench && !r.sent)
+            && !self.autobench_may_start(machine)
+        {
+            return;
+        }
         let Some(target) = self
             .machine_by_name(machine)
             .map(|m| (m.pid.clone(), m.local))
@@ -1148,10 +1452,22 @@ impl Scheduler {
         };
         let Some(row) = self
             .head_mut(machine)
-            .map(|r| (r.row.clone(), r.precision_only, r.autobench))
+            .map(|r| (r.row.clone(), r.precision_only, r.wire_bid(), r.quick))
         else {
             return;
         };
+        // A quick estimate measures the row as this machine runs it now: its pools,
+        // devices and pick there. The full search starts from the saved row.
+        let spec = if row.3 {
+            self.row_spec(machine, &row.0)
+        } else {
+            bench_spec(&row.0)
+        };
+        if row.3
+            && let Some(head) = self.head_mut(machine)
+        {
+            head.sent_spec = serde_json::to_value(&spec).ok();
+        }
         let sample = if target.1 {
             self.sample_path(bid).to_string_lossy().into_owned()
         } else {
@@ -1163,20 +1479,25 @@ impl Scheduler {
             )
         };
         let op = Op::Bench(BenchOp {
-            bid: bid.to_string(),
-            spec: bench_spec(&row.0),
+            bid: row.2,
+            spec,
             sample,
             pages: pages as u32,
             precision_only: row.1,
-            // A benchmark the library asked for by itself holds the volumes that wait
-            // for its result: it is bounded, and the best measured by then is used.
-            budget_seconds: row
-                .2
-                .then_some(bunko_sched::bench::BENCH_FIRST_RUN_BUDGET_SECONDS),
+            // Every benchmark is a full search, the one asked for by the library itself
+            // too: a result is kept only when its search finished
+            // ([`super::bench_verify`]), and one cut by a shorter bound never would.
+            budget_seconds: None,
+            evidence: bunko_proto::BENCH_EVIDENCE,
+            mode: row.3.then(|| bunko_proto::BENCH_QUICK.to_string()),
         });
         let sent = self.machines.get(&target.0).is_some_and(|m| m.send(op));
         let mono = self.mono();
+        // The hardware it is measured on: the result is tied to this, not to what the
+        // machine registers by the time it answers.
+        let hardware = self.bench_hardware(machine);
         if let Some(head) = self.head_mut(machine) {
+            head.data.insert("hardware".into(), hardware);
             head.sent = sent;
             head.started_mono = Some(mono);
             head.set_phase("loading", mono);
@@ -1196,7 +1517,13 @@ impl Scheduler {
 
     /// `_finish`: settle the run at `pos` of a machine's line — persist it (if it is
     /// one to keep) BEFORE the state is visible, then the next run of the line.
-    fn bench_finish(&mut self, machine: &str, pos: usize, state: &str, error: Option<String>) {
+    pub(super) fn bench_finish(
+        &mut self,
+        machine: &str,
+        pos: usize,
+        state: &str,
+        error: Option<String>,
+    ) {
         let Some(mut run) = self
             .bench
             .lines
@@ -1218,6 +1545,16 @@ impl Scheduler {
             #[allow(clippy::disallowed_methods)]
             let _ = std::fs::remove_file(self.sample_path(&run.bid));
         }
+        if run.quick {
+            // Never a result: nothing of it is stored or kept as a run to show; its
+            // estimate (if any) is held beside the row ([`super::quick`]).
+            self.quick_finished(machine, &run, state, error);
+            self.bump_page();
+            if pos == 0 {
+                self.bench_advance(machine);
+            }
+            return;
+        }
         let finished_at = self.now_iso();
         run.data.insert("state".into(), json!(state));
         run.data.insert("phase".into(), json!(state));
@@ -1229,8 +1566,32 @@ impl Scheduler {
         } else if state == "cancelled" {
             run.data.insert("error".into(), Value::Null);
         }
-        if state == "done" && !run.draft {
-            self.bench_store(&run);
+        let proven = state == "done"
+            && run.data.get("outcome").and_then(Value::as_str) == Some(evidence::COMPLETE)
+            && run.data.get("verified_by").and_then(Value::as_u64)
+                == Some(bench_verify::VERIFIED_BY);
+        if proven && !run.draft {
+            match run.unsaved.clone().or_else(|| self.bench_superseded(&run)) {
+                // Answered a question nobody asks any more: shown, never stored over
+                // what the row and the machine have now.
+                Some(why) => {
+                    self.log(format!(
+                        "Benchmark of {}: not kept ({why})",
+                        self.bench_display_name(&run.key)
+                    ));
+                    run.data.insert("superseded".into(), json!(why));
+                }
+                None => {
+                    self.bench_store(&run);
+                    if !run.autobench {
+                        // Kept by hand: the pair's earlier automatic failure and its
+                        // estimate are answered too.
+                        let key = (profile_key(machine).to_string(), run.row.id.clone());
+                        self.autobench.failed.remove(&key);
+                        self.autobench.quick.remove(&key);
+                    }
+                }
+            }
         }
         self.bench
             .recent
@@ -1252,24 +1613,61 @@ impl Scheduler {
             .data
             .get("error")
             .and_then(Value::as_str)
+            .or_else(|| {
+                (state == "done" && !proven)
+                    .then(|| run.data.get("reason").and_then(Value::as_str))
+                    .flatten()
+            })
             .map(|e| format!(" ({e})"))
             .unwrap_or_default();
+        let shown = match run.data.get("outcome").and_then(Value::as_str) {
+            Some(o) if state == "done" && !proven => o.to_string(),
+            _ => state.to_string(),
+        };
         let on = if machine == LOCAL {
             String::new()
         } else {
             format!(" on {machine}")
         };
         self.log(format!(
-            "Benchmark of {}{on}: {state}{error}",
+            "Benchmark of {}{on}: {shown}{error}",
             self.bench_display_name(&run.key)
         ));
         if run.autobench {
-            self.autobench_settled(machine, &run.row.id, state);
+            // An unproven result answers nothing: like a failure, it is asked for again
+            // after a backoff. A superseded one answered a question nobody asks any
+            // more: the current row and machine are judged afresh.
+            let settled = if state == "done" && !proven {
+                "unproven"
+            } else if run.data.contains_key("superseded") {
+                "superseded"
+            } else {
+                state
+            };
+            self.autobench_settled(machine, &run.row.id, settled);
         }
         self.bump_page();
         if pos == 0 {
             self.bench_advance(machine);
         }
+    }
+
+    /// Why a proven result of a saved row is no longer the answer to keep: the row's
+    /// recipe (engine, detector, patch budget, precision mode) is not the one measured
+    /// (a save while it ran), or the machine's hardware changed while it was measured.
+    /// None: it is kept. Superseded is for good: the result is shown, never applied, even
+    /// once the row or the machine is back to what it measured.
+    fn bench_superseded(&self, run: &BenchRun) -> Option<String> {
+        if let Some(why) = self.recipe_changed(&run.data, &run.key) {
+            return Some(why);
+        }
+        let now = self.bench_hardware(&run.machine);
+        (run.data.get("hardware") != Some(&now)).then(|| {
+            format!(
+                "{}'s hardware changed while it was measured: benchmark again",
+                run.machine
+            )
+        })
     }
 
     /// Persist a finished result: `.ocr-bench.json` (this server, not precision-only)
@@ -1419,11 +1817,49 @@ impl Scheduler {
             .bench
             .lines
             .get(&machine)
-            .and_then(|l| l.iter().position(|r| r.bid == bid && r.sent))
+            .and_then(|l| l.iter().position(|r| r.wire_bid() == bid && r.sent))
         else {
             return;
         };
         if let Event::BenchDone { detail, .. } = &event {
+            // A processor that said `fatal` has failed this attempt: what it says
+            // after that is not its result ([`Event::Exit`] ends the run).
+            if self.bench.lines[&machine][pos].fatal.is_some() {
+                return;
+            }
+            if self.bench.lines[&machine][pos].quick {
+                let run = &self.bench.lines[&machine][pos];
+                let spec = run.sent_spec.clone().unwrap_or(Value::Null);
+                let checked = bench_verify::verify_estimate(
+                    &bench_verify::QuickAsked {
+                        bid: &run.wire_bid(),
+                        spec: &spec,
+                    },
+                    detail,
+                    run.ready.as_ref(),
+                    run.oversized,
+                );
+                if let Some(run) = self
+                    .bench
+                    .lines
+                    .get_mut(&machine)
+                    .and_then(|l| l.get_mut(pos))
+                {
+                    run.data
+                        .insert("outcome".into(), json!(bunko_sched::quick::ESTIMATE));
+                    match checked {
+                        Ok(estimate) => {
+                            run.data.insert("estimate".into(), Value::Object(estimate));
+                        }
+                        Err(why) => {
+                            run.data.insert("estimate".into(), Value::Null);
+                            run.data.insert("reason".into(), json!(why));
+                        }
+                    }
+                }
+                self.bench_finish(&machine, pos, "done", None);
+                return;
+            }
             let done = self.complete_done(&machine, pos, detail);
             if let Some(run) = self
                 .bench
@@ -1449,18 +1885,50 @@ impl Scheduler {
             };
             match event {
                 Event::BenchReady { detail, .. } => {
-                    bench_ready(run, &detail);
+                    if oversized(&detail) {
+                        run.oversized = true;
+                    } else {
+                        bench_ready(run, &detail);
+                        run.ready = Some(detail);
+                    }
+                    if run.ready_mono.is_none() {
+                        run.ready_mono = Some(now);
+                    }
                     run.set_phase("measuring", now);
                 }
+                // After its first load a processor says each later one (`loading`, a
+                // format or placement opening) and each trial (`measuring`).
                 Event::BenchProgress { detail, .. } => {
-                    bench_progress(run, &detail);
-                    run.progress_mono = now;
+                    // Its size first, whatever it says: one over the bound is never
+                    // read, and its run's result is not kept.
+                    if oversized(&detail) {
+                        run.oversized = true;
+                        run.progress_mono = now;
+                    } else {
+                        match detail.get("phase").and_then(Value::as_str) {
+                            Some(phase @ ("loading" | "measuring")) => run.set_phase(phase, now),
+                            Some(_) => run.progress_mono = now,
+                            None => {
+                                bench_progress(run, &detail);
+                                run.progress_mono = now;
+                            }
+                        }
+                    }
                 }
                 Event::BenchTrial { detail, .. } => {
                     run.progress_mono = now;
                     // A trial carries the busy percentages sampled on the machine that
                     // ran it (the processor samples them, local or remote).
-                    if let Some(Value::Array(trials)) = run.data.get_mut("trials") {
+                    // Held up to the limit, each within its bound: past either the
+                    // run is marked and its result is not kept.
+                    let held = run
+                        .data
+                        .get("trials")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    if held >= super::bench_verify::TRIAL_LIMIT || oversized(&detail) {
+                        run.oversized = true;
+                    } else if let Some(Value::Array(trials)) = run.data.get_mut("trials") {
                         trials.push(Value::Object(detail));
                     }
                 }
@@ -1497,9 +1965,13 @@ impl Scheduler {
         }
     }
 
-    /// `bench_done`, completed: `best` as whole tables (applying it is `pools = best`),
-    /// the precision kept beside it (never in it), `same_as_spec`, the winning trial's
-    /// busy numbers, the estimates.
+    /// `bench_done`, completed: checked first ([`bench_verify::verify`]: the answer to
+    /// this attempt's request, complete by the processor's account, within bounds). An
+    /// accepted result gets `best` as whole tables (applying it is `pools = best`), the
+    /// precision kept beside it (never in it), `same_as_spec`, the winning trial's busy
+    /// numbers and the estimates. One that is not accepted keeps what the panel may
+    /// show, its outcome and the reason, and no table, pick or estimate: nothing of it
+    /// is stored or applied.
     fn complete_done(
         &self,
         machine: &str,
@@ -1509,111 +1981,267 @@ impl Scheduler {
         let Some(run) = self.bench.lines.get(machine).and_then(|l| l.get(pos)) else {
             return Map::new();
         };
-        let trials: Vec<Map<String, Value>> = run
-            .data
-            .get("trials")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_object).cloned().collect())
-            .unwrap_or_default();
-        let mut best = event
-            .get("best")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let winner = trials
-            .iter()
-            .find(|t| t.get("n").is_some() && t.get("n") == best.get("trial"));
-        let pools = &run.row.pools;
-        let workers = table_to_apply(
-            best.get("stage_workers"),
-            &pools.stage_workers,
-            winner.and_then(|w| w.get("stage_workers")),
+        let wire = run.wire_bid();
+        let spec = serde_json::to_value(bench_spec(&run.row)).unwrap_or(Value::Null);
+        let verdict = bench_verify::verify(
+            &bench_verify::Asked {
+                bid: &wire,
+                precision_only: run.precision_only,
+                spec: &spec,
+                row: &run.row,
+            },
+            &bench_verify::Heard {
+                done: event,
+                ready: run.ready.as_ref(),
+                oversized: run.oversized,
+            },
         );
-        best.insert("stage_workers".into(), Value::Object(workers));
-        let placement = placement_to_apply(
-            &pools.stage_device,
-            run.data.get("host").and_then(|h| h.get("devices")),
-            best.get("stage_device"),
-        );
-        best.insert("stage_device".into(), Value::Object(placement));
-        let capacity = table_to_apply(
-            best.get("queue_capacity"),
-            &pools.queue_capacity,
-            winner.and_then(|w| w.get("queue_capacity")),
-        );
-        best.insert("queue_capacity".into(), Value::Object(capacity));
-        let ran = event
-            .get("precision")
-            .or_else(|| best.get("precision"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        for stale in [
-            "precision",
-            "precision_auto",
-            "precision_ran",
-            "card_family",
-        ] {
-            best.remove(stale);
-        }
+        // What the panel shows of the processor's own words: only from a `bench_done`
+        // within its bound.
+        let shown = bench_verify::serialized_len(event) <= bench_verify::DONE_BYTES;
         let mut out = Map::new();
-        if run.row.precision_applies()
-            && let Some(ran) = ran.filter(|r| policy::is_format(r))
-        {
+        for k in [
+            "coverage",
+            "target_window_seconds",
+            "measured_window_seconds",
+        ] {
+            let v = event.get(k).filter(|_| shown).cloned();
+            out.insert(k.into(), v.unwrap_or(Value::Null));
+        }
+        let accepted = match verdict {
+            bench_verify::Verdict::Complete(a) => a,
+            bench_verify::Verdict::Incomplete(reason) => {
+                return self.unproven(run, event, shown, out, "incomplete", reason);
+            }
+            bench_verify::Verdict::Unverified(why) => {
+                tracing::warn!(
+                    "benchmark {} on {machine}: its result is not kept: {why}",
+                    run.bid
+                );
+                return self.unproven(run, event, shown, out, "unverified", why);
+            }
+        };
+        let (workers, capacity, placement) = bench_verify::tables(&run.row, &accepted);
+        let mut best = accepted.best.clone();
+        best.insert("stage_workers".into(), Value::Object(workers));
+        best.insert("queue_capacity".into(), Value::Object(capacity));
+        best.insert("stage_device".into(), Value::Object(placement));
+        if let Some(ran) = accepted.precision {
             out.insert("precision".into(), json!(ran));
-            if let Some(mode) = event
-                .get("precision_mode")
-                .and_then(Value::as_str)
-                .filter(|m| !m.is_empty())
-            {
+            if let Some(mode) = accepted.precision_mode {
                 out.insert("precision_mode".into(), json!(mode));
             }
-            if let Some(Value::Array(tried)) = event.get("precision_trials")
-                && !tried.is_empty()
-            {
-                out.insert(
-                    "precision_trials".into(),
-                    Value::Array(tried.iter().filter(|t| t.is_object()).cloned().collect()),
-                );
-                out.insert(
-                    "precision_why".into(),
-                    json!(
-                        event
-                            .get("precision_why")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                    ),
-                );
+            if let Some(tried) = accepted.precision_trials {
+                out.insert("precision_trials".into(), tried);
+                out.insert("precision_why".into(), json!(accepted.precision_why));
             }
         }
         best.insert("same_as_spec".into(), json!(same_as_spec(&run.row, &best)));
-        if let Some(w) = winner {
-            for k in ["gpu_busy_pct", "cpu_busy_pct"] {
-                best.entry(k)
-                    .or_insert_with(|| w.get(k).cloned().unwrap_or(Value::Null));
+        // The busy numbers of the trial the best one is, as the library holds it.
+        let winner = best.get("trial").and_then(Value::as_u64).and_then(|n| {
+            run.data
+                .get("trials")
+                .and_then(Value::as_array)?
+                .iter()
+                .find(|t| t.get("n").and_then(Value::as_u64) == Some(n))
+                .cloned()
+        });
+        for k in ["gpu_busy_pct", "cpu_busy_pct"] {
+            if !best.contains_key(k) {
+                let v = winner
+                    .as_ref()
+                    .and_then(|t| t.get(k))
+                    .filter(|v| v.as_f64().is_some_and(f64::is_finite))
+                    .cloned();
+                best.insert(k.into(), v.unwrap_or(Value::Null));
             }
         }
         let pps = as_float(best.get("pages_per_second"));
-        let baseline = event
-            .get("baseline")
-            .and_then(Value::as_object)
-            .filter(|b| !b.is_empty())
-            .cloned();
+        out.insert("outcome".into(), json!(evidence::COMPLETE));
+        out.insert("reason".into(), Value::Null);
+        out.insert("verified_by".into(), json!(bench_verify::VERIFIED_BY));
+        self.done_common(run, event, shown, best, pps, out)
+    }
+
+    /// The panel's view of a result that is not accepted: what it measured (when the
+    /// processor said it within its bound), its outcome and why, and nothing anyone
+    /// could apply.
+    fn unproven(
+        &self,
+        run: &BenchRun,
+        event: &Map<String, Value>,
+        shown: bool,
+        mut out: Map<String, Value>,
+        outcome: &str,
+        reason: String,
+    ) -> Map<String, Value> {
+        let (mut best, tried) = bench_verify::display(event);
+        if !best.is_empty() {
+            for t in crate::ocr::profiles::POOL_TABLES {
+                best.insert(t.into(), json!({}));
+            }
+            best.insert("same_as_spec".into(), json!(false));
+        }
+        if let Some(tried) = tried {
+            out.insert("precision_trials".into(), tried);
+        }
+        out.insert("outcome".into(), json!(outcome));
+        out.insert(
+            "reason".into(),
+            json!(reason.chars().take(512).collect::<String>()),
+        );
+        let mut out = self.done_common(run, event, shown, best, None, out);
+        out.insert("estimates".into(), Value::Null);
+        out
+    }
+
+    fn done_common(
+        &self,
+        run: &BenchRun,
+        event: &Map<String, Value>,
+        shown: bool,
+        best: Map<String, Value>,
+        pps: Option<f64>,
+        mut out: Map<String, Value>,
+    ) -> Map<String, Value> {
+        let number = |k: &str| {
+            event
+                .get(k)
+                .filter(|v| shown && v.as_f64().is_some_and(f64::is_finite))
+                .cloned()
+                .unwrap_or(Value::Null)
+        };
+        let baseline = bench_verify::numbers(event.get("baseline").filter(|_| shown));
         out.insert(
             "baseline".into(),
-            baseline.map_or(Value::Null, Value::Object),
+            if baseline.is_empty() {
+                Value::Null
+            } else {
+                Value::Object(baseline)
+            },
         );
-        out.insert("best".into(), Value::Object(best));
         out.insert(
-            "peak_rss_mb".into(),
-            event.get("peak_rss_mb").cloned().unwrap_or(Value::Null),
+            "best".into(),
+            if best.is_empty() {
+                Value::Null
+            } else {
+                Value::Object(best)
+            },
         );
-        out.insert(
-            "peak_vram_mb".into(),
-            event.get("peak_vram_mb").cloned().unwrap_or(Value::Null),
-        );
+        out.insert("peak_rss_mb".into(), number("peak_rss_mb"));
+        out.insert("peak_vram_mb".into(), number("peak_vram_mb"));
         out.insert("estimates".into(), self.bench_estimates(&run.row, pps));
         out.insert("progress".into(), Value::Null);
         out
+    }
+
+    /// The machine as a result is tied to: its devices and their formats, and its host,
+    /// as it registered them (`null` when it is not connected). Compared when a run is
+    /// sent, when it finishes and whenever its result is read.
+    fn bench_hardware(&self, machine: &str) -> Value {
+        self.machine_by_name(machine)
+            .filter(|m| m.connected())
+            .map(|m| {
+                // What the machine is, not which release runs on it: its devices and
+                // the host's processor, card, backend, system and cores.
+                let h = &m.host;
+                json!({
+                    "devices": m.catalog.devices,
+                    "host": {
+                        "cpu": h.cpu,
+                        "gpu": h.gpu,
+                        "backend": h.backend,
+                        "os": h.os,
+                        "cores": h.cores,
+                    },
+                })
+            })
+            .unwrap_or(Value::Null)
+    }
+
+    /// Whether a result on hand may be applied, decided each time it is read: proven by
+    /// these rules, complete, its row's recipe unchanged (a draft's is the editor's),
+    /// and its machine connected with the hardware it was measured on.
+    /// `can_apply` and, when not, `cannot_apply` (why).
+    pub fn bench_applicability(&self, data: &mut Map<String, Value>, key: &str, machine: &str) {
+        if data.get("state").and_then(Value::as_str) != Some("done") {
+            data.insert("can_apply".into(), json!(false));
+            data.insert("status".into(), Value::Null);
+            return;
+        }
+        let outcome = data
+            .get("outcome")
+            .and_then(Value::as_str)
+            .unwrap_or("unverified")
+            .to_string();
+        let superseded = data
+            .get("superseded")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let why: Option<String> = if data.get("verified_by").and_then(Value::as_u64)
+            != Some(bench_verify::VERIFIED_BY)
+            || outcome != evidence::COMPLETE
+        {
+            Some(match outcome.as_str() {
+                evidence::INCOMPLETE => {
+                    "the search did not finish, so nothing it measured is applied".into()
+                }
+                evidence::COMPLETE => {
+                    "measured before this version checked a search's evidence: benchmark again to apply".into()
+                }
+                _ => "its evidence was not proven, so nothing it measured is applied".into(),
+            })
+        } else if let Some(why) = superseded {
+            Some(format!("not kept when it finished: {why}"))
+        } else if data.get("precision_only").and_then(Value::as_bool) == Some(true) {
+            Some("it measured the precision only, at the machine's pools as they are".into())
+        } else if let Some(why) = self.recipe_changed(data, key) {
+            Some(why)
+        } else {
+            match self.bench_hardware(machine) {
+                Value::Null => Some(format!("{machine} is not connected")),
+                now if data.get("hardware") != Some(&now) => Some(format!(
+                    "{machine}'s hardware changed since it was measured: benchmark again"
+                )),
+                _ => None,
+            }
+        };
+        // What the result is, whatever may be done with it now: the panel labels it by
+        // this, never by its own reading of the fields.
+        let status = if data.contains_key("superseded") {
+            "superseded"
+        } else if outcome == evidence::INCOMPLETE {
+            "incomplete"
+        } else if outcome == evidence::COMPLETE
+            && data.get("verified_by").and_then(Value::as_u64) == Some(bench_verify::VERIFIED_BY)
+        {
+            "verified"
+        } else {
+            "unverified"
+        };
+        data.insert("status".into(), json!(status));
+        data.insert("outcome".into(), json!(outcome));
+        data.insert("can_apply".into(), json!(why.is_none()));
+        data.insert(
+            "cannot_apply".into(),
+            why.map_or(Value::Null, Value::String),
+        );
+    }
+
+    /// A saved row's result measured another recipe (engine, detector, patch budget or
+    /// precision mode) than the row has now.
+    fn recipe_changed(&self, data: &Map<String, Value>, key: &str) -> Option<String> {
+        if is_draft(key) {
+            return None;
+        }
+        let Some(row) = self.settings.rows.iter().find(|r| r.id == key) else {
+            return Some("its row is gone".into());
+        };
+        let Some(measured) = data.get("spec").and_then(|s| parse_bench_spec(s).ok()) else {
+            return Some("it does not say which recipe it measured".into());
+        };
+        recipe_differs(&measured, row)
+            .then(|| "the row's recipe changed since it was measured: benchmark again".into())
     }
 
     /// The look at running benchmarks: give up on a silent one.
@@ -1628,6 +2256,9 @@ impl Scheduler {
                     .filter(|r| {
                         r.started_mono
                             .is_some_and(|t| now - t > BENCH_BUDGET_SECONDS + BENCH_SLACK_SECONDS)
+                            || (r.quick
+                                && r.ready_mono
+                                    .is_some_and(|t| now - t > super::QUICK_MEASURE_LIMIT_SECONDS))
                     })
                     .map(|_| m.clone())
             })
@@ -1638,7 +2269,7 @@ impl Scheduler {
                 .lines
                 .get(&machine)
                 .and_then(|l| l.front())
-                .map(|r| r.bid.clone())
+                .map(BenchRun::wire_bid)
                 && let Some(m) = self.machine_by_name(&machine)
             {
                 m.send(Op::Cancel {
@@ -1710,11 +2341,17 @@ impl Scheduler {
         self.bench.order.retain(|(_, m)| m != machine);
         let mut parked = VecDeque::new();
         for mut run in line {
-            if identity.is_some() && run.autobench {
-                // The processor lost what it was running: the run starts over.
+            if identity.is_some() && run.autobench && !run.quick {
+                // The processor lost what it was running: the run starts over, as a
+                // new attempt that keeps nothing the last one said.
+                if run.sent {
+                    run.attempt += 1;
+                }
                 run.sent = false;
                 run.started_mono = None;
                 run.fatal = None;
+                run.ready = None;
+                run.oversized = false;
                 for k in ["progress", "startup_seconds", "baseline", "best"] {
                     run.data.insert(k.into(), Value::Null);
                 }
@@ -1753,6 +2390,12 @@ impl Scheduler {
         // unmounted: the benchmark sample lives in the `.processing` spool.
         #[allow(clippy::disallowed_methods)]
         let _ = std::fs::remove_file(self.sample_path(&run.bid));
+        if run.quick {
+            // Its machine left before it answered: nothing was measured, and the next
+            // claim there asks afresh.
+            self.quick_forget(machine, &run.row.id);
+            return;
+        }
         run.data.insert("state".into(), json!("failed"));
         run.data.insert("phase".into(), json!("failed"));
         run.data.insert("finished_at".into(), json!(self.now_iso()));
@@ -1878,12 +2521,32 @@ impl Scheduler {
     fn autobench_settled(&mut self, machine: &str, gid: &str, state: &str) {
         let key = (profile_key(machine).to_string(), gid.to_string());
         self.autobench.inflight.remove(&key);
-        if state != "done" {
+        if state == "done" {
+            self.autobench.failed.remove(&key);
+            // The full search is the answer: an estimate is no longer shown.
+            self.autobench.quick.remove(&key);
+        } else if state == "superseded" {
+            // Nothing failed, and nothing was kept: the next claim asks again for what
+            // the row and the machine are now.
+            self.autobench.asked.remove(&key);
+        } else {
             let left = machine != LOCAL && self.machine_by_name(machine).is_none();
             if left {
                 self.autobench.asked.remove(&key);
             } else {
-                self.autobench.failed.insert(key);
+                // Asked again after a wait that grows with each failure in a row, so
+                // one bad attempt never leaves the machine untuned for good, and a
+                // failing one never loops.
+                let failures = self.autobench.failed.get(&key).map_or(0, |r| r.failures) + 1;
+                let not_before = self.mono() + super::AutobenchRetry::backoff(failures);
+                self.autobench.asked.remove(&key);
+                self.autobench.failed.insert(
+                    key,
+                    super::AutobenchRetry {
+                        failures,
+                        not_before,
+                    },
+                );
             }
         }
         self.bump();
@@ -1912,37 +2575,37 @@ impl Scheduler {
                 self.autobench_settled(&machine, &gid, "done");
                 continue;
             };
+            if self.quick_due(&pid, &row) {
+                self.quick_request(&machine, &pid, &row);
+                continue;
+            }
             let precision_only = kind == "precision";
             let label = self
                 .machines
                 .get(&pid)
                 .map(|m| m.label())
                 .unwrap_or_default();
-            self.log(if precision_only {
-                format!(
+            // After a first estimate the row has already run there (or the machine
+            // had nothing else to do): this is its tuning, not a benchmark before it.
+            let follows = self.quick_follows(&machine, &gid);
+            self.log(match (follows, precision_only) {
+                (true, true) => format!(
+                    "Now tuning {}'s precision ({}) on {label}: the full search that follows its first estimate; its pools stay as set",
+                    row.name, row.precision
+                ),
+                (true, false) => format!(
+                    "Now tuning {} on {label}: the full search that follows its first estimate",
+                    row.name
+                ),
+                (false, true) => format!(
                     "Benchmarking {}'s precision ({}) on {label} before it runs there; its pools stay as set",
                     row.name, row.precision
-                )
-            } else {
-                format!("Benchmarking {} on {label} before it runs there", row.name)
-            });
-            // A precision-only benchmark measures the machine's pools exactly as it
-            // runs them; a whole one starts from the row.
-            let spec = precision_only.then(|| {
-                let run = self.row_spec(&machine, &row);
-                let mut v = row.to_value();
-                if let Value::Object(m) = &mut v {
-                    m.insert(
-                        "pools".into(),
-                        json!({
-                            "stage_workers": run.pools.stage_workers,
-                            "queue_capacity": run.pools.queue_capacity,
-                            "stage_device": run.pools.stage_device,
-                        }),
-                    );
+                ),
+                (false, false) => {
+                    format!("Benchmarking {} on {label} before it runs there", row.name)
                 }
-                v
             });
+            let spec = self.autobench_spec(&machine, &row, precision_only);
             let req = BenchRequest {
                 key: gid.clone(),
                 spec,
@@ -1950,6 +2613,7 @@ impl Scheduler {
                 processor: machine.clone(),
                 autobench: true,
                 precision_only,
+                quick: false,
             };
             if let Err((_, body)) = self.bench_enqueue(req) {
                 self.log(format!(
@@ -1977,6 +2641,11 @@ impl Scheduler {
         }
         Ok(self.sample_path(bid))
     }
+}
+
+/// A processor's report over [`bench_verify::DETAIL_BYTES`]: never held.
+fn oversized(detail: &Map<String, Value>) -> bool {
+    bench_verify::serialized_len(detail) > bench_verify::DETAIL_BYTES
 }
 
 /// `bench_ready`: startup, tunable, where each model came up, the sample's real size,
@@ -2088,18 +2757,10 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    /// The pool tables of a result: [`bench_verify`]'s `only_a_searched_pool_changes`;
+    /// the device pins here.
     #[test]
     fn apply_tables_never_persist_an_unmeasured_pin() {
-        let pins = BTreeMap::from([("detect".to_string(), 3u32), ("post".to_string(), 2)]);
-        // The search moved nothing; detect ran at its pin, post did not.
-        let t = table_to_apply(
-            Some(&json!({})),
-            &pins,
-            Some(&json!({"detect": 3, "engine": 1, "post": 1})),
-        );
-        assert_eq!(Value::Object(t), json!({"detect": 3, "post": "auto"}));
-        let t = table_to_apply(Some(&json!({"detect": 4})), &pins, None);
-        assert_eq!(Value::Object(t), json!({"detect": 4, "post": "auto"}));
         let devices = BTreeMap::from([
             ("detect".to_string(), "cpu".to_string()),
             ("engine".to_string(), "gpu:1".to_string()),

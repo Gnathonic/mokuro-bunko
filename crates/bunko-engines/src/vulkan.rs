@@ -1776,6 +1776,90 @@ mod tests {
         assert_eq!(wg.loads.load(Ordering::SeqCst), 1);
     }
 
+    /// Processor finding #4: a benchmark tells formats apart by what reads, named as
+    /// the catalog names it, whatever was asked for. Plain `fp32` is the device's
+    /// default (libtorch on a libtorch GPU, the first runtime on a GPU the Vulkan
+    /// runtimes drive alone); any other runtime that reads is named, at the load and
+    /// after a failover midway through a successful read.
+    #[test]
+    fn a_benchmark_hears_the_runtime_that_reads_not_the_one_asked() {
+        use crate::session::ran_format;
+        let start = |ncnn: Arc<Fake>, wg: Arc<Fake>, dir: &Path| {
+            let store = Arc::new(VerdictStore::new(dir.join(STATE_FILE)));
+            let loader: Arc<dyn Loader> = Arc::new(Fakes(vec![("ncnn", ncnn), ("webgpu", wg)]));
+            VulkanRecognizer::start(
+                loader,
+                store,
+                "hayai-nova",
+                &dev(),
+                cands(dir),
+                LoadOptions::default(),
+                Some(golden("a")),
+                crate::torch::recognizer_info(
+                    "hayai-nova",
+                    bunko_vlm::Precision::Fp32,
+                    bunko_vlm::Device::Gpu(0),
+                    16,
+                    512,
+                ),
+                None,
+            )
+            .unwrap()
+        };
+        let no_ncnn = || {
+            Arc::new(Fake {
+                load_err: Some("no ncnn here".into()),
+                ..Arc::into_inner(Fake::new("a")).unwrap()
+            })
+        };
+        let lost_after_two = || {
+            Arc::new(Fake {
+                read_err_after: Some(2),
+                ..Arc::into_inner(Fake::new("a")).unwrap()
+            })
+        };
+        let crop = Rgb::from_raw(2, 1, vec![0; 6]).unwrap();
+        let lines = vec![CropSet::one(crop.clone()), CropSet::one(crop)];
+        // On a libtorch GPU (libtorch is the default: no default runtime) and on a GPU
+        // the runtimes drive alone (ncnn, the first, is the default).
+        let beside_libtorch = |r: &VulkanRecognizer| ran_format("fp32", None, Some(&r.runtime()));
+        let alone = |r: &VulkanRecognizer| ran_format("fp32", Some("ncnn"), Some(&r.runtime()));
+
+        // At the load: ncnn will not start, WebGPU serves. Asked `fp32@ncnn` beside
+        // libtorch, or plain `fp32` (ncnn) alone: either way WebGPU is named.
+        let tmp = tempfile::tempdir().unwrap();
+        let r = start(no_ncnn(), Fake::new("a"), tmp.path());
+        assert_eq!(beside_libtorch(&r), "fp32@webgpu");
+        assert_eq!(alone(&r), "fp32@webgpu");
+
+        // Plain `fp32` beside libtorch, which could not start: ncnn serves, and is named.
+        let tmp = tempfile::tempdir().unwrap();
+        let r = start(Fake::new("a"), Fake::new("a"), tmp.path());
+        assert_eq!(beside_libtorch(&r), "fp32@ncnn");
+
+        // Midway: ncnn reads, then loses the device; the read that fails over succeeds.
+        for (name, say, at_load) in [
+            (
+                "beside libtorch",
+                &beside_libtorch as &dyn Fn(&VulkanRecognizer) -> String,
+                "fp32@ncnn",
+            ),
+            ("alone", &alone, "fp32"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let r = start(lost_after_two(), Fake::new("a"), tmp.path());
+            assert_eq!(say(&r), at_load, "{name}");
+            r.read(&lines, None).unwrap();
+            assert_eq!(say(&r), at_load, "{name}");
+            assert_eq!(r.read(&lines, None).unwrap(), vec!["a", "a"], "{name}");
+            assert_eq!(say(&r), "fp32@webgpu", "{name}: the runtime failed over");
+        }
+
+        // libtorch reads (no runtime): the plain format.
+        assert_eq!(ran_format("fp32", None, None), "fp32");
+        assert_eq!(ran_format("fp16", None, None), "fp16");
+    }
+
     #[test]
     fn the_three_standings_from_the_shipped_exceptions() {
         let st = |rt, e, v, beside| standing(EXCEPTIONS, rt, e, "linux", v, None, beside);

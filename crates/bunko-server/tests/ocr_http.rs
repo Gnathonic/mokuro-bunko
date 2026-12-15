@@ -119,6 +119,32 @@ async fn fake_processor(ocr: &OcrControl, name: &str) -> tokio::sync::mpsc::Unbo
     ops
 }
 
+/// A machine's pool save answers with the pair's last finished benchmark (none here):
+/// what the admin page compares a finished run with while it follows the tuning the
+/// new pools may owe, whatever a read shows meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pool_save_says_the_pairs_last_finished_benchmark() {
+    use bunko_server::admin::ocr::OcrAdmin;
+    let e = env(|_| {});
+    let _ops = fake_processor(&e.ocr, "box").await;
+    let cfg = e.core.config.read().clone();
+    let ocr = e.ocr.clone();
+    let r = bunko_core::mem::spawn_blocking(move || {
+        ocr.set_pools(
+            &cfg,
+            &ocr_common::primary(),
+            "box",
+            &serde_json::json!({"stage_workers": {"detect": 2}}),
+        )
+    })
+    .await
+    .unwrap()
+    .expect("saved");
+    assert_eq!(r["pools"]["stage_workers"]["detect"], 2, "{r}");
+    assert!(r.as_object().unwrap().contains_key("bench_finished"), "{r}");
+    assert_eq!(r["bench_finished"], serde_json::Value::Null, "{r}");
+}
+
 /// `POST /api/ocr/failures/retry` (the admin's "retry"): answered by this server's OCR;
 /// what it clears is the scheduler's `retry_failed` (ocr_sched). Other methods: 404.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -459,3 +459,273 @@ pub fn exit(sid: &str, code: Option<i32>) -> Event {
         returncode: code,
     }
 }
+
+/// A benchmark as a processor of this release says it (`BenchOp.evidence` 1): its
+/// `bench_ready`, each trial on a clean 25 s window, and a `bench_done` whose evidence
+/// matches them. A test builds the search it means, then spoils what it tests.
+pub struct Said {
+    pub ready: serde_json::Map<String, serde_json::Value>,
+    pub trials: Vec<serde_json::Map<String, serde_json::Value>>,
+    pub done: serde_json::Map<String, serde_json::Value>,
+    /// The precision phase in order: a format and its trial (None: would not load).
+    formats: Vec<(String, Option<u64>)>,
+    /// `(phase, candidate)` found unavailable.
+    unavailable: Vec<(String, String)>,
+    precision_only: bool,
+}
+
+pub fn merged(base: &serde_json::Value, over: &serde_json::Value) -> serde_json::Value {
+    let mut out = base.as_object().cloned().unwrap_or_default();
+    for (k, v) in over.as_object().into_iter().flatten() {
+        out.insert(k.clone(), v.clone());
+    }
+    serde_json::Value::Object(out)
+}
+
+impl Said {
+    /// Where the first load put each stage, and the widths it derived.
+    pub fn new(stage_device: serde_json::Value, stage_workers: serde_json::Value) -> Said {
+        let keys: Vec<String> = stage_workers.as_object().unwrap().keys().cloned().collect();
+        let ready = json!({
+            "startup_seconds": 2.0, "model_load_seconds": 1.0, "min_window_seconds": 20.0,
+            "pages": 12, "tunable": true, "max_trials": 8, "stage_keys": keys,
+            "stage_device": stage_device, "stage_workers": stage_workers,
+            "reports_phases": true,
+        });
+        Said {
+            ready: ready.as_object().cloned().unwrap(),
+            trials: Vec::new(),
+            done: serde_json::Map::new(),
+            formats: Vec::new(),
+            unavailable: Vec::new(),
+            precision_only: false,
+        }
+    }
+
+    /// A precision-only benchmark: no placement or width phase.
+    pub fn precision_only(mut self) -> Said {
+        self.precision_only = true;
+        self
+    }
+
+    /// A clean trial: the first load's widths and devices with `workers` and `devices`
+    /// laid over them, in `precision`, at `pps`. Its number.
+    pub fn trial(
+        &mut self,
+        note: &str,
+        precision: Option<&str>,
+        workers: serde_json::Value,
+        devices: serde_json::Value,
+        pps: f64,
+    ) -> u64 {
+        let n = self.trials.len() as u64 + 1;
+        let stage_workers = merged(&self.ready["stage_workers"], &workers);
+        let capacity: serde_json::Map<String, serde_json::Value> = stage_workers
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| (k.clone(), json!(4)))
+            .collect();
+        let mut t = json!({
+            "n": n, "note": note,
+            "stage_workers": stage_workers,
+            "queue_capacity": capacity,
+            "stage_device": merged(&self.ready["stage_device"], &devices),
+            "seconds": 30.0, "pages_per_second": pps, "window_seconds": 25.0,
+            "pages_measured": 200, "passes": 3, "short_window": false,
+            "first_emission_at": 5.0, "last_emission_at": 30.0,
+            "accepted": true, "verdict": null, "bottleneck": "engine",
+            "stages": [], "queues": [],
+            "gpu_busy_pct": 80.0, "cpu_busy_pct": 40.0,
+            "failed_pages": 0, "cut_by_deadline": false,
+        });
+        if let Some(p) = precision {
+            t["precision"] = json!(p);
+        }
+        self.trials.push(t.as_object().cloned().unwrap());
+        n
+    }
+
+    /// A format trial of the precision phase.
+    pub fn format(&mut self, fmt: &str, pps: f64) -> u64 {
+        let n = self.trial(
+            &format!("precision {fmt}"),
+            Some(fmt),
+            json!({}),
+            json!({}),
+            pps,
+        );
+        self.formats.push((fmt.into(), Some(n)));
+        n
+    }
+
+    /// A format the engines would not load here.
+    pub fn no_format(&mut self, fmt: &str) {
+        self.formats.push((fmt.into(), None));
+        self.unavailable.push(("precision".into(), fmt.into()));
+    }
+
+    /// The CPU side of a placement phase would not load.
+    pub fn no_cpu(&mut self, phase: &str) {
+        self.unavailable.push((phase.into(), "cpu".into()));
+    }
+
+    /// The trial numbered `n`, to spoil.
+    pub fn trial_mut(&mut self, n: u64) -> &mut serde_json::Map<String, serde_json::Value> {
+        &mut self.trials[(n - 1) as usize]
+    }
+
+    /// `bench_done`: complete, its best trial `best`, its precision `precision` in
+    /// `mode` (what a format contest picked, or what the row resolved to).
+    pub fn done(&mut self, best: u64, precision: Option<&str>, mode: &str) -> &mut Self {
+        let w = self.trials[(best - 1) as usize].clone();
+        let delta = |table: &str| -> serde_json::Value {
+            let base = self.ready[table].as_object().unwrap();
+            serde_json::Value::Object(
+                w[table]
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .filter(|(k, v)| base.get(*k) != Some(*v))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            )
+        };
+        let tried: Vec<serde_json::Value> = self
+            .formats
+            .iter()
+            .map(|(fmt, n)| match n {
+                Some(n) => json!({
+                    "precision": fmt,
+                    "pages_per_second": self.trials[(*n - 1) as usize]["pages_per_second"],
+                    "chosen": Some(fmt.as_str()) == precision,
+                    "trial": n,
+                }),
+                None => json!({"precision": fmt, "pages_per_second": 0.0, "chosen": false}),
+            })
+            .collect();
+        let unavailable = |phase: &str| -> Vec<String> {
+            self.unavailable
+                .iter()
+                .filter(|(p, _)| p == phase)
+                .map(|(_, c)| c.clone())
+                .collect()
+        };
+        let mut varied: Vec<String> = Vec::new();
+        for k in self.ready["stage_keys"].as_array().unwrap() {
+            let k = k.as_str().unwrap();
+            let widths: std::collections::BTreeSet<String> = self
+                .trials
+                .iter()
+                .map(|t| t["stage_workers"][k].to_string())
+                .collect();
+            if widths.len() > 1 {
+                varied.push(k.into());
+            }
+        }
+        let formats: Vec<&String> = self.formats.iter().map(|(f, _)| f).collect();
+        let measured: Vec<&String> = self
+            .formats
+            .iter()
+            .filter(|(_, n)| n.is_some())
+            .map(|(f, _)| f)
+            .collect();
+        let phase = |required: bool,
+                     expected: serde_json::Value,
+                     completed: serde_json::Value,
+                     name: &str| {
+            json!({"required": required, "expected": expected, "completed": completed,
+                   "unavailable": unavailable(name),
+                   "stop": if required { "done" } else { "not_applicable" }})
+        };
+        let width = if self.precision_only {
+            json!({"required": false, "performed": false, "stop": "not_applicable", "searched_keys": []})
+        } else {
+            json!({"required": true, "performed": self.trials.len() > 1, "stop": "done", "searched_keys": varied})
+        };
+        let mut done = json!({
+            "baseline": {"pages_per_second": self.trials[0]["pages_per_second"], "window_seconds": 25.0},
+            "best": {
+                "trial": best, "stage_workers": delta("stage_workers"), "queue_capacity": {},
+                "stage_device": delta("stage_device"),
+                "pages_per_second": w["pages_per_second"], "window_seconds": 25.0,
+                "pages_measured": 200, "speedup": 1.0,
+            },
+            "peak_rss_mb": 100, "peak_vram_mb": 0,
+            "evidence": 1, "outcome": "complete", "reason": null,
+            "target_window_seconds": 20.0, "measured_window_seconds": 25.0,
+            "coverage": {
+                "precision": phase(!formats.is_empty(), json!(formats), json!(measured), "precision"),
+                "engine_placement": phase(false, json!([]), json!([]), "engine_placement"),
+                "detect_placement": phase(false, json!([]), json!([]), "detect_placement"),
+                "width": width,
+            },
+        });
+        if let Some(p) = precision {
+            done["precision"] = json!(p);
+            done["precision_mode"] = json!(mode);
+        }
+        if !tried.is_empty() {
+            done["precision_trials"] = json!(tried);
+            done["precision_why"] = json!("benchmark");
+        }
+        self.done = done.as_object().cloned().unwrap();
+        self
+    }
+
+    /// What the processor says, in order, answering `op` (its `bench_done` names the
+    /// request, as a processor of this release does).
+    pub fn events(&self, op: &bunko_proto::BenchOp) -> Vec<Event> {
+        let bid = op.bid.as_str();
+        let mut done = self.done.clone();
+        if !done.is_empty() && !done.contains_key("request") {
+            done.insert(
+                "request".into(),
+                json!({"bid": op.bid, "precision_only": op.precision_only,
+                       "spec": serde_json::to_value(&op.spec).unwrap()}),
+            );
+        }
+        let mut out = vec![Event::BenchReady {
+            bid: bid.into(),
+            detail: self.ready.clone(),
+        }];
+        for t in &self.trials {
+            out.push(Event::BenchTrial {
+                bid: bid.into(),
+                detail: t.clone(),
+            });
+        }
+        out.push(Event::BenchDone {
+            bid: bid.into(),
+            detail: done,
+        });
+        out
+    }
+}
+
+impl H {
+    /// A processor says `said` for its benchmark `bid`.
+    pub fn say(&mut self, p: &Proc, op: &bunko_proto::BenchOp, said: &Said) {
+        for e in said.events(op) {
+            self.event(p, e);
+        }
+    }
+
+    /// This server's own processor says `said`.
+    pub fn say_local(&mut self, op: &bunko_proto::BenchOp, said: &Said) {
+        let local = self
+            .s
+            .machines
+            .values()
+            .find(|m| m.local)
+            .expect("this server's processor is up")
+            .pid
+            .clone();
+        for event in said.events(op) {
+            self.s.handle(Msg::Event {
+                pid: local.clone(),
+                event,
+            });
+        }
+    }
+}

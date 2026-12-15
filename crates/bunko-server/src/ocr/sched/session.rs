@@ -970,6 +970,7 @@ impl Scheduler {
         let first_of_session = s.completed == 0;
         s.completed += 1;
         let (machine, local) = (s.machine.clone(), s.local);
+        self.quick_volume_done(&machine);
         let mut ev = Map::new();
         ev.insert("cpu_pressure".into(), json!(cpu_pressure));
         ev.insert("other_cpu".into(), json!(other_cpu));

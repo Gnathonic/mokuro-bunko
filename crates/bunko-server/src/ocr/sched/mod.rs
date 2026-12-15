@@ -13,8 +13,10 @@
 
 mod availability;
 mod bench;
+pub mod bench_verify;
 mod by_volume;
 mod claim;
+mod quick;
 mod registry;
 mod session;
 mod settle;
@@ -46,9 +48,13 @@ use super::profiles::Profiles;
 use super::types::{Job, LibraryFacts, PathLocks};
 
 pub use availability::availability_of;
-pub use bench::{BENCH_PARK_SECONDS, BenchRequest, BenchState, Parked, cpu_label, physical_cores};
+pub use bench::{
+    BENCH_BUDGET_SECONDS, BENCH_PARK_SECONDS, BENCH_SLACK_SECONDS, BenchRequest, BenchState,
+    Parked, cpu_label, physical_cores,
+};
 pub use by_volume::{OWNER_PATIENCE_SECONDS, VolumeOwner};
 pub use claim::{SUFFIX_BATCH, catalog_can_run, supported_for};
+pub use quick::{QUICK_MEASURE_LIMIT_SECONDS, QuickEnd, QuickState};
 pub use registry::{
     FailedLogin, Machine, PublicNames, RegisterInput, RegisterOutcome, SocketRefusal, TransferStats,
 };
@@ -337,9 +343,38 @@ impl std::fmt::Debug for SpoolHold {
 #[derive(Default, Debug)]
 pub struct AutobenchState {
     pub asked: HashSet<(String, String)>,
-    pub failed: HashSet<(String, String)>,
+    /// The pairs whose last automatic benchmark failed or was not kept: asked again
+    /// once their backoff has passed ([`AutobenchRetry`]).
+    pub failed: HashMap<(String, String), AutobenchRetry>,
     pub inflight: HashSet<(String, String)>,
     pub wanted: Vec<(String, String)>,
+    /// The quick first estimates, per pair ([`QuickState`]): in memory only.
+    pub quick: HashMap<(String, String), QuickState>,
+    /// Volumes each machine (by profile key) finished in this process: one finished
+    /// since its estimate, and the full search is asked for.
+    pub volumes_done: HashMap<String, u64>,
+}
+
+/// The first wait before an automatic benchmark that failed (or whose result was not
+/// kept) is asked for again; it doubles with each failure in a row, up to
+/// [`AUTOBENCH_RETRY_MAX_SECONDS`].
+pub const AUTOBENCH_RETRY_SECONDS: f64 = 600.0;
+pub const AUTOBENCH_RETRY_MAX_SECONDS: f64 = 6.0 * 3600.0;
+
+/// A pair's failed automatic benchmarks in a row, and when it may be asked again (the
+/// scheduler's monotonic clock).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AutobenchRetry {
+    pub failures: u32,
+    pub not_before: f64,
+}
+
+impl AutobenchRetry {
+    /// The wait after `failures` in a row: 10 minutes, doubling, at most 6 hours.
+    pub fn backoff(failures: u32) -> f64 {
+        let doublings = failures.saturating_sub(1).min(16);
+        (AUTOBENCH_RETRY_SECONDS * f64::from(1u32 << doublings)).min(AUTOBENCH_RETRY_MAX_SECONDS)
+    }
 }
 
 /// The cached pending list and the queue generation it was computed at.
@@ -413,6 +448,10 @@ pub struct Scheduler {
     pub claim_seq: u64,
     pub autobench: AutobenchState,
     pub bench: BenchState,
+    /// The window every trial a kept benchmark result rests on must span
+    /// ([`bunko_sched::bench::BENCH_MIN_WINDOW_SECONDS`]); tests that run a real
+    /// processor on short windows lower it.
+    pub bench_min_window: f64,
     pub internal: VecDeque<Msg>,
     pub stopping: bool,
     pub pending_cache: PendingCache,
@@ -536,6 +575,7 @@ impl Scheduler {
             claim_seq: 0,
             autobench: AutobenchState::default(),
             bench: BenchState::default(),
+            bench_min_window: bunko_sched::bench::BENCH_MIN_WINDOW_SECONDS,
             internal: VecDeque::new(),
             stopping: false,
             pending_cache: None,
@@ -1197,7 +1237,12 @@ impl Scheduler {
             return;
         }
         self.prune_volume_owners();
+        // A machine's first volume since its quick estimate makes its full search due:
+        // asked for before its lanes are topped up, so it waits for what is out and no
+        // new work starts meanwhile (the idle trigger is looked at again below).
+        self.quick_follow_up();
         self.drain_autobench_requests();
+        self.bench_start_waiting();
         let lane_ids: Vec<u64> = self.lanes.iter().map(|l| l.id).collect();
         for id in lane_ids {
             let Some(lane) = self.lanes.iter().find(|l| l.id == id).cloned() else {
@@ -1232,6 +1277,7 @@ impl Scheduler {
                 }
             }
         }
+        self.quick_follow_up();
         self.drain_autobench_requests();
         self.start_suffix_reads();
         self.maybe_end_scan();
@@ -1274,6 +1320,7 @@ impl Scheduler {
         }
         self.autobench.asked.clear();
         self.autobench.failed.clear();
+        self.quick_settings_changed();
         self.bump();
         self.bump_page();
         // Cancel what a removed / disabled / recipe-changed row is running.

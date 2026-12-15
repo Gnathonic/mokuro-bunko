@@ -36,6 +36,17 @@ pub trait PagePipeline: Send + Sync {
     /// processor runs become visible on the next reconnect. May block briefly.
     fn describe(&self) -> MachineInfo;
 
+    /// The catalog a benchmark of `engine` searches, and the runtime a plain format
+    /// names on each GPU in it (`{"gpu:1": "ncnn"}`) where a runtime choice exists (a
+    /// GPU the Vulkan runtimes drive alone; a GPU missing here has none). Both come
+    /// from one ranking of each GPU's runtimes, so the catalog's `fp32` and
+    /// `fp32@<runtime>` mean what the map says. A benchmark takes it once and holds
+    /// every runner it opens to it ([`VolumeRunner::default_runtime`]).
+    fn bench_catalog(&self, engine: &str) -> (Catalog, BTreeMap<String, String>) {
+        let _ = engine;
+        (self.describe().catalog, BTreeMap::new())
+    }
+
     /// Load the models for one generation row and return the loaded session.
     /// An `Err` becomes `fatal{error}` then `exit{returncode: 1}`, a session that never
     /// became ready: the library backs the row's start off on this machine and counts
@@ -103,6 +114,24 @@ pub trait VolumeRunner: Send + Sync {
     fn width_ceilings(&self) -> BTreeMap<String, u32> {
         BTreeMap::new()
     }
+
+    /// The format the recognizer reads at right now, said as `ready().precision` says
+    /// it (`fp32@ncnn`), for a runner that can change it mid-run (a GPU runtime that
+    /// fails over to another). None: it never changes, `ready().precision` stands. A
+    /// benchmark checks it after each window: a rate measured across a change belongs to
+    /// no one format.
+    fn precision_now(&self) -> Option<String> {
+        None
+    }
+
+    /// The runtime this session's plain formats name (`ready().precision` `fp32` is
+    /// read by it), as it was when the session opened; None: no runtime choice. A
+    /// benchmark compares it with the one it took with the catalog
+    /// ([`PagePipeline::bench_catalog`]): a name that changed its runtime between
+    /// two opens measures two readers under one name.
+    fn default_runtime(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Everything about a volume the sidecar needs besides its pages.
@@ -130,6 +159,10 @@ pub enum PageProgress {
     Started { pages: u32 },
     /// A page left the pipeline (`done` counts failed pages too).
     Page { done: u32, total: u32 },
+    /// A page left the pipeline failed (written blank; `done` counts it). A session
+    /// treats it as a page; a benchmark counts it where it happens, before a cancel can
+    /// hide the volume's own failure count.
+    PageFailed { done: u32, total: u32 },
 }
 
 /// A finished volume. The sidecar is at `out`.

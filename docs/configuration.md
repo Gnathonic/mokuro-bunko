@@ -1133,7 +1133,7 @@ run on this machine.
 | `concurrency` | integer | `1` | How many OCR jobs this machine runs at once (1–8). Not a pool size. At startup. | See [Concurrency](#concurrency). |
 | `sessions` | boolean | `true` | Accepted so old files load, and ignored: models always stay loaded between volumes. | Never. |
 | `local_processing` | boolean | `true` | Whether the machine serving the library runs OCR at all. A file edit applies at the next start; the admin panel's Machine card applies it at once (refused when `MOKURO_OCR_LOCAL_PROCESSING` sets it). | `false` on a small always-on server that leaves OCR to [remote processors](#remote-ocr-processors). |
-| `autobench` | boolean | `true` | Benchmark a generation on a machine the first time it is seen there, and apply the widths found, before offering it volumes. At startup. | `false` if you prefer to run the derived settings and benchmark by hand. |
+| `autobench` | boolean | `true` | Benchmark a generation on a machine the first time it is seen there, and apply the widths found. A machine that can take a [first estimate](#the-first-estimate) runs its volumes after that short measurement and gets the full benchmark after its first volume; any other gets the full benchmark before it is offered volumes. At startup. | `false` if you prefer to run the derived settings and benchmark by hand. |
 | `queue_order` | string | unset | How the queue takes work: `generation` or `volume` (see [Queue order](#queue-order-by-generation-or-by-volume)). Unset (or `auto`): `volume` on a MEGA library, `generation` otherwise. Live (Admin → OCR). | `volume` to download each archive once (any cloud library with a transfer quota); `generation` for the first generation across the whole library soonest. |
 | `preset` | string | `default` | The [preset](#presets-ready-made-sets-of-layers) the generations list was made from. Setup offers `cpu-pair`, `compare`, `handwriting` and `custom`. Older IDs still load. `config set ocr.preset <name>` (and `MOKURO_OCR_PRESET`) applies that preset to the list. A config without the key is `default` when its list is exactly the default row, else `custom`; one whose list no longer holds its preset's layers loads as `custom`, with a warning. | To switch presets without the admin panel. |
 | `install_from` | string | empty | A folder every install without `--from` takes the backend pack from, exactly as `install-ocr --from` does (the setup's, `install-ocr --if-needed`, the background install): the pack archive of this release (or its parts), checked against `release.json` and `release.json.sig` when they lie beside it, else against the pack's own checksums with a warning. Model files there under their release names are used before the network; the rest download as usual. Empty: the published release. `MOKURO_OCR_INSTALL_FROM` sets it (also for a processor). | A host that cannot reach the release (see [A host without internet](troubleshooting.md)), or a build that is not published. |
@@ -1732,8 +1732,9 @@ the more accurate one. The pick is kept with the machine's benchmark of the
 row; changing the row's mode, or the machine's candidates changing, makes it
 stale and it is measured again. A machine whose pools you set by hand is
 never width-tuned, but still gets this precision-only benchmark. With
-automatic benchmarks off (`ocr.autobench: false`), or after a machine's
-benchmark of the row failed, nothing is measured automatically: a machine
+automatic benchmarks off (`ocr.autobench: false`), or while a machine's failed
+benchmark of the row waits to be asked again, nothing is measured
+automatically: a machine
 keeps its current pick if it has one, else runs the first candidate its card
 supports.
 
@@ -1813,15 +1814,34 @@ the result.
 - It then tries pool widths, following the pipeline's own bottleneck: it
   widens the stage the pipeline says is in the way while that gains at least
   3%, then gives back workers that are not needed while the speed stays within
-  1% of the best. The detector always runs on the CPU, so there is no
-  placement to search for it. At most 8 width trials (plus the format and
-  placement trials) and
-  15 minutes.
+  1% of the best. For an `animetext-blocks` detector the engines put on a card
+  without a pin, it measures detection on the card and on the CPU the same way.
+  At most 8 width trials (plus the format and placement trials) and 15 minutes.
 - Every speed is timed by when pages come out of the pipeline: each trial
   feeds the sample again until it has 20 seconds of output, or after 8 feeds
-  or at the 15-minute budget. A trial measured over less than 10 seconds is
-  shown but flagged and never decides a width (a short format trial still
-  picks the format).
+  or at the 15-minute budget. A trial that cannot decide stops the search: one
+  measured over less than 20 seconds, one in which a page failed, or one the
+  15-minute budget cut. The result then says the search did not finish.
+- The server checks a finished benchmark before it keeps it: that it answers the
+  benchmark the server sent that machine, that it carries the evidence version the
+  server asked for, that the machine says its search finished, and that what it
+  would set names only stages of the row, devices `cpu` or `gpu:<n>`, 1 to 64
+  workers a stage and a known precision mode, within size limits. Those are the
+  checks: the editor's other rules (a stage that runs only on the CPU, for one) are
+  not checked again. It does not re-check the search itself: a processor is your
+  own machine running this release, and says a search finished only when it did. A
+  worker width you pinned stays as you set it unless the result says its own stage
+  was searched; a device you pinned is replaced only where the machine could not
+  run the stage there. A search that did not finish, or a result with a missing or
+  unsupported evidence version, is shown as measured and labelled, never stored,
+  and changes nothing.
+- A result measured for something that is no longer so is **superseded**, for
+  good: an unsaved edit of the row's recipe (engine, detector, patch budget,
+  precision mode), a save that changed the recipe while it ran, or a machine whose
+  devices or host changed while it ran. A save that leaves the recipe as it was
+  supersedes nothing. A superseded result is shown and labelled, never stored or
+  applied, even after you save that edit or the machine goes back to what it was.
+  Save first, then benchmark again.
 - While it runs, the row (and a preset's layer list) says where it is and for how
   long, so a slow one never looks stuck: queued, picking sample pages, getting the
   model ready (the machine downloads it if it has not got it, loads it and reads a few
@@ -1829,7 +1849,8 @@ the result.
   its kernels, and on an old CPU a single page can take a minute or more), then the
   trial, its pages and the rate so far, with how long since it last reported. Cancel
   works in every phase. The bench endpoint carries `phase` (`queued`, `sampling`,
-  `loading`, `measuring`, then `done`, `failed` or `cancelled`), `phase_seconds`,
+  `loading` (again while a later format or placement loads), `measuring`, then
+  `done`, `failed` or `cancelled`), `phase_seconds`,
   `elapsed_seconds`, `quiet_seconds` and `progress.rate_text`.
 - It reports pages a minute (every rate the panel shows is in pages a minute, slow or
   fast, with about how many volumes a day that is), what a 200-page volume would take, how long
@@ -1838,7 +1859,12 @@ the result.
   during each trial, the process's peak memory and how far the card's VRAM
   use rose. **Apply** writes the
   widths it found into the row you are editing (or into that processor's
-  settings); you still save.
+  settings); you still save. It is offered only for a checked, complete, full
+  (not precision-only) result of the row's recipe as you are editing it (engine,
+  detector, patch budget, precision mode), while its machine is connected and is
+  the machine it was measured on (the same devices and the same processor, card
+  and system; a new release of Bunko on it is the same machine); clicking it asks
+  the server again.
 - Benchmarks queue: several can be requested at once and run one at a time
   per machine; different machines' benchmarks run side by side.
 
@@ -1851,23 +1877,79 @@ With `ocr.autobench: true`, a row is benchmarked on a machine automatically,
 before that machine is offered its volumes, when the machine has no entry for
 the row's current recipe (engine, detector, patch budget), or when the stored
 measurement no longer matches the row's precision mode or the formats the
-machine's card supports. A machine that already has an entry without a
-benchmark (it ran the row with autobench off, or pools were saved for it)
-gets no width benchmark. The widths found are kept in that machine's profile
+machine's card supports. An entry with only the volumes it ran (no benchmark,
+no pools) still gets one; a machine whose pools were saved for the row gets no
+width benchmark. The widths found are kept in that machine's profile
 (`<storage>/processors/`), never in `config.yaml`. On this server the width
 benchmark runs only for a row whose pools table is empty, though widths an
 earlier automatic benchmark saved (`@local.json`) keep precedence over the
 table until the row's recipe changes. In every case a balanced/speed row still
-gets its precision-only benchmark. A machine whose automatic benchmark fails
-runs the row untuned (and on its first supported format) rather than never.
+gets its precision-only benchmark. A machine whose automatic benchmark fails,
+or whose search did not finish, runs the row untuned (and on its first
+supported format) rather than never, and is asked again after 10 minutes, then
+20, doubling up to 6 hours; at once when the settings change or the processor
+comes back as another machine (another version or card). A benchmark by hand
+always runs. A superseded automatic benchmark (the row's recipe, or the machine,
+changed while it ran) is neither kept nor counted as a failure: it is asked for
+again on the next eligible claim, for the row and machine as they are now.
 
-An automatic benchmark holds that machine's volumes until it ends, so it is
-bounded: no trial starts more than 120 seconds after it began, and the best
-setting measured by then is used (the trial running at that moment finishes,
-about 20 seconds more). A benchmark asked for by hand keeps the full budget
-(900 seconds). Each trial measures a window of at least 20 seconds; the sample
+An automatic benchmark is the same full search as one asked for by hand (up to
+900 seconds), and holds that machine's volumes until it ends. It never cancels a
+volume: when it comes due while the machine has volumes out, no new volume starts
+there, the ones out finish, and then it runs. When that wait ends it is decided
+again: on a paused machine it waits for the machine to resume, and one a fresh
+decision would not ask for (the row disabled, automatic benchmarks off, nothing
+owed there now, or another kind or settings) is dropped without counting as a
+failure; the next eligible claim asks for what is owed. A benchmark asked for by
+hand starts when it reaches the front of its machine's queue, and then cancels
+what the machine is running (those volumes go back to the queue). Each trial
+measures a window of at least 20 seconds; the sample
 is fed as one run sized from the rate measured so far (with a margin), the
 next trial starts at that size, and a run stops as soon as its window is full.
+
+#### The first estimate
+
+A processor of this release, and this server's own OCR, answer a row's first
+automatic benchmark on a machine with a short first estimate instead of making
+the row's volumes wait for the full search. The estimate measures the row once,
+at the settings the machine runs it with now (its pools, devices and precision
+pick), on the same sample and warm-up as a trial, over a window of 5 seconds
+that grows up to the usual 20 when the pages come out unevenly. Nothing is
+compared or tuned. As soon as it answers, the machine runs the row's volumes
+with those settings. The full search stays owed and is asked for as an ordinary
+automatic benchmark (above) once the machine has finished one volume, of any
+row, since the estimate, or has no work it could take. So a machine drains once
+for its full search after its first volume: the volumes it has out finish, no
+new one starts, and the full search runs. On a preset with several rows each
+row gets its estimate before the machine's first volume, and the full searches
+then run one after another.
+
+The admin page and the setup wizard show the estimate as "about N pages a
+minute" with "full tuning follows after the first volume". It offers nothing
+to apply. It is not stored (`.ocr-bench.json`, the machine's profile), not used
+as a rate for the queue's order, its finish estimates or the presets' speeds,
+and does not count as the row's benchmark anywhere; the full search's result
+replaces it. The first estimate is an average over a few seconds of real
+work; a pause during those seconds lowers it; it is replaced by the full
+search's result after the first volume. It tends to read somewhat higher than the tuned
+result, and the very first volume of a model on a machine can run much slower
+than later ones while the GPU library chooses its algorithms. The short pause between two passes over
+the sample (the sample read again from the start) is not part of the
+measurement: it is left out of the rate, though it counts toward the 5 and 20
+seconds. A pipeline too slow or too uneven for an estimate within 20 seconds
+gets none. That is no failure: the pages say there is no first estimate, that OCR runs at the
+machine's current settings, and where full tuning is. A failed full search
+after an estimate is retried as the full search, after the usual wait.
+
+Each machine gets one estimate per row in each run of the server; it is asked
+for again after a restart, and when the row's settings on that machine change.
+A benchmark asked for by hand is always the full search; asked for while the
+row's estimate is queued or measuring on that machine, it takes the estimate's
+place in the line, and the machine stays held. On the admin page the Benchmark
+button is back once the estimate ends. A processor of an
+earlier release gets the full search first, as before. Turning automatic
+benchmarking off hides the estimates until it is on again; disabling, removing
+or changing a row drops its estimates.
 
 #### Concurrency
 

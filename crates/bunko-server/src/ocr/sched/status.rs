@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use bunko_core::generations::Generation;
 use bunko_sched::outlook::{OwedRow, pending_entries};
-use bunko_sched::plan::{PlanInputs, QueuePlan, job_identity, plan_queue};
+use bunko_sched::plan::{PlanInputs, QueuePlan, job_identity, plan_queue_refs};
 use bunko_sched::speed::{RowRef, SPEED_WINDOW_SECONDS, speed_report};
 use serde_json::{Map, Value, json};
 
@@ -323,11 +323,12 @@ impl Scheduler {
         list
     }
 
-    /// `plan_items`: the pending list without what runs.
-    pub fn plan_items(
-        pending: &[Map<String, Value>],
+    /// Borrowed non-running pending entries, preserving exact `job_identity` and
+    /// `Value::Null` equality without cloning the queue maps.
+    pub fn plan_item_refs<'a>(
+        pending: &'a [Map<String, Value>],
         running: &[Map<String, Value>],
-    ) -> Vec<Map<String, Value>> {
+    ) -> Vec<&'a Map<String, Value>> {
         // A few volumes per lane run: they are compared as values, not by a text key
         // made for each of a large queue's thousands of entries.
         static NULL: Value = Value::Null;
@@ -339,7 +340,18 @@ impl Scheduler {
                     && e.get("generation_id").unwrap_or(&NULL) == g
             })
         };
-        pending.iter().filter(|e| !runs(e)).cloned().collect()
+        pending.iter().filter(|e| !runs(e)).collect()
+    }
+
+    /// `plan_items`: the pending list without what runs.
+    pub fn plan_items(
+        pending: &[Map<String, Value>],
+        running: &[Map<String, Value>],
+    ) -> Vec<Map<String, Value>> {
+        Self::plan_item_refs(pending, running)
+            .into_iter()
+            .cloned()
+            .collect()
     }
 
     /// `_lane_machines()`: one entry per lane, by hardware name.
@@ -355,6 +367,18 @@ impl Scheduler {
         &self,
         running: &[Map<String, Value>],
         pending: &[Map<String, Value>],
+        through: Option<i64>,
+    ) -> QueuePlan {
+        let refs: Vec<&Map<String, Value>> = pending.iter().collect();
+        self.queue_plan_refs(running, &refs, through)
+    }
+
+    /// [`Self::queue_plan`] over borrowed pending entries, computing the median across
+    /// the whole filtered slice while cloning only emitted items through `through`.
+    pub fn queue_plan_refs(
+        &self,
+        running: &[Map<String, Value>],
+        pending: &[&Map<String, Value>],
         through: Option<i64>,
     ) -> QueuePlan {
         let pricing = self.pricing();
@@ -442,7 +466,7 @@ impl Scheduler {
             hold_for: Some(&hold),
             by_volume: self.settings.by_volume,
         };
-        plan_queue(running, pending, &inputs)
+        plan_queue_refs(running, pending, &inputs)
     }
 
     /// `connected_machines()` (§25.2), in lane order.
@@ -570,8 +594,8 @@ impl Scheduler {
     pub fn raw_status(&mut self) -> RawStatus {
         let running = self.running_jobs();
         let pending = self.pending_jobs();
-        let items = Self::plan_items(&pending, &running);
-        let plan = self.queue_plan(&running, &items, None);
+        let items = Self::plan_item_refs(&pending, &running);
+        let plan = self.queue_plan_refs(&running, &items, None);
         let mut raw = Map::new();
         raw.insert(
             "current".into(),
@@ -613,6 +637,7 @@ impl Scheduler {
             "paused_for_benchmark".into(),
             self.paused_for_benchmark().unwrap_or(Value::Null),
         );
+        raw.insert("first_estimates".into(), Value::Array(self.quick_views()));
         raw.insert(
             "processing_hold".into(),
             self.processing_hold().unwrap_or(Value::Null),
@@ -714,23 +739,20 @@ impl Scheduler {
         if self.queue_hold().is_none() {
             let running = self.running_jobs();
             let pending = self.pending_jobs();
-            let items = Self::plan_items(&pending, &running);
-            let ours: Vec<usize> = items
+            let items = Self::plan_item_refs(&pending, &running);
+            let last = items
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| {
+                .rev()
+                .find(|(_, e)| {
                     e.get("series").and_then(Value::as_str) == Some(series.as_str())
                         && e.get("volume").and_then(Value::as_str) == Some(volume.as_str())
                 })
                 .map(|(i, _)| i)
-                .collect();
-            let last = ours
-                .last()
-                .copied()
                 .filter(|l| max_items.is_none_or(|m| *l < m));
             let plan = match last {
-                Some(l) => self.queue_plan(&running, &items, Some(l as i64)),
-                None => self.queue_plan(&running, &[], None),
+                Some(l) => self.queue_plan_refs(&running, &items, Some(l as i64)),
+                None => self.queue_plan_refs(&running, &[], None),
             };
             planned.extend(plan.running);
             planned.extend(plan.pending);
@@ -749,8 +771,8 @@ impl Scheduler {
         let held = self.queue_hold();
         let running = self.running_jobs();
         let pending = self.pending_jobs();
-        let items = Self::plan_items(&pending, &running);
-        let plan = self.queue_plan(&running, &items, None);
+        let items = Self::plan_item_refs(&pending, &running);
+        let plan = self.queue_plan_refs(&running, &items, None);
         // Claimed, no card yet: the session is opening or the archive is being spooled.
         // Sorted so the file (and its ETag) does not follow the map's order.
         let mut waiting_claims: Vec<&Job> = self
