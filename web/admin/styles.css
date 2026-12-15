@@ -1585,6 +1585,12 @@ details[open] > .bench-res__summary::before {
     margin-bottom: 0;
 }
 
+/* A first estimate: a rough rate, never a result (no Apply). */
+.bench-res--estimate {
+    margin-bottom: 0;
+    color: var(--text-secondary);
+}
+
 .bench-res__machines {
     list-style: none;
     margin: 0;

@@ -1133,7 +1133,7 @@ run on this machine.
 | `concurrency` | integer | `1` | How many OCR jobs this machine runs at once (1–8). Not a pool size. At startup. | See [Concurrency](#concurrency). |
 | `sessions` | boolean | `true` | Accepted so old files load, and ignored: models always stay loaded between volumes. | Never. |
 | `local_processing` | boolean | `true` | Whether the machine serving the library runs OCR at all. A file edit applies at the next start; the admin panel's Machine card applies it at once (refused when `MOKURO_OCR_LOCAL_PROCESSING` sets it). | `false` on a small always-on server that leaves OCR to [remote processors](#remote-ocr-processors). |
-| `autobench` | boolean | `true` | Benchmark a generation on a machine the first time it is seen there, and apply the widths found, before offering it volumes. At startup. | `false` if you prefer to run the derived settings and benchmark by hand. |
+| `autobench` | boolean | `true` | Benchmark a generation on a machine the first time it is seen there, and apply the widths found. A machine that can take a [first estimate](#the-first-estimate) runs its volumes after that short measurement and gets the full benchmark after its first volume; any other gets the full benchmark before it is offered volumes. At startup. | `false` if you prefer to run the derived settings and benchmark by hand. |
 | `queue_order` | string | unset | How the queue takes work: `generation` or `volume` (see [Queue order](#queue-order-by-generation-or-by-volume)). Unset (or `auto`): `volume` on a MEGA library, `generation` otherwise. Live (Admin → OCR). | `volume` to download each archive once (any cloud library with a transfer quota); `generation` for the first generation across the whole library soonest. |
 | `preset` | string | `default` | The [preset](#presets-ready-made-sets-of-layers) the generations list was made from. Setup offers `cpu-pair`, `compare`, `handwriting` and `custom`. Older IDs still load. `config set ocr.preset <name>` (and `MOKURO_OCR_PRESET`) applies that preset to the list. A config without the key is `default` when its list is exactly the default row, else `custom`; one whose list no longer holds its preset's layers loads as `custom`, with a warning. | To switch presets without the admin panel. |
 | `install_from` | string | empty | A folder every install without `--from` takes the backend pack from, exactly as `install-ocr --from` does (the setup's, `install-ocr --if-needed`, the background install): the pack archive of this release (or its parts), checked against `release.json` and `release.json.sig` when they lie beside it, else against the pack's own checksums with a warning. Model files there under their release names are used before the network; the rest download as usual. Empty: the published release. `MOKURO_OCR_INSTALL_FROM` sets it (also for a processor). | A host that cannot reach the release (see [A host without internet](troubleshooting.md)), or a build that is not published. |
@@ -1926,6 +1926,38 @@ what the machine is running (those volumes go back to the queue). Each trial
 measures a window of at least 20 seconds; the sample
 is fed as one run sized from the rate measured so far (with a margin), the
 next trial starts at that size, and a run stops as soon as its window is full.
+
+#### The first estimate
+
+A processor of this release, and this server's own OCR, answer a row's first
+automatic benchmark on a machine with a short first estimate instead of making
+the row's volumes wait for the full search. The estimate measures the row once,
+at the settings the machine runs it with now (its pools, devices and precision
+pick), on the same sample and warm-up as a trial, over a window of 5 seconds
+that grows up to the usual 20 when the pages come out unevenly. Nothing is
+compared or tuned. As soon as it answers, the machine runs the row's volumes
+with those settings. The full search stays owed and is asked for as an ordinary
+automatic benchmark (above) once the machine has finished one volume, of any
+row, since the estimate, or has no work it could take. So a machine drains once
+for its full search after its first volume: the volumes it has out finish, no
+new one starts, and the full search runs. On a preset with several rows each
+row gets its estimate before the machine's first volume, and the full searches
+then run one after another.
+
+The admin page and the setup wizard show the estimate as "about N pages a
+minute" with "full tuning follows after the first volume". It offers nothing
+to apply. It is not stored (`.ocr-bench.json`, the machine's profile), not used
+as a rate for the queue's order, its finish estimates or the presets' speeds,
+and does not count as the row's benchmark anywhere; the full search's result
+replaces it. A pipeline too slow or too uneven for an estimate within 20
+seconds gets none. That is no failure: the pages say that OCR is starting and
+its speed will be known after the first volume. A failed full search after an
+estimate is retried as the full search, after the usual wait.
+
+Each machine gets one estimate per row in each run of the server; it is asked
+for again after a restart, and when the row's settings on that machine change.
+A benchmark asked for by hand is always the full search, and a processor of an
+earlier release gets the full search first, as before.
 
 #### Concurrency
 

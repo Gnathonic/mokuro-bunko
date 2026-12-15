@@ -476,6 +476,42 @@ measured afresh. While a run waits for its machine, the benchmark API shows it
 as queued (`waiting_for_machine`) and cancels it, and a server that stops ends
 every such run and removes its sample.
 
+**First estimate.** A processor that lists `quick` in `HostInfo.bench_modes`
+(remote register, worker hello and this server's own OCR all carry it) gets the
+pair's first autobench as a quick run: `BenchOp.mode: "quick"` with the row as
+that machine runs it now (`row_spec`: its pools, devices and precision pick),
+not the saved row the full search starts from. The processor opens one runner
+with exactly that spec, runs the same sample, warm-up and fill discard as a
+trial, and measures one window across its feeds (`bunko_sched::quick`): an
+estimate once the window covers 5 s and 16 page intervals and its two halves'
+rates agree within 3%, else it keeps feeding up to the ordinary 20 s window,
+and past it there is none (`unstable`, `sparse`, `short_window`, `failed_pages`,
+`unverified`, `deadline`). Its `bench_done` says `outcome: "estimate"`, the
+`estimate` (`pages_per_second`, `window_seconds`, `pages_measured`) or a
+`reason`, and echoes the request with `mode`. The server checks it
+(`verify_estimate`: the echo, ready heard, the window's bounds and the rate
+being its window's) and keeps it in memory only, per `(machine, row)`, with a
+signature of the row's spec there and the machine's catalog and host
+(`sched/quick.rs`). An ended estimate, with or without a number, lets the
+row's claims run on that machine although its profile still owes the full
+search (the claim gate's `quick_lets_run`). The full search is asked for, as
+an ordinary autobench, at the first of: a volume finished on that machine since
+the estimate ended, or the machine idle (not held, no line, no claim, every lane
+found nothing). It is asked for at the start of `pump`, before lanes are
+topped up, so it waits for what is out and no new volume starts first. Nothing
+of a quick run is stored, kept as a result (`bench.recent`), applied, or read
+by `machine_bench`, the presets' speeds, `.ocr-bench.json` or the profile; the
+full result removes it. Every way a quick run ends without an answer is no
+failure and starts no backoff: no estimate, a fatal, a cancel by hand, and the
+120 s limit after `bench_ready` (the run is cancelled) all leave "no
+estimate", and the volumes run. A machine that leaves while one is queued or
+running is not parked: the entry is forgotten and the next claim asks afresh.
+A row disabled or changed while its estimate waits drops it the same way. A
+failed full search afterwards keeps part A's backoff, and its retry is the full
+search. A benchmark by hand is never quick (`BenchRequest.quick` counts only on
+the scheduler's own automatic request). A processor without `bench_modes`, or
+a server that never sends `mode`, sees exactly the earlier protocol.
+
 ## Remote processors
 
 A processor is a client of the library, not a user: the `processor` role can

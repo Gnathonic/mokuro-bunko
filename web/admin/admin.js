@@ -3420,6 +3420,7 @@ const BENCH_SHORT_WINDOW_SECONDS = 10;
 let genBenchLast = {};    // the last FINISHED result seen for this slot (from the list, or live)
 let genBenchLive = {};    // whatever the bench endpoint last said for this slot, any state
 let genBenchNote = {};    // a message about this slot's button (a refusal, a lost connection)
+let genBenchEstimate = {}; // the slot's quick first estimate (`quick_estimate`): never a result
 let genBenchTimers = {};  // the poll in flight for a slot
 let genBenchOpen = {};    // has the reader folded this key's result away
 let genTrialsOpen = {};   // ... and its trials table
@@ -3607,7 +3608,7 @@ function benchStop(slot) {
 // server; nothing here is left polling for it.
 function benchForget(key) {
     benchSlotsOf(key, genBenchTimers).forEach(benchStop);
-    [genBenchLive, genBenchLast, genBenchNote].forEach((map) => {
+    [genBenchLive, genBenchLast, genBenchNote, genBenchEstimate].forEach((map) => {
         benchSlotsOf(key, map).forEach((slot) => { delete map[slot]; });
     });
     delete genBenchOpen[key];
@@ -3643,6 +3644,11 @@ async function benchPoll(slot) {
 
 function benchAdopt(slot, data) {
     if (!data || typeof data !== 'object') return;
+    // The first estimate travels beside the slot's state, whatever that is.
+    if ('quick_estimate' in data) {
+        if (data.quick_estimate) genBenchEstimate[slot] = data.quick_estimate;
+        else delete genBenchEstimate[slot];
+    }
     if (data.state === 'idle') delete genBenchLive[slot];
     else genBenchLive[slot] = data;
     // Filed under the machine that measured it, which is the slot's own.
@@ -3955,6 +3961,7 @@ function genBenchHtml(row, index) {
             : benchStartHtml(row, index)) +
         benchNoteHtml(row) +
         (active ? '' : benchOutcomeHtml(row)) +
+        (active || all ? '' : benchEstimateHtml(row)) +
         benchResultHtml(row, index) +
         '</div>'
     );
@@ -4045,9 +4052,11 @@ function benchProgressHtml(live, index) {
     const progress = live.progress || null;
     // The worker's own benchmark of a machine it has not measured yet: said,
     // so a Cancel here is a decision and not an accident.
-    const auto = live.autobench
-        ? 'Automatic benchmark on ' + genMachineLabel(benchMeasuredOn(live)) + ' — '
-        : '';
+    const auto = benchIsQuick(live)
+        ? 'First estimate on ' + genMachineLabel(benchMeasuredOn(live)) + ' — '
+        : live.autobench
+            ? 'Automatic benchmark on ' + genMachineLabel(benchMeasuredOn(live)) + ' — '
+            : '';
     const where = benchPhase(live);
     const head = auto + where.head;
 
@@ -4116,6 +4125,14 @@ function benchPhase(live) {
                 'and on an old CPU a single page can take a minute or more.',
         };
     }
+    if (benchIsQuick(live)) {
+        return {
+            head: 'Measuring',
+            time: 'measuring for ' + clock(live.phase_seconds),
+            note: 'One short measurement at the settings this machine runs with now. Its volumes start ' +
+                'right after it, and full tuning follows after the first one.',
+        };
+    }
     const trial = progress && typeof progress.trial === 'number' && progress.trial > 0
         ? 'Trial ' + progress.trial + ' of ' + (progress.max_trials || '?')
         : 'Measuring';
@@ -4129,6 +4146,34 @@ function benchPhase(live) {
         time: 'measuring for ' + clock(live.phase_seconds) + quiet,
         note: pagesDone ? '' : 'Reading the first pages of this trial; on a slow machine a page can take a minute or more.',
     };
+}
+
+// A quick first estimate rather than the full search (`mode`).
+function benchIsQuick(live) {
+    return !!live && live.mode === 'quick';
+}
+
+// The slot's first estimate, said as what it is: a rough rate from one short
+// measurement, never a result (nothing to apply), or plainly that OCR starts
+// and its speed is known after the first volume. Replaced by the full result.
+function benchEstimateText(estimate, machine) {
+    if (!estimate || estimate.state === 'measuring') return '';
+    const on = ' on ' + genMachineLabel(machine);
+    const after = estimate.full_search === 'running' || estimate.full_search === 'queued'
+        ? 'Full tuning is under way.'
+        : estimate.full_search === 'waiting'
+            ? 'Full tuning will be tried again shortly.'
+            : 'Full tuning follows after the first volume.';
+    if (estimate.state === 'estimate' && typeof estimate.pages_per_minute === 'number' && estimate.pages_per_minute > 0) {
+        return 'First estimate' + on + ': about ' + genPpmText(estimate.pages_per_minute) + ' pages a minute. ' + after;
+    }
+    return 'OCR is starting' + on + '; its speed will be known after the first volume.';
+}
+
+function benchEstimateHtml(row) {
+    const machine = genPoolMachine(row);
+    const text = benchEstimateText(genBenchEstimate[benchSlot(benchKeyFor(row), machine)], machine);
+    return text ? '<p class="bench-res bench-res--estimate">' + escapeHtml(text) + '</p>' : '';
 }
 
 // The All view's run: one line saying how many machines are being
@@ -4278,7 +4323,14 @@ function benchAllResultHtml(row) {
         genCount(machines.length, 'machine');
     const items = machines.map((entry) => {
         const label = '<span class="bench-res__machine">' + escapeHtml(genMachineLabel(entry.machine)) + '</span> ';
-        if (!entry.rate) return '<li data-machine="' + escapeHtml(entry.machine) + '">' + label + 'not benchmarked</li>';
+        if (!entry.rate) {
+            // An estimate is no benchmark: said beside the machine, never added up.
+            const estimate = genBenchEstimate[benchSlot(key, entry.machine)];
+            const rough = estimate && estimate.state === 'estimate' && estimate.pages_per_minute > 0
+                ? ' (first estimate about ' + genPpmText(estimate.pages_per_minute) + ' pages/min)' : '';
+            return '<li data-machine="' + escapeHtml(entry.machine) + '">' + label + 'not benchmarked' +
+                escapeHtml(rough) + '</li>';
+        }
         const when = entry.rate.at && !isNaN(Date.parse(entry.rate.at))
             ? ' · ' + agoShort(Date.parse(entry.rate.at) / 1000) : '';
         return '<li data-machine="' + escapeHtml(entry.machine) + '">' + label + '<strong>' +

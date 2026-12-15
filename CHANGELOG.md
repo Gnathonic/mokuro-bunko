@@ -3,6 +3,17 @@
 ## [Unreleased]
 
 ### Changed
+- **A machine starts OCR after a short first estimate instead of the full
+  benchmark.** The first time a row runs on a processor of this release (or on
+  this server), the machine takes one short measurement at the settings it
+  already has, shows it as "about N pages a minute" (an estimate, with nothing to
+  apply, stored nowhere), and starts the row's volumes. The full benchmark
+  follows after its first volume, or as soon as it has nothing else to do, and
+  replaces the estimate. A pipeline too slow for an estimate shows that OCR is
+  starting and its speed will be known after the first volume. Behaviour change:
+  the machine drains once for that full benchmark after its first volume (the
+  volumes it has out finish, then the benchmark runs). A benchmark by hand, and
+  any processor of an earlier release, get the full benchmark first, as before.
 - **A benchmark is kept only when its search finished.** A processor says whether
   its search finished and which pools it searched; the server keeps a result only
   when it answers the benchmark it sent, carries the evidence version the server
