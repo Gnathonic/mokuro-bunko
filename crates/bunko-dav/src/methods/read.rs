@@ -193,10 +193,11 @@ pub(crate) async fn propfind(inner: &Arc<Inner>, req: &Req, body: Body) -> DavRe
 }
 
 /// Append the caller's own root files (canonical order) and recursive `history/` to `out`
-/// (spec §10.1 item 4). Preserves every fresh lookup and history containment check.
+/// (spec §10.1 item 4). Root files share one base scan when unambiguous; `history/` always
+/// uses a full fresh [`Roots::lookup`] so both containment checks run.
 fn append_progress(roots: &Roots, ctx: &PropCtx<'_>, out: &mut String) {
-    for name in paths::PER_USER_FILES {
-        if let Some(res) = roots.lookup(&format!("/{}/{name}", paths::READER_ROOT), ctx.caller) {
+    if let Some(caller) = ctx.caller {
+        for res in roots.progress_root_files(caller) {
             propfind::write_response(out, &res, &Mode::AllProp, ctx);
         }
     }

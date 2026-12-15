@@ -818,3 +818,142 @@ async fn cached_depth_infinity_tail_order_and_isolation_across_callers() {
     }
     assert_eq!(env.dav.propfind_cache().usage().0, 3);
 }
+
+/// S7 proving test: cached root hits enforce both history containment checks (links
+/// outside the base and links to another directory inside the base), private root
+/// exact-first and folded case rules, and the cloud-root owner's strict canonical rules.
+#[tokio::test]
+async fn cached_progress_root_enforces_history_containment_and_case_rules() {
+    let env = Env::new();
+    // Warm shared cache entries first.
+    let _ = listing(&env, env.ctx(None), "/mokuro-reader", "infinity").await;
+    let _ = listing(&env, env.ctx(None), "/", "infinity").await;
+    assert_eq!(env.dav.propfind_cache().usage().0, 2);
+
+    // 1. Private user: mixed-case single file, exact+variant, and ambiguous non-exact variants.
+    let alice_base = env.base.join("users/alice");
+    std::fs::create_dir_all(&alice_base).unwrap();
+    std::fs::write(alice_base.join("Goals.json"), b"mixed-goals").unwrap(); // 11 bytes
+    std::fs::write(alice_base.join("volume-data.json"), b"exact-vdata").unwrap(); // 11 bytes
+    let case_sensitive = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(alice_base.join("Volume-Data.json"))
+        .map(|mut f| {
+            use std::io::Write;
+            let _ = f.write_all(b"variant-vdata-longer");
+        })
+        .is_ok();
+    if case_sensitive {
+        // Two non-exact variants: byte-smallest ("PROFILES.json" < "Profiles.json") wins.
+        std::fs::write(alice_base.join("PROFILES.json"), b"upper-12").unwrap(); // 8 bytes
+        std::fs::write(alice_base.join("Profiles.json"), b"mixed-profiles-longer").unwrap();
+    }
+
+    // 1a. History symlink pointing outside users/alice.
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.json"), b"outside-secret").unwrap();
+        std::os::unix::fs::symlink(outside.path(), alice_base.join("history")).unwrap();
+        for path in ["/mokuro-reader", "/"] {
+            let xml = listing(&env, env.ctx(Some("alice")), path, "infinity").await;
+            assert!(
+                !xml.contains("history"),
+                "outside link leaked on {path}: {xml}"
+            );
+            assert!(
+                !xml.contains("secret.json"),
+                "outside file leaked on {path}: {xml}"
+            );
+        }
+        std::fs::remove_file(alice_base.join("history")).unwrap();
+
+        // 1b. History symlink pointing to another directory inside users/alice.
+        let other = alice_base.join("other-dir");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("inside.json"), b"inside-secret").unwrap();
+        std::os::unix::fs::symlink(&other, alice_base.join("history")).unwrap();
+        for path in ["/mokuro-reader", "/"] {
+            let xml = listing(&env, env.ctx(Some("alice")), path, "infinity").await;
+            assert!(
+                !xml.contains("history"),
+                "sibling link leaked on {path}: {xml}"
+            );
+            assert!(
+                !xml.contains("inside.json"),
+                "sibling file leaked on {path}: {xml}"
+            );
+        }
+        std::fs::remove_file(alice_base.join("history")).unwrap();
+    }
+
+    let alice_xml = listing(&env, env.ctx(Some("alice")), "/mokuro-reader", "infinity").await;
+    let resp_of = |xml: &str, href: &str| -> Option<String> {
+        let needle = format!("<D:href>{href}</D:href>");
+        let at = xml.find(&needle)?;
+        let end = xml[at..].find("</D:response>")?;
+        Some(xml[at..at + end].to_string())
+    };
+    let vd = resp_of(&alice_xml, "/mokuro-reader/volume-data.json").expect("exact volume-data");
+    assert!(
+        vd.contains("<D:getcontentlength>11</D:getcontentlength>"),
+        "{vd}"
+    );
+    let gl = resp_of(&alice_xml, "/mokuro-reader/goals.json").expect("folded Goals.json");
+    assert!(
+        gl.contains("<D:getcontentlength>11</D:getcontentlength>"),
+        "{gl}"
+    );
+    if case_sensitive {
+        let pr = resp_of(&alice_xml, "/mokuro-reader/profiles.json").expect("ambiguous profiles");
+        assert!(
+            pr.contains("<D:getcontentlength>8</D:getcontentlength>"),
+            "{pr}"
+        );
+    }
+
+    // 2. Cloud-root owner: strict canonical names, shadowed exact name hidden, linked history refused.
+    let owner = || {
+        let mut ctx = env.ctx(Some("owner"));
+        ctx.owns_cloud_root = true;
+        ctx
+    };
+    std::fs::write(env.lib("goals.json"), b"owner-goals").unwrap();
+    std::fs::write(env.lib("Profiles.json"), b"owner-mixed-only").unwrap();
+    if case_sensitive {
+        // "Volume-Data.json" < "volume-data.json" bytewise, so exact canonical name is shadowed.
+        std::fs::write(env.lib("volume-data.json"), b"owner-exact").unwrap();
+        std::fs::write(env.lib("Volume-Data.json"), b"owner-winner").unwrap();
+    }
+    #[cfg(unix)]
+    let _owner_outside = {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("leak.json"), b"leak").unwrap();
+        std::os::unix::fs::symlink(outside.path(), env.lib("history")).unwrap();
+        outside
+    };
+    let owner_xml = listing(&env, owner(), "/mokuro-reader", "infinity").await;
+    assert!(
+        resp_of(&owner_xml, "/mokuro-reader/goals.json").is_some(),
+        "owner exact goals.json must be listed"
+    );
+    assert!(
+        resp_of(&owner_xml, "/mokuro-reader/profiles.json").is_none(),
+        "owner non-exact Profiles.json must not be listed"
+    );
+    if case_sensitive {
+        assert!(
+            resp_of(&owner_xml, "/mokuro-reader/volume-data.json").is_none(),
+            "owner shadowed volume-data.json must not be listed"
+        );
+    }
+    #[cfg(unix)]
+    {
+        assert!(
+            !owner_xml.contains("history"),
+            "owner linked history leaked"
+        );
+        assert!(!owner_xml.contains("leak.json"), "owner linked file leaked");
+    }
+}
