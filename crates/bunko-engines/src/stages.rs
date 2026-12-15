@@ -60,6 +60,10 @@ struct QState<T> {
     starved_events: u64,
     depth_seconds: f64,
     last_change: Duration,
+    #[cfg(test)]
+    waiting_producers: usize,
+    #[cfg(test)]
+    waiting_consumers: usize,
 }
 
 impl<T> QState<T> {
@@ -107,6 +111,10 @@ impl<T> Queue<T> {
                 starved_events: 0,
                 depth_seconds: 0.0,
                 last_change: started,
+                #[cfg(test)]
+                waiting_producers: 0,
+                #[cfg(test)]
+                waiting_consumers: 0,
             }),
             room: Condvar::new(),
             work: Condvar::new(),
@@ -117,13 +125,53 @@ impl<T> Queue<T> {
         &self.name
     }
 
+    #[cfg(test)]
+    fn wait_waiting_consumers(&self, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if self.state.lock().waiting_consumers >= expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {expected} waiting consumers on {}",
+                self.name
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_waiting_producers(&self, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if self.state.lock().waiting_producers >= expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {expected} waiting producers on {}",
+                self.name
+            );
+            std::thread::yield_now();
+        }
+    }
+
     /// Hand an item on, waiting for room. Gives it back once the queue is closed.
     pub fn put(&self, item: T) -> Result<(), T> {
         let mut s = self.state.lock();
         if s.items.len() >= self.capacity && !s.closed {
             let started = self.clock.now();
+            #[cfg(test)]
+            {
+                s.waiting_producers += 1;
+            }
             while s.items.len() >= self.capacity && !s.closed {
                 self.room.wait(&mut s);
+            }
+            #[cfg(test)]
+            {
+                s.waiting_producers -= 1;
             }
             s.blocked_seconds += self.clock.now().saturating_sub(started).as_secs_f64();
             s.blocked_events += 1;
@@ -153,6 +201,8 @@ impl<T> Queue<T> {
     }
 
     /// Wait on `work` while the queue is empty, open, and `admitted()` holds, then pop.
+    /// Returns `(item, waited_seconds)` where `waited_seconds` is measured after any idle
+    /// hook (matching trunk's wait boundary).
     fn wait_and_pop(
         &self,
         mut s: parking_lot::MutexGuard<'_, QState<T>>,
@@ -168,17 +218,34 @@ impl<T> Queue<T> {
             return Dequeue::Retired;
         }
         if let Some(item) = self.pop_ready(&mut s) {
-            return Dequeue::Item(item);
+            return Dequeue::Item(item, 0.0);
         }
         if s.finished {
             return Dequeue::Done;
         }
-        let started = self.clock.now();
+        let mut waited_seconds = 0.0;
+        let mut waited = false;
+        let mut started = Duration::ZERO;
         while s.items.is_empty() && !s.finished && !s.closed && admitted() {
+            if !waited {
+                started = self.clock.now();
+                waited = true;
+                #[cfg(test)]
+                {
+                    s.waiting_consumers += 1;
+                }
+            }
             self.work.wait(&mut s);
         }
-        s.starved_seconds += self.clock.now().saturating_sub(started).as_secs_f64();
-        s.starved_events += 1;
+        if waited {
+            #[cfg(test)]
+            {
+                s.waiting_consumers -= 1;
+            }
+            waited_seconds = self.clock.now().saturating_sub(started).as_secs_f64();
+            s.starved_seconds += waited_seconds;
+            s.starved_events += 1;
+        }
         if s.closed {
             return Dequeue::Done;
         }
@@ -189,7 +256,7 @@ impl<T> Queue<T> {
             return Dequeue::Retired;
         }
         match self.pop_ready(&mut s) {
-            Some(item) => Dequeue::Item(item),
+            Some(item) => Dequeue::Item(item, waited_seconds),
             None => Dequeue::Done,
         }
     }
@@ -204,7 +271,7 @@ impl<T> Queue<T> {
     pub fn get(&self) -> Option<T> {
         let s = self.state.lock();
         match self.wait_and_pop(s, &|| true) {
-            Dequeue::Item(item) => Some(item),
+            Dequeue::Item(item, _) => Some(item),
             Dequeue::Retired | Dequeue::Done => None,
         }
     }
@@ -229,7 +296,7 @@ impl<T> Queue<T> {
             return Dequeue::Retired;
         }
         if let Some(item) = self.pop_ready(&mut s) {
-            return Dequeue::Item(item);
+            return Dequeue::Item(item, 0.0);
         }
         if s.finished {
             return Dequeue::Done;
@@ -257,11 +324,12 @@ impl<T> Queue<T> {
     }
 
     pub fn report(&self, elapsed: f64) -> QueueReport {
-        self.report_at(self.clock.now(), elapsed)
+        let mut s = self.state.lock();
+        let now = self.clock.now();
+        self.report_locked(&mut s, now, elapsed)
     }
 
-    fn report_at(&self, now: Duration, elapsed: f64) -> QueueReport {
-        let mut s = self.state.lock();
+    fn report_locked(&self, s: &mut QState<T>, now: Duration, elapsed: f64) -> QueueReport {
         s.accrue(now);
         QueueReport {
             name: self.name.clone(),
@@ -285,7 +353,7 @@ impl<T> Queue<T> {
 }
 
 enum Dequeue<T> {
-    Item(T),
+    Item(T, f64),
     Retired,
     Done,
 }
@@ -474,6 +542,12 @@ pub struct PipelineOptions<T> {
     /// Classifies whether an output item is a useful completed page (not failed/cancelled).
     pub is_useful: Option<UsefulFn<T>>,
     pub spawn_fn: Option<SpawnFn>,
+    /// Allow manual `set_stage_workers` resizing (and integrated active-worker accounting
+    /// from t=0) even when no stage enables `auto_tune`. Fixed-width sessions leave this
+    /// false so counters and wire shape match trunk identically.
+    pub live_widths: bool,
+    #[cfg(test)]
+    pub(crate) before_report_lock: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl<T> Default for PipelineOptions<T> {
@@ -485,6 +559,9 @@ impl<T> Default for PipelineOptions<T> {
             resource_probe: None,
             is_useful: None,
             spawn_fn: None,
+            live_widths: false,
+            #[cfg(test)]
+            before_report_lock: None,
         }
     }
 }
@@ -514,23 +591,20 @@ struct StageAccounting {
     busy_workers: u32,
     blocked_workers: u32,
     last_at: Duration,
-    /// True once active concurrency diverged from the initial fixed width.
-    width_changed: bool,
 }
 
 impl StageAccounting {
-    fn new(initial: u32, started: Duration) -> Self {
+    fn new(initial: u32, started: Duration, live: bool) -> Self {
         Self {
             items: 0,
             busy: 0.0,
             blocked: 0.0,
             starved: 0.0,
             worker_seconds: 0.0,
-            starved_workers: initial,
+            starved_workers: if live { initial } else { 0 },
             busy_workers: 0,
             blocked_workers: 0,
             last_at: started,
-            width_changed: false,
         }
     }
 
@@ -595,9 +669,11 @@ struct StageInfo {
     name: String,
     device: String,
     device_bound: bool,
+    initial_workers: u32,
     target_workers: AtomicU32,
     ceiling: u32,
     auto_tune: bool,
+    live_accounting: bool,
     closed: AtomicBool,
     gate: Mutex<()>,
     gate_cv: Condvar,
@@ -703,11 +779,9 @@ impl PhaseGuard {
         if self.phase == next && !count_item {
             return;
         }
+        let mut a = self.info.accounting.lock();
         let now = self.clock.now();
-        self.info
-            .accounting
-            .lock()
-            .transition(now, self.phase, next, count_item);
+        a.transition(now, self.phase, next, count_item);
         self.phase = next;
     }
 }
@@ -715,11 +789,9 @@ impl PhaseGuard {
 impl Drop for PhaseGuard {
     fn drop(&mut self) {
         if self.phase != WorkerPhase::Parked {
+            let mut a = self.info.accounting.lock();
             let now = self.clock.now();
-            self.info
-                .accounting
-                .lock()
-                .transition(now, self.phase, WorkerPhase::Parked, false);
+            a.transition(now, self.phase, WorkerPhase::Parked, false);
             self.phase = WorkerPhase::Parked;
         }
     }
@@ -734,6 +806,7 @@ pub struct Pipeline<T: Send + 'static> {
     threads: Mutex<Vec<JoinHandle<()>>>,
     clock: Arc<dyn Clock>,
     started: Duration,
+    live_accounting: bool,
     items_out: AtomicU64,
     useful_out: AtomicU64,
     discarded_out: AtomicU64,
@@ -746,6 +819,8 @@ pub struct Pipeline<T: Send + 'static> {
     resource_probe: ResourceProbeFn,
     is_useful: Option<UsefulFn<T>>,
     spawn_fn: SpawnFn,
+    #[cfg(test)]
+    pub(crate) before_report_lock: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl<T: Send + 'static> Pipeline<T> {
@@ -815,6 +890,7 @@ impl<T: Send + 'static> Pipeline<T> {
             )));
         }
         let tune_enabled = defs.iter().any(|d| d.auto_tune);
+        let live_accounting = tune_enabled || options.live_widths;
         let stages: Vec<Arc<StageInfo>> = defs
             .iter()
             .map(|d| {
@@ -825,13 +901,15 @@ impl<T: Send + 'static> Pipeline<T> {
                     name: d.name.clone(),
                     device: d.device.clone(),
                     device_bound: d.device_bound,
+                    initial_workers: initial,
                     target_workers: AtomicU32::new(initial),
                     ceiling,
                     auto_tune: d.auto_tune,
+                    live_accounting,
                     closed: AtomicBool::new(false),
                     gate: Mutex::new(()),
                     gate_cv: Condvar::new(),
-                    accounting: Mutex::new(StageAccounting::new(initial, started)),
+                    accounting: Mutex::new(StageAccounting::new(initial, started, live_accounting)),
                 })
             })
             .collect();
@@ -851,6 +929,7 @@ impl<T: Send + 'static> Pipeline<T> {
             threads: Mutex::new(Vec::new()),
             clock: clock.clone(),
             started,
+            live_accounting,
             items_out: AtomicU64::new(0),
             useful_out: AtomicU64::new(0),
             discarded_out: AtomicU64::new(0),
@@ -863,6 +942,8 @@ impl<T: Send + 'static> Pipeline<T> {
             resource_probe,
             is_useful: options.is_useful,
             spawn_fn: spawn_fn.clone(),
+            #[cfg(test)]
+            before_report_lock: options.before_report_lock,
         });
         let mut lc = pipeline.lifecycle.lock();
         for (index, def) in defs.into_iter().enumerate() {
@@ -911,6 +992,9 @@ impl<T: Send + 'static> Pipeline<T> {
         let Some(info) = self.stages.get(stage_idx) else {
             return Err(format!("unknown stage index {stage_idx}"));
         };
+        if !self.live_accounting {
+            return Err("stage width is fixed".into());
+        }
         let mut lc = self.lifecycle.lock();
         if lc.closed {
             return Err("pipeline is closed".into());
@@ -954,11 +1038,10 @@ impl<T: Send + 'static> Pipeline<T> {
             }
         }
         if target != old {
-            let now = self.clock.now();
             {
                 let mut a = info.accounting.lock();
+                let now = self.clock.now();
                 a.accrue(now);
-                a.width_changed = true;
             }
             info.target_workers.store(target, Ordering::Release);
             {
@@ -983,15 +1066,23 @@ impl<T: Send + 'static> Pipeline<T> {
     pub fn live_workers(&self) -> Vec<u32> {
         self.stages
             .iter()
-            .map(|s| s.accounting.lock().active_workers())
+            .map(|s| {
+                if s.live_accounting {
+                    s.accounting.lock().active_workers()
+                } else {
+                    s.initial_workers
+                }
+            })
             .collect()
     }
 
-    fn snapshot_accounting(&self, now: Duration) -> Vec<AccountingSnap> {
-        self.stages
-            .iter()
-            .map(|s| s.accounting.lock().snapshot(now))
-            .collect()
+    /// Atomically snapshot all stage accounting counters at one consistent clock instant
+    /// read inside the stage locks.
+    fn snapshot_accounting(&self) -> (Duration, Vec<AccountingSnap>) {
+        let mut guards: Vec<_> = self.stages.iter().map(|s| s.accounting.lock()).collect();
+        let now = self.clock.now();
+        let snaps = guards.iter_mut().map(|g| g.snapshot(now)).collect();
+        (now, snaps)
     }
 
     fn maybe_tune(&self) {
@@ -1008,7 +1099,6 @@ impl<T: Send + 'static> Pipeline<T> {
         }
 
         let mut tuner = self.tuner.lock();
-        let now = self.clock.now();
         let useful = self.useful_out.load(Ordering::Acquire);
         let discarded = self.discarded_out.load(Ordering::Acquire);
         let had_discard = discarded > tuner.last_discarded_out;
@@ -1031,14 +1121,13 @@ impl<T: Send + 'static> Pipeline<T> {
                 drop(tuner);
                 let _ = self.set_stage_workers(stage, prev_w);
                 let mut tuner = self.tuner.lock();
-                let reset_at = self.clock.now();
-                let snap = self.snapshot_accounting(reset_at);
+                let (reset_at, snap) = self.snapshot_accounting();
                 let u = self.useful_out.load(Ordering::Acquire);
                 let d = self.discarded_out.load(Ordering::Acquire);
                 tuner.reset_window(reset_at, u, d, snap);
                 self.tune_next_item.store(u + min_items, Ordering::Relaxed);
             } else {
-                let snap = self.snapshot_accounting(now);
+                let (now, snap) = self.snapshot_accounting();
                 tuner.reset_window(now, useful, discarded, snap);
                 self.tune_next_item
                     .store(useful + min_items, Ordering::Relaxed);
@@ -1046,6 +1135,7 @@ impl<T: Send + 'static> Pipeline<T> {
             return;
         }
 
+        let (now, snap) = self.snapshot_accounting();
         let dt = now.saturating_sub(tuner.last_at).as_secs_f64();
         let di = useful.saturating_sub(tuner.last_useful_out);
         let min_items = tuner.config.min_items.max(1);
@@ -1061,7 +1151,6 @@ impl<T: Send + 'static> Pipeline<T> {
         self.tune_next_item
             .store(useful + min_items, Ordering::Relaxed);
 
-        let snap = self.snapshot_accounting(now);
         let target: Vec<u32> = self.active_widths();
 
         let mut busy_pct = Vec::with_capacity(self.stages.len());
@@ -1109,8 +1198,7 @@ impl<T: Send + 'static> Pipeline<T> {
                 drop(tuner);
                 let _ = self.set_stage_workers(stage, prev_w);
                 let mut tuner = self.tuner.lock();
-                let reset_at = self.clock.now();
-                let snap = self.snapshot_accounting(reset_at);
+                let (reset_at, snap) = self.snapshot_accounting();
                 let u = self.useful_out.load(Ordering::Acquire);
                 let d = self.discarded_out.load(Ordering::Acquire);
                 tuner.reset_window(reset_at, u, d, snap);
@@ -1274,8 +1362,7 @@ impl<T: Send + 'static> Pipeline<T> {
             Action::Revert(stage, prev_w) => {
                 let _ = self.set_stage_workers(stage, prev_w);
                 let mut tuner = self.tuner.lock();
-                let reset_at = self.clock.now();
-                let snap = self.snapshot_accounting(reset_at);
+                let (reset_at, snap) = self.snapshot_accounting();
                 let u = self.useful_out.load(Ordering::Acquire);
                 let d = self.discarded_out.load(Ordering::Acquire);
                 tuner.reset_window(reset_at, u, d, snap);
@@ -1310,8 +1397,7 @@ impl<T: Send + 'static> Pipeline<T> {
                         tuner.apply_backoff(stage);
                     }
                 }
-                let reset_at = self.clock.now();
-                let snap = self.snapshot_accounting(reset_at);
+                let (reset_at, snap) = self.snapshot_accounting();
                 let u = self.useful_out.load(Ordering::Acquire);
                 let d = self.discarded_out.load(Ordering::Acquire);
                 tuner.reset_window(reset_at, u, d, snap);
@@ -1416,50 +1502,81 @@ impl<T: Send + 'static> Pipeline<T> {
         }
     }
 
-    /// Cumulative counters since the pipeline started.
+    /// Cumulative counters since the pipeline started, captured at one consistent
+    /// clock instant across every stage, queue and output counter.
     pub fn report(&self) -> PipelineReport {
+        #[cfg(test)]
+        if let Some(hook) = &self.before_report_lock {
+            hook();
+        }
+        // Acquire stage accounting locks then queue locks in strict ascending order,
+        // reading the clock once inside the locks so counters and elapsed time match.
+        let mut stage_guards: Vec<_> = self.stages.iter().map(|s| s.accounting.lock()).collect();
+        let mut queue_guards: Vec<_> = self.queues.iter().map(|q| q.state.lock()).collect();
         let now = self.clock.now();
         let elapsed = now.saturating_sub(self.started).as_secs_f64();
+        let items = queue_guards
+            .last()
+            .map_or_else(|| self.items_out.load(Ordering::Acquire), |q| q.gets);
         let stages = self
             .stages
             .iter()
-            .map(|s| {
-                let mut a = s.accounting.lock();
-                a.accrue(now);
-                let workers = s.target_workers.load(Ordering::Acquire);
-                let (worker_seconds, pool) = if a.width_changed {
-                    (Some(a.worker_seconds), a.worker_seconds)
+            .zip(stage_guards.iter_mut())
+            .map(|(s, a)| {
+                if s.live_accounting {
+                    a.accrue(now);
+                    let workers = a.active_workers().max(1);
+                    let pool = a.worker_seconds;
+                    StageReport {
+                        key: s.key.clone(),
+                        name: s.name.clone(),
+                        device: s.device.clone(),
+                        workers,
+                        items: a.items,
+                        busy_seconds: a.busy,
+                        blocked_seconds: a.blocked,
+                        starved_seconds: a.starved,
+                        worker_seconds: Some(pool),
+                        utilisation: if elapsed > 0.0 && pool > 0.0 {
+                            a.busy / pool
+                        } else {
+                            0.0
+                        },
+                        device_bound: s.device_bound,
+                    }
                 } else {
-                    (None, f64::from(workers.max(1)) * elapsed)
-                };
-                StageReport {
-                    key: s.key.clone(),
-                    name: s.name.clone(),
-                    device: s.device.clone(),
-                    workers,
-                    items: a.items,
-                    busy_seconds: a.busy,
-                    blocked_seconds: a.blocked,
-                    starved_seconds: a.starved,
-                    worker_seconds,
-                    utilisation: if elapsed > 0.0 && pool > 0.0 {
-                        a.busy / pool
-                    } else {
-                        0.0
-                    },
-                    device_bound: s.device_bound,
+                    // Fixed-width path: exact trunk completed-interval counters & wire shape.
+                    let workers = s.initial_workers;
+                    let pool = f64::from(workers.max(1)) * elapsed;
+                    StageReport {
+                        key: s.key.clone(),
+                        name: s.name.clone(),
+                        device: s.device.clone(),
+                        workers,
+                        items: a.items,
+                        busy_seconds: a.busy,
+                        blocked_seconds: a.blocked,
+                        starved_seconds: a.starved,
+                        worker_seconds: None,
+                        utilisation: if pool > 0.0 { a.busy / pool } else { 0.0 },
+                        device_bound: s.device_bound,
+                    }
                 }
             })
             .collect();
+        let queues = self
+            .queues
+            .iter()
+            .zip(queue_guards.iter_mut())
+            .map(|(q, s)| q.report_locked(s, now, elapsed))
+            .collect();
+        drop(queue_guards);
+        drop(stage_guards);
         PipelineReport {
             elapsed_seconds: elapsed,
-            items: self.items_out.load(Ordering::Relaxed),
+            items,
             stages,
-            queues: self
-                .queues
-                .iter()
-                .map(|q| q.report_at(now, elapsed))
-                .collect(),
+            queues,
         }
     }
 }
@@ -1481,6 +1598,10 @@ fn worker<T: Send + 'static>(
     on_panic: Option<PanicFn<T>>,
     clock: Arc<dyn Clock>,
 ) {
+    if !info.live_accounting {
+        worker_fixed(inq, outq, info, run, on_panic, clock);
+        return;
+    }
     let mut phase = PhaseGuard::new(info.clone(), clock, initial_phase);
     loop {
         if !is_admitted(&info, worker_id) {
@@ -1504,7 +1625,7 @@ fn worker<T: Send + 'static>(
             || is_admitted(&info, worker_id),
             bunko_core::mem::release_thread_cache,
         ) {
-            Dequeue::Item(item) => item,
+            Dequeue::Item(item, _) => item,
             Dequeue::Retired => continue,
             Dequeue::Done => return,
         };
@@ -1536,6 +1657,56 @@ fn worker<T: Send + 'static>(
         } else {
             // Retiring worker finished and handed off its in-flight item once: park now.
             phase.set(WorkerPhase::Parked, false);
+        }
+    }
+}
+
+/// Fixed-width worker loop: matches trunk's completed-interval counters and timing
+/// boundaries exactly (cache release excluded from starved; items/busy/starved committed
+/// on item completion; blocked committed after handoff).
+fn worker_fixed<T: Send + 'static>(
+    inq: Arc<Queue<T>>,
+    outq: Arc<Queue<T>>,
+    info: Arc<StageInfo>,
+    run: StageFn<T>,
+    on_panic: Option<PanicFn<T>>,
+    clock: Arc<dyn Clock>,
+) {
+    loop {
+        let (item, starved) =
+            match inq.get_admitted_with_idle_hook(|| true, bunko_core::mem::release_thread_cache) {
+                Dequeue::Item(item, starved) => (item, starved),
+                Dequeue::Retired | Dequeue::Done => return,
+            };
+        let busy_from = clock.now();
+        let out = match catch_unwind(AssertUnwindSafe(|| run(item))) {
+            Ok(out) => Some(out),
+            Err(panic) => {
+                let msg = panic
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "panic".into());
+                tracing::error!(stage = %info.key, "stage panicked: {msg}");
+                on_panic.as_ref().and_then(|f| f(msg))
+            }
+        };
+        let busy = clock.now().saturating_sub(busy_from).as_secs_f64();
+        {
+            let mut a = info.accounting.lock();
+            a.items += 1;
+            a.busy += busy;
+            a.starved += starved;
+        }
+        let blocked_from = clock.now();
+        let closed = match out {
+            Some(out) => outq.put(out).is_err(),
+            None => false,
+        };
+        let blocked = clock.now().saturating_sub(blocked_from).as_secs_f64();
+        info.accounting.lock().blocked += blocked;
+        if closed {
+            return;
         }
     }
 }
@@ -1580,7 +1751,7 @@ mod tests {
             let _ = release_rx.lock().recv();
             x
         });
-        let p = Pipeline::start_with_clock(
+        let p = Pipeline::start_with_options(
             "t",
             vec![StageDef {
                 key: "detect".into(),
@@ -1595,7 +1766,11 @@ mod tests {
             }],
             2,
             None,
-            clock.clone(),
+            PipelineOptions {
+                clock: clock.clone(),
+                live_widths: true,
+                ..PipelineOptions::default()
+            },
         )
         .unwrap();
 
@@ -1604,9 +1779,12 @@ mod tests {
         let r0 = p.report();
         assert!((r0.stages[0].starved_seconds - 2.0).abs() < 1e-9);
         assert_eq!(r0.stages[0].busy_seconds, 0.0);
-        // Fixed-width pipeline omits worker_seconds from the wire shape.
-        assert_eq!(r0.stages[0].worker_seconds, None);
-        assert!(r0.to_value()["stages"][0].get("worker_seconds").is_none());
+        // Live-accounting pipeline emits worker_seconds from t=0 (even before any resize).
+        assert_eq!(r0.stages[0].worker_seconds, Some(2.0));
+        assert_eq!(
+            r0.to_value()["stages"][0]["worker_seconds"],
+            serde_json::json!(2.0)
+        );
 
         // Enter item 1: busy for 3 s, snapshot mid-item, then 2 s more before releasing.
         p.put(1).unwrap();
@@ -1638,7 +1816,7 @@ mod tests {
     fn stage_accounting_integrates_width_changes_and_parks_cleanly() {
         // 1 worker busy for 9 s, then widened to 4 workers (3 unparked) for 1 s:
         // total 13 worker-seconds; mark at 8 s gives 5 worker-seconds over [8, 10].
-        let mut a = StageAccounting::new(1, Duration::ZERO);
+        let mut a = StageAccounting::new(1, Duration::ZERO, true);
         a.transition(
             Duration::ZERO,
             WorkerPhase::Starved,
@@ -1657,7 +1835,6 @@ mod tests {
 
         // Still 1 busy worker from t=8..9.
         // At t=9: widen to 4 by unparking 3 workers (2 busy, 1 blocked, 1 starved over t=9..10).
-        a.width_changed = true;
         a.transition(
             Duration::from_secs(9),
             WorkerPhase::Parked,
@@ -1990,7 +2167,9 @@ mod tests {
             put_next(p);
         }
         d_gate.wait_waiting(in_detect);
-        p.wait_stage_phases(0, in_detect as u32, 0, 0);
+        if p.live_accounting {
+            p.wait_stage_phases(0, in_detect as u32, 0, 0);
+        }
 
         let mut widths = Vec::with_capacity(batches);
         for batch in 0..batches {
@@ -2000,8 +2179,12 @@ mod tests {
             let starve_s = (d_s - e_total).max(0.0);
 
             // Wait until engine is starved and detect has `in_detect` busy workers.
-            p.wait_stage_phases(0, w_before, 0, 0);
-            p.wait_stage_phases(1, 0, 0, 1);
+            if p.live_accounting {
+                p.wait_stage_phases(0, w_before, 0, 0);
+                p.wait_stage_phases(1, 0, 0, 1);
+            } else {
+                p.queues[1].wait_waiting_consumers(1);
+            }
             if starve_s > 0.0 {
                 clock.advance(Duration::from_secs_f64(starve_s));
             }
@@ -2017,7 +2200,9 @@ mod tests {
 
             while produced > 0 {
                 e_gate.wait_waiting(1);
-                p.wait_stage_phases(1, 1, 0, 0);
+                if p.live_accounting {
+                    p.wait_stage_phases(1, 1, 0, 0);
+                }
                 // Ensure current detect workers are busy during engine time.
                 let w_cur = p.active_widths()[0] as usize;
                 while in_detect < w_cur {
@@ -2025,7 +2210,9 @@ mod tests {
                     in_detect += 1;
                 }
                 d_gate.wait_waiting(in_detect);
-                p.wait_stage_phases(0, in_detect as u32, 0, 0);
+                if p.live_accounting {
+                    p.wait_stage_phases(0, in_detect as u32, 0, 0);
+                }
                 clock.advance(Duration::from_secs_f64(engine_secs));
                 e_gate.release(1);
                 let out = p.take().unwrap();
@@ -2068,13 +2255,12 @@ mod tests {
     fn utilisation_counts_each_width_for_the_time_it_ran() {
         let clock = FakeClock::new();
         let gate = StageGate::new();
-        let _open = OpenOnDrop(vec![gate.clone()]);
         let g = gate.clone();
         let run: StageFn<u64> = Arc::new(move |x| {
             g.enter();
             x
         });
-        let p = Pipeline::start_with_clock(
+        let p = Pipeline::start_with_options(
             "t",
             vec![StageDef {
                 key: "detect".into(),
@@ -2089,9 +2275,14 @@ mod tests {
             }],
             8,
             None,
-            clock.clone(),
+            PipelineOptions {
+                clock: clock.clone(),
+                live_widths: true,
+                ..PipelineOptions::default()
+            },
         )
         .unwrap();
+        let _open = OpenOnDrop(vec![gate.clone()]);
 
         // 1 worker busy for 9 s (with a mark at 8 s).
         p.put(0).unwrap();
@@ -2100,7 +2291,7 @@ mod tests {
         clock.advance(Duration::from_secs(8));
         let mark = p.report();
         assert_eq!(mark.stages[0].workers, 1);
-        assert_eq!(mark.stages[0].worker_seconds, None);
+        assert_eq!(mark.stages[0].worker_seconds, Some(8.0));
         assert!((mark.stages[0].utilisation - 1.0).abs() < 1e-9);
 
         clock.advance(Duration::from_secs(1));
@@ -2135,7 +2326,6 @@ mod tests {
     fn retired_workers_never_strand_in_get_or_admit_extra_items_after_shrink() {
         let clock = FakeClock::new();
         let gate = StageGate::new();
-        let _open = OpenOnDrop(vec![gate.clone()]);
         let g = gate.clone();
         let seen = Arc::new(AtomicU64::new(0));
         let seen_c = seen.clone();
@@ -2144,7 +2334,7 @@ mod tests {
             g.enter();
             x
         });
-        let p = Pipeline::start_with_clock(
+        let p = Pipeline::start_with_options(
             "t",
             vec![StageDef {
                 key: "detect".into(),
@@ -2159,9 +2349,14 @@ mod tests {
             }],
             8,
             None,
-            clock.clone(),
+            PipelineOptions {
+                clock: clock.clone(),
+                live_widths: true,
+                ..PipelineOptions::default()
+            },
         )
         .unwrap();
+        let _open = OpenOnDrop(vec![gate.clone()]);
 
         // All 4 workers start starved waiting in `inq.get_admitted`.
         p.wait_stage_phases(0, 0, 0, 4);
@@ -2192,8 +2387,11 @@ mod tests {
         gate.wait_waiting(3);
         p.wait_stage_phases(0, 3, 0, 0);
         assert_eq!(p.set_stage_workers(0, 1).unwrap(), 1);
-        // Pending retirement: still 3 live workers until they hand off.
+        // Pending retirement: target is 1, while live workers and report.workers stay 3
+        // until the retiring workers finish and hand off.
+        assert_eq!(p.active_widths()[0], 1);
         assert_eq!(p.live_workers()[0], 3);
+        assert_eq!(p.report().stages[0].workers, 3);
         clock.advance(Duration::from_secs(1));
         gate.release(3);
         for _ in 0..3 {
@@ -2898,7 +3096,7 @@ mod tests {
         // full and empty queues while resizing detect 1 -> 3 -> 1 -> 2 mid-flight must
         // produce the exact same sorted per-volume output set as a fixed-width run.
         let run_case = |resize: bool| -> (Vec<u64>, Vec<u64>) {
-            let p = Pipeline::start(
+            let p = Pipeline::start_with_options(
                 if resize { "live" } else { "fixed" },
                 vec![
                     StageDef {
@@ -2926,6 +3124,10 @@ mod tests {
                 ],
                 3,
                 None,
+                PipelineOptions {
+                    live_widths: resize,
+                    ..PipelineOptions::default()
+                },
             )
             .unwrap();
             let p_feed = p.clone();
@@ -2977,7 +3179,7 @@ mod tests {
         clock.advance(Duration::from_secs(2));
         let mut hook_calls = 0usize;
         let got = q.get_admitted_with_idle_hook(|| true, || hook_calls += 1);
-        assert!(matches!(got, Dequeue::Item(10)));
+        assert!(matches!(got, Dequeue::Item(10, _)));
         assert_eq!(hook_calls, 0);
         let r = q.report(2.0);
         assert!((r.depth_seconds - 2.0).abs() < 1e-9, "{r:?}");
@@ -2995,7 +3197,8 @@ mod tests {
             q_prod.put(21).unwrap();
             let _ = done_tx.send(());
         });
-        // Wait until producer blocks on full capacity-1 queue.
+        // Wait until producer is actually blocked on `room.wait` inside capacity-1 queue.
+        q.wait_waiting_producers(1);
         let deadline = Instant::now() + Duration::from_secs(5);
         assert!(
             done_rx.try_recv().is_err(),
@@ -3004,7 +3207,7 @@ mod tests {
         // Popping item 20 must wake the blocked producer so item 21 enters cleanly.
         assert!(matches!(
             q.get_admitted_with_idle_hook(|| true, || hook_calls += 1),
-            Dequeue::Item(20)
+            Dequeue::Item(20, _)
         ));
         assert_eq!(hook_calls, 0);
         done_rx
@@ -3013,7 +3216,7 @@ mod tests {
         prod.join().unwrap();
         assert!(matches!(
             q.get_admitted_with_idle_hook(|| true, || hook_calls += 1),
-            Dequeue::Item(21)
+            Dequeue::Item(21, _)
         ));
         assert_eq!(q.report(2.0).gets, 3);
 
@@ -3026,11 +3229,11 @@ mod tests {
         let mut fin_hooks = 0usize;
         assert!(matches!(
             q_fin.get_admitted_with_idle_hook(|| true, || fin_hooks += 1),
-            Dequeue::Item(1)
+            Dequeue::Item(1, _)
         ));
         assert!(matches!(
             q_fin.get_admitted_with_idle_hook(|| true, || fin_hooks += 1),
-            Dequeue::Item(2)
+            Dequeue::Item(2, _)
         ));
         assert!(matches!(
             q_fin.get_admitted_with_idle_hook(|| true, || fin_hooks += 1),
@@ -3104,10 +3307,176 @@ mod tests {
             clock_c.advance(Duration::from_secs(3));
             q_prod.put(101).unwrap();
         });
-        assert!(matches!(c1.join().unwrap(), Dequeue::Item(101)));
+        assert!(matches!(c1.join().unwrap(), Dequeue::Item(101, _)));
         prod.join().unwrap();
         let r = q.report(3.0);
         assert_eq!(r.puts, 2);
         assert_eq!(r.gets, 2);
+    }
+
+    /// I2: A reporter paused right before acquiring snapshot locks while another thread
+    /// advances the clock from 8 s to 10 s and completes work must still observe one
+    /// consistent instant (elapsed == 10 s matching the 10 s counters, never 125% busy
+    /// or mean_depth > capacity).
+    #[test]
+    fn concurrent_report_snapshot_is_consistent_across_worker_transition() {
+        let clock = FakeClock::new();
+        let gate = StageGate::new();
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        let paused_tx = Arc::new(Mutex::new(Some(paused_tx)));
+        let resume_rx = Arc::new(Mutex::new(Some(resume_rx)));
+        let g = gate.clone();
+
+        let p = Pipeline::start_with_options(
+            "snap",
+            vec![StageDef {
+                key: "detect".into(),
+                name: "d".into(),
+                device: "cpu".into(),
+                device_bound: false,
+                workers: 1,
+                ceiling: 2,
+                auto_tune: false,
+                capacity: 1,
+                run: Arc::new(move |x: u64| {
+                    g.enter();
+                    x
+                }),
+            }],
+            2,
+            None,
+            PipelineOptions {
+                clock: clock.clone(),
+                live_widths: true,
+                before_report_lock: Some(Arc::new(move || {
+                    if let Some(tx) = paused_tx.lock().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = resume_rx.lock().take() {
+                        let _ = rx.recv();
+                    }
+                })),
+                ..PipelineOptions::default()
+            },
+        )
+        .unwrap();
+        let _open = OpenOnDrop(vec![gate.clone()]);
+
+        // Worker starts busy at t=0, advances to t=8 s.
+        p.put(1).unwrap();
+        gate.wait_waiting(1);
+        p.wait_stage_phases(0, 1, 0, 0);
+        clock.advance(Duration::from_secs(8));
+
+        // Start a reporter thread that pauses right before locking at t=8 s.
+        let p_rep = p.clone();
+        let reporter = std::thread::spawn(move || p_rep.report());
+        paused_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // While the reporter is paused, advance the clock to 10 s and finish item 1.
+        clock.advance(Duration::from_secs(2));
+        gate.release(1);
+        assert_eq!(p.take(), Some(1));
+
+        // Resume the reporter: its snapshot must reflect one consistent cut at t=10 s.
+        resume_tx.send(()).unwrap();
+        let r = reporter.join().unwrap();
+        assert!((r.elapsed_seconds - 10.0).abs() < 1e-9, "{r:?}");
+        assert_eq!(r.items, 1);
+        assert_eq!(r.stages[0].worker_seconds, Some(10.0));
+        assert!((r.stages[0].busy_seconds - 10.0).abs() < 1e-9, "{r:?}");
+        assert!(
+            r.stages[0].utilisation <= 1.0 + 1e-9,
+            "utilisation exceeded 100%: {:?}",
+            r.stages[0]
+        );
+        for q in &r.queues {
+            assert!(
+                q.mean_depth <= f64::from(q.capacity) + 1e-9,
+                "mean_depth exceeded capacity: {q:?}"
+            );
+        }
+        p.shutdown();
+    }
+
+    /// I1: Fixed-width runs (including benchmarks and disabled tuning) must match trunk's
+    /// completed-interval counters field for field: idle 2 s then 3 s into a 5 s item
+    /// commits zero busy/starved at t=5 s (0% utilisation), then commits 5 busy / 2 starved
+    /// on completion at t=7 s, and never emits `worker_seconds`.
+    #[test]
+    fn fixed_width_report_matches_trunk_field_for_field() {
+        let clock = FakeClock::new();
+        let gate = StageGate::new();
+        let g = gate.clone();
+        let p = Pipeline::start_with_clock(
+            "fixed",
+            vec![StageDef {
+                key: "detect".into(),
+                name: "d".into(),
+                device: "cpu".into(),
+                device_bound: false,
+                workers: 1,
+                ceiling: 1,
+                auto_tune: false,
+                capacity: 1,
+                run: Arc::new(move |x: u64| {
+                    g.enter();
+                    x
+                }),
+            }],
+            2,
+            None,
+            clock.clone(),
+        )
+        .unwrap();
+        let _open = OpenOnDrop(vec![gate.clone()]);
+
+        // Wait until the worker is actually blocked waiting on the empty input queue,
+        // then stay idle for 2 s before the first item arrives.
+        p.queues[0].wait_waiting_consumers(1);
+        clock.advance(Duration::from_secs(2));
+        p.put(1).unwrap();
+        gate.wait_waiting(1);
+
+        // 3 s into the first 5 s item (t = 5 s): trunk has NOT committed starved or busy yet.
+        clock.advance(Duration::from_secs(3));
+        let mid = p.report();
+        assert!((mid.elapsed_seconds - 5.0).abs() < 1e-9);
+        assert_eq!(mid.items, 0);
+        assert_eq!(mid.stages[0].workers, 1);
+        assert_eq!(mid.stages[0].items, 0);
+        assert_eq!(mid.stages[0].busy_seconds, 0.0);
+        assert_eq!(mid.stages[0].starved_seconds, 0.0);
+        assert_eq!(mid.stages[0].blocked_seconds, 0.0);
+        assert_eq!(mid.stages[0].worker_seconds, None);
+        assert_eq!(mid.stages[0].utilisation, 0.0);
+        assert!(mid.to_value()["stages"][0].get("worker_seconds").is_none());
+
+        // 2 s more busy, then item finishes at t = 7 s (0 s blocked).
+        clock.advance(Duration::from_secs(2));
+        gate.release(1);
+        assert_eq!(p.take(), Some(1));
+        let end = p.report();
+        assert!((end.elapsed_seconds - 7.0).abs() < 1e-9);
+        assert_eq!(end.items, 1);
+        assert_eq!(end.stages[0].items, 1);
+        assert!((end.stages[0].busy_seconds - 5.0).abs() < 1e-9);
+        assert!((end.stages[0].starved_seconds - 2.0).abs() < 1e-9);
+        assert_eq!(end.stages[0].blocked_seconds, 0.0);
+        assert_eq!(end.stages[0].worker_seconds, None);
+        assert!((end.stages[0].utilisation - (5.0 / 7.0)).abs() < 1e-9);
+
+        // Delta from t=5 s mark to t=7 s matches trunk's completed-interval difference.
+        let delta = end.since(Some(&mid));
+        assert!((delta.elapsed_seconds - 2.0).abs() < 1e-9);
+        assert!((delta.stages[0].busy_seconds - 5.0).abs() < 1e-9);
+        assert!((delta.stages[0].starved_seconds - 2.0).abs() < 1e-9);
+        assert_eq!(delta.stages[0].worker_seconds, None);
+        let summary = bunko_sched::congestion::summarize(&end.to_value()).unwrap();
+        assert_eq!(summary["stages"][0]["busy_pct"], serde_json::json!(71.4));
+        assert_eq!(summary["stages"][0]["starved_pct"], serde_json::json!(28.6));
+
+        p.shutdown();
     }
 }

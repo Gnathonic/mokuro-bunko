@@ -161,12 +161,16 @@ impl EngineRunner {
                         })
                     }
                 };
-                let ceiling = ceilings
-                    .get(s.key)
-                    .copied()
-                    .unwrap_or(s.workers)
-                    .max(s.workers);
                 let auto_tune = tuned.contains(&s.key);
+                let ceiling = if auto_tune {
+                    ceilings
+                        .get(s.key)
+                        .copied()
+                        .unwrap_or(s.workers)
+                        .max(s.workers)
+                } else {
+                    s.workers
+                };
                 StageDef {
                     key: s.key.to_string(),
                     name: s.name.to_string(),

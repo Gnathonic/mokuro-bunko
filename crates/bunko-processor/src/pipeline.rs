@@ -421,8 +421,16 @@ impl PipelineReport {
                 })
             })
             .collect();
+        let has_live_ws = self.stages.iter().any(|s| s.worker_seconds.is_some());
+        let rounded_elapsed = round3(self.elapsed_seconds);
+        let elapsed_seconds = if has_live_ws && self.elapsed_seconds > 0.0 && rounded_elapsed == 0.0
+        {
+            self.elapsed_seconds
+        } else {
+            rounded_elapsed
+        };
         serde_json::json!({
-            "elapsed_seconds": round3(self.elapsed_seconds),
+            "elapsed_seconds": elapsed_seconds,
             "items": self.items,
             "stages": stages,
             "queues": queues,
@@ -569,5 +577,33 @@ mod tests {
         assert_eq!(zero_delta.elapsed_seconds, 0.0);
         assert_eq!(zero_delta.stages[0].worker_seconds, Some(0.0));
         assert_eq!(zero_delta.stages[0].utilisation, 0.0);
+
+        // M3: a positive short live interval (< 0.5 ms) must not round elapsed_seconds to
+        // 0.0 and erase a valid positive worker_seconds denominator.
+        let short_live = PipelineReport {
+            elapsed_seconds: 0.0004,
+            items: 1,
+            stages: vec![StageReport {
+                key: "detect".into(),
+                name: "detect".into(),
+                device: "cpu".into(),
+                workers: 1,
+                items: 1,
+                busy_seconds: 0.0004,
+                blocked_seconds: 0.0,
+                starved_seconds: 0.0,
+                worker_seconds: Some(0.0004),
+                utilisation: 1.0,
+                device_bound: false,
+            }],
+            queues: vec![],
+        };
+        let sv = short_live.to_value();
+        assert!(
+            sv["elapsed_seconds"].as_f64().unwrap() > 0.0,
+            "short positive live elapsed rounded to zero: {sv}"
+        );
+        let summary = bunko_sched::congestion::summarize(&sv).unwrap();
+        assert_eq!(summary["stages"][0]["busy_pct"], serde_json::json!(100.0));
     }
 }
