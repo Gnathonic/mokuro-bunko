@@ -1133,6 +1133,8 @@ mod evidence {
         pub hang_at: Option<(usize, f64)>,
         /// A hang was never cancelled (ten seconds of real time went by).
         pub hung_out: Arc<std::sync::atomic::AtomicBool>,
+        /// A hang began.
+        pub hung: Arc<std::sync::atomic::AtomicBool>,
         live: Live,
         pub opens: AtomicUsize,
         pub opened: Mutex<Vec<Key>>,
@@ -1165,6 +1167,7 @@ mod evidence {
                 drain_batch: None,
                 hang_at: None,
                 hung_out: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                hung: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 live: Arc::new(Mutex::new(Vec::new())),
                 opens: AtomicUsize::new(0),
                 opened: Mutex::new(Vec::new()),
@@ -1184,6 +1187,7 @@ mod evidence {
         drain_batch: Option<usize>,
         hang_at: Option<(usize, f64)>,
         hung_out: Arc<std::sync::atomic::AtomicBool>,
+        hung: Arc<std::sync::atomic::AtomicBool>,
         clock: Arc<ManualClock>,
         key: Key,
         ceiling: u32,
@@ -1407,6 +1411,7 @@ mod evidence {
                 drain_batch: self.drain_batch,
                 hang_at: self.hang_at,
                 hung_out: self.hung_out.clone(),
+                hung: self.hung.clone(),
             }))
         }
     }
@@ -1538,6 +1543,7 @@ mod evidence {
                 if let Some((at, seconds)) = self.hang_at
                     && self.pages.load(Ordering::SeqCst) == at
                 {
+                    self.hung.store(true, Ordering::SeqCst);
                     self.clock.advance(seconds);
                     let start = std::time::Instant::now();
                     while !cancel.is_cancelled() {
@@ -2936,7 +2942,7 @@ mod quick {
     use super::evidence::{Key, Scripted, bench, op, production, row_of};
     use super::*;
     use bunko_processor::CancelToken;
-    use bunko_processor::bench::BenchRun;
+    use bunko_processor::bench::{BenchAbort, BenchRun};
     use bunko_sched::rate::Clock;
     use parking_lot::Mutex;
     use std::sync::Arc;
@@ -3110,6 +3116,117 @@ mod quick {
         assert!(done.get("precision").is_none(), "{done:#?}");
     }
 
+    /// The runtime fails over after the window began and a page then fails: whatever
+    /// ended it, the format is not named (the failed page is no way around the check).
+    #[test]
+    fn a_runtime_change_and_a_failed_page_name_no_format() {
+        let mut p = Scripted::new(|_, _| 0.1);
+        p.midway = Some(Arc::new(|_: &Key, pages| {
+            (pages >= 20).then(|| "fp32@another".to_string())
+        }));
+        p.fails = Some(Arc::new(|_, i| i == 45));
+        let seen = bench(
+            &p,
+            quick_op(row_of("fake", "auto-accuracy")),
+            &production(&p.clock),
+        );
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["reason"], "unverified", "{done:#?}");
+        assert_eq!(done["estimate"], Value::Null);
+        assert!(done.get("precision").is_none(), "{done:#?}");
+    }
+
+    /// The runtime failed over during the warm-up: nothing is fed to a runner already
+    /// known to read at another format (a measured page would be fatal here).
+    #[test]
+    fn a_runtime_changed_by_the_warm_up_is_fed_nothing() {
+        let mut p = Scripted::new(|_, _| 0.1);
+        p.midway = Some(Arc::new(|_: &Key, pages| {
+            (pages >= 4).then(|| "fp32@another".to_string())
+        }));
+        p.fatal = Some(Arc::new(|_, i| i >= 4));
+        let seen = bench(
+            &p,
+            quick_op(row_of("fake", "auto-accuracy")),
+            &production(&p.clock),
+        );
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["reason"], "unverified", "{done:#?}");
+        assert!(done.get("precision").is_none(), "{done:#?}");
+        assert_eq!(p.volumes.lock().len(), 1, "only the warm-up ran");
+        assert_eq!(done["feeds"], 0, "{done:#?}");
+    }
+
+    /// Ruling A: the pause between two passes over the sample (one feed ending, the
+    /// next starting) is no part of the pipeline's speed. A steady 0.1 s pipeline whose
+    /// second feed starts 0.6 s late: the window still spans it by the clock, but the
+    /// edge is left out of the stall test, the halves and the rate. The same pause
+    /// inside a feed is a stall ([`a_stall_in_an_earlier_feed_is_never_forgotten`]).
+    #[test]
+    fn a_refill_pause_between_feeds_is_no_stall_and_no_part_of_the_rate() {
+        let mut p = Scripted::new(|_, _| 0.1);
+        // The window's second feed (after the warm-up's and its first) starts late.
+        p.on_overlap = Some(Arc::new(|_, call| if call == 2 { 0.6 } else { 0.0 }));
+        let seen = bench(
+            &p,
+            quick_op(row_of("fake", "auto-accuracy")),
+            &production(&p.clock),
+        );
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["reason"], Value::Null, "{done:#?}");
+        let e = &done["estimate"];
+        assert!((f(&e["pages_per_second"]) - 10.0).abs() < 1e-6, "{e}");
+        assert_eq!(e["boundaries"], 1, "{e}");
+        assert!((f(&e["boundary_seconds"]) - 0.7).abs() < 1e-6, "{e}");
+        // The clock counts it: 0.6 s more than the pages alone take.
+        let pages = e["pages_measured"].as_u64().unwrap() as f64;
+        assert!(
+            (f(&e["window_seconds"]) - ((pages - 1.0) * 0.1 + 0.6)).abs() < 1e-6,
+            "{e}"
+        );
+        assert_eq!(done["feeds"], 2, "{done:#?}");
+        assert_eq!(done["measured"]["boundaries"], 1, "{done:#?}");
+        assert_eq!(done["measured"]["pages_measured"], e["pages_measured"]);
+    }
+
+    /// A worker thread that cannot start (the host out of threads) while the quick
+    /// window's watcher runs: the feed fails and ends, nothing waits for it.
+    #[test]
+    fn a_worker_that_cannot_start_ends_the_feed() {
+        let p = Scripted::new(|_, _| 0.1);
+        let config = BenchConfig {
+            fail_worker_spawn: Some(0),
+            ..production(&p.clock)
+        };
+        let cancel = CancelToken::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waited_out = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let out = super::evidence::bench_with(
+                    &p,
+                    quick_op(row_of("fake", "auto-accuracy")),
+                    &config,
+                    32,
+                    &cancel,
+                );
+                let _ = tx.send(out);
+            });
+            // Bounded: a hang is cancelled from here so the test ends either way.
+            match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+                Ok(out) => Some(out),
+                Err(_) => {
+                    cancel.cancel();
+                    None
+                }
+            }
+        });
+        let (result, _) = waited_out.expect("the feed waited for a thread that never started");
+        let Err(BenchAbort::Fatal(why)) = result else {
+            panic!("{result:?}")
+        };
+        assert!(why.contains("could not start"), "{why}");
+    }
+
     /// Another process demotes the default runtime right after the catalog is taken:
     /// the runner's plain `fp32` names another runtime than the catalog's. No estimate,
     /// and no format named.
@@ -3161,21 +3278,29 @@ mod quick {
             _ => 0.0,
         });
         p.drain_batch = Some(4);
-        let seen = bench(
-            &p,
-            quick_op(row_of("fake", "auto-accuracy")),
-            &production(&p.clock),
-        );
+        // Two warm-up pages, so the second feed begins inside a batch: its first page
+        // leaves at the instant the first feed's last did, and the feed boundary (left
+        // out of the rate, ruling A) holds no batch period.
+        let config = BenchConfig {
+            warmup_pages: 2,
+            ..production(&p.clock)
+        };
+        let seen = bench(&p, quick_op(row_of("fake", "auto-accuracy")), &config);
         let done = seen.done.clone().expect("bench_done");
         assert_eq!(done["reason"], Value::Null, "{done:#?}");
-        // The review's trace: the first steady prefix is 57 pages over 5.6 s, made on
-        // the first page of a batch. The three drained with it are not in it (with them
-        // the halves differ by 3.3% and another feed runs into the slow pages).
+        // The first decision: 71 pages over 7.2 s, made on the first page of a batch
+        // (at 8.4 s). The three drained with it at that instant are not in it. Its rate
+        // is in-feed: 70 intervals less the feed boundary (0 s here) over 7.2 s.
         let e = &done["estimate"];
-        assert_eq!(e["pages_measured"], 57, "{e}");
-        assert!((f(&e["window_seconds"]) - 5.6).abs() < 1e-6, "{e}");
-        assert!((f(&e["pages_per_second"]) - 10.0).abs() < 1e-6, "{e}");
-        assert_eq!(e["passes"], 2, "{e}");
+        assert_eq!(e["pages_measured"], 71, "{e}");
+        assert!((f(&e["window_seconds"]) - 7.2).abs() < 1e-6, "{e}");
+        assert!((f(&e["last_emission_at"]) - 8.4).abs() < 1e-6, "{e}");
+        assert!((f(&e["pages_per_second"]) - 69.0 / 7.2).abs() < 1e-4, "{e}");
+        assert_eq!(e["boundaries"], 1, "{e}");
+        // Eight fill pages and 71 measured are 79: the third pass over the 32-page
+        // sample had begun (two feeds, three passes).
+        assert_eq!(e["passes"], 3, "{e}");
+        assert_eq!(done["feeds"], 2, "{done:#?}");
     }
 
     /// The runner is gone before the machine hears the estimate ended: the library
@@ -3222,6 +3347,10 @@ mod quick {
             &production(&p.clock),
         );
         assert!(
+            p.hung.load(Ordering::SeqCst),
+            "the engine never went silent"
+        );
+        assert!(
             !p.hung_out.load(Ordering::SeqCst),
             "the silent page was waited for"
         );
@@ -3245,11 +3374,13 @@ mod quick {
                 0.0
             }
         }));
-        let seen = bench(
-            &p,
-            quick_op(row_of("fake", "auto-accuracy")),
-            &production(&p.clock),
-        );
+        // No watcher: the guard at the feed's start is all that stops the refill (with
+        // one, it might win the race and hide a missing guard).
+        let config = BenchConfig {
+            quick_watch: None,
+            ..production(&p.clock)
+        };
+        let seen = bench(&p, quick_op(row_of("fake", "auto-accuracy")), &config);
         let done = seen.done.clone().expect("bench_done");
         assert_eq!(done["estimate"], Value::Null, "{done:#?}");
         assert!(refilled.load(Ordering::SeqCst), "no refill started");
