@@ -391,51 +391,141 @@ async fn live_respond_matches_old_across_cap_boundaries_and_concurrent_permits()
     }
     assert_eq!(cache.usage().0, 0, "live_respond must never populate cache");
 
-    // Simultaneous identity requests respect GENERATION_SLOTS.
-    let active = Arc::new(AtomicUsize::new(0));
-    let peak = Arc::new(AtomicUsize::new(0));
-    let total_walks = Arc::new(AtomicUsize::new(0));
-    let mut handles = Vec::new();
-    for _ in 0..12 {
-        let cache = Arc::clone(&cache);
-        let active = Arc::clone(&active);
-        let peak = Arc::clone(&peak);
-        let total_walks = Arc::clone(&total_walks);
-        handles.push(tokio::spawn(async move {
-            let resp = cache
-                .live_respond(false, move |feed| {
-                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
-                    peak.fetch_max(now, Ordering::SeqCst);
-                    total_walks.fetch_add(1, Ordering::SeqCst);
-                    feed("<D:response><D:href>/x</D:href></D:response>");
-                    std::thread::yield_now();
-                    active.fetch_sub(1, Ordering::SeqCst);
-                })
+    // M9: Simultaneous identity requests saturate and respect GENERATION_SLOTS.
+    // Hold GENERATION_SLOTS workers at a drop-released gate while extra callers wait,
+    // deterministically observing 0 available permits and peak == GENERATION_SLOTS.
+    {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let total_requests = GENERATION_SLOTS + 4;
+        let (gate, gate_guard) = Gate::new();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let total_walks = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::with_capacity(total_requests);
+        for _ in 0..total_requests {
+            let cache = Arc::clone(&cache);
+            let gate = Arc::clone(&gate);
+            let tx = entered_tx.clone();
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            let total_walks = Arc::clone(&total_walks);
+            handles.push(tokio::spawn(async move {
+                let resp = cache
+                    .live_respond(false, move |feed| {
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        total_walks.fetch_add(1, Ordering::SeqCst);
+                        let _ = tx.send(());
+                        gate.wait();
+                        feed("<D:response><D:href>/x</D:href></D:response>");
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::MULTI_STATUS);
+            }));
+        }
+
+        // Wait (bounded) until all GENERATION_SLOTS permits are occupied inside the walks.
+        let entered_rx = bunko_core::mem::spawn_blocking(move || {
+            for i in 0..GENERATION_SLOTS {
+                entered_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap_or_else(|e| panic!("worker {i} did not enter within 5s: {e}"));
+            }
+            entered_rx
+        })
+        .await
+        .unwrap();
+
+        let permits_while_held = cache.slots.available_permits();
+        let active_while_held = active.load(Ordering::SeqCst);
+        let extra_entered = entered_rx.try_recv().is_ok();
+
+        // Always release the gate before asserting so blocked workers exit cleanly.
+        gate_guard.release();
+        for h in handles {
+            tokio::time::timeout(Duration::from_secs(5), h)
                 .await
+                .expect("live_respond task timed out after gate release")
                 .unwrap();
-            assert_eq!(resp.status(), StatusCode::MULTI_STATUS);
-        }));
+        }
+
+        assert_eq!(
+            permits_while_held, 0,
+            "expected 0 available permits while {GENERATION_SLOTS} walks were held"
+        );
+        assert_eq!(
+            active_while_held, GENERATION_SLOTS,
+            "expected exactly {GENERATION_SLOTS} active walks while gate was held"
+        );
+        assert!(
+            !extra_entered,
+            "more than {GENERATION_SLOTS} workers entered while gate was held"
+        );
+        assert_eq!(total_walks.load(Ordering::SeqCst), total_requests);
+        assert_eq!(peak.load(Ordering::SeqCst), GENERATION_SLOTS);
+        assert_eq!(cache.slots.available_permits(), GENERATION_SLOTS);
+        assert_eq!(cache.usage().0, 0);
     }
-    for h in handles {
-        h.await.unwrap();
-    }
-    assert_eq!(total_walks.load(Ordering::SeqCst), 12);
-    assert!(
-        peak.load(Ordering::SeqCst) <= GENERATION_SLOTS,
-        "peak {} exceeded GENERATION_SLOTS {}",
-        peak.load(Ordering::SeqCst),
-        GENERATION_SLOTS
-    );
-    assert_eq!(cache.usage().0, 0);
 }
 
-/// I3: Dropping/cancelling `GENERATION_SLOTS` awaiting `live_respond` futures (both
-/// identity and gzip) while their blocking walks are still running must NOT release the
-/// generation permits until those blocking workers finish.
+/// One-shot release gate whose guard opens it on drop so no detached blocking worker
+/// can hang Tokio runtime shutdown if a setup timeout or assertion unwinds.
+struct Gate {
+    open: parking_lot::Mutex<bool>,
+    cv: parking_lot::Condvar,
+}
+
+impl Gate {
+    fn new() -> (Arc<Self>, GateGuard) {
+        let gate = Arc::new(Self {
+            open: parking_lot::Mutex::new(false),
+            cv: parking_lot::Condvar::new(),
+        });
+        let guard = GateGuard(Arc::clone(&gate));
+        (gate, guard)
+    }
+
+    fn wait(&self) {
+        let mut open = self.open.lock();
+        while !*open {
+            self.cv.wait(&mut open);
+        }
+    }
+
+    fn release(&self) {
+        let mut open = self.open.lock();
+        *open = true;
+        self.cv.notify_all();
+    }
+}
+
+struct GateGuard(Arc<Gate>);
+
+impl GateGuard {
+    fn release(&self) {
+        self.0.release();
+    }
+}
+
+impl Drop for GateGuard {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// I3 / M9 / M10: Dropping/cancelling `GENERATION_SLOTS` awaiting `live_respond` futures
+/// (both identity and gzip) while their blocking walks are still running must NOT release
+/// the generation permits until those blocking workers exit. Uses a drop-released gate
+/// and direct permit inspection (zero sleeps, bounded waits, never hangs on unwind).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelled_live_requests_hold_generation_permits_until_workers_exit() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Barrier, mpsc};
+    use std::sync::mpsc;
     use std::time::Duration;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -448,76 +538,115 @@ async fn cancelled_live_requests_hold_generation_permits_until_workers_exit() {
 
     for gzip in [false, true] {
         let (entered_tx, entered_rx) = mpsc::channel();
-        let release = Arc::new(Barrier::new(GENERATION_SLOTS + 1));
+        let (exited_tx, exited_rx) = mpsc::channel();
+        let (gate, gate_guard) = Gate::new();
 
         let mut tasks = Vec::new();
         for _ in 0..GENERATION_SLOTS {
             let cache = Arc::clone(&cache);
             let tx = entered_tx.clone();
-            let barrier = Arc::clone(&release);
+            let done_tx = exited_tx.clone();
+            let gate = Arc::clone(&gate);
             tasks.push(tokio::spawn(async move {
                 let _ = cache
                     .live_respond(gzip, move |feed| {
+                        struct NotifyExit(mpsc::Sender<()>);
+                        impl Drop for NotifyExit {
+                            fn drop(&mut self) {
+                                let _ = self.0.send(());
+                            }
+                        }
+                        let _exit = NotifyExit(done_tx);
                         let _ = tx.send(());
-                        barrier.wait();
+                        gate.wait();
                         feed("<D:response><D:href>/slow</D:href></D:response>");
                     })
                     .await;
             }));
         }
 
-        // Wait until all GENERATION_SLOTS blocking workers are actively inside their walks.
+        // Wait (bounded) until all GENERATION_SLOTS blocking workers are inside their walks.
+        // If any worker fails to enter, `gate_guard` drops on unwind and releases the rest.
         bunko_core::mem::spawn_blocking(move || {
-            for _ in 0..GENERATION_SLOTS {
+            for i in 0..GENERATION_SLOTS {
                 entered_rx
                     .recv_timeout(Duration::from_secs(5))
-                    .expect("worker did not enter");
+                    .unwrap_or_else(|e| panic!("gzip={gzip}: worker {i} did not enter: {e}"));
             }
         })
         .await
         .unwrap();
 
-        // Cancel every awaiting request future while the blocking workers are still blocked.
+        let permits_before_cancel = cache.slots.available_permits();
+
+        // Cancel and join every awaiting request future while the blocking workers stay
+        // held at `gate`.
         for t in &tasks {
             t.abort();
         }
         for t in tasks {
-            let _ = t.await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), t)
+                .await
+                .expect("aborted waiter did not finish within 5s");
         }
 
-        // Start a fifth request: it must NOT enter its blocking walk while the four
-        // cancelled workers are still running.
-        let fifth_entered = Arc::new(AtomicUsize::new(0));
-        let fifth_entered2 = Arc::clone(&fifth_entered);
-        let cache5 = Arc::clone(&cache);
-        let fifth = tokio::spawn(async move {
-            cache5
-                .live_respond(gzip, move |feed| {
-                    fifth_entered2.fetch_add(1, Ordering::SeqCst);
-                    feed("<D:response><D:href>/fifth</D:href></D:response>");
-                })
-                .await
-                .unwrap()
-        });
+        // Deterministically inspect available permits and try_acquire right after all
+        // cancelled waiters have exited (no sleep needed).
+        let permits_after_cancel = cache.slots.available_permits();
+        let try_acquire_blocked = cache.slots.clone().try_acquire_owned().is_err();
 
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        let entered_early = fifth_entered.load(Ordering::SeqCst);
-
-        // Always release the barrier before asserting so blocked workers exit cleanly even
-        // on failure.
-        let release2 = Arc::clone(&release);
+        // Release the gate before asserting and wait (bounded) for detached workers to exit.
+        gate_guard.release();
         bunko_core::mem::spawn_blocking(move || {
-            release2.wait();
+            for i in 0..GENERATION_SLOTS {
+                exited_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap_or_else(|e| panic!("gzip={gzip}: worker {i} did not exit: {e}"));
+            }
         })
         .await
         .unwrap();
 
+        // Wait until all GENERATION_SLOTS detached closures have finished and dropped
+        // their owned permits (NotifyExit fires when `body` returns, slightly before
+        // `compress`/`compress_identity` finishes and drops `_slot`).
+        let all = tokio::time::timeout(
+            Duration::from_secs(5),
+            cache.slots.acquire_many(GENERATION_SLOTS as u32),
+        )
+        .await
+        .expect("all generation permits did not return within 5s after gate release")
+        .unwrap();
+        drop(all);
+
         assert_eq!(
-            entered_early, 0,
-            "gzip={gzip}: fifth worker entered while {GENERATION_SLOTS} cancelled walks were still running"
+            permits_before_cancel, 0,
+            "gzip={gzip}: permits must be 0 while {GENERATION_SLOTS} walks are active"
         );
-        let resp = fifth.await.unwrap();
+        assert_eq!(
+            permits_after_cancel, 0,
+            "gzip={gzip}: cancelling waiters must not release permits before workers exit"
+        );
+        assert!(
+            try_acquire_blocked,
+            "gzip={gzip}: semaphore must not admit a fifth worker before cancelled walks exit"
+        );
+
+        // Once the cancelled workers exit, a subsequent request must make progress cleanly.
+        let fifth_entered = Arc::new(AtomicUsize::new(0));
+        let fifth_entered2 = Arc::clone(&fifth_entered);
+        let resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            cache.live_respond(gzip, move |feed| {
+                fifth_entered2.fetch_add(1, Ordering::SeqCst);
+                feed("<D:response><D:href>/fifth</D:href></D:response>");
+            }),
+        )
+        .await
+        .expect("subsequent live_respond timed out after permits returned")
+        .unwrap();
         assert_eq!(resp.status(), StatusCode::MULTI_STATUS);
         assert_eq!(fifth_entered.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.slots.available_permits(), GENERATION_SLOTS);
     }
 }
