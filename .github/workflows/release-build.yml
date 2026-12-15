@@ -81,7 +81,7 @@ jobs:
           tool: cargo-nextest@0.9.152
       # The whole suite, the extra feature runs and the doc tests, as at a commit
       # (docs/design/0.8.1-test-cycle.md). Report-only here: the time is printed, not enforced.
-      - run: cargo xtask suite
+      - run: cargo run --locked -p xtask -- suite
 
   build:
     name: build ${{ matrix.name }}
