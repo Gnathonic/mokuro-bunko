@@ -859,6 +859,11 @@ impl<'a> BenchRun<'a> {
     /// One continuous feed of the sample, `repeat` times, through the current runner.
     /// Emissions are the instants each page left the pipeline, in seconds since the
     /// benchmark began; failed pages are counted as they leave.
+    ///
+    /// A measured feed (`trial` > 0) admits itself with one clock reading, taken once
+    /// everything that prepares it is done: that reading is both the deadline check and
+    /// the feed's start. None: the deadline had passed by then, and nothing was fed.
+    /// The warm-up (`trial` 0) is discarded, so the deadline never stops it.
     #[allow(clippy::too_many_arguments)]
     fn feed(
         &self,
@@ -871,7 +876,7 @@ impl<'a> BenchRun<'a> {
         pass_index: usize,
         widths: &[u32],
         stop_at: Option<f64>,
-    ) -> Result<Fed, BenchAbort> {
+    ) -> Result<Option<Fed>, BenchAbort> {
         let Some(loaded) = self.current.as_ref() else {
             return Err(BenchAbort::Fatal("no pipeline is loaded".into()));
         };
@@ -887,7 +892,11 @@ impl<'a> BenchRun<'a> {
         let next = AtomicUsize::new(0);
         let run_cancel = self.cancel.child_token();
         let threads = runner.overlap().clamp(1, 2).min(repeat.max(1));
-        let started = self.since_origin();
+        let now = self.clock.monotonic();
+        if trial > 0 && now >= self.deadline {
+            return Ok(None);
+        }
+        let started = now - self.origin;
         let interval = self.config.progress_interval.as_secs_f64();
         let stage_workers = self.map(widths);
         let record = |failed: bool| {
@@ -1017,18 +1026,18 @@ impl<'a> BenchRun<'a> {
                 self.op.bid
             );
         }
-        Ok(Fed {
+        Ok(Some(Fed {
             seconds,
             emissions: mine,
             failed_pages: failed,
-        })
+        }))
     }
 
-    /// `_measure`: feed the sample until the measured window is worth deciding on. The
-    /// deadline is read right before each feed, after everything that prepares it: past
-    /// it no feed starts. None: it passed before the first, and nothing was measured. A
-    /// refill it stopped leaves the trial cut, whatever its feeds span together (the
-    /// trunk would have fed again and decided on that feed).
+    /// `_measure`: feed the sample until the measured window is worth deciding on. Each
+    /// feed reads the deadline as it starts, after everything that prepares it
+    /// ([`Self::feed`]): past it no feed starts. None: it passed before the first, and
+    /// nothing was measured. A refill it stopped leaves the trial cut, whatever its
+    /// feeds span together (the trunk would have fed again and decided on that feed).
     fn measure(&self, widths: &[u32], trial: usize) -> Result<Option<Measured>, BenchAbort> {
         self.emit_phase("measuring");
         let rules = &self.config.rules;
@@ -1044,7 +1053,19 @@ impl<'a> BenchRun<'a> {
         let mut feeds = 0usize;
         loop {
             let so_far: Vec<f64> = per_feed.iter().flatten().copied().collect();
-            if self.deadline_passed() {
+            // Only the first feed's head is fill (bench_window below).
+            let Some(fed) = self.feed(
+                &self.sample,
+                self.pages,
+                repeat,
+                trial,
+                &so_far,
+                fill,
+                feeds + 1,
+                widths,
+                Some(rules.min_window_seconds),
+            )?
+            else {
                 if per_feed.is_empty() {
                     tracing::info!(
                         "benchmark {}: out of time before trial {trial} was fed; it is not measured",
@@ -1058,20 +1079,8 @@ impl<'a> BenchRun<'a> {
                 );
                 cut_by_deadline = true;
                 break;
-            }
+            };
             feeds += 1;
-            // Only the first feed's head is fill (bench_window below).
-            let fed = self.feed(
-                &self.sample,
-                self.pages,
-                repeat,
-                trial,
-                &so_far,
-                fill,
-                feeds,
-                widths,
-                Some(rules.min_window_seconds),
-            )?;
             seconds += fed.seconds;
             failed_pages += fed.failed_pages;
             let mine = fed.emissions;
@@ -2020,7 +2029,30 @@ impl<'a> BenchRun<'a> {
             run.detect_device = held.clone();
         };
         let settled = self.settled.clone();
+        // The winner's recognizer as its measured trial ran it: the CPU side is the same
+        // pipeline with the detector moved, or it is no comparison.
+        let recognizer = |devices: &Map<String, Value>| devices.get("engine").cloned();
+        let winner_engine = recognizer(&self.trials[gpu_trial].stage_device);
+        let winner_format = self.trials[gpu_trial].precision.clone();
         let opened = match self.open(None, settled.as_deref()) {
+            Ok(l)
+                if l.ready.stage_device.get("detect") == Some(&cpu)
+                    && (l.ready.precision != winner_format
+                        || l.ready.stage_device.get("engine").map(|d| json!(d))
+                            != winner_engine) =>
+            {
+                tracing::warn!(
+                    "benchmark {}: asked to detect on {cpu} with the winner's recognizer ({:?} on {:?}), the engines read at {:?} on {:?}; the placement is undecided",
+                    self.op.bid,
+                    winner_format,
+                    winner_engine,
+                    l.ready.precision,
+                    l.ready.stage_device.get("engine")
+                );
+                drop(l);
+                self.detect_device = held.clone();
+                return keep_gpu(self, Some(evidence::UNVERIFIED));
+            }
             Ok(l) if l.ready.stage_device.get("detect") == Some(&cpu) => l,
             Ok(l) => {
                 tracing::warn!(
@@ -2103,11 +2135,21 @@ impl<'a> BenchRun<'a> {
     /// `_settle_precision`: every later runner runs `chosen`. Nothing is loaded here:
     /// the next trial that needs a runner opens it at `chosen` ([`Self::ensure`]), so a
     /// search with nothing after the format phase loads nothing more, and no load starts
-    /// past the deadline ([`Self::trial`] reads it first). The phases after this one
-    /// take the winner's own trial, never a runner loaded again, as what it ran.
+    /// past the deadline ([`Self::trial`] reads it first). A runner left at another
+    /// format (the last candidate, when it lost) goes now: what stays loaded is the
+    /// winner's, and no later load shares the card with a loser. The phases after this
+    /// one take the winner's own trial, never a runner loaded again, as what it ran.
     fn settle(&mut self, chosen: &str) -> Result<(), BenchAbort> {
         self.check()?;
-        self.settled = Some(chosen.to_string());
+        let want = Some(chosen.to_string());
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|l| l.forced != want && l.ready.precision != want)
+        {
+            self.current = None;
+        }
+        self.settled = want;
         self.precision = Some(chosen.to_string());
         Ok(())
     }
@@ -2191,7 +2233,7 @@ impl<'a> BenchRun<'a> {
         // A short discarded pass: the first trial does not pay for the first page.
         let warm_emissions =
             match self.feed(&warm, warm_pages.len(), 1, 0, &[], 0, 1, &derived, None) {
-                Ok(done) => done.emissions,
+                Ok(done) => done.map(|d| d.emissions).unwrap_or_default(),
                 Err(BenchAbort::Fatal(e)) => {
                     return Err(BenchAbort::Fatal(format!("the warm-up pass failed: {e}")));
                 }

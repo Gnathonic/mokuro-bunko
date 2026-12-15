@@ -1768,14 +1768,16 @@ mod tests {
         assert_eq!(wg.loads.load(Ordering::SeqCst), 1);
     }
 
-    /// Processor finding #4: a benchmark tells formats apart by what reads. Asked for
-    /// `fp32@ncnn` when ncnn will not load, WebGPU serves, and the load says so; when
-    /// ncnn loads and later loses the device midway, what the runner reads at by then
-    /// says WebGPU too, so no rate is credited to ncnn that WebGPU earned.
+    /// Processor finding #4: a benchmark tells formats apart by what reads, named as
+    /// the catalog names it, whatever was asked for. Plain `fp32` is the device's
+    /// default (libtorch on a libtorch GPU, the first runtime on a GPU the Vulkan
+    /// runtimes drive alone); any other runtime that reads is named, at the load and
+    /// after a failover midway through a successful read.
     #[test]
     fn a_benchmark_hears_the_runtime_that_reads_not_the_one_asked() {
         use crate::session::ran_format;
-        let start = |ncnn: Arc<Fake>, wg: Arc<Fake>, store: Arc<VerdictStore>, dir: &Path| {
+        let start = |ncnn: Arc<Fake>, wg: Arc<Fake>, dir: &Path| {
+            let store = Arc::new(VerdictStore::new(dir.join(STATE_FILE)));
             let loader: Arc<dyn Loader> = Arc::new(Fakes(vec![("ncnn", ncnn), ("webgpu", wg)]));
             VulkanRecognizer::start(
                 loader,
@@ -1796,37 +1798,58 @@ mod tests {
             )
             .unwrap()
         };
-        let asked = |r: &VulkanRecognizer| ran_format("fp32", Some("ncnn"), Some(&r.runtime()));
-        // At the load: ncnn will not start, WebGPU serves.
-        let tmp = tempfile::tempdir().unwrap();
-        let store = Arc::new(VerdictStore::new(tmp.path().join(STATE_FILE)));
-        let ncnn = Arc::new(Fake {
-            load_err: Some("no ncnn here".into()),
-            ..Arc::into_inner(Fake::new("a")).unwrap()
-        });
-        let r = start(ncnn, Fake::new("a"), store, tmp.path());
-        assert_eq!(asked(&r), "fp32@webgpu");
-
-        // Midway: ncnn reads, then loses the device.
-        let tmp = tempfile::tempdir().unwrap();
-        let store = Arc::new(VerdictStore::new(tmp.path().join(STATE_FILE)));
-        let ncnn = Arc::new(Fake {
-            read_err_after: Some(2),
-            ..Arc::into_inner(Fake::new("a")).unwrap()
-        });
-        let r = start(ncnn, Fake::new("a"), store, tmp.path());
-        assert_eq!(asked(&r), "fp32@ncnn");
+        let no_ncnn = || {
+            Arc::new(Fake {
+                load_err: Some("no ncnn here".into()),
+                ..Arc::into_inner(Fake::new("a")).unwrap()
+            })
+        };
+        let lost_after_two = || {
+            Arc::new(Fake {
+                read_err_after: Some(2),
+                ..Arc::into_inner(Fake::new("a")).unwrap()
+            })
+        };
         let crop = Rgb::from_raw(2, 1, vec![0; 6]).unwrap();
         let lines = vec![CropSet::one(crop.clone()), CropSet::one(crop)];
-        r.read(&lines, None).unwrap();
-        assert_eq!(asked(&r), "fp32@ncnn");
-        r.read(&lines, None).unwrap();
-        assert_eq!(asked(&r), "fp32@webgpu", "the runtime failed over");
+        // On a libtorch GPU (libtorch is the default: no default runtime) and on a GPU
+        // the runtimes drive alone (ncnn, the first, is the default).
+        let beside_libtorch = |r: &VulkanRecognizer| ran_format("fp32", None, Some(&r.runtime()));
+        let alone = |r: &VulkanRecognizer| ran_format("fp32", Some("ncnn"), Some(&r.runtime()));
 
-        // libtorch served after both (no runtime reads): the plain format; a format that
-        // named no runtime stays plain whatever reads it.
-        assert_eq!(ran_format("fp32", Some("ncnn"), None), "fp32");
-        assert_eq!(ran_format("fp16", None, Some("ncnn")), "fp16");
+        // At the load: ncnn will not start, WebGPU serves. Asked `fp32@ncnn` beside
+        // libtorch, or plain `fp32` (ncnn) alone: either way WebGPU is named.
+        let tmp = tempfile::tempdir().unwrap();
+        let r = start(no_ncnn(), Fake::new("a"), tmp.path());
+        assert_eq!(beside_libtorch(&r), "fp32@webgpu");
+        assert_eq!(alone(&r), "fp32@webgpu");
+
+        // Plain `fp32` beside libtorch, which could not start: ncnn serves, and is named.
+        let tmp = tempfile::tempdir().unwrap();
+        let r = start(Fake::new("a"), Fake::new("a"), tmp.path());
+        assert_eq!(beside_libtorch(&r), "fp32@ncnn");
+
+        // Midway: ncnn reads, then loses the device; the read that fails over succeeds.
+        for (name, say, at_load) in [
+            (
+                "beside libtorch",
+                &beside_libtorch as &dyn Fn(&VulkanRecognizer) -> String,
+                "fp32@ncnn",
+            ),
+            ("alone", &alone, "fp32"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let r = start(lost_after_two(), Fake::new("a"), tmp.path());
+            assert_eq!(say(&r), at_load, "{name}");
+            r.read(&lines, None).unwrap();
+            assert_eq!(say(&r), at_load, "{name}");
+            assert_eq!(r.read(&lines, None).unwrap(), vec!["a", "a"], "{name}");
+            assert_eq!(say(&r), "fp32@webgpu", "{name}: the runtime failed over");
+        }
+
+        // libtorch reads (no runtime): the plain format.
+        assert_eq!(ran_format("fp32", None, None), "fp32");
+        assert_eq!(ran_format("fp16", None, None), "fp16");
     }
 
     #[test]

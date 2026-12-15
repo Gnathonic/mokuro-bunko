@@ -41,10 +41,11 @@ pub struct SessionInfo {
     pub weights: Vec<(String, String)>,
     pub precision: Option<String>,
     pub ready: ReadyInfo,
-    /// The GPU runtime the format was asked on (`fp32@ncnn` asks for ncnn), when one was:
-    /// [`EngineRunner::precision_now`] names what reads, as `ready.precision` named it at
-    /// the load.
-    pub backend: Option<String>,
+    /// The runtime plain `fp32` names on the recognizer's device (a GPU the Vulkan
+    /// runtimes drive alone); None where libtorch is the default.
+    /// [`EngineRunner::precision_now`] names what reads against it, as `ready.precision`
+    /// named it at the load.
+    pub default_runtime: Option<String>,
     /// The runtime the recognizer reads with now, for one that may fail over to another
     /// mid-run (the Vulkan runtimes); None: it reads with what it loaded on.
     pub reading: Reading,
@@ -246,7 +247,7 @@ impl VolumeRunner for EngineRunner {
         let reading = self.info.reading.as_ref().map(|now| now());
         Some(ran_format(
             precision,
-            self.info.backend.as_deref(),
+            self.info.default_runtime.as_deref(),
             reading.as_deref(),
         ))
     }
@@ -477,14 +478,14 @@ fn sink(
     Ok((results, failed))
 }
 
-/// What a recognizer asked for `precision` on `asked` (a GPU runtime, for a
-/// backend-qualified format) reads at, said as a benchmark tells its candidates apart:
-/// `fp32@<runtime>` for the runtime `reading` now, the plain precision when libtorch
-/// serves instead (no runtime reads), and the plain precision for a format that named no
-/// runtime.
-pub fn ran_format(precision: &str, asked: Option<&str>, reading: Option<&str>) -> String {
-    match (asked, reading) {
-        (Some(_), Some(rt)) => format!("{precision}@{rt}"),
+/// What a recognizer at `precision` reads at, said as the machine's catalog names its
+/// formats and as a benchmark tells its candidates apart, whatever was asked for: the
+/// plain precision when the device's default reads (libtorch, no runtime `reading`, where
+/// `default` is None; the runtime `default` on a GPU the Vulkan runtimes drive alone),
+/// `<precision>@<runtime>` when any other runtime reads.
+pub fn ran_format(precision: &str, default: Option<&str>, reading: Option<&str>) -> String {
+    match reading {
+        Some(rt) if Some(rt) != default => format!("{precision}@{rt}"),
         _ => precision.to_string(),
     }
 }

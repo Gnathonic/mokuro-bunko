@@ -1017,6 +1017,8 @@ mod evidence {
     type OpenHook = Arc<dyn Fn(&mut Key, usize) -> Result<f64, String> + Send + Sync>;
     type StatsHook = Arc<dyn Fn(&Key, usize) -> f64 + Send + Sync>;
     type Midway = Arc<dyn Fn(&Key, usize) -> Option<String> + Send + Sync>;
+    /// The live runners: (open index, format, engine device).
+    type Live = Arc<Mutex<Vec<(usize, Option<String>, String)>>>;
 
     /// A pipeline whose pages take `page_time(key, page index)` seconds of the manual
     /// clock. `on_open(key, open index)` may change what a runner really runs (a clamp,
@@ -1035,11 +1037,20 @@ mod evidence {
         /// `on_stats(key, call index)`: seconds a runner's `stats()` takes on the clock
         /// (the snapshot a trial takes before its first feed).
         pub on_stats: Option<StatsHook>,
+        /// `on_overlap(key, call index)`: seconds a runner's `overlap()` takes on the
+        /// clock (the last thing a feed asks before it starts).
+        pub on_overlap: Option<StatsHook>,
         /// `midway(key, pages read)`: the format the runner reads at by then, when it is
         /// no longer the one it opened with (a GPU runtime that failed over).
         pub midway: Option<Midway>,
         /// The open (by index) at which `cancel` is cancelled, as it returns.
         pub cancel_at_open: Option<(usize, CancelToken)>,
+        /// The card holds one recognizer format at a time: an open on the GPU fails while
+        /// a live runner holds another format there.
+        pub one_format_on_card: bool,
+        /// Opens refused because the card held another format.
+        pub refused: AtomicUsize,
+        live: Live,
         pub opens: AtomicUsize,
         pub opened: Mutex<Vec<Key>>,
         /// Every volume fed, by every runner, with the runner's key.
@@ -1060,8 +1071,12 @@ mod evidence {
                 fatal: None,
                 on_open: None,
                 on_stats: None,
+                on_overlap: None,
                 midway: None,
                 cancel_at_open: None,
+                one_format_on_card: false,
+                refused: AtomicUsize::new(0),
+                live: Arc::new(Mutex::new(Vec::new())),
                 opens: AtomicUsize::new(0),
                 opened: Mutex::new(Vec::new()),
                 volumes: Arc::new(Mutex::new(Vec::new())),
@@ -1077,11 +1092,21 @@ mod evidence {
         fails: Option<PageTest>,
         fatal: Option<PageTest>,
         on_stats: Option<StatsHook>,
+        on_overlap: Option<StatsHook>,
         midway: Option<Midway>,
         stats_calls: AtomicUsize,
+        overlap_calls: AtomicUsize,
         volumes: Arc<Mutex<Vec<(Key, Vol)>>>,
         pages: AtomicUsize,
         started: f64,
+        id: usize,
+        live: Live,
+    }
+
+    impl Drop for Runner {
+        fn drop(&mut self) {
+            self.live.lock().retain(|(id, _, _)| *id != self.id);
+        }
     }
 
     impl PagePipeline for Scripted {
@@ -1184,6 +1209,19 @@ mod evidence {
             {
                 cancel.cancel();
             }
+            {
+                let mut live = self.live.lock();
+                if self.one_format_on_card
+                    && key.engine_device.starts_with("gpu")
+                    && live
+                        .iter()
+                        .any(|(_, p, d)| d.starts_with("gpu") && *p != key.precision)
+                {
+                    self.refused.fetch_add(1, Ordering::SeqCst);
+                    return Err("out of GPU memory: the card holds another format".into());
+                }
+                live.push((index, key.precision.clone(), key.engine_device.clone()));
+            }
             self.opened.lock().push(key.clone());
             Ok(Box::new(Runner {
                 clock: self.clock.clone(),
@@ -1193,11 +1231,15 @@ mod evidence {
                 fails: self.fails.clone(),
                 fatal: self.fatal.clone(),
                 on_stats: self.on_stats.clone(),
+                on_overlap: self.on_overlap.clone(),
                 midway: self.midway.clone(),
                 stats_calls: AtomicUsize::new(0),
+                overlap_calls: AtomicUsize::new(0),
                 volumes: self.volumes.clone(),
                 pages: AtomicUsize::new(0),
                 started: self.clock.monotonic(),
+                id: index,
+                live: self.live.clone(),
             }))
         }
     }
@@ -1253,6 +1295,17 @@ mod evidence {
 
         fn width_ceilings(&self) -> BTreeMap<String, u32> {
             BTreeMap::from([("engine".into(), self.ceiling)])
+        }
+
+        fn overlap(&self) -> usize {
+            let call = self.overlap_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(hook) = &self.on_overlap {
+                let took = hook(&self.key, call);
+                if took > 0.0 {
+                    self.clock.advance(took);
+                }
+            }
+            1
         }
 
         fn precision_now(&self) -> Option<String> {
@@ -1965,6 +2018,118 @@ mod evidence {
         assert_eq!(done["coverage"]["width"]["stop"], "deadline");
     }
 
+    /// Processor finding #1, round three: the deadline passes inside the feed's own
+    /// preparation (after the trial's last check, before its first page). The feed's
+    /// start is the reading that admits it, so that feed never runs: a baseline whose
+    /// one feed would fill its window on its own is not measured past the deadline.
+    #[test]
+    fn a_feed_that_would_start_past_the_deadline_never_runs() {
+        let mut p = Scripted::new(|_, _| 1.0);
+        p.width_ceiling = 1;
+        // Call 0 is the discarded warm-up's feed, call 1 the baseline's first.
+        p.on_overlap = Some(Arc::new(
+            |_: &Key, call| if call == 1 { 100.0 } else { 0.0 },
+        ));
+        let (result, seen) = bench_with(
+            &p,
+            op(row_of("fake", "auto-accuracy")),
+            &budget(&p, 60),
+            32,
+            &CancelToken::new(),
+        );
+        let fed = p.volumes.lock().len();
+        assert_eq!(fed, 1, "only the warm-up was fed: {:?}", p.volumes.lock());
+        assert!(seen.trials.is_empty(), "{:#?}", seen.trials);
+        assert_ne!(
+            seen.done.as_ref().map(|d| d["outcome"].clone()),
+            Some(json!("complete")),
+            "{result:?} {:#?}",
+            seen.done
+        );
+    }
+
+    /// The bench's clock: the pipeline's, until it is armed. Then the first reading is
+    /// the pipeline's and every later one `jump` seconds on (the deadline passing
+    /// between two readings, with nothing on the pipeline's clock in between).
+    struct Stepping {
+        inner: Arc<ManualClock>,
+        armed: AtomicUsize,
+        jump: f64,
+    }
+
+    impl Clock for Stepping {
+        fn time(&self) -> f64 {
+            self.inner.time()
+        }
+
+        fn monotonic(&self) -> f64 {
+            let now = self.inner.monotonic();
+            match self.armed.load(Ordering::SeqCst) {
+                0 => now,
+                1 => {
+                    self.armed.store(2, Ordering::SeqCst);
+                    now
+                }
+                _ => now + self.jump,
+            }
+        }
+    }
+
+    /// Processor finding #1 (the check before a width trial opens): the deadline passes
+    /// between the width loop's check and the trial's own. Nothing is opened for that
+    /// trial: no load starts past the deadline, rather than opening and then refusing to
+    /// measure what it loaded.
+    #[test]
+    fn a_width_trial_never_opens_once_the_deadline_has_passed() {
+        let p = Scripted::new(useful(2));
+        let clock = Arc::new(Stepping {
+            inner: p.clock.clone(),
+            armed: AtomicUsize::new(0),
+            jump: 10_000.0,
+        });
+        let config = BenchConfig {
+            clock: Some(BenchClock(clock.clone())),
+            ..production(&p.clock)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = sample(dir.path(), 32);
+        let op = BenchOp {
+            sample: path.to_string_lossy().into_owned(),
+            pages: 32,
+            ..op(row_of("fake", "auto-accuracy"))
+        };
+        let events: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+        // The baseline said: the next reading is the width loop's, the one after it the
+        // trial's.
+        let say = |e: Event| {
+            if matches!(&e, Event::BenchTrial { .. }) {
+                clock
+                    .armed
+                    .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .ok();
+            }
+            events.lock().push(e);
+        };
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let cancel = CancelToken::new();
+        let result = BenchRun::new(&p, &op, path, work, &config, &cancel, &say).run();
+        let seen = sort(events.into_inner(), "bench-1");
+        assert_eq!(result, Ok(()), "{seen:#?}");
+        assert_eq!(notes(&seen), ["auto"], "{:#?}", seen.trials);
+        let wider: Vec<Key> = p
+            .opened
+            .lock()
+            .iter()
+            .filter(|k| k.width > 1)
+            .cloned()
+            .collect();
+        assert!(wider.is_empty(), "opened past the deadline: {wider:?}");
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "incomplete", "{done:#?}");
+        assert_eq!(done["reason"], "deadline");
+    }
+
     /// Processor finding #1: the winning format is not loaded again when nothing
     /// follows that needs it, and no load starts past the deadline.
     #[test]
@@ -2014,7 +2179,7 @@ mod evidence {
                 _ => 0.1,
             }
         });
-        p.engines = vec!["hayai-nova".into()];
+        p.engines = vec!["paddle-manga".into()];
         p.gpu_formats = Some(vec!["fp32".into(), "fp16".into()]);
         p.detect_on_gpu = true;
         p.width_ceiling = 1;
@@ -2024,7 +2189,7 @@ mod evidence {
             }
             Ok(0.0)
         }));
-        let mut row = row_of("hayai-nova", "auto-speed");
+        let mut row = row_of("paddle-manga", "auto-speed");
         row.detector = Some("animetext-blocks".into());
         let seen = bench(&p, op(row), &production(&p.clock));
         let done = seen.done.clone().expect("bench_done");
@@ -2043,6 +2208,104 @@ mod evidence {
             json!({}),
             "the GPU detects faster"
         );
+    }
+
+    /// A paddle-manga row with animetext-blocks detecting on the GPU, fp16 faster than
+    /// fp32 (which runs last, and loses).
+    fn detect_row() -> (Scripted, RowSpec) {
+        let mut p = Scripted::new(|k: &Key, _| {
+            match (k.precision.as_deref(), k.detect_device.as_deref()) {
+                (_, Some("cpu")) => 0.2,
+                (Some("fp16"), _) => 0.05,
+                _ => 0.1,
+            }
+        });
+        p.engines = vec!["paddle-manga".into()];
+        p.gpu_formats = Some(vec!["fp32".into(), "fp16".into()]);
+        p.detect_on_gpu = true;
+        p.width_ceiling = 1;
+        let mut row = row_of("paddle-manga", "auto-speed");
+        row.detector = Some("animetext-blocks".into());
+        (p, row)
+    }
+
+    /// Processor finding #16: the losing format is not left on the card once the
+    /// format phase settles. On a card that holds one format at a time, the detector's
+    /// CPU side still opens and is measured; it is never called unavailable because the
+    /// loser was still resident.
+    #[test]
+    fn a_losing_format_never_stays_on_the_card_after_the_format_phase() {
+        let (mut p, row) = detect_row();
+        p.one_format_on_card = true;
+        let seen = bench(&p, op(row), &production(&p.clock));
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["precision"], "fp16", "{done:#?}");
+        assert_eq!(
+            done["coverage"]["precision"]["completed"],
+            json!(["fp16", "fp32"]),
+            "the loser ran last"
+        );
+        assert_eq!(
+            p.refused.load(Ordering::SeqCst),
+            0,
+            "an open found the loser resident: {:?}",
+            p.opened.lock()
+        );
+        let detect = &done["coverage"]["detect_placement"];
+        assert_eq!(detect["completed"], json!(["gpu:0", "cpu"]), "{done:#?}");
+        assert_eq!(detect["unavailable"], json!([]));
+        assert_eq!(done["outcome"], "complete");
+        // What is left loaded at the end is the winner's.
+        let live = p.live.lock().clone();
+        assert!(
+            live.iter().all(|(_, f, _)| f.as_deref() == Some("fp16")),
+            "{live:?}"
+        );
+    }
+
+    /// Processor finding #16: the detector's CPU side is compared with the winner only
+    /// when its runner keeps the winner's recognizer (device and format). A load that
+    /// changed the recognizer (another format, or the CPU) ends the comparison
+    /// unverified; the CPU side is never credited, nor an engine move it brought.
+    #[test]
+    fn a_detector_comparison_holds_only_with_the_winners_recognizer() {
+        for (case, change) in [
+            (
+                "another format",
+                (|k: &mut Key| k.precision = Some("fp32".into())) as fn(&mut Key),
+            ),
+            ("the recognizer on the CPU", |k: &mut Key| {
+                k.engine_device = "cpu".into()
+            }),
+        ] {
+            let (mut p, row) = detect_row();
+            p.on_open = Some(Arc::new(move |k: &mut Key, _| {
+                if k.detect_device.as_deref() == Some("cpu") {
+                    change(k);
+                }
+                Ok(0.0)
+            }));
+            let seen = bench(&p, op(row), &production(&p.clock));
+            let done = seen.done.clone().expect("bench_done");
+            assert_eq!(done["outcome"], "incomplete", "{case}: {done:#?}");
+            assert_eq!(done["reason"], "unverified", "{case}");
+            let detect = &done["coverage"]["detect_placement"];
+            assert_eq!(detect["stop"], "unverified", "{case}");
+            assert_eq!(detect["completed"], json!(["gpu:0"]), "{case}");
+            let devices = &done["best"]["stage_device"];
+            assert!(
+                devices.get("detect").is_none() && devices.get("engine").is_none(),
+                "{case}: {devices}"
+            );
+            assert!(
+                seen.trials
+                    .iter()
+                    .all(|t| !(t["note"].as_str().unwrap().contains("cpu")
+                        && t["accepted"] == json!(true))),
+                "{case}: {:#?}",
+                seen.trials
+            );
+        }
     }
 
     /// Processor finding #9: a width counts as searched only between two trials whose

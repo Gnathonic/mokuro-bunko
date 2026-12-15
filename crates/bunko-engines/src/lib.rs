@@ -494,6 +494,27 @@ impl EnginePipeline {
         self.vulkan_ranked(engine, p).1
     }
 
+    /// The Vulkan runtime plain `fp32` names on `placement` ([`Self::vulkan_formats`]):
+    /// on a GPU the Vulkan runtimes drive alone, the first candidate (else the first
+    /// fallback); None where libtorch is the default (a libtorch GPU, the CPU).
+    fn default_runtime(&self, engine: &str, placement: &Placement) -> Option<String> {
+        #[cfg(feature = "torch")]
+        if placement.provider == "vulkan" {
+            let p = self.vulkan_pairing(placement)?;
+            if p.torch_id.is_some() {
+                return None;
+            }
+            let (ranked, fallbacks) = self.vulkan_ranked(engine, &p);
+            return ranked
+                .into_iter()
+                .chain(fallbacks)
+                .next()
+                .map(|c| c.runtime);
+        }
+        let _ = (engine, placement);
+        None
+    }
+
     /// `(candidates, fallbacks)` of `engine` on a pairing, each in `ocr.vulkan_backends`
     /// order, by [`vulkan::standing`]; excluded runtimes and ones with a failed verdict or
     /// no files obtainable are in neither.
@@ -2301,6 +2322,9 @@ impl EnginePipeline {
             // On the CPU the ONNX pool loads below, once the detect stage's device is
             // known: its threads follow the final plan.
         }
+        // The runtime plain `fp32` names on the placement, as the catalog named it before
+        // this load (a runtime that fails its self-test now must not become the name).
+        let mut default_runtime = self.default_runtime(engine, &placement);
         if let Some(r) = &resolved {
             match self.recognizer(spec, &placement, r.precision, r.backend.as_deref()) {
                 Ok((rec, now)) => (recognizer, reading) = (Some(rec), now),
@@ -2313,6 +2337,7 @@ impl EnginePipeline {
                     let gpu = placement.device.clone();
                     warn!("{engine} could not start on {gpu} ({e}); falling back to the CPU");
                     placement = Placement::cpu();
+                    default_runtime = None;
                     let formats = precision::auto_formats(
                         &spec.precision,
                         self.formats(engine, &placement),
@@ -2469,16 +2494,16 @@ impl EnginePipeline {
             .or_else(|| fixed.clone());
         // What ran, backend included (`fp32@ncnn`): the benchmark tells its candidates
         // apart by it, so it names the runtime that loaded, never the one asked for (a
-        // runtime asked for may not have started, and another, or libtorch, serves). The
+        // runtime asked for may not have started, and another, or libtorch, serves; plain
+        // `fp32` asked may be served by a runtime that is not the device's default). The
         // sidecar keeps the plain precision.
         let reading_now = reading.as_ref().map(|now| now());
-        let backend = resolved.as_ref().and_then(|r| r.backend.clone());
         let ran = resolved
             .as_ref()
             .map(|r| {
                 session::ran_format(
                     &r.precision.to_string(),
-                    r.backend.as_deref(),
+                    default_runtime.as_deref(),
                     reading_now.as_deref(),
                 )
             })
@@ -2499,7 +2524,7 @@ impl EnginePipeline {
             weights,
             precision,
             ready,
-            backend,
+            default_runtime,
             reading,
         };
         let engines = Arc::new(Engines {
