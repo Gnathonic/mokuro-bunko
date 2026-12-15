@@ -198,7 +198,12 @@ pub struct StageReport {
     pub busy_seconds: f64,
     pub blocked_seconds: f64,
     pub starved_seconds: f64,
-    /// busy / (max(workers,1) × elapsed).
+    /// Cumulative integral of active worker count over elapsed time, emitted when a
+    /// stage's width changed live. Absent (`None`) on fixed-width runs so the wire
+    /// shape stays unchanged and readers fall back to `max(workers, 1) × elapsed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_seconds: Option<f64>,
+    /// busy / pool_seconds (`worker_seconds` when present, else max(workers,1) × elapsed).
     pub utilisation: f64,
     #[serde(default)]
     pub device_bound: bool,
@@ -278,15 +283,31 @@ impl PipelineReport {
             .iter()
             .zip(&earlier.stages)
             .map(|(now, was)| {
-                let busy = now.busy_seconds - was.busy_seconds;
-                let workers = f64::from(now.workers.max(1));
+                let busy = (now.busy_seconds - was.busy_seconds).max(0.0);
+                let blocked = (now.blocked_seconds - was.blocked_seconds).max(0.0);
+                let starved = (now.starved_seconds - was.starved_seconds).max(0.0);
+                let (worker_seconds, pool) = match now.worker_seconds {
+                    Some(now_ws) => {
+                        let was_ws = was.worker_seconds.unwrap_or_else(|| {
+                            f64::from(was.workers.max(1)) * earlier.elapsed_seconds.max(0.0)
+                        });
+                        let delta_ws = if elapsed > 0.0 {
+                            (now_ws - was_ws).max(0.0)
+                        } else {
+                            0.0
+                        };
+                        (Some(delta_ws), delta_ws)
+                    }
+                    None => (None, f64::from(now.workers.max(1)) * elapsed),
+                };
                 StageReport {
                     items: now.items.saturating_sub(was.items),
                     busy_seconds: busy,
-                    blocked_seconds: now.blocked_seconds - was.blocked_seconds,
-                    starved_seconds: now.starved_seconds - was.starved_seconds,
-                    utilisation: if elapsed > 0.0 {
-                        busy / (workers * elapsed)
+                    blocked_seconds: blocked,
+                    starved_seconds: starved,
+                    worker_seconds,
+                    utilisation: if elapsed > 0.0 && pool > 0.0 {
+                        busy / pool
                     } else {
                         0.0
                     },
@@ -332,12 +353,30 @@ impl PipelineReport {
             .stages
             .iter()
             .map(|s| {
-                serde_json::json!({
-                    "key": s.key, "name": s.name, "device": s.device, "workers": s.workers,
-                    "items": s.items, "busy_seconds": s.busy_seconds,
-                    "blocked_seconds": s.blocked_seconds, "starved_seconds": s.starved_seconds,
-                    "utilisation": round3(s.utilisation), "device_bound": s.device_bound,
-                })
+                let mut m = serde_json::Map::new();
+                m.insert("key".into(), serde_json::json!(s.key));
+                m.insert("name".into(), serde_json::json!(s.name));
+                m.insert("device".into(), serde_json::json!(s.device));
+                m.insert("workers".into(), serde_json::json!(s.workers));
+                m.insert("items".into(), serde_json::json!(s.items));
+                m.insert("busy_seconds".into(), serde_json::json!(s.busy_seconds));
+                m.insert(
+                    "blocked_seconds".into(),
+                    serde_json::json!(s.blocked_seconds),
+                );
+                m.insert(
+                    "starved_seconds".into(),
+                    serde_json::json!(s.starved_seconds),
+                );
+                if let Some(ws) = s.worker_seconds {
+                    m.insert("worker_seconds".into(), serde_json::json!(ws));
+                }
+                m.insert(
+                    "utilisation".into(),
+                    serde_json::json!(round3(s.utilisation)),
+                );
+                m.insert("device_bound".into(), serde_json::json!(s.device_bound));
+                Value::Object(m)
             })
             .collect();
         let queues: Vec<Value> = self
@@ -413,5 +452,94 @@ mod tests {
         let mut b = report(20.0, 30, 18.0, 30.0);
         b.stages[0].key = "engine".into();
         assert_eq!(b.since(Some(&a)), b);
+    }
+
+    #[test]
+    fn since_and_to_value_respect_worker_seconds_across_width_changes() {
+        // Fixed-width wire shape omits `worker_seconds`.
+        let fixed = report(10.0, 10, 8.0, 20.0);
+        let fv = fixed.to_value();
+        assert!(fv["stages"][0].get("worker_seconds").is_none());
+
+        // 1 worker for 9 s then 4 for 1 s => 13 worker-seconds; 13 busy => 100%.
+        // Mark at 8 s (still 1 worker, worker_seconds=None or Some(8.0)):
+        // delta over [8, 10] has 5 worker-seconds; 3 busy, 1 blocked, 1 starved => 60/20/20%.
+        for mark_ws in [None, Some(8.0)] {
+            let mark = PipelineReport {
+                elapsed_seconds: 8.0,
+                items: 16,
+                stages: vec![StageReport {
+                    key: "detect".into(),
+                    name: "detect".into(),
+                    device: "cpu".into(),
+                    workers: 1,
+                    items: 16,
+                    busy_seconds: 8.0,
+                    blocked_seconds: 0.0,
+                    starved_seconds: 0.0,
+                    worker_seconds: mark_ws,
+                    utilisation: 1.0,
+                    device_bound: false,
+                }],
+                queues: vec![],
+            };
+            let end = PipelineReport {
+                elapsed_seconds: 10.0,
+                items: 24,
+                stages: vec![StageReport {
+                    key: "detect".into(),
+                    name: "detect".into(),
+                    device: "cpu".into(),
+                    workers: 4,
+                    items: 24,
+                    busy_seconds: 11.0,
+                    blocked_seconds: 1.0,
+                    starved_seconds: 1.0,
+                    worker_seconds: Some(13.0),
+                    utilisation: 11.0 / 13.0,
+                    device_bound: false,
+                }],
+                queues: vec![],
+            };
+            let delta = end.since(Some(&mark));
+            assert!((delta.elapsed_seconds - 2.0).abs() < 1e-9);
+            assert_eq!(delta.stages[0].workers, 4);
+            assert_eq!(delta.stages[0].worker_seconds, Some(5.0));
+            assert!((delta.stages[0].busy_seconds - 3.0).abs() < 1e-9);
+            assert!((delta.stages[0].blocked_seconds - 1.0).abs() < 1e-9);
+            assert!((delta.stages[0].starved_seconds - 1.0).abs() < 1e-9);
+            assert!((delta.stages[0].utilisation - 0.6).abs() < 1e-9);
+            let v = delta.to_value();
+            assert_eq!(v["stages"][0]["worker_seconds"], serde_json::json!(5.0));
+            assert_eq!(v["stages"][0]["utilisation"], serde_json::json!(0.6));
+            // Also verify full round-trip through serde JSON.
+            let rt: PipelineReport =
+                serde_json::from_str(&serde_json::to_string(&delta).unwrap()).unwrap();
+            assert_eq!(rt.stages[0].worker_seconds, Some(5.0));
+        }
+
+        // Narrowed 4 -> 1 over [0, 10]: 4*1 + 1*9 = 13 worker-seconds; 6.5 busy => 50%.
+        let narrowed = PipelineReport {
+            elapsed_seconds: 10.0,
+            items: 20,
+            stages: vec![StageReport {
+                key: "detect".into(),
+                name: "detect".into(),
+                device: "cpu".into(),
+                workers: 1,
+                items: 20,
+                busy_seconds: 6.5,
+                blocked_seconds: 0.0,
+                starved_seconds: 6.5,
+                worker_seconds: Some(13.0),
+                utilisation: 0.5,
+                device_bound: false,
+            }],
+            queues: vec![],
+        };
+        let zero_delta = narrowed.since(Some(&narrowed));
+        assert_eq!(zero_delta.elapsed_seconds, 0.0);
+        assert_eq!(zero_delta.stages[0].worker_seconds, Some(0.0));
+        assert_eq!(zero_delta.stages[0].utilisation, 0.0);
     }
 }

@@ -103,7 +103,16 @@ fn stage_row(entry: &Value, queues: &[(String, &Object)], elapsed: f64) -> Optio
         .filter(|k| !k.is_empty())?;
     let workers = number_or_zero(entry.get("workers")).trunc() as i64;
     let fused = workers <= 0;
-    let pool_seconds = workers.max(1) as f64 * elapsed;
+    let pool_seconds = if elapsed <= 0.0 {
+        0.0
+    } else if !fused
+        && let Some(ws) =
+            as_float(entry.get("worker_seconds")).filter(|v| v.is_finite() && *v >= 0.0)
+    {
+        ws
+    } else {
+        workers.max(1) as f64 * elapsed
+    };
     let prefix = format!("{key}->");
     let outbound = queues
         .iter()
@@ -944,5 +953,191 @@ mod tests {
             );
             assert_eq!(widen_target(&s), None);
         }
+    }
+
+    #[test]
+    fn summarize_uses_worker_seconds_when_width_changed() {
+        // 1 worker for 9 s then 4 for 1 s => 13 worker-seconds; 13 busy => 100%.
+        let widened = json!({
+            "elapsed_seconds": 10.0,
+            "items": 20,
+            "bottleneck": "detect",
+            "stages": [
+                {
+                    "key": "detect",
+                    "name": "detect",
+                    "device": "cpu",
+                    "workers": 4,
+                    "items": 20,
+                    "busy_seconds": 13.0,
+                    "blocked_seconds": 0.0,
+                    "starved_seconds": 0.0,
+                    "worker_seconds": 13.0
+                },
+                {
+                    "key": "engine",
+                    "name": "engine",
+                    "device": "gpu:0",
+                    "device_bound": true,
+                    "workers": 1,
+                    "items": 20,
+                    "busy_seconds": 6.0,
+                    "blocked_seconds": 0.0,
+                    "starved_seconds": 4.0,
+                    "worker_seconds": 10.0
+                }
+            ],
+            "queues": [{"name": "detect->engine", "capacity": 4, "mean_depth": 0.5, "max_depth": 2}]
+        });
+        let s = summarize(&widened).unwrap();
+        assert_eq!(s["stages"][0]["busy_pct"], json!(100.0));
+        assert_eq!(s["stages"][0]["workers"], json!(4));
+        assert_eq!(s["stages"][1]["starved_pct"], json!(40.0));
+        assert_eq!(widen_target(&s).as_deref(), Some("detect"));
+
+        // Mark at 8 s -> delta window of 2 s has 1*1 + 4*1 = 5 worker-seconds;
+        // 3 busy, 1 blocked, 1 starved => 60 / 20 / 20 through summarize, event stats,
+        // verdict, build_record and average_runs.
+        let delta = json!({
+            "elapsed_seconds": 2.0,
+            "items": 12,
+            "bottleneck": "detect",
+            "stages": [
+                {
+                    "key": "detect",
+                    "name": "detect",
+                    "device": "cpu",
+                    "workers": 4,
+                    "items": 12,
+                    "busy_seconds": 3.0,
+                    "blocked_seconds": 1.0,
+                    "starved_seconds": 1.0,
+                    "worker_seconds": 5.0
+                },
+                {
+                    "key": "engine",
+                    "name": "engine",
+                    "device": "gpu:0",
+                    "device_bound": true,
+                    "workers": 1,
+                    "items": 12,
+                    "busy_seconds": 1.8,
+                    "blocked_seconds": 0.0,
+                    "starved_seconds": 0.2,
+                    "worker_seconds": 2.0
+                }
+            ],
+            "queues": [{"name": "detect->engine", "capacity": 4, "mean_depth": 1.0, "max_depth": 3}]
+        });
+        let ds = summarize_event_stats(&delta).unwrap();
+        assert_eq!(ds["stages"][0]["busy_pct"], json!(60.0));
+        assert_eq!(ds["stages"][0]["blocked_pct"], json!(20.0));
+        assert_eq!(ds["stages"][0]["starved_pct"], json!(20.0));
+        assert_eq!(
+            ds["verdict"],
+            json!("engine busy 90% on the gpu:0 — it sets the pace and cannot be widened")
+        );
+        let rec = build_record(&ds, "S/V1.cbz", 1_700_000_000.0, VolumeTiming::default());
+        assert_eq!(rec["stages"][0]["busy_pct"], json!(60.0));
+        assert_eq!(rec["stages"][0]["blocked_pct"], json!(20.0));
+        assert_eq!(rec["stages"][0]["starved_pct"], json!(20.0));
+        let avg = average_runs(&[Value::Object(rec)]).unwrap();
+        assert_eq!(avg["stages"][0]["busy_pct"], json!(60));
+        assert_eq!(avg["stages"][0]["blocked_pct"], json!(20));
+        assert_eq!(avg["stages"][0]["starved_pct"], json!(20));
+
+        // Narrowed 4 -> 1 (4 for 1 s, 1 for 9 s => 13 worker-seconds, current workers = 1).
+        let narrowed = json!({
+            "elapsed_seconds": 10.0,
+            "items": 20,
+            "stages": [{
+                "key": "detect",
+                "workers": 1,
+                "items": 20,
+                "busy_seconds": 6.5,
+                "blocked_seconds": 3.25,
+                "starved_seconds": 3.25,
+                "worker_seconds": 13.0
+            }],
+            "queues": []
+        });
+        let ns = summarize(&narrowed).unwrap();
+        assert_eq!(ns["stages"][0]["busy_pct"], json!(50.0));
+        assert_eq!(ns["stages"][0]["blocked_pct"], json!(25.0));
+        assert_eq!(ns["stages"][0]["starved_pct"], json!(25.0));
+
+        // Multiple width changes: 1*2 + 3*3 + 2*5 = 21 worker-seconds over 10 s.
+        let multi = json!({
+            "elapsed_seconds": 10.0,
+            "items": 20,
+            "stages": [{
+                "key": "detect",
+                "workers": 2,
+                "items": 20,
+                "busy_seconds": 16.8,
+                "blocked_seconds": 2.1,
+                "starved_seconds": 2.1,
+                "worker_seconds": 21.0
+            }],
+            "queues": []
+        });
+        let ms = summarize(&multi).unwrap();
+        assert_eq!(ms["stages"][0]["busy_pct"], json!(80.0));
+        assert_eq!(ms["stages"][0]["blocked_pct"], json!(10.0));
+        assert_eq!(ms["stages"][0]["starved_pct"], json!(10.0));
+
+        // Zero duration yields zero even if worker_seconds is supplied.
+        let zero = json!({
+            "elapsed_seconds": 0.0,
+            "items": 0,
+            "stages": [{
+                "key": "detect",
+                "workers": 4,
+                "items": 0,
+                "busy_seconds": 3.0,
+                "blocked_seconds": 1.0,
+                "starved_seconds": 1.0,
+                "worker_seconds": 5.0
+            }],
+            "queues": []
+        });
+        let zs = summarize(&zero).unwrap();
+        assert_eq!(zs["stages"][0]["busy_pct"], json!(0.0));
+        assert_eq!(zs["stages"][0]["blocked_pct"], json!(0.0));
+        assert_eq!(zs["stages"][0]["starved_pct"], json!(0.0));
+
+        // Fused stage preserves nulls; legacy stage without worker_seconds uses workers * elapsed.
+        let fused_and_legacy = json!({
+            "elapsed_seconds": 10.0,
+            "items": 20,
+            "stages": [
+                {
+                    "key": "detect",
+                    "workers": 2,
+                    "items": 20,
+                    "busy_seconds": 10.0,
+                    "blocked_seconds": 4.0,
+                    "starved_seconds": 6.0
+                },
+                {
+                    "key": "post",
+                    "workers": 0,
+                    "items": 20,
+                    "busy_seconds": 2.5,
+                    "blocked_seconds": 1.0,
+                    "starved_seconds": 1.0,
+                    "worker_seconds": 5.0
+                }
+            ],
+            "queues": []
+        });
+        let fl = summarize(&fused_and_legacy).unwrap();
+        assert_eq!(fl["stages"][0]["busy_pct"], json!(50.0));
+        assert_eq!(fl["stages"][0]["blocked_pct"], json!(20.0));
+        assert_eq!(fl["stages"][0]["starved_pct"], json!(30.0));
+        assert_eq!(fl["stages"][1]["fused"], json!(true));
+        assert_eq!(fl["stages"][1]["busy_pct"], json!(25.0));
+        assert_eq!(fl["stages"][1]["blocked_pct"], Value::Null);
+        assert_eq!(fl["stages"][1]["starved_pct"], Value::Null);
     }
 }
