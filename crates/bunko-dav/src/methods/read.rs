@@ -239,11 +239,12 @@ pub(crate) async fn propfind(inner: &Arc<Inner>, req: &Req, body: Body) -> DavRe
 }
 
 /// Append the caller's own root files (canonical order) and recursive `history/` to `out`
-/// (spec §10.1 item 4). Root files share one base scan when unambiguous; `history/` always
-/// uses a full fresh [`Roots::lookup`] so both containment checks run.
+/// (spec §10.1 item 4), keeping canonical per-file [`Roots::lookup`] calls so mutable
+/// account directories cannot combine file metadata from different membership snapshots.
 fn append_progress(roots: &Roots, ctx: &PropCtx<'_>, out: &mut String) {
-    if let Some(caller) = ctx.caller {
-        for res in roots.progress_root_files(caller) {
+    for name in paths::PER_USER_FILES {
+        let path = format!("/{}/{name}", paths::READER_ROOT);
+        if let Some(res) = roots.lookup(&path, ctx.caller) {
             propfind::write_response(out, &res, &Mode::AllProp, ctx);
         }
     }

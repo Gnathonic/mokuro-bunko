@@ -406,77 +406,6 @@ impl Roots {
         }
     }
 
-    /// Resolve `caller`'s existing `PER_USER_FILES` in canonical order using one scan of
-    /// `users/<username>` when unambiguous. The cloud-root owner (`base == self.library`),
-    /// ambiguous non-exact multi-spelling names, and read errors fall back to
-    /// [`Self::lookup`]. `history/` is never batched here and always goes through a full
-    /// fresh [`Self::lookup`] so both containment checks run.
-    pub(crate) fn progress_root_files(&self, caller: Caller<'_>) -> Vec<Resource> {
-        let Some(base) = self.user_base(caller) else {
-            return Vec::new();
-        };
-        let fallback = || {
-            paths::PER_USER_FILES
-                .iter()
-                .filter_map(|name| self.lookup(&format!("/{READER_ROOT}/{name}"), Some(caller)))
-                .collect()
-        };
-        if base == self.library {
-            return fallback();
-        }
-        let entries = match fs::read_dir(&base) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
-            Err(_) => return fallback(),
-        };
-        let keys = paths::PER_USER_FILES.map(bunko_core::names::FoldKey::new);
-        let mut buckets: [Vec<String>; paths::PER_USER_FILES.len()] = Default::default();
-        for entry in entries {
-            let Ok(entry) = entry else {
-                return fallback();
-            };
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            if let Some(idx) = paths::PER_USER_FILES.iter().position(|&c| c == name) {
-                buckets[idx].push(name);
-            } else {
-                let key = bunko_core::names::FoldKey::new(&name);
-                if let Some(idx) = keys.iter().position(|k| *k == key) {
-                    buckets[idx].push(name);
-                }
-            }
-        }
-        let mut out = Vec::with_capacity(paths::PER_USER_FILES.len());
-        for (idx, canon) in paths::PER_USER_FILES.iter().enumerate() {
-            let matches = &buckets[idx];
-            if matches.is_empty() {
-                continue;
-            }
-            let chosen = if matches.iter().any(|n| n == canon) {
-                *canon
-            } else if matches.len() == 1 {
-                matches[0].as_str()
-            } else {
-                if let Some(res) = self.lookup(&format!("/{READER_ROOT}/{canon}"), Some(caller)) {
-                    out.push(res);
-                }
-                continue;
-            };
-            let phys = base.join(chosen);
-            let Ok(meta) = fs::metadata(&phys) else {
-                continue;
-            };
-            out.push(Self::resource(
-                format!("/{READER_ROOT}/{canon}"),
-                phys,
-                Stat::from_meta(&meta),
-                FileKind::Progress,
-            ));
-        }
-        out
-    }
-
     /// Is the per-user path `phys` (below `caller`'s base) listed exactly as spelled:
     /// its per-user name the one [`Self::per_user_name`] picks, and every segment below
     /// it the entry its folder lists ([`crate::path_case::reachable_as_spelled`])?
@@ -1457,44 +1386,6 @@ mod tests {
         assert_eq!(content_type("series.json"), "application/json");
         assert_eq!(content_type("x.webp"), "image/webp");
         assert_eq!(content_type(".nocover"), "application/octet-stream");
-    }
-
-    #[test]
-    #[allow(clippy::disallowed_methods)]
-    fn progress_root_files_matches_individual_lookups() {
-        let dir = tempfile::tempdir().unwrap();
-        let lib = dir.path().join("library");
-        let users = dir.path().join("users");
-        let alice_dir = users.join("alice");
-        std::fs::create_dir_all(&lib).unwrap();
-        std::fs::create_dir_all(alice_dir.join("history")).unwrap();
-        std::fs::create_dir_all(alice_dir.join("edits")).unwrap();
-        for name in paths::PER_USER_FILES {
-            std::fs::write(alice_dir.join(name), b"{}").unwrap();
-        }
-        let roots = Roots {
-            library: lib,
-            users,
-            history: Default::default(),
-        };
-        let alice = Caller {
-            username: "alice",
-            owns_cloud_root: false,
-        };
-        let old = || -> Vec<Resource> {
-            paths::PER_USER_FILES
-                .iter()
-                .filter_map(|n| roots.lookup(&format!("/{READER_ROOT}/{n}"), Some(alice)))
-                .collect()
-        };
-        let got = roots.progress_root_files(alice);
-        let want = old();
-        assert_eq!(got.len(), want.len());
-        for (a, b) in got.iter().zip(want.iter()) {
-            assert_eq!(a.path(), b.path());
-            assert_eq!(a.phys(), b.phys());
-            assert_eq!(a.stat(), b.stat());
-        }
     }
 }
 
