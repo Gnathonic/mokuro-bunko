@@ -968,7 +968,9 @@ impl Scheduler {
     }
 
     /// Cancel every claim running on `machine` now and close its sessions (visible to
-    /// other machines at once): `[{generation, volume}]` cancelled, for the panel.
+    /// other machines at once): `[{generation, volume}]` cancelled, for the panel. Only
+    /// the jobs this call cancels: a claim cancelled before and still held (a local one
+    /// fetching its archive outlives its session) is not cancelled, nor listed, again.
     fn cancel_for_bench(&mut self, machine: &str) -> Vec<Value> {
         let mut jobs: Vec<(Job, String)> = self
             .claims
@@ -978,9 +980,9 @@ impl Scheduler {
             .collect();
         jobs.sort_by(|a, b| (&a.0.rel, &a.0.gid).cmp(&(&b.0.rel, &b.0.gid)));
         for (job, _) in &jobs {
-            self.cancelled.insert(job.clone());
             self.attempted.remove(job);
         }
+        jobs.retain(|(job, _)| self.cancelled.insert(job.clone()));
         let sids: Vec<String> = self
             .sessions
             .iter()

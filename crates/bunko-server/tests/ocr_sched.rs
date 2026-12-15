@@ -4177,6 +4177,90 @@ fn a_manual_benchmark_behind_a_waiting_retry_cancels_the_work_when_it_starts() {
     }
 }
 
+/// A manual benchmark on this server while its OCR still fetches a volume from a cloud
+/// library: that claim has no card and is in no session's order, so it outlives the
+/// session the benchmark closes. Held back by an update's drain after its sample was
+/// packed, the benchmark starts again with the claim still there: the volume is in its
+/// record of what it cancelled once, and the fetch that ends afterwards gives it back.
+#[test]
+fn a_local_claim_still_fetching_is_recorded_once_across_an_update_drain() {
+    let mut h = harness(vec![primary()]);
+    h.s.settings.local_processing = true;
+    for rel in ["A/V1.cbz", "A/V2.cbz", "B/V3.cbz"] {
+        h.add(rel, 2);
+    }
+    let cbz = h.add("C/V4.cbz", 2);
+    h.at(0.0);
+    let mut local = local_up(&mut h, &["fp32"]);
+    h.at(0.0);
+    drain_rx(&mut local);
+    // This server's OCR fetching C/V4 for a session (a cloud library's `spooling` step).
+    let job = Job::new("C/V4.cbz", "g-1");
+    assert!(!h.s.claims.contains_key(&job), "{:?}", h.s.claims.keys());
+    h.s.claims.insert(
+        job.clone(),
+        bunko_server::ocr::sched::Claimed {
+            lane: 1,
+            pid: "local".into(),
+            machine: "local".into(),
+            sid: Some("fetching".into()),
+            claim: None,
+            stamp: None,
+            settling: false,
+            row: primary(),
+            spool: None,
+        },
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.s.deps.exec = bunko_server::ocr::sched::Exec::Threads(tx);
+    let req = bunko_server::ocr::sched::BenchRequest {
+        key: "draft-b".into(),
+        processor: "local".into(),
+        spec: Some(primary().to_value()),
+        ..Default::default()
+    };
+    h.run(move |s| {
+        s.bench_enqueue(req).expect("a benchmark asked for by hand");
+    });
+    let packed = loop {
+        let msg = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the sample is packed");
+        if matches!(msg, Msg::BenchSample { .. }) {
+            break msg;
+        }
+        h.s.handle(msg);
+    };
+    h.s.deps.exec = bunko_server::ocr::sched::Exec::Inline;
+    h.run(|s| s.set_update_drain(true));
+    h.s.handle(packed);
+    let mut ops = drain_rx(&mut local);
+    assert_eq!(benches(&ops), 0, "held by the drain: {ops:?}");
+    h.run(|s| s.set_update_drain(false));
+    ops.extend(drain_rx(&mut local));
+    assert_eq!(benches(&ops), 1, "started when the drain ended: {ops:?}");
+    assert!(h.s.claims.contains_key(&job), "still fetching");
+    let once = serde_json::json!([
+        {"generation": "hayai-nova", "volume": "V1"},
+        {"generation": "hayai-nova", "volume": "V3"},
+        {"generation": "hayai-nova", "volume": "V4"},
+    ]);
+    let got = h.s.bench_get("draft-b", "local");
+    assert_eq!(
+        got["preempted"], once,
+        "each volume once, V4 the fetching one: {got:#}"
+    );
+    // The fetch ends: its session is gone, so the claim goes back.
+    let hold = bunko_server::ocr::sched::SpoolHold(Arc::new(bunko_store::LocalPath::InPlace(cbz)));
+    let late = job.clone();
+    h.run(move |s| s.spooled("fetching", &late, Ok(hold)));
+    assert!(
+        !h.s.claims.contains_key(&job),
+        "given back when the fetch ends"
+    );
+    assert_eq!(h.s.bench_get("draft-b", "local")["preempted"], once);
+}
+
 /// R5b: a connected processor's retry of a row pinned to its card waits for its last
 /// volume; meanwhile the card leaves the machine's catalog. A fresh request would be
 /// refused there: the retry is retired with no failure, and nothing is sent.
