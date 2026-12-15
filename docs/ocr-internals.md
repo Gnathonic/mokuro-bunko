@@ -140,9 +140,11 @@ panel shows (`Scheduler::machine_speeds`, which `preset_speeds` renders): its
 positive benchmark where the profile still accepts it for the row's recipe and
 precision (`Profiles::row_for`), else its measured processing rate; on this server
 the congestion history and `.ocr-bench.json` come first, as they do for the panel.
+A processor that is not connected counts with what its profile last recorded.
 Rates are summed unrounded over machines in name order, each once.
 The scheduler keeps one snapshot of these rates, decides the order again at most once
-per message (after a kept benchmark, a finished volume, a processor change, a
+per message (after a kept benchmark, a finished volume (on this server, once its
+result is installed and its congestion record written), a processor change, a
 processor's placement saved or new settings) before lanes take work, and the admin
 panel reads the same snapshot and the order in force. An order in force is kept while
 no layer is more than a tenth faster than the one just ahead of it; only then are all
