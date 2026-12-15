@@ -26,6 +26,9 @@
   rescanning the folder listing and rebuilding sidecar ownership for each volume.
 - **Series queue HTTP ETags hash directly from the rendered body** without cloning
   the queue map or buffering a second JSON copy.
+- **Series facts and community JSON columns parse directly from SQLite row buffers**
+  when valid UTF-8, avoiding intermediate string copies while keeping U+FFFD
+  replacement for invalid bytes.
 - **Dependencies are up to date.** bcrypt 0.19 (passwords set with any earlier
   release, 0.5.x included, sign in as before) and nine smaller updates, plus the image
   the libtorch packs are built in.
