@@ -68,6 +68,7 @@ fn bench_op(bid: &str, spec: RowSpec, sample: &Path, precision_only: bool) -> Op
         precision_only,
         budget_seconds: None,
         evidence: bunko_proto::BENCH_EVIDENCE,
+        mode: None,
     })
 }
 
@@ -1549,6 +1550,7 @@ mod evidence {
             precision_only: false,
             budget_seconds: None,
             evidence: bunko_proto::BENCH_EVIDENCE,
+            mode: None,
         }
     }
 
@@ -2873,5 +2875,127 @@ mod evidence {
         assert_eq!(cov["stop"], "unverified", "{cov:#?}");
         assert_eq!(cov["unavailable"], json!([]), "WebGPU did run: {cov:#?}");
         assert_eq!(cov["completed"], json!([]), "{cov:#?}");
+    }
+}
+
+/// The quick first estimate ([`bunko_sched::quick`]): one baseline at the row's own
+/// settings on one window, said as `outcome` `estimate` and nothing else.
+mod quick {
+    use super::evidence::{Key, Scripted, bench, op, production, row_of};
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn quick_op(spec: RowSpec) -> BenchOp {
+        BenchOp {
+            mode: Some(bunko_proto::BENCH_QUICK.into()),
+            ..op(spec)
+        }
+    }
+
+    #[test]
+    fn the_quick_mode_is_one_word_on_both_sides() {
+        assert_eq!(bunko_proto::BENCH_QUICK, bunko_sched::quick::QUICK);
+    }
+
+    /// One runner, opened with the row's pools and pick as they are (the full search
+    /// clears both), measured once: an estimate at five seconds of a steady pipeline,
+    /// with no trial, no best and no pick to keep.
+    #[test]
+    fn a_quick_run_measures_one_baseline_at_the_rows_own_settings() {
+        let mut p = Scripted::new(|_, _| 0.1);
+        p.engines = vec!["hayai-nova".into()];
+        p.gpu_formats = Some(vec!["fp32".into(), "fp16".into()]);
+        let mut row = spec("hayai-nova", "auto-speed", &[("engine", 2)]);
+        row.precision_pick = Some("fp16".into());
+        let seen = bench(&p, quick_op(row.clone()), &production(&p.clock));
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "estimate", "{done:#?}");
+        assert_eq!(done["mode"], "quick");
+        assert_eq!(done["reason"], Value::Null);
+        assert!(
+            (f(&done["estimate"]["pages_per_second"]) - 10.0).abs() < 1e-6,
+            "{done:#?}"
+        );
+        let window = f(&done["estimate"]["window_seconds"]);
+        assert!((5.0..6.0).contains(&window), "{window}");
+        assert!(done["estimate"]["pages_measured"].as_u64().unwrap() > 16);
+        assert_eq!(done["best"], Value::Null);
+        assert_eq!(done["baseline"], Value::Null);
+        assert!(done.get("coverage").is_none(), "{done:#?}");
+        assert!(seen.trials.is_empty(), "{:#?}", seen.trials);
+        assert_eq!(p.opens.load(Ordering::SeqCst), 1, "one load");
+        assert_eq!(
+            p.opened.lock()[0],
+            Key {
+                precision: Some("fp16".into()),
+                engine_device: "gpu:0".into(),
+                detect_device: None,
+                width: 2,
+                report_width: true,
+            }
+        );
+        assert_eq!(done["precision"], "fp16");
+        assert_eq!(done["stage_workers"], json!({"engine": 2}));
+        assert_eq!(
+            done["request"],
+            json!({
+                "bid": "bench-1",
+                "precision_only": false,
+                "spec": serde_json::to_value(&row).unwrap(),
+                "mode": "quick",
+            })
+        );
+        assert_eq!(seen.ready.as_ref().unwrap()["mode"], "quick");
+    }
+
+    /// A 0.7 s stall inside the window's first feed, then steady pages: the window is
+    /// one measurement across its feeds, so the stall stays in it, the halves never
+    /// agree within 3% and there is no estimate.
+    #[test]
+    fn a_stall_in_an_earlier_feed_is_never_forgotten() {
+        let p = Scripted::new(|_, i| if i == 30 { 0.8 } else { 0.1 });
+        let seen = bench(
+            &p,
+            quick_op(row_of("fake", "auto-accuracy")),
+            &production(&p.clock),
+        );
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "estimate", "{done:#?}");
+        assert_eq!(done["reason"], "unstable", "{done:#?}");
+        assert_eq!(done["estimate"], Value::Null);
+        let feeds = p.volumes.lock().len();
+        assert!(feeds >= 3, "warm-up and at least two feeds: {feeds}");
+    }
+
+    /// Too slow for sixteen pages inside the ordinary 20 s window: no estimate, and
+    /// that is no failure (a `bench_done`, not a `fatal`).
+    #[test]
+    fn a_slow_pipeline_gives_no_estimate_and_no_failure() {
+        let p = Scripted::new(|_, _| 1.4);
+        let seen = bench(
+            &p,
+            quick_op(row_of("fake", "auto-accuracy")),
+            &production(&p.clock),
+        );
+        assert!(seen.fatal.is_none(), "{seen:#?}");
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "estimate");
+        assert_eq!(done["reason"], "sparse", "{done:#?}");
+        assert_eq!(done["estimate"], Value::Null);
+    }
+
+    /// A page that fails inside the window: no estimate.
+    #[test]
+    fn a_failed_page_gives_no_estimate() {
+        let mut p = Scripted::new(|_, _| 0.1);
+        p.fails = Some(std::sync::Arc::new(|_, i| i == 20));
+        let seen = bench(
+            &p,
+            quick_op(row_of("fake", "auto-accuracy")),
+            &production(&p.clock),
+        );
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["reason"], "failed_pages", "{done:#?}");
+        assert_eq!(done["estimate"], Value::Null);
     }
 }

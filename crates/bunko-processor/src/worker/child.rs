@@ -73,12 +73,14 @@ pub(crate) async fn run<R, W>(
         report,
         bench,
     } = options;
+    let mut host = machine.host;
+    crate::bench::announce(&mut host);
     let hello = FromWorker::Hello(Box::new(Hello {
         protocol: WORKER_PROTOCOL,
         version: super::VERSION.to_string(),
         pid: std::process::id(),
         catalog: machine.catalog,
-        host: machine.host,
+        host,
         report,
     }));
     if let Err(e) = write_frame(&mut output, &hello).await {

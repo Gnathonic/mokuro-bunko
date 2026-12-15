@@ -221,6 +221,8 @@ impl PagePipeline for FakePipeline {
                     .map(|n| n.get() as u32),
                 memory_mb: None,
                 gpu_memory_mb: None,
+                // Said where the processor talks to a library ([`crate::bench::announce`]).
+                bench_modes: Vec::new(),
             },
             catalog: Catalog {
                 engine_revisions: engines

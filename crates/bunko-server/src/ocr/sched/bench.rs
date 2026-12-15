@@ -1366,6 +1366,7 @@ impl Scheduler {
             // ([`super::bench_verify`]), and one cut by a shorter bound never would.
             budget_seconds: None,
             evidence: bunko_proto::BENCH_EVIDENCE,
+            mode: None,
         });
         let sent = self.machines.get(&target.0).is_some_and(|m| m.send(op));
         let mono = self.mono();

@@ -79,6 +79,7 @@ fn main() -> Result<()> {
         precision_only: false,
         budget_seconds: None,
         evidence: bunko_proto::BENCH_EVIDENCE,
+        mode: None,
     };
     let workspace = tempfile::tempdir()?;
     let cancel = CancelToken::new();

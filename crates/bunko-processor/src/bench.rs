@@ -46,7 +46,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use bunko_proto::{BenchOp, Catalog, Event, RowSpec};
+use bunko_proto::{BENCH_QUICK, BenchOp, Catalog, Event, HostInfo, RowSpec};
 use bunko_sched::bench::phases::{cpu_beats_gpu, detect_candidates, engine_candidates};
 use bunko_sched::bench::{
     BENCH_BUDGET_SECONDS, BENCH_GAIN, BENCH_HOLD, BENCH_MAX_PASSES, BENCH_MAX_TRIALS,
@@ -56,6 +56,9 @@ use bunko_sched::bench::{
 use bunko_sched::congestion::{summarize, widen_target};
 use bunko_sched::precision as policy;
 use bunko_sched::py::{float_value, round_int, round_to};
+use bunko_sched::quick::{
+    ESTIMATE, QUICK_TARGET_SECONDS, QuickVerdict, quick_verdict, reason as quick_reason,
+};
 use bunko_sched::rate::{Clock, SystemClock};
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
@@ -180,6 +183,15 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
         .map(|s| s.to_string())
         .or_else(|| payload.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "a panic".to_string())
+}
+
+/// Name the benchmark modes this build runs beside the full search in what it says
+/// about its host (`HostInfo.bench_modes`): a library asks for the quick first estimate
+/// only from a processor that names it.
+pub fn announce(host: &mut HostInfo) {
+    if !host.bench_modes.iter().any(|m| m == BENCH_QUICK) {
+        host.bench_modes.push(BENCH_QUICK.to_string());
+    }
 }
 
 fn r3(x: f64) -> Value {
@@ -544,6 +556,10 @@ struct Measured {
     cut_by_deadline: bool,
 }
 
+/// Whether a feed has measured enough, judged on every page so far (its own and the
+/// earlier feeds' of the same window).
+type StopWhen = dyn Fn(&[f64]) -> bool + Sync;
+
 /// One feed: `(wall seconds, emissions, failed pages)`.
 struct Fed {
     seconds: f64,
@@ -696,6 +712,11 @@ impl<'a> BenchRun<'a> {
         self.op.bid.clone()
     }
 
+    /// The quick first estimate ([`bunko_sched::quick`]), not the full search.
+    fn quick(&self) -> bool {
+        self.op.mode.as_deref() == Some(BENCH_QUICK)
+    }
+
     fn since_origin(&self) -> f64 {
         self.clock.monotonic() - self.origin
     }
@@ -766,6 +787,10 @@ impl<'a> BenchRun<'a> {
 
     /// The row as one trial runs it.
     fn spec_for(&self, widths: Option<&[u32]>, precision: Option<&str>) -> RowSpec {
+        if self.quick() {
+            // The row as the machine runs it now: its pools, its devices and its pick.
+            return self.op.spec.clone();
+        }
         let mut spec = self.op.spec.clone();
         spec.precision_pick = None;
         spec.precision_why.clear();
@@ -910,6 +935,7 @@ impl<'a> BenchRun<'a> {
         pass_index: usize,
         widths: &[u32],
         stop_at: Option<f64>,
+        stop_when: Option<&StopWhen>,
     ) -> Result<Option<Fed>, BenchAbort> {
         let Some(loaded) = self.current.as_ref() else {
             return Err(BenchAbort::Fatal("no pipeline is loaded".into()));
@@ -946,6 +972,16 @@ impl<'a> BenchRun<'a> {
                 && !run_cancel.is_cancelled()
             {
                 run_cancel.cancel();
+            }
+            // Decided on every page so far, this feed's and the earlier ones'.
+            if let Some(stop) = stop_when
+                && !run_cancel.is_cancelled()
+            {
+                let mut all = so_far.to_vec();
+                all.extend_from_slice(&list);
+                if stop(&all) {
+                    run_cancel.cancel();
+                }
             }
             if trial == 0 {
                 return;
@@ -1098,6 +1134,7 @@ impl<'a> BenchRun<'a> {
                 feeds + 1,
                 widths,
                 Some(rules.min_window_seconds),
+                None,
             )?
             else {
                 if per_feed.is_empty() {
@@ -2280,14 +2317,24 @@ impl<'a> BenchRun<'a> {
         self.check()?;
 
         // A short discarded pass: the first trial does not pay for the first page.
-        let warm_emissions =
-            match self.feed(&warm, warm_pages.len(), 1, 0, &[], 0, 1, &derived, None) {
-                Ok(done) => done.map(|d| d.emissions).unwrap_or_default(),
-                Err(BenchAbort::Fatal(e)) => {
-                    return Err(BenchAbort::Fatal(format!("the warm-up pass failed: {e}")));
-                }
-                Err(e) => return Err(e),
-            };
+        let warm_emissions = match self.feed(
+            &warm,
+            warm_pages.len(),
+            1,
+            0,
+            &[],
+            0,
+            1,
+            &derived,
+            None,
+            None,
+        ) {
+            Ok(done) => done.map(|d| d.emissions).unwrap_or_default(),
+            Err(BenchAbort::Fatal(e)) => {
+                return Err(BenchAbort::Fatal(format!("the warm-up pass failed: {e}")));
+            }
+            Err(e) => return Err(e),
+        };
         let _ = std::fs::remove_file(&warm);
         let startup = warm_emissions
             .first()
@@ -2297,9 +2344,14 @@ impl<'a> BenchRun<'a> {
             "benchmark {}: first page after {startup:.1}s (of which {loaded:.1}s was loading the models)",
             self.op.bid
         );
-        let tunable = self.tunable(&derived) && !self.op.precision_only;
-        let usable = self.precision_candidates();
-        let placements = if self.op.precision_only {
+        let quick = self.quick();
+        let tunable = self.tunable(&derived) && !self.op.precision_only && !quick;
+        let usable = if quick {
+            Vec::new()
+        } else {
+            self.precision_candidates()
+        };
+        let placements = if self.op.precision_only || quick {
             Vec::new()
         } else {
             engine_candidates(
@@ -2313,7 +2365,7 @@ impl<'a> BenchRun<'a> {
                 asked_devices.get("engine").map_or("", String::as_str),
             )
         };
-        let detects = if self.op.precision_only {
+        let detects = if self.op.precision_only || quick {
             Vec::new()
         } else {
             detect_candidates(
@@ -2367,12 +2419,19 @@ impl<'a> BenchRun<'a> {
         ready.insert("stage_workers".into(), json!(self.map(&derived)));
         // Later model loads are said as `loading`, each trial as `measuring`.
         ready.insert("reports_phases".into(), json!(true));
+        if quick {
+            ready.insert("mode".into(), json!(BENCH_QUICK));
+        }
         self.emit(Event::BenchReady {
             bid: self.bid(),
             detail: ready,
         });
         self.ready_said = true;
         *self.phase_said.lock() = "measuring";
+        if quick {
+            let verdict = self.quick_estimate(&derived)?;
+            return self.finish_quick(verdict, &derived, &asked_devices);
+        }
 
         let mut winner = if usable.is_empty() {
             None
@@ -2456,6 +2515,145 @@ impl<'a> BenchRun<'a> {
             self.search(&derived, winner)?
         };
         self.finish(&asked_devices, &derived, searched)
+    }
+
+    /// The quick first estimate: the sample fed at the row's own settings until one
+    /// window after the fill, carried across feeds, is decided ([`quick_verdict`]). It
+    /// is a baseline and nothing more: no other setting is tried.
+    fn quick_estimate(&mut self, widths: &[u32]) -> Result<QuickVerdict, BenchAbort> {
+        if self.current.as_ref().is_some_and(|l| l.renamed.is_some()) {
+            // Another runtime reads than the format names: no evidence of anything.
+            return Ok(QuickVerdict::NoEstimate(quick_reason::UNVERIFIED));
+        }
+        let rules = &self.config.rules;
+        let fill = bench_fill(self.pages);
+        let limit = rules.min_window_seconds;
+        let stop = move |all: &[f64]| {
+            !matches!(
+                quick_verdict(all, fill, limit, false),
+                QuickVerdict::Measuring
+            )
+        };
+        let mut emissions: Vec<f64> = Vec::new();
+        let mut repeat = self.carried.load(Ordering::SeqCst).max(1);
+        let mut feeds = 0usize;
+        loop {
+            let Some(fed) = self.feed(
+                &self.sample,
+                self.pages,
+                repeat,
+                1,
+                &emissions,
+                fill,
+                feeds + 1,
+                widths,
+                None,
+                Some(&stop),
+            )?
+            else {
+                return Ok(QuickVerdict::NoEstimate(evidence::DEADLINE));
+            };
+            feeds += 1;
+            let grown = sized_repeat(self.pages, &fed.emissions, fed.seconds, repeat, rules);
+            emissions.extend(fed.emissions);
+            if fed.failed_pages > 0 {
+                tracing::warn!(
+                    "benchmark {}: {} sample page(s) failed; no estimate",
+                    self.op.bid,
+                    fed.failed_pages
+                );
+                return Ok(QuickVerdict::NoEstimate(quick_reason::FAILED_PAGES));
+            }
+            let ended = feeds >= self.config.max_passes.max(1) || grown <= repeat;
+            match quick_verdict(&emissions, fill, limit, ended) {
+                QuickVerdict::Measuring => repeat = grown,
+                decided => return Ok(decided),
+            }
+        }
+    }
+
+    /// Say the quick estimate's `bench_done`: `outcome` [`ESTIMATE`], with the rate
+    /// when the window was stable and the reason when it was not. It names no best, no
+    /// pick and no widths to keep: the library shows it and keeps none of it.
+    fn finish_quick(
+        &mut self,
+        verdict: QuickVerdict,
+        widths: &[u32],
+        asked_devices: &BTreeMap<String, String>,
+    ) -> Result<(), BenchAbort> {
+        let (estimate, reason) = match verdict {
+            QuickVerdict::Estimate(w) => {
+                let mut m = Map::new();
+                m.insert("pages_per_second".into(), r4(w.pages_per_second));
+                m.insert(
+                    "seconds_per_page".into(),
+                    if w.pages_per_second > 0.0 {
+                        r4(1.0 / w.pages_per_second)
+                    } else {
+                        Value::Null
+                    },
+                );
+                m.extend(w.to_map());
+                (Value::Object(m), None)
+            }
+            QuickVerdict::NoEstimate(why) => (Value::Null, Some(why)),
+            QuickVerdict::Measuring => (Value::Null, Some(evidence::NOT_REACHED)),
+        };
+        match reason {
+            None => tracing::info!(
+                "benchmark {}: a first estimate of {} pages/s; the full search follows",
+                self.op.bid,
+                estimate["pages_per_second"]
+            ),
+            Some(why) => tracing::info!(
+                "benchmark {}: no first estimate ({why}); the full search follows",
+                self.op.bid
+            ),
+        }
+        let mut done = Map::new();
+        done.insert("mode".into(), json!(BENCH_QUICK));
+        done.insert("outcome".into(), json!(ESTIMATE));
+        done.insert("reason".into(), json!(reason));
+        done.insert("estimate".into(), estimate);
+        done.insert("baseline".into(), Value::Null);
+        done.insert("best".into(), Value::Null);
+        if let Some(p) = self
+            .current
+            .as_ref()
+            .and_then(|l| l.ready.precision.clone())
+        {
+            done.insert("precision".into(), json!(p));
+            done.insert("precision_mode".into(), json!(self.mode));
+        }
+        done.insert("stage_workers".into(), Value::Object(self.map(widths)));
+        done.insert("stage_device".into(), json!(asked_devices));
+        done.insert(
+            "target_window_seconds".into(),
+            float_value(QUICK_TARGET_SECONDS),
+        );
+        done.insert(
+            "limit_window_seconds".into(),
+            float_value(self.config.rules.min_window_seconds),
+        );
+        let (rss, vram) = self.peaks();
+        done.insert("peak_rss_mb".into(), rss);
+        done.insert("peak_vram_mb".into(), vram);
+        done.insert("evidence".into(), json!(bunko_proto::BENCH_EVIDENCE));
+        done.insert(
+            "request".into(),
+            json!({
+                "bid": self.op.bid,
+                "precision_only": self.op.precision_only,
+                "spec": self.op.spec,
+                "mode": BENCH_QUICK,
+            }),
+        );
+        self.check()?;
+        self.emit(Event::BenchDone {
+            bid: self.bid(),
+            detail: done,
+        });
+        Ok(())
     }
 
     /// Say `bench_done`: the result, what each phase covered and whether the search
