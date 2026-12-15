@@ -22,11 +22,35 @@
 - **The main database's write-ahead log is held to 8 MiB** after each checkpoint,
   as the analytics database's already was, instead of keeping the largest size it
   ever reached.
+- **A cloud library's cache budgets are sized to the disk.** `cache_mb`, `spool_gb`,
+  `outbox_hold_mb` and `outbox_max_gb` are no longer fixed at 1 GiB, 4 GiB, 2 GiB and
+  8 GiB when not set: each is a share of the disk Bunko's data is on, at most the old
+  value, so they fit a 10 GB disk. Bunko also keeps 5 % of that disk free (between
+  256 MiB and 2 GiB). Below that it deletes unused cached files first, then serves
+  without caching and refuses uploads with `507`. A value equal to the old default
+  counts as not set. `mokuro-bunko doctor` checks the disk. See "Disk space for a
+  cloud library" in `docs/configuration.md`.
 - **Dependencies are up to date.** bcrypt 0.19 (passwords set with any earlier
   release, 0.5.x included, sign in as before) and nine smaller updates, plus the image
   the libtorch packs are built in.
 
 ### Fixed
+- **A cloud library no longer fills a small server's disk.**
+  - The library index kept a 256 KiB copy of the end of every archive it had read,
+    where only the archive's directory (usually a few KiB) was needed. On a large
+    library this made the index grow to gigabytes. It now keeps only the
+    directory. Rows written by earlier builds are trimmed in the background, in
+    small steps that need almost no free space and resume after a restart. The file
+    then gives the space back once there is room to rewrite it; until then the
+    storage status says how much room that takes.
+  - `outbox_hold_mb` and `outbox_max_gb` were ignored: the outbox always used
+    2 GiB and 8 GiB. They now apply.
+- **A full disk no longer turns into server errors.** When a write fails because
+  the disk is full, Bunko frees cached files and tries once more. If there is
+  still no room, reads go on without caching, OCR waits, and uploads are answered
+  with `507 Insufficient Storage` instead of `500`. Everything resumes by itself
+  once there is room, without a restart. The admin panel and
+  `mokuro-bunko library status` show the disk's state.
 - **The admin panel shows an update under way instead of offering it again.** While
   an automatic update waited for running OCR volumes, downloaded or restarted the
   server, the Updates card on the Status tab still showed "Update and restart", and

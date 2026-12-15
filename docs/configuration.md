@@ -144,10 +144,10 @@ storage:
     folder: mokuro-reader   # the library folder in the cloud account
     path: null              # backend folder: the library folder, e.g. /srv/manga or D:\Manga
     webdav: {url: null, username: null, allow_http: false}
-    cache_mb: 1024
-    spool_gb: 4
-    outbox_hold_mb: 2048
-    outbox_max_gb: 8
+    cache_mb: null          # the four budgets: null = sized to the disk
+    spool_gb: null
+    outbox_hold_mb: null
+    outbox_max_gb: null
     quiet_s: 120
     poll: {active_s: null, idle_s: null}
     drive_background_units_per_min: 20000
@@ -169,10 +169,10 @@ storage:
 | `webdav.url` | string | — | The WebDAV server's folder URL; required for `webdav`. `http://` is refused unless `webdav.allow_http` is `true`, except for a server on this machine (`localhost`, `127.0.0.0/8`, `[::1]`). `MOKURO_WEBDAV_URL`. |
 | `webdav.username` | string | — | `MOKURO_WEBDAV_USERNAME`. |
 | `webdav.allow_http` | boolean | `false` | Allow a plain `http://` URL (the password then travels unencrypted). Not needed for a loopback host (`localhost`, `127.0.0.0/8`, `[::1]`). `MOKURO_WEBDAV_ALLOW_HTTP`. |
-| `cache_mb` | integer | `1024` | Local cache of cloud files, in MiB. |
-| `spool_gb` | integer | `4` | Room for archives being OCR'd, in GiB; at least 2 × OCR lanes × the largest archive. |
-| `outbox_hold_mb` | integer | `2048` | New OCR claims wait while this many MiB of results are still uploading. At most `outbox_max_gb`. |
-| `outbox_max_gb` | integer | `8` | Uploads beyond this many GiB in the outbox are refused. |
+| `cache_mb` | integer | sized to the disk | Local cache of small cloud files (sidecars, JSON), in MiB. Not set: 5 % of the disk, at most 1024. |
+| `spool_gb` | integer | sized to the disk | Room for whole archives being OCR'd or read through, in GiB; at least 2 × OCR lanes × the largest archive. Not set: 15 % of the disk, at most 4. |
+| `outbox_hold_mb` | integer | sized to the disk | New OCR claims wait while this many MiB of results are still uploading. At most `outbox_max_gb`. Not set: a quarter of the outbox's maximum, at most 2048. |
+| `outbox_max_gb` | integer | sized to the disk | Uploads beyond this many GiB waiting in the outbox are refused. Not set: 15 % of the disk, at most 8. |
 | `quiet_s` | integer | `120` | Seconds a removed file counts as recently removed (a reader replacing a file deletes it first). |
 | `poll.active_s`, `poll.idle_s` | integer | provider default | How often the cloud folder is checked for changes, while busy and while idle. A library folder is watched, so changes usually show within seconds; these are its fallback (60 s and 300 s), for network shares and Docker Desktop, where the watcher sees nothing. |
 | `drive_background_units_per_min` | integer | `20000` | Google Drive API quota units per minute for background work. |
@@ -182,6 +182,46 @@ storage:
 | `google_project` | string | `release` | Which Mokuro Reader's Google project Bunko signs in with, so it sees that reader's Drive files: `release` (reader.mokuro.app) or `beta`. `MOKURO_GOOGLE_PROJECT`. Becomes `custom` by itself when `oauth.google` is set; `custom` without it is refused. |
 | `oauth.google.*` | string | — | Your own Google OAuth clients, replacing both built-in ones: `client_id` + `client_secret` (Desktop client, browser sign-in on this machine) and `device_client_id` + `device_client_secret` ("TVs and Limited Input" client, sign-in with a code). Either pair may be left out; that sign-in flow is then unavailable. An id without its secret (or the reverse) is refused. |
 | `oauth.microsoft.client_id` | string | — | Your own Microsoft app registration for OneDrive: a public client with the "Mobile and desktop" redirect `http://localhost` (any port is used at sign-in). |
+
+#### Disk space for a cloud library
+
+A cloud library (any backend other than `local`) keeps a local copy of what it
+needs under `base_path/cloud/`: small files it has read, whole archives while they
+are OCR'd or read through, the archives' directories (so a listing or a page count
+does not download them again), the library index, and results waiting to upload.
+Each has a budget, and Bunko keeps part of the disk free on top of them.
+
+- **Budgets.** The four settings above are sized to the disk Bunko's data is on
+  when they are not set: the smaller of the share in the table and the former
+  default. The archive directories get 2 % of the disk, at most 256 MiB. On a disk
+  of 40 GB or more the budgets are the former defaults; on a small one they shrink
+  with it. A value equal to the former default (`cache_mb: 1024`, `spool_gb: 4`,
+  `outbox_hold_mb: 2048`, `outbox_max_gb: 8`) is treated as "not set"; write any
+  other number to pin it. Such a value is dropped from `config.yaml` the next time
+  Bunko saves it. A budget lowered below what is already stored takes effect at the
+  next start: the least recently used files go first.
+- **Free space.** Bunko keeps 5 % of the disk free, at least 256 MiB and at most
+  2 GiB. When the free space falls below that, because the library grew or another
+  program filled the disk, Bunko first deletes cached archives that nothing is
+  using, then cached small files, least recently used first. An archive being read
+  or OCR'd is never deleted. If that does not make room, the library is served
+  without caching new files, OCR waits for room, and uploads are refused with
+  `507 Insufficient Storage` (the uploader keeps its file and can retry).
+- **A full disk.** If a write fails because the disk is full anyway, Bunko frees
+  what it can and tries once more. It does not stop: reads go on, uploads get
+  `507`, and everything resumes by itself once there is room. No restart is needed.
+- **Where to see it.** The admin panel's storage status and
+  `mokuro-bunko library status` show the disk's free space, the space Bunko keeps
+  free, its state (`ok`, `low` or `full`) and each part's size against its budget.
+  `mokuro-bunko doctor` warns when the disk is under the floor, or when budgets set
+  in `config.yaml` add up to more than the disk.
+
+**A small server** (a VPS with a 10 to 20 GB disk) needs no settings: leave the four
+budgets out and Bunko sizes them to the disk. Set one only to pin it, for example a
+larger `spool_gb` on a server that OCRs big archives on a disk with room to spare.
+The index file can be larger than its contents after an upgrade from an earlier
+0.8 build. Bunko shrinks it in the background once there is room for the
+rewrite, and the storage status says how much room that needs meanwhile.
 
 **Changing the library source.** Open **Settings → Setup wizard**. On the **Library** step, choose **Change provider**. This signs out of the current provider immediately, even if you close setup. Bunko keeps unfinished uploads on this computer so it can resume them when you reconnect the same library. Your books stay in place. Select a new source or choose the same provider to sign in with a different account, then select **Save and switch library** after reviewing the new location.
 
