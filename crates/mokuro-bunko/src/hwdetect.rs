@@ -22,16 +22,9 @@
 use bunko_update::tools::Windowless;
 use std::path::Path;
 
-/// CUDA 13.0 needs this NVIDIA driver (Linux 580.65.06, Windows 580.88).
-pub const MIN_NVIDIA_DRIVER: (u32, u32) = (580, 65);
-
-/// ROCm architectures the rocm7.1 pack carries kernels for (packaging spec), and the
-/// RDNA2 parts that run gfx1030 kernels with `HSA_OVERRIDE_GFX_VERSION=10.3.0` (which
-/// the backend sets itself when the variable is unset: `bunko_torch::abi::prepare_rocm_env`).
-pub const ROCM_ARCHS: &[&str] = &[
-    "gfx1030", "gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201",
-];
-const ROCM_OVERRIDE_1030: &[&str] = &["gfx1031", "gfx1032", "gfx1034"];
+// Which GPUs the libtorch packs cover: shared with the OCR runtime's Vulkan device filter.
+pub use bunko_core::gpu_packs::{MIN_NVIDIA_DRIVER, ROCM_ARCHS};
+use bunko_core::gpu_packs::{ROCM_OVERRIDE_1030, driver_ok, rocm_covers};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Hardware {
@@ -446,13 +439,6 @@ pub fn parse_nvidia_proc(text: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn driver_ok(v: &str) -> bool {
-    let mut it = v.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
-    let major = it.next().unwrap_or(0);
-    let minor = it.next().unwrap_or(0);
-    (major, minor) >= MIN_NVIDIA_DRIVER || (cfg!(windows) && major >= 580)
-}
-
 /// KFD topology: each GPU node's `properties` has `gfx_target_version 120001`
 /// (major * 10000 + minor * 100 + stepping, minor/stepping printed in hex: gfx1201,
 /// gfx90a). CPU nodes say 0.
@@ -585,11 +571,6 @@ pub fn vulkan_wanted(pref: &str, hw: &Hardware, target: &str) -> Option<String> 
     }
 }
 
-/// Whether the rocm7.1 pack runs AMD architecture `gfx` (natively or as gfx1030).
-fn rocm_covers(gfx: &str) -> bool {
-    ROCM_ARCHS.contains(&gfx) || ROCM_OVERRIDE_1030.contains(&gfx)
-}
-
 /// NVIDIA's part of [`choose`]: `cu130`, or `cpu` for a driver too old for CUDA 13;
 /// None without an NVIDIA driver (or on a target without cu130 packs).
 fn nvidia_choice(hw: &Hardware, target: &str) -> Option<Choice> {
@@ -685,8 +666,8 @@ fn vulkan_only_choice(hw: &Hardware, target: &str) -> Option<Choice> {
             labels(&hw.vulkan_gpus)
         ),
         hint: Some(
-            "The Vulkan pack (ncnn) reads on this GPU; the CPU pack is the floor \
-             the machine's benchmark measures it against."
+            "The Vulkan pack (ncnn) reads on this GPU; the CPU pack is the floor, \
+             for what ncnn cannot read."
                 .into(),
         ),
     })

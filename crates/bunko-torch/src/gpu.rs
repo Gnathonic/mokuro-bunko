@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::abi::{
-    DeviceEntry, core_libraries, foreign_libraries, gfx_from_override, gfx_from_target_version,
+    DeviceEntry, core_libraries, foreign_libraries, gfx_from_override, kfd_gfx_for_pci,
     umbrella_library,
 };
 
@@ -315,35 +315,6 @@ fn probe_hip(out: &mut [DeviceEntry]) -> Result<(), String> {
     Ok(())
 }
 
-/// PCI id `0000:03:00.0` → (domain, KFD `location_id` = bus<<8 | dev<<3 | fn).
-pub fn pci_location(id: &str) -> Option<(u32, u32)> {
-    let (dom, rest) = id.split_once(':')?;
-    let (bus, rest) = rest.split_once(':')?;
-    let (dev, func) = rest.split_once('.')?;
-    let h = |s: &str| u32::from_str_radix(s, 16).ok();
-    Some((h(dom)?, (h(bus)? << 8) | (h(dev)? << 3) | h(func)?))
-}
-
-fn kfd_gfx_for_pci(id: &str) -> Option<String> {
-    let (domain, location) = pci_location(id)?;
-    let nodes = std::fs::read_dir("/sys/class/kfd/kfd/topology/nodes").ok()?;
-    for node in nodes.flatten() {
-        let Ok(props) = std::fs::read_to_string(node.path().join("properties")) else {
-            continue;
-        };
-        let field = |k: &str| {
-            props.lines().find_map(|l| {
-                let (key, v) = l.split_once(' ')?;
-                (key == k).then(|| v.trim().parse::<u32>().ok()).flatten()
-            })
-        };
-        if field("location_id") == Some(location) && field("domain").unwrap_or(0) == domain {
-            return field("gfx_target_version").and_then(gfx_from_target_version);
-        }
-    }
-    None
-}
-
 /// The CPU entry: model name, architecture, the ISA features that decide which compiled
 /// CPU package runs, and the formats (bf16 only where the CPU computes it natively).
 pub fn cpu_entry() -> DeviceEntry {
@@ -467,6 +438,7 @@ fn cpu_isa() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::abi::{gfx_from_target_version, pci_location};
 
     #[test]
     fn gfx_names() {

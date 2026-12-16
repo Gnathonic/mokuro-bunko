@@ -8,17 +8,21 @@
     runtimes are no longer benchmarked there or kept as a fallback, and a machine with
     only such GPUs no longer downloads the Vulkan pack or its models. If that pack
     cannot start, OCR reads on the CPU, as it does on any machine whose GPU route fails.
-  - Cards that no pack covers (AMD Polaris, Vega and RX 5000 on Linux, AMD and Intel
-    on Windows, NVIDIA with a driver too old for the CUDA pack) still get the Vulkan
-    pack, which now runs ncnn alone.
+  - Cards that no pack covers (AMD Polaris, Vega and RX 5000 on Linux, NVIDIA with a
+    driver too old for the CUDA pack on Linux, AMD and Intel on Windows) still get the
+    Vulkan pack automatically, which now runs ncnn alone. An AMD card the ROCm pack
+    has nothing for gets it even beside one it covers.
   - `ocr.backend: vulkan` still forces the Vulkan pack on any GPU it can drive.
   - WebGPU, the pack's second runtime, is gone, so the pack no longer ships Dawn.
     A config that still says `webgpu` as `ocr.backend` loads, is read as `vulkan`,
     and logs one line saying so. A benchmark result that picked WebGPU is no longer
     used: the benchmark runs again, or the default applies.
-  - `ocr.vulkan_backends` (and `MOKURO_VULKAN_BACKENDS`) is no longer a setting. A
-    config that still has it, whatever it lists, loads, logs one line and ignores it.
-    Where ncnn fails its self-test or a read on a GPU, that GPU reads on the CPU.
+  - `ocr.vulkan_backends` is no longer a setting, nor its variables: the library's
+    `MOKURO_OCR_VULKAN_BACKENDS` and the processor's `MOKURO_VULKAN_BACKENDS`. A config
+    that still has it, whatever it lists, loads, logs one line and ignores it.
+  - Where ncnn fails its self-test on a GPU, that GPU reads on the CPU. A read that
+    fails during a volume ends that OCR session without saving the volume, which is
+    tried again later, on the CPU.
 - **Automatic tuning looks at its own results again.** With `ocr.autobench` on (the
   default), a machine's automatic tuning is no longer kept forever. Each case below
   runs the usual automatic benchmark again:

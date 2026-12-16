@@ -1243,6 +1243,7 @@ over it before OCR uses the backend.
 | `auto` | The installed pack's GPUs, else the CPU. `install-ocr` and the background install pick the pack for the GPU found (`cu130` for NVIDIA with driver 580 or newer, `rocm7.1` for AMD, else `cpu`), but keep a variant picked by hand while the hardware stays the same (see [`install-ocr`](#install-ocr)). |
 | `cuda` | NVIDIA GPUs (the `cu130` pack): Turing (GTX 16xx / RTX 20xx) or newer, driver 580 or newer. Nothing else to install: the pack brings the CUDA libraries. |
 | `rocm` | AMD GPUs on Linux (the `rocm7.1` pack): Radeon RX 6000 (gfx1030; RX 6600/6700 too: `HSA_OVERRIDE_GFX_VERSION=10.3.0` is set automatically), RX 7000, RX 9000. Needs `libnuma` from the system (Debian/Ubuntu: `libnuma-dev`). |
+| `vulkan` | Every GPU the Vulkan pack serves, read with ncnn (fp32), even one a CUDA or ROCm pack covers; libtorch's `cpu` pack is the floor. With `auto` the Vulkan pack is only used, and only fetched, for GPUs no libtorch pack covers (AMD Polaris, Vega and RX 5000 on Linux, NVIDIA with a driver too old for CUDA 13 on Linux, AMD and Intel on Windows). |
 | `cpu` | CPU only (slower). `install-ocr` installs the `cpu` pack even with a GPU present (an installed GPU pack is kept and runs on the CPU). |
 | `skip` | This server runs no OCR of its own, the same as `local_processing: false`. The Docker image then installs nothing. |
 
@@ -2178,8 +2179,8 @@ while that runs.
 
 A 0.5 `ocr:` section in the file (`ocr.backend` chose a torch build) is
 accepted and ignored. The processor uses every device its backend pack and
-hardware can run; `MOKURO_OCR_BACKEND` (`cuda`, `rocm`, `cpu`) in its
-environment narrows that (`processor setup --backend` is accepted for 0.5
+hardware can run; `MOKURO_OCR_BACKEND` (`cuda`, `rocm`, `vulkan`, `cpu`) in
+its environment narrows that (`processor setup --backend` is accepted for 0.5
 scripts and only says so). `processor serve` installs a missing pack in the
 background and is not available until it finishes (with
 `MOKURO_OCR_AUTO_INSTALL=false` it reports the pack missing instead).

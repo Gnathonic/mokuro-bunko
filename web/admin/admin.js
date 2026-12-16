@@ -6079,7 +6079,7 @@ function renderMachineVulkan(v) {
     row.hidden = false;
     const head = document.createElement('div');
     head.textContent = v.mode === 'pinned'
-        ? 'ocr.backend is vulkan: ncnn on every GPU the pack serves, no benchmark.'
+        ? 'ocr.backend is vulkan: ncnn on every GPU the pack serves.'
         : 'ncnn on the GPUs no libtorch pack covers.';
     const items = (v.devices || []).map((d) => {
         const div = document.createElement('div');

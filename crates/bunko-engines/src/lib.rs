@@ -471,11 +471,12 @@ impl EnginePipeline {
             gpu,
             self.store.locate_vulkan_golden(engine).as_deref(),
             self.store.locate_vulkan(engine, vulkan::RUNTIME),
-        )?;
-        if !self.store.vulkan_obtainable(engine, vulkan::RUNTIME) {
-            return None;
-        }
-        vb.store.verdict(&c.key).is_none_or(|v| v.pass).then_some(c)
+        );
+        usable_candidate(
+            c,
+            || self.store.vulkan_obtainable(engine, vulkan::RUNTIME),
+            |k| vb.store.verdict(k),
+        )
     }
 
     /// The formats the Vulkan route gives a Vulkan GPU: `fp32` where ncnn runs `engine`
@@ -634,7 +635,7 @@ impl EnginePipeline {
                     by.entry(f).or_default().push(engine.to_string());
                 }
             }
-            add_vulkan_formats(d, by, &recognizers);
+            set_vulkan_formats(d, by, &recognizers);
         }
         devices
     }
@@ -2333,16 +2334,19 @@ fn gpu_then_cpu_error(engine: &str, gpu: &str, on_gpu: &str, on_cpu: &str) -> St
     format!("{engine} could not start on {gpu}: {on_gpu}; nor on the CPU: {on_cpu}")
 }
 
-/// Add the Vulkan route's formats of a Vulkan GPU (`by`: format → the engines ncnn
-/// runs in it there) to its catalog entry. A format only some of `recognizers`
-/// run there (the text-box engines have no Vulkan runtime) lists those engines in
-/// `format_engines`, so the library and the benchmark offer it to them only.
+/// Set a Vulkan GPU's catalog formats to the Vulkan route's (`by`: format → the engines
+/// ncnn runs in it there): none when ncnn runs no engine there, whatever the entry was
+/// seeded with. A format only some of `recognizers` run there (the text-box engines have
+/// no Vulkan runtime) lists those engines in `format_engines`, so the library and the
+/// benchmark offer it to them only.
 #[cfg_attr(not(feature = "torch"), allow(dead_code))]
-fn add_vulkan_formats(
+fn set_vulkan_formats(
     d: &mut Device,
     by: std::collections::BTreeMap<&'static str, Vec<String>>,
     recognizers: &[&str],
 ) {
+    d.formats.clear();
+    d.format_engines.clear();
     for (f, engines) in by {
         let mut serving: Vec<String> = d.format_engines.get(f).cloned().unwrap_or_default();
         for e in engines {
@@ -2360,6 +2364,18 @@ fn add_vulkan_formats(
             d.format_engines.remove(f);
         }
     }
+}
+
+/// ncnn's `candidate` for an (engine, GPU) when it is usable: its files `obtainable`
+/// and then, only then, its `verdict` not a failure.
+#[cfg(feature = "torch")]
+fn usable_candidate(
+    candidate: Option<vulkan::Candidate>,
+    obtainable: impl FnOnce() -> bool,
+    verdict: impl FnOnce(&str) -> Option<vulkan::Verdict>,
+) -> Option<vulkan::Candidate> {
+    let c = candidate?;
+    (obtainable() && verdict(&c.key).is_none_or(|v| v.pass)).then_some(c)
 }
 
 /// The formats a text-box engine's libtorch packages are built in (never bf16):
@@ -2790,7 +2806,7 @@ mod backends_dirs_tests {
             provider: Some("vulkan".into()),
             ..Default::default()
         };
-        add_vulkan_formats(
+        set_vulkan_formats(
             &mut d,
             by(&[("fp32", &["hayai-nova", "paddle-manga"])]),
             &all,
@@ -2806,7 +2822,7 @@ mod backends_dirs_tests {
             provider: Some("vulkan".into()),
             ..Default::default()
         };
-        add_vulkan_formats(&mut d, by(&[("fp32", &["hayai-nova"])]), &all);
+        set_vulkan_formats(&mut d, by(&[("fp32", &["hayai-nova"])]), &all);
         assert_eq!(d.formats, ["fp32"]);
         assert_eq!(
             d.format_engines.get("fp32"),
@@ -2818,13 +2834,84 @@ mod backends_dirs_tests {
             provider: Some("vulkan".into()),
             ..Default::default()
         };
-        add_vulkan_formats(
+        set_vulkan_formats(
             &mut d,
             by(&[("fp32", &["hayai-nova", "paddle-manga"])]),
             &["hayai-nova", "paddle-manga"],
         );
         assert_eq!(d.formats, ["fp32"]);
         assert!(d.format_engines.is_empty());
+    }
+
+    /// Review I4: a Vulkan GPU's entry is seeded with `fp32` (`devices`); where ncnn runs
+    /// no engine (both verdicts failed, an old pack serving it with WebGPU only) it must
+    /// list no format at all, or the server sees a GPU with fp32 and refuses a row the
+    /// CPU would run. Where one engine remains, fp32 is that engine's alone.
+    #[test]
+    fn a_vulkan_gpu_ncnn_runs_nothing_on_lists_no_format() {
+        let all = ["hayai-nova", "paddle-manga", "charspot-small", "nar-small"];
+        let seeded = || Device {
+            id: "gpu:1".into(),
+            formats: vec!["fp32".into()],
+            provider: Some("vulkan".into()),
+            ..Default::default()
+        };
+        let mut d = seeded();
+        set_vulkan_formats(&mut d, Default::default(), &all);
+        assert!(d.formats.is_empty(), "{:?}", d.formats);
+        assert!(d.format_engines.is_empty());
+        let mut d = seeded();
+        let one = [("fp32", vec!["paddle-manga".to_string()])]
+            .into_iter()
+            .collect();
+        set_vulkan_formats(&mut d, one, &all);
+        assert_eq!(d.formats, ["fp32"]);
+        assert_eq!(
+            d.format_engines.get("fp32"),
+            Some(&vec!["paddle-manga".to_string()])
+        );
+    }
+
+    /// ncnn is judged by its files first, and its verdict is read only then (one read);
+    /// a failed verdict leaves the GPU without it, and so without a format (above).
+    #[cfg(feature = "torch")]
+    #[test]
+    fn ncnn_is_judged_by_its_files_before_its_verdict() {
+        let cand = || {
+            Some(vulkan::Candidate {
+                model_dir: None,
+                key: "key".into(),
+            })
+        };
+        let failed = vulkan::Verdict {
+            pass: false,
+            reason: "self-test failed".into(),
+            runtime: "ncnn".into(),
+            engine: "hayai-nova".into(),
+            device: "gpu:0".into(),
+            at: 0,
+        };
+        let log = std::cell::RefCell::new(Vec::<&str>::new());
+        let judge = |files: bool, verdict: Option<vulkan::Verdict>| {
+            log.borrow_mut().clear();
+            let r = usable_candidate(
+                cand(),
+                || {
+                    log.borrow_mut().push("files");
+                    files
+                },
+                |_| {
+                    log.borrow_mut().push("verdict");
+                    verdict
+                },
+            );
+            (r.is_some(), log.borrow().clone())
+        };
+        assert_eq!(judge(true, None), (true, vec!["files", "verdict"]));
+        assert_eq!(judge(false, None), (false, vec!["files"]));
+        assert_eq!(judge(true, Some(failed)), (false, vec!["files", "verdict"]));
+        // No candidate (the pack's ncnn does not serve the GPU): nothing is looked up.
+        assert!(usable_candidate(None, || unreachable!(), |_| unreachable!()).is_none());
     }
 
     #[test]

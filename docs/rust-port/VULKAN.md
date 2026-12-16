@@ -87,35 +87,49 @@ complexity. Where a CUDA or ROCm pack covers a card, neither Vulkan runtime came
 pack's best format, so there the pack's formats are the only GPU candidates; the Vulkan
 runtimes serve the cards no libtorch pack covers, where the alternative is the CPU.
 
-* **Where.** With `ocr.backend: auto` a GPU the libtorch pack lists (the same PCI address)
-  reads with libtorch alone: ncnn is no candidate there, no fallback, and none of its
+* **Where.** With `ocr.backend: auto` a GPU a libtorch pack covers (below) reads with
+  libtorch alone: ncnn is no candidate there, no fallback, and none of its
   graphs is fetched. A GPU only the Vulkan pack drives (Polaris, Vega, RDNA1,
   an NVIDIA card whose driver is too old for CUDA 13, AMD/Intel on Windows, ...) is
   `gpu:<n>` after the libtorch GPUs, provider `vulkan`, format `fp32` (read with ncnn).
-* **Benchmark.** The machine's existing benchmark measures them (bunko-sched
-  `needs_bench`), with the CPU as the floor. Same sample, same trial rules, same 5% tie.
-  Until a machine has benchmarked, ncnn serves once it passes its self-test, so OCR starts
-  at once. A pick named `fp32@ncnn` (older processors and stored results; bunko-sched
-  `BACKEND_SEP`) still parses and reads as `fp32` with ncnn.
+* **Placement.** With `auto` such a GPU is placed like any GPU with a format: hayai-nova
+  and paddle-manga read there with ncnn once it passes its self-test, and on the CPU
+  only where ncnn has no route. No benchmark races ncnn against the CPU: one plain `fp32`
+  calls for no precision trial (bunko-sched `needs_bench`), and the GPU-versus-CPU trial
+  is the text-box engines' alone (`engine_candidates`). The machine's benchmark still
+  tunes the pool widths there, as on any device. A pick named `fp32@ncnn` (older
+  processors and stored results; bunko-sched `BACKEND_SEP`) still parses and reads as
+  `fp32` with ncnn.
 * **Skipped, not failed.** Where ncnn does not load or fails its self-test on a device, the
   device has no Vulkan format, with the reason (verdict cache) — no error to the user, it
   simply is no candidate, and what runs instead (the CPU) is decided as for any device
   without a GPU route. A stored pick the device no longer lists (`fp32@ncnn` from before a
   card counted as covered) is not usable, and the ordinary rule for that decides what
   runs.
-* **Overrides.** `ocr.backend: vulkan` pins ncnn (no benchmark); `cuda`/`rocm` pin
-  libtorch; `cpu` the CPU. `ocr.vulkan_backends` and `MOKURO_VULKAN_BACKENDS` are no
+* **Overrides.** `ocr.backend: vulkan` (a processor: `MOKURO_OCR_BACKEND=vulkan`) forces
+  ncnn on every GPU the pack serves, covered ones included; `cuda`/`rocm` pin libtorch;
+  `cpu` the CPU. `ocr.vulkan_backends` and `MOKURO_VULKAN_BACKENDS` are no
   longer used (0.8.1): a configuration that still has the key loads, says so once in the
   log and ignores it. This server's OCR worker gets `ocr.backend` from the server when it
   starts (the settings the server runs with, not the file's).
 * **Verdicts** are cached in `<backends>/vulkan-state.json` keyed by (runtime, pack release
   + `pack.json` stamp, driver, device UUID, engine, model files' sizes+mtimes): re-tested
   when any of them changes.
-* **Crash safety:** a marker is written before ncnn loads, self-tests and reads its first
-  batch; one left by a dead process demotes ncnn on that device at the next start
-  (`reap_crashes`; for this server's OCR, the next start of its OCR worker).
-* **Runtime failure** mid-volume: ncnn is demoted on that device and the read fails; the
-  session's GPU→CPU fallback applies.
+* **Covered** has one definition, the installer's (`bunko_core::gpu_packs`): an NVIDIA
+  card whose driver is new enough for CUDA 13, an AMD card whose architecture (from the
+  KFD topology, by PCI address) the ROCm pack carries. It does not depend on the libtorch
+  pack having started: a covered card whose pack fails reads on the CPU, and an AMD card
+  the ROCm pack has nothing for (gfx1010 beside a gfx1100) gets ncnn even when HIP lists
+  it. With `auto` only the cards that are not covered are offered to ncnn.
+* **Crash safety:** a marker is written while ncnn loads and self-tests, and again while
+  it reads its first batch; a clean open (an installer's start-up check) leaves none. One
+  left by a dead process demotes ncnn on that device at the next start (`reap_crashes`;
+  for this server's OCR, the next start of its OCR worker).
+* **Runtime failure** mid-volume: the first read that fails demotes ncnn on that device
+  and ends the session through its ordinary fatal path: nothing of the volume is written,
+  and the volume is offered again after the usual retry delay (a failure of the machine,
+  not of the volume: it is never parked). The next session on the device reads on the
+  CPU. There is no hand-over to the CPU inside a session.
 * **Downloads stay on demand.** `install-ocr` fetches the Vulkan pack first and the
   libtorch pack second on a machine with a GPU no libtorch pack covers
   (`hwdetect::vulkan_wanted`); a machine whose GPUs a libtorch pack covers fetches no Vulkan
@@ -127,7 +141,7 @@ runtimes serve the cards no libtorch pack covers, where the alternative is the C
   `install_ocr::Need::Extra`). The exception is a machine whose only GPU route it is
   (`Need::Extra { route: true }`: `ocr.backend: vulkan`, or a libtorch choice of `cpu`):
   its first fetch is waited for as an install is. ncnn's
-  graphs (0.6 GB for hayai-nova, 3.6 GB for paddle-manga) are fetched when a benchmark trial or a session first needs them
+  graphs (0.6 GB for hayai-nova, 3.6 GB for paddle-manga) are fetched when a session first needs them
   (`models download` on a Vulkan-only GPU fetches them too).
 * **Windows.** Windows lists its GPUs through DXGI: AMD and Intel adapters (no libtorch GPU
   pack exists for them there) get the Vulkan pack and the CPU pack as the floor, NVIDIA goes
@@ -146,7 +160,10 @@ the reference and is not self-tested. hayai-nova's goldens are read at patch bud
 recognizer for 256 or 384 self-tests a load at 512 first, then loads at its own budget, and
 the verdict serves every budget. A pack from before 0.8.0 refuses budgets other than 512
 (0.8.0 loads no such pack: it installs its own; a development pack can still be one);
-that refusal is no verdict against ncnn (the session asks for a pack update).
+that refusal is no verdict against ncnn (the session asks for a pack update). Without
+the goldens file (an offline copy that lacks it) ncnn reads unverified: the log warns
+"no self-test file, not verified", and no verdict is stored, so the self-test runs
+once the file is there.
 
 Checking ncnn by hand: `MOKURO_VULKAN_PACK=… MOKURO_VULKAN_MODELS_DIR=…
 cargo run -p bunko-engines --example vulkan_check -- check hayai-nova <golden.json>
@@ -155,12 +172,11 @@ crops that read differently are listed, not failed).
 
 ## 6. Surfaces and tests
 
-* `doctor` ("Vulkan runtimes"): the pack, the mode (benchmark candidates / pinned), per
+* `doctor` ("Vulkan runtimes"): the pack, the mode (automatic / forced), per
   Vulkan GPU its driver (RADV or not), ncnn for each engine as candidate or skipped with
   the reason, and where a crash demoted it.
 * Admin → This server: "GPU runtimes" row (the same report); "Run it on" offers
-  Vulkan (ncnn). The benchmark's trials and winner are in the generations' precision
-  view, as every precision trial.
+  Vulkan (ncnn).
 * `install-ocr`: `--variant vulkan`; with a GPU, `--if-needed` installs the Vulkan pack
   first (never fatal) then the libtorch pack. The background installer fetches it
   separately, so a missing Vulkan pack never holds a machine whose libtorch pack works.

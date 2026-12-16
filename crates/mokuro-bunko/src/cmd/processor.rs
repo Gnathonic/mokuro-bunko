@@ -41,15 +41,9 @@ pub fn run(ctx: &Ctx, cmd: ProcessorCmd) -> CmdResult {
 /// packs: `MOKURO_BACKENDS_DIR`, `<storage>/backends`, then the library storage's
 /// (`install-ocr` without `--processor` on this machine put it there).
 fn pipeline(storage: &Path, sessions: u32) -> EnginePipeline {
-    let mut webgpu = false;
-    let backend = std::env::var("MOKURO_OCR_BACKEND")
-        .map(|b| {
-            let (b, gone) = bunko_core::config::backend_without_webgpu(&b);
-            webgpu |= gone;
-            Backend::parse(&b)
-        })
-        .unwrap_or(Backend::Auto);
-    let mut config = EngineConfig::new(storage.join("models"), backend);
+    let (backend, webgpu) =
+        crate::ocr_target::processor_backend(std::env::var("MOKURO_OCR_BACKEND").ok());
+    let mut config = EngineConfig::new(storage.join("models"), Backend::parse(&backend));
     config.jobs = sessions.max(1) as usize;
     if std::env::var_os("MOKURO_VULKAN_BACKENDS").is_some() {
         tracing::warn!(

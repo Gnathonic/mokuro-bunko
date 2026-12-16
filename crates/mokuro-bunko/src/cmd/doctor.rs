@@ -202,9 +202,7 @@ fn processor_checks(ctx: &Ctx, flag: bool) -> Vec<Check> {
     if let Some(c) = check_packages(&target, &bunko_core::Config::default()) {
         results.push(c);
     }
-    let backend = std::env::var("MOKURO_OCR_BACKEND")
-        .map(|b| bunko_engines::Backend::parse(&b))
-        .unwrap_or(bunko_engines::Backend::Auto);
+    let backend = bunko_engines::Backend::parse(&target.backend_preference());
     if let Some(c) = check_vulkan(&target, backend) {
         results.push(c);
     }
@@ -448,9 +446,9 @@ fn check_vulkan(
         "{} ({}): {}",
         r.pack.clone().unwrap_or_default(),
         if r.mode == "pinned" {
-            "ocr.backend: vulkan, no benchmark"
+            "ocr.backend: vulkan: every GPU the pack serves"
         } else {
-            "candidates of the machine's benchmark"
+            "automatic: the GPUs no libtorch pack covers"
         },
         lines.join(" | ")
     );

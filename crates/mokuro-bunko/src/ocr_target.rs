@@ -43,6 +43,17 @@ pub struct OcrTarget {
     pub reason: String,
 }
 
+/// A processor's device preference from `MOKURO_OCR_BACKEND` (`raw`): unset or blank is
+/// `auto`; `webgpu`, removed in 0.8.1, is read as `vulkan` (the bool says so, for the one
+/// warning `processor serve` logs). What `processor serve`, `install-ocr`, `doctor` and
+/// `models` all go by.
+pub fn processor_backend(raw: Option<String>) -> (String, bool) {
+    match raw.filter(|b| !b.trim().is_empty()) {
+        Some(b) => bunko_core::config::backend_without_webgpu(&b),
+        None => ("auto".into(), false),
+    }
+}
+
 impl OcrTarget {
     pub fn models_dir(&self) -> PathBuf {
         self.storage.join("models")
@@ -61,14 +72,12 @@ impl OcrTarget {
 
     /// The owner's device preference (`ocr.backend`): the library's configuration
     /// (with its `MOKURO_OCR_BACKEND` override); for a processor `MOKURO_OCR_BACKEND`,
-    /// as `processor serve` reads it, else `auto` (what its hardware offers).
+    /// as `processor serve` reads it ([`processor_backend`]), else `auto` (what its
+    /// hardware offers).
     pub fn backend_preference(&self) -> String {
         match (&self.role, &self.library) {
             (Role::Library, Some(c)) => c.ocr.effective_backend().to_string(),
-            _ => std::env::var("MOKURO_OCR_BACKEND")
-                .ok()
-                .filter(|b| !b.trim().is_empty())
-                .unwrap_or_else(|| "auto".into()),
+            _ => processor_backend(std::env::var("MOKURO_OCR_BACKEND").ok()).0,
         }
     }
 
@@ -199,6 +208,27 @@ mod tests {
         assert_eq!(decide(false, true, true), Role::Library);
         assert_eq!(decide(false, true, false), Role::Library);
         assert_eq!(decide(false, false, false), Role::Library);
+    }
+
+    /// Review I2: a processor's `MOKURO_OCR_BACKEND=webgpu` is `vulkan` for every tool
+    /// that reads the preference (install-ocr then asks for the Vulkan pack), not an
+    /// unknown name that falls back to the ordinary libtorch choice.
+    #[test]
+    fn a_processors_webgpu_preference_is_vulkan_everywhere() {
+        assert_eq!(
+            processor_backend(Some("webgpu".into())),
+            ("vulkan".into(), true)
+        );
+        assert_eq!(processor_backend(Some(" WebGPU ".into())).0, "vulkan");
+        assert_eq!(
+            processor_backend(Some("rocm".into())),
+            ("rocm".into(), false)
+        );
+        assert_eq!(processor_backend(Some("  ".into())), ("auto".into(), false));
+        assert_eq!(processor_backend(None), ("auto".into(), false));
+        let hw = crate::hwdetect::Hardware::default();
+        let pref = processor_backend(Some("webgpu".into())).0;
+        assert!(crate::hwdetect::vulkan_wanted(&pref, &hw, "x86_64-unknown-linux-gnu").is_some());
     }
 
     #[test]

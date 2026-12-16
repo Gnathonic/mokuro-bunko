@@ -2,10 +2,10 @@
 //! read with the **Vulkan backend pack** (`<storage>/backends/vulkan-*`, crate
 //! `bunko-vulkan`) and its one runtime, ncnn.
 //!
-//! * Where: with `ocr.backend: auto` only on a GPU the libtorch pack does not list (a
-//!   card libtorch covers reads in libtorch's formats alone: ncnn is no candidate there,
-//!   no fallback, and nothing of its is fetched); with `ocr.backend: vulkan` on every GPU
-//!   the pack serves.
+//! * Where: with `ocr.backend: auto` only on a GPU no libtorch pack covers ([`covered`],
+//!   the installer's rule: a covered card reads in libtorch's formats alone, or on the
+//!   CPU when its pack does not start; ncnn is no candidate there and nothing of its is
+//!   fetched); with `ocr.backend: vulkan` on every GPU the pack serves.
 //! * Per (device, engine) ncnn is used when it loads **and passes the self-test** (the
 //!   engine's golden crops read into the golden texts) ([`select`]); otherwise the device
 //!   has no Vulkan route and the session's GPU→CPU fallback decides. Verdicts are cached
@@ -14,8 +14,9 @@
 //! * Crash safety: a marker is written before ncnn loads, self-tests and reads its first
 //!   batch, and cleared after. A marker left by a process that died demotes ncnn on that
 //!   device at the next start.
-//! * A read that fails during a volume demotes ncnn on that device ([`VulkanRecognizer`])
-//!   and the session falls back to the CPU (the caller's GPU→CPU fallback), saying why.
+//! * The first read that fails during a volume demotes ncnn on that device and breaks the
+//!   recognizer ([`VulkanRecognizer`]): the session ends with nothing published, and the
+//!   next one reads on the CPU.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -561,8 +562,8 @@ pub fn select(
             ),
         }
     }
-    // The marker stays until the first batch of a volume is read (`VulkanRecognizer`).
-    store.mark(&c.key, engine, &device.name, "reading its first batch");
+    // A clean open leaves no marker: the first read puts one up (`VulkanRecognizer`).
+    store.unmark(&c.key);
     Ok(reader)
 }
 
@@ -780,24 +781,21 @@ fn open(dirs: &[PathBuf]) -> Result<Arc<VulkanBackend>, String> {
 }
 
 impl VulkanBackend {
-    /// The pack's GPUs this host reads with under `backend`: with `auto` each one that no
-    /// libtorch GPU in `torch` is (the same PCI address: on a card libtorch's pack covers,
-    /// its formats are the only ones), with `vulkan` every one (the libtorch GPUs are not
-    /// used then); none otherwise.
+    /// The pack's GPUs this host reads with under `backend`: with `auto` each one no
+    /// libtorch pack covers ([`covered`]: on a covered card libtorch's formats are the only
+    /// ones, and the CPU reads when its pack does not start), with `vulkan` every one (the
+    /// libtorch GPUs are not used then); none otherwise.
     pub fn gpus(&self, backend: crate::Backend, torch: &[DeviceEntry]) -> Vec<DeviceEntry> {
         if !matches!(backend, crate::Backend::Auto | crate::Backend::Vulkan) {
             return Vec::new();
         }
-        let covered = |d: &DeviceEntry| {
-            backend == crate::Backend::Auto
-                && torch
-                    .iter()
-                    .any(|t| t.kind != "cpu" && t.pci.is_some() && t.pci == d.pci)
-        };
         self.report
             .devices
             .iter()
-            .filter(|d| !covered(d))
+            .filter(|d| {
+                backend == crate::Backend::Vulkan
+                    || !covered(d, torch, bunko_torch::abi::kfd_gfx_for_pci)
+            })
             .cloned()
             .collect()
     }
@@ -861,6 +859,46 @@ impl VulkanBackend {
     }
 }
 
+/// Whether a libtorch GPU pack covers the pack's GPU `d`, by the installer's rule
+/// (`bunko_core::gpu_packs`), whether or not that pack started: an NVIDIA card whose
+/// driver (as the Vulkan driver reports it) is new enough for CUDA 13; an AMD card whose
+/// architecture the ROCm pack carries, its `gfx` from the KFD topology (`kfd_gfx`, by PCI
+/// address), else from libtorch's entry for the same PCI address in `torch`. Any other
+/// card (Intel, an AMD card without a known `gfx`, NVIDIA without its own driver) is not.
+pub fn covered(
+    d: &DeviceEntry,
+    torch: &[DeviceEntry],
+    kfd_gfx: impl Fn(&str) -> Option<String>,
+) -> bool {
+    use bunko_core::gpu_packs::{driver_ok, rocm_covers};
+    let vendor = d.arch.split(':').next().unwrap_or("");
+    match vendor {
+        "10de" => d.driver.as_deref().is_some_and(|drv| {
+            let mut words = drv.split_whitespace();
+            words
+                .next()
+                .is_some_and(|w| w.eq_ignore_ascii_case("nvidia"))
+                && words
+                    .next()
+                    .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()) && driver_ok(v))
+        }),
+        "1002" => {
+            let Some(pci) = d.pci.as_deref() else {
+                return false;
+            };
+            kfd_gfx(pci)
+                .or_else(|| {
+                    torch
+                        .iter()
+                        .find(|t| t.kind != "cpu" && t.pci.as_deref() == Some(pci))
+                        .map(|t| t.arch.clone())
+                })
+                .is_some_and(|gfx| rocm_covers(&gfx))
+        }
+        _ => false,
+    }
+}
+
 /// A pack's identity beyond its release: `pack.json`'s size and modification time (a
 /// development pack rebuilt in place gets new verdicts).
 fn pack_stamp(dir: &Path) -> String {
@@ -882,8 +920,10 @@ fn file_stamp(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// A recognizer on a Vulkan GPU: reads with ncnn. A read that fails demotes ncnn on the
-/// device and returns the error (the session's GPU→CPU fallback takes over).
+/// A recognizer on a Vulkan GPU: reads with ncnn. The first read that fails demotes ncnn
+/// on the device and breaks the recognizer: that read and every later one return the
+/// error, and the session ends ([`Recognizer::broken`]) with nothing published; the next
+/// session reads on the CPU.
 pub struct VulkanRecognizer {
     store: Arc<VerdictStore>,
     engine: &'static str,
@@ -891,10 +931,10 @@ pub struct VulkanRecognizer {
     info: RecognizerInfo,
     reader: Box<dyn Reader>,
     key: String,
-    /// The crash marker is still up (cleared after the first batch, checked lock-free).
+    /// No read has started yet: the first one runs under the crash marker.
     first: AtomicBool,
-    /// A read failed and ncnn was demoted (once per recognizer).
-    demoted: AtomicBool,
+    /// Why a read failed (set once).
+    broken: Mutex<Option<String>>,
 }
 
 impl VulkanRecognizer {
@@ -924,31 +964,46 @@ impl VulkanRecognizer {
             reader,
             key: candidate.key,
             first: AtomicBool::new(true),
-            demoted: AtomicBool::new(false),
+            broken: Mutex::new(None),
         })
     }
 
     fn read_crops(&self, crops: &[&Rgb], caps: Option<&[u32]>) -> Result<Vec<String>, VlmError> {
+        if let Some(why) = self.broken() {
+            return Err(VlmError::Runtime(why));
+        }
         let raw: Vec<(&[u8], u32, u32)> = crops
             .iter()
             .map(|c| (c.data.as_slice(), c.width as u32, c.height as u32))
             .collect();
+        let first = self.first.swap(false, Ordering::AcqRel);
+        if first {
+            self.store.mark(
+                &self.key,
+                self.engine,
+                &self.dev.name,
+                "reading its first batch",
+            );
+        }
         match self.reader.read(&raw, caps) {
             Ok(t) => {
-                if self.first.swap(false, Ordering::AcqRel) {
+                if first {
                     self.store.unmark(&self.key);
                 }
                 Ok(t)
             }
             Err(e) => {
-                if !self.demoted.swap(true, Ordering::AcqRel) {
-                    warn!(
-                        "{} on {} with {RUNTIME} failed ({e}): demoted on this device",
-                        self.engine, self.dev.name
-                    );
+                let why = format!(
+                    "{} on {} with {RUNTIME} failed while reading ({e}): {RUNTIME} is demoted there, the next session reads on the CPU",
+                    self.engine, self.dev.name
+                );
+                let mut broken = self.broken.lock().unwrap_or_else(|p| p.into_inner());
+                if broken.is_none() {
+                    warn!("{why}");
                     demote(&self.store, &self.key, self.engine, &self.dev.name, &e);
+                    *broken = Some(why.clone());
                 }
-                Err(VlmError::Runtime(format!("{RUNTIME}: {e}")))
+                Err(VlmError::Runtime(why))
             }
         }
     }
@@ -974,6 +1029,13 @@ impl Recognizer for VulkanRecognizer {
             .then(|| CropSet::one(paddle_quad_crop(page, quad, SECOND_MARGIN_EM)))
     }
 
+    fn broken(&self) -> Option<String> {
+        self.broken
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
     fn read(&self, lines: &[CropSet], caps: Option<&[u32]>) -> Result<Vec<String>, VlmError> {
         let paddle = self.engine == crate::models::PADDLE;
         read_flat(lines, caps, self.info.default_max_tokens, |crops, caps| {
@@ -993,6 +1055,8 @@ mod tests {
         text: String,
         load_err: Option<String>,
         read_err_after: Option<usize>,
+        /// The process dies in this read and later ones (a driver crash: a panic here).
+        read_dies_after: Option<usize>,
         /// A pack from before 0.8.0: hayai-nova at patch budget 512 only (its text).
         budget_512_only: bool,
         loads: AtomicUsize,
@@ -1007,6 +1071,7 @@ mod tests {
                 text: text.into(),
                 load_err: None,
                 read_err_after: None,
+                read_dies_after: None,
                 budget_512_only: false,
                 loads: AtomicUsize::new(0),
                 budgets: Mutex::new(Vec::new()),
@@ -1018,6 +1083,7 @@ mod tests {
     struct FakeReader {
         text: String,
         fail_after: Option<usize>,
+        dies_after: Option<usize>,
         reads: Arc<AtomicUsize>,
     }
 
@@ -1028,6 +1094,9 @@ mod tests {
             _caps: Option<&[u32]>,
         ) -> Result<Vec<String>, String> {
             let n = self.reads.fetch_add(1, Ordering::SeqCst);
+            if self.dies_after.is_some_and(|f| n >= f) {
+                panic!("the driver crashed");
+            }
             if self.fail_after.is_some_and(|f| n >= f) {
                 return Err("VK_ERROR_DEVICE_LOST".into());
             }
@@ -1068,6 +1137,7 @@ mod tests {
             Ok(Box::new(FakeReader {
                 text: f.text.clone(),
                 fail_after: f.read_err_after,
+                dies_after: f.read_dies_after,
                 reads: f.reads.clone(),
             }))
         }
@@ -1284,19 +1354,52 @@ mod tests {
         assert_eq!(pid_alive(pid), Some(false));
     }
 
+    /// The recognizer of `ncnn` on `dev()` (self-tested against `golden("a")`).
+    fn start(
+        ncnn: &Arc<Fake>,
+        store: &Arc<VerdictStore>,
+        c: &Candidate,
+    ) -> Result<VulkanRecognizer, String> {
+        VulkanRecognizer::start(
+            &Ncnn(ncnn.clone()),
+            store.clone(),
+            "hayai-nova",
+            &dev(),
+            c.clone(),
+            LoadOptions::default(),
+            Some(&golden("a")),
+            info(),
+        )
+    }
+
+    fn two_lines() -> Vec<CropSet> {
+        let crop = Rgb::from_raw(2, 1, vec![0; 6]).unwrap();
+        vec![CropSet::one(crop.clone()), CropSet::one(crop)]
+    }
+
+    /// A process that died in ncnn's first read (a driver crash) left the marker: the
+    /// next start demotes ncnn on the device, and it is not loaded again.
     #[test]
-    fn a_crash_while_testing_demotes_ncnn_at_the_next_start() {
+    fn a_crash_in_the_first_read_demotes_ncnn_at_the_next_start() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join(STATE_FILE);
         let c = cand(tmp.path());
-        // A process selected ncnn and died before its first batch: the marker stays.
         {
-            let store = VerdictStore::new(path.clone());
-            pick(&Fake::new("a"), &store, &c, Some(&golden("a"))).unwrap();
+            let store = Arc::new(VerdictStore::new(path.clone()));
+            // Read 0 is the self-test; the process dies in read 1, the first page's.
+            let ncnn = Arc::new(Fake {
+                read_dies_after: Some(1),
+                ..Arc::into_inner(Fake::new("a")).unwrap()
+            });
+            let r = start(&ncnn, &store, &c).unwrap();
+            let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = r.read(&two_lines(), None);
+            }));
+            assert!(died.is_err());
             assert!(store.reap_crashes().is_empty(), "its own markers are live");
         }
         // The next process (a new token; on Linux the old pid is checked).
-        let store = VerdictStore::new(path);
+        let store = Arc::new(VerdictStore::new(path));
         let crashed = store.reap_crashes();
         assert_eq!(crashed.len(), 1, "{crashed:?}");
         assert!(crashed[0].reason.contains("reading its first batch"));
@@ -1308,61 +1411,141 @@ mod tests {
         assert!(store.reap_crashes().is_empty(), "reaped once");
     }
 
+    /// Review I3: a process that opens ncnn and closes again without reading (the
+    /// installer's start-up check) leaves no marker, so the next start finds nothing to
+    /// demote: the passed self-test stands.
     #[test]
-    fn a_read_failure_mid_volume_demotes_ncnn_and_fails_the_read() {
+    fn a_clean_open_and_close_leaves_no_marker() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = Arc::new(VerdictStore::new(tmp.path().join(STATE_FILE)));
-        // ncnn passes its self-test (read 0) and its first page (read 1), then the
-        // device is lost.
-        let ncnn = Arc::new(Fake {
-            read_err_after: Some(2),
-            ..Arc::into_inner(Fake::new("a")).unwrap()
-        });
+        let path = tmp.path().join(STATE_FILE);
         let c = cand(tmp.path());
-        let g = golden("a");
-        let r = VulkanRecognizer::start(
-            &Ncnn(ncnn.clone()),
-            store.clone(),
-            "hayai-nova",
-            &dev(),
-            c.clone(),
-            LoadOptions::default(),
-            Some(&g),
-            info(),
-        )
-        .unwrap();
-        let crop = Rgb::from_raw(2, 1, vec![0; 6]).unwrap();
-        let lines = vec![CropSet::one(crop.clone()), CropSet::one(crop)];
-        assert_eq!(r.read(&lines, None).unwrap(), vec!["a", "a"]);
-        let file = std::fs::read_to_string(tmp.path().join(STATE_FILE)).unwrap();
-        assert!(!file.contains("first batch"), "marker cleared: {file}");
-        // The device is lost: the read fails (the session's CPU fallback takes over)
-        // and ncnn is demoted on this device.
-        let err = r.read(&lines, None).err().unwrap().to_string();
-        assert!(err.contains("VK_ERROR_DEVICE_LOST"), "{err}");
-        let v = store.verdict(&c.key).unwrap();
-        assert!(
-            !v.pass && v.reason.contains("VK_ERROR_DEVICE_LOST"),
-            "{v:?}"
-        );
-        assert_eq!(
-            ncnn.loads.load(Ordering::SeqCst),
-            1,
-            "no reload, no other runtime"
-        );
-        // The next recognizer for the device does not start.
-        assert!(
-            VulkanRecognizer::start(
-                &Ncnn(ncnn.clone()),
-                store,
-                "hayai-nova",
-                &dev(),
-                c,
-                LoadOptions::default(),
-                Some(&g),
-                info(),
-            )
-            .is_err()
-        );
+        {
+            let store = Arc::new(VerdictStore::new(path.clone()));
+            drop(start(&Fake::new("a"), &store, &c).unwrap());
+        }
+        let store = Arc::new(VerdictStore::new(path));
+        assert!(store.reap_crashes().is_empty());
+        assert!(store.verdict(&c.key).unwrap().pass);
+        start(&Fake::new("a"), &store, &c).unwrap();
+    }
+
+    /// Review C1: the first read that fails, whether the first of the session or a
+    /// later one, demotes ncnn on the device and breaks the recognizer: every read after
+    /// it fails without touching the GPU, the session sees `broken()` and ends, and the
+    /// next session's recognizer does not start on the device (it opens on the CPU).
+    #[test]
+    fn a_failed_read_breaks_the_recognizer_and_the_next_open_skips_ncnn() {
+        for ok_reads in [0, 1] {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = Arc::new(VerdictStore::new(tmp.path().join(STATE_FILE)));
+            // Read 0 is the self-test; then `ok_reads` pages read before the device is lost.
+            let ncnn = Arc::new(Fake {
+                read_err_after: Some(1 + ok_reads),
+                ..Arc::into_inner(Fake::new("a")).unwrap()
+            });
+            let c = cand(tmp.path());
+            let r = start(&ncnn, &store, &c).unwrap();
+            assert_eq!(r.broken(), None);
+            for _ in 0..ok_reads {
+                assert_eq!(r.read(&two_lines(), None).unwrap(), vec!["a", "a"]);
+            }
+            let err = r.read(&two_lines(), None).err().unwrap().to_string();
+            assert!(err.contains("VK_ERROR_DEVICE_LOST"), "{err}");
+            let why = r.broken().expect("broken after a failed read");
+            assert!(why.contains("VK_ERROR_DEVICE_LOST"), "{why}");
+            // Later reads fail at once, without the GPU.
+            let reads = ncnn.reads.load(Ordering::SeqCst);
+            assert!(r.read(&two_lines(), None).is_err());
+            assert_eq!(ncnn.reads.load(Ordering::SeqCst), reads);
+            let v = store.verdict(&c.key).unwrap();
+            assert!(
+                !v.pass && v.reason.contains("VK_ERROR_DEVICE_LOST"),
+                "{v:?}"
+            );
+            let file = std::fs::read_to_string(tmp.path().join(STATE_FILE)).unwrap();
+            assert!(!file.contains("first batch"), "no marker left: {file}");
+            assert_eq!(ncnn.loads.load(Ordering::SeqCst), 1, "no reload");
+            assert!(
+                start(&ncnn, &store, &c).is_err(),
+                "the next open skips ncnn"
+            );
+        }
+    }
+
+    fn gpu(arch: &str, driver: &str, pci: Option<&str>) -> DeviceEntry {
+        DeviceEntry {
+            id: "gpu:0".into(),
+            kind: "vulkan".into(),
+            arch: arch.into(),
+            driver: Some(driver.into()),
+            pci: pci.map(str::to_string),
+            backends: vec!["ncnn".into()],
+            ..Default::default()
+        }
+    }
+
+    fn torch_gpu(arch: &str, pci: &str) -> DeviceEntry {
+        DeviceEntry {
+            id: "gpu:0".into(),
+            kind: "rocm".into(),
+            arch: arch.into(),
+            pci: Some(pci.into()),
+            ..Default::default()
+        }
+    }
+
+    /// Review I6/I7: "covered" is the installer's rule, not "libtorch listed the card".
+    /// A covered card stays libtorch's (the CPU reads if its pack did not start); an AMD
+    /// card the ROCm pack has nothing for is ncnn's even when HIP lists it.
+    #[test]
+    fn covered_is_the_installers_rule_not_libtorchs_list() {
+        let cpu_only = [DeviceEntry {
+            id: "cpu".into(),
+            kind: "cpu".into(),
+            ..Default::default()
+        }];
+        let no_kfd = |_: &str| None;
+        // NVIDIA with a CUDA 13 driver, its pack not started (a CPU-only report): covered.
+        let rtx = gpu("10de:2786", "NVIDIA 580.95.05", Some("0000:01:00.0"));
+        assert!(covered(&rtx, &cpu_only, no_kfd));
+        // ... also without a PCI address.
+        assert!(covered(
+            &gpu("10de:2786", "NVIDIA 590.44.01", None),
+            &[],
+            no_kfd
+        ));
+        // A driver too old for CUDA 13, or no NVIDIA driver (NVK): not covered.
+        assert!(!covered(
+            &gpu("10de:2786", "NVIDIA 550.54.14", None),
+            &[],
+            no_kfd
+        ));
+        assert!(!covered(
+            &gpu("10de:2786", "NVK Mesa 25.2", None),
+            &[],
+            no_kfd
+        ));
+        // AMD: the architecture from the KFD topology, the ROCm pack not started.
+        let pci = "0000:03:00.0";
+        let navi31 = gpu("1002:744c", "radv Mesa 25.2", Some(pci));
+        let kfd = |gfx: &'static str| move |p: &str| (p == "0000:03:00.0").then(|| gfx.to_string());
+        assert!(covered(&navi31, &cpu_only, kfd("gfx1100")));
+        // An RX 5700 (gfx1010) that HIP lists beside a covered card: not covered.
+        let navi10 = gpu("1002:731f", "radv Mesa 25.2", Some(pci));
+        assert!(!covered(
+            &navi10,
+            &[torch_gpu("gfx1010", pci)],
+            kfd("gfx1010")
+        ));
+        assert!(!covered(&navi10, &[torch_gpu("gfx1010", pci)], no_kfd));
+        // Without the topology, libtorch's entry at the same address says.
+        assert!(covered(&navi31, &[torch_gpu("gfx1100", pci)], no_kfd));
+        // An AMD card with no known architecture, and Intel: not covered.
+        assert!(!covered(&navi31, &cpu_only, no_kfd));
+        assert!(!covered(
+            &gpu("8086:56a0", "Intel open-source Mesa driver", None),
+            &[],
+            no_kfd
+        ));
     }
 }

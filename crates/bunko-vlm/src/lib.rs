@@ -211,6 +211,13 @@ pub trait Recognizer: Send + Sync {
         false
     }
 
+    /// Why the recognizer cannot read any more (a GPU route whose read failed), or None
+    /// (the default). The session then ends instead of publishing the pages it could not
+    /// read.
+    fn broken(&self) -> Option<String> {
+        None
+    }
+
     /// The first-read crops of one line (spec §3.1).
     fn crop(&self, page: &Bgr, quad: &Quad, vertical: bool) -> CropSet;
 
