@@ -384,15 +384,29 @@ no rate; they are reported once as "first page after X s". A volume estimate
 is reading time only (`200 / pages-per-second`), because a session loads once
 and then reads every queued volume of that generation.
 
+**A GPU is timed warm.** A GPU library does one-time work for each input shape
+it meets (kernel searches and compiles), so the first pass over a sample of
+varied page sizes can be many times slower than every pass after it, and the
+few warm-up pages meet only some of those sizes. So the first trial of each GPU
+stage at each format (the first GPU trial, another format or runtime, a
+placement that moved a stage there) is fed as one run, and its first pass over
+the sample is held against the pages after it. Close enough, and the window starts at the
+fill as usual. Much slower (more than half again as slow), and the trial is
+cold: the window starts where the first pass ended, and the trial says so
+(`warm` in its report). A first pass that does not end within 300 s means the
+GPU could not be shown warm: the trial decides nothing and the search stops
+short with reason `not_warm`. A GPU stage shown warm stays warm for the rest of
+the benchmark.
+
 **Evidence.** A processor of this release ends every benchmark with its
 `outcome` (`complete` or `incomplete`), the `reason` a search stopped short
 (`deadline`, `short_window`, `failed_pages`, `no_rate`, `measurement_failed`,
-`unverified`), each trial's window, failed pages and whether the deadline cut
+`not_warm`, `unverified`), each trial's window, failed pages and whether the deadline cut
 it, and per phase what it had to try, measured and found unavailable
 (`coverage`). The search stops at the first trial that cannot decide: one cut
 by the deadline (checked before each load, after each load and before each
-trial or refill), one with a failed page, one with no rate or a window under
-20 s. The trial cap ends it whole. A format counts only when the runner says
+trial or refill), one with a failed page, one that could not be shown warm, one with no rate or
+a window under 20 s. The trial cap ends it whole. A format counts only when the runner says
 it ran that very format, backend included, on the baseline's device; a CPU
 placement that loads and then fails is a missing measurement, not an
 unavailable candidate. A cancel during the last load is a cancel. The phase
@@ -459,10 +473,14 @@ then replaces the machine's whole pool table; an automatic benchmark writes pool
 only where the machine has none.
 
 **Mixed versions.** The bench op says which evidence the library checks
-(`evidence: 1`). To an older library a processor reports a search that did not
+(`evidence: 2`; version 2 added the warm rule below). A processor asked for an
+older version says that one: each version's `bench_done` holds everything an
+earlier one did. To an older library a processor reports a search that did not
 finish as `fatal`, never as a result, so it keeps what it had. An older
-processor's `bench_done` carries no evidence: it is shown as unverified, never
-stored, and its autobench counts as failed. A failed automatic benchmark is asked
+processor's `bench_done` carries no evidence, or an older version (version 1: its
+search may time a GPU before it is warm): it is shown as unverified, never
+stored, and its autobench counts as failed. Its quick estimate, which decides
+nothing, is read at version 1 too. A failed automatic benchmark is asked
 for again after 10 minutes, doubling with each failure in a row up to 6 hours, at
 once when the settings change or the processor comes back as another machine
 (another version or card); the row runs untuned there meanwhile, and the run

@@ -48,13 +48,17 @@ fn sample(dir: &Path, n: usize) -> PathBuf {
 }
 
 fn start(config: FakeConfig, dir: &Path) -> (LocalLink, FakePipeline) {
+    start_with(config, dir, quick())
+}
+
+fn start_with(config: FakeConfig, dir: &Path, bench: BenchConfig) -> (LocalLink, FakePipeline) {
     let fake = FakePipeline::new(config);
     let link = LocalProcessor::spawn_with(
         std::sync::Arc::new(fake.clone()),
         LocalConfig {
             results_dir: dir.join("results"),
         },
-        quick(),
+        bench,
     );
     (link, fake)
 }
@@ -143,9 +147,18 @@ async fn run(config: FakeConfig, spec: RowSpec, precision_only: bool) -> (Seen, 
 }
 
 async fn run_once(config: FakeConfig, spec: RowSpec, precision_only: bool) -> (Seen, FakePipeline) {
+    run_once_with(config, spec, precision_only, quick()).await
+}
+
+async fn run_once_with(
+    config: FakeConfig,
+    spec: RowSpec,
+    precision_only: bool,
+    bench: BenchConfig,
+) -> (Seen, FakePipeline) {
     let dir = tempfile::tempdir().unwrap();
     let path = sample(dir.path(), 16);
-    let (mut link, fake) = start(config, dir.path());
+    let (mut link, fake) = start_with(config, dir.path(), bench);
     link.ops
         .send(bench_op("bench-1", spec, &path, precision_only))
         .await
@@ -660,11 +673,15 @@ async fn a_text_box_row_on_a_fast_gpu_stays_there() {
 
 /// Why [`run`] runs a stalled benchmark again: the fast GPU of
 /// [`a_text_box_row_on_a_fast_gpu_stays_there`] loses its placement when the host stops
-/// the fake for 0.7 s early in the GPU trial's window (here before the runner's 30th
-/// page: the second feed's 14th, ten pages into its window), and the fake sees it.
+/// the fake once for 2.5 s inside the GPU trial's window, and the fake sees it. The
+/// stall comes before the fake's 70th page: the GPU trial's 66th (the four warm-up
+/// pages first), after its warm judgement (the GPU is new to the benchmark, so its
+/// first pass over the 16-page sample was held against the pages after it) and well
+/// inside its window. A stall inside a first pass would be taken for a GPU still
+/// warming up and left out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stall_inside_a_trial_loses_it_and_the_fake_sees_it() {
-    let pause = Duration::from_millis(700);
+    let pause = Duration::from_millis(2500);
     let config = FakeConfig {
         engines: vec!["nar-small".into()],
         gpu_formats: Some(vec!["fp32".into()]),
@@ -672,7 +689,7 @@ async fn a_stall_inside_a_trial_loses_it_and_the_fake_sees_it() {
         cpu_page_delay: Some(Duration::from_millis(12)),
         useful_width: 1,
         crowding: 7,
-        stall: Some((30, pause)),
+        stall: Some((70, pause)),
         ..Default::default()
     };
     let (seen, fake) = run_once(config, spec("nar-small", "auto-accuracy", &[]), false).await;
@@ -688,6 +705,142 @@ async fn a_stall_inside_a_trial_loses_it_and_the_fake_sees_it() {
         seen.trials
     );
     assert!(f(&seen.trials[0]["window_seconds"]) >= pause.as_secs_f64());
+}
+
+/// The fake of [`placement_run`] on a GPU that is still warming up: a sample page its
+/// GPU meets for the first time takes `cold_ms` (a GPU library searching kernels for a
+/// shape it has not seen), every later one its page time.
+fn cold_gpu(gpu_ms: u64, cpu_ms: u64, cold_ms: u64) -> FakeConfig {
+    FakeConfig {
+        engines: vec!["nar-small".into()],
+        gpu_formats: Some(vec!["fp32".into()]),
+        page_delay: Duration::from_millis(gpu_ms),
+        cpu_page_delay: Some(Duration::from_millis(cpu_ms)),
+        cold_page_delay: Some(Duration::from_millis(cold_ms)),
+        useful_width: 1,
+        crowding: 7,
+        ..Default::default()
+    }
+}
+
+/// A fast GPU timed while it warms up: its first pass over the sample takes 120 ms a
+/// page (the four warm-up pages excepted), every later page 4 ms, and the CPU reads
+/// about 11 pages a second. A window from the fill (0.6 s of first-pass pages, ~8
+/// pages a second) lost the engine to the CPU. Its first pass is held against what
+/// follows, found cold, and the window starts where it ended: the GPU keeps the engine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gpu_still_warming_up_is_timed_once_warm_and_keeps_the_engine() {
+    let (seen, _) = run(
+        cold_gpu(4, 12, 120),
+        spec("nar-small", "auto-accuracy", &[]),
+        false,
+    )
+    .await;
+    assert_eq!(seen.fatal, None);
+    let notes = placement_notes(&seen);
+    assert_eq!(
+        &notes[..2],
+        [
+            ("engine on gpu:0", true, "gpu:0"),
+            ("engine on cpu", false, "cpu")
+        ],
+        "{:#?}",
+        seen.trials
+    );
+    let gpu = &seen.trials[0];
+    assert_eq!(gpu["warm"]["cold"], true, "{gpu:#?}");
+    assert!(
+        f(&gpu["warm"]["first_pass_pages_per_second"]) < 10.0,
+        "{gpu:#?}"
+    );
+    // Timed from the end of the first pass: the GPU's own speed, not its warm-up's.
+    assert!(f(&gpu["pages_per_second"]) > 100.0, "{gpu:#?}");
+    // The CPU has nothing to warm, and later GPU trials met every page already.
+    assert!(
+        seen.trials[1].get("warm").is_none(),
+        "{:#?}",
+        seen.trials[1]
+    );
+    assert!(seen.trials[2..].iter().all(|t| t.get("warm").is_none()));
+    let done = seen.done.unwrap();
+    assert_eq!(done["outcome"], "complete", "{done:#?}");
+    assert_eq!(done["best"]["stage_device"], json!({}));
+}
+
+/// A GPU already warm (its first pass as fast as what follows) is timed from the fill,
+/// as before: being shown warm costs it nothing but the pages the judgement needs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_warm_gpu_is_judged_warm_and_timed_from_the_fill() {
+    let (seen, _) = placement_run(4, 12, spec("nar-small", "auto-accuracy", &[])).await;
+    let gpu = &seen.trials[0];
+    assert_eq!(gpu["warm"]["cold"], false, "{gpu:#?}");
+    assert_eq!(seen.done.unwrap()["outcome"], "complete");
+}
+
+/// A GPU that cannot finish its first pass inside the bound is not shown warm: its
+/// trial decides nothing, the engine is not given to the CPU on it, and the result says
+/// the placement was not decided (incomplete), never that the GPU lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gpu_that_cannot_be_shown_warm_decides_nothing() {
+    let bench = BenchConfig {
+        warm_limit: Duration::from_millis(300),
+        ..quick()
+    };
+    let (seen, _) = run_once_with(
+        cold_gpu(4, 12, 120),
+        spec("nar-small", "auto-accuracy", &[]),
+        false,
+        bench,
+    )
+    .await;
+    assert_eq!(seen.fatal, None);
+    let gpu = &seen.trials[0];
+    assert_eq!(gpu["note"], "engine on gpu:0");
+    assert_eq!(gpu["warm"]["cold"], Value::Null, "{gpu:#?}");
+    assert_eq!(seen.trials.len(), 1, "no CPU trial: {:#?}", seen.trials);
+    let done = seen.done.unwrap();
+    assert_eq!(done["outcome"], "incomplete", "{done:#?}");
+    assert_eq!(done["reason"], "not_warm");
+    assert_eq!(done["coverage"]["engine_placement"]["stop"], "not_warm");
+    assert_eq!(done["best"]["stage_device"], json!({}), "the GPU is kept");
+}
+
+/// The format contest likewise: each format is new to the GPU (its own compiled
+/// kernels), so each is shown warm before it is timed, and the fast one wins however
+/// slowly its first pass went.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_format_is_shown_warm_before_the_contest() {
+    let config = FakeConfig {
+        engines: vec!["hayai-nova".into()],
+        gpu_formats: Some(vec!["fp32".into(), "fp16".into()]),
+        precision_page_delay: BTreeMap::from([
+            ("fp16".to_string(), Duration::from_millis(24)),
+            ("fp32".to_string(), Duration::from_millis(6)),
+        ]),
+        cold_page_delay: Some(Duration::from_millis(60)),
+        useful_width: 1,
+        crowding: 7,
+        ..Default::default()
+    };
+    let (seen, _) = run(config, spec("hayai-nova", "auto-speed", &[]), false).await;
+    assert_eq!(seen.fatal, None);
+    let by_format = |p: &str| {
+        seen.trials
+            .iter()
+            .find(|t| t["note"] == format!("precision {p}"))
+            .unwrap_or_else(|| panic!("no {p} trial: {:#?}", seen.trials))
+    };
+    for p in ["fp16", "fp32"] {
+        assert!(
+            by_format(p)["warm"]["cold"].is_boolean(),
+            "{:#?}",
+            by_format(p)
+        );
+    }
+    assert_eq!(by_format("fp32")["warm"]["cold"], true);
+    let done = seen.done.unwrap();
+    assert_eq!(done["precision"], "fp32", "{done:#?}");
+    assert_eq!(done["outcome"], "complete");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

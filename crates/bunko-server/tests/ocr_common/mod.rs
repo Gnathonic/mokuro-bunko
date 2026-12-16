@@ -653,7 +653,7 @@ impl Said {
                 "pages_measured": 200, "speedup": 1.0,
             },
             "peak_rss_mb": 100, "peak_vram_mb": 0,
-            "evidence": 1, "outcome": "complete", "reason": null,
+            "evidence": bunko_proto::BENCH_EVIDENCE, "outcome": "complete", "reason": null,
             "target_window_seconds": 20.0, "measured_window_seconds": 25.0,
             "coverage": {
                 "precision": phase(!formats.is_empty(), json!(formats), json!(measured), "precision"),

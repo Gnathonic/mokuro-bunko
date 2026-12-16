@@ -80,6 +80,10 @@ pub mod evidence {
     pub const NO_RATE: &str = "no_rate";
     /// A candidate loaded, then its measurement failed.
     pub const MEASUREMENT_FAILED: &str = "measurement_failed";
+    /// A candidate on a GPU could not be shown warm (its first pass over the sample
+    /// did not end, or not enough came after it, within the bound): what it measured
+    /// is the GPU library's one-time work, not its speed.
+    pub const NOT_WARM: &str = "not_warm";
     /// The runner did not say what it ran (its format or device), so no trial of it
     /// can be credited.
     pub const UNVERIFIED: &str = "unverified";
@@ -284,6 +288,90 @@ impl Default for WindowRules {
     }
 }
 
+/// A candidate that has just met its GPU at its format is judged cold when the pages
+/// after its first complete pass over the sample come out faster than the pages of that
+/// pass (after the fill) by more than this. A GPU library that searches kernels per
+/// input shape (MIOpen on ROCm) makes the first pass several times slower than the
+/// next, one whose cache was warm makes them alike: the two halves differ only by
+/// which sample pages they hold.
+pub const BENCH_WARM_GAIN: f64 = 0.5;
+/// The pages after the first pass a warm or cold judgement needs at least.
+pub const BENCH_WARM_PAGES: usize = MIN_PAGES as usize;
+/// How long a candidate may take to finish its first pass over the sample, from its
+/// first page: past it, it cannot be shown warm and its trial decides nothing.
+pub const BENCH_WARM_LIMIT_SECONDS: f64 = 300.0;
+
+/// Whether a trial's pages were measured warm, judged on its emissions so far
+/// ([`warmth`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Warmth {
+    /// The first pass has not ended, or too few pages came after it.
+    Measuring,
+    /// The first pass ran as fast as what followed: the window is the ordinary one.
+    Warm { first_pass: f64, after: f64 },
+    /// The first pass was slower than what followed by more than [`BENCH_WARM_GAIN`]:
+    /// the window starts at `from` (the page that ended the first pass).
+    Cold {
+        from: usize,
+        first_pass: f64,
+        after: f64,
+    },
+}
+
+/// Where the trial's first complete pass over the sample ended: the index of the page
+/// that completed the first volume fed (`volumes[i]` is the volume, a pass over the
+/// sample, page `i` came from). None until every page of that volume came out.
+pub fn first_pass_end(volumes: &[usize], pages: usize) -> Option<usize> {
+    let first = *volumes.first()?;
+    let mut seen = 0usize;
+    for (i, v) in volumes.iter().enumerate() {
+        if *v == first {
+            seen += 1;
+            if seen >= pages.max(1) {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// `(M - 1) / span` over `emissions` (None: fewer than two, or no span).
+fn rate_of(emissions: &[f64]) -> Option<f64> {
+    let (first, last) = (emissions.first()?, emissions.last()?);
+    let span = last - first;
+    (emissions.len() > 1 && span > 0.0).then(|| (emissions.len() - 1) as f64 / span)
+}
+
+/// Judge a trial's emissions (`volumes`: the pass each came from) on a sample of `pages`
+/// pages whose first `fill` emissions are pipeline fill. The first pass (after the fill)
+/// against the pages from its end on: once [`BENCH_WARM_PAGES`] came after it, the
+/// candidate is warm when they run no more than [`BENCH_WARM_GAIN`] faster than it did,
+/// cold otherwise (a first pass with no rate of its own is not shown warm).
+pub fn warmth(emissions: &[f64], volumes: &[usize], pages: usize, fill: usize) -> Warmth {
+    let Some(end) = first_pass_end(volumes, pages) else {
+        return Warmth::Measuring;
+    };
+    let after = &emissions[end.min(emissions.len())..];
+    if after.len() <= BENCH_WARM_PAGES {
+        return Warmth::Measuring;
+    }
+    let Some(after_rate) = rate_of(after) else {
+        return Warmth::Measuring;
+    };
+    let pass = &emissions[fill.min(end)..=end.min(emissions.len().saturating_sub(1))];
+    match rate_of(pass) {
+        Some(first) if after_rate <= first * (1.0 + BENCH_WARM_GAIN) => Warmth::Warm {
+            first_pass: first,
+            after: after_rate,
+        },
+        first => Warmth::Cold {
+            from: end,
+            first_pass: first.unwrap_or(0.0),
+            after: after_rate,
+        },
+    }
+}
+
 /// `_sized_repeat(pages, feed, seconds, was)`: how many times to feed the sample so
 /// ONE feed fills the window. Sized from the feed's steady-state rate where its window
 /// spans the feed, else from its wall clock.
@@ -411,6 +499,63 @@ mod tests {
         // A nonsense rate stays bounded.
         let burst: Vec<f64> = (0..3).map(|i| f64::from(i) * 1e-9).collect();
         assert_eq!(sized_repeat(3, &burst, 1e-9, 1, &rules), BENCH_MAX_REPEAT);
+    }
+
+    /// The first pass ends at the page that completes the first volume fed, whatever
+    /// the second volume let out meanwhile.
+    #[test]
+    fn the_first_pass_ends_with_the_first_volumes_last_page() {
+        assert_eq!(first_pass_end(&[], 4), None);
+        assert_eq!(first_pass_end(&[7, 7, 7], 4), None);
+        assert_eq!(first_pass_end(&[7, 7, 7, 7, 8], 4), Some(3));
+        // Two volumes overlapping: the second's pages come out between the first's.
+        assert_eq!(first_pass_end(&[7, 7, 8, 7, 8, 7, 8], 4), Some(5));
+    }
+
+    /// A cold card: 16 pages a second slow in the first pass (1 p/s), fast after it
+    /// (10 p/s). The window must start at the end of the first pass. A warm one (both
+    /// alike, or within the gain) keeps the ordinary window.
+    #[test]
+    fn a_first_pass_much_slower_than_the_next_is_cold() {
+        let pages = 16;
+        let fill = bench_fill(pages);
+        let mut emissions: Vec<f64> = (0..pages).map(|i| i as f64).collect();
+        let end = *emissions.last().unwrap();
+        emissions.extend((1..=20).map(|i| end + i as f64 * 0.1));
+        let volumes: Vec<usize> = (0..emissions.len())
+            .map(|i| if i < pages { 1 } else { 2 })
+            .collect();
+        match warmth(&emissions, &volumes, pages, fill) {
+            Warmth::Cold {
+                from,
+                first_pass,
+                after,
+            } => {
+                assert_eq!(from, pages - 1);
+                assert!((first_pass - 1.0).abs() < 1e-9, "{first_pass}");
+                assert!((after - 10.0).abs() < 1e-6, "{after}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Not judged before enough pages came after the first pass.
+        let short = BENCH_WARM_PAGES;
+        assert_eq!(
+            warmth(
+                &emissions[..pages + short - 1],
+                &volumes[..pages + short - 1],
+                pages,
+                fill
+            ),
+            Warmth::Measuring
+        );
+        // Warm: the next pass 30% faster (other pages) is no sign of a cold card.
+        let mut warm: Vec<f64> = (0..pages).map(|i| i as f64 * 0.13).collect();
+        let end = *warm.last().unwrap();
+        warm.extend((1..=20).map(|i| end + i as f64 * 0.1));
+        assert!(matches!(
+            warmth(&warm, &volumes, pages, fill),
+            Warmth::Warm { .. }
+        ));
     }
 
     #[test]

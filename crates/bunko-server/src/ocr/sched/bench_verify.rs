@@ -152,6 +152,14 @@ fn check(asked: &Asked<'_>, heard: &Heard<'_>) -> Result<Option<Accepted>, Strin
                     .into(),
             );
         }
+        v if v < u64::from(bunko_proto::BENCH_EVIDENCE) => {
+            // An older processor: it may have timed a GPU while its library was still
+            // doing its one-time work, and stored a choice that makes the machine slower.
+            return Err(
+                "the processor is older than this library (its search may time a GPU before it is warm): the numbers are shown, nothing is kept; update the processor"
+                    .into(),
+            );
+        }
         _ => {
             return Err(
                 "the processor's evidence is a version this library does not know: the numbers are shown, nothing is kept"
@@ -534,7 +542,12 @@ pub fn verify_estimate(
     if oversized || serialized_len(done) > DONE_BYTES {
         return Err("the processor said more than a benchmark ever says".into());
     }
-    if done.get("evidence").and_then(Value::as_u64) != Some(u64::from(bunko_proto::BENCH_EVIDENCE))
+    // An estimate decides nothing: an older processor's is read as well (version 1 is
+    // the first that says one).
+    if !done
+        .get("evidence")
+        .and_then(Value::as_u64)
+        .is_some_and(|v| (1..=u64::from(bunko_proto::BENCH_EVIDENCE)).contains(&v))
     {
         return Err(
             "the processor did not say what it measured in a form this library reads".into(),

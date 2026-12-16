@@ -3764,6 +3764,25 @@ fn a_result_that_answers_another_request_is_never_kept() {
     assert_eq!(got["outcome"], "unverified", "{got:#}");
     assert_eq!(got["can_apply"], false);
     assert!(kept(&h, "box", &row).is_none(), "an unknown version: kept");
+
+    // V2: the same from an older processor (evidence 1: its search may time a GPU before
+    // it is warm): shown, never kept, and the reason says to update it.
+    let (mut h, mut p, row) = balanced_harness();
+    let mut said = balanced_search();
+    said.done.insert(
+        "evidence".into(),
+        serde_json::json!(bunko_proto::BENCH_EVIDENCE - 1),
+    );
+    let got = bench_said(&mut h, &mut p, "g-1", &said);
+    assert_eq!(got["outcome"], "unverified", "{got:#}");
+    assert_eq!(got["can_apply"], false);
+    assert!(
+        got["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("update the processor")),
+        "{got:#}"
+    );
+    assert!(kept(&h, "box", &row).is_none(), "an older version: kept");
 }
 
 /// R4: one attempt's words never count for another. A processor that said `fatal` has

@@ -82,10 +82,17 @@ pub struct FakeConfig {
     /// A cancelled volume ends with `RunError::Fatal` instead of `Cancelled`, as a page
     /// pipeline whose feeder saw the cancel first may report it.
     pub fatal_on_cancel: bool,
-    /// `(n, pause)`: each runner pauses this long before its n-th page (counted from 1
-    /// across its volumes), as a host that stops the process for a moment does. The
-    /// pause is not made up afterwards ([`FakePipeline::worst_stall`] reports it).
+    /// `(n, pause)`: the fake pauses this long once, before the n-th page any of its
+    /// runners reads (counted from 1 over every runner and volume), as a host that stops
+    /// the process for a moment does. The pause is not made up afterwards
+    /// ([`FakePipeline::worst_stall`] reports it).
     pub stall: Option<(u64, Duration)>,
+    /// A page a runner on the fake's GPU meets for the first time at its format takes
+    /// this long instead of its page time, as a GPU library that searches kernels for
+    /// an input shape it has not seen (MIOpen on ROCm keeps what it found per shape).
+    /// What was met is shared by every runner of this fake, as that cache is the
+    /// process's. None: every page takes its page time.
+    pub cold_page_delay: Option<Duration>,
 }
 
 /// The fake engine. Cheap to clone (clones share their counters).
@@ -102,6 +109,10 @@ struct Inner {
     ran: Mutex<Vec<String>>,
     /// See [`FakePipeline::worst_stall`].
     worst_stall: Mutex<Duration>,
+    /// `(format, page)` pairs a GPU runner has met ([`FakeConfig::cold_page_delay`]).
+    warmed: Mutex<HashSet<(String, String)>>,
+    /// Pages begun over every runner ([`FakeConfig::stall`]).
+    begun: AtomicU64,
 }
 
 impl FakeConfig {
@@ -120,6 +131,8 @@ impl FakePipeline {
                 ended: AtomicU64::new(0),
                 ran: Mutex::new(Vec::new()),
                 worst_stall: Mutex::new(Duration::ZERO),
+                warmed: Mutex::new(HashSet::new()),
+                begun: AtomicU64::new(0),
             }),
         }
     }
@@ -357,16 +370,32 @@ struct FakeRunner {
 impl FakeRunner {
     /// A page comes out now: how late it is after the one before it goes into
     /// [`FakePipeline::worst_stall`].
-    fn note_page(&self) {
+    fn note_page(&self, delay: Duration) {
         let now = Instant::now();
         let Some(before) = self.last_page.lock().replace(now) else {
             return;
         };
-        let late = now
-            .saturating_duration_since(before)
-            .saturating_sub(self.page_delay());
+        let late = now.saturating_duration_since(before).saturating_sub(delay);
         let mut worst = self.pipeline.worst_stall.lock();
         *worst = (*worst).max(late);
+    }
+
+    /// This page's time: [`FakeConfig::cold_page_delay`] the first time a runner on the
+    /// GPU meets it at this format, else the page time.
+    fn delay_for(&self, page: &str) -> Duration {
+        match self.pipeline.config.cold_page_delay {
+            Some(cold)
+                if self.device.starts_with("gpu")
+                    && self
+                        .pipeline
+                        .warmed
+                        .lock()
+                        .insert((self.precision.clone(), page.to_string())) =>
+            {
+                cold
+            }
+            _ => self.page_delay(),
+        }
     }
 
     fn page_delay(&self) -> Duration {
@@ -512,7 +541,8 @@ impl FakeRunner {
         let total = names.len() as u32;
         let mut out_pages = Vec::new();
         for (i, name) in names.iter().enumerate() {
-            if !pacer.next(self.page_delay(), cancel) {
+            let delay = self.delay_for(name);
+            if !pacer.next(delay, cancel) {
                 return Err(RunError::Cancelled);
             }
             if i + 1 == names.len()
@@ -528,8 +558,9 @@ impl FakeRunner {
                 // A test's hold, not the host's stall.
                 *self.last_page.lock() = None;
             }
+            let begun = self.pipeline.begun.fetch_add(1, Ordering::SeqCst) + 1;
             if let Some((n, pause)) = config.stall
-                && self.items.load(Ordering::SeqCst) + 1 == n
+                && begun == n
             {
                 std::thread::sleep(pause);
             }
@@ -541,7 +572,7 @@ impl FakeRunner {
                 ));
             }
             self.items.fetch_add(1, Ordering::SeqCst);
-            self.note_page();
+            self.note_page(delay);
             let blocks = match &config.page_text {
                 Some(text) => json!([{
                     "box": [10, 10, 40, 110],
