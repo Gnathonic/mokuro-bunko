@@ -19,6 +19,7 @@ mod claim;
 mod quick;
 mod registry;
 pub mod run_order;
+pub mod search_again;
 mod session;
 mod settle;
 mod status;
@@ -357,6 +358,16 @@ pub struct AutobenchState {
     /// Volumes each machine (by profile key) finished in this process: one finished
     /// since its estimate, and the full search is asked for.
     pub volumes_done: HashMap<String, u64>,
+    /// When each idle machine (by profile key) was last looked at for a refresh
+    /// ([`search_again`]), on the monotonic clock.
+    pub refresh_checked: HashMap<String, f64>,
+    /// The pairs whose refresh was asked for and is not settled yet ([`search_again`]):
+    /// the full search is owed for them meanwhile.
+    pub refresh: HashSet<(String, String)>,
+    /// What each pair's machine was when its automatic benchmark was asked for: its
+    /// lanes and processor version. A completed ask counts as asked only while the
+    /// machine is still that (a lane change owes a new search, [`search_again`]).
+    pub asked_for: HashMap<(String, String), (Option<u64>, String)>,
 }
 
 /// The first wait before an automatic benchmark that failed (or whose result was not
@@ -1195,6 +1206,7 @@ impl Scheduler {
             self.stopped.clear();
             self.strikes.clear();
             self.autobench.asked.clear();
+            self.autobench.asked_for.clear();
         }
         self.bump();
         // The scan is said in the order it runs in: decided now if anything moved it.
@@ -1299,6 +1311,8 @@ impl Scheduler {
         }
         self.quick_follow_up();
         self.drain_autobench_requests();
+        // Last: a refresh only asks for an idle machine with nothing else owed.
+        self.refresh_follow_up();
         self.start_suffix_reads();
         self.maybe_end_scan();
     }
@@ -1339,6 +1353,7 @@ impl Scheduler {
             self.hold_volumes_in_flight();
         }
         self.autobench.asked.clear();
+        self.autobench.asked_for.clear();
         self.autobench.failed.clear();
         self.quick_settings_changed();
         self.decide_run_order_afresh();

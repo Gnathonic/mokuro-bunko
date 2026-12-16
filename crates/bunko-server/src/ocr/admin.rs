@@ -1,7 +1,7 @@
 //! `impl admin::OcrAdmin for OcrControl`: the OCR half of the admin panel, answered
 //! from the scheduler, the profiles and the stored benchmarks.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use bunko_core::Config;
@@ -332,16 +332,44 @@ impl OcrAdmin for OcrControl {
                 }
                 judged.insert(row.id.clone(), (s.precision_on(row), benches));
             }
-            (merged_devices(s), holds, processors, judged)
+            // Where marked widths are left out (searched under other lanes), the
+            // tables are shown as they are in force: the editor cannot save them back.
+            let left_out: HashMap<String, HashSet<String>> = asked_rows
+                .iter()
+                .map(|row| (row.id.clone(), s.widths_left_out_on(row)))
+                .collect();
+            (
+                merged_devices(s),
+                holds,
+                processors,
+                (judged, left_out, s.settings.autobench),
+            )
         })
         .unwrap_or_else(|| {
             (
                 default_devices(),
                 HashMap::new(),
                 Vec::new(),
-                HashMap::new(),
+                (HashMap::new(), HashMap::new(), config.ocr.autobench),
             )
         });
+        let (judged, left_out, autobench_on) = judged;
+        // A machine's tables as they are in force: an automatic search's (marked) ones
+        // with the row's own entries over them key by key, less widths searched under
+        // other lanes; somebody's "Save for" as stored.
+        let in_force = |row: &bunko_core::generations::Generation,
+                        key: &str,
+                        profile: &super::profiles::RowProfile| {
+            let mut pools = profile.pools.clone();
+            if !(autobench_on && profile.autobench) {
+                return pools;
+            }
+            if left_out.get(&row.id).is_some_and(|k| k.contains(key)) {
+                pools.remove("stage_workers");
+                pools.remove("queue_capacity");
+            }
+            super::profiles::marked_tables_in_force(&pools, &row.pools.to_value())
+        };
         let storage = self.storage().to_path_buf();
         let profiles = Profiles::new(&storage);
         let names = profiles.names();
@@ -407,12 +435,13 @@ impl OcrAdmin for OcrControl {
             }
             let recipe = row.output_affecting();
             if let Some(local) = profiles.row(LOCAL_PROFILE, &row.id, Some(&recipe)) {
+                let local_pools = in_force(row, LOCAL_PROFILE, &local);
                 e.insert(
                     "local_pools".into(),
-                    if local.pools.is_empty() {
+                    if local_pools.is_empty() {
                         Value::Null
                     } else {
-                        Value::Object(local.pools.clone())
+                        Value::Object(local_pools)
                     },
                 );
                 e.insert(
@@ -437,8 +466,9 @@ impl OcrAdmin for OcrControl {
                 let Some(p) = profiles.row(name, &row.id, Some(&recipe)) else {
                     continue;
                 };
-                if !p.pools.is_empty() {
-                    pools.insert(name.clone(), Value::Object(p.pools.clone()));
+                let shown = in_force(row, name, &p);
+                if !shown.is_empty() {
+                    pools.insert(name.clone(), Value::Object(shown));
                 }
                 // A connected machine's benchmark as judged for the row's mode there.
                 match benches.get(name.as_str()) {
@@ -640,6 +670,7 @@ impl OcrAdmin for OcrControl {
                     precision_only: false,
                     // A benchmark asked for by hand is always the full search.
                     quick: false,
+                    reason: None,
                 };
                 match ask(self, move |s| s.bench_enqueue(req)) {
                     Some(Ok(v)) => Ok((202, v)),

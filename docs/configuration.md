@@ -1208,7 +1208,7 @@ run on this machine.
 | `concurrency` | integer | `1` | How many OCR jobs this machine runs at once (1–8). Not a pool size. At startup. | See [Concurrency](#concurrency). |
 | `sessions` | boolean | `true` | Accepted so old files load, and ignored: models always stay loaded between volumes. | Never. |
 | `local_processing` | boolean | `true` | Whether the machine serving the library runs OCR at all. A file edit applies at the next start; the admin panel's Machine card applies it at once (refused when `MOKURO_OCR_LOCAL_PROCESSING` sets it). | `false` on a small always-on server that leaves OCR to [remote processors](#remote-ocr-processors). |
-| `autobench` | boolean | `true` | Benchmark a generation on a machine the first time it is seen there, and apply the widths found. A machine that can take a [first estimate](#the-first-estimate) runs its volumes after that short measurement and gets the full benchmark after its first volume; any other gets the full benchmark before it is offered volumes. At startup. | `false` if you prefer to run the derived settings and benchmark by hand. |
+| `autobench` | boolean | `true` | Benchmark a generation on a machine the first time it is seen there, and apply the widths found. A machine that can take a [first estimate](#the-first-estimate) runs its volumes after that short measurement and gets the full benchmark after its first volume; any other gets the full benchmark before it is offered volumes. Automatic settings are searched again by themselves when the machine's lanes change, once when older benchmark evidence decided them, and, while the machine is idle and at most once a day, when they are more than 30 days old (see [Searching again](#searching-again)). At startup. | `false` if you prefer to run the derived settings and benchmark by hand. |
 | `queue_order` | string | unset | How the queue takes work: `generation` or `volume` (see [Queue order](#queue-order-by-generation-or-by-volume)). Unset (or `auto`): `volume` on a MEGA library, `generation` otherwise. Live (Admin → OCR). | `volume` to download each archive once (any cloud library with a transfer quota); `generation` for the first generation across the whole library soonest. |
 | `preset` | string | `default` | The [preset](#presets-ready-made-sets-of-layers) the generations list was made from. Setup offers `cpu-pair`, `compare`, `handwriting` and `custom`. Older IDs still load. `config set ocr.preset <name>` (and `MOKURO_OCR_PRESET`) applies that preset to the list. A config without the key is `default` when its list is exactly the default row, else `custom`; one whose list no longer holds its preset's layers loads as `custom`, with a warning. | To switch presets without the admin panel. |
 | `install_from` | string | empty | A folder every install without `--from` takes the backend pack from, exactly as `install-ocr --from` does (the setup's, `install-ocr --if-needed`, the background install): the pack archive of this release (or its parts), checked against `release.json` and `release.json.sig` when they lie beside it, else against the pack's own checksums with a warning. Model files there under their release names are used before the network; the rest download as usual. Empty: the published release. `MOKURO_OCR_INSTALL_FROM` sets it (also for a processor). | A host that cannot reach the release (see [A host without internet](troubleshooting.md)), or a build that is not published. |
@@ -1978,20 +1978,29 @@ machine's card supports. An entry with only the volumes it ran (no benchmark,
 no pools) still gets one; a machine whose pools were saved for the row gets no
 width benchmark. The widths found are kept in that machine's profile
 (`<storage>/processors/`), never in `config.yaml`. On this server the width
-benchmark runs only for a row whose pools table is empty, though widths an
-earlier automatic benchmark saved (`@local.json`) keep precedence over the
-table until the row's recipe changes. In every case a balanced/speed row still
-gets its precision-only benchmark. A machine whose automatic benchmark fails,
-or whose search did not finish, runs the row untuned (and on its first
-supported format) rather than never, and is asked again after 10 minutes, then
-20, doubling up to 6 hours; at once when the settings change or the processor
-comes back as another machine (another version or card). A benchmark by hand
+benchmark runs only for a row whose pools table is empty. A value set on the
+row (a width, a queue size or a device) wins over an automatically found one,
+key by key, on this server and on every processor. Clearing a field means no
+value is set there, so the automatic one applies; the automatic values the row
+does not set stay in force. When the row sets a device for a stage and the
+automatic table does not name that same device for it, none of the automatic
+widths and queue sizes are used (its device choices for other stages still
+are). A table saved for one machine with **Save for …** still replaces the
+row's table whole. With `ocr.autobench` off, a stored automatic table also
+replaces the row's whole, as before. With automatic benchmarks on, a row set by
+hand can still get a precision-only benchmark when it needs a pick. A machine whose first automatic benchmark fails, or whose search did
+not finish, runs the row untuned (and on its first supported format) rather than
+never, and is asked again after 10 minutes, then 20, doubling up to 6 hours; at
+once when the settings change or the processor comes back as another machine
+(another version or card). When a search of settings it already has fails, the
+machine keeps those settings meanwhile (see [Searching again](#searching-again)). A benchmark by hand
 always runs. A superseded automatic benchmark (the row's recipe, or the machine,
 changed while it ran) is neither kept nor counted as a failure: it is asked for
 again on the next eligible claim, for the row and machine as they are now.
 
 An automatic benchmark is the same full search as one asked for by hand (up to
-900 seconds), and holds that machine's volumes until it ends. It never cancels a
+900 seconds), and holds that machine's volumes until it ends. This includes one
+that searches existing settings again. It never cancels a
 volume: when it comes due while the machine has volumes out, no new volume starts
 there, the ones out finish, and then it runs. When that wait ends it is decided
 again: on a paused machine it waits for the machine to resume, and one a fresh
@@ -2003,6 +2012,37 @@ what the machine is running (those volumes go back to the queue). Each trial
 measures a window of at least 20 seconds; the sample
 is fed as one run sized from the rate measured so far (with a margin), the
 next trial starts at that size, and a run stops as soon as its window is full.
+
+#### Searching again
+
+With `ocr.autobench: true`, a machine's automatic settings for a row are not
+kept forever. They are kept with a note of the search that decided them: the
+benchmark evidence it was checked against, the machine's number of lanes
+(`ocr.concurrency` here, `max_sessions` on a processor) and when it ran. The
+automatic benchmark is asked for again:
+
+- when the machine's number of lanes is different now. Until the new search has
+  run, the worker counts and queue sizes it found are not used, and the admin
+  page shows the tables in force. Its device choice stays;
+- when the settings were checked against older benchmark evidence than this
+  server asks for, which includes every setting stored before this was noted.
+  The settings stay in force until a verified result replaces them. A processor
+  whose answer is unverified (it cannot give that evidence) is not asked again
+  until its version, or the evidence the server asks for, changes;
+- when the settings are more than 30 days old. This is asked only while the
+  machine is idle: not held, no benchmark in its line, no volume out, every lane
+  found no work, no row there owing a benchmark or waiting after a failed one,
+  and the library's first walk finished. It is asked at most once a day, also
+  across a restart.
+
+Each of these is the ordinary automatic benchmark: it holds the machine's
+volumes while it runs, fails and retries as above, and stores its result only
+when verified. A result found equal to the row's own settings removes the old
+automatic ones. Only an automatic full search updates the note: a benchmark by
+hand or a precision-only one does not. Pools you saved yourself are never
+changed, and a value set on the row wins over an automatic one (see above). The
+admin page says which of these reasons applies, and shows the tables as they are
+in force.
 
 #### The first estimate
 

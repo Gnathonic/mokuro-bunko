@@ -45,6 +45,9 @@ pub struct BenchRequest {
     /// The quick first estimate ([`super::quick`]): asked for by the scheduler alone
     /// (`autobench`), never through the API, of the saved row as the machine runs it.
     pub quick: bool,
+    /// An automatic full search that searches automatic settings again: why
+    /// ([`super::search_again`]), shown on the admin page.
+    pub reason: Option<&'static str>,
 }
 
 /// One queued or running benchmark.
@@ -761,6 +764,12 @@ impl Scheduler {
         data.insert("generation".into(), json!(req.key));
         data.insert("processor".into(), json!(machine));
         data.insert("autobench".into(), json!(req.autobench));
+        data.insert(
+            "search_reason".into(),
+            req.reason
+                .filter(|_| req.autobench && !req.quick)
+                .map_or(Value::Null, |r| json!(r)),
+        );
         data.insert("precision_only".into(), json!(req.precision_only));
         let quick = req.quick && req.autobench && req.spec.is_none() && !draft;
         data.insert(
@@ -980,6 +989,10 @@ impl Scheduler {
         if parked.runs.is_empty() {
             self.bench.parked.remove(machine);
         }
+        // Discarded for good: an asked-for refresh is not owed any more.
+        self.autobench
+            .refresh
+            .remove(&(profile_key(machine).to_string(), run.row.id.clone()));
         // unmounted: the benchmark sample lives in the `.processing` spool.
         #[allow(clippy::disallowed_methods)]
         let _ = std::fs::remove_file(self.sample_path(&run.bid));
@@ -1644,6 +1657,18 @@ impl Scheduler {
             } else {
                 state
             };
+            // A search asked again that could only answer unverified: nothing more is
+            // asked again of this processor version ([`super::search_again`]). A reply
+            // to a question nobody asks any more (the recipe or the machine changed)
+            // records nothing.
+            if settled == "unproven"
+                && run.data.get("outcome").and_then(Value::as_str) == Some("unverified")
+                && run.data.get("search_reason").is_some_and(Value::is_string)
+                && run.unsaved.is_none()
+                && self.bench_superseded(&run).is_none()
+            {
+                self.search_again_unverified(machine, &run.row);
+            }
             self.autobench_settled(machine, &run.row.id, settled);
         }
         self.bump_page();
@@ -1750,25 +1775,38 @@ impl Scheduler {
         let recipe = run.row.output_affecting();
         self.profiles
             .set_bench(profile_key(&run.machine), &run.key, &bench, Some(&recipe));
-        if run.autobench && !run.precision_only && best.get("same_as_spec") != Some(&json!(true)) {
-            let mut pools = Map::new();
-            for t in crate::ocr::profiles::POOL_TABLES {
-                pools.insert(
-                    t.into(),
-                    best.get(t)
-                        .filter(|v| v.is_object())
-                        .cloned()
-                        .unwrap_or(json!({})),
+        if run.autobench && !run.precision_only {
+            // The automatic settings and what decided them, in one write
+            // ([`super::search_again`]): an earlier automatic winner (a device it chose,
+            // widths) is replaced, or cleared when the row's own settings won.
+            let search = self.auto_search_record(&run.machine);
+            if best.get("same_as_spec") == Some(&json!(true)) {
+                self.profiles.clear_auto_pools(
+                    profile_key(&run.machine),
+                    &run.key,
+                    Some(&recipe),
+                    &search,
+                );
+            } else {
+                let mut pools = Map::new();
+                for t in crate::ocr::profiles::POOL_TABLES {
+                    pools.insert(
+                        t.into(),
+                        best.get(t)
+                            .filter(|v| v.is_object())
+                            .cloned()
+                            .unwrap_or(json!({})),
+                    );
+                }
+                self.profiles.set_pools_marked(
+                    profile_key(&run.machine),
+                    &run.key,
+                    &pools,
+                    Some(&recipe),
+                    true,
+                    Some(&search),
                 );
             }
-            self.profiles.set_pools(
-                profile_key(&run.machine),
-                &run.key,
-                &pools,
-                Some(&recipe),
-                true,
-                true,
-            );
         }
     }
 
@@ -2407,6 +2445,8 @@ impl Scheduler {
             let key = (profile_key(machine).to_string(), run.row.id.clone());
             self.autobench.inflight.remove(&key);
             self.autobench.asked.remove(&key);
+            // Discarded for good: an asked-for refresh is not owed any more.
+            self.autobench.refresh.remove(&key);
         }
         self.bench
             .recent
@@ -2478,6 +2518,9 @@ impl Scheduler {
             let wanted = row.as_ref().and_then(|r| self.autobench_kind(pid, r));
             if wanted.is_none() && !changed {
                 // Nothing to measure there now (measured meanwhile, or the row is gone).
+                self.autobench
+                    .refresh
+                    .remove(&(profile_key(&name).to_string(), run.row.id.clone()));
                 // unmounted: the benchmark sample lives in the `.processing` spool.
                 #[allow(clippy::disallowed_methods)]
                 let _ = std::fs::remove_file(self.sample_path(&run.bid));
@@ -2499,6 +2542,9 @@ impl Scheduler {
                 continue;
             }
             let key = (profile_key(&name).to_string(), run.row.id.clone());
+            // The ask is for the machine as it came back (its lanes, its version).
+            let asked_for = (self.machine_lanes(&name), self.processor_version(&name));
+            self.autobench.asked_for.insert(key.clone(), asked_for);
             self.autobench.asked.insert(key.clone());
             self.autobench.inflight.insert(key);
             self.bench.order.push((run.key.clone(), name.clone()));
@@ -2522,6 +2568,8 @@ impl Scheduler {
     fn autobench_settled(&mut self, machine: &str, gid: &str, state: &str) {
         let key = (profile_key(machine).to_string(), gid.to_string());
         self.autobench.inflight.remove(&key);
+        // An asked-for refresh is answered either way (not asked again within the day).
+        self.autobench.refresh.remove(&key);
         if state == "done" {
             self.autobench.failed.remove(&key);
             // The full search is the answer: an estimate is no longer shown.
@@ -2568,6 +2616,9 @@ impl Scheduler {
             let pid = self.machine_by_name(&machine).map(|m| m.pid.clone());
             let row = self.row(&gid).cloned();
             let (Some(pid), Some(row)) = (pid, row) else {
+                self.autobench
+                    .refresh
+                    .remove(&(profile.clone(), gid.clone()));
                 self.autobench.inflight.remove(&(profile, gid));
                 continue;
             };
@@ -2576,7 +2627,12 @@ impl Scheduler {
                 self.autobench_settled(&machine, &gid, "done");
                 continue;
             };
-            if self.quick_due(&pid, &row) {
+            // An idle refresh is the full search itself: no estimate first.
+            let refresh = self
+                .autobench
+                .refresh
+                .contains(&(profile.clone(), gid.clone()));
+            if !refresh && self.quick_due(&pid, &row) {
                 self.quick_request(&machine, &pid, &row);
                 continue;
             }
@@ -2589,7 +2645,17 @@ impl Scheduler {
             // After a first estimate the row has already run there (or the machine
             // had nothing else to do): this is its tuning, not a benchmark before it.
             let follows = self.quick_follows(&machine, &gid);
-            self.log(match (follows, precision_only) {
+            let reason = (!precision_only)
+                .then(|| self.owed_reason(&machine, &row))
+                .flatten();
+            if let Some(why) = reason {
+                self.log(format!(
+                    "Benchmarking {} on {label} again: {}",
+                    row.name,
+                    super::search_again::reason_text(why)
+                ));
+            } else {
+                self.log(match (follows, precision_only) {
                 (true, true) => format!(
                     "Now tuning {}'s precision ({}) on {label}: the full search that follows its first estimate; its pools stay as set",
                     row.name, row.precision
@@ -2606,6 +2672,7 @@ impl Scheduler {
                     format!("Benchmarking {} on {label} before it runs there", row.name)
                 }
             });
+            }
             let spec = self.autobench_spec(&machine, &row, precision_only);
             let req = BenchRequest {
                 key: gid.clone(),
@@ -2615,6 +2682,7 @@ impl Scheduler {
                 autobench: true,
                 precision_only,
                 quick: false,
+                reason,
             };
             if let Err((_, body)) = self.bench_enqueue(req) {
                 self.log(format!(

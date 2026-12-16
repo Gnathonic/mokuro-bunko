@@ -429,7 +429,7 @@ impl Scheduler {
     /// `machine` has no work it could take now: not held, no benchmark in its line, no
     /// claim of its own, and every lane of it looked and found nothing (or nothing is
     /// queued at all).
-    fn quick_machine_idle(&self, machine: &str, pid: &str) -> bool {
+    pub(super) fn quick_machine_idle(&self, machine: &str, pid: &str) -> bool {
         if self.held(machine)
             || self.bench.lines.get(machine).is_some_and(|l| !l.is_empty())
             || self.claims.values().any(|c| c.machine == machine)

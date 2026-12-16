@@ -2746,8 +2746,8 @@ function genLocalNoteHtml(row) {
     } else if (row.localBench) {
         // A benchmark with no pools stored: an automatic one that found the
         // derived sizes best, or one run by hand (it never sets pools; its
-        // result above offers Apply). Either way it is not measured again.
-        bits.push('Not configured by hand: this server runs the derived sizes (already measured, so it is not benchmarked again).');
+        // result above offers Apply).
+        bits.push('Not configured by hand: this server runs the derived sizes (already measured).');
     } else {
         bits.push('Not configured by hand: this server benchmarks it by itself when it first runs it.');
     }
@@ -4265,6 +4265,17 @@ function benchOutcomeLine(live, where) {
     return '';
 }
 
+// Why an automatic search runs again for a result it had (`search_reason`, the
+// server's `search_again`); empty for a first benchmark.
+function benchSearchReason(live) {
+    switch (live && live.search_reason) {
+        case 'lanes': return ' (its lanes changed since its last search)';
+        case 'evidence': return ' (its last search was made by an older benchmark)';
+        case 'refresh': return ' (its last search is over 30 days old)';
+        default: return '';
+    }
+}
+
 // What THIS row's own bench is doing: pausing the OCR queue, waiting its
 // turn behind others, walking trials, or done. `live.position` is the FIFO
 // place ADDENDUM 6 defines: 0 = running, 1 = next, 2 = the one after, ...
@@ -4275,7 +4286,8 @@ function benchProgressHtml(live, index) {
     const auto = benchIsQuick(live)
         ? 'First estimate on ' + genMachineLabel(benchMeasuredOn(live)) + ' — '
         : live.autobench
-            ? 'Automatic benchmark on ' + genMachineLabel(benchMeasuredOn(live)) + ' — '
+            ? 'Automatic benchmark on ' + genMachineLabel(benchMeasuredOn(live)) +
+                benchSearchReason(live) + ' — '
             : '';
     const where = benchPhase(live);
     const head = auto + where.head;
@@ -4440,10 +4452,12 @@ function benchProgressAllHtml(row, index) {
 // One machine's part of an All run, in a few words.
 function benchShortState(live) {
     if (live.state === 'done') return 'done';
-    if (live.state === 'queued') return 'queued, ' + benchOrdinal(live.position || 1) + ' in line';
+    // An automatic search asked again says why, as the one-machine view does.
+    const why = live.autobench ? benchSearchReason(live) : '';
+    if (live.state === 'queued') return 'queued, ' + benchOrdinal(live.position || 1) + ' in line' + why;
     const where = benchPhase(live);
     if (benchIsQuick(live)) return 'measuring a first estimate (' + where.time + ')';
-    return where.head.replace(/…$/, '').toLowerCase() + ' (' + where.time + ')';
+    return where.head.replace(/…$/, '').toLowerCase() + ' (' + where.time + ')' + why;
 }
 
 function benchHeadlineRate(result) {
