@@ -642,6 +642,20 @@ pub fn explain_load_error(msg: &str) -> Option<String> {
 pub const HSA_OVERRIDE_VAR: &str = "HSA_OVERRIDE_GFX_VERSION";
 /// Where libdrm_amdgpu looks for `amdgpu.ids` (`:`-separated directories).
 pub const ASIC_ID_PATHS_VAR: &str = "AMDGPU_ASIC_ID_TABLE_PATHS";
+/// How MIOpen picks a convolution method for an input shape it has not met.
+pub const MIOPEN_FIND_MODE_VAR: &str = "MIOPEN_FIND_MODE";
+/// The find mode set when the user sets none: a shape with a find-db entry uses it, a
+/// new one takes MIOpen's heuristic choice at once instead of timing every candidate
+/// method first (the default, which costs seconds per new page size).
+pub const MIOPEN_FIND_MODE: &str = "FAST";
+
+/// The find mode [`prepare_rocm_env`] sets, given the variable's current value: None
+/// when the user set one (an empty value counts as unset).
+pub fn miopen_find_mode_for(current: Option<&std::ffi::OsStr>) -> Option<&'static str> {
+    current
+        .is_none_or(|v| v.is_empty())
+        .then_some(MIOPEN_FIND_MODE)
+}
 /// The ROCm targets the packs' kernels are built for when `pack.json` does not say.
 pub const ROCM_DEFAULT_ARCHS: &[&str] = &[
     "gfx1030", "gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201",
@@ -735,6 +749,9 @@ pub struct RocmEnv {
 ///   names every card "AMD Radeon Graphics".
 /// * `HSA_OVERRIDE_GFX_VERSION`: [`rocm_override_for`] the cards in the kfd topology
 ///   and the pack's built targets (`gpu_archs`, or [`ROCM_DEFAULT_ARCHS`]).
+/// * `MIOPEN_FIND_MODE`: [`MIOPEN_FIND_MODE`] ([`miopen_find_mode_for`]): MIOpen
+///   does not time every candidate convolution method for each new input shape (a
+///   page size), which made the first pages over varied sizes many times slower.
 /// * `TMPDIR`: see [`ensure_rocm_temp_dir`]; when no usable folder exists at all,
 ///   [`RocmEnv::gpu_off`] says why.
 ///
@@ -777,6 +794,12 @@ pub fn prepare_rocm_env(pack_dir: &Path, gpu_archs: &[String]) -> RocmEnv {
             unsafe { std::env::set_var(HSA_OVERRIDE_VAR, &v) };
             env.set.push((HSA_OVERRIDE_VAR.to_string(), v));
         }
+    }
+    if let Some(v) = miopen_find_mode_for(std::env::var_os(MIOPEN_FIND_MODE_VAR).as_deref()) {
+        // SAFETY: as above.
+        unsafe { std::env::set_var(MIOPEN_FIND_MODE_VAR, v) };
+        env.set
+            .push((MIOPEN_FIND_MODE_VAR.to_string(), v.to_string()));
     }
     match ensure_rocm_temp_dir(pack_dir) {
         TempDirFix::Usable => {}
@@ -1188,6 +1211,45 @@ mod tests {
             (PathBuf::from("/b"), "TMP=/b".to_string())
         );
         assert_eq!(from(&[("TEMPDIR", "/d")]).0, PathBuf::from("/d"));
+    }
+
+    /// MIOpen is told not to time every candidate method for each new shape, unless the
+    /// user set a find mode: an empty value is no setting, and a value set before (the
+    /// user's, or the one set by a first call) is kept and not set again.
+    #[test]
+    fn miopen_does_not_search_unless_the_user_sets_a_find_mode() {
+        use std::ffi::OsStr;
+        assert_eq!(miopen_find_mode_for(None), Some("FAST"));
+        assert_eq!(miopen_find_mode_for(Some(OsStr::new(""))), Some("FAST"));
+        assert_eq!(miopen_find_mode_for(Some(OsStr::new("NORMAL"))), None);
+        assert_eq!(miopen_find_mode_for(Some(OsStr::new("2"))), None);
+        let pack = tempfile::tempdir().unwrap();
+        let found = |env: &RocmEnv| {
+            env.set
+                .iter()
+                .find(|(k, _)| k == MIOPEN_FIND_MODE_VAR)
+                .map(|(_, v)| v.clone())
+        };
+        let before = std::env::var_os(MIOPEN_FIND_MODE_VAR).filter(|v| !v.is_empty());
+        let first = prepare_rocm_env(pack.path(), &[]);
+        match &before {
+            None => {
+                assert_eq!(found(&first).as_deref(), Some("FAST"), "{first:?}");
+                assert_eq!(std::env::var(MIOPEN_FIND_MODE_VAR).as_deref(), Ok("FAST"));
+            }
+            Some(theirs) => {
+                assert_eq!(found(&first), None, "{first:?}");
+                assert_eq!(
+                    std::env::var_os(MIOPEN_FIND_MODE_VAR).as_ref(),
+                    Some(theirs)
+                );
+            }
+        }
+        // Set now, whoever set it: kept as it is.
+        let kept = std::env::var_os(MIOPEN_FIND_MODE_VAR);
+        let second = prepare_rocm_env(pack.path(), &[]);
+        assert_eq!(found(&second), None, "{second:?}");
+        assert_eq!(std::env::var_os(MIOPEN_FIND_MODE_VAR), kept);
     }
 
     #[test]
