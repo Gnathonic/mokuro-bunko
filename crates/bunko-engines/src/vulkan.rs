@@ -2,10 +2,11 @@
 //! read with the **Vulkan backend pack** (`<storage>/backends/vulkan-*`, crate
 //! `bunko-vulkan`) and its one runtime, ncnn.
 //!
-//! * Where: with `ocr.backend: auto` only on a GPU no libtorch pack covers ([`covered`],
-//!   the installer's rule: a covered card reads in libtorch's formats alone, or on the
-//!   CPU when its pack does not start; ncnn is no candidate there and nothing of its is
-//!   fetched); with `ocr.backend: vulkan` on every GPU the pack serves.
+//! * Where: with `ocr.backend: auto` only on a machine no libtorch pack covers
+//!   ([`machine_covered`], the installer's rule): one covered GPU, and the pack is not
+//!   used on that machine at all, for none of its GPUs and also when the libtorch pack
+//!   does not start (the CPU reads then); with `ocr.backend: vulkan` on every GPU the
+//!   pack serves.
 //! * Per (device, engine) ncnn is used when it loads **and passes the self-test** (the
 //!   engine's golden crops read into the golden texts) ([`select`]); otherwise the device
 //!   has no Vulkan route and the session's GPU→CPU fallback decides. Verdicts are cached
@@ -631,6 +632,8 @@ pub struct VulkanBackend {
     pub store: Arc<VerdictStore>,
     /// Crashes found at start (markers of dead processes), for the log and doctor.
     pub crashes: Vec<Verdict>,
+    /// A libtorch GPU pack covers a GPU of this machine ([`machine_covered`]).
+    covered: bool,
     loaded: Mutex<HashMap<(String, String, u32), Weak<VulkanRecognizer>>>,
 }
 
@@ -766,9 +769,14 @@ fn open(dirs: &[PathBuf]) -> Result<Arc<VulkanBackend>, String> {
                         .collect::<Vec<_>>()
                         .join("; ")
                 );
+                let covered = machine_covered(
+                    &report.devices,
+                    &bunko_torch::abi::kfd_gfx_targets(Path::new("/sys")),
+                );
                 return Ok(Arc::new(VulkanBackend {
                     pack: Arc::new(pack),
                     report,
+                    covered,
                     store,
                     crashes,
                     loaded: Mutex::new(HashMap::new()),
@@ -781,23 +789,11 @@ fn open(dirs: &[PathBuf]) -> Result<Arc<VulkanBackend>, String> {
 }
 
 impl VulkanBackend {
-    /// The pack's GPUs this host reads with under `backend`: with `auto` each one no
-    /// libtorch pack covers ([`covered`]: on a covered card libtorch's formats are the only
-    /// ones, and the CPU reads when its pack does not start), with `vulkan` every one (the
-    /// libtorch GPUs are not used then); none otherwise.
-    pub fn gpus(&self, backend: crate::Backend, torch: &[DeviceEntry]) -> Vec<DeviceEntry> {
-        if !matches!(backend, crate::Backend::Auto | crate::Backend::Vulkan) {
-            return Vec::new();
-        }
-        self.report
-            .devices
-            .iter()
-            .filter(|d| {
-                backend == crate::Backend::Vulkan
-                    || !covered(d, torch, bunko_torch::abi::kfd_gfx_for_pci)
-            })
-            .cloned()
-            .collect()
+    /// The pack's GPUs this host reads with under `backend`: every one with `vulkan`
+    /// (the libtorch GPUs are not used then) and with `auto` on a machine no libtorch pack
+    /// covers; none otherwise.
+    pub fn gpus(&self, backend: crate::Backend) -> Vec<DeviceEntry> {
+        listed(backend, &self.report.devices, self.covered)
     }
 
     /// ncnn for `engine` on `dev`, when the pack's ncnn serves the device (`model_dir` is
@@ -859,44 +855,37 @@ impl VulkanBackend {
     }
 }
 
-/// Whether a libtorch GPU pack covers the pack's GPU `d`, by the installer's rule
-/// (`bunko_core::gpu_packs`), whether or not that pack started: an NVIDIA card whose
-/// driver (as the Vulkan driver reports it) is new enough for CUDA 13; an AMD card whose
-/// architecture the ROCm pack carries, its `gfx` from the KFD topology (`kfd_gfx`, by PCI
-/// address), else from libtorch's entry for the same PCI address in `torch`. Any other
-/// card (Intel, an AMD card without a known `gfx`, NVIDIA without its own driver) is not.
-pub fn covered(
-    d: &DeviceEntry,
-    torch: &[DeviceEntry],
-    kfd_gfx: impl Fn(&str) -> Option<String>,
-) -> bool {
-    use bunko_core::gpu_packs::{driver_ok, rocm_covers};
-    let vendor = d.arch.split(':').next().unwrap_or("");
-    match vendor {
-        "10de" => d.driver.as_deref().is_some_and(|drv| {
-            let mut words = drv.split_whitespace();
-            words
-                .next()
-                .is_some_and(|w| w.eq_ignore_ascii_case("nvidia"))
-                && words
-                    .next()
-                    .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()) && driver_ok(v))
-        }),
-        "1002" => {
-            let Some(pci) = d.pci.as_deref() else {
-                return false;
-            };
-            kfd_gfx(pci)
-                .or_else(|| {
-                    torch
-                        .iter()
-                        .find(|t| t.kind != "cpu" && t.pci.as_deref() == Some(pci))
-                        .map(|t| t.arch.clone())
-                })
-                .is_some_and(|gfx| rocm_covers(&gfx))
-        }
-        _ => false,
+/// [`VulkanBackend::gpus`] for the pack's `devices` on a machine that is `covered` or not.
+fn listed(backend: crate::Backend, devices: &[DeviceEntry], covered: bool) -> Vec<DeviceEntry> {
+    match backend {
+        crate::Backend::Vulkan => devices.to_vec(),
+        crate::Backend::Auto if !covered => devices.to_vec(),
+        _ => Vec::new(),
     }
+}
+
+/// Whether a libtorch GPU pack covers a GPU of this machine (`bunko_core::gpu_packs`),
+/// from the hardware: NVIDIA's own driver as the Vulkan probe reports it (`NVIDIA
+/// 595.58.03`; its version unread when the second word is not one) and the AMD
+/// architectures in the KFD topology (`kfd_gfx`). Another NVIDIA driver (NVK) is none,
+/// and so is an opaque `driver 0x…`, which only a driver from before Vulkan 1.2 reports.
+pub fn machine_covered(devices: &[DeviceEntry], kfd_gfx: &[String]) -> bool {
+    let nvidia = devices
+        .iter()
+        .filter(|d| d.arch.starts_with("10de:"))
+        .filter_map(|d| {
+            let mut words = d.driver.as_deref()?.split_whitespace();
+            words.next().filter(|w| w.eq_ignore_ascii_case("nvidia"))?;
+            Some(
+                words
+                    .next()
+                    .filter(|v| v.starts_with(|c: char| c.is_ascii_digit()))
+                    .unwrap_or("")
+                    .to_string(),
+            )
+        })
+        .max_by_key(|v| !v.is_empty());
+    bunko_core::gpu_packs::machine_covered(nvidia.as_deref(), kfd_gfx)
 }
 
 /// A pack's identity beyond its release: `pack.json`'s size and modification time (a
@@ -1472,80 +1461,222 @@ mod tests {
         }
     }
 
-    fn gpu(arch: &str, driver: &str, pci: Option<&str>) -> DeviceEntry {
+    fn gpu(id: &str, arch: &str, driver: &str) -> DeviceEntry {
         DeviceEntry {
-            id: "gpu:0".into(),
+            id: id.into(),
             kind: "vulkan".into(),
             arch: arch.into(),
             driver: Some(driver.into()),
-            pci: pci.map(str::to_string),
             backends: vec!["ncnn".into()],
             ..Default::default()
         }
     }
 
-    fn torch_gpu(arch: &str, pci: &str) -> DeviceEntry {
-        DeviceEntry {
-            id: "gpu:0".into(),
-            kind: "rocm".into(),
-            arch: arch.into(),
-            pci: Some(pci.into()),
-            ..Default::default()
+    /// What `ocr.backend: auto` lists on a machine with these Vulkan devices and KFD
+    /// architectures (no libtorch report: what its pack lists, or whether it started,
+    /// never enters the decision).
+    fn auto(devices: &[DeviceEntry], kfd: &[&str]) -> Vec<String> {
+        let kfd: Vec<String> = kfd.iter().map(|g| g.to_string()).collect();
+        listed(
+            crate::Backend::Auto,
+            devices,
+            machine_covered(devices, &kfd),
+        )
+        .into_iter()
+        .map(|d| d.id)
+        .collect()
+    }
+
+    /// Review round 2: with `auto` the Vulkan pack is per machine. One GPU a libtorch
+    /// pack covers and none of the machine's GPUs is listed for ncnn, also when that
+    /// pack did not start; a machine with no covered GPU lists them all.
+    #[test]
+    fn auto_lists_vulkan_gpus_only_on_a_machine_no_libtorch_pack_covers() {
+        let radv = "radv Mesa 25.2";
+        let rx7900 = gpu("gpu:0", "1002:744c", radv);
+        let igpu = gpu("gpu:1", "1002:164e", radv);
+        let rx5700 = gpu("gpu:1", "1002:731f", radv);
+        let rx580 = gpu("gpu:0", "1002:67df", radv);
+        let rtx = |driver: &str| gpu("gpu:0", "10de:2786", driver);
+        let uhd = gpu("gpu:1", "8086:4680", "Intel open-source Mesa driver");
+        let none: Vec<String> = Vec::new();
+        // A covered Radeon beside the Ryzen's integrated GPU (gfx1036): nothing.
+        assert_eq!(
+            auto(&[rx7900.clone(), igpu.clone()], &["gfx1100", "gfx1036"]),
+            none
+        );
+        // ... beside an older AMD card (gfx1010): nothing.
+        assert_eq!(
+            auto(&[rx7900.clone(), rx5700], &["gfx1100", "gfx1010"]),
+            none
+        );
+        // A covered GeForce beside an Intel iGPU (Windows: no KFD): nothing.
+        assert_eq!(auto(&[rtx("NVIDIA 595.58.03"), uhd.clone()], &[]), none);
+        // NVIDIA's driver with its version unread counts as covered.
+        assert_eq!(auto(&[rtx("NVIDIA"), uhd.clone()], &[]), none);
+        assert_eq!(auto(&[rtx("NVIDIA (beta)"), uhd.clone()], &[]), none);
+        // A driver too old for CUDA 13, alone or with an iGPU: everything is ncnn's.
+        assert_eq!(auto(&[rtx("NVIDIA 550.54.14")], &[]), ["gpu:0"]);
+        assert_eq!(
+            auto(&[rtx("NVIDIA 550.54.14"), uhd.clone()], &[]),
+            ["gpu:0", "gpu:1"]
+        );
+        // No NVIDIA driver (NVK), or one from before Vulkan 1.2: not covered.
+        assert_eq!(auto(&[rtx("NVK Mesa 25.2")], &[]), ["gpu:0"]);
+        assert_eq!(auto(&[rtx("driver 0x1b4c8000")], &[]), ["gpu:0"]);
+        // An uncovered card alone.
+        assert_eq!(auto(std::slice::from_ref(&rx580), &["gfx803"]), ["gpu:0"]);
+        // The override lists every GPU on a covered machine too; a pinned libtorch
+        // backend or the CPU none.
+        let both = [rx7900, igpu];
+        assert_eq!(listed(crate::Backend::Vulkan, &both, true).len(), 2);
+        assert!(listed(crate::Backend::Rocm, &both, false).is_empty());
+        assert!(listed(crate::Backend::Cpu, &both, false).is_empty());
+    }
+
+    /// A block detector that finds one block covering the page.
+    #[derive(Debug)]
+    struct OneBlock;
+
+    impl bunko_ocr::blocks::BlockDetector for OneBlock {
+        fn detect(
+            &self,
+            bgr: &bunko_ocr::image::BgrImage,
+        ) -> bunko_ocr::error::Result<(
+            Vec<bunko_ocr::blocks::TextBlock>,
+            bunko_ocr::lines::DetectorInfo,
+        )> {
+            let (w, h) = (bgr.width() as f32, bgr.height() as f32);
+            Ok((
+                vec![bunko_ocr::blocks::TextBlock {
+                    bbox: [0.0, 0.0, w, h],
+                    score: 0.9,
+                }],
+                bunko_ocr::lines::DetectorInfo::default(),
+            ))
         }
     }
 
-    /// Review I6/I7: "covered" is the installer's rule, not "libtorch listed the card".
-    /// A covered card stays libtorch's (the CPU reads if its pack did not start); an AMD
-    /// card the ROCm pack has nothing for is ncnn's even when HIP lists it.
+    /// Review R4: a session whose Vulkan reader fails on the first page ends with
+    /// `Fatal` through the real runner and writes no file at the output path; with the
+    /// verdict that failure stored, the next placement on that GPU is the CPU.
     #[test]
-    fn covered_is_the_installers_rule_not_libtorchs_list() {
-        let cpu_only = [DeviceEntry {
-            id: "cpu".into(),
-            kind: "cpu".into(),
-            ..Default::default()
-        }];
-        let no_kfd = |_: &str| None;
-        // NVIDIA with a CUDA 13 driver, its pack not started (a CPU-only report): covered.
-        let rtx = gpu("10de:2786", "NVIDIA 580.95.05", Some("0000:01:00.0"));
-        assert!(covered(&rtx, &cpu_only, no_kfd));
-        // ... also without a PCI address.
-        assert!(covered(
-            &gpu("10de:2786", "NVIDIA 590.44.01", None),
-            &[],
-            no_kfd
-        ));
-        // A driver too old for CUDA 13, or no NVIDIA driver (NVK): not covered.
-        assert!(!covered(
-            &gpu("10de:2786", "NVIDIA 550.54.14", None),
-            &[],
-            no_kfd
-        ));
-        assert!(!covered(
-            &gpu("10de:2786", "NVK Mesa 25.2", None),
-            &[],
-            no_kfd
-        ));
-        // AMD: the architecture from the KFD topology, the ROCm pack not started.
-        let pci = "0000:03:00.0";
-        let navi31 = gpu("1002:744c", "radv Mesa 25.2", Some(pci));
-        let kfd = |gfx: &'static str| move |p: &str| (p == "0000:03:00.0").then(|| gfx.to_string());
-        assert!(covered(&navi31, &cpu_only, kfd("gfx1100")));
-        // An RX 5700 (gfx1010) that HIP lists beside a covered card: not covered.
-        let navi10 = gpu("1002:731f", "radv Mesa 25.2", Some(pci));
-        assert!(!covered(
-            &navi10,
-            &[torch_gpu("gfx1010", pci)],
-            kfd("gfx1010")
-        ));
-        assert!(!covered(&navi10, &[torch_gpu("gfx1010", pci)], no_kfd));
-        // Without the topology, libtorch's entry at the same address says.
-        assert!(covered(&navi31, &[torch_gpu("gfx1100", pci)], no_kfd));
-        // An AMD card with no known architecture, and Intel: not covered.
-        assert!(!covered(&navi31, &cpu_only, no_kfd));
-        assert!(!covered(
-            &gpu("8086:56a0", "Intel open-source Mesa driver", None),
-            &[],
-            no_kfd
-        ));
+    fn a_failed_vulkan_read_writes_nothing_and_the_next_placement_is_the_cpu() {
+        use bunko_processor::{CancelToken, RunError, VolumeMeta, VolumeRunner};
+        use std::io::Write as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(VerdictStore::new(tmp.path().join(STATE_FILE)));
+        // No goldens: no self-test read, so read 0 is the first page's, and it fails.
+        let ncnn = Arc::new(Fake {
+            read_err_after: Some(0),
+            ..Arc::into_inner(Fake::new("a")).unwrap()
+        });
+        let c = cand(tmp.path());
+        let rec = VulkanRecognizer::start(
+            &Ncnn(ncnn.clone()),
+            store.clone(),
+            crate::models::PADDLE,
+            &dev(),
+            c.clone(),
+            LoadOptions::default(),
+            None,
+            crate::torch::recognizer_info(
+                crate::models::PADDLE,
+                bunko_vlm::Precision::Fp32,
+                bunko_vlm::Device::Gpu(0),
+                16,
+                512,
+            ),
+        )
+        .unwrap();
+        let engines = Arc::new(crate::page::Engines {
+            reader: None,
+            blocks: Some(Arc::new(OneBlock)),
+            recognizer: Some(Arc::new(rec)),
+        });
+        let stage = |key, device: &str| crate::plan::StagePlan {
+            key,
+            name: key,
+            device: device.into(),
+            device_bound: device != "cpu",
+            workers: 1,
+            capacity: 2,
+            seconds: 1.0,
+        };
+        let stages = [
+            stage(crate::plan::STAGE_DETECT, "cpu"),
+            stage(crate::plan::STAGE_ENGINE, "gpu:0"),
+            stage(crate::plan::STAGE_POST, "cpu"),
+        ];
+        let info = crate::session::SessionInfo {
+            engine: crate::models::PADDLE.into(),
+            detector: "animetext".into(),
+            patch_budget: 0,
+            generator: "test".into(),
+            weights: Vec::new(),
+            precision: None,
+            ready: Default::default(),
+        };
+        let runner = crate::session::EngineRunner::start(
+            info,
+            engines,
+            crate::plan::Road::Reconciled,
+            &stages,
+            2,
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let archive = tmp.path().join("vol.cbz");
+        {
+            let mut png = Vec::new();
+            image::RgbImage::from_pixel(32, 48, image::Rgb([255, 255, 255]))
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            let mut w = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+            for name in ["001.png", "002.png"] {
+                w.start_file(name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                w.write_all(&png).unwrap();
+            }
+            w.finish().unwrap();
+        }
+        let out = tmp.path().join("vol.mokuro");
+        let meta = VolumeMeta {
+            claim: "v1".into(),
+            title: "t".into(),
+            volume: "vol".into(),
+            title_uuid: None,
+            volume_uuid: None,
+            stem: "vol".into(),
+            sidecar_name: "vol.mokuro".into(),
+        };
+        let r = runner.run_volume(&archive, &meta, &out, &|_| {}, &CancelToken::new());
+        assert!(
+            matches!(&r, Err(RunError::Fatal(why)) if why.contains("VK_ERROR_DEVICE_LOST")),
+            "{:?}",
+            r.as_ref().err()
+        );
+        assert!(!out.exists(), "nothing written at the output path");
+        // The next session: the stored verdict through the placement path, the CPU there.
+        let verdict = store.verdict(&c.key).expect("the failure is stored");
+        assert!(!verdict.pass, "{verdict:?}");
+        let device = |id: &str, provider: &str| bunko_proto::Device {
+            format_engines: Default::default(),
+            id: id.into(),
+            label: id.into(),
+            formats: vec!["fp32".into()],
+            provider: Some(provider.into()),
+            arch: None,
+        };
+        let devices = [device("cpu", "cpu"), device("gpu:0", "vulkan")];
+        let formats = |_: &crate::runtime::Placement| -> Vec<&'static str> {
+            match crate::usable_candidate(Some(c.clone()), || true, |k| store.verdict(k)) {
+                Some(_) => vec!["fp32"],
+                None => Vec::new(),
+            }
+        };
+        let (p, why) = crate::runtime::place_runnable(Some("gpu:0"), &devices, formats);
+        assert!(!p.is_gpu(), "{p:?}");
+        assert!(why.is_some());
     }
 }

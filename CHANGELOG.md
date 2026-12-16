@@ -3,15 +3,18 @@
 ## [Unreleased]
 
 ### Changed
-- **The Vulkan pack now carries only ncnn, and only for GPUs no libtorch pack covers.**
-  - A GPU that the CUDA or ROCm pack covers now reads with that pack only. The Vulkan
-    runtimes are no longer benchmarked there or kept as a fallback, and a machine with
-    only such GPUs no longer downloads the Vulkan pack or its models. If that pack
-    cannot start, OCR reads on the CPU, as it does on any machine whose GPU route fails.
-  - Cards that no pack covers (AMD Polaris, Vega and RX 5000 on Linux, NVIDIA with a
-    driver too old for the CUDA pack on Linux, AMD and Intel on Windows) still get the
-    Vulkan pack automatically, which now runs ncnn alone. An AMD card the ROCm pack
-    has nothing for gets it even beside one it covers.
+- **The Vulkan pack now carries only ncnn, and only for machines no libtorch pack covers.**
+  - A machine with a GPU that the CUDA or ROCm pack covers now reads with that pack
+    only. It no longer downloads the Vulkan pack or its models, and the Vulkan runtimes
+    are no longer benchmarked or kept as a fallback there. If that pack cannot start,
+    OCR reads on the CPU, as it does on any machine whose GPU route fails. A Vulkan pack
+    already installed there is no longer used.
+  - Such a machine's other GPUs (a Ryzen's integrated graphics beside a covered Radeon,
+    Intel graphics beside a covered GeForce, an older AMD card) stay unused.
+    `ocr.backend: vulkan` reads with ncnn on all of them instead.
+  - A machine with no covered GPU (AMD Polaris, Vega and RX 5000 on Linux, AMD and Intel
+    on Windows, NVIDIA with a driver too old for the CUDA pack) still gets the Vulkan
+    pack automatically, which now runs ncnn alone.
   - `ocr.backend: vulkan` still forces the Vulkan pack on any GPU it can drive.
   - WebGPU, the pack's second runtime, is gone, so the pack no longer ships Dawn.
     A config that still says `webgpu` as `ocr.backend` loads, is read as `vulkan`,

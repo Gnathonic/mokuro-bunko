@@ -85,13 +85,17 @@ existing manifest ids. Self-test goldens: `vulkan/selftest/<engine>.json` (§5).
 The rule (owner, 0.8.1): a route that compiles GPU code on the client must earn its
 complexity. Where a CUDA or ROCm pack covers a card, neither Vulkan runtime came near the
 pack's best format, so there the pack's formats are the only GPU candidates; the Vulkan
-runtimes serve the cards no libtorch pack covers, where the alternative is the CPU.
+pack serves the machines no libtorch pack covers, where the alternative is the CPU.
 
-* **Where.** With `ocr.backend: auto` a GPU a libtorch pack covers (below) reads with
-  libtorch alone: ncnn is no candidate there, no fallback, and none of its
-  graphs is fetched. A GPU only the Vulkan pack drives (Polaris, Vega, RDNA1,
-  an NVIDIA card whose driver is too old for CUDA 13, AMD/Intel on Windows, ...) is
-  `gpu:<n>` after the libtorch GPUs, provider `vulkan`, format `fp32` (read with ncnn).
+* **Where.** The rule is per machine. With `ocr.backend: auto` a machine with any GPU a
+  libtorch pack covers (below) does not use the Vulkan pack at all: ncnn is no candidate
+  on any of its GPUs, no fallback, and neither the pack nor its graphs is fetched. Its
+  other GPUs (a Ryzen's integrated GPU beside a covered Radeon, an Intel iGPU beside a
+  covered GeForce, an older AMD card) stay unused; `ocr.backend: vulkan` puts them all on
+  ncnn instead. On a machine with no covered GPU (Polaris, Vega, RDNA1, an NVIDIA card
+  whose driver is too old for CUDA 13, AMD/Intel on Windows, ...) each GPU the pack
+  serves is `gpu:<n>` after the libtorch GPUs, provider `vulkan`, format `fp32` (read
+  with ncnn).
 * **Placement.** With `auto` such a GPU is placed like any GPU with a format: hayai-nova
   and paddle-manga read there with ncnn once it passes its self-test, and on the CPU
   only where ncnn has no route. No benchmark races ncnn against the CPU: one plain `fp32`
@@ -115,12 +119,14 @@ runtimes serve the cards no libtorch pack covers, where the alternative is the C
 * **Verdicts** are cached in `<backends>/vulkan-state.json` keyed by (runtime, pack release
   + `pack.json` stamp, driver, device UUID, engine, model files' sizes+mtimes): re-tested
   when any of them changes.
-* **Covered** has one definition, the installer's (`bunko_core::gpu_packs`): an NVIDIA
-  card whose driver is new enough for CUDA 13, an AMD card whose architecture (from the
-  KFD topology, by PCI address) the ROCm pack carries. It does not depend on the libtorch
-  pack having started: a covered card whose pack fails reads on the CPU, and an AMD card
-  the ROCm pack has nothing for (gfx1010 beside a gfx1100) gets ncnn even when HIP lists
-  it. With `auto` only the cards that are not covered are offered to ncnn.
+* **Covered** is one function for the installer and the engine
+  (`bunko_core::gpu_packs::machine_covered`), decided from the hardware: NVIDIA's own
+  driver at a version new enough for CUDA 13, or present with its version unread; an AMD
+  GPU whose architecture (KFD topology) the ROCm pack carries. An older NVIDIA driver,
+  NVK or nouveau is not covered. The engine reads NVIDIA's driver from the Vulkan probe
+  and the architectures from KFD, never from what libtorch lists: a covered machine whose
+  libtorch pack fails to start reads on the CPU. A machine that already has the Vulkan
+  pack simply stops using it.
 * **Crash safety:** a marker is written while ncnn loads and self-tests, and again while
   it reads its first batch; a clean open (an installer's start-up check) leaves none. One
   left by a dead process demotes ncnn on that device at the next start (`reap_crashes`;
@@ -131,9 +137,8 @@ runtimes serve the cards no libtorch pack covers, where the alternative is the C
   not of the volume: it is never parked). The next session on the device reads on the
   CPU. There is no hand-over to the CPU inside a session.
 * **Downloads stay on demand.** `install-ocr` fetches the Vulkan pack first and the
-  libtorch pack second on a machine with a GPU no libtorch pack covers
-  (`hwdetect::vulkan_wanted`); a machine whose GPUs a libtorch pack covers fetches no Vulkan
-  pack. The
+  libtorch pack second on a machine no libtorch pack covers (`hwdetect::vulkan_wanted`);
+  a machine with a covered GPU fetches no Vulkan pack. The
   background install of `serve` and `processor serve` fetches the libtorch pack alone
   (`MOKURO_INSTALL_NO_EXTRAS=1`) and then the Vulkan pack on its own
   (`install-ocr --variant vulkan --no-models`). That fetch does not mark the machine as

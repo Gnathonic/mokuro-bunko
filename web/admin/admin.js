@@ -6065,7 +6065,7 @@ function renderMachine(m) {
         : 'Not counted here: the OCR backend (libtorch and its GPU libraries), on the OCR backend card.';
 }
 
-// The Vulkan runtimes per GPU no libtorch pack covers: candidates, or skipped
+// The Vulkan runtime per GPU on a machine no libtorch pack covers: candidates, or skipped
 // and why (docs/rust-port/VULKAN.md). The benchmark's numbers and winner are on the
 // generations' precision view (`fp32@ncnn` trials).
 function renderMachineVulkan(v) {
@@ -6080,7 +6080,7 @@ function renderMachineVulkan(v) {
     const head = document.createElement('div');
     head.textContent = v.mode === 'pinned'
         ? 'ocr.backend is vulkan: ncnn on every GPU the pack serves.'
-        : 'ncnn on the GPUs no libtorch pack covers.';
+        : 'ncnn on this machine\'s GPUs: no libtorch pack covers any of them.';
     const items = (v.devices || []).map((d) => {
         const div = document.createElement('div');
         const title = document.createElement('strong');

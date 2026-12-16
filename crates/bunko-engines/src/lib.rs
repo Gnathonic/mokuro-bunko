@@ -421,26 +421,21 @@ impl EnginePipeline {
     }
 
     /// The Vulkan pack's GPUs this host reads with ([`vulkan::VulkanBackend::gpus`]: none
-    /// that libtorch's pack covers), with their catalog ids: `gpu:<n>`, numbered after the
-    /// libtorch GPUs, in the pack's order.
+    /// on a machine a libtorch pack covers, unless `ocr.backend` is `vulkan`), with their
+    /// catalog ids: `gpu:<n>`, numbered after the libtorch GPUs, in the pack's order.
     #[cfg(feature = "torch")]
     pub fn vulkan_gpus(&self) -> Vec<(String, bunko_torch::abi::DeviceEntry)> {
         let Ok(vb) = self.vulkan() else {
             return Vec::new();
         };
-        let torch: Vec<bunko_torch::abi::DeviceEntry> = self
-            .torch()
-            .map(|tb| {
-                tb.report
-                    .devices
-                    .iter()
-                    .filter(|d| self.config.backend.allows(&d.kind))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        let first = torch.iter().filter(|d| d.kind != "cpu").count();
-        vb.gpus(self.config.backend, &torch)
+        let first = self.torch().map_or(0, |tb| {
+            tb.report
+                .devices
+                .iter()
+                .filter(|d| d.kind != "cpu" && self.config.backend.allows(&d.kind))
+                .count()
+        });
+        vb.gpus(self.config.backend)
             .into_iter()
             .enumerate()
             .map(|(i, d)| (format!("gpu:{}", first + i), d))
@@ -490,7 +485,7 @@ impl EnginePipeline {
     }
 
     /// What the Vulkan route does on this machine, for `doctor` and the admin panel:
-    /// per Vulkan GPU (none that libtorch's pack covers), ncnn for each engine as a
+    /// per Vulkan GPU (none on a machine a libtorch pack covers), ncnn for each engine as a
     /// candidate (with its self-test state) or skipped (with why). Opens the pack (not
     /// the runtimes' models).
     #[cfg(feature = "torch")]

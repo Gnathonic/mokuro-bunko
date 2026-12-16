@@ -29,8 +29,8 @@
 //! reach the install through `<backends>/.install-request.json` ([`InstallRequest`]),
 //! removed once an install with them succeeded.
 //!
-//! The Vulkan pack is optional beside a libtorch pack: its runtimes read only on a GPU
-//! that pack does not cover, so a machine whose libtorch pack serves never waits for it. It is
+//! The Vulkan pack is optional beside a libtorch pack (only a machine no libtorch pack
+//! covers wants it), so a machine whose libtorch pack serves never waits for it. It is
 //! fetched by its own child (`install-ocr --variant vulkan --no-models`) that publishes
 //! no state while it runs, so a processor stays available and the library keeps giving
 //! it work. A failed fetch is a warning with a retry button and is remembered in
@@ -2643,14 +2643,16 @@ exit 1"#,
         assert!(rx.borrow().is_none(), "the failure is dropped");
     }
 
-    /// The machine of the field report: its cu130 pack in place, the optional Vulkan pack
-    /// missing (wanted for its second card, one no libtorch pack covers). None where
-    /// this platform has no Vulkan pack.
+    /// A machine no libtorch pack covers with its hand-picked cu130 pack in place and the
+    /// optional Vulkan pack missing. None where this platform has no Vulkan pack.
     #[cfg(unix)]
     fn main_pack_in_place(dir: &Path, script: &str) -> Option<Installer> {
-        use crate::cmd::install_ocr::tests::{fake_pack, nvidia_and_polaris as nvidia};
+        use crate::cmd::install_ocr::tests::{
+            cu130_picked_by_hand, fake_pack, nvidia_and_polaris as nvidia,
+        };
         crate::hwdetect::vulkan_wanted("auto", &nvidia(), bunko_update::TARGET)?;
         let who = library(dir);
+        cu130_picked_by_hand(&dir.join("storage").join("backends"));
         fake_pack(&dir.join("storage").join("backends"), "cu130");
         Some(
             Installer::with_exe(who, fake_exe(dir, script)).with_probe(|t| Lack {
@@ -3041,6 +3043,7 @@ exit 0"#,
         let dir = tempfile::tempdir().unwrap();
         let calls = dir.path().join("calls");
         let backends = dir.path().join("storage").join("backends");
+        crate::cmd::install_ocr::tests::cu130_picked_by_hand(&backends);
         let pack = backends.join("torch-cu130-test");
         let json = serde_json::json!({
             "format": 1, "name": "torch-cu130-test", "variant": "cu130", "torch": "2.13.0",

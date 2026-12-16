@@ -434,7 +434,7 @@ fn check_vulkan(
     }
     if r.devices.is_empty() {
         lines.push(format!(
-            "no GPU for the pack's runtimes: a card libtorch's pack covers reads with libtorch{}",
+            "no GPU for the pack's runtime: a libtorch pack covers a GPU of this machine, which reads with libtorch{}",
             if r.warnings.is_empty() {
                 String::new()
             } else {
@@ -448,7 +448,7 @@ fn check_vulkan(
         if r.mode == "pinned" {
             "ocr.backend: vulkan: every GPU the pack serves"
         } else {
-            "automatic: the GPUs no libtorch pack covers"
+            "automatic: on a machine no libtorch pack covers"
         },
         lines.join(" | ")
     );

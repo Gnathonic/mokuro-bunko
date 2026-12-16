@@ -686,37 +686,6 @@ pub fn kfd_gfx_targets(sysfs: &Path) -> Vec<String> {
         .collect()
 }
 
-/// PCI id `0000:03:00.0` → (domain, KFD `location_id` = bus<<8 | dev<<3 | fn).
-pub fn pci_location(id: &str) -> Option<(u32, u32)> {
-    let (dom, rest) = id.split_once(':')?;
-    let (bus, rest) = rest.split_once(':')?;
-    let (dev, func) = rest.split_once('.')?;
-    let h = |s: &str| u32::from_str_radix(s, 16).ok();
-    Some((h(dom)?, (h(bus)? << 8) | (h(dev)? << 3) | h(func)?))
-}
-
-/// The `gfx` target of the GPU at PCI address `id` in the KFD topology (None without
-/// the ROCm driver or such a node).
-pub fn kfd_gfx_for_pci(id: &str) -> Option<String> {
-    let (domain, location) = pci_location(id)?;
-    let nodes = std::fs::read_dir("/sys/class/kfd/kfd/topology/nodes").ok()?;
-    for node in nodes.flatten() {
-        let Ok(props) = std::fs::read_to_string(node.path().join("properties")) else {
-            continue;
-        };
-        let field = |k: &str| {
-            props.lines().find_map(|l| {
-                let (key, v) = l.split_once(' ')?;
-                (key == k).then(|| v.trim().parse::<u32>().ok()).flatten()
-            })
-        };
-        if field("location_id") == Some(location) && field("domain").unwrap_or(0) == domain {
-            return field("gfx_target_version").and_then(gfx_from_target_version);
-        }
-    }
-    None
-}
-
 /// 0.5.2's `rocm_gfx.override_for`: a card whose own target is not in the build but
 /// whose family's `…0` target is (an RX 6600 is gfx1032, run as gfx1030) gets
 /// `HSA_OVERRIDE_GFX_VERSION` = that family (`10.3.0`).
