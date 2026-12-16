@@ -524,6 +524,17 @@ fn check_backend(target: &crate::ocr_target::OcrTarget) -> Check {
                 format!("no backend pack installed; one is {NOT_NEEDED}"),
             );
         }
+        // No GPU for a pack here, and a CPU without AVX2/FMA: the cpu pack would not
+        // help (its packages need x86-64-v3); the ONNX Runtime engines need no pack.
+        if want.variant == "cpu" && !bunko_ocr::models::cpu_runs_torch_packages() {
+            return Check::pass(
+                "OCR backend",
+                "no backend pack: this CPU has no AVX2 and FMA, which hayai-nova and \
+                 paddle-manga need on the CPU, so the cpu pack would not run them; \
+                 ppocr-manga, charspot-small and nar-small run here without one"
+                    .to_string(),
+            );
+        }
         return Check::warn(
             "OCR backend",
             format!(

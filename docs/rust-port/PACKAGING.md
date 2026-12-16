@@ -137,8 +137,34 @@ Why these choices:
 - **arm64 Linux has the lite build only** (owner decision 2026-10-03: no arm64 Linux
   machine to test OCR on; there are no arm64 packs). OCR for an arm64 library comes from
   a remote processor on x86_64, Windows or macOS.
-- **ONNX Runtime is linked statically** from ort's prebuilt binaries
-  (`download-binaries`; ort-sys rc.13 = ONNX Runtime 1.28). Only execution providers that
+- **ONNX Runtime on x86_64 Windows and Linux is Microsoft's official build, carried
+  inside the executable** (since 0.8.1). ort's prebuilt static libraries for these
+  targets are compiled for AVX2-class CPUs throughout, and their C++ static initialisers
+  run before `main`: on a CPU without AVX2 or BMI2 the program died before it could print
+  `--version` (Windows: `shlx` in an initialiser; Linux: AVX in protobuf's). Microsoft's
+  release build (`onnxruntime-{linux,win}-x64-1.28.0`, MIT) is compiled for baseline
+  x86-64 and picks its kernels (MLAS) from CPUID at run time. `crates/bunko-ocr/build.rs`
+  fetches the release archive from GitHub, checks it against a pinned sha256 (archive and
+  library), and the library goes into the executable with `include_bytes!`;
+  `bunko_ocr::runtime::library` loads it with ort's `load-dynamic` the first time
+  anything asks for ONNX Runtime: on Linux from a memory file (`memfd_create`; a cache
+  file if the kernel refuses executable memory files), on Windows from
+  `%LOCALAPPDATA%\mokuro-bunko\onnxruntime\` (checked against its digest before every
+  load; its C++ runtime DLLs are among the ones the zip bundles beside the program). So
+  the download layout, install.sh, the updater and the Docker images are unchanged, and
+  in-place updates from older releases (whose updaters install only the executables)
+  bring the library along. The Linux library needs glibc 2.27 and the system
+  libstdc++.so.6 (GLIBCXX 3.4.21). `scripts/old-cpu-check.sh` runs a Linux build's
+  `--version` and `doctor` under QEMU's baseline `qemu64` CPU (ci.yml's Linux test job,
+  and the release build's `old-cpu-linux` job on the shipped archive), so start-up code
+  that needs a newer CPU fails CI again. The archive is cached per machine in
+  `<user cache>/mokuro-bunko/build/onnxruntime` (`BUNKO_ORT_CACHE` overrides; an offline
+  build puts the archive there by hand). Builds with a GPU execution provider (`--ep`,
+  unreleased) get the same CPU library on these targets.
+- **Elsewhere ONNX Runtime is linked statically** from ort's prebuilt binaries
+  (macOS arm64, Android; `download-binaries`; ort-sys rc.13 = ONNX Runtime 1.28). The
+  Vulkan pack's WebGPU build is a library of its own, built apart, and keeps its static
+  ONNX Runtime on every platform. Only execution providers that
   ONNX Runtime loads as plugins are shared libraries: the CUDA provider
   (`libonnxruntime_providers_cuda.so` / `.dll` + `…_providers_shared`), and DirectML's
   `DirectML.dll`. A release `full` build uses none of them, so **nothing is bundled**;

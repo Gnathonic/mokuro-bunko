@@ -348,6 +348,14 @@ pub fn docker_tag(version: &str, flavor: &str) -> String {
     }
 }
 
+/// Whether the program carries Microsoft's ONNX Runtime inside itself for `target` and
+/// loads it at run time (crates/bunko-ocr/build.rs and its Cargo.toml `load-dynamic`
+/// section, same condition), instead of linking ort-sys's static build.
+pub fn ort_embedded(target: &str) -> bool {
+    target.starts_with("x86_64-")
+        && (target.ends_with("-windows-msvc") || target.ends_with("-linux-gnu"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -524,5 +532,15 @@ mod tests {
         assert_eq!(docker_tag("v0.7.0", "full"), "0.7.0");
         assert_eq!(docker_tag("0.7.0", "lite"), "0.7.0-lite");
         assert_eq!(docker_tag("0.7.0", "full-cuda"), "0.7.0-cuda");
+    }
+
+    #[test]
+    fn ort_embedded_targets() {
+        assert!(ort_embedded("x86_64-unknown-linux-gnu"));
+        assert!(ort_embedded("x86_64-pc-windows-msvc"));
+        assert!(!ort_embedded("x86_64-unknown-linux-musl"));
+        assert!(!ort_embedded("aarch64-apple-darwin"));
+        assert!(!ort_embedded("aarch64-unknown-linux-gnu"));
+        assert!(!ort_embedded("x86_64-linux-android"));
     }
 }

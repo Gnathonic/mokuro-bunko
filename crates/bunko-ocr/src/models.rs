@@ -1632,6 +1632,31 @@ pub fn torch_manifest_id(engine: &str, precision: &str, target: &str, file: &str
 /// CUDA architectures `tools/torch_export` compiles for (SASS + PTX each), newest first.
 pub const TORCH_CUDA_ARCHS: [u32; 6] = [120, 90, 89, 86, 80, 75];
 
+/// Whether this machine's CPU can run the compiled CPU packages of the libtorch
+/// recognizers (hayai-nova, paddle-manga; [`torch_targets`]): on x86-64 they need AVX2
+/// and FMA (x86-64-v3), on arm64 nothing more. The ONNX Runtime engines (ppocr-manga,
+/// charspot-small, nar-small and the detectors) run on any x86-64 CPU.
+pub fn cpu_runs_torch_packages() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        true
+    }
+}
+
+/// Why `engine` (a libtorch recognizer) cannot run on this machine's CPU, where
+/// [`cpu_runs_torch_packages`] does not hold.
+pub fn cpu_torch_refusal(engine: &str) -> String {
+    format!(
+        "{engine} cannot run on this CPU: it needs AVX2 and FMA (x86-64-v3), which this CPU \
+         does not have. ppocr-manga, charspot-small and nar-small run here; {engine} needs a \
+         supported GPU or a processor on another computer."
+    )
+}
+
 /// The compiled-package targets that run on a device, best first. Names are
 /// `tools/torch_export`'s `<os>-<backend>-<arch>` (`os` = `std::env::consts::OS`):
 ///

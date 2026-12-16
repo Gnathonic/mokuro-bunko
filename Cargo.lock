@@ -739,6 +739,7 @@ dependencies = [
  "flate2",
  "hex",
  "image",
+ "libc",
  "memmap2",
  "mozjpeg",
  "ort",
@@ -746,6 +747,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
@@ -3994,6 +3996,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4336a1e2b38848325241c72889086886004e589b7c74f335e60a8e8db5138a0b"
 dependencies = [
  "half",
+ "libloading 0.9.1",
  "ndarray 0.17.2",
  "ort-sys",
  "smallvec",

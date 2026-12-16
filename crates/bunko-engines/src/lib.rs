@@ -969,6 +969,13 @@ impl EnginePipeline {
     /// here or in the release. Only the torch rows' needs ask (`need_for`).
     #[cfg_attr(not(feature = "torch"), allow(dead_code))]
     fn no_package_error(&self, engine: &str, placement: &Placement, label: &str) -> String {
+        // The ONNX recognizers (`onnx-vlm`, unreleased) run on any CPU.
+        if !placement.is_gpu()
+            && !cfg!(feature = "onnx-vlm")
+            && !bunko_ocr::models::cpu_runs_torch_packages()
+        {
+            return bunko_ocr::models::cpu_torch_refusal(engine);
+        }
         #[cfg(feature = "torch")]
         let wanted = self
             .torch()
@@ -1020,7 +1027,14 @@ impl EnginePipeline {
         let why = self.torch().err().unwrap_or_default();
         #[cfg(not(feature = "torch"))]
         let why = "this build has no recognizer backend".to_string();
-        Some(format!("{engine} needs the libtorch backend: {why}"))
+        // Without the pack no GPU is known here, so the pack may still help (on a GPU);
+        // say that it cannot on this CPU.
+        let cpu = if bunko_ocr::models::cpu_runs_torch_packages() {
+            String::new()
+        } else {
+            format!(". {}", bunko_ocr::models::cpu_torch_refusal(engine))
+        };
+        Some(format!("{engine} needs the libtorch backend: {why}{cpu}"))
     }
 
     /// Whether the placement's device computes bf16 natively ([`precision::bf16_native`]).
@@ -2242,6 +2256,14 @@ impl EnginePipeline {
                 warn!("{engine}: running on the CPU: {why}");
             }
             placement = p;
+            // On the CPU the libtorch recognizers need AVX2/FMA; say so rather than "no
+            // package" (the ONNX recognizers of `onnx-vlm`, unreleased, run on any CPU).
+            if !placement.is_gpu()
+                && !cfg!(feature = "onnx-vlm")
+                && !bunko_ocr::models::cpu_runs_torch_packages()
+            {
+                return Err(bunko_ocr::models::cpu_torch_refusal(engine));
+            }
             let runnable = self.formats(engine, &placement);
             let formats =
                 precision::auto_formats(&spec.precision, runnable, self.bf16_native(&placement));
