@@ -53,7 +53,7 @@ jobs:
       # as `xtask dist --permissive-models` builds it.
       - run: cargo clippy -p mokuro-bunko --all-targets --locked --no-default-features --features ocr,tray -- -D warnings
       # The ONNX Runtime GPU execution providers are not released in 0.7 but must keep compiling.
-      - run: cargo clippy -p mokuro-bunko --locked --features cuda,webgpu -- -D warnings
+      - run: cargo clippy -p mokuro-bunko --locked --features cuda -- -D warnings
       - run: cargo clippy --locked --manifest-path packaging/docker-init/Cargo.toml -- -D warnings
 
   msrv:

@@ -32,10 +32,6 @@ pub fn compiled_backends() -> Vec<Box<dyn VkBackend>> {
     if only.as_deref().is_none_or(|o| o == crate::backend::NCNN) {
         v.push(Box::new(crate::ncnn::Ncnn));
     }
-    #[cfg(feature = "webgpu")]
-    if only.as_deref().is_none_or(|o| o == crate::backend::WEBGPU) {
-        v.push(Box::new(crate::webgpu::WebGpu::new()));
-    }
     let _ = only;
     v
 }
@@ -74,16 +70,6 @@ pub fn shutdown() {
     if trace {
         eprintln!("bv_shutdown: start");
     }
-    #[cfg(feature = "webgpu")]
-    if STATE
-        .get()
-        .is_some_and(|s| s.backends.iter().any(|b| b.id() == crate::backend::WEBGPU))
-    {
-        crate::webgpu::shutdown();
-        if trace {
-            eprintln!("bv_shutdown: webgpu contexts released");
-        }
-    }
     #[cfg(feature = "ncnn")]
     if STATE
         .get()
@@ -104,7 +90,7 @@ fn only() -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// The runtimes' names and versions: `ncnn 20260526; ONNX Runtime 1.28.0 WebGPU`.
+/// The runtimes' names and versions: `ncnn 20260526`.
 pub fn versions(s: &State) -> String {
     s.backends
         .iter()

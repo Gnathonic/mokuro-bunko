@@ -41,21 +41,31 @@ pub fn run(ctx: &Ctx, cmd: ProcessorCmd) -> CmdResult {
 /// packs: `MOKURO_BACKENDS_DIR`, `<storage>/backends`, then the library storage's
 /// (`install-ocr` without `--processor` on this machine put it there).
 fn pipeline(storage: &Path, sessions: u32) -> EnginePipeline {
+    let mut webgpu = false;
     let backend = std::env::var("MOKURO_OCR_BACKEND")
-        .map(|b| Backend::parse(&b))
+        .map(|b| {
+            let (b, gone) = bunko_core::config::backend_without_webgpu(&b);
+            webgpu |= gone;
+            Backend::parse(&b)
+        })
         .unwrap_or(Backend::Auto);
     let mut config = EngineConfig::new(storage.join("models"), backend);
     config.jobs = sessions.max(1) as usize;
     if let Ok(v) = std::env::var("MOKURO_VULKAN_BACKENDS") {
-        let list: Vec<String> = v
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let (list, gone) = bunko_core::config::without_webgpu(
+            v.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        );
+        webgpu |= gone;
         match bunko_core::config::validate_vulkan_backends(&list) {
             Ok(()) => config.vulkan_backends = list,
             Err(e) => tracing::warn!("MOKURO_VULKAN_BACKENDS ignored: {e}"),
         }
+    }
+    if webgpu {
+        tracing::warn!("{}", bunko_core::config::WEBGPU_GONE);
     }
     config.fallback_backends = crate::ocr_target::library_fallback_backends();
     config

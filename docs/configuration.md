@@ -1250,10 +1250,12 @@ With `cuda` or `rocm` and no such GPU usable here (none, an old driver, a GPU th
 container was not given), `install-ocr` installs `cpu` and says why; run it again once
 the GPU is there (the Docker image does so on its next start).
 
-`webgpu`, `directml` and `coreml` are still accepted: they name ONNX Runtime GPU
-providers, which 0.7 releases do not include, so on a released build they leave only
-the CPU (use `auto`; `install-ocr` treats them as `auto`). `rocm` is the AMD GPU again,
-as in 0.5.2 (early 0.7 builds read it as `webgpu`, which left an AMD GPU unused).
+`directml` and `coreml` are still accepted: they name ONNX Runtime GPU providers,
+which 0.7 releases do not include, so on a released build they leave only the CPU (use
+`auto`; `install-ocr` treats them as `auto`). `webgpu` was the Vulkan pack's second
+runtime until 0.8.1, when it was removed: a file that still names it (as `ocr.backend`
+or in `ocr.vulkan_backends`) loads, reads it as `vulkan` (the pack's ncnn runtime) and
+says so once in the log. `rocm` is the AMD GPU again, as in 0.5.2.
 `mokuro-bunko install-ocr --list` and `doctor` show which pack this machine wants and
 which is installed. Without a pack, hayai-nova and paddle-manga are not offered on the
 machine (ppocr-manga still is, and remote processors still work).
@@ -1462,7 +1464,7 @@ ocr:
 | `enabled` | `true` | A disabled row queues nothing and writes nothing. Its name stays reserved. |
 | `engine` | — (required) | One of the [engines](#ocr-engines). |
 | `detector` | `ppocr-manga` | The [text detector](#ocr-detectors) of every engine but `ppocr-manga`: `ppocr-manga`, `ctd-lines`, or (for the engines that read blocks) `animetext-blocks`. Ignored (and stored as `null`) for the `ppocr-manga` engine, which brings its own. |
-| `patch_budget` | `512` | `256`, `384` or `512`: the resolution `hayai-nova` reads each line at, on every backend (libtorch, ncnn, WebGPU, the CPU). 0.8.0 does not load the older backend packs that read 512 only (it installs its own); a development pack that reads 512 only stops a session at another budget with "update the OCR backend pack" (`mokuro-bunko install-ocr --force`). Reaches no other engine. |
+| `patch_budget` | `512` | `256`, `384` or `512`: the resolution `hayai-nova` reads each line at, on every backend (libtorch, ncnn, the CPU). 0.8.0 does not load the older backend packs that read 512 only (it installs its own); a development pack that reads 512 only stops a session at another budget with "update the OCR backend pack" (`mokuro-bunko install-ocr --force`). Reaches no other engine. |
 | `precision` | `auto-accuracy` | The row's [precision mode](#precision-modes), the same on every machine: `auto-accuracy`, `auto-balanced`, `auto-speed`, or `fp32` / `bf16` / `fp16` only. `nar-small` has no `bf16` (a row error). `ppocr-manga` fixes its own and ignores it. |
 | `pools` | `{}` (derive) | Where each stage of this row runs and how wide. See [Pools](#pools-stages-and-devices). |
 

@@ -19,27 +19,26 @@ pub enum Backend {
     Cuda,
     /// AMD GPUs through libtorch's ROCm build (0.5.2's `rocm`).
     Rocm,
-    WebGpu,
     DirectMl,
     CoreMl,
-    /// Any GPU with a Vulkan driver, through the Vulkan backend pack (ncnn / WebGPU):
-    /// docs/rust-port/VULKAN.md. `auto` takes it only for the GPUs `vulkan::ROUTES`
-    /// sends there.
+    /// Any GPU with a Vulkan driver, through the Vulkan backend pack (ncnn):
+    /// docs/rust-port/VULKAN.md. `auto` takes it only for the GPUs no libtorch pack
+    /// covers.
     Vulkan,
 }
 
 impl Backend {
-    /// `auto|cpu|cuda|rocm|webgpu|directml|coreml|vulkan`. `skip` never reaches here (no local
-    /// processor is started).
+    /// `auto|cpu|cuda|rocm|directml|coreml|vulkan`; `webgpu`, removed in 0.8.1, is read as
+    /// `vulkan` (bunko-core `WEBGPU_GONE`). `skip` never reaches here (no local processor
+    /// is started).
     pub fn parse(s: &str) -> Backend {
         match s.trim().to_ascii_lowercase().as_str() {
             "cpu" => Backend::Cpu,
             "cuda" => Backend::Cuda,
             "rocm" | "hip" => Backend::Rocm,
-            "webgpu" => Backend::WebGpu,
             "directml" | "dml" => Backend::DirectMl,
             "coreml" => Backend::CoreMl,
-            "vulkan" => Backend::Vulkan,
+            "vulkan" | "webgpu" => Backend::Vulkan,
             _ => Backend::Auto,
         }
     }
@@ -51,7 +50,6 @@ impl Backend {
             Backend::Cpu => Some("cpu"),
             Backend::Cuda => Some("cuda"),
             Backend::Rocm => Some("rocm"),
-            Backend::WebGpu => Some("webgpu"),
             Backend::DirectMl => Some("directml"),
             Backend::CoreMl => Some("coreml"),
             Backend::Vulkan => Some("vulkan"),
@@ -220,7 +218,7 @@ pub struct Placement {
     pub device: String,
     /// The device as the recognizer backend numbers it (per provider).
     pub vlm_device: bunko_vlm::Device,
-    /// `cpu`, `cuda`, `rocm`, `webgpu`, `directml`, `coreml`.
+    /// `cpu`, `cuda`, `rocm`, `vulkan`, `directml`, `coreml`.
     pub provider: String,
 }
 
@@ -244,7 +242,6 @@ impl Placement {
         match self.provider.as_str() {
             "cpu" => Some(Provider::Cpu),
             "cuda" => Some(Provider::Cuda),
-            "webgpu" => Some(Provider::WebGpu),
             "directml" => Some(Provider::DirectMl),
             "coreml" => Some(Provider::CoreMl),
             _ => None,
@@ -252,7 +249,7 @@ impl Placement {
     }
 }
 
-const GPU_PROVIDERS: [&str; 6] = ["cuda", "rocm", "webgpu", "directml", "coreml", "vulkan"];
+const GPU_PROVIDERS: [&str; 5] = ["cuda", "rocm", "directml", "coreml", "vulkan"];
 
 /// Resolve `pools.stage_device.engine` (`auto`, `cpu`, `gpu:<n>`) against the devices:
 /// `auto` = `gpu:0` when there is one, else the CPU. A GPU the catalog does not list
@@ -351,14 +348,14 @@ mod tests {
         let gpus = vec![
             dev("cpu", "cpu"),
             dev("gpu:0", "cuda"),
-            dev("gpu:1", "webgpu"),
-            dev("gpu:2", "webgpu"),
+            dev("gpu:1", "directml"),
+            dev("gpu:2", "directml"),
         ];
         let (p, _) = place(Some("auto"), &gpus);
         assert_eq!(p.device, "gpu:0");
         assert_eq!(p.provider, "cuda");
         let (p, _) = place(Some("gpu:2"), &gpus);
-        assert_eq!(p.provider, "webgpu");
+        assert_eq!(p.provider, "directml");
         assert_eq!(p.vlm_device, bunko_vlm::Device::Gpu(1));
         assert_eq!(place(Some("cpu"), &gpus).0, Placement::cpu());
         // libtorch numbers its GPUs itself: gpu:<n> is torch device n.
@@ -376,6 +373,8 @@ mod tests {
         assert!(Backend::Rocm.allows("rocm") && Backend::Rocm.allows("cpu"));
         assert!(!Backend::Cuda.allows("rocm"));
         assert_eq!(Backend::parse("whatever"), Backend::Auto);
+        // WebGPU is gone: a setting that still names it is the Vulkan route.
+        assert_eq!(Backend::parse("webgpu"), Backend::Vulkan);
     }
 
     #[test]

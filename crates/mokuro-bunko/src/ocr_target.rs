@@ -218,7 +218,6 @@ mod tests {
         assert_eq!(t.backend_preference(), "auto");
         assert_eq!(t.local_ocr_off(), None);
         let t = lib(&|c| c.ocr.backend = "rocm".into());
-        // The AMD GPU, not WebGPU (the ONNX-only design's alias).
         assert_eq!(t.backend_preference(), "rocm");
         let t = lib(&|c| c.ocr.backend = "cpu".into());
         assert_eq!(t.backend_preference(), "cpu");

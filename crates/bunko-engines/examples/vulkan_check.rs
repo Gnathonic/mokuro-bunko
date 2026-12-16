@@ -8,7 +8,7 @@
 //! # included), then read the goldens again and list any difference
 //! MOKURO_VULKAN_PACK=<pack> MOKURO_VULKAN_MODELS_DIR=<dir> MOKURO_BACKENDS_DIR=<scratch> \
 //! cargo run -p bunko-engines --example vulkan_check -- \
-//!     check <engine> <golden.json> [--device gpu:N] [--runtime ncnn|webgpu] [--budget N]
+//!     check <engine> <golden.json> [--device gpu:N] [--runtime ncnn] [--budget N]
 //! ```
 //!
 //! A check at another hayai-nova patch budget than the goldens' 512 (`--budget 256`)

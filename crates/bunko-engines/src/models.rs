@@ -219,44 +219,23 @@ pub fn textbox_fallback_ids(engine: &str) -> Vec<&'static str> {
     }
 }
 
-/// The host files the Vulkan runtimes in `runtimes` read for `engine`: ncnn's graphs
-/// carry their own embeddings (hayai-nova's `token_embeddings.f32`, paddle-manga's
-/// `embeddings.f32` and position table), so only WebGPU reads the token embeddings
-/// (hayai-nova's, and paddle-manga's 424 MB `embed-fp32`).
-pub fn vulkan_host_ids(engine: &str, runtimes: &[&str]) -> Vec<&'static str> {
+/// The host files the Vulkan runtime (ncnn) reads for `engine`: its graphs carry their
+/// own embeddings (hayai-nova's `token_embeddings.f32`, paddle-manga's `embeddings.f32`
+/// and position table), so only the tokenizer and hayai-nova's position table.
+pub fn vulkan_host_ids(engine: &str) -> Vec<&'static str> {
     match engine {
-        HAYAI => {
-            let mut v = vec!["hayai-nova/pos-table", "hayai-nova/tokenizer"];
-            if runtimes.contains(&"webgpu") {
-                v.push("hayai-nova/token-embeddings");
-            }
-            v
-        }
-        PADDLE => {
-            let mut v = vec!["paddle-manga/tokenizer"];
-            if runtimes.contains(&"webgpu") {
-                v.push("paddle-manga/embed-fp32");
-            }
-            v
-        }
+        HAYAI => vec!["hayai-nova/pos-table", "hayai-nova/tokenizer"],
+        PADDLE => vec!["paddle-manga/tokenizer"],
         _ => Vec::new(),
     }
 }
 
-/// [`vulkan_host_ids`] fetched as needed: `(tokenizer, pos_table, embeddings)`.
+/// [`vulkan_host_ids`] fetched as needed: `(tokenizer, pos_table)`.
 pub fn vulkan_host_files(
     store: &ModelStore,
     engine: &str,
-    runtimes: &[&str],
-) -> Result<
-    (
-        std::path::PathBuf,
-        Option<std::path::PathBuf>,
-        Option<std::path::PathBuf>,
-    ),
-    String,
-> {
-    let ids = vulkan_host_ids(engine, runtimes);
+) -> Result<(std::path::PathBuf, Option<std::path::PathBuf>), String> {
+    let ids = vulkan_host_ids(engine);
     let r = ensure_all(store, &ids)?;
     let path = |id: &str| ids.iter().position(|x| *x == id).map(|i| r[i].path.clone());
     let tokenizer = path(if engine == HAYAI {
@@ -265,11 +244,7 @@ pub fn vulkan_host_files(
         "paddle-manga/tokenizer"
     })
     .ok_or_else(|| format!("{engine} has no tokenizer"))?;
-    Ok((
-        tokenizer,
-        path("hayai-nova/pos-table"),
-        path("hayai-nova/token-embeddings").or_else(|| path("paddle-manga/embed-fp32")),
-    ))
+    Ok((tokenizer, path("hayai-nova/pos-table")))
 }
 
 /// paddle-manga's input-embedding table for packages that do not carry it: the fp32
@@ -510,16 +485,6 @@ pub(crate) fn ensure_all(store: &ModelStore, ids: &[&str]) -> Result<Vec<Resolve
         .collect()
 }
 
-/// Development only: a directory of WebGPU graphs (`tools/webgpu_export`) that the
-/// in-process ONNX recognizers use on a GPU (`BUNKO_WEBGPU_GRAPHS`). Releases run them
-/// from the Vulkan pack instead (docs/rust-port/VULKAN.md).
-#[cfg(feature = "onnx-vlm")]
-fn webgpu_graphs_dir() -> Option<std::path::PathBuf> {
-    std::env::var_os("BUNKO_WEBGPU_GRAPHS")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-}
-
 /// The hayai-nova assets at `precision`, fetched if needed.
 #[cfg(feature = "onnx-vlm")]
 pub fn hayai_assets(store: &ModelStore, precision: Precision) -> Result<HayaiAssets, String> {
@@ -530,7 +495,6 @@ pub fn hayai_assets(store: &ModelStore, precision: Precision) -> Result<HayaiAss
         pos_table: r[2].path.clone(),
         token_embeddings: r[3].path.clone(),
         tokenizer: r[4].path.clone(),
-        gpu: webgpu_graphs_dir().and_then(|d| bunko_vlm::HayaiGpuGraphs::in_dir(&d, precision)),
     })
 }
 
@@ -563,8 +527,6 @@ pub fn paddle_assets(store: &ModelStore, precision: Precision) -> Result<PaddleA
         decoder: r[2].path.clone(),
         embed: r[4].path.clone(),
         tokenizer: r[5].path.clone(),
-        gpu_dir: webgpu_graphs_dir()
-            .filter(|d| precision == Precision::Fp32 && bunko_vlm::paddle::webgpu_complete(d)),
     })
 }
 
@@ -736,19 +698,12 @@ mod tests {
     }
 
     #[test]
-    fn vulkan_runtimes_need_only_their_own_host_files() {
-        // ncnn's paddle-manga graphs carry their embeddings: the 424 MB embed-fp32 only
-        // when WebGPU (which reads it) is a candidate.
-        for rts in [&["ncnn"][..], &[][..]] {
-            assert_eq!(vulkan_host_ids(PADDLE, rts), ["paddle-manga/tokenizer"]);
-        }
+    fn the_vulkan_runtime_needs_only_its_own_host_files() {
+        // ncnn's graphs carry their embeddings: never the 424 MB embed-fp32.
+        assert_eq!(vulkan_host_ids(PADDLE), ["paddle-manga/tokenizer"]);
         assert_eq!(
-            vulkan_host_ids(PADDLE, &["ncnn", "webgpu"]),
-            ["paddle-manga/tokenizer", "paddle-manga/embed-fp32"]
-        );
-        assert!(!vulkan_host_ids(HAYAI, &["ncnn"]).contains(&"hayai-nova/token-embeddings"));
-        assert!(
-            vulkan_host_ids(HAYAI, &["ncnn", "webgpu"]).contains(&"hayai-nova/token-embeddings")
+            vulkan_host_ids(HAYAI),
+            ["hayai-nova/pos-table", "hayai-nova/tokenizer"]
         );
     }
     /// A GPU host's plan holds the text-box GPU route's host files (Q21); a CPU-only

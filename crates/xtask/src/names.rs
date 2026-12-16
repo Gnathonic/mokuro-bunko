@@ -13,7 +13,7 @@
 //! backend (TORCH-BACKEND.md) one `full` binary serves every GPU: the recognizers come
 //! from a backend pack that `install-ocr` downloads, and ONNX Runtime runs only the
 //! CPU PP-OCR stages. `full-<ep>` (an ONNX Runtime GPU execution provider: `--ep cuda`,
-//! `directml`, `coreml`, `webgpu`) can still be built locally but is not released.
+//! `directml`, `coreml`) can still be built locally but is not released.
 
 use std::fmt;
 
@@ -46,7 +46,6 @@ pub enum Ep {
     Cuda,
     Directml,
     Coreml,
-    Webgpu,
 }
 
 impl fmt::Display for Ep {
@@ -56,7 +55,6 @@ impl fmt::Display for Ep {
             Ep::Cuda => "cuda",
             Ep::Directml => "directml",
             Ep::Coreml => "coreml",
-            Ep::Webgpu => "webgpu",
         })
     }
 }
@@ -130,7 +128,6 @@ impl Build {
                     Ep::Cuda => f.push("cuda"),
                     Ep::Directml => f.push("directml"),
                     Ep::Coreml => f.push("coreml"),
-                    Ep::Webgpu => f.push("webgpu"),
                 }
                 // The default features are the release build: OCR, the tray and the
                 // models of both restricted licence classes. A build that leaves any of

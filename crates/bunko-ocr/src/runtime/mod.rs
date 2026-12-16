@@ -66,13 +66,12 @@ use tracing::{info, warn};
 
 use crate::error::{Error, Result};
 
-/// Where a session runs. Parsed from `cpu`, `cuda[:n]`, `webgpu[:n]`,
+/// Where a session runs. Parsed from `cpu`, `cuda[:n]`,
 /// `directml[:n]`, `coreml`, `nnapi`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutionTarget {
     Cpu,
     Cuda(i32),
-    WebGpu(i32),
     DirectMl(i32),
     CoreMl,
     Nnapi,
@@ -84,7 +83,6 @@ impl ExecutionTarget {
         match self {
             Self::Cpu => "cpu",
             Self::Cuda(_) => "cuda",
-            Self::WebGpu(_) => "webgpu",
             Self::DirectMl(_) => "directml",
             Self::CoreMl => "coreml",
             Self::Nnapi => "nnapi",
@@ -109,13 +107,6 @@ impl ExecutionTarget {
                     .build()
                     .error_on_failure(),
             ),
-            #[cfg(feature = "webgpu")]
-            Self::WebGpu(n) => Some(
-                ep::WebGPU::default()
-                    .with_device_id(n)
-                    .build()
-                    .error_on_failure(),
-            ),
             #[cfg(feature = "directml")]
             Self::DirectMl(n) => Some(
                 ep::DirectML::default()
@@ -136,7 +127,7 @@ impl ExecutionTarget {
 impl std::fmt::Display for ExecutionTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Cuda(n) | Self::WebGpu(n) | Self::DirectMl(n) => {
+            Self::Cuda(n) | Self::DirectMl(n) => {
                 write!(f, "{}:{n}", self.provider())
             }
             _ => f.write_str(self.provider()),
@@ -163,7 +154,6 @@ impl FromStr for ExecutionTarget {
         Ok(match name.as_str() {
             "cpu" => Self::Cpu,
             "cuda" | "gpu" => Self::Cuda(idx),
-            "webgpu" => Self::WebGpu(idx),
             "directml" | "dml" => Self::DirectMl(idx),
             "coreml" => Self::CoreMl,
             "nnapi" => Self::Nnapi,
@@ -944,10 +934,7 @@ mod tests {
             "CUDA:1".parse::<ExecutionTarget>().unwrap(),
             ExecutionTarget::Cuda(1)
         );
-        assert_eq!(
-            "webgpu".parse::<ExecutionTarget>().unwrap(),
-            ExecutionTarget::WebGpu(0)
-        );
+        assert!("webgpu".parse::<ExecutionTarget>().is_err());
         assert_eq!(ExecutionTarget::DirectMl(2).to_string(), "directml:2");
         assert!("tpu".parse::<ExecutionTarget>().is_err());
         assert!("cuda:x".parse::<ExecutionTarget>().is_err());

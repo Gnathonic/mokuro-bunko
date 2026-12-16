@@ -1,9 +1,8 @@
 //! The contract every runtime of the Vulkan pack implements (docs/rust-port/VULKAN.md §2).
 //!
-//! The pack carries more than one runtime for the same engines (ncnn Vulkan, ONNX Runtime
-//! WebGPU). They are interchangeable: each reads the same crops into the same fp32 texts
-//! (the self-test proves it per device), so the host may pick either per (device,
-//! engine) and fall back to the other when one fails on a machine.
+//! The pack carries one runtime today (ncnn Vulkan). The contract stays: a runtime reads
+//! the crops into the same fp32 texts as libtorch (the self-test proves it per device),
+//! and the host picks a runtime per (device, engine) from those that pass.
 
 use std::path::Path;
 
@@ -13,10 +12,8 @@ use serde::Serialize;
 
 /// ncnn Vulkan (`bunko-ncnn`).
 pub const NCNN: &str = "ncnn";
-/// ONNX Runtime's WebGPU execution provider over Dawn (`bunko-vlm`'s GPU-resident hayai).
-pub const WEBGPU: &str = "webgpu";
 /// Every runtime this pack may carry, in the default order of preference.
-pub const ALL: &[&str] = &[NCNN, WEBGPU];
+pub const ALL: &[&str] = &[NCNN];
 
 /// The engines each runtime of the pack reads, with the graph files it loads for each
 /// from its directory (`<models>/vulkan/<engine>/<runtime>/`): the release description
@@ -40,11 +37,6 @@ pub fn model_files(runtime: &str, engine: &str) -> Option<Vec<String>> {
             &["embeddings.f32", "pos_table.f32"],
         ]
         .concat())),
-        (WEBGPU, "hayai-nova") => Some(own(&[
-            bunko_vlm::HayaiGpuGraphs::VISION,
-            bunko_vlm::HayaiGpuGraphs::DECODER,
-        ])),
-        (WEBGPU, "paddle-manga") => Some(bunko_vlm::paddle::webgpu_files()),
         _ => None,
     }
 }
@@ -124,9 +116,9 @@ pub trait VkRecognizer: Send + Sync {
 
 /// One runtime of the pack.
 pub trait VkBackend: Send + Sync {
-    /// [`NCNN`] or [`WEBGPU`].
+    /// [`NCNN`].
     fn id(&self) -> &'static str;
-    /// The runtime and its version (`ncnn 20260526`, `ONNX Runtime 1.28.0 WebGPU`): part of
+    /// The runtime and its version (`ncnn 20260526`): part of
     /// the key the host caches self-test verdicts under.
     fn version(&self) -> String;
     /// The engines it has a loader for.

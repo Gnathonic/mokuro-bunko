@@ -685,7 +685,7 @@ fn vulkan_only_choice(hw: &Hardware, target: &str) -> Option<Choice> {
             labels(&hw.vulkan_gpus)
         ),
         hint: Some(
-            "The Vulkan pack (ncnn and WebGPU) reads on this GPU; the CPU pack is the floor \
+            "The Vulkan pack (ncnn) reads on this GPU; the CPU pack is the floor \
              the machine's benchmark measures it against."
                 .into(),
         ),

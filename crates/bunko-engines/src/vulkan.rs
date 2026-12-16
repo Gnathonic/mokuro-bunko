@@ -1,6 +1,7 @@
 //! The Vulkan route (docs/rust-port/VULKAN.md): GPUs no compiled libtorch package covers
 //! read with the **Vulkan backend pack** (`<storage>/backends/vulkan-*`, crate
-//! `bunko-vulkan`), which carries two interchangeable runtimes, ncnn and WebGPU.
+//! `bunko-vulkan`), whose runtime is ncnn. The selection below works over a list of
+//! runtimes, so the pack may carry more than one; today it carries only ncnn.
 //!
 //! * Where: with `ocr.backend: auto` only on a GPU the libtorch pack does not list (a
 //!   card libtorch covers reads in libtorch's formats alone: the Vulkan runtimes are no
@@ -44,7 +45,7 @@ pub const PACK_ENV: &str = "MOKURO_VULKAN_PACK";
 /// The verdict cache and crash markers, in the first backends directory.
 pub const STATE_FILE: &str = "vulkan-state.json";
 /// `ocr.vulkan_backends` when unset.
-pub const DEFAULT_ORDER: &[&str] = &["ncnn", "webgpu"];
+pub const DEFAULT_ORDER: &[&str] = &["ncnn"];
 
 // ---------------------------------------------------------------------------
 // Candidates
@@ -53,7 +54,6 @@ pub const DEFAULT_ORDER: &[&str] = &["ncnn", "webgpu"];
 pub fn qualified(runtime: &str) -> &'static str {
     match runtime {
         "ncnn" => "fp32@ncnn",
-        "webgpu" => "fp32@webgpu",
         _ => "fp32",
     }
 }
@@ -746,8 +746,7 @@ pub fn forget_failure() -> bool {
 /// The pack's `bv_shutdown`, run from an exit handler of this executable: it tears the
 /// runtimes down while the Vulkan driver is still loaded (on Windows the operating system
 /// unloads the driver before the pack, whose static destructors then crash the exiting
-/// process with 0xC0000005; on Linux the same order bit NVIDIA, see bunko-vlm's
-/// `webgpu_exit`).
+/// process with 0xC0000005).
 static SHUTDOWN: std::sync::OnceLock<extern "C" fn()> = std::sync::OnceLock::new();
 
 extern "C" fn shutdown_at_exit() {
@@ -1249,14 +1248,14 @@ mod tests {
             arch: "1002:67df".into(),
             driver: Some("radv Mesa 25.2".into()),
             uuid: Some("00000000030000000000000000000000".into()),
-            backends: vec!["ncnn".into(), "webgpu".into()],
+            backends: vec!["ncnn".into(), "other".into()],
             formats: vec!["fp32".into()],
             ..Default::default()
         }
     }
 
     fn cands(dir: &Path) -> Vec<Candidate> {
-        ["ncnn", "webgpu"]
+        ["ncnn", "other"]
             .iter()
             .map(|r| Candidate {
                 runtime: r.to_string(),
@@ -1289,15 +1288,15 @@ mod tests {
     fn the_first_runtime_that_passes_its_self_test_is_used_and_remembered() {
         let tmp = tempfile::tempdir().unwrap();
         let store = VerdictStore::new(tmp.path().join(STATE_FILE));
-        let (ncnn, wg) = (Fake::new("こんにちは"), Fake::new("こんにちは"));
-        let fakes = Fakes(vec![("ncnn", ncnn.clone()), ("webgpu", wg.clone())]);
+        let (ncnn, other) = (Fake::new("こんにちは"), Fake::new("こんにちは"));
+        let fakes = Fakes(vec![("ncnn", ncnn.clone()), ("other", other.clone())]);
         let c = cands(tmp.path());
         let g = golden("こんにちは");
         let s = pick(&fakes, &store, &c, Some(&g)).unwrap();
         assert_eq!(s.runtime, "ncnn");
         assert_eq!(ncnn.reads.load(Ordering::SeqCst), 1, "self-tested once");
         assert!(store.verdict(&c[0].key).unwrap().pass);
-        assert_eq!(wg.loads.load(Ordering::SeqCst), 0, "never tried");
+        assert_eq!(other.loads.load(Ordering::SeqCst), 0, "never tried");
         // Again (a new session): no second self-test under the same key.
         let s = pick(&fakes, &store, &c, Some(&g)).unwrap();
         assert_eq!(s.runtime, "ncnn");
@@ -1308,12 +1307,12 @@ mod tests {
     fn a_self_test_mismatch_hands_over_to_the_next_runtime_for_good() {
         let tmp = tempfile::tempdir().unwrap();
         let store = VerdictStore::new(tmp.path().join(STATE_FILE));
-        let (ncnn, wg) = (Fake::new(""), Fake::new("おはよう"));
-        let fakes = Fakes(vec![("ncnn", ncnn.clone()), ("webgpu", wg.clone())]);
+        let (ncnn, other) = (Fake::new(""), Fake::new("おはよう"));
+        let fakes = Fakes(vec![("ncnn", ncnn.clone()), ("other", other.clone())]);
         let c = cands(tmp.path());
         let g = golden("おはよう");
         let s = pick(&fakes, &store, &c, Some(&g)).unwrap();
-        assert_eq!(s.runtime, "webgpu");
+        assert_eq!(s.runtime, "other");
         let v = store.verdict(&c[0].key).unwrap();
         assert!(
             !v.pass && v.reason.contains("self-test: 1/1 crops"),
@@ -1321,7 +1320,7 @@ mod tests {
         );
         // The failed runtime is not loaded again.
         let s = pick(&fakes, &store, &c, Some(&g)).unwrap();
-        assert_eq!(s.runtime, "webgpu");
+        assert_eq!(s.runtime, "other");
         assert_eq!(ncnn.loads.load(Ordering::SeqCst), 1);
         // ... until something under the key changes (a driver update: a new key).
         let mut d = dev();
@@ -1339,8 +1338,8 @@ mod tests {
             load_err: Some("vkCreateDevice failed".into()),
             ..Arc::into_inner(Fake::new("x")).unwrap()
         });
-        let wg = Fake::new("wrong");
-        let fakes = Fakes(vec![("ncnn", ncnn), ("webgpu", wg)]);
+        let other = Fake::new("wrong");
+        let fakes = Fakes(vec![("ncnn", ncnn), ("other", other)]);
         let mut c = cands(tmp.path());
         let err = match pick(&fakes, &store, &c, Some(&golden("right"))) {
             Ok(_) => panic!("both runtimes are broken"),
@@ -1350,7 +1349,7 @@ mod tests {
             err[0].starts_with("ncnn: could not load: vkCreateDevice"),
             "{err:?}"
         );
-        assert!(err[1].starts_with("webgpu: self-test"), "{err:?}");
+        assert!(err[1].starts_with("other: self-test"), "{err:?}");
         // Missing files are a reason too, not a verdict.
         c[0].model_dir = None;
         c[0].key = "other".into();
@@ -1393,7 +1392,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store = VerdictStore::new(tmp.path().join(STATE_FILE));
         let ncnn = Fake::new("こんにちは");
-        let fakes = Fakes(vec![("ncnn", ncnn.clone()), ("webgpu", Fake::new("x"))]);
+        let fakes = Fakes(vec![("ncnn", ncnn.clone()), ("other", Fake::new("x"))]);
         let c = cands(tmp.path());
         let g = golden("こんにちは");
         let s = pick_at(&fakes, &store, &c, Some(&g), 256).unwrap();
@@ -1426,8 +1425,8 @@ mod tests {
                 ..Arc::into_inner(Fake::new(text)).unwrap()
             })
         };
-        let (ncnn, wg) = (old("right"), old("right"));
-        let fakes = Fakes(vec![("ncnn", ncnn.clone()), ("webgpu", wg)]);
+        let (ncnn, other) = (old("right"), old("right"));
+        let fakes = Fakes(vec![("ncnn", ncnn.clone()), ("other", other)]);
         let c = cands(tmp.path());
         let g = golden("right");
         let err = match pick_at(&fakes, &store, &c, Some(&g), 256) {
@@ -1471,7 +1470,7 @@ mod tests {
         // A process selected ncnn and died before its first batch: the marker stays.
         {
             let store = VerdictStore::new(path.clone());
-            let fakes = Fakes(vec![("ncnn", Fake::new("a")), ("webgpu", Fake::new("a"))]);
+            let fakes = Fakes(vec![("ncnn", Fake::new("a")), ("other", Fake::new("a"))]);
             let s = pick(&fakes, &store, &c, Some(&golden("a"))).unwrap();
             assert_eq!(s.runtime, "ncnn");
             assert!(store.reap_crashes().is_empty(), "its own markers are live");
@@ -1481,9 +1480,9 @@ mod tests {
         let crashed = store.reap_crashes();
         assert_eq!(crashed.len(), 1, "{crashed:?}");
         assert!(crashed[0].reason.contains("reading its first batch"));
-        let fakes = Fakes(vec![("ncnn", Fake::new("a")), ("webgpu", Fake::new("a"))]);
+        let fakes = Fakes(vec![("ncnn", Fake::new("a")), ("other", Fake::new("a"))]);
         let s = pick(&fakes, &store, &c, Some(&golden("a"))).unwrap();
-        assert_eq!(s.runtime, "webgpu");
+        assert_eq!(s.runtime, "other");
         assert!(store.reap_crashes().is_empty(), "reaped once");
     }
 
@@ -1497,9 +1496,11 @@ mod tests {
             read_err_after: Some(2),
             ..Arc::into_inner(Fake::new("a")).unwrap()
         });
-        let wg = Fake::new("a");
-        let loader: Arc<dyn Loader> =
-            Arc::new(Fakes(vec![("ncnn", ncnn.clone()), ("webgpu", wg.clone())]));
+        let other = Fake::new("a");
+        let loader: Arc<dyn Loader> = Arc::new(Fakes(vec![
+            ("ncnn", ncnn.clone()),
+            ("other", other.clone()),
+        ]));
         let c = cands(tmp.path());
         let info = crate::torch::recognizer_info(
             "hayai-nova",
@@ -1525,28 +1526,27 @@ mod tests {
         assert_eq!(r.read(&lines, None).unwrap(), vec!["a", "a"]);
         let file = std::fs::read_to_string(tmp.path().join(STATE_FILE)).unwrap();
         assert!(!file.contains("first batch"), "marker cleared: {file}");
-        // The device is lost: the same read comes back from WebGPU.
+        // The device is lost: the same read comes back from the other runtime.
         assert_eq!(r.read(&lines, None).unwrap(), vec!["a", "a"]);
-        assert_eq!(r.runtime(), "webgpu");
+        assert_eq!(r.runtime(), "other");
         let v = store.verdict(&c[0].key).unwrap();
         assert!(
             !v.pass && v.reason.contains("VK_ERROR_DEVICE_LOST"),
             "{v:?}"
         );
-        assert_eq!(wg.loads.load(Ordering::SeqCst), 1);
+        assert_eq!(other.loads.load(Ordering::SeqCst), 1);
     }
 
     /// Processor finding #4: a benchmark tells formats apart by what reads, named as
     /// the catalog names it, whatever was asked for. Plain `fp32` is the device's
-    /// default (libtorch on a libtorch GPU, the first runtime on a GPU the Vulkan
-    /// runtimes drive alone); any other runtime that reads is named, at the load and
-    /// after a failover midway through a successful read.
+    /// default (the first runtime); any other runtime that reads is named, at the load
+    /// and after a failover midway through a successful read.
     #[test]
     fn a_benchmark_hears_the_runtime_that_reads_not_the_one_asked() {
         use crate::session::ran_format;
-        let start = |ncnn: Arc<Fake>, wg: Arc<Fake>, dir: &Path| {
+        let start = |ncnn: Arc<Fake>, other: Arc<Fake>, dir: &Path| {
             let store = Arc::new(VerdictStore::new(dir.join(STATE_FILE)));
-            let loader: Arc<dyn Loader> = Arc::new(Fakes(vec![("ncnn", ncnn), ("webgpu", wg)]));
+            let loader: Arc<dyn Loader> = Arc::new(Fakes(vec![("ncnn", ncnn), ("other", other)]));
             VulkanRecognizer::start(
                 loader,
                 store,
@@ -1579,40 +1579,21 @@ mod tests {
         };
         let crop = Rgb::from_raw(2, 1, vec![0; 6]).unwrap();
         let lines = vec![CropSet::one(crop.clone()), CropSet::one(crop)];
-        // On a libtorch GPU (libtorch is the default: no default runtime) and on a GPU
-        // the runtimes drive alone (ncnn, the first, is the default).
-        let beside_libtorch = |r: &VulkanRecognizer| ran_format("fp32", None, Some(&r.runtime()));
-        let alone = |r: &VulkanRecognizer| ran_format("fp32", Some("ncnn"), Some(&r.runtime()));
+        let say = |r: &VulkanRecognizer| ran_format("fp32", Some("ncnn"), Some(&r.runtime()));
 
-        // At the load: ncnn will not start, WebGPU serves. Asked `fp32@ncnn` beside
-        // libtorch, or plain `fp32` (ncnn) alone: either way WebGPU is named.
+        // At the load: ncnn will not start, the other runtime serves and is named.
         let tmp = tempfile::tempdir().unwrap();
         let r = start(no_ncnn(), Fake::new("a"), tmp.path());
-        assert_eq!(beside_libtorch(&r), "fp32@webgpu");
-        assert_eq!(alone(&r), "fp32@webgpu");
-
-        // Plain `fp32` beside libtorch, which could not start: ncnn serves, and is named.
-        let tmp = tempfile::tempdir().unwrap();
-        let r = start(Fake::new("a"), Fake::new("a"), tmp.path());
-        assert_eq!(beside_libtorch(&r), "fp32@ncnn");
+        assert_eq!(say(&r), "fp32@other");
 
         // Midway: ncnn reads, then loses the device; the read that fails over succeeds.
-        for (name, say, at_load) in [
-            (
-                "beside libtorch",
-                &beside_libtorch as &dyn Fn(&VulkanRecognizer) -> String,
-                "fp32@ncnn",
-            ),
-            ("alone", &alone, "fp32"),
-        ] {
-            let tmp = tempfile::tempdir().unwrap();
-            let r = start(lost_after_two(), Fake::new("a"), tmp.path());
-            assert_eq!(say(&r), at_load, "{name}");
-            r.read(&lines, None).unwrap();
-            assert_eq!(say(&r), at_load, "{name}");
-            assert_eq!(r.read(&lines, None).unwrap(), vec!["a", "a"], "{name}");
-            assert_eq!(say(&r), "fp32@webgpu", "{name}: the runtime failed over");
-        }
+        let tmp = tempfile::tempdir().unwrap();
+        let r = start(lost_after_two(), Fake::new("a"), tmp.path());
+        assert_eq!(say(&r), "fp32");
+        r.read(&lines, None).unwrap();
+        assert_eq!(say(&r), "fp32");
+        assert_eq!(r.read(&lines, None).unwrap(), vec!["a", "a"]);
+        assert_eq!(say(&r), "fp32@other", "the runtime failed over");
 
         // libtorch reads (no runtime): the plain format.
         assert_eq!(ran_format("fp32", None, None), "fp32");

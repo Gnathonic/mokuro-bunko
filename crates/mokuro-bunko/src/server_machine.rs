@@ -605,7 +605,7 @@ mod full {
             out.push(json!({"id": "rocm", "label": "AMD (ROCm)", "detected": amd}));
         }
         if nvidia || amd || vulkan_only || current == "vulkan" {
-            out.push(json!({"id": "vulkan", "label": "Vulkan (ncnn / WebGPU)", "detected": nvidia || amd || vulkan_only}));
+            out.push(json!({"id": "vulkan", "label": "Vulkan (ncnn)", "detected": nvidia || amd || vulkan_only}));
         }
         out
     }
@@ -614,7 +614,6 @@ mod full {
     /// 0.7): what the models plan assumes before a worker has said.
     const GPU_PROVIDERS_BUILT: bool = cfg!(any(
         feature = "cuda",
-        feature = "webgpu",
         feature = "directml",
         feature = "coreml"
     ));

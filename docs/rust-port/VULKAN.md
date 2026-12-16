@@ -1,39 +1,40 @@
-# The Vulkan route: ncnn and WebGPU side by side
+# The Vulkan route: ncnn
 
-Status: shipped in 0.7.1.
+Status: shipped in 0.7.1; ncnn only since 0.8.1.
 
-GPUs that no compiled libtorch package covers (AMD Polaris/Vega/RDNA1 on Linux; on request
-any GPU with a Vulkan driver) read with one of two runtimes for the same engines:
+GPUs that no compiled libtorch package covers (AMD Polaris/Vega/RDNA1 on Linux, AMD and
+Intel on Windows, an NVIDIA card whose driver is too old for CUDA 13; on request any GPU
+with a Vulkan driver) read with **ncnn** Vulkan (`crates/bunko-ncnn`): custom
+GEMM/attention kernels, decode loop and KV cache on the GPU. It is fp32 and
+text-identical to 0.5.2's torch fp32 on every card measured.
 
-* **ncnn** Vulkan (`crates/bunko-ncnn`): custom GEMM/attention kernels, decode loop and KV
-  cache on the GPU.
-* **webgpu**: ONNX Runtime's WebGPU EP over Dawn (`crates/bunko-vlm`): per engine a vision
-  graph (paddle-manga's run layer by layer) and one shared decoder graph for prefill and
-  every decode step, KV cache on the GPU (`tools/webgpu_export`).
-
-Both are fp32 and text-identical to 0.5.2's torch fp32 on every card measured. Both ship:
-when one has a situational problem on a machine the other fills the gap; when one is
-complete and bugless it becomes the only one (see the scorecard, §7).
+Until 0.8.1 the pack also carried a second runtime, ONNX Runtime's WebGPU EP over Dawn.
+It was removed under the owner's rule for client-side GPU compilation routes (§4): at best
+within a few percent of ncnn on hayai-nova, well behind it on paddle-manga, it lost the
+machine benchmarks it ran in, reached one GPU per machine, and was the pack's only reason
+to ship Dawn. The selection machinery below still works over a list of
+runtimes; the list now holds ncnn alone. A setting that names `webgpu` loads and reads as
+the Vulkan route (bunko-core `WEBGPU_GONE`); a stored `fp32@webgpu` pick is not usable and
+the ordinary rule decides.
 
 ## 1. The pack
 
-The runtimes are **not** linked into `mokuro-bunko`: ORT's WebGPU build makes
-`libwebgpu_dawn` a NEEDED library of whatever links it (the binary would not start without
-it), and ncnn + glslang add ~20 MB. Both live in one download-on-demand backend pack:
+ncnn is **not** linked into `mokuro-bunko`: ncnn + glslang add ~20 MB that only the
+machines with such a GPU need. It lives in a download-on-demand backend pack:
 
 ```
 <storage>/backends/vulkan-<release>/
   pack.json            variant "vulkan", library libbunko_vulkan.so / bunko_vulkan.dll
-  libbunko_vulkan.so   crates/bunko-vulkan (cdylib): ncnn (static) + ORT WebGPU (static)
-  lib/libwebgpu_dawn.so  Dawn (found through the library's $ORIGIN/lib run path)
-  THIRD_PARTY.md       ncnn BSD-3, glslang (BSD-3/MIT/Apache-2.0), ORT MIT, Dawn BSD-3 + Abseil/Tint/SPIRV-Tools Apache-2.0
+  libbunko_vulkan.so   crates/bunko-vulkan (cdylib): ncnn (static)
+  lib/libgomp.so.1     Linux: ncnn's OpenMP runtime (found through the library's $ORIGIN/lib run path)
+  licenses/            ncnn BSD-3, glslang (BSD-3/MIT/Apache-2.0), libgomp (GPL-3.0 + GCC RLE)
 ```
 
 It exports the libtorch pack's C ABI (`bunko_torch::abi`, ABI 1) unchanged, so the host opens
 it with the same loader. Additive JSON fields (old packs and hosts ignore them):
 
 * `DeviceEntry.driver`, `.uuid`, `.backends` (the runtimes that serve the device);
-* `LoadOptions.backend` (`ncnn` / `webgpu`; a libtorch pack ignores it).
+* `LoadOptions.backend` (`ncnn`; a libtorch pack ignores it).
 
 `bt_devices` lists only GPUs (kind `vulkan`, id `gpu:<catalog index>`, arch = PCI ids
 `1002:67df`, formats `fp32`); no CPU entry (the host's CPU recognizers come from its libtorch
@@ -45,7 +46,7 @@ device-local heap, `deviceUUID`, PCI address. Software rasterizers are never off
 
 ```rust
 pub trait VkBackend: Send + Sync {
-    fn id(&self) -> &'static str;                 // "ncnn" | "webgpu"
+    fn id(&self) -> &'static str;                 // "ncnn"
     fn version(&self) -> String;                  // part of the verdict cache key
     fn engines(&self) -> &'static [&'static str]; // engines it has a loader for
     fn serves(&self, catalog: &[VkDevice]) -> Vec<usize>;   // catalog indices
@@ -58,41 +59,32 @@ pub trait VkRecognizer: Send + Sync {
 ```
 
 `LoadRequest` = engine, the runtime's graph directory for it, the catalog device, the host
-files (`LoadOptions`: tokenizer, position table, embeddings, patch budget) and the
-`RecognizerInfo`. Adapters: `bunko-vulkan/src/ncnn.rs`, `bunko-vulkan/src/webgpu.rs`.
+files (`LoadOptions`: tokenizer, position table, patch budget) and the `RecognizerInfo`.
+Adapter: `bunko-vulkan/src/ncnn.rs`.
 
-What the adapters need from the runtime crates (keep these stable or update the adapter in
-the same commit):
-
-| runtime | crate API used |
-|---|---|
-| ncnn | `bunko_ncnn::devices() -> Vec<VkDevice{index,name,kind,..}>` (loader order, software rasterizers left out); `NcnnHayai::load(&HayaiFiles{graphs,pos_table,tokenizer}, index, flags, info)`, `.read_crops(&[&Rgb])`; `NcnnPaddle::load(&PaddleFiles{graphs,tokenizer}, index, flags, info)`, `.read_crops(&[&Rgb], caps)`; `self_check(index, flags)`; `NcnnError::Vram` when the model does not fit the free heap. Flags: 0, or `FLAG_FP16_STORAGE` (opt-in, not parity). Graph files: whatever `bn_hayai_load` / `bn_paddle_load` read from `graphs`. |
-| webgpu | `bunko_vlm::{HayaiNova (+ set_gpu_vision_rows), HayaiAssets{.., gpu: Some(HayaiGpuGraphs)}, PaddleManga, PaddleAssets{.., gpu_dir: Some(dir)}, paddle::webgpu_complete, OrtSessionFactory, SessionOptions{device: Gpu(0), provider: WebGpu}}`; graph files below, each engine's in one directory; the process-wide `WebGpuGuard` inside bunko-vlm. |
+What the adapter needs from `bunko-ncnn` (keep it stable or update the adapter in the same
+commit): `bunko_ncnn::devices() -> Vec<VkDevice{index,name,kind,..}>` (loader order,
+software rasterizers left out); `NcnnHayai::load(&HayaiFiles{graphs,pos_table,tokenizer},
+index, flags, info)`, `.read_crops(&[&Rgb])`; `NcnnPaddle::load(&PaddleFiles{graphs,tokenizer},
+index, flags, info)`, `.read_crops(&[&Rgb], caps)`; `self_check(index, flags)`;
+`NcnnError::Vram` when the model does not fit the free heap. Flags: 0, or
+`FLAG_FP16_STORAGE` (opt-in, not parity). Graph files: whatever `bn_hayai_load` /
+`bn_paddle_load` read from `graphs`.
 
 Device mapping: ncnn numbers devices in loader order — matched to the catalog by name (n-th
-of a name ↔ n-th catalog entry of that name). The WebGPU EP opens Dawn's high-performance
-adapter: the first discrete GPU in loader order, else the first integrated one; it serves
-that device only.
+of a name ↔ n-th catalog entry of that name).
 
 ## 3. Model files
 
-Per engine and runtime, under the model store (manifest ids `vulkan/<engine>/<runtime>/<file>`):
+Per engine, under the model store (manifest ids `vulkan/<engine>/ncnn/<file>`; the release
+is `vulkan-models-v1`, whose WebGPU assets are no longer referenced):
 
-| runtime | hayai-nova files | size |
+| engine | files | size |
 |---|---|---|
-| ncnn | `vision.param/.bin`, `prefill.param` + `step.param` sharing `decoder.bin`, `token_embeddings.f32`, `ncnn.json` (graphs format 2) | 0.60 GB |
-| webgpu | `hayai-nova_webgpu_{vision,decoder}_fp32.onnx` | 0.57 GB |
+| hayai-nova | `vision.param/.bin`, `prefill.param` + `step.param` sharing `decoder.bin`, `token_embeddings.f32`, `ncnn.json` (graphs format 2) | 0.60 GB |
+| paddle-manga | `vision.param/.bin`, `prefill.param` + `step.param` sharing `decoder.bin`, `embeddings.f32`, `pos_table.f32`, `ncnn.json` (prompt, vocab) | 3.62 GB; needs ~4.6 GiB free VRAM (refused below: `NcnnError::Vram`) |
 
-WebGPU graphs are built and verified by `tools/webgpu_export` (reproducible bytes; `verify`
-reads a crop set on the CPU or the GPU and must match torch fp32 exactly). paddle-manga
-also needs the existing embeddings (`LoadOptions.embeddings`) and tokenizer.
-
-| runtime | paddle-manga files | size |
-|---|---|---|
-| ncnn | `vision.param/.bin`, `prefill.param` + `step.param` sharing `decoder.bin`, `embeddings.f32`, `pos_table.f32`, `ncnn.json` (prompt, vocab) | 3.62 GB; needs ~4.6 GiB free VRAM (refused below: `NcnnError::Vram`) |
-| webgpu | `paddle-manga_webgpu_{weights,embed,layer,qkv,attn,post,tail,decoder}_fp32.onnx`, `paddle-manga_webgpu_weights_fp32.onnx.data`, `paddle-manga_webgpu_vision.json` | 3.20 GB; 6.3 GB VRAM peak, refused below 7 GB |
-
-Host files shared with libtorch (tokenizer, position table, token embeddings) come from the
+Host files shared with libtorch (tokenizer, hayai-nova's position table) come from the
 existing manifest ids. Self-test goldens: `vulkan/selftest/<engine>.json` (§5).
 
 ## 4. Where, candidates, benchmark (host: `crates/bunko-engines/src/vulkan.rs`)
@@ -103,8 +95,8 @@ pack's best format, so there the pack's formats are the only GPU candidates; the
 runtimes serve the cards no libtorch pack covers, where the alternative is the CPU.
 
 * **Where.** With `ocr.backend: auto` a GPU the libtorch pack lists (the same PCI address)
-  reads with libtorch alone: the Vulkan runtimes are no candidate there, no fallback, and
-  none of their graphs is fetched. A GPU only the Vulkan pack drives (Polaris, Vega, RDNA1,
+  reads with libtorch alone: ncnn is no candidate there, no fallback, and none of its
+  graphs is fetched. A GPU only the Vulkan pack drives (Polaris, Vega, RDNA1,
   an NVIDIA card whose driver is too old for CUDA 13, AMD/Intel on Windows, ...) is
   `gpu:<n>` after the libtorch GPUs, provider `vulkan`, formats `fp32` (its first runtime)
   and `fp32@<other runtime>` (bunko-sched `BACKEND_SEP`: a precision on another backend).
@@ -120,7 +112,7 @@ runtimes serve the cards no libtorch pack covers, where the alternative is the C
   decides what runs.
 * **Overrides.** `ocr.backend: vulkan` pins the Vulkan runtimes in `ocr.vulkan_backends`
   order (first that passes, no benchmark); `cuda`/`rocm` pin libtorch; `cpu` the CPU.
-  `ocr.vulkan_backends` (default `[ncnn, webgpu]`) orders and limits the runtimes; the
+  `ocr.vulkan_backends` (default `[ncnn]`) orders and limits the runtimes; the
   processor reads `MOKURO_VULKAN_BACKENDS`. This server's OCR worker gets `ocr.backend`
   and `ocr.vulkan_backends` from the server when it starts (the settings the server runs
   with, not the file's).
@@ -142,8 +134,8 @@ runtimes serve the cards no libtorch pack covers, where the alternative is the C
   installing, and a failed one waits before the next try (`.optional-pack.json`;
   `install_ocr::Need::Extra`). The exception is a machine whose only GPU route it is
   (`Need::Extra { route: true }`: `ocr.backend: vulkan`, or a libtorch choice of `cpu`):
-  its first fetch is waited for as an install is. A runtime's
-  graphs (~0.8–1 GB each) are fetched when a benchmark trial or a session first needs them
+  its first fetch is waited for as an install is. ncnn's
+  graphs (0.6 GB for hayai-nova, 3.6 GB for paddle-manga) are fetched when a benchmark trial or a session first needs them
   (`models download` on a Vulkan-only GPU fetches them smallest first).
 * **Windows.** Windows lists its GPUs through DXGI: AMD and Intel adapters (no libtorch GPU
   pack exists for them there) get the Vulkan pack and the CPU pack as the floor, NVIDIA goes
@@ -166,7 +158,7 @@ that refusal is no verdict against the runtime (the session asks for a pack upda
 
 Checking a runtime by hand: `MOKURO_VULKAN_PACK=… MOKURO_VULKAN_MODELS_DIR=…
 cargo run -p bunko-engines --example vulkan_check -- check hayai-nova <golden.json>
---runtime ncnn|webgpu [--device gpu:N] [--budget 256]` (at a budget other than 512 the
+--runtime ncnn [--device gpu:N] [--budget 256]` (at a budget other than 512 the
 crops that read differently are listed, not failed).
 
 ## 6. Surfaces and tests
@@ -175,7 +167,7 @@ crops that read differently are listed, not failed).
   Vulkan GPU its driver (RADV or not), each runtime × engine as candidate or skipped with
   the reason, and runtimes a crash demoted.
 * Admin → This server: "GPU runtimes" row (the same report); "Run it on" offers
-  Vulkan (ncnn / WebGPU). The benchmark's trials and winner (`fp32@ncnn` …) are in the
+  Vulkan (ncnn). The benchmark's trials and winner (`fp32@ncnn` …) are in the
   generations' precision view, as every precision trial.
 * `install-ocr`: `--variant vulkan`; with a GPU, `--if-needed` installs the Vulkan pack
   first (never fatal) then the libtorch pack. The background installer fetches it
@@ -183,34 +175,26 @@ crops that read differently are listed, not failed).
 * Tests: `bunko-engines` `vulkan::tests` (selection, cache, mismatch, load failure,
   crash marker, mid-volume failover with fake runtimes),
   `precision::tests::backend_qualified_formats_resolve_to_a_backend`,
-  `bunko-sched` `backend_variants_are_benchmarked_in_every_mode`. End to end (desktop
-  9070 XT, RX 6600): server local OCR, the machine benchmark choosing among
-  `fp32`/`fp32@ncnn`/`fp32@webgpu`, `ocr.backend: vulkan`, a broken runtime and an induced
-  crash (`BUNKO_VULKAN_ABORT=<runtime>`, a test hook in the pack) handing over to the other.
+  `bunko-sched` `backend_variants_are_benchmarked_in_every_mode`. End to end (0.7.1,
+  desktop 9070 XT, RX 6600, with both runtimes then): server local OCR, the machine
+  benchmark, `ocr.backend: vulkan`, a broken runtime and an induced crash
+  (`BUNKO_VULKAN_ABORT=<runtime>`, a test hook in the pack) handing over to the next.
 
 ## 7. Scorecard
 
-"Victor" = complete (both engines, every GPU class it is offered on) and bugless (no open
-item). Measured 2026-10-11/12 through the real paths (server local OCR with the machine
-benchmark, or `examples/ocr_volume`) on a 196-page manga volume, or its first 20 pages
-where noted.
+Measured 2026-10-11/12 through the real paths (server local OCR with the machine benchmark,
+or `examples/ocr_volume`) on a 196-page manga volume, or its first 20 pages where noted.
 
-| | ncnn | webgpu |
-|---|---|---|
-| hayai-nova parity | 196/196: RX 6600, 6900 XT, 9070 XT, RTX 4060 (Linux), RTX 3070 (Windows); 20/20 through the server (9070 XT, RX 6600) | 196/196 with the shipping graphs (shared decoder): RX 6600, 6900 XT, 9070 XT, RTX 4060 (Linux); 20/20: RTX 4090, RTX 3070 (Windows, D3D12) |
-| hayai-nova p/s, 196 p, RX 6600 / 6900 XT / 9070 XT | 1.119 / 1.893 / 2.392 (RTX 4060 1.006 = 0.40x CUDA pack; RTX 3070 Win 0.925) | 1.071 / 2.092 / 2.282 (3-graph build; the shipping shared-decoder graph ~3% slower) |
-| paddle-manga parity | exact (196 p, 3201 lines) on RX 6600, 6900 XT, 9070 XT, RTX 4060, RTX 3070 Win; 20/20 through the server (RX 6600) | 196/196 (3201/3201 lines) = 0.5.2 eager fp32: RX 6600, 6900 XT, 9070 XT, RTX 4060; 20/20: RTX 4090, RTX 3070 (Windows) |
-| paddle-manga p/s, 196 p, RX 6600 / 6900 XT / 9070 XT | 0.144 / 0.287 / 0.398 (RTX 4060 0.141 = 0.49x CUDA pack; RTX 3070 Win 0.146); needs ~4.6 GiB free VRAM | 0.122 / 0.211 / 0.215 (RTX 4060 0.154); 6.3 GB VRAM peak, refused below 7 GB |
-| store install + server e2e (`install-ocr --from` a model mirror, autobench, 20 p) | 9070 XT beside ROCm: self-test pass both engines; picked for hayai fp32 (3.45 vs libtorch 1.85, WebGPU 2.63 p/s) and paddle (0.47 vs libtorch 0.16, WebGPU 0.09); RX 6600 (no ROCm pack): picked for both (hayai 1.49 vs WebGPU 1.40; paddle 0.175 vs 0.029); 20/20 = libtorch fp32 for both engines on both cards | self-test pass both engines on both cards; lost every benchmark above |
-| exceptions | fallback-only beside the CUDA pack on NVIDIA (0.40–0.53x of CUDA) | fallback-only beside the CUDA pack on NVIDIA; fallback-only for paddle-manga on AMD (behind ncnn) |
-| Windows 11, RTX 3070, real pack | `install-ocr --variant vulkan --from` a model mirror; `ocr.backend: vulkan`: self-test pass both engines; 20/20 = libtorch fp32 for both engines; 20 p: hayai 17.9 s, paddle 131 s | same, D3D12: self-test pass both engines; 20/20 both; hayai 13.7 s, paddle 114 s |
-| Windows default settings (CUDA pack + Vulkan pack) | fallback-only (doctor), no Vulkan graphs fetched, sessions on CUDA; the pack is shut down before the process exits (Windows unloads the Vulkan driver first: without it every process ended 0xC0000005) | same |
-| devices served | every catalog GPU (matched by vendor/device id) | Dawn's high-performance adapter only (first discrete, else integrated) |
-| Windows | shim + pack built on Windows (RTX 3070 runs); AMD/Intel auto-install covered by unit tests only (no such Windows hardware tested) | `bunko_vulkan.dll` cross-links (cargo-xwin, MSVC 14.51); RTX 3070: both engines 20/20 exact |
-| gfx803 / Polaris | untested (no card; kernels wave-agnostic and self-checked) | untested |
-| forced failures (server, 9070 XT) | induced crash in self-test → demoted at the next start, WebGPU read 20/20; unloadable graphs → WebGPU read it | — |
-| fixed before release | host loaded paddle `embed-fp32` (424 MB) ncnn does not use → per-runtime host files; paddle-manga was offered `fp32@webgpu` → engine-scoped formats | process-exit crash on NVIDIA (contexts released before the Vulkan driver unloads) |
-| open items | paddle on <4.6 GiB cards reads on the CPU; failed attention self-check = no paddle; fp16 storage opt-in only (176/196 identical); multi-GPU untested; a crash after the first batch is not attributed | multi-GPU adapter choice; process-wide WebGPU lock serialises engines; ~75-80% (hayai) / ~55% (paddle) of 0.5.2 eager on RDNA2 (the EP's fp32 MatMul at ~42% of peak) |
-
-Not victor yet: both runtimes now read both engines, but neither is proven on Polaris, and
-WebGPU reaches one GPU per machine. Both stay; the machine benchmark picks per GPU and engine.
+| | ncnn |
+|---|---|
+| hayai-nova parity | 196/196: RX 6600, 6900 XT, 9070 XT, RTX 4060 (Linux), RTX 3070 (Windows); 20/20 through the server (9070 XT, RX 6600) |
+| hayai-nova p/s, 196 p, RX 6600 / 6900 XT / 9070 XT | 1.119 / 1.893 / 2.392 (RTX 4060 1.006 = 0.40x CUDA pack; RTX 3070 Win 0.925) |
+| paddle-manga parity | exact (196 p, 3201 lines) on RX 6600, 6900 XT, 9070 XT, RTX 4060, RTX 3070 Win; 20/20 through the server (RX 6600) |
+| paddle-manga p/s, 196 p, RX 6600 / 6900 XT / 9070 XT | 0.144 / 0.287 / 0.398 (RTX 4060 0.141 = 0.49x CUDA pack; RTX 3070 Win 0.146); needs ~4.6 GiB free VRAM |
+| store install + server e2e (`install-ocr --from` a model mirror, autobench, 20 p) | RX 6600 (no ROCm pack): self-test pass both engines, picked for both; 20/20 = libtorch fp32 for both engines |
+| Windows 11, RTX 3070, real pack | `install-ocr --variant vulkan --from` a model mirror; `ocr.backend: vulkan`: self-test pass both engines; 20/20 = libtorch fp32 for both engines; 20 p: hayai 17.9 s, paddle 131 s |
+| devices served | every catalog GPU (matched by vendor/device id) |
+| Windows | shim + pack built on Windows (RTX 3070 runs); AMD/Intel auto-install covered by unit tests only (no such Windows hardware tested); the pack is shut down before the process exits (Windows unloads the Vulkan driver first: without it every process ended 0xC0000005) |
+| gfx803 / Polaris | untested (no card; kernels wave-agnostic and self-checked) |
+| forced failures (server, 9070 XT, 0.7.1) | induced crash in self-test → demoted at the next start; unloadable graphs → the next runtime (then WebGPU) read it |
+| open items | paddle on <4.6 GiB cards reads on the CPU; failed attention self-check = no paddle; fp16 storage opt-in only (176/196 identical); multi-GPU untested; a crash after the first batch is not attributed; not proven on Polaris |

@@ -96,13 +96,45 @@ pub const QUEUE_DISPLAY_LEVELS: &[&str] = &["minimal", "normal", "detailed"];
 /// `ocr.backend`: which devices local OCR may use and so which backend pack
 /// `install-ocr` and the Docker images fetch (`cuda`: NVIDIA, `rocm`: AMD, `cpu`, `auto`:
 /// the hardware decides; `vulkan`: any GPU with a Vulkan driver through the Vulkan pack;
-/// `skip`: no local OCR). `webgpu`, `directml`, `coreml` are the unreleased ONNX Runtime
-/// providers.
+/// `skip`: no local OCR). `directml`, `coreml` are the unreleased ONNX Runtime
+/// providers. `webgpu` ([`WEBGPU_GONE`]) is still accepted and read as `vulkan`.
 pub const OCR_BACKENDS: &[&str] = &[
     "auto", "cuda", "rocm", "vulkan", "webgpu", "directml", "coreml", "cpu", "skip",
 ];
 /// The Vulkan pack's runtimes (`ocr.vulkan_backends`), in the default order.
-pub const VULKAN_RUNTIMES: &[&str] = &["ncnn", "webgpu"];
+pub const VULKAN_RUNTIMES: &[&str] = &["ncnn"];
+/// The WebGPU runtime is gone since 0.8.1: a configuration that still names it loads, with
+/// `ocr.backend: webgpu` read as `vulkan` and `webgpu` left out of `ocr.vulkan_backends`
+/// ([`without_webgpu`]), and this line logged.
+pub const WEBGPU_GONE: &str =
+    "WebGPU is no longer an OCR runtime (removed in 0.8.1): reading it as the Vulkan route (ncnn)";
+
+/// `ocr.backend` with the retired `webgpu` read as `vulkan`; true when it was.
+pub fn backend_without_webgpu(backend: &str) -> (String, bool) {
+    if backend.trim().eq_ignore_ascii_case("webgpu") {
+        ("vulkan".into(), true)
+    } else {
+        (backend.to_string(), false)
+    }
+}
+
+/// `ocr.vulkan_backends` without the retired `webgpu` (the default list when nothing else
+/// is left); true when it named it.
+pub fn without_webgpu(list: Vec<String>) -> (Vec<String>, bool) {
+    let gone = |r: &String| r.trim().eq_ignore_ascii_case("webgpu");
+    if !list.iter().any(gone) {
+        return (list, false);
+    }
+    let rest: Vec<String> = list.into_iter().filter(|r| !gone(r)).collect();
+    if rest.is_empty() {
+        (
+            VULKAN_RUNTIMES.iter().map(|s| s.to_string()).collect(),
+            true,
+        )
+    } else {
+        (rest, true)
+    }
+}
 pub const DYNDNS_PROVIDERS: &[&str] = &["duckdns", "generic"];
 pub const MAX_OCR_CONCURRENCY: u32 = 8;
 
@@ -1530,7 +1562,8 @@ impl Config {
 
         let s = section(data, "ocr")?;
         reject_retired_ocr_keys(&s)?;
-        c.ocr.backend = get_str(&s, "backend", "auto");
+        let (backend, webgpu) = backend_without_webgpu(&get_str(&s, "backend", "auto"));
+        c.ocr.backend = backend;
         c.ocr.poll_interval = get_int(&s, "ocr", "poll_interval", 30)?.max(0) as u32;
         c.ocr.concurrency = validate_concurrency(get_int(&s, "ocr", "concurrency", 1)?)?;
         c.ocr.sessions = get_bool(&s, "ocr", "sessions", true)?;
@@ -1548,12 +1581,16 @@ impl Config {
                 &UpgradeConfig::default().replace,
             )?;
         }
-        c.ocr.vulkan_backends = get_list(
+        let (runtimes, webgpu_listed) = without_webgpu(get_list(
             &s,
             "ocr",
             "vulkan_backends",
             &OcrConfig::default().vulkan_backends,
-        )?;
+        )?);
+        c.ocr.vulkan_backends = runtimes;
+        if webgpu || webgpu_listed {
+            c.warnings.push(WEBGPU_GONE.to_string());
+        }
         c.ocr.queue_order = parse_queue_order(get_opt_str(&s, "queue_order").as_deref())?;
         c.ocr.preset = match get_opt_str(&s, "preset").filter(|v| !v.trim().is_empty()) {
             None => crate::presets::infer_preset(&c.ocr.generations).to_string(),
@@ -2012,7 +2049,11 @@ impl Config {
                 if !OCR_BACKENDS.contains(&value) {
                     return Err(invalid(format!("Invalid OCR backend: {value}")));
                 }
-                self.ocr.backend = value.to_string();
+                let (backend, webgpu) = backend_without_webgpu(value);
+                if webgpu {
+                    self.warnings.push(WEBGPU_GONE.to_string());
+                }
+                self.ocr.backend = backend;
             }
             "ocr.poll_interval" => {
                 let v = i()?;
@@ -2026,8 +2067,11 @@ impl Config {
             "ocr.local_processing" => self.ocr.local_processing = b()?,
             "ocr.autobench" => self.ocr.autobench = b()?,
             "ocr.vulkan_backends" => {
-                let list = split_list(value);
+                let (list, webgpu) = without_webgpu(split_list(value));
                 validate_vulkan_backends(&list)?;
+                if webgpu {
+                    self.warnings.push(WEBGPU_GONE.to_string());
+                }
                 self.ocr.vulkan_backends = list;
             }
             "ocr.queue_order" => self.ocr.queue_order = parse_queue_order(Some(value))?,
@@ -2288,8 +2332,8 @@ impl OcrConfig {
     }
 
     /// The backend the engines get: `rocm` is the AMD path again in 0.7 (libtorch's
-    /// ROCm build in the `rocm7.1` pack), not an alias of WebGPU as in the ONNX-only
-    /// design, which made `ocr.backend: rocm` hide the AMD GPU.
+    /// ROCm build in the `rocm7.1` pack), not an alias of an ONNX Runtime provider as in
+    /// the ONNX-only design, which made `ocr.backend: rocm` hide the AMD GPU.
     pub fn effective_backend(&self) -> &str {
         &self.backend
     }
@@ -2445,6 +2489,33 @@ mod tests {
 
     fn yaml(s: &str) -> Value {
         serde_yaml_ng::from_str(s).unwrap()
+    }
+
+    /// WebGPU is gone (0.8.1): a file that names it still loads, reads it as the Vulkan
+    /// route and says so once; `set_by_dotted_key` does the same.
+    #[test]
+    fn a_config_that_names_webgpu_loads_as_the_vulkan_route() {
+        let gone = |c: &Config| c.warnings.iter().filter(|w| *w == WEBGPU_GONE).count();
+        let c = Config::from_value(&yaml(
+            "ocr: {backend: webgpu, vulkan_backends: [webgpu, ncnn]}",
+        ))
+        .unwrap();
+        assert_eq!(c.ocr.backend, "vulkan");
+        assert_eq!(c.ocr.vulkan_backends, ["ncnn"]);
+        assert_eq!(gone(&c), 1);
+        let c = Config::from_value(&yaml("ocr: {vulkan_backends: [webgpu]}")).unwrap();
+        assert_eq!(c.ocr.backend, "auto");
+        assert_eq!(c.ocr.vulkan_backends, ["ncnn"]);
+        assert_eq!(gone(&c), 1);
+        let c = Config::from_value(&Value::Null).unwrap();
+        assert_eq!(gone(&c), 0);
+        let mut c = Config::from_value(&Value::Null).unwrap();
+        c.set_by_dotted_key("ocr.backend", "webgpu").unwrap();
+        c.set_by_dotted_key("ocr.vulkan_backends", "webgpu")
+            .unwrap();
+        assert_eq!(c.ocr.backend, "vulkan");
+        assert_eq!(c.ocr.vulkan_backends, ["ncnn"]);
+        assert_eq!(gone(&c), 2);
     }
 
     #[test]

@@ -9,7 +9,8 @@
 //!
 //! `ocr.backend` picks the devices: `cpu` keeps everything on the CPU, `cuda` / `rocm`
 //! limit the recognizer to the libtorch backend pack's NVIDIA / AMD GPUs
-//! (`webgpu`/`directml`/`coreml` are the deferred ONNX Runtime providers), `auto` takes
+//! (`directml`/`coreml` are the deferred ONNX Runtime providers; `webgpu`, removed in
+//! 0.8.1, is read as `vulkan`), `auto` takes
 //! the first GPU the installed pack can drive. `skip` turns local processing off (the
 //! server never starts the processor then). Each worker runs with the OCR settings the
 //! server's scheduler runs with at its spawn ([`WorkerSettings`] on its command line:

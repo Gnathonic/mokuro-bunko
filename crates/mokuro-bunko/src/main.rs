@@ -39,8 +39,6 @@ static GLOBAL: memory::Allocator = memory::Allocator;
 /// The release flavor this binary updates to (the `artifacts[target][flavor]` key).
 pub const FLAVOR: &str = if cfg!(feature = "cuda") {
     "full-cuda"
-} else if cfg!(feature = "webgpu") && cfg!(target_os = "linux") {
-    "full-webgpu"
 } else if cfg!(feature = "ocr") {
     "full"
 } else {

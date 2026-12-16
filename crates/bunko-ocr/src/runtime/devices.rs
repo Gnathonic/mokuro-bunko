@@ -16,23 +16,19 @@ pub struct DeviceInfo {
     /// Precisions this device runs: subset of `fp32`, `fp16`, `bf16`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub formats: Vec<String>,
-    /// The execution provider behind a GPU id (`cuda`, `webgpu`, ...).
+    /// The execution provider behind a GPU id (`cuda`, `directml`, ...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
 }
 
 /// Execution providers this build's onnxruntime was compiled with
-/// (`cpu`, `cuda`, `webgpu`, `directml`, `coreml`, `nnapi`).
+/// (`cpu`, `cuda`, `directml`, `coreml`, `nnapi`).
 pub fn ep_compiled() -> Vec<&'static str> {
     #[allow(unused_mut)]
     let mut out = vec!["cpu"];
     #[cfg(feature = "cuda")]
     if ep::CUDA::default().is_available().unwrap_or(false) {
         out.push("cuda");
-    }
-    #[cfg(feature = "webgpu")]
-    if ep::WebGPU::default().is_available().unwrap_or(false) {
-        out.push("webgpu");
     }
     #[cfg(feature = "directml")]
     if ep::DirectML::default().is_available().unwrap_or(false) {
@@ -54,7 +50,6 @@ fn provider_of(ep_name: &str) -> Option<&'static str> {
         "CUDAExecutionProvider"
         | "NvTensorRTRTXExecutionProvider"
         | "TensorrtExecutionProvider" => "cuda",
-        "WebGpuExecutionProvider" => "webgpu",
         "DmlExecutionProvider" => "directml",
         "CoreMLExecutionProvider" => "coreml",
         "NnapiExecutionProvider" => "nnapi",

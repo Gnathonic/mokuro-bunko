@@ -90,7 +90,7 @@ pub struct EngineConfig {
     /// the library's default storage).
     pub fallback_backends: Vec<PathBuf>,
     /// `ocr.vulkan_backends`: the Vulkan pack's runtimes in order of preference
-    /// (default `ncnn`, `webgpu`; docs/rust-port/VULKAN.md).
+    /// (default `ncnn`, the only one; docs/rust-port/VULKAN.md).
     pub vulkan_backends: Vec<String>,
 }
 
@@ -153,9 +153,12 @@ impl EngineConfig {
     }
 }
 
-/// `ocr.vulkan_backends` when unset: ncnn, then WebGPU.
+/// `ocr.vulkan_backends` when unset: ncnn.
 pub fn default_vulkan_backends() -> Vec<String> {
-    ["ncnn", "webgpu"].into_iter().map(String::from).collect()
+    vulkan::DEFAULT_ORDER
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
 }
 
 /// What a default row of an engine runs on here ([`EnginePipeline::default_need`]).
@@ -250,8 +253,7 @@ pub fn plan_package(
     }
     if let Some(rts) = vulkan_runtimes {
         let rt = rts.first();
-        let names: Vec<&str> = rts.iter().map(String::as_str).collect();
-        let host_ids = models::vulkan_host_ids(need.engine, &names);
+        let host_ids = models::vulkan_host_ids(need.engine);
         return PackagePlan {
             target: rt.map(|r| format!("vulkan/{r}")),
             package_ids: rt
@@ -1044,7 +1046,7 @@ impl EnginePipeline {
         // CPU pack) still run the recognizers.
         #[cfg(feature = "torch")]
         if !self.vulkan_gpus().is_empty() {
-            return models::obtainable(&self.store, &models::vulkan_host_ids(engine, &[]))
+            return models::obtainable(&self.store, &models::vulkan_host_ids(engine))
                 && devices.iter().any(|d| {
                     let (placement, _) = runtime::place(Some(&d.id), devices);
                     placement.provider == "vulkan" && !self.formats(engine, &placement).is_empty()
@@ -1345,17 +1347,12 @@ impl EnginePipeline {
         if let Err(e) = self.store.ensure_vulkan_golden(engine) {
             warn!("{engine}: no Vulkan self-test goldens ({e})");
         }
-        let names: Vec<&str> = rts.iter().map(|c| c.runtime.as_str()).collect();
-        let (tokenizer, pos_table, embeddings) =
-            models::vulkan_host_files(&self.store, engine, &names)?;
+        let (tokenizer, pos_table) = models::vulkan_host_files(&self.store, engine)?;
         Ok(Prefetched {
             need,
             package,
             target: format!("vulkan/{rt}"),
-            host_files: [Some(tokenizer), pos_table, embeddings]
-                .into_iter()
-                .flatten()
-                .collect(),
+            host_files: [Some(tokenizer), pos_table].into_iter().flatten().collect(),
         })
     }
 
@@ -1848,15 +1845,12 @@ impl EnginePipeline {
                 None => return Err(format!("{rt} cannot run {engine} on {} here", dev.name)),
             }
         }
-        // Only what the runtimes that may read here load (not libtorch's host files).
-        let all: Vec<&str> = candidates.iter().map(|c| c.runtime.as_str()).collect();
-        let (tokenizer, pos_table, embeddings) =
-            models::vulkan_host_files(&self.store, engine, &all)?;
+        // Only what the runtime loads (not libtorch's host files).
+        let (tokenizer, pos_table) = models::vulkan_host_files(&self.store, engine)?;
         let opts = bunko_torch::abi::LoadOptions {
             tokenizer: tokenizer.to_string_lossy().into_owned(),
             backend: None,
             pos_table: pos_table.map(|p| p.to_string_lossy().into_owned()),
-            embeddings: embeddings.map(|p| p.to_string_lossy().into_owned()),
             patch_budget: (engine == models::HAYAI).then_some(spec.patch_budget),
             threads: 1,
             ..Default::default()
@@ -3027,17 +3021,17 @@ mod backends_dirs_tests {
             &mut d,
             by(&[
                 ("fp32", &["hayai-nova", "paddle-manga"]),
-                ("fp32@webgpu", &["hayai-nova"]),
+                ("fp32@other", &["hayai-nova"]),
             ]),
             &all,
         );
-        assert_eq!(d.formats, ["fp32", "fp32@webgpu"]);
+        assert_eq!(d.formats, ["fp32", "fp32@other"]);
         assert_eq!(
             d.format_engines.get("fp32"),
             Some(&two("hayai-nova", "paddle-manga"))
         );
         assert_eq!(
-            d.format_engines.get("fp32@webgpu"),
+            d.format_engines.get("fp32@other"),
             Some(&vec!["hayai-nova".to_string()])
         );
         // Without the text-box engines in the build, both engines are every engine.

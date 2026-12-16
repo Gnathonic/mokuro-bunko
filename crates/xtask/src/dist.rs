@@ -406,7 +406,6 @@ fn shared_libs(dir: &Path, exclude: &[String], ep: Ep, windows: bool) -> Result<
                     || (windows && name == "DirectML.dll")
             }
             Ep::Directml => name == "DirectML.dll",
-            Ep::Webgpu => name.contains("webgpu") || name.contains("dawn"),
         }
     };
     let mut libs = Vec::new();
