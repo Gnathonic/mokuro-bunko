@@ -176,6 +176,8 @@
   one, so the first pages of each new size were slow, and a benchmark on a fresh card
   could put the work on the CPU. The backend now sets `MIOPEN_FIND_MODE=FAST` unless
   you set it yourself, and the library uses its own choice for a new shape at once.
+  Some models read slower this way once the card is warmed up; set
+  `MIOPEN_FIND_MODE=NORMAL` to keep the search.
 - **A cloud library no longer fills a small server's disk.**
   - The library index kept a 256 KiB copy of the end of every archive it had read,
     where only the archive's directory (usually a few KiB) was needed. On a large

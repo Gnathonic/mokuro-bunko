@@ -242,9 +242,9 @@ reading as an extra layer and can wait for it, or connect a
   ROCm library that runs the convolutions, times several methods for every
   new input shape before it uses one, which makes the first pages of each new
   page size slow and can make a benchmark on a fresh card put the work on the
-  CPU. `FAST` uses MIOpen's own choice for a new shape at once. It can be a
-  little slower on some models once warm; a value you set yourself (`NORMAL`
-  to search as before) is kept.
+  CPU. `FAST` uses MIOpen's own choice for a new shape at once. Some models
+  read slower this way once the card is warmed up; a value you set yourself
+  (`NORMAL` to search as before) is kept.
 
 ## `doctor`: "Compiled packages" FAIL
 
