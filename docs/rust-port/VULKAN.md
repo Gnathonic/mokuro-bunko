@@ -95,40 +95,29 @@ also needs the existing embeddings (`LoadOptions.embeddings`) and tokenizer.
 Host files shared with libtorch (tokenizer, position table, token embeddings) come from the
 existing manifest ids. Self-test goldens: `vulkan/selftest/<engine>.json` (§5).
 
-## 4. Candidates, benchmark, fallback (host: `crates/bunko-engines/src/vulkan.rs`)
+## 4. Where, candidates, benchmark (host: `crates/bunko-engines/src/vulkan.rs`)
 
-The rule: the user can override everything; with the defaults every backend is measured by
-the machine's benchmark and the winner is used; a short list of hardcoded exceptions keeps
-runtimes that measurably offer nothing out of the way; a runtime that does not work on a GPU
-is skipped there.
+The rule (owner, 0.8.1): a route that compiles GPU code on the client must earn its
+complexity. Where a CUDA or ROCm pack covers a card, neither Vulkan runtime came near the
+pack's best format, so there the pack's formats are the only GPU candidates; the Vulkan
+runtimes serve the cards no libtorch pack covers, where the alternative is the CPU.
 
-* **Candidates.** With `ocr.backend: auto` every backend that can drive a GPU is a
-  candidate: libtorch (the CUDA/ROCm pack, where its architecture is covered), ncnn and
-  WebGPU (the Vulkan pack), and the CPU as the floor. The catalog lists each GPU once:
-  - a GPU libtorch drives keeps its libtorch formats (`fp32`, `bf16`, `fp16`) and gains
-    `fp32@ncnn`, `fp32@webgpu` (bunko-sched `BACKEND_SEP`: a precision on another backend);
-  - a GPU only the Vulkan pack drives (Polaris, Vega, RDNA1, ...) is `gpu:<n>` after the
-    libtorch GPUs, provider `vulkan`, formats `fp32` (its first runtime) and
-    `fp32@<other runtime>`.
+* **Where.** With `ocr.backend: auto` a GPU the libtorch pack lists (the same PCI address)
+  reads with libtorch alone: the Vulkan runtimes are no candidate there, no fallback, and
+  none of their graphs is fetched. A GPU only the Vulkan pack drives (Polaris, Vega, RDNA1,
+  an NVIDIA card whose driver is too old for CUDA 13, AMD/Intel on Windows, ...) is
+  `gpu:<n>` after the libtorch GPUs, provider `vulkan`, formats `fp32` (its first runtime)
+  and `fp32@<other runtime>` (bunko-sched `BACKEND_SEP`: a precision on another backend).
 * **Benchmark.** The machine's existing benchmark measures them (bunko-sched
-  `needs_bench`): balanced/speed modes over every precision × backend, and now also the
-  accuracy mode and forced precisions over the backends of their one precision. Same sample,
-  same trial rules, same 5% tie (the earlier = libtorch / the first runtime wins a tie). The
-  pick (`fp32@ncnn`) travels as `precision_pick`; the engines resolve it to (precision,
-  backend). Until a machine has benchmarked, the first candidate serves (libtorch, or the
-  first Vulkan runtime that passes its self-test), so OCR starts at once.
+  `needs_bench`), with the CPU as the floor. Same sample, same trial rules, same 5% tie
+  (the first runtime wins a tie). The pick (`fp32@<rt>`) travels as `precision_pick`; the
+  engines resolve it to (precision, backend). Until a machine has benchmarked, the first
+  runtime that passes its self-test serves, so OCR starts at once.
 * **Skipped, not failed.** A runtime that does not load or fails its self-test on a device
   is left out of that device's formats with its reason (verdict cache) — no error to the
-  user, it simply is no candidate. A libtorch GPU whose Vulkan pick cannot start falls back
-  to libtorch's own fp32.
-* **Exceptions** (`vulkan::EXCEPTIONS`): runtime × engine × OS × vendor × gfx/sm prefix ×
-  beside-libtorch → `exclude`, `force` (the only fp32 candidate) or `fallback-only` (not
-  benchmarked, not fetched ahead; fetched and self-tested only when everything ranked above
-  it fails on that device — libtorch, then the candidate runtimes), each with its evidence.
-  Shipped: ncnn and WebGPU fallback-only on NVIDIA GPUs the CUDA pack drives (0.40–0.53x of
-  CUDA), WebGPU fallback-only for paddle-manga on AMD (ncnn faster on every card, 7 GB vs
-  4.6 GB of VRAM). Doctor and admin show "fallback-only: <reason>". An NVIDIA + CUDA machine
-  fetches no Vulkan graphs up front (the ~18 MB pack only).
+  user, it simply is no candidate. A stored pick the device no longer lists (`fp32@ncnn`
+  from before a card counted as covered) is not usable, and the ordinary rule for that
+  decides what runs.
 * **Overrides.** `ocr.backend: vulkan` pins the Vulkan runtimes in `ocr.vulkan_backends`
   order (first that passes, no benchmark); `cuda`/`rocm` pin libtorch; `cpu` the CPU.
   `ocr.vulkan_backends` (default `[ncnn, webgpu]`) orders and limits the runtimes; the
@@ -143,8 +132,10 @@ is skipped there.
   start (`reap_crashes`; for this server's OCR, the next start of its OCR worker).
 * **Runtime failure** mid-volume: the runtime is demoted on that device and the same read
   is retried on the next runtime; with none left the session's GPU→CPU fallback applies.
-* **Downloads stay on demand.** `install-ocr` fetches the Vulkan pack (~18 MB) first and
-  the libtorch pack second on a machine with a GPU (`hwdetect::vulkan_wanted`). The
+* **Downloads stay on demand.** `install-ocr` fetches the Vulkan pack first and the
+  libtorch pack second on a machine with a GPU no libtorch pack covers
+  (`hwdetect::vulkan_wanted`); a machine whose GPUs a libtorch pack covers fetches no Vulkan
+  pack. The
   background install of `serve` and `processor serve` fetches the libtorch pack alone
   (`MOKURO_INSTALL_NO_EXTRAS=1`) and then the Vulkan pack on its own
   (`install-ocr --variant vulkan --no-models`). That fetch does not mark the machine as
@@ -180,9 +171,9 @@ crops that read differently are listed, not failed).
 
 ## 6. Surfaces and tests
 
-* `doctor` ("Vulkan runtimes"): the pack, the mode (benchmark candidates / pinned), per GPU
-  its driver (RADV or not), whether libtorch drives it too, each runtime × engine as
-  candidate or skipped with the reason, and runtimes a crash demoted.
+* `doctor` ("Vulkan runtimes"): the pack, the mode (benchmark candidates / pinned), per
+  Vulkan GPU its driver (RADV or not), each runtime × engine as candidate or skipped with
+  the reason, and runtimes a crash demoted.
 * Admin → This server: "GPU runtimes" row (the same report); "Run it on" offers
   Vulkan (ncnn / WebGPU). The benchmark's trials and winner (`fp32@ncnn` …) are in the
   generations' precision view, as every precision trial.
@@ -190,7 +181,7 @@ crops that read differently are listed, not failed).
   first (never fatal) then the libtorch pack. The background installer fetches it
   separately, so a missing Vulkan pack never holds a machine whose libtorch pack works.
 * Tests: `bunko-engines` `vulkan::tests` (selection, cache, mismatch, load failure,
-  crash marker, mid-volume failover with fake runtimes; exceptions; KFD map),
+  crash marker, mid-volume failover with fake runtimes),
   `precision::tests::backend_qualified_formats_resolve_to_a_backend`,
   `bunko-sched` `backend_variants_are_benchmarked_in_every_mode`. End to end (desktop
   9070 XT, RX 6600): server local OCR, the machine benchmark choosing among

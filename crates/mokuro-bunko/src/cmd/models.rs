@@ -1019,7 +1019,7 @@ pub fn download(target: &OcrTarget, engine: Option<&str>) -> CmdResult {
         // Without a backend the text-box rows still read on the CPU (their ONNX files):
         // only the other recognizers' packages fail.
         let rows: Vec<(&str, &str)> = match pipeline.torch().map(drop).or_else(|e| {
-            if pipeline.vulkan_pairings().is_empty() {
+            if pipeline.vulkan_gpus().is_empty() {
                 Err(e)
             } else {
                 Ok(())

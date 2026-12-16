@@ -2,11 +2,13 @@
 //! read with the **Vulkan backend pack** (`<storage>/backends/vulkan-*`, crate
 //! `bunko-vulkan`), which carries two interchangeable runtimes, ncnn and WebGPU.
 //!
-//! * Candidates: with the defaults every runtime that can drive a GPU is one (beside
-//!   libtorch's own formats on a GPU libtorch drives, as `fp32@<runtime>`; alone on a
-//!   GPU it does not); the machine's benchmark measures them and the fastest is used
-//!   (bunko-sched `needs_bench`). [`EXCEPTIONS`] takes runtimes out or forces one;
-//!   `ocr.backend: vulkan` pins the Vulkan runtimes in `ocr.vulkan_backends` order.
+//! * Where: with `ocr.backend: auto` only on a GPU the libtorch pack does not list (a
+//!   card libtorch covers reads in libtorch's formats alone: the Vulkan runtimes are no
+//!   candidate there, no fallback, and nothing of theirs is fetched); with
+//!   `ocr.backend: vulkan` on every GPU the pack serves, in `ocr.vulkan_backends` order.
+//! * Candidates: every runtime that can drive the GPU (the first as plain `fp32`, the
+//!   others as `fp32@<runtime>`); the machine's benchmark measures them and the fastest
+//!   is used (bunko-sched `needs_bench`).
 //! * Per (device, engine) the first runtime of `ocr.vulkan_backends` that loads **and
 //!   passes the self-test** (the engine's golden crops read into the golden texts) is
 //!   used ([`select`]). Verdicts are cached in `<backends>/vulkan-state.json`, keyed by
@@ -43,142 +45,9 @@ pub const PACK_ENV: &str = "MOKURO_VULKAN_PACK";
 pub const STATE_FILE: &str = "vulkan-state.json";
 /// `ocr.vulkan_backends` when unset.
 pub const DEFAULT_ORDER: &[&str] = &["ncnn", "webgpu"];
-/// PCI vendor ids.
-pub const AMD: u32 = 0x1002;
-pub const NVIDIA: u32 = 0x10de;
-pub const INTEL: u32 = 0x8086;
 
 // ---------------------------------------------------------------------------
-// Candidates and exceptions
-
-/// What a hardcoded [`Exception`] does to a runtime on matching devices.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Action {
-    /// Never a candidate there (the reason is shown instead).
-    Exclude,
-    /// The only fp32 candidate there: used without a benchmark.
-    Force,
-    /// Not benchmarked and not fetched ahead: fetched and self-tested only when every
-    /// backend ranked above it (libtorch, the candidate runtimes) fails on that device.
-    FallbackOnly,
-}
-
-/// One row of [`EXCEPTIONS`]; `None` fields match anything.
-#[derive(Clone, Copy, Debug)]
-pub struct Exception {
-    pub runtime: &'static str,
-    pub engine: Option<&'static str>,
-    pub os: Option<&'static str>,
-    /// PCI vendor id.
-    pub vendor: Option<u32>,
-    /// gfx / sm architecture prefix (`gfx8`, `gfx90`), when the host knows it.
-    pub arch: Option<&'static str>,
-    /// `Some(true)`: only on a GPU libtorch drives too (its pack covers it).
-    pub beside_libtorch: Option<bool>,
-    pub action: Action,
-    /// The reason people see (the admin panel's Vulkan line, `doctor`): the rule in
-    /// words, never this project's measurements or the cards they were taken on.
-    pub why: &'static str,
-    /// The measurements behind the row, for whoever maintains the table (not shown).
-    pub evidence: &'static str,
-}
-
-/// Hardcoded overrides of the benchmark (docs/rust-port/VULKAN.md §4): with the defaults
-/// every runtime that can drive a GPU is a candidate, the ones that load and pass the
-/// self-test are measured by the machine's benchmark and the fastest is used. A row here
-/// takes a runtime out, makes it the only one, or keeps it as a fallback only, where
-/// measurements showed it offers nothing there. Each row carries its evidence apart from
-/// the reason it shows.
-pub const EXCEPTIONS: &[Exception] = &[
-    Exception {
-        runtime: "ncnn",
-        engine: None,
-        os: None,
-        vendor: Some(NVIDIA),
-        arch: None,
-        beside_libtorch: Some(true),
-        action: Action::FallbackOnly,
-        why: "CUDA is preferred on this NVIDIA GPU; ncnn is available as a fallback",
-        evidence: "ncnn measured 0.40-0.53x of CUDA (RTX 4060: hayai 1.006 vs 2.5 p/s, paddle 0.141 = 0.49x; RTX 3070 Windows hayai 0.925, paddle 0.146)",
-    },
-    Exception {
-        runtime: "webgpu",
-        engine: None,
-        os: None,
-        vendor: Some(NVIDIA),
-        arch: None,
-        beside_libtorch: Some(true),
-        action: Action::FallbackOnly,
-        why: "CUDA is preferred on this NVIDIA GPU; WebGPU is available as a fallback",
-        evidence: "WebGPU measured 0.40-0.53x of CUDA (RTX 4060 paddle 0.154 p/s; hayai below ncnn there)",
-    },
-    Exception {
-        runtime: "webgpu",
-        engine: Some("paddle-manga"),
-        os: None,
-        vendor: Some(AMD),
-        arch: None,
-        beside_libtorch: None,
-        action: Action::FallbackOnly,
-        why: "ncnn generally reads paddle-manga faster on AMD and needs less graphics memory than WebGPU; WebGPU is available as a fallback",
-        evidence: "196 p: RX 6600 0.144 vs 0.122, 6900 XT 0.287 vs 0.211, 9070 XT 0.398 vs 0.215 p/s; server benchmarks 2026-10-12: RX 6600 0.175 vs 0.029, 9070 XT 0.47 vs 0.09; WebGPU needs 7 GB of VRAM to ncnn's 4.6",
-    },
-];
-
-/// How a runtime takes part on a device for an engine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Standing {
-    /// Benchmarked (and fetched ahead) with the device's other formats.
-    Candidate,
-    /// The only fp32 candidate (an [`Action::Force`] row).
-    Forced(&'static str),
-    /// Tried only when everything ranked above it fails ([`Action::FallbackOnly`]).
-    FallbackOnly(&'static str),
-    /// Never used there ([`Action::Exclude`]).
-    Excluded(&'static str),
-}
-
-/// A runtime's [`Standing`] from `table`.
-pub fn standing(
-    table: &[Exception],
-    runtime: &str,
-    engine: &str,
-    os: &str,
-    vendor: u32,
-    arch: Option<&str>,
-    beside_libtorch: bool,
-) -> Standing {
-    match exception(table, runtime, engine, os, vendor, arch, beside_libtorch) {
-        None => Standing::Candidate,
-        Some(e) => match e.action {
-            Action::Exclude => Standing::Excluded(e.why),
-            Action::Force => Standing::Forced(e.why),
-            Action::FallbackOnly => Standing::FallbackOnly(e.why),
-        },
-    }
-}
-
-/// The first row of `table` matching a runtime of `engine` on a device.
-pub fn exception<'a>(
-    table: &'a [Exception],
-    runtime: &str,
-    engine: &str,
-    os: &str,
-    vendor: u32,
-    arch: Option<&str>,
-    beside_libtorch: bool,
-) -> Option<&'a Exception> {
-    table.iter().find(|e| {
-        e.runtime == runtime
-            && e.engine.is_none_or(|x| x == engine)
-            && e.os.is_none_or(|x| x == os)
-            && e.vendor.is_none_or(|x| x == vendor)
-            && e.arch
-                .is_none_or(|x| arch.is_some_and(|a| a.starts_with(x)))
-            && e.beside_libtorch.is_none_or(|b| b == beside_libtorch)
-    })
-}
+// Candidates
 
 /// The backend-qualified format of a runtime: `fp32@ncnn`.
 pub fn qualified(runtime: &str) -> &'static str {
@@ -187,55 +56,6 @@ pub fn qualified(runtime: &str) -> &'static str {
         "webgpu" => "fp32@webgpu",
         _ => "fp32",
     }
-}
-
-/// PCI vendor of a pack device (`arch` is `1002:67df`).
-pub fn vendor_of(d: &DeviceEntry) -> u32 {
-    d.arch
-        .split(':')
-        .next()
-        .and_then(|v| u32::from_str_radix(v, 16).ok())
-        .unwrap_or(0)
-}
-
-/// `0000:03:00.0` → gfx target, from the KFD topology (Linux; empty elsewhere or
-/// without the amdgpu KFD).
-pub fn kfd_gfx_by_pci(nodes: &Path) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    let Ok(rd) = std::fs::read_dir(nodes) else {
-        return out;
-    };
-    for e in rd.flatten() {
-        let Ok(props) = std::fs::read_to_string(e.path().join("properties")) else {
-            continue;
-        };
-        let field = |k: &str| {
-            props
-                .lines()
-                .find_map(|l| l.strip_prefix(k).map(str::trim))
-                .and_then(|v| v.parse::<u64>().ok())
-        };
-        let (Some(v), Some(loc)) = (field("gfx_target_version "), field("location_id ")) else {
-            continue;
-        };
-        if v == 0 {
-            continue;
-        }
-        let domain = field("domain ").unwrap_or(0);
-        let pci = format!(
-            "{:04x}:{:02x}:{:02x}.{:x}",
-            domain,
-            loc >> 8,
-            (loc >> 3) & 0x1f,
-            loc & 0x7
-        );
-        let v = v as u32;
-        out.insert(
-            pci,
-            format!("gfx{}{:x}{:x}", v / 10000, (v / 100) % 100, v % 100),
-        );
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -614,13 +434,7 @@ pub struct Candidate {
     pub model_dir: Option<PathBuf>,
     /// The verdict cache key ([`verdict_key`]).
     pub key: String,
-    /// The pack part of the key (to key it again once the files are fetched).
-    pub pack: String,
 }
-
-/// Fetches a runtime's files (graphs, the host files it reads) when [`select`] reaches a
-/// candidate whose files are not here: a fallback-only runtime is fetched only then.
-pub type Fetch = dyn Fn(&str) -> Result<PathBuf, String> + Send + Sync;
 
 /// The cache key of a runtime's verdict: runtime, pack, driver, device UUID, engine and
 /// a fingerprint of the model files (sizes and modification times).
@@ -682,33 +496,9 @@ pub fn select(
     pack_device: &str,
     opts: &LoadOptions,
     golden: Option<&Golden>,
-    fetch: Option<&Fetch>,
 ) -> Result<Selected, Vec<String>> {
     let mut why = Vec::new();
     for c in candidates {
-        // A candidate whose files are not here yet (a fallback): fetch them now and key
-        // its verdict on them.
-        let fetched;
-        let c = match (&c.model_dir, fetch) {
-            (None, Some(f)) if !exclude.contains(&c.runtime) => match f(&c.runtime) {
-                Ok(dir) => {
-                    fetched = Candidate {
-                        key: verdict_key(&c.runtime, &c.pack, device, engine, Some(&dir)),
-                        model_dir: Some(dir),
-                        ..c.clone()
-                    };
-                    &fetched
-                }
-                Err(e) => {
-                    why.push(format!(
-                        "{}: could not fetch its {engine} files: {e}",
-                        c.runtime
-                    ));
-                    continue;
-                }
-            },
-            _ => c,
-        };
         if exclude.contains(&c.runtime) {
             why.push(format!(
                 "{}: failed on this device during this run",
@@ -871,9 +661,6 @@ pub struct DeviceReport {
     pub driver: String,
     /// Mesa's RADV (the AMD route was measured on it).
     pub radv: bool,
-    /// `libtorch` when libtorch drives this GPU too (its formats are candidates as well).
-    pub beside: Option<String>,
-    pub gfx: Option<String>,
     pub runtimes: Vec<RuntimeStatus>,
 }
 
@@ -1046,41 +833,26 @@ fn open(dirs: &[PathBuf]) -> Result<Arc<VulkanBackend>, String> {
     Err(errors.join("; "))
 }
 
-/// A GPU of the Vulkan pack as this host uses it: beside a libtorch GPU (the same PCI
-/// device: its runtimes are more candidates of that device) or on its own.
-#[derive(Clone, Debug)]
-pub struct Pairing {
-    pub entry: DeviceEntry,
-    /// The libtorch catalog id of the same GPU.
-    pub torch_id: Option<String>,
-    /// Its gfx architecture (AMD, from KFD), for the exceptions.
-    pub gfx: Option<String>,
-}
-
 impl VulkanBackend {
-    /// The pack's GPUs under `backend`: with `auto` every one (paired with the libtorch
-    /// GPU of the same PCI address in `torch`), with `vulkan` every one on its own (the
-    /// libtorch GPUs are not used then); none otherwise.
-    pub fn pairings(&self, backend: crate::Backend, torch: &[DeviceEntry]) -> Vec<Pairing> {
-        let gfx = kfd_gfx_by_pci(Path::new("/sys/class/kfd/kfd/topology/nodes"));
+    /// The pack's GPUs this host reads with under `backend`: with `auto` each one that no
+    /// libtorch GPU in `torch` is (the same PCI address: on a card libtorch's pack covers,
+    /// its formats are the only ones), with `vulkan` every one (the libtorch GPUs are not
+    /// used then); none otherwise.
+    pub fn gpus(&self, backend: crate::Backend, torch: &[DeviceEntry]) -> Vec<DeviceEntry> {
         if !matches!(backend, crate::Backend::Auto | crate::Backend::Vulkan) {
             return Vec::new();
         }
+        let covered = |d: &DeviceEntry| {
+            backend == crate::Backend::Auto
+                && torch
+                    .iter()
+                    .any(|t| t.kind != "cpu" && t.pci.is_some() && t.pci == d.pci)
+        };
         self.report
             .devices
             .iter()
-            .map(|d| Pairing {
-                entry: d.clone(),
-                torch_id: (backend == crate::Backend::Auto)
-                    .then(|| {
-                        torch
-                            .iter()
-                            .find(|t| t.kind != "cpu" && t.pci.is_some() && t.pci == d.pci)
-                            .map(|t| t.id.clone())
-                    })
-                    .flatten(),
-                gfx: d.pci.as_ref().and_then(|p| gfx.get(p)).cloned(),
-            })
+            .filter(|d| !covered(d))
+            .cloned()
             .collect()
     }
 
@@ -1110,7 +882,6 @@ impl VulkanBackend {
                     runtime: r.clone(),
                     key: verdict_key(r, &pack, dev, engine, dir.as_deref()),
                     model_dir: dir,
-                    pack: pack.clone(),
                 }
             })
             .collect()
@@ -1127,7 +898,6 @@ impl VulkanBackend {
         opts: LoadOptions,
         golden: Option<Golden>,
         info: RecognizerInfo,
-        fetch: Option<Arc<Fetch>>,
     ) -> Result<Arc<VulkanRecognizer>, String> {
         let budget = opts.patch_budget.unwrap_or(0);
         let first = candidates
@@ -1148,7 +918,6 @@ impl VulkanBackend {
             opts,
             golden,
             info,
-            fetch,
         )?);
         map.retain(|_, w| w.strong_count() > 0);
         map.insert(k, Arc::downgrade(&r));
@@ -1205,7 +974,6 @@ pub struct VulkanRecognizer {
     opts: LoadOptions,
     golden: Option<Golden>,
     info: RecognizerInfo,
-    fetch: Option<Arc<Fetch>>,
     /// The crash marker is still up (cleared after the first batch, checked lock-free).
     first: AtomicBool,
     current: Mutex<Current>,
@@ -1224,7 +992,6 @@ impl VulkanRecognizer {
         opts: LoadOptions,
         golden: Option<Golden>,
         info: RecognizerInfo,
-        fetch: Option<Arc<Fetch>>,
     ) -> Result<VulkanRecognizer, String> {
         let sel = select(
             loader.as_ref(),
@@ -1236,7 +1003,6 @@ impl VulkanRecognizer {
             &dev.id,
             &opts,
             golden.as_ref(),
-            fetch.as_deref(),
         )
         .map_err(|why| {
             format!(
@@ -1255,7 +1021,6 @@ impl VulkanRecognizer {
             opts,
             golden,
             info,
-            fetch,
             first: AtomicBool::new(true),
             current: Mutex::new(Current {
                 runtime: Arc::from(sel.runtime),
@@ -1321,7 +1086,6 @@ impl VulkanRecognizer {
                         &self.dev.id,
                         &self.opts,
                         self.golden.as_ref(),
-                        self.fetch.as_deref(),
                     )
                     .map_err(|why| {
                         VlmError::Runtime(format!(
@@ -1498,7 +1262,6 @@ mod tests {
                 runtime: r.to_string(),
                 model_dir: Some(dir.to_path_buf()),
                 key: verdict_key(r, "pack", &dev(), "hayai-nova", Some(dir)),
-                pack: "pack".into(),
             })
             .collect()
     }
@@ -1519,7 +1282,6 @@ mod tests {
             "gpu:0",
             &LoadOptions::default(),
             g,
-            None,
         )
     }
 
@@ -1621,7 +1383,6 @@ mod tests {
             "gpu:0",
             &opts,
             g,
-            None,
         )
     }
 
@@ -1756,7 +1517,6 @@ mod tests {
             LoadOptions::default(),
             Some(golden("a")),
             info,
-            None,
         )
         .unwrap();
         let crop = Rgb::from_raw(2, 1, vec![0; 6]).unwrap();
@@ -1802,7 +1562,6 @@ mod tests {
                     16,
                     512,
                 ),
-                None,
             )
             .unwrap()
         };
@@ -1858,191 +1617,5 @@ mod tests {
         // libtorch reads (no runtime): the plain format.
         assert_eq!(ran_format("fp32", None, None), "fp32");
         assert_eq!(ran_format("fp16", None, None), "fp16");
-    }
-
-    #[test]
-    fn the_three_standings_from_the_shipped_exceptions() {
-        let st = |rt, e, v, beside| standing(EXCEPTIONS, rt, e, "linux", v, None, beside);
-        // NVIDIA beside the CUDA pack: both runtimes fallback only, any engine.
-        for rt in ["ncnn", "webgpu"] {
-            for e in ["hayai-nova", "paddle-manga"] {
-                assert!(
-                    matches!(st(rt, e, NVIDIA, true), Standing::FallbackOnly(w) if w.contains("CUDA"))
-                );
-            }
-        }
-        // ... but an NVIDIA GPU nothing else drives (old driver, ocr.backend vulkan): candidates.
-        assert_eq!(st("ncnn", "hayai-nova", NVIDIA, false), Standing::Candidate);
-        // AMD: hayai-nova both runtimes; paddle-manga ncnn, WebGPU behind it.
-        for beside in [true, false] {
-            assert_eq!(st("ncnn", "hayai-nova", AMD, beside), Standing::Candidate);
-            assert_eq!(st("webgpu", "hayai-nova", AMD, beside), Standing::Candidate);
-            assert_eq!(st("ncnn", "paddle-manga", AMD, beside), Standing::Candidate);
-            assert!(
-                matches!(st("webgpu", "paddle-manga", AMD, beside), Standing::FallbackOnly(w) if w.contains("graphics memory"))
-            );
-        }
-        assert_eq!(
-            st("webgpu", "paddle-manga", INTEL, false),
-            Standing::Candidate
-        );
-        // The AMD paddle row keeps its memory figures with its speeds.
-        let amd_paddle = EXCEPTIONS
-            .iter()
-            .find(|e| {
-                e.runtime == "webgpu" && e.engine == Some("paddle-manga") && e.vendor == Some(AMD)
-            })
-            .unwrap();
-        assert!(
-            amd_paddle.evidence.contains("7 GB") && amd_paddle.evidence.contains("4.6"),
-            "{}",
-            amd_paddle.evidence
-        );
-        // Every row carries its evidence, and the reason people see carries none of it:
-        // no figure, no test card.
-        for e in EXCEPTIONS {
-            assert!(
-                e.evidence.contains("p/s") || e.evidence.contains("x of"),
-                "{}",
-                e.evidence
-            );
-            assert!(
-                !e.why.chars().any(|c| c.is_ascii_digit())
-                    && !e.why.contains("RX ")
-                    && !e.why.contains("RTX"),
-                "{}",
-                e.why
-            );
-        }
-        // A test table: exclude and force.
-        const T: &[Exception] = &[
-            Exception {
-                runtime: "webgpu",
-                engine: None,
-                os: Some("linux"),
-                vendor: Some(AMD),
-                arch: Some("gfx8"),
-                beside_libtorch: None,
-                action: Action::Exclude,
-                why: "test",
-                evidence: "",
-            },
-            Exception {
-                runtime: "ncnn",
-                engine: Some("paddle-manga"),
-                os: None,
-                vendor: None,
-                arch: None,
-                beside_libtorch: None,
-                action: Action::Force,
-                why: "test",
-                evidence: "",
-            },
-        ];
-        let t = |rt, e, os, a| standing(T, rt, e, os, AMD, a, false);
-        assert_eq!(
-            t("webgpu", "hayai-nova", "linux", Some("gfx803")),
-            Standing::Excluded("test")
-        );
-        assert_eq!(
-            t("webgpu", "hayai-nova", "linux", Some("gfx1030")),
-            Standing::Candidate
-        );
-        assert_eq!(
-            t("webgpu", "hayai-nova", "linux", None),
-            Standing::Candidate,
-            "arch unknown"
-        );
-        assert_eq!(
-            t("webgpu", "hayai-nova", "windows", Some("gfx803")),
-            Standing::Candidate
-        );
-        assert_eq!(
-            t("ncnn", "paddle-manga", "linux", None),
-            Standing::Forced("test")
-        );
-    }
-
-    #[test]
-    fn a_fallback_is_fetched_and_tested_only_when_the_ranked_runtimes_fail() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = VerdictStore::new(tmp.path().join(STATE_FILE));
-        let ncnn = Arc::new(Fake {
-            load_err: Some("VK_ERROR_OUT_OF_DEVICE_MEMORY".into()),
-            ..Arc::into_inner(Fake::new("x")).unwrap()
-        });
-        let wg = Fake::new("a");
-        let fakes = Fakes(vec![("ncnn", ncnn), ("webgpu", wg.clone())]);
-        let mut c = cands(tmp.path());
-        // webgpu is a fallback: its files are not here.
-        c[1].model_dir = None;
-        let fetched = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let (seen, dir) = (fetched.clone(), tmp.path().to_path_buf());
-        let fetch = move |rt: &str| -> Result<PathBuf, String> {
-            seen.lock().unwrap().push(rt.to_string());
-            Ok(dir.clone())
-        };
-        // With a working ranked runtime the fallback is never fetched.
-        let ok = Fakes(vec![("ncnn", Fake::new("a")), ("webgpu", wg.clone())]);
-        let s = select(
-            &ok,
-            &store,
-            &c,
-            &[],
-            "hayai-nova",
-            &dev(),
-            "gpu:0",
-            &LoadOptions::default(),
-            Some(&golden("a")),
-            Some(&fetch),
-        )
-        .unwrap();
-        assert_eq!(s.runtime, "ncnn");
-        assert!(fetched.lock().unwrap().is_empty());
-        // ncnn fails: webgpu is fetched, self-tested and used.
-        let store = VerdictStore::new(tmp.path().join("other.json"));
-        let s = select(
-            &fakes,
-            &store,
-            &c,
-            &[],
-            "hayai-nova",
-            &dev(),
-            "gpu:0",
-            &LoadOptions::default(),
-            Some(&golden("a")),
-            Some(&fetch),
-        )
-        .unwrap();
-        assert_eq!(s.runtime, "webgpu");
-        assert_eq!(*fetched.lock().unwrap(), ["webgpu"]);
-        assert_eq!(wg.loads.load(Ordering::SeqCst), 1);
-        assert!(
-            store.verdict(&s.key).unwrap().pass,
-            "keyed on the fetched files"
-        );
-    }
-
-    #[test]
-    fn kfd_topology_maps_pci_to_gfx() {
-        let tmp = tempfile::tempdir().unwrap();
-        for (n, props) in [
-            (
-                "0",
-                "cpu_cores_count 16\ngfx_target_version 0\nlocation_id 0\n",
-            ),
-            ("1", "gfx_target_version 80003\nlocation_id 768\ndomain 0\n"),
-            (
-                "2",
-                "gfx_target_version 120001\nlocation_id 2312\ndomain 1\n",
-            ),
-        ] {
-            std::fs::create_dir_all(tmp.path().join(n)).unwrap();
-            std::fs::write(tmp.path().join(n).join("properties"), props).unwrap();
-        }
-        let m = kfd_gfx_by_pci(tmp.path());
-        assert_eq!(m.get("0000:03:00.0").map(String::as_str), Some("gfx803"));
-        assert_eq!(m.get("0001:09:01.0").map(String::as_str), Some("gfx1201"));
-        assert_eq!(m.len(), 2);
     }
 }

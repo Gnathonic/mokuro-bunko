@@ -420,14 +420,11 @@ fn check_vulkan(
             ));
         }
         lines.push(format!(
-            "{} {} [{}{}{}]: {}",
+            "{} {} [{}{}]: {}",
             d.id,
             d.name,
             d.driver,
             if d.radv { "" } else { ", not RADV" },
-            d.beside
-                .as_ref()
-                .map_or(String::new(), |b| format!(", beside {b}")),
             parts.join("; ")
         ));
     }
@@ -439,7 +436,7 @@ fn check_vulkan(
     }
     if r.devices.is_empty() {
         lines.push(format!(
-            "no GPU the pack's runtimes serve{}",
+            "no GPU for the pack's runtimes: a card libtorch's pack covers reads with libtorch{}",
             if r.warnings.is_empty() {
                 String::new()
             } else {

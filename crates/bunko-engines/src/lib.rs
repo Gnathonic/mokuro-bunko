@@ -407,17 +407,15 @@ impl EnginePipeline {
             devices = runtime::devices(self.config.backend);
         }
         #[cfg(feature = "torch")]
-        for (id, p) in self.vulkan_pairings() {
-            if p.torch_id.is_none() {
-                devices.push(Device {
-                    format_engines: Default::default(),
-                    id,
-                    label: format!("{} (Vulkan)", torch::label(&p.entry)),
-                    formats: vec!["fp32".into()],
-                    provider: Some("vulkan".into()),
-                    arch: Some(p.entry.arch.clone()),
-                });
-            }
+        for (id, gpu) in self.vulkan_gpus() {
+            devices.push(Device {
+                format_engines: Default::default(),
+                id,
+                label: format!("{} (Vulkan)", torch::label(&gpu)),
+                formats: vec!["fp32".into()],
+                provider: Some("vulkan".into()),
+                arch: Some(gpu.arch.clone()),
+            });
         }
         devices
     }
@@ -434,11 +432,11 @@ impl EnginePipeline {
         vulkan::backend_in(&self.config.backends_dirs())
     }
 
-    /// The Vulkan pack's GPUs with their catalog ids: a GPU libtorch also drives keeps
-    /// libtorch's id (its runtimes are more candidates of that device); the others are
-    /// `gpu:<n>` numbered after the libtorch GPUs, in the pack's order.
+    /// The Vulkan pack's GPUs this host reads with ([`vulkan::VulkanBackend::gpus`]: none
+    /// that libtorch's pack covers), with their catalog ids: `gpu:<n>`, numbered after the
+    /// libtorch GPUs, in the pack's order.
     #[cfg(feature = "torch")]
-    pub fn vulkan_pairings(&self) -> Vec<(String, vulkan::Pairing)> {
+    pub fn vulkan_gpus(&self) -> Vec<(String, bunko_torch::abi::DeviceEntry)> {
         let Ok(vb) = self.vulkan() else {
             return Vec::new();
         };
@@ -453,61 +451,32 @@ impl EnginePipeline {
                     .collect()
             })
             .unwrap_or_default();
-        let mut next = torch.iter().filter(|d| d.kind != "cpu").count();
-        vb.pairings(self.config.backend, &torch)
+        let first = torch.iter().filter(|d| d.kind != "cpu").count();
+        vb.gpus(self.config.backend, &torch)
             .into_iter()
-            .map(|p| {
-                let id = match &p.torch_id {
-                    Some(t) => t.clone(),
-                    None => {
-                        next += 1;
-                        format!("gpu:{}", next - 1)
-                    }
-                };
-                (id, p)
-            })
+            .enumerate()
+            .map(|(i, d)| (format!("gpu:{}", first + i), d))
             .collect()
     }
 
-    /// The Vulkan pairing of a placement's device.
+    /// The Vulkan GPU of a placement's device.
     #[cfg(feature = "torch")]
-    fn vulkan_pairing(&self, placement: &Placement) -> Option<vulkan::Pairing> {
-        self.vulkan_pairings()
+    fn vulkan_gpu(&self, placement: &Placement) -> Option<bunko_torch::abi::DeviceEntry> {
+        self.vulkan_gpus()
             .into_iter()
             .find(|(id, _)| *id == placement.device)
-            .map(|(_, p)| p)
+            .map(|(_, d)| d)
     }
 
-    /// The Vulkan runtimes that may run `engine` on a pairing, in `ocr.vulkan_backends`
-    /// order: served by the pack there, not excluded ([`vulkan::EXCEPTIONS`]), with no
-    /// failed self-test, their files here or downloadable. A forced runtime is alone.
-    /// Each with its verdict key and graph directory.
-    #[cfg(feature = "torch")]
-    fn vulkan_runtimes(&self, engine: &str, p: &vulkan::Pairing) -> Vec<vulkan::Candidate> {
-        self.vulkan_ranked(engine, p).0
-    }
-
-    /// The Vulkan runtimes of `engine` on a pairing kept as fallbacks only
-    /// ([`vulkan::Action::FallbackOnly`]): not benchmarked, not fetched ahead.
-    #[cfg(feature = "torch")]
-    fn vulkan_fallbacks(&self, engine: &str, p: &vulkan::Pairing) -> Vec<vulkan::Candidate> {
-        self.vulkan_ranked(engine, p).1
-    }
-
-    /// The Vulkan runtime plain `fp32` names on `placement` ([`Self::vulkan_formats`]):
-    /// on a GPU the Vulkan runtimes drive alone, the first candidate (else the first
-    /// fallback); None where libtorch is the default (a libtorch GPU, the CPU).
+    /// The runtime plain `fp32` names on `placement` ([`Self::vulkan_formats`]): on a
+    /// Vulkan GPU, the first candidate; None elsewhere (a libtorch GPU, the CPU).
     fn default_runtime(&self, engine: &str, placement: &Placement) -> Option<String> {
         #[cfg(feature = "torch")]
         if placement.provider == "vulkan" {
-            let p = self.vulkan_pairing(placement)?;
-            if p.torch_id.is_some() {
-                return None;
-            }
-            let (ranked, fallbacks) = self.vulkan_ranked(engine, &p);
-            return ranked
+            let gpu = self.vulkan_gpu(placement)?;
+            return self
+                .vulkan_runtimes(engine, &gpu)
                 .into_iter()
-                .chain(fallbacks)
                 .next()
                 .map(|c| c.runtime);
         }
@@ -515,15 +484,19 @@ impl EnginePipeline {
         None
     }
 
-    /// `(candidates, fallbacks)` of `engine` on a pairing, each in `ocr.vulkan_backends`
-    /// order, by [`vulkan::standing`]; excluded runtimes and ones with a failed verdict or
-    /// no files obtainable are in neither. Inside a [`RankingScope`] each (engine, GPU)
-    /// is ranked once, from one read of the verdict store, and that ranking answers every
-    /// later ask; outside one, every ask ranks afresh, each candidate's verdict read as
-    /// it is judged.
+    /// The Vulkan runtimes that may run `engine` on a Vulkan GPU, in
+    /// `ocr.vulkan_backends` order: served by the pack there, with no failed self-test,
+    /// their files here or downloadable; each with its verdict key and graph directory.
+    /// Inside a [`RankingScope`] each (engine, GPU) is ranked once, from one read of the
+    /// verdict store, and that ranking answers every later ask; outside one, every ask
+    /// ranks afresh, each candidate's verdict read as it is judged.
     #[cfg(feature = "torch")]
-    fn vulkan_ranked(&self, engine: &str, p: &vulkan::Pairing) -> Ranked {
-        let key = (engine.to_string(), p.entry.id.clone());
+    fn vulkan_runtimes(
+        &self,
+        engine: &str,
+        gpu: &bunko_torch::abi::DeviceEntry,
+    ) -> Vec<vulkan::Candidate> {
+        let key = (engine.to_string(), gpu.id.clone());
         let (scoped, made) = RANKINGS.with(|m| {
             let m = m.borrow();
             (m.is_some(), m.as_ref().and_then(|m| m.get(&key).cloned()))
@@ -532,22 +505,21 @@ impl EnginePipeline {
             return r;
         }
         let Ok(vb) = self.vulkan() else {
-            return (Vec::new(), Vec::new());
+            return Vec::new();
         };
         let all = vb.candidates(
             &self.config.vulkan_backends,
             engine,
-            &p.entry,
+            gpu,
             self.store.locate_vulkan_golden(engine).as_deref(),
             |rt| self.store.locate_vulkan(engine, rt),
         );
-        let standing = |c: &vulkan::Candidate| self.vulkan_standing(&c.runtime, engine, p);
         let obtainable = |c: &vulkan::Candidate| self.store.vulkan_obtainable(engine, &c.runtime);
         if !scoped {
-            return rank_candidates(all, standing, obtainable, |k| vb.store.verdict(k));
+            return usable_candidates(all, obtainable, |k| vb.store.verdict(k));
         }
         let verdicts = vb.store.all();
-        let r = rank_candidates(all, standing, obtainable, |k| verdicts.get(k).cloned());
+        let r = usable_candidates(all, obtainable, |k| verdicts.get(k).cloned());
         RANKINGS.with(|m| {
             if let Some(m) = m.borrow_mut().as_mut() {
                 m.insert(key, r.clone());
@@ -556,45 +528,17 @@ impl EnginePipeline {
         r
     }
 
-    /// A runtime's standing on a pairing ([`vulkan::EXCEPTIONS`]).
-    #[cfg(feature = "torch")]
-    fn vulkan_standing(
-        &self,
-        runtime: &str,
-        engine: &str,
-        p: &vulkan::Pairing,
-    ) -> vulkan::Standing {
-        vulkan::standing(
-            vulkan::EXCEPTIONS,
-            runtime,
-            engine,
-            std::env::consts::OS,
-            vulkan::vendor_of(&p.entry),
-            p.gfx.as_deref(),
-            p.torch_id.is_some(),
-        )
-    }
-
-    /// The formats the Vulkan runtimes add on a placement: on a GPU of their own, `fp32`
-    /// (the first runtime) and, unless `ocr.backend: vulkan` pins the order, `fp32@<rt>`
-    /// for each other one; beside libtorch, `fp32@<rt>` for each (benchmarked against
-    /// libtorch's own formats).
+    /// The formats the Vulkan runtimes give a Vulkan GPU: `fp32` (the first runtime)
+    /// and, unless `ocr.backend: vulkan` pins the order, `fp32@<rt>` for each other one.
+    /// None on any other device.
     #[cfg(feature = "torch")]
     fn vulkan_formats(&self, engine: &str, placement: &Placement) -> Vec<&'static str> {
-        let Some(p) = self.vulkan_pairing(placement) else {
+        let Some(gpu) = self.vulkan_gpu(placement) else {
             return Vec::new();
         };
-        let rts = self.vulkan_runtimes(engine, &p);
         let pinned = self.config.backend == Backend::Vulkan;
-        if p.torch_id.is_some() {
-            return rts.iter().map(|c| vulkan::qualified(&c.runtime)).collect();
-        }
-        // Fallbacks alone still make the GPU usable (they are tried in order).
-        if rts.is_empty() && !self.vulkan_fallbacks(engine, &p).is_empty() {
-            return vec!["fp32"];
-        }
         let mut out = Vec::new();
-        for (i, c) in rts.iter().enumerate() {
+        for (i, c) in self.vulkan_runtimes(engine, &gpu).iter().enumerate() {
             if i == 0 {
                 out.push("fp32");
             } else if !pinned {
@@ -605,8 +549,9 @@ impl EnginePipeline {
     }
 
     /// What the Vulkan route does on this machine, for `doctor` and the admin panel:
-    /// per GPU of the pack, each runtime × engine as a candidate (with its self-test
-    /// state) or skipped (with why). Opens the pack (not the runtimes' models).
+    /// per Vulkan GPU (none that libtorch's pack covers), each runtime × engine as a
+    /// candidate (with its self-test state) or skipped (with why). Opens the pack (not
+    /// the runtimes' models).
     #[cfg(feature = "torch")]
     pub fn vulkan_report(&self) -> vulkan::Report {
         let mode = match self.config.backend {
@@ -625,32 +570,24 @@ impl EnginePipeline {
             }
         };
         let mut devices = Vec::new();
-        for (id, p) in self.vulkan_pairings() {
+        for (id, gpu) in self.vulkan_gpus() {
             let mut runtimes = Vec::new();
             for engine in [models::HAYAI, models::PADDLE] {
                 let cands = vb.candidates(
                     &self.config.vulkan_backends,
                     engine,
-                    &p.entry,
+                    &gpu,
                     self.store.locate_vulkan_golden(engine).as_deref(),
                     |rt| self.store.locate_vulkan(engine, rt),
                 );
-                let usable: Vec<String> = self
-                    .vulkan_runtimes(engine, &p)
-                    .into_iter()
-                    .map(|c| c.runtime)
-                    .collect();
                 for rt in &self.config.vulkan_backends {
                     let c = cands.iter().find(|c| &c.runtime == rt);
                     let v = c.and_then(|c| vb.store.verdict(&c.key));
-                    let standing = self.vulkan_standing(rt, engine, &p);
                     let (status, reason) = if c.is_none() {
                         (
                             "skipped",
                             format!("the pack's {rt} does not run on this GPU"),
                         )
-                    } else if let vulkan::Standing::Excluded(why) = standing {
-                        ("skipped", why.to_string())
                     } else if !self.store.vulkan_obtainable(engine, rt) {
                         (
                             "skipped",
@@ -658,10 +595,6 @@ impl EnginePipeline {
                         )
                     } else if let Some(v) = v.as_ref().filter(|v| !v.pass) {
                         ("skipped", v.reason.clone())
-                    } else if let vulkan::Standing::FallbackOnly(why) = standing {
-                        ("fallback-only", why.to_string())
-                    } else if !usable.contains(rt) {
-                        ("skipped", "another runtime is forced here".to_string())
                     } else if let Some(v) = v {
                         ("candidate", v.reason)
                     } else {
@@ -680,15 +613,12 @@ impl EnginePipeline {
             }
             devices.push(vulkan::DeviceReport {
                 id,
-                name: p.entry.name.clone(),
-                driver: p.entry.driver.clone().unwrap_or_default(),
-                radv: p
-                    .entry
+                name: gpu.name.clone(),
+                driver: gpu.driver.clone().unwrap_or_default(),
+                radv: gpu
                     .driver
                     .as_deref()
                     .is_some_and(|d| d.to_ascii_lowercase().starts_with("radv")),
-                beside: p.torch_id.as_ref().map(|_| "libtorch".to_string()),
-                gfx: p.gfx.clone(),
                 runtimes,
             });
         }
@@ -755,13 +685,12 @@ impl EnginePipeline {
                 d.format_engines.extend(only);
             }
         }
-        // The Vulkan runtimes' formats (hayai-nova and paddle-manga), after the device's
-        // own.
+        // The Vulkan GPUs' formats: the runtimes' (hayai-nova and paddle-manga).
         #[cfg(feature = "torch")]
-        for d in &mut devices {
-            if d.id == "cpu" {
-                continue;
-            }
+        for d in devices
+            .iter_mut()
+            .filter(|d| d.provider.as_deref() == Some("vulkan"))
+        {
             let pl = runtime::place(Some(&d.id), std::slice::from_ref(&*d)).0;
             let mut by: std::collections::BTreeMap<&'static str, Vec<String>> = Default::default();
             for engine in [models::HAYAI, models::PADDLE] {
@@ -796,13 +725,9 @@ impl EnginePipeline {
         }
         #[cfg(feature = "torch")]
         if let Ok(tb) = self.torch() {
-            let mut f = torch::device_formats(&tb.report, &placement.device, |p, targets| {
+            return torch::device_formats(&tb.report, &placement.device, |p, targets| {
                 self.store.torch_package_obtainable(engine, p, targets)
             });
-            if placement.is_gpu() {
-                f.extend(self.vulkan_formats(engine, placement));
-            }
-            return f;
         }
         let _ = engine;
         precision::supported(placement.is_gpu()).to_vec()
@@ -1013,7 +938,7 @@ impl EnginePipeline {
             return None;
         }
         #[cfg(feature = "torch")]
-        if !self.vulkan_pairings().is_empty() {
+        if !self.vulkan_gpus().is_empty() {
             return None;
         }
         #[cfg(feature = "torch")]
@@ -1118,7 +1043,7 @@ impl EnginePipeline {
         // No libtorch pack: the Vulkan pack's GPUs alone (ocr.backend vulkan beside no
         // CPU pack) still run the recognizers.
         #[cfg(feature = "torch")]
-        if !self.vulkan_pairings().is_empty() {
+        if !self.vulkan_gpus().is_empty() {
             return models::obtainable(&self.store, &models::vulkan_host_ids(engine, &[]))
                 && devices.iter().any(|d| {
                     let (placement, _) = runtime::place(Some(&d.id), devices);
@@ -1148,7 +1073,7 @@ impl EnginePipeline {
         // Without a libtorch pack the Vulkan pack's GPUs still have a plan.
         let tb = match self.torch() {
             Ok(tb) => Some(tb),
-            Err(_) if !self.vulkan_pairings().is_empty() => None,
+            Err(_) if !self.vulkan_gpus().is_empty() => None,
             Err(e) => return Err(e),
         };
         let engine: &'static str = match engine {
@@ -1283,15 +1208,6 @@ impl EnginePipeline {
                     .map_err(|err| err.to_string())?;
                 let files =
                     models::torch_host_files(&self.store, e, need.precision, pkg.dir.clone())?;
-                // The Vulkan runtimes beside libtorch on this GPU are benchmark candidates
-                // of every fp32 row (and of the balanced/speed modes): fetched now too,
-                // smallest first, so a benchmark never waits on them.
-                #[cfg(feature = "torch")]
-                if need.precision == Precision::Fp32
-                    || bunko_sched::precision::is_benched(&precision::normalize_mode(mode))
-                {
-                    self.fetch_vulkan_beside(e, &need.device);
-                }
                 Ok(Prefetched {
                     need,
                     package: pkg.dir,
@@ -1374,48 +1290,6 @@ impl EnginePipeline {
         })
     }
 
-    /// Fetch the graphs of the Vulkan runtimes paired with libtorch GPU `device` for
-    /// `engine` (smallest first) and the goldens; failures are logged (the runtime then
-    /// is no candidate until its files are here).
-    #[cfg(feature = "torch")]
-    fn fetch_vulkan_beside(&self, engine: &str, device: &str) {
-        let pl = runtime::place(Some(device), &self.devices()).0;
-        let Some(pairing) = self.vulkan_pairing(&pl) else {
-            return;
-        };
-        let size = |rt: &str| -> u64 {
-            self.store
-                .vulkan_ids(engine, rt)
-                .iter()
-                .filter_map(|id| self.store.manifest().get(id))
-                .map(|f| f.size)
-                .sum()
-        };
-        let mut rts = self.vulkan_runtimes(engine, &pairing);
-        rts.sort_by_key(|c| size(&c.runtime));
-        for c in rts.iter().filter(|c| c.model_dir.is_none()) {
-            info!(
-                "{engine}: fetching the {} graphs ({:.0} MB), a benchmark candidate on {device}",
-                c.runtime,
-                size(&c.runtime) as f64 / 1e6
-            );
-            if let Err(e) = self.store.ensure_vulkan(engine, &c.runtime) {
-                warn!("{engine} graphs for {}: {e}", c.runtime);
-            }
-        }
-        if !rts.is_empty() {
-            let names: Vec<&str> = rts.iter().map(|c| c.runtime.as_str()).collect();
-            if let Err(e) = self
-                .store
-                .ensure_vulkan_golden(engine)
-                .map_err(|e| e.to_string())
-                .and_then(|_| models::vulkan_host_files(&self.store, engine, &names))
-            {
-                warn!("{engine}: Vulkan host files: {e}");
-            }
-        }
-    }
-
     /// Whether catalog device `id` is a GPU only the Vulkan pack drives.
     #[cfg(feature = "torch")]
     fn is_vulkan_device(&self, id: &str) -> bool {
@@ -1434,10 +1308,10 @@ impl EnginePipeline {
         need: EngineNeed,
     ) -> Result<Prefetched, String> {
         let pl = runtime::place(Some(&need.device), &self.devices()).0;
-        let pairing = self
-            .vulkan_pairing(&pl)
+        let gpu = self
+            .vulkan_gpu(&pl)
             .ok_or_else(|| format!("{} has no Vulkan runtime here", need.device))?;
-        let mut rts = self.vulkan_runtimes(engine, &pairing);
+        let mut rts = self.vulkan_runtimes(engine, &gpu);
         let size = |rt: &str| -> u64 {
             self.store
                 .vulkan_ids(engine, rt)
@@ -1530,9 +1404,9 @@ impl EnginePipeline {
         }
         let pl = runtime::place(Some(&need.device), &self.devices()).0;
         Some(
-            self.vulkan_pairing(&pl)
-                .map(|p| {
-                    self.vulkan_runtimes(need.engine, &p)
+            self.vulkan_gpu(&pl)
+                .map(|gpu| {
+                    self.vulkan_runtimes(need.engine, &gpu)
                         .into_iter()
                         .map(|c| c.runtime)
                         .collect()
@@ -1898,39 +1772,15 @@ impl EnginePipeline {
                 .vulkan_recognizer(spec, placement, precision, backend)
                 .map(with_reading);
         }
-        // A libtorch GPU's format on one of the Vulkan runtimes (`fp32@ncnn`); when none
-        // of them starts there, libtorch's own fp32 serves.
-        #[cfg(feature = "torch")]
-        if let Some(rt) = backend {
-            match self.vulkan_recognizer(spec, placement, precision, Some(rt)) {
-                Ok(r) => return Ok(with_reading(r)),
-                Err(e) => warn!(
-                    "{} on {} with {rt}: {e}; libtorch serves",
-                    spec.engine, placement.device
-                ),
-            }
-        }
+        // Off a Vulkan GPU no format names a runtime: libtorch's own formats are the
+        // only ones a libtorch GPU lists.
         #[cfg(not(feature = "torch"))]
         let _ = backend;
         #[cfg(feature = "torch")]
         if let Ok(tb) = self.torch() {
-            let r = self.torch_recognizer(&tb, spec, placement, precision);
-            // libtorch cannot start on this GPU: its Vulkan runtimes (the candidates, then
-            // the fallbacks, fetched now) before the session falls back to the CPU.
-            if let Err(e) = &r
-                && placement.is_gpu()
-                && precision == Precision::Fp32
-                && self.vulkan_pairing(placement).is_some()
-            {
-                warn!(
-                    "{} on {}: libtorch failed ({e}); trying its Vulkan runtimes",
-                    spec.engine, placement.device
-                );
-                if let Ok(v) = self.vulkan_recognizer(spec, placement, precision, None) {
-                    return Ok(with_reading(v));
-                }
-            }
-            return r.map(|r| (r, None));
+            return self
+                .torch_recognizer(&tb, spec, placement, precision)
+                .map(|r| (r, None));
         }
         #[cfg(feature = "onnx-vlm")]
         {
@@ -1967,10 +1817,9 @@ impl EnginePipeline {
             ));
         }
         let vb = self.vulkan()?;
-        let pairing = self
-            .vulkan_pairing(placement)
+        let dev = self
+            .vulkan_gpu(placement)
             .ok_or_else(|| format!("{} has no Vulkan runtime here", placement.device))?;
-        let dev = pairing.entry.clone();
         // The goldens first: the verdicts are keyed on them.
         let golden = match self.store.ensure_vulkan_golden(engine) {
             Ok(p) => Some(vulkan::Golden::load(&p)?),
@@ -1979,20 +1828,17 @@ impl EnginePipeline {
                 None
             }
         };
-        // Fetch the graphs of every runtime that may be tried (a fallback must not wait
+        // Fetch the graphs of every runtime that may be tried (the next one must not wait
         // for a download in the middle of a volume), then key them on the files.
-        for c in self.vulkan_runtimes(engine, &pairing) {
+        for c in self.vulkan_runtimes(engine, &dev) {
             if c.model_dir.is_none()
                 && let Err(e) = self.store.ensure_vulkan(engine, &c.runtime)
             {
                 warn!("{engine} graphs for {}: {e}", c.runtime);
             }
         }
-        // The runtime the format names first (a benchmarked `fp32@<rt>`), then the other
-        // candidates, then the fallbacks (fetched only when reached).
-        let (mut candidates, fallbacks) = self.vulkan_ranked(engine, &pairing);
-        let ranked = candidates.len();
-        candidates.extend(fallbacks);
+        // The runtime the format names first (a benchmarked `fp32@<rt>`), then the others.
+        let mut candidates = self.vulkan_runtimes(engine, &dev);
         if let Some(rt) = backend {
             match candidates.iter().position(|c| c.runtime == rt) {
                 Some(i) => {
@@ -2002,23 +1848,10 @@ impl EnginePipeline {
                 None => return Err(format!("{rt} cannot run {engine} on {} here", dev.name)),
             }
         }
-        // Only what the runtimes that may read here load (not libtorch's host files): the
-        // ranked ones' fetched now, a fallback's when it is reached.
+        // Only what the runtimes that may read here load (not libtorch's host files).
         let all: Vec<&str> = candidates.iter().map(|c| c.runtime.as_str()).collect();
-        let now: Vec<&str> =
-            all[..ranked.max(usize::from(backend.is_some())).min(all.len())].to_vec();
-        if !now.is_empty() {
-            models::vulkan_host_files(&self.store, engine, &now)?;
-        }
         let (tokenizer, pos_table, embeddings) =
-            models::vulkan_host_paths(&self.store, engine, &all);
-        let tokenizer = tokenizer.ok_or_else(|| format!("{engine} has no tokenizer"))?;
-        let store = self.store.clone();
-        let fetch: Arc<vulkan::Fetch> = Arc::new(move |rt: &str| {
-            info!("{engine}: fetching the {rt} files (a fallback is needed now)");
-            models::vulkan_host_files(&store, engine, &[rt])?;
-            store.ensure_vulkan(engine, rt).map_err(|e| e.to_string())
-        });
+            models::vulkan_host_files(&self.store, engine, &all)?;
         let opts = bunko_torch::abi::LoadOptions {
             tokenizer: tokenizer.to_string_lossy().into_owned(),
             backend: None,
@@ -2040,7 +1873,7 @@ impl EnginePipeline {
             spec.patch_budget,
         );
         let r = vb
-            .recognizer(engine, &dev, candidates, opts, golden, info, Some(fetch))
+            .recognizer(engine, &dev, candidates, opts, golden, info)
             .map_err(|e| match torch::pack_budget_error(&e, spec.patch_budget) {
                 Some(update) => format!("{e} ({update})"),
                 None => e,
@@ -2557,39 +2390,29 @@ fn with_reading(v: Arc<vulkan::VulkanRecognizer>) -> (Arc<dyn Recognizer>, sessi
     (v, Some(Arc::new(move || now.runtime())))
 }
 
-/// `(candidates, fallbacks)` of one engine on one GPU ([`EnginePipeline::vulkan_ranked`]).
+/// The candidates of `all` (in order) that are usable: their files `obtainable` and
+/// then, only then, their `verdict` not a failure.
 #[cfg(feature = "torch")]
-type Ranked = (Vec<vulkan::Candidate>, Vec<vulkan::Candidate>);
-
-/// Rank `all` (in order) by `standing`: a candidate is usable when its files are
-/// `obtainable` and then, only then, when its `verdict` is not a failure; a forced
-/// one that is usable stands alone.
-#[cfg(feature = "torch")]
-fn rank_candidates(
+fn usable_candidates(
     all: Vec<vulkan::Candidate>,
-    standing: impl Fn(&vulkan::Candidate) -> vulkan::Standing,
     obtainable: impl Fn(&vulkan::Candidate) -> bool,
     verdict: impl Fn(&str) -> Option<vulkan::Verdict>,
-) -> Ranked {
-    let usable = |c: &vulkan::Candidate| obtainable(c) && verdict(&c.key).is_none_or(|v| v.pass);
-    let (mut ranked, mut fallback) = (Vec::new(), Vec::new());
-    for c in all {
-        match standing(&c) {
-            vulkan::Standing::Forced(_) if usable(&c) => return (vec![c], Vec::new()),
-            vulkan::Standing::Candidate if usable(&c) => ranked.push(c),
-            vulkan::Standing::FallbackOnly(_) if usable(&c) => fallback.push(c),
-            _ => {}
-        }
-    }
-    (ranked, fallback)
+) -> Vec<vulkan::Candidate> {
+    all.into_iter()
+        .filter(|c| obtainable(c) && verdict(&c.key).is_none_or(|v| v.pass))
+        .collect()
 }
+
+/// The Vulkan candidates of each (engine, pack GPU) one benchmark's catalog ranked.
+#[cfg(feature = "torch")]
+type Rankings = std::collections::HashMap<(String, String), Vec<vulkan::Candidate>>;
 
 #[cfg(feature = "torch")]
 thread_local! {
     /// While this thread takes a benchmark's catalog ([`RankingScope`]): the Vulkan
     /// ranking of each (engine, pack GPU), made once, so the formats the catalog lists
     /// and the default runtime the benchmark pins come from the same one.
-    static RANKINGS: std::cell::RefCell<Option<std::collections::HashMap<(String, String), Ranked>>> =
+    static RANKINGS: std::cell::RefCell<Option<Rankings>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -2699,28 +2522,18 @@ fn gpu_then_cpu_error(engine: &str, gpu: &str, on_gpu: &str, on_cpu: &str) -> St
     format!("{engine} could not start on {gpu}: {on_gpu}; nor on the CPU: {on_cpu}")
 }
 
-/// Add the Vulkan runtimes' formats of a GPU (`by`: format → the engines a runtime
-/// runs in it there) to its catalog entry, after its own. A format only some of
-/// `recognizers` run there (WebGPU has no paddle-manga; the text-box engines have no
-/// Vulkan runtime) lists those engines in `format_engines`, so the library and the
-/// benchmark offer it to them only. A format libtorch runs too on that GPU also serves
-/// libtorch's engines there; a GPU only the Vulkan pack drives (provider `vulkan`) has
-/// no libtorch format: its listed `fp32` is the runtimes'.
+/// Add the Vulkan runtimes' formats of a Vulkan GPU (`by`: format → the engines a
+/// runtime runs in it there) to its catalog entry. A format only some of `recognizers`
+/// run there (the text-box engines have no Vulkan runtime) lists those engines in
+/// `format_engines`, so the library and the benchmark offer it to them only.
 #[cfg_attr(not(feature = "torch"), allow(dead_code))]
 fn add_vulkan_formats(
     d: &mut Device,
     by: std::collections::BTreeMap<&'static str, Vec<String>>,
     recognizers: &[&str],
 ) {
-    let libtorch = d.provider.as_deref() != Some("vulkan");
     for (f, engines) in by {
-        let mut serving: Vec<String> = match d.format_engines.get(f) {
-            Some(only) => only.clone(),
-            None if libtorch && d.formats.iter().any(|x| x == f) => {
-                recognizers.iter().map(|e| e.to_string()).collect()
-            }
-            None => Vec::new(),
-        };
+        let mut serving: Vec<String> = d.format_engines.get(f).cloned().unwrap_or_default();
         for e in engines {
             if !serving.contains(&e) {
                 serving.push(e);
@@ -2945,15 +2758,10 @@ mod backends_dirs_tests {
             runtime: rt.into(),
             model_dir: None,
             key: format!("key-{rt}"),
-            pack: "pack".into(),
         };
         let log = std::cell::RefCell::new(Vec::<String>::new());
-        let (ranked, fallback) = rank_candidates(
-            vec![cand("ncnn"), cand("absent"), cand("failed"), cand("webgpu")],
-            |c| match c.runtime.as_str() {
-                "webgpu" => vulkan::Standing::FallbackOnly("fallback"),
-                _ => vulkan::Standing::Candidate,
-            },
+        let usable = usable_candidates(
+            vec![cand("ncnn"), cand("absent"), cand("failed")],
             |c| {
                 log.borrow_mut().push(format!("files {}", c.runtime));
                 c.runtime != "absent"
@@ -2970,10 +2778,8 @@ mod backends_dirs_tests {
                 })
             },
         );
-        let names =
-            |v: &[vulkan::Candidate]| v.iter().map(|c| c.runtime.clone()).collect::<Vec<_>>();
-        assert_eq!(names(&ranked), ["ncnn"]);
-        assert_eq!(names(&fallback), ["webgpu"]);
+        let names: Vec<String> = usable.iter().map(|c| c.runtime.clone()).collect();
+        assert_eq!(names, ["ncnn"]);
         assert_eq!(
             log.into_inner(),
             [
@@ -2982,8 +2788,6 @@ mod backends_dirs_tests {
                 "files absent",
                 "files failed",
                 "verdict key-failed",
-                "files webgpu",
-                "verdict key-webgpu",
             ]
         );
     }
@@ -3201,8 +3005,7 @@ mod backends_dirs_tests {
     }
 
     /// The Vulkan formats in the catalog: a GPU only the Vulkan pack drives runs no
-    /// text-box engine, a qualified format beside libtorch serves its runtimes' engines
-    /// only, and a libtorch format the runtimes also run keeps libtorch's engines.
+    /// text-box engine.
     #[test]
     fn vulkan_formats_name_their_engines() {
         let all = ["hayai-nova", "paddle-manga", "charspot-small", "nar-small"];
@@ -3250,32 +3053,6 @@ mod backends_dirs_tests {
         );
         assert_eq!(d.formats, ["fp32"]);
         assert!(d.format_engines.is_empty());
-        // Beside libtorch: fp32 (every engine there) stays unlisted; nar-only fp16
-        // gains nothing; the qualified format is the runtime's engines'.
-        let mut d = Device {
-            id: "gpu:0".into(),
-            formats: vec!["fp32".into(), "fp16".into()],
-            provider: Some("rocm".into()),
-            format_engines: [("fp16".to_string(), vec!["nar-small".to_string()])]
-                .into_iter()
-                .collect(),
-            ..Default::default()
-        };
-        add_vulkan_formats(
-            &mut d,
-            by(&[("fp32@ncnn", &["hayai-nova", "paddle-manga"])]),
-            &all,
-        );
-        assert_eq!(d.formats, ["fp32", "fp16", "fp32@ncnn"]);
-        assert!(!d.format_engines.contains_key("fp32"));
-        assert_eq!(
-            d.format_engines.get("fp32@ncnn"),
-            Some(&two("hayai-nova", "paddle-manga"))
-        );
-        assert_eq!(
-            d.format_engines.get("fp16"),
-            Some(&vec!["nar-small".to_string()])
-        );
     }
 
     #[test]

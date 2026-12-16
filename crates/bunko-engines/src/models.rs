@@ -272,39 +272,6 @@ pub fn vulkan_host_files(
     ))
 }
 
-/// Where [`vulkan_host_ids`] are or will be (found, else the store's path), without
-/// fetching: `(tokenizer, pos_table, embeddings)`. A fallback runtime's files are fetched
-/// only when it is reached; its paths are known up front.
-pub fn vulkan_host_paths(
-    store: &ModelStore,
-    engine: &str,
-    runtimes: &[&str],
-) -> (
-    Option<std::path::PathBuf>,
-    Option<std::path::PathBuf>,
-    Option<std::path::PathBuf>,
-) {
-    let ids = vulkan_host_ids(engine, runtimes);
-    let path = |id: &str| {
-        ids.contains(&id)
-            .then(|| {
-                store
-                    .locate(id)
-                    .or_else(|| store.manifest().get(id).map(|f| store.store_path(f)))
-            })
-            .flatten()
-    };
-    (
-        path(if engine == HAYAI {
-            "hayai-nova/tokenizer"
-        } else {
-            "paddle-manga/tokenizer"
-        }),
-        path("hayai-nova/pos-table"),
-        path("hayai-nova/token-embeddings").or_else(|| path("paddle-manga/embed-fp32")),
-    )
-}
-
 /// paddle-manga's input-embedding table for packages that do not carry it: the fp32
 /// table (cast to bf16 on load) or, for fp16, the fp16 one (both bit-identical to the
 /// model's own table at that precision).
