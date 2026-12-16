@@ -665,17 +665,10 @@ fn a_width_set_on_the_row_wins_over_an_automatic_table() {
         assert_eq!(width(&h, machine, &row, "detect"), Some(3), "{machine}");
         assert_eq!(width(&h, machine, &row, "post"), Some(2), "{machine}");
     }
-    // The row's `auto` wins too: derived there.
-    let mut with_auto = row.pools.to_value();
-    with_auto["stage_workers"]["detect"] = json!("auto");
-    let pools = bunko_server::ocr::profiles::machine_pools_marked(
-        &json!({"stage_workers": {"detect": 2}})
-            .as_object()
-            .unwrap()
-            .clone(),
-        &with_auto,
-    );
-    assert_eq!(pools["stage_workers"]["detect"], "auto");
+    // A field cleared on the row is no value set: the automatic one applies.
+    let mut cleared = row.clone();
+    cleared.pools.stage_workers.remove("detect");
+    assert_eq!(width(&h, "box", &cleared, "detect"), Some(2));
 }
 
 /// An edit of the row made while the automatic search runs wins once its result is
@@ -795,6 +788,175 @@ fn a_device_set_on_the_row_drops_widths_found_for_another_device() {
         .insert("engine".into(), "cpu".into());
     let spec = h.s.row_spec("box", &same);
     assert_eq!(spec.pools.stage_workers.get("engine"), Some(&20));
+}
+
+/// The once-per-version answer holds for a marked pair even with no summary and no
+/// pools left (a winner equal to the row, its summary cleaned up): no full search.
+#[test]
+fn the_once_per_version_answer_holds_with_nothing_else_stored() {
+    let row = primary();
+    let mut h = harness(vec![row.clone()]);
+    h.s.settings.autobench = true;
+    h.add("A/V1.cbz", 2);
+    h.at(0.0);
+    marked(&h, "box", &row, record(&h, DAY), json!({}));
+    Profiles::new(&h.storage()).set_marked_row_value(
+        "box",
+        &row.id,
+        &row.output_affecting(),
+        "evidence_asked",
+        json!({"evidence": bunko_proto::BENCH_EVIDENCE, "version": "0.8.0-old"}),
+    );
+    let after = stored(&h, "box", &row);
+    assert!(after.bench.is_none() && after.pools.is_empty(), "{after:?}");
+    let mut p = h.connect_version("box", 1, "0.8.0-old");
+    h.at(1.0);
+    let ops = p.drain();
+    assert!(bench_ops(&ops).is_empty(), "{ops:?}");
+    assert_eq!(opened(&ops).len(), 1, "{ops:?}");
+}
+
+/// A refresh discarded for good while parked (cancelled, or its machine away past the
+/// park) is no longer owed: back the same day, the machine runs its volumes.
+#[test]
+fn a_discarded_parked_refresh_is_not_owed_again() {
+    for expire in [false, true] {
+        let row = primary();
+        let mut h = harness(vec![row.clone()]);
+        h.s.settings.autobench = true;
+        h.add("A/V1.cbz", 2);
+        h.at(0.0);
+        earlier_settings(
+            &h,
+            "box",
+            &row,
+            record(&h, 31.0 * DAY),
+            json!({"stage_workers": {"detect": 2}}),
+        );
+        let mut p = h.connect("box", 1);
+        let ops = p.drain();
+        let mut benches = run_out(&mut h, &mut p, ops);
+        benches.extend(bench_ops(&idle_to(&mut h, &mut p, 0.0, 120.0)));
+        assert_eq!(benches.len(), 1, "{benches:?}");
+        h.s.handle(Msg::Drop {
+            pid: p.pid.clone(),
+            reason: "the socket closed".into(),
+        });
+        assert_eq!(h.s.bench_get(&row.id, "box")["waiting_for_machine"], true);
+        let back = if expire {
+            h.at(1200.0);
+            1200.0
+        } else {
+            h.s.bench_cancel(&row.id, "box").expect("cancelled");
+            121.0
+        };
+        assert!(h.s.bench.parked.is_empty(), "expire={expire}");
+        let arrived = h.add("B/V1.cbz", 2);
+        h.s.handle(Msg::ArchiveArrived(arrived));
+        let mut p = h.connect("box", 1);
+        h.at(back + 1.0);
+        let ops = p.drain();
+        assert!(bench_ops(&ops).is_empty(), "expire={expire}: {ops:?}");
+        assert_eq!(opened(&ops).len(), 1, "expire={expire}: {ops:?}");
+    }
+}
+
+/// On a processor that offers quick estimates, an idle refresh is the full search
+/// itself: no estimate first.
+#[test]
+fn a_refresh_sends_the_full_search_even_where_estimates_are_offered() {
+    let row = primary();
+    let mut h = harness(vec![row.clone()]);
+    h.s.settings.autobench = true;
+    h.add("A/V1.cbz", 2);
+    h.at(0.0);
+    earlier_settings(
+        &h,
+        "box",
+        &row,
+        record(&h, 31.0 * DAY),
+        json!({"stage_workers": {"detect": 2}}),
+    );
+    let catalog = json!({"engines": ENGINES, "detectors": ["ppocr-manga"],
+        "devices": [{"id": "cpu", "label": "CPU"}],
+        "engine_revisions": current_revisions(ENGINES)});
+    let host = json!({"cpu": "Test CPU (8 cores)", "backend": "cpu",
+        "version": env!("CARGO_PKG_VERSION"), "bench_modes": ["quick"]});
+    let mut p = h.connect_host("box", 1, catalog, host);
+    let ops = p.drain();
+    let mut benches = run_out(&mut h, &mut p, ops);
+    benches.extend(bench_ops(&idle_to(&mut h, &mut p, 0.0, 120.0)));
+    assert_eq!(benches.len(), 1, "{benches:?}");
+    assert_eq!(benches[0].mode, None, "{:?}", benches[0]);
+    assert_eq!(h.s.bench_get(&row.id, "box")["search_reason"], "refresh");
+}
+
+/// A run restored after a reconnect asks for the machine as it came back: a later lane
+/// change in the same scan is asked for again.
+#[test]
+fn a_restored_run_is_stamped_with_the_lanes_it_came_back_with() {
+    let row = primary();
+    let mut h = harness(vec![row.clone()]);
+    h.s.settings.autobench = true;
+    for rel in ["A/V1.cbz", "A/V2.cbz", "A/V3.cbz"] {
+        h.add(rel, 2);
+    }
+    h.at(0.0);
+    let p = h.connect("box", 1);
+    h.at(0.0);
+    let mut p = p;
+    one_bench(&p.drain());
+    // It drops off and comes back with two lanes: the parked run is sent again.
+    h.s.handle(Msg::Drop {
+        pid: p.pid.clone(),
+        reason: "the socket closed".into(),
+    });
+    let mut p = h.connect("box", 2);
+    h.at(1.0);
+    let op = one_bench(&p.drain());
+    h.say(&p, &op, &widths_search(&row, 2));
+    assert_eq!(stored(&h, "box", &row).auto_search["lanes"], 2);
+    // Back to one lane, the scan still going: asked again.
+    let mut p = h.connect("box", 1);
+    h.at(2.0);
+    let ops = p.drain();
+    assert_eq!(bench_ops(&ops).len(), 1, "{ops:?}");
+    assert_eq!(h.s.bench_get(&row.id, "box")["search_reason"], "lanes");
+}
+
+/// The device guard is conservative: the row sets a device for a stage the automatic
+/// table names no device for, so none of its widths or queue sizes are used; its
+/// device choice for the other stage still is.
+#[test]
+fn a_device_set_for_a_stage_the_automatic_table_does_not_name_drops_its_widths() {
+    let mut row = primary();
+    row.pools.stage_device.insert("detect".into(), "cpu".into());
+    let mut h = harness(vec![row.clone()]);
+    h.s.settings.autobench = true;
+    h.at(0.0);
+    marked(
+        &h,
+        "box",
+        &row,
+        record(&h, DAY),
+        json!({
+            "stage_device": {"engine": "cpu"},
+            "stage_workers": {"engine": 2, "detect": 4},
+            "queue_capacity": {"detect": 9}
+        }),
+    );
+    let _p = h.connect_gpu("box", &["fp32"]);
+    let spec = h.s.row_spec("box", &row);
+    assert!(spec.pools.stage_workers.is_empty(), "{spec:?}");
+    assert!(spec.pools.queue_capacity.is_empty(), "{spec:?}");
+    assert_eq!(
+        spec.pools.stage_device.get("engine").map(String::as_str),
+        Some("cpu")
+    );
+    assert_eq!(
+        spec.pools.stage_device.get("detect").map(String::as_str),
+        Some("cpu")
+    );
 }
 
 /// The clock moves on to `to` a minute at a time, the processor alive (it says something

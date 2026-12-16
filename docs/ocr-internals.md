@@ -460,9 +460,10 @@ only where the machine has none of its own: pools an earlier automatic full sear
 wrote (marked by `pools_autobench`) are replaced, and a winner equal to the row's
 own settings removes them, so an old automatic choice (a device, widths) is never
 left standing. Either way the marker records that search (see Searching again).
-At session open a marked table yields to the row's own entries key by key (its
-`auto` entries included), and when the row pins a stage to another device than
-the marked table names, the marked widths and queue sizes are left out; an
+At session open a marked table yields to the row's own entries key by key (a
+cleared field is no entry, so the marked value applies there), and when the row
+sets a concrete device for a stage that the marked table does not name with that
+same device, none of the marked widths and queue sizes are used; an
 unmarked table (a "Save for") still replaces the row's table whole, and with
 `ocr.autobench` off so does a marked one. Every reader of the pair's tables
 (session open, refusal and precision checks, the estimate's identity, the admin

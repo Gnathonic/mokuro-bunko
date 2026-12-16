@@ -135,7 +135,7 @@ impl Scheduler {
 
     /// A search asked again ended unverified under this server's evidence version and
     /// the machine's processor version now: nothing more is asked again there.
-    fn answered_unverified(&self, machine: &str, profile: &RowProfile) -> bool {
+    pub(super) fn answered_unverified(&self, machine: &str, profile: &RowProfile) -> bool {
         let Some(asked) = profile.evidence_asked.as_ref() else {
             return false;
         };
@@ -154,9 +154,9 @@ impl Scheduler {
         row: &Generation,
         profile: &RowProfile,
     ) -> Option<&'static str> {
-        if !Self::automatic_settings(machine, row, profile)
-            || self.answered_unverified(machine, profile)
-        {
+        // The once-per-version answer is read before this, for the whole full-search
+        // decision ([`Self::autobench_kind`]).
+        if !Self::automatic_settings(machine, row, profile) {
             return None;
         }
         if self.lanes_changed(machine, profile) {
@@ -190,10 +190,10 @@ impl Scheduler {
             "evidence": bunko_proto::BENCH_EVIDENCE,
             "version": self.processor_version(machine),
         });
-        self.profiles.set_row_value(
+        self.profiles.set_marked_row_value(
             profile_key(machine),
             &row.id,
-            Some(&row.output_affecting()),
+            &row.output_affecting(),
             "evidence_asked",
             asked,
         );
@@ -272,10 +272,10 @@ impl Scheduler {
             let Some(row) = rows.into_iter().find(|r| self.refresh_due(&name, r)) else {
                 continue;
             };
-            self.profiles.set_row_value(
+            self.profiles.set_marked_row_value(
                 &profile,
                 &row.id,
-                Some(&row.output_affecting()),
+                &row.output_affecting(),
                 "refresh_not_before",
                 json!(self.now() + REFRESH_AGAIN_SECONDS),
             );

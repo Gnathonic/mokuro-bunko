@@ -1979,14 +1979,16 @@ no pools) still gets one; a machine whose pools were saved for the row gets no
 width benchmark. The widths found are kept in that machine's profile
 (`<storage>/processors/`), never in `config.yaml`. On this server the width
 benchmark runs only for a row whose pools table is empty. A value set on the
-row (a width, a queue size, a device, or `auto`) wins over an automatically
-found one, key by key, on this server and on every processor; the automatic
-values the row does not set stay in force. When the row puts a stage on another
-device than the automatic benchmark chose, the widths found for the old device
-are left out. A table saved for one machine with **Save for …** still replaces
-the row's table whole. With `ocr.autobench` off, a stored automatic table also
-replaces the row's whole, as before. In every case a balanced/speed row still gets its precision-only
-benchmark. A machine whose first automatic benchmark fails, or whose search did
+row (a width, a queue size or a device) wins over an automatically found one,
+key by key, on this server and on every processor. Clearing a field means no
+value is set there, so the automatic one applies; the automatic values the row
+does not set stay in force. When the row sets a device for a stage and the
+automatic table does not name that same device for it, none of the automatic
+widths and queue sizes are used (its device choices for other stages still
+are). A table saved for one machine with **Save for …** still replaces the
+row's table whole. With `ocr.autobench` off, a stored automatic table also
+replaces the row's whole, as before. With automatic benchmarks on, a row set by
+hand can still get a precision-only benchmark when it needs a pick. A machine whose first automatic benchmark fails, or whose search did
 not finish, runs the row untuned (and on its first supported format) rather than
 never, and is asked again after 10 minutes, then 20, doubling up to 6 hours; at
 once when the settings change or the processor comes back as another machine

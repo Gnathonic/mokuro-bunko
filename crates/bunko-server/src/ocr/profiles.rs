@@ -190,18 +190,20 @@ pub fn machine_pools(stored: &Map<String, Value>, own: &Value) -> Map<String, Va
 }
 
 /// The machine's pools for a row whose stored tables an automatic full search wrote
-/// (marked): key by key, the row's own entries (its `"auto"` ones included) win over
-/// the automatic ones, so nothing set on the row is hidden on any machine. When the row
-/// pins a stage to another device than the automatic search placed it on, the
-/// automatic widths and queue sizes were found for another placement: they are left
-/// out, and the row's own tables and the derived plan apply.
+/// (marked): key by key, the row's own entries win over the automatic ones, so nothing
+/// set on the row is hidden on any machine. When the row sets a device for a stage and
+/// the automatic table does not state that same device for it (another one, or none),
+/// the automatic widths and queue sizes may have been found for another placement:
+/// none of them is used, and the row's own tables and the derived plan apply. The
+/// automatic device choices for other stages still do.
 pub fn machine_pools_marked(stored: &Map<String, Value>, own: &Value) -> Map<String, Value> {
     let table = |m: Option<&Value>| m.and_then(Value::as_object).cloned().unwrap_or_default();
     let stored_devices = table(stored.get("stage_device"));
     let own_devices = table(own.get("stage_device"));
+    let concrete = |v: &Value| v.as_str().is_some_and(|d| !d.is_empty() && d != POOL_AUTO);
     let moved = own_devices
         .iter()
-        .any(|(k, v)| stored_devices.get(k).is_some_and(|s| s != v));
+        .any(|(k, v)| concrete(v) && stored_devices.get(k) != Some(v));
     let mut out = Map::new();
     for key in POOL_TABLES {
         let mut merged = if moved && key != "stage_device" {
@@ -579,17 +581,27 @@ impl Profiles {
         });
     }
 
-    /// One bookkeeping value of a row entry (`evidence_asked`, `refresh_not_before`).
-    pub fn set_row_value(
+    /// One bookkeeping value (`evidence_asked`, `refresh_not_before`) of the row entry
+    /// an automatic search decided: written only into an existing entry that still
+    /// carries the marker and still has `recipe`. Never creates or resets an entry.
+    pub fn set_marked_row_value(
         &self,
         name: &str,
         generation_id: &str,
-        recipe: Option<&(String, String, Option<u32>)>,
+        recipe: &(String, String, Option<u32>),
         key: &str,
         value: Value,
     ) {
-        self.update(name, true, |p| {
-            Self::row_entry(p, generation_id, recipe).insert(key.into(), value);
+        let wanted = recipe_value(recipe);
+        self.update(name, false, |p| {
+            let entry = p
+                .get_mut("rows")
+                .and_then(|r| r.get_mut(generation_id))
+                .and_then(Value::as_object_mut)
+                .filter(|e| e.contains_key("pools_autobench") && e.get("recipe") == Some(&wanted));
+            if let Some(entry) = entry {
+                entry.insert(key.into(), value);
+            }
         });
     }
 
@@ -782,6 +794,55 @@ pub fn ascii_escape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bookkeeping value goes only into an existing marked entry of the same recipe:
+    /// it never creates, resets or touches somebody's entry.
+    #[test]
+    fn a_marked_row_value_never_creates_or_resets_an_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Profiles::new(dir.path());
+        let old = (
+            "hayai-nova".to_string(),
+            "ppocr-manga".to_string(),
+            Some(512),
+        );
+        let new = (
+            "paddle-manga".to_string(),
+            "ppocr-manga".to_string(),
+            Some(512),
+        );
+        let mut pools = Map::new();
+        pools.insert("stage_workers".into(), json!({"detect": 3}));
+        let mark = |p: &Profiles, recipe| {
+            p.set_marked_row_value("box", "g-1", recipe, "evidence_asked", json!({"x": 1}))
+        };
+        // No file, no entry: nothing is created.
+        mark(&p, &old);
+        assert!(p.row("box", "g-1", Some(&old)).is_none());
+        // Somebody's table for the new recipe: the old recipe's answer leaves it.
+        p.set_pools("box", "g-1", &pools, Some(&new), false, false);
+        mark(&p, &old);
+        let got = p.row("box", "g-1", Some(&new)).unwrap();
+        assert_eq!(got.pools["stage_workers"], json!({"detect": 3}));
+        assert!(got.evidence_asked.is_none());
+        // Unmarked, same recipe: untouched too.
+        mark(&p, &new);
+        assert!(
+            p.row("box", "g-1", Some(&new))
+                .unwrap()
+                .evidence_asked
+                .is_none()
+        );
+        // Marked, same recipe: written.
+        p.set_pools("box", "g-1", &pools, Some(&new), false, true);
+        mark(&p, &new);
+        assert!(
+            p.row("box", "g-1", Some(&new))
+                .unwrap()
+                .evidence_asked
+                .is_some()
+        );
+    }
 
     /// The admin page shows a marked table as it is in force: the row's own entries over
     /// it key by key; tables the machine does not hold stay as stored.

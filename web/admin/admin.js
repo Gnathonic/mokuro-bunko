@@ -2746,8 +2746,8 @@ function genLocalNoteHtml(row) {
     } else if (row.localBench) {
         // A benchmark with no pools stored: an automatic one that found the
         // derived sizes best, or one run by hand (it never sets pools; its
-        // result above offers Apply). Either way it is not measured again.
-        bits.push('Not configured by hand: this server runs the derived sizes (already measured, so it is not benchmarked again).');
+        // result above offers Apply).
+        bits.push('Not configured by hand: this server runs the derived sizes (already measured).');
     } else {
         bits.push('Not configured by hand: this server benchmarks it by itself when it first runs it.');
     }

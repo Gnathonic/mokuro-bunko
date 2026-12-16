@@ -1009,6 +1009,12 @@ impl Scheduler {
         // ([`super::search_again`]): other lanes, older evidence, or a refresh asked.
         let full = !hand_set
             && profile.as_ref().is_none_or(|p| {
+                // A marked pair whose search asked again could only answer unverified
+                // for this processor version: no full search, whatever the summary
+                // says ([`super::search_again`]).
+                if p.autobench && self.answered_unverified(&machine.name, p) {
+                    return false;
+                }
                 p.stale_bench
                     || (p.bench.is_none() && p.pools.is_empty())
                     || self.search_again_reason(&machine.name, row, p).is_some()

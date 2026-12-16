@@ -989,6 +989,10 @@ impl Scheduler {
         if parked.runs.is_empty() {
             self.bench.parked.remove(machine);
         }
+        // Discarded for good: an asked-for refresh is not owed any more.
+        self.autobench
+            .refresh
+            .remove(&(profile_key(machine).to_string(), run.row.id.clone()));
         // unmounted: the benchmark sample lives in the `.processing` spool.
         #[allow(clippy::disallowed_methods)]
         let _ = std::fs::remove_file(self.sample_path(&run.bid));
@@ -1654,10 +1658,14 @@ impl Scheduler {
                 state
             };
             // A search asked again that could only answer unverified: nothing more is
-            // asked again of this processor version ([`super::search_again`]).
+            // asked again of this processor version ([`super::search_again`]). A reply
+            // to a question nobody asks any more (the recipe or the machine changed)
+            // records nothing.
             if settled == "unproven"
                 && run.data.get("outcome").and_then(Value::as_str) == Some("unverified")
                 && run.data.get("search_reason").is_some_and(Value::is_string)
+                && run.unsaved.is_none()
+                && self.bench_superseded(&run).is_none()
             {
                 self.search_again_unverified(machine, &run.row);
             }
@@ -2437,6 +2445,8 @@ impl Scheduler {
             let key = (profile_key(machine).to_string(), run.row.id.clone());
             self.autobench.inflight.remove(&key);
             self.autobench.asked.remove(&key);
+            // Discarded for good: an asked-for refresh is not owed any more.
+            self.autobench.refresh.remove(&key);
         }
         self.bench
             .recent
@@ -2508,6 +2518,9 @@ impl Scheduler {
             let wanted = row.as_ref().and_then(|r| self.autobench_kind(pid, r));
             if wanted.is_none() && !changed {
                 // Nothing to measure there now (measured meanwhile, or the row is gone).
+                self.autobench
+                    .refresh
+                    .remove(&(profile_key(&name).to_string(), run.row.id.clone()));
                 // unmounted: the benchmark sample lives in the `.processing` spool.
                 #[allow(clippy::disallowed_methods)]
                 let _ = std::fs::remove_file(self.sample_path(&run.bid));
@@ -2529,6 +2542,9 @@ impl Scheduler {
                 continue;
             }
             let key = (profile_key(&name).to_string(), run.row.id.clone());
+            // The ask is for the machine as it came back (its lanes, its version).
+            let asked_for = (self.machine_lanes(&name), self.processor_version(&name));
+            self.autobench.asked_for.insert(key.clone(), asked_for);
             self.autobench.asked.insert(key.clone());
             self.autobench.inflight.insert(key);
             self.bench.order.push((run.key.clone(), name.clone()));
@@ -2611,7 +2627,12 @@ impl Scheduler {
                 self.autobench_settled(&machine, &gid, "done");
                 continue;
             };
-            if self.quick_due(&pid, &row) {
+            // An idle refresh is the full search itself: no estimate first.
+            let refresh = self
+                .autobench
+                .refresh
+                .contains(&(profile.clone(), gid.clone()));
+            if !refresh && self.quick_due(&pid, &row) {
                 self.quick_request(&machine, &pid, &row);
                 continue;
             }

@@ -3662,6 +3662,119 @@ fn a_result_for_an_edited_or_obsolete_recipe_never_overwrites_what_is_saved() {
     assert!(got["superseded"].is_string(), "{got:#}");
     let file = bunko_sched::bench_file::BenchFile::new(&h.storage()).load();
     assert!(file.get("g-1").is_none(), "{file:?}");
+
+    // An automatic search asked again (older evidence) answers unverified after the
+    // row was saved with another recipe and a table was saved for the new one: the
+    // reply records nothing, and the new table stays.
+    let row = primary();
+    let mut h = harness(vec![row.clone()]);
+    h.s.settings.autobench = true;
+    h.add("A/V1.cbz", 6);
+    h.at(0.0);
+    let prof = Profiles::new(&h.storage());
+    prof.set_bench(
+        "box",
+        "g-1",
+        serde_json::json!({"pages_per_second": 1.0, "precision": "fp32"})
+            .as_object()
+            .unwrap(),
+        Some(&row.output_affecting()),
+    );
+    prof.set_pools(
+        "box",
+        "g-1",
+        &tuned(),
+        Some(&row.output_affecting()),
+        false,
+        true,
+    );
+    let mut p = h.connect_gpu("box", &["fp32"]);
+    h.at(0.0);
+    let op = bench_op(&p.drain()).expect("searched again");
+    assert_eq!(h.s.bench_get("g-1", "box")["search_reason"], "evidence");
+    let mut said = Said::new(
+        serde_json::json!({"engine": "gpu:0"}),
+        serde_json::json!({"detect": 1, "engine": 1, "post": 1}),
+    );
+    let best = said.trial(
+        "widen detect to 2",
+        Some("fp32"),
+        serde_json::json!({"detect": 2}),
+        serde_json::json!({}),
+        6.0,
+    );
+    said.done(best, Some("fp32"), "auto-accuracy");
+    said.done.remove("evidence");
+    let events = said.events(&op);
+    let (done, rest) = events.split_last().unwrap();
+    for e in rest {
+        h.event(&p, e.clone());
+    }
+    let edited = edit(&row);
+    h.s.settings.rows[0] = edited.clone();
+    prof.set_pools(
+        "box",
+        "g-1",
+        &tuned(),
+        Some(&edited.output_affecting()),
+        false,
+        false,
+    );
+    h.event(&p, done.clone());
+    assert_eq!(h.s.bench_get("g-1", "box")["outcome"], "unverified");
+    let now = prof
+        .row("box", "g-1", Some(&edited.output_affecting()))
+        .expect("the new recipe's entry is still there");
+    assert_eq!(now.pools["stage_workers"], serde_json::json!({"detect": 3}));
+    assert!(!now.autobench, "still the owner's table");
+    assert!(now.evidence_asked.is_none(), "{:?}", now.evidence_asked);
+
+    // The same unverified answer after the machine's hardware changed (same recipe,
+    // still marked): obsolete, so nothing is recorded either.
+    let mut h = harness(vec![row.clone()]);
+    h.s.settings.autobench = true;
+    h.add("A/V1.cbz", 6);
+    h.at(0.0);
+    let prof = Profiles::new(&h.storage());
+    prof.set_bench(
+        "box",
+        "g-1",
+        serde_json::json!({"pages_per_second": 1.0, "precision": "fp32"})
+            .as_object()
+            .unwrap(),
+        Some(&row.output_affecting()),
+    );
+    prof.set_pools(
+        "box",
+        "g-1",
+        &tuned(),
+        Some(&row.output_affecting()),
+        false,
+        true,
+    );
+    let mut p = h.connect_gpu("box", &["fp32"]);
+    h.at(0.0);
+    let op = bench_op(&p.drain()).expect("searched again");
+    let events = said.events(&op);
+    let (done, rest) = events.split_last().unwrap();
+    for e in rest {
+        h.event(&p, e.clone());
+    }
+    let catalog: bunko_proto::Catalog = serde_json::from_value(serde_json::json!({
+        "engines": ENGINES, "detectors": ["ppocr-manga"],
+        "devices": [{"id": "cpu", "label": "CPU"},
+                    {"id": "gpu:0", "label": "GPU 0", "formats": ["fp32"], "provider": "cuda", "arch": "sm_89"},
+                    {"id": "gpu:1", "label": "GPU 1", "formats": ["fp32"], "provider": "cuda", "arch": "sm_89"}],
+        "engine_revisions": current_revisions(ENGINES),
+    }))
+    .unwrap();
+    h.event(&p, Event::Catalog { catalog });
+    h.event(&p, done.clone());
+    let now = prof
+        .row("box", "g-1", Some(&row.output_affecting()))
+        .expect("the entry");
+    assert!(now.autobench);
+    assert!(now.evidence_asked.is_none(), "{:?}", now.evidence_asked);
 }
 
 /// R1: a result is tied to the machine it measured, host included. The same name back
