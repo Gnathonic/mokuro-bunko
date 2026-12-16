@@ -714,11 +714,12 @@ impl Scheduler {
             let key = (profile_key(&machine.name).to_string(), row.id.clone());
             let unpicked = if !self.settings.autobench {
                 "off"
+            } else if self.evidence_unavailable(&machine.name) {
+                // Nothing is asked of this processor version: it waits for an update,
+                // whatever an earlier attempt's failure says.
+                "update_needed"
             } else if self.autobench.failed.contains_key(&key) {
                 "failed"
-            } else if self.evidence_unavailable(&machine.name) {
-                // Nothing is asked of this processor version: it waits for an update.
-                "update_needed"
             } else {
                 "pending"
             };

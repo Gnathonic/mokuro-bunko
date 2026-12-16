@@ -542,7 +542,34 @@ pub fn verify_estimate(
     ready: Option<&Map<String, Value>>,
     oversized: bool,
 ) -> Result<Map<String, Value>, String> {
-    use bunko_sched::quick::{ESTIMATE, QUICK, QUICK_MIN_PAGES, QUICK_TARGET_SECONDS, reason};
+    use bunko_sched::quick::reason;
+    verify_quick_answer(asked, done, ready, oversized)?;
+    let Some(estimate) = done.get("estimate").and_then(Value::as_object) else {
+        return Err(match done.get("reason").and_then(Value::as_str) {
+            Some(reason::UNSTABLE) => "its speed did not settle within the window",
+            Some(reason::SPARSE) => "too few pages came out within the window",
+            Some(reason::SHORT_WINDOW) => "the sample ran out before the window",
+            Some(reason::FAILED_PAGES) => "a page failed while it was measured",
+            Some(reason::UNVERIFIED) => "another runtime read than the one asked",
+            Some(evidence::DEADLINE) => "it ran out of time",
+            _ => "no estimate was measured",
+        }
+        .into());
+    };
+    verify_estimate_numbers(estimate, done)
+}
+
+/// A quick `bench_done`'s identity, rate aside: in bounds, at an evidence version this
+/// library reads, the answer to this very request, a first estimate (with a rate or
+/// without one), from a processor that said it was ready for it. Passing it says which
+/// evidence that processor version gives, whether or not it measured a rate.
+pub fn verify_quick_answer(
+    asked: &QuickAsked<'_>,
+    done: &Map<String, Value>,
+    ready: Option<&Map<String, Value>>,
+    oversized: bool,
+) -> Result<(), String> {
+    use bunko_sched::quick::{ESTIMATE, QUICK};
     if oversized || serialized_len(done) > DONE_BYTES {
         return Err("the processor said more than a benchmark ever says".into());
     }
@@ -578,18 +605,15 @@ pub fn verify_estimate(
     if ready.get("mode").is_some_and(|m| m.as_str() != Some(QUICK)) {
         return Err("the processor said it was ready for another kind of benchmark".into());
     }
-    let Some(estimate) = done.get("estimate").and_then(Value::as_object) else {
-        return Err(match done.get("reason").and_then(Value::as_str) {
-            Some(reason::UNSTABLE) => "its speed did not settle within the window",
-            Some(reason::SPARSE) => "too few pages came out within the window",
-            Some(reason::SHORT_WINDOW) => "the sample ran out before the window",
-            Some(reason::FAILED_PAGES) => "a page failed while it was measured",
-            Some(reason::UNVERIFIED) => "another runtime read than the one asked",
-            Some(evidence::DEADLINE) => "it ran out of time",
-            _ => "no estimate was measured",
-        }
-        .into());
-    };
+    Ok(())
+}
+
+/// The rest of [`verify_estimate`]: the estimate's numbers, in bounds and consistent.
+fn verify_estimate_numbers(
+    estimate: &Map<String, Value>,
+    done: &Map<String, Value>,
+) -> Result<Map<String, Value>, String> {
+    use bunko_sched::quick::{QUICK_MIN_PAGES, QUICK_TARGET_SECONDS};
     let number = |key: &str| {
         estimate
             .get(key)

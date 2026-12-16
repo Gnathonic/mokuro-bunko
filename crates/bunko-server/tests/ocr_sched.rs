@@ -5307,6 +5307,65 @@ mod quick {
         );
     }
 
+    /// The full search after an estimate fails, and its retry is answered at older
+    /// evidence: the processor version waits for an update, and the kept estimate says
+    /// so, not the earlier failure's backoff (no retry is asked of that version).
+    #[test]
+    fn an_update_needed_wins_over_an_earlier_failure_on_the_estimate() {
+        let mut h = quick_harness(&["A/V1.cbz", "A/V2.cbz", "A/V3.cbz", "A/V4.cbz"]);
+        let mut p = connect_quick(&mut h, "box", 1);
+        h.at(0.0);
+        let op = bench_op(&p.drain()).unwrap();
+        answer(&mut h, &p, &op, Some(4.0));
+        h.at(1.0);
+        let ops = p.drain();
+        let sid = opened(&ops)[0].clone();
+        let v = volumes(&ops);
+        h.event(&p, ready(&sid));
+        let mut ops = finish_all(&mut h, &mut p, &sid, &v);
+        h.at(2.0);
+        ops.extend(p.drain());
+        let full = bench_op(&ops).expect("the full search");
+        h.event(
+            &p,
+            Event::Fatal {
+                sid: full.bid.clone(),
+                error: "gone".into(),
+            },
+        );
+        h.event(&p, exit(&full.bid, Some(1)));
+        assert_eq!(h.s.autobench.failed.len(), 1);
+        h.at(3.0);
+        let ops = p.drain();
+        let sid = opened(&ops)[0].clone();
+        let v = volumes(&ops);
+        h.event(&p, ready(&sid));
+        let mut ops = finish_all(&mut h, &mut p, &sid, &v);
+        h.at(bunko_server::ocr::sched::AUTOBENCH_RETRY_SECONDS + 10.0);
+        ops.extend(p.drain());
+        let again = bench_op(&ops).expect("asked again after the backoff");
+        let mut said = Said::new(
+            json!({"engine": "cpu"}),
+            json!({"detect": 1, "engine": 1, "post": 1}),
+        );
+        let best = said.trial("auto", Some("fp32"), json!({}), json!({}), 4.0);
+        said.done(best, Some("fp32"), "auto-accuracy");
+        said.done.insert("evidence".into(), json!(1));
+        h.say(&p, &again, &said);
+        assert!(h.s.evidence_unavailable("box"));
+        assert_eq!(
+            h.s.autobench.failed.len(),
+            1,
+            "the failure is still on record"
+        );
+        let got = h.s.bench_get("g-1", "box");
+        assert_eq!(got["quick_estimate"]["state"], "estimate", "{got:#}");
+        assert_eq!(
+            got["quick_estimate"]["full_search"], "update_needed",
+            "{got:#}"
+        );
+    }
+
     /// Nothing an estimate says is kept: no profile entry, no `.ocr-bench.json`, no
     /// rate for the queue's prices or the presets, no pick.
     #[test]
@@ -5665,6 +5724,30 @@ mod quick {
     /// ticks, nor for a second row. Registered with another version, it is asked again.
     #[test]
     fn an_older_quick_answer_keeps_its_estimate_and_asks_no_full_search() {
+        let got = an_older_quick_answer(Some(4.0));
+        assert_eq!(got["quick_estimate"]["state"], "estimate", "kept: {got:#}");
+        assert_eq!(
+            got["quick_estimate"]["full_search"], "update_needed",
+            "{got:#}"
+        );
+    }
+
+    /// The same answer without a rate (too few pages came out in the window: a slow
+    /// model) says the same of the processor version: no full search follows it either.
+    #[test]
+    fn an_older_quick_answer_without_a_rate_asks_no_full_search() {
+        let got = an_older_quick_answer(None);
+        assert_eq!(got["quick_estimate"]["state"], "none", "{got:#}");
+        assert_eq!(
+            got["quick_estimate"]["full_search"], "update_needed",
+            "{got:#}"
+        );
+    }
+
+    /// Serve an older processor's quick answers (`rate`, or none) and check that no full
+    /// search follows them, then that another version is asked again; returns the row's
+    /// benchmark view as it was before the version changed.
+    fn an_older_quick_answer(rate: Option<f64>) -> serde_json::Value {
         let mut h = harness(vec![primary(), layer("g-2", "fast")]);
         h.s.settings.autobench = true;
         for v in 1..=3 {
@@ -5691,7 +5774,7 @@ mod quick {
                     match op {
                         Op::Bench(b) if b.mode.is_some() => {
                             log.push(format!("quick {}", b.spec.id));
-                            let mut done = said(&b, Some(4.0));
+                            let mut done = said(&b, rate);
                             done.insert("evidence".into(), json!(evidence));
                             h.event(
                                 p,
@@ -5755,11 +5838,6 @@ mod quick {
         assert!(h.s.evidence_unavailable("box"));
         assert!(h.s.autobench.failed.is_empty());
         let got = h.s.bench_get("g-1", "box");
-        assert_eq!(got["quick_estimate"]["state"], "estimate", "kept: {got:#}");
-        assert_eq!(
-            got["quick_estimate"]["full_search"], "update_needed",
-            "{got:#}"
-        );
         // Another version: asked again (with a volume to run).
         h.s.handle(Msg::Drop {
             pid: p.pid.clone(),
@@ -5778,6 +5856,7 @@ mod quick {
             log.iter().any(|l| l.ends_with("g-2")),
             "the second row too: {log:#?}"
         );
+        got
     }
 
     /// The answer is checked before it is shown; one that does not pass is no

@@ -235,8 +235,14 @@ impl Scheduler {
         match (&estimate, &reason) {
             (Some(e), _) => {
                 let n = |k: &str| e.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+                // The same check as the full search's state ([`Self::quick_full_state`]).
+                let next = if self.evidence_unavailable(machine) {
+                    "full tuning waits for a processor update"
+                } else {
+                    "full tuning follows after its first volume"
+                };
                 self.log(format!(
-                    "First estimate of {name} on {on}: about {:.0} pages a minute ({} pages over {:.1} s, {} feed boundary(ies) left out); full tuning follows after its first volume",
+                    "First estimate of {name} on {on}: about {:.0} pages a minute ({} pages over {:.1} s, {} feed boundary(ies) left out); {next}",
                     n("pages_per_second") * 60.0,
                     n("pages_measured"),
                     n("window_seconds"),
@@ -508,14 +514,19 @@ impl Scheduler {
     }
 
     /// Where the full search after an estimate is: `queued` or `running` in the line
-    /// (the automatic one, or one started by hand), `waiting` for a backoff after it
-    /// failed, `update_needed` while its processor version answers at older evidence,
-    /// else `after_first_volume`.
+    /// (the automatic one, or one started by hand), else `update_needed` while its
+    /// processor version answers at older evidence (ahead of an earlier failure),
+    /// `waiting` for a backoff after it failed, else `after_first_volume`.
     fn quick_full_state(&self, gid: &str, machine: &str) -> &'static str {
         if let Some(line) = self.bench.lines.get(machine)
             && let Some(run) = line.iter().find(|r| r.key == gid && !r.quick)
         {
             return if run.sent { "running" } else { "queued" };
+        }
+        // Nothing is asked of this processor version any more: an earlier failure's
+        // retry included.
+        if self.evidence_unavailable(machine) {
+            return "update_needed";
         }
         if self
             .autobench
@@ -523,9 +534,6 @@ impl Scheduler {
             .contains_key(&Self::quick_key(machine, gid))
         {
             return "waiting";
-        }
-        if self.evidence_unavailable(machine) {
-            return "update_needed";
         }
         "after_first_volume"
     }

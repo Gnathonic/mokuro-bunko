@@ -366,11 +366,14 @@ struct Trial {
 struct UntimedPass {
     /// Pages that came out of it.
     pages: usize,
+    /// Pages the runner announced for it.
+    announced: usize,
     /// From its start to its last page (or to where it was stopped).
     seconds: f64,
     /// Its bound went by before its announced last page came, and nothing else went
-    /// wrong: the trial decides nothing (the candidate in place), or is not adopted (a
-    /// challenger).
+    /// wrong in the pass: the trial decides nothing (the candidate in place), or is not
+    /// adopted (a challenger), unless a check before it in [`Trial::undecidable`] (a
+    /// changed runtime, say) decides otherwise.
     not_warm: bool,
     /// It ended short of its announced pages without its bound going by (a volume
     /// that failed, a runner that stopped): a failed measurement.
@@ -417,6 +420,13 @@ impl Trial {
         } else {
             None
         }
+    }
+
+    /// A challenger not shown warm within its bound, by the one ordered verdict: never a
+    /// candidate in place, nor a pass that went wrong otherwise (failed, or read at
+    /// another runtime). The window's target plays no part before that check.
+    fn not_adopted(&self) -> bool {
+        self.undecidable(f64::INFINITY) == Some(evidence::NOT_ADOPTED)
     }
 
     /// `BenchTrial.as_dict()` plus the busy percentages, in 0.5.2's key order.
@@ -471,7 +481,7 @@ impl Trial {
                     "role": if u.challenger { "challenger" } else { "in_place" },
                 }),
             );
-            if u.not_warm && u.challenger {
+            if self.not_adopted() {
                 // Not measured: kept apart from a measured rate of nought.
                 m.insert("not_adopted".into(), json!(evidence::NOT_ADOPTED));
             }
@@ -1477,6 +1487,7 @@ impl<'a> BenchRun<'a> {
             failed_pages += fed.failed_pages;
             let pass = UntimedPass {
                 pages: fed.emissions.len(),
+                announced: fed.announced_pages,
                 seconds: pass_seconds,
                 not_warm: expired,
                 failed,
@@ -1491,21 +1502,9 @@ impl<'a> BenchRun<'a> {
                     fed.announced_pages,
                     fed.failed_pages,
                 );
-            } else if expired && challenger {
-                tracing::warn!(
-                    "benchmark {} trial {trial}: a challenger whose GPU side is new to the benchmark; its untimed pass over the sample was not over within {bound:.0}s of its first page ({} of {} page(s) in {pass_seconds:.1}s); it is not adopted and what is in place stays",
-                    self.op.bid,
-                    fed.emissions.len(),
-                    fed.announced_pages,
-                );
-            } else if expired {
-                tracing::warn!(
-                    "benchmark {} trial {trial}: its GPU side is new to the benchmark, and its untimed pass over the sample was not over within {bound:.0}s of its first page ({} of {} page(s) in {pass_seconds:.1}s); it decides nothing (a smaller sample would fit the bound)",
-                    self.op.bid,
-                    fed.emissions.len(),
-                    fed.announced_pages,
-                );
             }
+            // A pass past its bound is said once the trial's verdict is known
+            // ([`Self::say_untimed_timeout`]): the runtime check comes first.
             if !complete {
                 // Nothing was measured: no stage reading either (the discarded pass's
                 // is not this trial's).
@@ -1859,6 +1858,7 @@ impl<'a> BenchRun<'a> {
             untimed: m.untimed,
         };
         self.warm.extend(m.warmed.iter().cloned());
+        self.say_untimed_timeout(&trial);
         tracing::info!(
             "benchmark {} trial {n}: {:.3} pages/s over {:.1}s of emissions ({} pages, {} pass(es), {:.1}s wall){}; verdict: {}",
             self.op.bid,
@@ -1875,6 +1875,31 @@ impl<'a> BenchRun<'a> {
         );
         self.trials.push(trial);
         Ok(Trialed::Measured(n - 1))
+    }
+
+    /// The log line of an untimed pass past its bound, by the trial's one ordered
+    /// verdict: a challenger not adopted, or a candidate in place that decides nothing.
+    /// Another verdict first (a changed runtime) has its own line.
+    fn say_untimed_timeout(&self, trial: &Trial) {
+        let Some(u) = trial.untimed.as_ref().filter(|u| u.not_warm) else {
+            return;
+        };
+        let (n, bound, seconds) = (trial.n, u.bound, u.seconds);
+        match trial.undecidable(self.config.rules.min_window_seconds) {
+            Some(evidence::NOT_ADOPTED) => tracing::warn!(
+                "benchmark {} trial {n}: a challenger whose GPU side is new to the benchmark; its untimed pass over the sample was not over within {bound:.0}s of its first page ({} of {} page(s) in {seconds:.1}s); it is not adopted and what is in place stays",
+                self.op.bid,
+                u.pages,
+                u.announced,
+            ),
+            Some(evidence::NOT_WARM) => tracing::warn!(
+                "benchmark {} trial {n}: its GPU side is new to the benchmark, and its untimed pass over the sample was not over within {bound:.0}s of its first page ({} of {} page(s) in {seconds:.1}s); it decides nothing (a smaller sample would fit the bound)",
+                self.op.bid,
+                u.pages,
+                u.announced,
+            ),
+            _ => {}
+        }
     }
 
     /// `_emit`: settle a trial's verdict and say it.
@@ -3460,8 +3485,9 @@ impl<'a> BenchRun<'a> {
                             "chosen": t.precision.is_some() && t.precision == chosen,
                             "trial": t.n,
                         });
-                        // Its zero is no rate: it did not warm up in time.
-                        if t.untimed.as_ref().is_some_and(|u| u.not_warm) {
+                        // Its zero is no rate: a challenger that did not warm up in
+                        // time (the one ordered verdict says so).
+                        if t.not_adopted() {
                             entry["not_adopted"] = json!(true);
                         }
                         trials.push(entry);

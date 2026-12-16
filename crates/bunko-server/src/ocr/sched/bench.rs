@@ -1880,20 +1880,29 @@ impl Scheduler {
             if self.bench.lines[&machine][pos].quick {
                 let run = &self.bench.lines[&machine][pos];
                 let spec = run.sent_spec.clone().unwrap_or(Value::Null);
+                let bid = run.wire_bid();
+                let asked = bench_verify::QuickAsked {
+                    bid: &bid,
+                    spec: &spec,
+                };
                 let checked = bench_verify::verify_estimate(
-                    &bench_verify::QuickAsked {
-                        bid: &run.wire_bid(),
-                        spec: &spec,
-                    },
+                    &asked,
                     detail,
                     run.ready.as_ref(),
                     run.oversized,
                 );
-                // A valid estimate at older evidence than asked for already says what
-                // this processor version can give: no full search is asked of it
-                // ([`Self::evidence_unavailable`]); the estimate itself is kept.
+                // A valid answer at older evidence than asked for, with a rate or without
+                // one (too few pages, say), already says what this processor version can
+                // give: no full search is asked of it ([`Self::evidence_unavailable`]).
+                // The rate is checked on its own; a valid one is kept.
+                let identified = bench_verify::verify_quick_answer(
+                    &asked,
+                    detail,
+                    run.ready.as_ref(),
+                    run.oversized,
+                );
                 let answered = detail.get("evidence").and_then(Value::as_u64);
-                if checked.is_ok()
+                if identified.is_ok()
                     && let Some(answered) =
                         answered.filter(|v| *v < u64::from(bunko_proto::BENCH_EVIDENCE))
                 {

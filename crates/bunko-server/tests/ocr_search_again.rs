@@ -554,6 +554,61 @@ fn an_older_processor_is_asked_nothing_for_any_row() {
     assert_eq!(h.s.autobench_kind(&p.pid, &hayai), owed);
 }
 
+/// A failed automatic search, then its retry answered at older evidence: the row's
+/// unpicked mode says it waits for a processor update, not that its benchmark
+/// failed (no retry is asked of that version).
+#[test]
+fn an_update_needed_wins_over_an_earlier_failure_on_the_row() {
+    let mut hayai = primary();
+    hayai.engine = "hayai-nova".into();
+    hayai.precision = "auto-balanced".into();
+    let mut h = harness(vec![hayai.clone()]);
+    h.s.settings.autobench = true;
+    for rel in ["A/V1.cbz", "A/V2.cbz"] {
+        h.add(rel, 2);
+    }
+    h.at(0.0);
+    let catalog = json!({
+        "engines": ocr_common::ENGINES,
+        "detectors": ["ppocr-manga"],
+        "devices": [{"id": "cpu", "label": "CPU"},
+                    {"id": "gpu:0", "label": "GPU 0", "formats": ["fp32", "fp16"], "provider": "cuda", "arch": "sm_89"}],
+        "engine_revisions": ocr_common::current_revisions(ocr_common::ENGINES),
+    });
+    let host = json!({"cpu": "Test CPU (8 cores)", "gpu": "Test GPU", "backend": "cuda", "version": "0.8.0-old"});
+    let mut p = h.connect_host("box", 1, catalog, host);
+    h.at(1.0);
+    let op = one_bench(&p.drain());
+    h.event(
+        &p,
+        bunko_proto::Event::Fatal {
+            sid: op.bid.clone(),
+            error: "could not load".into(),
+        },
+    );
+    h.event(&p, exit(&op.bid, Some(1)));
+    assert_eq!(h.s.autobench.failed.len(), 1);
+    // The mode a benchmark picks for (auto-speed among this GPU's formats), unpicked.
+    let mode = |h: &H| h.s.precision_on(&hayai)["box"]["auto-speed"]["bench"].clone();
+    assert_eq!(mode(&h), "failed");
+    // Its volumes run meanwhile; past the backoff, with a new volume, it is asked again.
+    h.at(2.0);
+    let ops = p.drain();
+    assert!(run_out(&mut h, &mut p, ops).is_empty());
+    h.at(bunko_server::ocr::sched::AUTOBENCH_RETRY_SECONDS + 10.0);
+    let arrived = h.add("A/V3.cbz", 2);
+    h.s.handle(Msg::ArchiveArrived(arrived));
+    let op = one_bench(&p.drain());
+    h.say(&p, &op, &older_evidence(widths_search(&hayai, 3)));
+    assert!(h.s.evidence_unavailable("box"));
+    assert_eq!(
+        h.s.autobench.failed.len(),
+        1,
+        "the failure is still on record"
+    );
+    assert_eq!(mode(&h), "update_needed");
+}
+
 /// The older answer is a fact about the machine and its processor version, whatever
 /// recipe it measured: a benchmark by hand of an unsaved edit of the saved row, and an
 /// automatic search whose row was saved with another recipe while it ran, both record

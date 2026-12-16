@@ -529,14 +529,16 @@ that says to update the processor, and never stored. That is no failure: the
 library asks that processor version for no automatic search (full, precision-only
 or a refresh, for any row) until it registers with another version. Settings
 already in force that apply to it stay in use; a row without any runs untuned,
-and the admin page says its benchmark waits for a processor update. A benchmark
+and the admin page says its benchmark waits for a processor update (ahead of an
+earlier failed attempt, whose retry is not asked of it either). A benchmark
 by hand still runs. The mark is about the machine and its version alone, so it
 is set whatever became of the row meanwhile (an unsaved edit, a newer saved
 recipe); only storing a result and the per-row record of Searching again look
 at the recipe. This is remembered in memory, so a restarted server tries once
 more. Its quick estimate, which decides nothing, is read at version 1 too, and
-already says what that version can give: the estimate is kept, the version is
-marked, and no full search follows it. A failed automatic benchmark is asked
+its answer already says what that version can give, with a rate or without one
+(too few pages in the window, say): the version is marked, a valid estimate is
+kept, and no full search follows it. A failed automatic benchmark is asked
 for again after 10 minutes, doubling with each failure in a row up to 6 hours, at
 once when the settings change or the processor comes back as another machine
 (another version or card); after a failed first search the row runs untuned there

@@ -4193,6 +4193,61 @@ mod untimed {
         assert_eq!(done["outcome"], "complete", "{done:#?}");
     }
 
+    /// The preferred format (the candidate in place) is past its 300 s bound: the
+    /// search stops with `not_warm`, and neither its trial nor its contest entry says
+    /// `not_adopted` (that is a challenger's, by the one ordered verdict).
+    #[test]
+    fn a_format_in_place_past_its_bound_is_never_labelled_not_adopted() {
+        let p = contest(|k, i| if is(k, "fp16") && i < 40 { 10.0 } else { 0.1 });
+        let seen = bench(
+            &p,
+            op(row_of("hayai-nova", "auto-speed")),
+            &production(&p.clock),
+        );
+        let fp16 = by_note(&seen, "precision fp16");
+        assert_eq!(fp16["untimed_pass"]["role"], "in_place", "{fp16:#?}");
+        assert_eq!(fp16["untimed_pass"]["complete"], false, "{fp16:#?}");
+        assert!(fp16.get("not_adopted").is_none(), "{fp16:#?}");
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "incomplete", "{done:#?}");
+        assert_eq!(done["reason"], "not_warm", "{done:#?}");
+        for entry in done["precision_trials"].as_array().into_iter().flatten() {
+            assert!(entry.get("not_adopted").is_none(), "{done:#?}");
+        }
+        assert_eq!(
+            done["coverage"]["precision"]["not_adopted"],
+            json!([]),
+            "{done:#?}"
+        );
+    }
+
+    /// A challenger whose runtime fails over to another format and then runs out of its
+    /// bound: the changed runtime comes first in the one ordered verdict, so it is an
+    /// unverified trial, not one that was not adopted, in its trial and in the contest.
+    #[test]
+    fn a_challenger_that_fails_over_then_runs_out_of_time_is_unverified() {
+        let mut p = contest(|k, _| if is(k, "fp32") { 10.0 } else { 0.1 });
+        p.midway = Some(Arc::new(|k: &Key, pages| {
+            (is(k, "fp32") && pages >= 1).then(|| "fp16".to_string())
+        }));
+        let seen = bench(
+            &p,
+            op(row_of("hayai-nova", "auto-speed")),
+            &production(&p.clock),
+        );
+        let fp32 = by_note(&seen, "precision fp32");
+        assert_eq!(fp32["untimed_pass"]["role"], "challenger", "{fp32:#?}");
+        assert_eq!(fp32["untimed_pass"]["complete"], false, "{fp32:#?}");
+        assert_eq!(fp32["precision_after"], "fp16", "{fp32:#?}");
+        assert!(fp32.get("not_adopted").is_none(), "{fp32:#?}");
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "incomplete", "{done:#?}");
+        assert_eq!(done["reason"], "unverified", "{done:#?}");
+        for entry in done["precision_trials"].as_array().into_iter().flatten() {
+            assert!(entry.get("not_adopted").is_none(), "{done:#?}");
+        }
+    }
+
     /// The run's first untimed pass is the trunk's first feed, and counts against the
     /// feed cap as it did there: with a cap of two, one measured feed follows it, however
     /// short its window (the first pass is slow, the pages after it fast and uneven).
