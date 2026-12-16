@@ -57,44 +57,14 @@ fn help_prints_the_help() {
 /// No arguments, headless, a library set up: it serves, in the foreground.
 #[test]
 fn no_arguments_headless_runs_the_configured_library() {
-    use std::io::{Read, Write};
     let env = Env::new();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    env.write_config(&format!(
-        "server:\n  host: 127.0.0.1\n  port: {port}\nocr:\n  local_processing: false\n  autobench: false\n"
-    ));
-    let out_path = env.root().join("noargs.out");
-    let mut child = env
-        .std_cmd()
-        .env("MOKURO_DESKTOP", "0")
-        .stdout(std::fs::File::create(&out_path).unwrap())
-        .stderr(std::fs::File::create(env.root().join("noargs.err")).unwrap())
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let mut up = false;
-    while std::time::Instant::now() < deadline && !up {
-        if let Ok(Some(status)) = child.try_wait() {
-            panic!(
-                "exited ({status}): {}",
-                std::fs::read_to_string(&out_path).unwrap_or_default()
-            );
-        }
-        if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) {
-            let _ = s.write_all(b"GET /api/health HTTP/1.0\r\nHost: x\r\n\r\n");
-            let mut answer = String::new();
-            let _ = s.read_to_string(&mut answer);
-            up = answer.starts_with("HTTP/1.");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    assert!(up, "the configured library was not served");
+    env.write_config(
+        "server:\n  host: 127.0.0.1\n  port: 0\nocr:\n  local_processing: false\n  autobench: false\n",
+    );
+    let mut cmd = env.std_cmd();
+    cmd.env("MOKURO_DESKTOP", "0");
+    // Fails, with its log, unless the configured library answers.
+    common::serve(cmd, env.root().join("noargs.log"));
 }
 
 #[test]
@@ -276,52 +246,16 @@ fn serve_applies_flags_then_hands_over() {
 /// the console at startup: by the config loader and again by the server's log.
 #[test]
 fn serve_says_each_config_warning_once() {
-    use std::io::{Read, Write};
     let env = Env::new();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    env.write_config(&format!(
-        "server:\n  host: 127.0.0.1\n  port: {port}\nocr:\n  local_processing: false\n  autobench: false\n  generations:\n    - {{name: mokuro, engine: mokuro, primary: true, enabled: true}}\n    - {{name: hayai, engine: hayai-nova, detector: ctd, primary: false, enabled: true}}\n"
-    ));
-    let out_path = env.root().join("serve.out");
-    let err_path = env.root().join("serve.err");
-    let mut child = env
-        .std_cmd()
-        .arg("serve")
-        .stdout(std::fs::File::create(&out_path).unwrap())
-        .stderr(std::fs::File::create(&err_path).unwrap())
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let mut up = false;
-    while std::time::Instant::now() < deadline && !up {
-        if let Ok(Some(status)) = child.try_wait() {
-            panic!(
-                "serve exited ({status}): {}{}",
-                std::fs::read_to_string(&out_path).unwrap_or_default(),
-                std::fs::read_to_string(&err_path).unwrap_or_default()
-            );
-        }
-        if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) {
-            let _ = s.write_all(b"GET /api/health HTTP/1.0\r\nHost: x\r\n\r\n");
-            let mut answer = String::new();
-            let _ = s.read_to_string(&mut answer);
-            up = answer.starts_with("HTTP/1.");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    let _ = child.kill();
-    let _ = child.wait();
-    let console = format!(
-        "{}{}",
-        std::fs::read_to_string(&out_path).unwrap(),
-        std::fs::read_to_string(&err_path).unwrap()
+    env.write_config(
+        "server:\n  host: 127.0.0.1\n  port: 0\nocr:\n  local_processing: false\n  autobench: false\n  generations:\n    - {name: mokuro, engine: mokuro, primary: true, enabled: true}\n    - {name: hayai, engine: hayai-nova, detector: ctd, primary: false, enabled: true}\n",
     );
-    assert!(up, "the server never answered: {console}");
+    let mut cmd = env.std_cmd();
+    cmd.arg("serve");
+    let (server, _) = common::serve(cmd, env.root().join("serve.log"));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    drop(server);
+    let console = std::fs::read_to_string(env.root().join("serve.log")).unwrap();
     for warning in [
         "The row is kept but no longer runs",
         "this row now reads with the ppocr-manga detector",

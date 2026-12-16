@@ -87,14 +87,6 @@ fn http(port: u16, method: &str, path: &str, bearer: Option<&str>) -> Option<(u1
     Some((status, body))
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 fn wait<T>(secs: u64, what: &str, mut f: impl FnMut() -> Option<T>) -> T {
     let end = Instant::now() + Duration::from_secs(secs);
     loop {
@@ -103,14 +95,6 @@ fn wait<T>(secs: u64, what: &str, mut f: impl FnMut() -> Option<T>) -> T {
         }
         assert!(Instant::now() < end, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(200));
-    }
-}
-
-struct Killed(std::process::Child);
-impl Drop for Killed {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
     }
 }
 
@@ -136,31 +120,20 @@ fn add_admin(env: &common::Env) {
 #[test]
 fn nothing_installs_before_the_first_run_setup() {
     let env = common::Env::new();
-    let port = free_port();
-    env.write_config(&format!(
-        "server:\n  host: 127.0.0.1\n  port: {port}\nupdate:\n  check: false\nocr:\n  local_processing: true\n  generations:\n    - {{name: hayai, engine: hayai-nova, primary: true, enabled: true}}\n"
-    ));
+    env.write_config(
+        "server:\n  host: 127.0.0.1\n  port: 0\nupdate:\n  check: false\nocr:\n  local_processing: true\n  generations:\n    - {name: hayai, engine: hayai-nova, primary: true, enabled: true}\n",
+    );
     let release = slow_release();
-    let log = env.root().join("serve.log");
-    let out = std::fs::File::create(&log).unwrap();
-    let child = env
-        .std_cmd()
-        .arg("serve")
+    let mut cmd = env.std_cmd();
+    cmd.arg("serve")
         .env("MOKURO_OCR_AUTO_INSTALL", "true")
         .env(
             "MOKURO_BACKEND_MANIFEST",
             format!("http://127.0.0.1:{}/release.json", release.port),
         )
-        .env("MOKURO_MODELS_DOWNLOAD", "0")
-        .stdout(out.try_clone().unwrap())
-        .stderr(out)
-        .spawn()
-        .unwrap();
-    let _server = Killed(child);
-    let show = || std::fs::read_to_string(&log).unwrap_or_default();
-    wait(60, "/api/health", || {
-        http(port, "GET", "/api/health", None).filter(|(s, _)| *s == 200)
-    });
+        .env("MOKURO_MODELS_DOWNLOAD", "0");
+    let (server, _) = common::serve(cmd, env.root().join("serve.log"));
+    let show = || server.log();
     wait(30, "the setup note", || {
         show()
             .contains("the first-run setup decides whether to install it")
@@ -174,36 +147,24 @@ fn nothing_installs_before_the_first_run_setup() {
 #[test]
 fn serves_at_once_while_the_backend_installs_and_a_failure_is_a_problem() {
     let env = common::Env::new();
-    let port = free_port();
-    env.write_config(&format!(
-        "server:\n  host: 127.0.0.1\n  port: {port}\nupdate:\n  check: false\nocr:\n  local_processing: true\n  autobench: false\n  generations:\n    - {{name: hayai, engine: hayai-nova, primary: true, enabled: true}}\n"
-    ));
+    env.write_config(
+        "server:\n  host: 127.0.0.1\n  port: 0\nupdate:\n  check: false\nocr:\n  local_processing: true\n  autobench: false\n  generations:\n    - {name: hayai, engine: hayai-nova, primary: true, enabled: true}\n",
+    );
     // Set up already (an admin exists): automatic installs start with the server.
     add_admin(&env);
     let release = slow_release();
-    let log = env.root().join("serve.log");
-    let out = std::fs::File::create(&log).unwrap();
     let started = Instant::now();
-    let child = env
-        .std_cmd()
-        .arg("serve")
+    let mut cmd = env.std_cmd();
+    cmd.arg("serve")
         .env("MOKURO_OCR_AUTO_INSTALL", "true")
         .env(
             "MOKURO_BACKEND_MANIFEST",
             format!("http://127.0.0.1:{}/release.json", release.port),
         )
-        .env("MOKURO_MODELS_DOWNLOAD", "0")
-        .stdout(out.try_clone().unwrap())
-        .stderr(out)
-        .spawn()
-        .unwrap();
-    let _server = Killed(child);
-    let show = || std::fs::read_to_string(&log).unwrap_or_default();
-
+        .env("MOKURO_MODELS_DOWNLOAD", "0");
     // The server answers while the install hangs on its download.
-    wait(60, "/api/health", || {
-        http(port, "GET", "/api/health", None).filter(|(s, _)| *s == 200)
-    });
+    let (server, port) = common::serve(cmd, env.root().join("serve.log"));
+    let show = || server.log();
     let up = started.elapsed();
     wait(30, "the install to reach the release", || {
         (release.hits.load(Ordering::SeqCst) > 0).then_some(())
@@ -232,7 +193,7 @@ fn serves_at_once_while_the_backend_installs_and_a_failure_is_a_problem() {
 
     // The download fails: a problem ("needs you") with a retry.
     release.release.store(true, Ordering::SeqCst);
-    let s = wait(60, "the failed install", || {
+    let s = wait(30, "the failed install", || {
         let s = status(&control);
         (s["install"]["state"] == "failed").then_some(s)
     });
@@ -255,10 +216,10 @@ fn serves_at_once_while_the_backend_installs_and_a_failure_is_a_problem() {
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["installing"], true, "{v}");
     let hits = release.hits.load(Ordering::SeqCst);
-    wait(60, "the retry to reach the release", || {
+    wait(30, "the retry to reach the release", || {
         (release.hits.load(Ordering::SeqCst) > hits).then_some(())
     });
-    wait(60, "the retry to fail again", || {
+    wait(30, "the retry to fail again", || {
         (status(&control)["install"]["state"] == "failed").then_some(())
     });
     // The server never stopped answering.
@@ -271,33 +232,25 @@ fn serves_at_once_while_the_backend_installs_and_a_failure_is_a_problem() {
 #[test]
 fn an_install_the_setup_asked_for_goes_on_after_a_restart() {
     let env = common::Env::new();
-    let port = free_port();
-    env.write_config(&format!(
-        "server:\n  host: 127.0.0.1\n  port: {port}\nupdate:\n  check: false\nocr:\n  local_processing: true\n  autobench: false\n  generations:\n    - {{name: hayai, engine: hayai-nova, primary: true, enabled: true}}\n"
-    ));
+    env.write_config(
+        "server:\n  host: 127.0.0.1\n  port: 0\nupdate:\n  check: false\nocr:\n  local_processing: true\n  autobench: false\n  generations:\n    - {name: hayai, engine: hayai-nova, primary: true, enabled: true}\n",
+    );
     add_admin(&env);
     let backends = env.storage().join("backends");
     std::fs::create_dir_all(&backends).unwrap();
     std::fs::write(backends.join(".install-request.json"), r#"{"asked": true}"#).unwrap();
     let release = slow_release();
-    let log = env.root().join("serve.log");
-    let out = std::fs::File::create(&log).unwrap();
-    let child = env
-        .std_cmd()
-        .arg("serve")
+    let mut cmd = env.std_cmd();
+    cmd.arg("serve")
         .env("MOKURO_OCR_AUTO_INSTALL", "false")
         .env(
             "MOKURO_BACKEND_MANIFEST",
             format!("http://127.0.0.1:{}/release.json", release.port),
         )
-        .env("MOKURO_MODELS_DOWNLOAD", "0")
-        .stdout(out.try_clone().unwrap())
-        .stderr(out)
-        .spawn()
-        .unwrap();
-    let _server = Killed(child);
-    let show = || std::fs::read_to_string(&log).unwrap_or_default();
-    wait(60, "the asked-for install to reach the release", || {
+        .env("MOKURO_MODELS_DOWNLOAD", "0");
+    let (server, _) = common::serve(cmd, env.root().join("serve.log"));
+    let show = || server.log();
+    wait(30, "the asked-for install to reach the release", || {
         (release.hits.load(Ordering::SeqCst) > 0).then_some(())
     });
     assert!(
@@ -320,10 +273,9 @@ fn an_install_the_setup_asked_for_goes_on_after_a_restart() {
 #[test]
 fn an_asked_install_that_kept_failing_waits_for_retry() {
     let env = common::Env::new();
-    let port = free_port();
-    env.write_config(&format!(
-        "server:\n  host: 127.0.0.1\n  port: {port}\nupdate:\n  check: false\nocr:\n  local_processing: true\n  autobench: false\n  generations:\n    - {{name: hayai, engine: hayai-nova, primary: true, enabled: true}}\n"
-    ));
+    env.write_config(
+        "server:\n  host: 127.0.0.1\n  port: 0\nupdate:\n  check: false\nocr:\n  local_processing: true\n  autobench: false\n  generations:\n    - {name: hayai, engine: hayai-nova, primary: true, enabled: true}\n",
+    );
     add_admin(&env);
     let backends = env.storage().join("backends");
     std::fs::create_dir_all(&backends).unwrap();
@@ -333,24 +285,17 @@ fn an_asked_install_that_kept_failing_waits_for_retry() {
     )
     .unwrap();
     let release = slow_release();
-    let log = env.root().join("serve.log");
-    let out = std::fs::File::create(&log).unwrap();
-    let child = env
-        .std_cmd()
-        .arg("serve")
+    let mut cmd = env.std_cmd();
+    cmd.arg("serve")
         .env("MOKURO_OCR_AUTO_INSTALL", "false")
         .env(
             "MOKURO_BACKEND_MANIFEST",
             format!("http://127.0.0.1:{}/release.json", release.port),
         )
-        .env("MOKURO_MODELS_DOWNLOAD", "0")
-        .stdout(out.try_clone().unwrap())
-        .stderr(out)
-        .spawn()
-        .unwrap();
-    let _server = Killed(child);
-    let show = || std::fs::read_to_string(&log).unwrap_or_default();
-    wait(60, "the stopped install to be said", || {
+        .env("MOKURO_MODELS_DOWNLOAD", "0");
+    let (server, _) = common::serve(cmd, env.root().join("serve.log"));
+    let show = || server.log();
+    wait(30, "the stopped install to be said", || {
         show()
             .contains("failed 3 times, so Bunko stopped trying it by itself")
             .then_some(())
@@ -387,10 +332,9 @@ fn doctor_backend_problem(status: &serde_json::Value) -> Option<String> {
 #[test]
 fn a_processor_reads_as_installing_without_the_install_ocr_problem() {
     let env = common::Env::new();
-    let port = free_port();
-    env.write_config(&format!(
-        "server:\n  host: 127.0.0.1\n  port: {port}\nupdate:\n  check: false\nocr:\n  local_processing: false\n"
-    ));
+    env.write_config(
+        "server:\n  host: 127.0.0.1\n  port: 0\nupdate:\n  check: false\nocr:\n  local_processing: false\n",
+    );
     add_admin(&env);
     let out = env
         .std_cmd()
@@ -406,20 +350,9 @@ fn a_processor_reads_as_installing_without_the_install_ocr_problem() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", common::stderr(&out));
-    let library_log = env.root().join("serve.log");
-    let out = std::fs::File::create(&library_log).unwrap();
-    let library = env
-        .std_cmd()
-        .arg("serve")
-        .env("MOKURO_CONTROL", "off")
-        .stdout(out.try_clone().unwrap())
-        .stderr(out)
-        .spawn()
-        .unwrap();
-    let _library = Killed(library);
-    wait(60, "the library's /api/health", || {
-        http(port, "GET", "/api/health", None).filter(|(s, _)| *s == 200)
-    });
+    let mut cmd = env.std_cmd();
+    cmd.arg("serve").env("MOKURO_CONTROL", "off");
+    let (_library, port) = common::serve(cmd, env.root().join("serve.log"));
 
     let storage = env.root().join("processor");
     let config = env.root().join("processor.yaml");
@@ -432,26 +365,19 @@ fn a_processor_reads_as_installing_without_the_install_ocr_problem() {
     )
     .unwrap();
     let release = slow_release();
-    let log = env.root().join("processor.log");
-    let out = std::fs::File::create(&log).unwrap();
-    let child = env
-        .std_cmd()
-        .args(["processor", "serve", "--config"])
+    let mut cmd = env.std_cmd();
+    cmd.args(["processor", "serve", "--config"])
         .arg(&config)
         .env("MOKURO_OCR_AUTO_INSTALL", "true")
         .env(
             "MOKURO_BACKEND_MANIFEST",
             format!("http://127.0.0.1:{}/release.json", release.port),
         )
-        .env("MOKURO_MODELS_DOWNLOAD", "0")
-        .stdout(out.try_clone().unwrap())
-        .stderr(out)
-        .spawn()
-        .unwrap();
-    let _processor = Killed(child);
-    let show = || std::fs::read_to_string(&log).unwrap_or_default();
+        .env("MOKURO_MODELS_DOWNLOAD", "0");
+    let processor = common::Running::spawn(cmd, env.root().join("processor.log"));
+    let show = || processor.log();
 
-    let control = wait(60, "the processor's .control.json", || {
+    let control = wait(30, "the processor's .control.json", || {
         bunko_control::read_control_file(&storage)
     });
     let status = || -> serde_json::Value {
@@ -462,7 +388,7 @@ fn a_processor_reads_as_installing_without_the_install_ocr_problem() {
     };
     // Every status while it installs: no install-ocr problem; once registered with the
     // library, the state is "installing", not "idle".
-    let s = wait(60, "the processor to read as installing", || {
+    let s = wait(30, "the processor to read as installing", || {
         let s = status();
         if let Some(p) = doctor_backend_problem(&s) {
             panic!(
@@ -484,7 +410,7 @@ fn a_processor_reads_as_installing_without_the_install_ocr_problem() {
     // The download fails: the install's own problem (with a retry), still not the
     // doctor's, and the processor is no longer installing.
     release.release.store(true, Ordering::SeqCst);
-    let s = wait(60, "the failed install", || {
+    let s = wait(30, "the failed install", || {
         let s = status();
         (s["install"]["state"] == "failed").then_some(s)
     });
