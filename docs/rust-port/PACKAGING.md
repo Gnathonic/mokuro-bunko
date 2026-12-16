@@ -157,7 +157,9 @@ Why these choices:
   libstdc++.so.6 (GLIBCXX 3.4.21). `scripts/old-cpu-check.sh` runs a Linux build's
   `--version` and `doctor` under QEMU's baseline `qemu64` CPU (ci.yml's Linux test job,
   and the release build's `old-cpu-linux` job on the shipped archive), so start-up code
-  that needs a newer CPU fails CI again. The archive is cached per machine in
+  that needs a newer CPU fails CI if it comes back. QEMU gets Debian's system libraries
+  (`QEMU_IMAGE=debian:trixie-slim`), not the runner's, which may be built for a newer
+  CPU themselves. The archive is cached per machine in
   `<user cache>/mokuro-bunko/build/onnxruntime` (`BUNKO_ORT_CACHE` overrides; an offline
   build puts the archive there by hand). Builds with a GPU execution provider (`--ep`,
   unreleased) get the same CPU library on these targets.

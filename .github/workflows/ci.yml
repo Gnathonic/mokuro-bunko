@@ -112,13 +112,17 @@ jobs:
       - run: cargo run --locked -p xtask -- suite --report-only --fresh
       # The program starts, and loads ONNX Runtime, on a baseline x86-64 CPU (QEMU's
       # qemu64 model: no SSE4, AVX, AVX2 or BMI): nothing that needs a newer CPU may run
-      # at start-up (docs/rust-port/PACKAGING.md, "ONNX Runtime on x86_64").
+      # at start-up (docs/rust-port/PACKAGING.md, "ONNX Runtime on x86_64"). Against
+      # Debian's baseline libraries: the runner's own may be built for a newer CPU.
       - name: old-CPU start-up (QEMU -cpu qemu64)
         if: runner.os == 'Linux'
+        env:
+          QEMU_IMAGE: debian:trixie-slim
         run: |
           set -eux
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends qemu-user
+          readelf -n /lib/x86_64-linux-gnu/libc.so.6 | grep -i 'isa needed' || true
           cargo build --locked -p mokuro-bunko --bin mokuro-bunko
           scripts/old-cpu-check.sh target/debug/mokuro-bunko
 

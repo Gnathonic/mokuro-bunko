@@ -289,11 +289,16 @@ jobs:
         with:
           name: dist-linux-x64
           path: dist
+      # Against Debian's baseline libraries: the runner's own may be built for a newer
+      # CPU (scripts/old-cpu-check.sh).
       - name: --version and doctor under QEMU -cpu qemu64
+        env:
+          QEMU_IMAGE: debian:trixie-slim
         run: |
           set -eux
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends qemu-user
+          readelf -n /lib/x86_64-linux-gnu/libc.so.6 | grep -i 'isa needed' || true
           mkdir -p "$RUNNER_TEMP/x"
           tar -xzf dist/mokuro-bunko-*-linux-x64.tar.gz -C "$RUNNER_TEMP/x"
           scripts/old-cpu-check.sh "$(echo "$RUNNER_TEMP"/x/mokuro-bunko-*/mokuro-bunko)"

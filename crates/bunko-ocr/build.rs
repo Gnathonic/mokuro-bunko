@@ -194,7 +194,24 @@ fn cached_archive(dist: &Dist) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// [`download_once`], tried up to four times: GitHub's release downloads answer with an
+/// occasional 5xx or a dropped connection.
 fn download(url: &str) -> Result<Vec<u8>, String> {
+    let mut last = String::new();
+    for wait in [0, 2, 5, 10] {
+        if wait > 0 {
+            println!("cargo:warning=bunko-ocr: {last}; trying again in {wait} s");
+            std::thread::sleep(std::time::Duration::from_secs(wait));
+        }
+        match download_once(url) {
+            Ok(bytes) => return Ok(bytes),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+fn download_once(url: &str) -> Result<Vec<u8>, String> {
     let resp = ureq::get(url).call().map_err(|e| format!("{url}: {e}"))?;
     let mut bytes = Vec::new();
     resp.into_body()
