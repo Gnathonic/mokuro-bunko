@@ -373,6 +373,10 @@ fn format_contest(tried: &Value, keep: bool) -> Option<Value> {
         if let Some(n) = t.get("trial").and_then(Value::as_u64) {
             entry["trial"] = json!(n);
         }
+        // A challenger not warm in time: its zero is no rate, and is said so.
+        if t.get("not_adopted").and_then(Value::as_bool) == Some(true) {
+            entry["not_adopted"] = json!(true);
+        }
         out.push(entry);
     }
     Some(Value::Array(out))

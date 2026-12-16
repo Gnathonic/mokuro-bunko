@@ -4800,7 +4800,7 @@ mod quick {
                    "pages_measured": (r * 5.0).round() as u64 + 1})
         });
         detail(json!({
-            "evidence": 1, "mode": "quick", "outcome": "estimate",
+            "evidence": bunko_proto::BENCH_EVIDENCE, "mode": "quick", "outcome": "estimate",
             "reason": if rate.is_some() { serde_json::Value::Null } else { json!("sparse") },
             "estimate": estimate, "precision": "fp32", "best": null, "baseline": null,
             "request": {"bid": op.bid, "precision_only": false,
@@ -5659,6 +5659,127 @@ mod quick {
         );
     }
 
+    /// A valid estimate at evidence 1, asked for at the current evidence: that says
+    /// what this processor version can give. The estimate is kept and shown, its
+    /// volumes run, and no full search follows it, after a finished volume, on idle
+    /// ticks, nor for a second row. Registered with another version, it is asked again.
+    #[test]
+    fn an_older_quick_answer_keeps_its_estimate_and_asks_no_full_search() {
+        let mut h = harness(vec![primary(), layer("g-2", "fast")]);
+        h.s.settings.autobench = true;
+        for v in 1..=3 {
+            h.add(&format!("A/V{v}.cbz"), 2);
+        }
+        h.at(0.0);
+        let connect = |h: &mut H, version: &str| {
+            let catalog = json!({"engines": ENGINES, "detectors": ["ppocr-manga"],
+                "devices": [{"id": "cpu", "label": "CPU"}],
+                "engine_revisions": current_revisions(ENGINES)});
+            let host = json!({"cpu": "Test CPU (8 cores)", "backend": "cpu",
+                "version": version, "bench_modes": ["quick"]});
+            h.connect_host("box", 1, catalog, host)
+        };
+        // Serve what the processor is sent for `rounds` seconds from `t`: estimates at
+        // `evidence`, full searches kept, volumes started and finished.
+        let serve = |h: &mut H, p: &mut Proc, t: f64, rounds: u32, evidence: u32| {
+            let mut log = Vec::new();
+            let mut rows: std::collections::HashMap<String, String> = Default::default();
+            for i in 0..rounds {
+                h.at(t + f64::from(i));
+                let mut pending: std::collections::VecDeque<Op> = p.drain().into();
+                while let Some(op) = pending.pop_front() {
+                    match op {
+                        Op::Bench(b) if b.mode.is_some() => {
+                            log.push(format!("quick {}", b.spec.id));
+                            let mut done = said(&b, Some(4.0));
+                            done.insert("evidence".into(), json!(evidence));
+                            h.event(
+                                p,
+                                Event::BenchReady {
+                                    bid: b.bid.clone(),
+                                    detail: detail(json!({"startup_seconds": 1.0, "pages": 32,
+                                        "tunable": false, "stage_device": {"engine": "cpu"},
+                                        "stage_workers": {"engine": 1}, "mode": "quick"})),
+                                },
+                            );
+                            h.event(
+                                p,
+                                Event::BenchDone {
+                                    bid: b.bid.clone(),
+                                    detail: done,
+                                },
+                            );
+                        }
+                        Op::Bench(b) => {
+                            log.push(format!("full {}", b.spec.id));
+                            full_answer(h, p, &b);
+                        }
+                        Op::OpenSession { sid, generation } => {
+                            rows.insert(sid.clone(), generation.id.clone());
+                            h.event(p, ready(&sid));
+                        }
+                        Op::Volume(v) => {
+                            let row = rows.get(&v.sid).cloned().unwrap_or_default();
+                            log.push(format!("volume {row} {}", v.volume_title));
+                            h.event(p, started(&v.sid, &v.claim, 2));
+                            h.done(p, &v.sid, &v.claim, &v.sidecar_name, 2, 1.0);
+                        }
+                        _ => {}
+                    }
+                    pending.extend(p.drain());
+                }
+            }
+            log
+        };
+        let mut p = connect(&mut h, "0.8.0-old");
+        let log = serve(&mut h, &mut p, 0.0, 40, 1);
+        assert_eq!(
+            log.first().map(String::as_str),
+            Some("quick g-1"),
+            "{log:#?}"
+        );
+        assert!(
+            log.iter().filter(|l| l.starts_with("volume")).count() >= 3,
+            "its volumes ran: {log:#?}"
+        );
+        assert!(
+            log.iter()
+                .all(|l| l == "quick g-1" || l.starts_with("volume")),
+            "no full search, no estimate of the second row: {log:#?}"
+        );
+        assert_eq!(
+            log.iter().filter(|l| *l == "quick g-1").count(),
+            1,
+            "{log:#?}"
+        );
+        assert!(h.s.evidence_unavailable("box"));
+        assert!(h.s.autobench.failed.is_empty());
+        let got = h.s.bench_get("g-1", "box");
+        assert_eq!(got["quick_estimate"]["state"], "estimate", "kept: {got:#}");
+        assert_eq!(
+            got["quick_estimate"]["full_search"], "update_needed",
+            "{got:#}"
+        );
+        // Another version: asked again (with a volume to run).
+        h.s.handle(Msg::Drop {
+            pid: p.pid.clone(),
+            reason: "updated".into(),
+        });
+        let arrived = h.add("A/V4.cbz", 2);
+        h.s.handle(Msg::ArchiveArrived(arrived));
+        let mut p = connect(&mut h, "0.8.1-new");
+        assert!(!h.s.evidence_unavailable("box"));
+        let log = serve(&mut h, &mut p, 100.0, 40, bunko_proto::BENCH_EVIDENCE);
+        assert!(
+            log.iter().any(|l| l == "full g-1" || l == "quick g-1"),
+            "asked again: {log:#?}"
+        );
+        assert!(
+            log.iter().any(|l| l.ends_with("g-2")),
+            "the second row too: {log:#?}"
+        );
+    }
+
     /// The answer is checked before it is shown; one that does not pass is no
     /// estimate, and no failure.
     #[test]
@@ -5978,7 +6099,7 @@ mod quick {
             estimate.extend(q.to_map());
             let said = |estimate: &serde_json::Map<String, serde_json::Value>| {
                 detail(json!({
-                    "evidence": 1, "mode": "quick", "outcome": "estimate", "feeds": 2,
+                    "evidence": bunko_proto::BENCH_EVIDENCE, "mode": "quick", "outcome": "estimate", "feeds": 2,
                     "estimate": estimate, "precision": "fp16",
                     "request": {"bid": "b-1", "precision_only": false, "spec": spec, "mode": "quick"},
                 }))

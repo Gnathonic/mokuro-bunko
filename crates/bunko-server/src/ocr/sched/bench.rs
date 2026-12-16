@@ -1649,11 +1649,9 @@ impl Scheduler {
         // Answered at older evidence than asked for (by hand or automatically): that
         // processor version cannot give a result this server keeps. Not a failure: no
         // automatic search is asked of it again until it registers with another version.
-        let old_evidence = run
-            .data
-            .get("answered_evidence")
-            .and_then(Value::as_u64)
-            .filter(|_| run.unsaved.is_none() && self.bench_superseded(&run).is_none());
+        // A fact about the machine and its version, whatever the recipe it measured: the
+        // recipe guards stay on storing a result and on the row's persisted record below.
+        let old_evidence = run.data.get("answered_evidence").and_then(Value::as_u64);
         if let Some(answered) = old_evidence {
             self.note_old_evidence(machine, answered);
         }
@@ -1891,6 +1889,16 @@ impl Scheduler {
                     run.ready.as_ref(),
                     run.oversized,
                 );
+                // A valid estimate at older evidence than asked for already says what
+                // this processor version can give: no full search is asked of it
+                // ([`Self::evidence_unavailable`]); the estimate itself is kept.
+                let answered = detail.get("evidence").and_then(Value::as_u64);
+                if checked.is_ok()
+                    && let Some(answered) =
+                        answered.filter(|v| *v < u64::from(bunko_proto::BENCH_EVIDENCE))
+                {
+                    self.note_old_evidence(&machine, answered);
+                }
                 if let Some(run) = self
                     .bench
                     .lines
@@ -2830,6 +2838,11 @@ fn bench_progress(run: &mut BenchRun, detail: &Map<String, Value>) {
             .map_or(Value::Null, Value::String),
     );
     progress.insert("pass_index".into(), field("pass_index"));
+    // An untimed pass: warming up, nothing measured yet.
+    progress.insert(
+        "warming".into(),
+        json!(detail.get("warming").and_then(Value::as_bool) == Some(true)),
+    );
     progress.insert("window_seconds".into(), field("window_seconds"));
     progress.insert("pages_measured".into(), field("pages_measured"));
     progress

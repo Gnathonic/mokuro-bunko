@@ -716,6 +716,9 @@ impl Scheduler {
                 "off"
             } else if self.autobench.failed.contains_key(&key) {
                 "failed"
+            } else if self.evidence_unavailable(&machine.name) {
+                // Nothing is asked of this processor version: it waits for an update.
+                "update_needed"
             } else {
                 "pending"
             };

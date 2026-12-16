@@ -368,8 +368,13 @@ struct UntimedPass {
     pages: usize,
     /// From its start to its last page (or to where it was stopped).
     seconds: f64,
-    /// It was not over within its bound: the trial decides nothing.
+    /// Its bound went by before its announced last page came, and nothing else went
+    /// wrong: the trial decides nothing (the candidate in place), or is not adopted (a
+    /// challenger).
     not_warm: bool,
+    /// It ended short of its announced pages without its bound going by (a volume
+    /// that failed, a runner that stopped): a failed measurement.
+    failed: bool,
     /// Its bound, from its first page: [`BenchConfig::warm_limit`] for the candidate in
     /// place, [`challenger_bound`] for a challenger.
     bound: f64,
@@ -397,6 +402,8 @@ impl Trial {
             Some(evidence::UNVERIFIED)
         } else if self.failed_pages > 0 {
             Some(evidence::FAILED_PAGES)
+        } else if self.untimed.as_ref().is_some_and(|u| u.failed) {
+            Some(evidence::MEASUREMENT_FAILED)
         } else if let Some(u) = self.untimed.as_ref().filter(|u| u.not_warm) {
             Some(if u.challenger {
                 evidence::NOT_ADOPTED
@@ -459,7 +466,7 @@ impl Trial {
                 json!({
                     "pages": u.pages,
                     "seconds": r3(u.seconds),
-                    "complete": !u.not_warm,
+                    "complete": !u.not_warm && !u.failed,
                     "bound_seconds": r3(u.bound),
                     "role": if u.challenger { "challenger" } else { "in_place" },
                 }),
@@ -653,8 +660,14 @@ struct Fed {
     started: usize,
     /// Pages its volumes said they hold (`Started`), summed: the runner's own count.
     announced_pages: usize,
-    /// It ran under a bound ([`BenchConfig::warm_limit`]) and went past it.
+    /// It ran under a bound and went past it before its announced last page came
+    /// (latched: [`BenchRun::feed`]).
     past_bound: bool,
+    /// It ran under a bound and its announced last page came within it (latched when
+    /// that page came: clean-up after it cannot undo it).
+    settled: bool,
+    /// When it went past its bound, from its start.
+    expired_after: Option<f64>,
 }
 
 /// A quick estimate as measured: the verdict, the feeds it took, and what the window
@@ -758,6 +771,9 @@ pub struct BenchRun<'a> {
     /// The bound of the trial about to run when it is a challenger's
     /// ([`Self::challenge`]); None: the candidate in place's, [`BenchConfig::warm_limit`].
     challenge: Option<f64>,
+    /// The sample's length as the runner announced it in its last feed (`Started`;
+    /// 0: none yet): what a challenger's bound is reckoned on.
+    runner_pages: AtomicUsize,
     /// `bench_ready` was said: a later model load is reported as `loading`.
     ready_said: bool,
     /// The phase last reported (`loading` / `measuring`), so each is said once.
@@ -820,6 +836,7 @@ impl<'a> BenchRun<'a> {
             carried: AtomicUsize::new(1),
             warm: BTreeSet::new(),
             challenge: None,
+            runner_pages: AtomicUsize::new(0),
             ready_said: false,
             phase_said: Mutex::new("loading"),
             cut: None,
@@ -1100,8 +1117,12 @@ impl<'a> BenchRun<'a> {
         let next = AtomicUsize::new(0);
         let started_volumes = AtomicUsize::new(0);
         let announced_pages = AtomicUsize::new(0);
-        // Past the bound (latched: a page that comes later does not undo it).
+        // Under a bound, the pass is decided once, under the emission lock: settled when
+        // its announced last page comes within the bound, past it when a page or the
+        // watcher finds the bound gone by first. Neither is undone.
         let past_bound = std::sync::atomic::AtomicBool::new(false);
+        let settled = std::sync::atomic::AtomicBool::new(false);
+        let expired_after: Mutex<Option<f64>> = Mutex::new(None);
         let run_cancel = self.cancel.child_token();
         let threads = runner.overlap().clamp(1, 2).min(repeat.max(1));
         let running = AtomicUsize::new(threads);
@@ -1120,12 +1141,22 @@ impl<'a> BenchRun<'a> {
             let now = self.since_origin();
             list.push(now);
             // The bound runs from the first page: the page that comes past it (the one
-            // that would complete the pass included) is past it.
+            // that would complete the pass included) is past it; the announced last page
+            // within it settles the pass.
             if let (Some(limit), Some(first)) = (bound, list.first())
-                && now > first + limit
+                && !settled.load(Ordering::SeqCst)
+                && !past_bound.load(Ordering::SeqCst)
             {
-                past_bound.store(true, Ordering::SeqCst);
-                run_cancel.cancel();
+                if now > first + limit {
+                    past_bound.store(true, Ordering::SeqCst);
+                    *expired_after.lock() = Some(now - started);
+                    run_cancel.cancel();
+                } else {
+                    let announced = announced_pages.load(Ordering::SeqCst);
+                    if announced > 0 && list.len() >= announced {
+                        settled.store(true, Ordering::SeqCst);
+                    }
+                }
             }
             volumes.lock().push(volume);
             // The window is full: the rest of the feed is not needed.
@@ -1174,16 +1205,27 @@ impl<'a> BenchRun<'a> {
             detail.insert("stage_workers".into(), Value::Object(stage_workers.clone()));
             // A quick window's rate is its in-feed rate, known at its verdict: none
             // is said before it (this one would count the pauses between feeds).
+            // An untimed pass (under a bound) measures nothing: it says it is warming
+            // up, and its pages, no rate.
+            let warming = bound.is_some();
+            if warming {
+                detail.insert("warming".into(), json!(true));
+            }
             detail.insert(
                 "pages_per_second".into(),
-                if quick_limit.is_some() {
+                if quick_limit.is_some() || warming {
                     Value::Null
                 } else {
                     r4(running.pages_per_second)
                 },
             );
-            detail.insert("window_seconds".into(), r3(running.window_seconds));
-            detail.insert("pages_measured".into(), json!(running.pages_measured));
+            if warming {
+                detail.insert("window_seconds".into(), Value::Null);
+                detail.insert("pages_measured".into(), Value::Null);
+            } else {
+                detail.insert("window_seconds".into(), r3(running.window_seconds));
+                detail.insert("pages_measured".into(), json!(running.pages_measured));
+            }
             drop(list);
             self.emit(Event::BenchProgress {
                 bid: self.bid(),
@@ -1213,20 +1255,31 @@ impl<'a> BenchRun<'a> {
             run_cancel.cancel();
         };
         // The bound when no page comes: from the first page, or from the start when
-        // there is none yet.
-        let bound_passed = |limit: f64| {
-            let from = mine.lock().first().copied().unwrap_or(started);
-            self.since_origin() > from + limit
+        // there is none yet. Only a pass still pending expires (read under the emission
+        // lock): one whose announced last page came in time stays settled through its
+        // clean-up.
+        let expire_pending = |limit: f64| {
+            let list = mine.lock();
+            if settled.load(Ordering::SeqCst) || past_bound.load(Ordering::SeqCst) {
+                return true;
+            }
+            let from = list.first().copied().unwrap_or(started);
+            let now = self.since_origin();
+            if now > from + limit {
+                past_bound.store(true, Ordering::SeqCst);
+                *expired_after.lock() = Some(now - started);
+                run_cancel.cancel();
+                return true;
+            }
+            false
         };
         std::thread::scope(|scope| {
             if let (Some(limit), Some(every)) = (bound, self.config.quick_watch) {
-                let (running, run_cancel, past_bound, bound_passed) =
-                    (&running, &run_cancel, &past_bound, &bound_passed);
+                let (running, run_cancel, expire_pending) =
+                    (&running, &run_cancel, &expire_pending);
                 let watcher = std::thread::Builder::new().spawn_scoped(scope, move || {
                     while running.load(Ordering::SeqCst) > 0 && !run_cancel.is_cancelled() {
-                        if bound_passed(limit) {
-                            past_bound.store(true, Ordering::SeqCst);
-                            run_cancel.cancel();
+                        if expire_pending(limit) {
                             return;
                         }
                         std::thread::sleep(every);
@@ -1349,14 +1402,23 @@ impl<'a> BenchRun<'a> {
                 self.op.bid
             );
         }
+        let started_volumes = started_volumes.into_inner();
+        let announced_pages = announced_pages.into_inner();
+        // The sample's length as the runner counts it (its own member selection).
+        if started_volumes > 0 && announced_pages > 0 {
+            self.runner_pages
+                .store(announced_pages / started_volumes, Ordering::SeqCst);
+        }
         Ok(Some(Fed {
             seconds,
             emissions: mine,
             volumes: volumes.into_inner(),
             failed_pages: failed,
-            started: started_volumes.into_inner(),
-            announced_pages: announced_pages.into_inner(),
+            started: started_volumes,
+            announced_pages,
             past_bound: past_bound.into_inner(),
+            settled: settled.into_inner(),
+            expired_after: expired_after.into_inner(),
         }))
     }
 
@@ -1387,6 +1449,8 @@ impl<'a> BenchRun<'a> {
         // Where the last trial's feeds ended: the rate moves little between settings.
         let mut repeat = self.carried.load(Ordering::SeqCst).max(1);
         let mut feeds = 0usize;
+        // The trunk's first feed read untimed: it counts against the cap.
+        let mut sizing_feed = 0usize;
         let warmed = self.new_gpu_config();
         let mut untimed = None;
         let challenger = self.challenge.is_some();
@@ -1401,46 +1465,54 @@ impl<'a> BenchRun<'a> {
                 );
                 return Ok(None);
             };
-            seconds += fed.seconds;
+            // One verdict on the pass, in order: settled within its bound; else a
+            // failure (failed pages, or short of its pages with the bound not gone by);
+            // else its bound went by (latched), and nothing else is wrong.
+            let complete = fed.settled && fed.started > 0 && fed.failed_pages == 0;
+            let expired = !complete && fed.past_bound && fed.failed_pages == 0;
+            let failed = !complete && !expired;
+            // A pass stopped at its bound took until then, whatever it emitted.
+            let pass_seconds = fed.expired_after.unwrap_or(fed.seconds);
+            seconds += pass_seconds;
             failed_pages += fed.failed_pages;
-            let complete = !fed.past_bound
-                && fed.started > 0
-                && fed.emissions.len() >= fed.announced_pages.max(1);
             let pass = UntimedPass {
                 pages: fed.emissions.len(),
-                seconds: fed.seconds,
-                not_warm: !complete,
+                seconds: pass_seconds,
+                not_warm: expired,
+                failed,
                 bound,
                 challenger,
             };
-            if !complete && challenger {
+            if failed {
                 tracing::warn!(
-                    "benchmark {} trial {trial}: a challenger whose GPU side is new to the benchmark; its untimed pass over the sample was not over within {bound:.0}s of its first page ({} of {} page(s) in {:.1}s); it is not adopted and what is in place stays",
+                    "benchmark {} trial {trial}: its untimed pass over the sample failed ({} of {} page(s), {} failed, in {pass_seconds:.1}s); it is a failed measurement",
                     self.op.bid,
                     fed.emissions.len(),
                     fed.announced_pages,
-                    fed.seconds
+                    fed.failed_pages,
                 );
-            } else if !complete {
+            } else if expired && challenger {
                 tracing::warn!(
-                    "benchmark {} trial {trial}: its GPU side is new to the benchmark, and its untimed pass over the sample was not over within {bound:.0}s of its first page ({} of {} page(s) in {:.1}s); it decides nothing (a smaller sample would fit)",
+                    "benchmark {} trial {trial}: a challenger whose GPU side is new to the benchmark; its untimed pass over the sample was not over within {bound:.0}s of its first page ({} of {} page(s) in {pass_seconds:.1}s); it is not adopted and what is in place stays",
                     self.op.bid,
                     fed.emissions.len(),
                     fed.announced_pages,
-                    fed.seconds
+                );
+            } else if expired {
+                tracing::warn!(
+                    "benchmark {} trial {trial}: its GPU side is new to the benchmark, and its untimed pass over the sample was not over within {bound:.0}s of its first page ({} of {} page(s) in {pass_seconds:.1}s); it decides nothing (a smaller sample would fit the bound)",
+                    self.op.bid,
+                    fed.emissions.len(),
+                    fed.announced_pages,
                 );
             }
             if !complete {
-                let report = self
-                    .current
-                    .as_ref()
-                    .and_then(|l| l.runner.stats())
-                    .map(|now| now.since(mark.as_ref()))
-                    .unwrap_or_default();
+                // Nothing was measured: no stage reading either (the discarded pass's
+                // is not this trial's).
                 return Ok(Some(Measured {
                     seconds,
                     window: bench_window(&[], 0, 0, rules.short_window_seconds),
-                    report,
+                    report: PipelineReport::default(),
                     failed_pages,
                     cut_by_deadline: false,
                     untimed: Some(pass),
@@ -1457,9 +1529,13 @@ impl<'a> BenchRun<'a> {
             // The statistics are the measured feeds' alone.
             mark = self.current.as_ref().and_then(|l| l.runner.stats());
             if repeat == 1 {
-                // The trunk's first feed: its rate sizes the next one as it did there.
+                // The trunk's first feed: its rate sizes the next one as it did there,
+                // and it counts against the feed cap as it did there (its pages stay out
+                // of the window and the joined fallback).
                 let grown = sized_repeat(self.pages, &fed.emissions, fed.seconds, repeat, rules);
                 self.carried.store(grown.max(repeat), Ordering::SeqCst);
+                // One measured feed always follows (the pass is never the measurement).
+                sizing_feed = 1;
                 repeat = grown;
             }
         }
@@ -1511,7 +1587,7 @@ impl<'a> BenchRun<'a> {
             }
             // Short: the next trial starts at least where this one would go next.
             self.carried.store(grown.max(repeat), Ordering::SeqCst);
-            if grown <= repeat || feeds >= self.config.max_passes.max(1) {
+            if grown <= repeat || feeds + sizing_feed >= self.config.max_passes.max(1) {
                 break;
             }
             tracing::info!(
@@ -1632,8 +1708,12 @@ impl<'a> BenchRun<'a> {
         note: &str,
         in_place: usize,
     ) -> Result<Trialed, BenchAbort> {
+        let pages = match self.runner_pages.load(Ordering::SeqCst) {
+            0 => self.pages,
+            n => n,
+        };
         self.challenge = Some(challenger_bound(
-            self.pages,
+            pages,
             self.trials[in_place].pages_per_second(),
             self.config.warm_limit.as_secs_f64(),
         ));
@@ -1642,13 +1722,14 @@ impl<'a> BenchRun<'a> {
         out
     }
 
-    /// Whether trial `t` is a challenger's that did not finish its untimed pass within
-    /// its bound: not measured, never adopted, and no reason to stop the search.
+    /// Whether trial `t` is a challenger's whose untimed pass its bound went by, with
+    /// nothing else wrong: not measured, never adopted, and no reason to stop the
+    /// search. Read off the trial's one ordered verdict ([`Trial::undecidable`]): a
+    /// deadline cut, a runtime change, a failed page or a failed pass come first and
+    /// are failed measurements with their own consequences.
     fn not_adopted(&self, t: usize) -> bool {
-        self.trials[t]
-            .untimed
-            .as_ref()
-            .is_some_and(|u| u.not_warm && u.challenger)
+        self.trials[t].undecidable(self.config.rules.min_window_seconds)
+            == Some(evidence::NOT_ADOPTED)
     }
 
     /// `_trial`: one measured trial at `widths` (the current format), `varied` naming
@@ -1811,8 +1892,15 @@ impl<'a> BenchRun<'a> {
     fn undecidable(&self, index: usize) -> Option<&'static str> {
         let t = &self.trials[index];
         let why = t.undecidable(self.config.rules.min_window_seconds)?;
+        // Pages help a window that is too short; they make a pass that did not warm in
+        // time longer still (its own line says so).
+        let advice = if why == evidence::SHORT_WINDOW {
+            "; add pages to the sample"
+        } else {
+            ""
+        };
         tracing::info!(
-            "benchmark {}: trial {} cannot decide anything ({why}: a {:.1}s window over {} pages); add pages to the sample",
+            "benchmark {}: trial {} cannot decide anything ({why}: a {:.1}s window over {} pages){advice}",
             self.op.bid,
             t.n,
             t.window.window_seconds,
@@ -3366,12 +3454,17 @@ impl<'a> BenchRun<'a> {
                 for n in &self.precision_trials {
                     let t = &self.trials[n - 1];
                     if t.precision.as_deref() == Some(candidate.as_str()) {
-                        trials.push(json!({
+                        let mut entry = json!({
                             "precision": t.precision,
                             "pages_per_second": r4(t.pages_per_second()),
                             "chosen": t.precision.is_some() && t.precision == chosen,
                             "trial": t.n,
-                        }));
+                        });
+                        // Its zero is no rate: it did not warm up in time.
+                        if t.untimed.as_ref().is_some_and(|u| u.not_warm) {
+                            entry["not_adopted"] = json!(true);
+                        }
+                        trials.push(entry);
                     }
                 }
             }
@@ -3407,8 +3500,11 @@ impl<'a> BenchRun<'a> {
         );
         done.insert(
             "measured_window_seconds".into(),
+            // An unmeasured trial (its untimed pass did not warm in time, or failed) has
+            // no window to be the shortest.
             self.trials
                 .iter()
+                .filter(|t| t.untimed.as_ref().is_none_or(|u| !u.not_warm && !u.failed))
                 .map(|t| t.window.window_seconds)
                 .reduce(f64::min)
                 .map_or(Value::Null, r3),

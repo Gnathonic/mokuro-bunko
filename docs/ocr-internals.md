@@ -396,14 +396,22 @@ devices and formats of the stages feeding it, widths aside: a detect stage moved
 to the CPU feeds the GPU engine other crops, so that candidate is new, while an
 engine moved to the CPU leaves the GPU the detect stage it already warmed, so
 that one is not. The measurement is the ordinary feeds after the pass, and so are
-the stage and queue figures that pick width targets (memory peaks stay
-whole-run). On the run's first measured trial that pass is the ordinary first
-feed (one pass, sized on as before) that can no longer be the measurement; a
-later new candidate reads it before its ordinary feed, which costs one pass at
-that candidate's speed.
+the stage and queue figures that pick width targets. The memory figures keep
+their own scope: the worker's peak RAM since it started, and the largest VRAM
+rise over the whole benchmark, warm-up and losing candidates included. On the
+run's first measured trial that pass is the ordinary first feed (one pass, sized
+on as before, and counted against the feed cap as before) that can no longer be
+the measurement; a later new candidate reads it before its ordinary feed, which
+costs one pass at that candidate's speed. Live progress shows the pass as
+warming up, with its page count and no rate.
 
-The pass is bounded from its first page (or from its start, when no page comes),
-and what missing the bound means depends on the candidate's role:
+The pass is bounded from its first page (or from its start, when no page comes).
+It is in time once the last page the runner announced arrives within the bound,
+whatever clean-up follows. A pass that goes wrong otherwise (a volume error, a
+failed page, a runtime other than the one asked for, no pages without the bound
+having run out) is a failed measurement with the usual consequences, whatever
+the candidate's role. Only a bound that ran out with nothing else wrong is a
+timeout, and what that means depends on the candidate's role:
 
 - **The candidate in place** is the side a comparison starts from: the run's
   first configuration, the current runner in a placement comparison, the
@@ -412,10 +420,11 @@ and what missing the bound means depends on the candidate's role:
   `not_warm`, and nothing is stored. A smaller sample fits the bound more easily.
 - **A challenger** is the other side: a stage moved to another device, a further
   format or runtime. Its bound is three times as long as one pass over the
-  sample takes the candidate in place at its measured rate (sample pages ÷ that
-  rate), at least 30 s and at most 300 s. Past it, the challenger is **not
+  sample takes the candidate in place at its measured rate (the sample pages the
+  runner announced ÷ that rate), at least 30 s and at most 300 s. Past it, the challenger is **not
   adopted**. It is recorded in the trial list as not measured (`not_adopted`),
-  a format at 0 pages/s, never chosen. The candidate in place stays, and the
+  a format at 0 pages/s, never chosen and left out of the run's minimum window;
+  the admin page says it did not warm up in time. The candidate in place stays, and the
   search goes on and can finish whole. A challenger that needs many times longer
   for the same pages is either far slower or would cost more to warm than the
   comparison is worth, so the rule errs towards keeping the current choice. The
@@ -518,10 +527,16 @@ processor's `bench_done` carries no evidence, or an older version (version 1: it
 search may time a GPU on its first pass): it is shown as unverified with a reason
 that says to update the processor, and never stored. That is no failure: the
 library asks that processor version for no automatic search (full, precision-only
-or a refresh, for any row) until it registers with another version, and its rows
-run untuned meanwhile; a benchmark by hand still runs. This is remembered in
-memory, so a restarted server tries once more. Its quick estimate, which decides
-nothing, is read at version 1 too. A failed automatic benchmark is asked
+or a refresh, for any row) until it registers with another version. Settings
+already in force that apply to it stay in use; a row without any runs untuned,
+and the admin page says its benchmark waits for a processor update. A benchmark
+by hand still runs. The mark is about the machine and its version alone, so it
+is set whatever became of the row meanwhile (an unsaved edit, a newer saved
+recipe); only storing a result and the per-row record of Searching again look
+at the recipe. This is remembered in memory, so a restarted server tries once
+more. Its quick estimate, which decides nothing, is read at version 1 too, and
+already says what that version can give: the estimate is kept, the version is
+marked, and no full search follows it. A failed automatic benchmark is asked
 for again after 10 minutes, doubling with each failure in a row up to 6 hours, at
 once when the settings change or the processor comes back as another machine
 (another version or card); after a failed first search the row runs untuned there

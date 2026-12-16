@@ -416,6 +416,11 @@ impl Scheduler {
                 self.autobench.quick.remove(&key);
                 continue;
             };
+            // Its processor version answers at older evidence: the estimate stays, and
+            // no full search follows until it registers with another version.
+            if self.evidence_unavailable(&machine) {
+                continue;
+            }
             if self.autobench_kind(&pid, &row).is_none() || !self.quick_lets_run(&pid, &row) {
                 // Measured meanwhile, nothing owed any more, or the row is run otherwise
                 // there now (the next claim asks for a fresh estimate).
@@ -492,9 +497,6 @@ impl Scheduler {
         Some(Value::Object(out))
     }
 
-    /// Where the full search after an estimate is: `queued` or `running` in the line
-    /// (the automatic one, or one started by hand), `waiting` for a backoff after it
-    /// failed, else `after_first_volume`.
     /// Whether an automatic benchmark of `gid` on `machine` now is the full search that
     /// follows its first estimate (an ended one is kept until that search is stored),
     /// not a benchmark before the row runs there.
@@ -505,6 +507,10 @@ impl Scheduler {
             .is_some_and(|q| q.ended.is_some())
     }
 
+    /// Where the full search after an estimate is: `queued` or `running` in the line
+    /// (the automatic one, or one started by hand), `waiting` for a backoff after it
+    /// failed, `update_needed` while its processor version answers at older evidence,
+    /// else `after_first_volume`.
     fn quick_full_state(&self, gid: &str, machine: &str) -> &'static str {
         if let Some(line) = self.bench.lines.get(machine)
             && let Some(run) = line.iter().find(|r| r.key == gid && !r.quick)
@@ -517,6 +523,9 @@ impl Scheduler {
             .contains_key(&Self::quick_key(machine, gid))
         {
             return "waiting";
+        }
+        if self.evidence_unavailable(machine) {
+            return "update_needed";
         }
         "after_first_volume"
     }

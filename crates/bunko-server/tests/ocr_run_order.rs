@@ -1664,7 +1664,7 @@ fn estimate(h: &mut H, p: &Proc, op: &BenchOp, pps: f64) {
         Event::BenchDone {
             bid: op.bid.clone(),
             detail: detail(json!({
-                "evidence": 1, "mode": "quick", "outcome": "estimate", "reason": null,
+                "evidence": bunko_proto::BENCH_EVIDENCE, "mode": "quick", "outcome": "estimate", "reason": null,
                 "estimate": {"pages_per_second": pps, "window_seconds": 5.0,
                              "pages_measured": (pps * 5.0).round() as u64 + 1},
                 "precision": "fp32", "best": null, "baseline": null,

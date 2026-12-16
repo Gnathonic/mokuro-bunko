@@ -178,10 +178,13 @@
   now reads its first pass over the sample untimed and is measured on the passes after
   it. If what is already in place cannot finish that pass within 300 s, the benchmark
   decides nothing. A challenger to it that needs more than three of its passes'
-  time (at least 30 s, at most 300 s) is not adopted, and what is in place stays. The library keeps benchmark results
-  only from processors with this fix (the benchmark evidence version is now 2): an
-  older processor's result is shown, not kept, and it is asked for no automatic
-  benchmark until it is updated.
+  time (at least 30 s, at most 300 s) is not adopted, and what is in place stays; a
+  challenger that fails is a failed measurement, as before. The library keeps
+  benchmark results only from processors with this fix (the benchmark evidence
+  version is now 2): an older processor's result is shown, not kept, and it is asked
+  for no automatic benchmark until it is updated. Settings already in force for it
+  stay in use, and the admin page says the benchmark waits for a processor update.
+  The benchmark's memory figures are now labelled with their scope.
 - **A cloud library no longer fills a small server's disk.**
   - The library index kept a 256 KiB copy of the end of every archive it had read,
     where only the archive's directory (usually a few KiB) was needed. On a large

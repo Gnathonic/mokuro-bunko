@@ -554,6 +554,62 @@ fn an_older_processor_is_asked_nothing_for_any_row() {
     assert_eq!(h.s.autobench_kind(&p.pid, &hayai), owed);
 }
 
+/// The older answer is a fact about the machine and its processor version, whatever
+/// recipe it measured: a benchmark by hand of an unsaved edit of the saved row, and an
+/// automatic search whose row was saved with another recipe while it ran, both record
+/// it. The automatic one is no failure either. Nothing of either is kept.
+#[test]
+fn an_older_answer_to_an_edited_recipe_still_marks_the_version() {
+    let edit = |row: &Generation| {
+        let mut b = row.clone();
+        b.engine = "paddle-manga".into();
+        b
+    };
+    // By hand, an unsaved edit under the saved id.
+    let row = primary();
+    let mut h = harness(vec![row.clone()]);
+    h.add("A/V1.cbz", 2);
+    h.at(0.0);
+    let mut p = h.connect_version("box", 1, "0.8.0-old");
+    h.at(1.0);
+    p.drain();
+    let req = bunko_server::ocr::sched::BenchRequest {
+        key: row.id.clone(),
+        spec: Some(edit(&row).to_value()),
+        processor: "box".into(),
+        ..Default::default()
+    };
+    h.s.bench_enqueue(req).expect("queued");
+    h.at(2.0);
+    let op = one_bench(&p.drain());
+    h.say(&p, &op, &older_evidence(widths_search(&edit(&row), 3)));
+    let got = h.s.bench_get(&row.id, "box");
+    assert_eq!(got["outcome"], "unverified", "{got:#}");
+    assert!(h.s.evidence_unavailable("box"), "by hand, unsaved edit");
+
+    // Automatically, the row saved with another recipe while its search ran.
+    let row = primary();
+    let mut h = harness(vec![row.clone()]);
+    h.s.settings.autobench = true;
+    h.add("A/V1.cbz", 2);
+    h.at(0.0);
+    let mut p = h.connect_version("box", 1, "0.8.0-old");
+    h.at(1.0);
+    let op = one_bench(&p.drain());
+    h.s.settings.rows[0] = edit(&row);
+    h.say(&p, &op, &older_evidence(widths_search(&row, 3)));
+    assert!(
+        h.s.evidence_unavailable("box"),
+        "automatic, recipe saved meanwhile"
+    );
+    assert!(
+        h.s.autobench.failed.is_empty(),
+        "no failure: {:?}",
+        h.s.autobench.failed
+    );
+    assert_eq!(h.s.autobench_kind(&p.pid, &edit(&row)), None);
+}
+
 /// The once-per-version guard holds whatever the reason: an unverified answer to a
 /// lanes search stops further searches of that version too; the old widths stay left
 /// out.

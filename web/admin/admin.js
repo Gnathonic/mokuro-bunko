@@ -2083,15 +2083,26 @@ function genResolutionText(row, machine) {
     if (entry.bench === 'pending') return 'benchmark pending';
     if (entry.bench === 'off') return 'not benchmarked (automatic benchmarks off), using ' + entry.precision;
     if (entry.bench === 'failed') return 'benchmark failed, using ' + entry.precision;
-    const trials = (Array.isArray(entry.trials) ? entry.trials : []).filter((t) =>
+    if (entry.bench === 'update_needed') return 'benchmark waits for a processor update, using ' + entry.precision;
+    const all = (Array.isArray(entry.trials) ? entry.trials : []).filter((t) =>
         t && typeof t.precision === 'string' && typeof t.pages_per_second === 'number' && isFinite(t.pages_per_second));
-    if (entry.bench === 'done' && trials.length) {
+    // A format that did not warm up in time has no rate to compare: said as such.
+    const unwarmed = all.filter((t) => t.not_adopted === true).map((t) => t.precision);
+    const trials = all.filter((t) => t.not_adopted !== true);
+    const late = unwarmed.length ? '; ' + unwarmed.join(', ') + ' didn’t warm up in time' : '';
+    if (entry.bench === 'done' && trials.length > 1) {
         // The pick first, then the others fastest first: "bf16 (benchmark: 3.1 vs 1.5 p/s)".
         const picked = trials.filter((t) => t.precision === entry.precision);
         const others = trials.filter((t) => t.precision !== entry.precision)
             .sort((a, b) => b.pages_per_second - a.pages_per_second);
         const rates = picked.concat(others).map((t) => rateNumberText(t.pages_per_second * 60));
-        return entry.precision + ' (benchmark: ' + rates.join(' vs ') + ' pages/min)';
+        return entry.precision + ' (benchmark: ' + rates.join(' vs ') + ' pages/min' + late + ')';
+    }
+    if (entry.bench === 'done' && trials.length && late) {
+        return entry.precision + ' (benchmark: ' + rateNumberText(trials[0].pages_per_second * 60) + ' pages/min' + late + ')';
+    }
+    if (entry.bench === 'done' && trials.length) {
+        return entry.precision + ' (benchmark: ' + rateNumberText(trials[0].pages_per_second * 60) + ' pages/min)';
     }
     return 'runs ' + entry.precision + ' here';
 }
@@ -4301,6 +4312,8 @@ function benchProgressHtml(live, index) {
             + (typeof progress.pass_index === 'number' && progress.pass_index > 1
                 ? ', pass ' + progress.pass_index : ''));
     }
+    // A pass read untimed while the GPU warms up: no rate or window yet.
+    if (progress && progress.warming) parts.push('warming up, not timed');
     const rate = (progress && progress.rate_text) || benchRatePerMinute(progress && progress.pages_per_second);
     if (rate) parts.push(rate + ' so far');
     const windowSoFar = progress && typeof progress.window_seconds === 'number'
@@ -4395,7 +4408,9 @@ function benchEstimateText(estimate, machine) {
         ? 'Full tuning is under way.'
         : estimate.full_search === 'waiting'
             ? 'Full tuning will be tried again later.'
-            : 'Full tuning follows after the first volume.';
+            : estimate.full_search === 'update_needed'
+                ? 'Full tuning waits for the processor to be updated.'
+                : 'Full tuning follows after the first volume.';
     if (estimate.state === 'estimate' && typeof estimate.pages_per_minute === 'number' && estimate.pages_per_minute > 0) {
         const over = typeof estimate.pages_measured === 'number' && typeof estimate.window_seconds === 'number'
             ? ' (' + benchThousands(estimate.pages_measured) + ' pages over ' + benchDuration(estimate.window_seconds) + ')'
@@ -4413,7 +4428,9 @@ function benchEstimateAside(estimate) {
         ? 'full tuning under way'
         : estimate.full_search === 'waiting'
             ? 'full tuning to be tried again'
-            : 'full tuning after the first volume';
+            : estimate.full_search === 'update_needed'
+                ? 'full tuning after a processor update'
+                : 'full tuning after the first volume';
     if (estimate.state === 'estimate' && estimate.pages_per_minute > 0) {
         return ' (first estimate about ' + genPpmText(estimate.pages_per_minute) + ' pages/min; ' + after + ')';
     }
@@ -4708,10 +4725,10 @@ function benchFactsHtml(result, row) {
     }
 
     const vram = benchMegabytes(result.peak_vram_mb);
-    if (vram) facts.push(['Peak VRAM', vram, '']);
+    if (vram) facts.push(['Peak VRAM increase during benchmark', vram, '']);
 
     const rss = benchMegabytes(result.peak_rss_mb);
-    if (rss) facts.push(['Peak RAM', rss, '']);
+    if (rss) facts.push(['Worker peak RAM since startup', rss, '']);
 
     if (!facts.length) return '';
     return '<ul class="bench-res__facts">' + facts.map((fact) =>
@@ -4837,11 +4854,13 @@ function benchTrialsHtml(result, trials, row) {
     const rows = trials.map((trial) => {
         const rate = benchRatePerMinute(trial.pages_per_second) || '—';
         const verdict = trial.verdict || (trial.bottleneck ? trial.bottleneck + ' was busiest' : 'no stage singled out');
-        const short = benchShortWindow(trial);
+        // Not measured: a challenger that did not warm up in time.
+        const unwarmed = trial.not_adopted === 'not_adopted' || trial.not_adopted === true;
+        const short = !unwarmed && benchShortWindow(trial);
         // A step is only ever "reverted" on its own merits; one the window
         // was too short to read was not judged at all, and saying it lost
         // would be saying something the benchmark did not find out.
-        const kept = short ? 'not decidable' : (trial.accepted === false ? 'reverted' : 'kept');
+        const kept = unwarmed ? 'not adopted' : short ? 'not decidable' : (trial.accepted === false ? 'reverted' : 'kept');
         const widths = benchWidths(trial.stage_workers, trial.stage_device);
         // A note that only repeats the widths beside it ("detect ×3") is
         // noise; one that says something else ("auto") is the label.
@@ -4854,7 +4873,7 @@ function benchTrialsHtml(result, trials, row) {
             (note ? '<span class="bench-trials__note">' + escapeHtml(note) + '</span>' : '') + '</th>' +
             '<td class="num" data-label="Speed">' + escapeHtml(rate) +
             (busy ? '<span class="bench-trials__busy">' + escapeHtml(busy) + '</span>' : '') + '</td>' +
-            '<td class="num" data-label="Window">' + escapeHtml(benchTrialWindow(trial)) +
+            '<td class="num" data-label="Window">' + escapeHtml(unwarmed ? 'didn’t warm up in time' : benchTrialWindow(trial)) +
             (short ? '<span class="bench-trials__short">too short to decide on</span>' : '') + '</td>' +
             '<td>' + escapeHtml(verdict) + '</td>' +
             '<td>' + kept + '</td></tr>'

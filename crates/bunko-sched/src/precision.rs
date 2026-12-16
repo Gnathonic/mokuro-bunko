@@ -523,6 +523,15 @@ pub fn resolution_entry(
         && b.get("precision_mode").and_then(Value::as_str) == Some(mode)
     {
         let trials = bench_trials(bench);
+        // Formats whose zero is no rate: challengers that did not warm up in time.
+        let not_adopted: Vec<&str> = match b.get("precision_trials") {
+            Some(Value::Array(all)) => all
+                .iter()
+                .filter(|t| t.get("not_adopted").and_then(Value::as_bool) == Some(true))
+                .filter_map(|t| t.get("precision").and_then(Value::as_str))
+                .collect(),
+            _ => Vec::new(),
+        };
         if !trials.is_empty() {
             entry.insert(
                 "trials".into(),
@@ -531,6 +540,9 @@ pub fn resolution_entry(
                         .into_iter()
                         .map(|(f, r)| {
                             let mut t = Map::new();
+                            if not_adopted.contains(&f.as_str()) {
+                                t.insert("not_adopted".into(), Value::Bool(true));
+                            }
                             t.insert("precision".into(), Value::String(f));
                             t.insert("pages_per_second".into(), float_value(r));
                             Value::Object(t)

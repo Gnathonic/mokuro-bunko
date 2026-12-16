@@ -1082,6 +1082,7 @@ mod evidence {
     type OpenHook = Arc<dyn Fn(&mut Key, usize) -> Result<f64, String> + Send + Sync>;
     type StatsHook = Arc<dyn Fn(&Key, usize) -> f64 + Send + Sync>;
     type Midway = Arc<dyn Fn(&Key, usize) -> Option<String> + Send + Sync>;
+    pub(super) type Cleanup = Arc<dyn Fn(&Key, usize) -> Option<(f64, Duration)> + Send + Sync>;
     /// The live runners: (open index, format, engine device).
     type Live = Arc<Mutex<Vec<(usize, Option<String>, String)>>>;
 
@@ -1197,6 +1198,16 @@ mod evidence {
         /// Cancelled in a hang, the runner still lets the hung page out (late, at the
         /// clock the hang moved to) before it stops: a page in flight at a cancel.
         pub hang_drains: bool,
+        /// `volume_error(key, the runner's page count)`: the volume fails as it opens
+        /// (the sample cannot be read again), before any page.
+        pub volume_error: Option<PageTest>,
+        /// Pages the runner reads past the sample's own (members it counts that the
+        /// processor's reading does not), announced and run like the rest.
+        pub extra_pages: usize,
+        /// `cleanup(key, the runner's page count)` after a volume's last page: its
+        /// clean-up moves the clock on by the seconds and takes the real wait before the
+        /// volume returns.
+        pub cleanup: Option<Cleanup>,
         /// A hang was never cancelled (ten seconds of real time went by).
         pub hung_out: Arc<std::sync::atomic::AtomicBool>,
         /// A hang began.
@@ -1233,6 +1244,9 @@ mod evidence {
                 drain_batch: None,
                 hang_at: None,
                 hang_drains: false,
+                volume_error: None,
+                extra_pages: 0,
+                cleanup: None,
                 hung_out: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 hung: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 live: Arc::new(Mutex::new(Vec::new())),
@@ -1254,6 +1268,9 @@ mod evidence {
         drain_batch: Option<usize>,
         hang_at: Option<(usize, f64)>,
         hang_drains: bool,
+        volume_error: Option<PageTest>,
+        extra_pages: usize,
+        cleanup: Option<Cleanup>,
         hung_out: Arc<std::sync::atomic::AtomicBool>,
         hung: Arc<std::sync::atomic::AtomicBool>,
         clock: Arc<ManualClock>,
@@ -1479,6 +1496,9 @@ mod evidence {
                 drain_batch: self.drain_batch,
                 hang_at: self.hang_at,
                 hang_drains: self.hang_drains,
+                volume_error: self.volume_error.clone(),
+                extra_pages: self.extra_pages,
+                cleanup: self.cleanup.clone(),
                 hung_out: self.hung_out.clone(),
                 hung: self.hung.clone(),
             }))
@@ -1578,7 +1598,16 @@ mod evidence {
             cancel: &CancelToken,
         ) -> Result<VolumeOutcome, RunError> {
             let pages = bunko_processor::bench::sample_pages(archive).map_err(RunError::Volume)?;
-            let total = pages.len() as u32;
+            if self
+                .volume_error
+                .as_ref()
+                .is_some_and(|f| f(&self.key, self.pages.load(Ordering::SeqCst)))
+            {
+                return Err(RunError::Volume(
+                    "the sample could not be opened again".into(),
+                ));
+            }
+            let total = (pages.len() + self.extra_pages) as u32;
             progress(PageProgress::Started { pages: total });
             let first = self.pages.load(Ordering::SeqCst);
             let fed = |cancelled: bool| {
@@ -1593,7 +1622,7 @@ mod evidence {
                 ));
             };
             let mut failed = 0;
-            for i in 0..pages.len() {
+            for i in 0..total as usize {
                 if cancel.is_cancelled() {
                     // The held rest of the batch leaves the sink as it stops.
                     if let Some(batch) = self.drain_batch {
@@ -1652,6 +1681,14 @@ mod evidence {
                 }
             }
             let _ = std::fs::write(out, b"{}");
+            if let Some((seconds, wait)) = self
+                .cleanup
+                .as_ref()
+                .and_then(|c| c(&self.key, self.pages.load(Ordering::SeqCst)))
+            {
+                self.clock.advance(seconds);
+                std::thread::sleep(wait);
+            }
             fed(false);
             Ok(VolumeOutcome {
                 pages: total - failed,
@@ -3692,6 +3729,7 @@ mod untimed {
     use super::evidence::{Key, Scripted, Vol, bench, bench_with, op, production, row_of};
     use super::*;
     use bunko_processor::CancelToken;
+    use std::sync::Arc;
 
     /// The fields of a trial that are its measurement.
     fn measurement(t: &Map<String, Value>) -> Vec<Value> {
@@ -3703,6 +3741,8 @@ mod untimed {
             "pages_measured",
             "passes",
             "short_window",
+            "first_emission_at",
+            "last_emission_at",
         ]
         .iter()
         .map(|k| t.get(*k).cloned().unwrap_or(Value::Null))
@@ -3735,9 +3775,20 @@ mod untimed {
             "{t:#?}"
         );
         assert!((f(&t["pages_per_second"]) - 10.0).abs() < 1e-6, "{t:#?}");
-        let window = f(&t["window_seconds"]);
-        assert!((20.0..20.2).contains(&window), "{t:#?}");
+        // The warm-up's four pages end at 0.4 s, the untimed pass at 32.4 s. As on
+        // the trunk, its rate sizes the next feed: two passes, 6.4 s, short of the
+        // window, so that feed sizes the third. The third starts at 38.8 s; its fill
+        // is its first eight pages, so the window opens at its ninth (39.7 s) and
+        // closes on the first page 20 s on: 0.1 s steps reach it at 20.1 s (59.8 s)
+        // with 202 pages.
+        assert!((f(&t["window_seconds"]) - 20.1).abs() < 1e-6, "{t:#?}");
+        assert_eq!(t["pages_measured"], 202, "{t:#?}");
+        assert!((f(&t["first_emission_at"]) - 39.7).abs() < 1e-6, "{t:#?}");
+        assert!((f(&t["last_emission_at"]) - 59.8).abs() < 1e-6, "{t:#?}");
         let vols: Vec<Vol> = p.volumes.lock().iter().map(|(_, v)| *v).collect();
+        // Feed two: pages 36 to 99; feed three from page 100, cut at its window.
+        assert_eq!((vols[3].last, vols[4].first), (99, 100), "{vols:?}");
+        assert!(vols.last().is_some_and(|v| v.cancelled), "{vols:?}");
         // The warm-up's four pages, then the untimed pass whole.
         assert_eq!(
             vols[0],
@@ -3851,6 +3902,8 @@ mod untimed {
         let t = &seen.trials[0];
         assert_eq!(t["untimed_pass"]["pages"], 6, "{t:#?}");
         assert_eq!(t["untimed_pass"]["complete"], false, "{t:#?}");
+        // Its time is the time to expiry, not to its last page.
+        assert!(f(&t["untimed_pass"]["seconds"]) >= 400.0, "{t:#?}");
         let done = seen.done.clone().expect("bench_done");
         assert_eq!(done["outcome"], "incomplete", "{done:#?}");
         assert_eq!(done["reason"], "not_warm");
@@ -3968,12 +4021,13 @@ mod untimed {
         assert_eq!(fp32["untimed_pass"]["bound_seconds"], 48.0, "{fp32:#?}");
         assert_eq!(fp32["untimed_pass"]["complete"], true, "{fp32:#?}");
         assert!(fp32.get("not_adopted").is_none());
-        // Its measurement, the wall time of the trial aside (it holds the pass).
+        // Its measurement, the wall time of the trial and the clock readings aside
+        // (the trial holds the pass, so its window sits later; its length is below).
         let measured = |t: &Map<String, Value>| {
             measurement(t)
                 .into_iter()
                 .enumerate()
-                .filter(|(i, _)| *i != 1)
+                .filter(|(i, _)| ![1, 7, 8].contains(i))
                 .map(|(_, v)| v)
                 .collect::<Vec<_>>()
         };
@@ -3986,6 +4040,25 @@ mod untimed {
             (f(&fp32["pages_per_second"]) - 2.5).abs() < 1e-6,
             "{fp32:#?}"
         );
+        // A fixed reference: past its eight-page fill, 50 intervals of 0.4 s, in the
+        // feed the in-place trial carried (no feed of its own added or dropped).
+        assert!(
+            (f(&fp32["window_seconds"]) - 20.0).abs() < 1e-6,
+            "{fp32:#?}"
+        );
+        assert_eq!(fp32["pages_measured"], 51, "{fp32:#?}");
+        assert!(
+            (f(&fp32["last_emission_at"]) - f(&fp32["first_emission_at"]) - 20.0).abs() < 1e-6,
+            "{fp32:#?}"
+        );
+        // The repeat sequence: fp16's untimed pass (16 s at two pages a second) sizes
+        // its measured feed to three passes, carried with its margin as four; fp32
+        // reads that carried feed once, in 44.8 s for the pass plus 23.6 s for the
+        // fill and the window (59 pages at 0.4 s), and adds no feed of its own.
+        let fp16 = by_note(&cold, "precision fp16");
+        assert_eq!(fp16["passes"], 3, "{fp16:#?}");
+        assert_eq!(fp32["passes"], 4, "{fp32:#?}");
+        assert!((f(&fp32["seconds"]) - 68.4).abs() < 1e-6, "{fp32:#?}");
         let done = cold.done.clone().expect("bench_done");
         assert_eq!(done["outcome"], "complete", "{done:#?}");
         assert_eq!(done["precision"], "fp32");
@@ -4047,6 +4120,133 @@ mod untimed {
             done["best"]["stage_device"].get("detect").is_none(),
             "detect stays where it was: {done:#?}"
         );
+    }
+
+    /// The challenger's sample opens and fails at once: no page, no timer gone by. That
+    /// is a failed measurement with the trunk's consequences (the search stops short),
+    /// never a challenger that did not warm in time.
+    #[test]
+    fn a_challenger_whose_volume_fails_at_once_is_a_failed_measurement() {
+        let mut p = contest(|_, _| 0.1);
+        p.volume_error = Some(Arc::new(|k: &Key, n| is(k, "fp32") && n == 0));
+        let seen = bench(
+            &p,
+            op(row_of("hayai-nova", "auto-speed")),
+            &production(&p.clock),
+        );
+        let fp32 = by_note(&seen, "precision fp32");
+        assert!(fp32.get("not_adopted").is_none(), "{fp32:#?}");
+        assert_eq!(fp32["untimed_pass"]["complete"], false, "{fp32:#?}");
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "incomplete", "{done:#?}");
+        assert_eq!(done["reason"], "failed_pages", "{done:#?}");
+        assert_eq!(done["coverage"]["precision"]["not_adopted"], json!([]));
+    }
+
+    /// A slow challenger with a failed page before its bound goes by: the failed page
+    /// decides, not the timer.
+    #[test]
+    fn a_challenger_with_a_failed_page_before_its_bound_is_a_failed_measurement() {
+        let mut p = contest(|k, _| if is(k, "fp32") { 10.0 } else { 0.1 });
+        p.fails = Some(Arc::new(|k: &Key, i| is(k, "fp32") && i == 1));
+        let seen = bench(
+            &p,
+            op(row_of("hayai-nova", "auto-speed")),
+            &production(&p.clock),
+        );
+        let fp32 = by_note(&seen, "precision fp32");
+        assert!(fp32.get("not_adopted").is_none(), "{fp32:#?}");
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "incomplete", "{done:#?}");
+        assert_eq!(done["reason"], "failed_pages", "{done:#?}");
+    }
+
+    /// The challenger's last page comes 15.5 s after its first, well inside its 30 s
+    /// bound; its clean-up then moves the clock 20 s on, slowly enough for the watcher
+    /// to look. The pass settled when its last page came: it is measured.
+    #[test]
+    fn a_timely_last_page_then_a_slow_clean_up_is_in_time() {
+        let mut p = contest(|k, _| if is(k, "fp32") { 0.5 } else { 0.1 });
+        p.cleanup = Some(Arc::new(|k: &Key, n| {
+            (is(k, "fp32") && n == 32).then_some((20.0, Duration::from_millis(60)))
+        }));
+        let seen = bench(
+            &p,
+            op(row_of("hayai-nova", "auto-speed")),
+            &production(&p.clock),
+        );
+        let fp32 = by_note(&seen, "precision fp32");
+        assert_eq!(fp32["untimed_pass"]["bound_seconds"], 30.0, "{fp32:#?}");
+        assert_eq!(fp32["untimed_pass"]["complete"], true, "{fp32:#?}");
+        // Its pass is its 32 pages at 0.5 s, to the last page: nothing was expired
+        // during the clean-up (an expiry would record the time it struck, past 30 s).
+        assert!(
+            (f(&fp32["untimed_pass"]["seconds"]) - 16.0).abs() < 1e-6,
+            "{fp32:#?}"
+        );
+        assert!(fp32.get("not_adopted").is_none(), "{fp32:#?}");
+        assert!(
+            (f(&fp32["pages_per_second"]) - 2.0).abs() < 1e-6,
+            "{fp32:#?}"
+        );
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "complete", "{done:#?}");
+    }
+
+    /// The run's first untimed pass is the trunk's first feed, and counts against the
+    /// feed cap as it did there: with a cap of two, one measured feed follows it, however
+    /// short its window (the first pass is slow, the pages after it fast and uneven).
+    #[test]
+    fn the_first_sizing_feed_counts_against_the_cap() {
+        let feeds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut p = Scripted::new(|_, i| {
+            if i < 36 {
+                0.1
+            } else {
+                [0.004, 0.007, 0.005][i % 3]
+            }
+        });
+        on_gpu(&mut p);
+        p.width_ceiling = 1;
+        let counted = feeds.clone();
+        p.on_overlap = Some(Arc::new(move |_, _| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            0.0
+        }));
+        let config = BenchConfig {
+            max_passes: 2,
+            max_trials: 1,
+            ..production(&p.clock)
+        };
+        let seen = bench(&p, op(row_of("fake", "auto-accuracy")), &config);
+        let t = &seen.trials[0];
+        assert_eq!(t["untimed_pass"]["complete"], true, "{t:#?}");
+        // The warm-up, the untimed pass, one measured feed.
+        assert_eq!(feeds.load(std::sync::atomic::Ordering::SeqCst), 3, "{t:#?}");
+        assert_eq!(t["short_window"], true, "{t:#?}");
+    }
+
+    /// The runner counts more pages in the sample than the processor's own reading
+    /// (members it decodes by content): a challenger's bound is reckoned on the
+    /// runner's count. fp16 reads 2 pages a second over 48 pages a pass: 72 s, not the
+    /// 48 s the processor's 32 pages would give; fp32's 60 s pass is inside it.
+    #[test]
+    fn a_challengers_bound_counts_the_pages_the_runner_announces() {
+        let mut p = contest(|k, i| match (is(k, "fp32"), i < 48) {
+            (true, true) => 1.25,
+            (true, false) => 0.4,
+            (false, _) => 0.5,
+        });
+        p.extra_pages = 16;
+        let seen = bench(
+            &p,
+            op(row_of("hayai-nova", "auto-speed")),
+            &production(&p.clock),
+        );
+        let fp32 = by_note(&seen, "precision fp32");
+        assert_eq!(fp32["untimed_pass"]["bound_seconds"], 72.0, "{fp32:#?}");
+        assert_eq!(fp32["untimed_pass"]["pages"], 48, "{fp32:#?}");
+        assert_eq!(fp32["untimed_pass"]["complete"], true, "{fp32:#?}");
     }
 
     /// A library that asks for evidence 1 gets evidence 1, for the full search and the
