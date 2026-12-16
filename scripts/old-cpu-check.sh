@@ -10,7 +10,8 @@
 #
 #   QEMU=<qemu-x86_64>      the emulator (default: qemu-x86_64 on PATH)
 #   QEMU_IMAGE=<image>      run against this container image's system libraries
-#                           (exported with docker; CI uses debian:trixie-slim)
+#                           (exported with docker; its glibc must be as new as the
+#                           one the binary was linked against)
 #   QEMU_SYSROOT=<dir>      or against the system libraries under <dir>
 #
 # User-mode QEMU runs the guest with the host's own loader and libraries unless told
