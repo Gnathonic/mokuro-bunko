@@ -135,41 +135,97 @@ mod embedded {
     }
 
     /// The library in the user's cache folder, written there when missing or not what it
-    /// should be, and checked against its digest before it is used.
+    /// should be, and checked against its digest before it is used. There is no shared
+    /// fallback (the temp folder): without a per-user cache folder this fails.
     fn cache_file() -> Result<PathBuf, String> {
-        cache_file_in(&cache_dir())
+        let dir = cache_dir().ok_or("no per-user cache folder")?;
+        cache_file_in(&dir)
     }
 
+    /// [`cache_file`] in `dir`: the path to load the library from ([`checked`]).
     fn cache_file_in(dir: &Path) -> Result<PathBuf, String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let name = if cfg!(windows) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let path = dir.join(file_name());
+        if let Some(p) = checked(&path) {
+            return Ok(p);
+        }
+        // A new file of this process's own (never an existing name, so never through a
+        // link someone left there), then renamed over the bad or missing one.
+        let tmp = dir.join(format!(
+            ".{}.{}.{}",
+            file_name(),
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.subsec_nanos())
+        ));
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(|e| format!("{}: {e}", tmp.display()))?;
+            f.write_all(LIB)
+                .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        }
+        match std::fs::rename(&tmp, &path) {
+            Ok(()) => checked(&path),
+            // Another process holds a bad copy open (Windows): this process uses its own.
+            Err(_) => checked(&tmp),
+        }
+        .ok_or_else(|| format!("{} could not be written", path.display()))
+    }
+
+    fn file_name() -> String {
+        if cfg!(windows) {
             format!("onnxruntime-{VERSION}-{}.dll", &SHA256[..16])
         } else {
             format!("libonnxruntime-{VERSION}-{}.so", &SHA256[..16])
-        };
-        let path = dir.join(&name);
-        if matches(&path) {
-            return Ok(path);
-        }
-        let tmp = dir.join(format!(".{name}.{}", std::process::id()));
-        std::fs::write(&tmp, LIB).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        match std::fs::rename(&tmp, &path) {
-            Ok(()) if matches(&path) => Ok(path),
-            // Another process holds a bad copy open (Windows), or replaced it meanwhile:
-            // this process uses its own copy.
-            _ if tmp.exists() && matches(&tmp) => Ok(tmp),
-            _ => Err(format!("{} could not be written", path.display())),
         }
     }
 
+    /// Where to load the library from when the file at `path` holds it (its digest
+    /// matches), else None. On Linux that is the descriptor its bytes were checked
+    /// through (`/proc/self/fd/<n>`, opened without following a link and kept open), so
+    /// the name is not looked up a second time between the check and the load.
+    fn checked(path: &Path) -> Option<PathBuf> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::Read;
+            use std::os::fd::IntoRawFd;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(path)
+                .ok()?;
+            let mut bytes = Vec::new();
+            f.read_to_end(&mut bytes).ok()?;
+            if hex::encode(Sha256::digest(&bytes)) != SHA256 {
+                return None;
+            }
+            Some(PathBuf::from(format!("/proc/self/fd/{}", f.into_raw_fd())))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            matches(path).then(|| path.to_path_buf())
+        }
+    }
+
+    #[cfg(any(test, not(target_os = "linux")))]
     fn matches(path: &Path) -> bool {
-        std::fs::read(path).is_ok_and(|b| {
-            let d = Sha256::digest(&b);
-            hex::encode(d) == SHA256
-        })
+        std::fs::read(path).is_ok_and(|b| hex::encode(Sha256::digest(&b)) == SHA256)
     }
 
-    fn cache_dir() -> PathBuf {
+    /// The per-user cache folder: `%LOCALAPPDATA%` (Windows), `$XDG_CACHE_HOME` or
+    /// `~/.cache` (elsewhere), then `mokuro-bunko/onnxruntime`.
+    fn cache_dir() -> Option<PathBuf> {
         let var = |k: &str| {
             std::env::var_os(k)
                 .filter(|v| !v.is_empty())
@@ -180,9 +236,7 @@ mod embedded {
         } else {
             var("XDG_CACHE_HOME").or_else(|| var("HOME").map(|h| h.join(".cache")))
         };
-        base.unwrap_or_else(std::env::temp_dir)
-            .join("mokuro-bunko")
-            .join("onnxruntime")
+        Some(base?.join("mokuro-bunko").join("onnxruntime"))
     }
 
     #[cfg(test)]
@@ -196,17 +250,50 @@ mod embedded {
         }
 
         /// The cache file is written once, reused while it matches, and rewritten when it
-        /// does not.
+        /// does not; what is loaded is what was checked.
         #[test]
         fn cache_file_is_checked_and_repaired() {
             let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join(file_name());
             let p = cache_file_in(dir.path()).unwrap();
-            assert!(p.starts_with(dir.path()));
+            assert!(matches(&file));
+            assert!(
+                matches(&p),
+                "the path handed to the loader holds the library"
+            );
+            std::fs::write(&file, b"not a library").unwrap();
+            assert!(!matches(&file));
+            assert!(checked(&file).is_none());
+            let again = cache_file_in(dir.path()).unwrap();
+            assert!(matches(&file));
+            assert!(matches(&again));
+            // No leftovers of the temporary copies.
+            let names: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(names, [std::ffi::OsString::from(file_name())]);
+        }
+
+        /// A link in place of the cache file is not followed (Linux).
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_link_in_place_of_the_cache_file_is_not_followed() {
+            let dir = tempfile::tempdir().unwrap();
+            let real = dir.path().join("real.so");
+            std::fs::write(&real, LIB).unwrap();
+            let file = dir.path().join(file_name());
+            std::os::unix::fs::symlink(&real, &file).unwrap();
+            assert!(checked(&file).is_none());
+            // Written anew in its place, a plain file.
+            let p = cache_file_in(dir.path()).unwrap();
             assert!(matches(&p));
-            std::fs::write(&p, b"not a library").unwrap();
-            assert!(!matches(&p));
-            assert_eq!(cache_file_in(dir.path()).unwrap(), p);
-            assert!(matches(&p));
+            assert!(
+                !std::fs::symlink_metadata(&file)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
         }
     }
 }
