@@ -3,7 +3,9 @@
 //! - [`CachedFile`]: a small file's bytes from the blob cache.
 //! - [`ArchiveFile`]: Read + Seek over a large remote file. The tail (central
 //!   directory, end record) comes from the zipdir cache, filled by one pinned read of
-//!   the last 256 KiB the first time a read lands there; other ranges come from the
+//!   the last 256 KiB the first time a read lands there (the handle keeps all of it,
+//!   the table only the directory, the block cache the whole blocks it covers); other
+//!   ranges come from the
 //!   spool when one exists (waiting for a progressive fill when the read is within
 //!   4 MiB of it), else from pinned ranged reads through the 256 KiB block cache. A
 //!   ranged read fetches only the blocks the read covers, until the handle has proven
@@ -221,10 +223,23 @@ impl<B: Backend> ArchiveFile<B> {
             eocd_off,
             bytes,
         });
-        self.store
-            .core
-            .zipdir
-            .put(&self.v.pid, &self.v.cver, t.clone());
+        // The table keeps the directory only; this handle keeps the whole read, and
+        // the blocks it covers whole go to the block cache, so a later handle reads
+        // the archive's last member without a provider read either while they last.
+        let core = &self.store.core;
+        core.zipdir.put(&self.v.pid, &self.v.cver, &t);
+        let mut b = t.start.div_ceil(BLOCK);
+        while b * BLOCK < size {
+            let at = (b * BLOCK - t.start) as usize;
+            let end = (at + BLOCK as usize).min(t.bytes.len());
+            core.blocks.put(
+                &self.v.pid,
+                &self.v.cver,
+                b,
+                Bytes::copy_from_slice(&t.bytes[at..end]),
+            );
+            b += 1;
+        }
         self.tail = Some(t);
         Ok(())
     }
@@ -265,24 +280,42 @@ impl<B: Backend> ArchiveFile<B> {
                 return Ok(None);
             };
             let entry = pin.entry.clone();
+            self.store.core.room.pause_point("spool read");
             let fill = entry.fill();
+            // A failed download first: its file is gone, whatever it had filled. A
+            // version conflict is the reader's answer; any other failure: ranged.
+            match &fill.done {
+                Some(Err(BErr::PreconditionFailed)) => {
+                    self.spool = None;
+                    return Err(berr_to_io(BErr::PreconditionFailed));
+                }
+                Some(Err(_)) => {
+                    self.spool = None;
+                    return Ok(None);
+                }
+                _ => {}
+            }
             if pos < fill.filled {
                 let n = (buf.len() as u64).min(fill.filled - pos) as usize;
                 let (_, file) = self.spool.as_mut().expect("checked above");
                 if file.is_none() {
-                    *file = Some(std::fs::File::open(&entry.path)?);
+                    match std::fs::File::open(&entry.path) {
+                        Ok(f) => *file = Some(f),
+                        // The download failed since (its file went): ranged.
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            self.spool = None;
+                            return Ok(None);
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
                 let f = file.as_mut().expect("opened above");
                 f.seek(SeekFrom::Start(pos))?;
                 return f.read(&mut buf[..n]).map(Some);
             }
             match fill.done {
-                Some(Err(BErr::PreconditionFailed)) => {
-                    self.spool = None;
-                    return Err(berr_to_io(BErr::PreconditionFailed));
-                }
                 Some(_) => {
-                    // Failed otherwise (or complete, so `pos` is past the end): ranged.
+                    // Complete, so `pos` is past the end: ranged.
                     self.spool = None;
                     return Ok(None);
                 }

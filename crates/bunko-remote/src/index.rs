@@ -71,7 +71,6 @@ CREATE INDEX IF NOT EXISTS node_eid ON node(eid);
 CREATE TABLE IF NOT EXISTS tombstone(pid TEXT PRIMARY KEY, path TEXT, is_dir INTEGER, removed_at INTEGER, applied INTEGER);
 CREATE TABLE IF NOT EXISTS blob(sha256 TEXT PRIMARY KEY, size INTEGER, last_access INTEGER);
 CREATE TABLE IF NOT EXISTS cached(pid TEXT, cver TEXT, sha256 TEXT, PRIMARY KEY(pid, cver));
-CREATE TABLE IF NOT EXISTS zipdir(pid TEXT, cver TEXT, eocd_off INTEGER, cd BLOB, PRIMARY KEY(pid, cver));
 CREATE TABLE IF NOT EXISTS spool(pid TEXT, cver TEXT, file TEXT, size INTEGER, filled INTEGER, verified INTEGER,
   pins INTEGER, last_access INTEGER, PRIMARY KEY(pid, cver));
 CREATE TABLE IF NOT EXISTS api_log(at INTEGER, class TEXT, status INTEGER, ms INTEGER, units INTEGER, bytes INTEGER);
@@ -269,6 +268,8 @@ pub struct Index {
     /// Folders created during this full sync: their children's arrival is not a
     /// change, so their listed mtime stands.
     fresh: RefCell<HashSet<i64>>,
+    /// A test's injected "no space" ([`IndexFault`]).
+    fault: Option<IndexFault>,
 }
 
 const ENTRY_COLS: &str = "e.eid, e.parent_eid, e.name, e.kind, e.size, e.mtime_ns, e.cver, e.own, \
@@ -325,20 +326,77 @@ fn soft<T>(r: rusqlite::Result<T>, what: &str) -> Option<T> {
     r.map_err(|e| tracing::warn!("index {what}: {e}")).ok()
 }
 
+/// The archive directories ([`crate::cache::ZipDirCache`]): `dir` holds `len` bytes
+/// stored as `codec` says (0: as they are, 1: deflate), `last_access` their LRU
+/// stamp. It replaces the `zipdir` table of older versions, which the published
+/// 0.8.0-beta.2 reads as the file's last bytes: compressed bytes never go there.
+/// Its rows are moved here by the index upkeep ([`crate::upkeep`]).
+const ARCHIVE_DIR_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS archive_dir(pid TEXT NOT NULL, cver TEXT NOT NULL, eocd_off INTEGER NOT NULL,
+  codec INTEGER NOT NULL, len INTEGER NOT NULL, dir BLOB NOT NULL,
+  last_access INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(pid, cver));
+";
+
+/// Whether the database holds a table named `name`.
+pub(crate) fn has_table(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    conn.prepare_cached("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")?
+        .exists([name])
+}
+
+/// A test's injected "no space" in the index: called with `"store folders"` (before
+/// the store's folders are made), `"index open"` (before the file is opened),
+/// `"index schema"` (the schema change at open) and `"clear pending"`; `true` fails
+/// it for lack of room.
+#[derive(Clone)]
+pub struct IndexFault(pub std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>);
+
+impl std::fmt::Debug for IndexFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("IndexFault")
+    }
+}
+
 impl Index {
     /// Open (or create) the index at `path`, in WAL mode.
     pub fn open(path: &Path) -> rusqlite::Result<Index> {
+        Self::open_with(path, None)
+    }
+
+    /// [`Index::open`] with a test's injected fault for its schema change.
+    pub fn open_with(path: &Path, fault: Option<&IndexFault>) -> rusqlite::Result<Index> {
+        if fault.is_some_and(|f| (f.0)("index open")) {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                Some("database or disk is full (injected)".into()),
+            ));
+        }
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.pragma_update(None, "journal_size_limit", crate::cache::JOURNAL_LIMIT)?;
         conn.execute_batch(SCHEMA)?;
+        // The archive directories' table, on an index from before it.
+        if !has_table(&conn, "archive_dir")? {
+            if fault.is_some_and(|f| (f.0)("index schema")) {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                    Some("database or disk is full (injected)".into()),
+                ));
+            }
+            conn.execute_batch(ARCHIVE_DIR_SCHEMA)?;
+        }
+        // Its eviction order, also when an open stopped between the two.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS archive_dir_lru ON archive_dir(last_access)",
+        )?;
         let idx = Index {
             conn,
             generation: Cell::new(0),
             granularity_ns: Cell::new(DEFAULT_GRANULARITY_NS),
             full_sync: Cell::new(false),
             fresh: RefCell::new(HashSet::new()),
+            fault: fault.cloned(),
         };
         if let Some(g) = idx.meta_get("generation").and_then(|v| v.parse().ok()) {
             idx.generation.set(g);
@@ -1179,6 +1237,12 @@ impl Index {
 
     /// Drop the marker of op `op`; a local-only entry it held goes (`Removed`).
     pub fn clear_pending(&self, op: &str) -> rusqlite::Result<Vec<IndexChange>> {
+        if self.fault.as_ref().is_some_and(|f| (f.0)("clear pending")) {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                Some("database or disk is full (injected)".into()),
+            ));
+        }
         self.savepoint(|c| {
             let eids: Vec<i64> = c
                 .prepare_cached("SELECT eid FROM entry WHERE pending_op = ?1")?

@@ -523,17 +523,41 @@ impl<B: Backend> RemoteStore<B> {
                 ));
             }
         }
+        // Under the store's free-space floor (after evicting what can go) nothing more
+        // is taken in: refused (507) before the bytes are taken, the caller keeps them.
+        if !self.core.room.make(0, None) {
+            return Err(bunko_store::local_disk_full(format!(
+                "{}: not enough free disk space on the server: it keeps {} bytes free",
+                dest.display(),
+                self.core.room.floor
+            )));
+        }
         // A Sync write the fence refuses now is refused before the bytes are taken:
         // `stage_put` moves the caller's file into the outbox, and the refusal would
         // then drop it with the op. The caller keeps its bytes, as above.
         if w.durability == Durability::Sync && !self.core.fence_open() {
             return Err(self.core.fence_refusal());
         }
-        let op = self.core.stage_put(&src, rel, w)?;
+        // No room to take the file in after all (another program filled the disk):
+        // evict for the next try and answer 507, not 500.
+        let no_room = |e: io::Error| {
+            if crate::disk::no_space(&e) {
+                self.core.room.hit_full("upload");
+                self.core.room.full("upload", e)
+            } else {
+                e
+            }
+        };
+        let op = self
+            .core
+            .room
+            .injected("upload")
+            .and_then(|()| self.core.stage_put(&src, rel, w))
+            .map_err(no_room)?;
         forget_staging(self);
         match w.durability {
             Durability::Deferred => {
-                let op = self.core.stage_deferred(op)?;
+                let op = self.core.stage_deferred(op).map_err(no_room)?;
                 self.core.fail_at("STAGED")?;
                 Ok(Published {
                     version: None,
@@ -616,7 +640,8 @@ impl<B: Backend> RemoteStore<B> {
                 Ok(ch) => ch,
                 Err(e) => {
                     self.core.ops.lock().insert(op.id, op);
-                    return Err(io::Error::other(e));
+                    // `SQLITE_FULL` is `StorageFull` (507), as in `set_pending`.
+                    return Err(crate::disk::sql_io(e));
                 }
             };
             self.core.emit_changes(&ch);

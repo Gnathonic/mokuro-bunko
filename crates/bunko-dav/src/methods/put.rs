@@ -368,6 +368,17 @@ async fn put_inner(inner: &Arc<Inner>, req: &Req, body: Body) -> Result<Resp, Pu
         (before, None)
     };
     let existed_before = before.is_some();
+    // A stated length is checked against the store's free-space floor before the
+    // body is read (without one, the publish checks once the bytes are in). With no
+    // remote store mounted there is nothing to ask, so no blocking hop either.
+    if let Some(len) = expected
+        && bunko_store::mount::has_remote()
+    {
+        let dest2 = dest.clone();
+        super::blocking(move || bunko_store::fs::room_for(&dest2, len))
+            .await?
+            .map_err(|e| Rejection::from_io(&e, "accepting the upload"))?;
+    }
     let digest = upload::parse_content_digest(req.header("content-digest"));
     let mut staging = if kind == Some(FileKind::Library) {
         Staging::create_in_existing(&dest, expected, digest).await?

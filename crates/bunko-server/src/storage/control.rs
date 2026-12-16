@@ -617,7 +617,12 @@ fn hhmm(t: std::time::SystemTime) -> String {
 /// The store's `problems[]` (§11): kinds `storage-auth`, `storage-offline`,
 /// `storage-throttled`, `storage-full`, `storage-transfer-quota`, `storage-conflict`,
 /// `storage-lease`. Each `{kind, severity, text, hint}`.
-pub fn storage_problems(h: &StoreHandle, health: &Health, conflicts: usize) -> Vec<Value> {
+pub fn storage_problems(
+    h: &StoreHandle,
+    health: &Health,
+    conflicts: usize,
+    disk: Option<&bunko_remote::room::DiskReport>,
+) -> Vec<Value> {
     let name = provider_name(h.backend);
     let folder = h.backend == LibraryBackend::Folder;
     let path = h
@@ -724,6 +729,35 @@ pub fn storage_problems(h: &StoreHandle, health: &Health, conflicts: usize) -> V
             }
             .into(),
             Some("Check the folder, then apply the removals in Storage.".into()),
+        ),
+        _ => {}
+    }
+    // The disk under Bunko's own data (its caches, index and outbox), not the
+    // provider's storage.
+    match disk.map(|d| (d.state, d.floor.unwrap_or_default())) {
+        Some((bunko_remote::room::DiskState::Full, _)) => push(
+            "storage-disk-full",
+            "fail",
+            "The server's disk is full: the library is served without caching, uploads are refused".into(),
+            Some("Free space on the disk that holds Bunko's data folder. Bunko goes on by itself once there is room.".into()),
+        ),
+        Some((bunko_remote::room::DiskState::Low, floor)) => push(
+            "storage-disk-low",
+            "warn",
+            format!(
+                "The server's disk has less than {} free: before it writes, Bunko deletes cached archives, then cached small files; while that is not enough, new OCR work waits and uploads are refused",
+                super::human_bytes(floor)
+            ),
+            Some("Free space on the disk that holds Bunko's data folder, or lower the library's cache budgets (see docs/configuration.md).".into()),
+        ),
+        Some((bunko_remote::room::DiskState::Unknown, _)) => push(
+            "storage-disk-unknown",
+            "warn",
+            format!(
+                "The size of the server's disk cannot be read: {}",
+                super::unknown_disk_text(disk.and_then(|d| d.sized_to))
+            ),
+            Some("Bunko reads the disk that holds its data folder; a network volume that does not report its size has no free-space floor.".into()),
         ),
         _ => {}
     }

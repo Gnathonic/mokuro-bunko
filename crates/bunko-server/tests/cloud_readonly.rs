@@ -1198,7 +1198,7 @@ fn run_local_claim(refuse: bool) {
 /// loaded machine, and ends as soon as the room is freed.
 fn two_archive_spool(c: &mut bunko_remote::RemoteStoreConfig) {
     c.lease = false;
-    c.spool_bytes = cbz(3, 1000).len() as u64 * 5 / 2;
+    c.spool_bytes = Some(cbz(3, 1000).len() as u64 * 5 / 2);
     c.spool_wait = Duration::from_secs(30);
 }
 
@@ -2174,5 +2174,204 @@ fn layers_written_again_in_place_wait_while_this_bunko_claims_the_cloud_library(
     assert!(
         pending.iter().all(|e| e.get("held").is_none()),
         "{pending:?}"
+    );
+}
+
+/// Free bytes of [`short_disk`]'s disk (it is 10 GiB, its floor 512 MiB).
+static SHORT_DISK_FREE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(5 << 30);
+
+/// No lease, a 10 GiB disk whose free space the test sets, and an outbox hold of
+/// 10 bytes.
+fn short_disk(c: &mut bunko_remote::RemoteStoreConfig) {
+    struct Short;
+    impl bunko_remote::disk::DiskSpace for Short {
+        fn space(&self, _: &std::path::Path) -> std::io::Result<bunko_remote::disk::Space> {
+            Ok(bunko_remote::disk::Space {
+                total: 10 << 30,
+                available: SHORT_DISK_FREE.load(std::sync::atomic::Ordering::SeqCst),
+            })
+        }
+    }
+    c.lease = false;
+    c.disk = bunko_remote::disk::DiskProbe::new(Short);
+    c.outbox_hold_bytes = Some(10);
+    c.outbox_max_bytes = Some(1 << 20);
+}
+
+/// The store's answer "claims are held, and why" holds the scheduler's claims: an
+/// outbox over its hold (`storage-outbox-full`), then a disk under its floor with
+/// nothing to evict (`storage-disk-low`) keep the owed volume unclaimed and say so
+/// in the queue's hold; once the outbox drains and space returns, the next tick
+/// claims it.
+#[test]
+fn an_outbox_over_its_hold_or_a_short_disk_holds_new_claims_until_it_clears() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("storage");
+    let (fake, _lib) = fake_library();
+    bunko_server::storage::testing::register_tuned(&base, fake, Some(short_disk));
+    let config = cloud_config(base.clone(), true);
+    let layout = config.storage.layout();
+    layout.ensure_directories().unwrap();
+    let (store, _mount, handle) = bunko_server::storage::open_library_store(&config, &layout)
+        .unwrap()
+        .unwrap();
+    assert!(handle.wait_steady(Duration::from_secs(20)));
+    let layout = layout.with_library_root(store.root());
+    let remote = handle.fake_store().unwrap().clone();
+
+    let t0 = ocr_common::t0();
+    let clock = Arc::new(bunko_sched::rate::ManualClock::new(t0));
+    let mut s = settings(vec![primary()]);
+    s.local_processing = true;
+    let mut sched = Scheduler::new(
+        SchedDeps {
+            layout: layout.clone(),
+            db: None,
+            facts: Arc::new(FileFacts),
+            locks: Arc::new(bunko_library::service::NoPathLocks),
+            clock: clock.clone(),
+            exec: Exec::Inline,
+            upgrade: None,
+            generator: "mokuro-bunko test".into(),
+            version: "0.8.0-test".into(),
+        },
+        s,
+    );
+    sched.handle(Msg::Tick);
+    let job = Job::new("Series/Vol 2.cbz", "g-1");
+    assert!(sched.owed.volumes.contains_key("Series/Vol 2.cbz"));
+    assert_eq!(sched.storage_hold(), None);
+
+    // A Deferred write the outbox keeps (its uploads gated shut): over the hold.
+    let open = Arc::new(AtomicBool::new(false));
+    let o = open.clone();
+    remote.set_lease_gate(Arc::new(move || o.load(SeqCst)));
+    let src = dir.path().join("thumb.webp");
+    std::fs::write(&src, [7u8; 20]).unwrap();
+    let w = bunko_store::WriteIntent::new(
+        bunko_store::Mode::CreateNew,
+        bunko_store::Origin::Thumbs,
+        bunko_store::Durability::Deferred,
+    );
+    bunko_store::fs::publish(&src, layout.library().join("Series/thumb.webp"), &w).unwrap();
+    assert_eq!(remote.outbox_bytes(), 20);
+
+    let (tx, mut ops) = tokio::sync::mpsc::unbounded_channel();
+    let catalog: bunko_proto::Catalog = serde_json::from_value(serde_json::json!({
+        "engines": ocr_common::ENGINES,
+        "detectors": ["ppocr-manga"],
+        "devices": [{"id": "cpu", "label": "CPU"}],
+        "engine_revisions": ocr_common::current_revisions(ocr_common::ENGINES),
+    }))
+    .unwrap();
+    sched.handle(Msg::LocalUp {
+        ops: tx,
+        catalog,
+        host: bunko_proto::HostInfo {
+            cpu: "Test CPU".into(),
+            backend: "cpu".into(),
+            ..Default::default()
+        },
+    });
+    let local = sched
+        .machines
+        .values()
+        .find(|m| m.local)
+        .unwrap()
+        .pid
+        .clone();
+    let mut step = 0.0;
+    let mut tick = |sched: &mut Scheduler| {
+        step += 1.0;
+        clock.set(t0 + step);
+        sched.handle(Msg::Tick);
+        let sent = drain(&mut ops);
+        for op in &sent {
+            if let Op::OpenSession { sid, .. } = op {
+                sched.handle(Msg::Event {
+                    pid: local.clone(),
+                    event: ready(sid),
+                });
+            }
+        }
+        sent
+    };
+    for _ in 0..3 {
+        let sent = tick(&mut sched);
+        assert!(
+            !sent.iter().any(|o| matches!(o, Op::Volume(_))),
+            "nothing handed out over the hold: {sent:?}"
+        );
+    }
+    assert!(sched.claims.is_empty(), "{:?}", sched.claims.keys());
+    assert_eq!(sched.storage_held, Some("storage-outbox-full"));
+    assert_eq!(sched.queue_hold(), Some("storage-outbox-full"));
+    let (held, _, _) = sched.queue_document();
+    assert_eq!(held, Some("storage-outbox-full"), "the queue file says why");
+
+    // The outbox drains; the disk is now under its floor, with nothing to evict.
+    SHORT_DISK_FREE.store(100 << 20, SeqCst);
+    open.store(true, SeqCst);
+    assert!(remote.wait_outbox_idle(Duration::from_secs(20)));
+    for _ in 0..3 {
+        let sent = tick(&mut sched);
+        assert!(
+            !sent.iter().any(|o| matches!(o, Op::Volume(_))),
+            "nothing handed out under the floor: {sent:?}"
+        );
+    }
+    assert!(sched.claims.is_empty(), "{:?}", sched.claims.keys());
+    assert_eq!(sched.storage_held, Some("storage-disk-low"));
+    assert_eq!(sched.queue_hold(), Some("storage-disk-low"));
+
+    // Space returns: the next tick lifts the hold and claims the volume.
+    SHORT_DISK_FREE.store(5 << 30, SeqCst);
+    let mut handed = false;
+    for _ in 0..3 {
+        handed |= tick(&mut sched).iter().any(|o| matches!(o, Op::Volume(_)));
+    }
+    assert_eq!(sched.storage_held, None);
+    assert!(sched.claims.contains_key(&job), "{:?}", sched.claims.keys());
+    assert!(handed, "the volume is handed out");
+}
+
+/// No lease, and a roomy disk (no test depends on the real one).
+fn roomy_no_lease(c: &mut bunko_remote::RemoteStoreConfig) {
+    c.lease = false;
+    c.disk = bunko_remote::disk::DiskProbe::roomy();
+}
+
+/// The library budgets set in `config.yaml` reach the store, the outbox ones too, and
+/// the admin status shows each part against them.
+#[test]
+fn library_budgets_from_the_config_reach_the_store_and_its_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("storage");
+    let (fake, _lib) = fake_library();
+    bunko_server::storage::testing::register_tuned(&base, fake, Some(roomy_no_lease));
+    let mut config = cloud_config(base.clone(), true);
+    let lib = &mut config.storage.library;
+    (lib.cache_mb, lib.spool_gb) = (Some(100), Some(3));
+    (lib.outbox_hold_mb, lib.outbox_max_gb) = (Some(300), Some(2));
+    let layout = config.storage.layout();
+    layout.ensure_directories().unwrap();
+    let (_store, _mount, handle) = bunko_server::storage::open_library_store(&config, &layout)
+        .unwrap()
+        .unwrap();
+    assert!(handle.wait_steady(Duration::from_secs(20)));
+    let disk = &handle.status_json()["disk"];
+    let budget = |k: &str| disk["parts"][k]["budget_bytes"].as_u64();
+    assert_eq!(budget("blobs"), Some(100 << 20), "{disk}");
+    assert_eq!(budget("spool"), Some(3 << 30), "{disk}");
+    assert_eq!(budget("outbox"), Some(2 << 30), "{disk}");
+    assert_eq!(
+        disk["outbox_hold_bytes"].as_u64(),
+        Some(300 << 20),
+        "{disk}"
+    );
+    assert!(
+        disk["parts"]["index_file"]["bytes"].as_u64() > Some(0),
+        "{disk}"
     );
 }

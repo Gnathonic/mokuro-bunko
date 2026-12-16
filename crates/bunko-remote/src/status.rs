@@ -1561,7 +1561,11 @@ impl<B: Backend> Lease<B> {
         let path = self.scratch.join(format!("marker-{tag}-{seq}.json.tmp"));
         std::fs::create_dir_all(&self.scratch)
             .and_then(|()| std::fs::write(&path, &bytes))
-            .map_err(|e| LeaseError::Staging(format!("{}: {e}", path.display())))?;
+            .map_err(|e| {
+                // A write that failed part-way (a full disk) leaves no scratch file.
+                let _ = std::fs::remove_file(&path);
+                LeaseError::Staging(format!("{}: {e}", path.display()))
+            })?;
         let src = UploadSource::File {
             path: &path,
             size: bytes.len() as u64,

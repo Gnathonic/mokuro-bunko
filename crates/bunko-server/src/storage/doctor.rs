@@ -8,6 +8,8 @@
 
 use std::path::Path;
 
+use bunko_remote::disk::{DiskSpace, OsDisk};
+
 use bunko_core::Config;
 use bunko_core::config::LibraryBackend;
 
@@ -49,7 +51,35 @@ fn row(
 pub const DEFAULT_LARGEST_ARCHIVE: u64 = 512 << 20;
 
 /// The library storage rows for `config` (none but the first for a library on disk).
+/// The budgets a running server sized (from its storage status), for the rows that
+/// would otherwise size them from the disk as it reads now.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Sizing {
+    /// The disk size its budgets were sized to at start (`None`: it could not read
+    /// the disk then, so those not set in the config are the former defaults).
+    pub sized_to: Option<u64>,
+    /// Its spool budget.
+    pub spool: Option<u64>,
+}
+
+impl Sizing {
+    /// From a running server's library storage status (its `disk` block).
+    pub fn from_status(storage: &serde_json::Value) -> Option<Sizing> {
+        let d = storage.get("disk").filter(|d| d.is_object())?;
+        Some(Sizing {
+            sized_to: d["sized_to_bytes"].as_u64(),
+            spool: d["parts"]["spool"]["budget_bytes"].as_u64(),
+        })
+    }
+}
+
+/// The storage rows, for a library no server is running on.
 pub fn checks(config: &Config) -> Vec<Row> {
+    checks_with(config, None)
+}
+
+/// The storage rows; `live`: the sizing of the server running on this library.
+pub fn checks_with(config: &Config, live: Option<&Sizing>) -> Vec<Row> {
     let lib = &config.storage.library;
     if !config.is_cloud_library() {
         let mut out = vec![row(
@@ -75,10 +105,9 @@ pub fn checks(config: &Config) -> Vec<Row> {
     let mut out = Vec::new();
     if lib.backend == LibraryBackend::Folder {
         out.extend(folder_rows(config, &offline));
-        out.push(spool_row(
-            config,
-            offline["store_id"].as_str().map(|id| cloud.join(id)),
-        ));
+        let store_dir = offline["store_id"].as_str().map(|id| cloud.join(id));
+        out.push(spool_row(config, store_dir.as_deref(), live, &OsDisk));
+        out.push(disk_row(config, store_dir.as_deref(), live, &OsDisk));
         out.extend(credentials_row(&cloud));
         return out;
     }
@@ -128,10 +157,9 @@ pub fn checks(config: &Config) -> Vec<Row> {
             )),
         }
     }
-    out.push(spool_row(
-        config,
-        offline["store_id"].as_str().map(|id| cloud.join(id)),
-    ));
+    let store_dir = offline["store_id"].as_str().map(|id| cloud.join(id));
+    out.push(spool_row(config, store_dir.as_deref(), live, &OsDisk));
+    out.push(disk_row(config, store_dir.as_deref(), live, &OsDisk));
     out.extend(credentials_row(&cloud));
     out
 }
@@ -534,22 +562,53 @@ pub fn case_variant_rows(library: &Path) -> Vec<Row> {
 
 /// `storage.library.spool_gb` against 2 × lanes × the largest archive (the biggest one
 /// spooled here so far, at least [`DEFAULT_LARGEST_ARCHIVE`]).
-fn spool_row(config: &Config, store_dir: Option<std::path::PathBuf>) -> Row {
+fn spool_row(
+    config: &Config,
+    store_dir: Option<&Path>,
+    live: Option<&Sizing>,
+    probe: &dyn DiskSpace,
+) -> Row {
     let lanes = u64::from(config.ocr.concurrency.max(1));
     let largest = store_dir
         .map(|d| largest_file(&d.join("spool")))
         .unwrap_or(0)
         .max(DEFAULT_LARGEST_ARCHIVE);
     let need = 2 * lanes * largest;
-    let have = u64::from(config.storage.library.spool_gb) << 30;
     let gib = |n: u64| format!("{:.1} GiB", n as f64 / f64::from(1u32 << 30));
-    let detail = format!(
-        "spool_gb {} (needs at least {}: 2 × {lanes} lane{} × {} largest archive)",
-        config.storage.library.spool_gb,
+    let needs = format!(
+        "needs at least {}: 2 × {lanes} lane{} × {} largest archive",
         gib(need),
         if lanes == 1 { "" } else { "s" },
         gib(largest)
     );
+    let (have, setting) = match (config.storage.library.spool_gb, live.and_then(|l| l.spool)) {
+        (Some(g), _) => (u64::from(g) << 30, format!("spool_gb {g}")),
+        // Not set: the running server's, sized when it started.
+        (None, Some(b)) => (b, format!("spool {} (sized at start)", gib(b))),
+        // Not set: the store sizes it to the disk it is on.
+        (None, None) => match store_disk(config, store_dir, probe) {
+            Ok(s) if s.total >= bunko_remote::room::SIZED_MIN => {
+                let b = bunko_remote::room::Budgets::resolve(Default::default(), Some(s.total));
+                (
+                    b.spool,
+                    format!("spool {} (sized to the disk)", gib(b.spool)),
+                )
+            }
+            r => {
+                let why = r.map_or_else(|e| e, |s| format!("its size reads as {} bytes", s.total));
+                return row(
+                    Verdict::Warn,
+                    "Spool",
+                    format!(
+                        "sized to the disk, which cannot be read ({why}): a server that started while it could be read keeps the size it found then, otherwise it is {} ({needs})",
+                        gib(bunko_remote::room::SPOOL_DEFAULT)
+                    ),
+                    None,
+                );
+            }
+        },
+    };
+    let detail = format!("{setting} ({needs})");
     if have >= need {
         row(Verdict::Pass, "Spool", detail, None)
     } else {
@@ -559,10 +618,133 @@ fn spool_row(config: &Config, store_dir: Option<std::path::PathBuf>) -> Row {
             detail,
             Some(format!(
                 "Raise storage.library.spool_gb to {} or more: OCR waits for spool room otherwise.",
-                need.div_ceil(1 << 30)
+                // The former default reads as "sized to the disk": the step above it.
+                bunko_core::config::settable(
+                    "spool_gb",
+                    u32::try_from(need.div_ceil(1 << 30)).unwrap_or(u32::MAX)
+                )
             )),
         )
     }
+}
+
+/// The disk the store is on, measured at the store's folder; at `storage.base_path`
+/// only while there is no store folder yet. `Err`: why it cannot be read.
+fn store_disk(
+    config: &Config,
+    store_dir: Option<&Path>,
+    probe: &dyn bunko_remote::disk::DiskSpace,
+) -> Result<bunko_remote::disk::Space, String> {
+    let at = match store_dir {
+        Some(d)
+            if !matches!(bunko_store::fs::symlink_metadata(d),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            d
+        }
+        _ => config.storage.base_path.as_path(),
+    };
+    probe
+        .space(at)
+        .map_err(|e| format!("{}: {e}", at.display()))
+}
+
+/// The disk under the store's folder (else under `storage.base_path`): its free space
+/// against the floor Bunko keeps, and the budgets against its size.
+fn disk_row(
+    config: &Config,
+    store_dir: Option<&Path>,
+    live: Option<&Sizing>,
+    probe: &dyn DiskSpace,
+) -> Row {
+    let space = store_disk(config, store_dir, probe);
+    let used = store_dir.map_or(0, dir_bytes);
+    disk_verdict(
+        space,
+        super::explicit_budgets(&config.storage.library),
+        used,
+        live,
+    )
+}
+
+/// [`disk_row`] for a reading of the disk (`Err`: why it cannot be read) and the
+/// bytes the store's folder holds.
+fn disk_verdict(
+    space: Result<bunko_remote::disk::Space, String>,
+    e: bunko_remote::room::Explicit,
+    used: u64,
+    live: Option<&Sizing>,
+) -> Row {
+    let h = super::human_bytes;
+    let s = match space {
+        Ok(s) if s.total >= bunko_remote::room::SIZED_MIN => s,
+        r => {
+            let why = r.map_or_else(|e| e, |s| format!("its size reads as {} bytes", s.total));
+            // The running server's sizing when known; else both possibilities.
+            let budgets = match live {
+                Some(l) => super::unknown_disk_text(l.sized_to),
+                None => "a server that started while it could be read keeps the budgets it sized then, otherwise the library budgets not set in the config are their former defaults; no free space is kept meanwhile".to_string(),
+            };
+            return row(
+                Verdict::Warn,
+                "Disk",
+                format!(
+                    "the size and free space of the disk under Bunko's data cannot be read ({why}): {budgets}"
+                ),
+                None,
+            );
+        }
+    };
+    let b = bunko_remote::room::Budgets::resolve(e, Some(s.total));
+    let detail = format!(
+        "{} free of {} (Bunko keeps {} free); the library's data here: {}; budgets: small files {}, archives {}, archive directories {}, uploads {}",
+        h(s.available),
+        h(s.total),
+        h(b.floor),
+        h(used),
+        h(b.cache),
+        h(b.spool),
+        h(b.zipdir),
+        h(b.outbox_max),
+    );
+    let sum = b.cache + b.spool + b.zipdir + b.outbox_max + b.floor;
+    if s.available < b.floor {
+        row(
+            Verdict::Warn,
+            "Disk",
+            detail,
+            Some(
+                "Free space on this disk: under the floor Bunko deletes cached archives, then cached small files, before it writes; what does not fit is served without caching, new OCR work waits and Bunko refuses uploads."
+                    .into(),
+            ),
+        )
+    } else if sum > s.total {
+        row(
+            Verdict::Warn,
+            "Disk",
+            detail,
+            Some(format!(
+                "The library budgets set in the config add up to {}, more than this disk: lower storage.library cache_mb, spool_gb or outbox_max_gb, or remove them so Bunko sizes them to the disk.",
+                h(sum)
+            )),
+        )
+    } else {
+        row(Verdict::Pass, "Disk", detail, None)
+    }
+}
+
+/// The bytes under `dir`.
+fn dir_bytes(dir: &Path) -> u64 {
+    let Ok(rd) = bunko_store::fs::read_dir(dir) else {
+        return 0;
+    };
+    rd.flatten()
+        .map(|e| match bunko_store::fs::symlink_metadata(e.path()) {
+            Ok(m) if m.is_dir() => dir_bytes(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
 }
 
 fn largest_file(dir: &Path) -> u64 {
@@ -1029,27 +1211,174 @@ mod tests {
         assert!(!hint.contains(&*library.to_string_lossy()), "{hint}");
     }
 
+    #[test]
+    fn the_disk_row_warns_under_the_floor_and_for_budgets_larger_than_the_disk() {
+        use bunko_remote::disk::Space;
+        use bunko_remote::room::Explicit;
+        const GB: u64 = 1_000_000_000;
+        let ten = |available| {
+            Ok(Space {
+                total: 10 * GB,
+                available,
+            })
+        };
+        let r = disk_verdict(ten(5 * GB), Explicit::default(), 1 << 30, None);
+        assert_eq!(r.verdict, Verdict::Pass, "{r:?}");
+        assert!(
+            r.detail.contains("Bunko keeps 476.8 MiB free"),
+            "{}",
+            r.detail
+        );
+        let r = disk_verdict(ten(GB / 4), Explicit::default(), 0, None);
+        assert_eq!(r.verdict, Verdict::Warn, "{r:?}");
+        assert!(
+            r.hint.as_deref().unwrap().contains("refuses uploads"),
+            "{r:?}"
+        );
+        let set = Explicit {
+            spool: Some(8 << 30),
+            ..Explicit::default()
+        };
+        let r = disk_verdict(ten(5 * GB), set, 0, None);
+        assert_eq!(r.verdict, Verdict::Warn, "{r:?}");
+        assert!(r.hint.as_deref().unwrap().contains("spool_gb"), "{r:?}");
+        let r = disk_verdict(Err("denied".into()), Explicit::default(), 0, None);
+        assert_eq!(r.verdict, Verdict::Warn, "{r:?}");
+        assert!(r.detail.contains("(denied)"), "{r:?}");
+        assert!(!r.detail.contains("Bunko keeps"), "no floor figure: {r:?}");
+        // A size of 0 is an unreadable disk, not a full one.
+        let zero = Ok(Space {
+            total: 0,
+            available: 0,
+        });
+        let r = disk_verdict(zero, Explicit::default(), 0, None);
+        assert_eq!(r.verdict, Verdict::Warn, "{r:?}");
+        assert!(r.detail.contains("cannot be read"), "{r:?}");
+        // No free space on a disk of known size is a full one: under the floor.
+        let r = disk_verdict(ten(0), Explicit::default(), 0, None);
+        assert!(
+            r.hint.as_deref().unwrap().contains("refuses uploads"),
+            "{r:?}"
+        );
+    }
+
+    /// The store's folder exists but its disk cannot be read: that is the verdict,
+    /// even when the folder above it can be read. Without a store folder yet, the
+    /// base folder is measured.
+    #[test]
+    fn the_disk_row_reports_an_unreadable_store_folder() {
+        use bunko_remote::disk::{DiskSpace, Space};
+        struct OnlyBase(std::path::PathBuf);
+        impl DiskSpace for OnlyBase {
+            fn space(&self, d: &Path) -> std::io::Result<Space> {
+                if d == self.0 {
+                    Ok(Space {
+                        total: 1 << 40,
+                        available: 1 << 39,
+                    })
+                } else {
+                    Err(std::io::Error::other("permission denied"))
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let c = cloud_config(dir.path(), LibraryBackend::WebDav);
+        let probe = OnlyBase(c.storage.base_path.clone());
+        let store = dir.path().join("store");
+        bunko_store::fs::create_dir_all(&store).unwrap();
+        let r = disk_verdict(
+            store_disk(&c, Some(&store), &probe),
+            Default::default(),
+            0,
+            None,
+        );
+        assert_eq!(r.verdict, Verdict::Warn, "{r:?}");
+        assert!(r.detail.contains("permission denied"), "{r:?}");
+        let missing = dir.path().join("not-yet");
+        let r = disk_verdict(
+            store_disk(&c, Some(&missing), &probe),
+            Default::default(),
+            0,
+            None,
+        );
+        assert_eq!(r.verdict, Verdict::Pass, "{r:?}");
+    }
+
+    /// A server sized its budgets to a 10 GB disk at start, and the disk cannot be read
+    /// while doctor runs: both rows use the server's sizing (its spool, not the former
+    /// 4 GiB default); without it they claim neither.
+    #[test]
+    fn a_disk_unreadable_after_start_is_judged_by_the_running_servers_sizing() {
+        use bunko_remote::disk::Space;
+        struct Unreadable;
+        impl DiskSpace for Unreadable {
+            fn space(&self, _: &Path) -> std::io::Result<Space> {
+                Err(std::io::Error::other("not reported"))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cloud_config(dir.path(), LibraryBackend::WebDav);
+        c.ocr.concurrency = 2;
+        let live = super::Sizing::from_status(&serde_json::json!({"disk": {
+            "sized_to_bytes": 10_000_000_000u64,
+            "parts": {"spool": {"bytes": 0, "budget_bytes": 1_500_000_000u64}},
+        }}))
+        .unwrap();
+        let spool = spool_row(&c, None, Some(&live), &Unreadable);
+        assert_eq!(spool.verdict, Verdict::Warn, "1.4 GiB < 2 GiB: {spool:?}");
+        assert!(
+            spool.detail.contains("spool 1.4 GiB (sized at start)"),
+            "{spool:?}"
+        );
+        let disk = disk_row(&c, None, Some(&live), &Unreadable);
+        assert_eq!(disk.verdict, Verdict::Warn, "{disk:?}");
+        assert!(
+            disk.detail.contains("sized at start (to a 9.3 GiB disk)"),
+            "{disk:?}"
+        );
+        assert!(!disk.detail.contains("former defaults"), "{disk:?}");
+        // No running server: no spool size is claimed, and both sizings are named.
+        let spool = spool_row(&c, None, None, &Unreadable);
+        assert_eq!(spool.verdict, Verdict::Warn, "{spool:?}");
+        assert!(!spool.detail.starts_with("spool"), "{spool:?}");
+        let disk = disk_row(&c, None, None, &Unreadable);
+        assert!(
+            disk.detail
+                .contains("a server that started while it could be read"),
+            "{disk:?}"
+        );
+    }
+
     // A sparse fixture file is made with std::fs on purpose.
     #[allow(clippy::disallowed_methods)]
     #[test]
     fn spool_needs_two_archives_per_lane() {
         let dir = tempfile::tempdir().unwrap();
         let mut c = cloud_config(dir.path(), LibraryBackend::WebDav);
-        c.storage.library.spool_gb = 1;
+        c.storage.library.spool_gb = Some(1);
         c.ocr.concurrency = 2;
-        let r = spool_row(&c, None);
+        let r = spool_row(&c, None, None, &OsDisk);
         assert_eq!(r.verdict, Verdict::Warn, "{r:?}");
         assert!(r.detail.contains("2.0 GiB"), "{}", r.detail);
-        c.storage.library.spool_gb = 4;
-        assert_eq!(spool_row(&c, None).verdict, Verdict::Pass);
+        c.storage.library.spool_gb = Some(4);
+        assert_eq!(spool_row(&c, None, None, &OsDisk).verdict, Verdict::Pass);
         // The largest spooled archive raises the estimate.
         let store = dir.path().join("store");
         bunko_store::fs::create_dir_all(store.join("spool")).unwrap();
         let f = std::fs::File::create(store.join("spool").join("big")).unwrap();
         f.set_len(3 << 30).unwrap();
-        let r = spool_row(&c, Some(store));
+        let r = spool_row(&c, Some(&store), None, &OsDisk);
         assert_eq!(r.verdict, Verdict::Warn, "{r:?}");
         assert!(r.hint.unwrap().contains("12"));
+        // Four lanes of the default estimate need 4 GiB, the former default, which
+        // would read as not set: the hint says 5.
+        let mut c = cloud_config(dir.path(), LibraryBackend::WebDav);
+        c.storage.library.spool_gb = Some(1);
+        c.ocr.concurrency = 4;
+        let r = spool_row(&c, None, None, &OsDisk);
+        assert!(r.detail.contains("needs at least 4.0 GiB"), "{}", r.detail);
+        let hint = r.hint.unwrap();
+        assert!(hint.contains("spool_gb to 5 or more"), "{hint}");
     }
 
     #[cfg(unix)]

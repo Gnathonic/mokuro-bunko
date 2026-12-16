@@ -27,6 +27,7 @@
 pub mod auth;
 pub mod backend;
 pub mod cache;
+pub mod disk;
 #[cfg(feature = "testing")]
 pub mod fake;
 pub mod feed;
@@ -44,6 +45,7 @@ pub mod names;
 #[cfg(feature = "onedrive")]
 pub mod onedrive;
 pub mod outbox;
+pub mod room;
 pub mod series_queue;
 pub mod state;
 pub mod status;
@@ -51,6 +53,7 @@ pub mod store;
 pub mod submissions;
 #[cfg(any(feature = "gdrive", feature = "onedrive"))]
 pub mod token_dyn;
+pub mod upkeep;
 #[cfg(feature = "webdav")]
 pub mod webdav;
 pub mod write;

@@ -64,7 +64,7 @@ pub fn control_status_url(file: &bunko_control::ControlFile) -> String {
 
 /// `status.library.storage` of the running instance (`None`: it reports none, e.g. a
 /// processor or an older version). Errors never carry the token.
-fn ask_control(file: &bunko_control::ControlFile) -> Result<Option<Value>, String> {
+pub(crate) fn ask_control(file: &bunko_control::ControlFile) -> Result<Option<Value>, String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .no_proxy()
@@ -245,8 +245,67 @@ pub fn describe(v: &Value, source: &str) -> Vec<String> {
             bytes(n("spool_bytes"))
         ));
     }
+    let i = &v["index"];
+    if i.is_object() {
+        let n = |k: &str| i[k].as_u64().unwrap_or(0);
+        let mut line = format!("Index:   {} file", bytes(n("file_bytes")));
+        if n("reclaimable_bytes") > 0 {
+            line.push_str(&format!(", {} of it unused", bytes(n("reclaimable_bytes"))));
+        }
+        if let Some(d) = text(&i["detail"]) {
+            line.push_str(&format!(": {d}"));
+        }
+        out.push(line);
+    }
+    if let Some(line) = disk_line(&v["disk"]) {
+        out.push(line);
+    }
     out.push(format!("(from the {source})"));
     out
+}
+
+/// The status's `disk`: free space against the floor, its state, and each part
+/// against its budget.
+fn disk_line(d: &Value) -> Option<String> {
+    if !d.is_object() {
+        return None;
+    }
+    let n = |v: &Value| v.as_u64();
+    let free = match (n(&d["free_bytes"]), n(&d["total_bytes"])) {
+        (Some(f), Some(t)) => format!("{} free of {}", bytes(f), bytes(t)),
+        _ => "free space unknown".to_string(),
+    };
+    let part = |k: &str, label: &str| {
+        let p = &d["parts"][k];
+        match n(&p["budget_bytes"]) {
+            Some(b) => format!("{label} {} of {}", bytes(n(&p["bytes"])?), bytes(b)),
+            None => format!("{label} {}", bytes(n(&p["bytes"])?)),
+        }
+        .into()
+    };
+    let parts: Vec<String> = [
+        ("blobs", "small files"),
+        ("spool", "archives"),
+        ("directories", "archive directories"),
+        ("index_file", "index"),
+        ("outbox", "uploads"),
+    ]
+    .iter()
+    .filter_map(|(k, l)| part(k, l))
+    .collect();
+    // No floor figure while the disk cannot be read: none is kept.
+    let kept = n(&d["floor_bytes"]).map_or("no free space kept".to_string(), |f| {
+        format!("{} kept free", bytes(f))
+    });
+    let mut line = format!(
+        "Disk:    {} ({free}, {kept}); {}",
+        text(&d["state"]).unwrap_or_else(|| "unknown".into()),
+        parts.join(", ")
+    );
+    if let Some(detail) = text(&d["detail"]) {
+        line.push_str(&format!(": {detail}"));
+    }
+    Some(line)
 }
 
 // ---- library connect / disconnect (0.8 §7) -----------------------------------------
@@ -1264,6 +1323,41 @@ mod tests {
             "account": "me@https://dav.example/", "problem": null});
         let all = describe(&v, "configuration").join("\n");
         assert!(!all.contains("password"));
+    }
+
+    /// An index file larger than its contents says so, and when it shrinks.
+    #[test]
+    fn the_disk_reads_as_a_line() {
+        let d = json!({
+            "total_bytes": 10_737_418_240u64, "free_bytes": 268_435_456u64,
+            "floor_bytes": 536_870_912u64, "state": "low",
+            "detail": "Less than 512.0 MiB is free.",
+            "parts": {
+                "blobs": {"bytes": 0, "budget_bytes": 536_870_912u64},
+                "spool": {"bytes": 1_073_741_824u64, "budget_bytes": 1_610_612_736u64},
+                "directories": {"bytes": 1_048_576u64, "budget_bytes": 214_748_364u64},
+                "index_file": {"bytes": 4_194_304u64, "budget_bytes": null},
+                "outbox": {"bytes": 0, "budget_bytes": 1_610_612_736u64},
+            },
+        });
+        assert_eq!(
+            disk_line(&d).unwrap(),
+            "Disk:    low (256.0 MiB free of 10.0 GiB, 512.0 MiB kept free); small files 0 B of 512.0 MiB, archives 1.0 GiB of 1.5 GiB, archive directories 1.0 MiB of 204.8 MiB, index 4.0 MiB, uploads 0 B of 1.5 GiB: Less than 512.0 MiB is free."
+        );
+        assert_eq!(disk_line(&Value::Null), None);
+    }
+
+    #[test]
+    fn an_oversized_index_reads_as_a_line() {
+        let v = json!({"backend": "gdrive", "folder": "mokuro-reader", "store_id": "x",
+            "index": {"file_bytes": 1_610_612_736u64, "reclaimable_bytes": 1_590_689_792u64,
+                "upkeep": "waiting-for-room", "need_free_bytes": 130_023_424u64,
+                "detail": "The library index file is 1.5 GiB larger than its contents; it shrinks once 124.0 MiB are free on its disk."}});
+        let lines = describe(&v, "running server");
+        assert!(
+            lines.contains(&"Index:   1.5 GiB file, 1.5 GiB of it unused: The library index file is 1.5 GiB larger than its contents; it shrinks once 124.0 MiB are free on its disk.".to_string()),
+            "{lines:?}"
+        );
     }
 
     #[test]

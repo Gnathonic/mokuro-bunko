@@ -707,6 +707,8 @@ struct Core<B: Backend> {
     commit_gate: Arc<RwLock<()>>,
     /// Own writes since the page on its way began.
     own: Arc<OwnWrites>,
+    /// Called when an index write found the disk full ([`Feed::on_disk_full`]).
+    on_full: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(feature = "testing")]
     page_hook: Arc<Mutex<Option<PageHook>>>,
 }
@@ -1319,6 +1321,7 @@ impl<B: Backend> Feed<B> {
                 cfg,
                 commit_gate: Arc::new(RwLock::new(())),
                 own: Arc::default(),
+                on_full: None,
                 #[cfg(feature = "testing")]
                 page_hook: Arc::default(),
             },
@@ -1345,6 +1348,13 @@ impl<B: Backend> Feed<B> {
     /// commit: the echo is recognized whenever the poll ran.
     pub fn with_commit_gate(mut self, gate: Arc<RwLock<()>>) -> Self {
         self.core.commit_gate = gate;
+        self
+    }
+
+    /// Called when an index write fails for lack of room (`SQLITE_FULL`), before the
+    /// engine backs off and tries again: the store evicts its caches there.
+    pub fn on_disk_full(mut self, f: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.core.on_full = Some(f);
         self
     }
 
@@ -1798,6 +1808,13 @@ impl<B: Backend> Engine<B> {
 
     async fn on_error(&mut self, f: Fail) {
         match f {
+            Fail::Db(e) if crate::disk::sqlite_full(&e) => {
+                tracing::warn!("feed: the disk is full, the index cannot grow: {e}");
+                if let Some(f) = &self.core.on_full {
+                    f();
+                }
+                self.backoff().await;
+            }
             Fail::Db(e) => {
                 tracing::error!("feed: index error: {e}");
                 self.backoff().await;

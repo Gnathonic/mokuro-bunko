@@ -2864,6 +2864,7 @@ mod tests {
             dir.path().join("cloud/s"),
             "mokuro-reader",
         );
+        cfg.disk = bunko_remote::disk::DiskProbe::roomy();
         cfg.poll_active = Duration::from_secs(3600);
         cfg.poll_idle = Duration::from_secs(3600);
         cfg.lease = false;

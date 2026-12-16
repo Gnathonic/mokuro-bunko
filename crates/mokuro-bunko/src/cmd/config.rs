@@ -45,7 +45,16 @@ pub fn run(ctx: &Ctx, cmd: ConfigCmd) -> CmdResult {
                 return Err(exit_with(format!("Error: {msg}")));
             }
             cfgfile::save(&config, path)?;
-            println!("Set {key} = {value}");
+            match value.trim().parse::<u32>() {
+                // The former default reads as not set (every 0.8 beta wrote it).
+                Ok(v) if bunko_core::config::is_former_default(&key, v) => println!(
+                    "Set {key} = {value}: that is the former default, so automatic sizing \
+                     applies (the store sizes this budget to its disk). To pin it, set \
+                     another number, such as {}.",
+                    v + 1
+                ),
+                _ => println!("Set {key} = {value}"),
+            }
         }
         ConfigCmd::Path => {
             println!("Config file: {}", path.display());

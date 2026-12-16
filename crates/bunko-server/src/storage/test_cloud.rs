@@ -228,6 +228,8 @@ mod tune {
     pub fn apply(base: &Path, rc: &mut bunko_remote::RemoteStoreConfig) {
         let tune = TUNES.lock().as_ref().and_then(|m| m.get(base).copied());
         if let Some(t) = tune {
+            // A test's store: a roomy disk unless its tune sets one.
+            rc.disk = bunko_remote::disk::DiskProbe::roomy();
             t(rc);
         }
     }

@@ -309,6 +309,20 @@ pub fn writable(p: impl AsRef<Path>) -> io::Result<()> {
     }
 }
 
+/// [`LibraryStore::room_for`] of the store holding `p` (unmounted: `Ok`).
+///
+/// [`LibraryStore::room_for`]: crate::LibraryStore::room_for
+pub fn room_for(p: impl AsRef<Path>, len: u64) -> io::Result<()> {
+    let p = p.as_ref();
+    if !has_remote() {
+        return Ok(());
+    }
+    match store_for(p) {
+        Some(s) => s.room_for(p, len),
+        None => Ok(()),
+    }
+}
+
 pub fn publish(
     staged: impl AsRef<Path>,
     dest: impl AsRef<Path>,

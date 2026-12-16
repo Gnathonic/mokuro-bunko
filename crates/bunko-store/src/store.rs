@@ -245,12 +245,25 @@ pub trait LibraryStore: Send + Sync + 'static {
     fn writable(&self, _p: &Path) -> io::Result<()> {
         Ok(())
     }
+    /// Is there room to take in a `len`-byte write at `p` now (a remote store's
+    /// free-space floor)? `Err` is the error its publish would fail with (507), so a
+    /// client that states its length hears it before it sends the body. Default: yes.
+    fn room_for(&self, _p: &Path, _len: u64) -> io::Result<()> {
+        Ok(())
+    }
     /// Is a remote store's own Bunko still claiming the library (its lease, spec §9.2):
     /// its first sync, or the claim's marker write? Work that needs a Sync write (a
     /// replace checked against the provider's current version) waits until this is
     /// false; Deferred writes queue for the lease meanwhile. Default: never.
     fn claiming(&self) -> bool {
         false
+    }
+    /// Why a remote store that is reachable still wants no new OCR work claimed: its
+    /// outbox holds more than its hold (`storage-outbox-full`), or its disk is under
+    /// the free-space floor with nothing left to evict (`storage-disk-low`). Running
+    /// work finishes either way. Default: none.
+    fn claims_held(&self) -> Option<&'static str> {
+        None
     }
     /// Someone uses this library now ([`Activity`]): a remote store whose provider is
     /// polled for changes polls at its active cadence until five minutes after the
@@ -468,6 +481,30 @@ pub fn classify(e: &io::Error) -> ErrorClass {
         io::ErrorKind::NotConnected => ErrorClass::NeedsAuth,
         _ => ErrorClass::Other,
     }
+}
+
+/// The server's own disk has no room for a library store's write (its free-space
+/// floor, or a local write that failed for lack of room): a client hears "the
+/// server's disk is full", not that the library storage (the cloud account) is.
+#[derive(Debug)]
+pub struct LocalDiskFull(pub String);
+
+impl std::fmt::Display for LocalDiskFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LocalDiskFull {}
+
+/// A [`LocalDiskFull`] as a `StorageFull` error.
+pub fn local_disk_full(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::StorageFull, LocalDiskFull(msg.into()))
+}
+
+/// Whether `e` is a [`LocalDiskFull`].
+pub fn is_local_disk_full(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|i| i.is::<LocalDiskFull>())
 }
 
 /// The error for an operation that spans two stores.

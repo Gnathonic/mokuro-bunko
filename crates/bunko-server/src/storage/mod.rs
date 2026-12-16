@@ -127,6 +127,11 @@ pub trait CloudStore: Send + Sync {
     /// The change feed's poll cadence now (§5.3).
     fn poll_cadence(&self) -> bunko_remote::PollCadence;
     fn cache_stats(&self) -> CacheStats;
+    /// `index.sqlite`: its size, unused part, upkeep.
+    fn index_stats(&self) -> bunko_remote::upkeep::IndexStats;
+    /// The store's disk: free space, the floor, ok / low / full, each part's bytes
+    /// against its budget.
+    fn disk_report(&self) -> bunko_remote::room::DiskReport;
     /// Block (a content-kind call: never from inside an async task) until the change
     /// feed is steady; false on timeout.
     fn wait_steady(&self, timeout: Duration) -> bool;
@@ -187,6 +192,12 @@ impl<B: Backend> CloudStore for RemoteStore<B> {
     }
     fn cache_stats(&self) -> CacheStats {
         RemoteStore::cache_stats(self)
+    }
+    fn index_stats(&self) -> bunko_remote::upkeep::IndexStats {
+        RemoteStore::index_stats(self)
+    }
+    fn disk_report(&self) -> bunko_remote::room::DiskReport {
+        RemoteStore::disk_report(self)
     }
     fn wait_steady(&self, timeout: Duration) -> bool {
         RemoteStore::wait_steady(self, timeout)
@@ -448,12 +459,16 @@ impl StoreHandle {
                 "blobs": c.blobs,
                 "blob_bytes": c.blob_bytes,
                 "zipdirs": c.zipdirs,
+                "zipdir_bytes": c.zipdir_bytes,
                 "blocks": c.blocks,
                 "block_bytes": c.block_bytes,
                 "spools": c.spools,
                 "spool_bytes": c.spool_bytes,
             })
         });
+        let index = self.store.as_ref().map(|s| index_json(&s.index_stats()));
+        let disk_report = self.store.as_ref().map(|s| s.disk_report());
+        let disk = disk_report.as_ref().map(disk_json);
         let poll = self.store.as_ref().map(|s| poll_json(&s.poll_cadence()));
         let outbox = self.store.as_ref().map(|s| outbox_json(&s.outbox()));
         let series_queue = self.store.as_ref().map(|s| s.series_queue_status());
@@ -526,7 +541,7 @@ impl StoreHandle {
             }
             (ob, _, _) => ob,
         };
-        let problems = storage_problems(self, &health, conflicts.len());
+        let problems = storage_problems(self, &health, conflicts.len(), disk_report.as_ref());
         json!({
             "backend": self.backend.as_str(),
             "provider": connect::provider_name(self.backend),
@@ -548,6 +563,8 @@ impl StoreHandle {
             "poll": poll,
             "synced_at": synced_at.map(unix_s),
             "cache": cache,
+            "index": index,
+            "disk": disk,
             "outbox": outbox,
             "conflicts": conflicts,
             "recent_merges": merges,
@@ -813,6 +830,126 @@ pub fn health_json(h: &Health) -> Value {
     }
 }
 
+/// `n` bytes for a sentence (KiB, MiB, GiB).
+pub(crate) fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut x = n as f64;
+    let mut u = 0;
+    while x >= 1024.0 && u + 1 < UNITS.len() {
+        x /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{n} B")
+    } else {
+        format!("{x:.1} {}", UNITS[u])
+    }
+}
+
+/// The disk budgets `lib` sets, bytes (`None`: the store sizes it to its disk).
+pub(crate) fn explicit_budgets(
+    lib: &bunko_core::config::LibraryConfig,
+) -> bunko_remote::room::Explicit {
+    bunko_remote::room::Explicit {
+        cache: lib.cache_mb.map(|m| u64::from(m) << 20),
+        spool: lib.spool_gb.map(|g| u64::from(g) << 30),
+        outbox_hold: lib.outbox_hold_mb.map(|m| u64::from(m) << 20),
+        outbox_max: lib.outbox_max_gb.map(|g| u64::from(g) << 30),
+    }
+}
+
+/// What a disk that cannot be read means for the store, from the sizing in force
+/// (`sized_to`: the disk size the budgets were sized to at start).
+pub(crate) fn unknown_disk_text(sized_to: Option<u64>) -> String {
+    match sized_to {
+        Some(t) => format!(
+            "the library budgets stay as they were sized at start (to a {} disk) and no free space is kept until it can be read again",
+            human_bytes(t)
+        ),
+        None => "the library budgets not set in the config are their former defaults and no free space is kept".to_string(),
+    }
+}
+
+/// The store's disk in the status: the filesystem's size and free bytes, the floor
+/// Bunko keeps free (`null`: none while the disk cannot be read), `state` (`ok`,
+/// `low`: under the floor, `full`: a write failed for lack of room, `unknown`) and
+/// each part's bytes against its budget (`null`: none of its own).
+pub(crate) fn disk_json(d: &bunko_remote::room::DiskReport) -> Value {
+    use bunko_remote::room::{DiskState, Part};
+    let part = |p: &Part| json!({"bytes": p.bytes, "budget_bytes": p.budget});
+    let detail = match d.state {
+        DiskState::Ok => None,
+        DiskState::Low => Some(format!(
+            "Less than {} is free on the disk that holds Bunko's data. Before it writes, Bunko deletes cached archives, then cached small files; what still does not fit is served without caching, new OCR work waits and uploads are refused until there is room.",
+            human_bytes(d.floor.unwrap_or_default())
+        )),
+        DiskState::Full => Some(
+            "The disk that holds Bunko's data is full: it serves the library without caching and refuses uploads until there is room."
+                .to_string(),
+        ),
+        DiskState::Unknown => Some(format!(
+            "The size and free space of the disk that holds Bunko's data cannot be read: {}.",
+            unknown_disk_text(d.sized_to)
+        )),
+    };
+    json!({
+        "total_bytes": d.total,
+        "free_bytes": d.available,
+        "floor_bytes": d.floor,
+        "sized_to_bytes": d.sized_to,
+        "state": d.state.as_str(),
+        "detail": detail,
+        "parts": {
+            "blobs": part(&d.blobs),
+            "spool": part(&d.spool),
+            "directories": part(&d.zipdir),
+            "index_file": part(&d.index_file),
+            "outbox": part(&d.outbox),
+        },
+        "outbox_hold_bytes": d.outbox_hold,
+    })
+}
+
+/// `index.sqlite` in the status: its size, the part of it a compaction gives back,
+/// and the upkeep's state (`detail`: what the admin reads when the file is larger than
+/// its contents).
+fn index_json(i: &bunko_remote::upkeep::IndexStats) -> Value {
+    use bunko_remote::upkeep::IndexUpkeep as U;
+    let (state, need) = match i.upkeep {
+        U::Done => ("done", None),
+        U::Trimming => ("trimming", None),
+        U::WaitingForRoom { need } => ("waiting-for-room", Some(need)),
+        U::Retrying => ("retrying", None),
+        U::CheckpointPending => ("checkpoint-pending", None),
+    };
+    let detail = match i.upkeep {
+        U::WaitingForRoom { need } => Some(format!(
+            "The library index file is {} larger than its contents; it shrinks once {} are free on its disk.",
+            human_bytes(i.reclaimable_bytes),
+            human_bytes(need)
+        )),
+        U::Trimming => {
+            Some("Archive directories cached by an older version are being trimmed.".to_string())
+        }
+        U::Retrying => Some(
+            "Trimming or compacting the library index could not finish (the disk may be full); it is tried again in a few minutes."
+                .to_string(),
+        ),
+        U::CheckpointPending => Some(
+            "The library index is rewritten; its file shrinks when a reader lets go of it."
+                .to_string(),
+        ),
+        U::Done => None,
+    };
+    json!({
+        "file_bytes": i.file_bytes,
+        "reclaimable_bytes": i.reclaimable_bytes,
+        "upkeep": state,
+        "need_free_bytes": need,
+        "detail": detail,
+    })
+}
+
 /// How often the change feed asks the provider for changes, and why (§5.3):
 /// `{push, every_s, active, because: ["bridge" | "ocr" | "reader"]}`.
 fn poll_json(c: &bunko_remote::PollCadence) -> Value {
@@ -918,8 +1055,12 @@ pub fn open_library_store(
         let root = dir.join("library");
         let (active, idle) = poll_intervals(lib);
         let mut rc = RemoteStoreConfig::new(root.clone(), dir, lib.folder.clone());
-        rc.cache_bytes = u64::from(lib.cache_mb) << 20;
-        rc.spool_bytes = u64::from(lib.spool_gb) << 30;
+        // Not set: the store sizes them to its disk.
+        let e = explicit_budgets(lib);
+        rc.cache_bytes = e.cache;
+        rc.spool_bytes = e.spool;
+        rc.outbox_hold_bytes = e.outbox_hold;
+        rc.outbox_max_bytes = e.outbox_max;
         rc.quiet = Duration::from_secs(u64::from(lib.quiet_s));
         rc.poll_active = active;
         rc.poll_idle = idle;
@@ -934,6 +1075,11 @@ pub fn open_library_store(
         rc.dedup = lib.dedup;
         // Each series' OCR queue file and the marker's queue block (queue file v2 §6.10).
         rc.status_files = lib.status_files;
+        // A unit test's store never reads the real disk (its tune may set another).
+        #[cfg(test)]
+        {
+            rc.disk = bunko_remote::disk::DiskProbe::roomy();
+        }
         test_cloud::StoreTune::current().apply(&mut rc);
         #[cfg(feature = "testing")]
         test_cloud::apply_tune(&layout.base, &mut rc);
@@ -1099,6 +1245,8 @@ pub fn open_library_store(
         #[cfg(feature = "testing")]
         Plan::Fake { id, fake, tune } => {
             let (root, mut rc) = open_remote(&id);
+            // No test depends on the real disk: a roomy one unless its tune sets one.
+            rc.disk = bunko_remote::disk::DiskProbe::roomy();
             if let Some(tune) = tune {
                 tune(&mut rc);
             }
@@ -1458,6 +1606,47 @@ impl bunko_remote::token_dyn::TokenSourceDyn for DynToken {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An unreadable disk keeps no floor and shows none; the text follows the sizing
+    /// in force: as sized at start when the disk could be read then, else the former
+    /// defaults.
+    #[test]
+    fn an_unreadable_disk_says_which_budgets_are_in_force() {
+        use bunko_remote::room::{DiskReport, DiskState, Part};
+        let part = Part {
+            bytes: 0,
+            budget: Some(1),
+        };
+        let report = |sized_to| DiskReport {
+            total: None,
+            available: None,
+            floor: None,
+            sized_to,
+            state: DiskState::Unknown,
+            blobs: part,
+            spool: part,
+            zipdir: part,
+            index_file: part,
+            outbox: part,
+            outbox_hold: 0,
+        };
+        let later = disk_json(&report(Some(10_000_000_000)));
+        assert!(later["floor_bytes"].is_null(), "{later}");
+        let detail = later["detail"].as_str().unwrap();
+        assert!(
+            detail.contains("sized at start (to a 9.3 GiB disk)"),
+            "{detail}"
+        );
+        assert!(!detail.contains("former defaults"), "{detail}");
+        let never = disk_json(&report(None));
+        assert!(
+            never["detail"]
+                .as_str()
+                .unwrap()
+                .contains("former defaults"),
+            "{never}"
+        );
+    }
 
     /// Regression: the Storage panel's Lease showed Epoch and Last seen as "-" while
     /// this Bunko held the lease: they came only from another holder's marker.

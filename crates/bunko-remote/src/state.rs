@@ -190,7 +190,7 @@ pub struct StateDb {
 }
 
 fn db_io(e: rusqlite::Error) -> std::io::Error {
-    std::io::Error::other(e)
+    crate::disk::sql_io(e)
 }
 
 impl StateDb {

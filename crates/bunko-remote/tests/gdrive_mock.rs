@@ -1202,6 +1202,7 @@ fn a_status_write_through_the_store_is_one_call_and_one_patch() {
     let be = Arc::new(GDriveBackend::new(Arc::new(StaticToken::new("tok")), dcfg).unwrap());
     let root = tmp.path().join("cloud/s/library");
     let mut cfg = RemoteStoreConfig::new(&root, tmp.path().join("cloud/s"), "mokuro-reader");
+    cfg.disk = bunko_remote::disk::DiskProbe::roomy();
     cfg.poll_active = Duration::from_secs(3600);
     cfg.poll_idle = Duration::from_secs(3600);
     cfg.lease = false;
