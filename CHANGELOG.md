@@ -3,6 +3,31 @@
 ## [Unreleased]
 
 ### Changed
+- **The Vulkan pack now carries only ncnn, and only for machines no libtorch pack covers.**
+  - A machine with a GPU that the CUDA or ROCm pack covers now reads with that pack
+    only. It no longer downloads the Vulkan pack or its models, and the Vulkan runtimes
+    are no longer benchmarked or kept as a fallback there. If that pack cannot start,
+    OCR reads on the CPU, as it does on any machine whose GPU route fails. A Vulkan pack
+    already installed there is no longer used.
+  - Such a machine's other GPUs (a Ryzen's integrated graphics beside a covered Radeon,
+    Intel graphics beside a covered GeForce, an older AMD card) stay unused.
+    `ocr.backend: vulkan` reads with ncnn on all of them instead. A model pinned to
+    such a second GPU waits, as for any GPU the machine no longer reports: set its pin
+    to automatic or the CPU, or set `ocr.backend: vulkan`.
+  - A machine with no covered GPU (AMD Polaris, Vega and RX 5000 on Linux, AMD and Intel
+    on Windows, NVIDIA with a driver too old for the CUDA pack) still gets the Vulkan
+    pack automatically, which now runs ncnn alone.
+  - `ocr.backend: vulkan` still forces the Vulkan pack on any GPU it can drive.
+  - WebGPU, the pack's second runtime, is gone, so the pack no longer ships Dawn.
+    A config that still says `webgpu` as `ocr.backend` loads, is read as `vulkan`,
+    and logs one line saying so. A benchmark result that picked WebGPU is no longer
+    used: the benchmark runs again, or the default applies.
+  - `ocr.vulkan_backends` is no longer a setting, nor its variables: the library's
+    `MOKURO_OCR_VULKAN_BACKENDS` and the processor's `MOKURO_VULKAN_BACKENDS`. A config
+    that still has it, whatever it lists, loads, logs one line and ignores it.
+  - Where ncnn fails its self-test on a GPU, that GPU reads on the CPU. A read that
+    fails during a volume ends that OCR session without saving the volume, which is
+    tried again later, on the CPU.
 - **Automatic tuning looks at its own results again.** With `ocr.autobench` on (the
   default), a machine's automatic tuning is no longer kept forever. Each case below
   runs the usual automatic benchmark again:

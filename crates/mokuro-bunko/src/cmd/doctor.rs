@@ -202,9 +202,7 @@ fn processor_checks(ctx: &Ctx, flag: bool) -> Vec<Check> {
     if let Some(c) = check_packages(&target, &bunko_core::Config::default()) {
         results.push(c);
     }
-    let backend = std::env::var("MOKURO_OCR_BACKEND")
-        .map(|b| bunko_engines::Backend::parse(&b))
-        .unwrap_or(bunko_engines::Backend::Auto);
+    let backend = bunko_engines::Backend::parse(&target.backend_preference());
     if let Some(c) = check_vulkan(&target, backend) {
         results.push(c);
     }
@@ -420,14 +418,11 @@ fn check_vulkan(
             ));
         }
         lines.push(format!(
-            "{} {} [{}{}{}]: {}",
+            "{} {} [{}{}]: {}",
             d.id,
             d.name,
             d.driver,
             if d.radv { "" } else { ", not RADV" },
-            d.beside
-                .as_ref()
-                .map_or(String::new(), |b| format!(", beside {b}")),
             parts.join("; ")
         ));
     }
@@ -439,7 +434,7 @@ fn check_vulkan(
     }
     if r.devices.is_empty() {
         lines.push(format!(
-            "no GPU the pack's runtimes serve{}",
+            "No GPU is using Vulkan{}",
             if r.warnings.is_empty() {
                 String::new()
             } else {
@@ -448,14 +443,15 @@ fn check_vulkan(
         ));
     }
     let detail = format!(
-        "{} ({}; order {}): {}",
+        "{} ({}): {}",
         r.pack.clone().unwrap_or_default(),
         if r.mode == "pinned" {
-            "ocr.backend: vulkan, no benchmark"
+            "ocr.backend: vulkan: every GPU the pack serves"
+        } else if r.devices.is_empty() {
+            "automatic"
         } else {
-            "candidates of the machine's benchmark"
+            "automatic: no libtorch pack covers this machine"
         },
-        r.order.join(", "),
         lines.join(" | ")
     );
     let any = r

@@ -42,8 +42,8 @@ build by *target triple* and *flavor*:
 GPU support is no longer a build flavor: the same `full` binary runs hayai-nova and
 paddle-manga on whatever pack `install-ocr` installed — `cpu`, `cu130` (NVIDIA) or
 `rocm7.1` (AMD, Linux); paddle-manga on the CPU works but is slow. The ONNX Runtime GPU execution providers (`--ep cuda`,
-`directml`, `coreml`, `webgpu` → `full-<ep>`) still compile (CI clippy checks
-`cuda,webgpu`) but are not released.
+`directml`, `coreml` → `full-<ep>`) still compile (CI clippy checks `cuda`) but are
+not released.
 
 Release matrix (`.github/workflows/release-build.yml`, run by `release.yml` and
 `release-check.yml`):
@@ -616,7 +616,7 @@ cargo run -p xtask -- docker-context --dir dist          # then docker build --b
 - **The updater flavor**: released binaries are `lite` or `full` (GPU support comes from
   packs). `MOKURO_UPDATE_FLAVOR` overrides it (`crate::update_flavor()`); no image sets
   it any more (the 0.7 CUDA image set `full-cuda`; `-cuda` is now a tag of the full image).
-- `mokuro-bunko`'s `ocr`/`cuda`/`directml`/`coreml`/`webgpu` features forward to
+- `mokuro-bunko`'s `ocr`/`cuda`/`directml`/`coreml` features forward to
   `bunko-ocr` (and so to ort): `ocr` brings bunko-ocr, the others reach it and bunko-vlm
   through bunko-engines. `xtask dist` still warns about a full build that links no ONNX
   Runtime.

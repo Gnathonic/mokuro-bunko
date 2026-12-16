@@ -207,7 +207,7 @@ pub struct DeviceEntry {
     /// caching what was learned about it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uuid: Option<String>,
-    /// Vulkan pack: the sub-backends that can run on this device (`ncnn`, `webgpu`),
+    /// Vulkan pack: the sub-backends that can run on this device (`ncnn`),
     /// in the library's own order. Empty for a libtorch pack.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backends: Vec<String>,
@@ -218,7 +218,7 @@ pub struct DeviceEntry {
 pub struct LoadOptions {
     /// The model's `tokenizer.json`.
     pub tokenizer: String,
-    /// Vulkan pack: which sub-backend loads the engine (`ncnn`, `webgpu`); a libtorch
+    /// Vulkan pack: which sub-backend loads the engine (`ncnn`); a libtorch
     /// pack ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,

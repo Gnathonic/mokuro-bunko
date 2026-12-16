@@ -96,13 +96,30 @@ pub const QUEUE_DISPLAY_LEVELS: &[&str] = &["minimal", "normal", "detailed"];
 /// `ocr.backend`: which devices local OCR may use and so which backend pack
 /// `install-ocr` and the Docker images fetch (`cuda`: NVIDIA, `rocm`: AMD, `cpu`, `auto`:
 /// the hardware decides; `vulkan`: any GPU with a Vulkan driver through the Vulkan pack;
-/// `skip`: no local OCR). `webgpu`, `directml`, `coreml` are the unreleased ONNX Runtime
-/// providers.
+/// `skip`: no local OCR). `directml`, `coreml` are the unreleased ONNX Runtime
+/// providers. `webgpu` ([`WEBGPU_GONE`]) is still accepted and read as `vulkan`.
 pub const OCR_BACKENDS: &[&str] = &[
     "auto", "cuda", "rocm", "vulkan", "webgpu", "directml", "coreml", "cpu", "skip",
 ];
-/// The Vulkan pack's runtimes (`ocr.vulkan_backends`), in the default order.
-pub const VULKAN_RUNTIMES: &[&str] = &["ncnn", "webgpu"];
+/// The WebGPU runtime is gone since 0.8.1: a configuration that still names it loads, with
+/// `ocr.backend: webgpu` read as `vulkan`, and this line logged.
+pub const WEBGPU_GONE: &str =
+    "WebGPU is no longer an OCR runtime (removed in 0.8.1): reading it as the Vulkan route (ncnn)";
+/// `ocr.vulkan_backends` (`MOKURO_OCR_VULKAN_BACKENDS`) is gone since 0.8.1: the Vulkan pack
+/// has one runtime. A file that still carries it loads, the key ignored and this line
+/// logged; setting it says so.
+pub const VULKAN_BACKENDS_GONE: &str =
+    "ocr.vulkan_backends is no longer used (since 0.8.1 the Vulkan pack runs ncnn only): ignored";
+
+/// `ocr.backend` with the retired `webgpu` read as `vulkan`; true when it was.
+pub fn backend_without_webgpu(backend: &str) -> (String, bool) {
+    if backend.trim().eq_ignore_ascii_case("webgpu") {
+        ("vulkan".into(), true)
+    } else {
+        (backend.to_string(), false)
+    }
+}
+
 pub const DYNDNS_PROVIDERS: &[&str] = &["duckdns", "generic"];
 pub const MAX_OCR_CONCURRENCY: u32 = 8;
 
@@ -392,8 +409,6 @@ pub struct OcrConfig {
     pub autobench: bool,
     pub generations: Vec<Generation>,
     pub upgrade: UpgradeConfig,
-    /// The Vulkan pack's runtimes in order of preference (docs/rust-port/VULKAN.md).
-    pub vulkan_backends: Vec<String>,
     /// `ocr.queue_order` as configured; None: by volume on a MEGA library, else by
     /// generation ([`Config::queue_order`]).
     pub queue_order: Option<QueueOrder>,
@@ -418,7 +433,6 @@ impl Default for OcrConfig {
             autobench: true,
             generations: generations::default_generations(),
             upgrade: UpgradeConfig::default(),
-            vulkan_backends: VULKAN_RUNTIMES.iter().map(|s| s.to_string()).collect(),
             queue_order: None,
             preset: crate::presets::DEFAULT_PRESET.to_string(),
             install_from: String::new(),
@@ -1530,7 +1544,8 @@ impl Config {
 
         let s = section(data, "ocr")?;
         reject_retired_ocr_keys(&s)?;
-        c.ocr.backend = get_str(&s, "backend", "auto");
+        let (backend, webgpu) = backend_without_webgpu(&get_str(&s, "backend", "auto"));
+        c.ocr.backend = backend;
         c.ocr.poll_interval = get_int(&s, "ocr", "poll_interval", 30)?.max(0) as u32;
         c.ocr.concurrency = validate_concurrency(get_int(&s, "ocr", "concurrency", 1)?)?;
         c.ocr.sessions = get_bool(&s, "ocr", "sessions", true)?;
@@ -1548,12 +1563,13 @@ impl Config {
                 &UpgradeConfig::default().replace,
             )?;
         }
-        c.ocr.vulkan_backends = get_list(
-            &s,
-            "ocr",
-            "vulkan_backends",
-            &OcrConfig::default().vulkan_backends,
-        )?;
+        if webgpu {
+            c.warnings.push(WEBGPU_GONE.to_string());
+        }
+        // Read by nothing since 0.8.1, whatever it says; never written again.
+        if s.contains_key("vulkan_backends") {
+            c.warnings.push(VULKAN_BACKENDS_GONE.to_string());
+        }
         c.ocr.queue_order = parse_queue_order(get_opt_str(&s, "queue_order").as_deref())?;
         c.ocr.preset = match get_opt_str(&s, "preset").filter(|v| !v.trim().is_empty()) {
             None => crate::presets::infer_preset(&c.ocr.generations).to_string(),
@@ -1839,9 +1855,6 @@ impl Config {
             "autobench": self.ocr.autobench,
             "generations": self.ocr.generations.iter().map(Generation::to_value).collect::<Vec<_>>(),
         });
-        if self.ocr.vulkan_backends != OcrConfig::default().vulkan_backends {
-            ocr["vulkan_backends"] = json!(self.ocr.vulkan_backends);
-        }
         if let Some(order) = self.ocr.queue_order {
             ocr["queue_order"] = json!(order.as_str());
         }
@@ -2012,7 +2025,11 @@ impl Config {
                 if !OCR_BACKENDS.contains(&value) {
                     return Err(invalid(format!("Invalid OCR backend: {value}")));
                 }
-                self.ocr.backend = value.to_string();
+                let (backend, webgpu) = backend_without_webgpu(value);
+                if webgpu {
+                    self.warnings.push(WEBGPU_GONE.to_string());
+                }
+                self.ocr.backend = backend;
             }
             "ocr.poll_interval" => {
                 let v = i()?;
@@ -2025,11 +2042,7 @@ impl Config {
             "ocr.sessions" => self.ocr.sessions = b()?,
             "ocr.local_processing" => self.ocr.local_processing = b()?,
             "ocr.autobench" => self.ocr.autobench = b()?,
-            "ocr.vulkan_backends" => {
-                let list = split_list(value);
-                validate_vulkan_backends(&list)?;
-                self.ocr.vulkan_backends = list;
-            }
+            "ocr.vulkan_backends" => return Err(invalid(VULKAN_BACKENDS_GONE)),
             "ocr.queue_order" => self.ocr.queue_order = parse_queue_order(Some(value))?,
             "ocr.generations" => {
                 let parsed = generations::parse_generation_list(&Value::String(value.to_string()))?;
@@ -2118,7 +2131,6 @@ impl Config {
         "ocr.sessions",
         "ocr.local_processing",
         "ocr.autobench",
-        "ocr.vulkan_backends",
         "ocr.queue_order",
         "ocr.generations",
         "ocr.preset",
@@ -2173,6 +2185,11 @@ impl Config {
                  '[{{\"name\": \"hayai-nova\", \"engine\": \"hayai-nova\", \"primary\": true}}]'",
                 retired.join(", ")
             )));
+        }
+        if env("MOKURO_OCR_VULKAN_BACKENDS").is_some() {
+            self.warnings.push(format!(
+                "MOKURO_OCR_VULKAN_BACKENDS: {VULKAN_BACKENDS_GONE}"
+            ));
         }
         for key in Self::KEYS {
             let name = format!("MOKURO_{}", key.replace('.', "_").to_uppercase());
@@ -2283,13 +2300,12 @@ impl OcrConfig {
                 self.poll_interval
             )));
         }
-        validate_vulkan_backends(&self.vulkan_backends)?;
         Ok(())
     }
 
     /// The backend the engines get: `rocm` is the AMD path again in 0.7 (libtorch's
-    /// ROCm build in the `rocm7.1` pack), not an alias of WebGPU as in the ONNX-only
-    /// design, which made `ocr.backend: rocm` hide the AMD GPU.
+    /// ROCm build in the `rocm7.1` pack), not an alias of an ONNX Runtime provider as in
+    /// the ONNX-only design, which made `ocr.backend: rocm` hide the AMD GPU.
     pub fn effective_backend(&self) -> &str {
         &self.backend
     }
@@ -2322,28 +2338,6 @@ fn validate_concurrency(slots: i64) -> Result<u32, ConfigError> {
         )));
     }
     Ok(slots as u32)
-}
-
-/// `ocr.vulkan_backends`: one or more of [`VULKAN_RUNTIMES`], each once.
-pub fn validate_vulkan_backends(list: &[String]) -> Result<(), ConfigError> {
-    if list.is_empty() {
-        return Err(invalid(format!(
-            "ocr.vulkan_backends: name at least one of {}",
-            VULKAN_RUNTIMES.join(", ")
-        )));
-    }
-    for (i, r) in list.iter().enumerate() {
-        if !VULKAN_RUNTIMES.contains(&r.as_str()) {
-            return Err(invalid(format!(
-                "ocr.vulkan_backends: unknown runtime {r} (expected {})",
-                VULKAN_RUNTIMES.join(", ")
-            )));
-        }
-        if list[..i].contains(r) {
-            return Err(invalid(format!("ocr.vulkan_backends: {r} is listed twice")));
-        }
-    }
-    Ok(())
 }
 
 pub fn validate_trusted_proxies(list: &[String]) -> Result<(), ConfigError> {
@@ -2445,6 +2439,67 @@ mod tests {
 
     fn yaml(s: &str) -> Value {
         serde_yaml_ng::from_str(s).unwrap()
+    }
+
+    /// WebGPU is gone (0.8.1): a file that names it still loads, reads it as the Vulkan
+    /// route and says so once; `set_by_dotted_key` does the same.
+    #[test]
+    fn a_config_that_names_webgpu_loads_as_the_vulkan_route() {
+        let gone = |c: &Config| c.warnings.iter().filter(|w| *w == WEBGPU_GONE).count();
+        let c = Config::from_value(&yaml("ocr: {backend: webgpu}")).unwrap();
+        assert_eq!(c.ocr.backend, "vulkan");
+        assert_eq!(gone(&c), 1);
+        let c = Config::from_value(&Value::Null).unwrap();
+        assert_eq!(gone(&c), 0);
+        let mut c = Config::from_value(&Value::Null).unwrap();
+        c.set_by_dotted_key("ocr.backend", "webgpu").unwrap();
+        assert_eq!(c.ocr.backend, "vulkan");
+        assert_eq!(gone(&c), 1);
+    }
+
+    /// `ocr.vulkan_backends` is gone (0.8.1): whatever a file says there, it loads, the key
+    /// is ignored with one line and never written back; the environment says the same,
+    /// and setting it is refused with that line.
+    #[test]
+    fn a_config_that_still_has_vulkan_backends_loads_and_ignores_it() {
+        let gone = |c: &Config| {
+            c.warnings
+                .iter()
+                .filter(|w| w.contains(VULKAN_BACKENDS_GONE))
+                .count()
+        };
+        for v in [
+            "[webgpu, ncnn]",
+            "[webgpu]",
+            "[ncnn]",
+            "[nonsense]",
+            "[]",
+            "ncnn",
+        ] {
+            let c = Config::from_value(&yaml(&format!("ocr: {{vulkan_backends: {v}}}")))
+                .unwrap_or_else(|e| panic!("{v}: {e}"));
+            assert_eq!(gone(&c), 1, "{v}");
+            assert!(
+                !c.to_value()["ocr"]
+                    .as_object()
+                    .unwrap()
+                    .contains_key("vulkan_backends")
+            );
+        }
+        let c =
+            Config::from_value(&yaml("ocr: {backend: webgpu, vulkan_backends: [webgpu]}")).unwrap();
+        assert_eq!(c.ocr.backend, "vulkan");
+        assert_eq!(gone(&c), 1);
+        assert_eq!(gone(&Config::from_value(&Value::Null).unwrap()), 0);
+        let mut c = Config::from_value(&Value::Null).unwrap();
+        let err = c
+            .set_by_dotted_key("ocr.vulkan_backends", "ncnn")
+            .unwrap_err();
+        assert!(err.to_string().contains("no longer used"), "{err}");
+        let mut c = Config::from_value(&Value::Null).unwrap();
+        c.apply_env_overrides(|k| (k == "MOKURO_OCR_VULKAN_BACKENDS").then(|| "webgpu".into()))
+            .unwrap();
+        assert_eq!(gone(&c), 1);
     }
 
     #[test]

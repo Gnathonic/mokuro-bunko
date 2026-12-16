@@ -16,7 +16,6 @@ pub fn probe() -> Result<RuntimeInfo, String> {
             .map(|p| match p {
                 "cpu" => "CPU".to_string(),
                 "cuda" => "CUDA".to_string(),
-                "webgpu" => "WebGPU".to_string(),
                 "directml" => "DirectML".to_string(),
                 "coreml" => "CoreML".to_string(),
                 other => other.to_ascii_uppercase(),

@@ -488,8 +488,8 @@ jobs:
           compression-level: 0
           retention-days: ${{ inputs.retention-days }}
 
-  # The Vulkan backend pack (docs/rust-port/VULKAN.md): ncnn + ONNX Runtime WebGPU for
-  # the GPUs no libtorch pack covers and as benchmark candidates on every GPU. Linux in
+  # The Vulkan backend pack (docs/rust-port/VULKAN.md): ncnn Vulkan for the GPUs no
+  # libtorch pack covers. Linux in
   # the manylinux_2_28 container (same glibc floor as the binary); Windows natively
   # (MSVC; ncnn built with Ninja). Artifacts pack-<platform>-vulkan join the release
   # like the libtorch packs.

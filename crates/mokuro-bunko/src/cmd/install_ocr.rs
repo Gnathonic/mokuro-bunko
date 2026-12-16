@@ -112,8 +112,8 @@ mod full {
         /// The pack of this variant is missing: local OCR has no backend.
         Install { variant: String, reason: String },
         /// The pack in use fits (`have`), and an optional pack beside it is missing:
-        /// the Vulkan pack, whose runtimes are only more benchmark candidates. OCR runs
-        /// without it, so nothing that waits for a backend waits for it.
+        /// the Vulkan pack, on a machine no libtorch pack covers. OCR runs without
+        /// it, so nothing that waits for a backend waits for it.
         Extra {
             variant: String,
             reason: String,
@@ -375,9 +375,9 @@ mod full {
             );
             return Ok(());
         }
-        // The Vulkan pack beside the libtorch one (smallest first: ~20 MB): its runtimes
-        // are more candidates for this machine's GPUs. Never fatal: the libtorch pack
-        // serves without it.
+        // The Vulkan pack beside the libtorch one (smallest first), on a machine no
+        // libtorch pack covers. Never fatal: the libtorch pack serves
+        // without it.
         if matches!(requested.as_deref(), None | Some("auto"))
             && variant != VULKAN
             && !std::env::var(NO_EXTRAS_ENV).is_ok_and(|v| v == "1")
@@ -2241,9 +2241,9 @@ pub(crate) mod tests {
     /// starts. The Vulkan pack goes through the same floor.
     #[test]
     fn need_installs_over_an_older_release_pack() {
-        let hw = nvidia();
-        // The GPU pack this build's target gives the machine: cu130 on x86-64 Linux and
-        // Windows, the CPU pack on macOS, which has no CUDA pack.
+        let hw = nvidia_and_polaris();
+        // The libtorch pack this build's target gives the machine: the CPU pack (its
+        // NVIDIA driver is too old for CUDA 13; macOS has no CUDA pack anyway).
         let gpu = crate::hwdetect::choose(&hw, bunko_update::TARGET).variant;
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.yaml");
@@ -2277,7 +2277,7 @@ pub(crate) mod tests {
             fake_pack_of(&backends, VULKAN, "0.7.12");
             let n = need(&target(), &hw);
             assert!(
-                matches!(&n, Need::Extra { variant, route: false, .. } if variant == VULKAN),
+                matches!(&n, Need::Extra { variant, .. } if variant == VULKAN),
                 "{n:?}"
             );
         }
@@ -2344,12 +2344,37 @@ pub(crate) mod tests {
         }
     }
 
-    /// The Vulkan pack only adds benchmark candidates beside the libtorch pack: a
-    /// machine whose libtorch pack is in place lacks no backend without it, so nothing
-    /// that waits for a backend may wait for it.
+    /// An NVIDIA card whose driver is too old for CUDA 13 beside an AMD Polaris card: no
+    /// libtorch pack covers the machine, so it wants the Vulkan pack. With the cu130 pack
+    /// picked by hand ([`cu130_picked_by_hand`]) the Vulkan pack is an extra beside it.
+    pub(crate) fn nvidia_and_polaris() -> crate::hwdetect::Hardware {
+        crate::hwdetect::Hardware {
+            nvidia_driver: Some("550.120".into()),
+            amd_gfx: vec!["gfx803".into()],
+            ..nvidia()
+        }
+    }
+
+    /// [`nvidia_and_polaris`] with cu130 picked by hand at the last install (the setup
+    /// wizard): since one covered GPU keeps a machine off the Vulkan pack, this is how a
+    /// GPU libtorch pack and the optional Vulkan pack meet.
+    pub(crate) fn cu130_picked_by_hand(backends: &Path) {
+        HardwareRecord {
+            auto_variant: crate::hwdetect::choose(&nvidia_and_polaris(), bunko_update::TARGET)
+                .variant
+                .into(),
+            reason: String::new(),
+            chosen: Some("cu130".into()),
+        }
+        .write(backends);
+    }
+
+    /// The Vulkan pack beside the libtorch pack is optional: a machine whose libtorch
+    /// pack is in place lacks no backend without it, so
+    /// nothing that waits for a backend may wait for it.
     #[test]
     fn a_missing_vulkan_pack_is_no_missing_backend() {
-        let hw = nvidia();
+        let hw = nvidia_and_polaris();
         if crate::hwdetect::vulkan_wanted("auto", &hw, bunko_update::TARGET).is_none() {
             return; // No Vulkan pack on this platform.
         }
@@ -2368,6 +2393,7 @@ pub(crate) mod tests {
             reason: String::new(),
         };
         let backends = target().backends_dir();
+        cu130_picked_by_hand(&backends);
         // No pack: the libtorch one is what is missing.
         match need(&target(), &hw) {
             Need::Install { variant, .. } => assert_eq!(variant, "cu130"),

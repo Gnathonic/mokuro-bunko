@@ -19,7 +19,6 @@ libjpeg = ["dep:mozjpeg"]
 # Execution providers, forwarded to ort (each selects a different prebuilt
 # onnxruntime from ort's download-binaries table where one exists).
 cuda = ["ort/cuda"]
-webgpu = ["ort/webgpu"]
 directml = ["ort/directml"]
 coreml = ["ort/coreml"]
 nnapi = ["ort/nnapi"]

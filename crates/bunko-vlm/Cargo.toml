@@ -14,7 +14,6 @@ default = []
 onnx-vlm = ["dep:ort"]
 # GPU execution providers, forwarded to `ort` (each makes `ort` fetch a matching ONNX Runtime build).
 cuda = ["onnx-vlm", "ort/cuda"]
-webgpu = ["onnx-vlm", "ort/webgpu"]
 directml = ["onnx-vlm", "ort/directml"]
 coreml = ["onnx-vlm", "ort/coreml"]
 

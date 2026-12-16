@@ -580,7 +580,7 @@ fn real_pack_reads_hayai_nova_at_every_patch_budget() {
     budgets_read(&p, &device);
 }
 
-/// The same on a Vulkan pack's runtime (`MOKURO_TEST_RUNTIME`, default ncnn). Run with
+/// The same on a Vulkan pack (ncnn). Run with
 /// `MOKURO_VULKAN_PACK=<pack> MOKURO_MODELS_ROOT=<models dir> MOKURO_BACKENDS_DIR=<scratch>
 /// [MOKURO_TEST_DEVICE=gpu:0] cargo test -p bunko-engines --test torch_loader -- --ignored
 /// --exact vulkan_pack_reads_hayai_nova_at_every_patch_budget --nocapture`.
@@ -595,10 +595,8 @@ fn vulkan_pack_reads_hayai_nova_at_every_patch_budget() {
         return;
     };
     let device = std::env::var("MOKURO_TEST_DEVICE").unwrap_or_else(|_| "gpu:0".into());
-    let mut cfg =
+    let cfg =
         bunko_engines::EngineConfig::new(PathBuf::from(models), bunko_engines::Backend::Vulkan);
-    cfg.vulkan_backends =
-        vec![std::env::var("MOKURO_TEST_RUNTIME").unwrap_or_else(|_| "ncnn".into())];
     budgets_read(&bunko_engines::EnginePipeline::new(cfg), &device);
 }
 
