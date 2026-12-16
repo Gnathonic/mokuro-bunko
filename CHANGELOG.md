@@ -171,6 +171,13 @@
   the libtorch packs are built in.
 
 ### Fixed
+- **AMD GPUs no longer slow down on each new page size.** The ROCm library that runs
+  the convolutions used to try several methods for every new input shape before using
+  one, so the first pages of each new size were slow, and a benchmark on a fresh card
+  could put the work on the CPU. The backend now sets `MIOPEN_FIND_MODE=FAST` unless
+  you set it yourself, and the library uses its own choice for a new shape at once.
+  Some models read slower this way once the card is warmed up; set
+  `MIOPEN_FIND_MODE=NORMAL` to keep the search.
 - **A cloud library no longer fills a small server's disk.**
   - The library index kept a 256 KiB copy of the end of every archive it had read,
     where only the archive's directory (usually a few KiB) was needed. On a large

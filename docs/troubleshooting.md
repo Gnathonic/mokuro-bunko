@@ -237,6 +237,14 @@ reading as an extra layer and can wait for it, or connect a
   `HSA_OVERRIDE_GFX_VERSION=10.3.0 set`); nothing to configure. A different
   value you set yourself is kept, and `install-ocr` warns about it: unset it
   or set `10.3.0`.
+- The backend also sets `MIOPEN_FIND_MODE=FAST` when the variable is unset
+  (the log says `libtorch backend: set MIOPEN_FIND_MODE=FAST`). By default MIOpen, the
+  ROCm library that runs the convolutions, times several methods for every
+  new input shape before it uses one, which makes the first pages of each new
+  page size slow and can make a benchmark on a fresh card put the work on the
+  CPU. `FAST` uses MIOpen's own choice for a new shape at once. Some models
+  read slower this way once the card is warmed up; a value you set yourself
+  (`NORMAL` to search as before) is kept.
 
 ## `doctor`: "Compiled packages" FAIL
 
