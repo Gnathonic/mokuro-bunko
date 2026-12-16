@@ -131,6 +131,13 @@ pub struct RowProfile {
     pub runs: Map<String, Value>,
     /// A benchmark is stored but stale (the pair is unmeasured there).
     pub stale_bench: bool,
+    /// The stored pools were written by an automatic benchmark (`pools_autobench`).
+    pub autobench: bool,
+    /// The search asked again for an older result's evidence ended unverified:
+    /// `{evidence, version}` it was asked under ([`crate::ocr::sched`]'s search again).
+    pub evidence_asked: Option<Value>,
+    /// When a refresh of the stored result was last asked for (epoch seconds).
+    pub refresh_asked_at: Option<f64>,
 }
 
 impl RowProfile {
@@ -323,6 +330,9 @@ impl Profiles {
                 .cloned()
                 .unwrap_or_default(),
             stale_bench: stale,
+            autobench: entry.contains_key("pools_autobench"),
+            evidence_asked: entry.get("evidence_asked").cloned(),
+            refresh_asked_at: entry.get("refresh_asked_at").and_then(Value::as_f64),
         })
     }
 
@@ -451,7 +461,12 @@ impl Profiles {
     ) {
         self.update(name, true, |p| {
             let row = Self::row_entry(p, generation_id, recipe);
-            if keep_existing && holds_pools(row.get("pools")) {
+            // Kept: pools somebody set. An automatic benchmark's own (marked) pools are
+            // what a newer automatic benchmark replaces.
+            if keep_existing
+                && holds_pools(row.get("pools"))
+                && !row.contains_key("pools_autobench")
+            {
                 return;
             }
             let pools: Map<String, Value> = pools
@@ -468,6 +483,36 @@ impl Profiles {
         });
     }
 
+    /// An automatic benchmark found the row's own settings best: the pools an earlier
+    /// automatic benchmark wrote (marked) go; pools somebody set stay.
+    pub fn clear_auto_pools(
+        &self,
+        name: &str,
+        generation_id: &str,
+        recipe: Option<&(String, String, Option<u32>)>,
+    ) {
+        self.update(name, true, |p| {
+            let row = Self::row_entry(p, generation_id, recipe);
+            if row.remove("pools_autobench").is_some() {
+                row.remove("pools");
+            }
+        });
+    }
+
+    /// One bookkeeping value of a row entry (`evidence_asked`, `refresh_asked_at`).
+    pub fn set_row_value(
+        &self,
+        name: &str,
+        generation_id: &str,
+        recipe: Option<&(String, String, Option<u32>)>,
+        key: &str,
+        value: Value,
+    ) {
+        self.update(name, true, |p| {
+            Self::row_entry(p, generation_id, recipe).insert(key.into(), value);
+        });
+    }
+
     pub fn set_bench(
         &self,
         name: &str,
@@ -478,6 +523,9 @@ impl Profiles {
         self.update(name, true, |p| {
             let row = Self::row_entry(p, generation_id, recipe);
             row.insert("bench".into(), Value::Object(bench.clone()));
+            // A new result answers what the old one's searches again asked.
+            row.remove("evidence_asked");
+            row.remove("refresh_asked_at");
         });
     }
 

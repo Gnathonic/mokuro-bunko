@@ -71,10 +71,12 @@ fn bench(h: &mut H, machine: &str, id: &str, pps: f64) {
     let (machine, id) = (machine.to_string(), id.to_string());
     h.run(move |s| {
         let row = s.settings.rows.iter().find(|r| r.id == id).unwrap().clone();
+        // As this release stores it: checked against today's evidence, just now.
         let bench = json!({
             "pages_per_second": pps,
             "precision": "fp32",
-            "at": "2026-12-01T00:00:00Z",
+            "at": bunko_sched::py::iso_utc(s.now()),
+            "evidence": bunko_proto::BENCH_EVIDENCE,
         });
         s.profiles.set_bench(
             profile_key(&machine),

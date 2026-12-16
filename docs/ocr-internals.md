@@ -456,7 +456,9 @@ counts. Every read carries `status` (`verified`, `incomplete`, `unverified` or
 verified, not precision-only, the row's recipe unchanged, the machine connected
 and the same; the admin page asks the server again when Apply is clicked. Apply
 then replaces the machine's whole pool table; an automatic benchmark writes pools
-only where the machine has none.
+only where the machine has none of its own: pools an earlier automatic benchmark
+wrote (`pools_autobench`) are replaced, and a winner equal to the row's own settings
+removes them, so an old automatic choice (a device, widths) is never left standing.
 
 **Mixed versions.** The bench op says which evidence the library checks
 (`evidence: 1`). To an older library a processor reports a search that did not
@@ -506,6 +508,34 @@ packed, and no benchmark is asked for again. Back changed, or later, it is
 measured afresh. While a run waits for its machine, the benchmark API shows it
 as queued (`waiting_for_machine`) and cancels it, and a server that stops ends
 every such run and removes its sample.
+
+**Searching again.** A stored automatic result is not trusted forever. The
+profile's summary records the benchmark evidence it was checked against
+(`evidence`) and the machine's lane count when it was searched (`lanes`:
+`ocr.concurrency` here, `max_sessions` on a processor). With `ocr.autobench` on,
+the full search is asked for again, by itself, for a pair whose result is
+automatic (not hand-set on this server, and its stored pools none or automatic):
+- *Lanes changed.* It is owed like a first benchmark (a quick estimate first where
+  the processor offers one). Meanwhile the widths and queue sizes it found are not
+  used: the row's own tables apply, so the derived widths and anything the owner
+  set. Its device choice stays.
+- *An older benchmark made it* (an `evidence` below what this server checks;
+  results stored before the field existed count as older). It is owed once. Its
+  pools stay in force until a verified result replaces them. A processor that
+  cannot give the evidence (its answer is unverified) is not asked again until its
+  version, or the evidence version, changes; the profile row records that ask as
+  `evidence_asked`. Other failures retry on the usual backoff.
+- *It is older than 30 days.* It is searched again only when its machine is idle:
+  not held, nothing in its benchmark line, no claim out, every lane found no work,
+  no row owed there, and not during the library's first walk. Such a refresh holds
+  nothing: a claim on that machine, or any other benchmark asked there, cancels it
+  first. A cancelled, failed or unproven refresh changes nothing (results are
+  stored only when verified) and is tried at a later idle moment after the usual
+  backoff; `refresh_asked_at` on the profile row keeps a restart from asking again
+  within 10 minutes.
+
+The admin page's running benchmark and the log say which of these applies
+(`search_reason`: `lanes`, `evidence` or `refresh`).
 
 **First estimate.** A processor that lists `quick` in `HostInfo.bench_modes`
 (remote register, worker hello and this server's own OCR all carry it) gets the

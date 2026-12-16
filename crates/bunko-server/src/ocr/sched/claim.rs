@@ -386,15 +386,24 @@ impl Scheduler {
 
     /// The machine's effective pools for a row: its stored pools over the row's own.
     pub fn machine_row_pools(&self, machine_name: &str, row: &Generation) -> Map<String, Value> {
-        let stored = self
-            .profiles
-            .row(
-                profile_key(machine_name),
-                &row.id,
-                Some(&row.output_affecting()),
-            )
-            .map(|p| p.pools)
-            .unwrap_or_default();
+        let profile = self.profiles.row(
+            profile_key(machine_name),
+            &row.id,
+            Some(&row.output_affecting()),
+        );
+        let mut stored = Map::new();
+        if let Some(p) = profile {
+            // Widths an automatic search found for another lane count are not used
+            // while it is searched again: the row's own tables apply (the plan, and
+            // what the owner set). Its device choice stays.
+            let searched_elsewhere =
+                self.settings.autobench && p.autobench && self.lanes_changed(machine_name, &p);
+            stored = p.pools;
+            if searched_elsewhere {
+                stored.remove("stage_workers");
+                stored.remove("queue_capacity");
+            }
+        }
         runner_pools(&machine_pools(&stored, &row.pools.to_value()))
     }
 
@@ -983,10 +992,14 @@ impl Scheduler {
         let hand_set = machine.local && !row.pools.is_empty();
         // An entry with only run statistics (volumes it finished while its benchmark
         // was failing) is no benchmark: the full one is still owed.
+        // A stored automatic result that can no longer be relied on is owed again
+        // ([`super::search_again`]): searched under other lanes, or older evidence.
         let full = !hand_set
-            && profile
-                .as_ref()
-                .is_none_or(|p| p.stale_bench || (p.bench.is_none() && p.pools.is_empty()));
+            && profile.as_ref().is_none_or(|p| {
+                p.stale_bench
+                    || (p.bench.is_none() && p.pools.is_empty())
+                    || self.search_again_reason(&machine.name, row, p).is_some()
+            });
         if full {
             return Some("full");
         }
@@ -1253,6 +1266,8 @@ impl Scheduler {
         }
         match taken {
             Some((job, row)) => {
+                // Work comes before an idle-time refresh there.
+                self.refresh_yield(&mname);
                 self.take(&lane, &mname, &job, row);
                 (Some(job), preempt)
             }

@@ -640,6 +640,7 @@ impl OcrAdmin for OcrControl {
                     precision_only: false,
                     // A benchmark asked for by hand is always the full search.
                     quick: false,
+                    reason: None,
                 };
                 match ask(self, move |s| s.bench_enqueue(req)) {
                     Some(Ok(v)) => Ok((202, v)),

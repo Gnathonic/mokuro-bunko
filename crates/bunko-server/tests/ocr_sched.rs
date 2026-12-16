@@ -1078,9 +1078,14 @@ fn bench_done_is_completed_and_stored_as_0_5_2_did() {
             "precision",
             "precision_mode",
             "precision_trials",
-            "precision_why"
+            "precision_why",
+            // What makes it current later: the evidence checked and the lanes searched.
+            "evidence",
+            "lanes"
         ]
     );
+    assert_eq!(bench["evidence"], bunko_proto::BENCH_EVIDENCE);
+    assert_eq!(bench["lanes"], 1);
     assert_eq!(bench["host"]["devices"]["engine"], "gpu:0");
     assert_eq!(bench["at"], got["finished_at"]);
     // ... and the machine now runs the row at its pick.

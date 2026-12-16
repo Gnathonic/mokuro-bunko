@@ -45,6 +45,16 @@ pub struct BenchRequest {
     /// The quick first estimate ([`super::quick`]): asked for by the scheduler alone
     /// (`autobench`), never through the API, of the saved row as the machine runs it.
     pub quick: bool,
+    /// An automatic full search that searches a stored result again: why
+    /// ([`super::search_again`]); shown, and a refresh never holds the queue.
+    pub reason: Option<&'static str>,
+}
+
+/// A refresh ([`super::search_again`]): it never holds its machine's queue, and work
+/// there cancels it.
+pub(super) fn is_refresh(run: &BenchRun) -> bool {
+    run.data.get("search_reason").and_then(Value::as_str)
+        == Some(super::search_again::REASON_REFRESH)
 }
 
 /// One queued or running benchmark.
@@ -719,6 +729,10 @@ impl Scheduler {
         if !has_archive(&self.library()) {
             return Err(bench_error(400, EMPTY_LIBRARY));
         }
+        // Any other benchmark there goes before an idle-time refresh.
+        if req.reason != Some(super::search_again::REASON_REFRESH) {
+            self.refresh_yield(&machine);
+        }
         // A benchmark by hand takes the place of the row's first estimate there (queued
         // or running): the estimate goes as it is queued, and the machine stays held.
         let replaces = self
@@ -761,6 +775,12 @@ impl Scheduler {
         data.insert("generation".into(), json!(req.key));
         data.insert("processor".into(), json!(machine));
         data.insert("autobench".into(), json!(req.autobench));
+        data.insert(
+            "search_reason".into(),
+            req.reason
+                .filter(|_| req.autobench && !req.quick)
+                .map_or(Value::Null, |r| json!(r)),
+        );
         data.insert("precision_only".into(), json!(req.precision_only));
         let quick = req.quick && req.autobench && req.spec.is_none() && !draft;
         data.insert(
@@ -998,7 +1018,15 @@ impl Scheduler {
     /// `paused_for_benchmark()`: the head of the global line (`quick`: a first estimate,
     /// after which the machine's volumes start).
     pub fn paused_for_benchmark(&self) -> Option<Value> {
-        let (key, machine) = self.bench.order.first()?;
+        // An idle-time refresh pauses nothing.
+        let (key, machine) = self.bench.order.iter().find(|(k, m)| {
+            !self
+                .bench
+                .lines
+                .get(m)
+                .and_then(|l| l.iter().find(|r| &r.key == k))
+                .is_some_and(is_refresh)
+        })?;
         let quick = self
             .bench
             .lines
@@ -1147,11 +1175,13 @@ impl Scheduler {
         // another head too (an automatic one cancelled while it waited for the work to
         // drain); an automatic one (the first or a retry) only stops new work starting.
         let holds = self.bench.holding.contains_key(machine);
-        if !holds {
+        // An idle-time refresh holds nothing: work that comes cancels it.
+        let refresh = is_refresh(&run);
+        if !holds && !refresh {
             self.hold_queue(machine);
         }
         let starts = !run.sent && !run.building;
-        if !holds || (!run.autobench && starts) {
+        if !refresh && (!holds || (!run.autobench && starts)) {
             let preempted = if run.autobench {
                 Vec::new()
             } else {
@@ -1285,6 +1315,10 @@ impl Scheduler {
         let Some(row) = self.row(&run.row.id) else {
             return Some("its row is disabled or gone".into());
         };
+        if is_refresh(run) {
+            return (!self.refresh_due(pid, row, false))
+                .then(|| "its stored result needs no refresh there now".into());
+        }
         let Some(kind) = self.autobench_kind(pid, row) else {
             return Some("nothing is owed there any more".into());
         };
@@ -1644,6 +1678,11 @@ impl Scheduler {
             } else {
                 state
             };
+            if settled == "unproven"
+                && run.data.get("outcome").and_then(Value::as_str) == Some("unverified")
+            {
+                self.evidence_search_unverified(machine, &run.row);
+            }
             self.autobench_settled(machine, &run.row.id, settled);
         }
         self.bump_page();
@@ -1747,10 +1786,21 @@ impl Scheduler {
                 ),
             );
         }
+        // What makes it current later ([`super::search_again`]): the evidence it was
+        // checked against and the lanes it was searched under.
+        bench.insert("evidence".into(), json!(bunko_proto::BENCH_EVIDENCE));
+        if let Some(lanes) = self.machine_lanes(&run.machine) {
+            bench.insert("lanes".into(), json!(lanes));
+        }
         let recipe = run.row.output_affecting();
         self.profiles
             .set_bench(profile_key(&run.machine), &run.key, &bench, Some(&recipe));
-        if run.autobench && !run.precision_only && best.get("same_as_spec") != Some(&json!(true)) {
+        if run.autobench && !run.precision_only && best.get("same_as_spec") == Some(&json!(true)) {
+            // The row's own settings won: an earlier automatic winner (a device it
+            // chose, widths) is not left standing.
+            self.profiles
+                .clear_auto_pools(profile_key(&run.machine), &run.key, Some(&recipe));
+        } else if run.autobench && !run.precision_only {
             let mut pools = Map::new();
             for t in crate::ocr::profiles::POOL_TABLES {
                 pools.insert(
@@ -2519,7 +2569,7 @@ impl Scheduler {
     }
 
     /// `_autobench_settled`.
-    fn autobench_settled(&mut self, machine: &str, gid: &str, state: &str) {
+    pub(super) fn autobench_settled(&mut self, machine: &str, gid: &str, state: &str) {
         let key = (profile_key(machine).to_string(), gid.to_string());
         self.autobench.inflight.remove(&key);
         if state == "done" {
@@ -2589,7 +2639,17 @@ impl Scheduler {
             // After a first estimate the row has already run there (or the machine
             // had nothing else to do): this is its tuning, not a benchmark before it.
             let follows = self.quick_follows(&machine, &gid);
-            self.log(match (follows, precision_only) {
+            let reason = (!precision_only)
+                .then(|| self.owed_reason(&machine, &row))
+                .flatten();
+            if let Some(why) = reason {
+                self.log(format!(
+                    "Benchmarking {} on {label} again: {}",
+                    row.name,
+                    super::search_again::reason_text(why)
+                ));
+            } else {
+                self.log(match (follows, precision_only) {
                 (true, true) => format!(
                     "Now tuning {}'s precision ({}) on {label}: the full search that follows its first estimate; its pools stay as set",
                     row.name, row.precision
@@ -2606,6 +2666,7 @@ impl Scheduler {
                     format!("Benchmarking {} on {label} before it runs there", row.name)
                 }
             });
+            }
             let spec = self.autobench_spec(&machine, &row, precision_only);
             let req = BenchRequest {
                 key: gid.clone(),
@@ -2615,6 +2676,7 @@ impl Scheduler {
                 autobench: true,
                 precision_only,
                 quick: false,
+                reason,
             };
             if let Err((_, body)) = self.bench_enqueue(req) {
                 self.log(format!(

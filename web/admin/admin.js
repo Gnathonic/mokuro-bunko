@@ -4265,6 +4265,17 @@ function benchOutcomeLine(live, where) {
     return '';
 }
 
+// Why an automatic search runs again for a result it had (`search_reason`, the
+// server's `search_again`); empty for a first benchmark.
+function benchSearchReason(live) {
+    switch (live && live.search_reason) {
+        case 'lanes': return ' (its lanes changed since its last search)';
+        case 'evidence': return ' (its last search was made by an older benchmark)';
+        case 'refresh': return ' (its last search is over 30 days old; it gives way to any work)';
+        default: return '';
+    }
+}
+
 // What THIS row's own bench is doing: pausing the OCR queue, waiting its
 // turn behind others, walking trials, or done. `live.position` is the FIFO
 // place ADDENDUM 6 defines: 0 = running, 1 = next, 2 = the one after, ...
@@ -4275,7 +4286,8 @@ function benchProgressHtml(live, index) {
     const auto = benchIsQuick(live)
         ? 'First estimate on ' + genMachineLabel(benchMeasuredOn(live)) + ' — '
         : live.autobench
-            ? 'Automatic benchmark on ' + genMachineLabel(benchMeasuredOn(live)) + ' — '
+            ? 'Automatic benchmark on ' + genMachineLabel(benchMeasuredOn(live)) +
+                benchSearchReason(live) + ' — '
             : '';
     const where = benchPhase(live);
     const head = auto + where.head;
