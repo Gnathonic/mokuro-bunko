@@ -176,8 +176,9 @@
   on a fresh card could time the GPU at a fraction of its speed, put the model on the
   CPU and keep that slower choice. A candidate whose GPU side is new to the benchmark
   now reads its first pass over the sample untimed and is measured on the passes after
-  it; if that pass is not over within 300 s, the candidate decides nothing. This costs
-  one pass for each such candidate after the first. The library keeps benchmark results
+  it. If what is already in place cannot finish that pass within 300 s, the benchmark
+  decides nothing. A challenger to it that needs more than three of its passes'
+  time (at least 30 s, at most 300 s) is not adopted, and what is in place stays. The library keeps benchmark results
   only from processors with this fix (the benchmark evidence version is now 2): an
   older processor's result is shown, not kept, and it is asked for no automatic
   benchmark until it is updated.

@@ -51,7 +51,7 @@ use bunko_sched::bench::phases::{cpu_beats_gpu, detect_candidates, engine_candid
 use bunko_sched::bench::{
     BENCH_BUDGET_SECONDS, BENCH_GAIN, BENCH_HOLD, BENCH_MAX_PASSES, BENCH_MAX_TRIALS,
     BENCH_PROGRESS_INTERVAL, BENCH_WARM_LIMIT_SECONDS, BENCH_WARMUP_PAGES, BenchWindow,
-    WindowRules, bench_fill, bench_window, evidence, phases, sized_repeat,
+    WindowRules, bench_fill, bench_window, challenger_bound, evidence, phases, sized_repeat,
 };
 use bunko_sched::congestion::{summarize, widen_target};
 use bunko_sched::precision as policy;
@@ -95,7 +95,9 @@ pub struct BenchConfig {
     /// pacing); None: the real monotonic clock. Tests drive it by hand.
     pub clock: Option<BenchClock>,
     /// How long the pass a candidate new to the benchmark reads untimed may take, from
-    /// its first page (or its start, when no page comes) ([`BENCH_WARM_LIMIT_SECONDS`]).
+    /// its first page (or its start, when no page comes) ([`BENCH_WARM_LIMIT_SECONDS`]):
+    /// the candidate in place's bound, and the most a challenger's may be
+    /// ([`challenger_bound`]).
     pub warm_limit: Duration,
     /// How often a watcher reads the clock while a feed runs (a quick window's limit,
     /// the untimed pass's bound); None: no watcher (a test that must see the refill
@@ -366,8 +368,14 @@ struct UntimedPass {
     pages: usize,
     /// From its start to its last page (or to where it was stopped).
     seconds: f64,
-    /// It was not over within [`BenchConfig::warm_limit`]: the trial decides nothing.
+    /// It was not over within its bound: the trial decides nothing.
     not_warm: bool,
+    /// Its bound, from its first page: [`BenchConfig::warm_limit`] for the candidate in
+    /// place, [`challenger_bound`] for a challenger.
+    bound: f64,
+    /// It is a challenger's ([`BenchRun::challenge`]): past its bound it is not adopted,
+    /// and the candidate in place stays.
+    challenger: bool,
 }
 
 impl Trial {
@@ -389,8 +397,12 @@ impl Trial {
             Some(evidence::UNVERIFIED)
         } else if self.failed_pages > 0 {
             Some(evidence::FAILED_PAGES)
-        } else if self.untimed.is_some_and(|u| u.not_warm) {
-            Some(evidence::NOT_WARM)
+        } else if let Some(u) = self.untimed.as_ref().filter(|u| u.not_warm) {
+            Some(if u.challenger {
+                evidence::NOT_ADOPTED
+            } else {
+                evidence::NOT_WARM
+            })
         } else if !rate.is_finite() || rate <= 0.0 || self.window.pages_measured < 2 {
             Some(evidence::NO_RATE)
         } else if self.short_window() || self.window.window_seconds < target {
@@ -444,8 +456,18 @@ impl Trial {
         if let Some(u) = &self.untimed {
             m.insert(
                 "untimed_pass".into(),
-                json!({"pages": u.pages, "seconds": r3(u.seconds), "complete": !u.not_warm}),
+                json!({
+                    "pages": u.pages,
+                    "seconds": r3(u.seconds),
+                    "complete": !u.not_warm,
+                    "bound_seconds": r3(u.bound),
+                    "role": if u.challenger { "challenger" } else { "in_place" },
+                }),
             );
+            if u.not_warm && u.challenger {
+                // Not measured: kept apart from a measured rate of nought.
+                m.insert("not_adopted".into(), json!(evidence::NOT_ADOPTED));
+            }
         }
         m
     }
@@ -516,6 +538,9 @@ struct PhaseCoverage {
     completed: Vec<String>,
     /// Would not run here: would not load, or the engines ran something else for it.
     unavailable: Vec<String>,
+    /// Challengers that did not finish their untimed pass within their bound
+    /// ([`evidence::NOT_ADOPTED`]): not measured, and the candidate in place stayed.
+    not_adopted: Vec<String>,
     /// How it ended ([`evidence`]).
     stop: &'static str,
 }
@@ -527,6 +552,7 @@ impl PhaseCoverage {
             expected: expected.to_vec(),
             completed: Vec::new(),
             unavailable: Vec::new(),
+            not_adopted: Vec::new(),
             stop: if expected.is_empty() {
                 evidence::NOT_APPLICABLE
             } else {
@@ -541,6 +567,7 @@ impl PhaseCoverage {
             "expected": self.expected,
             "completed": self.completed,
             "unavailable": self.unavailable,
+            "not_adopted": self.not_adopted,
             "stop": self.stop,
         })
     }
@@ -594,8 +621,8 @@ struct Measured {
     failed_pages: usize,
     cut_by_deadline: bool,
     untimed: Option<UntimedPass>,
-    /// The GPU configuration its untimed pass warmed ([`BenchRun::new_gpu_config`]).
-    warmed: Option<String>,
+    /// The GPU stages its untimed pass warmed ([`BenchRun::new_gpu_config`]).
+    warmed: Vec<String>,
 }
 
 /// Whether a feed has measured enough, judged on every page so far (its own and the
@@ -723,10 +750,14 @@ pub struct BenchRun<'a> {
     /// trial starts (the rate changes little from one setting to the next, and a feed
     /// stops by itself once its window is full).
     carried: AtomicUsize,
-    /// The GPU configurations (every stage's device and the format, widths aside) a
-    /// candidate of this benchmark has read a complete untimed pass over the sample in
-    /// ([`Self::new_gpu_config`]): the GPU library has met every sample shape there.
+    /// The GPU stages (each with its device and format and those of the stages feeding
+    /// it, widths aside) a candidate of this benchmark has read a complete untimed pass
+    /// over the sample with ([`Self::new_gpu_config`]): the GPU library has met every
+    /// sample shape there.
     warm: BTreeSet<String>,
+    /// The bound of the trial about to run when it is a challenger's
+    /// ([`Self::challenge`]); None: the candidate in place's, [`BenchConfig::warm_limit`].
+    challenge: Option<f64>,
     /// `bench_ready` was said: a later model load is reported as `loading`.
     ready_said: bool,
     /// The phase last reported (`loading` / `measuring`), so each is said once.
@@ -788,6 +819,7 @@ impl<'a> BenchRun<'a> {
             volumes: AtomicUsize::new(0),
             carried: AtomicUsize::new(1),
             warm: BTreeSet::new(),
+            challenge: None,
             ready_said: false,
             phase_said: Mutex::new("loading"),
             cut: None,
@@ -1339,7 +1371,9 @@ impl<'a> BenchRun<'a> {
     /// ([`Self::untimed_pass`]); the measurement is the ordinary feeds after it, and so
     /// are the pipeline's statistics. On the run's first measured trial that pass is
     /// the trunk's first feed (one pass), so it sizes the next feed as that one did; a
-    /// later candidate reads it before its ordinary carried feed.
+    /// later candidate reads it before its ordinary carried feed. The pass is bounded
+    /// from its first page: [`BenchConfig::warm_limit`] for the candidate in place, the
+    /// challenger's own bound for a challenger ([`Self::challenge`]).
     fn measure(&self, widths: &[u32], trial: usize) -> Result<Option<Measured>, BenchAbort> {
         self.emit_phase("measuring");
         let rules = &self.config.rules;
@@ -1355,8 +1389,12 @@ impl<'a> BenchRun<'a> {
         let mut feeds = 0usize;
         let warmed = self.new_gpu_config();
         let mut untimed = None;
-        if warmed.is_some() {
-            let Some(fed) = self.untimed_pass(widths, trial)? else {
+        let challenger = self.challenge.is_some();
+        let bound = self
+            .challenge
+            .unwrap_or(self.config.warm_limit.as_secs_f64());
+        if !warmed.is_empty() {
+            let Some(fed) = self.untimed_pass(widths, trial, bound)? else {
                 tracing::info!(
                     "benchmark {}: out of time before trial {trial} was fed; it is not measured",
                     self.op.bid
@@ -1372,16 +1410,27 @@ impl<'a> BenchRun<'a> {
                 pages: fed.emissions.len(),
                 seconds: fed.seconds,
                 not_warm: !complete,
+                bound,
+                challenger,
             };
-            if !complete {
+            if !complete && challenger {
                 tracing::warn!(
-                    "benchmark {} trial {trial}: its GPU side is new to the benchmark, and its untimed pass over the sample was not over within {:.0}s of its first page ({} of {} page(s) in {:.1}s); it decides nothing (a smaller sample would fit)",
+                    "benchmark {} trial {trial}: a challenger whose GPU side is new to the benchmark; its untimed pass over the sample was not over within {bound:.0}s of its first page ({} of {} page(s) in {:.1}s); it is not adopted and what is in place stays",
                     self.op.bid,
-                    self.config.warm_limit.as_secs_f64(),
                     fed.emissions.len(),
                     fed.announced_pages,
                     fed.seconds
                 );
+            } else if !complete {
+                tracing::warn!(
+                    "benchmark {} trial {trial}: its GPU side is new to the benchmark, and its untimed pass over the sample was not over within {bound:.0}s of its first page ({} of {} page(s) in {:.1}s); it decides nothing (a smaller sample would fit)",
+                    self.op.bid,
+                    fed.emissions.len(),
+                    fed.announced_pages,
+                    fed.seconds
+                );
+            }
+            if !complete {
                 let report = self
                     .current
                     .as_ref()
@@ -1395,7 +1444,7 @@ impl<'a> BenchRun<'a> {
                     failed_pages,
                     cut_by_deadline: false,
                     untimed: Some(pass),
-                    warmed: None,
+                    warmed: Vec::new(),
                 }));
             }
             tracing::info!(
@@ -1509,32 +1558,54 @@ impl<'a> BenchRun<'a> {
         }))
     }
 
-    /// The current runner's GPU configuration when it is new to this benchmark: every
-    /// stage's device and the format it reads at, widths aside (a detect stage moved to
-    /// another device changes the crops the engine meets, and so its shapes). None: it
-    /// has no stage on a GPU, or a candidate already read an untimed pass in it.
-    fn new_gpu_config(&self) -> Option<String> {
-        let ready = &self.current.as_ref()?.ready;
-        if !ready.stage_device.values().any(|d| d.starts_with("gpu")) {
-            return None;
-        }
-        let devices: Vec<String> = ready
-            .stage_device
+    /// The current runner's GPU stages that are new to this benchmark. Each stage on a
+    /// GPU is keyed by its own device and format and by the devices and formats of the
+    /// stages feeding it, widths aside: a detect stage moved to another device changes
+    /// the crops the engine after it meets, and so its shapes, while an engine moved off
+    /// the card leaves the detect stage before it what it was. The format is the
+    /// recognizer's (the engine stage's); the other stages say none. Empty: no stage on
+    /// a GPU, or a candidate already read an untimed pass with each of them.
+    fn new_gpu_config(&self) -> Vec<String> {
+        let Some(ready) = self.current.as_ref().map(|l| &l.ready) else {
+            return Vec::new();
+        };
+        // In pipeline order: the detect stage feeds every other, the engine stage the
+        // ones after it (a runner's stage report may leave a stage out).
+        let rank = |stage: &str| match stage {
+            "detect" => 0,
+            "engine" => 1,
+            _ => 2,
+        };
+        let mut order: Vec<&String> = ready.stage_device.keys().collect();
+        order.sort_by_key(|k| rank(k));
+        let placed = |stage: &str| {
+            let device = &ready.stage_device[stage];
+            match ready.precision.as_deref().filter(|_| stage == "engine") {
+                Some(format) => format!("{stage}={device}@{format}"),
+                None => format!("{stage}={device}"),
+            }
+        };
+        order
             .iter()
-            .map(|(stage, device)| format!("{stage}={device}"))
-            .collect();
-        let config = format!(
-            "{} {}",
-            ready.precision.as_deref().unwrap_or("-"),
-            devices.join(",")
-        );
-        (!self.warm.contains(&config)).then_some(config)
+            .enumerate()
+            .filter(|(_, stage)| ready.stage_device[stage.as_str()].starts_with("gpu"))
+            .map(|(i, stage)| {
+                let feeding: Vec<String> = order[..i].iter().map(|k| placed(k)).collect();
+                format!("{} <- [{}]", placed(stage), feeding.join(","))
+            })
+            .filter(|key| !self.warm.contains(key))
+            .collect()
     }
 
-    /// One complete pass over the sample, untimed, bounded by
-    /// [`BenchConfig::warm_limit`] from its first page (a watcher reads it while no page
-    /// comes). None: the deadline passed before it started.
-    fn untimed_pass(&self, widths: &[u32], trial: usize) -> Result<Option<Fed>, BenchAbort> {
+    /// One complete pass over the sample, untimed, `bound` seconds from its first page
+    /// at most (a watcher reads it while no page comes). None: the deadline passed
+    /// before it started.
+    fn untimed_pass(
+        &self,
+        widths: &[u32],
+        trial: usize,
+        bound: f64,
+    ) -> Result<Option<Fed>, BenchAbort> {
         self.feed(
             &self.sample,
             self.pages,
@@ -1547,8 +1618,37 @@ impl<'a> BenchRun<'a> {
             None,
             None,
             None,
-            Some(self.config.warm_limit.as_secs_f64()),
+            Some(bound),
         )
+    }
+
+    /// A challenger's trial ([`Self::trial`]): the other side of a comparison that starts
+    /// from trial `in_place`. Its untimed pass, if its GPU side is new, is bounded by
+    /// [`challenger_bound`] of the candidate in place's measured rate; past it the trial
+    /// is not adopted ([`Self::not_adopted`]).
+    fn challenge(
+        &mut self,
+        widths: &[u32],
+        note: &str,
+        in_place: usize,
+    ) -> Result<Trialed, BenchAbort> {
+        self.challenge = Some(challenger_bound(
+            self.pages,
+            self.trials[in_place].pages_per_second(),
+            self.config.warm_limit.as_secs_f64(),
+        ));
+        let out = self.trial(widths, note, None);
+        self.challenge = None;
+        out
+    }
+
+    /// Whether trial `t` is a challenger's that did not finish its untimed pass within
+    /// its bound: not measured, never adopted, and no reason to stop the search.
+    fn not_adopted(&self, t: usize) -> bool {
+        self.trials[t]
+            .untimed
+            .as_ref()
+            .is_some_and(|u| u.not_warm && u.challenger)
     }
 
     /// `_trial`: one measured trial at `widths` (the current format), `varied` naming
@@ -1677,9 +1777,7 @@ impl<'a> BenchRun<'a> {
             renamed: loaded.is_some_and(|l| l.renamed.is_some()),
             untimed: m.untimed,
         };
-        if let Some(config) = &m.warmed {
-            self.warm.insert(config.clone());
-        }
+        self.warm.extend(m.warmed.iter().cloned());
         tracing::info!(
             "benchmark {} trial {n}: {:.3} pages/s over {:.1}s of emissions ({} pages, {} pass(es), {:.1}s wall){}; verdict: {}",
             self.op.bid,
@@ -2000,6 +2098,9 @@ impl<'a> BenchRun<'a> {
         let engine_device = devices.get("engine").cloned();
         let mut measured: Vec<(String, f64)> = Vec::new();
         let mut by_format: Vec<(String, usize)> = Vec::new();
+        // The candidate in place: the first one measured (the preferred format that runs
+        // here); every later one is a challenger to it.
+        let mut in_place: Option<usize> = None;
         for candidate in usable {
             if self.deadline_passed() {
                 tracing::info!(
@@ -2059,7 +2160,12 @@ impl<'a> BenchRun<'a> {
                 }
             }
             self.precision = Some(candidate.clone());
-            let t = match self.trial(widths, &format!("precision {candidate}"), None)? {
+            let note = format!("precision {candidate}");
+            let tried = match in_place {
+                None => self.trial(widths, &note, None)?,
+                Some(first) => self.challenge(widths, &note, first)?,
+            };
+            let t = match tried {
                 Trialed::Measured(t) => t,
                 Trialed::Deadline => {
                     self.precision_cov.stop = evidence::DEADLINE;
@@ -2074,6 +2180,15 @@ impl<'a> BenchRun<'a> {
             };
             self.precision_trials.push(t + 1);
             by_format.push((candidate.clone(), t));
+            if self.not_adopted(t) {
+                // Reported at 0 pages/s, never picked; the contest goes on.
+                tracing::info!(
+                    "benchmark {}: {candidate} is not adopted (not warm within its bound)",
+                    self.op.bid
+                );
+                self.precision_cov.not_adopted.push(candidate.clone());
+                continue;
+            }
             tracing::info!(
                 "benchmark {}: {candidate}: {:.3} pages/s",
                 self.op.bid,
@@ -2085,6 +2200,7 @@ impl<'a> BenchRun<'a> {
                 break;
             }
             self.precision_cov.completed.push(candidate.clone());
+            in_place.get_or_insert(t);
             // Decided on the measured rate, as the trunk decides; four decimals are for
             // display and the wire only.
             measured.push((candidate.clone(), self.trials[t].pages_per_second()));
@@ -2298,7 +2414,7 @@ impl<'a> BenchRun<'a> {
             self.precision = opened.ready.precision.clone();
         }
         let gpu_runner = self.current.replace(opened);
-        let cpu_trial = match self.trial(&derived, &format!("engine on {cpu}"), None) {
+        let cpu_trial = match self.challenge(&derived, &format!("engine on {cpu}"), gpu_trial) {
             Ok(Trialed::Measured(t)) => t,
             Ok(Trialed::Deadline) => {
                 restore(self, gpu_runner);
@@ -2320,6 +2436,17 @@ impl<'a> BenchRun<'a> {
             }
             Err(abort) => return Err(abort),
         };
+        if self.not_adopted(cpu_trial) {
+            // A challenger not shown warm: never adopted, the GPU stays, the search goes on.
+            tracing::info!(
+                "benchmark {}: the engine on {cpu} is not adopted (not warm within its bound); it stays on {gpu}",
+                self.op.bid
+            );
+            self.emit_trial(cpu_trial, false);
+            self.engine_cov.not_adopted.push(cpu.clone());
+            restore(self, gpu_runner);
+            return keep_gpu(self, Some(evidence::DONE));
+        }
         if let Some(why) = self.undecidable(cpu_trial) {
             self.emit_trial(cpu_trial, false);
             restore(self, gpu_runner);
@@ -2511,7 +2638,7 @@ impl<'a> BenchRun<'a> {
         let report = opened.runner.stats();
         let ceilings = self.ceilings_of(&*opened.runner, report.as_ref(), &derived);
         let gpu_runner = self.current.replace(opened);
-        let cpu_trial = match self.trial(&derived, &format!("detect on {cpu}"), None) {
+        let cpu_trial = match self.challenge(&derived, &format!("detect on {cpu}"), gpu_trial) {
             Ok(Trialed::Measured(t)) => t,
             Ok(Trialed::Deadline) => {
                 restore(self, gpu_runner);
@@ -2531,6 +2658,17 @@ impl<'a> BenchRun<'a> {
             }
             Err(abort) => return Err(abort),
         };
+        if self.not_adopted(cpu_trial) {
+            // A challenger not shown warm: never adopted, the GPU stays, the search goes on.
+            tracing::info!(
+                "benchmark {}: the detect stage on {cpu} is not adopted (not warm within its bound); it stays on {gpu}",
+                self.op.bid
+            );
+            self.emit_trial(cpu_trial, false);
+            self.detect_cov.not_adopted.push(cpu.clone());
+            restore(self, gpu_runner);
+            return keep_gpu(self, Some(evidence::DONE));
+        }
         if let Some(why) = self.undecidable(cpu_trial) {
             self.emit_trial(cpu_trial, false);
             restore(self, gpu_runner);

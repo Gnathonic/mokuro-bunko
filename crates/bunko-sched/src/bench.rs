@@ -80,10 +80,16 @@ pub mod evidence {
     pub const NO_RATE: &str = "no_rate";
     /// A candidate loaded, then its measurement failed.
     pub const MEASUREMENT_FAILED: &str = "measurement_failed";
-    /// A candidate whose GPU side was new to the benchmark did not finish the pass over
-    /// the sample that is never timed within [`super::BENCH_WARM_LIMIT_SECONDS`] of its
-    /// first page: nothing it would measure is its warm speed.
+    /// The candidate in place (the side a comparison starts from), its GPU side new to
+    /// the benchmark, did not finish the pass over the sample that is never timed within
+    /// [`super::BENCH_WARM_LIMIT_SECONDS`] of its first page: nothing it would measure is
+    /// its warm speed, and nothing can be compared with it.
     pub const NOT_WARM: &str = "not_warm";
+    /// A challenger (the other side of a comparison: a stage moved to another device, a
+    /// further format or runtime) did not finish its untimed pass within its bound
+    /// ([`super::challenger_bound`]): it is not adopted, the candidate in place stays and
+    /// the search goes on. It never wins and never leaves the search incomplete.
+    pub const NOT_ADOPTED: &str = "not_adopted";
     /// The runner did not say what it ran (its format or device), so no trial of it
     /// can be credited.
     pub const UNVERIFIED: &str = "unverified";
@@ -297,6 +303,29 @@ impl Default for WindowRules {
 /// candidate decides nothing ([`evidence::NOT_WARM`]).
 pub const BENCH_WARM_LIMIT_SECONDS: f64 = 300.0;
 
+/// A challenger's untimed pass may take at most this many times as long as one pass
+/// over the sample takes the candidate in place at its measured rate
+/// ([`challenger_bound`]).
+pub const BENCH_CHALLENGER_FACTOR: f64 = 3.0;
+
+/// The least a challenger's bound is, however fast the candidate in place reads.
+pub const BENCH_CHALLENGER_MIN_SECONDS: f64 = 30.0;
+
+/// How long a challenger's untimed pass over `pages` sample pages may take, from its
+/// first page: [`BENCH_CHALLENGER_FACTOR`] times one pass by the candidate in place at
+/// its measured `in_place_rate` (pages per second), within
+/// [`BENCH_CHALLENGER_MIN_SECONDS`] and `limit` (the candidate in place's own bound,
+/// [`BENCH_WARM_LIMIT_SECONDS`]). A challenger that needs many times longer for the
+/// same pages is far slower, or would cost more to warm than the comparison is worth:
+/// either way the candidate in place stays ([`evidence::NOT_ADOPTED`]).
+pub fn challenger_bound(pages: usize, in_place_rate: f64, limit: f64) -> f64 {
+    let floor = BENCH_CHALLENGER_MIN_SECONDS.min(limit);
+    if !(in_place_rate.is_finite() && in_place_rate > 0.0) {
+        return limit;
+    }
+    (BENCH_CHALLENGER_FACTOR * pages as f64 / in_place_rate).clamp(floor, limit)
+}
+
 /// `_sized_repeat(pages, feed, seconds, was)`: how many times to feed the sample so
 /// ONE feed fills the window. Sized from the feed's steady-state rate where its window
 /// spans the feed, else from its wall clock.
@@ -358,6 +387,19 @@ pub fn emission_window(emissions: &[f64], passes: usize) -> Map<String, Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_challengers_bound_is_three_passes_of_the_candidate_in_place() {
+        // 32 pages at 2 p/s: a pass is 16 s, three are 48 s.
+        assert_eq!(challenger_bound(32, 2.0, 300.0), 48.0);
+        // Fast: never under 30 s.
+        assert_eq!(challenger_bound(32, 10.0, 300.0), 30.0);
+        // Slow: never over the plain bound.
+        assert_eq!(challenger_bound(32, 0.2, 300.0), 300.0);
+        // No rate to tie it to: the plain bound; a test bound under 30 s holds.
+        assert_eq!(challenger_bound(32, 0.0, 300.0), 300.0);
+        assert_eq!(challenger_bound(32, 10.0, 5.0), 5.0);
+    }
 
     #[test]
     fn fill_is_a_quarter_up_to_eight() {

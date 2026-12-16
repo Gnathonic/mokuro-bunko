@@ -5011,6 +5011,7 @@ function benchUnprovenReason(result) {
         no_rate: 'a trial measured no rate',
         measurement_failed: 'a trial failed after it loaded',
         not_warm: 'the GPU didn’t finish warming up in time',
+        not_adopted: 'the other option was too slow to warm up; the current one stays',
         unverified: 'the machine did not say what it ran',
         not_reached: 'it stopped early',
     };

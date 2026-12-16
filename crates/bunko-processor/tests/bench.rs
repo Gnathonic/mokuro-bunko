@@ -3731,7 +3731,7 @@ mod untimed {
         let t = &seen.trials[0];
         assert_eq!(
             t["untimed_pass"],
-            json!({"pages": 32, "seconds": 32.0, "complete": true}),
+            json!({"pages": 32, "seconds": 32.0, "complete": true, "bound_seconds": 300.0, "role": "in_place"}),
             "{t:#?}"
         );
         assert!((f(&t["pages_per_second"]) - 10.0).abs() < 1e-6, "{t:#?}");
@@ -3809,8 +3809,8 @@ mod untimed {
 
     /// The bound holds at the page that would complete the pass: the last page comes
     /// 303 s after the first (no watcher, so that page is the only reading). The pass is
-    /// past the bound, its candidate decides nothing (`not_warm`), and the search is
-    /// incomplete, never a loss.
+    /// past the bound, and the candidate in place (the run's first) decides nothing
+    /// (`not_warm`): the search is incomplete, never a loss.
     #[test]
     fn a_late_last_page_is_past_the_bound() {
         let mut p = Scripted::new(|_, i| if i == 35 { 300.0 } else { 0.1 });
@@ -3823,7 +3823,7 @@ mod untimed {
         let t = &seen.trials[0];
         assert_eq!(
             t["untimed_pass"],
-            json!({"pages": 32, "seconds": 303.1, "complete": false}),
+            json!({"pages": 32, "seconds": 303.1, "complete": false, "bound_seconds": 300.0, "role": "in_place"}),
             "{t:#?}"
         );
         assert_eq!(seen.trials.len(), 1, "{:#?}", seen.trials);
@@ -3856,9 +3856,9 @@ mod untimed {
         assert_eq!(done["reason"], "not_warm");
     }
 
-    /// The GPU configuration is every stage's device and the format: moving the detect
-    /// stage to the CPU changes the crops the GPU engine meets, so that candidate reads
-    /// its own untimed pass though the engine's device and format did not change.
+    /// A GPU stage is keyed with the stages feeding it: moving the detect stage to the
+    /// CPU changes the crops the GPU engine meets, so that candidate reads its own
+    /// untimed pass though the engine's device and format did not change.
     #[test]
     fn a_detector_move_makes_the_engine_new_again() {
         let mut p = Scripted::new(|_, _| 0.1);
@@ -3878,6 +3878,175 @@ mod untimed {
         let moved = by_note("detect on cpu");
         assert_eq!(moved["stage_device"]["engine"], "gpu:0", "{moved:#?}");
         assert_eq!(moved["untimed_pass"]["complete"], true, "{moved:#?}");
+    }
+
+    /// A format contest on a GPU: fp16 is in place (the preferred format, measured
+    /// first), fp32 the challenger.
+    fn contest(page_time: impl Fn(&Key, usize) -> f64 + Send + Sync + 'static) -> Scripted {
+        let mut p = Scripted::new(page_time);
+        p.engines = vec!["hayai-nova".into()];
+        p.gpu_formats = Some(vec!["fp32".into(), "fp16".into()]);
+        p.width_ceiling = 1;
+        p
+    }
+
+    fn by_note<'a>(seen: &'a Seen, note: &str) -> &'a Map<String, Value> {
+        seen.trials
+            .iter()
+            .find(|t| t["note"] == note)
+            .unwrap_or_else(|| panic!("no {note}: {:#?}", seen.trials))
+    }
+
+    fn is(k: &Key, format: &str) -> bool {
+        k.precision.as_deref() == Some(format)
+    }
+
+    /// fp16 reads ten pages a second, so one pass of the 32-page sample takes it 3.2 s
+    /// and fp32's bound is the 30 s floor. fp32 needs 10 s a page: its untimed pass is
+    /// cut at its bound, it is recorded as not adopted (at 0 pages/s, never chosen), fp16
+    /// stays, and the search goes on to finish whole.
+    #[test]
+    fn a_slow_challenger_is_cut_at_its_bound_and_not_adopted() {
+        let p = contest(|k, _| if is(k, "fp32") { 10.0 } else { 0.1 });
+        let seen = bench(
+            &p,
+            op(row_of("hayai-nova", "auto-speed")),
+            &production(&p.clock),
+        );
+        let fp16 = by_note(&seen, "precision fp16");
+        assert_eq!(fp16["untimed_pass"]["role"], "in_place", "{fp16:#?}");
+        assert_eq!(fp16["untimed_pass"]["bound_seconds"], 300.0);
+        let fp32 = by_note(&seen, "precision fp32");
+        assert_eq!(fp32["not_adopted"], "not_adopted", "{fp32:#?}");
+        assert_eq!(fp32["untimed_pass"]["role"], "challenger");
+        assert_eq!(fp32["untimed_pass"]["bound_seconds"], 30.0);
+        assert_eq!(fp32["untimed_pass"]["complete"], false);
+        assert_eq!(fp32["accepted"], false);
+        // Stopped at its bound: from its first page (10 s in), 30 s and a page at most.
+        let cut = f(&fp32["untimed_pass"]["seconds"]);
+        assert!((40.0..=50.0).contains(&cut), "{fp32:#?}");
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "complete", "{done:#?}");
+        assert_eq!(done["precision"], "fp16");
+        assert_eq!(done["coverage"]["precision"]["stop"], "done");
+        assert_eq!(
+            done["coverage"]["precision"]["not_adopted"],
+            json!(["fp32"])
+        );
+        let tried = done["precision_trials"].as_array().unwrap();
+        let entry = tried.iter().find(|t| t["precision"] == "fp32").unwrap();
+        assert_eq!(entry["pages_per_second"], 0.0, "{done:#?}");
+        assert_eq!(entry["chosen"], false);
+        // Nothing after the contest ran at fp32.
+        assert!(
+            seen.trials
+                .iter()
+                .all(|t| t["note"] == "precision fp32" || t["precision"] == "fp16")
+        );
+    }
+
+    /// fp16 reads two pages a second, so fp32's bound is three of fp16's 16 s passes:
+    /// 48 s. fp32's untimed pass takes 1.4 s a page, 44.8 s: just inside. It is then
+    /// measured exactly as it is where it was never cold (the trunk's path for a
+    /// candidate after the first), and it wins on its rate.
+    #[test]
+    fn a_challenger_just_inside_its_bound_is_measured_as_on_trunk() {
+        let run = |cold: bool| {
+            let p = contest(move |k, i| match (is(k, "fp32"), cold && i < 32) {
+                (true, true) => 1.4,
+                (true, false) => 0.4,
+                (false, _) => 0.5,
+            });
+            bench(
+                &p,
+                op(row_of("hayai-nova", "auto-speed")),
+                &production(&p.clock),
+            )
+        };
+        let (cold, warm) = (run(true), run(false));
+        let fp32 = by_note(&cold, "precision fp32");
+        assert_eq!(fp32["untimed_pass"]["bound_seconds"], 48.0, "{fp32:#?}");
+        assert_eq!(fp32["untimed_pass"]["complete"], true, "{fp32:#?}");
+        assert!(fp32.get("not_adopted").is_none());
+        // Its measurement, the wall time of the trial aside (it holds the pass).
+        let measured = |t: &Map<String, Value>| {
+            measurement(t)
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| *i != 1)
+                .map(|(_, v)| v)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            measured(fp32),
+            measured(by_note(&warm, "precision fp32")),
+            "{fp32:#?}"
+        );
+        assert!(
+            (f(&fp32["pages_per_second"]) - 2.5).abs() < 1e-6,
+            "{fp32:#?}"
+        );
+        let done = cold.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "complete", "{done:#?}");
+        assert_eq!(done["precision"], "fp32");
+    }
+
+    /// A text-box row with its detect stage on the GPU. Its engine moved to the CPU
+    /// leaves the GPU the detect stage the first trial warmed, fed by nothing new: that
+    /// trial reads no untimed pass. Its detect stage moved to the CPU feeds the GPU
+    /// engine other crops: that one does.
+    #[test]
+    fn with_the_narrow_key_the_engine_on_the_cpu_reads_no_untimed_pass() {
+        let mut p = Scripted::new(|_, _| 0.1);
+        p.engines = vec!["nar-small".into()];
+        p.gpu_formats = Some(vec!["fp32".into()]);
+        p.detect_on_gpu = true;
+        p.width_ceiling = 1;
+        let mut row = row_of("nar-small", "auto-accuracy");
+        row.detector = Some("animetext-blocks".into());
+        let seen = bench(&p, op(row), &production(&p.clock));
+        let on_cpu = by_note(&seen, "engine on cpu");
+        assert_eq!(on_cpu["stage_device"]["detect"], "gpu:0", "{on_cpu:#?}");
+        assert!(on_cpu.get("untimed_pass").is_none(), "{on_cpu:#?}");
+        let moved = by_note(&seen, "detect on cpu");
+        assert_eq!(moved["stage_device"]["engine"], "gpu:0", "{moved:#?}");
+        assert_eq!(moved["untimed_pass"]["complete"], true, "{moved:#?}");
+        assert_eq!(moved["untimed_pass"]["role"], "challenger");
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "complete", "{done:#?}");
+    }
+
+    /// A placement challenger past its bound: the detect stage on the CPU needs 10 s a
+    /// page. It is not adopted, detect stays on the GPU, and the search finishes whole.
+    #[test]
+    fn a_slow_placement_challenger_is_not_adopted() {
+        let mut p = Scripted::new(|k: &Key, _| {
+            if k.detect_device.as_deref() == Some("cpu") {
+                10.0
+            } else {
+                0.1
+            }
+        });
+        p.gpu_formats = Some(vec!["fp32".into()]);
+        p.detect_on_gpu = true;
+        p.width_ceiling = 1;
+        let mut row = row_of("fake", "auto-accuracy");
+        row.detector = Some("animetext-blocks".into());
+        let seen = bench(&p, op(row), &production(&p.clock));
+        let moved = by_note(&seen, "detect on cpu");
+        assert_eq!(moved["not_adopted"], "not_adopted", "{moved:#?}");
+        assert_eq!(moved["untimed_pass"]["bound_seconds"], 30.0);
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "complete", "{done:#?}");
+        assert_eq!(done["coverage"]["detect_placement"]["stop"], "done");
+        assert_eq!(
+            done["coverage"]["detect_placement"]["not_adopted"],
+            json!(["cpu"])
+        );
+        assert!(
+            done["best"]["stage_device"].get("detect").is_none(),
+            "detect stays where it was: {done:#?}"
+        );
     }
 
     /// A library that asks for evidence 1 gets evidence 1, for the full search and the

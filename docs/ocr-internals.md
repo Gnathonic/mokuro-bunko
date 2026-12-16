@@ -388,26 +388,48 @@ and then reads every queued volume of that generation.
 A GPU library does one-time work for each input shape it meets (kernel searches
 and compiles), so on a fresh card the first pass over a sample of varied page
 sizes can be many times slower than every pass after it, and the four warm-up
-pages meet only some of those sizes. A candidate whose GPU side is new to the
-benchmark run (every stage's device and the format or runtime, widths aside: a
-detect stage moved to another device changes the crops the engine meets) first
-reads one complete pass over the sample untimed; the sample repeats unchanged, so
-by then the card has met every shape that candidate will. The measurement is the
-ordinary feeds after it, and so are the stage and queue figures that pick width
-targets (memory peaks stay whole-run). On the run's first measured trial that pass
-is the ordinary first feed (one pass, sized on as before) that can no longer be
-the measurement; a later new candidate reads it before its ordinary feed, which
-costs one pass. The pass must be over within 300 s of its first page (or of its
-start, when no page comes); otherwise the candidate decides nothing and the search
-stops short with reason `not_warm`. A smaller sample fits the bound more easily.
+pages meet only some of those sizes. A candidate with a GPU stage new to the
+benchmark run first reads one complete pass over the sample untimed; the sample
+repeats unchanged, so by then the card has met every shape that candidate will.
+Each GPU stage is keyed by its own device and format or runtime and by the
+devices and formats of the stages feeding it, widths aside: a detect stage moved
+to the CPU feeds the GPU engine other crops, so that candidate is new, while an
+engine moved to the CPU leaves the GPU the detect stage it already warmed, so
+that one is not. The measurement is the ordinary feeds after the pass, and so are
+the stage and queue figures that pick width targets (memory peaks stay
+whole-run). On the run's first measured trial that pass is the ordinary first
+feed (one pass, sized on as before) that can no longer be the measurement; a
+later new candidate reads it before its ordinary feed, which costs one pass at
+that candidate's speed.
+
+The pass is bounded from its first page (or from its start, when no page comes),
+and what missing the bound means depends on the candidate's role:
+
+- **The candidate in place** is the side a comparison starts from: the run's
+  first configuration, the current runner in a placement comparison, the
+  preferred (first measured) format in a contest. Its bound is 300 s. Past it,
+  nothing can be compared with it: the search stops short with reason
+  `not_warm`, and nothing is stored. A smaller sample fits the bound more easily.
+- **A challenger** is the other side: a stage moved to another device, a further
+  format or runtime. Its bound is three times as long as one pass over the
+  sample takes the candidate in place at its measured rate (sample pages ÷ that
+  rate), at least 30 s and at most 300 s. Past it, the challenger is **not
+  adopted**. It is recorded in the trial list as not measured (`not_adopted`),
+  a format at 0 pages/s, never chosen. The candidate in place stays, and the
+  search goes on and can finish whole. A challenger that needs many times longer
+  for the same pages is either far slower or would cost more to warm than the
+  comparison is worth, so the rule errs towards keeping the current choice. The
+  periodic refresh of an automatic result looks again later, with warm caches.
+
+A challenger not shown warm never wins, and never leaves the search incomplete.
 A candidate with no stage on a GPU is measured as before.
 
 **Evidence.** A processor of this release ends every benchmark with its
 `outcome` (`complete` or `incomplete`), the `reason` a search stopped short
 (`deadline`, `short_window`, `failed_pages`, `no_rate`, `measurement_failed`,
 `not_warm`, `unverified`), each trial's window, failed pages and whether the deadline cut
-it, and per phase what it had to try, measured and found unavailable
-(`coverage`). The search stops at the first trial that cannot decide: one cut
+it, and per phase what it had to try, measured, found unavailable and did not
+adopt (`coverage`). The search stops at the first trial that cannot decide: one cut
 by the deadline (checked before each load, after each load and before each
 trial or refill), one with a failed page, one that could not be shown warm, one with no rate or
 a window under 20 s. The trial cap ends it whole. A format counts only when the runner says
