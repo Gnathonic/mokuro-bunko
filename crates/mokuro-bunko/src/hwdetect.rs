@@ -471,18 +471,23 @@ pub fn gfx_name(v: u32) -> String {
 
 /// The pack variant for this machine and target triple.
 pub fn choose(hw: &Hardware, target: &str) -> Choice {
-    nvidia_choice(hw, target)
-        .or_else(|| amd_choice(hw, target))
-        .or_else(|| vulkan_only_choice(hw, target))
-        .unwrap_or_else(|| Choice {
-            variant: "cpu",
-            reason: if hw.hidden.is_empty() {
-                "no supported GPU found".into()
-            } else {
-                format!("no GPU visible: {}", hw.hidden.join("; "))
-            },
-            hint: None,
-        })
+    let amd = || amd_choice(hw, target);
+    match nvidia_choice(hw, target) {
+        // An NVIDIA driver too old for CUDA 13 beside an AMD GPU the ROCm pack runs: the
+        // ROCm pack. With no usable AMD pack the CPU choice stands, with its driver hint.
+        Some(nv) if nv.variant == "cpu" => Some(amd().filter(|a| a.variant != "cpu").unwrap_or(nv)),
+        nv => nv.or_else(amd),
+    }
+    .or_else(|| vulkan_only_choice(hw, target))
+    .unwrap_or_else(|| Choice {
+        variant: "cpu",
+        reason: if hw.hidden.is_empty() {
+            "no supported GPU found".into()
+        } else {
+            format!("no GPU visible: {}", hw.hidden.join("; "))
+        },
+        hint: None,
+    })
 }
 
 /// The pack variant for the owner's preference `pref` (`ocr.backend`: `auto`, `cpu`,
@@ -1086,6 +1091,24 @@ mod tests {
         // An NVIDIA driver too old for CUDA 13, alone: it asks for it.
         let why = vulkan_wanted("auto", &nvidia("550.120"), linux).expect("too old for CUDA 13");
         assert!(why.contains("RTX 4060"), "{why}");
+        // An NVIDIA driver too old for CUDA 13 beside a Radeon the ROCm pack covers: the
+        // ROCm pack, and no Vulkan pack. Beside an uncovered card: the CPU pack with the
+        // driver hint, and the Vulkan pack for both.
+        let old_and_rdna2 = Hardware {
+            amd_gfx: vec!["gfx1030".into()],
+            ..nvidia("550.120")
+        };
+        assert_eq!(choose(&old_and_rdna2, linux).variant, "rocm7.1");
+        assert!(vulkan_wanted("auto", &old_and_rdna2, linux).is_none());
+        let old_and_polaris = Hardware {
+            amd_gfx: vec!["gfx803".into()],
+            ..nvidia("550.120")
+        };
+        let c = choose(&old_and_polaris, linux);
+        assert_eq!(c.variant, "cpu");
+        assert!(c.hint.is_some_and(|h| h.contains("NVIDIA driver")));
+        let why = vulkan_wanted("auto", &old_and_polaris, linux).expect("nothing covered");
+        assert!(why.contains("gfx803") && why.contains("RTX 4060"), "{why}");
         // The override asks for it on a covered machine too.
         assert!(vulkan_wanted("vulkan", &both, linux).is_some());
         assert!(vulkan_wanted("vulkan", &Hardware::default(), linux).is_some());

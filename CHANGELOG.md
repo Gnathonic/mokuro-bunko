@@ -11,7 +11,9 @@
     already installed there is no longer used.
   - Such a machine's other GPUs (a Ryzen's integrated graphics beside a covered Radeon,
     Intel graphics beside a covered GeForce, an older AMD card) stay unused.
-    `ocr.backend: vulkan` reads with ncnn on all of them instead.
+    `ocr.backend: vulkan` reads with ncnn on all of them instead. A model pinned to
+    such a second GPU waits, as for any GPU the machine no longer reports: set its pin
+    to automatic or the CPU, or set `ocr.backend: vulkan`.
   - A machine with no covered GPU (AMD Polaris, Vega and RX 5000 on Linux, AMD and Intel
     on Windows, NVIDIA with a driver too old for the CUDA pack) still gets the Vulkan
     pack automatically, which now runs ncnn alone.

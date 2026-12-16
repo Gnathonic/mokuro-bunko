@@ -6078,9 +6078,11 @@ function renderMachineVulkan(v) {
     }
     row.hidden = false;
     const head = document.createElement('div');
-    head.textContent = v.mode === 'pinned'
-        ? 'ocr.backend is vulkan: ncnn on every GPU the pack serves.'
-        : 'ncnn on this machine\'s GPUs: no libtorch pack covers any of them.';
+    head.textContent = !(v.devices || []).length
+        ? 'No GPU is using Vulkan.'
+        : v.mode === 'pinned'
+            ? 'ocr.backend is vulkan: ncnn on every GPU the pack serves.'
+            : 'ncnn on this machine\'s GPUs: no libtorch pack covers any of them.';
     const items = (v.devices || []).map((d) => {
         const div = document.createElement('div');
         const title = document.createElement('strong');
