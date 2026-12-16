@@ -1127,17 +1127,22 @@ impl<B: Backend> RemoteStore<B> {
             zipdir: zipdir.clone(),
             budgets,
             room,
-            upkeep: Arc::new(crate::upkeep::Upkeep::new(
-                db.clone(),
-                index_path.clone(),
-                cfg.disk.clone(),
-                {
+            upkeep: Arc::new(
+                crate::upkeep::Upkeep::new(db.clone(), index_path.clone(), cfg.disk.clone(), {
                     let z = Arc::downgrade(&zipdir);
                     Box::new(move |rule_done, guard| {
                         z.upgrade().map_or(Ok(true), |z| z.settle(rule_done, guard))
                     })
-                },
-            )),
+                })
+                .with_moved({
+                    let z = Arc::downgrade(&zipdir);
+                    Box::new(move |rows, bytes| {
+                        if let Some(z) = z.upgrade() {
+                            z.moved(rows, bytes);
+                        }
+                    })
+                }),
+            ),
             blocks: BlockCache::new(cfg.block_cache_bytes),
             spool,
             feed,

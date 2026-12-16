@@ -531,11 +531,15 @@ pub(crate) fn encode_dir(dir: &[u8]) -> (i64, Vec<u8>) {
     }
 }
 
+/// The most a directory row can hold: the tail read and a directory prefix before it.
+pub(crate) const DIR_MAX: u64 = TAIL + MAX_CD;
+
 /// A row's directory: `len` bytes stored as `codec` says. `None` (a miss) for an
-/// unknown codec, bytes that do not inflate, or another length than `len`.
+/// unknown codec, a length over [`DIR_MAX`] (before inflating anything), bytes that
+/// do not inflate, or another length than `len`.
 pub(crate) fn decode_dir(codec: i64, len: i64, stored: Vec<u8>) -> Option<Vec<u8>> {
     use std::io::Read;
-    let len = u64::try_from(len).ok()?;
+    let len = u64::try_from(len).ok().filter(|&l| l <= DIR_MAX)?;
     let dir = match codec {
         CODEC_RAW => stored,
         CODEC_DEFLATE => {
@@ -679,6 +683,14 @@ impl ZipDirCache {
             self.recount(c, rule_done)
         })?;
         self.evict(None, Some(guard))
+    }
+
+    /// The upkeep's batch inserted `rows` rows of `bytes` stored bytes (see
+    /// [`crate::upkeep::Moved`]). Call with the cache connection's lock held.
+    pub(crate) fn moved(&self, rows: u64, bytes: u64) {
+        if let Some(t) = &mut self.acc.lock().totals {
+            *t = (t.0 + rows, t.1 + bytes);
+        }
     }
 
     /// Times the totals were counted from the table (tests).
@@ -2010,6 +2022,28 @@ mod tests {
             assert_eq!(a.bytes, trimmed(&ordinary).bytes, "{what}");
             assert_eq!(z.stats(), sql_dirs(&db), "{what}");
         }
+        // A length over what a row can hold, its bytes consistent with it (zeros,
+        // deflated): a miss before anything is inflated, even for a file that long.
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, z) = dir_cache(tmp.path());
+        z.put("a", "c", &ordinary);
+        let over = vec![0u8; DIR_MAX as usize + 1];
+        let (codec, stored) = encode_dir(&over);
+        assert_eq!(
+            decode_dir(codec, over.len() as i64 - 1, stored.clone()),
+            None
+        );
+        db.with("oversize", |c| {
+            c.execute(
+                "UPDATE archive_dir SET codec = ?1, len = ?2, dir = ?3 WHERE pid = 'a'",
+                params![codec, over.len() as i64, stored],
+            )
+        })
+        .unwrap();
+        z.mem.lock().clear();
+        assert!(z.get("a", "c", 1 << 40).is_none(), "over the cap");
+        assert_eq!(dir_row(&db, "a"), None, "over the cap: the row is gone");
+        assert_eq!(z.stats(), sql_dirs(&db));
     }
 
     #[test]

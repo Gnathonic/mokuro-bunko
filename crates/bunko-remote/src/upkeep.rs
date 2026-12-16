@@ -98,12 +98,22 @@ pub(crate) fn migrated(c: &Connection) -> rusqlite::Result<bool> {
     Ok(meta_get(c, RULE_KEY)?.as_deref() == Some(ZIPDIR_RULE) && !has_table(c, "zipdir")?)
 }
 
+/// [`move_rows`], without its counts.
+#[cfg(test)]
+pub(crate) fn move_batch(c: &Connection, rows: usize) -> rusqlite::Result<Batch> {
+    move_rows(c, rows).map(|(b, _, _)| b)
+}
+
 /// Move up to `rows` rows of the old table to `archive_dir`, in one transaction; the
 /// batch that finds fewer drops the old table and writes the marker. A row a put
-/// already stored in `archive_dir` meanwhile is kept, the old one dropped.
-pub(crate) fn move_batch(c: &Connection, rows: usize) -> rusqlite::Result<Batch> {
+/// already stored in `archive_dir` meanwhile is kept, the old one dropped. A batch
+/// that moves or drops rows clears the rewrite marker: the space they leave inside
+/// the file is given back by the next rewrite (when it is worth one and there is
+/// room), also after a downgraded build filled the old table again. With the batch:
+/// the rows inserted and their stored bytes.
+pub(crate) fn move_rows(c: &Connection, rows: usize) -> rusqlite::Result<(Batch, u64, u64)> {
     if migrated(c)? {
-        return Ok(Batch::Done);
+        return Ok((Batch::Done, 0, 0));
     }
     let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
     // The published build's columns allow NULL: such a row is dropped, not moved, so
@@ -139,17 +149,26 @@ pub(crate) fn move_batch(c: &Connection, rows: usize) -> rusqlite::Result<Batch>
             })?
             .collect::<rusqlite::Result<_>>()?;
     }
+    let (mut added, mut added_bytes) = (0u64, 0u64);
     for (rowid, pid, cver, eocd, cd, stamp) in &batch {
         if let (Some(pid), Some(cver), Some(eocd), Some(cd)) = (pid, cver, eocd, cd) {
             let dir = &cd[row_trim(cd)..];
             let (codec, stored) = encode_dir(dir);
-            tx.execute(
+            // 0: a row of that (pid, cver) is there already, and it stays.
+            if tx.execute(
                 "INSERT OR IGNORE INTO archive_dir(pid, cver, eocd_off, codec, len, dir, last_access) \
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![pid, cver, eocd, codec, dir.len() as i64, stored, stamp],
-            )?;
+            )? == 1
+            {
+                added += 1;
+                added_bytes += stored.len() as u64;
+            }
         }
         tx.execute("DELETE FROM zipdir WHERE rowid = ?1", [rowid])?;
+    }
+    if !batch.is_empty() {
+        tx.execute("DELETE FROM meta WHERE k = ?1", [COMPACTED_KEY])?;
     }
     let out = if batch.len() == rows {
         Batch::More
@@ -160,7 +179,7 @@ pub(crate) fn move_batch(c: &Connection, rows: usize) -> rusqlite::Result<Batch>
         Batch::Done
     };
     tx.commit()?;
-    Ok(out)
+    Ok((out, added, added_bytes))
 }
 
 /// The page accounting of a database file.
@@ -318,6 +337,10 @@ pub(crate) enum Step {
 /// the rule done, and the guard for its eviction batches.
 pub(crate) type Settle = Box<dyn Fn(bool, BatchGuard) -> rusqlite::Result<bool> + Send + Sync>;
 
+/// Rows and stored bytes a committed batch inserted, for the cache's totals
+/// ([`crate::cache::ZipDirCache::moved`]); called with the cache connection's lock held.
+pub(crate) type Moved = Box<dyn Fn(u64, u64) + Send + Sync>;
+
 /// The index upkeep of one store.
 pub(crate) struct Upkeep {
     db: Arc<CacheDb>,
@@ -326,6 +349,8 @@ pub(crate) struct Upkeep {
     /// Called by every step: the archive-directory bound applies once trimming is
     /// done.
     settle: Settle,
+    /// Told what each committed batch inserted.
+    moved: Moved,
     /// [`WAL_BACKLOG_MAX`] (a test sets less).
     backlog_max: std::sync::atomic::AtomicU64,
     state: Mutex<IndexUpkeep>,
@@ -340,11 +365,18 @@ impl Upkeep {
             path,
             disk,
             settle,
+            moved: Box::new(|_, _| {}),
             backlog_max: std::sync::atomic::AtomicU64::new(WAL_BACKLOG_MAX),
             state: Mutex::new(IndexUpkeep::Trimming),
             batches: Mutex::new(0),
             hook: Mutex::new(None),
         }
+    }
+
+    /// Tell `moved` what each committed batch inserted.
+    pub(crate) fn with_moved(mut self, moved: Moved) -> Upkeep {
+        self.moved = moved;
+        self
     }
 
     pub(crate) fn set_hook(&self, h: Option<UpkeepHook>) {
@@ -443,7 +475,11 @@ impl Upkeep {
         if let Some(e) = self.hook.lock().clone().and_then(|h| h(n)) {
             return Err(e);
         }
-        Ok(Some(self.db.try_with(|c| move_batch(c, TRIM_BATCH))?))
+        Ok(Some(self.db.try_with(|c| {
+            let (b, rows, bytes) = move_rows(c, TRIM_BATCH)?;
+            (self.moved)(rows, bytes);
+            Ok(b)
+        })?))
     }
 
     /// The guard before a batch: a passive checkpoint copies back what the readers
@@ -976,14 +1012,146 @@ mod tests {
             true,
         ));
         let z = Arc::new(crate::cache::ZipDirCache::new(cache.clone(), budget, room));
-        let zz = z.clone();
+        let (zz, zm) = (z.clone(), z.clone());
         let up = Upkeep::new(
             cache,
             path.to_path_buf(),
             DiskProbe::new(Fixed(available)),
             Box::new(move |rule_done, guard| zz.settle(rule_done, guard)),
-        );
+        )
+        .with_moved(Box::new(move |rows, bytes| zm.moved(rows, bytes)));
         (z, up)
+    }
+
+    /// While the move is under way (stopped after its first batch), the live totals
+    /// are what SQL counts: after the stop, a put, a replace of a moved row and the
+    /// delete of a moved row that does not decode, with no reopen. A row the batch
+    /// finds already there (a put stored it) is not counted twice.
+    #[test]
+    fn the_totals_follow_the_move_batch_by_batch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("index.sqlite");
+        let c = db(tmp.path());
+        let tails = fill_old(&c, 40);
+        let (z, up) = with_cache(&path, 1 << 30, 0);
+        let tail = |seed: u8| {
+            let t = archive(seed);
+            crate::cache::ZipTail {
+                start: 0,
+                eocd_off: Some(t.len() as u64 - 22),
+                bytes: t,
+            }
+        };
+        // p20 is listed before the move reaches it: its row is in the new table.
+        z.put("p20", "c", &tail(20));
+        assert_eq!(z.stats(), sql_totals(&c));
+        let fail = |n| {
+            (n == 1).then(|| {
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                    Some("database or disk is full".into()),
+                )
+            })
+        };
+        up.set_hook(Some(Arc::new(fail)));
+        assert!(!up.run());
+        assert_eq!(sql_totals(&c).0, 1 + TRIM_BATCH as u64);
+        assert_eq!(z.stats(), sql_totals(&c), "after the stop");
+        z.put("new", "c", &tail(200));
+        assert_eq!(z.stats(), sql_totals(&c), "after a put");
+        // p0 was moved by the first batch: a new version replaces it.
+        z.put("p0", "c2", &tail(201));
+        assert_eq!(z.stats(), sql_totals(&c), "after a replace");
+        c.execute(
+            "UPDATE archive_dir SET dir = zeroblob(length(dir)), codec = 1 WHERE pid = 'p1'",
+            [],
+        )
+        .unwrap();
+        assert!(z.get("p1", "c", tails[1].len() as u64 * 4).is_none());
+        assert_eq!(z.stats(), sql_totals(&c), "after a bad row's delete");
+        up.set_hook(None);
+        while up.step() == Step::More {}
+        assert!(migrated(&c).unwrap());
+        // 40 old rows, p20 not twice, p1 gone, `new` added.
+        assert_eq!(sql_totals(&c).0, 40);
+        assert_eq!(z.stats(), sql_totals(&c), "after the move");
+    }
+
+    /// A downgraded build fills the old table again, with keys already moved and a
+    /// new one: moving them clears the rewrite marker, so the space they leave in the
+    /// file is given back by one more rewrite; the moved rows keep their stamps and a
+    /// store with no old table is not rewritten again.
+    #[test]
+    fn rows_a_downgraded_build_left_are_moved_and_the_file_rewritten_once_more() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = db(tmp.path());
+        fill_old(&c, 64);
+        while move_batch(&c, TRIM_BATCH).unwrap() == Batch::More {}
+        assert!(matches!(
+            compact(&c, u64::MAX).unwrap(),
+            Compaction::Done(..)
+        ));
+        assert!(compacted(&c).unwrap());
+        c.execute("UPDATE archive_dir SET last_access = 5000 + rowid", [])
+            .unwrap();
+        let stamps = |c: &Connection| -> Vec<i64> {
+            c.prepare("SELECT last_access FROM archive_dir WHERE pid != 'p64' ORDER BY rowid")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let before = stamps(&c);
+        // The downgraded build: the same 64 keys again as whole tails, and one more.
+        fill_old(&c, 65);
+        assert!(!migrated(&c).unwrap());
+        while move_batch(&c, TRIM_BATCH).unwrap() == Batch::More {}
+        assert!(migrated(&c).unwrap());
+        assert_eq!(
+            rows(&c).len(),
+            65,
+            "the new key moved, the others kept once"
+        );
+        assert_eq!(stamps(&c), before, "the moved rows keep their stamps");
+        assert!(!compacted(&c).unwrap(), "rewritten once more");
+        assert!(Pages::read(&c).unwrap().free_bytes() >= COMPACT_MIN);
+        let Compaction::Done(b, a) = compact(&c, u64::MAX).unwrap() else {
+            panic!("not done")
+        };
+        assert!(a < b / 4, "{b} -> {a}");
+        assert!(compacted(&c).unwrap());
+        // No old table: nothing moved, the marker stays, no rewrite.
+        assert_eq!(move_batch(&c, TRIM_BATCH).unwrap(), Batch::Done);
+        assert!(compacted(&c).unwrap());
+    }
+
+    /// An index whose open stopped after it made `archive_dir` but before its
+    /// eviction-order index gets the index at the next open.
+    #[test]
+    fn the_eviction_index_is_made_at_open_when_it_is_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("index.sqlite");
+        let c = db(tmp.path());
+        c.execute_batch("DROP INDEX archive_dir_lru").unwrap();
+        drop(c);
+        drop(crate::index::Index::open(&path).unwrap());
+        // A new connection: one opened before reads its plans from the old schema.
+        let c = Connection::open(&path).unwrap();
+        let plan: Vec<String> = c
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT rowid, length(dir) FROM archive_dir \
+                 WHERE NOT (pid = 'a' AND cver = 'b') ORDER BY last_access, rowid LIMIT 64",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|p| p.contains("INDEX archive_dir_lru")),
+            "{plan:?}"
+        );
     }
 
     /// `(rows, stored bytes)` of the table, as SQL counts them.

@@ -335,7 +335,6 @@ const ARCHIVE_DIR_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS archive_dir(pid TEXT NOT NULL, cver TEXT NOT NULL, eocd_off INTEGER NOT NULL,
   codec INTEGER NOT NULL, len INTEGER NOT NULL, dir BLOB NOT NULL,
   last_access INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(pid, cver));
-CREATE INDEX IF NOT EXISTS archive_dir_lru ON archive_dir(last_access);
 ";
 
 /// Whether the database holds a table named `name`.
@@ -387,6 +386,10 @@ impl Index {
             }
             conn.execute_batch(ARCHIVE_DIR_SCHEMA)?;
         }
+        // Its eviction order, also when an open stopped between the two.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS archive_dir_lru ON archive_dir(last_access)",
+        )?;
         let idx = Index {
             conn,
             generation: Cell::new(0),

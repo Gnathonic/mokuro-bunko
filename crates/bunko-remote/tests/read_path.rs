@@ -1749,6 +1749,21 @@ fn the_migration_from_either_older_format_resumes_and_reads_nothing_twice() {
                 new > 0 && old > 0 && old + new == ROWS as i64,
                 "{old} + {new}"
             );
+            let sql = || -> (u64, u64) {
+                rusqlite::Connection::open(&index)
+                    .unwrap()
+                    .query_row(
+                        "SELECT COUNT(*), COALESCE(SUM(length(dir)), 0) FROM archive_dir",
+                        [],
+                        |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+                    )
+                    .unwrap()
+            };
+            let live = |s: &Arc<RemoteStore<FakeBackend>>| {
+                let st = s.cache_stats();
+                (st.zipdirs, st.zipdir_bytes)
+            };
+            assert_eq!(live(&store), sql(), "the live totals, at the stop");
             assert_eq!(list(&store, "S/v.cbz", vm.len()), 0, "moved");
             assert_eq!(list(&store, "S/w.cbz", wm.len()), 0, "from the old table");
             assert!(list(&store, "S/x.cbz", xm.len()) > 0, "never listed before");
@@ -1757,6 +1772,7 @@ fn the_migration_from_either_older_format_resumes_and_reads_nothing_twice() {
                 (old, new + 1),
                 "x's row went to the new table"
             );
+            assert_eq!(live(&store), sql(), "the live totals, after a put");
         }
         let store = RemoteStore::open(cfg(), fake()).unwrap();
         assert!(store.wait_steady(WAIT));
