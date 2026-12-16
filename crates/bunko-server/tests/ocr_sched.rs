@@ -1078,14 +1078,9 @@ fn bench_done_is_completed_and_stored_as_0_5_2_did() {
             "precision",
             "precision_mode",
             "precision_trials",
-            "precision_why",
-            // What makes it current later: the evidence checked and the lanes searched.
-            "evidence",
-            "lanes"
+            "precision_why"
         ]
     );
-    assert_eq!(bench["evidence"], bunko_proto::BENCH_EVIDENCE);
-    assert_eq!(bench["lanes"], 1);
     assert_eq!(bench["host"]["devices"]["engine"], "gpu:0");
     assert_eq!(bench["at"], got["finished_at"]);
     // ... and the machine now runs the row at its pick.
@@ -1247,7 +1242,11 @@ fn autobench_applies_best_where_nobody_set_pools_and_then_offers_the_row() {
         serde_json::json!({"detect": 2})
     );
     let raw = prof.load("box");
-    assert_eq!(raw["rows"]["g-1"]["pools_autobench"], serde_json::json!({}));
+    // Marked automatic, with what decided them: this evidence, one lane, now.
+    let marker = &raw["rows"]["g-1"]["pools_autobench"];
+    assert_eq!(marker["evidence"], bunko_proto::BENCH_EVIDENCE);
+    assert_eq!(marker["lanes"], 1);
+    assert!(marker["at"].is_number(), "{marker}");
     // Measured: the row is offered there now, with the found pools.
     h.at(1.0);
     let ops = p.drain();

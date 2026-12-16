@@ -396,8 +396,7 @@ impl Scheduler {
             // Widths an automatic search found for another lane count are not used
             // while it is searched again: the row's own tables apply (the plan, and
             // what the owner set). Its device choice stays.
-            let searched_elsewhere =
-                self.settings.autobench && p.autobench && self.lanes_changed(machine_name, &p);
+            let searched_elsewhere = self.widths_left_out(machine_name, &p);
             stored = p.pools;
             if searched_elsewhere {
                 stored.remove("stage_workers");
@@ -992,8 +991,8 @@ impl Scheduler {
         let hand_set = machine.local && !row.pools.is_empty();
         // An entry with only run statistics (volumes it finished while its benchmark
         // was failing) is no benchmark: the full one is still owed.
-        // A stored automatic result that can no longer be relied on is owed again
-        // ([`super::search_again`]): searched under other lanes, or older evidence.
+        // Automatic settings that can no longer be relied on are owed again
+        // ([`super::search_again`]): other lanes, older evidence, or a refresh asked.
         let full = !hand_set
             && profile.as_ref().is_none_or(|p| {
                 p.stale_bench
@@ -1009,7 +1008,19 @@ impl Scheduler {
     /// The benchmark of row `gid` on the machine named `machine` is asked for or runs.
     pub fn autobench_asked(&self, machine: &str, gid: &str) -> bool {
         let key = (profile_key(machine).to_string(), gid.to_string());
-        self.autobench.asked.contains(&key) || self.autobench.inflight.contains(&key)
+        self.autobench.inflight.contains(&key)
+            || (self.autobench.asked.contains(&key) && !self.asked_for_other(machine, &key))
+    }
+
+    /// A completed ask of the pair was for the machine as it was then: it has other
+    /// lanes or another processor version now.
+    fn asked_for_other(&self, machine: &str, key: &(String, String)) -> bool {
+        self.autobench
+            .asked_for
+            .get(key)
+            .is_some_and(|(lanes, version)| {
+                *lanes != self.machine_lanes(machine) || *version != self.processor_version(machine)
+            })
     }
 
     pub fn want_autobench(&mut self, pid: &str, row: &Generation) {
@@ -1017,9 +1028,11 @@ impl Scheduler {
             return;
         };
         let key = (profile_key(&name).to_string(), row.id.clone());
-        if self.autobench.asked.contains(&key) || self.autobench.inflight.contains(&key) {
+        if self.autobench_asked(&name, &row.id) {
             return;
         }
+        let asked_for = (self.machine_lanes(&name), self.processor_version(&name));
+        self.autobench.asked_for.insert(key.clone(), asked_for);
         self.autobench.asked.insert(key.clone());
         self.autobench.inflight.insert(key.clone());
         self.autobench.wanted.push(key);
@@ -1266,8 +1279,6 @@ impl Scheduler {
         }
         match taken {
             Some((job, row)) => {
-                // Work comes before an idle-time refresh there.
-                self.refresh_yield(&mname);
                 self.take(&lane, &mname, &job, row);
                 (Some(job), preempt)
             }

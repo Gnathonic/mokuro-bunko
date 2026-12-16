@@ -1,7 +1,7 @@
-//! Searching again (`ocr::sched::search_again`): a stored automatic benchmark result that
-//! can no longer be relied on asks for the automatic full search again, by itself: when
-//! the machine's lanes changed, when an older benchmark made it (once), and, on an idle
-//! machine only, when it is old.
+//! Searching again (`ocr::sched::search_again`): automatic settings that can no longer
+//! be relied on ask for the automatic full search again, by itself: when the machine's
+//! lanes changed, when an older benchmark decided them (once per processor version),
+//! and, on an idle machine only and at most once a day, when they are old.
 
 // Fixtures are set up and checked with std::fs on purpose.
 #![allow(clippy::disallowed_methods)]
@@ -12,9 +12,8 @@ use bunko_core::generations::Generation;
 use bunko_proto::Op;
 use bunko_server::ocr::profiles::Profiles;
 use bunko_server::ocr::sched::Msg;
-use bunko_server::ocr::sched::search_again::{REFRESH_AFTER_SECONDS, REFRESH_CHECK_SECONDS};
 use ocr_common::*;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 const DAY: f64 = 86_400.0;
 
@@ -59,6 +58,16 @@ fn search(row: &Generation, devices: Value, trials: &[(Value, f64)], best: usize
     said
 }
 
+/// A search with a width trial that wins: detect at `detect`.
+fn widths_search(row: &Generation, detect: u32) -> Said {
+    search(
+        row,
+        on(row.device_stage_keys(), json!("cpu")),
+        &[(json!({}), 4.0), (json!({"detect": detect}), 5.0)],
+        1,
+    )
+}
+
 /// The same search, its `bench_done` from a processor that predates the evidence check.
 fn unverifiable(mut said: Said) -> Said {
     said.done.remove("evidence");
@@ -71,32 +80,51 @@ fn stored(h: &H, machine: &str, row: &Generation) -> bunko_server::ocr::profiles
         .expect("a profile row")
 }
 
-/// A result as an earlier release left it in the machine's profile: `bench` (with the
-/// extra fields given), and `pools` an automatic benchmark wrote (marked).
-fn earlier_result(h: &H, machine: &str, row: &Generation, bench: Value, pools: Value) {
+/// Automatic settings as an earlier search left them in the machine's profile: `pools`
+/// marked automatic with `record` (`{}`: written before a record was kept), and, when
+/// given, a `bench` summary.
+fn earlier_settings(h: &H, machine: &str, row: &Generation, record: Value, pools: Value) {
     let prof = Profiles::new(&h.storage());
     let recipe = row.output_affecting();
-    let mut b = json!({"pages_per_second": 0.4, "precision": "fp32"});
-    for (k, v) in bench.as_object().unwrap() {
-        b[k] = v.clone();
-    }
-    prof.set_bench(machine, &row.id, b.as_object().unwrap(), Some(&recipe));
+    let bench = json!({"pages_per_second": 0.4, "precision": "fp32"});
+    prof.set_bench(machine, &row.id, bench.as_object().unwrap(), Some(&recipe));
+    marked(h, machine, row, record, pools);
+}
+
+/// Only the marked pools and their record (no `bench`: precision clean-up deleted it).
+fn marked(h: &H, machine: &str, row: &Generation, record: Value, pools: Value) {
+    let prof = Profiles::new(&h.storage());
     let mut tables = json!({"stage_workers": {}, "queue_capacity": {}, "stage_device": {}});
     for (k, v) in pools.as_object().unwrap() {
         tables[k] = v.clone();
     }
-    prof.set_pools(
+    let record: Map<String, Value> = record.as_object().unwrap().clone();
+    prof.set_pools_marked(
         machine,
         &row.id,
         tables.as_object().unwrap(),
-        Some(&recipe),
+        Some(&row.output_affecting()),
         false,
-        true,
+        Some(&record),
     );
 }
 
+/// A record as an automatic search of this release on a one-lane machine keeps it,
+/// `age` seconds ago.
+fn record(h: &H, age: f64) -> Value {
+    json!({"evidence": bunko_proto::BENCH_EVIDENCE, "lanes": 1, "at": h.t0 - age})
+}
+
+fn detect(h: &H, machine: &str, row: &Generation) -> Option<u32> {
+    h.s.row_spec(machine, row)
+        .pools
+        .stage_workers
+        .get("detect")
+        .copied()
+}
+
 /// Run every volume the machine is given until it has none, then let the session end:
-/// the benchmark ops it was sent meanwhile (a refresh starts the moment it is idle).
+/// the benchmark ops it was sent meanwhile.
 fn run_out(h: &mut H, p: &mut Proc, mut ops: Vec<Op>) -> Vec<bunko_proto::BenchOp> {
     let mut benches = Vec::new();
     loop {
@@ -126,8 +154,9 @@ fn run_out(h: &mut H, p: &mut Proc, mut ops: Vec<Op>) -> Vec<bunko_proto::BenchO
     benches
 }
 
-/// Rule 1: a result searched under another lane count is searched again, and the widths
-/// it found are not used meanwhile; a width the owner set stays.
+/// Rule 1: settings searched under another lane count are searched again, and the
+/// widths found are not used meanwhile (nor shown as in force); a width the owner set
+/// stays.
 #[test]
 fn a_lanes_change_asks_again_and_drops_the_searched_widths() {
     let mut row = primary();
@@ -139,16 +168,9 @@ fn a_lanes_change_asks_again_and_drops_the_searched_widths() {
     let mut p = h.connect("box", 1);
     h.at(0.0);
     let op = one_bench(&p.drain());
-    let said = search(
-        &row,
-        on(row.device_stage_keys(), json!("cpu")),
-        &[(json!({}), 4.0), (json!({"detect": 2}), 5.0)],
-        1,
-    );
-    h.say(&p, &op, &said);
-    assert_eq!(stored(&h, "box", &row).bench.unwrap()["lanes"], 1);
-    let spec = h.s.row_spec("box", &row);
-    assert_eq!(spec.pools.stage_workers.get("detect"), Some(&2));
+    h.say(&p, &op, &widths_search(&row, 2));
+    assert_eq!(stored(&h, "box", &row).auto_search["lanes"], 1);
+    assert_eq!(detect(&h, "box", &row), Some(2));
     h.at(1.0);
     let ops = p.drain();
     assert_eq!(opened(&ops).len(), 1, "{ops:?}");
@@ -167,29 +189,73 @@ fn a_lanes_change_asks_again_and_drops_the_searched_widths() {
     let spec = h.s.row_spec("box", &row);
     assert_eq!(spec.pools.stage_workers.get("detect"), None, "{spec:?}");
     assert_eq!(spec.pools.stage_workers.get("post"), Some(&2), "{spec:?}");
-    let said = search(
-        &row,
-        on(row.device_stage_keys(), json!("cpu")),
-        &[(json!({}), 4.0), (json!({"detect": 3}), 5.0)],
-        1,
-    );
-    h.say(&p, &op, &said);
-    assert_eq!(stored(&h, "box", &row).bench.unwrap()["lanes"], 2);
+    h.say(&p, &op, &widths_search(&row, 3));
+    assert_eq!(stored(&h, "box", &row).auto_search["lanes"], 2);
     h.at(102.0);
     let ops = p.drain();
     assert!(bench_ops(&ops).is_empty(), "current again: {ops:?}");
     assert_eq!(opened(&ops).len(), 1, "{ops:?}");
-    let spec = h.s.row_spec("box", &row);
-    assert_eq!(spec.pools.stage_workers.get("detect"), Some(&3));
+    assert_eq!(detect(&h, "box", &row), Some(3));
     // Automatic benchmarks off: no search, and the stored widths stand as today.
     h.s.settings.autobench = false;
     let _ = h.connect("box", 1);
-    let spec = h.s.row_spec("box", &row);
-    assert_eq!(spec.pools.stage_workers.get("detect"), Some(&3));
+    assert_eq!(detect(&h, "box", &row), Some(3));
 }
 
-/// Rule 2: a result made by an older benchmark (no evidence recorded, as 0.8.0-beta.2
-/// stored them) is searched again once; its device choice stays until the new result is
+/// Rule 1 on the admin page: where the marked widths are left out, the tables shown
+/// (what the editor saves back) are the ones in force.
+#[test]
+fn the_admin_page_shows_the_tables_in_force_after_a_lanes_change() {
+    let row = primary();
+    let mut h = harness(vec![row.clone()]);
+    h.s.settings.autobench = true;
+    h.at(0.0);
+    marked(
+        &h,
+        "box",
+        &row,
+        record(&h, DAY),
+        json!({"stage_workers": {"detect": 2}, "stage_device": {"engine": "cpu"}}),
+    );
+    let _p = h.connect("box", 2);
+    let left = h.s.widths_left_out_on(&row);
+    assert!(left.contains("box"), "{left:?}");
+    let _p = h.connect("box", 1);
+    assert!(h.s.widths_left_out_on(&row).is_empty());
+}
+
+/// A completed search does not stop the next one owed for a new reason: the machine
+/// comes back with other lanes while the scan is still going.
+#[test]
+fn a_lanes_change_during_a_scan_asks_again_after_a_completed_search() {
+    let row = primary();
+    let mut h = harness(vec![row.clone()]);
+    h.s.settings.autobench = true;
+    for rel in ["A/V1.cbz", "A/V2.cbz", "A/V3.cbz"] {
+        h.add(rel, 2);
+    }
+    h.at(0.0);
+    let mut p = h.connect("box", 1);
+    h.at(0.0);
+    let op = one_bench(&p.drain());
+    h.say(&p, &op, &widths_search(&row, 2));
+    h.at(1.0);
+    let ops = p.drain();
+    assert_eq!(opened(&ops).len(), 1, "{ops:?}");
+    // At once, the scan not over: it comes back with two lanes.
+    let mut p = h.connect("box", 2);
+    h.at(2.0);
+    let ops = p.drain();
+    assert_eq!(
+        bench_ops(&ops).len(),
+        1,
+        "asked again for the new lanes: {ops:?}"
+    );
+    assert_eq!(h.s.bench_get(&row.id, "box")["search_reason"], "lanes");
+}
+
+/// Rule 2: settings an older benchmark decided (marked, no record, as 0.8.0-beta.2 left
+/// them) are searched again once; the device choice stays until the new result is
 /// kept, which then removes it.
 #[test]
 fn an_older_benchmarks_result_is_asked_again_once_and_its_device_choice_goes() {
@@ -199,12 +265,11 @@ fn an_older_benchmarks_result_is_asked_again_once_and_its_device_choice_goes() {
     h.add("A/V1.cbz", 2);
     h.add("A/V2.cbz", 2);
     h.at(0.0);
-    let day_ago = bunko_sched::py::iso_utc(h.t0 - DAY);
-    earlier_result(
+    earlier_settings(
         &h,
         "box",
         &row,
-        json!({"at": day_ago}),
+        json!({}),
         json!({"stage_device": {"engine": "cpu"}}),
     );
     let mut p = h.connect_gpu("box", &["fp32"]);
@@ -227,10 +292,7 @@ fn an_older_benchmarks_result_is_asked_again_once_and_its_device_choice_goes() {
     );
     h.say(&p, &op, &said);
     let after = stored(&h, "box", &row);
-    assert_eq!(
-        after.bench.unwrap()["evidence"],
-        bunko_proto::BENCH_EVIDENCE
-    );
+    assert_eq!(after.auto_search["evidence"], bunko_proto::BENCH_EVIDENCE);
     assert!(
         after.pools.is_empty(),
         "the old choice is gone: {:?}",
@@ -247,8 +309,77 @@ fn an_older_benchmarks_result_is_asked_again_once_and_its_device_choice_goes() {
     assert_eq!(opened(&ops).len(), 1, "{ops:?}");
 }
 
-/// Rule 2, a processor that cannot give the evidence: asked once for its version, the
-/// old result stays, and a newer processor is asked again.
+/// Rule 2 through precision clean-up: marked settings whose `bench` is gone still owe
+/// the search (the obligation is in their record, not in the summary).
+#[test]
+fn marked_settings_without_a_summary_are_still_owed() {
+    let row = primary();
+    let mut h = harness(vec![row.clone()]);
+    h.s.settings.autobench = true;
+    h.add("A/V1.cbz", 2);
+    h.at(0.0);
+    marked(
+        &h,
+        "box",
+        &row,
+        json!({}),
+        json!({"stage_device": {"engine": "cpu"}}),
+    );
+    assert!(stored(&h, "box", &row).bench.is_none());
+    let mut p = h.connect("box", 1);
+    h.at(1.0);
+    let ops = p.drain();
+    assert!(opened(&ops).is_empty(), "{ops:?}");
+    one_bench(&ops);
+    assert_eq!(h.s.bench_get(&row.id, "box")["search_reason"], "evidence");
+}
+
+/// A verified benchmark by hand leaves the automatic settings' record as it is: it
+/// cannot make old automatic settings current.
+#[test]
+fn a_benchmark_by_hand_does_not_make_automatic_settings_current() {
+    let row = primary();
+    let mut h = harness(vec![row.clone()]);
+    h.add("A/V1.cbz", 2);
+    h.at(0.0);
+    marked(
+        &h,
+        "box",
+        &row,
+        json!({}),
+        json!({"stage_device": {"engine": "cpu"}}),
+    );
+    // Automatic benchmarks off for now: the volume runs.
+    let mut p = h.connect("box", 1);
+    let ops = p.drain();
+    run_out(&mut h, &mut p, ops);
+    h.at(1.0);
+    let req = bunko_server::ocr::sched::BenchRequest {
+        key: row.id.clone(),
+        processor: "box".into(),
+        ..Default::default()
+    };
+    h.s.bench_enqueue(req).expect("bench queued");
+    h.at(2.0);
+    let op = one_bench(&p.drain());
+    h.say(&p, &op, &widths_search(&row, 2));
+    let after = stored(&h, "box", &row);
+    assert!(after.bench.is_some(), "the result is kept");
+    assert!(after.auto_search.is_empty(), "{:?}", after.auto_search);
+    // Automatic benchmarks on, a volume arrives: the automatic search is still owed.
+    h.s.settings.autobench = true;
+    let arrived = h.add("A/V2.cbz", 2);
+    h.s.handle(Msg::ArchiveArrived(arrived));
+    h.at(40.0);
+    let ops = p.drain();
+    assert!(opened(&ops).is_empty(), "{ops:?}");
+    one_bench(&ops);
+    assert_eq!(h.s.bench_get(&row.id, "box")["search_reason"], "evidence");
+}
+
+/// Rule 2, a processor that cannot give the evidence: after its unverified answer it is
+/// not asked again (even after a restart, with work waiting), the old settings stay,
+/// and a newer processor is asked again.
 #[test]
 fn an_unverifiable_answer_is_asked_once_per_processor_version() {
     let row = primary();
@@ -258,169 +389,248 @@ fn an_unverifiable_answer_is_asked_once_per_processor_version() {
         h.add(rel, 2);
     }
     h.at(0.0);
-    let day_ago = bunko_sched::py::iso_utc(h.t0 - DAY);
-    earlier_result(
+    earlier_settings(
         &h,
         "box",
         &row,
-        json!({"at": day_ago}),
+        json!({}),
         json!({"stage_workers": {"detect": 2}}),
     );
     let mut p = h.connect_version("box", 1, "0.8.0-old");
     h.at(1.0);
     let op = one_bench(&p.drain());
-    let said = search(
-        &row,
-        on(row.device_stage_keys(), json!("cpu")),
-        &[(json!({}), 4.0)],
-        0,
-    );
-    h.say(&p, &op, &unverifiable(said));
+    h.say(&p, &op, &unverifiable(widths_search(&row, 3)));
     let after = stored(&h, "box", &row);
     assert_eq!(
         after.evidence_asked,
         Some(json!({"evidence": bunko_proto::BENCH_EVIDENCE, "version": "0.8.0-old"}))
     );
     assert_eq!(after.pools["stage_workers"], json!({"detect": 2}), "kept");
-    // Past every backoff: not asked again of this processor; its volumes run.
+    // Past every backoff, on a new scheduler: the same version is asked nothing; its
+    // volumes run.
     h.at(7.0 * 3600.0);
+    restart(&mut h);
+    let mut p = h.connect_version("box", 1, "0.8.0-old");
+    h.at(7.0 * 3600.0 + 1.0);
     let ops = p.drain();
     assert!(bench_ops(&ops).is_empty(), "not twice: {ops:?}");
     assert_eq!(opened(&ops).len(), 1, "{ops:?}");
     // The processor updates: asked once more.
     let mut p = h.connect_version("box", 1, "0.8.1-new");
-    h.at(7.0 * 3600.0 + 1.0);
+    h.at(7.0 * 3600.0 + 2.0);
     let ops = p.drain();
     assert_eq!(bench_ops(&ops).len(), 1, "{ops:?}");
 }
 
-/// Rule 3: an old current result is searched again only on an idle machine: never while
-/// a claim is out or work is queued, it holds nothing while it runs, and work arriving
-/// cancels it.
+/// The once-per-version guard holds whatever the reason: an unverified answer to a
+/// lanes search stops further searches of that version too; the old widths stay left
+/// out.
 #[test]
-fn a_refresh_waits_for_idle_holds_nothing_and_gives_way_to_work() {
+fn an_unverifiable_answer_to_a_lanes_search_is_not_asked_again() {
+    let row = primary();
+    let mut h = harness(vec![row.clone()]);
+    h.s.settings.autobench = true;
+    for rel in ["A/V1.cbz", "A/V2.cbz", "A/V3.cbz"] {
+        h.add(rel, 2);
+    }
+    h.at(0.0);
+    earlier_settings(
+        &h,
+        "box",
+        &row,
+        record(&h, DAY),
+        json!({"stage_workers": {"detect": 2}}),
+    );
+    let mut p = h.connect_version("box", 2, "0.8.0-old");
+    h.at(1.0);
+    let op = one_bench(&p.drain());
+    assert_eq!(h.s.bench_get(&row.id, "box")["search_reason"], "lanes");
+    h.say(&p, &op, &unverifiable(widths_search(&row, 3)));
+    h.at(7.0 * 3600.0);
+    restart(&mut h);
+    let mut p = h.connect_version("box", 2, "0.8.0-old");
+    h.at(7.0 * 3600.0 + 1.0);
+    let ops = p.drain();
+    assert!(bench_ops(&ops).is_empty(), "not again: {ops:?}");
+    assert_eq!(opened(&ops).len(), 1, "{ops:?}");
+    assert_eq!(detect(&h, "box", &row), None, "the old widths stay out");
+}
+
+/// Rule 3: settings 31 days old are searched again once the machine is idle (never
+/// while a claim is out), as the ordinary automatic search: it holds the machine's
+/// queue, and work arriving meanwhile waits for it. Settings 29 days old are not.
+#[test]
+fn a_refresh_is_the_automatic_search_asked_when_idle_and_old() {
     let row = primary();
     let mut h = harness(vec![row.clone()]);
     h.s.settings.autobench = true;
     h.add("A/V1.cbz", 2);
     h.at(0.0);
-    let old = bunko_sched::py::iso_utc(h.t0 - REFRESH_AFTER_SECONDS - DAY);
-    earlier_result(
+    earlier_settings(
         &h,
         "box",
         &row,
-        json!({"at": old, "evidence": bunko_proto::BENCH_EVIDENCE, "lanes": 1}),
+        record(&h, 29.0 * DAY),
         json!({"stage_workers": {"detect": 2}}),
     );
     let mut p = h.connect("box", 1);
     let ops = p.drain();
     assert_eq!(opened(&ops).len(), 1, "current: it runs at once: {ops:?}");
-    // A claim is out: no refresh, however long.
-    h.at(2.0 * REFRESH_CHECK_SECONDS);
-    assert!(bench_ops(&p.drain()).is_empty());
     let mut benches = run_out(&mut h, &mut p, ops);
-    // Idle now: the refresh, which holds nothing.
-    let t = 4.0 * REFRESH_CHECK_SECONDS;
-    h.at(t);
-    benches.extend(bench_ops(&p.drain()));
-    assert_eq!(benches.len(), 1, "{benches:?}");
-    let op = benches.remove(0);
-    let got = h.s.bench_get(&row.id, "box");
-    assert_eq!(got["search_reason"], "refresh");
-    assert!(!h.s.held("box"), "a refresh holds no queue");
-    assert!(h.s.paused_for_benchmark().is_none());
-    // Work arrives: the refresh is cancelled and the volume runs.
-    let arrived = h.add("B/V1.cbz", 2);
-    h.s.handle(Msg::ArchiveArrived(arrived));
-    h.at(t + 1.0);
-    let ops = p.drain();
-    assert!(
-        ops.iter()
-            .any(|o| matches!(o, Op::Cancel { bid: Some(b), .. } if *b == op.bid)),
-        "{ops:?}"
-    );
-    assert_eq!(opened(&ops).len(), 1, "{ops:?}");
-    assert_eq!(h.s.bench_get(&row.id, "box")["state"], "cancelled");
-    // Unchanged: the old result is still the one in force.
-    assert_eq!(
-        h.s.row_spec("box", &row).pools.stage_workers.get("detect"),
-        Some(&2)
-    );
-}
-
-/// Rule 3: an unproven refresh changes nothing; a restart does not ask again at once; a
-/// verified one replaces the result, and after another restart nothing is asked.
-#[test]
-fn a_refresh_keeps_the_old_result_until_a_verified_one_and_survives_a_restart() {
-    let row = primary();
-    let mut h = harness(vec![row.clone()]);
-    h.s.settings.autobench = true;
-    h.add("A/V1.cbz", 2);
-    h.at(0.0);
-    let old = bunko_sched::py::iso_utc(h.t0 - REFRESH_AFTER_SECONDS - DAY);
-    earlier_result(
+    // Idle, 29 days old: nothing.
+    benches.extend(bench_ops(&idle_to(&mut h, &mut p, 0.0, 300.0)));
+    assert!(benches.is_empty(), "{benches:?}");
+    // 31 days old, and a volume arrives: it runs first, and while its claim is out no
+    // refresh is asked.
+    earlier_settings(
         &h,
         "box",
         &row,
-        json!({"at": old, "evidence": bunko_proto::BENCH_EVIDENCE, "lanes": 1}),
+        record(&h, 31.0 * DAY),
+        json!({"stage_workers": {"detect": 2}}),
+    );
+    let arrived = h.add("A/V2.cbz", 2);
+    h.s.handle(Msg::ArchiveArrived(arrived));
+    h.at(301.0);
+    let ops = p.drain();
+    assert_eq!(opened(&ops).len(), 1, "{ops:?}");
+    let busy = idle_to(&mut h, &mut p, 301.0, 420.0);
+    assert!(bench_ops(&busy).is_empty(), "{busy:?}");
+    assert_eq!(
+        h.s.bench_get(&row.id, "box")["state"],
+        "idle",
+        "nothing queued"
+    );
+    assert!(!h.s.held("box"));
+    let mut ops = ops;
+    ops.extend(busy);
+    // Idle again: the refresh.
+    let mut benches = run_out(&mut h, &mut p, ops);
+    benches.extend(bench_ops(&idle_to(&mut h, &mut p, 420.0, 540.0)));
+    assert_eq!(benches.len(), 1, "{benches:?}");
+    let op = benches.remove(0);
+    assert_eq!(h.s.bench_get(&row.id, "box")["search_reason"], "refresh");
+    assert!(
+        h.s.held("box"),
+        "it holds the queue as any automatic search"
+    );
+    // Work arrives: it waits for the search; nothing is cancelled.
+    let arrived = h.add("B/V1.cbz", 2);
+    h.s.handle(Msg::ArchiveArrived(arrived));
+    h.at(541.0);
+    let ops = p.drain();
+    assert!(opened(&ops).is_empty(), "{ops:?}");
+    assert!(
+        !ops.iter().any(|o| matches!(o, Op::Cancel { .. })),
+        "{ops:?}"
+    );
+    // The old settings are in force until a verified result replaces them.
+    assert_eq!(detect(&h, "box", &row), Some(2));
+    h.say(&p, &op, &widths_search(&row, 3));
+    assert_eq!(detect(&h, "box", &row), Some(3));
+    h.at(542.0);
+    assert_eq!(opened(&p.drain()).len(), 1, "the volume runs after it");
+}
+
+/// Rule 3: no refresh while another row on the machine is backing off from a failed
+/// search (it still owes one).
+#[test]
+fn no_refresh_while_another_row_backs_off_from_its_search() {
+    let row = primary();
+    let other = layer("g-2", "fast");
+    let mut h = harness(vec![row.clone(), other.clone()]);
+    h.s.settings.autobench = true;
+    h.add("A/V1.cbz", 2);
+    h.at(0.0);
+    earlier_settings(
+        &h,
+        "box",
+        &row,
+        record(&h, 31.0 * DAY),
         json!({"stage_workers": {"detect": 2}}),
     );
     let mut p = h.connect("box", 1);
     let ops = p.drain();
     let mut benches = run_out(&mut h, &mut p, ops);
-    h.at(2.0 * REFRESH_CHECK_SECONDS);
-    benches.extend(bench_ops(&p.drain()));
-    assert_eq!(benches.len(), 1, "{benches:?}");
-    let op = benches.remove(0);
-    let said = search(
-        &row,
-        on(row.device_stage_keys(), json!("cpu")),
-        &[(json!({}), 4.0), (json!({"detect": 3}), 5.0)],
+    assert_eq!(
+        benches.len(),
         1,
+        "the other row's first search: {benches:?}"
     );
-    h.say(&p, &op, &unverifiable(said));
+    let op = benches.remove(0);
+    assert_eq!(h.s.bench_get(&other.id, "box")["state"], "running");
+    h.say(&p, &op, &unverifiable(widths_search(&other, 2)));
+    let ops = p.drain();
+    run_out(&mut h, &mut p, ops);
+    // Within its backoff, idle: no refresh of the first row.
+    let ops = idle_to(&mut h, &mut p, 0.0, 300.0);
+    assert!(bench_ops(&ops).is_empty(), "{:?}", bench_ops(&ops));
+    assert_eq!(h.s.bench_get(&row.id, "box")["state"], "idle");
+}
+
+/// Rule 3, not more than once a day: a refresh cut short by a restart changes nothing
+/// and is not asked again before a day has passed; then it is, and a verified result
+/// makes the settings current. An unverified answer to it is not asked again of that
+/// processor version.
+#[test]
+fn a_refresh_is_asked_at_most_once_a_day() {
+    let row = primary();
+    let mut h = harness(vec![row.clone()]);
+    h.s.settings.autobench = true;
+    h.add("A/V1.cbz", 2);
+    h.at(0.0);
+    earlier_settings(
+        &h,
+        "box",
+        &row,
+        record(&h, 31.0 * DAY),
+        json!({"stage_workers": {"detect": 2}}),
+    );
+    let mut p = h.connect("box", 1);
+    let ops = p.drain();
+    let mut benches = run_out(&mut h, &mut p, ops);
+    benches.extend(bench_ops(&idle_to(&mut h, &mut p, 0.0, 120.0)));
+    assert_eq!(benches.len(), 1, "{benches:?}");
+    // The server restarts while it runs: nothing was kept.
+    restart(&mut h);
     let kept = stored(&h, "box", &row);
     assert_eq!(
-        kept.bench.as_ref().unwrap()["at"],
-        old,
-        "unproven: unchanged"
+        kept.pools["stage_workers"],
+        json!({"detect": 2}),
+        "unchanged"
     );
-    assert_eq!(kept.pools["stage_workers"], json!({"detect": 2}));
-    // A restart forgets the backoff; the profile remembers the ask.
-    restart(&mut h);
     let mut p = h.connect("box", 1);
-    h.at(3.0 * REFRESH_CHECK_SECONDS);
-    assert!(bench_ops(&p.drain()).is_empty(), "not again at once");
-    // Past the backoff's first step (10 min after the ask): asked again, and this time
-    // verified.
-    let ops = idle_to(
-        &mut h,
-        &mut p,
-        3.0 * REFRESH_CHECK_SECONDS,
-        2.0 * REFRESH_CHECK_SECONDS + 700.0,
-    );
-    let op = one_bench(&ops);
-    let said = search(
-        &row,
-        on(row.device_stage_keys(), json!("cpu")),
-        &[(json!({}), 4.0), (json!({"detect": 3}), 5.0)],
-        1,
-    );
-    h.say(&p, &op, &said);
-    let fresh = stored(&h, "box", &row);
-    assert_ne!(fresh.bench.as_ref().unwrap()["at"], old);
-    assert_eq!(
-        h.s.row_spec("box", &row).pools.stage_workers.get("detect"),
-        Some(&3)
-    );
-    restart(&mut h);
-    h.at(3.0 * DAY);
-    let mut p = h.connect("box", 1);
-    h.at(3.0 * DAY + 2.0 * REFRESH_CHECK_SECONDS);
+    let ops = idle_to(&mut h, &mut p, 120.0, 0.9 * DAY);
     assert!(
-        bench_ops(&p.drain()).is_empty(),
-        "a fresh result is not refreshed"
+        bench_ops(&ops).is_empty(),
+        "not within the day: {:?}",
+        bench_ops(&ops)
     );
+    let op = one_bench(&idle_to(&mut h, &mut p, 0.9 * DAY, 1.0 * DAY + 600.0));
+    h.say(&p, &op, &widths_search(&row, 3));
+    assert_eq!(detect(&h, "box", &row), Some(3));
+    restart(&mut h);
+    let mut p = h.connect("box", 1);
+    let ops = idle_to(&mut h, &mut p, 1.0 * DAY + 600.0, 3.0 * DAY);
+    assert!(
+        bench_ops(&ops).is_empty(),
+        "fresh settings are not refreshed"
+    );
+    // Thirty-one days old, its answer unverified: not asked again of this version.
+    earlier_settings(
+        &h,
+        "box",
+        &row,
+        record(&h, 31.0 * DAY),
+        json!({"stage_workers": {"detect": 3}}),
+    );
+    let t = 3.0 * DAY;
+    let op = one_bench(&idle_to(&mut h, &mut p, t, t + 120.0));
+    assert_eq!(h.s.bench_get(&row.id, "box")["search_reason"], "refresh");
+    h.say(&p, &op, &unverifiable(widths_search(&row, 4)));
+    let ops = idle_to(&mut h, &mut p, t + 120.0, t + 3.0 * DAY);
+    assert!(bench_ops(&ops).is_empty(), "{:?}", bench_ops(&ops));
+    assert_eq!(detect(&h, "box", &row), Some(3));
 }
 
 /// The clock moves on to `to` a minute at a time, the processor alive (it says something

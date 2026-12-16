@@ -131,13 +131,19 @@ pub struct RowProfile {
     pub runs: Map<String, Value>,
     /// A benchmark is stored but stale (the pair is unmeasured there).
     pub stale_bench: bool,
-    /// The stored pools were written by an automatic benchmark (`pools_autobench`).
+    /// The row's settings here were decided by an automatic full search
+    /// (`pools_autobench` present): its stored pools, or none when the row's own
+    /// settings won.
     pub autobench: bool,
-    /// The search asked again for an older result's evidence ended unverified:
-    /// `{evidence, version}` it was asked under ([`crate::ocr::sched`]'s search again).
+    /// What that search was (the `pools_autobench` object): `evidence`, `lanes` and
+    /// `at` (epoch seconds). Empty for settings written before it was recorded.
+    pub auto_search: Map<String, Value>,
+    /// A search asked again ended unverified: `{evidence, version}` it was asked under
+    /// ([`crate::ocr::sched`]'s search again).
     pub evidence_asked: Option<Value>,
-    /// When a refresh of the stored result was last asked for (epoch seconds).
-    pub refresh_asked_at: Option<f64>,
+    /// A refresh of the automatic settings is not asked for before this (epoch
+    /// seconds).
+    pub refresh_not_before: Option<f64>,
 }
 
 impl RowProfile {
@@ -331,8 +337,13 @@ impl Profiles {
                 .unwrap_or_default(),
             stale_bench: stale,
             autobench: entry.contains_key("pools_autobench"),
+            auto_search: entry
+                .get("pools_autobench")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default(),
             evidence_asked: entry.get("evidence_asked").cloned(),
-            refresh_asked_at: entry.get("refresh_asked_at").and_then(Value::as_f64),
+            refresh_not_before: entry.get("refresh_not_before").and_then(Value::as_f64),
         })
     }
 
@@ -459,10 +470,33 @@ impl Profiles {
         keep_existing: bool,
         autobench: bool,
     ) {
+        let search = autobench.then(Map::new);
+        self.set_pools_marked(
+            name,
+            generation_id,
+            pools,
+            recipe,
+            keep_existing,
+            search.as_ref(),
+        );
+    }
+
+    /// [`Self::set_pools`] with what marks them: `autobench` the record of the
+    /// automatic full search that decided them (kept as `pools_autobench`), None for
+    /// pools somebody set.
+    pub fn set_pools_marked(
+        &self,
+        name: &str,
+        generation_id: &str,
+        pools: &Map<String, Value>,
+        recipe: Option<&(String, String, Option<u32>)>,
+        keep_existing: bool,
+        autobench: Option<&Map<String, Value>>,
+    ) {
         self.update(name, true, |p| {
             let row = Self::row_entry(p, generation_id, recipe);
-            // Kept: pools somebody set. An automatic benchmark's own (marked) pools are
-            // what a newer automatic benchmark replaces.
+            // Kept: pools somebody set. An automatic search's own (marked) settings are
+            // what a newer automatic search replaces.
             if keep_existing
                 && holds_pools(row.get("pools"))
                 && !row.contains_key("pools_autobench")
@@ -475,31 +509,35 @@ impl Profiles {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             row.insert("pools".into(), Value::Object(pools));
-            if autobench {
-                row.insert("pools_autobench".into(), json!({}));
+            if let Some(search) = autobench {
+                row.insert("pools_autobench".into(), Value::Object(search.clone()));
             } else {
                 row.remove("pools_autobench");
             }
         });
     }
 
-    /// An automatic benchmark found the row's own settings best: the pools an earlier
-    /// automatic benchmark wrote (marked) go; pools somebody set stay.
+    /// An automatic search found the row's own settings best: the pools an earlier
+    /// automatic search wrote (marked) go, and the row's settings are recorded as
+    /// decided by `search`. Pools somebody set stay, and nothing is recorded over them.
     pub fn clear_auto_pools(
         &self,
         name: &str,
         generation_id: &str,
         recipe: Option<&(String, String, Option<u32>)>,
+        search: &Map<String, Value>,
     ) {
         self.update(name, true, |p| {
             let row = Self::row_entry(p, generation_id, recipe);
-            if row.remove("pools_autobench").is_some() {
-                row.remove("pools");
+            if holds_pools(row.get("pools")) && !row.contains_key("pools_autobench") {
+                return;
             }
+            row.remove("pools");
+            row.insert("pools_autobench".into(), Value::Object(search.clone()));
         });
     }
 
-    /// One bookkeeping value of a row entry (`evidence_asked`, `refresh_asked_at`).
+    /// One bookkeeping value of a row entry (`evidence_asked`, `refresh_not_before`).
     pub fn set_row_value(
         &self,
         name: &str,
@@ -525,7 +563,7 @@ impl Profiles {
             row.insert("bench".into(), Value::Object(bench.clone()));
             // A new result answers what the old one's searches again asked.
             row.remove("evidence_asked");
-            row.remove("refresh_asked_at");
+            row.remove("refresh_not_before");
         });
     }
 

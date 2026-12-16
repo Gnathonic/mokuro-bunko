@@ -1,7 +1,7 @@
 //! `impl admin::OcrAdmin for OcrControl`: the OCR half of the admin panel, answered
 //! from the scheduler, the profiles and the stored benchmarks.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use bunko_core::Config;
@@ -332,16 +332,31 @@ impl OcrAdmin for OcrControl {
                 }
                 judged.insert(row.id.clone(), (s.precision_on(row), benches));
             }
-            (merged_devices(s), holds, processors, judged)
+            // Where marked widths are left out (searched under other lanes), the
+            // tables are shown as they are in force: the editor cannot save them back.
+            let left_out: HashMap<String, HashSet<String>> = asked_rows
+                .iter()
+                .map(|row| (row.id.clone(), s.widths_left_out_on(row)))
+                .collect();
+            (merged_devices(s), holds, processors, (judged, left_out))
         })
         .unwrap_or_else(|| {
             (
                 default_devices(),
                 HashMap::new(),
                 Vec::new(),
-                HashMap::new(),
+                (HashMap::new(), HashMap::new()),
             )
         });
+        let (judged, left_out) = judged;
+        let in_force = |gid: &str, key: &str, pools: &Map<String, Value>| {
+            let mut pools = pools.clone();
+            if left_out.get(gid).is_some_and(|k| k.contains(key)) {
+                pools.remove("stage_workers");
+                pools.remove("queue_capacity");
+            }
+            pools
+        };
         let storage = self.storage().to_path_buf();
         let profiles = Profiles::new(&storage);
         let names = profiles.names();
@@ -407,12 +422,13 @@ impl OcrAdmin for OcrControl {
             }
             let recipe = row.output_affecting();
             if let Some(local) = profiles.row(LOCAL_PROFILE, &row.id, Some(&recipe)) {
+                let local_pools = in_force(&row.id, LOCAL_PROFILE, &local.pools);
                 e.insert(
                     "local_pools".into(),
-                    if local.pools.is_empty() {
+                    if local_pools.is_empty() {
                         Value::Null
                     } else {
-                        Value::Object(local.pools.clone())
+                        Value::Object(local_pools)
                     },
                 );
                 e.insert(
@@ -437,8 +453,9 @@ impl OcrAdmin for OcrControl {
                 let Some(p) = profiles.row(name, &row.id, Some(&recipe)) else {
                     continue;
                 };
-                if !p.pools.is_empty() {
-                    pools.insert(name.clone(), Value::Object(p.pools.clone()));
+                let shown = in_force(&row.id, name, &p.pools);
+                if !shown.is_empty() {
+                    pools.insert(name.clone(), Value::Object(shown));
                 }
                 // A connected machine's benchmark as judged for the row's mode there.
                 match benches.get(name.as_str()) {

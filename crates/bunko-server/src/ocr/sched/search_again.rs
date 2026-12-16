@@ -1,31 +1,42 @@
-//! Searching again: when a stored automatic benchmark result can no longer be relied
-//! on, the automatic full search is asked for again by itself.
+//! Searching again: when the automatic settings of a row on a machine can no longer be
+//! relied on, the automatic full search is asked for again by itself.
 //!
-//! What a result stored in the profile records beside its numbers: the benchmark
-//! evidence version it was checked against (`evidence`) and the machine's lane count
-//! when it was searched (`lanes`). A result is "automatic" when the full search governs
-//! the pair: the row is not hand-set on this server, and the stored pools are none or
-//! the ones an automatic benchmark wrote (`pools_autobench`).
+//! What the rules judge is the record of the automatic full search that last decided
+//! the settings, kept with them in the profile (`pools_autobench`): the benchmark
+//! evidence version it was checked against (`evidence`), the machine's lane count
+//! (`lanes`) and when (`at`, epoch seconds). Only an automatic full search that stored,
+//! replaced or cleared the automatic settings writes it, in the same profile write; a
+//! benchmark by hand and a precision-only one leave it as it is. Settings marked
+//! automatic with no record (written before it was kept) read as the oldest evidence.
 //!
-//! | reason     | when                                         | how it is asked |
-//! |------------|----------------------------------------------|-----------------|
-//! | `lanes`    | the result was searched under another lane count | owed: the claim path ([`Scheduler::autobench_kind`]); its searched widths are left out meanwhile |
-//! | `evidence` | the result is older evidence than this server checks, once per (evidence, processor version) | owed: the claim path; its pools stay meanwhile |
-//! | `refresh`  | a current result older than [`REFRESH_AFTER_SECONDS`] | only on an idle machine, last, and it never holds the queue: work there cancels it |
+//! | reason     | when                                                          |
+//! |------------|---------------------------------------------------------------|
+//! | `lanes`    | the settings were searched under another lane count; their widths are left out meanwhile |
+//! | `evidence` | the settings were checked against older benchmark evidence than this server asks for |
+//! | `refresh`  | the settings are older than [`REFRESH_AFTER_SECONDS`] and the machine is idle |
 //!
-//! `ocr.autobench` off switches all three off, as it does the automatic search.
+//! Each is the ordinary automatic full search, owed through
+//! [`Scheduler::autobench_kind`]: same queue, same hold, same watchdog, same backoff.
+//! Lanes and evidence are owed by a claim like a first search; a refresh is asked for
+//! only by [`Scheduler::refresh_follow_up`], at most once a day. After a search asked
+//! again ends unverified, nothing more is asked again of that processor version at that
+//! evidence version (`evidence_asked`). `ocr.autobench` off switches all of it off.
+
+use std::collections::HashSet;
 
 use bunko_core::generations::Generation;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::Scheduler;
-use super::bench::BenchRequest;
 use crate::ocr::profiles::{RowProfile, profile_key};
 use crate::ocr::types::LOCAL;
 
-/// A current automatic result older than this is searched again when its machine is
-/// idle.
+/// Automatic settings older than this are searched again when their machine is idle.
 pub const REFRESH_AFTER_SECONDS: f64 = 30.0 * 86_400.0;
+
+/// A refresh asked for is not asked for again before this (unless a verified result
+/// was stored meanwhile).
+pub const REFRESH_AGAIN_SECONDS: f64 = 86_400.0;
 
 /// How often an idle machine is looked at for a refresh (its profile is read then).
 pub const REFRESH_CHECK_SECONDS: f64 = 60.0;
@@ -45,13 +56,13 @@ pub fn reason_text(reason: &str) -> &'static str {
     }
 }
 
-fn bench_number(profile: &RowProfile, key: &str) -> Option<u64> {
-    profile.bench.as_ref()?.get(key)?.as_u64()
+fn record_number(profile: &RowProfile, key: &str) -> Option<u64> {
+    profile.auto_search.get(key)?.as_u64()
 }
 
-/// The evidence version a stored result was checked against (none recorded: 0).
-fn bench_evidence(profile: &RowProfile) -> u64 {
-    bench_number(profile, "evidence").unwrap_or(0)
+/// The evidence version the automatic settings were checked against (none recorded: 0).
+fn record_evidence(profile: &RowProfile) -> u64 {
+    record_number(profile, "evidence").unwrap_or(0)
 }
 
 impl Scheduler {
@@ -66,29 +77,76 @@ impl Scheduler {
         })
     }
 
-    /// The pair's stored result is automatic: the full search governs it there.
-    fn automatic_result(&self, machine: &str, row: &Generation, profile: &RowProfile) -> bool {
-        let hand_set = machine == LOCAL && !row.pools.is_empty();
-        !hand_set && profile.bench.is_some() && (profile.pools.is_empty() || profile.autobench)
+    /// The record an automatic full search finishing now on `machine` keeps with the
+    /// settings it decided.
+    pub(super) fn auto_search_record(&self, machine: &str) -> Map<String, Value> {
+        let mut record = Map::new();
+        record.insert("evidence".into(), json!(bunko_proto::BENCH_EVIDENCE));
+        if let Some(lanes) = self.machine_lanes(machine) {
+            record.insert("lanes".into(), json!(lanes));
+        }
+        record.insert("at".into(), json!(self.now()));
+        record
     }
 
-    /// The stored result was searched under another lane count than the machine has.
+    /// The row's settings on `machine` are automatic: an automatic full search decided
+    /// them (marked), and the row is not hand-set on this server.
+    fn automatic_settings(machine: &str, row: &Generation, profile: &RowProfile) -> bool {
+        let hand_set = machine == LOCAL && !row.pools.is_empty();
+        !hand_set && profile.autobench
+    }
+
+    /// The automatic settings were searched under another lane count than the machine
+    /// has.
     pub(super) fn lanes_changed(&self, machine: &str, profile: &RowProfile) -> bool {
-        match (bench_number(profile, "lanes"), self.machine_lanes(machine)) {
+        match (record_number(profile, "lanes"), self.machine_lanes(machine)) {
             (Some(then), Some(now)) => then != now,
             _ => false,
         }
     }
 
-    /// The processor version a search asked for evidence answers to.
-    fn processor_version(&self, machine: &str) -> String {
+    /// The marked widths in `profile` are left out (rule 1): searched under another
+    /// lane count, and automatic benchmarks are on.
+    pub(super) fn widths_left_out(&self, machine: &str, profile: &RowProfile) -> bool {
+        self.settings.autobench && profile.autobench && self.lanes_changed(machine, profile)
+    }
+
+    /// For the admin payload: the machines (profile keys) where the marked widths of
+    /// `row` are left out now.
+    pub fn widths_left_out_on(&self, row: &Generation) -> HashSet<String> {
+        let recipe = row.output_affecting();
+        self.machines
+            .values()
+            .filter(|m| {
+                self.profiles
+                    .row(profile_key(&m.name), &row.id, Some(&recipe))
+                    .is_some_and(|p| self.widths_left_out(&m.name, &p))
+            })
+            .map(|m| profile_key(&m.name).to_string())
+            .collect()
+    }
+
+    /// The processor version a search asked again answers to.
+    pub(super) fn processor_version(&self, machine: &str) -> String {
         self.machine_by_name(machine)
             .map(|m| m.host.version.clone())
             .unwrap_or_default()
     }
 
-    /// Why the automatic full search is owed again for a stored result (None: it is
-    /// current). Read by [`Self::autobench_kind`], so it is owed through the ordinary
+    /// A search asked again ended unverified under this server's evidence version and
+    /// the machine's processor version now: nothing more is asked again there.
+    fn answered_unverified(&self, machine: &str, profile: &RowProfile) -> bool {
+        let Some(asked) = profile.evidence_asked.as_ref() else {
+            return false;
+        };
+        asked.get("evidence").and_then(Value::as_u64)
+            == Some(u64::from(bunko_proto::BENCH_EVIDENCE))
+            && asked.get("version").and_then(Value::as_str)
+                == Some(self.processor_version(machine).as_str())
+    }
+
+    /// Why the automatic full search is owed again for the pair (None: its settings
+    /// stand). Read by [`Self::autobench_kind`], so it is owed through the ordinary
     /// path.
     pub fn search_again_reason(
         &self,
@@ -96,26 +154,22 @@ impl Scheduler {
         row: &Generation,
         profile: &RowProfile,
     ) -> Option<&'static str> {
-        if !self.automatic_result(machine, row, profile) {
+        if !Self::automatic_settings(machine, row, profile)
+            || self.answered_unverified(machine, profile)
+        {
             return None;
         }
         if self.lanes_changed(machine, profile) {
             return Some(REASON_LANES);
         }
-        let current = u64::from(bunko_proto::BENCH_EVIDENCE);
-        if bench_evidence(profile) < current {
-            let asked = profile.evidence_asked.as_ref();
-            let answered = asked
-                .and_then(|a| a.get("evidence"))
-                .and_then(Value::as_u64)
-                == Some(current)
-                && asked.and_then(|a| a.get("version")).and_then(Value::as_str)
-                    == Some(self.processor_version(machine).as_str());
-            if !answered {
-                return Some(REASON_EVIDENCE);
-            }
+        if record_evidence(profile) < u64::from(bunko_proto::BENCH_EVIDENCE) {
+            return Some(REASON_EVIDENCE);
         }
-        None
+        let key = (profile_key(machine).to_string(), row.id.clone());
+        self.autobench
+            .refresh
+            .contains(&key)
+            .then_some(REASON_REFRESH)
     }
 
     /// Why the automatic benchmark of `row` on `machine` searches again now, for the
@@ -128,13 +182,10 @@ impl Scheduler {
         self.search_again_reason(machine, row, &profile)
     }
 
-    /// The search asked again for an older result's evidence ended unverified: the
-    /// processor cannot give this evidence. Not asked again until the evidence version
-    /// or the processor's version moves.
-    pub(super) fn evidence_search_unverified(&mut self, machine: &str, row: &Generation) {
-        if self.owed_reason(machine, row) != Some(REASON_EVIDENCE) {
-            return;
-        }
+    /// An automatic full search asked again ended unverified: the processor cannot give
+    /// this evidence. Nothing more is asked again there until the evidence version or
+    /// the processor's version moves.
+    pub(super) fn search_again_unverified(&mut self, machine: &str, row: &Generation) {
         let asked = json!({
             "evidence": bunko_proto::BENCH_EVIDENCE,
             "version": self.processor_version(machine),
@@ -148,90 +199,66 @@ impl Scheduler {
         );
     }
 
-    /// A refresh of `row` on the machine `pid` is due: automatic benchmarks on, nothing
-    /// owed for it (nor backing off), its stored automatic result current evidence and
-    /// older than [`REFRESH_AFTER_SECONDS`]. `asked`: also not asked for within the
-    /// first step of the failure backoff (a restart does not ask again at once).
-    pub(super) fn refresh_due(&self, pid: &str, row: &Generation, asked: bool) -> bool {
-        if !self.settings.autobench {
-            return false;
-        }
-        let Some(machine) = self.machines.get(pid) else {
-            return false;
-        };
-        let name = machine.name.clone();
-        if machine.local && !self.settings.local_processing {
-            return false;
-        }
-        let key = (profile_key(&name).to_string(), row.id.clone());
-        if self
-            .autobench
-            .failed
-            .get(&key)
-            .is_some_and(|r| self.mono() < r.not_before)
-        {
-            return false;
-        }
-        if self.autobench_kind(pid, row).is_some() {
-            return false;
-        }
+    /// The automatic settings of `row` on `machine` are due a refresh: older than
+    /// [`REFRESH_AFTER_SECONDS`], and no refresh asked for within the last day.
+    fn refresh_due(&self, machine: &str, row: &Generation) -> bool {
         let Some(profile) =
             self.profiles
-                .row(profile_key(&name), &row.id, Some(&row.output_affecting()))
+                .row(profile_key(machine), &row.id, Some(&row.output_affecting()))
         else {
             return false;
         };
-        if !self.automatic_result(&name, row, &profile)
-            || bench_evidence(&profile) < u64::from(bunko_proto::BENCH_EVIDENCE)
+        if !Self::automatic_settings(machine, row, &profile)
+            || self.answered_unverified(machine, &profile)
         {
             return false;
         }
         let now = self.now();
-        let at = profile
-            .bench
-            .as_ref()
-            .and_then(|b| b.get("at"))
-            .and_then(Value::as_str)
-            .and_then(bunko_sched::py::parse_iso_timestamp);
-        if at.is_none_or(|at| now - at < REFRESH_AFTER_SECONDS) {
-            return false;
-        }
-        !asked
-            || profile
-                .refresh_asked_at
-                .is_none_or(|t| now - t >= super::AUTOBENCH_RETRY_SECONDS)
+        let at = profile.auto_search.get("at").and_then(Value::as_f64);
+        at.is_some_and(|at| now - at > REFRESH_AFTER_SECONDS)
+            && profile.refresh_not_before.is_none_or(|t| now >= t)
     }
 
-    /// Ask for one refresh on each idle machine that has one due (rows in their listed
-    /// order). Behind everything else: only on a machine with no benchmark in its line,
-    /// no claim, no lane that found work, and no runnable row owed there.
+    /// Ask for the refresh of one row on each idle machine that has one due (rows in
+    /// their listed order). Idle as the quick estimate's follow-up search reads it
+    /// ([`Self::quick_machine_idle`]), after the library's first walk, with no row
+    /// there owing a search or backing off from one. From here it is the ordinary
+    /// automatic full search.
     pub(super) fn refresh_follow_up(&mut self) {
-        // Not before the library's work is known: an idle-looking machine during the
-        // first walk may have plenty to do.
-        if !self.settings.autobench || self.stopping || self.walking || self.waiting_for_library {
+        if !self.settings.autobench || self.stopping || self.walks == 0 {
             return;
         }
-        let now = self.mono();
+        let mono = self.mono();
         let machines: Vec<(String, String)> = self
             .machines
             .values()
             .filter(|m| m.connected() && !m.installing() && m.pause.is_none())
+            .filter(|m| !m.local || self.settings.local_processing)
             .map(|m| (m.pid.clone(), m.name.clone()))
             .collect();
         for (pid, name) in machines {
             if !self.quick_machine_idle(&name, &pid) {
                 continue;
             }
-            let key = profile_key(&name).to_string();
+            let profile = profile_key(&name).to_string();
+            // Its profile is read at most once a minute.
             if self
                 .autobench
                 .refresh_checked
-                .get(&key)
-                .is_some_and(|t| now - t < REFRESH_CHECK_SECONDS)
+                .get(&profile)
+                .is_some_and(|t| mono - t < REFRESH_CHECK_SECONDS)
             {
                 continue;
             }
-            self.autobench.refresh_checked.insert(key.clone(), now);
+            self.autobench.refresh_checked.insert(profile.clone(), mono);
+            let backing_off = self
+                .autobench
+                .failed
+                .iter()
+                .any(|((p, _), r)| *p == profile && mono < r.not_before);
+            if backing_off {
+                continue;
+            }
             let rows: Vec<Generation> = self
                 .enabled_rows()
                 .into_iter()
@@ -242,68 +269,18 @@ impl Scheduler {
             }) {
                 continue;
             }
-            let Some(row) = rows.into_iter().find(|r| self.refresh_due(&pid, r, true)) else {
+            let Some(row) = rows.into_iter().find(|r| self.refresh_due(&name, r)) else {
                 continue;
             };
-            self.refresh_request(&name, &row);
-        }
-    }
-
-    fn refresh_request(&mut self, machine: &str, row: &Generation) {
-        let key = (profile_key(machine).to_string(), row.id.clone());
-        self.profiles.set_row_value(
-            profile_key(machine),
-            &row.id,
-            Some(&row.output_affecting()),
-            "refresh_asked_at",
-            json!(self.now()),
-        );
-        let label = self
-            .machine_by_name(machine)
-            .map(|m| m.label())
-            .unwrap_or_default();
-        self.log(format!(
-            "Benchmarking {} on {label} again while it is idle: {}",
-            row.name,
-            reason_text(REASON_REFRESH)
-        ));
-        self.autobench.asked.insert(key.clone());
-        self.autobench.inflight.insert(key);
-        let req = BenchRequest {
-            key: row.id.clone(),
-            processor: machine.to_string(),
-            autobench: true,
-            reason: Some(REASON_REFRESH),
-            ..Default::default()
-        };
-        if let Err((_, body)) = self.bench_enqueue(req) {
-            self.log(format!(
-                "Could not benchmark {} on {label}: {}",
-                row.name,
-                body["error"].as_str().unwrap_or_default()
-            ));
-            self.autobench_settled(machine, &row.id, "refused");
-        }
-    }
-
-    /// Work comes first: a refresh queued or running on `machine` is cancelled (an
-    /// unfinished refresh changes nothing and is asked again after the backoff).
-    pub(super) fn refresh_yield(&mut self, machine: &str) {
-        let keys: Vec<String> = self
-            .bench
-            .lines
-            .get(machine)
-            .into_iter()
-            .flatten()
-            .filter(|r| super::bench::is_refresh(r))
-            .map(|r| r.key.clone())
-            .collect();
-        for key in keys {
-            self.log(format!(
-                "Benchmark of {} on {machine}: the idle-time search gives way to work",
-                self.row(&key).map_or(key.clone(), |r| r.name.clone())
-            ));
-            let _ = self.bench_cancel(&key, machine);
+            self.profiles.set_row_value(
+                &profile,
+                &row.id,
+                Some(&row.output_affecting()),
+                "refresh_not_before",
+                json!(self.now() + REFRESH_AGAIN_SECONDS),
+            );
+            self.autobench.refresh.insert((profile, row.id.clone()));
+            self.want_autobench(&pid, &row);
         }
     }
 }

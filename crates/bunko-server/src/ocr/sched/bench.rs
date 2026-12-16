@@ -45,16 +45,9 @@ pub struct BenchRequest {
     /// The quick first estimate ([`super::quick`]): asked for by the scheduler alone
     /// (`autobench`), never through the API, of the saved row as the machine runs it.
     pub quick: bool,
-    /// An automatic full search that searches a stored result again: why
-    /// ([`super::search_again`]); shown, and a refresh never holds the queue.
+    /// An automatic full search that searches automatic settings again: why
+    /// ([`super::search_again`]), shown on the admin page.
     pub reason: Option<&'static str>,
-}
-
-/// A refresh ([`super::search_again`]): it never holds its machine's queue, and work
-/// there cancels it.
-pub(super) fn is_refresh(run: &BenchRun) -> bool {
-    run.data.get("search_reason").and_then(Value::as_str)
-        == Some(super::search_again::REASON_REFRESH)
 }
 
 /// One queued or running benchmark.
@@ -729,10 +722,6 @@ impl Scheduler {
         if !has_archive(&self.library()) {
             return Err(bench_error(400, EMPTY_LIBRARY));
         }
-        // Any other benchmark there goes before an idle-time refresh.
-        if req.reason != Some(super::search_again::REASON_REFRESH) {
-            self.refresh_yield(&machine);
-        }
         // A benchmark by hand takes the place of the row's first estimate there (queued
         // or running): the estimate goes as it is queued, and the machine stays held.
         let replaces = self
@@ -1018,15 +1007,7 @@ impl Scheduler {
     /// `paused_for_benchmark()`: the head of the global line (`quick`: a first estimate,
     /// after which the machine's volumes start).
     pub fn paused_for_benchmark(&self) -> Option<Value> {
-        // An idle-time refresh pauses nothing.
-        let (key, machine) = self.bench.order.iter().find(|(k, m)| {
-            !self
-                .bench
-                .lines
-                .get(m)
-                .and_then(|l| l.iter().find(|r| &r.key == k))
-                .is_some_and(is_refresh)
-        })?;
+        let (key, machine) = self.bench.order.first()?;
         let quick = self
             .bench
             .lines
@@ -1175,13 +1156,11 @@ impl Scheduler {
         // another head too (an automatic one cancelled while it waited for the work to
         // drain); an automatic one (the first or a retry) only stops new work starting.
         let holds = self.bench.holding.contains_key(machine);
-        // An idle-time refresh holds nothing: work that comes cancels it.
-        let refresh = is_refresh(&run);
-        if !holds && !refresh {
+        if !holds {
             self.hold_queue(machine);
         }
         let starts = !run.sent && !run.building;
-        if !refresh && (!holds || (!run.autobench && starts)) {
+        if !holds || (!run.autobench && starts) {
             let preempted = if run.autobench {
                 Vec::new()
             } else {
@@ -1315,10 +1294,6 @@ impl Scheduler {
         let Some(row) = self.row(&run.row.id) else {
             return Some("its row is disabled or gone".into());
         };
-        if is_refresh(run) {
-            return (!self.refresh_due(pid, row, false))
-                .then(|| "its stored result needs no refresh there now".into());
-        }
         let Some(kind) = self.autobench_kind(pid, row) else {
             return Some("nothing is owed there any more".into());
         };
@@ -1678,10 +1653,13 @@ impl Scheduler {
             } else {
                 state
             };
+            // A search asked again that could only answer unverified: nothing more is
+            // asked again of this processor version ([`super::search_again`]).
             if settled == "unproven"
                 && run.data.get("outcome").and_then(Value::as_str) == Some("unverified")
+                && run.data.get("search_reason").is_some_and(Value::is_string)
             {
-                self.evidence_search_unverified(machine, &run.row);
+                self.search_again_unverified(machine, &run.row);
             }
             self.autobench_settled(machine, &run.row.id, settled);
         }
@@ -1786,39 +1764,41 @@ impl Scheduler {
                 ),
             );
         }
-        // What makes it current later ([`super::search_again`]): the evidence it was
-        // checked against and the lanes it was searched under.
-        bench.insert("evidence".into(), json!(bunko_proto::BENCH_EVIDENCE));
-        if let Some(lanes) = self.machine_lanes(&run.machine) {
-            bench.insert("lanes".into(), json!(lanes));
-        }
         let recipe = run.row.output_affecting();
         self.profiles
             .set_bench(profile_key(&run.machine), &run.key, &bench, Some(&recipe));
-        if run.autobench && !run.precision_only && best.get("same_as_spec") == Some(&json!(true)) {
-            // The row's own settings won: an earlier automatic winner (a device it
-            // chose, widths) is not left standing.
-            self.profiles
-                .clear_auto_pools(profile_key(&run.machine), &run.key, Some(&recipe));
-        } else if run.autobench && !run.precision_only {
-            let mut pools = Map::new();
-            for t in crate::ocr::profiles::POOL_TABLES {
-                pools.insert(
-                    t.into(),
-                    best.get(t)
-                        .filter(|v| v.is_object())
-                        .cloned()
-                        .unwrap_or(json!({})),
+        if run.autobench && !run.precision_only {
+            // The automatic settings and what decided them, in one write
+            // ([`super::search_again`]): an earlier automatic winner (a device it chose,
+            // widths) is replaced, or cleared when the row's own settings won.
+            let search = self.auto_search_record(&run.machine);
+            if best.get("same_as_spec") == Some(&json!(true)) {
+                self.profiles.clear_auto_pools(
+                    profile_key(&run.machine),
+                    &run.key,
+                    Some(&recipe),
+                    &search,
+                );
+            } else {
+                let mut pools = Map::new();
+                for t in crate::ocr::profiles::POOL_TABLES {
+                    pools.insert(
+                        t.into(),
+                        best.get(t)
+                            .filter(|v| v.is_object())
+                            .cloned()
+                            .unwrap_or(json!({})),
+                    );
+                }
+                self.profiles.set_pools_marked(
+                    profile_key(&run.machine),
+                    &run.key,
+                    &pools,
+                    Some(&recipe),
+                    true,
+                    Some(&search),
                 );
             }
-            self.profiles.set_pools(
-                profile_key(&run.machine),
-                &run.key,
-                &pools,
-                Some(&recipe),
-                true,
-                true,
-            );
         }
     }
 
@@ -2569,9 +2549,11 @@ impl Scheduler {
     }
 
     /// `_autobench_settled`.
-    pub(super) fn autobench_settled(&mut self, machine: &str, gid: &str, state: &str) {
+    fn autobench_settled(&mut self, machine: &str, gid: &str, state: &str) {
         let key = (profile_key(machine).to_string(), gid.to_string());
         self.autobench.inflight.remove(&key);
+        // An asked-for refresh is answered either way (not asked again within the day).
+        self.autobench.refresh.remove(&key);
         if state == "done" {
             self.autobench.failed.remove(&key);
             // The full search is the answer: an estimate is no longer shown.
@@ -2618,6 +2600,9 @@ impl Scheduler {
             let pid = self.machine_by_name(&machine).map(|m| m.pid.clone());
             let row = self.row(&gid).cloned();
             let (Some(pid), Some(row)) = (pid, row) else {
+                self.autobench
+                    .refresh
+                    .remove(&(profile.clone(), gid.clone()));
                 self.autobench.inflight.remove(&(profile, gid));
                 continue;
             };

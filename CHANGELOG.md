@@ -4,17 +4,21 @@
 
 ### Changed
 - **Automatic tuning looks at its own results again.** With `ocr.autobench` on (the
-  default), a machine's stored tuning is no longer kept forever:
-  - When a machine's number of lanes changes, its tuning is searched again, and the
-    worker counts found for the old number are not used meanwhile.
-  - Tuning made by an older version's benchmark is searched again once after the
-    update. The old settings keep working until the new search has finished and been
-    checked, and the new result replaces them, a device choice included.
-  - Tuning older than 30 days is searched again when the machine has nothing else to
-    do. That search never holds work: anything that arrives cancels it, and it is
-    tried again later.
+  default), a machine's automatic tuning is no longer kept forever. Each case below
+  runs the usual automatic benchmark again:
+  - When a machine's number of lanes changes. The worker counts found for the old
+    number are not used meanwhile, and the admin page shows the ones in force.
+  - When the tuning was checked by older benchmark evidence than this server asks
+    for, which includes all tuning from before this release. The old settings keep
+    working until a new result has been checked, and that result then replaces them,
+    a device choice included. A processor that cannot give the newer evidence is not
+    asked again until it is updated.
+  - When the tuning is more than 30 days old. This happens only while the machine
+    has nothing else to do, and at most once a day. Work that arrives meanwhile waits
+    for it, as for any automatic benchmark.
   - The admin page says why an automatic benchmark runs again. Settings you set
-    yourself are never changed.
+    yourself are never changed, and a benchmark you run by hand does not count as a
+    new automatic search.
 - **Preset cards now compare relative speed and coverage.** The OCR preset picker
   (setup, setup again and the admin page) says what each preset adds and shows its
   processing time on a CPU and on a GPU as steps relative to the other presets; the

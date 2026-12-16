@@ -4271,7 +4271,7 @@ function benchSearchReason(live) {
     switch (live && live.search_reason) {
         case 'lanes': return ' (its lanes changed since its last search)';
         case 'evidence': return ' (its last search was made by an older benchmark)';
-        case 'refresh': return ' (its last search is over 30 days old; it gives way to any work)';
+        case 'refresh': return ' (its last search is over 30 days old)';
         default: return '';
     }
 }
@@ -4452,10 +4452,12 @@ function benchProgressAllHtml(row, index) {
 // One machine's part of an All run, in a few words.
 function benchShortState(live) {
     if (live.state === 'done') return 'done';
-    if (live.state === 'queued') return 'queued, ' + benchOrdinal(live.position || 1) + ' in line';
+    // An automatic search asked again says why, as the one-machine view does.
+    const why = live.autobench ? benchSearchReason(live) : '';
+    if (live.state === 'queued') return 'queued, ' + benchOrdinal(live.position || 1) + ' in line' + why;
     const where = benchPhase(live);
     if (benchIsQuick(live)) return 'measuring a first estimate (' + where.time + ')';
-    return where.head.replace(/…$/, '').toLowerCase() + ' (' + where.time + ')';
+    return where.head.replace(/…$/, '').toLowerCase() + ' (' + where.time + ')' + why;
 }
 
 function benchHeadlineRate(result) {

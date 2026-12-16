@@ -456,9 +456,10 @@ counts. Every read carries `status` (`verified`, `incomplete`, `unverified` or
 verified, not precision-only, the row's recipe unchanged, the machine connected
 and the same; the admin page asks the server again when Apply is clicked. Apply
 then replaces the machine's whole pool table; an automatic benchmark writes pools
-only where the machine has none of its own: pools an earlier automatic benchmark
-wrote (`pools_autobench`) are replaced, and a winner equal to the row's own settings
-removes them, so an old automatic choice (a device, widths) is never left standing.
+only where the machine has none of its own: pools an earlier automatic full search
+wrote (marked by `pools_autobench`) are replaced, and a winner equal to the row's
+own settings removes them, so an old automatic choice (a device, widths) is never
+left standing. Either way the marker records that search (see Searching again).
 
 **Mixed versions.** The bench op says which evidence the library checks
 (`evidence: 1`). To an older library a processor reports a search that did not
@@ -467,8 +468,10 @@ processor's `bench_done` carries no evidence: it is shown as unverified, never
 stored, and its autobench counts as failed. A failed automatic benchmark is asked
 for again after 10 minutes, doubling with each failure in a row up to 6 hours, at
 once when the settings change or the processor comes back as another machine
-(another version or card); the row runs untuned there meanwhile, and the run
-statistics that leaves are no benchmark. A benchmark by hand always runs when it
+(another version or card); after a failed first search the row runs untuned there
+meanwhile, and the run statistics that leaves are no benchmark. A failed search of
+existing automatic settings leaves them in force, and an unverified answer to one
+is not asked again of that processor version (see Searching again). A benchmark by hand always runs when it
 reaches the front of its machine's line, and then cancels the work running there,
 also when an automatic one ahead of it was holding the machine (a line holds its
 machine once, however many benchmarks it runs). An automatic benchmark (the first
@@ -509,33 +512,42 @@ measured afresh. While a run waits for its machine, the benchmark API shows it
 as queued (`waiting_for_machine`) and cancels it, and a server that stops ends
 every such run and removes its sample.
 
-**Searching again.** A stored automatic result is not trusted forever. The
-profile's summary records the benchmark evidence it was checked against
-(`evidence`) and the machine's lane count when it was searched (`lanes`:
-`ocr.concurrency` here, `max_sessions` on a processor). With `ocr.autobench` on,
-the full search is asked for again, by itself, for a pair whose result is
-automatic (not hand-set on this server, and its stored pools none or automatic):
-- *Lanes changed.* It is owed like a first benchmark (a quick estimate first where
-  the processor offers one). Meanwhile the widths and queue sizes it found are not
-  used: the row's own tables apply, so the derived widths and anything the owner
-  set. Its device choice stays.
-- *An older benchmark made it* (an `evidence` below what this server checks;
-  results stored before the field existed count as older). It is owed once. Its
-  pools stay in force until a verified result replaces them. A processor that
-  cannot give the evidence (its answer is unverified) is not asked again until its
-  version, or the evidence version, changes; the profile row records that ask as
-  `evidence_asked`. Other failures retry on the usual backoff.
-- *It is older than 30 days.* It is searched again only when its machine is idle:
-  not held, nothing in its benchmark line, no claim out, every lane found no work,
-  no row owed there, and not during the library's first walk. Such a refresh holds
-  nothing: a claim on that machine, or any other benchmark asked there, cancels it
-  first. A cancelled, failed or unproven refresh changes nothing (results are
-  stored only when verified) and is tried at a later idle moment after the usual
-  backoff; `refresh_asked_at` on the profile row keeps a restart from asking again
-  within 10 minutes.
+**Searching again.** Automatic settings are not trusted forever. What the rules
+judge is the record of the automatic full search that last decided them, kept in
+the `pools_autobench` object beside them: `evidence` (the benchmark evidence it
+was checked against), `lanes` (`ocr.concurrency` here, `max_sessions` on a
+processor) and `at` (epoch seconds). Only an automatic full search that stored,
+replaced or cleared the automatic settings writes it, in the same profile write.
+A benchmark by hand and a precision-only one never touch it, and precision
+clean-up, which deletes the `bench` summary, leaves it. A verified benchmark by
+hand on a row with no marked settings still counts as searched, as before. Marked
+settings with no record (every profile written before it was kept) read as the
+oldest evidence. With `ocr.autobench` on, for a pair whose settings are marked
+and not hand-set on this server, the automatic full search is owed again
+(`autobench_kind` says `full`):
+- *Lanes changed.* Owed like a first benchmark (a quick estimate first where the
+  processor offers one). Meanwhile the marked widths and queue sizes are left out
+  at session open and in the admin payload, so the row's own tables apply, the
+  derived widths and anything the owner set. The device choice stays.
+- *Older evidence* (a recorded `evidence` below the server's, or none). Owed once.
+  The settings stay in force until a verified result replaces them.
+- *Older than 30 days.* Asked for only by the idle follow-up, not by a claim. The
+  machine must be idle as the quick estimate's follow-up reads it (not held, its
+  benchmark line empty, no claim out, every lane found no work), the library's
+  first walk must have finished, and no row there may owe a search or be backing
+  off from one. The ask writes `refresh_not_before` (a day ahead) on the profile
+  row, so a refresh is asked at most once a day, across restarts too. A verified
+  result clears it.
 
-The admin page's running benchmark and the log say which of these applies
-(`search_reason`: `lanes`, `evidence` or `refresh`).
+Whatever the reason, after an unverified answer to a search asked again, the
+profile row records `evidence_asked: {evidence, version}`, and nothing more is
+asked again of that processor version at that evidence version. A completed ask
+counts as asked only while the machine keeps the lanes and processor version it
+had then, so a later reason (a lane change during a long scan) is asked for. From
+there each is the ordinary automatic full search: the same queue, hold, watchdog,
+backoff, pause and update behaviour. The admin page and the log name the reason
+(`search_reason`: `lanes`, `evidence` or `refresh`), also in the all-machines
+view.
 
 **First estimate.** A processor that lists `quick` in `HostInfo.bench_modes`
 (remote register, worker hello and this server's own OCR all carry it) gets the
