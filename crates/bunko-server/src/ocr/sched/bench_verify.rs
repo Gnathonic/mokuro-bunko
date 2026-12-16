@@ -156,7 +156,7 @@ fn check(asked: &Asked<'_>, heard: &Heard<'_>) -> Result<Option<Accepted>, Strin
             // An older processor: it may have timed a GPU while its library was still
             // doing its one-time work, and stored a choice that makes the machine slower.
             return Err(
-                "the processor is older than this library (its search may time a GPU before it is warm): the numbers are shown, nothing is kept; update the processor"
+                "the processor is older than this library (its search may time a GPU on its first pass): the numbers are shown, nothing is kept; update the processor"
                     .into(),
             );
         }
