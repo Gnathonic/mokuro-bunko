@@ -753,6 +753,7 @@ dependencies = [
  "tracing",
  "unicode-normalization",
  "ureq",
+ "windows-sys 0.61.2",
  "zip 9.9.0",
 ]
 

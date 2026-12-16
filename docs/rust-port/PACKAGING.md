@@ -147,10 +147,13 @@ Why these choices:
   fetches the release archive from GitHub, checks it against a pinned sha256 (archive and
   library), and the library goes into the executable with `include_bytes!`;
   `bunko_ocr::runtime::library` loads it with ort's `load-dynamic` the first time
-  anything asks for ONNX Runtime: on Linux from a memory file (`memfd_create`; a cache
-  file if the kernel refuses executable memory files), on Windows from
-  `%LOCALAPPDATA%\mokuro-bunko\onnxruntime\` (checked against its digest before every
-  load; its C++ runtime DLLs are among the ones the zip bundles beside the program). So
+  anything asks for ONNX Runtime: on Linux from a memory file (`memfd_create`, opened
+  through `/proc/self/fd`; where the kernel refuses either, the error says which and OCR
+  with ONNX models is unavailable there, with no fallback), on Windows from
+  `%LOCALAPPDATA%\mokuro-bunko\onnxruntime\` (held open against writes and deletion
+  from its digest check until it is loaded, loaded first with `LoadLibraryExW` searching
+  only the program's folder and System32 for its C++ runtime DLLs, which the zip bundles
+  beside the program). So
   the download layout, install.sh, the updater and the Docker images are unchanged, and
   in-place updates from older releases (whose updaters install only the executables)
   bring the library along. The Linux library needs glibc 2.27 and the system

@@ -56,11 +56,12 @@ out=$(run doctor 2>&1) || {
 	exit 1
 }
 echo "$out"
-# A full build must have loaded ONNX Runtime, not skipped it.
-if echo "$out" | grep -q 'Build: full'; then
-	echo "$out" | grep -E 'PASS +ONNX Runtime: [0-9]' >/dev/null || {
-		echo "ONNX Runtime did not load under -cpu $cpu" >&2
+# Only the full build carries ONNX Runtime: anything else is the wrong binary. It must
+# have loaded it, not skipped it.
+for line in 'PASS +Build: full' 'PASS +ONNX Runtime: [0-9]'; do
+	echo "$out" | grep -E "$line" >/dev/null || {
+		echo "no '$line' line under -cpu $cpu: not the full build, or ONNX Runtime did not load" >&2
 		exit 1
 	}
-fi
+done
 echo "OK: starts and loads its runtime on a baseline x86-64 CPU"

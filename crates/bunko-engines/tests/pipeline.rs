@@ -635,3 +635,53 @@ fn a_text_box_need_without_a_pack_is_the_cpu() {
         assert_eq!(st.missing_host_files, ["nar-small/vocabulary"]);
     }
 }
+
+/// C1 + I7: on an x86-64 CPU without AVX2 and FMA (`cpu_runs_packs` false) the Vulkan
+/// pack is never opened, even with `ocr.backend: vulkan` (the refusal instead of a
+/// crash while loading its code), and a libtorch row's need is the CPU refusal (which
+/// callers skip) rather than "no pack"; the text-box rows still read on the CPU.
+#[test]
+fn a_cpu_without_avx2_opens_no_vulkan_pack_and_refuses_the_libtorch_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    for backend in [Backend::Vulkan, Backend::Auto] {
+        let mut config = EngineConfig::new(tmp.path().join("models"), backend);
+        config.cpu_runs_packs = false;
+        let p = EnginePipeline::new(config);
+        let Err(err) = p.vulkan() else {
+            panic!("refused");
+        };
+        assert!(err.contains(bunko_ocr::models::CPU_REFUSAL), "{err}");
+        assert!(p.vulkan_pairings().is_empty());
+        let report = p.vulkan_report();
+        assert_eq!(report.error.as_deref(), Some(err.as_str()));
+        // The ONNX recognizers of `onnx-vlm` (unreleased) run on any CPU.
+        if !cfg!(feature = "onnx-vlm") {
+            let Err(need) = p.need_for("hayai-nova", "auto-accuracy") else {
+                panic!("refused");
+            };
+            assert!(need.contains(bunko_ocr::models::CPU_REFUSAL), "{need}");
+        }
+    }
+    let mut config = EngineConfig::new(tmp.path().join("models"), Backend::Auto);
+    config.cpu_runs_packs = false;
+    let p = EnginePipeline::new(config);
+    #[cfg(feature = "nc-models")]
+    assert_eq!(
+        p.need_for("nar-small", "auto-accuracy").unwrap().device,
+        "cpu"
+    );
+    let unknown = match p.need_for("no-such-engine", "auto-accuracy") {
+        Err(e) => e,
+        Ok(_) => panic!("an unknown engine has no need"),
+    };
+    assert!(
+        !unknown.contains(bunko_ocr::models::CPU_REFUSAL),
+        "{unknown}"
+    );
+    // A CPU that runs the packs: the reason is the missing pack, not the CPU.
+    let p = EnginePipeline::new(EngineConfig::new(tmp.path().join("models"), Backend::Auto));
+    let Err(need) = p.need_for("hayai-nova", "auto-accuracy") else {
+        panic!("no pack here");
+    };
+    assert!(!need.contains(bunko_ocr::models::CPU_REFUSAL), "{need}");
+}

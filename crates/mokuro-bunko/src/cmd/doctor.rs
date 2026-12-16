@@ -402,6 +402,10 @@ fn check_vulkan(
         return None;
     }
     if let Some(e) = &r.error {
+        // A CPU without AVX2 and FMA: the pack is never opened here; say why.
+        if e.contains(bunko_ocr::models::CPU_REFUSAL) {
+            return Some(Check::info("Vulkan runtimes", e.clone()));
+        }
         return wanted.map(|why| {
             Check::warn(
                 "Vulkan runtimes",
@@ -496,12 +500,19 @@ fn check_backend(target: &crate::ocr_target::OcrTarget) -> Check {
     // No enabled row needs a pack here (ppocr-manga, and on the CPU the text-box
     // engines, read without it): a pack that will not open is only clutter, and
     // install-ocr would install nothing (or a pack nothing uses).
-    let needed = super::install_ocr::needs_backend(target, want.variant);
-    const NOT_NEEDED: &str = "not needed by the enabled rows here (ppocr-manga, and on the CPU the text-box engines, read without it)";
+    let needed = super::install_ocr::needs_backend(target, want.variant, &hw);
+    // No GPU for a pack here, and a CPU without AVX2/FMA: the cpu pack's code does not
+    // run on it, so a pack would not help (the ONNX Runtime engines need none).
+    let old_cpu = want.variant == "cpu" && hw.cpu_below_v3;
+    let not_needed = if old_cpu {
+        "of no use on this CPU: it has no AVX2 and FMA, which hayai-nova and paddle-manga need on the CPU; ppocr-manga, charspot-small and nar-small run here without one"
+    } else {
+        "not needed by the enabled rows here (ppocr-manga, and on the CPU the text-box engines, read without it)"
+    };
     let unneeded = |detail: String, dir: &Path| {
         Check::warn(
             "OCR backend",
-            format!("{detail}; a backend pack is {NOT_NEEDED}"),
+            format!("{detail}; a backend pack is {not_needed}"),
             Some(format!(
                 "The pack is not used and can be removed: delete {}",
                 dir.display()
@@ -521,18 +532,7 @@ fn check_backend(target: &crate::ocr_target::OcrTarget) -> Check {
         if !needed {
             return Check::pass(
                 "OCR backend",
-                format!("no backend pack installed; one is {NOT_NEEDED}"),
-            );
-        }
-        // No GPU for a pack here, and a CPU without AVX2/FMA: the cpu pack would not
-        // help (its packages need x86-64-v3); the ONNX Runtime engines need no pack.
-        if want.variant == "cpu" && !bunko_ocr::models::cpu_runs_torch_packages() {
-            return Check::pass(
-                "OCR backend",
-                "no backend pack: this CPU has no AVX2 and FMA, which hayai-nova and \
-                 paddle-manga need on the CPU, so the cpu pack would not run them; \
-                 ppocr-manga, charspot-small and nar-small run here without one"
-                    .to_string(),
+                format!("no backend pack installed; one is {not_needed}"),
             );
         }
         return Check::warn(
@@ -581,6 +581,9 @@ fn check_backend(target: &crate::ocr_target::OcrTarget) -> Check {
     // A pack of a release this build opens (abi::OLDEST_PACK_RELEASE up to this one).
     let opens =
         bunko_engines::torch::abi::release_opens_pack(&m.bunko_version, bunko_core::VERSION);
+    if old_cpu && pinned.is_none() {
+        return unneeded(detail, &dir);
+    }
     if !needed && pinned.is_none() && (!opens || !pack_complete(&dir, &m)) {
         return unneeded(
             format!(
@@ -843,6 +846,11 @@ fn package_row(engine: &str, status: Result<bunko_engines::PackageStatus, String
         Err(e) if textbox => PackageRow::OnCpu(format!(
             "{engine} reads on the CPU: {e} (see the Models check)"
         )),
+        // A CPU it cannot run on (no AVX2 and FMA) and no GPU here: skipped, not a
+        // package to install (only a GPU or another processor runs it).
+        Err(e) if e.contains(bunko_ocr::models::CPU_REFUSAL) => {
+            PackageRow::OnCpu(format!("{engine} skipped: {e}"))
+        }
         Err(e) => PackageRow::Cannot(format!("{engine}: {e}")),
     }
 }
@@ -1333,6 +1341,21 @@ mod library_ocr_tests {
     /// does not open is a warning that it can go, not "Run install-ocr" (which installs
     /// nothing, or a pack nothing uses); no pack at all passes.
     #[cfg(feature = "nc-models")]
+    /// I8: a row this CPU cannot run (no AVX2 and FMA, no GPU) is a skipped note, not a
+    /// "NOT RUNNABLE HERE" failure that advises installing a pack.
+    #[test]
+    fn a_cpu_refused_row_is_skipped_not_a_package_to_install() {
+        let refusal = bunko_ocr::models::cpu_torch_refusal("hayai-nova");
+        match package_row("hayai-nova", Err(refusal.clone())) {
+            PackageRow::OnCpu(s) => assert!(s.contains(&refusal), "{s}"),
+            _ => panic!("a CPU refusal must not be a package to install"),
+        }
+        assert!(matches!(
+            package_row("hayai-nova", Err("no compiled package".into())),
+            PackageRow::Cannot(_)
+        ));
+    }
+
     #[test]
     fn a_pack_no_row_needs_is_no_failure() {
         let dir = tempfile::tempdir().unwrap();
@@ -1352,7 +1375,11 @@ mod library_ocr_tests {
             library: Some(crate::cfgfile::load_effective_quiet(&config).unwrap()),
             reason: String::new(),
         };
-        assert!(!crate::cmd::install_ocr::needs_backend(&target, "cpu"));
+        assert!(!crate::cmd::install_ocr::needs_backend(
+            &target,
+            "cpu",
+            &crate::hwdetect::Hardware::default()
+        ));
         let c = check_backend(&target);
         assert!(c.status == Status::Pass, "{}", c.detail);
         assert!(

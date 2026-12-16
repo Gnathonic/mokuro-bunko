@@ -45,12 +45,14 @@ pub type Installer = crate::ocr_install::Installer;
 #[cfg(feature = "ocr")]
 pub fn engine_config(config: &bunko_core::Config) -> bunko_engines::EngineConfig {
     bunko_engines::EngineConfig {
-        models_dir: config.storage.layout().models(),
-        backend: bunko_engines::Backend::parse(config.ocr.effective_backend()),
         jobs: config.ocr.concurrency.max(1) as usize,
         generator: format!("mokuro-bunko {}", bunko_core::VERSION),
         fallback_backends: crate::ocr_target::shipped_backends().into_iter().collect(),
         vulkan_backends: config.ocr.vulkan_backends.clone(),
+        ..bunko_engines::EngineConfig::new(
+            config.storage.layout().models(),
+            bunko_engines::Backend::parse(config.ocr.effective_backend()),
+        )
     }
 }
 

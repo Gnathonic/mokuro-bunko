@@ -77,7 +77,7 @@ fn main() {
 
 /// The library and notices in `out`, from the cached (or freshly downloaded) archive.
 fn prepare(dist: &Dist, out: &Path) -> Result<(), String> {
-    let archive = cached_archive(dist)?;
+    let bytes = cached_archive(dist)?;
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let root = dist
         .archive
@@ -91,7 +91,6 @@ fn prepare(dist: &Dist, out: &Path) -> Result<(), String> {
     for n in NOTICES {
         wanted.push((format!("{root}/{n}"), out.join(n)));
     }
-    let bytes = std::fs::read(&archive).map_err(|e| format!("{}: {e}", archive.display()))?;
     let mut found = 0;
     let mut take = |name: &str, data: &mut dyn Read| -> Result<(), String> {
         if let Some((_, dest)) = wanted.iter().find(|(n, _)| n == name) {
@@ -156,8 +155,10 @@ fn lib_file_name(dist: &Dist) -> &'static str {
     }
 }
 
-/// The archive, verified, from the cache folder; downloaded there first when missing.
-fn cached_archive(dist: &Dist) -> Result<PathBuf, String> {
+/// The archive's bytes, verified, from the cache folder; downloaded there first when
+/// missing. The bytes returned are the ones that were checked (the file is not read a
+/// second time).
+fn cached_archive(dist: &Dist) -> Result<Vec<u8>, String> {
     let dir = match std::env::var_os("BUNKO_ORT_CACHE").filter(|v| !v.is_empty()) {
         Some(d) => PathBuf::from(d),
         None => user_cache()
@@ -168,7 +169,7 @@ fn cached_archive(dist: &Dist) -> Result<PathBuf, String> {
     println!("cargo:rerun-if-changed={}", path.display());
     if let Ok(bytes) = std::fs::read(&path) {
         if sha256(&bytes) == dist.archive_sha256 {
-            return Ok(path);
+            return Ok(bytes);
         }
         println!(
             "cargo:warning=cached {} does not match its digest; downloading it again",
@@ -191,7 +192,7 @@ fn cached_archive(dist: &Dist) -> Result<PathBuf, String> {
     let tmp = dir.join(format!(".{}.{}", dist.archive, std::process::id()));
     std::fs::write(&tmp, &bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(path)
+    Ok(bytes)
 }
 
 /// [`download_once`], tried up to four times: GitHub's release downloads answer with an

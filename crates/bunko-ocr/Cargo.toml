@@ -65,6 +65,11 @@ ort = { workspace = true, features = ["load-dynamic"] }
 # memfd_create: the Linux library is loaded from memory, never written to disk.
 libc = "0.2"
 
+[target.'cfg(all(target_arch = "x86_64", target_os = "windows", target_env = "msvc"))'.dependencies]
+# The Windows library is loaded first with a restricted dependency search (LoadLibraryExW),
+# from a file held open against writes until it is loaded.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader"] }
+
 [build-dependencies]
 # Fetching and unpacking Microsoft's ONNX Runtime archive (build.rs; x86_64 Windows and
 # Linux only). ureq's features match ort-sys's own build download, so it builds once.

@@ -8,11 +8,15 @@
 //! for baseline x86-64 and chooses its fast kernels from CPUID at run time.
 //!
 //! * Linux: the library goes into an anonymous memory file (`memfd_create`) and is opened
-//!   from there, so nothing is written to disk. Where the kernel refuses executable memory
-//!   files, it falls back to the cache file below.
+//!   through `/proc/self/fd`, so nothing is written to disk. There is no other way: where
+//!   the kernel refuses the memory file, its executable mapping or `/proc`, the error says
+//!   which, and OCR with ONNX models is unavailable on that system.
 //! * Windows: it is written once to `%LOCALAPPDATA%\mokuro-bunko\onnxruntime\`, named by
-//!   version and digest, and checked against that digest before every load. Its C++
-//!   runtime DLLs come from beside the program, as the program's own do.
+//!   version and digest. Before every load the file is opened with writes and deletion
+//!   shared to nobody, checked against that digest through that handle, and held so until
+//!   it is loaded. It is loaded first with `LoadLibraryExW`, its dependencies (the C++
+//!   runtime DLLs) searched for only beside the program and in System32, and stays
+//!   loaded; `ort` then gets the same path.
 //!
 //! Every other target links ort-sys's static build, and [`ensure`] has nothing to do.
 //!
@@ -59,7 +63,8 @@ pub fn ensure() -> Result<()> {
             std::sync::OnceLock::new();
         LOADED.get_or_init(embedded::load).clone().map_err(|e| {
             Error::Invalid(format!(
-                "ONNX Runtime {} could not be loaded: {e}",
+                "ONNX Runtime {} could not be loaded: {e}. OCR with ONNX models is \
+                 unavailable on this system",
                 version()
             ))
         })
@@ -73,170 +78,247 @@ pub fn ensure() -> Result<()> {
 
 #[cfg(bunko_ort_embedded)]
 mod embedded {
-    use std::path::{Path, PathBuf};
-
-    use sha2::{Digest, Sha256};
-
     /// The library, as build.rs left it.
     #[cfg(windows)]
     static LIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/onnxruntime/onnxruntime.dll"));
     #[cfg(not(windows))]
     static LIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/onnxruntime/libonnxruntime.so"));
+    #[cfg(any(test, windows))]
     const SHA256: &str = env!("BUNKO_ORT_SHA256");
     const VERSION: &str = env!("BUNKO_ORT_VERSION");
 
-    pub(super) fn load() -> Result<(), String> {
-        let path = place()?;
-        ort::init_from(&path).map(drop).map_err(|e| e.to_string())?;
-        tracing::debug!(path = %path.display(), "ONNX Runtime {VERSION} loaded");
-        Ok(())
-    }
-
-    /// A path the library can be opened from.
-    fn place() -> Result<PathBuf, String> {
-        #[cfg(target_os = "linux")]
-        match memfd() {
-            Ok(p) => return Ok(p),
-            Err(e) => tracing::debug!("ONNX Runtime: no memory file ({e}); using the cache folder"),
-        }
-        cache_file()
-    }
-
-    /// Linux: an anonymous memory file holding the library, as `/proc/self/fd/<n>`. The
-    /// descriptor stays open for the life of the process (the loader maps it once; the
-    /// path must stay valid until then, and a few dozen bytes of kernel state are cheap).
     #[cfg(target_os = "linux")]
-    fn memfd() -> Result<PathBuf, String> {
-        use std::io::Write;
-        use std::os::fd::FromRawFd;
-        const MFD_EXEC: libc::c_uint = 0x10;
-        let name = c"onnxruntime";
-        // MFD_EXEC (Linux 6.3+) says plainly that the file will be mapped executable;
-        // older kernels refuse the flag, so try without it then.
-        // SAFETY: `name` is a NUL-terminated string; the flags are plain integers.
-        let mut fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | MFD_EXEC) };
-        if fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
-            // SAFETY: as above.
-            fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
-        }
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
-        // SAFETY: `fd` is a fresh descriptor this function owns.
-        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-        file.write_all(LIB).map_err(|e| e.to_string())?;
-        let path = PathBuf::from(format!("/proc/self/fd/{fd}"));
-        if !path.exists() {
-            return Err("/proc is not mounted".into());
-        }
-        // Kept open: see the doc comment.
-        std::mem::forget(file);
-        Ok(path)
+    pub(super) use linux::load;
+    #[cfg(windows)]
+    pub(super) use windows::load;
+
+    #[cfg(any(test, windows))]
+    fn digest_matches(bytes: &[u8]) -> bool {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(bytes)) == SHA256
     }
 
-    /// The library in the user's cache folder, written there when missing or not what it
-    /// should be, and checked against its digest before it is used. There is no shared
-    /// fallback (the temp folder): without a per-user cache folder this fails.
-    fn cache_file() -> Result<PathBuf, String> {
-        let dir = cache_dir().ok_or("no per-user cache folder")?;
-        cache_file_in(&dir)
-    }
+    #[cfg(target_os = "linux")]
+    mod linux {
+        use std::path::{Path, PathBuf};
 
-    /// [`cache_file`] in `dir`: the path to load the library from ([`checked`]).
-    fn cache_file_in(dir: &Path) -> Result<PathBuf, String> {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        use super::{LIB, VERSION};
+
+        pub(in super::super) fn load() -> Result<(), String> {
+            let path = in_memory(Path::new("/proc/self/fd"))?;
+            ort::init_from(&path).map(drop).map_err(|e| e.to_string())?;
+            tracing::debug!(path = %path.display(), "ONNX Runtime {VERSION} loaded");
+            Ok(())
         }
-        let path = dir.join(file_name());
-        if let Some(p) = checked(&path) {
-            return Ok(p);
-        }
-        // A new file of this process's own (never an existing name, so never through a
-        // link someone left there), then renamed over the bad or missing one.
-        let tmp = dir.join(format!(
-            ".{}.{}.{}",
-            file_name(),
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.subsec_nanos())
-        ));
-        {
+
+        /// An anonymous memory file holding the library, as `<fd_dir>/<n>` (`fd_dir` is
+        /// `/proc/self/fd`). The descriptor stays open for the life of the process (the
+        /// loader maps it once; the path must stay valid until then, and a few dozen bytes
+        /// of kernel state are cheap).
+        pub(super) fn in_memory(fd_dir: &Path) -> Result<PathBuf, String> {
             use std::io::Write;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)
-                .map_err(|e| format!("{}: {e}", tmp.display()))?;
-            f.write_all(LIB)
-                .map_err(|e| format!("{}: {e}", tmp.display()))?;
+            use std::os::fd::{FromRawFd, IntoRawFd};
+            if !fd_dir.is_dir() {
+                return Err(format!(
+                    "{} is missing (/proc is not mounted), and the library is loaded \
+                     through it",
+                    fd_dir.display()
+                ));
+            }
+            const MFD_EXEC: libc::c_uint = 0x10;
+            let name = c"onnxruntime";
+            // MFD_EXEC (Linux 6.3+) says plainly that the file will be mapped executable;
+            // older kernels refuse the flag, so try without it then.
+            // SAFETY: `name` is a NUL-terminated string; the flags are plain integers.
+            let mut fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | MFD_EXEC) };
+            if fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+                // SAFETY: as above.
+                fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+            }
+            if fd < 0 {
+                return Err(format!(
+                    "the kernel refused a memory file for it (memfd_create: {})",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            // SAFETY: `fd` is a fresh descriptor this function owns.
+            let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+            file.write_all(LIB)
+                .map_err(|e| format!("writing the memory file: {e}"))?;
+            // Kept open: see the doc comment.
+            Ok(fd_dir.join(file.into_raw_fd().to_string()))
         }
-        match std::fs::rename(&tmp, &path) {
-            Ok(()) => checked(&path),
-            // Another process holds a bad copy open (Windows): this process uses its own.
-            Err(_) => checked(&tmp),
-        }
-        .ok_or_else(|| format!("{} could not be written", path.display()))
     }
 
-    fn file_name() -> String {
-        if cfg!(windows) {
+    #[cfg(windows)]
+    mod windows {
+        use std::fs::File;
+        use std::io::Read;
+        use std::path::{Path, PathBuf};
+
+        use super::{LIB, SHA256, VERSION, digest_matches};
+
+        /// The C++ runtime DLLs the library imports. They ship beside the program (the
+        /// release zip) or come with Microsoft's Visual C++ Redistributable (System32).
+        pub(super) const VC_RUNTIME: [&str; 4] = [
+            "MSVCP140.dll",
+            "MSVCP140_1.dll",
+            "VCRUNTIME140.dll",
+            "VCRUNTIME140_1.dll",
+        ];
+
+        pub(in super::super) fn load() -> Result<(), String> {
+            let dir = cache_dir().ok_or("LOCALAPPDATA is not set to a full path")?;
+            // Held, with writes and deletion shared to nobody, until the library is loaded.
+            let (path, held) = cache_file_in(&dir)?;
+            restricted_load(&path)?;
+            ort::init_from(&path).map(drop).map_err(|e| e.to_string())?;
+            drop(held);
+            tracing::debug!(path = %path.display(), "ONNX Runtime {VERSION} loaded");
+            Ok(())
+        }
+
+        pub(super) fn file_name() -> String {
             format!("onnxruntime-{VERSION}-{}.dll", &SHA256[..16])
-        } else {
-            format!("libonnxruntime-{VERSION}-{}.so", &SHA256[..16])
         }
-    }
 
-    /// Where to load the library from when the file at `path` holds it (its digest
-    /// matches), else None. On Linux that is the descriptor its bytes were checked
-    /// through (`/proc/self/fd/<n>`, opened without following a link and kept open), so
-    /// the name is not looked up a second time between the check and the load.
-    fn checked(path: &Path) -> Option<PathBuf> {
-        #[cfg(target_os = "linux")]
-        {
-            use std::io::Read;
-            use std::os::fd::IntoRawFd;
-            use std::os::unix::fs::OpenOptionsExt;
+        /// The library's file in `dir`, written there when missing or not what it should be,
+        /// and the handle its bytes were checked through (see [`held`]).
+        pub(super) fn cache_file_in(dir: &Path) -> Result<(PathBuf, File), String> {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            let path = dir.join(file_name());
+            if let Some(f) = held(&path) {
+                return Ok((path, f));
+            }
+            let tmp = Temp(dir.join(format!(
+                ".{}.{}.{}",
+                file_name(),
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.subsec_nanos())
+            )));
+            {
+                use std::io::Write;
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp.0)
+                    .map_err(|e| format!("{}: {e}", tmp.0.display()))?;
+                f.write_all(LIB)
+                    .map_err(|e| format!("{}: {e}", tmp.0.display()))?;
+            }
+            let renamed = std::fs::rename(&tmp.0, &path);
+            drop(tmp);
+            match (renamed, held(&path)) {
+                // Written, or another process wrote it first (its copy checks out).
+                (_, Some(f)) => Ok((path, f)),
+                (Err(e), None) => Err(format!("{} could not be replaced: {e}", path.display())),
+                (Ok(()), None) => Err(format!(
+                    "{} does not hold the library after it was written",
+                    path.display()
+                )),
+            }
+        }
+
+        /// The file at `path`, opened with writes and deletion shared to nobody, when its
+        /// bytes (read through that handle) match the digest.
+        pub(super) fn held(path: &Path) -> Option<File> {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
             let mut f = std::fs::OpenOptions::new()
                 .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .share_mode(FILE_SHARE_READ)
                 .open(path)
                 .ok()?;
-            let mut bytes = Vec::new();
+            let mut bytes = Vec::with_capacity(LIB.len());
             f.read_to_end(&mut bytes).ok()?;
-            if hex::encode(Sha256::digest(&bytes)) != SHA256 {
-                return None;
+            digest_matches(&bytes).then_some(f)
+        }
+
+        /// A temporary file, removed when dropped (renamed away, it is already gone).
+        struct Temp(PathBuf);
+
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
             }
-            Some(PathBuf::from(format!("/proc/self/fd/{}", f.into_raw_fd())))
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            matches(path).then(|| path.to_path_buf())
+
+        /// Load the library with its dependencies searched for only beside the program and
+        /// in System32, and keep it loaded for the life of the process.
+        pub(super) fn restricted_load(path: &Path) -> Result<(), String> {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::System::LibraryLoader::{
+                LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+            };
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            // SAFETY: `wide` is a NUL-terminated path; the module is never freed.
+            let module = unsafe {
+                LoadLibraryExW(
+                    wide.as_ptr(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+            };
+            if !module.is_null() {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            let mut msg = format!("{}: Windows error {err}", path.display());
+            // ERROR_MOD_NOT_FOUND: a dependency is missing.
+            if err.raw_os_error() == Some(126) {
+                let missing = missing(&VC_RUNTIME);
+                if !missing.is_empty() {
+                    msg.push_str(&format!(
+                        "; {} not found beside the program or in System32 (they come in \
+                         the program's zip, or with Microsoft's Visual C++ Redistributable)",
+                        missing.join(", ")
+                    ));
+                }
+            }
+            Err(msg)
         }
-    }
 
-    #[cfg(any(test, not(target_os = "linux")))]
-    fn matches(path: &Path) -> bool {
-        std::fs::read(path).is_ok_and(|b| hex::encode(Sha256::digest(&b)) == SHA256)
-    }
+        /// Which of `names` cannot be loaded from beside the program or System32.
+        pub(super) fn missing<'a>(names: &[&'a str]) -> Vec<&'a str> {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Foundation::FreeLibrary;
+            use windows_sys::Win32::System::LibraryLoader::{
+                LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+            };
+            names
+                .iter()
+                .copied()
+                .filter(|n| {
+                    let wide: Vec<u16> = std::ffi::OsStr::new(n)
+                        .encode_wide()
+                        .chain(Some(0))
+                        .collect();
+                    // SAFETY: `wide` is a NUL-terminated name; a loaded module is freed.
+                    unsafe {
+                        let m = LoadLibraryExW(
+                            wide.as_ptr(),
+                            std::ptr::null_mut(),
+                            LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+                        );
+                        if m.is_null() {
+                            true
+                        } else {
+                            FreeLibrary(m);
+                            false
+                        }
+                    }
+                })
+                .collect()
+        }
 
-    /// The per-user cache folder: `%LOCALAPPDATA%` (Windows), `$XDG_CACHE_HOME` or
-    /// `~/.cache` (elsewhere), then `mokuro-bunko/onnxruntime`.
-    fn cache_dir() -> Option<PathBuf> {
-        let var = |k: &str| {
-            std::env::var_os(k)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        };
-        let base = if cfg!(windows) {
-            var("LOCALAPPDATA")
-        } else {
-            var("XDG_CACHE_HOME").or_else(|| var("HOME").map(|h| h.join(".cache")))
-        };
-        Some(base?.join("mokuro-bunko").join("onnxruntime"))
+        /// `%LOCALAPPDATA%\mokuro-bunko\onnxruntime`, when LOCALAPPDATA is a full path.
+        fn cache_dir() -> Option<PathBuf> {
+            let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+            base.is_absolute()
+                .then(|| base.join("mokuro-bunko").join("onnxruntime"))
+        }
     }
 
     #[cfg(test)]
@@ -246,53 +328,93 @@ mod embedded {
         /// The library carried inside is the one build.rs checked.
         #[test]
         fn carried_library_matches_its_digest() {
-            assert_eq!(hex::encode(Sha256::digest(LIB)), SHA256);
+            assert!(digest_matches(LIB));
         }
 
-        /// The cache file is written once, reused while it matches, and rewritten when it
-        /// does not; what is loaded is what was checked.
+        /// Linux: the memory file holds the library; without /proc the error says that
+        /// /proc is needed (there is no disk fallback).
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn the_library_is_placed_in_memory_and_proc_is_required() {
+            let p = linux::in_memory(std::path::Path::new("/proc/self/fd")).unwrap();
+            assert!(p.starts_with("/proc/self/fd"));
+            assert!(digest_matches(&std::fs::read(&p).unwrap()));
+            let dir = tempfile::tempdir().unwrap();
+            let err = linux::in_memory(&dir.path().join("no-proc")).unwrap_err();
+            assert!(err.contains("/proc is not mounted"), "{err}");
+        }
+
+        /// Windows: written once, reused while it matches, rewritten when it does not;
+        /// no temporary copies are left behind.
+        #[cfg(windows)]
         #[test]
         fn cache_file_is_checked_and_repaired() {
             let dir = tempfile::tempdir().unwrap();
-            let file = dir.path().join(file_name());
-            let p = cache_file_in(dir.path()).unwrap();
-            assert!(matches(&file));
-            assert!(
-                matches(&p),
-                "the path handed to the loader holds the library"
-            );
+            let file = dir.path().join(windows::file_name());
+            let (p, held) = windows::cache_file_in(dir.path()).unwrap();
+            assert_eq!(p, file);
+            drop(held);
             std::fs::write(&file, b"not a library").unwrap();
-            assert!(!matches(&file));
-            assert!(checked(&file).is_none());
-            let again = cache_file_in(dir.path()).unwrap();
-            assert!(matches(&file));
-            assert!(matches(&again));
-            // No leftovers of the temporary copies.
+            let (_, held) = windows::cache_file_in(dir.path()).unwrap();
+            drop(held);
+            assert!(digest_matches(&std::fs::read(&file).unwrap()));
             let names: Vec<_> = std::fs::read_dir(dir.path())
                 .unwrap()
                 .map(|e| e.unwrap().file_name())
                 .collect();
-            assert_eq!(names, [std::ffi::OsString::from(file_name())]);
+            assert_eq!(names, [std::ffi::OsString::from(windows::file_name())]);
         }
 
-        /// A link in place of the cache file is not followed (Linux).
-        #[cfg(target_os = "linux")]
+        /// Windows (I1): from the check until the load, the file cannot be written,
+        /// deleted or renamed over.
+        #[cfg(windows)]
         #[test]
-        fn a_link_in_place_of_the_cache_file_is_not_followed() {
+        fn the_checked_file_cannot_change_until_it_is_loaded() {
             let dir = tempfile::tempdir().unwrap();
-            let real = dir.path().join("real.so");
-            std::fs::write(&real, LIB).unwrap();
-            let file = dir.path().join(file_name());
-            std::os::unix::fs::symlink(&real, &file).unwrap();
-            assert!(checked(&file).is_none());
-            // Written anew in its place, a plain file.
-            let p = cache_file_in(dir.path()).unwrap();
-            assert!(matches(&p));
-            assert!(
-                !std::fs::symlink_metadata(&file)
-                    .unwrap()
-                    .file_type()
-                    .is_symlink()
+            let (p, held) = windows::cache_file_in(dir.path()).unwrap();
+            assert!(std::fs::OpenOptions::new().write(true).open(&p).is_err());
+            assert!(std::fs::remove_file(&p).is_err());
+            let other = dir.path().join("other.dll");
+            std::fs::write(&other, b"x").unwrap();
+            assert!(std::fs::rename(&other, &p).is_err());
+            drop(held);
+            std::fs::remove_file(&p).unwrap();
+        }
+
+        /// Windows (M2): a failed replacement removes its temporary copy and reports the
+        /// error, instead of loading the copy and leaving it behind.
+        #[cfg(windows)]
+        #[test]
+        fn a_failed_replacement_leaves_no_temporary_copy() {
+            use std::os::windows::fs::OpenOptionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join(windows::file_name());
+            std::fs::write(&file, b"not a library").unwrap();
+            // Another process holding the bad copy open, deletion not shared: the rename
+            // over it fails.
+            let _busy = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+                .open(&file)
+                .unwrap();
+            let err = windows::cache_file_in(dir.path()).unwrap_err();
+            assert!(err.contains("could not be replaced"), "{err}");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+
+        /// Windows (I2): a failed load carries the Windows code and text, and the C++
+        /// runtime check names only what is missing.
+        #[cfg(windows)]
+        #[test]
+        fn a_failed_load_names_its_cause() {
+            let dir = tempfile::tempdir().unwrap();
+            let bad = dir.path().join("bad.dll");
+            std::fs::write(&bad, b"not a library").unwrap();
+            let err = windows::restricted_load(&bad).unwrap_err();
+            assert!(err.contains("os error 193"), "{err}");
+            assert_eq!(
+                windows::missing(&["kernel32.dll", "bunko-no-such-runtime.dll"]),
+                ["bunko-no-such-runtime.dll"]
             );
         }
     }

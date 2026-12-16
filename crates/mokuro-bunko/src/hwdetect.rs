@@ -47,6 +47,11 @@ pub struct Hardware {
     /// GPUs no libtorch pack drives on this platform, so only the Vulkan pack can use
     /// them: Windows AMD and Intel adapters (DXGI). Empty elsewhere.
     pub vulkan_gpus: Vec<Adapter>,
+    /// An x86-64 CPU without AVX2 and FMA
+    /// ([`bunko_ocr::models::cpu_runs_packs`] does not hold): the Vulkan pack and the cpu
+    /// pack's code do not run on it, so neither is wanted ([`vulkan_wanted`],
+    /// [`torch_rows_refused`]).
+    pub cpu_below_v3: bool,
 }
 
 /// PCI vendor ids as DXGI reports them.
@@ -208,7 +213,10 @@ pub struct Choice {
 }
 
 pub fn detect() -> Hardware {
-    let mut hw = Hardware::default();
+    let mut hw = Hardware {
+        cpu_below_v3: !bunko_ocr::models::cpu_runs_packs(),
+        ..Hardware::default()
+    };
     if cfg!(target_os = "linux") {
         if let Ok(text) = std::fs::read_to_string("/proc/driver/nvidia/version") {
             hw.nvidia_driver = parse_nvidia_proc(&text);
@@ -483,6 +491,16 @@ pub fn gfx_name(v: u32) -> String {
     format!("gfx{}{:x}{:x}", v / 10000, (v / 100) % 100, v % 100)
 }
 
+/// Whether hayai-nova and paddle-manga rows cannot run on this machine at all: an
+/// x86-64 CPU without AVX2 and FMA, and no GPU pack for `pref` here (the variant is the
+/// cpu pack's, whose packages need those instructions). Such rows are skipped, as a
+/// precision refusal is: no pack is chosen for them, their files are not downloaded,
+/// the install's check and the update's prefetch pass over them. A row is told so by
+/// [`bunko_ocr::models::CPU_REFUSAL`] in its error.
+pub fn torch_rows_refused(pref: &str, hw: &Hardware, target: &str) -> bool {
+    hw.cpu_below_v3 && preferred(pref, hw, target).variant == "cpu"
+}
+
 /// The pack variant for this machine and target triple.
 pub fn choose(hw: &Hardware, target: &str) -> Choice {
     nvidia_choice(hw, target)
@@ -552,7 +570,8 @@ pub fn preferred(pref: &str, hw: &Hardware, target: &str) -> Choice {
 pub fn vulkan_wanted(pref: &str, hw: &Hardware, target: &str) -> Option<String> {
     let linux = target.starts_with("x86_64") && target.contains("-linux-");
     let windows = is_windows_x64(target);
-    if !(linux || windows) {
+    // Its code needs AVX2 and FMA even to load (bunko_ocr::models::cpu_vulkan_refusal).
+    if !(linux || windows) || hw.cpu_below_v3 {
         return None;
     }
     let gpus: Vec<String> = if windows {
@@ -1094,6 +1113,49 @@ mod tests {
     }
 
     /// Windows, as `detect` builds it: NVIDIA from its driver, the rest from DXGI.
+    /// C1 + I7: on an x86-64 CPU without AVX2 and FMA the Vulkan pack is never wanted
+    /// (its code needs them even to load), whatever the GPUs or `ocr.backend`; the
+    /// libtorch rows are refused only where no GPU pack takes them.
+    #[test]
+    fn a_cpu_without_avx2_wants_no_vulkan_pack() {
+        let linux = "x86_64-unknown-linux-gnu";
+        let win = "x86_64-pc-windows-msvc";
+        let polaris = Hardware {
+            amd_gfx: vec!["gfx803".into()],
+            cpu_below_v3: true,
+            ..Hardware::default()
+        };
+        assert_eq!(vulkan_wanted("auto", &polaris, linux), None);
+        assert_eq!(vulkan_wanted("vulkan", &polaris, linux), None);
+        let intel = Hardware {
+            cpu_below_v3: true,
+            ..windows_hw(
+                false,
+                &[Adapter {
+                    vendor_id: VENDOR_INTEL,
+                    name: "Intel(R) HD Graphics".into(),
+                    ..Adapter::default()
+                }],
+            )
+        };
+        assert_eq!(vulkan_wanted("auto", &intel, win), None);
+        assert!(torch_rows_refused("auto", &intel, win));
+        assert!(torch_rows_refused("vulkan", &polaris, linux));
+        let nvidia = Hardware {
+            nvidia_driver: Some("595.58.03".into()),
+            nvidia_gpus: vec!["NVIDIA GeForce GTX 1650".into()],
+            cpu_below_v3: true,
+            ..Hardware::default()
+        };
+        assert!(!torch_rows_refused("auto", &nvidia, linux));
+        let new = Hardware {
+            cpu_below_v3: false,
+            ..polaris.clone()
+        };
+        assert!(vulkan_wanted("auto", &new, linux).is_some());
+        assert!(!torch_rows_refused("auto", &Hardware::default(), linux));
+    }
+
     fn windows_hw(nvidia: bool, adapters: &[Adapter]) -> Hardware {
         Hardware {
             nvidia_driver: nvidia.then(|| "610.62".to_string()),

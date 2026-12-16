@@ -179,10 +179,12 @@
   (the same version), which runs on any x86-64 CPU and picks its fast code paths on
   newer ones, and load it the first time OCR needs it. ppocr-manga, charspot-small and
   nar-small run on such CPUs; hayai-nova and paddle-manga still need AVX2 and FMA on
-  the CPU, and are now refused with a sentence that says so, and `doctor` no longer
-  suggests the CPU pack there. Nothing changes in the downloads, the Docker images or
-  updates. On Windows the library is written once to
-  `%LOCALAPPDATA%\mokuro-bunko\onnxruntime\`.
+  the CPU, and are now refused with a sentence that says so. On such a CPU no backend
+  pack is chosen, suggested or installed for them (the Vulkan pack is never opened
+  there either: its code needs a newer CPU even to load), their files are not
+  downloaded, and neither the install nor an update waits on them or fails for them.
+  Nothing changes in the downloads, the Docker images or updates. On Windows the
+  library is written once to `%LOCALAPPDATA%\mokuro-bunko\onnxruntime\`.
 - **A cloud library no longer fills a small server's disk.**
   - The library index kept a 256 KiB copy of the end of every archive it had read,
     where only the archive's directory (usually a few KiB) was needed. On a large
