@@ -384,19 +384,23 @@ no rate; they are reported once as "first page after X s". A volume estimate
 is reading time only (`200 / pages-per-second`), because a session loads once
 and then reads every queued volume of that generation.
 
-**A GPU is timed warm.** A GPU library does one-time work for each input shape
-it meets (kernel searches and compiles), so the first pass over a sample of
-varied page sizes can be many times slower than every pass after it, and the
-few warm-up pages meet only some of those sizes. So the first trial of each GPU
-stage at each format (the first GPU trial, another format or runtime, a
-placement that moved a stage there) is fed as one run, and its first pass over
-the sample is held against the pages after it. Close enough, and the window starts at the
-fill as usual. Much slower (more than half again as slow), and the trial is
-cold: the window starts where the first pass ended, and the trial says so
-(`warm` in its report). A first pass that does not end within 300 s means the
-GPU could not be shown warm: the trial decides nothing and the search stops
-short with reason `not_warm`. A GPU stage shown warm stays warm for the rest of
-the benchmark.
+**The first pass over the sample by a GPU new to the benchmark is not timed.**
+A GPU library does one-time work for each input shape it meets (kernel searches
+and compiles), so on a fresh card the first pass over a sample of varied page
+sizes can be many times slower than every pass after it, and the four warm-up
+pages meet only some of those sizes. A candidate whose GPU side is new to the
+benchmark run (every stage's device and the format or runtime, widths aside: a
+detect stage moved to another device changes the crops the engine meets) first
+reads one complete pass over the sample untimed; the sample repeats unchanged, so
+by then the card has met every shape that candidate will. The measurement is the
+ordinary feeds after it, and so are the stage and queue figures that pick width
+targets (memory peaks stay whole-run). On the run's first measured trial that pass
+is the ordinary first feed (one pass, sized on as before) that can no longer be
+the measurement; a later new candidate reads it before its ordinary feed, which
+costs one pass. The pass must be over within 300 s of its first page (or of its
+start, when no page comes); otherwise the candidate decides nothing and the search
+stops short with reason `not_warm`. A smaller sample fits the bound more easily.
+A candidate with no stage on a GPU is measured as before.
 
 **Evidence.** A processor of this release ends every benchmark with its
 `outcome` (`complete` or `incomplete`), the `reason` a search stopped short
@@ -484,13 +488,17 @@ unmarked table (a "Save for") still replaces the row's table whole, and with
 payload) goes through that one composition.
 
 **Mixed versions.** The bench op says which evidence the library checks
-(`evidence: 2`; version 2 added the warm rule below). A processor asked for an
-older version says that one: each version's `bench_done` holds everything an
-earlier one did. To an older library a processor reports a search that did not
+(`evidence: 2`; version 2 added the untimed first pass above). A processor asked
+for an older version says that one: each version's `bench_done` holds everything
+an earlier one did. To an older library a processor reports a search that did not
 finish as `fatal`, never as a result, so it keeps what it had. An older
 processor's `bench_done` carries no evidence, or an older version (version 1: its
-search may time a GPU before it is warm): it is shown as unverified, never
-stored, and its autobench counts as failed. Its quick estimate, which decides
+search may time a GPU on its first pass): it is shown as unverified with a reason
+that says to update the processor, and never stored. That is no failure: the
+library asks that processor version for no automatic search (full, precision-only
+or a refresh, for any row) until it registers with another version, and its rows
+run untuned meanwhile; a benchmark by hand still runs. This is remembered in
+memory, so a restarted server tries once more. Its quick estimate, which decides
 nothing, is read at version 1 too. A failed automatic benchmark is asked
 for again after 10 minutes, doubling with each failure in a row up to 6 hours, at
 once when the settings change or the processor comes back as another machine
@@ -567,7 +575,12 @@ and not hand-set on this server, the automatic full search is owed again
 
 Whatever the reason, after an unverified answer to a search asked again, the
 profile row records `evidence_asked: {evidence, version}`, and nothing more is
-asked again of that processor version at that evidence version. A completed ask
+asked again of that processor version at that evidence version. An answer at
+older evidence than the server's (any benchmark, asked again or not) also makes the
+server remember, in memory, that the machine's processor version cannot give it:
+no automatic search of any kind is asked of that version until it registers with
+another one (see Mixed versions). Both records answer the same question for the same
+pair of versions; the profile's outlives a restart. A completed ask
 counts as asked only while the machine keeps the lanes and processor version it
 had then, so a later reason (a lane change during a long scan) is asked for. From
 there each is the ordinary automatic full search: the same queue, hold, watchdog,

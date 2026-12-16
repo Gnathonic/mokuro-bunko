@@ -50,8 +50,8 @@ use bunko_proto::{BENCH_EVIDENCE, BENCH_QUICK, BenchOp, Catalog, Event, HostInfo
 use bunko_sched::bench::phases::{cpu_beats_gpu, detect_candidates, engine_candidates};
 use bunko_sched::bench::{
     BENCH_BUDGET_SECONDS, BENCH_GAIN, BENCH_HOLD, BENCH_MAX_PASSES, BENCH_MAX_TRIALS,
-    BENCH_PROGRESS_INTERVAL, BENCH_WARM_LIMIT_SECONDS, BENCH_WARMUP_PAGES, BenchWindow, Warmth,
-    WindowRules, bench_fill, bench_window, evidence, first_pass_end, phases, sized_repeat, warmth,
+    BENCH_PROGRESS_INTERVAL, BENCH_WARM_LIMIT_SECONDS, BENCH_WARMUP_PAGES, BenchWindow,
+    WindowRules, bench_fill, bench_window, evidence, phases, sized_repeat,
 };
 use bunko_sched::congestion::{summarize, widen_target};
 use bunko_sched::precision as policy;
@@ -83,9 +83,6 @@ pub struct BenchConfig {
     pub progress_interval: Duration,
     /// Feeds a trial may take to fill its window.
     pub max_passes: usize,
-    /// How long a candidate that must be shown warm may take over its first pass, from
-    /// its first page ([`BENCH_WARM_LIMIT_SECONDS`]).
-    pub warm_limit: Duration,
     pub rules: WindowRules,
     /// The utilisation sampler's tick.
     pub sample_interval: Duration,
@@ -97,8 +94,12 @@ pub struct BenchConfig {
     /// What a benchmark reads the time off (page instants, the budget, progress
     /// pacing); None: the real monotonic clock. Tests drive it by hand.
     pub clock: Option<BenchClock>,
-    /// How often a quick window's watcher reads the clock while a feed runs; None: no
-    /// watcher (a test that must see the refill guard work alone).
+    /// How long the pass a candidate new to the benchmark reads untimed may take, from
+    /// its first page (or its start, when no page comes) ([`BENCH_WARM_LIMIT_SECONDS`]).
+    pub warm_limit: Duration,
+    /// How often a watcher reads the clock while a feed runs (a quick window's limit,
+    /// the untimed pass's bound); None: no watcher (a test that must see the refill
+    /// guard, or the bound read at each page, work alone).
     #[doc(hidden)]
     pub quick_watch: Option<Duration>,
     /// Tests: in every feed with a quick window, the worker thread of this index
@@ -125,12 +126,12 @@ impl Default for BenchConfig {
             warmup_pages: BENCH_WARMUP_PAGES,
             progress_interval: Duration::from_secs_f64(BENCH_PROGRESS_INTERVAL),
             max_passes: BENCH_MAX_PASSES,
-            warm_limit: Duration::from_secs_f64(BENCH_WARM_LIMIT_SECONDS),
             rules: WindowRules::default(),
             sample_interval: Duration::from_secs(1),
             jobs: 1,
             workers_budget: None,
             clock: None,
+            warm_limit: Duration::from_secs_f64(BENCH_WARM_LIMIT_SECONDS),
             quick_watch: Some(QUICK_WATCH),
             fail_worker_spawn: None,
         }
@@ -352,12 +353,20 @@ struct Trial {
     /// Its runner was opened with a plain format naming another runtime than the one
     /// the benchmark took with the catalog: its name is not its reader's.
     renamed: bool,
-    /// How its first pass over the sample compared with what followed, for a runner
-    /// whose GPU stages had not yet been shown warm ([`BenchRun::measure`]); None: they
-    /// had been (or it has none).
-    warmth: Option<Warmth>,
-    /// It had to be shown warm and could not be inside the bound: nothing it measured is
-    /// its speed.
+    /// The pass over the sample it read untimed first, its GPU side being new to the
+    /// benchmark ([`BenchRun::measure`]); None: it read none.
+    untimed: Option<UntimedPass>,
+}
+
+/// The pass over the sample a candidate whose GPU side is new to the benchmark reads
+/// before it is measured: never timed, here only to say what it took.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct UntimedPass {
+    /// Pages that came out of it.
+    pages: usize,
+    /// From its start to its last page (or to where it was stopped).
+    seconds: f64,
+    /// It was not over within [`BenchConfig::warm_limit`]: the trial decides nothing.
     not_warm: bool,
 }
 
@@ -380,7 +389,7 @@ impl Trial {
             Some(evidence::UNVERIFIED)
         } else if self.failed_pages > 0 {
             Some(evidence::FAILED_PAGES)
-        } else if self.not_warm {
+        } else if self.untimed.is_some_and(|u| u.not_warm) {
             Some(evidence::NOT_WARM)
         } else if !rate.is_finite() || rate <= 0.0 || self.window.pages_measured < 2 {
             Some(evidence::NO_RATE)
@@ -432,25 +441,11 @@ impl Trial {
         if let Some(now) = &self.changed_to {
             m.insert("precision_after".into(), json!(now));
         }
-        match self.warmth {
-            Some(Warmth::Warm { first_pass, after }) => {
-                m.insert(
-                    "warm".into(),
-                    json!({"cold": false, "first_pass_pages_per_second": r4(first_pass), "after_pages_per_second": r4(after)}),
-                );
-            }
-            Some(Warmth::Cold {
-                first_pass, after, ..
-            }) => {
-                m.insert(
-                    "warm".into(),
-                    json!({"cold": true, "first_pass_pages_per_second": r4(first_pass), "after_pages_per_second": r4(after)}),
-                );
-            }
-            Some(Warmth::Measuring) => {
-                m.insert("warm".into(), json!({"cold": null}));
-            }
-            None => {}
+        if let Some(u) = &self.untimed {
+            m.insert(
+                "untimed_pass".into(),
+                json!({"pages": u.pages, "seconds": r3(u.seconds), "complete": !u.not_warm}),
+            );
         }
         m
     }
@@ -598,15 +593,14 @@ struct Measured {
     report: PipelineReport,
     failed_pages: usize,
     cut_by_deadline: bool,
-    /// None: its runner was already warm (or has no GPU stage).
-    warmth: Option<Warmth>,
-    not_warm: bool,
+    untimed: Option<UntimedPass>,
+    /// The GPU configuration its untimed pass warmed ([`BenchRun::new_gpu_config`]).
+    warmed: Option<String>,
 }
 
 /// Whether a feed has measured enough, judged on every page so far (its own and the
 /// earlier feeds' of the same window).
-/// It is given every page's instant so far and the volume (sample pass) each came from.
-type StopWhen<'a> = dyn Fn(&[f64], &[usize]) -> bool + Sync + 'a;
+type StopWhen<'a> = dyn Fn(&[f64]) -> bool + Sync + 'a;
 
 /// A feed's worker thread, counted while it runs (the quick window's watcher stops
 /// when none is left).
@@ -621,10 +615,6 @@ impl Drop for Running<'_> {
 /// How often the quick window's watcher reads the clock while a feed runs.
 const QUICK_WATCH: Duration = Duration::from_millis(10);
 
-/// The passes over the sample the first feed of a trial that must be shown warm asks
-/// for at least ([`BenchRun::measure_warming`]).
-const BENCH_WARM_REPEAT: usize = 8;
-
 /// One feed: `(wall seconds, emissions, failed pages)`, and the volume (sample pass)
 /// each emission came from.
 struct Fed {
@@ -634,6 +624,10 @@ struct Fed {
     failed_pages: usize,
     /// Volumes it started (none: stopped before any work, a refill past the limit).
     started: usize,
+    /// Pages its volumes said they hold (`Started`), summed: the runner's own count.
+    announced_pages: usize,
+    /// It ran under a bound ([`BenchConfig::warm_limit`]) and went past it.
+    past_bound: bool,
 }
 
 /// A quick estimate as measured: the verdict, the feeds it took, and what the window
@@ -729,11 +723,10 @@ pub struct BenchRun<'a> {
     /// trial starts (the rate changes little from one setting to the next, and a feed
     /// stops by itself once its window is full).
     carried: AtomicUsize,
-    /// The `(stage, gpu, format)` triples a runner of this benchmark has taken through a
-    /// complete pass over the sample: the GPU library has met every sample page there,
-    /// so a later runner whose GPU stages are all among them is warm
-    /// ([`Self::needs_warmth`]).
-    warm: BTreeSet<(String, String, String)>,
+    /// The GPU configurations (every stage's device and the format, widths aside) a
+    /// candidate of this benchmark has read a complete untimed pass over the sample in
+    /// ([`Self::new_gpu_config`]): the GPU library has met every sample shape there.
+    warm: BTreeSet<String>,
     /// `bench_ready` was said: a later model load is reported as `loading`.
     ready_said: bool,
     /// The phase last reported (`loading` / `measuring`), so each is said once.
@@ -1051,13 +1044,13 @@ impl<'a> BenchRun<'a> {
         repeat: usize,
         trial: usize,
         so_far: &[f64],
-        so_far_volumes: &[usize],
         fill: usize,
         pass_index: usize,
         widths: &[u32],
         stop_at: Option<f64>,
         stop_when: Option<&StopWhen<'_>>,
         quick_limit: Option<f64>,
+        bound: Option<f64>,
     ) -> Result<Option<Fed>, BenchAbort> {
         let Some(loaded) = self.current.as_ref() else {
             return Err(BenchAbort::Fatal("no pipeline is loaded".into()));
@@ -1074,6 +1067,9 @@ impl<'a> BenchRun<'a> {
         let failed_reported = AtomicUsize::new(0);
         let next = AtomicUsize::new(0);
         let started_volumes = AtomicUsize::new(0);
+        let announced_pages = AtomicUsize::new(0);
+        // Past the bound (latched: a page that comes later does not undo it).
+        let past_bound = std::sync::atomic::AtomicBool::new(false);
         let run_cancel = self.cancel.child_token();
         let threads = runner.overlap().clamp(1, 2).min(repeat.max(1));
         let running = AtomicUsize::new(threads);
@@ -1091,8 +1087,15 @@ impl<'a> BenchRun<'a> {
             let mut list = mine.lock();
             let now = self.since_origin();
             list.push(now);
-            let mut vols = volumes.lock();
-            vols.push(volume);
+            // The bound runs from the first page: the page that comes past it (the one
+            // that would complete the pass included) is past it.
+            if let (Some(limit), Some(first)) = (bound, list.first())
+                && now > first + limit
+            {
+                past_bound.store(true, Ordering::SeqCst);
+                run_cancel.cancel();
+            }
+            volumes.lock().push(volume);
             // The window is full: the rest of the feed is not needed.
             if let (Some(want), Some(first), Some(last)) = (stop_at, list.get(fill), list.last())
                 && last - first >= want
@@ -1106,13 +1109,10 @@ impl<'a> BenchRun<'a> {
             {
                 let mut all = so_far.to_vec();
                 all.extend_from_slice(&list);
-                let mut all_vols = so_far_volumes.to_vec();
-                all_vols.extend_from_slice(&vols);
-                if stop(&all, &all_vols) {
+                if stop(&all) {
                     run_cancel.cancel();
                 }
             }
-            drop(vols);
             if trial == 0 {
                 return;
             }
@@ -1180,7 +1180,30 @@ impl<'a> BenchRun<'a> {
             )));
             run_cancel.cancel();
         };
+        // The bound when no page comes: from the first page, or from the start when
+        // there is none yet.
+        let bound_passed = |limit: f64| {
+            let from = mine.lock().first().copied().unwrap_or(started);
+            self.since_origin() > from + limit
+        };
         std::thread::scope(|scope| {
+            if let (Some(limit), Some(every)) = (bound, self.config.quick_watch) {
+                let (running, run_cancel, past_bound, bound_passed) =
+                    (&running, &run_cancel, &past_bound, &bound_passed);
+                let watcher = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    while running.load(Ordering::SeqCst) > 0 && !run_cancel.is_cancelled() {
+                        if bound_passed(limit) {
+                            past_bound.store(true, Ordering::SeqCst);
+                            run_cancel.cancel();
+                            return;
+                        }
+                        std::thread::sleep(every);
+                    }
+                });
+                if let Err(e) = watcher {
+                    not_started(e, 0);
+                }
+            }
             if let (Some(limit), Some(every)) = (quick_limit, self.config.quick_watch) {
                 let (running, run_cancel, past_limit) = (&running, &run_cancel, &past_limit);
                 let watcher = std::thread::Builder::new().spawn_scoped(scope, move || {
@@ -1220,7 +1243,9 @@ impl<'a> BenchRun<'a> {
                         let progress = |p: PageProgress| match p {
                             PageProgress::Page { .. } => record(false, seq),
                             PageProgress::PageFailed { .. } => record(true, seq),
-                            PageProgress::Started { .. } => {}
+                            PageProgress::Started { pages } => {
+                                announced_pages.fetch_add(pages as usize, Ordering::SeqCst);
+                            }
                         };
                         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
                             runner.run_volume(archive, &meta, &out, &progress, &run_cancel)
@@ -1298,6 +1323,8 @@ impl<'a> BenchRun<'a> {
             volumes: volumes.into_inner(),
             failed_pages: failed,
             started: started_volumes.into_inner(),
+            announced_pages: announced_pages.into_inner(),
+            past_bound: past_bound.into_inner(),
         }))
     }
 
@@ -1306,14 +1333,18 @@ impl<'a> BenchRun<'a> {
     /// ([`Self::feed`]): past it no feed starts. None: it passed before the first, and
     /// nothing was measured. A refill it stopped leaves the trial cut, whatever its
     /// feeds span together (the trunk would have fed again and decided on that feed).
+    ///
+    /// A candidate whose GPU side is new to the benchmark ([`Self::new_gpu_config`])
+    /// first reads one complete pass over the sample that is never the measurement
+    /// ([`Self::untimed_pass`]); the measurement is the ordinary feeds after it, and so
+    /// are the pipeline's statistics. On the run's first measured trial that pass is
+    /// the trunk's first feed (one pass), so it sizes the next feed as that one did; a
+    /// later candidate reads it before its ordinary carried feed.
     fn measure(&self, widths: &[u32], trial: usize) -> Result<Option<Measured>, BenchAbort> {
         self.emit_phase("measuring");
-        if self.needs_warmth() {
-            return self.measure_warming(widths, trial);
-        }
         let rules = &self.config.rules;
         let fill = bench_fill(self.pages);
-        let mark = self.current.as_ref().and_then(|l| l.runner.stats());
+        let mut mark = self.current.as_ref().and_then(|l| l.runner.stats());
         let mut per_feed: Vec<Vec<f64>> = Vec::new();
         let mut repeats: Vec<usize> = Vec::new();
         let mut seconds = 0.0;
@@ -1322,6 +1353,67 @@ impl<'a> BenchRun<'a> {
         // Where the last trial's feeds ended: the rate moves little between settings.
         let mut repeat = self.carried.load(Ordering::SeqCst).max(1);
         let mut feeds = 0usize;
+        let warmed = self.new_gpu_config();
+        let mut untimed = None;
+        if warmed.is_some() {
+            let Some(fed) = self.untimed_pass(widths, trial)? else {
+                tracing::info!(
+                    "benchmark {}: out of time before trial {trial} was fed; it is not measured",
+                    self.op.bid
+                );
+                return Ok(None);
+            };
+            seconds += fed.seconds;
+            failed_pages += fed.failed_pages;
+            let complete = !fed.past_bound
+                && fed.started > 0
+                && fed.emissions.len() >= fed.announced_pages.max(1);
+            let pass = UntimedPass {
+                pages: fed.emissions.len(),
+                seconds: fed.seconds,
+                not_warm: !complete,
+            };
+            if !complete {
+                tracing::warn!(
+                    "benchmark {} trial {trial}: its GPU side is new to the benchmark, and its untimed pass over the sample was not over within {:.0}s of its first page ({} of {} page(s) in {:.1}s); it decides nothing (a smaller sample would fit)",
+                    self.op.bid,
+                    self.config.warm_limit.as_secs_f64(),
+                    fed.emissions.len(),
+                    fed.announced_pages,
+                    fed.seconds
+                );
+                let report = self
+                    .current
+                    .as_ref()
+                    .and_then(|l| l.runner.stats())
+                    .map(|now| now.since(mark.as_ref()))
+                    .unwrap_or_default();
+                return Ok(Some(Measured {
+                    seconds,
+                    window: bench_window(&[], 0, 0, rules.short_window_seconds),
+                    report,
+                    failed_pages,
+                    cut_by_deadline: false,
+                    untimed: Some(pass),
+                    warmed: None,
+                }));
+            }
+            tracing::info!(
+                "benchmark {} trial {trial}: its GPU side is new to the benchmark: a pass over the sample read untimed first ({} page(s) in {:.1}s)",
+                self.op.bid,
+                fed.emissions.len(),
+                fed.seconds
+            );
+            untimed = Some(pass);
+            // The statistics are the measured feeds' alone.
+            mark = self.current.as_ref().and_then(|l| l.runner.stats());
+            if repeat == 1 {
+                // The trunk's first feed: its rate sizes the next one as it did there.
+                let grown = sized_repeat(self.pages, &fed.emissions, fed.seconds, repeat, rules);
+                self.carried.store(grown.max(repeat), Ordering::SeqCst);
+                repeat = grown;
+            }
+        }
         loop {
             let so_far: Vec<f64> = per_feed.iter().flatten().copied().collect();
             // Only the first feed's head is fill (bench_window below).
@@ -1331,11 +1423,11 @@ impl<'a> BenchRun<'a> {
                 repeat,
                 trial,
                 &so_far,
-                &[],
                 fill,
                 feeds + 1,
                 widths,
                 Some(rules.min_window_seconds),
+                None,
                 None,
                 None,
             )?
@@ -1412,199 +1504,51 @@ impl<'a> BenchRun<'a> {
             report,
             failed_pages,
             cut_by_deadline,
-            warmth: None,
-            not_warm: false,
+            untimed,
+            warmed,
         }))
     }
 
-    /// The `(stage, gpu, format)` triples of the current runner's stages on a GPU.
-    fn gpu_stages(&self) -> Vec<(String, String, String)> {
-        let Some(l) = self.current.as_ref() else {
-            return Vec::new();
-        };
-        let format = l.ready.precision.clone().unwrap_or_default();
-        l.ready
+    /// The current runner's GPU configuration when it is new to this benchmark: every
+    /// stage's device and the format it reads at, widths aside (a detect stage moved to
+    /// another device changes the crops the engine meets, and so its shapes). None: it
+    /// has no stage on a GPU, or a candidate already read an untimed pass in it.
+    fn new_gpu_config(&self) -> Option<String> {
+        let ready = &self.current.as_ref()?.ready;
+        if !ready.stage_device.values().any(|d| d.starts_with("gpu")) {
+            return None;
+        }
+        let devices: Vec<String> = ready
             .stage_device
             .iter()
-            .filter(|(_, d)| d.starts_with("gpu"))
-            .map(|(k, d)| (k.clone(), d.clone(), format.clone()))
-            .collect()
+            .map(|(stage, device)| format!("{stage}={device}"))
+            .collect();
+        let config = format!(
+            "{} {}",
+            ready.precision.as_deref().unwrap_or("-"),
+            devices.join(",")
+        );
+        (!self.warm.contains(&config)).then_some(config)
     }
 
-    /// The current runner has a stage on a GPU that no runner of this benchmark has yet
-    /// taken through a complete pass over the sample at its format: its first pages may
-    /// be the GPU library's one-time work for shapes it has not seen (on ROCm, MIOpen's
-    /// search for convolution algorithms, per input shape), so it is not timed until it
-    /// is shown warm ([`Self::measure_warming`]).
-    fn needs_warmth(&self) -> bool {
-        self.gpu_stages().iter().any(|t| !self.warm.contains(t))
-    }
-
-    /// [`Self::measure`] for a runner that must be shown warm first. Its feeds are one
-    /// run (as a quick estimate's are), starting at [`BENCH_WARM_REPEAT`] passes over
-    /// the sample; once its first pass has ended and [`BENCH_WARM_PAGES`] pages came
-    /// after it, the first pass is held against what follows ([`warmth`]): alike, and the window is the ordinary
-    /// one from the fill; the first pass slower, and the window starts where it ended.
-    /// Either way it is fed until that window is full. A runner that cannot be shown
-    /// warm (its first pass not over within [`BenchConfig::warm_limit`] of its first
-    /// page, or the feeds ran out first) decides nothing ([`evidence::NOT_WARM`]): it
-    /// could not be measured, which is not losing.
-    fn measure_warming(
-        &self,
-        widths: &[u32],
-        trial: usize,
-    ) -> Result<Option<Measured>, BenchAbort> {
-        let rules = &self.config.rules;
-        let pages = self.pages;
-        let fill = bench_fill(pages);
-        let min = rules.min_window_seconds;
-        let mark = self.current.as_ref().and_then(|l| l.runner.stats());
-        let span = |e: &[f64]| match (e.first(), e.last()) {
-            (Some(a), Some(b)) => b - a,
-            _ => 0.0,
-        };
-        // The window a judgement gives, over every page so far.
-        fn window_of<'e>(all: &'e [f64], w: &Warmth, fill: usize) -> &'e [f64] {
-            match w {
-                Warmth::Cold { from, .. } => &all[(*from).min(all.len())..],
-                _ => &all[fill.min(all.len())..],
-            }
-        }
-        let full = |all: &[f64], vols: &[usize]| {
-            let w = warmth(all, vols, pages, fill);
-            !matches!(w, Warmth::Measuring) && span(window_of(all, &w, fill)) >= min
-        };
-        // Past the bound with the first pass still running: it cannot be shown warm.
-        let past_bound = |all: &[f64], vols: &[usize]| {
-            first_pass_end(vols, pages).is_none()
-                && span(all) > self.config.warm_limit.as_secs_f64().max(min)
-        };
-        let stop = |all: &[f64], vols: &[usize]| full(all, vols) || past_bound(all, vols);
-        let mut emissions: Vec<f64> = Vec::new();
-        let mut volumes: Vec<usize> = Vec::new();
-        let mut seconds = 0.0;
-        let mut failed_pages = 0;
-        let mut cut_by_deadline = false;
-        // Generous: the feed stops itself once decided, and a refill inside the window
-        // is a pause the window counts.
-        let mut repeat = self.carried.load(Ordering::SeqCst).max(BENCH_WARM_REPEAT);
-        let mut feeds = 0usize;
-        loop {
-            let Some(fed) = self.feed(
-                &self.sample,
-                pages,
-                repeat,
-                trial,
-                &emissions,
-                &volumes,
-                fill,
-                feeds + 1,
-                widths,
-                None,
-                Some(&stop),
-                None,
-            )?
-            else {
-                if emissions.is_empty() {
-                    tracing::info!(
-                        "benchmark {}: out of time before trial {trial} was fed; it is not measured",
-                        self.op.bid
-                    );
-                    return Ok(None);
-                }
-                tracing::info!(
-                    "benchmark {}: out of time after {feeds} feed(s); the refill it needed never ran",
-                    self.op.bid
-                );
-                cut_by_deadline = true;
-                break;
-            };
-            feeds += 1;
-            seconds += fed.seconds;
-            failed_pages += fed.failed_pages;
-            let started = fed.started;
-            let fed_seconds = fed.seconds;
-            let mine = fed.emissions;
-            emissions.extend_from_slice(&mine);
-            volumes.extend(fed.volumes);
-            if stop(&emissions, &volumes) || failed_pages > 0 {
-                break;
-            }
-            // Sized on what the window needs: the pages after a cold first pass, else
-            // the feed as the trunk sizes it.
-            let grown = match warmth(&emissions, &volumes, pages, fill) {
-                Warmth::Cold { from, .. } => {
-                    let after = &emissions[from..];
-                    sized_repeat(pages, after, span(after), repeat, rules)
-                }
-                _ => sized_repeat(pages, &mine, fed_seconds, repeat, rules),
-            };
-            self.carried.store(grown.max(repeat), Ordering::SeqCst);
-            if started == 0 || grown <= repeat || feeds >= self.config.max_passes.max(1) {
-                break;
-            }
-            tracing::info!(
-                "benchmark {}: trial {trial} is not decided after {} page(s) -- feeding the sample x{grown} as one run",
-                self.op.bid,
-                emissions.len()
-            );
-            repeat = grown;
-        }
-        let judged = warmth(&emissions, &volumes, pages, fill);
-        let passes = {
-            let mut v = volumes.clone();
-            v.sort_unstable();
-            v.dedup();
-            v.len()
-        };
-        let not_warm = matches!(judged, Warmth::Measuring);
-        let timed = window_of(&emissions, &judged, fill);
-        if !not_warm {
-            // The run stopped itself once decided, so what it was fed says nothing of
-            // what a window needs: carry what this window's rate needs, as a trial that
-            // fills its window in one feed does (the next trial's feed stops once full).
-            let needed = sized_repeat(pages, timed, span(timed), 1, rules);
-            self.carried.fetch_max(needed, Ordering::SeqCst);
-        }
-        let window = bench_window(timed, 0, passes, rules.short_window_seconds);
-        match judged {
-            Warmth::Warm { first_pass, after } => tracing::info!(
-                "benchmark {} trial {trial}: warm (its first pass {first_pass:.3} pages/s, after it {after:.3}); timed from the fill",
-                self.op.bid
-            ),
-            Warmth::Cold {
-                first_pass, after, ..
-            } => tracing::info!(
-                "benchmark {} trial {trial}: COLD (its first pass {first_pass:.3} pages/s, after it {after:.3}): the GPU library was still doing its one-time work; timed from the end of the first pass",
-                self.op.bid
-            ),
-            Warmth::Measuring => tracing::warn!(
-                "benchmark {} trial {trial}: could not be shown warm ({} page(s) over {:.1}s, the first pass {}); it decides nothing",
-                self.op.bid,
-                emissions.len(),
-                span(&emissions),
-                if first_pass_end(&volumes, pages).is_some() {
-                    "over but too little after it"
-                } else {
-                    "not over"
-                }
-            ),
-        }
-        let report = self
-            .current
-            .as_ref()
-            .and_then(|l| l.runner.stats())
-            .map(|now| now.since(mark.as_ref()))
-            .unwrap_or_default();
-        Ok(Some(Measured {
-            seconds,
-            window,
-            report,
-            failed_pages,
-            cut_by_deadline,
-            warmth: Some(judged),
-            not_warm,
-        }))
+    /// One complete pass over the sample, untimed, bounded by
+    /// [`BenchConfig::warm_limit`] from its first page (a watcher reads it while no page
+    /// comes). None: the deadline passed before it started.
+    fn untimed_pass(&self, widths: &[u32], trial: usize) -> Result<Option<Fed>, BenchAbort> {
+        self.feed(
+            &self.sample,
+            self.pages,
+            1,
+            trial,
+            &[],
+            0,
+            1,
+            widths,
+            None,
+            None,
+            None,
+            Some(self.config.warm_limit.as_secs_f64()),
+        )
     }
 
     /// `_trial`: one measured trial at `widths` (the current format), `varied` naming
@@ -1657,12 +1601,6 @@ impl<'a> BenchRun<'a> {
         let Some(m) = self.measure(widths, n)? else {
             return Ok(Trialed::Deadline);
         };
-        if matches!(m.warmth, Some(Warmth::Warm { .. } | Warmth::Cold { .. })) {
-            // Every sample page has been through these GPU stages at this format.
-            for t in self.gpu_stages() {
-                self.warm.insert(t);
-            }
-        }
         let (stages, queues, reading) = bench_rows(&m.report);
         let (gpu, cpu) = self.sampler.as_ref().map_or((None, None), |s| {
             s.means(m.window.first_emission_at, m.window.last_emission_at)
@@ -1737,9 +1675,11 @@ impl<'a> BenchRun<'a> {
             cut_by_deadline: m.cut_by_deadline,
             changed_to,
             renamed: loaded.is_some_and(|l| l.renamed.is_some()),
-            warmth: m.warmth,
-            not_warm: m.not_warm,
+            untimed: m.untimed,
         };
+        if let Some(config) = &m.warmed {
+            self.warm.insert(config.clone());
+        }
         tracing::info!(
             "benchmark {} trial {n}: {:.3} pages/s over {:.1}s of emissions ({} pages, {} pass(es), {:.1}s wall){}; verdict: {}",
             self.op.bid,
@@ -2726,10 +2666,10 @@ impl<'a> BenchRun<'a> {
             1,
             0,
             &[],
-            &[],
             0,
             1,
             &derived,
+            None,
             None,
             None,
             None,
@@ -2741,12 +2681,6 @@ impl<'a> BenchRun<'a> {
             Err(e) => return Err(e),
         };
         let _ = std::fs::remove_file(&warm);
-        if warm_pages.len() >= self.pages && warm_emissions.len() >= self.pages {
-            // The warm-up was the whole sample: every page has met the GPU stages.
-            for t in self.gpu_stages() {
-                self.warm.insert(t);
-            }
-        }
         let startup = warm_emissions
             .first()
             .copied()
@@ -2949,7 +2883,7 @@ impl<'a> BenchRun<'a> {
         // before it is a feed boundary, no part of the pipeline's rate.
         let marks: Mutex<Vec<usize>> = Mutex::new(Vec::new());
         let frozen: Mutex<Option<(QuickVerdict, usize)>> = Mutex::new(None);
-        let stop = |all: &[f64], _: &[usize]| {
+        let stop = |all: &[f64]| {
             let mut first = frozen.lock();
             if first.is_some() {
                 return true;
@@ -2988,13 +2922,13 @@ impl<'a> BenchRun<'a> {
                 repeat,
                 1,
                 &emissions,
-                &volumes,
                 fill,
                 feeds + 1,
                 widths,
                 None,
                 Some(&stop),
                 Some(limit),
+                None,
             )?
             else {
                 break (
@@ -3177,9 +3111,10 @@ impl<'a> BenchRun<'a> {
 
     /// The evidence version a `bench_done` says: this build's ([`BENCH_EVIDENCE`]), or the
     /// one the library asked for when it is older. Each version's `bench_done` holds all
-    /// an earlier one did (version 2 added the warm rule: a GPU stage new to the benchmark
-    /// is timed only once shown warm, and `not_warm` when it cannot be), so a library
-    /// that checks version 1 keeps reading this build's results.
+    /// an earlier one did (version 2 added the untimed pass: a candidate whose GPU side
+    /// is new to the benchmark is not timed on its first pass over the sample, and
+    /// decides nothing, `not_warm`, when that pass is not over within the bound), so a
+    /// library that checks version 1 keeps reading this build's results.
     fn said_evidence(&self) -> u32 {
         match self.op.evidence {
             0 => BENCH_EVIDENCE,

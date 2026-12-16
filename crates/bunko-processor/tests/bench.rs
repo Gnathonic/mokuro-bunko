@@ -48,17 +48,13 @@ fn sample(dir: &Path, n: usize) -> PathBuf {
 }
 
 fn start(config: FakeConfig, dir: &Path) -> (LocalLink, FakePipeline) {
-    start_with(config, dir, quick())
-}
-
-fn start_with(config: FakeConfig, dir: &Path, bench: BenchConfig) -> (LocalLink, FakePipeline) {
     let fake = FakePipeline::new(config);
     let link = LocalProcessor::spawn_with(
         std::sync::Arc::new(fake.clone()),
         LocalConfig {
             results_dir: dir.join("results"),
         },
-        bench,
+        quick(),
     );
     (link, fake)
 }
@@ -147,18 +143,9 @@ async fn run(config: FakeConfig, spec: RowSpec, precision_only: bool) -> (Seen, 
 }
 
 async fn run_once(config: FakeConfig, spec: RowSpec, precision_only: bool) -> (Seen, FakePipeline) {
-    run_once_with(config, spec, precision_only, quick()).await
-}
-
-async fn run_once_with(
-    config: FakeConfig,
-    spec: RowSpec,
-    precision_only: bool,
-    bench: BenchConfig,
-) -> (Seen, FakePipeline) {
     let dir = tempfile::tempdir().unwrap();
     let path = sample(dir.path(), 16);
-    let (mut link, fake) = start_with(config, dir.path(), bench);
+    let (mut link, fake) = start(config, dir.path());
     link.ops
         .send(bench_op("bench-1", spec, &path, precision_only))
         .await
@@ -673,15 +660,11 @@ async fn a_text_box_row_on_a_fast_gpu_stays_there() {
 
 /// Why [`run`] runs a stalled benchmark again: the fast GPU of
 /// [`a_text_box_row_on_a_fast_gpu_stays_there`] loses its placement when the host stops
-/// the fake once for 2.5 s inside the GPU trial's window, and the fake sees it. The
-/// stall comes before the fake's 70th page: the GPU trial's 66th (the four warm-up
-/// pages first), after its warm judgement (the GPU is new to the benchmark, so its
-/// first pass over the 16-page sample was held against the pages after it) and well
-/// inside its window. A stall inside a first pass would be taken for a GPU still
-/// warming up and left out.
+/// the fake for 0.7 s early in the GPU trial's window (here before the runner's 30th
+/// page: the second feed's 14th, ten pages into its window), and the fake sees it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stall_inside_a_trial_loses_it_and_the_fake_sees_it() {
-    let pause = Duration::from_millis(2500);
+    let pause = Duration::from_millis(700);
     let config = FakeConfig {
         engines: vec!["nar-small".into()],
         gpu_formats: Some(vec!["fp32".into()]),
@@ -689,7 +672,7 @@ async fn a_stall_inside_a_trial_loses_it_and_the_fake_sees_it() {
         cpu_page_delay: Some(Duration::from_millis(12)),
         useful_width: 1,
         crowding: 7,
-        stall: Some((70, pause)),
+        stall: Some((30, pause)),
         ..Default::default()
     };
     let (seen, fake) = run_once(config, spec("nar-small", "auto-accuracy", &[]), false).await;
@@ -723,13 +706,13 @@ fn cold_gpu(gpu_ms: u64, cpu_ms: u64, cold_ms: u64) -> FakeConfig {
     }
 }
 
-/// A fast GPU timed while it warms up: its first pass over the sample takes 120 ms a
-/// page (the four warm-up pages excepted), every later page 4 ms, and the CPU reads
-/// about 11 pages a second. A window from the fill (0.6 s of first-pass pages, ~8
-/// pages a second) lost the engine to the CPU. Its first pass is held against what
-/// follows, found cold, and the window starts where it ended: the GPU keeps the engine.
+/// The field case: a fast GPU whose library still does its one-time work for each page
+/// it meets (120 ms a page the first time, 4 ms after), against a CPU at about 80 pages
+/// a second. Its first feed alone would fill a window at ~8 pages a second and lose the
+/// engine to the CPU, as the trunk did. A GPU new to the benchmark reads its first pass
+/// untimed: the measured feed after it is warm, and the GPU keeps the engine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_gpu_still_warming_up_is_timed_once_warm_and_keeps_the_engine() {
+async fn a_gpu_still_warming_up_reads_its_first_pass_untimed_and_keeps_the_engine() {
     let (seen, _) = run(
         cold_gpu(4, 12, 120),
         spec("nar-small", "auto-accuracy", &[]),
@@ -748,99 +731,26 @@ async fn a_gpu_still_warming_up_is_timed_once_warm_and_keeps_the_engine() {
         seen.trials
     );
     let gpu = &seen.trials[0];
-    assert_eq!(gpu["warm"]["cold"], true, "{gpu:#?}");
-    assert!(
-        f(&gpu["warm"]["first_pass_pages_per_second"]) < 10.0,
-        "{gpu:#?}"
-    );
-    // Timed from the end of the first pass: the GPU's own speed, not its warm-up's.
+    assert_eq!(gpu["untimed_pass"]["pages"], 16, "{gpu:#?}");
+    assert_eq!(gpu["untimed_pass"]["complete"], true, "{gpu:#?}");
+    // 12 pages new to the GPU at 120 ms: the untimed pass held the one-time work.
+    assert!(f(&gpu["untimed_pass"]["seconds"]) >= 1.4, "{gpu:#?}");
     assert!(f(&gpu["pages_per_second"]) > 100.0, "{gpu:#?}");
-    // The CPU has nothing to warm, and later GPU trials met every page already.
+    // The CPU has no GPU stage, and the later GPU trials run a configuration that read
+    // its pass already (widths aside).
     assert!(
-        seen.trials[1].get("warm").is_none(),
+        seen.trials[1].get("untimed_pass").is_none(),
         "{:#?}",
         seen.trials[1]
     );
-    assert!(seen.trials[2..].iter().all(|t| t.get("warm").is_none()));
+    assert!(
+        seen.trials[2..]
+            .iter()
+            .all(|t| t.get("untimed_pass").is_none())
+    );
     let done = seen.done.unwrap();
     assert_eq!(done["outcome"], "complete", "{done:#?}");
     assert_eq!(done["best"]["stage_device"], json!({}));
-}
-
-/// A GPU already warm (its first pass as fast as what follows) is timed from the fill,
-/// as before: being shown warm costs it nothing but the pages the judgement needs.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_warm_gpu_is_judged_warm_and_timed_from_the_fill() {
-    let (seen, _) = placement_run(4, 12, spec("nar-small", "auto-accuracy", &[])).await;
-    let gpu = &seen.trials[0];
-    assert_eq!(gpu["warm"]["cold"], false, "{gpu:#?}");
-    assert_eq!(seen.done.unwrap()["outcome"], "complete");
-}
-
-/// A GPU that cannot finish its first pass inside the bound is not shown warm: its
-/// trial decides nothing, the engine is not given to the CPU on it, and the result says
-/// the placement was not decided (incomplete), never that the GPU lost.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_gpu_that_cannot_be_shown_warm_decides_nothing() {
-    let bench = BenchConfig {
-        warm_limit: Duration::from_millis(300),
-        ..quick()
-    };
-    let (seen, _) = run_once_with(
-        cold_gpu(4, 12, 120),
-        spec("nar-small", "auto-accuracy", &[]),
-        false,
-        bench,
-    )
-    .await;
-    assert_eq!(seen.fatal, None);
-    let gpu = &seen.trials[0];
-    assert_eq!(gpu["note"], "engine on gpu:0");
-    assert_eq!(gpu["warm"]["cold"], Value::Null, "{gpu:#?}");
-    assert_eq!(seen.trials.len(), 1, "no CPU trial: {:#?}", seen.trials);
-    let done = seen.done.unwrap();
-    assert_eq!(done["outcome"], "incomplete", "{done:#?}");
-    assert_eq!(done["reason"], "not_warm");
-    assert_eq!(done["coverage"]["engine_placement"]["stop"], "not_warm");
-    assert_eq!(done["best"]["stage_device"], json!({}), "the GPU is kept");
-}
-
-/// The format contest likewise: each format is new to the GPU (its own compiled
-/// kernels), so each is shown warm before it is timed, and the fast one wins however
-/// slowly its first pass went.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn each_format_is_shown_warm_before_the_contest() {
-    let config = FakeConfig {
-        engines: vec!["hayai-nova".into()],
-        gpu_formats: Some(vec!["fp32".into(), "fp16".into()]),
-        precision_page_delay: BTreeMap::from([
-            ("fp16".to_string(), Duration::from_millis(24)),
-            ("fp32".to_string(), Duration::from_millis(6)),
-        ]),
-        cold_page_delay: Some(Duration::from_millis(60)),
-        useful_width: 1,
-        crowding: 7,
-        ..Default::default()
-    };
-    let (seen, _) = run(config, spec("hayai-nova", "auto-speed", &[]), false).await;
-    assert_eq!(seen.fatal, None);
-    let by_format = |p: &str| {
-        seen.trials
-            .iter()
-            .find(|t| t["note"] == format!("precision {p}"))
-            .unwrap_or_else(|| panic!("no {p} trial: {:#?}", seen.trials))
-    };
-    for p in ["fp16", "fp32"] {
-        assert!(
-            by_format(p)["warm"]["cold"].is_boolean(),
-            "{:#?}",
-            by_format(p)
-        );
-    }
-    assert_eq!(by_format("fp32")["warm"]["cold"], true);
-    let done = seen.done.unwrap();
-    assert_eq!(done["precision"], "fp32", "{done:#?}");
-    assert_eq!(done["outcome"], "complete");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3773,5 +3683,229 @@ async fn the_first_answer_comes_sooner_in_real_time() {
             took[0].0, took[0].1, took[1].0, took[1].1, took[1].2
         );
         assert!(took[1].0 < took[0].0);
+    }
+}
+
+/// The pass a candidate whose GPU side is new to the benchmark reads untimed first, on
+/// the scripted clock: exact page times, so each case replays the same everywhere.
+mod untimed {
+    use super::evidence::{Key, Scripted, Vol, bench, bench_with, op, production, row_of};
+    use super::*;
+    use bunko_processor::CancelToken;
+
+    /// The fields of a trial that are its measurement.
+    fn measurement(t: &Map<String, Value>) -> Vec<Value> {
+        [
+            "note",
+            "seconds",
+            "pages_per_second",
+            "window_seconds",
+            "pages_measured",
+            "passes",
+            "short_window",
+        ]
+        .iter()
+        .map(|k| t.get(*k).cloned().unwrap_or(Value::Null))
+        .collect()
+    }
+
+    fn on_gpu(p: &mut Scripted) {
+        p.gpu_formats = Some(vec!["fp32".into()]);
+    }
+
+    /// A GPU still doing its one-time work: each sample page takes 1 s the first time
+    /// (the runner's pages 4 to 35: its pass after the four warm-up pages), 0.1 s after.
+    /// The trunk's first feed would have filled its window at 1 page a second. That pass
+    /// is read untimed and whole (one volume, not cut), and the window is the warm feeds
+    /// after it: ten pages a second.
+    #[test]
+    fn the_untimed_pass_is_not_in_the_window() {
+        let mut p = Scripted::new(|_, i| if (4..36).contains(&i) { 1.0 } else { 0.1 });
+        on_gpu(&mut p);
+        p.width_ceiling = 1;
+        let seen = bench(
+            &p,
+            op(row_of("fake", "auto-accuracy")),
+            &production(&p.clock),
+        );
+        let t = &seen.trials[0];
+        assert_eq!(
+            t["untimed_pass"],
+            json!({"pages": 32, "seconds": 32.0, "complete": true}),
+            "{t:#?}"
+        );
+        assert!((f(&t["pages_per_second"]) - 10.0).abs() < 1e-6, "{t:#?}");
+        let window = f(&t["window_seconds"]);
+        assert!((20.0..20.2).contains(&window), "{t:#?}");
+        let vols: Vec<Vol> = p.volumes.lock().iter().map(|(_, v)| *v).collect();
+        // The warm-up's four pages, then the untimed pass whole.
+        assert_eq!(
+            vols[0],
+            Vol {
+                first: 0,
+                last: 3,
+                cancelled: false
+            }
+        );
+        assert_eq!(
+            vols[1],
+            Vol {
+                first: 4,
+                last: 35,
+                cancelled: false
+            }
+        );
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "complete", "{done:#?}");
+    }
+
+    /// A warm GPU candidate is measured exactly as the trunk measures it: its untimed
+    /// pass is the trunk's first feed (one pass, too short to be a measurement), sized
+    /// on the same way. Every trial's measurement equals the same pipeline's on the CPU,
+    /// which has no GPU side and so takes the trunk's path unchanged.
+    #[test]
+    fn a_warm_gpu_is_measured_as_the_trunk_measures_it() {
+        let run = |gpu: bool| {
+            let mut p = Scripted::new(|k: &Key, _| 0.1 / f64::from(k.width.min(2)));
+            if gpu {
+                on_gpu(&mut p);
+            }
+            let seen = bench(
+                &p,
+                op(row_of("fake", "auto-accuracy")),
+                &production(&p.clock),
+            );
+            let first_gpu_volume = p.volumes.lock().get(1).map(|(_, v)| *v);
+            (seen, first_gpu_volume)
+        };
+        let ((gpu, gpu_vol), (cpu, cpu_vol)) = (run(true), run(false));
+        assert!(
+            gpu.trials[0].get("untimed_pass").is_some(),
+            "{:#?}",
+            gpu.trials[0]
+        );
+        assert!(
+            gpu.trials[1..]
+                .iter()
+                .all(|t| t.get("untimed_pass").is_none())
+        );
+        assert!(cpu.trials.iter().all(|t| t.get("untimed_pass").is_none()));
+        assert_eq!(gpu.trials.len(), cpu.trials.len());
+        for (g, c) in gpu.trials.iter().zip(&cpu.trials) {
+            assert_eq!(measurement(g), measurement(c), "{g:#?}\n{c:#?}");
+        }
+        // The same first feed: one whole pass after the warm-up.
+        assert_eq!(gpu_vol, cpu_vol);
+        assert_eq!(
+            gpu_vol,
+            Some(Vol {
+                first: 4,
+                last: 35,
+                cancelled: false
+            })
+        );
+        assert_eq!(gpu.done.unwrap()["best"], cpu.done.unwrap()["best"]);
+    }
+
+    /// The bound holds at the page that would complete the pass: the last page comes
+    /// 303 s after the first (no watcher, so that page is the only reading). The pass is
+    /// past the bound, its candidate decides nothing (`not_warm`), and the search is
+    /// incomplete, never a loss.
+    #[test]
+    fn a_late_last_page_is_past_the_bound() {
+        let mut p = Scripted::new(|_, i| if i == 35 { 300.0 } else { 0.1 });
+        on_gpu(&mut p);
+        let config = BenchConfig {
+            quick_watch: None,
+            ..production(&p.clock)
+        };
+        let seen = bench(&p, op(row_of("fake", "auto-accuracy")), &config);
+        let t = &seen.trials[0];
+        assert_eq!(
+            t["untimed_pass"],
+            json!({"pages": 32, "seconds": 303.1, "complete": false}),
+            "{t:#?}"
+        );
+        assert_eq!(seen.trials.len(), 1, "{:#?}", seen.trials);
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "incomplete", "{done:#?}");
+        assert_eq!(done["reason"], "not_warm");
+    }
+
+    /// A runner that goes silent inside its untimed pass: no page comes to read the
+    /// bound, so the watcher does, stops the feed, and the candidate decides nothing.
+    #[test]
+    fn a_silent_untimed_pass_is_stopped_at_the_bound() {
+        let mut p = Scripted::new(|_, _| 0.1);
+        on_gpu(&mut p);
+        p.hang_at = Some((10, 400.0));
+        let seen = bench(
+            &p,
+            op(row_of("fake", "auto-accuracy")),
+            &production(&p.clock),
+        );
+        assert!(
+            !p.hung_out.load(std::sync::atomic::Ordering::SeqCst),
+            "never stopped"
+        );
+        let t = &seen.trials[0];
+        assert_eq!(t["untimed_pass"]["pages"], 6, "{t:#?}");
+        assert_eq!(t["untimed_pass"]["complete"], false, "{t:#?}");
+        let done = seen.done.clone().expect("bench_done");
+        assert_eq!(done["outcome"], "incomplete", "{done:#?}");
+        assert_eq!(done["reason"], "not_warm");
+    }
+
+    /// The GPU configuration is every stage's device and the format: moving the detect
+    /// stage to the CPU changes the crops the GPU engine meets, so that candidate reads
+    /// its own untimed pass though the engine's device and format did not change.
+    #[test]
+    fn a_detector_move_makes_the_engine_new_again() {
+        let mut p = Scripted::new(|_, _| 0.1);
+        on_gpu(&mut p);
+        p.detect_on_gpu = true;
+        p.width_ceiling = 1;
+        let mut row = row_of("fake", "auto-accuracy");
+        row.detector = Some("animetext-blocks".into());
+        let seen = bench(&p, op(row), &production(&p.clock));
+        let by_note = |n: &str| {
+            seen.trials
+                .iter()
+                .find(|t| t["note"] == n)
+                .unwrap_or_else(|| panic!("no {n}: {:#?}", seen.trials))
+        };
+        assert_eq!(by_note("detect on gpu:0")["untimed_pass"]["complete"], true);
+        let moved = by_note("detect on cpu");
+        assert_eq!(moved["stage_device"]["engine"], "gpu:0", "{moved:#?}");
+        assert_eq!(moved["untimed_pass"]["complete"], true, "{moved:#?}");
+    }
+
+    /// A library that asks for evidence 1 gets evidence 1, for the full search and the
+    /// quick estimate; one that asks for none gets this build's.
+    #[test]
+    fn the_evidence_said_is_the_one_asked_when_older() {
+        let said = |evidence: u32, quick: bool| {
+            let mut p = Scripted::new(|_, _| 0.1);
+            p.width_ceiling = 1;
+            let o = BenchOp {
+                evidence,
+                mode: quick.then(|| bunko_proto::BENCH_QUICK.into()),
+                ..op(row_of("fake", "auto-accuracy"))
+            };
+            let (r, seen) = bench_with(&p, o, &production(&p.clock), 32, &CancelToken::new());
+            assert_eq!(r, Ok(()), "{seen:#?}");
+            seen.done.expect("bench_done")["evidence"].clone()
+        };
+        assert_eq!(said(1, false), 1);
+        assert_eq!(said(1, true), 1);
+        assert_eq!(
+            said(bunko_proto::BENCH_EVIDENCE, false),
+            bunko_proto::BENCH_EVIDENCE
+        );
+        assert_eq!(
+            said(bunko_proto::BENCH_EVIDENCE + 5, true),
+            bunko_proto::BENCH_EVIDENCE
+        );
+        assert_eq!(said(0, false), bunko_proto::BENCH_EVIDENCE);
     }
 }

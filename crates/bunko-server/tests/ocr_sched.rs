@@ -2184,7 +2184,7 @@ fn a_processor_back_unchanged_carries_on_with_its_benchmarks() {
         &p,
         Event::BenchDone {
             bid: last,
-            detail: detail(serde_json::json!({"best": {"trial": 1, "pages_per_second": 4.0}, "precision": "fp32", "precision_mode": "auto-accuracy"})),
+            detail: detail(serde_json::json!({"evidence": bunko_proto::BENCH_EVIDENCE, "best": {"trial": 1, "pages_per_second": 4.0}, "precision": "fp32", "precision_mode": "auto-accuracy"})),
         },
     );
     assert_eq!(h.s.bench_get("g-1", "box")["state"], "done");
@@ -3976,12 +3976,15 @@ fn a_failed_automatic_benchmark_is_asked_again_after_a_backoff() {
     h.at(0.0);
     let mut p = h.connect("box", 1);
     h.at(0.0);
+    // An answer that cannot be verified (it names no request): a failure. (An older
+    // processor's is not: older evidence is asked nothing more.)
     let older = |h: &mut H, p: &Proc, bid: &str| {
         h.event(
             p,
             Event::BenchDone {
                 bid: bid.into(),
                 detail: detail(serde_json::json!({
+                    "evidence": bunko_proto::BENCH_EVIDENCE,
                     "baseline": {"pages_per_second": 4.0},
                     "best": {"trial": 1, "stage_workers": {}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 4.0},
                 })),
@@ -4112,13 +4115,15 @@ impl Waiting {
         };
         h.at(0.0);
         let op = bench_op(&p.drain()).expect("the first automatic benchmark");
-        // An older processor answers: its result is display-only, and the row runs
-        // untuned until the retry.
+        // An answer that cannot be verified (it names no request): display-only, a
+        // failure, and the row runs untuned until the retry. (Not an older processor's:
+        // older evidence is no failure, it is asked nothing more.)
         h.event(
             &p,
             Event::BenchDone {
                 bid: op.bid.clone(),
                 detail: detail(serde_json::json!({
+                    "evidence": bunko_proto::BENCH_EVIDENCE,
                     "baseline": {"pages_per_second": 4.0},
                     "best": {"trial": 1, "stage_workers": {}, "queue_capacity": {}, "stage_device": {}, "pages_per_second": 4.0},
                 })),

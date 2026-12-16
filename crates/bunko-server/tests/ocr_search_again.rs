@@ -422,6 +422,138 @@ fn an_unverifiable_answer_is_asked_once_per_processor_version() {
     assert_eq!(bench_ops(&ops).len(), 1, "{ops:?}");
 }
 
+/// The same search answered at older evidence than this server asks for (a processor
+/// that can give version 1 only).
+fn older_evidence(mut said: Said) -> Said {
+    said.done
+        .insert("evidence".into(), json!(bunko_proto::BENCH_EVIDENCE - 1));
+    said
+}
+
+/// An older processor's answer to a first search (no settings stored yet) is shown and
+/// not kept, and it is no failure: no backoff, no retry. Nothing more is asked of that
+/// processor version while its volumes run untuned, past every backoff and across
+/// reconnects; a benchmark by hand still runs. One attempt per server start; another
+/// processor version is asked again.
+#[test]
+fn an_older_processors_answer_is_no_failure_and_nothing_more_is_asked_of_it() {
+    let row = primary();
+    let mut h = harness(vec![row.clone()]);
+    h.s.settings.autobench = true;
+    for rel in ["A/V1.cbz", "A/V2.cbz", "A/V3.cbz"] {
+        h.add(rel, 2);
+    }
+    h.at(0.0);
+    let mut p = h.connect_version("box", 1, "0.8.0-old");
+    h.at(1.0);
+    let op = one_bench(&p.drain());
+    h.say(&p, &op, &older_evidence(widths_search(&row, 3)));
+    let got = h.s.bench_get(&row.id, "box");
+    assert_eq!(got["outcome"], "unverified", "{got:#}");
+    assert!(
+        got["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("update the processor")),
+        "{got:#}"
+    );
+    assert!(
+        h.s.autobench.failed.is_empty(),
+        "no failure: {:?}",
+        h.s.autobench.failed
+    );
+    assert!(h.s.evidence_unavailable("box"));
+    assert_eq!(h.s.autobench_kind(&p.pid, &row), None);
+    // Its volumes run untuned.
+    let ops = p.drain();
+    assert!(bench_ops(&ops).is_empty(), "{ops:?}");
+    assert_eq!(opened(&ops).len(), 1, "{ops:?}");
+    // Past every backoff, back after a dropped connection: asked nothing.
+    h.s.handle(Msg::Drop {
+        pid: p.pid.clone(),
+        reason: "the socket closed".into(),
+    });
+    h.at(7.0 * 3600.0);
+    let mut p = h.connect_version("box", 1, "0.8.0-old");
+    h.at(7.0 * 3600.0 + 1.0);
+    let ops = p.drain();
+    assert!(bench_ops(&ops).is_empty(), "asked again: {ops:?}");
+    assert_eq!(h.s.autobench_kind(&p.pid, &row), None);
+    // A new server start remembers nothing: one attempt more, then the same.
+    restart(&mut h);
+    let mut p = h.connect_version("box", 1, "0.8.0-old");
+    h.at(7.0 * 3600.0 + 2.0);
+    let op = one_bench(&p.drain());
+    h.say(&p, &op, &older_evidence(widths_search(&row, 3)));
+    assert!(h.s.autobench.failed.is_empty());
+    assert_eq!(h.s.autobench_kind(&p.pid, &row), None);
+    // By hand it still runs (its result is shown, not kept).
+    let req = bunko_server::ocr::sched::BenchRequest {
+        key: row.id.clone(),
+        processor: "box".into(),
+        ..Default::default()
+    };
+    h.s.bench_enqueue(req)
+        .expect("a benchmark by hand is queued");
+    // The processor updates: asked again.
+    let p = h.connect_version("box", 1, "0.8.1-new");
+    assert!(!h.s.evidence_unavailable("box"));
+    assert_eq!(h.s.autobench_kind(&p.pid, &row), Some("full"));
+}
+
+/// The older processor's answer gates every automatic search on its machine, whatever
+/// the pair would be owed: a second row with settings already stored (here a search
+/// its balanced pick needs) is asked nothing either, until the processor registers with
+/// another version.
+#[test]
+fn an_older_processor_is_asked_nothing_for_any_row() {
+    let mut hayai = primary();
+    hayai.id = "g-2".into();
+    hayai.engine = "hayai-nova".into();
+    hayai.precision = "auto-balanced".into();
+    let row = primary();
+    let mut h = harness(vec![row.clone(), hayai.clone()]);
+    h.s.settings.autobench = true;
+    for rel in ["A/V1.cbz", "A/V2.cbz"] {
+        h.add(rel, 2);
+    }
+    h.at(0.0);
+    let catalog = json!({
+        "engines": ocr_common::ENGINES,
+        "detectors": ["ppocr-manga"],
+        "devices": [{"id": "cpu", "label": "CPU"},
+                    {"id": "gpu:0", "label": "GPU 0", "formats": ["fp32", "fp16"], "provider": "cuda", "arch": "sm_89"}],
+        "engine_revisions": ocr_common::current_revisions(ocr_common::ENGINES),
+    });
+    let host = |v: &str| json!({"cpu": "Test CPU (8 cores)", "gpu": "Test GPU", "backend": "cuda", "version": v});
+    // Settings stored for the hayai row, with no pick.
+    let prof = Profiles::new(&h.storage());
+    let bench = json!({"pages_per_second": 2.0});
+    prof.set_bench(
+        "box",
+        &hayai.id,
+        bench.as_object().unwrap(),
+        Some(&hayai.output_affecting()),
+    );
+    marked(&h, "box", &hayai, record(&h, 0.0), json!({}));
+    let mut p = h.connect_host("box", 1, catalog.clone(), host("0.8.0-old"));
+    let owed = h.s.autobench_kind(&p.pid, &hayai);
+    assert!(owed.is_some(), "the stored settings owe a search");
+    h.at(1.0);
+    // Whichever search it is sent first, answered at older evidence.
+    let op = one_bench(&p.drain());
+    let asked = if op.spec.engine == hayai.engine {
+        &hayai
+    } else {
+        &row
+    };
+    h.say(&p, &op, &older_evidence(widths_search(asked, 3)));
+    assert!(h.s.evidence_unavailable("box"));
+    assert_eq!(h.s.autobench_kind(&p.pid, &hayai), None);
+    assert_eq!(h.s.autobench_kind(&p.pid, &row), None);
+    let p = h.connect_host("box", 1, catalog, host("0.8.1-new"));
+    assert_eq!(h.s.autobench_kind(&p.pid, &hayai), owed);
+}
+
 /// The once-per-version guard holds whatever the reason: an unverified answer to a
 /// lanes search stops further searches of that version too; the old widths stay left
 /// out.

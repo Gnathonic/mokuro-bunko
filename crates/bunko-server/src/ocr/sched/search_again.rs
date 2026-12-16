@@ -133,9 +133,38 @@ impl Scheduler {
             .unwrap_or_default()
     }
 
+    /// The machine's processor, at the version it runs now, answered a benchmark at
+    /// older evidence than this server asks for: it cannot give a result this server
+    /// keeps, for any row. No automatic search is asked of it (full, precision-only,
+    /// refresh) until it registers with another version; OCR runs untuned meanwhile and
+    /// a benchmark by hand still runs, its result shown and not kept.
+    pub fn evidence_unavailable(&self, machine: &str) -> bool {
+        self.autobench
+            .old_evidence
+            .get(profile_key(machine))
+            .is_some_and(|v| *v == self.processor_version(machine))
+    }
+
+    /// A benchmark on `machine` was answered at evidence `answered`, below what this
+    /// server asks for: remember that its processor version cannot give it.
+    pub(super) fn note_old_evidence(&mut self, machine: &str, answered: u64) {
+        let version = self.processor_version(machine);
+        tracing::warn!(
+            "{machine}: its processor ({version}) answers benchmarks at evidence {answered}, this server keeps only {}; no automatic benchmark is asked of it until it is updated",
+            bunko_proto::BENCH_EVIDENCE
+        );
+        self.autobench
+            .old_evidence
+            .insert(profile_key(machine).to_string(), version);
+    }
+
     /// A search asked again ended unverified under this server's evidence version and
-    /// the machine's processor version now: nothing more is asked again there.
+    /// the machine's processor version now, or that version is known to answer at older
+    /// evidence ([`Self::evidence_unavailable`]): nothing more is asked again there.
     pub(super) fn answered_unverified(&self, machine: &str, profile: &RowProfile) -> bool {
+        if self.evidence_unavailable(machine) {
+            return true;
+        }
         let Some(asked) = profile.evidence_asked.as_ref() else {
             return false;
         };

@@ -605,11 +605,12 @@ pub const BENCH_QUICK: &str = "quick";
 /// The version of the benchmark evidence a library verifies (`BenchOp.evidence`): a
 /// `bench_done` says its `outcome` (`complete` or `incomplete`), its `reason`, its
 /// `coverage` of each phase and the measured window, and every decision it names rests
-/// on `bench_trial`s the library recorded. Version 2: a GPU stage new to the benchmark
-/// is timed only once shown warm (its first pass over the sample held against the pages
-/// after it), and a trial that cannot be shown warm decides nothing (`not_warm`). A
-/// version holds everything an earlier one did: a processor asked for an older one says
-/// that one, and a library keeps only results at its own.
+/// on `bench_trial`s the library recorded. Version 2: a candidate whose GPU side is new
+/// to the benchmark reads its first pass over the sample untimed and is measured after
+/// it (`untimed_pass` in its trial), and decides nothing (`not_warm`) when that pass is
+/// not over within the bound. A version holds everything an earlier one did: a
+/// processor asked for an older one says that one, and a library keeps only results at
+/// its own.
 pub const BENCH_EVIDENCE: u32 = 2;
 
 fn is_zero(n: &u32) -> bool {

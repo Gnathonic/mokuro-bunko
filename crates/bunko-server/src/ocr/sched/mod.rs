@@ -368,6 +368,12 @@ pub struct AutobenchState {
     /// lanes and processor version. A completed ask counts as asked only while the
     /// machine is still that (a lane change owes a new search, [`search_again`]).
     pub asked_for: HashMap<(String, String), (Option<u64>, String)>,
+    /// Machines (by profile key) whose processor answered a benchmark at older
+    /// evidence than this server asks for, with the processor version that answered:
+    /// that version cannot give a result this server keeps, so no automatic search is
+    /// asked of it until it registers with another version ([`search_again`]). In
+    /// memory: one attempt per server start.
+    pub old_evidence: HashMap<String, String>,
 }
 
 /// The first wait before an automatic benchmark that failed (or whose result was not

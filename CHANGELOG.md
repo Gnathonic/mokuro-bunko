@@ -174,11 +174,13 @@
 - **The OCR benchmark no longer moves work off a GPU that was still warming up.** A
   GPU library does one-time work for each page size it meets, so a benchmark started
   on a fresh card could time the GPU at a fraction of its speed, put the model on the
-  CPU and keep that slower choice. Each GPU stage is now timed once its first pass
-  over the sample is over; a GPU that cannot be shown warm in time decides nothing.
-  The library keeps benchmark results only from processors with this fix (the
-  benchmark evidence version is now 2); an older processor's result is shown, not
-  kept, until it is updated.
+  CPU and keep that slower choice. A candidate whose GPU side is new to the benchmark
+  now reads its first pass over the sample untimed and is measured on the passes after
+  it; if that pass is not over within 300 s, the candidate decides nothing. This costs
+  one pass for each such candidate after the first. The library keeps benchmark results
+  only from processors with this fix (the benchmark evidence version is now 2): an
+  older processor's result is shown, not kept, and it is asked for no automatic
+  benchmark until it is updated.
 - **A cloud library no longer fills a small server's disk.**
   - The library index kept a 256 KiB copy of the end of every archive it had read,
     where only the archive's directory (usually a few KiB) was needed. On a large

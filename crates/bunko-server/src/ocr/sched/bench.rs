@@ -1646,11 +1646,24 @@ impl Scheduler {
             "Benchmark of {}{on}: {shown}{error}",
             self.bench_display_name(&run.key)
         ));
+        // Answered at older evidence than asked for (by hand or automatically): that
+        // processor version cannot give a result this server keeps. Not a failure: no
+        // automatic search is asked of it again until it registers with another version.
+        let old_evidence = run
+            .data
+            .get("answered_evidence")
+            .and_then(Value::as_u64)
+            .filter(|_| run.unsaved.is_none() && self.bench_superseded(&run).is_none());
+        if let Some(answered) = old_evidence {
+            self.note_old_evidence(machine, answered);
+        }
         if run.autobench {
             // An unproven result answers nothing: like a failure, it is asked for again
             // after a backoff. A superseded one answered a question nobody asks any
             // more: the current row and machine are judged afresh.
-            let settled = if state == "done" && !proven {
+            let settled = if old_evidence.is_some() {
+                "old_evidence"
+            } else if state == "done" && !proven {
                 "unproven"
             } else if run.data.contains_key("superseded") {
                 "superseded"
@@ -1661,7 +1674,7 @@ impl Scheduler {
             // asked again of this processor version ([`super::search_again`]). A reply
             // to a question nobody asks any more (the recipe or the machine changed)
             // records nothing.
-            if settled == "unproven"
+            if matches!(settled, "unproven" | "old_evidence")
                 && run.data.get("outcome").and_then(Value::as_str) == Some("unverified")
                 && run.data.get("search_reason").is_some_and(Value::is_string)
                 && run.unsaved.is_none()
@@ -2057,6 +2070,12 @@ impl Scheduler {
                     "benchmark {} on {machine}: its result is not kept: {why}",
                     run.bid
                 );
+                // Older evidence than asked for (none said: 0): no transient failure,
+                // what this processor version always answers ([`Self::bench_finish`]).
+                let answered = event.get("evidence").and_then(Value::as_u64).unwrap_or(0);
+                if answered < u64::from(bunko_proto::BENCH_EVIDENCE) {
+                    out.insert("answered_evidence".into(), json!(answered));
+                }
                 return self.unproven(run, event, shown, out, "unverified", why);
             }
         };
@@ -2577,6 +2596,11 @@ impl Scheduler {
         } else if state == "superseded" {
             // Nothing failed, and nothing was kept: the next claim asks again for what
             // the row and the machine are now.
+            self.autobench.asked.remove(&key);
+        } else if state == "old_evidence" {
+            // Nothing failed either: the processor version cannot give the evidence, and
+            // nothing is asked of it until it registers with another one
+            // ([`Self::evidence_unavailable`]); then the next claim asks afresh.
             self.autobench.asked.remove(&key);
         } else {
             let left = machine != LOCAL && self.machine_by_name(machine).is_none();

@@ -994,6 +994,11 @@ impl Scheduler {
         {
             return None;
         }
+        // Its processor version answers at older evidence: nothing it measures is kept,
+        // so nothing is asked of it ([`super::search_again`]).
+        if self.evidence_unavailable(&machine.name) {
+            return None;
+        }
         let supported = self.machine_formats(&machine.name, row);
         let profile = self.profiles.row_for(
             profile_key(&machine.name),

@@ -82,10 +82,9 @@ pub struct FakeConfig {
     /// A cancelled volume ends with `RunError::Fatal` instead of `Cancelled`, as a page
     /// pipeline whose feeder saw the cancel first may report it.
     pub fatal_on_cancel: bool,
-    /// `(n, pause)`: the fake pauses this long once, before the n-th page any of its
-    /// runners reads (counted from 1 over every runner and volume), as a host that stops
-    /// the process for a moment does. The pause is not made up afterwards
-    /// ([`FakePipeline::worst_stall`] reports it).
+    /// `(n, pause)`: each runner pauses this long before its n-th page (counted from 1
+    /// across its volumes), as a host that stops the process for a moment does. The
+    /// pause is not made up afterwards ([`FakePipeline::worst_stall`] reports it).
     pub stall: Option<(u64, Duration)>,
     /// A page a runner on the fake's GPU meets for the first time at its format takes
     /// this long instead of its page time, as a GPU library that searches kernels for
@@ -111,8 +110,6 @@ struct Inner {
     worst_stall: Mutex<Duration>,
     /// `(format, page)` pairs a GPU runner has met ([`FakeConfig::cold_page_delay`]).
     warmed: Mutex<HashSet<(String, String)>>,
-    /// Pages begun over every runner ([`FakeConfig::stall`]).
-    begun: AtomicU64,
 }
 
 impl FakeConfig {
@@ -132,7 +129,6 @@ impl FakePipeline {
                 ran: Mutex::new(Vec::new()),
                 worst_stall: Mutex::new(Duration::ZERO),
                 warmed: Mutex::new(HashSet::new()),
-                begun: AtomicU64::new(0),
             }),
         }
     }
@@ -558,9 +554,8 @@ impl FakeRunner {
                 // A test's hold, not the host's stall.
                 *self.last_page.lock() = None;
             }
-            let begun = self.pipeline.begun.fetch_add(1, Ordering::SeqCst) + 1;
             if let Some((n, pause)) = config.stall
-                && begun == n
+                && self.items.load(Ordering::SeqCst) + 1 == n
             {
                 std::thread::sleep(pause);
             }
