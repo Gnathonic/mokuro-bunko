@@ -17,8 +17,11 @@ mod accounts;
 mod audit;
 mod machine;
 pub mod ocr;
+mod presets;
+mod reading_data;
 mod settings;
 mod status;
+mod storage;
 pub mod update;
 
 use crate::core::{Core, RequestCtx};
@@ -38,6 +41,8 @@ use std::sync::Arc;
 
 pub use machine::CHOOSABLE_BACKENDS;
 pub use ocr::{NoOcr, OcrAdmin};
+pub use status::storage_block;
+pub use storage::web_address;
 pub use update::{AutoDeps, Quiet, UpdateService, UpdateSource};
 
 /// Max JSON body (0.5.2 `MAX_JSON_BODY_BYTES`).
@@ -53,6 +58,8 @@ pub type Restart = Arc<dyn Fn() + Send + Sync>;
 /// What the admin module needs.
 pub struct AdminDeps {
     pub core: Core,
+    /// The live resolver and path locks for conversions to hosted mode.
+    pub dav: bunko_dav::Dav,
     pub db: Arc<Database>,
     /// The OCR half of the panel ([`NoOcr`] when this process runs no OCR).
     pub ocr: Arc<dyn OcrAdmin>,
@@ -67,6 +74,14 @@ pub struct AdminDeps {
     pub restart: Option<Restart>,
     /// The machine this server runs on (the "This server" tab); `None`: 404.
     pub machine: Option<Arc<dyn crate::machine::Machine>>,
+    /// A cloud library's store (`/api/status` `library.storage`); `None`: the library
+    /// is on this disk.
+    pub storage: Option<Arc<crate::storage::StoreHandle>>,
+    /// Connect / Disconnect (the Storage panel). `None`: one is made over `storage`.
+    pub storage_control: Option<Arc<crate::storage::StorageControl>>,
+    /// The usage analytics (`/api/analytics/*`); `None`: 404, and the settings editor
+    /// only saves the config.
+    pub analytics: Option<crate::analytics::Analytics>,
 }
 
 #[derive(Clone)]
@@ -79,6 +94,8 @@ pub(crate) struct AdminInner {
     /// When each long-running "This server" action last started (a short cooldown).
     pub machine_actions:
         parking_lot::Mutex<std::collections::HashMap<&'static str, std::time::Instant>>,
+    /// The Storage panel's Connect / Disconnect.
+    pub storage_control: Arc<crate::storage::StorageControl>,
 }
 
 impl std::ops::Deref for AdminState {
@@ -117,7 +134,14 @@ impl AdminState {
 
 /// `/_admin`, `/_admin/` and `/_admin/<anything>`.
 pub fn router(deps: AdminDeps) -> Router {
+    let storage_control = deps.storage_control.clone().unwrap_or_else(|| {
+        crate::storage::StorageControl::for_core(&deps.core, deps.storage.clone())
+    });
+    if let Some(r) = deps.restart.clone() {
+        storage_control.set_restart(r);
+    }
     let state = AdminState(Arc::new(AdminInner {
+        storage_control,
         deps,
         config_lock: parking_lot::Mutex::new(()),
         machine_actions: parking_lot::Mutex::new(std::collections::HashMap::new()),
@@ -166,7 +190,7 @@ pub(crate) fn internal(what: &str, e: impl std::fmt::Display) -> Response {
 pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, Response> {
-    tokio::task::spawn_blocking(f)
+    bunko_core::mem::spawn_blocking(f)
         .await
         .map_err(|e| internal("worker failed", e))
 }
@@ -182,6 +206,12 @@ pub(crate) struct ApiRequest {
     /// `_parse_json_body`: `{}` for an empty body; `Err(message)` for a body that is too
     /// large, not JSON or not a JSON object. Only read for POST/PUT.
     pub body: Result<Map<String, Value>, String>,
+    /// The `User-Agent` (the Storage panel's Connect: an embedded WebView gets the
+    /// device flow).
+    pub user_agent: Option<String>,
+    /// A browser on this machine ([`crate::accounts::local::browser_on_this_machine`]):
+    /// Browse…, and a library folder outside `storage.library.folder_roots`.
+    pub this_machine: bool,
 }
 
 impl ApiRequest {
@@ -284,6 +314,12 @@ async fn entry(State(state): State<AdminState>, req: Request) -> Response {
         return error(status, msg);
     }
     let method = parts.method.clone();
+    let user_agent = parts
+        .headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let this_machine = crate::accounts::local::request_on_this_machine(&parts, &ctx.client_ip);
     let body = if method == Method::POST || method == Method::PUT {
         read_body(&parts.headers, body).await
     } else {
@@ -294,6 +330,8 @@ async fn entry(State(state): State<AdminState>, req: Request) -> Response {
         method,
         query: parts.uri.query().unwrap_or("").to_string(),
         body,
+        user_agent,
+        this_machine,
     };
     dispatch(&state, &sub["/api/".len()..], req).await
 }
@@ -317,6 +355,9 @@ async fn dispatch(s: &AdminState, api_path: &str, req: ApiRequest) -> Response {
         ["users", u, "disable"] if post => {
             accounts::disable_user(s, &req, &decode_segment(u)).await
         }
+        ["users", u, "restore"] if post => {
+            accounts::restore_user(s, &req, &decode_segment(u)).await
+        }
 
         ["invites"] if get => accounts::list_invites(s).await,
         ["invites"] if post => accounts::create_invite(s, &req).await,
@@ -327,17 +368,21 @@ async fn dispatch(s: &AdminState, api_path: &str, req: ApiRequest) -> Response {
         ["audit"] if get => audit::list(s, &req).await,
 
         ["settings"] if get => settings::get(s).await,
+        ["settings", "network"] if get => ok(storage::network_options(s, &req)),
+        ["settings", "network"] if put => storage::network(s, &req).await,
         ["settings", "registration"] if put => settings::registration(s, &req).await,
         ["settings", "cors"] if put => settings::cors(s, &req).await,
         ["settings", "catalog"] if put => settings::catalog(s, &req).await,
         ["settings", "queue"] if put => settings::queue(s, &req).await,
         ["settings", "ocr"] if put => settings::ocr(s, &req).await,
         ["settings", "dyndns"] if put => settings::dyndns(s, &req).await,
+        ["settings", "analytics"] if put => settings::analytics(s, &req).await,
 
         ["ocr", "generations", "stats"] if get => ocr::http::stats(s).await,
         ["ocr", "generations"] if get => ocr::http::list(s).await,
         ["ocr", "generations"] if put => ocr::http::replace(s, &req).await,
         ["ocr", "generations", "derive"] if post => ocr::http::derive(s, &req).await,
+        ["ocr", "generations", "preset"] if post => presets::apply(s, &req).await,
         ["ocr", "devices", "refresh"] if post => ocr::http::refresh_devices(s).await,
         ["ocr", "generations", middle @ .., "pools"] if put && !middle.is_empty() => {
             ocr::http::pools(s, &req, &decode_segment(&middle.join("/"))).await
@@ -347,25 +392,64 @@ async fn dispatch(s: &AdminState, api_path: &str, req: ApiRequest) -> Response {
         }
         ["ocr", ..] => ocr::http::other(s, &req, &seg).await,
 
-        ["status"] if get => status::status(s).await,
+        ["status"] if get => status::status(s, &req).await,
         ["processors"] if get => ocr::http::processors(s).await,
 
         ["tunnel", "status"] if get => status::tunnel_status(s),
-        ["tunnel", "start"] if post => status::tunnel_start(s),
+        ["tunnel", "start"] if post => match opening(s, &req, "A Cloudflare tunnel").await {
+            Ok(()) => status::tunnel_start(s),
+            Err(r) => r,
+        },
         ["tunnel", "stop"] if post => status::tunnel_stop(s).await,
 
         ["dyndns", "status"] if get => status::dyndns_status(s),
-        ["dyndns", "start"] if post => status::dyndns_start(s),
+        ["dyndns", "start"] if post => match opening(s, &req, "Dynamic DNS").await {
+            Ok(()) => status::dyndns_start(s),
+            Err(r) => r,
+        },
         ["dyndns", "stop"] if post => status::dyndns_stop(s),
         ["dyndns", "test"] if post => status::dyndns_test(s).await,
 
-        ["machine"] if get => machine::overview(s).await,
+        ["machine"] if get => machine::overview(s, &req).await,
+        ["machine", "processor", op @ ("test" | "setup")] if post => {
+            machine::processor(s, &req, *op == "setup").await
+        }
         ["machine", "ocr"] if put => machine::ocr(s, &req).await,
         ["machine", "install"] if post => machine::install(s, &req).await,
-        ["machine", "remove"] if post => machine::remove(s).await,
+        ["machine", "install"] if get => machine::install_status(s).await,
+        ["machine", "utilization"] if get => machine::utilization(s).await,
+        ["machine", "open-library"] if post => machine::open_library(s, &req).await,
+        ["machine", "autostart"] if get || put => machine::autostart(s, &req).await,
+        ["machine", "remove"] if post => machine::remove(s, &req).await,
         ["machine", "jobs"] if post => machine::start_job(s, &req).await,
         ["machine", "jobs", id] if get => machine::job(s, &req, id).await,
         ["machine", "logs"] if get => machine::logs(s, &req).await,
+
+        ["storage"] if get => storage::get(s).await,
+        ["storage", "connect"] if post => storage::connect(s, &req, false).await,
+        ["storage", "connect", "preview"] if post => storage::connect(s, &req, true).await,
+        ["storage", "connect", "apply"] if post => storage::apply_preview(s, &req).await,
+        ["storage", "connect"] if get => storage::connect_status(s),
+        ["storage", "connect", "cancel"] if post => storage::connect_cancel(s, &req),
+        ["storage", "connect", "account"] if post => storage::connect_account(s, &req).await,
+        ["storage", "connect", "paste"] if post => storage::connect_paste(s, &req).await,
+        ["storage", "connect", "create"] if post => storage::connect_create(s).await,
+        ["storage", "disconnect"] if post => storage::disconnect(s, &req).await,
+        ["storage", "change-provider"] if post => storage::change_provider(s, &req).await,
+        ["storage", "local"] if post => storage::local(s).await,
+        ["storage", "lease", "take-over"] if post => storage::take_over(s, &req).await,
+        ["storage", "lease", "leave"] if post => storage::leave_lease(s, &req).await,
+        ["storage", "conflicts", id, "resolve"] if post => {
+            storage::resolve_conflict(s, &req, id).await
+        }
+        ["storage", "readers"] if put => storage::readers(s, &req).await,
+        ["storage", "folder"] if get => storage::folder(s, &req).await,
+        ["fs"] if get => storage::fs(&req).await,
+
+        ["analytics", rest @ ..] => match &s.deps.analytics {
+            Some(a) => crate::analytics::api::dispatch(a, rest, &req.method, &req.query).await,
+            None => not_found(),
+        },
 
         ["update"] if get => update::http::get(s, &req).await,
         ["update", "apply"] if post => update::http::apply(s, &req).await,
@@ -398,6 +482,50 @@ fn text(status: u16, body: &'static str) -> Response {
     resp.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
     resp
+}
+
+/// A change that lets others reach Bunko (`what`: readers, registration, a tunnel,
+/// Dynamic DNS). Refused (409 `password_required`) while the acting admin has no
+/// password: a passwordless admin sets one first, and the desktop app's owner, who has
+/// no account, lets readers connect first (that makes the admin account, with a
+/// password). Otherwise the sign-ins of every other admin without a password end now
+/// (they would stop working at the next request anyway: `accounts::local`).
+pub(crate) async fn opening(s: &AdminState, req: &ApiRequest, what: &str) -> Result<(), Response> {
+    let refuse =
+        |msg: String| json_response(409, &json!({"error": msg, "password_required": true}));
+    if req.ctx.identity.in_app {
+        return Err(refuse(format!(
+            "{what} lets others reach Bunko: choose Host a shared library in the setup wizard to set an admin password first"
+        )));
+    }
+    let actor = req.actor();
+    let db = s.db();
+    let passwordless = blocking(move || crate::accounts::local::passwordless_admins(&db))
+        .await?
+        .map_err(|e| internal("password check", e))?;
+    if let Some(actor) = actor
+        && passwordless.contains(&actor)
+    {
+        return Err(refuse(format!(
+            "Set a password first: {what} lets others reach Bunko, and {actor} has none"
+        )));
+    }
+    if !passwordless.is_empty() {
+        let db = s.db();
+        let revoked = blocking(move || {
+            passwordless
+                .iter()
+                .map(|u| db.revoke_user_auth_tokens(u).unwrap_or(0))
+                .sum::<usize>()
+        })
+        .await?;
+        if revoked > 0 {
+            tracing::warn!(
+                "{revoked} sign-in(s) of an admin without a password were revoked: {what} lets others reach Bunko"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Persist the live config after an admin edit, then re-apply the parts other modules

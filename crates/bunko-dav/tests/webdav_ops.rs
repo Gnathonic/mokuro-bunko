@@ -1,6 +1,9 @@
 //! Ported from `tests/integration/test_webdav_ops.py` (the parts below the auth gate), plus
 //! the method/status matrix of spec §8.3.
 
+// Fixtures are set up and checked with std::fs on purpose.
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use common::*;
@@ -132,7 +135,6 @@ async fn propfind_reader_root_shows_own_progress_first() {
     let m1 = t.find("/mokuro-reader/manga1.cbz").unwrap();
     assert!(vd < m1);
     assert!(t.contains("<D:href>/mokuro-reader/series/</D:href>"));
-    assert!(t.contains("<D:href>/mokuro-reader/thumbnails/</D:href>"));
     // Anonymous: no per-user files.
     let anon = env
         .req(None, "PROPFIND", "/mokuro-reader", &[("depth", "1")], b"")
@@ -176,6 +178,33 @@ async fn stray_per_user_file_in_the_library_is_not_listed() {
         assert!(r.text().contains("manga1.cbz"));
         assert!(!r.text().contains("goals.json"));
     }
+}
+
+#[tokio::test]
+async fn a_bad_propfind_body_is_judged_after_the_path() {
+    let env = Env::new();
+    for depth in ["0", "1", "infinity"] {
+        let r = env
+            .req(
+                None,
+                "PROPFIND",
+                "/mokuro-reader/nope",
+                &[("depth", depth)],
+                b"<not xml",
+            )
+            .await;
+        assert_eq!(r.code(), 404, "depth {depth}: {}", r.text());
+    }
+    let r = env
+        .req(
+            None,
+            "PROPFIND",
+            "/mokuro-reader/series",
+            &[("depth", "1")],
+            b"<not xml",
+        )
+        .await;
+    assert_eq!(r.code(), 400, "{}", r.text());
 }
 
 #[tokio::test]
@@ -300,6 +329,180 @@ async fn propfind_named_and_propname() {
             .await
             .code(),
         400
+    );
+}
+
+/// S3 + S4 proving test: mixed-case invalid Depth keeps its lowercased 400 diagnostic
+/// before path lookup, and single-resource PROPFIND (depth 0 on any resource, or any
+/// depth on a file) preserves allprop, propname, Reader probes, locks, dead properties,
+/// preconditions and recursive progress-history walks.
+#[tokio::test]
+async fn propfind_single_resource_and_depth_header_parity() {
+    let env = Env::new();
+
+    // S3: mixed-case invalid Depth on a missing path answers 400 with lowercased value.
+    let bad = env
+        .req(
+            None,
+            "PROPFIND",
+            "/mokuro-reader/nope",
+            &[("depth", "MiXeD")],
+            b"<not xml",
+        )
+        .await;
+    assert_eq!(bad.code(), 400);
+    assert!(
+        bad.text().contains("Invalid Depth header: 'mixed'."),
+        "{}",
+        bad.text()
+    );
+
+    // S4: lock a file with Infinite timeout (so sequential XML comparisons cannot cross a
+    // one-second countdown boundary) and set a custom dead property on it.
+    let lock_body = br#"<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>"#;
+    let locked = env
+        .req(
+            Some("admin"),
+            "LOCK",
+            "/mokuro-reader/series/vol1.cbz",
+            &[("depth", "0"), ("timeout", "Infinite")],
+            lock_body,
+        )
+        .await;
+    assert_eq!(locked.code(), 200, "{}", locked.text());
+    assert!(
+        locked.text().contains("<D:timeout>Infinite</D:timeout>"),
+        "{}",
+        locked.text()
+    );
+    let token = locked.header("lock-token").expect("lock-token").to_string();
+
+    let proppatch = br#"<D:propertyupdate xmlns:D="DAV:" xmlns:x="urn:test"><D:set><D:prop><x:note>hello</x:note></D:prop></D:set></D:propertyupdate>"#;
+    let patched = env
+        .req(
+            Some("admin"),
+            "PROPPATCH",
+            "/mokuro-reader/series/vol1.cbz",
+            &[("if", &format!("({token})"))],
+            proppatch,
+        )
+        .await;
+    assert_eq!(patched.code(), 207, "{}", patched.text());
+
+    let reader_probe = br#"<D:propfind xmlns:D="DAV:"><D:prop><D:current-user-privilege-set/><D:resourcetype/><D:getetag/></D:prop></D:propfind>"#;
+    let locked_and_dead = br#"<D:propfind xmlns:D="DAV:" xmlns:x="urn:test"><D:prop><D:lockdiscovery/><D:supportedlock/><x:note/><x:missing/></D:prop></D:propfind>"#;
+    let propname = br#"<D:propfind xmlns:D="DAV:"><D:propname/></D:propfind>"#;
+    let wide_named = {
+        let mut s = String::from(r#"<D:propfind xmlns:D="DAV:"><D:prop>"#);
+        for i in 0..20 {
+            s.push_str(&format!("<D:extra{i}/>"));
+        }
+        s.push_str("</D:prop></D:propfind>");
+        s.into_bytes()
+    };
+
+    // Every depth on a file must produce byte-identical responses for every mode.
+    for (label, body) in [
+        ("allprop", b"".as_slice()),
+        ("propname", propname.as_slice()),
+        ("reader_probe", reader_probe.as_slice()),
+        ("locked_and_dead", locked_and_dead.as_slice()),
+        ("wide_named", wide_named.as_slice()),
+    ] {
+        let d0 = env
+            .req(
+                Some("admin"),
+                "PROPFIND",
+                "/mokuro-reader/series/vol1.cbz",
+                &[("depth", "0")],
+                body,
+            )
+            .await;
+        assert_eq!(d0.code(), 207, "{label}");
+        assert_eq!(
+            d0.header("content-type"),
+            Some("application/xml; charset=utf-8")
+        );
+        for depth_hdr in [Some("1"), Some("infinity"), Some("InFiNiTy"), None] {
+            let hdrs: Vec<(&str, &str)> = depth_hdr.map(|d| ("depth", d)).into_iter().collect();
+            let r = env
+                .req(
+                    Some("admin"),
+                    "PROPFIND",
+                    "/mokuro-reader/series/vol1.cbz",
+                    &hdrs,
+                    body,
+                )
+                .await;
+            assert_eq!(r.code(), 207, "{label} {depth_hdr:?}");
+            assert_eq!(r.body, d0.body, "{label} {depth_hdr:?}");
+        }
+        if label == "locked_and_dead" {
+            let t = d0.text();
+            let bare_token = token.trim_matches(|c| c == '<' || c == '>');
+            assert!(t.contains(bare_token), "missing lock token: {t}");
+            assert!(
+                t.contains("<ns0:note xmlns:ns0=\"urn:test\">hello</ns0:note>"),
+                "{t}"
+            );
+            assert!(t.contains("<ns0:missing xmlns:ns0=\"urn:test\" />"), "{t}");
+        }
+        if label == "reader_probe" {
+            let t = d0.text();
+            assert!(t.contains("<D:resourcetype />"), "{t}");
+            assert!(t.contains("<D:getetag>"), "{t}");
+            assert!(t.contains("<D:current-user-privilege-set />"), "{t}");
+        }
+    }
+
+    // Virtual root and physical folder at Depth: 0.
+    for path in ["/", "/mokuro-reader", "/mokuro-reader/series"] {
+        let r = env
+            .req(
+                Some("admin"),
+                "PROPFIND",
+                path,
+                &[("depth", "0")],
+                reader_probe,
+            )
+            .await;
+        assert_eq!(r.code(), 207, "{path}");
+        assert!(
+            r.text().contains("<D:collection />"),
+            "{path}: {}",
+            r.text()
+        );
+    }
+
+    // Failed If: precondition stays 412 before body parsing.
+    let pre = env
+        .req(
+            Some("admin"),
+            "PROPFIND",
+            "/mokuro-reader/series/vol1.cbz",
+            &[("depth", "0"), ("if-match", "\"wrong-etag\"")],
+            b"<not xml",
+        )
+        .await;
+    assert_eq!(pre.code(), 412);
+
+    // Progress collection with Depth: infinity still walks recursively (not truncated to depth 0).
+    put_history(&env, "reader", b"hist-data").await;
+    let hist = env
+        .req(
+            Some("reader"),
+            "PROPFIND",
+            "/mokuro-reader/history",
+            &[("depth", "infinity")],
+            b"",
+        )
+        .await;
+    assert_eq!(hist.code(), 207);
+    assert!(
+        hist.text()
+            .contains("/mokuro-reader/history/dev-1/2026-10.events"),
+        "{}",
+        hist.text()
     );
 }
 
@@ -723,6 +926,23 @@ async fn put_preconditions() {
     );
 }
 
+/// The OCR scheduler names an archive's ETag in a volume op ([`strong_file_etag`]): a
+/// processor keeps a copy for a volume's next job and matches it by that ETag, so it
+/// must be the one a GET serves.
+#[tokio::test]
+async fn the_volume_op_etag_is_the_one_the_archive_is_served_with() {
+    let env = Env::new();
+    let r = env
+        .req(None, "GET", "/mokuro-reader/series/vol1.cbz", &[], b"")
+        .await;
+    assert_eq!(r.code(), 200);
+    let meta = bunko_store::fs::metadata(env.lib("series/vol1.cbz")).unwrap();
+    assert_eq!(
+        r.header("etag"),
+        Some(bunko_dav::strong_file_etag(&meta).as_str())
+    );
+}
+
 #[tokio::test]
 async fn put_overwrite_returns_the_new_etag() {
     let env = Env::new();
@@ -929,6 +1149,118 @@ async fn ranges() {
     assert_eq!(r.code(), 206);
 }
 
+/// S9 proving test: local GETs and ranges stay lazy (no reads before body polling),
+/// preserve truncation-after-headers short EOF, exact 200/206/HEAD/304/416/accel
+/// responses across 0, 1, 65,536 and 65,537 byte sizes and ranges.
+#[tokio::test]
+async fn small_local_gets_and_ranges_stay_lazy_and_exact() {
+    use http_body_util::BodyExt;
+
+    let env = Env::new();
+    let big: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(env.lib("big.bin"), &big).unwrap();
+    std::fs::write(env.lib("empty.bin"), b"").unwrap();
+    std::fs::write(env.lib("one.bin"), b"A").unwrap();
+    std::fs::write(env.lib("exact64k.bin"), &big[..65_536]).unwrap();
+    std::fs::write(env.lib("over64k.bin"), &big[..65_537]).unwrap();
+
+    // Full GETs at 0, 1, 65,536, and 65,537 bytes.
+    for (name, expected) in [
+        ("empty.bin", &[][..]),
+        ("one.bin", &b"A"[..]),
+        ("exact64k.bin", &big[..65_536]),
+        ("over64k.bin", &big[..65_537]),
+    ] {
+        let path = format!("/mokuro-reader/{name}");
+        let r = env.req(None, "GET", &path, &[], b"").await;
+        assert_eq!(r.code(), 200, "{name}");
+        assert_eq!(
+            r.header("content-length"),
+            Some(expected.len().to_string().as_str())
+        );
+        assert_eq!(r.body.as_slice(), expected, "{name}");
+
+        let h = env.req(None, "HEAD", &path, &[], b"").await;
+        assert_eq!(h.code(), 200, "HEAD {name}");
+        assert_eq!(
+            h.header("content-length"),
+            Some(expected.len().to_string().as_str())
+        );
+        assert!(h.body.is_empty(), "HEAD {name}");
+        assert_eq!(h.header("etag"), r.header("etag"), "HEAD {name}");
+    }
+
+    // Ranges of 1, 65,536, and 65,537 bytes on big.bin.
+    for (start, len) in [(10usize, 1usize), (100, 65_536), (100, 65_537)] {
+        let end = start + len - 1;
+        let range = format!("bytes={start}-{end}");
+        let r = env
+            .req(
+                None,
+                "GET",
+                "/mokuro-reader/big.bin",
+                &[("range", &range)],
+                b"",
+            )
+            .await;
+        assert_eq!(r.code(), 206, "{range}");
+        assert_eq!(r.header("content-length"), Some(len.to_string().as_str()));
+        assert_eq!(
+            r.header("content-range"),
+            Some(format!("bytes {start}-{end}/{}", big.len()).as_str())
+        );
+        assert_eq!(r.body.as_slice(), &big[start..=end], "{range}");
+    }
+
+    // Truncation after headers are committed proves no bytes were read before body polling.
+    for (name, size, range) in [
+        ("trunc1.bin", 1usize, None),
+        ("trunc64k.bin", 65_536, None),
+        ("trunc64k1.bin", 65_537, None),
+        ("trunc_r1.bin", 100_000, Some("bytes=10-10")),
+        ("trunc_r64k.bin", 100_000, Some("bytes=10-65545")),
+        ("trunc_r64k1.bin", 100_000, Some("bytes=10-65546")),
+    ] {
+        let phys = env.lib(name);
+        std::fs::write(&phys, vec![b'Z'; size]).unwrap();
+        let hdrs: Vec<(&str, &str)> = range.map(|r| ("range", r)).into_iter().collect();
+        let req = request("GET", &format!("/mokuro-reader/{name}"), &hdrs, b"");
+        let resp = env.dav.handle(req, env.ctx(None)).await;
+        assert_eq!(
+            resp.status(),
+            if range.is_some() { 206 } else { 200 },
+            "{name}"
+        );
+        // Truncate the open inode BEFORE polling the body stream.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&phys)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            bytes.is_empty(),
+            "{name}: body was read before polling ({} bytes returned after truncate)",
+            bytes.len()
+        );
+    }
+
+    // nginx accel stays untouched on a small file.
+    let mut ctx = env.ctx(None);
+    ctx.nginx_accel = true;
+    let acc = env
+        .send_ctx(ctx, request("GET", "/mokuro-reader/one.bin", &[], b""))
+        .await;
+    assert_eq!(acc.code(), 200);
+    assert_eq!(
+        acc.header("x-accel-redirect"),
+        Some("/internal-library/one.bin")
+    );
+    assert_eq!(acc.header("content-length"), Some("0"));
+    assert!(acc.body.is_empty());
+}
+
 #[tokio::test]
 async fn nginx_accel_offload() {
     let env = Env::new();
@@ -1029,6 +1361,70 @@ async fn options_answers() {
         404
     );
     assert_eq!(env.req(None, "OPTIONS", "*", &[], b"").await.code(), 200);
+}
+
+/// Collections advertise what the account may write there (plan X9), so a client that
+/// reads Allow does not take a writable account for read-only.
+#[tokio::test]
+async fn options_allow_follows_the_account() {
+    const BASE: &str = "OPTIONS, HEAD, GET, PROPFIND, DELETE, COPY, MOVE, PROPPATCH, LOCK, UNLOCK";
+    const WRITE: &str =
+        "OPTIONS, HEAD, GET, PROPFIND, PUT, MKCOL, DELETE, COPY, MOVE, PROPPATCH, LOCK, UNLOCK";
+    const PUT: &str =
+        "OPTIONS, HEAD, GET, PROPFIND, PUT, DELETE, COPY, MOVE, PROPPATCH, LOCK, UNLOCK";
+    const FILE: &str = PUT;
+    const UNMAPPED: &str = "OPTIONS, PUT, MKCOL";
+
+    let env = Env::new();
+    for user in ["reader", "uploader"] {
+        for path in ["/mokuro-reader/history", "/mokuro-reader/history/dev"] {
+            let r = env.req(Some(user), "MKCOL", path, &[], b"").await;
+            assert_eq!(r.code(), 201, "{user} MKCOL {path}");
+        }
+    }
+    let hooks: std::sync::Arc<dyn bunko_dav::DavHooks> = env.hooks.clone();
+    let processor =
+        || bunko_dav::DavContext::user("proc", bunko_core::Role::Processor, hooks.clone());
+
+    let rows: &[(Option<&str>, &str, &str)] = &[
+        // AddFiles: every collection at or under the reader root.
+        (Some("uploader"), "/mokuro-reader/", WRITE),
+        (Some("uploader"), "/mokuro-reader/series/", WRITE),
+        (Some("uploader"), "/mokuro-reader/history/dev", WRITE),
+        (Some("editor"), "/mokuro-reader/series", WRITE),
+        (Some("admin"), "/mokuro-reader/series/", WRITE),
+        // WriteProgress alone: its own tree, and PUT (personal corrections) in the library.
+        (Some("reader"), "/mokuro-reader/", WRITE),
+        (Some("reader"), "/mokuro-reader/history", WRITE),
+        (Some("reader"), "/mokuro-reader/history/dev/", WRITE),
+        (Some("reader"), "/mokuro-reader/series/", PUT),
+        // Outside the reader root nothing changes, whoever asks.
+        (Some("uploader"), "/", BASE),
+        (Some("reader"), "/", BASE),
+        // Files and unmapped paths are unchanged.
+        (Some("reader"), "/mokuro-reader/manga1.cbz", FILE),
+        (Some("uploader"), "/mokuro-reader/series/vol1.cbz", FILE),
+        (Some("reader"), "/mokuro-reader/series/nope.cbz", UNMAPPED),
+        (Some("uploader"), "/mokuro-reader/series/nope.cbz", UNMAPPED),
+        // Anonymous: the base everywhere.
+        (None, "/mokuro-reader/", BASE),
+        (None, "/mokuro-reader/series/", BASE),
+    ];
+    for (user, path, allow) in rows {
+        let r = env.req(*user, "OPTIONS", path, &[], b"").await;
+        assert_eq!(r.code(), 200, "{user:?} {path}");
+        assert_eq!(r.header("allow"), Some(*allow), "{user:?} {path}");
+    }
+    for (path, allow) in [
+        ("/mokuro-reader/", BASE),
+        ("/mokuro-reader/series/", BASE),
+        ("/mokuro-reader/manga1.cbz", FILE),
+    ] {
+        let r = env
+            .send_ctx(processor(), request("OPTIONS", path, &[], b""))
+            .await;
+        assert_eq!(r.header("allow"), Some(allow), "processor {path}");
+    }
 }
 
 #[tokio::test]
@@ -1390,6 +1786,41 @@ async fn listings_hide_staging_files_and_symlinks_stay_contained() {
     }
 }
 
+/// A series' OCR queue file (a cloud store's copy, in any spelling) is in no listing of
+/// its folder, at any depth; a folder of that name and the name at the library root are
+/// not Bunko's file and stay listed.
+#[tokio::test]
+async fn listings_hide_the_series_queue_file() {
+    let env = Env::new();
+    std::fs::write(env.lib("series/.mokuro-series-queue.json"), b"{}").unwrap();
+    std::fs::write(env.lib("series/.MOKURO-SERIES-QUEUE.JSON"), b"{}").unwrap();
+    std::fs::write(env.lib(".mokuro-series-queue.json"), b"{}").unwrap();
+    for (path, depth) in [
+        ("/mokuro-reader/series", "1"),
+        ("/mokuro-reader", "infinity"),
+    ] {
+        let r = env
+            .req(None, "PROPFIND", path, &[("depth", depth)], b"")
+            .await;
+        assert_eq!(r.code(), 207);
+        let t = r.text();
+        assert!(!t.contains("series/.mokuro-series-queue.json"), "{t}");
+        assert!(
+            !t.to_lowercase()
+                .contains("series/.mokuro-series-queue.json"),
+            "{t}"
+        );
+        assert!(t.contains("/mokuro-reader/series/vol1.cbz"), "{t}");
+    }
+    let r = env
+        .req(None, "PROPFIND", "/mokuro-reader", &[("depth", "1")], b"")
+        .await;
+    assert!(
+        r.text()
+            .contains("/mokuro-reader/.mokuro-series-queue.json")
+    );
+}
+
 /// Adding an OCR file is an `upload`; overwriting it an `edit`; re-sending its exact bytes
 /// replaces nothing and is an `edit` marked `unchanged` (generation-upgrade.md §3).
 #[tokio::test]
@@ -1538,6 +1969,21 @@ async fn put_history(env: &Env, user: &str, body: &[u8]) {
     }
     let r = env.req(Some(user), "PUT", EVENTS, &[], body).await;
     assert!(matches!(r.code(), 201 | 204), "{user} PUT: {}", r.code());
+}
+
+/// A history file is the account's own bytes, stored as sent: one named `.mokuro` never
+/// reaches the hook that may rewrite a library OCR file before it lands (critique C5),
+/// while a library `.mokuro` still does.
+#[tokio::test]
+async fn a_history_file_never_reaches_the_ocr_sidecar_hook() {
+    let env = Env::new();
+    put_history(&env, "reader", b"events").await;
+    let put = |user, path| env.req(Some(user), "PUT", path, &[], b"{}");
+    let r = put("reader", "/mokuro-reader/history/dev-1/x.mokuro").await;
+    assert_eq!(r.code(), 201);
+    let r = put("uploader", "/mokuro-reader/series/vol1.mokuro").await;
+    assert_eq!(r.code(), 201);
+    assert_eq!(*env.hooks.staged.lock(), ["series/vol1.mokuro"]);
 }
 
 #[tokio::test]
@@ -2011,6 +2457,8 @@ async fn cloud_root_owner_uses_the_library_root() {
             b"overwritten",
         )
         .await;
-    assert_eq!(r.code(), 403);
+    // Held before any handler resolves it: a `..` segment is never "not frozen"
+    // (the HTTP edge answers 400 for it first).
+    assert_eq!(r.code(), 409);
     assert_eq!(std::fs::read(env.lib("goals.json")).unwrap(), b"{}");
 }

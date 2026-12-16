@@ -139,7 +139,7 @@ After DROPs:
 
 - Via `PUT /api/ocr/generations` (admin role only): the whole list (order, add, delete, rename, enabled, primary, engine, detector, patch_budget, precision, pools). Full replacement only (section 8.3).
 - Via `PUT /api/ocr/generations/<id>/pools`: one processor's pools override, never the config (8.5).
-- Via `PUT /api/settings/ocr`: `poll_interval` only (8.2). `backend` is launch-only (rejected); `engines`/`detector`/`patch_budget` are rejected as moved; `char_map` rejected.
+- Via `PUT /api/settings/ocr`: `poll_interval` only (8.2). **Rust:** also `upgrade` and `queue_order` (8.2). `backend` is launch-only (rejected); `engines`/`detector`/`patch_budget` are rejected as moved; `char_map` rejected.
 - Not editable via admin: `ocr.concurrency`, `ocr.sessions`, `ocr.local_processing`, `ocr.autobench` ("at startup" settings; config/CLI/env only).
 - Config surface: `ocr.generations` is also settable via `config set ocr.generations '<json>'`, env `MOKURO_OCR_GENERATIONS` (JSON text), and `serve --generations '<json>'` (`config.py:597-601`, `646-647`; `docs/configuration.md:614-616`). Retired keys `ocr.engines`, `ocr.detector`, `ocr.patch_budget` and their `MOKURO_OCR_*` env equivalents, and `ocr.char_map` / `MOKURO_OCR_CHAR_MAP`, are refused by name at config load (`config.py:290-330`, `670-690`). **KEEP** these refusals (a config using them must not silently half-load). Other `OcrConfig` fields: `backend` (`auto|cuda|rocm|cpu|skip`; **ADAPT**: with `ort` the backends are execution providers - DECIDE OQ-6), `poll_interval` (default 30, >=1), `concurrency` (default 1), `sessions` (default true), `local_processing` (default true), `autobench` (default true) (`config.py:332-376`).
 
@@ -273,6 +273,7 @@ Top-level mokuro keys written for every sidecar (`build_volume` `engine_runner.p
 ```json
 "ocr_engine": {
   "id": "hayai-nova",
+  "revision": 1,
   "recognizer": "JustANormalTinkerer/hayai-ocr-v2.5-nova",
   "detector": "ppocr-manga",
   "generator": "mokuro-bunko 0.5.2",
@@ -283,9 +284,13 @@ Top-level mokuro keys written for every sidecar (`build_volume` `engine_runner.p
     "Kellenok/PP-OCRv6_manga": "ba1d479e8a61a20e8318c9758c73fbbbd290b98d"
   },
   "precision": "bf16",
-  "generation": "hayai-nova-ppocr-manga"
+  "generation": "hayai-nova-ppocr-manga",
+  "created": "2026-10-29T12:00:00Z",
+  "seal": "v1:<64 hex>"
 }
 ```
+
+- 0.8: `revision` = `ENGINE_REVISIONS[id]` (`bunko-layout` `sidecar.rs`; 1 for an engine not listed), the engine's output revision, bumped only when its output changes (new weights or export, a layout change). An absent `revision` reads as 1, so every 0.7 file is revision 1. The server's normalisation `setdefault`s `revision: 1` into any block the runner wrote without one and sets `created` (the install time, ISO UTC) on every block; a file with no block stays in upstream shape. `seal` is taken after that (`seal.rs`, content seal v1), so both are inside it.
 
 - `id` = engine id; `recognizer` = `RECOGNIZER_REPOS[engine]` (`hayai-nova`, `paddle-manga`, `ppocr-manga` repos, table in section 2); `detector` = the pipeline's detector id (`ppocr-manga` for all three after DROPs); `generator` = `config.generator or "mokuro-bunko"` (the server passes `mokuro-bunko <__version__>`; 0.5.0 appears in docs, use the version string of the Rust build); `patch_budget` **only** for `PATCH_BUDGET_ENGINES` (`hayai-nova`) - never claim a resolution the recognizer did not read at; `weights` only if non-empty; `precision` only if the recognizer resolved one (`pipe.precision()`, which is None for ppocr-manga and while loading).
 - `weights`: repo -> resolved commit **for every model this run actually loaded** (collected from loaded objects, never a static table: `OpenPipeline.weights` `engine_runner.py:7228`). hayai-nova -> `{recognizer repo, HAYAI_VISION_REPO}` pinned; paddle-manga -> `{PADDLE_BASE_REPO, LoRA repo}` pinned (`:1566`, `1836`); ppocr detector/engine -> `{Kellenok/PP-OCRv6_manga: REPO_REVISION}` **only when every file came from the pinned download** - models found in a `MOKURO_PPOCR_MODELS` directory are *not* claimed (`pinned=False`, `ppocr.py:360-378`, `engine_runner.py:4655-4665`). A reconciled read names both recognizer and detector repos. The mokuro served-engine form (`{"id","precision"}` only, no weights) is **DROP**.
@@ -420,7 +425,7 @@ Per-machine profile (`<storage>/processors/<file>.json`, `ocr/remote/profiles.py
  "precision": "bf16", "precision_mode": "auto-balanced",
  "precision_trials": [...], "precision_why": "..."}
 ```
-(precision keys only when present; trials+why only with trials). If `autobench` and not `precision_only` and `best.same_as_spec` is false, `best` is also written as that machine's **pools** via `set_pools(..., recipe, keep_existing=True, autobench=True)`: only into a pair that has no pools yet (`holds_pools`: any table non-empty), recorded by an empty `pools_autobench: {}` marker (a person's later save clears it); precision never goes into pools.
+(precision keys only when present; trials+why only with trials). If `autobench` and not `precision_only` and `best.same_as_spec` is false, `best` is also written as that machine's **pools** via `set_pools(..., recipe, keep_existing=True, autobench=True)`: only into a pair that has no pools a person set (`holds_pools`: any table non-empty, without the marker; pools an earlier automatic benchmark wrote are replaced), recorded by an empty `pools_autobench: {}` marker (a person's later save clears it); precision never goes into pools. (0.8.1) The marker records the automatic full search that wrote it, `{"evidence", "lanes", "at"}`, and an autobench whose `best.same_as_spec` is true removes marked pools but keeps the marker with its record (`clear_auto_pools`); `ocr::sched::search_again` judges that record, never the `bench` summary.
 
 Profile file layout (`profiles.py`): `{"name": <machine>, "account": <owner>, "host": {...}, "catalog": {...}, "rows": {"<gen id>": {"recipe": [engine, effective_detector, patch_budget|null], "pools": {...}, "pools_autobench": {}, "bench": {...}, "runs": {"volumes","pages","seconds","pages_per_second","recent":[{pages,seconds,at}],"last_at","contended","contended_last_at","congestion":[...]}}}}`; written `indent=2` via tmp + `os.replace`, under one process-wide lock (`_WRITE_LOCK`); file name = the name itself if `[a-z0-9][a-z0-9._-]*` and <=64 chars, else `<readable<=40 of [^a-zA-Z0-9._-]+ -> "_", stripped of "._", or "processor">~<sha256(name utf-8 surrogatepass)[:16]>.json`; `@local.json` for this server. `RUNS_KEPT=5` congestion entries. Machine profile prune on row deletion (`prune`). The `account` field: a machine name belongs to the processor account that first registered it (`claim`). (Registry/protocol detail is the processor spec's; recorded here because the bench writes into it.)
 
@@ -491,6 +496,18 @@ Full config dict (`Config.to_dict`; OCR section: `{"backend","poll_interval","co
 
 Body keys handled: `poll_interval` (int >= 1; else `400 {"error": "poll_interval must be a positive integer"}`). Rejected: `backend` -> `400 {"error": "OCR backend is launch-only. Use CLI flags/config file to change it."}`; `char_map` -> `400 {"error": "char_map was removed with the character-map system (no per-character placement mode produced output worth using; readers lay characters on a uniform grid) -- delete the key"}`; any of `engines`, `detector`, `patch_budget` -> `400 {"error": "<comma list> moved into the generations list; PUT them to /api/ocr/generations"}`. Checked in that order, under a config lock. Saves config; if `poll_interval` changed and a control handle exists, `ocr_control.apply(generations, poll_interval=float)`. Response `200`: `{"success": true, "ocr": {"backend","poll_interval","concurrency"}, "applied","installing","restart_required","reason", "ocr_runtime": {...}}` (outcome defaults `{"applied": false, "installing": false, "restart_required": <changed>, "reason": ""}`).
 
+> **Rust:** two more body keys, each optional, checked after `poll_interval`.
+> `upgrade` = `{enabled: bool, replace: [family]}` (`ocr.upgrade`; 400
+> `"upgrade must be an object"`, `"upgrade.replace must be a list"`, `"upgrade.replace
+> must be a list of strings"`, `"upgrade.replace: '<f>' is not a recipe family (an
+> engine id or 'mokuro-legacy')"`); the response's `ocr` then carries `upgrade`.
+> `queue_order` = `"auto"`, `"generation"`, `"volume"` or null (`ocr.queue_order`;
+> `"auto"`, `""` and null unset it; anything else 400 `"queue_order must be auto,
+> generation or volume"`); it counts as changed only when the order in force changes,
+> and the response's `ocr` then carries `queue_order` (as configured, `"auto"` when
+> unset) and `queue_order_effective` (`"generation"` or `"volume"`: unset means by
+> volume on a MEGA library). `GET /api/settings` carries the same three under `ocr`.
+
 ### 8.3 `GET /api/ocr/generations` and `PUT /api/ocr/generations`
 
 **GET** -> `200` `_generations_payload`:
@@ -523,7 +540,7 @@ Declared stage costs (seconds/page, used by width derivation; `engine_runner.py:
   "patch_budgets": [256,384,512],
   "precision_modes": [{"id","label"}], "precision_default": "auto-accuracy",
   "name_pattern": "^[a-z0-9][a-z0-9-]{0,31}$",
-  "reserved_names": ["original","gcv","updated-ocr"],
+  "reserved_names": ["original","gcv","updated-ocr","edit","curated"],
   "reserved_prefixes": ["tr-"]
 }
 ```
@@ -547,7 +564,7 @@ Body `{"spec": {...}, "processor": "<name>|null"}`. Returns `200 {"road": spec.r
 
 ### 8.5 `PUT /api/ocr/generations/<id>/pools`
 
-Body `{"processor": "<name>", "pools": {...}}`. Writes **one machine's** pools override into its profile; never touches config; takes effect at that processor's next session (pools are not output-affecting). Errors `400 {"error"}`: processor missing/blank/`"local"` -> `"processor must name a processor"`; unknown generation -> `"there is no generation {id!r}"`; unknown machine -> `"no processor called {name!r} is known"`; `pools` not an object -> `{"error": "pools must be an object", "field": "pools"}`; validation error -> `{"error","row":null,"field"}`. `"auto"` (`POOL_AUTO`) in `stage_workers`/`queue_capacity` is accepted ("derived on this machine, where the row pins one"): validated as width 1 (so unknown stages are still refused) then stored as the literal `"auto"`. Validated against **that machine's** catalog via `parse_bench_spec({**row.to_dict(), "pools": checked}, devices=machine.devices)`. Stored via `set_pools(name, id, pools, recipe=row.output_affecting())`. Response `200 {"success": true, "pools": {"stage_workers","queue_capacity","stage_device"}}` (no precision, ever). `machine_pools(stored, own)` composes the effective table **table by table**: a non-empty stored table replaces the row's wholesale (missing key = derived there); an empty stored table says nothing, so the row's own table applies. `runner_pools` strips `"auto"` widths/capacities (absent key = derive; stored `0` is a serial width, not derived).
+Body `{"processor": "<name>", "pools": {...}}`. Writes **one machine's** pools override into its profile; never touches config; takes effect at that processor's next session (pools are not output-affecting). Errors `400 {"error"}`: processor missing/blank/`"local"` -> `"processor must name a processor"`; unknown generation -> `"there is no generation {id!r}"`; unknown machine -> `"no processor called {name!r} is known"`; `pools` not an object -> `{"error": "pools must be an object", "field": "pools"}`; validation error -> `{"error","row":null,"field"}`. `"auto"` (`POOL_AUTO`) in `stage_workers`/`queue_capacity` is accepted ("derived on this machine, where the row pins one"): validated as width 1 (so unknown stages are still refused) then stored as the literal `"auto"`. Validated against **that machine's** catalog via `parse_bench_spec({**row.to_dict(), "pools": checked}, devices=machine.devices)`. Stored via `set_pools(name, id, pools, recipe=row.output_affecting())`. Response `200 {"success": true, "pools": {"stage_workers","queue_capacity","stage_device"}}` (no precision, ever). `machine_pools(stored, own)` composes the effective table **table by table**: a non-empty stored table replaces the row's wholesale (missing key = derived there); an empty stored table says nothing, so the row's own table applies. (0.8.1) A table carrying the `pools_autobench` marker, with `ocr.autobench` on, composes key by key instead (`machine_pools_marked`): the row's own entries win; a concrete row device pin that the marked table does not state with the same device (another, or none) drops all marked widths and capacities. `runner_pools` strips `"auto"` widths/capacities (absent key = derive; stored `0` is a serial width, not derived).
 
 ### 8.6 `POST /api/ocr/devices/refresh`
 

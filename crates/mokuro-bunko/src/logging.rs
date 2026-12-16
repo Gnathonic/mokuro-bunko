@@ -121,6 +121,21 @@ pub fn init_console(verbose: bool) {
         .try_init();
 }
 
+/// The OCR worker's log: plain lines on stderr (`LEVEL target: message`, no colours, no
+/// time), which its server reads and logs as its own ([`crate::local_ocr`]).
+#[cfg(feature = "ocr")]
+pub fn init_worker(verbose: bool) {
+    let filter = EnvFilter::try_from_env("MOKURO_LOG")
+        .unwrap_or_else(|_| EnvFilter::new(if verbose { "debug" } else { "info,ort=warn" }));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(io::stderr)
+        .with_ansi(false)
+        .without_time()
+        .with_target(true)
+        .try_init();
+}
+
 /// Console + rotating file for `serve` / `processor serve`.
 pub fn init_server(storage: &Path, verbose: bool) {
     let console_level = if verbose { "debug" } else { "info" };

@@ -20,6 +20,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -33,6 +34,9 @@ use crate::torch::loader::{Loaded, Pack};
 
 /// `pack.json` `variant` of the Vulkan pack.
 pub const VARIANT: &str = "vulkan";
+/// hayai-nova's patch budget in the self-test goldens (`vulkan_check golden` reads them
+/// at it).
+pub const GOLDEN_BUDGET: u32 = 512;
 /// Use this pack directory instead of searching the backends directories.
 pub const PACK_ENV: &str = "MOKURO_VULKAN_PACK";
 /// The verdict cache and crash markers, in the first backends directory.
@@ -73,14 +77,19 @@ pub struct Exception {
     /// `Some(true)`: only on a GPU libtorch drives too (its pack covers it).
     pub beside_libtorch: Option<bool>,
     pub action: Action,
+    /// The reason people see (the admin panel's Vulkan line, `doctor`): the rule in
+    /// words, never this project's measurements or the cards they were taken on.
     pub why: &'static str,
+    /// The measurements behind the row, for whoever maintains the table (not shown).
+    pub evidence: &'static str,
 }
 
 /// Hardcoded overrides of the benchmark (docs/rust-port/VULKAN.md §4): with the defaults
 /// every runtime that can drive a GPU is a candidate, the ones that load and pass the
 /// self-test are measured by the machine's benchmark and the fastest is used. A row here
 /// takes a runtime out, makes it the only one, or keeps it as a fallback only, where
-/// measurements showed it offers nothing there. Each reason carries its evidence.
+/// measurements showed it offers nothing there. Each row carries its evidence apart from
+/// the reason it shows.
 pub const EXCEPTIONS: &[Exception] = &[
     Exception {
         runtime: "ncnn",
@@ -90,7 +99,8 @@ pub const EXCEPTIONS: &[Exception] = &[
         arch: None,
         beside_libtorch: Some(true),
         action: Action::FallbackOnly,
-        why: "the CUDA pack drives this NVIDIA GPU: ncnn measured 0.40-0.53x of CUDA (RTX 4060: hayai 1.006 vs 2.5 p/s, paddle 0.141 = 0.49x; RTX 3070 Windows hayai 0.925, paddle 0.146)",
+        why: "CUDA is preferred on this NVIDIA GPU; ncnn is available as a fallback",
+        evidence: "ncnn measured 0.40-0.53x of CUDA (RTX 4060: hayai 1.006 vs 2.5 p/s, paddle 0.141 = 0.49x; RTX 3070 Windows hayai 0.925, paddle 0.146)",
     },
     Exception {
         runtime: "webgpu",
@@ -100,7 +110,8 @@ pub const EXCEPTIONS: &[Exception] = &[
         arch: None,
         beside_libtorch: Some(true),
         action: Action::FallbackOnly,
-        why: "the CUDA pack drives this NVIDIA GPU: WebGPU measured 0.40-0.53x of CUDA (RTX 4060 paddle 0.154 p/s; hayai below ncnn there)",
+        why: "CUDA is preferred on this NVIDIA GPU; WebGPU is available as a fallback",
+        evidence: "WebGPU measured 0.40-0.53x of CUDA (RTX 4060 paddle 0.154 p/s; hayai below ncnn there)",
     },
     Exception {
         runtime: "webgpu",
@@ -110,7 +121,8 @@ pub const EXCEPTIONS: &[Exception] = &[
         arch: None,
         beside_libtorch: None,
         action: Action::FallbackOnly,
-        why: "ncnn reads paddle-manga faster on AMD (196 p: RX 6600 0.144 vs 0.122, 6900 XT 0.287 vs 0.211, 9070 XT 0.398 vs 0.215 p/s; server benchmarks 2026-10-12: RX 6600 0.175 vs 0.029, 9070 XT 0.47 vs 0.09) and WebGPU needs 7 GB of VRAM to ncnn's 4.6",
+        why: "ncnn generally reads paddle-manga faster on AMD and needs less graphics memory than WebGPU; WebGPU is available as a fallback",
+        evidence: "196 p: RX 6600 0.144 vs 0.122, 6900 XT 0.287 vs 0.211, 9070 XT 0.398 vs 0.215 p/s; server benchmarks 2026-10-12: RX 6600 0.175 vs 0.029, 9070 XT 0.47 vs 0.09; WebGPU needs 7 GB of VRAM to ncnn's 4.6",
     },
 ];
 
@@ -727,36 +739,71 @@ pub fn select(
             );
             format!("{}: {reason}", c.runtime)
         };
+        // The goldens are read at GOLDEN_BUDGET: a recognizer for another patch budget is
+        // self-tested by a load at that budget first (the verdict is the runtime's on this
+        // device, whatever the budget).
+        let golden_opts = opts
+            .patch_budget
+            .filter(|&b| b != GOLDEN_BUDGET)
+            .map(|_| LoadOptions {
+                patch_budget: Some(GOLDEN_BUDGET),
+                ..opts.clone()
+            });
+        let pass = |g: &Golden| {
+            store.record(
+                &c.key,
+                Verdict {
+                    pass: true,
+                    reason: format!("self-test passed ({} crops)", g.crops.len()),
+                    runtime: c.runtime.clone(),
+                    engine: engine.to_string(),
+                    device: device.name.clone(),
+                    at: now(),
+                },
+            );
+        };
+        if cached.is_none()
+            && let (Some(g), Some(gopts)) = (golden, &golden_opts)
+        {
+            store.mark(&c.key, c, engine, &device.name, "self-testing");
+            let checked = loader
+                .load(&c.runtime, engine, pack_device, dir, gopts)
+                .map_err(|e| format!("could not load: {e}"))
+                .and_then(|r| g.check(r.as_ref()));
+            if let Err(e) = checked {
+                store.unmark(&c.key);
+                why.push(fail(e));
+                continue;
+            }
+            pass(g);
+        }
         store.mark(&c.key, c, engine, &device.name, "loading");
         let reader = match loader.load(&c.runtime, engine, pack_device, dir, opts) {
             Ok(r) => r,
             Err(e) => {
                 store.unmark(&c.key);
-                why.push(fail(format!("could not load: {e}")));
+                // A pack from before 0.8.0 reads hayai-nova at patch budget 512 only: the
+                // pack is to update, the runtime is fine on this device (no verdict).
+                if crate::torch::is_pack_budget_refusal(&e) {
+                    why.push(format!("{}: could not load: {e}", c.runtime));
+                } else {
+                    why.push(fail(format!("could not load: {e}")));
+                }
                 continue;
             }
         };
         if cached.is_none() {
             match golden {
-                Some(g) => {
+                Some(g) if golden_opts.is_none() => {
                     store.mark(&c.key, c, engine, &device.name, "self-testing");
                     if let Err(e) = g.check(reader.as_ref()) {
                         store.unmark(&c.key);
                         why.push(fail(e));
                         continue;
                     }
-                    store.record(
-                        &c.key,
-                        Verdict {
-                            pass: true,
-                            reason: format!("self-test passed ({} crops)", g.crops.len()),
-                            runtime: c.runtime.clone(),
-                            engine: engine.to_string(),
-                            device: device.name.clone(),
-                            at: now(),
-                        },
-                    );
+                    pass(g);
                 }
+                Some(_) => {} // self-tested above, at GOLDEN_BUDGET
                 None => warn!(
                     "{engine} on {} with {}: no self-test file, not verified",
                     device.name, c.runtime
@@ -1140,11 +1187,9 @@ fn file_stamp(path: &Path) -> String {
 }
 
 struct Current {
-    runtime: String,
+    runtime: Arc<str>,
     reader: Arc<dyn Reader>,
-    key: String,
-    /// The crash marker is still up (cleared after the first batch).
-    first: bool,
+    key: Arc<str>,
     /// Runtimes that failed while reading in this process.
     failed: Vec<String>,
 }
@@ -1161,6 +1206,8 @@ pub struct VulkanRecognizer {
     golden: Option<Golden>,
     info: RecognizerInfo,
     fetch: Option<Arc<Fetch>>,
+    /// The crash marker is still up (cleared after the first batch, checked lock-free).
+    first: AtomicBool,
     current: Mutex<Current>,
 }
 
@@ -1209,11 +1256,11 @@ impl VulkanRecognizer {
             golden,
             info,
             fetch,
+            first: AtomicBool::new(true),
             current: Mutex::new(Current {
-                runtime: sel.runtime,
+                runtime: Arc::from(sel.runtime),
                 reader: Arc::from(sel.reader),
-                key: sel.key,
-                first: true,
+                key: Arc::from(sel.key),
                 failed: Vec::new(),
             }),
         })
@@ -1225,7 +1272,7 @@ impl VulkanRecognizer {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .runtime
-            .clone()
+            .to_string()
     }
 
     fn read_crops(&self, crops: &[&Rgb], caps: Option<&[u32]>) -> Result<Vec<String>, VlmError> {
@@ -1236,14 +1283,20 @@ impl VulkanRecognizer {
         loop {
             let (reader, key, runtime) = {
                 let c = self.current.lock().unwrap_or_else(|p| p.into_inner());
-                (c.reader.clone(), c.key.clone(), c.runtime.clone())
+                (
+                    Arc::clone(&c.reader),
+                    Arc::clone(&c.key),
+                    Arc::clone(&c.runtime),
+                )
             };
             match reader.read(&raw, caps) {
                 Ok(t) => {
-                    let mut c = self.current.lock().unwrap_or_else(|p| p.into_inner());
-                    if c.first && c.key == key {
-                        c.first = false;
-                        self.store.unmark(&key);
+                    if self.first.load(Ordering::Acquire) {
+                        let c = self.current.lock().unwrap_or_else(|p| p.into_inner());
+                        if self.first.load(Ordering::Relaxed) && c.key == key {
+                            self.first.store(false, Ordering::Release);
+                            self.store.unmark(&key);
+                        }
                     }
                     return Ok(t);
                 }
@@ -1257,7 +1310,7 @@ impl VulkanRecognizer {
                     if c.key != key {
                         continue; // another thread moved on already
                     }
-                    c.failed.push(runtime);
+                    c.failed.push(runtime.to_string());
                     let sel = select(
                         self.loader.as_ref(),
                         &self.store,
@@ -1280,10 +1333,10 @@ impl VulkanRecognizer {
                         "{} on {} now reads with {}",
                         self.engine, self.dev.name, sel.runtime
                     );
-                    c.runtime = sel.runtime;
+                    c.runtime = Arc::from(sel.runtime);
                     c.reader = Arc::from(sel.reader);
-                    c.key = sel.key;
-                    c.first = true;
+                    c.key = Arc::from(sel.key);
+                    self.first.store(true, Ordering::Release);
                 }
             }
         }
@@ -1329,7 +1382,11 @@ mod tests {
         text: String,
         load_err: Option<String>,
         read_err_after: Option<usize>,
+        /// A pack from before 0.8.0: hayai-nova at patch budget 512 only (its text).
+        budget_512_only: bool,
         loads: AtomicUsize,
+        /// The patch budget of every load.
+        budgets: Mutex<Vec<Option<u32>>>,
         reads: Arc<AtomicUsize>,
     }
 
@@ -1339,7 +1396,9 @@ mod tests {
                 text: text.into(),
                 load_err: None,
                 read_err_after: None,
+                budget_512_only: false,
                 loads: AtomicUsize::new(0),
+                budgets: Mutex::new(Vec::new()),
                 reads: Arc::new(AtomicUsize::new(0)),
             })
         }
@@ -1387,8 +1446,14 @@ mod tests {
             );
             let f = &self.0.iter().find(|(n, _)| *n == runtime).unwrap().1;
             f.loads.fetch_add(1, Ordering::SeqCst);
+            f.budgets.lock().unwrap().push(opts.patch_budget);
             if let Some(e) = &f.load_err {
                 return Err(e.clone());
+            }
+            if let Some(b) = opts.patch_budget.filter(|&b| f.budget_512_only && b != 512) {
+                return Err(format!(
+                    "hayai-nova's ncnn graphs read patch budget 512, not {b}"
+                ));
             }
             Ok(Box::new(FakeReader {
                 text: f.text.clone(),
@@ -1535,6 +1600,90 @@ mod tests {
         assert!(store.verdict("other").is_none());
     }
 
+    fn pick_at(
+        fakes: &Fakes,
+        store: &VerdictStore,
+        c: &[Candidate],
+        g: Option<&Golden>,
+        budget: u32,
+    ) -> Result<Selected, Vec<String>> {
+        let opts = LoadOptions {
+            patch_budget: Some(budget),
+            ..Default::default()
+        };
+        select(
+            fakes,
+            store,
+            c,
+            &[],
+            "hayai-nova",
+            &dev(),
+            "gpu:0",
+            &opts,
+            g,
+            None,
+        )
+    }
+
+    /// The goldens are read at 512: a recognizer for another budget self-tests a load at
+    /// 512 once, then reads with its own; the verdict serves every budget.
+    #[test]
+    fn another_patch_budget_self_tests_at_the_goldens_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VerdictStore::new(tmp.path().join(STATE_FILE));
+        let ncnn = Fake::new("こんにちは");
+        let fakes = Fakes(vec![("ncnn", ncnn.clone()), ("webgpu", Fake::new("x"))]);
+        let c = cands(tmp.path());
+        let g = golden("こんにちは");
+        let s = pick_at(&fakes, &store, &c, Some(&g), 256).unwrap();
+        assert_eq!(s.runtime, "ncnn");
+        assert_eq!(
+            *ncnn.budgets.lock().unwrap(),
+            vec![Some(GOLDEN_BUDGET), Some(256)]
+        );
+        assert_eq!(ncnn.reads.load(Ordering::SeqCst), 1, "self-tested once");
+        assert!(store.verdict(&c[0].key).unwrap().pass);
+        // Then 384, and 512 itself: one load each, no second self-test.
+        pick_at(&fakes, &store, &c, Some(&g), 384).unwrap();
+        pick_at(&fakes, &store, &c, Some(&g), 512).unwrap();
+        assert_eq!(
+            *ncnn.budgets.lock().unwrap(),
+            vec![Some(512), Some(256), Some(384), Some(512)]
+        );
+        assert_eq!(ncnn.reads.load(Ordering::SeqCst), 1);
+    }
+
+    /// A pack from before 0.8.0 refuses budgets other than 512: a reason, never a verdict
+    /// against the runtime (it still reads 512 on this device).
+    #[test]
+    fn an_old_packs_budget_refusal_is_no_verdict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VerdictStore::new(tmp.path().join(STATE_FILE));
+        let old = |text: &str| {
+            Arc::new(Fake {
+                budget_512_only: true,
+                ..Arc::into_inner(Fake::new(text)).unwrap()
+            })
+        };
+        let (ncnn, wg) = (old("right"), old("right"));
+        let fakes = Fakes(vec![("ncnn", ncnn.clone()), ("webgpu", wg)]);
+        let c = cands(tmp.path());
+        let g = golden("right");
+        let err = match pick_at(&fakes, &store, &c, Some(&g), 256) {
+            Ok(_) => panic!("an old pack reads 512 only"),
+            Err(e) => e,
+        };
+        assert!(
+            err[0].starts_with("ncnn: could not load: hayai-nova's ncnn graphs read patch budget"),
+            "{err:?}"
+        );
+        assert!(crate::torch::is_pack_budget_refusal(&err.join("; ")));
+        // The self-test at 512 passed; the refusal recorded nothing against the runtime.
+        assert!(store.verdict(&c[0].key).unwrap().pass);
+        let s = pick_at(&fakes, &store, &c, Some(&g), 512).unwrap();
+        assert_eq!(s.runtime, "ncnn");
+    }
+
     #[test]
     fn pid_alive_tells_a_running_process_from_an_exited_one() {
         assert_eq!(pid_alive(std::process::id()), Some(true));
@@ -1627,6 +1776,90 @@ mod tests {
         assert_eq!(wg.loads.load(Ordering::SeqCst), 1);
     }
 
+    /// Processor finding #4: a benchmark tells formats apart by what reads, named as
+    /// the catalog names it, whatever was asked for. Plain `fp32` is the device's
+    /// default (libtorch on a libtorch GPU, the first runtime on a GPU the Vulkan
+    /// runtimes drive alone); any other runtime that reads is named, at the load and
+    /// after a failover midway through a successful read.
+    #[test]
+    fn a_benchmark_hears_the_runtime_that_reads_not_the_one_asked() {
+        use crate::session::ran_format;
+        let start = |ncnn: Arc<Fake>, wg: Arc<Fake>, dir: &Path| {
+            let store = Arc::new(VerdictStore::new(dir.join(STATE_FILE)));
+            let loader: Arc<dyn Loader> = Arc::new(Fakes(vec![("ncnn", ncnn), ("webgpu", wg)]));
+            VulkanRecognizer::start(
+                loader,
+                store,
+                "hayai-nova",
+                &dev(),
+                cands(dir),
+                LoadOptions::default(),
+                Some(golden("a")),
+                crate::torch::recognizer_info(
+                    "hayai-nova",
+                    bunko_vlm::Precision::Fp32,
+                    bunko_vlm::Device::Gpu(0),
+                    16,
+                    512,
+                ),
+                None,
+            )
+            .unwrap()
+        };
+        let no_ncnn = || {
+            Arc::new(Fake {
+                load_err: Some("no ncnn here".into()),
+                ..Arc::into_inner(Fake::new("a")).unwrap()
+            })
+        };
+        let lost_after_two = || {
+            Arc::new(Fake {
+                read_err_after: Some(2),
+                ..Arc::into_inner(Fake::new("a")).unwrap()
+            })
+        };
+        let crop = Rgb::from_raw(2, 1, vec![0; 6]).unwrap();
+        let lines = vec![CropSet::one(crop.clone()), CropSet::one(crop)];
+        // On a libtorch GPU (libtorch is the default: no default runtime) and on a GPU
+        // the runtimes drive alone (ncnn, the first, is the default).
+        let beside_libtorch = |r: &VulkanRecognizer| ran_format("fp32", None, Some(&r.runtime()));
+        let alone = |r: &VulkanRecognizer| ran_format("fp32", Some("ncnn"), Some(&r.runtime()));
+
+        // At the load: ncnn will not start, WebGPU serves. Asked `fp32@ncnn` beside
+        // libtorch, or plain `fp32` (ncnn) alone: either way WebGPU is named.
+        let tmp = tempfile::tempdir().unwrap();
+        let r = start(no_ncnn(), Fake::new("a"), tmp.path());
+        assert_eq!(beside_libtorch(&r), "fp32@webgpu");
+        assert_eq!(alone(&r), "fp32@webgpu");
+
+        // Plain `fp32` beside libtorch, which could not start: ncnn serves, and is named.
+        let tmp = tempfile::tempdir().unwrap();
+        let r = start(Fake::new("a"), Fake::new("a"), tmp.path());
+        assert_eq!(beside_libtorch(&r), "fp32@ncnn");
+
+        // Midway: ncnn reads, then loses the device; the read that fails over succeeds.
+        for (name, say, at_load) in [
+            (
+                "beside libtorch",
+                &beside_libtorch as &dyn Fn(&VulkanRecognizer) -> String,
+                "fp32@ncnn",
+            ),
+            ("alone", &alone, "fp32"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let r = start(lost_after_two(), Fake::new("a"), tmp.path());
+            assert_eq!(say(&r), at_load, "{name}");
+            r.read(&lines, None).unwrap();
+            assert_eq!(say(&r), at_load, "{name}");
+            assert_eq!(r.read(&lines, None).unwrap(), vec!["a", "a"], "{name}");
+            assert_eq!(say(&r), "fp32@webgpu", "{name}: the runtime failed over");
+        }
+
+        // libtorch reads (no runtime): the plain format.
+        assert_eq!(ran_format("fp32", None, None), "fp32");
+        assert_eq!(ran_format("fp16", None, None), "fp16");
+    }
+
     #[test]
     fn the_three_standings_from_the_shipped_exceptions() {
         let st = |rt, e, v, beside| standing(EXCEPTIONS, rt, e, "linux", v, None, beside);
@@ -1646,19 +1879,41 @@ mod tests {
             assert_eq!(st("webgpu", "hayai-nova", AMD, beside), Standing::Candidate);
             assert_eq!(st("ncnn", "paddle-manga", AMD, beside), Standing::Candidate);
             assert!(
-                matches!(st("webgpu", "paddle-manga", AMD, beside), Standing::FallbackOnly(w) if w.contains("7 GB"))
+                matches!(st("webgpu", "paddle-manga", AMD, beside), Standing::FallbackOnly(w) if w.contains("graphics memory"))
             );
         }
         assert_eq!(
             st("webgpu", "paddle-manga", INTEL, false),
             Standing::Candidate
         );
-        // Every reason carries its evidence.
+        // The AMD paddle row keeps its memory figures with its speeds.
+        let amd_paddle = EXCEPTIONS
+            .iter()
+            .find(|e| {
+                e.runtime == "webgpu" && e.engine == Some("paddle-manga") && e.vendor == Some(AMD)
+            })
+            .unwrap();
         assert!(
-            EXCEPTIONS
-                .iter()
-                .all(|e| e.why.contains("p/s") || e.why.contains("x of"))
+            amd_paddle.evidence.contains("7 GB") && amd_paddle.evidence.contains("4.6"),
+            "{}",
+            amd_paddle.evidence
         );
+        // Every row carries its evidence, and the reason people see carries none of it:
+        // no figure, no test card.
+        for e in EXCEPTIONS {
+            assert!(
+                e.evidence.contains("p/s") || e.evidence.contains("x of"),
+                "{}",
+                e.evidence
+            );
+            assert!(
+                !e.why.chars().any(|c| c.is_ascii_digit())
+                    && !e.why.contains("RX ")
+                    && !e.why.contains("RTX"),
+                "{}",
+                e.why
+            );
+        }
         // A test table: exclude and force.
         const T: &[Exception] = &[
             Exception {
@@ -1670,6 +1925,7 @@ mod tests {
                 beside_libtorch: None,
                 action: Action::Exclude,
                 why: "test",
+                evidence: "",
             },
             Exception {
                 runtime: "ncnn",
@@ -1680,6 +1936,7 @@ mod tests {
                 beside_libtorch: None,
                 action: Action::Force,
                 why: "test",
+                evidence: "",
             },
         ];
         let t = |rt, e, os, a| standing(T, rt, e, os, AMD, a, false);

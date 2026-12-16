@@ -11,7 +11,7 @@ are in `bunko-proto`.
 | 0.5.2 | 0.7 |
 |---|---|
 | One `threading.Condition` around ~40 fields, many threads (scan, slots, supervisor, readers) | One **scheduler actor**: a dedicated OS thread (`ocr-scheduler`) that owns all mutable scheduling state and handles its inbox one message at a time, plus a 1 s tick. Callers send a message and await a oneshot reply. No locks around scheduling state. |
-| Local runner subprocesses speaking JSON over stdio; remote sessions speaking v2 frames | Every machine is a **processor link** that sends `bunko_proto::Op` and receives `Event`. Local OCR uses `bunko_processor::LocalProcessor` over channels; remote uses the v3 WebSocket. |
+| Local runner subprocesses speaking JSON over stdio; remote sessions speaking v2 frames | Every machine is a **processor link** that sends `bunko_proto::Op` and receives `Event`. Local OCR runs `bunko_processor`'s session hub over the local link (as `LocalProcessor` does) in a worker process of the server (`ocr-worker`, JSON lines over its standard input and output); remote uses the v3 WebSocket. |
 | Per-volume subprocess road (`ocr.sessions: false`) | Removed. `ocr.sessions` is accepted and ignored. |
 | Shared walk cache with an 8× heuristic | An in-memory **owed index**: a full re-walk every `poll_interval`, kept current in between by WebDAV arrival/removal hooks and the library watcher. `still_owed` is re-checked at every claim. |
 | `.ocr-progress.json` as IPC to the queue API | Progress cards live in memory. The queue API asks the actor for a snapshot. The file is no longer written (no reader outside the process). |
@@ -54,8 +54,9 @@ ocr/
   trait. It leaves `pending` null; the handler in `accounts/home.rs` fills it from the
   library index.
 - There is no link trait. The scheduler sends `bunko_proto::Op`s through an mpsc sender
-  on `Machine.ops`. For this server's own processor, `control.rs` connects it to
-  `bunko_processor::LocalLink`'s channels; for a remote one, the WebSocket task in
+  on `Machine.ops`. For this server's own processor, `control.rs` connects it to the
+  channels the binary's `LocalProcessorFactory` hands back (the OCR worker's host,
+  `bunko_processor::worker::host`); for a remote one, the WebSocket task in
   `api.rs` (`run_socket`) carries it over protocol v3.
 
 ### Actor messages (illustrative)
@@ -82,9 +83,27 @@ in §9.8 and §11.3 lives in one place.
 - Lite build (no `ocr` feature): `ocr.local_processing` is treated as false. The queue
   holds with `processing_hold() = {reason: "no-processor", …}` until a remote processor
   connects.
-- Full build: the binary passes a factory that creates `LocalProcessor`s (bunko-processor)
-  wired to the real engines (bunko-ocr, bunko-vlm, bunko-layout). Local lanes number
-  `ocr.concurrency`. The machine key is `local`; its profile is `processors/@local.json`.
+- Full build: the binary passes a factory whose processor is the OCR worker's host
+  (`bunko_processor::worker::host`): the session hub (`worker::serve_child`, with the
+  local link's semantics) and the real engines (bunko-ocr, bunko-vlm, bunko-layout) run
+  in `mokuro-bunko ocr-worker`, a child process that starts with the server's OCR and
+  when there is a volume or a benchmark to run, and leaves 60 s after the last one
+  (PROTOCOL.md "Local processing" has the frames and the rules). The server
+  loads no OCR backend, model or GPU runtime. Local lanes number `ocr.concurrency`. The
+  machine key is `local`; its profile is `processors/@local.json`. `local` stays
+  registered while no worker runs, with what the first worker said.
+- A worker that crashes ends its ready sessions as a local runner crash (`fatal` +
+  `exit`): the oldest delivered claim is blamed and a session that finished nothing is
+  a strike. A worker that never said `hello` ends what waited for it with `spawn_failed`
+  + `exit`: the row's start backs off, no volume is blamed and no strike counted. So
+  does a session whose models were still loading when its worker died, and a session
+  beside the one the server killed its worker for (`session.rs` `end_session`: a local
+  session that said `spawn_failed` is never blamed; only one that was not ready backs
+  off). A first start
+  that fails is retried (`control.rs` `LOCAL_RETRY_STEPS`: 30 s, 2 min, 10 min, then
+  every 30 min) while local processing is on.
+- Ended sessions are remembered (to answer a late `volume_done` or result upload 409
+  `session_ended`) for an hour, and at most 4096 of them.
 
 ### Remote processors
 

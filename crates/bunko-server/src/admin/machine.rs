@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 const COOLDOWN: Duration = Duration::from_secs(3);
 
 /// The backends a page may choose (`skip` is "OCR on this machine" off).
-pub const CHOOSABLE_BACKENDS: [&str; 4] = ["auto", "cpu", "cuda", "rocm"];
+pub const CHOOSABLE_BACKENDS: [&str; 5] = ["auto", "cpu", "cuda", "rocm", "vulkan"];
 
 fn machine(s: &AdminState) -> Result<Arc<dyn Machine>, Response> {
     s.deps
@@ -45,7 +45,54 @@ fn result(r: Result<Value, String>) -> Response {
     }
 }
 
-pub(super) async fn overview(s: &AdminState) -> Response {
+fn can_pair(req: &ApiRequest) -> bool {
+    req.this_machine || req.ctx.identity.in_app
+}
+
+pub(super) async fn processor(s: &AdminState, req: &ApiRequest, finish: bool) -> Response {
+    if !can_pair(req) {
+        return error(403, "Open setup on this computer to pair a processor");
+    }
+    let m = match machine(s) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let mut data = match req.json() {
+        Ok(d) => d.clone(),
+        Err(r) => return r,
+    };
+    data.retain(|k, _| {
+        matches!(
+            k.as_str(),
+            "url" | "username" | "password" | "tls_verify" | "overwrite"
+        )
+    });
+    let form = Value::Object(data);
+    static PAIRING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let guard = if finish {
+        match PAIRING.try_lock() {
+            Ok(g) => Some(g),
+            Err(_) => return error(409, "Processor setup is already in progress"),
+        }
+    } else {
+        None
+    };
+    match blocking(move || {
+        let _guard = guard;
+        if finish {
+            m.add_processor(&form)
+        } else {
+            m.processor_test(&form)
+        }
+    })
+    .await
+    {
+        Ok(r) => result(r),
+        Err(r) => r,
+    }
+}
+
+pub(super) async fn overview(s: &AdminState, req: &ApiRequest) -> Response {
     let m = match machine(s) {
         Ok(m) => m,
         Err(r) => return r,
@@ -57,6 +104,7 @@ pub(super) async fn overview(s: &AdminState) -> Response {
     match blocking(move || m.overview()).await {
         Ok(mut v) => {
             if let Value::Object(o) = &mut v {
+                o.insert("can_pair_processor".into(), json!(can_pair(req)));
                 o.insert(
                     "config".into(),
                     json!({"local_processing": local, "backend": backend}),
@@ -70,8 +118,8 @@ pub(super) async fn overview(s: &AdminState) -> Response {
 
 /// `PUT /api/machine/ocr {local_processing?, backend?}`: OCR on this machine, and the
 /// backend it prefers (auto, cpu, cuda, rocm). Saved, then applied: the install starts
-/// when something is missing, and a backend switch restarts this server's OCR (the
-/// whole server when another backend is already loaded in it).
+/// when something is missing, and a backend switch restarts this server's OCR (never
+/// the server: its OCR runs in a worker process that reads the backend at its start).
 pub(super) async fn ocr(s: &AdminState, req: &ApiRequest) -> Response {
     let m = match machine(s) {
         Ok(m) => m,
@@ -173,8 +221,67 @@ pub(super) async fn install(s: &AdminState, req: &ApiRequest) -> Response {
         .unwrap_or_else(|r| r)
 }
 
-/// `POST /api/machine/remove`: delete the installed packs.
-pub(super) async fn remove(s: &AdminState) -> Response {
+/// `GET /api/machine/install`: where this machine's OCR install stands, part by part
+/// (what the setup's Done page follows once setup is over).
+pub(super) async fn install_status(s: &AdminState) -> Response {
+    let m = match machine(s) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    blocking(move || ok(m.install_status()))
+        .await
+        .unwrap_or_else(|r| r)
+}
+
+/// `GET` / `PUT {on}` `/api/machine/autostart`: the desktop tray's "Start at login",
+/// from the desktop app's own pages only (the setup's Done page): a page on the
+/// network port, a terminal server's or a browser elsewhere is answered 404, as the
+/// login item is the desktop user's. `{available, on}`.
+pub(super) async fn autostart(s: &AdminState, req: &ApiRequest) -> Response {
+    if !req.ctx.identity.in_app {
+        return error(404, "Start at login is set in the desktop app");
+    }
+    let m = match machine(s) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let set = if req.method == http::Method::PUT {
+        match req.json() {
+            Ok(d) => match d.get("on").and_then(Value::as_bool) {
+                Some(b) => Some(b),
+                None => return error(400, "on: true or false"),
+            },
+            Err(r) => return r,
+        }
+    } else {
+        None
+    };
+    if let Some(on) = set {
+        tracing::info!(
+            "the desktop app: start at login {}",
+            if on { "on" } else { "off" }
+        );
+    }
+    blocking(move || match m.autostart(set) {
+        // `on`: this program starts at sign-in; `other`: another copy of Bunko does.
+        Ok(Some(a)) => {
+            ok(json!({"available": true, "on": a.on && a.ours, "other": a.on && !a.ours}))
+        }
+        Ok(None) => ok(json!({"available": false, "on": false, "other": false})),
+        Err(e) => error(409, e),
+    })
+    .await
+    .unwrap_or_else(|r| r)
+}
+
+/// `POST /api/machine/remove`: this machine runs no OCR any more, then its installed
+/// packs go. OCR on this machine is turned off first, saved and applied as its toggle
+/// does (`ocr.local_processing: false`: what it was reading goes back to the queue, its
+/// engine shuts down, and nothing installs a pack again while it is off), and the
+/// removal waits for it to have stopped. Answers the machine's `{removed, failed,
+/// freed, message}` plus `local_turned_off`, `returned` (volumes back in the queue)
+/// and `config`.
+pub(super) async fn remove(s: &AdminState, req: &ApiRequest) -> Response {
     let m = match machine(s) {
         Ok(m) => m,
         Err(r) => return r,
@@ -182,9 +289,62 @@ pub(super) async fn remove(s: &AdminState) -> Response {
     if let Err(r) = cooldown(s, "remove") {
         return r;
     }
-    blocking(move || result(m.remove()))
-        .await
-        .unwrap_or_else(|r| r)
+    let s2 = s.clone();
+    let actor = req.actor().unwrap_or_default();
+    blocking(move || {
+        // Refused before anything changes (an install would put a pack back).
+        if let Some(why) = m.remove_refused() {
+            return error(409, why);
+        }
+        let on = s2.core().config.read().ocr.local_processing;
+        if on && std::env::var_os("MOKURO_OCR_LOCAL_PROCESSING").is_some() {
+            return error(
+                409,
+                "OCR on this machine is set by MOKURO_OCR_LOCAL_PROCESSING: set it to false to remove the OCR backend",
+            );
+        }
+        let mut returned = 0;
+        if on {
+            let snapshot = {
+                let _guard = s2.config_lock.lock();
+                s2.core().config.write().ocr.local_processing = false;
+                if let Err(r) = save_config(&s2) {
+                    return r;
+                }
+                s2.core().config.read().clone()
+            };
+            tracing::info!(
+                "admin '{actor}': OCR on this machine off, to remove its OCR backend"
+            );
+            if let Some(v) = s2.ocr().apply(&snapshot) {
+                returned = v.get("returned").and_then(Value::as_u64).unwrap_or(0);
+            }
+        }
+        // Its processor has stopped (engine freed, scratch swept) before its files go.
+        s2.ocr().wait_local_stopped();
+        tracing::info!("admin '{actor}': remove the OCR backend");
+        let config = {
+            let c = s2.core().config.read();
+            json!({"local_processing": c.ocr.local_processing, "backend": c.ocr.backend})
+        };
+        match m.remove() {
+            Ok(mut v) => {
+                if let Value::Object(o) = &mut v {
+                    o.insert("local_turned_off".into(), json!(on));
+                    o.insert("returned".into(), json!(returned));
+                    o.insert("config".into(), config);
+                }
+                ok(v)
+            }
+            Err(e) if on => error(
+                409,
+                format!("OCR on this machine is off now, but its OCR backend was not removed: {e}"),
+            ),
+            Err(e) => error(409, e),
+        }
+    })
+    .await
+    .unwrap_or_else(|r| r)
 }
 
 /// `POST /api/machine/jobs {kind, engine?}`: doctor, models-download, models-verify.
@@ -245,4 +405,30 @@ pub(super) async fn logs(s: &AdminState, req: &ApiRequest) -> Response {
     blocking(move || ok(m.logs(lines)))
         .await
         .unwrap_or_else(|r| r)
+}
+
+pub(super) async fn utilization(s: &AdminState) -> Response {
+    let m = match machine(s) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    blocking(move || ok(m.utilization()))
+        .await
+        .unwrap_or_else(|r| r)
+}
+
+pub(super) async fn open_library(s: &AdminState, req: &ApiRequest) -> Response {
+    if !req.ctx.identity.in_app {
+        return error(404, "Open the folder from the desktop app");
+    }
+    let m = match machine(s) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    blocking(move || match m.open_library() {
+        Ok(()) => ok(json!({})),
+        Err(e) => error(409, e),
+    })
+    .await
+    .unwrap_or_else(|r| r)
 }

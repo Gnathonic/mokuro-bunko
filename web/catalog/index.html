@@ -4,13 +4,13 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Catalog - Mokuro Bunko</title>
-    <link rel="stylesheet" href="/_static/shared.css">
-    <link rel="stylesheet" href="/catalog/styles.css">
+    <link rel="stylesheet" href="_static/shared.css">
+    <link rel="stylesheet" href="catalog/styles.css">
 </head>
 <body>
     <!-- Header -->
     <header class="mokuro-header">
-        <a href="/" class="mokuro-header__brand">
+        <a href="./" class="mokuro-header__brand">
             <div class="mokuro-header__logo">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                     <circle cx="12" cy="12" r="10"/>
@@ -21,9 +21,9 @@
             <span class="mokuro-header__title">Mokuro</span>
         </a>
         <nav class="mokuro-header__nav" id="header-nav" data-current="catalog">
-            <a href="/" class="btn btn--ghost btn--sm">Home</a>
-            <a href="/login" class="btn btn--secondary btn--sm">Login</a>
-            <a href="/register" class="btn btn--primary btn--sm">Register</a>
+            <a href="./" class="btn btn--ghost btn--sm">Home</a>
+            <a href="login" class="btn btn--secondary btn--sm">Login</a>
+            <a href="register" class="btn btn--primary btn--sm">Register</a>
         </nav>
     </header>
 
@@ -41,12 +41,13 @@
                         <line x1="21" y1="21" x2="16.65" y2="16.65"/>
                     </svg>
                 </span>
-                <input type="text" class="search-bar__input" id="search" placeholder="Search library...">
+                <input type="text" class="search-bar__input" id="search" aria-label="Search library" placeholder="Search library…">
             </div>
             <select id="sort-mode" class="title-lang-select" title="Sort series">
                 <option value="title">A–Z</option>
+                <option value="popular">Popular</option>
                 <option value="newest">Newest</option>
-                <option value="densest">Wordiest</option>
+                <option value="densest">Text density</option>
                 <option value="rating">Rating</option>
             </select>
             <select id="title-lang" class="title-lang-select" title="Series title language">
@@ -72,11 +73,11 @@
                 <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
             </svg>
             <h3>No volumes found</h3>
-            <p>The library is empty or no matches found.</p>
+            <p>Check your search and filters, or add volumes to the library.</p>
         </div>
     </main>
 
-    <script src="/_static/nav.js"></script>
-    <script src="/catalog/catalog.js"></script>
+    <script src="_static/nav.js?v=08-personal"></script>
+    <script src="catalog/catalog.js"></script>
 </body>
 </html>

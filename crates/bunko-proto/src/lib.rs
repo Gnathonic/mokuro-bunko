@@ -109,6 +109,19 @@ pub struct HostInfo {
     pub os: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cores: Option<u32>,
+    /// The machine's memory in MiB (0.8 addition; None: not reported). The admin panel
+    /// warns when an OCR layer needs more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u64>,
+    /// The memory of the card `auto` puts a model on, in MiB (0.8 addition; None: no
+    /// card, or not reported).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_memory_mb: Option<u64>,
+    /// The benchmark modes beside the full search this processor runs (0.8 addition):
+    /// [`BENCH_QUICK`] for the quick first estimate. A library asks for a mode only
+    /// from a processor that names it here; an older processor names none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bench_modes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -127,8 +140,10 @@ pub struct Device {
     /// (`bunko_sched::precision::bf16_native`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arch: Option<String>,
-    /// A backend-qualified format (`fp32@webgpu`) that only some engines run on this
-    /// device → those engines; a format not listed runs every engine.
+    /// A format that only some engines run on this device → those engines: a
+    /// backend-qualified one (`fp32@webgpu`) or a plain one (`bf16` that only hayai-nova
+    /// has packages for, `fp32` on a GPU with no nar-small package). A format not listed
+    /// runs every engine.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub format_engines: BTreeMap<String, Vec<String>>,
 }
@@ -143,6 +158,18 @@ pub struct Catalog {
     pub detectors: Vec<String>,
     #[serde(default)]
     pub devices: Vec<Device>,
+    /// Engine -> the output revision this processor's build of it writes
+    /// (`ocr_engine.revision`; 0.8 addition). An engine not listed, as from every older
+    /// processor, counts as revision 1 ([`Catalog::engine_revision`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub engine_revisions: BTreeMap<String, u32>,
+}
+
+impl Catalog {
+    /// The revision this processor announces for `engine` (1 when it announces none).
+    pub fn engine_revision(&self, engine: &str) -> u32 {
+        self.engine_revisions.get(engine).copied().unwrap_or(1)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -242,6 +269,48 @@ pub struct OcrInstall {
     /// When this install began, or ended (RFC 3339, UTC).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
+    /// Each part of the install on its own (0.8): the backend pack, each model's files,
+    /// then the check that the engines start. Empty from an older instance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<InstallPart>,
+}
+
+/// One part of an OCR install ([`OcrInstall::parts`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallPart {
+    /// `pack`, `model:<engine or detector>`, `check`.
+    pub id: String,
+    /// What it is, for a person (`the CPU backend pack`, `hayai-nova`).
+    pub label: String,
+    /// `waiting`, `running`, `done`, `failed`.
+    pub state: String,
+    /// What it is doing now: the pack's `checking`, `waiting` (another install holds the
+    /// lock), `downloading`, `unpacking` (unpacked and verified file by file),
+    /// `libraries`; a model's `downloading`; the check's `loading`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_bytes: Option<u64>,
+    /// Its size, when known (before it starts too).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    /// The latest line (what is downloading, what went wrong, what was already there).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// When it started and when it ended (Unix seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<u64>,
+}
+
+impl InstallPart {
+    pub const WAITING: &'static str = "waiting";
+    pub const RUNNING: &'static str = "running";
+    pub const DONE: &'static str = "done";
+    pub const FAILED: &'static str = "failed";
 }
 
 impl OcrInstall {
@@ -274,6 +343,7 @@ impl OcrInstall {
             _ => {
                 let what = match self.stage.as_str() {
                     "models" => "installing OCR models",
+                    "check" => "checking that the OCR engines start",
                     "waiting" => "waiting for another OCR install",
                     _ => "installing OCR backend",
                 };
@@ -320,6 +390,11 @@ pub struct EngineWant {
     pub engine: String,
     /// The generation's precision mode (`auto-accuracy`, `fp32`, ...).
     pub precision: String,
+    /// The generation's detector when it is not the default one (0.8 addition,
+    /// optional): a block detector's compiled package is fetched ahead of work too.
+    /// Older processors ignore it; None from an older library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detector: Option<String>,
 }
 
 /// `RegisterReply.version_mismatch`: the library's verdict on the processor's version.
@@ -449,9 +524,24 @@ pub struct VolumeOp {
     /// Library's `st_size` at claim time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
-    /// Library's strong ETag at claim time (for `If-Range`).
+    /// Library's strong ETag at claim time: for `If-Range`, and to match a copy kept
+    /// for this archive ([`VolumeOp::keep_archive`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
+    /// More jobs of this archive follow on this processor (the library takes work by
+    /// volume): keep the copy after this claim ends, for a later claim of the same
+    /// archive, size and `etag`. Older processors ignore it and download each claim.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_archive: bool,
+    /// The archives (`archive` paths) whose copies this processor should go on keeping
+    /// (the volumes the library runs on it by volume; empty by generation). A copy kept
+    /// of any other archive is dropped on receipt. This library sends it on every remote
+    /// volume op; None (an older library) says nothing. The library may wait hours for
+    /// a volume's next job (a storage hold, a benchmark), and only it knows when the
+    /// copy is no longer wanted: a processor drops a kept copy on its own only once it
+    /// has waited 6 hours with no job of it. Older processors ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_archives: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -488,6 +578,39 @@ pub struct BenchOp {
     pub pages: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub precision_only: bool,
+    /// The search's time budget in seconds, when the library bounds it below the
+    /// processor's own (a benchmark that volumes wait for). Past it no trial starts and
+    /// the best measured so far is the result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_seconds: Option<f64>,
+    /// The `bench_done` evidence this library checks before it stores a result
+    /// ([`BENCH_EVIDENCE`]); 0: a library that predates the check, which stores every
+    /// `bench_done` as a finished search. To such a library a processor never says
+    /// `bench_done` for a search it did not finish: it says `fatal` with the reason, so
+    /// the library keeps what it had.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub evidence: u32,
+    /// None: the full search. [`BENCH_QUICK`]: one baseline at the settings the row runs
+    /// with now, measured on one short window, for a first estimate that decides
+    /// nothing (its `bench_done` says `outcome` `estimate`). Sent only to a processor
+    /// whose `HostInfo.bench_modes` names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+}
+
+/// `BenchOp.mode` of the quick first estimate, and the `HostInfo.bench_modes` word of a
+/// processor that runs it.
+pub const BENCH_QUICK: &str = "quick";
+
+/// The version of the benchmark evidence a library verifies (`BenchOp.evidence`): a
+/// `bench_done` says its `outcome` (`complete` or `incomplete`), its `reason`, its
+/// `coverage` of each phase and the measured window, and every decision it names rests
+/// on `bench_trial`s the library recorded. A later version (a quick estimate beside the
+/// full search) raises it.
+pub const BENCH_EVIDENCE: u32 = 1;
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 // --- events: processor → library ---------------------------------------------------------
@@ -711,6 +834,8 @@ mod tests {
             volume_uuid: Some("u".into()),
             size: Some(3),
             etag: None,
+            keep_archive: false,
+            kept_archives: None,
         });
         let text = serde_json::to_string(&op).unwrap();
         assert!(text.starts_with(r#"{"op":"volume","sid":"s1""#), "{text}");
@@ -718,6 +843,23 @@ mod tests {
         assert_eq!(back, op);
         let hb: Op = serde_json::from_str(r#"{"op":"heartbeat"}"#).unwrap();
         assert_eq!(hb, Op::Heartbeat);
+    }
+
+    /// An older library sends no `keep_archive`, and a `false` one is not written, so
+    /// an older processor reads exactly what it read before.
+    #[test]
+    fn volume_op_keep_archive_defaults_false_and_is_omitted() {
+        let text = r#"{"op":"volume","sid":"s","claim":"v1","archive":"/a.cbz","sidecar_name":"a.mokuro","title":"A","volume_title":"a"}"#;
+        let Op::Volume(mut op) = serde_json::from_str::<Op>(text).unwrap() else {
+            panic!("not a volume op");
+        };
+        assert!(!op.keep_archive);
+        assert!(!serde_json::to_string(&op).unwrap().contains("keep_archive"));
+        op.keep_archive = true;
+        op.etag = Some("\"1.0-3\"".into());
+        let sent = serde_json::to_string(&op).unwrap();
+        assert!(sent.contains(r#""keep_archive":true"#), "{sent}");
+        assert_eq!(serde_json::from_str::<VolumeOp>(&sent).unwrap(), op);
     }
 
     #[test]
@@ -868,5 +1010,44 @@ mod tests {
             "{text}"
         );
         assert_eq!(serde_json::from_str::<RegisterReply>(&text).unwrap(), reply);
+    }
+    /// An engine want names its detector only when it is not the default one; an older
+    /// library's want (no detector) still reads.
+    #[test]
+    fn engine_want_detector_is_optional() {
+        let old: EngineWant =
+            serde_json::from_str(r#"{"engine":"nar-small","precision":"auto-accuracy"}"#).unwrap();
+        assert_eq!(old.detector, None);
+        assert!(!serde_json::to_string(&old).unwrap().contains("detector"));
+        let new = EngineWant {
+            detector: Some("animetext-blocks".into()),
+            ..old
+        };
+        let text = serde_json::to_string(&new).unwrap();
+        assert!(text.contains(r#""detector":"animetext-blocks""#), "{text}");
+        assert_eq!(serde_json::from_str::<EngineWant>(&text).unwrap(), new);
+    }
+
+    /// A processor older than engine revisions announces none: each engine it lists
+    /// counts as revision 1. A newer one's map round-trips; an empty map is not sent.
+    #[test]
+    fn catalog_engine_revisions() {
+        let old: Catalog =
+            serde_json::from_str(r#"{"engines":["hayai-nova"],"detectors":[]}"#).unwrap();
+        assert!(old.engine_revisions.is_empty());
+        assert_eq!(old.engine_revision("hayai-nova"), 1);
+        let new: Catalog = serde_json::from_str(
+            r#"{"engines":["hayai-nova","ppocr-manga"],"engine_revisions":{"hayai-nova":0,"ppocr-manga":2}}"#,
+        )
+        .unwrap();
+        assert_eq!(new.engine_revision("hayai-nova"), 0);
+        assert_eq!(new.engine_revision("ppocr-manga"), 2);
+        let text = serde_json::to_string(&new).unwrap();
+        assert!(text.contains(r#""engine_revisions":{"hayai-nova":0,"ppocr-manga":2}"#));
+        assert!(
+            !serde_json::to_string(&old)
+                .unwrap()
+                .contains("engine_revisions")
+        );
     }
 }

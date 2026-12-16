@@ -15,8 +15,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use bunko_layout::json::Value;
-use bunko_layout::sidecar::{MOKURO_FORMAT_VERSION, OcrEngine, Page, VolumeHeader, build_volume};
+use bunko_layout::sidecar::{
+    MOKURO_FORMAT_VERSION, OcrEngine, Page, VolumeHeader, write_volume_sidecar,
+};
 use bunko_ocr::pages::ArchivePages;
 use bunko_processor::{
     CancelToken, PageProgress, PipelineReport, ReadyInfo, RunError, VolumeMeta, VolumeOutcome,
@@ -32,13 +33,26 @@ use crate::stages::{PanicFn, Pipeline, StageDef, StageFn};
 /// Everything a session needs to write sidecars besides its pages.
 pub struct SessionInfo {
     pub engine: String,
+    /// The line detector the pages were read with (`ocr_engine.detector`).
+    pub detector: String,
     pub patch_budget: u32,
     pub generator: String,
     /// Insertion-ordered `ocr_engine.weights`.
     pub weights: Vec<(String, String)>,
     pub precision: Option<String>,
     pub ready: ReadyInfo,
+    /// The runtime plain `fp32` names on the recognizer's device (a GPU the Vulkan
+    /// runtimes drive alone); None where libtorch is the default.
+    /// [`EngineRunner::precision_now`] names what reads against it, as `ready.precision`
+    /// named it at the load.
+    pub default_runtime: Option<String>,
+    /// The runtime the recognizer reads with now, for one that may fail over to another
+    /// mid-run (the Vulkan runtimes); None: it reads with what it loaded on.
+    pub reading: Reading,
 }
+
+/// What reads now, for a recognizer that can change GPU runtimes mid-run.
+pub type Reading = Option<Arc<dyn Fn() -> String + Send + Sync>>;
 
 /// Volumes take a ticket at arrival and feed in ticket order.
 #[derive(Default)]
@@ -152,6 +166,8 @@ impl EngineRunner {
                 })
                 .map_err(|e| format!("could not start the pipeline sink: {e}"))?
         };
+        // Release any model-loading scratch pages before the first volume starts.
+        crate::runtime::trim_heap();
         Ok(EngineRunner {
             info,
             pipeline,
@@ -163,7 +179,7 @@ impl EngineRunner {
         })
     }
 
-    fn sidecar(&self, meta: &VolumeMeta, pages: &[(String, Page)]) -> Value {
+    fn header(&self, meta: &VolumeMeta) -> VolumeHeader {
         let pick = |v: &str| {
             if v.trim().is_empty() {
                 meta.stem.clone()
@@ -181,17 +197,22 @@ impl EngineRunner {
             Some(&self.info.generator),
             i64::from(self.info.patch_budget),
         );
+        engine.detector = self.info.detector.clone();
         engine.weights = self.info.weights.clone();
         engine.precision = self.info.precision.clone();
-        let header = VolumeHeader {
+        // What a reader labels the OCR by: recognizer, then detector, with versions.
+        engine.parts = bunko_core::engines::parts(&self.info.engine, &self.info.detector)
+            .into_iter()
+            .map(|p| (p.role.into(), p.name.into(), p.version.into()))
+            .collect();
+        VolumeHeader {
             version: MOKURO_FORMAT_VERSION.to_string(),
             title: pick(&meta.title),
             title_uuid: uuid(&meta.title_uuid),
             volume: pick(&meta.volume),
             volume_uuid: uuid(&meta.volume_uuid),
             ocr_engine: Some(engine.to_value()),
-        };
-        build_volume(&header, pages)
+        }
     }
 }
 
@@ -219,6 +240,20 @@ impl VolumeRunner for EngineRunner {
 
     fn width_ceilings(&self) -> BTreeMap<String, u32> {
         self.ceilings.clone()
+    }
+
+    fn precision_now(&self) -> Option<String> {
+        let precision = self.info.precision.as_deref()?;
+        let reading = self.info.reading.as_ref().map(|now| now());
+        Some(ran_format(
+            precision,
+            self.info.default_runtime.as_deref(),
+            reading.as_deref(),
+        ))
+    }
+
+    fn default_runtime(&self) -> Option<String> {
+        self.info.default_runtime.clone()
     }
 
     fn stats(&self) -> Option<PipelineReport> {
@@ -321,7 +356,7 @@ impl EngineRunner {
                 }
                 self.feed.done(ticket);
             });
-            let result = self.sink(&vol, &rx, &pages, progress, cancel, &fed, &feeder);
+            let result = sink(&vol, &rx, &pages, progress, cancel, &fed, &feeder);
             if result.is_err() {
                 vol.cancelled.store(true, Ordering::SeqCst);
             }
@@ -332,11 +367,12 @@ impl EngineRunner {
         if results.is_empty() {
             return Err(RunError::Volume("every page failed".into()));
         }
-        let volume = self.sidecar(meta, &results);
-        bunko_layout::sidecar::write_sidecar(out, &volume)
+        write_volume_sidecar(out, &self.header(meta), &results)
             .map_err(|e| RunError::Volume(e.to_string()))?;
-        // The volume's buffers are gone: give the C heap's free pages back.
+        // The volume's buffers are gone: give the C heap's free pages back, and this
+        // thread's allocator cache.
         crate::runtime::trim_heap();
+        bunko_core::mem::release_thread_cache();
         let stats = self.pipeline.report().since(mark.lock().as_ref());
         Ok(VolumeOutcome {
             pages: results.len() as u32,
@@ -344,92 +380,117 @@ impl EngineRunner {
             stats: Some(stats),
         })
     }
+}
 
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn sink(
-        &self,
-        vol: &Arc<VolumeCtx>,
-        rx: &std::sync::mpsc::Receiver<Finished>,
-        pages: &[String],
-        progress: &dyn Fn(PageProgress),
-        cancel: &CancelToken,
-        fed: &AtomicU64,
-        feeder: &std::thread::ScopedJoinHandle<'_, ()>,
-    ) -> Result<(Vec<(String, Page)>, u32), RunError> {
-        let total = pages.len();
-        let mut held: HashMap<usize, Finished> = HashMap::new();
-        let mut results: Vec<(String, Page)> = Vec::with_capacity(total);
-        let mut failed = 0u32;
-        let mut next = 0usize;
-        let mut last_seen = Instant::now();
-        let mut page_started = Instant::now();
-        while next < total {
-            if cancel.is_cancelled() {
-                return Err(RunError::Cancelled);
+/// Collect a volume's pages from the pipeline in page order until every page is back
+/// (or the volume is cancelled, or the pipeline stopped feeding it).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn sink(
+    vol: &Arc<VolumeCtx>,
+    rx: &std::sync::mpsc::Receiver<Finished>,
+    pages: &[String],
+    progress: &dyn Fn(PageProgress),
+    cancel: &CancelToken,
+    fed: &AtomicU64,
+    feeder: &std::thread::ScopedJoinHandle<'_, ()>,
+) -> Result<(Vec<(String, Page)>, u32), RunError> {
+    let total = pages.len();
+    let mut held: HashMap<usize, Finished> = HashMap::new();
+    let mut results: Vec<(String, Page)> = Vec::with_capacity(total);
+    let mut failed = 0u32;
+    let mut next = 0usize;
+    let mut last_seen = Instant::now();
+    let mut page_started = Instant::now();
+    while next < total {
+        if cancel.is_cancelled() {
+            return Err(RunError::Cancelled);
+        }
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(f) => {
+                last_seen = Instant::now();
+                held.insert(f.index, f);
             }
-            match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(f) => {
-                    last_seen = Instant::now();
-                    held.insert(f.index, f);
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    // The feeder stopped early (pipeline closed): nothing more comes.
-                    let all_fed = fed.load(Ordering::SeqCst) as usize;
-                    if feeder.is_finished() && all_fed <= next && held.is_empty() {
-                        return Err(RunError::Fatal(
-                            "the OCR pipeline stopped before this volume did".into(),
-                        ));
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // The feeder stopped early (pipeline closed): nothing more comes.
+                let all_fed = fed.load(Ordering::SeqCst) as usize;
+                if feeder.is_finished() && all_fed <= next && held.is_empty() {
+                    // The feeder also stops on a cancel that came while this waited for
+                    // a page: a stop asked for is no broken pipeline.
+                    if cancel.is_cancelled() {
+                        return Err(RunError::Cancelled);
                     }
-                    if last_seen.elapsed() <= PAGE_LOST_AFTER || !feeder.is_finished() {
-                        continue;
-                    }
-                    // Only a panicking stage loses a page: give it up and go on.
-                    error!(claim = %vol.claim, "page {} never came back", pages[next]);
-                    last_seen = Instant::now();
-                    held.entry(next).or_insert_with(|| Finished {
-                        index: next,
-                        rel: pages[next].clone(),
-                        outcome: Err(crate::page::Failure {
-                            error: "the page was lost in the pipeline".into(),
-                            size: None,
-                        }),
-                    });
+                    return Err(RunError::Fatal(
+                        "the OCR pipeline stopped before this volume did".into(),
+                    ));
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(RunError::Fatal("the OCR pipeline went away".into()));
+                if last_seen.elapsed() <= PAGE_LOST_AFTER || !feeder.is_finished() {
+                    continue;
                 }
-            }
-            while let Some(f) = held.remove(&next) {
-                match f.outcome {
-                    Ok(page) => {
-                        debug!(
-                            claim = %vol.claim,
-                            "page {}/{} {} blocks={} ({:.2}s)",
-                            next + 1,
-                            total,
-                            f.rel,
-                            page.blocks.len(),
-                            page_started.elapsed().as_secs_f64()
-                        );
-                        results.push((f.rel, page));
-                    }
-                    Err(failure) => {
-                        failed += 1;
-                        error!(claim = %vol.claim, "page {}: {}", f.rel, failure.error);
-                        if let Some((w, h)) = failure.size {
-                            results.push((f.rel, Page::blank(w, h)));
-                        }
-                    }
-                }
-                page_started = Instant::now();
-                next += 1;
-                progress(PageProgress::Page {
-                    done: next as u32,
-                    total: total as u32,
+                // Only a panicking stage loses a page: give it up and go on.
+                error!(claim = %vol.claim, "page {} never came back", pages[next]);
+                last_seen = Instant::now();
+                held.entry(next).or_insert_with(|| Finished {
+                    index: next,
+                    rel: pages[next].clone(),
+                    outcome: Err(crate::page::Failure {
+                        error: "the page was lost in the pipeline".into(),
+                        size: None,
+                    }),
                 });
             }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if cancel.is_cancelled() {
+                    return Err(RunError::Cancelled);
+                }
+                return Err(RunError::Fatal("the OCR pipeline went away".into()));
+            }
         }
-        Ok((results, failed))
+        while let Some(f) = held.remove(&next) {
+            let mut page_failed = false;
+            match f.outcome {
+                Ok(page) => {
+                    debug!(
+                        claim = %vol.claim,
+                        "page {}/{} {} blocks={} ({:.2}s)",
+                        next + 1,
+                        total,
+                        f.rel,
+                        page.blocks.len(),
+                        page_started.elapsed().as_secs_f64()
+                    );
+                    results.push((f.rel, page));
+                }
+                Err(failure) => {
+                    failed += 1;
+                    page_failed = true;
+                    error!(claim = %vol.claim, "page {}: {}", f.rel, failure.error);
+                    if let Some((w, h)) = failure.size {
+                        results.push((f.rel, Page::blank(w, h)));
+                    }
+                }
+            }
+            page_started = Instant::now();
+            next += 1;
+            let (done, total) = (next as u32, total as u32);
+            progress(if page_failed {
+                PageProgress::PageFailed { done, total }
+            } else {
+                PageProgress::Page { done, total }
+            });
+        }
+    }
+    Ok((results, failed))
+}
+
+/// What a recognizer at `precision` reads at, said as the machine's catalog names its
+/// formats and as a benchmark tells its candidates apart, whatever was asked for: the
+/// plain precision when the device's default reads (libtorch, no runtime `reading`, where
+/// `default` is None; the runtime `default` on a GPU the Vulkan runtimes drive alone),
+/// `<precision>@<runtime>` when any other runtime reads.
+pub fn ran_format(precision: &str, default: Option<&str>, reading: Option<&str>) -> String {
+    match reading {
+        Some(rt) if Some(rt) != default => format!("{precision}@{rt}"),
+        _ => precision.to_string(),
     }
 }
 
@@ -462,5 +523,49 @@ mod tests {
         let e = t.ticket();
         cancel.cancel();
         assert!(!t.wait(e, &cancel));
+    }
+
+    /// The volume's pages as `sink` sees them when the volume is stopped while it waits
+    /// for a page: the feeder sees the cancel and ends without feeding the rest.
+    fn stopped_while_waiting(cancel_it: bool) -> Result<(Vec<(String, Page)>, u32), RunError> {
+        let (tx, rx) = std::sync::mpsc::channel::<Finished>();
+        let vol = Arc::new(VolumeCtx {
+            claim: "c1".into(),
+            cancelled: AtomicBool::new(false),
+            results: Mutex::new(tx),
+        });
+        let pages = vec!["001.png".to_string(), "002.png".to_string()];
+        let cancel = CancelToken::new();
+        let fed = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            let feeder = scope.spawn(|| {
+                // Past the sink's own check of the token: it waits for a page now.
+                std::thread::sleep(Duration::from_millis(20));
+                if cancel_it {
+                    cancel.cancel();
+                }
+            });
+            sink(&vol, &rx, &pages, &|_| {}, &cancel, &fed, &feeder)
+        })
+    }
+
+    /// A volume stopped on purpose (the session abandoned: OCR on this machine turned
+    /// off, the server stopping) is cancelled, not a pipeline failure. Each such stop
+    /// logged WARN "volume failed: the OCR pipeline stopped before this volume did" and
+    /// the processor ERROR "the pipeline failed". A feeder that stops with no cancel
+    /// asked for is still a failure.
+    #[test]
+    fn a_volume_stopped_on_purpose_is_cancelled_not_failed() {
+        assert!(
+            matches!(stopped_while_waiting(true), Err(RunError::Cancelled)),
+            "{:?}",
+            stopped_while_waiting(true).err()
+        );
+        match stopped_while_waiting(false) {
+            Err(RunError::Fatal(e)) => {
+                assert_eq!(e, "the OCR pipeline stopped before this volume did");
+            }
+            other => panic!("{:?}", other.err()),
+        }
     }
 }

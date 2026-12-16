@@ -4,12 +4,12 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>OCR Queue - Mokuro Bunko</title>
-    <link rel="stylesheet" href="/_static/shared.css">
-    <link rel="stylesheet" href="/queue/styles.css">
+    <link rel="stylesheet" href="_static/shared.css">
+    <link rel="stylesheet" href="queue/styles.css">
 </head>
 <body>
     <header class="mokuro-header">
-        <a href="/" class="mokuro-header__brand">
+        <a href="./" class="mokuro-header__brand">
             <div class="mokuro-header__logo">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                     <circle cx="12" cy="12" r="10"/>
@@ -19,22 +19,22 @@
             </div>
             <span class="mokuro-header__title">Mokuro</span>
         </a>
-        <nav class="mokuro-header__nav" id="header-nav" data-current="queue">
-            <a href="/catalog" class="btn btn--ghost btn--sm">Catalog</a>
-        </nav>
+        <nav class="mokuro-header__nav" id="header-nav" data-current="queue"></nav>
     </header>
 
     <main class="queue-page">
-        <h1 class="queue-page__title">OCR Queue</h1>
+        <h1 class="queue-page__title">OCR queue</h1>
+        <p id="queue-message" class="alert alert--info" role="status">Loading queue…</p>
         <!-- Sent to admins only: which OCR backend this server runs. -->
         <p class="queue-page__subtitle" id="backend-line" hidden>
             Backend: <span id="backend" class="badge">-</span>
         </p>
 
-        <!-- The configured generations, in the order they run -->
+        <!-- The generations, in the order they run, and why -->
         <div class="queue-order" id="run-order" hidden>
             <span class="queue-order__label">Run order</span>
             <ol class="queue-order__list" id="run-order-list"></ol>
+            <span class="queue-order__why" id="run-order-why"></span>
         </div>
 
         <!-- Every machine that can run OCR: one card (a compact one at the
@@ -54,7 +54,7 @@
                  forced precision no machine's card supports), one line each -->
             <ul id="held-rows" class="held-rows" hidden></ul>
             <div id="machines" class="machines"></div>
-            <p id="machines-none" class="machines-none" hidden>No machine connected</p>
+            <p id="machines-none" class="machines-none" hidden>No OCR processors are connected.</p>
         </section>
 
         <!-- detailed only: how fast each layer being read goes, all its machines together -->
@@ -66,7 +66,7 @@
         <!-- Pending OCR -->
         <section class="queue-section">
             <h2 class="queue-section__title">
-                Pending OCR
+                Waiting for OCR
                 <span id="pending-ocr-count" class="badge badge--muted">0</span>
                 <!-- When the LAST volume of this queue finishes, on the
                      reader's own clock. Hidden whenever any volume in the
@@ -80,10 +80,10 @@
             <p id="pending-ocr-empty" class="pending-list__empty">No volumes waiting for OCR</p>
         </section>
 
-        <!-- Pending Thumbnails -->
+        <!-- Waiting for thumbnails -->
         <section class="queue-section" id="thumb-section" hidden>
             <h2 class="queue-section__title">
-                Pending Thumbnails
+                Waiting for thumbnails
                 <span id="pending-thumb-count" class="badge badge--muted">0</span>
             </h2>
             <p id="pending-thumb-text" class="queue-section__detail">No volumes waiting for thumbnails</p>
@@ -96,8 +96,7 @@
                 <span id="failed-count" class="badge badge--error">0</span>
             </h2>
             <p class="queue-section__detail">
-                These volumes failed OCR and are retried with increasing delays.
-                Replacing the file retries it immediately.
+                Bunko retries temporary errors automatically. If an archive is unreadable, replace it or retry after repairing it.
             </p>
             <div id="failed-list" class="pending-list"></div>
         </section>
@@ -111,16 +110,13 @@
                 <span id="skipped-count" class="badge badge--muted">0</span>
             </h2>
             <p class="queue-section__detail">
-                These volumes were uploaded with pages missing &mdash; the archive holds fewer images
-                than its <code>.mokuro</code> names. They keep the OCR they arrived with, and the other
-                generations skip them. Replace the file with a complete volume and the next scan picks
-                it up.
+                These archives contain fewer pages than their <code>.mokuro</code> files list. Bunko keeps the existing OCR. Replace each archive with a complete volume to resume processing on the next scan.
             </p>
             <div id="skipped-list" class="pending-list"></div>
         </section>
     </main>
 
-    <script src="/_static/nav.js"></script>
-    <script src="/queue/queue.js"></script>
+    <script src="_static/nav.js?v=08-personal"></script>
+    <script src="queue/queue.js"></script>
 </body>
 </html>

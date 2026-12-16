@@ -57,49 +57,37 @@ fn help_prints_the_help() {
 /// No arguments, headless, a library set up: it serves, in the foreground.
 #[test]
 fn no_arguments_headless_runs_the_configured_library() {
-    use std::io::{Read, Write};
     let env = Env::new();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    env.write_config(&format!(
-        "server:\n  host: 127.0.0.1\n  port: {port}\nocr:\n  local_processing: false\n  autobench: false\n"
-    ));
-    let out_path = env.root().join("noargs.out");
-    let mut child = env
-        .std_cmd()
-        .env("MOKURO_DESKTOP", "0")
-        .stdout(std::fs::File::create(&out_path).unwrap())
-        .stderr(std::fs::File::create(env.root().join("noargs.err")).unwrap())
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let mut up = false;
-    while std::time::Instant::now() < deadline && !up {
-        if let Ok(Some(status)) = child.try_wait() {
-            panic!(
-                "exited ({status}): {}",
-                std::fs::read_to_string(&out_path).unwrap_or_default()
-            );
-        }
-        if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) {
-            let _ = s.write_all(b"GET /api/health HTTP/1.0\r\nHost: x\r\n\r\n");
-            let mut answer = String::new();
-            let _ = s.read_to_string(&mut answer);
-            up = answer.starts_with("HTTP/1.");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    assert!(up, "the configured library was not served");
+    env.write_config(
+        "server:\n  host: 127.0.0.1\n  port: 0\nocr:\n  local_processing: false\n  autobench: false\n",
+    );
+    let mut cmd = env.std_cmd();
+    cmd.env("MOKURO_DESKTOP", "0");
+    // Fails, with its log, unless the configured library answers.
+    common::serve(cmd, env.root().join("noargs.log"));
 }
 
 #[test]
 fn unknown_command_is_usage_error() {
     Env::new().cmd().arg("frobnicate").assert().code(2);
+}
+
+/// The rig's fake processor is in the testing build only, and never in the help.
+#[test]
+fn processor_fake_is_hidden_and_only_in_the_testing_build() {
+    Env::new()
+        .cmd()
+        .arg("--help")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("processor-fake").not());
+    let fake = Env::new().cmd().args(["processor-fake", "--help"]).assert();
+    if cfg!(feature = "testing") {
+        fake.success();
+    } else {
+        fake.code(2)
+            .stderr(predicate::str::contains("unrecognized subcommand"));
+    }
 }
 
 #[cfg(feature = "ocr")]
@@ -132,6 +120,78 @@ fn install_ocr_lists_and_checks_its_sources() {
             predicate::str::contains("mokuro-bunko-backend-")
                 .and(predicate::str::contains("-cpu.tar.zst")),
         );
+}
+
+/// `ocr.install_from` (or `MOKURO_OCR_INSTALL_FROM`) makes every install without
+/// `--from` take the backend pack from that folder, as `--from` does: the folder's
+/// archive is unpacked (never the release), with the same warning when no signed
+/// release.json lies beside it. A folder without the archive fails and names it.
+#[cfg(all(feature = "ocr", target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn the_install_source_setting_replaces_the_release() {
+    let folder = tempfile::tempdir().unwrap();
+    // Not a real archive: the install stops at unpacking, after taking it from there.
+    let version = env!("CARGO_PKG_VERSION");
+    std::fs::write(
+        folder.path().join(format!(
+            "mokuro-bunko-backend-{version}-linux-x64-cpu.tar.zst"
+        )),
+        b"not a pack",
+    )
+    .unwrap();
+    let run = |env: &Env, var: Option<&std::path::Path>| {
+        let mut cmd = env.std_cmd();
+        cmd.args(["install-ocr", "--variant", "cpu", "--no-models", "--dir"])
+            .arg(env.root().join("backends"))
+            // Anything reaching for the release would fail here, and say so.
+            .env("MOKURO_BACKEND_MANIFEST", "http://127.0.0.1:9/release.json");
+        if let Some(dir) = var {
+            cmd.env("MOKURO_OCR_INSTALL_FROM", dir);
+        }
+        let out = cmd.output().unwrap();
+        assert!(!out.status.success(), "a pack that is no archive");
+        (common::stdout(&out), common::stderr(&out))
+    };
+    // The config key.
+    let env = Env::new();
+    env.write_config(&format!(
+        "ocr:\n  install_from: {}\n",
+        folder.path().display()
+    ));
+    let (stdout, stderr) = run(&env, None);
+    assert!(
+        stdout.contains(&format!(
+            "Installing the backend pack from {}",
+            folder.path().display()
+        )),
+        "{stdout}{stderr}"
+    );
+    assert!(
+        stdout.contains("Warning: no signed release.json in"),
+        "{stdout}{stderr}"
+    );
+    assert!(!stdout.contains("Release manifest:"), "{stdout}");
+    // The variable, over a config that names nothing.
+    let env = Env::new();
+    env.write_config("");
+    let (stdout, stderr) = run(&env, Some(folder.path()));
+    assert!(
+        stdout.contains("Warning: no signed release.json in"),
+        "{stdout}{stderr}"
+    );
+    assert!(!stdout.contains("Release manifest:"), "{stdout}");
+    // A folder without this release's archive: the install fails and says what is missing.
+    let empty = tempfile::tempdir().unwrap();
+    let env = Env::new();
+    env.write_config("");
+    let (stdout, stderr) = run(&env, Some(empty.path()));
+    assert!(
+        stderr.contains(&format!(
+            "linux-x64-cpu.tar.zst in {}",
+            empty.path().display()
+        )),
+        "{stdout}{stderr}"
+    );
 }
 
 #[cfg(not(feature = "ocr"))]
@@ -186,52 +246,16 @@ fn serve_applies_flags_then_hands_over() {
 /// the console at startup: by the config loader and again by the server's log.
 #[test]
 fn serve_says_each_config_warning_once() {
-    use std::io::{Read, Write};
     let env = Env::new();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    env.write_config(&format!(
-        "server:\n  host: 127.0.0.1\n  port: {port}\nocr:\n  local_processing: false\n  autobench: false\n  generations:\n    - {{name: mokuro, engine: mokuro, primary: true, enabled: true}}\n    - {{name: hayai, engine: hayai-nova, detector: ctd, primary: false, enabled: true}}\n"
-    ));
-    let out_path = env.root().join("serve.out");
-    let err_path = env.root().join("serve.err");
-    let mut child = env
-        .std_cmd()
-        .arg("serve")
-        .stdout(std::fs::File::create(&out_path).unwrap())
-        .stderr(std::fs::File::create(&err_path).unwrap())
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let mut up = false;
-    while std::time::Instant::now() < deadline && !up {
-        if let Ok(Some(status)) = child.try_wait() {
-            panic!(
-                "serve exited ({status}): {}{}",
-                std::fs::read_to_string(&out_path).unwrap_or_default(),
-                std::fs::read_to_string(&err_path).unwrap_or_default()
-            );
-        }
-        if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) {
-            let _ = s.write_all(b"GET /api/health HTTP/1.0\r\nHost: x\r\n\r\n");
-            let mut answer = String::new();
-            let _ = s.read_to_string(&mut answer);
-            up = answer.starts_with("HTTP/1.");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    let _ = child.kill();
-    let _ = child.wait();
-    let console = format!(
-        "{}{}",
-        std::fs::read_to_string(&out_path).unwrap(),
-        std::fs::read_to_string(&err_path).unwrap()
+    env.write_config(
+        "server:\n  host: 127.0.0.1\n  port: 0\nocr:\n  local_processing: false\n  autobench: false\n  generations:\n    - {name: mokuro, engine: mokuro, primary: true, enabled: true}\n    - {name: hayai, engine: hayai-nova, detector: ctd, primary: false, enabled: true}\n",
     );
-    assert!(up, "the server never answered: {console}");
+    let mut cmd = env.std_cmd();
+    cmd.arg("serve");
+    let (server, _) = common::serve(cmd, env.root().join("serve.log"));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    drop(server);
+    let console = std::fs::read_to_string(env.root().join("serve.log")).unwrap();
     for warning in [
         "The row is kept but no longer runs",
         "this row now reads with the ppocr-manga detector",
@@ -250,6 +274,168 @@ fn tunnel_status_without_cloudflared() {
         .assert()
         .success()
         .stdout("cloudflared: not installed\nInstall from: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/\n");
+}
+
+/// A fake `cloudflared` on PATH that prints a quick-tunnel URL on stderr as the real one
+/// does, then writes `marker` a moment later and exits. The marker exists only when
+/// `tunnel cloudflare` let it run to the end instead of killing it after the URL.
+#[cfg(unix)]
+fn fake_cloudflared(env: &Env) -> (std::process::Command, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = env.root().join("fake-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let marker = env.root().join("cloudflared-ran-to-the-end");
+    let script = bin.join("cloudflared");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             echo 'INF |  https://fake-tunnel.trycloudflare.com  |' >&2\n\
+             sleep 1\n\
+             echo done > '{}'\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cmd = env.std_cmd();
+    cmd.env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .stdin(std::process::Stdio::null());
+    (cmd, marker)
+}
+
+#[cfg(unix)]
+const FAKE_TUNNEL_URL: &str = "https://fake-tunnel.trycloudflare.com";
+
+/// A line of cloudflared's log that is not UTF-8 failed the read, and the command ended
+/// with an error that took cloudflared down with it.
+#[cfg(unix)]
+#[test]
+fn tunnel_cloudflare_keeps_running_past_a_log_line_that_is_not_utf8() {
+    let env = Env::new();
+    env.write_config("");
+    let (mut cmd, marker) = fake_cloudflared(&env);
+    let script = env.root().join("fake-bin").join("cloudflared");
+    let body = std::fs::read_to_string(&script).unwrap();
+    std::fs::write(
+        &script,
+        body.replacen(
+            "#!/bin/sh\n",
+            "#!/bin/sh\nprintf 'INF \\377 not utf-8\\n' >&2\n",
+            1,
+        ),
+    )
+    .unwrap();
+    let out = cmd
+        .args(["tunnel", "cloudflare", "--cors", "no"])
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (common::stdout(&out), common::stderr(&out));
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stderr.contains("not utf-8"), "{stderr}");
+    assert!(
+        stdout.contains(&format!("Tunnel URL: {FAKE_TUNNEL_URL}")),
+        "{stdout}"
+    );
+    assert!(
+        marker.exists(),
+        "cloudflared was stopped early: {stdout}{stderr}"
+    );
+}
+
+/// A tunnel started without a terminal (detached, stdin /dev/null) used to read end of
+/// input at the CORS question, abort, and take cloudflared down with it.
+#[cfg(unix)]
+#[test]
+fn tunnel_cloudflare_without_a_terminal_keeps_running_and_asks_nothing() {
+    for args in [
+        &["tunnel", "cloudflare"][..],
+        &["tunnel", "cloudflare", "--cors", "ask"],
+    ] {
+        let env = Env::new();
+        env.write_config("");
+        let before = std::fs::read_to_string(env.config_path()).unwrap();
+        let (mut cmd, marker) = fake_cloudflared(&env);
+        let out = cmd.args(args).output().unwrap();
+        let (stdout, stderr) = (common::stdout(&out), common::stderr(&out));
+        assert!(out.status.success(), "{args:?}: {stdout}{stderr}");
+        assert!(
+            stdout.contains(&format!("Tunnel URL: {FAKE_TUNNEL_URL}")),
+            "{stdout}"
+        );
+        assert!(
+            stdout.contains(
+                "Not adding the tunnel URL to CORS origins (stdin is not a terminal); \
+                 pass --cors yes to add it."
+            ),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("[Y/n]"), "{stdout}");
+        assert!(!stderr.contains("Aborted!"), "{stderr}");
+        assert!(
+            marker.exists(),
+            "cloudflared was stopped early: {stdout}{stderr}"
+        );
+        assert_eq!(std::fs::read_to_string(env.config_path()).unwrap(), before);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn tunnel_cloudflare_cors_no_adds_nothing() {
+    let env = Env::new();
+    env.write_config("");
+    let before = std::fs::read_to_string(env.config_path()).unwrap();
+    let (mut cmd, marker) = fake_cloudflared(&env);
+    let out = cmd
+        .args(["tunnel", "cloudflare", "--cors", "no"])
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (common::stdout(&out), common::stderr(&out));
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.contains(&format!("Not adding {FAKE_TUNNEL_URL} to CORS origins")),
+        "{stdout}"
+    );
+    assert!(!stderr.contains("Aborted!"), "{stderr}");
+    assert!(
+        marker.exists(),
+        "cloudflared was stopped early: {stdout}{stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(env.config_path()).unwrap(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn tunnel_cloudflare_cors_yes_adds_the_url_without_asking() {
+    let env = Env::new();
+    env.write_config("");
+    for expected in [
+        format!("Added {FAKE_TUNNEL_URL} to CORS origins"),
+        format!("{FAKE_TUNNEL_URL} is already a CORS origin"),
+    ] {
+        let (mut cmd, marker) = fake_cloudflared(&env);
+        let _ = std::fs::remove_file(&marker);
+        let out = cmd
+            .args(["tunnel", "cloudflare", "--cors", "yes"])
+            .output()
+            .unwrap();
+        let (stdout, stderr) = (common::stdout(&out), common::stderr(&out));
+        assert!(out.status.success(), "{stdout}{stderr}");
+        assert!(stdout.contains(&expected), "{stdout}");
+        assert!(!stdout.contains("[Y/n]"), "{stdout}");
+        assert!(
+            marker.exists(),
+            "cloudflared was stopped early: {stdout}{stderr}"
+        );
+        let origins = env.config_yaml()["cors"]["allowed_origins"].clone();
+        let origins = origins.as_array().unwrap();
+        assert_eq!(
+            origins.iter().filter(|o| *o == FAKE_TUNNEL_URL).count(),
+            1,
+            "{origins:?}"
+        );
+    }
 }
 
 #[test]

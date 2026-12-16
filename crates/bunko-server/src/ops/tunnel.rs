@@ -54,6 +54,17 @@ impl TunnelService {
         json!({"running": running, "url": if running { url } else { None }, "available": cloudflared_path().is_some()})
     }
 
+    /// A tunnel runs now (its process has not exited).
+    pub fn running(&self) -> bool {
+        let mut guard = self.inner.lock();
+        if let Some(r) = guard.as_mut()
+            && matches!(r.child.try_wait(), Ok(Some(_)))
+        {
+            *guard = None;
+        }
+        guard.is_some()
+    }
+
     /// Start `cloudflared tunnel --url <scheme>://localhost:<port>`; no-op if running.
     pub fn start(&self, port: u16, https: bool) -> Result<(), String> {
         let mut guard = self.inner.lock();

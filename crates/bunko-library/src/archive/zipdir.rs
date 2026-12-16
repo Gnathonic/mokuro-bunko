@@ -10,7 +10,7 @@
 //! duplicate names, for one). Only the central directory is read to list an
 //! archive; members are streamed one at a time.
 
-use std::fs::File;
+use bunko_store::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -266,9 +266,11 @@ fn sanitize_filename(name: &str) -> String {
     }
 }
 
-/// `ZipInfo._decodeExtra`.
-fn decode_extra(entry: &mut ZipEntry, extra: &[u8], filename_crc: u32) -> Result<(), ZipError> {
+/// `ZipInfo._decodeExtra`. Computes `crc32fast::hash(raw_name)` lazily only if extra
+/// field `0x7075` (Info-ZIP Unicode Path) is present.
+fn decode_extra(entry: &mut ZipEntry, extra: &[u8], raw_name: &[u8]) -> Result<(), ZipError> {
     let mut extra = extra;
+    let mut cached_crc: Option<u32> = None;
     while extra.len() >= 4 {
         let tp = u16_at(extra, 0);
         let ln = usize::from(u16_at(extra, 2));
@@ -305,6 +307,7 @@ fn decode_extra(entry: &mut ZipEntry, extra: &[u8], filename_crc: u32) -> Result
             }
             let version = data[0];
             let name_crc = u32_at(data, 1);
+            let filename_crc = *cached_crc.get_or_insert_with(|| crc32fast::hash(raw_name));
             if version == 1 && name_crc == filename_crc {
                 let name = std::str::from_utf8(&data[5..]).map_err(|_| {
                     ZipError::bad("Corrupt unicode path extra field (0x7075): invalid utf-8 bytes")
@@ -347,13 +350,46 @@ pub fn read_central_directory(file: &mut (impl Read + Seek)) -> Result<Vec<ZipEn
     let mut reader = BufReader::new(file.take(record.size_cd));
     let mut entries = Vec::new();
     let mut total: u64 = 0;
+    let mut raw_name = Vec::new();
+    let mut extra = Vec::new();
+    let mut comment = Vec::new();
+    let read_into = |r: &mut BufReader<std::io::Take<&mut _>>,
+                     buf: &mut Vec<u8>,
+                     len: usize|
+     -> io::Result<()> {
+        buf.clear();
+        if len == 0 {
+            return Ok(());
+        }
+        buf.resize(len, 0);
+        let mut filled = 0;
+        while filled < len {
+            // `Interrupted` is retried, as `read_to_end` did.
+            let n = match r.read(&mut buf[filled..]) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                other => other?,
+            };
+            if n == 0 {
+                buf.truncate(filled);
+                break;
+            }
+            filled += n;
+        }
+        Ok(())
+    };
     while total < record.size_cd {
         let mut centdir = [0u8; SIZE_CENTRAL_DIR];
-        let got = read_up_to(&mut reader, SIZE_CENTRAL_DIR)?;
-        if got.len() != SIZE_CENTRAL_DIR {
-            return Err(ZipError::bad("Truncated central directory"));
+        let mut filled = 0;
+        while filled < SIZE_CENTRAL_DIR {
+            let n = match reader.read(&mut centdir[filled..]) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                other => other?,
+            };
+            if n == 0 {
+                return Err(ZipError::bad("Truncated central directory"));
+            }
+            filled += n;
         }
-        centdir.copy_from_slice(&got);
         if &centdir[0..4] != STRING_CENTRAL_DIR {
             return Err(ZipError::bad("Bad magic number for central directory"));
         }
@@ -367,11 +403,10 @@ pub fn read_central_directory(file: &mut (impl Read + Seek)) -> Result<Vec<ZipEn
         let extra_len = usize::from(u16_at(&centdir, 30));
         let comment_len = usize::from(u16_at(&centdir, 32));
         let header_offset = u64::from(u32_at(&centdir, 42));
-        let raw_name = read_up_to(&mut reader, name_len)?;
-        let filename_crc = crc32fast::hash(&raw_name);
+        read_into(&mut reader, &mut raw_name, name_len)?;
         let orig_filename = decode_name(&raw_name, flag_bits)?;
-        let extra = read_up_to(&mut reader, extra_len)?;
-        let _comment = read_up_to(&mut reader, comment_len)?;
+        read_into(&mut reader, &mut extra, extra_len)?;
+        read_into(&mut reader, &mut comment, comment_len)?;
         if extract_version > MAX_EXTRACT_VERSION {
             return Err(ZipError::Unsupported(format!(
                 "zip file version {:.1}",
@@ -389,7 +424,9 @@ pub fn read_central_directory(file: &mut (impl Read + Seek)) -> Result<Vec<ZipEn
             header_offset,
             end_offset: 0,
         };
-        decode_extra(&mut entry, &extra, filename_crc)?;
+        if !extra.is_empty() {
+            decode_extra(&mut entry, &extra, &raw_name)?;
+        }
         let offset = entry.header_offset as i128 + concat;
         if offset < 0 {
             return Err(ZipError::bad("Bad offset for local header"));
@@ -521,4 +558,96 @@ pub fn open_member(path: &Path, entry: &ZipEntry) -> Result<MemberReader, ZipErr
         read: 0,
         done: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// A reader that answers every other read with `Interrupted` (a signal mid-read).
+    struct Interrupting<R> {
+        inner: R,
+        flip: bool,
+    }
+
+    impl<R: Read> Read for Interrupting<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.flip = !self.flip;
+            if self.flip {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            // A short read too, so every loop goes round.
+            let n = buf.len().min(7);
+            self.inner.read(&mut buf[..n])
+        }
+    }
+
+    impl<R: Seek> Seek for Interrupting<R> {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    fn stored_zip(entries: &[&str]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for name in entries {
+            let offset = out.len() as u32;
+            let n = name.len() as u16;
+            out.extend(b"PK\x03\x04");
+            for v in [20u16, 0, 0, 0, 0] {
+                out.extend(v.to_le_bytes());
+            }
+            for v in [0u32, 0, 0] {
+                out.extend(v.to_le_bytes());
+            }
+            out.extend(n.to_le_bytes());
+            out.extend(0u16.to_le_bytes());
+            out.extend(name.as_bytes());
+
+            central.extend(b"PK\x01\x02");
+            central.extend([20u8, 3, 20, 0]);
+            for v in [0u16, 0, 0, 0] {
+                central.extend(v.to_le_bytes());
+            }
+            for v in [0u32, 0, 0] {
+                central.extend(v.to_le_bytes());
+            }
+            for v in [n, 0, 0, 0, 0] {
+                central.extend(v.to_le_bytes());
+            }
+            central.extend(0u32.to_le_bytes());
+            central.extend(offset.to_le_bytes());
+            central.extend(name.as_bytes());
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        out.extend(central);
+        out.extend(b"PK\x05\x06");
+        let count = entries.len() as u16;
+        for v in [0u16, 0, count, count] {
+            out.extend(v.to_le_bytes());
+        }
+        out.extend(cd_size.to_le_bytes());
+        out.extend(cd_offset.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out
+    }
+
+    /// The central directory reads through `Interrupted` and short reads, as it did
+    /// through `read_to_end`.
+    #[test]
+    fn an_interrupted_read_of_the_central_directory_is_retried() {
+        let bytes = stored_zip(&["001.jpg", "002.jpg", "a/003.png"]);
+        let plain = read_central_directory(&mut Cursor::new(bytes.clone())).unwrap();
+        let mut flaky = Interrupting {
+            inner: Cursor::new(bytes),
+            flip: false,
+        };
+        let got = read_central_directory(&mut flaky).unwrap();
+        let names = |e: &[ZipEntry]| e.iter().map(|e| e.filename.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&got), names(&plain));
+        assert_eq!(names(&got), ["001.jpg", "002.jpg", "a/003.png"]);
+    }
 }

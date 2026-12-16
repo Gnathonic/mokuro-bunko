@@ -1,0 +1,245 @@
+{
+ "release": "detector-torch-v1",
+ "files": [
+  {
+   "engine": "animetext-blocks",
+   "file": "animetext-blocks_fp32_linux-cuda-sm_75_detector.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/detector-torch-v1/animetext-blocks_fp32_linux-cuda-sm_75_detector.pt2",
+   "size": 6517682,
+   "sha256": "b775d493fc593dfc1b8c98db51af22d6983458612414422884a725a4b126c6b2",
+   "licence": "AGPL-3.0",
+   "sources": [
+    {
+     "repo": "deepghs/AnimeText_yolo",
+     "revision": "a180c191bfdb9f0e31b57e7de567e7b6bac50f84"
+    }
+   ],
+   "kind": "aoti",
+   "role": "detector",
+   "precision": "fp32",
+   "target": "linux-cuda-sm_75",
+   "id": "torch/animetext-blocks/fp32/linux-cuda-sm_75/detector.pt2",
+   "path": "torch/animetext-blocks/fp32/linux-cuda-sm_75/detector.pt2",
+   "unpack_to": "torch/animetext-blocks/fp32/linux-cuda-sm_75/detector/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+cu130",
+   "io": "detect-1"
+  },
+  {
+   "engine": "animetext-blocks",
+   "file": "animetext-blocks_fp32_linux-cuda-sm_80_detector.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/detector-torch-v1/animetext-blocks_fp32_linux-cuda-sm_80_detector.pt2",
+   "size": 6714474,
+   "sha256": "7a8984cf76f2fc27222ccb5d622148c23fc518cc30397347c6a7b55182b5346d",
+   "licence": "AGPL-3.0",
+   "sources": [
+    {
+     "repo": "deepghs/AnimeText_yolo",
+     "revision": "a180c191bfdb9f0e31b57e7de567e7b6bac50f84"
+    }
+   ],
+   "kind": "aoti",
+   "role": "detector",
+   "precision": "fp32",
+   "target": "linux-cuda-sm_80",
+   "id": "torch/animetext-blocks/fp32/linux-cuda-sm_80/detector.pt2",
+   "path": "torch/animetext-blocks/fp32/linux-cuda-sm_80/detector.pt2",
+   "unpack_to": "torch/animetext-blocks/fp32/linux-cuda-sm_80/detector/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+cu130",
+   "io": "detect-1"
+  },
+  {
+   "engine": "animetext-blocks",
+   "file": "animetext-blocks_fp32_linux-rocm-gfx1030_detector.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/detector-torch-v1/animetext-blocks_fp32_linux-rocm-gfx1030_detector.pt2",
+   "size": 5319633,
+   "sha256": "00daa2f40c408f4d16f48725046d63c970c862d8f702de0b87cb6a0cd783dea8",
+   "licence": "AGPL-3.0",
+   "sources": [
+    {
+     "repo": "deepghs/AnimeText_yolo",
+     "revision": "a180c191bfdb9f0e31b57e7de567e7b6bac50f84"
+    }
+   ],
+   "kind": "aoti",
+   "role": "detector",
+   "precision": "fp32",
+   "target": "linux-rocm-gfx1030",
+   "id": "torch/animetext-blocks/fp32/linux-rocm-gfx1030/detector.pt2",
+   "path": "torch/animetext-blocks/fp32/linux-rocm-gfx1030/detector.pt2",
+   "unpack_to": "torch/animetext-blocks/fp32/linux-rocm-gfx1030/detector/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "detect-1"
+  },
+  {
+   "engine": "animetext-blocks",
+   "file": "animetext-blocks_fp32_linux-rocm-gfx1100_detector.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/detector-torch-v1/animetext-blocks_fp32_linux-rocm-gfx1100_detector.pt2",
+   "size": 5453857,
+   "sha256": "f96d2c2ee9e7cb11daac9fa31ed2592206b67d25de68636e54e8837356660fc1",
+   "licence": "AGPL-3.0",
+   "sources": [
+    {
+     "repo": "deepghs/AnimeText_yolo",
+     "revision": "a180c191bfdb9f0e31b57e7de567e7b6bac50f84"
+    }
+   ],
+   "kind": "aoti",
+   "role": "detector",
+   "precision": "fp32",
+   "target": "linux-rocm-gfx1100",
+   "id": "torch/animetext-blocks/fp32/linux-rocm-gfx1100/detector.pt2",
+   "path": "torch/animetext-blocks/fp32/linux-rocm-gfx1100/detector.pt2",
+   "unpack_to": "torch/animetext-blocks/fp32/linux-rocm-gfx1100/detector/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "detect-1"
+  },
+  {
+   "engine": "animetext-blocks",
+   "file": "animetext-blocks_fp32_linux-rocm-gfx1101_detector.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/detector-torch-v1/animetext-blocks_fp32_linux-rocm-gfx1101_detector.pt2",
+   "size": 5454009,
+   "sha256": "c4eecb2aee3642838ff77f226b2f1acae43e3635d479613436896a56ce3231e6",
+   "licence": "AGPL-3.0",
+   "sources": [
+    {
+     "repo": "deepghs/AnimeText_yolo",
+     "revision": "a180c191bfdb9f0e31b57e7de567e7b6bac50f84"
+    }
+   ],
+   "kind": "aoti",
+   "role": "detector",
+   "precision": "fp32",
+   "target": "linux-rocm-gfx1101",
+   "id": "torch/animetext-blocks/fp32/linux-rocm-gfx1101/detector.pt2",
+   "path": "torch/animetext-blocks/fp32/linux-rocm-gfx1101/detector.pt2",
+   "unpack_to": "torch/animetext-blocks/fp32/linux-rocm-gfx1101/detector/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "detect-1"
+  },
+  {
+   "engine": "animetext-blocks",
+   "file": "animetext-blocks_fp32_linux-rocm-gfx1102_detector.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/detector-torch-v1/animetext-blocks_fp32_linux-rocm-gfx1102_detector.pt2",
+   "size": 5454001,
+   "sha256": "f02d9a27c61dd6efc12b969c64346f40e97fc5becffc29fa31a0eef6accc5f0f",
+   "licence": "AGPL-3.0",
+   "sources": [
+    {
+     "repo": "deepghs/AnimeText_yolo",
+     "revision": "a180c191bfdb9f0e31b57e7de567e7b6bac50f84"
+    }
+   ],
+   "kind": "aoti",
+   "role": "detector",
+   "precision": "fp32",
+   "target": "linux-rocm-gfx1102",
+   "id": "torch/animetext-blocks/fp32/linux-rocm-gfx1102/detector.pt2",
+   "path": "torch/animetext-blocks/fp32/linux-rocm-gfx1102/detector.pt2",
+   "unpack_to": "torch/animetext-blocks/fp32/linux-rocm-gfx1102/detector/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "detect-1"
+  },
+  {
+   "engine": "animetext-blocks",
+   "file": "animetext-blocks_fp32_linux-rocm-gfx1200_detector.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/detector-torch-v1/animetext-blocks_fp32_linux-rocm-gfx1200_detector.pt2",
+   "size": 5538465,
+   "sha256": "575148adca9aeef297d2b574b41f132290e7fca273f79b9e09c2ff14219579d6",
+   "licence": "AGPL-3.0",
+   "sources": [
+    {
+     "repo": "deepghs/AnimeText_yolo",
+     "revision": "a180c191bfdb9f0e31b57e7de567e7b6bac50f84"
+    }
+   ],
+   "kind": "aoti",
+   "role": "detector",
+   "precision": "fp32",
+   "target": "linux-rocm-gfx1200",
+   "id": "torch/animetext-blocks/fp32/linux-rocm-gfx1200/detector.pt2",
+   "path": "torch/animetext-blocks/fp32/linux-rocm-gfx1200/detector.pt2",
+   "unpack_to": "torch/animetext-blocks/fp32/linux-rocm-gfx1200/detector/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "detect-1"
+  },
+  {
+   "engine": "animetext-blocks",
+   "file": "animetext-blocks_fp32_linux-rocm-gfx1201_detector.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/detector-torch-v1/animetext-blocks_fp32_linux-rocm-gfx1201_detector.pt2",
+   "size": 5538465,
+   "sha256": "2c59a5b57c1236c6de05a53aa266f77be880cfe921df03839f9c022b867fa476",
+   "licence": "AGPL-3.0",
+   "sources": [
+    {
+     "repo": "deepghs/AnimeText_yolo",
+     "revision": "a180c191bfdb9f0e31b57e7de567e7b6bac50f84"
+    }
+   ],
+   "kind": "aoti",
+   "role": "detector",
+   "precision": "fp32",
+   "target": "linux-rocm-gfx1201",
+   "id": "torch/animetext-blocks/fp32/linux-rocm-gfx1201/detector.pt2",
+   "path": "torch/animetext-blocks/fp32/linux-rocm-gfx1201/detector.pt2",
+   "unpack_to": "torch/animetext-blocks/fp32/linux-rocm-gfx1201/detector/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+rocm7.1",
+   "io": "detect-1"
+  },
+  {
+   "engine": "animetext-blocks",
+   "file": "animetext-blocks_fp32_windows-cuda-sm_75_detector.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/detector-torch-v1/animetext-blocks_fp32_windows-cuda-sm_75_detector.pt2",
+   "size": 7340646,
+   "sha256": "7484eddc23e752d79c8ac249180138b837a3d600c6ea8cd4d6227f522f3ee9f8",
+   "licence": "AGPL-3.0",
+   "sources": [
+    {
+     "repo": "deepghs/AnimeText_yolo",
+     "revision": "a180c191bfdb9f0e31b57e7de567e7b6bac50f84"
+    }
+   ],
+   "kind": "aoti",
+   "role": "detector",
+   "precision": "fp32",
+   "target": "windows-cuda-sm_75",
+   "id": "torch/animetext-blocks/fp32/windows-cuda-sm_75/detector.pt2",
+   "path": "torch/animetext-blocks/fp32/windows-cuda-sm_75/detector.pt2",
+   "unpack_to": "torch/animetext-blocks/fp32/windows-cuda-sm_75/detector/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+cu130",
+   "io": "detect-1"
+  },
+  {
+   "engine": "animetext-blocks",
+   "file": "animetext-blocks_fp32_windows-cuda-sm_80_detector.pt2",
+   "url": "https://github.com/Gnathonic/mokuro-bunko/releases/download/detector-torch-v1/animetext-blocks_fp32_windows-cuda-sm_80_detector.pt2",
+   "size": 7537062,
+   "sha256": "33bf7e9b09abbbb0326b3ddda38f7d680daa2ddf6a4103d1e46a59fd686e0c3a",
+   "licence": "AGPL-3.0",
+   "sources": [
+    {
+     "repo": "deepghs/AnimeText_yolo",
+     "revision": "a180c191bfdb9f0e31b57e7de567e7b6bac50f84"
+    }
+   ],
+   "kind": "aoti",
+   "role": "detector",
+   "precision": "fp32",
+   "target": "windows-cuda-sm_80",
+   "id": "torch/animetext-blocks/fp32/windows-cuda-sm_80/detector.pt2",
+   "path": "torch/animetext-blocks/fp32/windows-cuda-sm_80/detector.pt2",
+   "unpack_to": "torch/animetext-blocks/fp32/windows-cuda-sm_80/detector/",
+   "export_tool_version": "0.1.0",
+   "torch": "2.13.0+cu130",
+   "io": "detect-1"
+  }
+ ]
+}

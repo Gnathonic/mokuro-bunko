@@ -5,6 +5,7 @@
 
 use assert_cmd::Command;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub struct Env {
     pub dir: tempfile::TempDir,
@@ -50,6 +51,10 @@ impl Env {
             .env("XDG_DATA_HOME", self.root().join("data"))
             .env("MOKURO_CONFIG", self.config_path())
             .env("NO_COLOR", "1")
+            // No test process may update itself (or look for an update to install): it
+            // counts as a package-managed install, which never self-updates whatever
+            // the config says. A test about install kinds sets its own value later.
+            .env("MOKURO_INSTALL_KIND", "test-harness")
             .current_dir(self.root());
         if cfg!(windows) {
             // Windows' counterparts of HOME and XDG_DATA_HOME, and SYSTEMROOT, without
@@ -76,6 +81,93 @@ impl Env {
         let text = std::fs::read_to_string(self.config_path()).expect("read config");
         serde_yaml_ng::from_str(&text).expect("yaml")
     }
+}
+
+/// A process the test started, its stdout and stderr in `log`: killed when the test
+/// ends, pass or fail, and its log printed when the test failed.
+pub struct Running {
+    pub child: std::process::Child,
+    pub log: PathBuf,
+}
+
+impl Running {
+    pub fn spawn(mut cmd: std::process::Command, log: PathBuf) -> Running {
+        let out = std::fs::File::create(&log).expect("create the log");
+        let child = cmd
+            .stdout(out.try_clone().expect("the log"))
+            .stderr(out)
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn");
+        Running { child, log }
+    }
+
+    pub fn log(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if std::thread::panicking() {
+            eprintln!("--- {}\n{}", self.log.display(), self.log());
+        }
+    }
+}
+
+/// How long [`serve`] waits for a server to answer: well inside nextest's 60 s, so a
+/// start that fails says so (with the log) before the runner cuts the test off.
+pub const SERVE_START: Duration = Duration::from_secs(30);
+
+/// Start `serve` (`cmd`, with `server.port: 0` and `server.host: 127.0.0.1` in its
+/// config), its console in `log`, and wait until it answers `/api/health` on the port
+/// it bound, read from its log. Port 0 because a port picked by the test and released
+/// before the server binds it can be taken in between (another test's listener, or an
+/// outgoing connection's source port): the server then exits with "Address already in
+/// use". Fails at once, with the log, when the server exits.
+pub fn serve(cmd: std::process::Command, log: PathBuf) -> (Running, u16) {
+    let mut server = Running::spawn(cmd, log);
+    let end = Instant::now() + SERVE_START;
+    let mut port = None;
+    loop {
+        if let Some(status) = server.child.try_wait().expect("try_wait") {
+            panic!("serve exited ({status}) before it answered");
+        }
+        port = port.or_else(|| bound_port(&server.log()));
+        if let Some(p) = port
+            && health(p)
+        {
+            return (server, p);
+        }
+        assert!(
+            Instant::now() < end,
+            "serve did not answer /api/health within {SERVE_START:?} (bound port: {port:?})"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The port in serve's "Starting mokuro-bunko server on http://127.0.0.1:<port>".
+pub fn bound_port(log: &str) -> Option<u16> {
+    let marker = "Starting mokuro-bunko server on http://127.0.0.1:";
+    let at = log.find(marker)? + marker.len();
+    let digits: String = log[at..].chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+/// `GET /api/health` answers 200.
+fn health(port: u16) -> bool {
+    use std::io::{Read, Write};
+    let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+        return false;
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = s.write_all(b"GET /api/health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n");
+    let mut answer = String::new();
+    let _ = s.read_to_string(&mut answer);
+    answer.starts_with("HTTP/1.1 200") || answer.starts_with("HTTP/1.0 200")
 }
 
 pub fn stdout(out: &std::process::Output) -> String {

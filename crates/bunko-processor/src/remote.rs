@@ -8,7 +8,8 @@
 //! library sees the socket close without the sessions' `exit`s, which is a processor
 //! going away — every claim goes back unrecorded and nothing is blamed.
 //!
-//! Automatic update (`processor.auto_update`, opt-in; PROTOCOL.md "Version mismatch"):
+//! Automatic update (`processor.auto_update`, on unless the config says off; PROTOCOL.md
+//! "Version mismatch"):
 //! when the registration reply's `version_mismatch` says the library is newer, the hub
 //! drains (after-volume: the running volumes finish and upload, the rest go back), the
 //! [`ServeOptions::installer`] installs exactly the library's release, and `serve`
@@ -141,10 +142,12 @@ pub async fn serve(options: ServeOptions) -> Result<ServeExit, ServeError> {
     let _lock = lock_storage(&storage)
         .map_err(|e| ServeError::Storage(format!("could not lock {}: {e}", storage.display())))?
         .ok_or_else(|| ServeError::StorageLocked(storage.clone()))?;
-    let spool = Arc::new(ArchiveSpool::new(
-        &storage,
-        options.config.processor.archive_memory_mb,
-    ));
+    // One kept archive per session slot: what a library taking work by volume asks to
+    // keep for each session's next job.
+    let spool = Arc::new(
+        ArchiveSpool::new(&storage, options.config.processor.archive_memory_mb)
+            .keeping(options.config.processor.max_sessions.max(1) as usize),
+    );
     spool.sweep();
     let _ = std::fs::remove_dir_all(work_dir(&options.config));
     let result = serve_loop(&options, spool).await;
@@ -320,15 +323,28 @@ fn on_registered(
             }
         }
         ProcessorAction::ReportNewer(v) => {
-            tracing::warn!(
-                "The library runs mokuro-bunko {v}, this processor {ours}: update this machine (or set processor.auto_update: true in processor.yaml)"
-            );
+            // Turning automatic updates on is advice only where they are off. On with
+            // no installer: this copy cannot replace itself (a container, a package
+            // manager's install).
+            let hint = if !options.config.processor.auto_update {
+                "Update this machine, or turn on automatic updates (processor.auto_update: true) so it follows the library."
+            } else if options.installer.is_none() {
+                "Update this machine the way it was installed (pull the new image, or update the package): this copy cannot update itself."
+            } else {
+                "Update this machine."
+            };
+            tracing::warn!("The library runs mokuro-bunko {v}, this processor {ours}. {hint}");
             track.set(
                 options,
-                report("off", Some(&v), Some(format!("the library runs {v}; this processor runs {ours}")), None),
+                report(
+                    "off",
+                    Some(&v),
+                    Some(format!("the library runs {v}; this processor runs {ours}")),
+                    None,
+                ),
                 vec![bunko_control::Problem::update_warning(
                     format!("The library runs mokuro-bunko {v}; this processor runs {ours}"),
-                    Some("Update this machine, or turn on automatic updates (processor.auto_update: true) so it follows the library.".into()),
+                    Some(hint.into()),
                 )],
             );
             None
@@ -508,11 +524,13 @@ async fn connect(options: &ServeOptions) -> Result<Connected, ClientError> {
         .map(|s| s.availability());
     let install = options.install.as_ref().and_then(|rx| rx.borrow().clone());
     let availability = crate::session::availability_for(pause, install.as_ref());
+    let mut host = info.host;
+    crate::bench::announce(&mut host);
     let request = RegisterRequest {
         protocol: PROTOCOL_VERSION,
         name: Some(config.processor.name.clone()),
         public_name: config.processor.public_name.clone(),
-        host: info.host,
+        host,
         catalog: info.catalog,
         max_sessions: config.processor.max_sessions,
         availability,
@@ -560,6 +578,10 @@ async fn run_connection(
     let leaving = Arc::new(AtomicBool::new(false));
     let lost = CancellationToken::new();
     let (tx, mut events) = mpsc::unbounded_channel::<Event>();
+    let kept = spool.clone();
+    // A new registration: the library offers nothing it kept for (also a copy a late
+    // worker of the last connection put back after that connection let its copies go).
+    kept.clear_kept();
     let fetcher = match http_client(&client.tls(), options.timing.connect_timeout, false) {
         Ok(http) => ArchiveFetcher::new(
             http,
@@ -583,7 +605,7 @@ async fn run_connection(
         tx,
         leaving.clone(),
         options.bench.clone(),
-        options.control.clone(),
+        crate::session::HubControl::from_control(options.control.as_ref()),
         options.install.clone(),
     );
     let mut last_heard = Instant::now();
@@ -815,6 +837,7 @@ async fn run_connection(
                 Some(Ok(_)) => last_heard = Instant::now(),
             },
             _ = tick.tick() => {
+                kept.expire_idle_kept();
                 if last_heard.elapsed() > SOCKET_SILENCE {
                     break Ended::Closed(format!("the library sent nothing for {}s", SOCKET_SILENCE.as_secs()));
                 }
@@ -837,6 +860,8 @@ async fn run_connection(
     leaving.store(true, Ordering::SeqCst);
     let sessions = hub.session_count();
     hub.leave(LEAVE_WAIT).await;
+    // A new connection is a new registration: the library offers nothing it kept for.
+    kept.clear_kept();
     if sessions > 0 {
         tracing::info!(
             "{sessions} session(s) ended with the connection; the library returns their volumes"

@@ -18,6 +18,11 @@
 use std::fmt;
 
 pub const BIN: &str = "mokuro-bunko";
+/// Bunko's window: the package, its program, and the features of a release build of it
+/// (docs/rust-port/GUI.md §8).
+pub const WINDOW_PKG: &str = "bunko-window";
+pub const WINDOW_BIN: &str = "mokuro-bunko-window";
+pub const WINDOW_FEATURES: &[&str] = &["webview"];
 /// Windows: the app (GUI subsystem, no console window) and the console build.
 pub const WINDOWS_GUI_EXE: &str = bunko_update::layout::WINDOWS_GUI_EXE;
 pub const WINDOWS_CLI_EXE: &str = bunko_update::layout::WINDOWS_CLI_EXE;
@@ -69,6 +74,9 @@ pub struct Build {
     pub ep: Ep,
     /// Built without the desktop tray (`xtask dist --no-tray`: the Docker images).
     pub no_tray: bool,
+    /// Built without the models whose weights are not under a permissive licence
+    /// (`xtask dist --permissive-models`: no `gpl-models`, no `nc-models`).
+    pub permissive_models: bool,
 }
 
 impl Build {
@@ -85,6 +93,7 @@ impl Build {
             flavor,
             ep,
             no_tray: false,
+            permissive_models: false,
         })
     }
 
@@ -111,14 +120,6 @@ impl Build {
     pub fn cargo_features(&self) -> (bool, Vec<&'static str>) {
         match self.flavor {
             Flavor::Lite => (true, vec![]),
-            Flavor::Full if self.no_tray => {
-                let (_, f) = Build {
-                    no_tray: false,
-                    ..self.clone()
-                }
-                .cargo_features();
-                (true, f)
-            }
             Flavor::Full => {
                 let mut f = vec!["ocr"];
                 match self.ep {
@@ -131,13 +132,34 @@ impl Build {
                     Ep::Coreml => f.push("coreml"),
                     Ep::Webgpu => f.push("webgpu"),
                 }
-                (false, f)
+                // The default features are the release build: OCR, the tray and the
+                // models of both restricted licence classes. A build that leaves any of
+                // them out turns the defaults off and names what it keeps.
+                let defaults = !self.no_tray && !self.permissive_models;
+                if !defaults {
+                    if !self.no_tray {
+                        f.push("tray");
+                    }
+                    if !self.permissive_models {
+                        f.extend(["gpl-models", "nc-models"]);
+                    }
+                }
+                (!defaults, f)
             }
         }
     }
 
     pub fn is_windows(&self) -> bool {
         self.target.contains("windows")
+    }
+
+    /// Bunko's window's file name for this target.
+    pub fn window_exe_name(&self) -> String {
+        if self.is_windows() {
+            format!("{WINDOW_BIN}.exe")
+        } else {
+            WINDOW_BIN.to_string()
+        }
     }
 
     pub fn exe_name(&self) -> String {
@@ -225,6 +247,12 @@ pub fn archive_ext(target: &str) -> &'static str {
     } else {
         "tar.gz"
     }
+}
+
+/// The browser OCR package Mokuro Reader vendors (`xtask web-pack`): a release file,
+/// but not a download for people and not in release.json (only in SHA256SUMS).
+pub fn web_package_name(version: &str) -> String {
+    format!("bunko-web-{}.tar.gz", strip_v(version))
 }
 
 pub fn strip_v(version: &str) -> &str {
@@ -342,6 +370,32 @@ mod tests {
         let b = Build::new("x86_64-unknown-linux-musl", Flavor::Lite, None).unwrap();
         assert_eq!(b.cargo_features(), (true, vec![]));
         assert!(Build::new("x86_64-unknown-linux-musl", Flavor::Lite, Some(Ep::Cuda)).is_err());
+    }
+
+    /// The default features are the release build; leaving the tray or the restricted
+    /// model classes out turns them off and names the rest.
+    #[test]
+    fn builds_that_leave_a_default_out_name_what_they_keep() {
+        let full = Build::new("x86_64-unknown-linux-gnu", Flavor::Full, None).unwrap();
+        let docker = Build {
+            no_tray: true,
+            ..full.clone()
+        };
+        assert_eq!(
+            docker.cargo_features(),
+            (true, vec!["ocr", "gpl-models", "nc-models"])
+        );
+        let permissive = Build {
+            permissive_models: true,
+            ..full.clone()
+        };
+        assert_eq!(permissive.cargo_features(), (true, vec!["ocr", "tray"]));
+        let both = Build {
+            no_tray: true,
+            permissive_models: true,
+            ..full
+        };
+        assert_eq!(both.cargo_features(), (true, vec!["ocr"]));
     }
 
     #[test]

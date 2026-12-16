@@ -20,21 +20,29 @@
   const TOKEN_KEY = 'mokuro_token';
   const USER_KEY = 'mokuro_user';
 
+  // A page shown in the desktop app (the server marks it): the app's private control
+  // channel signs its owner in (a cookie this page cannot read), with no account and
+  // no token. `token()` then answers 'in-app' so that a page asking "signed in?" goes
+  // on, and no Authorization header is sent.
+  const IN_APP = !!document.querySelector('meta[name="mokuro-in-app"]');
+
   function getSessionAuth() {
-    return sessionStorage.getItem(TOKEN_KEY);
+    return IN_APP ? 'in-app' : sessionStorage.getItem(TOKEN_KEY);
   }
 
   const mokuroAuth = {
+    inApp: IN_APP,
     token: getSessionAuth,
-    // Headers carrying the token, or none when signed out.
+    // Headers carrying the token, or none when signed out (or in the desktop app).
     headers: function () {
+      if (IN_APP) return {};
       const token = getSessionAuth();
       return token ? { Authorization: 'Bearer ' + token } : {};
     },
     // Check the password once and keep the token it buys. Throws with the
     // server's message on failure.
     signIn: async function (username, password) {
-      const response = await fetch('/login/api/token', {
+      const response = await fetch('login/api/token', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username: username, password: password, kind: 'web', label: 'web page' }),
@@ -56,11 +64,12 @@
     },
     // Revoke the token on the server, then forget it.
     signOut: async function () {
+      if (IN_APP) return;
       const headers = mokuroAuth.headers();
       mokuroAuth.clear();
       if (headers.Authorization) {
         try {
-          await fetch('/login/api/token', { method: 'DELETE', headers: headers });
+          await fetch('login/api/token', { method: 'DELETE', headers: headers });
         } catch (_) { /* signed out here either way */ }
       }
     },
@@ -74,50 +83,65 @@
 
   async function fetchNavConfig() {
     try {
-      const response = await fetch('/api/nav/config');
+      const response = await fetch('api/nav/config');
       if (!response.ok) throw new Error('bad status');
       return await response.json();
     } catch (_) {
-      return {
-        home_enabled: true,
-        catalog_enabled: true,
-        queue_show_in_nav: false,
-        queue_public_access: true,
-        registration_enabled: true,
-      };
+      // A failed refresh must not turn a personal library into a hosted site.
+      return null;
     }
   }
 
   async function renderMokuroHeaderNav(currentKey) {
     const nav = document.getElementById('header-nav');
     if (!nav) return;
+    const config = IN_APP ? { serve_readers: false } : await fetchNavConfig();
+    if (!config) return;
+    const registration = document.getElementById('register-link');
+    if (registration) registration.hidden = config.serve_readers === false || !config.registration_enabled;
+    const brand = document.querySelector('.mokuro-header__brand');
+    const personal = config.serve_readers === false;
+    if (brand) {
+      brand.href = personal ? '_admin' : './';
+      const title = brand.querySelector('.mokuro-header__title');
+      if (title) title.textContent = personal ? 'Mokuro Bunko' : 'Mokuro';
+    }
+    if (personal) {
+      // The queue is always reachable from the library. Its public access
+      // setting still governs visitors on a web server.
+      nav.innerHTML = currentKey === 'admin'
+        ? '<a class="btn btn--primary btn--sm" href="queue">OCR queue</a>'
+        : link('Settings', '_admin', currentKey, 'admin') +
+          (currentKey === 'queue' ? '' : link('OCR queue', 'queue', currentKey, 'queue'));
+      return;
+    }
 
-    const config = await fetchNavConfig();
     const auth = getSessionAuth();
     const user = getSessionUser();
     const isAuthed = !!(auth && user);
 
     const showHome = config.home_enabled !== false;
-    const showCatalog = !!config.catalog_enabled;
+    // Without readers the catalog is not served (it answers 404).
+    const showCatalog = !!config.catalog_enabled && config.serve_readers !== false;
     const showQueue = !!config.queue_show_in_nav && (!!config.queue_public_access || isAuthed);
 
     const parts = [];
-    if (showHome) parts.push(link('Home', '/', currentKey, 'home'));
-    if (showCatalog) parts.push(link('Catalog', '/catalog', currentKey, 'catalog'));
-    if (showQueue) parts.push(link('Queue', '/queue', currentKey, 'queue'));
+    if (showHome) parts.push(link('Home', './', currentKey, 'home'));
+    if (showCatalog) parts.push(link('Catalog', 'catalog', currentKey, 'catalog'));
+    if (showQueue) parts.push(link('Queue', 'queue', currentKey, 'queue'));
 
     if (isAuthed) {
       if (user.role === 'admin') {
-        parts.push(link('Admin', '/_admin', currentKey, 'admin'));
+        parts.push(link('Admin', '_admin', currentKey, 'admin'));
       } else if (user.role === 'inviter') {
-        parts.push(link('Invites', '/_admin', currentKey, 'admin'));
+        parts.push(link('Invites', '_admin', currentKey, 'admin'));
       }
-      parts.push(link('Account', '/account', currentKey, 'account'));
-      parts.push('<button onclick="logout()" class="btn btn--secondary btn--sm">Logout</button>');
+      parts.push(link('Account', 'account', currentKey, 'account'));
+      parts.push('<button onclick="logout()" class="btn btn--secondary btn--sm">Sign out</button>');
     } else {
-      parts.push(link('Login', '/login', currentKey, 'login'));
+      parts.push(link('Sign in', 'login', currentKey, 'login'));
       if (config.registration_enabled) {
-        parts.push(link('Register', '/register', currentKey, 'register'));
+        parts.push(link('Register', 'register', currentKey, 'register'));
       }
     }
 

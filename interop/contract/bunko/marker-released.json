@@ -1,0 +1,54 @@
+{
+  "body": {
+    "version": 1,
+    "kind": "mokuro-bunko",
+    "instance_id": "<id-1>",
+    "boot_id": "<id-2>",
+    "instance_name": "contract-host",
+    "bunko_version": "0.0.0",
+    "epoch": 1,
+    "claimed_at": "2000-01-01T00:00:00.000Z",
+    "heartbeat_at": "2000-01-01T00:00:00.000Z",
+    "ttl_s": 900,
+    "state": "released",
+    "compiles": [
+      "series.json",
+      "catalog.json"
+    ],
+    "ocr": true,
+    "queue": null,
+    "series_queue": {
+      "v": 2,
+      "file": ".mokuro-series-queue.json",
+      "batch_s": 120,
+      "held": {
+        "reason": "no-processor"
+      },
+      "held_rows": [],
+      "clock": [
+        [
+          946684800,
+          946684800
+        ],
+        [
+          946771200,
+          946771200
+        ]
+      ],
+      "clock_at": 946684800
+    },
+    "dedup": true,
+    "curated": true,
+    "took_over_from": null,
+    "per_user_files": [
+      "volume-data.json",
+      "profiles.json",
+      "goals.json",
+      "positions.json",
+      "history/"
+    ]
+  },
+  "request": {
+    "file": ".mokuro-bunko.json"
+  }
+}

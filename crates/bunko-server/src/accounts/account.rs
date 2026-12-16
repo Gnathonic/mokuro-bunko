@@ -79,11 +79,14 @@ async fn authenticate(
     let refused = || json_error(401, "Authentication required");
     let db = d.db.clone();
     match auth_header(headers) {
-        AuthHeader::Bearer(token) => match blocking(move || db.resolve_auth_token(&token)).await? {
-            Ok(Some(user)) => Ok(user),
-            Ok(None) => Err(refused()),
-            Err(e) => Err(db_failed("token lookup", &e)),
-        },
+        AuthHeader::Bearer(token) => {
+            let (core, h) = (d.core.clone(), headers.clone());
+            match blocking(move || super::local::token_user(&core, &db, &token, &h)).await? {
+                Ok(Some(user)) => Ok(user),
+                Ok(None) => Err(refused()),
+                Err(e) => Err(db_failed("token lookup", &e)),
+            }
+        }
         AuthHeader::Basic(username, password) => {
             let key = client.limiter_key(&username);
             if let Err(retry) = d.core.login_limiter.allow(&key) {
@@ -188,16 +191,25 @@ async fn change_password(
         Ok(m) => m,
         Err(resp) => return resp,
     };
-    let (Some(current), Some(new)) = (
-        nonempty(&data, "current_password"),
-        nonempty(&data, "new_password"),
-    ) else {
+    let Some(new) = nonempty(&data, "new_password") else {
         return json_error(400, "Missing required fields");
     };
-    match confirm_password(&d, &client, &user.username, current).await {
-        Ok(true) => {}
-        Ok(false) => return json_error(401, "Current password is incorrect"),
+    // An account with no password (a local-only server's admin) sets its first one.
+    let (db, u) = (d.db.clone(), user.username.clone());
+    let passwordless = match blocking(move || db.passwordless_user(&u)).await {
+        Ok(Ok(found)) => found.is_some(),
+        Ok(Err(e)) => return db_failed("password check", &e),
         Err(resp) => return resp,
+    };
+    if !passwordless {
+        let Some(current) = nonempty(&data, "current_password") else {
+            return json_error(400, "Missing required fields");
+        };
+        match confirm_password(&d, &client, &user.username, current).await {
+            Ok(true) => {}
+            Ok(false) => return json_error(401, "Current password is incorrect"),
+            Err(resp) => return resp,
+        }
     }
     if let Some(msg) = validate_password(new) {
         return json_error(400, msg);
@@ -248,6 +260,23 @@ async fn delete_account(
                 .target_username(&username),
         )?;
         db.delete_user(&username)?;
+        // A database from before names were unique ignoring case can hold another
+        // account spelled like this one: on a disk that folds case `users/<u>/` is that
+        // account's folder too. Kept, and logged, rather than deleting its tree.
+        if let Some(other) = db
+            .list_users(None)?
+            .into_iter()
+            .find(|u| u.username != username && u.username.eq_ignore_ascii_case(&username))
+        {
+            warn!(
+                "the account folder of {username} is kept: the account {} is spelled the same but for case, and on a case-insensitive disk it is that account's folder too",
+                other.username
+            );
+            return Ok(true);
+        }
+        // `users/<u>/` holds everything that is only this account's: progress, its
+        // reading history, its correction layers (`edits/`, D27). An admin delete
+        // is a soft delete and keeps it all for a restore.
         Ok(remove_user_dir(&users_root, &username))
     })
     .await;
@@ -267,6 +296,8 @@ async fn delete_account(
 /// `rmtree(<storage>/users/<username>)`, refusing a name or symlink that leads outside
 /// the users directory (`false`). Removal errors are ignored, as 0.5.2's
 /// `ignore_errors=True`.
+// unmounted: per-user directories live under `users/`, beside the library.
+#[allow(clippy::disallowed_methods)]
 fn remove_user_dir(users_root: &FsPath, username: &str) -> bool {
     if username.is_empty()
         || username == "."
@@ -292,6 +323,7 @@ fn remove_user_dir(users_root: &FsPath, username: &str) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)] // fixtures are written with std::fs
 mod tests {
     use super::*;
 

@@ -55,7 +55,8 @@ fn write(out: &mut String, value: &Value, style: Style) {
             if n.is_f64() {
                 out.push_str(&bunko_sched::py::float_repr(n.as_f64().unwrap_or(0.0)));
             } else {
-                out.push_str(&n.to_string());
+                use std::fmt::Write as _;
+                let _ = write!(out, "{n}");
             }
         }
         Value::String(s) => write_str(out, s, style.ensure_ascii),
@@ -71,19 +72,28 @@ fn write(out: &mut String, value: &Value, style: Style) {
         }
         Value::Object(map) => {
             out.push('{');
-            let mut keys: Vec<&String> = map.keys().collect();
             if style.sort_keys {
+                let mut keys: Vec<&String> = map.keys().collect();
                 // Python sorts by code point; Rust's str order is the same (UTF-8 byte
                 // order equals code point order).
                 keys.sort();
-            }
-            for (i, k) in keys.into_iter().enumerate() {
-                if i > 0 {
-                    out.push_str(item);
+                for (i, k) in keys.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(item);
+                    }
+                    write_str(out, k, style.ensure_ascii);
+                    out.push_str(kv);
+                    write(out, &map[k], style);
                 }
-                write_str(out, k, style.ensure_ascii);
-                out.push_str(kv);
-                write(out, &map[k], style);
+            } else {
+                for (i, (k, v)) in map.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(item);
+                    }
+                    write_str(out, k, style.ensure_ascii);
+                    out.push_str(kv);
+                    write(out, v, style);
+                }
             }
             out.push('}');
         }
@@ -91,26 +101,38 @@ fn write(out: &mut String, value: &Value, style: Style) {
 }
 
 fn write_str(out: &mut String, s: &str, ensure_ascii: bool) {
+    use std::fmt::Write as _;
     out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c if ensure_ascii && (c as u32) > 0x7f => {
-                let mut buf = [0u16; 2];
-                for unit in c.encode_utf16(&mut buf) {
-                    out.push_str(&format!("\\u{unit:04x}"));
-                }
+    let mut start = 0usize;
+    for (i, c) in s.char_indices() {
+        let esc: Option<&str> = match c {
+            '"' => Some("\\\""),
+            '\\' => Some("\\\\"),
+            '\n' => Some("\\n"),
+            '\r' => Some("\\r"),
+            '\t' => Some("\\t"),
+            '\u{8}' => Some("\\b"),
+            '\u{c}' => Some("\\f"),
+            _ => None,
+        };
+        if let Some(e) = esc {
+            out.push_str(&s[start..i]);
+            out.push_str(e);
+            start = i + c.len_utf8();
+        } else if (c as u32) < 0x20 {
+            out.push_str(&s[start..i]);
+            let _ = write!(out, "\\u{:04x}", c as u32);
+            start = i + c.len_utf8();
+        } else if ensure_ascii && (c as u32) > 0x7f {
+            out.push_str(&s[start..i]);
+            let mut buf = [0u16; 2];
+            for unit in c.encode_utf16(&mut buf) {
+                let _ = write!(out, "\\u{unit:04x}");
             }
-            c => out.push(c),
+            start = i + c.len_utf8();
         }
     }
+    out.push_str(&s[start..]);
     out.push('"');
 }
 

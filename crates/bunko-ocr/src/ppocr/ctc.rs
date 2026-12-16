@@ -1,7 +1,7 @@
 //! CTC decoding and the recognizer's batching/windowing rules (`ppocr.py:1080-1348`,
 //! spec §4.3–§4.7).
 //!
-//! The recognizer's `[T, 18710]` softmax rows are reduced right away to what every
+//! The recognizer's `[T, 19055]` softmax rows are reduced right away to what every
 //! later step reads — the argmax class, its probability and the blank probability —
 //! so a 2000-px window costs 250 × 12 bytes instead of 250 × 75 kB.
 
@@ -39,19 +39,140 @@ pub struct Step {
     pub blank: f32,
 }
 
+/// SIMD-friendly argmax of a non-empty row: the answer of the scalar `if v > best_v` scan
+/// for every input (first maximum wins, NaNs after `row[0]` are skipped, a NaN `row[0]`
+/// stays the answer).
+///
+/// Only a NaN `row[0]` or an established `+inf` exits unconditionally. Every other block
+/// is checked with ordered greater-than comparisons OR-ed into a mask against the
+/// incumbent `best_v`, skipping horizontal maxima and index tracking on all-clear blocks
+/// and dropping into the exact scalar scan only when a block contains a strictly larger
+/// value.
+#[inline]
+fn argmax_softmax_row(row: &[f32]) -> (usize, f32) {
+    let best_v0 = row[0];
+    if best_v0.is_nan() || best_v0 == f32::INFINITY {
+        return (0, best_v0);
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support verified above.
+        return unsafe { argmax_softmax_row_avx2(row, best_v0) };
+    }
+    argmax_softmax_row_inner(row, best_v0)
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn argmax_softmax_row_avx2(row: &[f32], mut best_v: f32) -> (usize, f32) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let mut best = 0usize;
+    let mut offset = 1usize;
+    let rest = &row[1..];
+    let (blocks, tail) = rest.as_chunks::<128>();
+    let mut vb = _mm256_set1_ps(best_v);
+    for block in blocks {
+        let ptr = block.as_ptr();
+        // SAFETY: `block` has length 128, so offsets `0..128` are valid for 8-lane loads.
+        // `_CMP_GT_OQ` is ordered quiet greater-than: NaNs, ties and `+0.0 > -0.0` yield 0.
+        let m = unsafe {
+            let mut acc0 = _mm256_cmp_ps(_mm256_loadu_ps(ptr), vb, _CMP_GT_OQ);
+            let mut acc1 = _mm256_cmp_ps(_mm256_loadu_ps(ptr.add(8)), vb, _CMP_GT_OQ);
+            let mut acc2 = _mm256_cmp_ps(_mm256_loadu_ps(ptr.add(16)), vb, _CMP_GT_OQ);
+            let mut acc3 = _mm256_cmp_ps(_mm256_loadu_ps(ptr.add(24)), vb, _CMP_GT_OQ);
+            for k in (32..128).step_by(32) {
+                acc0 = _mm256_or_ps(
+                    acc0,
+                    _mm256_cmp_ps(_mm256_loadu_ps(ptr.add(k)), vb, _CMP_GT_OQ),
+                );
+                acc1 = _mm256_or_ps(
+                    acc1,
+                    _mm256_cmp_ps(_mm256_loadu_ps(ptr.add(k + 8)), vb, _CMP_GT_OQ),
+                );
+                acc2 = _mm256_or_ps(
+                    acc2,
+                    _mm256_cmp_ps(_mm256_loadu_ps(ptr.add(k + 16)), vb, _CMP_GT_OQ),
+                );
+                acc3 = _mm256_or_ps(
+                    acc3,
+                    _mm256_cmp_ps(_mm256_loadu_ps(ptr.add(k + 24)), vb, _CMP_GT_OQ),
+                );
+            }
+            _mm256_or_ps(_mm256_or_ps(acc0, acc1), _mm256_or_ps(acc2, acc3))
+        };
+        if _mm256_movemask_ps(m) != 0 {
+            for (j, &v) in block.iter().enumerate() {
+                if v > best_v {
+                    best = offset + j;
+                    best_v = v;
+                }
+            }
+            if best_v == f32::INFINITY {
+                return (best, best_v);
+            }
+            vb = _mm256_set1_ps(best_v);
+        }
+        offset += 128;
+    }
+    for (j, &v) in tail.iter().enumerate() {
+        if v > best_v {
+            best = offset + j;
+            best_v = v;
+        }
+    }
+    (best, best_v)
+}
+
+#[inline(always)]
+fn argmax_softmax_row_inner(row: &[f32], mut best_v: f32) -> (usize, f32) {
+    if best_v.is_nan() || best_v == f32::INFINITY {
+        return (0, best_v);
+    }
+    let mut best = 0usize;
+    let mut offset = 1usize;
+    let rest = &row[1..];
+    // Scan in 64-element blocks by OR-ing ordered greater-than flags across 8 lanes;
+    // skip the scalar rescan on all-clear blocks.
+    let (blocks, tail) = rest.as_chunks::<64>();
+    for block in blocks {
+        let mut hit = [0u32; 8];
+        for chunk in block.as_chunks::<8>().0 {
+            for k in 0..8 {
+                hit[k] |= u32::from(chunk[k] > best_v);
+            }
+        }
+        if (hit[0] | hit[1] | hit[2] | hit[3] | hit[4] | hit[5] | hit[6] | hit[7]) != 0 {
+            for (j, &v) in block.iter().enumerate() {
+                if v > best_v {
+                    best = offset + j;
+                    best_v = v;
+                }
+            }
+            if best_v == f32::INFINITY {
+                return (best, best_v);
+            }
+        }
+        offset += 64;
+    }
+    for (j, &v) in tail.iter().enumerate() {
+        if v > best_v {
+            best = offset + j;
+            best_v = v;
+        }
+    }
+    (best, best_v)
+}
+
 /// Reduce `[T, classes]` probabilities to steps.
 pub fn reduce_rows(probs: &[f32], classes: usize) -> Vec<Step> {
     probs
         .chunks_exact(classes)
         .map(|row| {
-            let mut best = 0usize;
-            let mut best_v = row[0];
-            for (i, &v) in row.iter().enumerate().skip(1) {
-                if v > best_v {
-                    best = i;
-                    best_v = v;
-                }
-            }
+            let (best, best_v) = argmax_softmax_row(row);
             Step {
                 cls: best as u32,
                 conf: best_v,
@@ -299,20 +420,16 @@ fn choose_cut(left: &[Step], right: &[Step], lo: usize, hi: usize) -> usize {
         {
             continue;
         }
-        let before = |runs: &[(u32, usize, usize)]| {
-            runs.iter()
-                .filter(|r| r.2 < cut)
-                .map(|r| r.0)
-                .collect::<Vec<_>>()
-        };
-        let after = |runs: &[(u32, usize, usize)]| {
-            runs.iter()
+        let score = (runs_l
+            .iter()
+            .filter(|r| r.2 < cut)
+            .map(|r| r.0)
+            .eq(runs_r.iter().filter(|r| r.2 < cut).map(|r| r.0))) as i32
+            + (runs_l
+                .iter()
                 .filter(|r| r.1 >= cut)
                 .map(|r| r.0)
-                .collect::<Vec<_>>()
-        };
-        let score =
-            (before(&runs_l) == before(&runs_r)) as i32 + (after(&runs_l) == after(&runs_r)) as i32;
+                .eq(runs_r.iter().filter(|r| r.1 >= cut).map(|r| r.0))) as i32;
         let key = (score, -(cut as f64 - centre).abs());
         let better = match &best {
             None => true,
@@ -408,6 +525,177 @@ mod tests {
             cls,
             conf,
             blank: 1.0 - conf,
+        }
+    }
+
+    /// `reduce_rows` before the SIMD scan, verbatim.
+    fn reference_reduce_rows(probs: &[f32], classes: usize) -> Vec<Step> {
+        probs
+            .chunks_exact(classes)
+            .map(|row| {
+                let mut best = 0usize;
+                let mut best_v = row[0];
+                for (i, &v) in row.iter().enumerate().skip(1) {
+                    if v > best_v {
+                        best = i;
+                        best_v = v;
+                    }
+                }
+                Step {
+                    cls: best as u32,
+                    conf: best_v,
+                    blank: row[0],
+                }
+            })
+            .collect()
+    }
+
+    fn same(a: &[Step], b: &[Step]) -> bool {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(x, y)| {
+                x.cls == y.cls
+                    && x.conf.to_bits() == y.conf.to_bits()
+                    && x.blank.to_bits() == y.blank.to_bits()
+            })
+    }
+
+    #[test]
+    fn the_row_argmax_is_the_reference_for_any_row() {
+        let classes = 6625;
+        let mut rows: Vec<Vec<f32>> = Vec::new();
+        // A softmax that rounds above 1: two classes just over 0.5, the larger one later.
+        let mut r = vec![0f32; classes];
+        r[0] = 0.500_1;
+        r[4000] = 0.500_2;
+        rows.push(r);
+        let mut r = vec![0f32; classes];
+        r[70] = 0.500_1;
+        r[71] = 0.500_2;
+        rows.push(r);
+        // Ties (the first wins), NaNs, a NaN first entry, negative zero, infinities.
+        let mut r = vec![0.25f32; classes];
+        r[3] = 0.75;
+        r[3000] = 0.75;
+        r[5] = f32::NAN;
+        rows.push(r);
+        let mut r = vec![0.1f32; classes];
+        r[0] = f32::NAN;
+        r[9] = 0.9;
+        rows.push(r);
+        let mut r = vec![-0.0f32; classes];
+        r[6624] = 0.0;
+        rows.push(r);
+        let mut r = vec![f32::NEG_INFINITY; classes];
+        r[6600] = f32::INFINITY;
+        rows.push(r);
+        // Random rows, a few with the maximum in the tail after the 64-wide blocks.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / (1u64 << 24) as f32
+        };
+        for k in 0..200 {
+            let mut r: Vec<f32> = (0..classes).map(|_| next()).collect();
+            if k % 3 == 0 {
+                r[classes - 1 - k % 20] = 2.0;
+            }
+            if k % 5 == 0 {
+                r[0] = 0.6 + next();
+            }
+            rows.push(r);
+        }
+        let flat: Vec<f32> = rows.concat();
+        assert!(same(
+            &reduce_rows(&flat, classes),
+            &reference_reduce_rows(&flat, classes)
+        ));
+        // Short rows: no full block, and exactly one.
+        for n in [1usize, 2, 63, 64, 65, 129] {
+            let flat: Vec<f32> = (0..n * 7).map(|_| next()).collect();
+            assert!(
+                same(&reduce_rows(&flat, n), &reference_reduce_rows(&flat, n)),
+                "{n}"
+            );
+        }
+    }
+
+    #[test]
+    fn row_argmax_cross_block_tail_and_portable_match_reference() {
+        let portable_reduce = |probs: &[f32], classes: usize| -> Vec<Step> {
+            probs
+                .chunks_exact(classes)
+                .map(|row| {
+                    let (best, best_v) = argmax_softmax_row_inner(row, row[0]);
+                    Step {
+                        cls: best as u32,
+                        conf: best_v,
+                        blank: row[0],
+                    }
+                })
+                .collect()
+        };
+
+        let classes = 6625;
+        let mut rows: Vec<Vec<f32>> = Vec::new();
+
+        // Cross-block >0.5 pairs at both 64/65 (portable block boundary) and 128/129 (AVX2).
+        for (a, b) in [(64usize, 65usize), (128, 129), (0, 64), (0, 65), (0, 129)] {
+            let mut r = vec![0.0f32; classes];
+            r[a] = 0.500_1;
+            r[b] = 0.500_2;
+            rows.push(r);
+        }
+        // Final-tail winner with a low blank.
+        let mut r = vec![0.01f32; classes];
+        r[0] = 0.02;
+        r[classes - 1] = 0.91;
+        rows.push(r);
+        // Positive infinity at index 0 and mid-row (first +inf wins).
+        let mut r = vec![0.2f32; classes];
+        r[0] = f32::INFINITY;
+        r[200] = f32::INFINITY;
+        rows.push(r);
+        let mut r = vec![0.2f32; classes];
+        r[129] = f32::INFINITY;
+        r[500] = f32::INFINITY;
+        rows.push(r);
+        // Custom-payload NaN at index 0 stays bit-exact; later NaNs never beat incumbent.
+        let custom_nan = f32::from_bits(0x7fc0_1234);
+        let mut r = vec![0.9f32; classes];
+        r[0] = custom_nan;
+        rows.push(r);
+        let mut r = vec![-0.0f32; classes];
+        r[65] = f32::NAN;
+        r[129] = 0.0;
+        r[classes - 1] = 0.0;
+        rows.push(r);
+
+        let flat: Vec<f32> = rows.concat();
+        let want = reference_reduce_rows(&flat, classes);
+        assert!(same(&reduce_rows(&flat, classes), &want));
+        assert!(same(&portable_reduce(&flat, classes), &want));
+
+        // Short and boundary lengths around 64 and 128 on both native and portable paths.
+        let mut seed = 0x517c_c1b7_2722_0a95u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            match seed % 17 {
+                0 => f32::NAN,
+                1 => f32::NEG_INFINITY,
+                2 => -0.0,
+                3 => 0.0,
+                _ => (seed >> 40) as f32 / (1u64 << 24) as f32,
+            }
+        };
+        for n in [1usize, 2, 63, 64, 65, 66, 127, 128, 129, 130, 257] {
+            let flat: Vec<f32> = (0..n * 16).map(|_| next()).collect();
+            let want = reference_reduce_rows(&flat, n);
+            assert!(same(&reduce_rows(&flat, n), &want), "native n={n}");
+            assert!(same(&portable_reduce(&flat, n), &want), "portable n={n}");
         }
     }
 

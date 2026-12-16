@@ -30,6 +30,7 @@ pub mod pyunicode;
 pub mod schema;
 pub mod service;
 pub mod sidecar;
+mod sidecar_stream;
 pub mod store;
 pub mod update;
 
@@ -38,7 +39,8 @@ pub use compiler::SeriesFolder;
 pub use index::{LibraryIndexCache, LibrarySnapshot, SeriesSnapshot, VolumeSnapshot};
 pub use schema::{SeriesFacts, SeriesIndexData, VolumeEntry};
 pub use service::{
-    DebouncePolicy, Debouncer, MetadataHooks, MetadataService, PathWriteLocks, UpdateError,
+    DebouncePolicy, Debouncer, MetadataHooks, MetadataService, PathWriteLocks, SeriesUpdate,
+    UpdateError,
 };
 pub use store::{
     CachedEntryRow, CachedEntryWrite, CatalogSeriesRow, MetadataStore, SeriesFactsRow, StoreError,

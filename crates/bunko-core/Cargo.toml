@@ -12,6 +12,12 @@ serde_yaml_ng.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 ipnet = "2"
+unicode-normalization = "0.1"
+# `mem::spawn_blocking`: the one way the server's crates hand work to tokio's blocking pool.
+tokio = { workspace = true, optional = true }
+
+[features]
+tokio = ["dep:tokio"]
 
 [dev-dependencies]
 tempfile.workspace = true

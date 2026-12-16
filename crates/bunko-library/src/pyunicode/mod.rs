@@ -29,13 +29,22 @@ fn in_ranges(table: &[(u32, u32)], c: char) -> bool {
 }
 
 /// `str.isspace()` (also what `str.strip()` and `re`'s `\s` use).
+#[inline]
 pub fn is_space(c: char) -> bool {
-    tables::SPACE.binary_search(&(c as u32)).is_ok()
+    let cp = c as u32;
+    if cp < 0x80 {
+        return matches!(cp, 0x09..=0x0d | 0x1c..=0x20);
+    }
+    tables::SPACE.binary_search(&cp).is_ok()
 }
 
 /// `str.isdecimal()` for one character (what `re`'s `\d` matches).
+#[inline]
 pub fn decimal_value(c: char) -> Option<u8> {
     let cp = c as u32;
+    if cp < 0x80 {
+        return (cp as u8).is_ascii_digit().then(|| cp as u8 - b'0');
+    }
     let table = tables::DECIMAL;
     let index = table.partition_point(|&(start, _, _)| start <= cp);
     if index == 0 {
@@ -53,16 +62,25 @@ pub fn is_decimal(c: char) -> bool {
 
 /// `unicodedata.digit(c)` for a character that is a digit but NOT a decimal
 /// (superscripts, circled numbers...).
+#[inline]
 pub fn digit_not_decimal(c: char) -> Option<u8> {
+    let cp = c as u32;
+    if cp < 0x80 {
+        return None;
+    }
     let table = tables::DIGIT_NOT_DECIMAL;
     table
-        .binary_search_by_key(&(c as u32), |&(cp, _)| cp)
+        .binary_search_by_key(&cp, |&(code, _)| code)
         .ok()
         .map(|index| table[index].1)
 }
 
 /// `unicodedata.combining(c) != 0`.
+#[inline]
 pub fn is_combining(c: char) -> bool {
+    if (c as u32) < 0x300 {
+        return false;
+    }
     in_ranges(tables::COMBINING, c)
 }
 
@@ -90,19 +108,28 @@ fn sigma_is_final(chars: &[char], index: usize) -> bool {
 
 /// `str.lower()`.
 pub fn lower(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
     let mut out = String::with_capacity(text.len());
     if !text.contains('\u{3a3}') {
         for c in text.chars() {
-            match lookup_str(tables::LOWER, c) {
-                Some(mapped) => out.push_str(mapped),
-                None => out.push(c),
+            if c.is_ascii() {
+                out.push(c.to_ascii_lowercase());
+            } else {
+                match lookup_str(tables::LOWER, c) {
+                    Some(mapped) => out.push_str(mapped),
+                    None => out.push(c),
+                }
             }
         }
         return out;
     }
     let chars: Vec<char> = text.chars().collect();
     for (index, &c) in chars.iter().enumerate() {
-        if c == '\u{3a3}' {
+        if c.is_ascii() {
+            out.push(c.to_ascii_lowercase());
+        } else if c == '\u{3a3}' {
             out.push(if sigma_is_final(&chars, index) {
                 '\u{3c2}'
             } else {
@@ -120,11 +147,18 @@ pub fn lower(text: &str) -> String {
 
 /// `str.casefold()`.
 pub fn casefold(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        match lookup_str(tables::CASEFOLD, c) {
-            Some(mapped) => out.push_str(mapped),
-            None => out.push(c),
+        if c.is_ascii() {
+            out.push(c.to_ascii_lowercase());
+        } else {
+            match lookup_str(tables::CASEFOLD, c) {
+                Some(mapped) => out.push_str(mapped),
+                None => out.push(c),
+            }
         }
     }
     out
@@ -155,16 +189,25 @@ pub fn collapse_whitespace(text: &str) -> String {
 
 /// `unicodedata.normalize("NFC", text)`.
 pub fn nfc(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_owned();
+    }
     text.nfc().collect()
 }
 
 /// `unicodedata.normalize("NFD", text)`.
 pub fn nfd(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_owned();
+    }
     text.nfd().collect()
 }
 
 /// `unicodedata.normalize("NFKD", text)`.
 pub fn nfkd(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_owned();
+    }
     text.nfkd().collect()
 }
 
@@ -207,6 +250,12 @@ mod tests {
     fn casefold_is_full_folding() {
         assert_eq!(casefold("Straße"), "strasse");
         assert_eq!(casefold("ﬁ"), "fi");
+    }
+
+    /// The filename fold (`bunko_core::names`) carries a copy of this table.
+    #[test]
+    fn the_filename_folds_table_is_this_one() {
+        assert_eq!(tables::CASEFOLD, bunko_core::casefold_table::CASEFOLD);
     }
 
     #[test]

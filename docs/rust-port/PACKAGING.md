@@ -68,7 +68,9 @@ target, an unreleased flavor) keeps `mokuro-bunko-<ver>-<target>-<flavor>`.
 
 Every release's notes start with a two-column "Which file do I want?" table (system →
 its file, each linking `releases/download/<tag>/<file>`; Docker → the `docker pull`
-command), then "Other files install automatically." and the changelog link:
+command), then "Other files install automatically.", a line naming the browser OCR
+package (below) as what Mokuro Reader is built from (no row, no link: it is not a
+download), and the changelog link:
 `xtask release-notes --dir dist` writes it from the same names, and refuses a link to a
 file the release does not have; `scripts/release-links.sh <tag>` checks every link of
 the draft (and with `--public`, of the published release) answers 200/302.
@@ -77,6 +79,35 @@ Android (`aarch64-linux-android` + `x86_64-linux-android`, an APK
 `mokuro-bunko-<ver>-android.apk`, not in release.json) is not released in 0.7: the job
 `android` (cargo-ndk + Gradle, `packaging/android/build.sh`) runs only with
 `vars.BUILD_ANDROID == 'true'`; see MOBILE.md.
+
+### Browser OCR package (`bunko-web-<ver>.tar.gz`)
+
+Every release also carries `bunko-web-<ver>.tar.gz`: `crates/bunko-web`, bunko-ocr's
+PP-OCR page reader and bunko-layout compiled to wasm32 for Mokuro Reader's in-browser
+OCR (the browser runs the two models with onnxruntime-web). It is the reader's build
+input, not a download for people: the reader vendors its files from a bunko release.
+It is in `SHA256SUMS`, not in `release.json` (nothing here installs it). Layout 1,
+one top directory:
+
+| file | what |
+|---|---|
+| `bunko-web/SOURCE.json` | `about`, `layout` (1), `bunko_version`, `bunko_commit`, `rustc`, `wasm_bindgen`, `build` (the cargo command), `target_note`, `sha256` (the five other files) |
+| `bunko-web/bunko_web.js`, `bunko_web.d.ts`, `bunko_web_bg.wasm`, `bunko_web_bg.wasm.d.ts` | the wasm and wasm-bindgen's glue (`--target web`) |
+| `bunko-web/ctc-steps.onnx` | the graph the browser chains after the recognizer |
+
+`cargo xtask web-pack --out dist` builds it (needs the `wasm32-unknown-unknown` target
+and the `rust-src` component): std rebuilt and the crate compiled without reference
+types and multi-value (`-Zbuild-std`, `RUSTC_BOOTSTRAP=1`; WebKit on iOS crashes in
+externref table writes otherwise, and xtask refuses a wasm that has them), the
+wasm-bindgen CLI of exactly the version Cargo.lock pins (`cargo install --locked` into
+`target/wasm-bindgen-cli-<ver>/` when missing). It is reproducible wherever it is
+built: the checkout, cargo's home, the sysroot and cargo's target and build folders are
+remapped to fixed names in the wasm's source paths (`--remap-path-prefix`, recorded in
+`SOURCE.json`), and the archive has sorted entries, the commit time as every mtime,
+uid/gid 0 and no gzip timestamp. `web-pack --check <archive>` reads a package back. CI's `web` job builds it on
+every pull request (artifact `bunko-web`); that job is also what fails when a
+bunko-ocr change breaks the build-time rewrite of its reader (`crates/bunko-web/build.rs`).
+The release build's `web` job uploads it as `dist-bunko-web`.
 
 Dropped against the ONNX-only design: `full-cuda` (Linux, Windows), Linux arm64 full
 and the DirectML/CoreML defaults — there is no libtorch pack for Linux arm64 or Intel
@@ -171,7 +202,8 @@ Each archive has a top directory of its own name holding:
   `install.ps1` deletes `PORTABLE.txt`, so an installed copy uses
   `%LOCALAPPDATA%\mokuro-bunko`, where 0.5.2 kept its library.
 
-The release also carries `SHA256SUMS`, `release.json` and `release.json.sig`.
+The release also carries `SHA256SUMS`, `release.json`, `release.json.sig` and the
+browser OCR package `bunko-web-<ver>.tar.gz` (above).
 
 ### Desktop tray (`mokuro-bunko tray`, GUI.md §5–§6)
 
@@ -197,8 +229,8 @@ Docker); on Windows and macOS tray-icon + muda on a tao event loop.
   scripts (output, exit codes, the shell waits for it), with the same no-argument rules.
 - **macOS**: `Mokuro Bunko.app/Contents/{Info.plist, PkgInfo, MacOS/mokuro-bunko,
   Resources/mokuro-bunko.icns}`; `CFBundleExecutable` is `mokuro-bunko`, so opening the
-  app is a no-argument start: the tray, and on a Mac with nothing set up the chooser in
-  the browser (GUI.md §1).
+  app is a no-argument start: the tray, and on a Mac with nothing set up the first screen in
+  Bunko's window (GUI.md §1).
   `LSUIElement` (menu-bar only), bundle id `io.github.gnathonic.mokuro-bunko.tray`.
 - **macOS disk image** (`packaging/macos/make-dmg.sh [--bundle-ocr <dir>] <full .tar.gz>
   <out.dmg>`, run on a Mac with `pip install dmgbuild`): `Mokuro Bunko.app` and an
@@ -242,6 +274,12 @@ on Windows also the other of the pair (from the zip); on macOS the app bundle ar
 again with `codesign` once the staging folder is gone, and again when the previous
 release's backup leaves the bundle (`drop_previous`) or returns (`restore_previous`).
 codesign writes the signed program as a new file, so a running copy is not disturbed.
+On every platform Bunko's window (`mokuro-bunko-window`, beside the program; on macOS
+in `Contents/MacOS`) follows the download: installed or replaced when the download has
+it, removed when it has none, kept and restored with the program by a rollback
+(GUI.md §8 "Updates"). Nothing else of a download (licences, `run.bat`, `share/`) is
+installed by an update. The 0.7.12 updater, which installs 0.8, takes only the program:
+a copy updated from 0.7 gets the window with the next update.
 
 ### Licences
 
@@ -478,8 +516,10 @@ A self-managed install updates the release as one unit (the program and its othe
 copies in the install, `layout::Plan` above, the release's backend pack for the installed variant, the models its compiled-in
 manifests name): the new binary is staged next to the running one and runs its own
 hidden `update prefetch` (stages + load-checks its pack in `backends/.staging-<variant>`,
-fetches its models) before anything is switched; then the binary and the pack switch
-together, the old ones kept (`.mokuro-bunko-previous`, `backends/.prev-<name>`) until the
+fetches its models) before anything is switched; then, once the library server's OCR
+worker (which has the pack open) is gone, the binary and the pack switch together, no
+worker starting meanwhile (a worker still running after 90 s fails the attempt with
+nothing switched; it is tried again later), the old ones kept (`.mokuro-bunko-previous`, `backends/.prev-<name>`) until the
 new release's pack has loaded after the restart (`install-ocr --probe` in a child), and
 rolled back together when it does not. Opt-in automatic updates (`update.auto`,
 `processor.auto_update`) do the same unattended at a quiet moment
@@ -507,7 +547,7 @@ PowerShell has no ed25519); the in-app updater does check the signature.
    `BUNKO_SIGNING_KEY` exists; runs `release-build.yml` (tests, the archive matrix,
    the macOS disk image, the backend packs); writes, signs and verifies
    `release.json`; creates a **draft** release with all assets (archives, disk
-   image, packs, `release.json` + `.sig`, `SHA256SUMS`) and its notes (the
+   image, packs, the browser OCR package, `release.json` + `.sig`, `SHA256SUMS`) and its notes (the
    "Which file do I want?" table, `xtask release-notes`, and the changelog link since
    the previous `v*` tag), checks the notes' links name files of the draft
    (`scripts/release-links.sh`); and, through
@@ -535,13 +575,15 @@ assets (`--clobber`) and re-pushes the versioned images.
 
 The build half of a release is two reusable workflows (`on: workflow_call`):
 `release-build.yml` (test, every archive, the disk images, the Windows/macOS/Linux
-packs, the opt-in APK, uploaded as `dist-*` / `pack-*` artifacts) and
+packs, the browser OCR package, the opt-in APK, uploaded as `dist-*` / `pack-*` artifacts) and
 `release-docker.yml` (the lite and full images from this run's Linux binaries; pushes
 only with `push: true`). `release.yml` calls them for a tag and then signs, drafts and
 pushes. `release-check.yml` (manual, any branch) calls the same two on the branch's
 head without a tag, then writes the **unsigned** `release.json` and `SHA256SUMS` and
-checks the asset set the draft would get: the four downloads in `SHA256SUMS`, their four
-artifacts in `release.json` (the macOS one is the disk image), the 6 packs, and nothing
+checks the asset set the draft would get: the four downloads and the browser OCR
+package in `SHA256SUMS`, the four downloads' artifacts in `release.json` (the macOS one
+is the disk image; the browser OCR package is not there), the packs, the browser OCR
+package's layout, version and commit (`xtask web-pack --check`), and nothing
 else (no per-file `.sha256`, no lite Windows/macOS or Intel build). It cannot
 publish anything: the workflow has only `contents: read` (no `packages: write`, no
 `contents: write`), passes no secret (nothing is signed; the Android job is off), and
@@ -557,6 +599,7 @@ export CARGO_TARGET_DIR=target/release-local
 cargo run -p xtask -- dist --zig --target x86_64-unknown-linux-musl --flavor lite
 cargo run -p xtask -- dist --target x86_64-unknown-linux-gnu --flavor full
 cargo run -p xtask -- torch-pack --variant cpu --out dist          # + cu130, rocm7.1 (Linux)
+cargo run -p xtask -- web-pack --out dist                          # bunko-web-<ver>.tar.gz
 cargo run -p xtask -- manifest --version 0.7.0 --dir dist
 cargo run -p xtask -- sign dist/release.json --key ~/.config/mokuro-bunko-release/signing.key
 cargo run -p xtask -- verify dist/release.json --dir dist --require-all
@@ -781,12 +824,32 @@ longer set it), else the loader scans `<storage>/backends/` (bunko-engines
 then a processor's fallback directories, then `<exe dir>/backends` (packs shipped next
 to the executable: a `BAKE_PACK=1` image).
 
-**A pack is locked to its release.** `bunko_version` (written by `xtask torch-pack` from
-the workspace version) must equal the loading binary's version: the loader refuses any
-other release's pack (`the backend pack is from mokuro-bunko A, this is B: each release
-runs only its own pack; run 'mokuro-bunko install-ocr'`) before it checks the ABI, and
-`install-ocr` installs only the pack listed in its own release's `release.json` (an
-installed pack of another release does not count as installed). A pack without
+**A build opens the packs of the releases that build the same pack.** `bunko_version`
+(written by `xtask torch-pack` and `xtask vulkan-pack` from the workspace version) must lie
+between `bunko_torch::abi::OLDEST_PACK_RELEASE` and the loading binary's version: the
+loader refuses an older pack, or one newer than itself (`the backend pack is from
+mokuro-bunko A, this is B, which opens the packs of O to B; run 'mokuro-bunko
+install-ocr'`), before it checks the ABI. `install-ocr` downloads the pack listed in its
+own release's `release.json`, and counts an installed pack of any release it opens as
+installed, so an update between such releases downloads nothing. A pack is compiled from
+bunko-torch, bunko-vlm, bunko-vulkan and bunko-ncnn, with what `torch_specs.rs`,
+`torch_pack.rs` and `vulkan_pack.rs` pin (libtorch, wheels, ncnn, the layout). bunko-ocr
+is no part of a pack's cdylib (its code, page decoding included, runs in the host); it
+counts as a pack input for its model manifests: `torch_models.json`, which `xtask
+torch-pack` reads, and `vulkan_models.json`, which bunko-vulkan's tests check. 0.8 moved
+the floor to 0.8.0-beta.1, the workspace version of the commit that moved it: its packs
+add the text-box and block-detector routes and hayai-nova at patch budgets below 512.
+0.8.0-beta.2 moved it to itself: beta.1's NVIDIA pack kept only cuDNN's dispatcher, and the
+0.8 CUDA graphs with convolutions (AnimeText, charspot-small's dense graph) need its
+component libraries (below), so every beta.1 pack is replaced on the update.
+Backend packs are tied to the release; a pack that does not match what the release
+expects is not loaded, and `install-ocr` (at start, `--if-needed`, or an update's
+prefetch) installs the release's own pack before OCR uses the backend. The optional
+symbols stay, so a development pack without them runs those rows on the CPU. When a
+change to those is one an older
+pack lacks, `OLDEST_PACK_RELEASE` moves to the release being made. bunko-torch's test
+`pack_inputs` fingerprints those files and fails on any change until it is decided
+either way (move the floor, or record the new fingerprint). A pack without
 `bunko_version` (built outside a release) is a development pack and any build opens it.
 `doctor`, `/control/status` (`backend.pack`) and the tray name the pack as
 `<variant> for <release> (<dir name>)`. The `release.json` entry also carries the pack's
@@ -874,11 +937,15 @@ with a `processor.yaml` and no library configuration.
 `--if-needed` (what `serve` and `processor serve` run in the background, §2): nothing when
 `MOKURO_OCR_AUTO_INSTALL=false`, when local OCR is off (`ocr.backend: skip`,
 `ocr.local_processing: false`), when no enabled generation needs the pack (ppocr-manga
-alone) or when a pack of this release that serves the chosen
+alone; when the chosen variant is `cpu`, also nar-small, charspot-small and rows on
+`animetext-blocks`, which read on ONNX Runtime there; on a GPU they need it) or when a
+pack this release opens (below) that serves the chosen
 variant is installed (for `cpu`, an installed GPU pack counts: it runs on the CPU too, so
 a container started once without its GPU downloads nothing); otherwise the full install
 above, after which the packs it replaces in the install directory (another variant,
-another release) are removed. 0.5.2's `OCR_AUTO_INSTALL=true` keeps it on; its
+another release) are removed. A pack of a release this one does not open (for 0.8.0,
+every 0.7.x pack) counts as not installed, so a 0.8.0 container started over a 0.7.x
+pack installs 0.8.0's before OCR uses the backend. 0.5.2's `OCR_AUTO_INSTALL=true` keeps it on; its
 `OCR_AUTO_INSTALL=false` is noted and ignored.
 
 `--from DIR` installs from local files (air-gapped hosts, tests): the archive or its
@@ -935,11 +1002,40 @@ What each pack keeps (`crates/xtask/src/torch_specs.rs`) and how it was found:
 | variant | from libtorch `lib/` | from NVIDIA wheels | dropped (why) |
 |---|---|---|---|
 | `cpu` (Linux) | libc10, libtorch, libtorch_cpu, libgomp | — | test libs, libshm, global_deps, headers (LD_DEBUG: only these 4 load) |
-| `cu130` (Linux) | + libc10_cuda, libtorch_cuda, libtorch_nvshmem, libcaffe2_nvrtc; **generated stubs** for libcufile.so.0, libnvshmem_host.so.3, libnvJitLink.so.13 | cudart, cublas, cublasLt, nvrtc (+builtins), cupti, cufft, curand, cusparse, **cudnn (dispatcher only)**, cusparseLt, nccl | libtorch_cuda_linalg + cuSOLVER (only torch.linalg loads it), the 7 cuDNN sub-libraries (490 MB: LD_DEBUG on an RTX 4090, hayai-nova and paddle-manga bf16, loads none), nvperf/checkpoint, alt nvrtc, cufftw, nvblas |
+| `cu130` (Linux) | + libc10_cuda, libtorch_cuda, libtorch_nvshmem, libcaffe2_nvrtc; **generated stubs** for libcufile.so.0, libnvshmem_host.so.3, libnvJitLink.so.13 | cudart, cublas, cublasLt, nvrtc (+builtins), cupti, cufft, curand, cusparse, **cudnn (the dispatcher and its 7 component libraries, below)**, cusparseLt, nccl | libtorch_cuda_linalg + cuSOLVER (only torch.linalg loads it), nvperf/checkpoint, alt nvrtc, cufftw, nvblas |
 | `rocm7.1` (Linux) | libtorch_hip + every ROCm library it needs (HIP, HSA, comgr, rocBLAS, hipBLASLt, MIOpen, RCCL, rocSOLVER, rocSPARSE, rocRAND, rocFFT, roctracer/rocprofiler, aotriton, MAGMA, libdrm); kernel data for gfx1030/1100/1101/1102/1200/1201; `share/libdrm/amdgpu.ids` (below) | — | kernel data for gfx908/90a/942/950/1150/1151 (−3.7 GiB), libnuma/libelf/libdw (LGPL/GPL: taken from the host), libtinfo (unused) |
 | `cpu` (Windows) | c10, torch, torch_cpu, libiomp5md, uv | — | torch_python, global_deps, .lib |
-| `cu130` (Windows) | + c10_cuda, torch_cuda, caffe2_nvrtc | cudart **13.0.96** (the compiled model DLLs import `cudart64_13.dll`; torch_cuda.dll links it statically), cublas(Lt), nvrtc (+builtins), cupti **13.0.48** (torch_cpu.dll imports `cupti64_2025.3.0.dll`), cufft, cusolver, cusparse, nvJitLink, cudnn (dispatcher) | the CUDA DLLs the zip bundles (taken from NVIDIA's wheels instead) |
+| `cu130` (Windows) | + c10_cuda, torch_cuda, caffe2_nvrtc | cudart **13.0.96** (the compiled model DLLs import `cudart64_13.dll`; torch_cuda.dll links it statically), cublas(Lt), nvrtc (+builtins), cupti **13.0.48** (torch_cpu.dll imports `cupti64_2025.3.0.dll`), cufft, cusolver, cusparse, nvJitLink, **cudnn (the dispatcher and its 7 component DLLs, below)** | the CUDA DLLs the zip bundles (taken from NVIDIA's wheels instead) |
 | `cpu` (macOS arm64) | libc10, libtorch, libtorch_cpu, libomp | — | |
+
+**cuDNN comes whole.** `libcudnn.so.9` / `cudnn64_9.dll` is only a dispatcher: on first
+use it loads its component libraries (`graph`, `ops`, `cnn`, `adv`, `heuristic`,
+`engines_precompiled`, `engines_runtime_compiled`) **by name at run time**, so no import
+table names them and the closure check cannot see them missing. The 0.7 recognizers
+(hayai-nova, paddle-manga) call no cuDNN function (LD_DEBUG on an RTX 4090 loaded none of
+them), so 0.7 and 0.8.0-beta.1 kept the dispatcher alone (−490 MB). The 0.8 CUDA graphs with
+convolutions do call it: the AnimeText block detector (212 convolutions; charspot-small,
+nar-small, paddle-blocks) and charspot-small's dense graph (50). With the dispatcher
+alone the OCR worker died on the first page of every volume (Windows, RTX 3070: exit
+0xC0000409 in `cudnn64_9.dll` after "Cannot load symbol cudnnGetVersion"). Since
+0.8.0-beta.2 both cu130 packs carry all seven (+470 MiB installed on Linux, +418 MiB on
+Windows; the download is unchanged, the installer fetches the whole wheel either way), and
+xtask's `cudnn_libraries_come_together` test fails when a spec lists the dispatcher
+without them, or when CUDA packages of the detector or text-box manifests exist for a
+platform whose cu130 pack lacks them. The components import only each other, the base
+set and zlib (Windows: KERNEL32), carry their file name as SONAME (no links), and open
+libcublasLt, libnvrtc and the driver at run time (all in the pack or the system list).
+On Linux the dispatcher's RUNPATH is `$ORIGIN` and its `dlopen()` searches it, so the
+pack's flat `lib/` serves (the installer extracts the wheel members unchanged). On Windows
+shipping them is not enough: the dispatcher's bare-name `LoadLibrary` does not search a
+directory made known with `AddDllDirectory`, and with the components copied into `lib\`
+the worker still died (4 of 4; with `lib\` also on PATH, 0 failed pages). The loader
+therefore preloads them by full path, with the cublasLt and nvrtc DLLs they name,
+before a text-box or block-detector graph goes onto an NVIDIA GPU
+(`Pack::prepare_cudnn`; a bare-name load resolves to an already loaded module of that
+name), and refuses that GPU route, so it reads on the CPU, when a CUDA pack lacks a
+component. Measured on an Ampere card: graph, heuristic and both engine libraries load;
+ops, cnn and adv did not, but all seven ship (another GPU generation may differ).
 
 The Linux libtorch **cu130 zip does not bundle the CUDA libraries** (unlike Windows):
 its RUNPATH points at pip's `nvidia/*/lib`, i.e. it expects torch's PyPI dependencies,
@@ -966,6 +1062,12 @@ libelf, libdw, libzstd, liblzma, libbz2, libatomic, zlib.
 | `cpu` macOS arm64¹ | — | 324.5 MiB | — | 324.5 MiB |
 
 ¹ staged without the cdylib (cannot be built on this Linux host); closure-checked only.
+
+Since 0.8.0-beta.2 the cu130 packs also carry cuDNN's seven component libraries (above):
++470.4 MiB from PyPI on Linux, +417.8 MiB on Windows (the wheel members' sizes). The
+download is unchanged (the wheel was fetched whole before too). Installed, from
+0.8.0-beta.1's published `release.json` plus those members: Linux 2.50 → 2.96 GiB,
+Windows 1.87 → 2.28 GiB.
 
 For comparison, 0.5.2 installed torch + its CUDA/ROCm wheels into a venv (~5 GB CUDA,
 ~13 GB ROCm). Further cuts, not done: fetch only the needed members of each wheel with
