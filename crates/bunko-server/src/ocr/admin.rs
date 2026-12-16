@@ -338,24 +338,37 @@ impl OcrAdmin for OcrControl {
                 .iter()
                 .map(|row| (row.id.clone(), s.widths_left_out_on(row)))
                 .collect();
-            (merged_devices(s), holds, processors, (judged, left_out))
+            (
+                merged_devices(s),
+                holds,
+                processors,
+                (judged, left_out, s.settings.autobench),
+            )
         })
         .unwrap_or_else(|| {
             (
                 default_devices(),
                 HashMap::new(),
                 Vec::new(),
-                (HashMap::new(), HashMap::new()),
+                (HashMap::new(), HashMap::new(), config.ocr.autobench),
             )
         });
-        let (judged, left_out) = judged;
-        let in_force = |gid: &str, key: &str, pools: &Map<String, Value>| {
-            let mut pools = pools.clone();
-            if left_out.get(gid).is_some_and(|k| k.contains(key)) {
+        let (judged, left_out, autobench_on) = judged;
+        // A machine's tables as they are in force: an automatic search's (marked) ones
+        // with the row's own entries over them key by key, less widths searched under
+        // other lanes; somebody's "Save for" as stored.
+        let in_force = |row: &bunko_core::generations::Generation,
+                        key: &str,
+                        profile: &super::profiles::RowProfile| {
+            let mut pools = profile.pools.clone();
+            if !(autobench_on && profile.autobench) {
+                return pools;
+            }
+            if left_out.get(&row.id).is_some_and(|k| k.contains(key)) {
                 pools.remove("stage_workers");
                 pools.remove("queue_capacity");
             }
-            pools
+            super::profiles::marked_tables_in_force(&pools, &row.pools.to_value())
         };
         let storage = self.storage().to_path_buf();
         let profiles = Profiles::new(&storage);
@@ -422,7 +435,7 @@ impl OcrAdmin for OcrControl {
             }
             let recipe = row.output_affecting();
             if let Some(local) = profiles.row(LOCAL_PROFILE, &row.id, Some(&recipe)) {
-                let local_pools = in_force(&row.id, LOCAL_PROFILE, &local.pools);
+                let local_pools = in_force(row, LOCAL_PROFILE, &local);
                 e.insert(
                     "local_pools".into(),
                     if local_pools.is_empty() {
@@ -453,7 +466,7 @@ impl OcrAdmin for OcrControl {
                 let Some(p) = profiles.row(name, &row.id, Some(&recipe)) else {
                     continue;
                 };
-                let shown = in_force(&row.id, name, &p.pools);
+                let shown = in_force(row, name, &p);
                 if !shown.is_empty() {
                     pools.insert(name.clone(), Value::Object(shown));
                 }

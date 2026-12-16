@@ -19,6 +19,15 @@
   - The admin page says why an automatic benchmark runs again. Settings you set
     yourself are never changed, and a benchmark you run by hand does not count as a
     new automatic search.
+- **A value set on a generation now wins over an automatically found one, on every
+  machine.** A worker count, queue size or device set on the row, `auto` included,
+  is used even where an automatic benchmark stored its own table for that machine.
+  Before, a remote machine's automatic table hid the row's value until the row's
+  recipe changed. On this server the same was true of a table saved before the row
+  had values of its own. When the row puts a stage on another device than the
+  automatic benchmark chose, the worker counts found for the old device are not used
+  there. A table saved for one machine with **Save for …** still replaces the row's
+  table whole, as before. With `ocr.autobench` off, nothing changes.
 - **Preset cards now compare relative speed and coverage.** The OCR preset picker
   (setup, setup again and the admin page) says what each preset adds and shows its
   processing time on a CPU and on a GPU as steps relative to the other presets; the

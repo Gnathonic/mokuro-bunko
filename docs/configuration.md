@@ -1978,10 +1978,14 @@ machine's card supports. An entry with only the volumes it ran (no benchmark,
 no pools) still gets one; a machine whose pools were saved for the row gets no
 width benchmark. The widths found are kept in that machine's profile
 (`<storage>/processors/`), never in `config.yaml`. On this server the width
-benchmark runs only for a row whose pools table is empty, though widths an
-earlier automatic benchmark saved (`@local.json`) keep precedence over the
-table until the row's recipe changes or a change of `ocr.concurrency` leaves
-them out. In every case a balanced/speed row still gets its precision-only
+benchmark runs only for a row whose pools table is empty. A value set on the
+row (a width, a queue size, a device, or `auto`) wins over an automatically
+found one, key by key, on this server and on every processor; the automatic
+values the row does not set stay in force. When the row puts a stage on another
+device than the automatic benchmark chose, the widths found for the old device
+are left out. A table saved for one machine with **Save for …** still replaces
+the row's table whole. With `ocr.autobench` off, a stored automatic table also
+replaces the row's whole, as before. In every case a balanced/speed row still gets its precision-only
 benchmark. A machine whose first automatic benchmark fails, or whose search did
 not finish, runs the row untuned (and on its first supported format) rather than
 never, and is asked again after 10 minutes, then 20, doubling up to 6 hours; at
@@ -2034,7 +2038,9 @@ volumes while it runs, fails and retries as above, and stores its result only
 when verified. A result found equal to the row's own settings removes the old
 automatic ones. Only an automatic full search updates the note: a benchmark by
 hand or a precision-only one does not. Pools you saved yourself are never
-changed. The admin page says which of these reasons applies.
+changed, and a value set on the row wins over an automatic one (see above). The
+admin page says which of these reasons applies, and shows the tables as they are
+in force.
 
 #### The first estimate
 

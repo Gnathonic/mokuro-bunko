@@ -19,7 +19,9 @@ use serde_json::{Map, Value};
 
 use super::{Claimed, Lane, Msg, Scheduler};
 use crate::ocr::owed::{PageSuffixes, read_page_suffixes};
-use crate::ocr::profiles::{Formats, RowProfile, machine_pools, profile_key, runner_pools};
+use crate::ocr::profiles::{
+    Formats, RowProfile, machine_pools, machine_pools_marked, profile_key, runner_pools,
+};
 use crate::ocr::types::{Job, LOCAL, Stamp, stamp_of};
 
 /// What `machine_reads` knows of a volume's page formats.
@@ -391,19 +393,36 @@ impl Scheduler {
             &row.id,
             Some(&row.output_affecting()),
         );
-        let mut stored = Map::new();
-        if let Some(p) = profile {
-            // Widths an automatic search found for another lane count are not used
-            // while it is searched again: the row's own tables apply (the plan, and
-            // what the owner set). Its device choice stays.
-            let searched_elsewhere = self.widths_left_out(machine_name, &p);
-            stored = p.pools;
-            if searched_elsewhere {
-                stored.remove("stage_workers");
-                stored.remove("queue_capacity");
-            }
+        runner_pools(&self.effective_pools(machine_name, row, profile.as_ref()))
+    }
+
+    /// The machine's pools for a row before the runner's `"auto"` clean-up, from its
+    /// profile entry: what every reader of the pair's tables sees
+    /// ([`Self::machine_row_pools`], [`Self::precision_on`]).
+    /// - Unmarked stored tables (somebody's "Save for"), or automatic benchmarks off: a
+    ///   non-empty stored table wins whole, as always.
+    /// - Tables an automatic search wrote: the row's own entries win key by key
+    ///   ([`machine_pools_marked`]); widths searched under another lane count are left
+    ///   out while it is searched again ([`super::search_again`]).
+    pub(super) fn effective_pools(
+        &self,
+        machine_name: &str,
+        row: &Generation,
+        profile: Option<&RowProfile>,
+    ) -> Map<String, Value> {
+        let own = row.pools.to_value();
+        let Some(p) = profile else {
+            return machine_pools(&Map::new(), &own);
+        };
+        if !(self.settings.autobench && p.autobench) {
+            return machine_pools(&p.pools, &own);
         }
-        runner_pools(&machine_pools(&stored, &row.pools.to_value()))
+        let mut stored = p.pools.clone();
+        if self.widths_left_out(machine_name, p) {
+            stored.remove("stage_workers");
+            stored.remove("queue_capacity");
+        }
+        machine_pools_marked(&stored, &own)
     }
 
     /// The page suffixes of `rel`'s volume, kept on its owed entry while its size and
@@ -674,23 +693,18 @@ impl Scheduler {
                 machine.name.clone()
             };
             let profile = self.machine_profile(&machine.name, row);
-            let placement: BTreeMap<String, String> = if machine.local {
-                row.pools.stage_device.clone()
-            } else {
-                let stored = profile
-                    .as_ref()
-                    .map(|p| p.pools.clone())
-                    .unwrap_or_default();
-                machine_pools(&stored, &row.pools.to_value())
-                    .get("stage_device")
-                    .and_then(Value::as_object)
-                    .map(|t| {
-                        t.iter()
-                            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
+            // The placement the machine runs the row with: the same tables a session
+            // there opens with.
+            let placement: BTreeMap<String, String> = self
+                .effective_pools(&machine.name, row, profile.as_ref())
+                .get("stage_device")
+                .and_then(Value::as_object)
+                .map(|t| {
+                    t.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
             let device = placement
                 .get("engine")
                 .map(String::as_str)

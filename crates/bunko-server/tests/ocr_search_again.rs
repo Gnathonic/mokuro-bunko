@@ -633,6 +633,170 @@ fn a_refresh_is_asked_at_most_once_a_day() {
     assert_eq!(detect(&h, "box", &row), Some(3));
 }
 
+/// The row's own width on that machine, as a session there opens with it.
+fn width(h: &H, machine: &str, row: &Generation, stage: &str) -> Option<u32> {
+    h.s.row_spec(machine, row)
+        .pools
+        .stage_workers
+        .get(stage)
+        .copied()
+}
+
+/// A value set on the row wins over an automatically found one, key by key, on a
+/// processor and on this server; the automatic values the row does not set stay.
+#[test]
+fn a_width_set_on_the_row_wins_over_an_automatic_table() {
+    let mut row = primary();
+    row.pools.stage_workers.insert("detect".into(), 3);
+    let mut h = harness(vec![row.clone()]);
+    h.s.settings.autobench = true;
+    h.at(0.0);
+    for machine in ["box", bunko_server::ocr::profiles::LOCAL_PROFILE] {
+        marked(
+            &h,
+            machine,
+            &row,
+            record(&h, DAY),
+            json!({"stage_workers": {"detect": 2, "post": 2}}),
+        );
+    }
+    let _p = h.connect("box", 1);
+    for machine in ["box", "local"] {
+        assert_eq!(width(&h, machine, &row, "detect"), Some(3), "{machine}");
+        assert_eq!(width(&h, machine, &row, "post"), Some(2), "{machine}");
+    }
+    // The row's `auto` wins too: derived there.
+    let mut with_auto = row.pools.to_value();
+    with_auto["stage_workers"]["detect"] = json!("auto");
+    let pools = bunko_server::ocr::profiles::machine_pools_marked(
+        &json!({"stage_workers": {"detect": 2}})
+            .as_object()
+            .unwrap()
+            .clone(),
+        &with_auto,
+    );
+    assert_eq!(pools["stage_workers"]["detect"], "auto");
+}
+
+/// An edit of the row made while the automatic search runs wins once its result is
+/// stored.
+#[test]
+fn an_edit_made_while_a_search_runs_wins_after_its_result_is_stored() {
+    let row = primary();
+    let mut h = harness(vec![row.clone()]);
+    h.s.settings.autobench = true;
+    h.add("A/V1.cbz", 2);
+    h.at(0.0);
+    let mut p = h.connect("box", 1);
+    h.at(0.0);
+    let op = one_bench(&p.drain());
+    // Meanwhile the owner sets detect on the row.
+    h.s.settings.rows[0]
+        .pools
+        .stage_workers
+        .insert("detect".into(), 5);
+    let edited = h.s.settings.rows[0].clone();
+    h.say(&p, &op, &widths_search(&row, 2));
+    let after = stored(&h, "box", &row);
+    assert!(after.autobench);
+    assert_eq!(
+        after.pools["stage_workers"]["detect"], 2,
+        "the result is stored"
+    );
+    assert_eq!(
+        width(&h, "box", &edited, "detect"),
+        Some(5),
+        "the edit is in force"
+    );
+}
+
+/// Somebody's "Save for" (an unmarked table) still wins whole, and with automatic
+/// benchmarks off, or with no marker, the tables are exactly trunk's.
+#[test]
+fn unmarked_tables_and_autobench_off_keep_the_whole_table_rule() {
+    use bunko_server::ocr::profiles::{machine_pools, runner_pools};
+    let mut row = primary();
+    row.pools.stage_workers.insert("detect".into(), 3);
+    let mut h = harness(vec![row.clone()]);
+    h.s.settings.autobench = true;
+    h.at(0.0);
+    let prof = Profiles::new(&h.storage());
+    let saved = json!({"stage_workers": {"post": 2}, "queue_capacity": {}, "stage_device": {}});
+    prof.set_pools(
+        "box",
+        &row.id,
+        saved.as_object().unwrap(),
+        Some(&row.output_affecting()),
+        false,
+        false,
+    );
+    let _p = h.connect("box", 1);
+    assert_eq!(
+        width(&h, "box", &row, "detect"),
+        None,
+        "the saved table wins whole"
+    );
+    let trunk = |stored: &Value| {
+        runner_pools(&machine_pools(
+            stored.as_object().unwrap(),
+            &row.pools.to_value(),
+        ))
+    };
+    assert_eq!(h.s.machine_row_pools("box", &row), trunk(&saved));
+    // Marked, automatic benchmarks off: trunk's whole-table rule.
+    marked(
+        &h,
+        "box",
+        &row,
+        record(&h, DAY),
+        json!({"stage_workers": {"detect": 2}}),
+    );
+    h.s.settings.autobench = false;
+    let marked_tables =
+        json!({"stage_workers": {"detect": 2}, "queue_capacity": {}, "stage_device": {}});
+    assert_eq!(h.s.machine_row_pools("box", &row), trunk(&marked_tables));
+    assert_eq!(width(&h, "box", &row, "detect"), Some(2));
+}
+
+/// The row pins a stage to another device than the automatic search placed it on: the
+/// widths found for the old placement are not sent with the new one.
+#[test]
+fn a_device_set_on_the_row_drops_widths_found_for_another_device() {
+    let mut row = primary();
+    row.pools
+        .stage_device
+        .insert("engine".into(), "gpu:0".into());
+    let mut h = harness(vec![row.clone()]);
+    h.s.settings.autobench = true;
+    h.at(0.0);
+    marked(
+        &h,
+        "box",
+        &row,
+        record(&h, DAY),
+        json!({
+            "stage_device": {"engine": "cpu", "detect": "cpu"},
+            "stage_workers": {"engine": 20, "detect": 4},
+            "queue_capacity": {"engine": 9}
+        }),
+    );
+    let _p = h.connect_gpu("box", &["fp32"]);
+    let spec = h.s.row_spec("box", &row);
+    assert_eq!(
+        spec.pools.stage_device.get("engine").map(String::as_str),
+        Some("gpu:0")
+    );
+    assert!(spec.pools.stage_workers.is_empty(), "{spec:?}");
+    assert!(spec.pools.queue_capacity.is_empty(), "{spec:?}");
+    // On the device the search chose, its widths apply.
+    let mut same = row.clone();
+    same.pools
+        .stage_device
+        .insert("engine".into(), "cpu".into());
+    let spec = h.s.row_spec("box", &same);
+    assert_eq!(spec.pools.stage_workers.get("engine"), Some(&20));
+}
+
 /// The clock moves on to `to` a minute at a time, the processor alive (it says something
 /// each minute): what it was sent meanwhile.
 fn idle_to(h: &mut H, p: &mut Proc, from: f64, to: f64) -> Vec<Op> {

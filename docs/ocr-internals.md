@@ -460,6 +460,13 @@ only where the machine has none of its own: pools an earlier automatic full sear
 wrote (marked by `pools_autobench`) are replaced, and a winner equal to the row's
 own settings removes them, so an old automatic choice (a device, widths) is never
 left standing. Either way the marker records that search (see Searching again).
+At session open a marked table yields to the row's own entries key by key (its
+`auto` entries included), and when the row pins a stage to another device than
+the marked table names, the marked widths and queue sizes are left out; an
+unmarked table (a "Save for") still replaces the row's table whole, and with
+`ocr.autobench` off so does a marked one. Every reader of the pair's tables
+(session open, refusal and precision checks, the estimate's identity, the admin
+payload) goes through that one composition.
 
 **Mixed versions.** The bench op says which evidence the library checks
 (`evidence: 1`). To an older library a processor reports a search that did not

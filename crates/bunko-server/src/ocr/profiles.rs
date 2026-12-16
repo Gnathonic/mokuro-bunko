@@ -189,6 +189,48 @@ pub fn machine_pools(stored: &Map<String, Value>, own: &Value) -> Map<String, Va
     out
 }
 
+/// The machine's pools for a row whose stored tables an automatic full search wrote
+/// (marked): key by key, the row's own entries (its `"auto"` ones included) win over
+/// the automatic ones, so nothing set on the row is hidden on any machine. When the row
+/// pins a stage to another device than the automatic search placed it on, the
+/// automatic widths and queue sizes were found for another placement: they are left
+/// out, and the row's own tables and the derived plan apply.
+pub fn machine_pools_marked(stored: &Map<String, Value>, own: &Value) -> Map<String, Value> {
+    let table = |m: Option<&Value>| m.and_then(Value::as_object).cloned().unwrap_or_default();
+    let stored_devices = table(stored.get("stage_device"));
+    let own_devices = table(own.get("stage_device"));
+    let moved = own_devices
+        .iter()
+        .any(|(k, v)| stored_devices.get(k).is_some_and(|s| s != v));
+    let mut out = Map::new();
+    for key in POOL_TABLES {
+        let mut merged = if moved && key != "stage_device" {
+            Map::new()
+        } else {
+            table(stored.get(key))
+        };
+        for (k, v) in table(own.get(key)) {
+            merged.insert(k, v);
+        }
+        out.insert(key.to_string(), Value::Object(merged));
+    }
+    out
+}
+
+/// What the admin page shows as a machine's own tables for a marked profile: each
+/// stored table as it is in force ([`machine_pools_marked`]); a table it does not hold
+/// stays out (the row's own applies there, as the page shows it).
+pub fn marked_tables_in_force(stored: &Map<String, Value>, own: &Value) -> Map<String, Value> {
+    let merged = machine_pools_marked(stored, own);
+    stored
+        .iter()
+        .map(|(k, v)| match merged.get(k) {
+            Some(m) if v.as_object().is_some_and(|t| !t.is_empty()) => (k.clone(), m.clone()),
+            _ => (k.clone(), v.clone()),
+        })
+        .collect()
+}
+
 /// `runner_pools`: `"auto"` widths and capacities are left out (derived there).
 pub fn runner_pools(pools: &Map<String, Value>) -> Map<String, Value> {
     let mut out = Map::new();
@@ -740,6 +782,18 @@ pub fn ascii_escape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The admin page shows a marked table as it is in force: the row's own entries over
+    /// it key by key; tables the machine does not hold stay as stored.
+    #[test]
+    fn marked_tables_show_the_rows_own_entries_over_them() {
+        let stored = json!({"stage_workers": {"detect": 2, "post": 2}, "queue_capacity": {}, "stage_device": {"engine": "cpu"}});
+        let own = json!({"stage_workers": {"detect": 3}, "queue_capacity": {"post": 8}, "stage_device": {}});
+        let shown = marked_tables_in_force(stored.as_object().unwrap(), &own);
+        assert_eq!(shown["stage_workers"], json!({"detect": 3, "post": 2}));
+        assert_eq!(shown["queue_capacity"], json!({}));
+        assert_eq!(shown["stage_device"], json!({"engine": "cpu"}));
+    }
 
     /// A profile rewritten outside this process with the same length and mtime reads as
     /// written: reads go to the file, not a cache keyed by its stamp.
