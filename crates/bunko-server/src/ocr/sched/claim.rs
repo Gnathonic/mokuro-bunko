@@ -19,7 +19,9 @@ use serde_json::{Map, Value};
 
 use super::{Claimed, Lane, Msg, Scheduler};
 use crate::ocr::owed::{PageSuffixes, read_page_suffixes};
-use crate::ocr::profiles::{Formats, RowProfile, machine_pools, profile_key, runner_pools};
+use crate::ocr::profiles::{
+    Formats, RowProfile, machine_pools, machine_pools_marked, profile_key, runner_pools,
+};
 use crate::ocr::types::{Job, LOCAL, Stamp, stamp_of};
 
 /// What `machine_reads` knows of a volume's page formats.
@@ -386,16 +388,41 @@ impl Scheduler {
 
     /// The machine's effective pools for a row: its stored pools over the row's own.
     pub fn machine_row_pools(&self, machine_name: &str, row: &Generation) -> Map<String, Value> {
-        let stored = self
-            .profiles
-            .row(
-                profile_key(machine_name),
-                &row.id,
-                Some(&row.output_affecting()),
-            )
-            .map(|p| p.pools)
-            .unwrap_or_default();
-        runner_pools(&machine_pools(&stored, &row.pools.to_value()))
+        let profile = self.profiles.row(
+            profile_key(machine_name),
+            &row.id,
+            Some(&row.output_affecting()),
+        );
+        runner_pools(&self.effective_pools(machine_name, row, profile.as_ref()))
+    }
+
+    /// The machine's pools for a row before the runner's `"auto"` clean-up, from its
+    /// profile entry: what every reader of the pair's tables sees
+    /// ([`Self::machine_row_pools`], [`Self::precision_on`]).
+    /// - Unmarked stored tables (somebody's "Save for"), or automatic benchmarks off: a
+    ///   non-empty stored table wins whole, as always.
+    /// - Tables an automatic search wrote: the row's own entries win key by key
+    ///   ([`machine_pools_marked`]); widths searched under another lane count are left
+    ///   out while it is searched again ([`super::search_again`]).
+    pub(super) fn effective_pools(
+        &self,
+        machine_name: &str,
+        row: &Generation,
+        profile: Option<&RowProfile>,
+    ) -> Map<String, Value> {
+        let own = row.pools.to_value();
+        let Some(p) = profile else {
+            return machine_pools(&Map::new(), &own);
+        };
+        if !(self.settings.autobench && p.autobench) {
+            return machine_pools(&p.pools, &own);
+        }
+        let mut stored = p.pools.clone();
+        if self.widths_left_out(machine_name, p) {
+            stored.remove("stage_workers");
+            stored.remove("queue_capacity");
+        }
+        machine_pools_marked(&stored, &own)
     }
 
     /// The page suffixes of `rel`'s volume, kept on its owed entry while its size and
@@ -666,23 +693,18 @@ impl Scheduler {
                 machine.name.clone()
             };
             let profile = self.machine_profile(&machine.name, row);
-            let placement: BTreeMap<String, String> = if machine.local {
-                row.pools.stage_device.clone()
-            } else {
-                let stored = profile
-                    .as_ref()
-                    .map(|p| p.pools.clone())
-                    .unwrap_or_default();
-                machine_pools(&stored, &row.pools.to_value())
-                    .get("stage_device")
-                    .and_then(Value::as_object)
-                    .map(|t| {
-                        t.iter()
-                            .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
+            // The placement the machine runs the row with: the same tables a session
+            // there opens with.
+            let placement: BTreeMap<String, String> = self
+                .effective_pools(&machine.name, row, profile.as_ref())
+                .get("stage_device")
+                .and_then(Value::as_object)
+                .map(|t| {
+                    t.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
             let device = placement
                 .get("engine")
                 .map(String::as_str)
@@ -983,10 +1005,20 @@ impl Scheduler {
         let hand_set = machine.local && !row.pools.is_empty();
         // An entry with only run statistics (volumes it finished while its benchmark
         // was failing) is no benchmark: the full one is still owed.
+        // Automatic settings that can no longer be relied on are owed again
+        // ([`super::search_again`]): other lanes, older evidence, or a refresh asked.
         let full = !hand_set
-            && profile
-                .as_ref()
-                .is_none_or(|p| p.stale_bench || (p.bench.is_none() && p.pools.is_empty()));
+            && profile.as_ref().is_none_or(|p| {
+                // A marked pair whose search asked again could only answer unverified
+                // for this processor version: no full search, whatever the summary
+                // says ([`super::search_again`]).
+                if p.autobench && self.answered_unverified(&machine.name, p) {
+                    return false;
+                }
+                p.stale_bench
+                    || (p.bench.is_none() && p.pools.is_empty())
+                    || self.search_again_reason(&machine.name, row, p).is_some()
+            });
         if full {
             return Some("full");
         }
@@ -996,7 +1028,19 @@ impl Scheduler {
     /// The benchmark of row `gid` on the machine named `machine` is asked for or runs.
     pub fn autobench_asked(&self, machine: &str, gid: &str) -> bool {
         let key = (profile_key(machine).to_string(), gid.to_string());
-        self.autobench.asked.contains(&key) || self.autobench.inflight.contains(&key)
+        self.autobench.inflight.contains(&key)
+            || (self.autobench.asked.contains(&key) && !self.asked_for_other(machine, &key))
+    }
+
+    /// A completed ask of the pair was for the machine as it was then: it has other
+    /// lanes or another processor version now.
+    fn asked_for_other(&self, machine: &str, key: &(String, String)) -> bool {
+        self.autobench
+            .asked_for
+            .get(key)
+            .is_some_and(|(lanes, version)| {
+                *lanes != self.machine_lanes(machine) || *version != self.processor_version(machine)
+            })
     }
 
     pub fn want_autobench(&mut self, pid: &str, row: &Generation) {
@@ -1004,9 +1048,11 @@ impl Scheduler {
             return;
         };
         let key = (profile_key(&name).to_string(), row.id.clone());
-        if self.autobench.asked.contains(&key) || self.autobench.inflight.contains(&key) {
+        if self.autobench_asked(&name, &row.id) {
             return;
         }
+        let asked_for = (self.machine_lanes(&name), self.processor_version(&name));
+        self.autobench.asked_for.insert(key.clone(), asked_for);
         self.autobench.asked.insert(key.clone());
         self.autobench.inflight.insert(key.clone());
         self.autobench.wanted.push(key);
