@@ -8,7 +8,7 @@
 //! # included), then read the goldens again and list any difference
 //! MOKURO_VULKAN_PACK=<pack> MOKURO_VULKAN_MODELS_DIR=<dir> MOKURO_BACKENDS_DIR=<scratch> \
 //! cargo run -p bunko-engines --example vulkan_check -- \
-//!     check <engine> <golden.json> [--device gpu:N] [--runtime ncnn] [--budget N]
+//!     check <engine> <golden.json> [--device gpu:N] [--budget N]
 //! ```
 //!
 //! A check at another hayai-nova patch budget than the goldens' 512 (`--budget 256`)
@@ -90,13 +90,9 @@ fn main() -> Result<()> {
         }
         Some("check") => {
             let [_, engine, golden] = &args[..3] else {
-                bail!("check <engine> <golden.json> [--device gpu:N] [--runtime R] [--budget N]");
+                bail!("check <engine> <golden.json> [--device gpu:N] [--budget N]");
             };
-            let mut cfg = EngineConfig::new(models_dir(), Backend::Vulkan);
-            if let Some(r) = flag("--runtime") {
-                cfg.vulkan_backends = vec![r];
-            }
-            let p = EnginePipeline::new(cfg);
+            let p = EnginePipeline::new(EngineConfig::new(models_dir(), Backend::Vulkan));
             let device = flag("--device").unwrap_or_else(|| "gpu:0".into());
             let budget: u32 = flag("--budget").map_or(Ok(512), |b| b.parse())?;
             let t0 = Instant::now();

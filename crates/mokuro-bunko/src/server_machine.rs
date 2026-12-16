@@ -1340,7 +1340,7 @@ mod full {
                     bunko_version: bunko_core::VERSION.into(),
                 }),
                 vulkan_pack: vulkan.map(Path::to_path_buf),
-                vulkan: json!({"mode": "auto", "order": ["ncnn"], "devices": []}),
+                vulkan: json!({"mode": "auto", "devices": []}),
                 packages: Some(ReportedPackages {
                     backend_error: None,
                     needs,

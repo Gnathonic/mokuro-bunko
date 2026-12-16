@@ -3,13 +3,13 @@
 //! and on request any GPU with a Vulkan driver.
 //!
 //! One runtime, fp32 and text-identical to 0.5.2's torch: **ncnn** Vulkan (`bunko-ncnn`,
-//! custom GEMM/attention kernels). It implements the runtime contract ([`backend`]); the
-//! host (`bunko-engines::vulkan`) checks it per (device, engine) by a self-test.
+//! custom GEMM/attention kernels; [`backend`]). The host (`bunko-engines::vulkan`)
+//! checks it per (device, engine) by a self-test.
 //!
 //! The library exports the libtorch pack's C ABI (`bunko_torch::abi`): `bt_devices`
-//! lists the catalog GPUs ([`probe`]) a runtime serves as `gpu:<catalog index>`, kind
-//! `vulkan`, with the runtimes that serve each; `bt_load` takes the runtime in
-//! `LoadOptions::backend`.
+//! lists the catalog GPUs ([`probe`]) ncnn serves as `gpu:<catalog index>`, kind
+//! `vulkan`, `backends` `["ncnn"]`; `bt_load` accepts `LoadOptions::backend` unset or
+//! `ncnn` (the ABI's field, from when a pack carried two runtimes).
 
 pub mod backend;
 mod ffi;

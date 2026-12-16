@@ -1,4 +1,4 @@
-//! The pack's state behind the C ABI: the device catalog, the runtimes built in, and
+//! The pack's state behind the C ABI: the device catalog, the GPUs ncnn serves, and
 //! loaded recognizers.
 
 use std::path::Path;
@@ -10,31 +10,19 @@ use bunko_torch::abi::{
 };
 use bunko_vlm::{Device, Precision, RecognizerInfo, Rgb};
 
-use crate::backend::{DeviceKind, LoadRequest, VkBackend, VkDevice, VkRecognizer};
+use crate::backend::{DeviceKind, LoadRequest, NCNN, VkDevice, VkRecognizer};
 use crate::{VkError, probe};
 
 pub struct State {
     pub catalog: Vec<VkDevice>,
-    pub backends: Vec<Box<dyn VkBackend>>,
-    /// Per backend (same order): the catalog entries it serves.
-    pub served: Vec<Vec<usize>>,
+    /// ncnn is built in (the `ncnn` feature).
+    pub ncnn: bool,
+    /// The catalog entries ncnn serves.
+    pub served: Vec<usize>,
     pub warnings: Vec<String>,
 }
 
 static STATE: OnceLock<State> = OnceLock::new();
-
-/// The runtimes compiled into this library, in the default order of preference.
-#[allow(clippy::vec_init_then_push, unused_mut)]
-pub fn compiled_backends() -> Vec<Box<dyn VkBackend>> {
-    let mut v: Vec<Box<dyn VkBackend>> = Vec::new();
-    let only = only();
-    #[cfg(feature = "ncnn")]
-    if only.as_deref().is_none_or(|o| o == crate::backend::NCNN) {
-        v.push(Box::new(crate::ncnn::Ncnn));
-    }
-    let _ = only;
-    v
-}
 
 pub fn init(_cfg: &InitConfig) -> Result<(), VkError> {
     STATE.get_or_init(|| {
@@ -43,14 +31,17 @@ pub fn init(_cfg: &InitConfig) -> Result<(), VkError> {
             warnings.push(e);
             Vec::new()
         });
-        let backends = compiled_backends();
-        if backends.is_empty() {
+        let ncnn = cfg!(feature = "ncnn");
+        if !ncnn {
             warnings.push("this Vulkan pack has no runtime built in".into());
         }
-        let served = backends.iter().map(|b| b.serves(&catalog)).collect();
+        #[cfg(feature = "ncnn")]
+        let served = crate::ncnn::serves(&catalog);
+        #[cfg(not(feature = "ncnn"))]
+        let served = Vec::new();
         State {
             catalog,
-            backends,
+            ncnn,
             served,
             warnings,
         }
@@ -71,10 +62,7 @@ pub fn shutdown() {
         eprintln!("bv_shutdown: start");
     }
     #[cfg(feature = "ncnn")]
-    if STATE
-        .get()
-        .is_some_and(|s| s.backends.iter().any(|b| b.id() == crate::backend::NCNN))
-    {
+    if STATE.get().is_some_and(|s| s.ncnn) {
         bunko_ncnn::shutdown();
         if trace {
             eprintln!("bv_shutdown: ncnn instance destroyed");
@@ -82,52 +70,37 @@ pub fn shutdown() {
     }
 }
 
-/// `BUNKO_VULKAN_ONLY=<runtime>`: start only that runtime (diagnosis: which one a
-/// driver problem comes from).
-fn only() -> Option<String> {
-    std::env::var("BUNKO_VULKAN_ONLY")
-        .ok()
-        .filter(|v| !v.is_empty())
-}
-
-/// The runtimes' names and versions: `ncnn 20260526`.
+/// The runtime's name and version (empty when none is built in).
 pub fn versions(s: &State) -> String {
-    s.backends
-        .iter()
-        .map(|b| b.version())
-        .collect::<Vec<_>>()
-        .join("; ")
+    #[cfg(feature = "ncnn")]
+    if s.ncnn {
+        return crate::ncnn::version();
+    }
+    let _ = s;
+    String::new()
 }
 
-/// Every catalog GPU at least one runtime serves, as `gpu:<catalog index>`. No CPU
-/// entry: the host's CPU recognizers come from its libtorch pack.
+/// Every catalog GPU ncnn serves, as `gpu:<catalog index>`, its `backends` `["ncnn"]`.
+/// No CPU entry: the host's CPU recognizers come from its libtorch pack.
 pub fn devices() -> Result<DevicesReport, VkError> {
     let s = state()?;
     let devices = s
         .catalog
         .iter()
         .filter(|d| d.kind != DeviceKind::Cpu)
-        .filter_map(|d| {
-            let backends: Vec<String> = s
-                .backends
-                .iter()
-                .zip(&s.served)
-                .filter(|(_, idx)| idx.contains(&d.index))
-                .map(|(b, _)| b.id().to_string())
-                .collect();
-            (!backends.is_empty()).then(|| DeviceEntry {
-                id: format!("gpu:{}", d.index),
-                kind: "vulkan".into(),
-                name: d.name.clone(),
-                arch: d.pci_id(),
-                vram_mb: Some(d.vram_mb),
-                pci: d.pci.clone(),
-                formats: vec!["fp32".into()],
-                driver: Some(d.driver.clone()),
-                uuid: Some(d.uuid.clone()),
-                backends,
-                ..Default::default()
-            })
+        .filter(|d| s.served.contains(&d.index))
+        .map(|d| DeviceEntry {
+            id: format!("gpu:{}", d.index),
+            kind: "vulkan".into(),
+            name: d.name.clone(),
+            arch: d.pci_id(),
+            vram_mb: Some(d.vram_mb),
+            pci: d.pci.clone(),
+            formats: vec!["fp32".into()],
+            driver: Some(d.driver.clone()),
+            uuid: Some(d.uuid.clone()),
+            backends: vec![NCNN.to_string()],
+            ..Default::default()
         })
         .collect();
     let mut warnings = s.warnings.clone();
@@ -146,11 +119,10 @@ pub fn devices() -> Result<DevicesReport, VkError> {
 pub struct Handle {
     rec: Box<dyn VkRecognizer>,
     info: LoadInfo,
-    runtime: &'static str,
 }
 
-/// Test hook (the host's crash-safety tests): `BUNKO_VULKAN_ABORT=<runtime>` aborts the
-/// process in that runtime's reads, as a crash in a driver would.
+/// Test hook (the host's crash-safety tests): `BUNKO_VULKAN_ABORT=ncnn` aborts the
+/// process in a read, as a crash in a driver would.
 pub const ABORT_ENV: &str = "BUNKO_VULKAN_ABORT";
 
 impl Handle {
@@ -159,8 +131,8 @@ impl Handle {
     }
 
     pub fn read(&self, crops: &[&Rgb], caps: Option<&[u32]>) -> Result<Vec<String>, VkError> {
-        if std::env::var(ABORT_ENV).is_ok_and(|r| r == self.runtime) {
-            eprintln!("{ABORT_ENV}={}: aborting in a read", self.runtime);
+        if std::env::var(ABORT_ENV).is_ok_and(|r| r == NCNN) {
+            eprintln!("{ABORT_ENV}={NCNN}: aborting in a read");
             std::process::abort();
         }
         let out = self.rec.read_crops(crops, caps).map_err(VkError::Run)?;
@@ -214,8 +186,8 @@ pub fn recognizer_info(engine: &str, gpu: u8, budget: u32) -> Result<RecognizerI
     })
 }
 
-/// `bt_load`: `device` is `gpu:<catalog index>`; `opts.backend` picks the runtime (the
-/// first that serves the device when unset). fp32 only.
+/// `bt_load`: `device` is `gpu:<catalog index>`; `opts.backend` names the runtime (the
+/// ABI's field: unset or `ncnn`, the only one). fp32 only.
 pub fn load(
     engine: &str,
     model_dir: &Path,
@@ -226,7 +198,7 @@ pub fn load(
     let s = state()?;
     if precision != "fp32" {
         return Err(VkError::Arg(format!(
-            "the Vulkan runtimes compute in fp32 only (asked for {precision})"
+            "the Vulkan runtime computes in fp32 only (asked for {precision})"
         )));
     }
     let index: usize = device
@@ -238,35 +210,29 @@ pub fn load(
         .iter()
         .find(|d| d.index == index)
         .ok_or_else(|| VkError::Arg(format!("no Vulkan device {device}")))?;
-    let pick = s
-        .backends
-        .iter()
-        .zip(&s.served)
-        .filter(|(b, idx)| {
-            idx.contains(&index) && opts.backend.as_deref().is_none_or(|w| w == b.id())
-        })
-        .map(|(b, _)| b)
-        .next()
-        .ok_or_else(|| {
-            VkError::Load(match &opts.backend {
-                Some(b) if !s.backends.iter().any(|x| x.id() == b) => {
-                    format!("this Vulkan pack has no {b} runtime")
-                }
-                Some(b) => format!("{b} cannot run on {} ({device})", dev.name),
-                None => format!("no runtime of this pack runs on {} ({device})", dev.name),
-            })
-        })?;
-    if !pick.engines().contains(&engine) {
+    if let Some(b) = opts.backend.as_deref().filter(|&b| b != NCNN) {
         return Err(VkError::Load(format!(
-            "{} has no {engine} loader",
-            pick.id()
+            "this Vulkan pack has no {b} runtime"
         )));
     }
-    let missing = crate::backend::missing_files(pick.id(), engine, model_dir);
+    if !s.ncnn {
+        return Err(VkError::Load(format!(
+            "this Vulkan pack has no {NCNN} runtime"
+        )));
+    }
+    if !s.served.contains(&index) {
+        return Err(VkError::Load(format!(
+            "{NCNN} cannot run on {} ({device})",
+            dev.name
+        )));
+    }
+    if crate::backend::model_files(engine).is_none() {
+        return Err(VkError::Load(format!("{NCNN} has no {engine} loader")));
+    }
+    let missing = crate::backend::missing_files(engine, model_dir);
     if !missing.is_empty() {
         return Err(VkError::Load(format!(
-            "{} {engine}: {} lacks {}",
-            pick.id(),
+            "{NCNN} {engine}: {} lacks {}",
             model_dir.display(),
             missing.join(", ")
         )));
@@ -274,15 +240,14 @@ pub fn load(
     let budget = opts.patch_budget.unwrap_or(512);
     let info = recognizer_info(engine, index.min(255) as u8, budget)?;
     let t0 = Instant::now();
-    let rec = pick
-        .load(&LoadRequest {
-            engine,
-            model_dir,
-            device: dev,
-            opts,
-            info,
-        })
-        .map_err(VkError::Load)?;
+    let rec = load_ncnn(&LoadRequest {
+        engine,
+        model_dir,
+        device: dev,
+        opts,
+        info,
+    })
+    .map_err(VkError::Load)?;
     Ok(Handle {
         info: LoadInfo {
             engine: engine.into(),
@@ -290,11 +255,20 @@ pub fn load(
             device: device.into(),
             batch: rec.batch() as u32,
             load_seconds: t0.elapsed().as_secs_f64(),
-            torch: pick.version(),
+            torch: versions(s),
             io: 0,
             weights: 0,
         },
         rec,
-        runtime: pick.id(),
     })
+}
+
+#[cfg(feature = "ncnn")]
+fn load_ncnn(req: &LoadRequest<'_>) -> Result<Box<dyn VkRecognizer>, String> {
+    crate::ncnn::load(req)
+}
+
+#[cfg(not(feature = "ncnn"))]
+fn load_ncnn(_req: &LoadRequest<'_>) -> Result<Box<dyn VkRecognizer>, String> {
+    Err(format!("this Vulkan pack has no {NCNN} runtime"))
 }

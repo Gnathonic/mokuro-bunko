@@ -1,25 +1,21 @@
 //! The Vulkan route (docs/rust-port/VULKAN.md): GPUs no compiled libtorch package covers
 //! read with the **Vulkan backend pack** (`<storage>/backends/vulkan-*`, crate
-//! `bunko-vulkan`), whose runtime is ncnn. The selection below works over a list of
-//! runtimes, so the pack may carry more than one; today it carries only ncnn.
+//! `bunko-vulkan`) and its one runtime, ncnn.
 //!
 //! * Where: with `ocr.backend: auto` only on a GPU the libtorch pack does not list (a
-//!   card libtorch covers reads in libtorch's formats alone: the Vulkan runtimes are no
-//!   candidate there, no fallback, and nothing of theirs is fetched); with
-//!   `ocr.backend: vulkan` on every GPU the pack serves, in `ocr.vulkan_backends` order.
-//! * Candidates: every runtime that can drive the GPU (the first as plain `fp32`, the
-//!   others as `fp32@<runtime>`); the machine's benchmark measures them and the fastest
-//!   is used (bunko-sched `needs_bench`).
-//! * Per (device, engine) the first runtime of `ocr.vulkan_backends` that loads **and
-//!   passes the self-test** (the engine's golden crops read into the golden texts) is
-//!   used ([`select`]). Verdicts are cached in `<backends>/vulkan-state.json`, keyed by
-//!   runtime, pack, driver, device UUID and model files: a machine tests once per change.
-//! * Crash safety: a marker is written before a runtime loads, self-tests and reads its
-//!   first batch, and cleared after. A marker left by a process that died demotes that
-//!   runtime on that device at the next start.
-//! * A read that fails during a volume demotes the runtime on that device and the same
-//!   read is retried on the next runtime ([`VulkanRecognizer`]); with none left the
-//!   session falls back to the CPU (the caller's GPU→CPU fallback), saying why.
+//!   card libtorch covers reads in libtorch's formats alone: ncnn is no candidate there,
+//!   no fallback, and nothing of its is fetched); with `ocr.backend: vulkan` on every GPU
+//!   the pack serves.
+//! * Per (device, engine) ncnn is used when it loads **and passes the self-test** (the
+//!   engine's golden crops read into the golden texts) ([`select`]); otherwise the device
+//!   has no Vulkan route and the session's GPU→CPU fallback decides. Verdicts are cached
+//!   in `<backends>/vulkan-state.json`, keyed by runtime, pack, driver, device UUID and
+//!   model files: a machine tests once per change.
+//! * Crash safety: a marker is written before ncnn loads, self-tests and reads its first
+//!   batch, and cleared after. A marker left by a process that died demotes ncnn on that
+//!   device at the next start.
+//! * A read that fails during a volume demotes ncnn on that device ([`VulkanRecognizer`])
+//!   and the session falls back to the CPU (the caller's GPU→CPU fallback), saying why.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -44,19 +40,10 @@ pub const GOLDEN_BUDGET: u32 = 512;
 pub const PACK_ENV: &str = "MOKURO_VULKAN_PACK";
 /// The verdict cache and crash markers, in the first backends directory.
 pub const STATE_FILE: &str = "vulkan-state.json";
-/// `ocr.vulkan_backends` when unset.
-pub const DEFAULT_ORDER: &[&str] = &["ncnn"];
-
-// ---------------------------------------------------------------------------
-// Candidates
-
-/// The backend-qualified format of a runtime: `fp32@ncnn`.
-pub fn qualified(runtime: &str) -> &'static str {
-    match runtime {
-        "ncnn" => "fp32@ncnn",
-        _ => "fp32",
-    }
-}
+/// The pack's runtime: what the host asks `bt_load` for (`LoadOptions.backend`) and what
+/// a device's `backends` names when the runtime serves it. A pack from before 0.8.1 also
+/// carries WebGPU, which is never asked for.
+pub const RUNTIME: &str = "ncnn";
 
 // ---------------------------------------------------------------------------
 // Verdicts and crash markers
@@ -254,10 +241,10 @@ impl VerdictStore {
         self.read().verdicts
     }
 
-    fn mark(&self, key: &str, c: &Candidate, engine: &str, device: &str, stage: &str) {
+    fn mark(&self, key: &str, engine: &str, device: &str, stage: &str) {
         let m = Marker {
             key: key.to_string(),
-            runtime: c.runtime.clone(),
+            runtime: RUNTIME.to_string(),
             engine: engine.to_string(),
             device: device.to_string(),
             stage: stage.to_string(),
@@ -361,7 +348,7 @@ impl Golden {
 // ---------------------------------------------------------------------------
 // Selection
 
-/// A loaded recognizer of one runtime (the pack's handle; fakes in tests).
+/// A loaded recognizer (the pack's handle; fakes in tests).
 pub trait Reader: Send + Sync {
     fn read(
         &self,
@@ -371,11 +358,10 @@ pub trait Reader: Send + Sync {
     fn batch(&self) -> usize;
 }
 
-/// Loads an engine with a runtime (the pack; fakes in tests).
+/// Loads an engine with ncnn (the pack; fakes in tests).
 pub trait Loader: Send + Sync {
     fn load(
         &self,
-        runtime: &str,
         engine: &str,
         device: &str,
         model_dir: &Path,
@@ -405,18 +391,17 @@ impl Reader for PackReader {
 impl Loader for Pack {
     fn load(
         &self,
-        runtime: &str,
         engine: &str,
         device: &str,
         model_dir: &Path,
         opts: &LoadOptions,
     ) -> Result<Box<dyn Reader>, String> {
         let mut o = opts.clone();
-        o.backend = Some(runtime.to_string());
+        o.backend = Some(RUNTIME.to_string());
         let handle = Pack::load(self, engine, model_dir, "fp32", device, &o)?;
         let li = handle.info()?;
         info!(
-            "{engine} on {device} with {runtime} ({}) loaded in {:.1}s",
+            "{engine} on {device} with {RUNTIME} ({}) loaded in {:.1}s",
             li.torch, li.load_seconds
         );
         Ok(Box::new(PackReader {
@@ -426,20 +411,18 @@ impl Loader for Pack {
     }
 }
 
-/// One runtime that may serve a (device, engine).
+/// ncnn for a (device, engine): where its graphs are and its verdict's key.
 #[derive(Clone, Debug)]
 pub struct Candidate {
-    pub runtime: String,
-    /// The runtime's graphs of the engine; None when they are not here.
+    /// ncnn's graphs of the engine; None when they are not here.
     pub model_dir: Option<PathBuf>,
     /// The verdict cache key ([`verdict_key`]).
     pub key: String,
 }
 
-/// The cache key of a runtime's verdict: runtime, pack, driver, device UUID, engine and
-/// a fingerprint of the model files (sizes and modification times).
+/// The cache key of ncnn's verdict: runtime, pack, driver, device UUID, engine and a
+/// fingerprint of the model files (sizes and modification times).
 pub fn verdict_key(
-    runtime: &str,
     pack: &str,
     dev: &DeviceEntry,
     engine: &str,
@@ -469,164 +452,129 @@ pub fn verdict_key(
         }
     }
     format!(
-        "{runtime}|{pack}|{}|{}|{engine}|{h:016x}",
+        "{RUNTIME}|{pack}|{}|{}|{engine}|{h:016x}",
         dev.driver.as_deref().unwrap_or(""),
         dev.uuid.as_deref().unwrap_or(&dev.id)
     )
 }
 
-/// What [`select`] chose.
-pub struct Selected {
-    pub runtime: String,
-    pub reader: Box<dyn Reader>,
-    pub key: String,
-}
-
-/// The first candidate (in order) that is not excluded, has its files, has no failed
-/// verdict, loads and passes the self-test (unless it passed before under the same key).
-/// `Err`: why each candidate was not used.
+/// ncnn on `device` for `engine`, when its files are here, it has no failed verdict, it
+/// loads and it passes the self-test (unless it passed before under the same key).
+/// `Err`: why not.
 #[allow(clippy::too_many_arguments)]
 pub fn select(
     loader: &dyn Loader,
     store: &VerdictStore,
-    candidates: &[Candidate],
-    exclude: &[String],
+    c: &Candidate,
     engine: &str,
     device: &DeviceEntry,
     pack_device: &str,
     opts: &LoadOptions,
     golden: Option<&Golden>,
-) -> Result<Selected, Vec<String>> {
-    let mut why = Vec::new();
-    for c in candidates {
-        if exclude.contains(&c.runtime) {
-            why.push(format!(
-                "{}: failed on this device during this run",
-                c.runtime
-            ));
-            continue;
-        }
-        let Some(dir) = &c.model_dir else {
-            why.push(format!("{}: its {engine} files are not here", c.runtime));
-            continue;
-        };
-        let cached = store.verdict(&c.key);
-        if let Some(v) = cached.as_ref().filter(|v| !v.pass) {
-            why.push(format!("{}: {}", c.runtime, v.reason));
-            continue;
-        }
-        let fail = |reason: String| {
-            store.record(
-                &c.key,
-                Verdict {
-                    pass: false,
-                    reason: reason.clone(),
-                    runtime: c.runtime.clone(),
-                    engine: engine.to_string(),
-                    device: device.name.clone(),
-                    at: now(),
-                },
-            );
-            format!("{}: {reason}", c.runtime)
-        };
-        // The goldens are read at GOLDEN_BUDGET: a recognizer for another patch budget is
-        // self-tested by a load at that budget first (the verdict is the runtime's on this
-        // device, whatever the budget).
-        let golden_opts = opts
-            .patch_budget
-            .filter(|&b| b != GOLDEN_BUDGET)
-            .map(|_| LoadOptions {
-                patch_budget: Some(GOLDEN_BUDGET),
-                ..opts.clone()
-            });
-        let pass = |g: &Golden| {
-            store.record(
-                &c.key,
-                Verdict {
-                    pass: true,
-                    reason: format!("self-test passed ({} crops)", g.crops.len()),
-                    runtime: c.runtime.clone(),
-                    engine: engine.to_string(),
-                    device: device.name.clone(),
-                    at: now(),
-                },
-            );
-        };
-        if cached.is_none()
-            && let (Some(g), Some(gopts)) = (golden, &golden_opts)
-        {
-            store.mark(&c.key, c, engine, &device.name, "self-testing");
-            let checked = loader
-                .load(&c.runtime, engine, pack_device, dir, gopts)
-                .map_err(|e| format!("could not load: {e}"))
-                .and_then(|r| g.check(r.as_ref()));
-            if let Err(e) = checked {
-                store.unmark(&c.key);
-                why.push(fail(e));
-                continue;
-            }
-            pass(g);
-        }
-        store.mark(&c.key, c, engine, &device.name, "loading");
-        let reader = match loader.load(&c.runtime, engine, pack_device, dir, opts) {
-            Ok(r) => r,
-            Err(e) => {
-                store.unmark(&c.key);
-                // A pack from before 0.8.0 reads hayai-nova at patch budget 512 only: the
-                // pack is to update, the runtime is fine on this device (no verdict).
-                if crate::torch::is_pack_budget_refusal(&e) {
-                    why.push(format!("{}: could not load: {e}", c.runtime));
-                } else {
-                    why.push(fail(format!("could not load: {e}")));
-                }
-                continue;
-            }
-        };
-        if cached.is_none() {
-            match golden {
-                Some(g) if golden_opts.is_none() => {
-                    store.mark(&c.key, c, engine, &device.name, "self-testing");
-                    if let Err(e) = g.check(reader.as_ref()) {
-                        store.unmark(&c.key);
-                        why.push(fail(e));
-                        continue;
-                    }
-                    pass(g);
-                }
-                Some(_) => {} // self-tested above, at GOLDEN_BUDGET
-                None => warn!(
-                    "{engine} on {} with {}: no self-test file, not verified",
-                    device.name, c.runtime
-                ),
-            }
-        }
-        // The marker stays until the first batch of a volume is read (`VulkanRecognizer`).
-        store.mark(&c.key, c, engine, &device.name, "reading its first batch");
-        return Ok(Selected {
-            runtime: c.runtime.clone(),
-            reader,
-            key: c.key.clone(),
-        });
+) -> Result<Box<dyn Reader>, String> {
+    let Some(dir) = &c.model_dir else {
+        return Err(format!("its {engine} files are not here"));
+    };
+    let cached = store.verdict(&c.key);
+    if let Some(v) = cached.as_ref().filter(|v| !v.pass) {
+        return Err(v.reason.clone());
     }
-    Err(why)
+    let fail = |reason: String| {
+        store.record(
+            &c.key,
+            Verdict {
+                pass: false,
+                reason: reason.clone(),
+                runtime: RUNTIME.to_string(),
+                engine: engine.to_string(),
+                device: device.name.clone(),
+                at: now(),
+            },
+        );
+        reason
+    };
+    // The goldens are read at GOLDEN_BUDGET: a recognizer for another patch budget is
+    // self-tested by a load at that budget first (the verdict is ncnn's on this device,
+    // whatever the budget).
+    let golden_opts = opts
+        .patch_budget
+        .filter(|&b| b != GOLDEN_BUDGET)
+        .map(|_| LoadOptions {
+            patch_budget: Some(GOLDEN_BUDGET),
+            ..opts.clone()
+        });
+    let pass = |g: &Golden| {
+        store.record(
+            &c.key,
+            Verdict {
+                pass: true,
+                reason: format!("self-test passed ({} crops)", g.crops.len()),
+                runtime: RUNTIME.to_string(),
+                engine: engine.to_string(),
+                device: device.name.clone(),
+                at: now(),
+            },
+        );
+    };
+    if cached.is_none()
+        && let (Some(g), Some(gopts)) = (golden, &golden_opts)
+    {
+        store.mark(&c.key, engine, &device.name, "self-testing");
+        let checked = loader
+            .load(engine, pack_device, dir, gopts)
+            .map_err(|e| format!("could not load: {e}"))
+            .and_then(|r| g.check(r.as_ref()));
+        if let Err(e) = checked {
+            store.unmark(&c.key);
+            return Err(fail(e));
+        }
+        pass(g);
+    }
+    store.mark(&c.key, engine, &device.name, "loading");
+    let reader = match loader.load(engine, pack_device, dir, opts) {
+        Ok(r) => r,
+        Err(e) => {
+            store.unmark(&c.key);
+            // A pack from before 0.8.0 reads hayai-nova at patch budget 512 only: the
+            // pack is to update, ncnn is fine on this device (no verdict).
+            return Err(if crate::torch::is_pack_budget_refusal(&e) {
+                format!("could not load: {e}")
+            } else {
+                fail(format!("could not load: {e}"))
+            });
+        }
+    };
+    if cached.is_none() {
+        match golden {
+            Some(g) if golden_opts.is_none() => {
+                store.mark(&c.key, engine, &device.name, "self-testing");
+                if let Err(e) = g.check(reader.as_ref()) {
+                    store.unmark(&c.key);
+                    return Err(fail(e));
+                }
+                pass(g);
+            }
+            Some(_) => {} // self-tested above, at GOLDEN_BUDGET
+            None => warn!(
+                "{engine} on {} with {RUNTIME}: no self-test file, not verified",
+                device.name
+            ),
+        }
+    }
+    // The marker stays until the first batch of a volume is read (`VulkanRecognizer`).
+    store.mark(&c.key, engine, &device.name, "reading its first batch");
+    Ok(reader)
 }
 
-/// Demote `runtime` (a read failed during a volume).
-pub fn demote(
-    store: &VerdictStore,
-    key: &str,
-    runtime: &str,
-    engine: &str,
-    device: &str,
-    why: &str,
-) {
+/// Demote ncnn on a device (a read failed during a volume).
+pub fn demote(store: &VerdictStore, key: &str, engine: &str, device: &str, why: &str) {
     store.unmark(key);
     store.record(
         key,
         Verdict {
             pass: false,
             reason: format!("failed while reading: {why}"),
-            runtime: runtime.to_string(),
+            runtime: RUNTIME.to_string(),
             engine: engine.to_string(),
             device: device.to_string(),
             at: now(),
@@ -646,9 +594,8 @@ pub struct Report {
     pub pack: Option<String>,
     /// Why there is no pack (not installed, failed to open).
     pub error: Option<String>,
-    pub order: Vec<String>,
     pub warnings: Vec<String>,
-    /// Runtimes a crash demoted at this start.
+    /// Devices where a crash demoted ncnn at this start.
     pub crashes: Vec<Verdict>,
     pub devices: Vec<DeviceReport>,
 }
@@ -668,7 +615,7 @@ pub struct DeviceReport {
 pub struct RuntimeStatus {
     pub runtime: String,
     pub engine: &'static str,
-    /// `candidate` or `skipped`.
+    /// `candidate` (ncnn reads there) or `skipped`.
     pub status: &'static str,
     pub reason: String,
 }
@@ -855,16 +802,18 @@ impl VulkanBackend {
             .collect()
     }
 
-    /// The candidates of `engine` on `dev`, in `order` (`ocr.vulkan_backends`), runtimes
-    /// the device does not list left out. `model_dir(runtime)` is where its files are.
-    pub fn candidates(
+    /// ncnn for `engine` on `dev`, when the pack's ncnn serves the device (`model_dir` is
+    /// where its graphs are).
+    pub fn candidate(
         &self,
-        order: &[String],
         engine: &str,
         dev: &DeviceEntry,
         golden: Option<&Path>,
-        model_dir: impl Fn(&str) -> Option<PathBuf>,
-    ) -> Vec<Candidate> {
+        model_dir: Option<PathBuf>,
+    ) -> Option<Candidate> {
+        if !dev.backends.iter().any(|b| b == RUNTIME) {
+            return None;
+        }
         // The goldens are part of what a verdict proved: new goldens, new tests.
         let pack = format!(
             "{}@{}@{}",
@@ -872,64 +821,43 @@ impl VulkanBackend {
             pack_stamp(&self.pack.dir),
             golden.map(file_stamp).unwrap_or_default()
         );
-        order
-            .iter()
-            .filter(|r| dev.backends.contains(r))
-            .map(|r| {
-                let dir = model_dir(r);
-                Candidate {
-                    runtime: r.clone(),
-                    key: verdict_key(r, &pack, dev, engine, dir.as_deref()),
-                    model_dir: dir,
-                }
-            })
-            .collect()
+        Some(Candidate {
+            key: verdict_key(&pack, dev, engine, model_dir.as_deref()),
+            model_dir,
+        })
     }
 
-    /// The shared recognizer of `engine` on pack device `dev` (selecting a runtime,
-    /// self-testing it), kept while anyone holds it.
+    /// The shared recognizer of `engine` on pack device `dev` (self-testing ncnn there),
+    /// kept while anyone holds it.
     #[allow(clippy::too_many_arguments)]
     pub fn recognizer(
         self: &Arc<Self>,
         engine: &'static str,
         dev: &DeviceEntry,
-        candidates: Vec<Candidate>,
+        candidate: Candidate,
         opts: LoadOptions,
         golden: Option<Golden>,
         info: RecognizerInfo,
     ) -> Result<Arc<VulkanRecognizer>, String> {
         let budget = opts.patch_budget.unwrap_or(0);
-        let first = candidates
-            .first()
-            .map(|c| c.runtime.clone())
-            .unwrap_or_default();
-        let k = (engine.to_string(), format!("{}/{first}", dev.id), budget);
+        let k = (engine.to_string(), dev.id.clone(), budget);
         let mut map = self.loaded.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(r) = map.get(&k).and_then(Weak::upgrade) {
             return Ok(r);
         }
         let r = Arc::new(VulkanRecognizer::start(
-            self.pack.clone(),
+            self.pack.as_ref(),
             self.store.clone(),
             engine,
             dev,
-            candidates,
+            candidate,
             opts,
-            golden,
+            golden.as_ref(),
             info,
         )?);
         map.retain(|_, w| w.strong_count() > 0);
         map.insert(k, Arc::downgrade(&r));
         Ok(r)
-    }
-
-    /// The runtime each loaded recognizer reads with (the admin panel, doctor).
-    pub fn active(&self) -> Vec<(String, String, String)> {
-        let map = self.loaded.lock().unwrap_or_else(|p| p.into_inner());
-        map.values()
-            .filter_map(Weak::upgrade)
-            .map(|r| (r.engine.to_string(), r.dev.name.clone(), r.runtime()))
-            .collect()
     }
 }
 
@@ -954,89 +882,50 @@ fn file_stamp(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-struct Current {
-    runtime: Arc<str>,
-    reader: Arc<dyn Reader>,
-    key: Arc<str>,
-    /// Runtimes that failed while reading in this process.
-    failed: Vec<String>,
-}
-
-/// A recognizer on a Vulkan GPU: reads with the selected runtime and moves to the next
-/// one when a read fails.
+/// A recognizer on a Vulkan GPU: reads with ncnn. A read that fails demotes ncnn on the
+/// device and returns the error (the session's GPU→CPU fallback takes over).
 pub struct VulkanRecognizer {
-    loader: Arc<dyn Loader>,
     store: Arc<VerdictStore>,
     engine: &'static str,
     dev: DeviceEntry,
-    candidates: Vec<Candidate>,
-    opts: LoadOptions,
-    golden: Option<Golden>,
     info: RecognizerInfo,
+    reader: Box<dyn Reader>,
+    key: String,
     /// The crash marker is still up (cleared after the first batch, checked lock-free).
     first: AtomicBool,
-    current: Mutex<Current>,
+    /// A read failed and ncnn was demoted (once per recognizer).
+    demoted: AtomicBool,
 }
 
 impl VulkanRecognizer {
-    /// Select a runtime among `candidates` with `loader` and wrap it (what
+    /// Load ncnn for `candidate` with `loader`, self-test it and wrap it (what
     /// [`VulkanBackend::recognizer`] does with the pack).
     #[allow(clippy::too_many_arguments)]
     pub fn start(
-        loader: Arc<dyn Loader>,
+        loader: &dyn Loader,
         store: Arc<VerdictStore>,
         engine: &'static str,
         dev: &DeviceEntry,
-        candidates: Vec<Candidate>,
+        candidate: Candidate,
         opts: LoadOptions,
-        golden: Option<Golden>,
+        golden: Option<&Golden>,
         info: RecognizerInfo,
     ) -> Result<VulkanRecognizer, String> {
-        let sel = select(
-            loader.as_ref(),
-            &store,
-            &candidates,
-            &[],
-            engine,
-            dev,
-            &dev.id,
-            &opts,
-            golden.as_ref(),
+        let reader = select(
+            loader, &store, &candidate, engine, dev, &dev.id, &opts, golden,
         )
-        .map_err(|why| {
-            format!(
-                "no Vulkan runtime runs {engine} on {}: {}",
-                dev.name,
-                why.join("; ")
-            )
-        })?;
-        info!("{engine} on {} reads with {}", dev.name, sel.runtime);
+        .map_err(|why| format!("{RUNTIME} does not run {engine} on {}: {why}", dev.name))?;
+        info!("{engine} on {} reads with {RUNTIME}", dev.name);
         Ok(VulkanRecognizer {
-            loader,
             store,
             engine,
             dev: dev.clone(),
-            candidates,
-            opts,
-            golden,
             info,
+            reader,
+            key: candidate.key,
             first: AtomicBool::new(true),
-            current: Mutex::new(Current {
-                runtime: Arc::from(sel.runtime),
-                reader: Arc::from(sel.reader),
-                key: Arc::from(sel.key),
-                failed: Vec::new(),
-            }),
+            demoted: AtomicBool::new(false),
         })
-    }
-
-    /// The runtime reading now.
-    pub fn runtime(&self) -> String {
-        self.current
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .runtime
-            .to_string()
     }
 
     fn read_crops(&self, crops: &[&Rgb], caps: Option<&[u32]>) -> Result<Vec<String>, VlmError> {
@@ -1044,63 +933,22 @@ impl VulkanRecognizer {
             .iter()
             .map(|c| (c.data.as_slice(), c.width as u32, c.height as u32))
             .collect();
-        loop {
-            let (reader, key, runtime) = {
-                let c = self.current.lock().unwrap_or_else(|p| p.into_inner());
-                (
-                    Arc::clone(&c.reader),
-                    Arc::clone(&c.key),
-                    Arc::clone(&c.runtime),
-                )
-            };
-            match reader.read(&raw, caps) {
-                Ok(t) => {
-                    if self.first.load(Ordering::Acquire) {
-                        let c = self.current.lock().unwrap_or_else(|p| p.into_inner());
-                        if self.first.load(Ordering::Relaxed) && c.key == key {
-                            self.first.store(false, Ordering::Release);
-                            self.store.unmark(&key);
-                        }
-                    }
-                    return Ok(t);
+        match self.reader.read(&raw, caps) {
+            Ok(t) => {
+                if self.first.swap(false, Ordering::AcqRel) {
+                    self.store.unmark(&self.key);
                 }
-                Err(e) => {
+                Ok(t)
+            }
+            Err(e) => {
+                if !self.demoted.swap(true, Ordering::AcqRel) {
                     warn!(
-                        "{} on {} with {runtime} failed ({e}); trying the next runtime",
+                        "{} on {} with {RUNTIME} failed ({e}): demoted on this device",
                         self.engine, self.dev.name
                     );
-                    demote(&self.store, &key, &runtime, self.engine, &self.dev.name, &e);
-                    let mut c = self.current.lock().unwrap_or_else(|p| p.into_inner());
-                    if c.key != key {
-                        continue; // another thread moved on already
-                    }
-                    c.failed.push(runtime.to_string());
-                    let sel = select(
-                        self.loader.as_ref(),
-                        &self.store,
-                        &self.candidates,
-                        &c.failed,
-                        self.engine,
-                        &self.dev,
-                        &self.dev.id,
-                        &self.opts,
-                        self.golden.as_ref(),
-                    )
-                    .map_err(|why| {
-                        VlmError::Runtime(format!(
-                            "{e}; no other Vulkan runtime: {}",
-                            why.join("; ")
-                        ))
-                    })?;
-                    info!(
-                        "{} on {} now reads with {}",
-                        self.engine, self.dev.name, sel.runtime
-                    );
-                    c.runtime = Arc::from(sel.runtime);
-                    c.reader = Arc::from(sel.reader);
-                    c.key = Arc::from(sel.key);
-                    self.first.store(true, Ordering::Release);
+                    demote(&self.store, &self.key, self.engine, &self.dev.name, &e);
                 }
+                Err(VlmError::Runtime(format!("{RUNTIME}: {e}")))
             }
         }
     }
@@ -1191,13 +1039,12 @@ mod tests {
         }
     }
 
-    /// Runtimes by name.
-    struct Fakes(Vec<(&'static str, Arc<Fake>)>);
+    /// The pack's ncnn, faked.
+    struct Ncnn(Arc<Fake>);
 
-    impl Loader for Fakes {
+    impl Loader for Ncnn {
         fn load(
             &self,
-            runtime: &str,
             _engine: &str,
             _device: &str,
             _model_dir: &Path,
@@ -1207,7 +1054,7 @@ mod tests {
                 opts.backend.is_none(),
                 "the pack sets the backend, not the caller"
             );
-            let f = &self.0.iter().find(|(n, _)| *n == runtime).unwrap().1;
+            let f = &self.0;
             f.loads.fetch_add(1, Ordering::SeqCst);
             f.budgets.lock().unwrap().push(opts.patch_budget);
             if let Some(e) = &f.load_err {
@@ -1248,141 +1095,124 @@ mod tests {
             arch: "1002:67df".into(),
             driver: Some("radv Mesa 25.2".into()),
             uuid: Some("00000000030000000000000000000000".into()),
-            backends: vec!["ncnn".into(), "other".into()],
+            backends: vec!["ncnn".into()],
             formats: vec!["fp32".into()],
             ..Default::default()
         }
     }
 
-    fn cands(dir: &Path) -> Vec<Candidate> {
-        ["ncnn", "other"]
-            .iter()
-            .map(|r| Candidate {
-                runtime: r.to_string(),
-                model_dir: Some(dir.to_path_buf()),
-                key: verdict_key(r, "pack", &dev(), "hayai-nova", Some(dir)),
-            })
-            .collect()
-    }
-
-    fn pick(
-        fakes: &Fakes,
-        store: &VerdictStore,
-        c: &[Candidate],
-        g: Option<&Golden>,
-    ) -> Result<Selected, Vec<String>> {
-        select(
-            fakes,
-            store,
-            c,
-            &[],
-            "hayai-nova",
-            &dev(),
-            "gpu:0",
-            &LoadOptions::default(),
-            g,
-        )
-    }
-
-    #[test]
-    fn the_first_runtime_that_passes_its_self_test_is_used_and_remembered() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = VerdictStore::new(tmp.path().join(STATE_FILE));
-        let (ncnn, other) = (Fake::new("こんにちは"), Fake::new("こんにちは"));
-        let fakes = Fakes(vec![("ncnn", ncnn.clone()), ("other", other.clone())]);
-        let c = cands(tmp.path());
-        let g = golden("こんにちは");
-        let s = pick(&fakes, &store, &c, Some(&g)).unwrap();
-        assert_eq!(s.runtime, "ncnn");
-        assert_eq!(ncnn.reads.load(Ordering::SeqCst), 1, "self-tested once");
-        assert!(store.verdict(&c[0].key).unwrap().pass);
-        assert_eq!(other.loads.load(Ordering::SeqCst), 0, "never tried");
-        // Again (a new session): no second self-test under the same key.
-        let s = pick(&fakes, &store, &c, Some(&g)).unwrap();
-        assert_eq!(s.runtime, "ncnn");
-        assert_eq!(ncnn.reads.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn a_self_test_mismatch_hands_over_to_the_next_runtime_for_good() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = VerdictStore::new(tmp.path().join(STATE_FILE));
-        let (ncnn, other) = (Fake::new(""), Fake::new("おはよう"));
-        let fakes = Fakes(vec![("ncnn", ncnn.clone()), ("other", other.clone())]);
-        let c = cands(tmp.path());
-        let g = golden("おはよう");
-        let s = pick(&fakes, &store, &c, Some(&g)).unwrap();
-        assert_eq!(s.runtime, "other");
-        let v = store.verdict(&c[0].key).unwrap();
-        assert!(
-            !v.pass && v.reason.contains("self-test: 1/1 crops"),
-            "{v:?}"
-        );
-        // The failed runtime is not loaded again.
-        let s = pick(&fakes, &store, &c, Some(&g)).unwrap();
-        assert_eq!(s.runtime, "other");
-        assert_eq!(ncnn.loads.load(Ordering::SeqCst), 1);
-        // ... until something under the key changes (a driver update: a new key).
-        let mut d = dev();
-        d.driver = Some("radv Mesa 25.3".into());
-        let k = verdict_key("ncnn", "pack", &d, "hayai-nova", Some(tmp.path()));
-        assert_ne!(k, c[0].key);
-        assert!(store.verdict(&k).is_none());
-    }
-
-    #[test]
-    fn load_failures_fall_through_and_all_failing_says_why() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = VerdictStore::new(tmp.path().join(STATE_FILE));
-        let ncnn = Arc::new(Fake {
-            load_err: Some("vkCreateDevice failed".into()),
-            ..Arc::into_inner(Fake::new("x")).unwrap()
-        });
-        let other = Fake::new("wrong");
-        let fakes = Fakes(vec![("ncnn", ncnn), ("other", other)]);
-        let mut c = cands(tmp.path());
-        let err = match pick(&fakes, &store, &c, Some(&golden("right"))) {
-            Ok(_) => panic!("both runtimes are broken"),
-            Err(e) => e,
-        };
-        assert!(
-            err[0].starts_with("ncnn: could not load: vkCreateDevice"),
-            "{err:?}"
-        );
-        assert!(err[1].starts_with("other: self-test"), "{err:?}");
-        // Missing files are a reason too, not a verdict.
-        c[0].model_dir = None;
-        c[0].key = "other".into();
-        let err = match pick(&fakes, &store, &c, None) {
-            Ok(_) => panic!(),
-            Err(e) => e,
-        };
-        assert!(err[0].contains("files are not here"), "{err:?}");
-        assert!(store.verdict("other").is_none());
+    fn cand(dir: &Path) -> Candidate {
+        Candidate {
+            model_dir: Some(dir.to_path_buf()),
+            key: verdict_key("pack", &dev(), "hayai-nova", Some(dir)),
+        }
     }
 
     fn pick_at(
-        fakes: &Fakes,
+        f: &Arc<Fake>,
         store: &VerdictStore,
-        c: &[Candidate],
+        c: &Candidate,
         g: Option<&Golden>,
-        budget: u32,
-    ) -> Result<Selected, Vec<String>> {
+        budget: Option<u32>,
+    ) -> Result<Box<dyn Reader>, String> {
         let opts = LoadOptions {
-            patch_budget: Some(budget),
+            patch_budget: budget,
             ..Default::default()
         };
         select(
-            fakes,
+            &Ncnn(f.clone()),
             store,
             c,
-            &[],
             "hayai-nova",
             &dev(),
             "gpu:0",
             &opts,
             g,
         )
+    }
+
+    fn pick(
+        f: &Arc<Fake>,
+        store: &VerdictStore,
+        c: &Candidate,
+        g: Option<&Golden>,
+    ) -> Result<Box<dyn Reader>, String> {
+        pick_at(f, store, c, g, None)
+    }
+
+    fn info() -> RecognizerInfo {
+        crate::torch::recognizer_info(
+            "hayai-nova",
+            bunko_vlm::Precision::Fp32,
+            bunko_vlm::Device::Gpu(0),
+            16,
+            512,
+        )
+    }
+
+    #[test]
+    fn ncnn_that_passes_its_self_test_is_used_and_remembered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VerdictStore::new(tmp.path().join(STATE_FILE));
+        let ncnn = Fake::new("こんにちは");
+        let c = cand(tmp.path());
+        let g = golden("こんにちは");
+        pick(&ncnn, &store, &c, Some(&g)).unwrap();
+        assert_eq!(ncnn.reads.load(Ordering::SeqCst), 1, "self-tested once");
+        let v = store.verdict(&c.key).unwrap();
+        assert!(v.pass && v.runtime == "ncnn", "{v:?}");
+        assert!(c.key.starts_with("ncnn|"), "the key format is unchanged");
+        // Again (a new session): no second self-test under the same key.
+        pick(&ncnn, &store, &c, Some(&g)).unwrap();
+        assert_eq!(ncnn.reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_self_test_mismatch_leaves_the_device_without_vulkan_until_the_key_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VerdictStore::new(tmp.path().join(STATE_FILE));
+        let ncnn = Fake::new("");
+        let c = cand(tmp.path());
+        let g = golden("おはよう");
+        let err = pick(&ncnn, &store, &c, Some(&g)).err().unwrap();
+        assert!(err.contains("self-test: 1/1 crops"), "{err}");
+        let v = store.verdict(&c.key).unwrap();
+        assert!(
+            !v.pass && v.reason.contains("self-test: 1/1 crops"),
+            "{v:?}"
+        );
+        // ncnn is not loaded again: the stored verdict answers.
+        let again = pick(&ncnn, &store, &c, Some(&g)).err().unwrap();
+        assert_eq!(again, v.reason);
+        assert_eq!(ncnn.loads.load(Ordering::SeqCst), 1);
+        // ... until something under the key changes (a driver update: a new key).
+        let mut d = dev();
+        d.driver = Some("radv Mesa 25.3".into());
+        let k = verdict_key("pack", &d, "hayai-nova", Some(tmp.path()));
+        assert_ne!(k, c.key);
+        assert!(store.verdict(&k).is_none());
+    }
+
+    #[test]
+    fn a_load_failure_says_why_and_missing_files_are_no_verdict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VerdictStore::new(tmp.path().join(STATE_FILE));
+        let ncnn = Arc::new(Fake {
+            load_err: Some("vkCreateDevice failed".into()),
+            ..Arc::into_inner(Fake::new("x")).unwrap()
+        });
+        let mut c = cand(tmp.path());
+        let err = pick(&ncnn, &store, &c, Some(&golden("right")))
+            .err()
+            .unwrap();
+        assert!(err.starts_with("could not load: vkCreateDevice"), "{err}");
+        assert!(!store.verdict(&c.key).unwrap().pass);
+        // Missing files are a reason too, not a verdict.
+        c.model_dir = None;
+        c.key = "other".into();
+        let err = pick(&ncnn, &store, &c, None).err().unwrap();
+        assert!(err.contains("files are not here"), "{err}");
+        assert!(store.verdict("other").is_none());
     }
 
     /// The goldens are read at 512: a recognizer for another budget self-tests a load at
@@ -1392,20 +1222,18 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store = VerdictStore::new(tmp.path().join(STATE_FILE));
         let ncnn = Fake::new("こんにちは");
-        let fakes = Fakes(vec![("ncnn", ncnn.clone()), ("other", Fake::new("x"))]);
-        let c = cands(tmp.path());
+        let c = cand(tmp.path());
         let g = golden("こんにちは");
-        let s = pick_at(&fakes, &store, &c, Some(&g), 256).unwrap();
-        assert_eq!(s.runtime, "ncnn");
+        pick_at(&ncnn, &store, &c, Some(&g), Some(256)).unwrap();
         assert_eq!(
             *ncnn.budgets.lock().unwrap(),
             vec![Some(GOLDEN_BUDGET), Some(256)]
         );
         assert_eq!(ncnn.reads.load(Ordering::SeqCst), 1, "self-tested once");
-        assert!(store.verdict(&c[0].key).unwrap().pass);
+        assert!(store.verdict(&c.key).unwrap().pass);
         // Then 384, and 512 itself: one load each, no second self-test.
-        pick_at(&fakes, &store, &c, Some(&g), 384).unwrap();
-        pick_at(&fakes, &store, &c, Some(&g), 512).unwrap();
+        pick_at(&ncnn, &store, &c, Some(&g), Some(384)).unwrap();
+        pick_at(&ncnn, &store, &c, Some(&g), Some(512)).unwrap();
         assert_eq!(
             *ncnn.budgets.lock().unwrap(),
             vec![Some(512), Some(256), Some(384), Some(512)]
@@ -1414,34 +1242,28 @@ mod tests {
     }
 
     /// A pack from before 0.8.0 refuses budgets other than 512: a reason, never a verdict
-    /// against the runtime (it still reads 512 on this device).
+    /// against ncnn (it still reads 512 on this device).
     #[test]
     fn an_old_packs_budget_refusal_is_no_verdict() {
         let tmp = tempfile::tempdir().unwrap();
         let store = VerdictStore::new(tmp.path().join(STATE_FILE));
-        let old = |text: &str| {
-            Arc::new(Fake {
-                budget_512_only: true,
-                ..Arc::into_inner(Fake::new(text)).unwrap()
-            })
-        };
-        let (ncnn, other) = (old("right"), old("right"));
-        let fakes = Fakes(vec![("ncnn", ncnn.clone()), ("other", other)]);
-        let c = cands(tmp.path());
+        let ncnn = Arc::new(Fake {
+            budget_512_only: true,
+            ..Arc::into_inner(Fake::new("right")).unwrap()
+        });
+        let c = cand(tmp.path());
         let g = golden("right");
-        let err = match pick_at(&fakes, &store, &c, Some(&g), 256) {
-            Ok(_) => panic!("an old pack reads 512 only"),
-            Err(e) => e,
-        };
+        let err = pick_at(&ncnn, &store, &c, Some(&g), Some(256))
+            .err()
+            .unwrap();
         assert!(
-            err[0].starts_with("ncnn: could not load: hayai-nova's ncnn graphs read patch budget"),
-            "{err:?}"
+            err.starts_with("could not load: hayai-nova's ncnn graphs read patch budget"),
+            "{err}"
         );
-        assert!(crate::torch::is_pack_budget_refusal(&err.join("; ")));
-        // The self-test at 512 passed; the refusal recorded nothing against the runtime.
-        assert!(store.verdict(&c[0].key).unwrap().pass);
-        let s = pick_at(&fakes, &store, &c, Some(&g), 512).unwrap();
-        assert_eq!(s.runtime, "ncnn");
+        assert!(crate::torch::is_pack_budget_refusal(&err));
+        // The self-test at 512 passed; the refusal recorded nothing against ncnn.
+        assert!(store.verdict(&c.key).unwrap().pass);
+        pick_at(&ncnn, &store, &c, Some(&g), Some(512)).unwrap();
     }
 
     #[test]
@@ -1463,16 +1285,14 @@ mod tests {
     }
 
     #[test]
-    fn a_crash_while_testing_demotes_that_runtime_at_the_next_start() {
+    fn a_crash_while_testing_demotes_ncnn_at_the_next_start() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join(STATE_FILE);
-        let c = cands(tmp.path());
+        let c = cand(tmp.path());
         // A process selected ncnn and died before its first batch: the marker stays.
         {
             let store = VerdictStore::new(path.clone());
-            let fakes = Fakes(vec![("ncnn", Fake::new("a")), ("other", Fake::new("a"))]);
-            let s = pick(&fakes, &store, &c, Some(&golden("a"))).unwrap();
-            assert_eq!(s.runtime, "ncnn");
+            pick(&Fake::new("a"), &store, &c, Some(&golden("a"))).unwrap();
             assert!(store.reap_crashes().is_empty(), "its own markers are live");
         }
         // The next process (a new token; on Linux the old pid is checked).
@@ -1480,14 +1300,16 @@ mod tests {
         let crashed = store.reap_crashes();
         assert_eq!(crashed.len(), 1, "{crashed:?}");
         assert!(crashed[0].reason.contains("reading its first batch"));
-        let fakes = Fakes(vec![("ncnn", Fake::new("a")), ("other", Fake::new("a"))]);
-        let s = pick(&fakes, &store, &c, Some(&golden("a"))).unwrap();
-        assert_eq!(s.runtime, "other");
+        assert_eq!(crashed[0].runtime, "ncnn");
+        let ncnn = Fake::new("a");
+        let err = pick(&ncnn, &store, &c, Some(&golden("a"))).err().unwrap();
+        assert!(err.contains("reading its first batch"), "{err}");
+        assert_eq!(ncnn.loads.load(Ordering::SeqCst), 0, "not loaded again");
         assert!(store.reap_crashes().is_empty(), "reaped once");
     }
 
     #[test]
-    fn a_read_failure_mid_volume_moves_to_the_next_runtime() {
+    fn a_read_failure_mid_volume_demotes_ncnn_and_fails_the_read() {
         let tmp = tempfile::tempdir().unwrap();
         let store = Arc::new(VerdictStore::new(tmp.path().join(STATE_FILE)));
         // ncnn passes its self-test (read 0) and its first page (read 1), then the
@@ -1496,107 +1318,51 @@ mod tests {
             read_err_after: Some(2),
             ..Arc::into_inner(Fake::new("a")).unwrap()
         });
-        let other = Fake::new("a");
-        let loader: Arc<dyn Loader> = Arc::new(Fakes(vec![
-            ("ncnn", ncnn.clone()),
-            ("other", other.clone()),
-        ]));
-        let c = cands(tmp.path());
-        let info = crate::torch::recognizer_info(
-            "hayai-nova",
-            bunko_vlm::Precision::Fp32,
-            bunko_vlm::Device::Gpu(0),
-            16,
-            512,
-        );
+        let c = cand(tmp.path());
+        let g = golden("a");
         let r = VulkanRecognizer::start(
-            loader,
+            &Ncnn(ncnn.clone()),
             store.clone(),
             "hayai-nova",
             &dev(),
             c.clone(),
             LoadOptions::default(),
-            Some(golden("a")),
-            info,
+            Some(&g),
+            info(),
         )
         .unwrap();
         let crop = Rgb::from_raw(2, 1, vec![0; 6]).unwrap();
         let lines = vec![CropSet::one(crop.clone()), CropSet::one(crop)];
-        assert_eq!(r.runtime(), "ncnn");
         assert_eq!(r.read(&lines, None).unwrap(), vec!["a", "a"]);
         let file = std::fs::read_to_string(tmp.path().join(STATE_FILE)).unwrap();
         assert!(!file.contains("first batch"), "marker cleared: {file}");
-        // The device is lost: the same read comes back from the other runtime.
-        assert_eq!(r.read(&lines, None).unwrap(), vec!["a", "a"]);
-        assert_eq!(r.runtime(), "other");
-        let v = store.verdict(&c[0].key).unwrap();
+        // The device is lost: the read fails (the session's CPU fallback takes over)
+        // and ncnn is demoted on this device.
+        let err = r.read(&lines, None).err().unwrap().to_string();
+        assert!(err.contains("VK_ERROR_DEVICE_LOST"), "{err}");
+        let v = store.verdict(&c.key).unwrap();
         assert!(
             !v.pass && v.reason.contains("VK_ERROR_DEVICE_LOST"),
             "{v:?}"
         );
-        assert_eq!(other.loads.load(Ordering::SeqCst), 1);
-    }
-
-    /// Processor finding #4: a benchmark tells formats apart by what reads, named as
-    /// the catalog names it, whatever was asked for. Plain `fp32` is the device's
-    /// default (the first runtime); any other runtime that reads is named, at the load
-    /// and after a failover midway through a successful read.
-    #[test]
-    fn a_benchmark_hears_the_runtime_that_reads_not_the_one_asked() {
-        use crate::session::ran_format;
-        let start = |ncnn: Arc<Fake>, other: Arc<Fake>, dir: &Path| {
-            let store = Arc::new(VerdictStore::new(dir.join(STATE_FILE)));
-            let loader: Arc<dyn Loader> = Arc::new(Fakes(vec![("ncnn", ncnn), ("other", other)]));
+        assert_eq!(
+            ncnn.loads.load(Ordering::SeqCst),
+            1,
+            "no reload, no other runtime"
+        );
+        // The next recognizer for the device does not start.
+        assert!(
             VulkanRecognizer::start(
-                loader,
+                &Ncnn(ncnn.clone()),
                 store,
                 "hayai-nova",
                 &dev(),
-                cands(dir),
+                c,
                 LoadOptions::default(),
-                Some(golden("a")),
-                crate::torch::recognizer_info(
-                    "hayai-nova",
-                    bunko_vlm::Precision::Fp32,
-                    bunko_vlm::Device::Gpu(0),
-                    16,
-                    512,
-                ),
+                Some(&g),
+                info(),
             )
-            .unwrap()
-        };
-        let no_ncnn = || {
-            Arc::new(Fake {
-                load_err: Some("no ncnn here".into()),
-                ..Arc::into_inner(Fake::new("a")).unwrap()
-            })
-        };
-        let lost_after_two = || {
-            Arc::new(Fake {
-                read_err_after: Some(2),
-                ..Arc::into_inner(Fake::new("a")).unwrap()
-            })
-        };
-        let crop = Rgb::from_raw(2, 1, vec![0; 6]).unwrap();
-        let lines = vec![CropSet::one(crop.clone()), CropSet::one(crop)];
-        let say = |r: &VulkanRecognizer| ran_format("fp32", Some("ncnn"), Some(&r.runtime()));
-
-        // At the load: ncnn will not start, the other runtime serves and is named.
-        let tmp = tempfile::tempdir().unwrap();
-        let r = start(no_ncnn(), Fake::new("a"), tmp.path());
-        assert_eq!(say(&r), "fp32@other");
-
-        // Midway: ncnn reads, then loses the device; the read that fails over succeeds.
-        let tmp = tempfile::tempdir().unwrap();
-        let r = start(lost_after_two(), Fake::new("a"), tmp.path());
-        assert_eq!(say(&r), "fp32");
-        r.read(&lines, None).unwrap();
-        assert_eq!(say(&r), "fp32");
-        assert_eq!(r.read(&lines, None).unwrap(), vec!["a", "a"]);
-        assert_eq!(say(&r), "fp32@other", "the runtime failed over");
-
-        // libtorch reads (no runtime): the plain format.
-        assert_eq!(ran_format("fp32", None, None), "fp32");
-        assert_eq!(ran_format("fp16", None, None), "fp16");
+            .is_err()
+        );
     }
 }

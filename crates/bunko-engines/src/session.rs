@@ -41,18 +41,7 @@ pub struct SessionInfo {
     pub weights: Vec<(String, String)>,
     pub precision: Option<String>,
     pub ready: ReadyInfo,
-    /// The runtime plain `fp32` names on the recognizer's device (a GPU the Vulkan
-    /// runtimes drive alone); None where libtorch is the default.
-    /// [`EngineRunner::precision_now`] names what reads against it, as `ready.precision`
-    /// named it at the load.
-    pub default_runtime: Option<String>,
-    /// The runtime the recognizer reads with now, for one that may fail over to another
-    /// mid-run (the Vulkan runtimes); None: it reads with what it loaded on.
-    pub reading: Reading,
 }
-
-/// What reads now, for a recognizer that can change GPU runtimes mid-run.
-pub type Reading = Option<Arc<dyn Fn() -> String + Send + Sync>>;
 
 /// Volumes take a ticket at arrival and feed in ticket order.
 #[derive(Default)]
@@ -240,20 +229,6 @@ impl VolumeRunner for EngineRunner {
 
     fn width_ceilings(&self) -> BTreeMap<String, u32> {
         self.ceilings.clone()
-    }
-
-    fn precision_now(&self) -> Option<String> {
-        let precision = self.info.precision.as_deref()?;
-        let reading = self.info.reading.as_ref().map(|now| now());
-        Some(ran_format(
-            precision,
-            self.info.default_runtime.as_deref(),
-            reading.as_deref(),
-        ))
-    }
-
-    fn default_runtime(&self) -> Option<String> {
-        self.info.default_runtime.clone()
     }
 
     fn stats(&self) -> Option<PipelineReport> {
@@ -480,18 +455,6 @@ fn sink(
         }
     }
     Ok((results, failed))
-}
-
-/// What a recognizer at `precision` reads at, said as the machine's catalog names its
-/// formats and as a benchmark tells its candidates apart, whatever was asked for: the
-/// plain precision when the device's default reads (libtorch, no runtime `reading`, where
-/// `default` is None; the runtime `default` on a GPU the Vulkan runtimes drive alone),
-/// `<precision>@<runtime>` when any other runtime reads.
-pub fn ran_format(precision: &str, default: Option<&str>, reading: Option<&str>) -> String {
-    match reading {
-        Some(rt) if Some(rt) != default => format!("{precision}@{rt}"),
-        _ => precision.to_string(),
-    }
 }
 
 /// `ready.stage_device`: the stages that hold a model.

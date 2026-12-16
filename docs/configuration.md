@@ -1253,9 +1253,10 @@ the GPU is there (the Docker image does so on its next start).
 `directml` and `coreml` are still accepted: they name ONNX Runtime GPU providers,
 which 0.7 releases do not include, so on a released build they leave only the CPU (use
 `auto`; `install-ocr` treats them as `auto`). `webgpu` was the Vulkan pack's second
-runtime until 0.8.1, when it was removed: a file that still names it (as `ocr.backend`
-or in `ocr.vulkan_backends`) loads, reads it as `vulkan` (the pack's ncnn runtime) and
-says so once in the log. `rocm` is the AMD GPU again, as in 0.5.2.
+runtime until 0.8.1, when it was removed: a file that still names it as `ocr.backend`
+loads, reads it as `vulkan` (the pack's ncnn runtime) and says so once in the log.
+`ocr.vulkan_backends` (the order of the Vulkan runtimes) is no longer used: a file that
+still has it loads, says so once in the log and ignores it. `rocm` is the AMD GPU again, as in 0.5.2.
 `mokuro-bunko install-ocr --list` and `doctor` show which pack this machine wants and
 which is installed. Without a pack, hayai-nova and paddle-manga are not offered on the
 machine (ppocr-manga still is, and remote processors still work).
@@ -1281,8 +1282,8 @@ one, returning its memory, GPU memory included; turning OCR on this machine
 off, removing the backend or stopping the server ends it, and it never
 outlives the server. Its log lines are in the server log. Each worker runs
 with the OCR settings the server runs with when it starts the worker
-(`ocr.backend` or `serve --ocr`, `ocr.concurrency`, `ocr.vulkan_backends`,
-with the `MOKURO_*` overrides): what the server read at its start and what
+(`ocr.backend` or `serve --ocr`, `ocr.concurrency`, with the `MOKURO_*`
+overrides): what the server read at its start and what
 the admin panel applied since; it does not read the config file itself, so a
 hand edit of the file takes effect at the next server start, for the worker
 and the server alike. Choosing another backend in the

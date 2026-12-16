@@ -89,9 +89,6 @@ pub struct EngineConfig {
     /// [`EngineConfig::backends_dir`] (a processor also uses a pack `install-ocr` put in
     /// the library's default storage).
     pub fallback_backends: Vec<PathBuf>,
-    /// `ocr.vulkan_backends`: the Vulkan pack's runtimes in order of preference
-    /// (default `ncnn`, the only one; docs/rust-port/VULKAN.md).
-    pub vulkan_backends: Vec<String>,
 }
 
 impl EngineConfig {
@@ -102,7 +99,6 @@ impl EngineConfig {
             jobs: 1,
             generator: format!("mokuro-bunko {}", env!("CARGO_PKG_VERSION")),
             fallback_backends: Vec::new(),
-            vulkan_backends: default_vulkan_backends(),
         }
     }
 
@@ -151,14 +147,6 @@ impl EngineConfig {
             Manifest::builtin(),
         )
     }
-}
-
-/// `ocr.vulkan_backends` when unset: ncnn.
-pub fn default_vulkan_backends() -> Vec<String> {
-    vulkan::DEFAULT_ORDER
-        .iter()
-        .map(|s| s.to_string())
-        .collect()
 }
 
 /// What a default row of an engine runs on here ([`EnginePipeline::default_need`]).
@@ -215,14 +203,10 @@ pub struct PackagePlan {
 
 /// [`EnginePipeline::package_plan`] for a `need` already known (what an OCR worker
 /// reported of its devices), from the model store's files alone: no backend opens.
-/// `vulkan_runtimes`: the runtimes that run it, best first, when its device is a Vulkan
-/// GPU ([`EnginePipeline::vulkan_runtimes_for`]).
+/// `vulkan`: when its device is a Vulkan GPU, whether ncnn runs it there
+/// ([`EnginePipeline::vulkan_runs`]).
 #[cfg(feature = "torch")]
-pub fn plan_package(
-    store: &ModelStore,
-    need: EngineNeed,
-    vulkan_runtimes: Option<&[String]>,
-) -> PackagePlan {
+pub fn plan_package(store: &ModelStore, need: EngineNeed, vulkan: Option<bool>) -> PackagePlan {
     if models::textbox_engine(need.engine) && need.device == Placement::cpu().device {
         // The ONNX route: the graph and the weights it binds are the package, the
         // vocabulary the host file (`textbox_ids`: graph, vocabulary, weights).
@@ -251,15 +235,17 @@ pub fn plan_package(
             host_ids,
         };
     }
-    if let Some(rts) = vulkan_runtimes {
-        let rt = rts.first();
+    if let Some(runs) = vulkan {
+        let rt = vulkan::RUNTIME;
         let host_ids = models::vulkan_host_ids(need.engine);
         return PackagePlan {
-            target: rt.map(|r| format!("vulkan/{r}")),
-            package_ids: rt
-                .map(|r| store.vulkan_ids(need.engine, r))
-                .unwrap_or_default(),
-            package: rt.and_then(|r| store.locate_vulkan(need.engine, r)),
+            target: runs.then(|| format!("vulkan/{rt}")),
+            package_ids: if runs {
+                store.vulkan_ids(need.engine, rt)
+            } else {
+                Vec::new()
+            },
+            package: runs.then(|| store.locate_vulkan(need.engine, rt)).flatten(),
             host_ids,
             need,
         };
@@ -470,88 +456,40 @@ impl EnginePipeline {
             .map(|(_, d)| d)
     }
 
-    /// The runtime plain `fp32` names on `placement` ([`Self::vulkan_formats`]): on a
-    /// Vulkan GPU, the first candidate; None elsewhere (a libtorch GPU, the CPU).
-    fn default_runtime(&self, engine: &str, placement: &Placement) -> Option<String> {
-        #[cfg(feature = "torch")]
-        if placement.provider == "vulkan" {
-            let gpu = self.vulkan_gpu(placement)?;
-            return self
-                .vulkan_runtimes(engine, &gpu)
-                .into_iter()
-                .next()
-                .map(|c| c.runtime);
-        }
-        let _ = (engine, placement);
-        None
-    }
-
-    /// The Vulkan runtimes that may run `engine` on a Vulkan GPU, in
-    /// `ocr.vulkan_backends` order: served by the pack there, with no failed self-test,
-    /// their files here or downloadable; each with its verdict key and graph directory.
-    /// Inside a [`RankingScope`] each (engine, GPU) is ranked once, from one read of the
-    /// verdict store, and that ranking answers every later ask; outside one, every ask
-    /// ranks afresh, each candidate's verdict read as it is judged.
+    /// ncnn for `engine` on a Vulkan GPU, when the pack's ncnn serves it, its graphs are
+    /// here or downloadable and it has no failed self-test there (its verdict read only
+    /// after its files were found obtainable); None: the GPU has no Vulkan route for it.
     #[cfg(feature = "torch")]
-    fn vulkan_runtimes(
+    fn vulkan_candidate(
         &self,
         engine: &str,
         gpu: &bunko_torch::abi::DeviceEntry,
-    ) -> Vec<vulkan::Candidate> {
-        let key = (engine.to_string(), gpu.id.clone());
-        let (scoped, made) = RANKINGS.with(|m| {
-            let m = m.borrow();
-            (m.is_some(), m.as_ref().and_then(|m| m.get(&key).cloned()))
-        });
-        if let Some(r) = made {
-            return r;
-        }
-        let Ok(vb) = self.vulkan() else {
-            return Vec::new();
-        };
-        let all = vb.candidates(
-            &self.config.vulkan_backends,
+    ) -> Option<vulkan::Candidate> {
+        let vb = self.vulkan().ok()?;
+        let c = vb.candidate(
             engine,
             gpu,
             self.store.locate_vulkan_golden(engine).as_deref(),
-            |rt| self.store.locate_vulkan(engine, rt),
-        );
-        let obtainable = |c: &vulkan::Candidate| self.store.vulkan_obtainable(engine, &c.runtime);
-        if !scoped {
-            return usable_candidates(all, obtainable, |k| vb.store.verdict(k));
+            self.store.locate_vulkan(engine, vulkan::RUNTIME),
+        )?;
+        if !self.store.vulkan_obtainable(engine, vulkan::RUNTIME) {
+            return None;
         }
-        let verdicts = vb.store.all();
-        let r = usable_candidates(all, obtainable, |k| verdicts.get(k).cloned());
-        RANKINGS.with(|m| {
-            if let Some(m) = m.borrow_mut().as_mut() {
-                m.insert(key, r.clone());
-            }
-        });
-        r
+        vb.store.verdict(&c.key).is_none_or(|v| v.pass).then_some(c)
     }
 
-    /// The formats the Vulkan runtimes give a Vulkan GPU: `fp32` (the first runtime)
-    /// and, unless `ocr.backend: vulkan` pins the order, `fp32@<rt>` for each other one.
-    /// None on any other device.
+    /// The formats the Vulkan route gives a Vulkan GPU: `fp32` where ncnn runs `engine`
+    /// there; none on any other device.
     #[cfg(feature = "torch")]
     fn vulkan_formats(&self, engine: &str, placement: &Placement) -> Vec<&'static str> {
-        let Some(gpu) = self.vulkan_gpu(placement) else {
-            return Vec::new();
-        };
-        let pinned = self.config.backend == Backend::Vulkan;
-        let mut out = Vec::new();
-        for (i, c) in self.vulkan_runtimes(engine, &gpu).iter().enumerate() {
-            if i == 0 {
-                out.push("fp32");
-            } else if !pinned {
-                out.push(vulkan::qualified(&c.runtime));
-            }
+        match self.vulkan_gpu(placement) {
+            Some(gpu) if self.vulkan_candidate(engine, &gpu).is_some() => vec!["fp32"],
+            _ => Vec::new(),
         }
-        out
     }
 
     /// What the Vulkan route does on this machine, for `doctor` and the admin panel:
-    /// per Vulkan GPU (none that libtorch's pack covers), each runtime × engine as a
+    /// per Vulkan GPU (none that libtorch's pack covers), ncnn for each engine as a
     /// candidate (with its self-test state) or skipped (with why). Opens the pack (not
     /// the runtimes' models).
     #[cfg(feature = "torch")]
@@ -575,43 +513,40 @@ impl EnginePipeline {
         for (id, gpu) in self.vulkan_gpus() {
             let mut runtimes = Vec::new();
             for engine in [models::HAYAI, models::PADDLE] {
-                let cands = vb.candidates(
-                    &self.config.vulkan_backends,
+                let rt = vulkan::RUNTIME;
+                let c = vb.candidate(
                     engine,
                     &gpu,
                     self.store.locate_vulkan_golden(engine).as_deref(),
-                    |rt| self.store.locate_vulkan(engine, rt),
+                    self.store.locate_vulkan(engine, rt),
                 );
-                for rt in &self.config.vulkan_backends {
-                    let c = cands.iter().find(|c| &c.runtime == rt);
-                    let v = c.and_then(|c| vb.store.verdict(&c.key));
-                    let (status, reason) = if c.is_none() {
-                        (
-                            "skipped",
-                            format!("the pack's {rt} does not run on this GPU"),
-                        )
-                    } else if !self.store.vulkan_obtainable(engine, rt) {
-                        (
-                            "skipped",
-                            format!("no {engine} graphs for {rt} here or in the release"),
-                        )
-                    } else if let Some(v) = v.as_ref().filter(|v| !v.pass) {
-                        ("skipped", v.reason.clone())
-                    } else if let Some(v) = v {
-                        ("candidate", v.reason)
-                    } else {
-                        (
-                            "candidate",
-                            "not self-tested yet (tested when first used)".to_string(),
-                        )
-                    };
-                    runtimes.push(vulkan::RuntimeStatus {
-                        runtime: rt.clone(),
-                        engine,
-                        status,
-                        reason,
-                    });
-                }
+                let v = c.as_ref().and_then(|c| vb.store.verdict(&c.key));
+                let (status, reason) = if c.is_none() {
+                    (
+                        "skipped",
+                        format!("the pack's {rt} does not run on this GPU"),
+                    )
+                } else if !self.store.vulkan_obtainable(engine, rt) {
+                    (
+                        "skipped",
+                        format!("no {engine} graphs for {rt} here or in the release"),
+                    )
+                } else if let Some(v) = v.as_ref().filter(|v| !v.pass) {
+                    ("skipped", v.reason.clone())
+                } else if let Some(v) = v {
+                    ("candidate", v.reason)
+                } else {
+                    (
+                        "candidate",
+                        "not self-tested yet (tested when first used)".to_string(),
+                    )
+                };
+                runtimes.push(vulkan::RuntimeStatus {
+                    runtime: rt.to_string(),
+                    engine,
+                    status,
+                    reason,
+                });
             }
             devices.push(vulkan::DeviceReport {
                 id,
@@ -627,7 +562,6 @@ impl EnginePipeline {
         vulkan::Report {
             mode,
             pack: Some(format!("{} ({})", vb.pack.dir.display(), vb.report.torch)),
-            order: self.config.vulkan_backends.clone(),
             warnings: vb.report.warnings.clone(),
             crashes: vb.crashes.clone(),
             devices,
@@ -1300,9 +1234,8 @@ impl EnginePipeline {
             .any(|d| d.id == id && d.provider.as_deref() == Some("vulkan"))
     }
 
-    /// [`prefetch_rows`](Self::prefetch_rows) on a Vulkan-only GPU: every candidate
-    /// runtime's graphs (smallest download first), the self-test goldens and the host
-    /// files. The package reported is the first runtime's.
+    /// [`prefetch_rows`](Self::prefetch_rows) on a Vulkan-only GPU: ncnn's graphs, the
+    /// self-test goldens and the host files.
     #[cfg(feature = "torch")]
     fn prefetch_vulkan(
         &self,
@@ -1313,37 +1246,28 @@ impl EnginePipeline {
         let gpu = self
             .vulkan_gpu(&pl)
             .ok_or_else(|| format!("{} has no Vulkan runtime here", need.device))?;
-        let mut rts = self.vulkan_runtimes(engine, &gpu);
-        let size = |rt: &str| -> u64 {
-            self.store
-                .vulkan_ids(engine, rt)
-                .iter()
-                .filter_map(|id| self.store.manifest().get(id))
-                .map(|f| f.size)
-                .sum()
-        };
-        rts.sort_by_key(|c| size(&c.runtime));
-        let mut first = None;
-        let mut errors = Vec::new();
-        for c in &rts {
-            info!(
-                "{engine}: fetching the {} graphs ({:.0} MB)",
-                c.runtime,
-                size(&c.runtime) as f64 / 1e6
-            );
-            match self.store.ensure_vulkan(engine, &c.runtime) {
-                Ok(d) => {
-                    first.get_or_insert((d, c.runtime.clone()));
-                }
-                Err(e) => errors.push(format!("{}: {e}", c.runtime)),
-            }
+        let rt = vulkan::RUNTIME;
+        if self.vulkan_candidate(engine, &gpu).is_none() {
+            return Err(format!(
+                "{rt} does not run {engine} on {} here",
+                need.device
+            ));
         }
-        let (package, rt) = first.ok_or_else(|| {
-            format!(
-                "no Vulkan runtime's {engine} graphs could be fetched: {}",
-                errors.join("; ")
-            )
-        })?;
+        let size: u64 = self
+            .store
+            .vulkan_ids(engine, rt)
+            .iter()
+            .filter_map(|id| self.store.manifest().get(id))
+            .map(|f| f.size)
+            .sum();
+        info!(
+            "{engine}: fetching the {rt} graphs ({:.0} MB)",
+            size as f64 / 1e6
+        );
+        let package = self
+            .store
+            .ensure_vulkan(engine, rt)
+            .map_err(|e| format!("the {rt} {engine} graphs could not be fetched: {e}"))?;
         if let Err(e) = self.store.ensure_vulkan_golden(engine) {
             warn!("{engine}: no Vulkan self-test goldens ({e})");
         }
@@ -1388,27 +1312,20 @@ impl EnginePipeline {
     #[cfg(feature = "torch")]
     pub fn package_plan(&self, engine: &str, mode: &str) -> Result<PackagePlan, String> {
         let need = self.need_for(engine, mode)?;
-        let vulkan = self.vulkan_runtimes_for(&need);
-        Ok(plan_package(&self.store, need, vulkan.as_deref()))
+        let vulkan = self.vulkan_runs(&need);
+        Ok(plan_package(&self.store, need, vulkan))
     }
 
-    /// The Vulkan runtimes (best first) that run `need` when its device is a Vulkan GPU;
-    /// None when it is not one.
+    /// Whether ncnn runs `need` when its device is a Vulkan GPU; None when it is not one.
     #[cfg(feature = "torch")]
-    pub fn vulkan_runtimes_for(&self, need: &EngineNeed) -> Option<Vec<String>> {
+    pub fn vulkan_runs(&self, need: &EngineNeed) -> Option<bool> {
         if !self.is_vulkan_device(&need.device) {
             return None;
         }
         let pl = runtime::place(Some(&need.device), &self.devices()).0;
         Some(
             self.vulkan_gpu(&pl)
-                .map(|gpu| {
-                    self.vulkan_runtimes(need.engine, &gpu)
-                        .into_iter()
-                        .map(|c| c.runtime)
-                        .collect()
-                })
-                .unwrap_or_default(),
+                .is_some_and(|gpu| self.vulkan_candidate(need.engine, &gpu).is_some()),
         )
     }
 
@@ -1754,20 +1671,19 @@ impl EnginePipeline {
     }
 
     /// Load `engine`'s recognizer on `placement` at `precision`: libtorch when a pack
-    /// is loaded, else the ONNX recognizers when built in. Beside it, what reads now
-    /// for one on the Vulkan runtimes (it may fail over to another mid-run).
+    /// is loaded, else the ONNX recognizers when built in.
     fn recognizer(
         &self,
         spec: &RowSpec,
         placement: &Placement,
         precision: Precision,
         backend: Option<&str>,
-    ) -> Result<(Arc<dyn Recognizer>, session::Reading), String> {
+    ) -> Result<Arc<dyn Recognizer>, String> {
         #[cfg(feature = "torch")]
         if placement.provider == "vulkan" {
             return self
                 .vulkan_recognizer(spec, placement, precision, backend)
-                .map(with_reading);
+                .map(|r| r as Arc<dyn Recognizer>);
         }
         // Off a Vulkan GPU no format names a runtime: libtorch's own formats are the
         // only ones a libtorch GPU lists.
@@ -1775,14 +1691,11 @@ impl EnginePipeline {
         let _ = backend;
         #[cfg(feature = "torch")]
         if let Ok(tb) = self.torch() {
-            return self
-                .torch_recognizer(&tb, spec, placement, precision)
-                .map(|r| (r, None));
+            return self.torch_recognizer(&tb, spec, placement, precision);
         }
         #[cfg(feature = "onnx-vlm")]
         {
             self.onnx_recognizer(spec, placement, precision)
-                .map(|r| (r, None))
         }
         #[cfg(not(feature = "onnx-vlm"))]
         {
@@ -1793,8 +1706,9 @@ impl EnginePipeline {
         }
     }
 
-    /// A recognizer on a Vulkan GPU: the first runtime of `ocr.vulkan_backends` that
-    /// loads and passes the self-test there ([`vulkan`]); fp32 only.
+    /// A recognizer on a Vulkan GPU: ncnn, when it loads and passes the self-test there
+    /// ([`vulkan`]); fp32 only. `backend`: the runtime a format named (`fp32@ncnn` from
+    /// an older benchmark); only ncnn is one.
     #[cfg(feature = "torch")]
     fn vulkan_recognizer(
         &self,
@@ -1810,13 +1724,16 @@ impl EnginePipeline {
         };
         if precision != Precision::Fp32 {
             return Err(format!(
-                "the Vulkan runtimes compute in fp32 only (asked for {precision})"
+                "the Vulkan runtime computes in fp32 only (asked for {precision})"
             ));
         }
         let vb = self.vulkan()?;
         let dev = self
             .vulkan_gpu(placement)
             .ok_or_else(|| format!("{} has no Vulkan runtime here", placement.device))?;
+        if let Some(rt) = backend.filter(|&rt| rt != vulkan::RUNTIME) {
+            return Err(format!("{rt} cannot run {engine} on {} here", dev.name));
+        }
         // The goldens first: the verdicts are keyed on them.
         let golden = match self.store.ensure_vulkan_golden(engine) {
             Ok(p) => Some(vulkan::Golden::load(&p)?),
@@ -1825,25 +1742,20 @@ impl EnginePipeline {
                 None
             }
         };
-        // Fetch the graphs of every runtime that may be tried (the next one must not wait
-        // for a download in the middle of a volume), then key them on the files.
-        for c in self.vulkan_runtimes(engine, &dev) {
-            if c.model_dir.is_none()
-                && let Err(e) = self.store.ensure_vulkan(engine, &c.runtime)
-            {
-                warn!("{engine} graphs for {}: {e}", c.runtime);
+        let no_route = || {
+            format!(
+                "{} does not run {engine} on {} here",
+                vulkan::RUNTIME,
+                dev.name
+            )
+        };
+        // Fetch the graphs before they are keyed (the key fingerprints the files).
+        let mut candidate = self.vulkan_candidate(engine, &dev).ok_or_else(no_route)?;
+        if candidate.model_dir.is_none() {
+            if let Err(e) = self.store.ensure_vulkan(engine, vulkan::RUNTIME) {
+                warn!("{engine} graphs for {}: {e}", vulkan::RUNTIME);
             }
-        }
-        // The runtime the format names first (a benchmarked `fp32@<rt>`), then the others.
-        let mut candidates = self.vulkan_runtimes(engine, &dev);
-        if let Some(rt) = backend {
-            match candidates.iter().position(|c| c.runtime == rt) {
-                Some(i) => {
-                    let c = candidates.remove(i);
-                    candidates.insert(0, c);
-                }
-                None => return Err(format!("{rt} cannot run {engine} on {} here", dev.name)),
-            }
+            candidate = self.vulkan_candidate(engine, &dev).ok_or_else(no_route)?;
         }
         // Only what the runtime loads (not libtorch's host files).
         let (tokenizer, pos_table) = models::vulkan_host_files(&self.store, engine)?;
@@ -1867,7 +1779,7 @@ impl EnginePipeline {
             spec.patch_budget,
         );
         let r = vb
-            .recognizer(engine, &dev, candidates, opts, golden, info)
+            .recognizer(engine, &dev, candidate, opts, golden, info)
             .map_err(|e| match torch::pack_budget_error(&e, spec.patch_budget) {
                 Some(update) => format!("{e} ({update})"),
                 None => e,
@@ -2002,7 +1914,6 @@ impl EnginePipeline {
             primary: true,
         };
         self.recognizer(&spec, &placement, precision, None)
-            .map(|(r, _)| r)
     }
 
     fn open_session(&self, spec: &RowSpec) -> Result<EngineRunner, String> {
@@ -2088,7 +1999,6 @@ impl EnginePipeline {
             fast_gpu: placement.is_gpu() && self.bf16_native(placement),
         };
         let mut recognizer = None;
-        let mut reading: session::Reading = None;
         // The export set of a text-box recognizer's files (provenance), when they are ours.
         #[allow(unused_mut)]
         let mut textbox_release: Option<String> = None;
@@ -2155,12 +2065,9 @@ impl EnginePipeline {
             // On the CPU the ONNX pool loads below, once the detect stage's device is
             // known: its threads follow the final plan.
         }
-        // The runtime plain `fp32` names on the placement, as the catalog named it before
-        // this load (a runtime that fails its self-test now must not become the name).
-        let mut default_runtime = self.default_runtime(engine, &placement);
         if let Some(r) = &resolved {
             match self.recognizer(spec, &placement, r.precision, r.backend.as_deref()) {
-                Ok((rec, now)) => (recognizer, reading) = (Some(rec), now),
+                Ok(rec) => recognizer = Some(rec),
                 // A pack that cannot read this patch budget: updating it is the fix, and
                 // the CPU reads with the same pack (no slow run that ends in the same
                 // refusal).
@@ -2170,7 +2077,6 @@ impl EnginePipeline {
                     let gpu = placement.device.clone();
                     warn!("{engine} could not start on {gpu} ({e}); falling back to the CPU");
                     placement = Placement::cpu();
-                    default_runtime = None;
                     let formats = precision::auto_formats(
                         &spec.precision,
                         self.formats(engine, &placement),
@@ -2189,8 +2095,7 @@ impl EnginePipeline {
                     .map_err(both)?;
                     resolved = again;
                     let p = resolved.as_ref().map_or(Precision::Fp32, |r| r.precision);
-                    let (rec, now) = self.recognizer(spec, &placement, p, None).map_err(both)?;
-                    (recognizer, reading) = (Some(rec), now);
+                    recognizer = Some(self.recognizer(spec, &placement, p, None).map_err(both)?);
                 }
                 Err(e) => return Err(e),
             }
@@ -2321,33 +2226,16 @@ impl EnginePipeline {
             .as_ref()
             .filter(|_| resolved.is_none())
             .map(|r| r.info().precision.to_string());
-        let precision = resolved
-            .as_ref()
-            .map(|r| r.precision.to_string())
-            .or_else(|| fixed.clone());
-        // What ran, backend included (`fp32@ncnn`): the benchmark tells its candidates
-        // apart by it, so it names the runtime that loaded, never the one asked for (a
-        // runtime asked for may not have started, and another, or libtorch, serves; plain
-        // `fp32` asked may be served by a runtime that is not the device's default). The
-        // sidecar keeps the plain precision.
-        let reading_now = reading.as_ref().map(|now| now());
-        let ran = resolved
-            .as_ref()
-            .map(|r| {
-                session::ran_format(
-                    &r.precision.to_string(),
-                    default_runtime.as_deref(),
-                    reading_now.as_deref(),
-                )
-            })
-            .or(fixed);
+        let precision = resolved.as_ref().map(|r| r.precision.to_string()).or(fixed);
+        // What ran, never the runtime a format named (`fp32@ncnn` from an older
+        // benchmark reads as plain `fp32`: the Vulkan route has one runtime).
         let ready = ReadyInfo {
             weights: weights.iter().cloned().collect(),
             stage_workers,
             queue_capacity,
             stage_device: session::stage_devices(&stages),
             pipeline: pipeline.clone(),
-            precision: ran,
+            precision: precision.clone(),
         };
         let info = SessionInfo {
             engine: engine.to_string(),
@@ -2357,8 +2245,6 @@ impl EnginePipeline {
             weights,
             precision,
             ready,
-            default_runtime,
-            reading,
         };
         let engines = Arc::new(Engines {
             reader,
@@ -2377,76 +2263,7 @@ impl EnginePipeline {
     }
 }
 
-/// A recognizer on the Vulkan runtimes, with what reads now beside it.
-#[cfg(feature = "torch")]
-fn with_reading(v: Arc<vulkan::VulkanRecognizer>) -> (Arc<dyn Recognizer>, session::Reading) {
-    let now = v.clone();
-    (v, Some(Arc::new(move || now.runtime())))
-}
-
-/// The candidates of `all` (in order) that are usable: their files `obtainable` and
-/// then, only then, their `verdict` not a failure.
-#[cfg(feature = "torch")]
-fn usable_candidates(
-    all: Vec<vulkan::Candidate>,
-    obtainable: impl Fn(&vulkan::Candidate) -> bool,
-    verdict: impl Fn(&str) -> Option<vulkan::Verdict>,
-) -> Vec<vulkan::Candidate> {
-    all.into_iter()
-        .filter(|c| obtainable(c) && verdict(&c.key).is_none_or(|v| v.pass))
-        .collect()
-}
-
-/// The Vulkan candidates of each (engine, pack GPU) one benchmark's catalog ranked.
-#[cfg(feature = "torch")]
-type Rankings = std::collections::HashMap<(String, String), Vec<vulkan::Candidate>>;
-
-#[cfg(feature = "torch")]
-thread_local! {
-    /// While this thread takes a benchmark's catalog ([`RankingScope`]): the Vulkan
-    /// ranking of each (engine, pack GPU), made once, so the formats the catalog lists
-    /// and the default runtime the benchmark pins come from the same one.
-    static RANKINGS: std::cell::RefCell<Option<Rankings>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Every Vulkan ranking made on this thread while it lives is made once
-/// ([`PagePipeline::bench_catalog`]); the next one ranks afresh.
-struct RankingScope;
-
-impl RankingScope {
-    fn begin() -> RankingScope {
-        #[cfg(feature = "torch")]
-        RANKINGS.with(|m| *m.borrow_mut() = Some(Default::default()));
-        RankingScope
-    }
-}
-
-impl Drop for RankingScope {
-    fn drop(&mut self) {
-        #[cfg(feature = "torch")]
-        RANKINGS.with(|m| *m.borrow_mut() = None);
-    }
-}
-
 impl PagePipeline for EnginePipeline {
-    fn bench_catalog(&self, engine: &str) -> (Catalog, std::collections::BTreeMap<String, String>) {
-        let _one_ranking = RankingScope::begin();
-        let catalog = self.describe().catalog;
-        let devices = &catalog.devices;
-        let defaults = devices
-            .iter()
-            .filter_map(|d| {
-                let (p, _) = runtime::place(Some(&d.id), devices);
-                (p.is_gpu() && p.device == d.id)
-                    .then(|| self.default_runtime(engine, &p))
-                    .flatten()
-                    .map(|rt| (d.id.clone(), rt))
-            })
-            .collect();
-        (catalog, defaults)
-    }
-
     fn describe(&self) -> MachineInfo {
         let devices = self.catalog_devices();
         let engines =
@@ -2516,8 +2333,8 @@ fn gpu_then_cpu_error(engine: &str, gpu: &str, on_gpu: &str, on_cpu: &str) -> St
     format!("{engine} could not start on {gpu}: {on_gpu}; nor on the CPU: {on_cpu}")
 }
 
-/// Add the Vulkan runtimes' formats of a Vulkan GPU (`by`: format → the engines a
-/// runtime runs in it there) to its catalog entry. A format only some of `recognizers`
+/// Add the Vulkan route's formats of a Vulkan GPU (`by`: format → the engines ncnn
+/// runs in it there) to its catalog entry. A format only some of `recognizers`
 /// run there (the text-box engines have no Vulkan runtime) lists those engines in
 /// `format_engines`, so the library and the benchmark offer it to them only.
 #[cfg_attr(not(feature = "torch"), allow(dead_code))]
@@ -2741,50 +2558,6 @@ static TEXTBOX_CPU_NOTED: std::sync::LazyLock<Mutex<std::collections::HashSet<St
 #[cfg(test)]
 mod backends_dirs_tests {
     use super::*;
-
-    /// An ordinary ranking (no benchmark's scope) judges each candidate in order and
-    /// reads its verdict only after its files were found obtainable, one read per
-    /// candidate judged, as trunk always did.
-    #[cfg(feature = "torch")]
-    #[test]
-    fn an_ordinary_ranking_reads_each_verdict_after_its_files() {
-        let cand = |rt: &str| vulkan::Candidate {
-            runtime: rt.into(),
-            model_dir: None,
-            key: format!("key-{rt}"),
-        };
-        let log = std::cell::RefCell::new(Vec::<String>::new());
-        let usable = usable_candidates(
-            vec![cand("ncnn"), cand("absent"), cand("failed")],
-            |c| {
-                log.borrow_mut().push(format!("files {}", c.runtime));
-                c.runtime != "absent"
-            },
-            |key| {
-                log.borrow_mut().push(format!("verdict {key}"));
-                (key == "key-failed").then(|| vulkan::Verdict {
-                    pass: false,
-                    reason: "self-test failed".into(),
-                    runtime: "failed".into(),
-                    engine: "hayai-nova".into(),
-                    device: "gpu:0".into(),
-                    at: 0,
-                })
-            },
-        );
-        let names: Vec<String> = usable.iter().map(|c| c.runtime.clone()).collect();
-        assert_eq!(names, ["ncnn"]);
-        assert_eq!(
-            log.into_inner(),
-            [
-                "files ncnn",
-                "verdict key-ncnn",
-                "files absent",
-                "files failed",
-                "verdict key-failed",
-            ]
-        );
-    }
 
     /// The GPU's error leads; the CPU's refusal text survives for the scheduler.
     #[test]
@@ -3019,19 +2792,24 @@ mod backends_dirs_tests {
         };
         add_vulkan_formats(
             &mut d,
-            by(&[
-                ("fp32", &["hayai-nova", "paddle-manga"]),
-                ("fp32@other", &["hayai-nova"]),
-            ]),
+            by(&[("fp32", &["hayai-nova", "paddle-manga"])]),
             &all,
         );
-        assert_eq!(d.formats, ["fp32", "fp32@other"]);
+        assert_eq!(d.formats, ["fp32"]);
         assert_eq!(
             d.format_engines.get("fp32"),
             Some(&two("hayai-nova", "paddle-manga"))
         );
+        // ncnn runs only hayai there (no paddle graphs): fp32 is hayai's alone.
+        let mut d = Device {
+            id: "gpu:1".into(),
+            provider: Some("vulkan".into()),
+            ..Default::default()
+        };
+        add_vulkan_formats(&mut d, by(&[("fp32", &["hayai-nova"])]), &all);
+        assert_eq!(d.formats, ["fp32"]);
         assert_eq!(
-            d.format_engines.get("fp32@other"),
+            d.format_engines.get("fp32"),
             Some(&vec!["hayai-nova".to_string()])
         );
         // Without the text-box engines in the build, both engines are every engine.

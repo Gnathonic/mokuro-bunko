@@ -6079,8 +6079,8 @@ function renderMachineVulkan(v) {
     row.hidden = false;
     const head = document.createElement('div');
     head.textContent = v.mode === 'pinned'
-        ? 'ocr.backend is vulkan: ' + (v.order || []).join(', ') + ' in that order, no benchmark.'
-        : 'On the GPUs no libtorch pack covers (order ' + (v.order || []).join(', ') + ').';
+        ? 'ocr.backend is vulkan: ncnn on every GPU the pack serves, no benchmark.'
+        : 'ncnn on the GPUs no libtorch pack covers.';
     const items = (v.devices || []).map((d) => {
         const div = document.createElement('div');
         const title = document.createElement('strong');

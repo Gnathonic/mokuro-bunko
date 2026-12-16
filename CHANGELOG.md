@@ -13,10 +13,12 @@
     pack, which now runs ncnn alone.
   - `ocr.backend: vulkan` still forces the Vulkan pack on any GPU it can drive.
   - WebGPU, the pack's second runtime, is gone, so the pack no longer ships Dawn.
-    A config that still says `webgpu` (as `ocr.backend` or in `ocr.vulkan_backends`)
-    loads, is read as `vulkan`, and logs one line saying so. A benchmark result that
-    picked WebGPU is no longer used: the benchmark runs again, or the default
-    applies.
+    A config that still says `webgpu` as `ocr.backend` loads, is read as `vulkan`,
+    and logs one line saying so. A benchmark result that picked WebGPU is no longer
+    used: the benchmark runs again, or the default applies.
+  - `ocr.vulkan_backends` (and `MOKURO_VULKAN_BACKENDS`) is no longer a setting. A
+    config that still has it, whatever it lists, loads, logs one line and ignores it.
+    Where ncnn fails its self-test or a read on a GPU, that GPU reads on the CPU.
 - **Automatic tuning looks at its own results again.** With `ocr.autobench` on (the
   default), a machine's automatic tuning is no longer kept forever. Each case below
   runs the usual automatic benchmark again:

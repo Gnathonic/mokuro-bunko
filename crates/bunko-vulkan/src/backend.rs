@@ -1,8 +1,7 @@
-//! The contract every runtime of the Vulkan pack implements (docs/rust-port/VULKAN.md §2).
-//!
-//! The pack carries one runtime today (ncnn Vulkan). The contract stays: a runtime reads
-//! the crops into the same fp32 texts as libtorch (the self-test proves it per device),
-//! and the host picks a runtime per (device, engine) from those that pass.
+//! The pack's runtime, ncnn Vulkan (docs/rust-port/VULKAN.md §2): the graph files it
+//! loads, the device catalog it maps its devices onto, and what a loaded recognizer does.
+//! It reads the crops into the same fp32 texts as libtorch (the host's self-test proves
+//! it per device).
 
 use std::path::Path;
 
@@ -10,16 +9,15 @@ use bunko_torch::abi::LoadOptions;
 use bunko_vlm::{RecognizerInfo, Rgb};
 use serde::Serialize;
 
-/// ncnn Vulkan (`bunko-ncnn`).
+/// ncnn Vulkan (`bunko-ncnn`): the runtime's name in the ABI (`LoadOptions::backend`,
+/// `DeviceEntry::backends`) and in the model store's paths.
 pub const NCNN: &str = "ncnn";
-/// Every runtime this pack may carry, in the default order of preference.
-pub const ALL: &[&str] = &[NCNN];
 
-/// The engines each runtime of the pack reads, with the graph files it loads for each
-/// from its directory (`<models>/vulkan/<engine>/<runtime>/`): the release description
-/// (bunko-ocr `vulkan_models.json`) must list exactly these (a test holds them
-/// together), and the adapters refuse a directory that lacks one.
-pub fn model_files(runtime: &str, engine: &str) -> Option<Vec<String>> {
+/// The engines ncnn reads, with the graph files it loads for each from its directory
+/// (`<models>/vulkan/<engine>/ncnn/`): the release description (bunko-ocr
+/// `vulkan_models.json`) must list exactly these (a test holds them together), and the
+/// loader refuses a directory that lacks one. None: no ncnn loader for `engine`.
+pub fn model_files(engine: &str) -> Option<Vec<String>> {
     // ncnn graphs format 2 (tools/ncnn_export): prefill and step share decoder.bin.
     const NCNN_COMMON: [&str; 6] = [
         "vision.param",
@@ -30,9 +28,9 @@ pub fn model_files(runtime: &str, engine: &str) -> Option<Vec<String>> {
         "ncnn.json",
     ];
     let own = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    match (runtime, engine) {
-        (NCNN, "hayai-nova") => Some(own(&[&NCNN_COMMON[..], &["token_embeddings.f32"]].concat())),
-        (NCNN, "paddle-manga") => Some(own(&[
+    match engine {
+        "hayai-nova" => Some(own(&[&NCNN_COMMON[..], &["token_embeddings.f32"]].concat())),
+        "paddle-manga" => Some(own(&[
             &NCNN_COMMON[..],
             &["embeddings.f32", "pos_table.f32"],
         ]
@@ -42,8 +40,8 @@ pub fn model_files(runtime: &str, engine: &str) -> Option<Vec<String>> {
 }
 
 /// The files of [`model_files`] missing from `dir`.
-pub fn missing_files(runtime: &str, engine: &str, dir: &Path) -> Vec<String> {
-    model_files(runtime, engine)
+pub fn missing_files(engine: &str, dir: &Path) -> Vec<String> {
+    model_files(engine)
         .unwrap_or_default()
         .into_iter()
         .filter(|f| !dir.join(f).is_file())
@@ -62,8 +60,8 @@ pub enum DeviceKind {
     Other,
 }
 
-/// One GPU the Vulkan loader reports ([`crate::probe`]): the catalog every runtime maps
-/// its own device numbering onto.
+/// One GPU the Vulkan loader reports ([`crate::probe`]): the catalog ncnn maps its own
+/// device numbering onto.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VkDevice {
     /// Position in `vkEnumeratePhysicalDevices`.
@@ -92,11 +90,11 @@ impl VkDevice {
     }
 }
 
-/// What a runtime gets to load an engine.
+/// What ncnn gets to load an engine.
 pub struct LoadRequest<'a> {
     /// `hayai-nova` or `paddle-manga`.
     pub engine: &'a str,
-    /// This runtime's graphs of the engine (`<models>/vulkan/<engine>/<runtime>/`).
+    /// ncnn's graphs of the engine (`<models>/vulkan/<engine>/ncnn/`).
     pub model_dir: &'a Path,
     pub device: &'a VkDevice,
     /// Host files (tokenizer, position table, embeddings) and the patch budget.
@@ -105,26 +103,11 @@ pub struct LoadRequest<'a> {
     pub info: RecognizerInfo,
 }
 
-/// A loaded recognizer of one runtime.
+/// A loaded recognizer (ncnn's, behind the `ncnn` feature).
 pub trait VkRecognizer: Send + Sync {
     /// One text per crop (decoded, Python `strip()`ed), in input order. `caps[i]` caps
     /// crop `i`'s generated tokens (engines with token caps only).
     fn read_crops(&self, crops: &[&Rgb], caps: Option<&[u32]>) -> Result<Vec<String>, String>;
     /// Crops per generation batch.
     fn batch(&self) -> usize;
-}
-
-/// One runtime of the pack.
-pub trait VkBackend: Send + Sync {
-    /// [`NCNN`].
-    fn id(&self) -> &'static str;
-    /// The runtime and its version (`ncnn 20260526`): part of
-    /// the key the host caches self-test verdicts under.
-    fn version(&self) -> String;
-    /// The engines it has a loader for.
-    fn engines(&self) -> &'static [&'static str];
-    /// The catalog entries it can run on (indices into the catalog).
-    fn serves(&self, catalog: &[VkDevice]) -> Vec<usize>;
-    /// Load `req.engine` on `req.device` in fp32.
-    fn load(&self, req: &LoadRequest<'_>) -> Result<Box<dyn VkRecognizer>, String>;
 }

@@ -445,14 +445,13 @@ fn check_vulkan(
         ));
     }
     let detail = format!(
-        "{} ({}; order {}): {}",
+        "{} ({}): {}",
         r.pack.clone().unwrap_or_default(),
         if r.mode == "pinned" {
             "ocr.backend: vulkan, no benchmark"
         } else {
             "candidates of the machine's benchmark"
         },
-        r.order.join(", "),
         lines.join(" | ")
     );
     let any = r
