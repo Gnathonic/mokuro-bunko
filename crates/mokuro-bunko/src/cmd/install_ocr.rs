@@ -85,7 +85,34 @@ mod full {
     /// model file the wanted engines need is missing (a processor's library asked for
     /// another engine).
     pub fn models_wanted(ocr: &crate::ocr_target::OcrTarget, root: &Path) -> bool {
-        models_incomplete(root) || super::super::models::wanted_missing(ocr)
+        models_wanted_in(
+            ocr,
+            root,
+            &ocr.engine_config(bunko_engines::Backend::Auto).store(),
+            !bunko_ocr::models::cpu_runs_packs(),
+        )
+    }
+
+    /// [`models_wanted`] for `store`, once `refuse` (no backend pack runs on this CPU)
+    /// is known. Nothing for a library with no generation to run (`models download` by
+    /// hand still fetches PP-OCR), and nothing while downloads are off: no automatic
+    /// install could fetch a file then (the store refuses it, from an install folder
+    /// too), and [`MODELS_INCOMPLETE`] stays for when they are on again.
+    pub(crate) fn models_wanted_in(
+        ocr: &crate::ocr_target::OcrTarget,
+        root: &Path,
+        store: &bunko_ocr::models::ModelStore,
+        refuse: bool,
+    ) -> bool {
+        let no_rows = ocr.role == crate::ocr_target::Role::Library
+            && ocr
+                .library
+                .as_ref()
+                .is_none_or(|c| !c.ocr.generations.iter().any(|g| g.runnable()));
+        !no_rows
+            && store.can_download()
+            && (models_incomplete(root)
+                || super::super::models::wanted_missing_in(ocr, store, refuse))
     }
 
     fn events_on() -> bool {
@@ -112,8 +139,8 @@ mod full {
         /// The pack of this variant is missing: local OCR has no backend.
         Install { variant: String, reason: String },
         /// The pack in use fits (`have`), and an optional pack beside it is missing:
-        /// the Vulkan pack, whose runtimes are only more benchmark candidates. OCR runs
-        /// without it, so nothing that waits for a backend waits for it.
+        /// the Vulkan pack, on a machine no libtorch pack covers. OCR runs without
+        /// it, so nothing that waits for a backend waits for it.
         Extra {
             variant: String,
             reason: String,
@@ -132,9 +159,17 @@ mod full {
     /// engine (nar-small, charspot-small), or a row on a block detector (AnimeText),
     /// only on a GPU, since on the CPU they read on ONNX Runtime and a cpu pack would
     /// never be used; ppocr-manga never. A processor runs whatever its library asks
-    /// for: always.
-    pub fn needs_backend(ocr: &crate::ocr_target::OcrTarget, variant: &str) -> bool {
+    /// for: always. On an x86-64 CPU without AVX2 and FMA no pack runs, whatever the
+    /// card (`bunko_ocr::models::cpu_pack_refusal`): never.
+    pub fn needs_backend(
+        ocr: &crate::ocr_target::OcrTarget,
+        variant: &str,
+        hw: &hwdetect::Hardware,
+    ) -> bool {
         use bunko_engines::models;
+        if hw.cpu_below_v3 {
+            return false;
+        }
         match (&ocr.role, &ocr.library) {
             (crate::ocr_target::Role::Library, Some(c)) => {
                 let gpu = variant != "cpu";
@@ -217,7 +252,9 @@ mod full {
         let target = bunko_update::TARGET;
         let pref = ocr.backend_preference();
         let wanted = hwdetect::preferred(&pref, hw, target);
-        if pref.trim().eq_ignore_ascii_case("auto")
+        // No pack is used on a CPU without AVX2 and FMA: no saved choice either.
+        if !hw.cpu_below_v3
+            && pref.trim().eq_ignore_ascii_case("auto")
             && let Some(rec) = HardwareRecord::read(root)
             && let Some(chosen) = rec.chosen.as_deref()
             && rec.auto_variant == hwdetect::choose(hw, target).variant
@@ -241,7 +278,10 @@ mod full {
         }
         let root = ocr.backends_dir();
         let choice = wanted_choice(ocr, hw, &root);
-        if !needs_backend(ocr, choice.variant) {
+        if hw.cpu_below_v3 {
+            return Need::Satisfied(bunko_ocr::models::cpu_pack_refusal());
+        }
+        if !needs_backend(ocr, choice.variant, hw) {
             return Need::Satisfied(
                 "no enabled OCR generation needs the OCR backend here (ppocr-manga, and on the CPU the text-box engines, run without it)"
                     .into(),
@@ -324,6 +364,22 @@ mod full {
             return Ok(());
         }
         println!("{}", ocr.describe());
+        install_for(&ocr, &args, &hwdetect::detect(), &|t| {
+            super::super::models::download(t, None)
+        })
+    }
+
+    /// The models fetch of an install (`mokuro-bunko models download`; tests put
+    /// another in its place).
+    pub type Download<'a> = &'a dyn Fn(&crate::ocr_target::OcrTarget) -> CmdResult;
+
+    /// [`run`] for a resolved role on hardware `hw`.
+    pub fn install_for(
+        ocr: &crate::ocr_target::OcrTarget,
+        args: &InstallOcrArgs,
+        hw: &hwdetect::Hardware,
+        download: Download,
+    ) -> CmdResult {
         let root = args.dir.clone().unwrap_or_else(|| ocr.backends_dir());
         // Where an installed pack counts: `--dir` alone, else every directory this
         // role's OCR runtime searches.
@@ -332,11 +388,10 @@ mod full {
             None => ocr.backends_dirs(),
         };
         let target = bunko_update::TARGET;
-        let hw = hwdetect::detect();
-        let auto = hwdetect::choose(&hw, target);
+        let auto = hwdetect::choose(hw, target);
         // No --variant: what the owner's `ocr.backend` asks for on this hardware (or
         // the variant picked by hand at the last install, the hardware unchanged).
-        let wanted = wanted_choice(&ocr, &hw, &root);
+        let wanted = wanted_choice(ocr, hw, &root);
         let requested = match (&args.variant, args.backend.as_deref()) {
             (Some(v), _) => Some(v.clone()),
             (None, Some(b)) => Some(legacy_backend(b)?.to_string()),
@@ -352,11 +407,19 @@ mod full {
             None => requested.clone().unwrap_or_default(),
         };
         if args.list {
-            print_status(&hw, &wanted, &ocr.backend_preference(), &root, &search);
+            print_status(hw, &wanted, &ocr.backend_preference(), &root, &search);
             return Ok(());
         }
         if args.probe {
-            return probe(&ocr, args.dir.as_deref());
+            return probe(ocr, args.dir.as_deref());
+        }
+        // No backend pack is used on an x86-64 CPU without AVX2 and FMA, whatever the
+        // card or the variant asked for (`--variant cu130` too): none is fetched or
+        // opened. The models of the rows that run here are fetched as where a pack is
+        // already in place.
+        if hw.cpu_below_v3 {
+            println!("{}", bunko_ocr::models::cpu_pack_refusal());
+            return models_without_pack(ocr, args, &root, download);
         }
         println!(
             "OCR backend: {variant}{}",
@@ -369,25 +432,26 @@ mod full {
             println!("  {h}");
         }
 
-        if args.if_needed && requested.is_none() && !args.force && !needs_backend(&ocr, &variant) {
+        if args.if_needed && requested.is_none() && !args.force && !needs_backend(ocr, &variant, hw)
+        {
             println!(
-                "No enabled OCR generation needs the OCR backend here (ppocr-manga, and on the CPU the text-box engines, run without it): nothing to install."
+                "No enabled OCR generation needs the OCR backend here (ppocr-manga, and on the CPU the text-box engines, run without it): no pack to install."
             );
-            return Ok(());
+            return models_without_pack(ocr, args, &root, download);
         }
-        // The Vulkan pack beside the libtorch one (smallest first: ~20 MB): its runtimes
-        // are more candidates for this machine's GPUs. Never fatal: the libtorch pack
-        // serves without it.
+        // The Vulkan pack beside the libtorch one (smallest first), on a machine no
+        // libtorch pack covers. Never fatal: the libtorch pack serves
+        // without it.
         if matches!(requested.as_deref(), None | Some("auto"))
             && variant != VULKAN
             && !std::env::var(NO_EXTRAS_ENV).is_ok_and(|v| v == "1")
-            && let Some(why) = hwdetect::vulkan_wanted(&ocr.backend_preference(), &hw, target)
+            && let Some(why) = hwdetect::vulkan_wanted(&ocr.backend_preference(), hw, target)
         {
-            install_vulkan_extra(&ocr, &args, &root, &search, &why);
+            install_vulkan_extra(ocr, args, &root, &search, &why);
         }
         if args.if_needed
             && !args.force
-            && !models_wanted(&ocr, &root)
+            && !models_wanted(ocr, &root)
             && let Some(kept) = already_fits(&search, &variant)
         {
             println!("{kept}");
@@ -399,7 +463,7 @@ mod full {
         let _lock = lock_installs(&root)?;
         if args.if_needed
             && !args.force
-            && !models_wanted(&ocr, &root)
+            && !models_wanted(ocr, &root)
             && let Some(kept) = already_fits(&search, &variant)
         {
             println!("{kept}");
@@ -410,7 +474,7 @@ mod full {
         // bundled with this copy (the macOS app), if any, else the network.
         let from: Option<PathBuf> = match &args.from {
             Some(f) => Some(f.clone()),
-            None => install_from_setting(&ocr)
+            None => install_from_setting(ocr)
                 .inspect(|d| {
                     println!(
                         "Installing the backend pack from {} ({INSTALL_FROM_ENV} / ocr.install_from)",
@@ -440,7 +504,7 @@ mod full {
             dir
         } else {
             let rt = crate::out::runtime()?;
-            let source = ReleaseSource::for_target(&ocr, bunko_core::VERSION);
+            let source = ReleaseSource::for_target(ocr, bunko_core::VERSION);
             let dir = rt
                 .block_on(install(&root, &variant, target, from.as_deref(), &source))
                 .map_err(|f| {
@@ -526,9 +590,49 @@ mod full {
         } else {
             unsafe { std::env::set_var(bunko_engines::torch::PACK_ENV, &pack_dir) };
         }
-        // `--from <dir>` (or the bundled folder): it may hold the model files under their
-        // release names (an offline package); try it before the network.
-        if let Some(from) = from.as_deref() {
+        fetch_models(ocr, &root, from.as_deref(), download)?;
+        if variant == VULKAN {
+            return Ok(());
+        }
+        check_engines(ocr)
+    }
+
+    /// The models where no pack is installed (none is used on this CPU, or no enabled
+    /// row needs one): fetched as an
+    /// install whose pack is already in place fetches them, so not with `--no-models`,
+    /// and under `--if-needed` only while some are missing or the last fetch failed
+    /// ([`models_wanted`]). A failure fails the install and leaves
+    /// [`MODELS_INCOMPLETE`], so the background installer tries again.
+    fn models_without_pack(
+        ocr: &crate::ocr_target::OcrTarget,
+        args: &InstallOcrArgs,
+        root: &Path,
+        download: Download,
+    ) -> CmdResult {
+        if args.no_models || (args.if_needed && !args.force && !models_wanted(ocr, root)) {
+            return Ok(());
+        }
+        let _lock = lock_installs(root)?;
+        let from = args
+            .from
+            .clone()
+            .or_else(|| install_from_setting(ocr))
+            .or_else(bundled_offline_dir);
+        println!("Fetching the OCR models for this machine (mokuro-bunko models download)...");
+        event(serde_json::json!({"stage": "models"}));
+        fetch_models(ocr, root, from.as_deref(), download)
+    }
+
+    /// The models step of an install: from `from` first (an offline package may hold
+    /// the model files under their release names), then the network;
+    /// [`MODELS_INCOMPLETE`] in `root` while any is missing.
+    fn fetch_models(
+        ocr: &crate::ocr_target::OcrTarget,
+        root: &Path,
+        from: Option<&Path>,
+        download: Download,
+    ) -> CmdResult {
+        if let Some(from) = from {
             let from = std::path::absolute(from).unwrap_or_else(|_| from.to_path_buf());
             for var in [
                 bunko_ocr::models::TORCH_MIRROR_ENV,
@@ -536,12 +640,13 @@ mod full {
                 bunko_ocr::models::VULKAN_MIRROR_ENV,
             ] {
                 if std::env::var_os(var).is_none_or(|v| v.is_empty()) {
-                    // SAFETY: as above.
+                    // SAFETY: set before this process opens a backend or starts any
+                    // thread that reads the environment; only this process sees it.
                     unsafe { std::env::set_var(var, &from) };
                 }
             }
         }
-        let fetched = super::super::models::download(&ocr, None);
+        let fetched = download(ocr);
         let marker = root.join(MODELS_INCOMPLETE);
         match &fetched {
             Ok(()) => {
@@ -551,11 +656,7 @@ mod full {
                 let _ = std::fs::write(&marker, bunko_core::VERSION);
             }
         }
-        fetched?;
-        if variant == VULKAN {
-            return Ok(());
-        }
-        check_engines(&ocr)
+        fetched
     }
 
     /// The last part of an install: open each enabled generation of the library once,
@@ -611,6 +712,11 @@ mod full {
                         g.engine,
                         started.elapsed().as_secs_f64()
                     );
+                }
+                // A row this CPU cannot run (no AVX2 and FMA) and no GPU here takes:
+                // skipped, as the model downloads skip it; the other rows are checked.
+                Err(e) if e.contains(bunko_ocr::models::CPU_REFUSAL) => {
+                    println!("  {}: skipped: {e}", g.name);
                 }
                 Err(e) => {
                     let message = format!("{} ({}) did not start: {e}", g.name, g.engine);
@@ -1022,7 +1128,7 @@ mod full {
         for h in &hw.hidden {
             println!("Hidden: {h}");
         }
-        println!("Would install: {} ({})", wanted.variant, wanted.reason);
+        println!("{}", would_install(hw, wanted));
         if let Some(h) = &wanted.hint {
             println!("  {h}");
         }
@@ -1053,6 +1159,18 @@ mod full {
         }
         if !any {
             println!("Installed: none (in {})", root.display());
+        }
+    }
+
+    /// `--list`'s line for the pack `wanted`: none on a CPU without AVX2 and FMA.
+    pub(crate) fn would_install(hw: &hwdetect::Hardware, wanted: &hwdetect::Choice) -> String {
+        if hw.cpu_below_v3 {
+            format!(
+                "Would install: no backend pack ({})",
+                bunko_ocr::models::cpu_pack_refusal()
+            )
+        } else {
+            format!("Would install: {} ({})", wanted.variant, wanted.reason)
         }
     }
 
@@ -1281,15 +1399,6 @@ mod full {
         ocr: &crate::ocr_target::OcrTarget,
         manifest_url: &str,
     ) -> crate::autoupdate::PrefetchResult {
-        use crate::autoupdate::{PrefetchResult, StagedPackInfo};
-        let version = bunko_core::VERSION;
-        let fail = |f: PackFailure| PrefetchResult {
-            ok: false,
-            message: Some(f.message),
-            needs_owner: f.needs_owner,
-            action: f.action,
-            pack: None,
-        };
         // The pack the running release uses: its variant is the one to bring along.
         let current = std::env::var_os(bunko_engines::torch::PACK_ENV)
             .filter(|v| !v.is_empty())
@@ -1299,19 +1408,57 @@ mod full {
                     .into_iter()
                     .next()
             });
-        let variant = current.as_ref().and_then(|d| {
-            std::fs::read(d.join(pack::PACK_JSON))
-                .ok()
-                .and_then(|b| PackManifest::parse(&b).ok())
-                .map(|m| m.variant)
-        });
+        prefetch_on(
+            ocr,
+            manifest_url,
+            &hwdetect::detect(),
+            current,
+            &ocr.backends_dir(),
+            &|t| super::super::models::download(t, None),
+        )
+    }
+
+    /// The variant of the pack in `dir` (its `pack.json`), or None.
+    pub(crate) fn pack_variant(dir: &Path) -> Option<String> {
+        std::fs::read(dir.join(pack::PACK_JSON))
+            .ok()
+            .and_then(|b| PackManifest::parse(&b).ok())
+            .map(|m| m.variant)
+    }
+
+    /// [`prefetch`] on hardware `hw`, with `current` the pack the running release uses
+    /// and `root` where this release's pack is staged; `download` fetches the models
+    /// where no pack is brought along.
+    pub(crate) fn prefetch_on(
+        ocr: &crate::ocr_target::OcrTarget,
+        manifest_url: &str,
+        hw: &hwdetect::Hardware,
+        current: Option<PathBuf>,
+        root: &Path,
+        download: Download,
+    ) -> crate::autoupdate::PrefetchResult {
+        use crate::autoupdate::{PrefetchResult, StagedPackInfo};
+        let version = bunko_core::VERSION;
+        let fail = |f: PackFailure| PrefetchResult {
+            ok: false,
+            message: Some(f.message),
+            needs_owner: f.needs_owner,
+            action: f.action,
+            pack: None,
+        };
+        let variant = current.as_deref().and_then(pack_variant);
         let kept = current
             .as_deref()
             .and_then(|d| pack_this_release_keeps(d, version));
-        let Some(variant) = variant else {
+        // No pack is used on a CPU without AVX2 and FMA: an installed one is not brought
+        // along, as with no pack at all.
+        if hw.cpu_below_v3 && variant.is_some() {
+            println!("{}", bunko_ocr::models::cpu_pack_refusal());
+        }
+        let Some(variant) = variant.filter(|_| !hw.cpu_below_v3) else {
             // No OCR backend here: only the models that need none.
             println!("No OCR backend pack installed here: fetching the models only");
-            if let Err(e) = super::super::models::download(ocr, None) {
+            if let Err(e) = download(ocr) {
                 println!("Note: {e} (no backend pack: the compiled packages are not needed)");
             }
             return PrefetchResult {
@@ -1319,8 +1466,7 @@ mod full {
                 ..Default::default()
             };
         };
-        let hw = hwdetect::detect();
-        let want = hwdetect::choose(&hw, bunko_update::TARGET);
+        let want = hwdetect::choose(hw, bunko_update::TARGET);
         if want.variant != "cpu" && want.variant != variant {
             println!(
                 "Note: this machine now fits the {} pack ({}); the update keeps the installed {variant} pack",
@@ -1370,7 +1516,6 @@ mod full {
             manifest: bunko_update::auto::release_manifest_url(manifest_url, version),
             public_key: bunko_update::auto::release_key(&key).0,
         };
-        let root = ocr.backends_dir();
         println!(
             "Staging the {variant} backend pack of {version} in {}",
             root.display()
@@ -1380,7 +1525,7 @@ mod full {
             Err(e) => return fail(PackFailure::retry(format!("{e:?}"))),
         };
         let staged = rt.block_on(stage(
-            &root,
+            root,
             &variant,
             bunko_update::TARGET,
             None,
@@ -1420,7 +1565,7 @@ mod full {
         PrefetchResult {
             ok: true,
             pack: Some(StagedPackInfo {
-                root,
+                root: root.to_path_buf(),
                 staging: staged.staging,
                 name: staged.manifest.name,
                 variant,
@@ -2153,6 +2298,18 @@ pub(crate) mod tests {
         assert!(already_fits(&roots, "rocm7.1").is_none());
     }
 
+    /// `p`, after checking it lies inside the test's own folder `tmp`: the guard a test
+    /// runs before it writes or deletes there, whatever `MOKURO_*` says.
+    pub(crate) fn inside(tmp: &Path, p: &Path) -> std::path::PathBuf {
+        assert!(
+            p.starts_with(tmp),
+            "{} is outside the test's folder {}",
+            p.display(),
+            tmp.display()
+        );
+        p.to_path_buf()
+    }
+
     /// A pack of this release for `variant` (no files: complete) in `root`.
     pub(crate) fn fake_pack(root: &Path, variant: &str) {
         let name = if variant == VULKAN {
@@ -2185,6 +2342,59 @@ pub(crate) mod tests {
             "library": "", "bunko_version": version, "files": []
         });
         std::fs::write(pack.join("pack.json"), m.to_string()).unwrap();
+    }
+
+    /// Round 3, item 7: an update's prefetch on a CPU without AVX2 and FMA, with an
+    /// NVIDIA or AMD card and its pack carried over from a newer machine: the pack is
+    /// not brought along (neither kept, loaded nor staged); only the models are fetched.
+    #[test]
+    fn an_old_cpus_prefetch_brings_no_carried_pack_along() {
+        let old = |hw: crate::hwdetect::Hardware| crate::hwdetect::Hardware {
+            cpu_below_v3: true,
+            ..hw
+        };
+        let amd = crate::hwdetect::Hardware {
+            amd_gfx: vec!["gfx1100".into()],
+            ..Default::default()
+        };
+        for (hw, variant) in [(old(nvidia()), "cu130"), (old(amd), "rocm7.1")] {
+            // The carried pack and the staging folder are the test's own, passed in:
+            // no `MOKURO_*` setting moves them.
+            let dir = tempfile::tempdir().unwrap();
+            let backends = inside(dir.path(), &dir.path().join("backends"));
+            let target = crate::ocr_target::OcrTarget {
+                role: crate::ocr_target::Role::Processor,
+                storage: dir.path().join("storage"),
+                processor_config: None,
+                library: None,
+                reason: String::new(),
+            };
+            fake_pack(&backends, variant);
+            let current = backends.join(format!("torch-{variant}-test"));
+            assert_eq!(pack_variant(&current).as_deref(), Some(variant));
+            let calls = std::cell::Cell::new(0);
+            let download = |_: &crate::ocr_target::OcrTarget| -> CmdResult {
+                calls.set(calls.get() + 1);
+                Ok(())
+            };
+            let r = prefetch_on(
+                &target,
+                "http://192.0.2.1/release.json",
+                &hw,
+                Some(current),
+                &backends,
+                &download,
+            );
+            assert!(r.ok && r.message.is_none(), "{variant}: {:?}", r.message);
+            assert!(r.pack.is_none(), "{variant}");
+            assert_eq!(calls.get(), 1, "{variant}");
+            let entries: Vec<_> = std::fs::read_dir(&backends)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name())
+                .collect();
+            assert_eq!(entries.len(), 1, "something was staged: {entries:?}");
+        }
     }
 
     /// What the NEW binary's `update prefetch` decides (autoupdate.rs): an update to
@@ -2241,9 +2451,9 @@ pub(crate) mod tests {
     /// starts. The Vulkan pack goes through the same floor.
     #[test]
     fn need_installs_over_an_older_release_pack() {
-        let hw = nvidia();
-        // The GPU pack this build's target gives the machine: cu130 on x86-64 Linux and
-        // Windows, the CPU pack on macOS, which has no CUDA pack.
+        let hw = nvidia_and_polaris();
+        // The libtorch pack this build's target gives the machine: the CPU pack (its
+        // NVIDIA driver is too old for CUDA 13; macOS has no CUDA pack anyway).
         let gpu = crate::hwdetect::choose(&hw, bunko_update::TARGET).variant;
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.yaml");
@@ -2259,7 +2469,8 @@ pub(crate) mod tests {
             library: Some(crate::cfgfile::load_effective_quiet(&config).unwrap()),
             reason: String::new(),
         };
-        let backends = target().backends_dir();
+        // The guard before the first write: `MOKURO_BACKENDS_DIR` may point elsewhere.
+        let backends = inside(dir.path(), &target().backends_dir());
         fake_pack_of(&backends, gpu, "0.7.12");
         match need(&target(), &hw) {
             Need::Install { variant, .. } => assert_eq!(variant, gpu),
@@ -2277,7 +2488,7 @@ pub(crate) mod tests {
             fake_pack_of(&backends, VULKAN, "0.7.12");
             let n = need(&target(), &hw);
             assert!(
-                matches!(&n, Need::Extra { variant, route: false, .. } if variant == VULKAN),
+                matches!(&n, Need::Extra { variant, .. } if variant == VULKAN),
                 "{n:?}"
             );
         }
@@ -2305,7 +2516,8 @@ pub(crate) mod tests {
             library: Some(crate::cfgfile::load_effective_quiet(&config).unwrap()),
             reason: String::new(),
         };
-        let backends = target().backends_dir();
+        // The guard before the first write: `MOKURO_BACKENDS_DIR` may point elsewhere.
+        let backends = inside(dir.path(), &target().backends_dir());
         let name = format!("torch-{gpu}-2.13.0");
         let pack = backends.join(&name);
         std::fs::create_dir_all(pack.join("lib")).unwrap();
@@ -2344,12 +2556,37 @@ pub(crate) mod tests {
         }
     }
 
-    /// The Vulkan pack only adds benchmark candidates beside the libtorch pack: a
-    /// machine whose libtorch pack is in place lacks no backend without it, so nothing
-    /// that waits for a backend may wait for it.
+    /// An NVIDIA card whose driver is too old for CUDA 13 beside an AMD Polaris card: no
+    /// libtorch pack covers the machine, so it wants the Vulkan pack. With the cu130 pack
+    /// picked by hand ([`cu130_picked_by_hand`]) the Vulkan pack is an extra beside it.
+    pub(crate) fn nvidia_and_polaris() -> crate::hwdetect::Hardware {
+        crate::hwdetect::Hardware {
+            nvidia_driver: Some("550.120".into()),
+            amd_gfx: vec!["gfx803".into()],
+            ..nvidia()
+        }
+    }
+
+    /// [`nvidia_and_polaris`] with cu130 picked by hand at the last install (the setup
+    /// wizard): since one covered GPU keeps a machine off the Vulkan pack, this is how a
+    /// GPU libtorch pack and the optional Vulkan pack meet.
+    pub(crate) fn cu130_picked_by_hand(backends: &Path) {
+        HardwareRecord {
+            auto_variant: crate::hwdetect::choose(&nvidia_and_polaris(), bunko_update::TARGET)
+                .variant
+                .into(),
+            reason: String::new(),
+            chosen: Some("cu130".into()),
+        }
+        .write(backends);
+    }
+
+    /// The Vulkan pack beside the libtorch pack is optional: a machine whose libtorch
+    /// pack is in place lacks no backend without it, so
+    /// nothing that waits for a backend may wait for it.
     #[test]
     fn a_missing_vulkan_pack_is_no_missing_backend() {
-        let hw = nvidia();
+        let hw = nvidia_and_polaris();
         if crate::hwdetect::vulkan_wanted("auto", &hw, bunko_update::TARGET).is_none() {
             return; // No Vulkan pack on this platform.
         }
@@ -2367,7 +2604,9 @@ pub(crate) mod tests {
             library: Some(crate::cfgfile::load_effective_quiet(&config).unwrap()),
             reason: String::new(),
         };
-        let backends = target().backends_dir();
+        // The guard before the first write: `MOKURO_BACKENDS_DIR` may point elsewhere.
+        let backends = inside(dir.path(), &target().backends_dir());
+        cu130_picked_by_hand(&backends);
         // No pack: the libtorch one is what is missing.
         match need(&target(), &hw) {
             Need::Install { variant, .. } => assert_eq!(variant, "cu130"),
@@ -2443,10 +2682,26 @@ pub(crate) mod tests {
         let rows = |engine: &str| library(&[&format!("engine: {engine}")]);
         #[cfg(feature = "nc-models")]
         {
-            assert!(!needs_backend(&rows("nar-small"), "cpu"));
-            assert!(!needs_backend(&rows("charspot-small"), "cpu"));
-            assert!(needs_backend(&rows("nar-small"), "cu130"));
-            assert!(needs_backend(&rows("charspot-small"), "rocm7.1"));
+            assert!(!needs_backend(
+                &rows("nar-small"),
+                "cpu",
+                &crate::hwdetect::Hardware::default()
+            ));
+            assert!(!needs_backend(
+                &rows("charspot-small"),
+                "cpu",
+                &crate::hwdetect::Hardware::default()
+            ));
+            assert!(needs_backend(
+                &rows("nar-small"),
+                "cu130",
+                &crate::hwdetect::Hardware::default()
+            ));
+            assert!(needs_backend(
+                &rows("charspot-small"),
+                "rocm7.1",
+                &crate::hwdetect::Hardware::default()
+            ));
             // On the CPU, need() says Satisfied, not Install.
             let n = need(&rows("nar-small"), &crate::hwdetect::Hardware::default());
             assert!(matches!(n, Need::Satisfied(_)), "{n:?}");
@@ -2471,9 +2726,21 @@ pub(crate) mod tests {
                     "engine: charspot-small, detector: animetext-blocks",
                 ])
             };
-            assert!(needs_backend(&at(), "cu130"));
-            assert!(needs_backend(&at(), "rocm7.1"));
-            assert!(!needs_backend(&at(), "cpu"));
+            assert!(needs_backend(
+                &at(),
+                "cu130",
+                &crate::hwdetect::Hardware::default()
+            ));
+            assert!(needs_backend(
+                &at(),
+                "rocm7.1",
+                &crate::hwdetect::Hardware::default()
+            ));
+            assert!(!needs_backend(
+                &at(),
+                "cpu",
+                &crate::hwdetect::Hardware::default()
+            ));
             let n = need(&at(), &nvidia());
             if cuda {
                 assert!(
@@ -2495,11 +2762,205 @@ pub(crate) mod tests {
                 pp.library.as_ref().unwrap().ocr.generations[0].effective_detector(),
                 "ppocr-manga"
             );
-            assert!(!needs_backend(&pp, "cu130"));
+            assert!(!needs_backend(
+                &pp,
+                "cu130",
+                &crate::hwdetect::Hardware::default()
+            ));
         }
-        assert!(needs_backend(&rows("hayai-nova"), "cpu"));
-        assert!(needs_backend(&rows("paddle-manga"), "cpu"));
-        assert!(!needs_backend(&rows("ppocr-manga"), "cu130"));
+        assert!(needs_backend(
+            &rows("hayai-nova"),
+            "cpu",
+            &crate::hwdetect::Hardware::default()
+        ));
+        assert!(needs_backend(
+            &rows("paddle-manga"),
+            "cpu",
+            &crate::hwdetect::Hardware::default()
+        ));
+        assert!(!needs_backend(
+            &rows("ppocr-manga"),
+            "cu130",
+            &crate::hwdetect::Hardware::default()
+        ));
+    }
+
+    /// I7: on an x86-64 CPU without AVX2 and FMA the cpu pack runs nothing, so the
+    /// default hayai-nova row asks for no pack there (the install neither fetches nor
+    /// waits for one); a GPU pack still serves it.
+    #[test]
+    fn a_cpu_without_avx2_needs_no_pack_whatever_the_card() {
+        let old = |hw: crate::hwdetect::Hardware| crate::hwdetect::Hardware {
+            cpu_below_v3: true,
+            ..hw
+        };
+        let amd = crate::hwdetect::Hardware {
+            amd_gfx: vec!["gfx1100".into()],
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.yaml");
+        std::fs::write(
+            &config,
+            format!(
+                "storage:\n  base_path: {}\nocr:\n  generations:\n    - {{name: g0, engine: hayai-nova, primary: true, enabled: true}}\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        let target = |role| crate::ocr_target::OcrTarget {
+            role,
+            storage: dir.path().to_path_buf(),
+            processor_config: None,
+            library: (role == crate::ocr_target::Role::Library)
+                .then(|| crate::cfgfile::load_effective_quiet(&config).unwrap()),
+            reason: String::new(),
+        };
+        let hayai = target(crate::ocr_target::Role::Library);
+        let processor = target(crate::ocr_target::Role::Processor);
+        // A card no libtorch pack covers (Polaris): the Vulkan pack's case.
+        let polaris = crate::hwdetect::Hardware {
+            amd_gfx: vec!["gfx803".into()],
+            ..Default::default()
+        };
+        // A CPU that runs the packs: the covered cards' packs are needed.
+        assert!(needs_backend(&hayai, "cu130", &nvidia()));
+        assert!(needs_backend(&hayai, "rocm7.1", &amd));
+        for hw in [
+            old(nvidia()),
+            old(amd),
+            old(polaris),
+            old(Default::default()),
+        ] {
+            for variant in ["cpu", "cu130", "rocm7.1", VULKAN] {
+                assert!(!needs_backend(&hayai, variant, &hw), "{variant} {hw:?}");
+            }
+            match need(&hayai, &hw) {
+                Need::Satisfied(why) => {
+                    assert!(why.contains(bunko_ocr::models::CPU_REFUSAL), "{why}")
+                }
+                n => panic!("{n:?}"),
+            }
+            assert!(!needs_backend(&processor, "cu130", &hw));
+        }
+        assert!(needs_backend(&processor, "cpu", &Default::default()));
+    }
+
+    /// Round 3, item 1: a pack variant asked for by hand on a CPU without AVX2 and FMA
+    /// keeps the sentence and stages nothing; the models follow what the same command
+    /// does where the pack already fits: fetched, not with `--no-models`.
+    #[test]
+    fn an_old_cpu_refuses_a_hand_picked_pack_and_fetches_models_as_asked() {
+        // The install's folder is the test's own (`--dir`), and so is the storage: no
+        // config file or `MOKURO_*` setting moves the lock or the marker.
+        let dir = tempfile::tempdir().unwrap();
+        let backends = inside(dir.path(), &dir.path().join("backends"));
+        let target = crate::cmd::models::tests::library_with(
+            &dir.path().join("storage"),
+            &[(bunko_engines::models::PPOCR, None)],
+        );
+        let old = crate::hwdetect::Hardware {
+            cpu_below_v3: true,
+            ..Default::default()
+        };
+        let calls = std::cell::Cell::new(0);
+        let download = |_: &crate::ocr_target::OcrTarget| -> CmdResult {
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+        for (variant, no_models, fetched) in [
+            ("cu130", true, 0),
+            ("rocm7.1", true, 0),
+            (VULKAN, true, 0),
+            ("cu130", false, 1),
+            ("cpu", false, 2),
+        ] {
+            let args = InstallOcrArgs {
+                variant: Some(variant.into()),
+                no_models,
+                dir: Some(backends.clone()),
+                ..Default::default()
+            };
+            install_for(&target, &args, &old, &download).unwrap();
+            assert_eq!(calls.get(), fetched, "{variant} --no-models {no_models}");
+            assert!(bunko_update::backend::installed(&backends).is_empty());
+        }
+    }
+
+    /// #181 item 5: with downloads off the marker of a failed models install alone
+    /// schedules nothing, since no automatic install could fetch (an install folder
+    /// supplies files only through a download), and the marker stays for when they
+    /// are on again. With downloads on, the marker alone schedules the models.
+    #[test]
+    fn with_downloads_off_the_marker_alone_schedules_no_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = inside(dir.path(), &dir.path().join("backends"));
+        let storage = dir.path().join("storage");
+        let target = crate::cmd::models::tests::library_with(
+            &storage,
+            &[(bunko_engines::models::PPOCR, None)],
+        );
+        // Every file in place: only the marker says the models are wanted.
+        let on = crate::cmd::models::tests::store_in(&storage, true);
+        let (rows, _) = crate::cmd::models::split_refused(
+            crate::cmd::models::wanted_rows(&target, None),
+            false,
+        );
+        for id in crate::cmd::models::row_files(&target, None, &rows, false) {
+            let f = on.manifest().get(id).unwrap();
+            let p = inside(dir.path(), &on.store_path(f));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::File::create(&p).unwrap().set_len(f.size).unwrap();
+        }
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(MODELS_INCOMPLETE), bunko_core::VERSION).unwrap();
+        assert!(models_wanted_in(&target, &root, &on, false));
+        let off = crate::cmd::models::tests::store_in(&storage, false);
+        assert!(!models_wanted_in(&target, &root, &off, false));
+        assert!(models_incomplete(&root), "the marker was removed");
+    }
+
+    /// Round 3, item 4: on a CPU without AVX2 and FMA a saved choice (cu130 picked by
+    /// hand when the hardware called for cpu) is not restored, and `--list` says no
+    /// pack is used there instead of "Would install: cpu".
+    #[test]
+    fn an_old_cpu_restores_no_saved_choice_and_lists_no_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("backends");
+        HardwareRecord {
+            auto_variant: "cpu".into(),
+            reason: String::new(),
+            chosen: Some("cu130".into()),
+        }
+        .write(&root);
+        let target = crate::ocr_target::OcrTarget {
+            role: crate::ocr_target::Role::Processor,
+            storage: dir.path().to_path_buf(),
+            processor_config: None,
+            library: None,
+            reason: String::new(),
+        };
+        let newer = crate::hwdetect::Hardware::default();
+        let old = crate::hwdetect::Hardware {
+            cpu_below_v3: true,
+            ..Default::default()
+        };
+        // Where packs run, the hand-picked variant is kept.
+        assert_eq!(wanted_choice(&target, &newer, &root).variant, "cu130");
+        let w = wanted_choice(&target, &old, &root);
+        assert_eq!(w.variant, "cpu");
+        assert!(
+            w.reason.contains(bunko_ocr::models::CPU_REFUSAL),
+            "{}",
+            w.reason
+        );
+        let line = would_install(&old, &w);
+        assert!(line.starts_with("Would install: no backend pack"), "{line}");
+        assert!(line.contains(bunko_ocr::models::CPU_REFUSAL), "{line}");
+        assert_eq!(
+            would_install(&newer, &wanted_choice(&target, &newer, &root)),
+            "Would install: cu130 (cu130 picked at the last install)"
+        );
     }
 
     #[test]

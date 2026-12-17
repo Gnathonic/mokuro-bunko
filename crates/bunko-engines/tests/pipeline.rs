@@ -635,3 +635,75 @@ fn a_text_box_need_without_a_pack_is_the_cpu() {
         assert_eq!(st.missing_host_files, ["nar-small/vocabulary"]);
     }
 }
+
+/// C1 + I7 + round 2: on an x86-64 CPU without AVX2 and FMA (`cpu_runs_packs` false) no
+/// pack is opened, whatever `ocr.backend` asks for (the cpu, CUDA and ROCm packs need
+/// x86-64-v3 host code; the Vulkan pack is not used there either): the refusal instead
+/// of a crash while loading their code, with packs in the backends folder too. A
+/// libtorch row's need is the row's refusal (which callers skip), naming no GPU; the
+/// text-box rows still read on the CPU. The CPU is simulated (`cpu_runs_packs`), so
+/// the test holds on any host, and it opens no backend.
+#[cfg(feature = "torch")]
+#[test]
+fn a_cpu_without_avx2_opens_no_pack_and_refuses_the_libtorch_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    for pack in [
+        "torch-cu130-2.13.0",
+        "torch-rocm7.1-2.13.0",
+        "vulkan-0.8.0-beta.2",
+    ] {
+        let dir = tmp.path().join("backends").join(pack);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pack.json"), "{}").unwrap();
+    }
+    let pack_refusal = bunko_ocr::models::cpu_pack_refusal();
+    for backend in [
+        Backend::Auto,
+        Backend::Cpu,
+        Backend::Cuda,
+        Backend::Rocm,
+        Backend::Vulkan,
+    ] {
+        let mut config = EngineConfig::new(tmp.path().join("models"), backend);
+        config.cpu_runs_packs = false;
+        let p = EnginePipeline::new(config);
+        assert_eq!(p.torch().err(), Some(pack_refusal.clone()), "{backend:?}");
+        assert_eq!(p.vulkan().err(), Some(pack_refusal.clone()), "{backend:?}");
+        assert!(p.vulkan_gpus().is_empty());
+        let report = p.vulkan_report();
+        if report.mode != "off" {
+            assert_eq!(report.error.as_deref(), Some(pack_refusal.as_str()));
+        }
+        // The ONNX recognizers of `onnx-vlm` (unreleased) run on any CPU.
+        if !cfg!(feature = "onnx-vlm") {
+            for engine in ["hayai-nova", "paddle-manga"] {
+                let Err(need) = p.need_for(engine, "auto-accuracy") else {
+                    panic!("refused");
+                };
+                assert_eq!(need, bunko_ocr::models::cpu_torch_refusal(engine));
+                assert!(!need.contains("GPU"), "{need}");
+            }
+        }
+        // A text-box row reads on the CPU here, and why says so (no install advice).
+        #[cfg(feature = "nc-models")]
+        {
+            let need = p.need_for("nar-small", "auto-accuracy").unwrap();
+            assert_eq!(need.device, "cpu");
+            let why = need.fallback.unwrap_or_default();
+            assert!(!why.contains("install-ocr"), "{why}");
+        }
+    }
+    let mut config = EngineConfig::new(tmp.path().join("models"), Backend::Auto);
+    config.cpu_runs_packs = false;
+    let p = EnginePipeline::new(config);
+    let unknown = match p.need_for("no-such-engine", "auto-accuracy") {
+        Err(e) => e,
+        Ok(_) => panic!("an unknown engine has no need"),
+    };
+    assert!(
+        !unknown.contains(bunko_ocr::models::CPU_REFUSAL),
+        "{unknown}"
+    );
+    // The other way (a CPU that runs the packs) is the unit test
+    // `only_a_cpu_that_runs_no_pack_refuses_the_libtorch_rows`: it opens no backend.
+}

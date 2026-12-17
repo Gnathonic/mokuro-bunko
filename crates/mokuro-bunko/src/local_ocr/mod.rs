@@ -9,11 +9,12 @@
 //!
 //! `ocr.backend` picks the devices: `cpu` keeps everything on the CPU, `cuda` / `rocm`
 //! limit the recognizer to the libtorch backend pack's NVIDIA / AMD GPUs
-//! (`webgpu`/`directml`/`coreml` are the deferred ONNX Runtime providers), `auto` takes
+//! (`directml`/`coreml` are the deferred ONNX Runtime providers; `webgpu`, removed in
+//! 0.8.1, is read as `vulkan`), `auto` takes
 //! the first GPU the installed pack can drive. `skip` turns local processing off (the
 //! server never starts the processor then). Each worker runs with the OCR settings the
 //! server's scheduler runs with at its spawn ([`WorkerSettings`] on its command line:
-//! the backend, `serve --ocr` winning, `ocr.concurrency`, `ocr.vulkan_backends`), never
+//! the backend, `serve --ocr` winning, `ocr.concurrency`), never
 //! the configuration file's, so a backend chosen since is the one used and its jobs
 //! are the scheduler's lanes.
 
@@ -41,16 +42,17 @@ pub fn factory(
 pub type Installer = crate::ocr_install::Installer;
 
 /// The engines' configuration for `config`: what the OCR worker runs with (its
-/// `ocr.backend`, `ocr.concurrency` and `ocr.vulkan_backends`, from [`WorkerSettings`]).
+/// `ocr.backend` and `ocr.concurrency`, from [`WorkerSettings`]).
 #[cfg(feature = "ocr")]
 pub fn engine_config(config: &bunko_core::Config) -> bunko_engines::EngineConfig {
     bunko_engines::EngineConfig {
-        models_dir: config.storage.layout().models(),
-        backend: bunko_engines::Backend::parse(config.ocr.effective_backend()),
         jobs: config.ocr.concurrency.max(1) as usize,
         generator: format!("mokuro-bunko {}", bunko_core::VERSION),
         fallback_backends: crate::ocr_target::shipped_backends().into_iter().collect(),
-        vulkan_backends: config.ocr.vulkan_backends.clone(),
+        ..bunko_engines::EngineConfig::new(
+            config.storage.layout().models(),
+            bunko_engines::Backend::parse(config.ocr.effective_backend()),
+        )
     }
 }
 
@@ -66,8 +68,6 @@ pub struct WorkerSettings {
     pub backend: String,
     /// The engines' jobs: `ocr.concurrency`, the scheduler's lanes here.
     pub jobs: u32,
-    /// `ocr.vulkan_backends`.
-    pub vulkan_backends: Vec<String>,
 }
 
 #[cfg(feature = "ocr")]
@@ -80,7 +80,6 @@ impl WorkerSettings {
                 .unwrap_or(config.ocr.effective_backend())
                 .to_string(),
             jobs: config.ocr.concurrency.max(1),
-            vulkan_backends: config.ocr.vulkan_backends.clone(),
         }
     }
 
@@ -90,7 +89,6 @@ impl WorkerSettings {
         config.storage.base_path = self.storage.clone();
         config.ocr.backend = self.backend.clone();
         config.ocr.concurrency = self.jobs.max(1);
-        config.ocr.vulkan_backends = self.vulkan_backends.clone();
         config
     }
 }
@@ -414,7 +412,6 @@ mod tests {
         config.storage.base_path = dir.path().join("storage");
         config.ocr.backend = "auto".into();
         config.ocr.concurrency = 3;
-        config.ocr.vulkan_backends = vec!["ncnn".into()];
         factory.configure(&config);
         let args = factory.args(&dir.path().join("storage/.processing"));
         let text: Vec<String> = args
@@ -433,13 +430,17 @@ mod tests {
                 storage: dir.path().join("storage"),
                 backend: "cpu".into(),
                 jobs: 3,
-                vulkan_backends: vec!["ncnn".into()],
             }
         );
+        // Settings written before 0.8.1 (with `vulkan_backends`) still parse.
+        let old: WorkerSettings = serde_json::from_str(
+            r#"{"storage":"/s","backend":"auto","jobs":1,"vulkan_backends":["webgpu"]}"#,
+        )
+        .unwrap();
+        assert_eq!(old.jobs, 1);
         let engines = engine_config(&settings.config());
         assert_eq!(engines.jobs, 3);
         assert_eq!(engines.models_dir, dir.path().join("storage/models"));
-        assert_eq!(engines.vulkan_backends, ["ncnn"]);
         // Applied again (a settings save), the next worker gets the new ones.
         config.ocr.concurrency = 2;
         factory.configure(&config);

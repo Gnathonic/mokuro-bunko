@@ -29,8 +29,8 @@
 //! reach the install through `<backends>/.install-request.json` ([`InstallRequest`]),
 //! removed once an install with them succeeded.
 //!
-//! The Vulkan pack is optional: its runtimes are only more benchmark candidates beside
-//! the libtorch pack, so a machine whose libtorch pack serves never waits for it. It is
+//! The Vulkan pack is optional beside a libtorch pack (only a machine no libtorch pack
+//! covers wants it), so a machine whose libtorch pack serves never waits for it. It is
 //! fetched by its own child (`install-ocr --variant vulkan --no-models`) that publishes
 //! no state while it runs, so a processor stays available and the library keeps giving
 //! it work. A failed fetch is a warning with a retry button and is remembered in
@@ -228,6 +228,15 @@ struct Inner {
     retry_after: Vec<Duration>,
     /// What the machine lacks ([`probe`]; tests stand in for the hardware and models).
     probe: Probe,
+    /// The target in place of the config files' (tests: no file or environment
+    /// setting may redirect their paths).
+    target_fn: Option<Arc<dyn Fn() -> OcrTarget + Send + Sync>>,
+    /// The backends directory in place of the target's (tests, with `target_fn`).
+    backends: Option<PathBuf>,
+    /// Tests: the config file as it is, without `MOKURO_*` overrides, and the records
+    /// in `<storage>/backends` whatever `MOKURO_BACKENDS_DIR` says, so what the
+    /// installer writes stays in the test's folder ([`Installer::isolated`]).
+    isolated: bool,
     /// The optional pack's fetch runs. It is not `running`: nothing waits for it.
     extra_running: AtomicBool,
     /// The optional pack's last failed fetch while it stands (read from the backends
@@ -254,14 +263,27 @@ type Probe = Arc<dyn Fn(&OcrTarget) -> Lack + Send + Sync>;
 
 /// The machine as it is: its hardware, its packs, its model store.
 fn probe(target: &OcrTarget) -> Lack {
-    let hw = crate::hwdetect::detect();
-    let backends = target.backends_dir();
-    let need = install_ocr::need(target, &hw);
+    probe_on(
+        target,
+        &crate::hwdetect::detect(),
+        &target.backends_dir(),
+        &target.engine_config(bunko_engines::Backend::Auto).store(),
+    )
+}
+
+/// [`probe`] on hardware `hw`, with the backends directory and the model store given.
+fn probe_on(
+    target: &OcrTarget,
+    hw: &crate::hwdetect::Hardware,
+    backends: &Path,
+    store: &bunko_ocr::models::ModelStore,
+) -> Lack {
+    let need = install_ocr::need(target, hw);
     Lack {
         models: matches!(need, Need::Satisfied(_) | Need::Extra { .. })
-            && install_ocr::models_wanted(target, &backends),
+            && install_ocr::models_wanted_in(target, backends, store, hw.cpu_below_v3),
         need,
-        variant: install_ocr::wanted_choice(target, &hw, &backends)
+        variant: install_ocr::wanted_choice(target, hw, backends)
             .variant
             .to_string(),
     }
@@ -292,6 +314,9 @@ impl Installer {
             epoch: std::sync::atomic::AtomicU64::new(0),
             retry_after: RETRY_AFTER.to_vec(),
             probe: Arc::new(probe),
+            target_fn: None,
+            backends: None,
+            isolated: false,
             extra_running: AtomicBool::new(false),
             extra_failed: Mutex::new(None),
             extra_timer: Mutex::new(None),
@@ -310,6 +335,46 @@ impl Installer {
             probe: Arc::new(probe),
             ..inner
         }))
+    }
+
+    /// [`Installer::with_exe`] for a test: its config file is read without `MOKURO_*`
+    /// overrides and its records stay in `<storage>/backends`, so no environment
+    /// setting moves what it writes out of the test's folder.
+    #[cfg(test)]
+    pub(crate) fn isolated(who: Who, exe: PathBuf) -> Installer {
+        let inner = Arc::try_unwrap(Self::with_exe(who, exe).0)
+            .ok()
+            .expect("not shared yet");
+        Installer(Arc::new(Inner {
+            isolated: true,
+            ..inner
+        }))
+    }
+
+    /// This target and backends directory instead of the config files' and the
+    /// environment's (tests: no `MOKURO_*` setting moves what they write).
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_target(
+        self,
+        backends: PathBuf,
+        target: impl Fn() -> OcrTarget + Send + Sync + 'static,
+    ) -> Installer {
+        let inner = Arc::try_unwrap(self.0).ok().expect("not shared yet");
+        Installer(Arc::new(Inner {
+            target_fn: Some(Arc::new(target)),
+            backends: Some(backends),
+            isolated: true,
+            ..inner
+        }))
+    }
+
+    /// Where `target`'s backend packs and install records live.
+    fn backends(&self, target: &OcrTarget) -> PathBuf {
+        match &self.0.backends {
+            Some(b) => b.clone(),
+            None if self.0.isolated => target.storage.join("backends"),
+            None => target.backends_dir(),
+        }
     }
 
     /// Shorter automatic-retry waits (tests).
@@ -343,13 +408,20 @@ impl Installer {
     /// The OCR target as the config files say now (a setting saved since the start
     /// counts).
     fn target(&self) -> Result<OcrTarget, String> {
+        if let Some(f) = &self.0.target_fn {
+            return Ok(f());
+        }
         match &self.0.who {
             Who::Library {
                 config_path,
                 backend,
             } => {
-                let mut config =
-                    crate::cfgfile::load_effective_quiet(config_path).map_err(|e| e.to_string())?;
+                let mut config = if self.0.isolated {
+                    crate::cfgfile::load_for_write(config_path)
+                } else {
+                    crate::cfgfile::load_effective_quiet(config_path)
+                }
+                .map_err(|e| e.to_string())?;
                 if let Some(b) = backend {
                     config.ocr.backend = b.clone();
                 }
@@ -391,7 +463,7 @@ impl Installer {
         let request = self
             .target()
             .ok()
-            .and_then(|t| InstallRequest::read(&t.backends_dir()))
+            .and_then(|t| InstallRequest::read(&self.backends(&t)))
             .filter(|r| r.asked);
         let asked = request
             .as_ref()
@@ -531,10 +603,10 @@ impl Installer {
         if owner
             && let Ok(t) = self.target()
             && let Some(mut req) =
-                InstallRequest::read(&t.backends_dir()).filter(|r| r.asked_failures > 0)
+                InstallRequest::read(&self.backends(&t)).filter(|r| r.asked_failures > 0)
         {
             req.asked_failures = 0;
-            let _ = req.write(&t.backends_dir());
+            let _ = req.write(&self.backends(&t));
         }
         if self.0.running.load(Ordering::SeqCst) {
             return Ok(true);
@@ -591,7 +663,7 @@ impl Installer {
         let Ok(target) = self.target() else {
             return;
         };
-        let backends = target.backends_dir();
+        let backends = self.backends(&target);
         let standing = self
             .0
             .extra_failed
@@ -608,7 +680,7 @@ impl Installer {
         *self.0.extra_failed.lock() = None;
         self.refresh_problems();
         info!(
-            "OCR backend: the optional {} pack is installed now ({pack}); its runtimes are benchmark candidates",
+            "OCR backend: the optional {} pack is installed now ({pack}); its runtimes read on the GPUs it serves",
             a.variant
         );
         if self.0.running.load(Ordering::SeqCst) || self.0.extra_running.load(Ordering::SeqCst) {
@@ -651,7 +723,7 @@ impl Installer {
 
     fn decide(&self) -> Result<Decision, String> {
         let target = self.target()?;
-        let backends = target.backends_dir();
+        let backends = self.backends(&target);
         let request = InstallRequest::read(&backends);
         let lack = (self.0.probe)(&target);
         match lack.need {
@@ -707,7 +779,7 @@ impl Installer {
     /// the backend's child leaves it out (it is fetched on its own afterwards).
     fn command(&self, extra: Option<&str>) -> Result<ChildCommand, String> {
         let target = self.target()?;
-        let backends = target.backends_dir();
+        let backends = self.backends(&target);
         let mut args = Vec::new();
         let mut envs = vec![
             ("NO_COLOR".to_string(), "1".to_string()),
@@ -944,7 +1016,7 @@ impl Installer {
                 // An asked-for install that failed: counted, so a start runs it again
                 // only a few times.
                 if let Ok(t) = self.target() {
-                    let backends = t.backends_dir();
+                    let backends = self.backends(&t);
                     if let Some(mut req) = InstallRequest::read(&backends).filter(|r| r.asked) {
                         req.asked_failures += 1;
                         let _ = req.write(&backends);
@@ -1069,7 +1141,7 @@ impl Installer {
     /// machine waits for, runs now: its end bumps [`BackgroundInstall::finished`].
     fn start_extra(&self, variant: String, reason: String, manual: bool, route: bool) -> bool {
         let backends = match self.target() {
-            Ok(t) => t.backends_dir(),
+            Ok(t) => self.backends(&t),
             Err(e) => {
                 warn!("OCR backend: could not check the optional {variant} pack: {e}");
                 return false;
@@ -1169,7 +1241,7 @@ impl Installer {
             ),
             Err(_) => true,
         };
-        let backends = target.as_ref().ok().map(|t| t.backends_dir());
+        let backends = target.as_ref().ok().map(|t| self.backends(t));
         let failure = match outcome {
             Outcome::Done { pack, .. } if !still_missing => {
                 if let Some(b) = &backends {
@@ -1178,7 +1250,7 @@ impl Installer {
                 *self.0.extra_failed.lock() = None;
                 self.refresh_problems();
                 info!(
-                    "OCR backend: the optional {variant} pack is installed; its runtimes are benchmark candidates now"
+                    "OCR backend: the optional {variant} pack is installed; its runtimes read on the GPUs it serves now"
                 );
                 self.0.extra_running.store(false, Ordering::SeqCst);
                 // An install of the backend that runs meanwhile publishes its own end.
@@ -2502,7 +2574,7 @@ echo 'Installed /x'
 sleep 1
 exit 0"#,
         );
-        let inst = Installer::with_exe(library(dir.path()), exe);
+        let inst = Installer::isolated(library(dir.path()), exe);
         let backends = dir.path().join("storage").join("backends");
         InstallRequest {
             variant: Some("cpu".into()),
@@ -2560,7 +2632,7 @@ exit 1"#,
                 count.display()
             ),
         );
-        let inst = Installer::with_exe(library(dir.path()), exe)
+        let inst = Installer::isolated(library(dir.path()), exe)
             .with_retry_after(vec![Duration::from_secs(3)]);
         let control = Control::new(bunko_control::ControlConfig::new(
             bunko_control::Role::Server,
@@ -2616,7 +2688,7 @@ exit 1"#,
             r#"echo '@@ocr-install {"stage":"failed","message":"network down","needs_owner":false}'
 exit 1"#,
         );
-        let inst = Installer::with_exe(library(dir.path()), exe)
+        let inst = Installer::isolated(library(dir.path()), exe)
             .with_retry_after(vec![Duration::from_secs(2)]);
         let mut rx = inst.subscribe();
         let mut done = BackgroundInstall::finished(&inst);
@@ -2643,17 +2715,19 @@ exit 1"#,
         assert!(rx.borrow().is_none(), "the failure is dropped");
     }
 
-    /// The machine of the field report: its cu130 pack in place, the optional Vulkan pack
-    /// missing (NVIDIA on Linux wants it as a benchmark candidate). None where this
-    /// platform has no Vulkan pack.
+    /// A machine no libtorch pack covers with its hand-picked cu130 pack in place and the
+    /// optional Vulkan pack missing. None where this platform has no Vulkan pack.
     #[cfg(unix)]
     fn main_pack_in_place(dir: &Path, script: &str) -> Option<Installer> {
-        use crate::cmd::install_ocr::tests::{fake_pack, nvidia};
+        use crate::cmd::install_ocr::tests::{
+            cu130_picked_by_hand, fake_pack, nvidia_and_polaris as nvidia,
+        };
         crate::hwdetect::vulkan_wanted("auto", &nvidia(), bunko_update::TARGET)?;
         let who = library(dir);
+        cu130_picked_by_hand(&dir.join("storage").join("backends"));
         fake_pack(&dir.join("storage").join("backends"), "cu130");
         Some(
-            Installer::with_exe(who, fake_exe(dir, script)).with_probe(|t| Lack {
+            Installer::isolated(who, fake_exe(dir, script)).with_probe(|t| Lack {
                 need: install_ocr::need(t, &nvidia()),
                 models: false,
                 variant: "cu130".into(),
@@ -2757,9 +2831,9 @@ exit 1"#,
         tokio::time::sleep(Duration::from_millis(800)).await;
         assert_eq!(lines(&calls).len(), 1, "fetched again at a registration");
         // A restart remembers it (the backends directory keeps the attempt).
-        let again = Installer::with_exe(library(dir.path()), dir.path().join("fake-install-ocr"))
+        let again = Installer::isolated(library(dir.path()), dir.path().join("fake-install-ocr"))
             .with_probe(|t| Lack {
-                need: install_ocr::need(t, &crate::cmd::install_ocr::tests::nvidia()),
+                need: install_ocr::need(t, &crate::cmd::install_ocr::tests::nvidia_and_polaris()),
                 models: false,
                 variant: "cu130".into(),
             });
@@ -2833,7 +2907,7 @@ exit 1"#,
     fn vulkan_route(dir: &Path, script: &str) -> Installer {
         let who = library(dir);
         crate::cmd::install_ocr::tests::fake_pack(&dir.join("storage").join("backends"), "cpu");
-        Installer::with_exe(who, fake_exe(dir, script)).with_probe(|t| {
+        Installer::isolated(who, fake_exe(dir, script)).with_probe(|t| {
             let have = install_ocr::already_fits(&t.backends_dirs(), "cpu").unwrap_or_default();
             let need =
                 if install_ocr::already_fits(&t.backends_dirs(), install_ocr::VULKAN).is_some() {
@@ -2984,8 +3058,8 @@ exit 1"#,
         assert!(!finished.has_changed().unwrap());
     }
 
-    /// The optional pack fetched: the machine registers again once (its runtimes are
-    /// new benchmark candidates), and then nothing is left to fetch.
+    /// The optional pack fetched: the machine registers again once (its runtimes give
+    /// a GPU new formats), and then nothing is left to fetch.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_optional_pack_that_installs_ends_once() {
@@ -3034,13 +3108,14 @@ exit 0"#,
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_optional_pack_follows_the_backend_install() {
-        use crate::cmd::install_ocr::tests::nvidia;
+        use crate::cmd::install_ocr::tests::nvidia_and_polaris as nvidia;
         if crate::hwdetect::vulkan_wanted("auto", &nvidia(), bunko_update::TARGET).is_none() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
         let calls = dir.path().join("calls");
         let backends = dir.path().join("storage").join("backends");
+        crate::cmd::install_ocr::tests::cu130_picked_by_hand(&backends);
         let pack = backends.join("torch-cu130-test");
         let json = serde_json::json!({
             "format": 1, "name": "torch-cu130-test", "variant": "cu130", "torch": "2.13.0",
@@ -3062,7 +3137,7 @@ exit 0"#,
                 pack = pack.display(),
             ),
         );
-        let inst = Installer::with_exe(library(dir.path()), exe).with_probe(|t| Lack {
+        let inst = Installer::isolated(library(dir.path()), exe).with_probe(|t| Lack {
             need: install_ocr::need(t, &nvidia()),
             models: false,
             variant: "cu130".into(),
@@ -3189,7 +3264,7 @@ exit 0"#,
         let mut text = std::fs::read_to_string(config_path).unwrap();
         text.push_str("ocr:\n  local_processing: false\n");
         std::fs::write(config_path, text).unwrap();
-        let inst = Installer::with_exe(who, exe);
+        let inst = Installer::isolated(who, exe);
         assert!(!inst.start_if_needed());
         assert_eq!(inst.start_for_settings(), Ok(false));
         assert_eq!(inst.start_manual(), Ok(false));
@@ -3201,5 +3276,431 @@ exit 0"#,
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!inst.running() && !inst.fetching_extra());
         assert!(!ran.exists(), "an install ran");
+    }
+
+    /// An x86-64 CPU without AVX2 and FMA: no pack is used there.
+    #[cfg(unix)]
+    fn old_cpu() -> crate::hwdetect::Hardware {
+        crate::hwdetect::Hardware {
+            cpu_below_v3: true,
+            ..Default::default()
+        }
+    }
+
+    /// A disposable machine for the models-only tests: its storage and backends
+    /// directory are folders of its own temporary directory, handed to the installer
+    /// ([`Installer::with_target`]) and to the child (`--dir`), never read from a config
+    /// file or `MOKURO_*`; every write and delete below is checked to stay inside it.
+    #[cfg(unix)]
+    struct Machine {
+        dir: tempfile::TempDir,
+    }
+
+    #[cfg(unix)]
+    impl Machine {
+        fn new() -> Machine {
+            Machine {
+                dir: tempfile::tempdir().unwrap(),
+            }
+        }
+
+        fn tmp(&self) -> &Path {
+            self.dir.path()
+        }
+
+        fn storage(&self) -> PathBuf {
+            self.tmp().join("storage")
+        }
+
+        fn backends(&self) -> PathBuf {
+            self.tmp().join("backends")
+        }
+
+        /// `install-ocr --if-needed --dir <backends>`: the background installer's child.
+        fn args(&self) -> crate::cli::InstallOcrArgs {
+            crate::cli::InstallOcrArgs {
+                if_needed: true,
+                dir: Some(self.backends()),
+                ..Default::default()
+            }
+        }
+
+        /// The installer on hardware `hw` for `target`, with a stand-in child that only
+        /// logs its start (to the returned file).
+        fn installer(
+            &self,
+            hw: crate::hwdetect::Hardware,
+            target: impl Fn() -> OcrTarget + Send + Sync + 'static,
+        ) -> (Installer, PathBuf) {
+            let calls = self.tmp().join("calls");
+            let exe = fake_exe(self.tmp(), &format!("echo \"$@\" >> {}", calls.display()));
+            let backends = self.backends();
+            let probed = backends.clone();
+            let who = Who::Library {
+                config_path: self.tmp().join("unused.yaml"),
+                backend: None,
+            };
+            let inst = Installer::isolated(who, exe)
+                .with_probe(move |t| {
+                    probe_on(
+                        t,
+                        &hw,
+                        &probed,
+                        &t.engine_config(bunko_engines::Backend::Auto).store(),
+                    )
+                })
+                .with_target(backends, target);
+            (inst, calls)
+        }
+
+        /// Deletes the model store, a folder of this machine only.
+        fn empty_the_store(&self) {
+            let models =
+                crate::cmd::install_ocr::tests::inside(self.tmp(), &self.storage().join("models"));
+            if models.exists() {
+                std::fs::remove_dir_all(models).unwrap();
+            }
+        }
+    }
+
+    /// A stand-in for `mokuro-bunko models download`: counts its calls and puts every
+    /// file the rows that run here need ([`crate::cmd::models::row_files`], detectors
+    /// included) in the store (of the manifest's size), or fails. It writes only inside
+    /// `tmp`.
+    #[cfg(unix)]
+    fn fake_models_download<'a>(
+        calls: &'a std::cell::Cell<usize>,
+        fail: bool,
+        tmp: &'a Path,
+    ) -> impl Fn(&OcrTarget) -> crate::out::CmdResult + 'a {
+        move |t| {
+            use crate::cmd::models::{row_files, split_refused, wanted_rows};
+            calls.set(calls.get() + 1);
+            if fail {
+                return Err(crate::out::Fail::msg("1 model file(s) failed to download"));
+            }
+            let store = t.engine_config(bunko_engines::Backend::Auto).store();
+            let rows = split_refused(wanted_rows(t, None), false).0;
+            for id in row_files(t, None, &rows, false) {
+                put_model(&store, id, tmp);
+            }
+            Ok(())
+        }
+    }
+
+    /// Model file `id` in `store` (of the manifest's size), checked to be inside `tmp`.
+    #[cfg(unix)]
+    fn put_model(store: &bunko_ocr::models::ModelStore, id: &str, tmp: &Path) {
+        let f = store.manifest().get(id).unwrap();
+        let p = crate::cmd::install_ocr::tests::inside(tmp, &store.store_path(f));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::File::create(&p).unwrap().set_len(f.size).unwrap();
+    }
+
+    /// Round 3, item 1: on a CPU without AVX2 and FMA with an empty model store, the
+    /// background installer's child (`install-ocr --if-needed`) fetched nothing and
+    /// said done, so every registration started it again and setup waited. Now the
+    /// child fetches the models of the rows that run here and stages no pack; then a
+    /// registration with the same wants schedules nothing. A failed fetch is no
+    /// success: the child fails, and the marker makes the next try fetch again. For a
+    /// library server and for a processor.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_old_cpu_fetches_the_missing_models_once_and_stages_no_pack() {
+        let want = bunko_proto::EngineWant {
+            engine: bunko_engines::models::PPOCR.into(),
+            precision: "auto-accuracy".into(),
+            detector: None,
+        };
+        for processor in [false, true] {
+            let m = Machine::new();
+            let storage = crate::cmd::install_ocr::tests::inside(m.tmp(), &m.storage());
+            if processor {
+                bunko_processor::wants::write(&storage, std::slice::from_ref(&want)).unwrap();
+            }
+            let (inst, calls) = m.installer(old_cpu(), move || {
+                let mut t = crate::cmd::models::tests::library_with(
+                    &storage,
+                    &[(bunko_engines::models::PPOCR, None)],
+                );
+                if processor {
+                    t.role = Role::Processor;
+                    t.library = None;
+                }
+                t
+            });
+            let target = inst.target().unwrap();
+            assert!(target.storage.starts_with(m.tmp()));
+            let backends = m.backends();
+            let args = m.args();
+            // The empty store: the installer wants the models (a models-only install).
+            assert!(matches!(
+                inst.decide().unwrap(),
+                Decision::Install {
+                    models_only: true,
+                    ..
+                }
+            ));
+            // The child fetches them, and no pack.
+            let downloads = std::cell::Cell::new(0);
+            install_ocr::install_for(
+                &target,
+                &args,
+                &old_cpu(),
+                &fake_models_download(&downloads, false, m.tmp()),
+            )
+            .unwrap();
+            assert_eq!(downloads.get(), 1, "processor: {processor}");
+            assert!(bunko_update::backend::installed(&backends).is_empty());
+            assert!(!install_ocr::models_incomplete(&backends));
+            // A registration with the same wants: nothing to start.
+            if processor {
+                assert!(
+                    !bunko_processor::wants::write(&m.storage(), std::slice::from_ref(&want))
+                        .unwrap()
+                );
+            }
+            assert!(inst.nothing_to_install().unwrap());
+            assert!(!inst.start_if_needed());
+            // A second child (by hand) fetches nothing either.
+            install_ocr::install_for(
+                &target,
+                &args,
+                &old_cpu(),
+                &fake_models_download(&downloads, false, m.tmp()),
+            )
+            .unwrap();
+            assert_eq!(downloads.get(), 1);
+            // A failed fetch fails the child, and the next try fetches again.
+            m.empty_the_store();
+            let failed = install_ocr::install_for(
+                &target,
+                &args,
+                &old_cpu(),
+                &fake_models_download(&downloads, true, m.tmp()),
+            );
+            assert!(failed.is_err());
+            assert!(install_ocr::models_incomplete(&backends));
+            assert!(!inst.nothing_to_install().unwrap());
+            install_ocr::install_for(
+                &target,
+                &args,
+                &old_cpu(),
+                &fake_models_download(&downloads, false, m.tmp()),
+            )
+            .unwrap();
+            assert!(!install_ocr::models_incomplete(&backends));
+            assert!(inst.nothing_to_install().unwrap());
+            assert!(
+                lines(&calls).is_empty(),
+                "a child was started: {:?}",
+                lines(&calls)
+            );
+            assert!(bunko_update::backend::installed(&backends).is_empty());
+        }
+    }
+
+    /// The same models-only install on a CPU that runs the packs, where no enabled row
+    /// needs one (ppocr-manga; on the CPU the text-box engines too): the child said
+    /// "nothing to install" without fetching the models, and the installer started it
+    /// again. It fetches them once, stages no pack, and then nothing is scheduled.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_library_that_needs_no_pack_fetches_the_missing_models_once() {
+        let no_gpu = crate::hwdetect::Hardware::default();
+        let m = Machine::new();
+        let storage = m.storage();
+        let target = move || {
+            crate::cmd::models::tests::library_with(
+                &storage,
+                &[(bunko_engines::models::PPOCR, None)],
+            )
+        };
+        let (inst, calls) = m.installer(no_gpu.clone(), target);
+        let target = inst.target().unwrap();
+        let backends = m.backends();
+        assert!(matches!(
+            inst.decide().unwrap(),
+            Decision::Install {
+                models_only: true,
+                ..
+            }
+        ));
+        let downloads = std::cell::Cell::new(0);
+        install_ocr::install_for(
+            &target,
+            &m.args(),
+            &no_gpu,
+            &fake_models_download(&downloads, false, m.tmp()),
+        )
+        .unwrap();
+        assert_eq!(downloads.get(), 1);
+        assert!(bunko_update::backend::installed(&backends).is_empty());
+        assert!(inst.nothing_to_install().unwrap());
+        assert!(!inst.start_if_needed());
+        assert!(lines(&calls).is_empty());
+    }
+
+    /// #181 item 2: the missing check and the download choose the same files, a row's
+    /// detector included. Essential (PP-OCR and charspot-small on AnimeText) with every
+    /// file in place but the detector's: the installer schedules the models, the child
+    /// fetches them once, and a second probe schedules nothing. Before, the check
+    /// counted the recognizers' files only and never noticed the detector missing.
+    #[cfg(all(unix, feature = "gpl-models", feature = "nc-models"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn essential_with_only_its_detector_missing_fetches_it_once() {
+        use bunko_engines::models::{ANIMETEXT, CHARSPOT, PPOCR};
+        let hw = crate::hwdetect::Hardware::default();
+        let m = Machine::new();
+        let storage = m.storage();
+        let rows = [(PPOCR, Some(ANIMETEXT)), (CHARSPOT, Some(ANIMETEXT))];
+        let target = move || crate::cmd::models::tests::library_with(&storage, &rows);
+        let (inst, calls) = m.installer(hw.clone(), target);
+        let target = inst.target().unwrap();
+        // Every file of the rows in place, the detector's aside.
+        let store = target.engine_config(bunko_engines::Backend::Auto).store();
+        let (wanted, _) = crate::cmd::models::split_refused(
+            crate::cmd::models::wanted_rows(&target, None),
+            false,
+        );
+        let files = crate::cmd::models::row_files(&target, None, &wanted, false);
+        assert!(
+            files.contains(&bunko_ocr::models::ANIMETEXT_DETECTOR),
+            "{files:?}"
+        );
+        for id in files
+            .iter()
+            .filter(|id| **id != bunko_ocr::models::ANIMETEXT_DETECTOR)
+        {
+            put_model(&store, id, m.tmp());
+        }
+        assert!(matches!(
+            inst.decide().unwrap(),
+            Decision::Install {
+                models_only: true,
+                ..
+            }
+        ));
+        let downloads = std::cell::Cell::new(0);
+        install_ocr::install_for(
+            &target,
+            &m.args(),
+            &hw,
+            &fake_models_download(&downloads, false, m.tmp()),
+        )
+        .unwrap();
+        assert_eq!(downloads.get(), 1);
+        assert!(
+            store
+                .locate(bunko_ocr::models::ANIMETEXT_DETECTOR)
+                .is_some()
+        );
+        assert!(inst.nothing_to_install().unwrap());
+        assert!(!inst.start_if_needed());
+        assert!(lines(&calls).is_empty());
+    }
+
+    /// #181 item 2, a processor (on a CPU without AVX2 and FMA: no pack to install
+    /// first): its library's wants change only the detector (PP-OCR, then PP-OCR on
+    /// the comic-text-detector lines). The new detector is fetched once, then nothing
+    /// is scheduled.
+    #[cfg(all(unix, feature = "gpl-models"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_processor_whose_library_changes_only_the_detector_fetches_it_once() {
+        use bunko_engines::models::{CTD, PPOCR};
+        let hw = old_cpu();
+        let m = Machine::new();
+        let storage = crate::cmd::install_ocr::tests::inside(m.tmp(), &m.storage());
+        let want = |detector: Option<&str>| bunko_proto::EngineWant {
+            engine: PPOCR.into(),
+            precision: "auto-accuracy".into(),
+            detector: detector.map(str::to_string),
+        };
+        bunko_processor::wants::write(&storage, &[want(None)]).unwrap();
+        let shared = storage.clone();
+        let (inst, calls) = m.installer(hw.clone(), move || OcrTarget {
+            role: Role::Processor,
+            storage: shared.clone(),
+            processor_config: None,
+            library: None,
+            reason: String::new(),
+        });
+        let target = inst.target().unwrap();
+        let downloads = std::cell::Cell::new(0);
+        let fetch = || {
+            install_ocr::install_for(
+                &target,
+                &m.args(),
+                &hw,
+                &fake_models_download(&downloads, false, m.tmp()),
+            )
+            .unwrap()
+        };
+        fetch();
+        assert_eq!(downloads.get(), 1);
+        assert!(inst.nothing_to_install().unwrap());
+        // The library now wants PP-OCR on the CTD lines: only the detector is new.
+        assert!(bunko_processor::wants::write(&storage, &[want(Some(CTD))]).unwrap());
+        assert!(matches!(
+            inst.decide().unwrap(),
+            Decision::Install {
+                models_only: true,
+                ..
+            }
+        ));
+        fetch();
+        assert_eq!(downloads.get(), 2);
+        let store = target.engine_config(bunko_engines::Backend::Auto).store();
+        assert!(store.locate(bunko_ocr::models::CTD_DETECTOR).is_some());
+        assert!(inst.nothing_to_install().unwrap());
+        assert!(!inst.start_if_needed());
+        fetch();
+        assert_eq!(downloads.get(), 2);
+        assert!(lines(&calls).is_empty());
+    }
+
+    /// #181 item 3: a library with no generation that runs (none enabled) wants no
+    /// automatic models-only install, the empty store notwithstanding: before, it
+    /// fetched PP-OCR, which no row reads with. `models download` by hand still does.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_library_with_no_running_generation_fetches_no_models_by_itself() {
+        let hw = crate::hwdetect::Hardware::default();
+        let m = Machine::new();
+        let storage = m.storage();
+        let no_rows = move || {
+            let mut t = crate::cmd::models::tests::library_with(
+                &storage,
+                &[(bunko_engines::models::PPOCR, None)],
+            );
+            for g in &mut t.library.as_mut().unwrap().ocr.generations {
+                g.enabled = false;
+            }
+            t
+        };
+        let (inst, calls) = m.installer(hw.clone(), no_rows);
+        let target = inst.target().unwrap();
+        assert!(!target.library.as_ref().unwrap().ocr.generations[0].runnable());
+        assert!(
+            !matches!(inst.decide().unwrap(), Decision::Install { .. }),
+            "an install was scheduled"
+        );
+        assert!(inst.nothing_to_install().unwrap());
+        let downloads = std::cell::Cell::new(0);
+        install_ocr::install_for(
+            &target,
+            &m.args(),
+            &hw,
+            &fake_models_download(&downloads, false, m.tmp()),
+        )
+        .unwrap();
+        assert_eq!(downloads.get(), 0);
+        assert!(!inst.start_if_needed());
+        assert!(lines(&calls).is_empty());
+        // By hand: the download still wants PP-OCR.
+        let store = target.engine_config(bunko_engines::Backend::Auto).store();
+        assert!(crate::cmd::models::wanted_missing_in(
+            &target, &store, false
+        ));
     }
 }

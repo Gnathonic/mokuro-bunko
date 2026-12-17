@@ -1632,6 +1632,53 @@ pub fn torch_manifest_id(engine: &str, precision: &str, target: &str, file: &str
 /// CUDA architectures `tools/torch_export` compiles for (SASS + PTX each), newest first.
 pub const TORCH_CUDA_ARCHS: [u32; 6] = [120, 90, 89, 86, 80, 75];
 
+/// Whether this machine's CPU runs the backend packs: the compiled packages of the
+/// libtorch recognizers (hayai-nova, paddle-manga; [`torch_targets`]), CPU and GPU
+/// alike, are built for x86-64-v3 and need AVX2 and FMA, on arm64 nothing more. Where
+/// this does not hold no pack is used at all, the Vulkan pack included (by rule). The
+/// ONNX Runtime engines (ppocr-manga, charspot-small, nar-small and the detectors) run
+/// on any x86-64 CPU.
+pub fn cpu_runs_packs() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        true
+    }
+}
+
+/// In every refusal that comes from [`cpu_runs_packs`] not holding: a row refused so is
+/// skipped (not failed) by pack choice, model downloads, the install's check and the
+/// update's prefetch, as a precision refusal is.
+pub const CPU_REFUSAL: &str = "cannot run on this CPU";
+
+/// Why `engine` (a libtorch recognizer) cannot run on this machine, where
+/// [`cpu_runs_packs`] does not hold: no backend pack is used there ([`cpu_pack_refusal`]),
+/// whatever the card.
+pub fn cpu_torch_refusal(engine: &str) -> String {
+    format!(
+        "{engine} {CPU_REFUSAL}: it needs AVX2 and FMA (x86-64-v3), which this CPU \
+         does not have. ppocr-manga, charspot-small and nar-small run on the CPU; {engine} \
+         needs a processor on another computer."
+    )
+}
+
+/// Why no backend pack (cpu, CUDA, ROCm or Vulkan) is used on this machine, where
+/// [`cpu_runs_packs`] does not hold: the libtorch packs' host code is compiled for
+/// x86-64-v3 (the GPU packages' wrappers too, `tools/torch_export`), and the Vulkan
+/// pack is not used on such a CPU either.
+pub fn cpu_pack_refusal() -> String {
+    format!(
+        "the libtorch backend packs (cpu, CUDA, ROCm) {CPU_REFUSAL}: they need AVX2 and \
+         FMA (x86-64-v3), which this CPU does not have, and the Vulkan pack is not used on \
+         such a CPU either, so no pack is used, suggested or installed here. ppocr-manga, \
+         charspot-small and nar-small run on the CPU without one; hayai-nova and \
+         paddle-manga need a processor on another computer."
+    )
+}
+
 /// The compiled-package targets that run on a device, best first. Names are
 /// `tools/torch_export`'s `<os>-<backend>-<arch>` (`os` = `std::env::consts::OS`):
 ///
@@ -1964,6 +2011,20 @@ impl ModelStore {
 
 #[cfg(test)]
 mod tests {
+    /// Round 3, item 4: the pack refusal (what a hand-picked variant gets on a CPU
+    /// without AVX2 and FMA) says where hayai-nova and paddle-manga can run, and names
+    /// no GPU.
+    #[test]
+    fn the_pack_refusal_says_where_the_libtorch_engines_run() {
+        let s = super::cpu_pack_refusal();
+        assert!(s.contains(super::CPU_REFUSAL), "{s}");
+        assert!(
+            s.contains("hayai-nova and paddle-manga need a processor on another computer"),
+            "{s}"
+        );
+        assert!(!s.contains("GPU"), "{s}");
+    }
+
     use super::*;
 
     fn tiny_manifest(src: &Path) -> Manifest {

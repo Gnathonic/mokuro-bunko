@@ -41,21 +41,17 @@ pub fn run(ctx: &Ctx, cmd: ProcessorCmd) -> CmdResult {
 /// packs: `MOKURO_BACKENDS_DIR`, `<storage>/backends`, then the library storage's
 /// (`install-ocr` without `--processor` on this machine put it there).
 fn pipeline(storage: &Path, sessions: u32) -> EnginePipeline {
-    let backend = std::env::var("MOKURO_OCR_BACKEND")
-        .map(|b| Backend::parse(&b))
-        .unwrap_or(Backend::Auto);
-    let mut config = EngineConfig::new(storage.join("models"), backend);
+    let (backend, webgpu) =
+        crate::ocr_target::processor_backend(std::env::var("MOKURO_OCR_BACKEND").ok());
+    let mut config = EngineConfig::new(storage.join("models"), Backend::parse(&backend));
     config.jobs = sessions.max(1) as usize;
-    if let Ok(v) = std::env::var("MOKURO_VULKAN_BACKENDS") {
-        let list: Vec<String> = v
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        match bunko_core::config::validate_vulkan_backends(&list) {
-            Ok(()) => config.vulkan_backends = list,
-            Err(e) => tracing::warn!("MOKURO_VULKAN_BACKENDS ignored: {e}"),
-        }
+    if std::env::var_os("MOKURO_VULKAN_BACKENDS").is_some() {
+        tracing::warn!(
+            "MOKURO_VULKAN_BACKENDS is no longer used (since 0.8.1 the Vulkan pack runs ncnn only): ignored"
+        );
+    }
+    if webgpu {
+        tracing::warn!("{}", bunko_core::config::WEBGPU_GONE);
     }
     config.fallback_backends = crate::ocr_target::library_fallback_backends();
     config

@@ -935,7 +935,7 @@ budget *is* the resolution a line is read at: on a long vertical column it
 buys 4, 5 or 6 patch rows across the glyph at 256, 384 or 512. Every
 backend reads at all three: libtorch's packages keep a static axis of 512
 patches, and a smaller budget resizes the crop for it and masks the rest of
-the axis; ncnn and WebGPU run each crop at its own patch count. Backend packs
+the axis; ncnn runs each crop at its own patch count. Backend packs
 from before 0.8.0 read 512 only (libtorch and ncnn refuse 256 and 384); 0.8.0
 does not load them and installs its own (backend packs are tied to the
 release). A development pack that still reads 512 only makes the session ask

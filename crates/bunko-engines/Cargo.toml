@@ -25,7 +25,6 @@ nc-models = ["bunko-ocr/nc-models"]
 # ONNX Runtime GPU execution providers (deferred in 0.7, not built for release):
 # forwarded to both ONNX consumers (and so to ort); they bring the ONNX recognizers.
 cuda = ["onnx-vlm", "bunko-ocr/cuda", "bunko-vlm/cuda"]
-webgpu = ["onnx-vlm", "bunko-ocr/webgpu", "bunko-vlm/webgpu"]
 directml = ["onnx-vlm", "bunko-ocr/directml", "bunko-vlm/directml"]
 coreml = ["onnx-vlm", "bunko-ocr/coreml", "bunko-vlm/coreml"]
 

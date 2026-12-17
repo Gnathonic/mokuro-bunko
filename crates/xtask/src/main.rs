@@ -58,7 +58,7 @@ enum Cmd {
     /// Build an OCR backend pack (libtorch runtime + libbunko_torch + pack.json) as a
     /// `.tar.zst` for `install-ocr` and the Docker images.
     TorchPack(torch_pack::TorchPackArgs),
-    /// Build the Vulkan backend pack (ncnn + ONNX Runtime WebGPU, docs/rust-port/VULKAN.md).
+    /// Build the Vulkan backend pack (ncnn, docs/rust-port/VULKAN.md).
     VulkanPack(vulkan_pack::VulkanPackArgs),
     /// Build the browser OCR package Mokuro Reader vendors (crates/bunko-web):
     /// `bunko-web-<ver>.tar.gz`.
