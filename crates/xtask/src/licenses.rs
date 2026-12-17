@@ -7,7 +7,7 @@
 //! the licence files each crate ships. Copyleft licences fail the build: the project's
 //! rule is that nothing GPL/LGPL/AGPL ends up in a release artifact.
 
-use crate::names::{BIN, Build, Ep, Flavor, WINDOW_FEATURES, WINDOW_PKG};
+use crate::names::{self, BIN, Build, Ep, Flavor, WINDOW_FEATURES, WINDOW_PKG};
 use crate::util;
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -346,6 +346,10 @@ fn licence_files(dir: &Path) -> Vec<(String, String)> {
     out
 }
 
+/// The ONNX Runtime release the program carries where [`names::ort_embedded`] holds
+/// (crates/bunko-ocr/build.rs pins it).
+pub(crate) const ORT_EMBEDDED_VERSION: &str = "1.28.0";
+
 pub(crate) const ORT_MIT: &str = "MIT License\n\nCopyright (c) Microsoft Corporation\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n";
 
 /// The licence of Microsoft's WebView2 SDK (its `LICENSE.txt`, 1.0.3650.58: the SDK
@@ -420,17 +424,26 @@ fn render(
     }
     if full {
         let _ = writeln!(md, "## Native components\n");
-        let _ = writeln!(
-            md,
-            "- **ONNX Runtime** (prebuilt by pyke for ort-sys {}), © Microsoft Corporation, MIT. \
+        if names::ort_embedded(&build.target) {
+            let _ = writeln!(
+                md,
+                "- **ONNX Runtime** {ORT_EMBEDDED_VERSION} (Microsoft's official release build), \
+                 © Microsoft Corporation, MIT. Carried inside the executable and loaded at run \
+                 time; its own licence and third-party notices follow below."
+            );
+        } else {
+            let _ = writeln!(
+                md,
+                "- **ONNX Runtime** (prebuilt by pyke for ort-sys {}), © Microsoft Corporation, MIT. \
              Statically linked{}.",
-            ort_version.unwrap_or_default(),
-            if build.ep == Ep::Cuda {
-                "; its CUDA execution provider ships as shared libraries next to the executable"
-            } else {
-                ""
-            }
-        );
+                ort_version.unwrap_or_default(),
+                if build.ep == Ep::Cuda {
+                    "; its CUDA execution provider ships as shared libraries next to the executable"
+                } else {
+                    ""
+                }
+            );
+        }
         if matches!(build.ep, Ep::Directml) || (build.ep == Ep::Cuda && build.is_windows()) {
             let _ = writeln!(
                 md,

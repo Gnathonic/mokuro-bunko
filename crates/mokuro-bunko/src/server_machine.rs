@@ -595,17 +595,22 @@ mod full {
             json!({"id": "auto", "label": "Auto"}),
             json!({"id": "cpu", "label": "CPU"}),
         ];
-        let nvidia = hw.nvidia_driver.is_some() || !hw.nvidia_gpus.is_empty();
-        let amd = !hw.amd_gfx.is_empty();
-        let vulkan_only = !hw.vulkan_gpus.is_empty();
+        // No pack runs on a CPU without AVX2 and FMA: no GPU kind is offered there,
+        // whatever the card (the configured one is shown, as not detected).
+        let packs = !hw.cpu_below_v3;
+        let nvidia = packs && (hw.nvidia_driver.is_some() || !hw.nvidia_gpus.is_empty());
+        let amd = packs && !hw.amd_gfx.is_empty();
+        let vulkan = nvidia || amd || (packs && !hw.vulkan_gpus.is_empty());
         if nvidia || current == "cuda" {
             out.push(json!({"id": "cuda", "label": "NVIDIA (CUDA)", "detected": nvidia}));
         }
         if amd || current == "rocm" {
             out.push(json!({"id": "rocm", "label": "AMD (ROCm)", "detected": amd}));
         }
-        if nvidia || amd || vulkan_only || current == "vulkan" {
-            out.push(json!({"id": "vulkan", "label": "Vulkan (ncnn / WebGPU)", "detected": nvidia || amd || vulkan_only}));
+        if vulkan || current == "vulkan" {
+            out.push(
+                json!({"id": "vulkan", "label": "Vulkan (ncnn / WebGPU)", "detected": vulkan}),
+            );
         }
         out
     }
@@ -1259,6 +1264,68 @@ mod full {
                 ["auto", "cpu", "rocm", "vulkan"]
             );
             assert_eq!(ids(choices(&none, "vulkan")), ["auto", "cpu", "vulkan"]);
+            // C1: a CPU without AVX2 and FMA is offered no Vulkan pack for its GPU; the
+            // configured `vulkan` still shows, as not detected.
+            let old = hwdetect::Hardware {
+                vulkan_gpus: vec![hwdetect::Adapter {
+                    vendor_id: hwdetect::VENDOR_INTEL,
+                    name: "Intel(R) HD Graphics 3000".into(),
+                    ..Default::default()
+                }],
+                cpu_below_v3: true,
+                ..Default::default()
+            };
+            assert_eq!(ids(choices(&old, "auto")), ["auto", "cpu"]);
+            let forced = choices(&old, "vulkan");
+            assert_eq!(ids(forced.clone()), ["auto", "cpu", "vulkan"]);
+            assert_eq!(forced[2]["detected"], false);
+            let hint = hwdetect::choose(&old, "x86_64-pc-windows-msvc").hint;
+            assert!(hint.is_none(), "{hint:?}");
+            assert_eq!(
+                uses_text(
+                    &old,
+                    "cpu",
+                    hwdetect::vulkan_wanted("auto", &old, "x86_64-pc-windows-msvc").is_some()
+                ),
+                "the CPU"
+            );
+            // Round 2: no pack runs there whatever the card, a covered NVIDIA or AMD one
+            // too: only Auto and CPU are offered; a forced GPU backend shows, not detected.
+            for (card, kind) in [
+                (
+                    hwdetect::Hardware {
+                        nvidia_driver: Some("595.58.03".into()),
+                        nvidia_gpus: vec!["NVIDIA GeForce RTX 3060".into()],
+                        cpu_below_v3: true,
+                        ..Default::default()
+                    },
+                    "cuda",
+                ),
+                (
+                    hwdetect::Hardware {
+                        amd_gfx: vec!["gfx1100".into()],
+                        cpu_below_v3: true,
+                        ..Default::default()
+                    },
+                    "rocm",
+                ),
+            ] {
+                assert_eq!(ids(choices(&card, "auto")), ["auto", "cpu"]);
+                let forced = choices(&card, kind);
+                assert_eq!(ids(forced.clone()), ["auto", "cpu", kind]);
+                assert_eq!(forced[2]["detected"], false);
+                let target = "x86_64-unknown-linux-gnu";
+                let c = hwdetect::choose(&card, target);
+                assert_eq!((c.variant, c.hint), ("cpu", None));
+                assert_eq!(
+                    uses_text(
+                        &card,
+                        c.variant,
+                        hwdetect::vulkan_wanted("auto", &card, target).is_some()
+                    ),
+                    "the CPU"
+                );
+            }
         }
 
         use crate::local_ocr::state::{LoadedPack, WorkerReport, WorkerState};

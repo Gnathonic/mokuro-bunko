@@ -88,11 +88,17 @@ pub fn trim_heap() {
     }
 }
 
-/// Create the ORT environment once (idempotent). The binary calls it at start-up so
-/// its options apply; engines call it too in case it did not.
+/// Create the ORT environment once (idempotent). The binary calls it before its first
+/// OCR work so its options apply; engines call it too in case it did not. Loads ONNX
+/// Runtime first where the program carries it (`bunko_ocr::runtime::library`); if that
+/// fails, nothing here touches `ort`, and the first session reports the reason.
 pub fn init() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        if let Err(e) = bunko_ocr::runtime::library::ensure() {
+            tracing::error!("{e}");
+            return;
+        }
         let _ = ort::init().with_name("mokuro-bunko").commit();
         // ORT's info-level chatter (arena growth, ...) is not worth formatting.
         if let Ok(env) = ort::environment::Environment::current() {
@@ -101,26 +107,17 @@ pub fn init() {
     });
 }
 
-/// The linked ONNX Runtime's version string (e.g. `1.28.0`).
+/// The ONNX Runtime version string (e.g. `1.28.0`).
 pub fn ort_version() -> String {
-    // SAFETY: `OrtGetApiBase` is ONNX Runtime's C entry point (statically linked by
-    // `ort`'s download-binaries); the returned struct and string are static.
-    unsafe {
-        let base = ort::sys::OrtGetApiBase();
-        if base.is_null() {
-            return "unknown".into();
-        }
-        let s = ((*base).GetVersionString)();
-        if s.is_null() {
-            return "unknown".into();
-        }
-        CStr::from_ptr(s).to_string_lossy().into_owned()
-    }
+    bunko_ocr::runtime::library::version()
 }
 
 /// Execution providers the linked ONNX Runtime reports (`CPUExecutionProvider`, ...).
 pub fn ort_providers() -> Vec<String> {
     init();
+    if bunko_ocr::runtime::library::ensure().is_err() {
+        return Vec::new();
+    }
     let api = ort::api();
     let mut list: *mut *mut std::ffi::c_char = std::ptr::null_mut();
     let mut n: std::ffi::c_int = 0;

@@ -47,6 +47,7 @@
 //! so its logging and global options apply.
 
 mod devices;
+pub mod library;
 
 pub use devices::{DeviceInfo, device_catalog, ep_compiled};
 
@@ -344,6 +345,7 @@ fn build_session(
         .iter()
         .map(|f| map_file(&f.path))
         .collect::<Result<Vec<_>>>()?;
+    library::ensure()?;
     let threads = opts.intra_threads;
     let mut builder = Session::builder()?
         .with_optimization_level(GraphOptimizationLevel::All)?

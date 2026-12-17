@@ -171,6 +171,22 @@
   the libtorch packs are built in.
 
 ### Fixed
+- **The full program starts on older x86-64 processors again.** On a CPU without
+  AVX2 (for example a Sandy Bridge or older Intel Core, or an Atom or Celeron), the
+  Windows and Linux full builds stopped before printing anything, even for
+  `--version`, because the ONNX Runtime library they were built with needs a newer
+  CPU as soon as the program loads. They now carry Microsoft's own ONNX Runtime build
+  (the same version), which runs on any x86-64 CPU and picks its fast code paths on
+  newer ones, and load it the first time OCR needs it. ppocr-manga, charspot-small and
+  nar-small run on such CPUs. The backend packs need AVX2 and FMA, the CUDA and ROCm
+  ones too (their code for the processor is built for newer CPUs), so on such a CPU no
+  pack is chosen, suggested, installed or opened, whatever the graphics card, and a
+  forced `ocr.backend` (cuda, rocm or vulkan) or `install-ocr --variant` says why
+  instead of crashing. hayai-nova and paddle-manga, which need a pack, are refused with
+  a sentence that says so: they need a processor on another computer. Their files are
+  not downloaded, and neither the install nor an update waits on them or fails for them.
+  Nothing changes in the downloads, the Docker images or updates. On Windows the
+  library is written once to `%LOCALAPPDATA%\mokuro-bunko\onnxruntime\`.
 - **A cloud library no longer fills a small server's disk.**
   - The library index kept a 256 KiB copy of the end of every archive it had read,
     where only the archive's directory (usually a few KiB) was needed. On a large

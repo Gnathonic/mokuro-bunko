@@ -132,9 +132,17 @@ mod full {
     /// engine (nar-small, charspot-small), or a row on a block detector (AnimeText),
     /// only on a GPU, since on the CPU they read on ONNX Runtime and a cpu pack would
     /// never be used; ppocr-manga never. A processor runs whatever its library asks
-    /// for: always.
-    pub fn needs_backend(ocr: &crate::ocr_target::OcrTarget, variant: &str) -> bool {
+    /// for: always. On an x86-64 CPU without AVX2 and FMA no pack runs, whatever the
+    /// card (`bunko_ocr::models::cpu_pack_refusal`): never.
+    pub fn needs_backend(
+        ocr: &crate::ocr_target::OcrTarget,
+        variant: &str,
+        hw: &hwdetect::Hardware,
+    ) -> bool {
         use bunko_engines::models;
+        if hw.cpu_below_v3 {
+            return false;
+        }
         match (&ocr.role, &ocr.library) {
             (crate::ocr_target::Role::Library, Some(c)) => {
                 let gpu = variant != "cpu";
@@ -241,7 +249,10 @@ mod full {
         }
         let root = ocr.backends_dir();
         let choice = wanted_choice(ocr, hw, &root);
-        if !needs_backend(ocr, choice.variant) {
+        if hw.cpu_below_v3 {
+            return Need::Satisfied(bunko_ocr::models::cpu_pack_refusal());
+        }
+        if !needs_backend(ocr, choice.variant, hw) {
             return Need::Satisfied(
                 "no enabled OCR generation needs the OCR backend here (ppocr-manga, and on the CPU the text-box engines, run without it)"
                     .into(),
@@ -358,6 +369,13 @@ mod full {
         if args.probe {
             return probe(&ocr, args.dir.as_deref());
         }
+        // No backend pack runs on an x86-64 CPU without AVX2 and FMA, whatever the card
+        // or the variant asked for (`--variant cu130` too): none is fetched or opened.
+        // The ONNX Runtime engines fetch their models on first use.
+        if hw.cpu_below_v3 {
+            println!("{}", bunko_ocr::models::cpu_pack_refusal());
+            return Ok(());
+        }
         println!(
             "OCR backend: {variant}{}",
             match choice {
@@ -369,7 +387,11 @@ mod full {
             println!("  {h}");
         }
 
-        if args.if_needed && requested.is_none() && !args.force && !needs_backend(&ocr, &variant) {
+        if args.if_needed
+            && requested.is_none()
+            && !args.force
+            && !needs_backend(&ocr, &variant, &hw)
+        {
             println!(
                 "No enabled OCR generation needs the OCR backend here (ppocr-manga, and on the CPU the text-box engines, run without it): nothing to install."
             );
@@ -611,6 +633,11 @@ mod full {
                         g.engine,
                         started.elapsed().as_secs_f64()
                     );
+                }
+                // A row this CPU cannot run (no AVX2 and FMA) and no GPU here takes:
+                // skipped, as the model downloads skip it; the other rows are checked.
+                Err(e) if e.contains(bunko_ocr::models::CPU_REFUSAL) => {
+                    println!("  {}: skipped: {e}", g.name);
                 }
                 Err(e) => {
                     let message = format!("{} ({}) did not start: {e}", g.name, g.engine);
@@ -1308,7 +1335,13 @@ mod full {
         let kept = current
             .as_deref()
             .and_then(|d| pack_this_release_keeps(d, version));
-        let Some(variant) = variant else {
+        let hw = hwdetect::detect();
+        // No pack runs on a CPU without AVX2 and FMA: an installed one is not brought
+        // along, as with no pack at all.
+        if hw.cpu_below_v3 && variant.is_some() {
+            println!("{}", bunko_ocr::models::cpu_pack_refusal());
+        }
+        let Some(variant) = variant.filter(|_| !hw.cpu_below_v3) else {
             // No OCR backend here: only the models that need none.
             println!("No OCR backend pack installed here: fetching the models only");
             if let Err(e) = super::super::models::download(ocr, None) {
@@ -1319,7 +1352,6 @@ mod full {
                 ..Default::default()
             };
         };
-        let hw = hwdetect::detect();
         let want = hwdetect::choose(&hw, bunko_update::TARGET);
         if want.variant != "cpu" && want.variant != variant {
             println!(
@@ -2443,10 +2475,26 @@ pub(crate) mod tests {
         let rows = |engine: &str| library(&[&format!("engine: {engine}")]);
         #[cfg(feature = "nc-models")]
         {
-            assert!(!needs_backend(&rows("nar-small"), "cpu"));
-            assert!(!needs_backend(&rows("charspot-small"), "cpu"));
-            assert!(needs_backend(&rows("nar-small"), "cu130"));
-            assert!(needs_backend(&rows("charspot-small"), "rocm7.1"));
+            assert!(!needs_backend(
+                &rows("nar-small"),
+                "cpu",
+                &crate::hwdetect::Hardware::default()
+            ));
+            assert!(!needs_backend(
+                &rows("charspot-small"),
+                "cpu",
+                &crate::hwdetect::Hardware::default()
+            ));
+            assert!(needs_backend(
+                &rows("nar-small"),
+                "cu130",
+                &crate::hwdetect::Hardware::default()
+            ));
+            assert!(needs_backend(
+                &rows("charspot-small"),
+                "rocm7.1",
+                &crate::hwdetect::Hardware::default()
+            ));
             // On the CPU, need() says Satisfied, not Install.
             let n = need(&rows("nar-small"), &crate::hwdetect::Hardware::default());
             assert!(matches!(n, Need::Satisfied(_)), "{n:?}");
@@ -2471,9 +2519,21 @@ pub(crate) mod tests {
                     "engine: charspot-small, detector: animetext-blocks",
                 ])
             };
-            assert!(needs_backend(&at(), "cu130"));
-            assert!(needs_backend(&at(), "rocm7.1"));
-            assert!(!needs_backend(&at(), "cpu"));
+            assert!(needs_backend(
+                &at(),
+                "cu130",
+                &crate::hwdetect::Hardware::default()
+            ));
+            assert!(needs_backend(
+                &at(),
+                "rocm7.1",
+                &crate::hwdetect::Hardware::default()
+            ));
+            assert!(!needs_backend(
+                &at(),
+                "cpu",
+                &crate::hwdetect::Hardware::default()
+            ));
             let n = need(&at(), &nvidia());
             if cuda {
                 assert!(
@@ -2495,11 +2555,78 @@ pub(crate) mod tests {
                 pp.library.as_ref().unwrap().ocr.generations[0].effective_detector(),
                 "ppocr-manga"
             );
-            assert!(!needs_backend(&pp, "cu130"));
+            assert!(!needs_backend(
+                &pp,
+                "cu130",
+                &crate::hwdetect::Hardware::default()
+            ));
         }
-        assert!(needs_backend(&rows("hayai-nova"), "cpu"));
-        assert!(needs_backend(&rows("paddle-manga"), "cpu"));
-        assert!(!needs_backend(&rows("ppocr-manga"), "cu130"));
+        assert!(needs_backend(
+            &rows("hayai-nova"),
+            "cpu",
+            &crate::hwdetect::Hardware::default()
+        ));
+        assert!(needs_backend(
+            &rows("paddle-manga"),
+            "cpu",
+            &crate::hwdetect::Hardware::default()
+        ));
+        assert!(!needs_backend(
+            &rows("ppocr-manga"),
+            "cu130",
+            &crate::hwdetect::Hardware::default()
+        ));
+    }
+
+    /// I7: on an x86-64 CPU without AVX2 and FMA the cpu pack runs nothing, so the
+    /// default hayai-nova row asks for no pack there (the install neither fetches nor
+    /// waits for one); a GPU pack still serves it.
+    #[test]
+    fn a_cpu_without_avx2_needs_no_pack_whatever_the_card() {
+        let old = |hw: crate::hwdetect::Hardware| crate::hwdetect::Hardware {
+            cpu_below_v3: true,
+            ..hw
+        };
+        let amd = crate::hwdetect::Hardware {
+            amd_gfx: vec!["gfx1100".into()],
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.yaml");
+        std::fs::write(
+            &config,
+            format!(
+                "storage:\n  base_path: {}\nocr:\n  generations:\n    - {{name: g0, engine: hayai-nova, primary: true, enabled: true}}\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        let target = |role| crate::ocr_target::OcrTarget {
+            role,
+            storage: dir.path().to_path_buf(),
+            processor_config: None,
+            library: (role == crate::ocr_target::Role::Library)
+                .then(|| crate::cfgfile::load_effective_quiet(&config).unwrap()),
+            reason: String::new(),
+        };
+        let hayai = target(crate::ocr_target::Role::Library);
+        let processor = target(crate::ocr_target::Role::Processor);
+        // A CPU that runs the packs: the covered cards' packs are needed.
+        assert!(needs_backend(&hayai, "cu130", &nvidia()));
+        assert!(needs_backend(&hayai, "rocm7.1", &amd));
+        for hw in [old(nvidia()), old(amd), old(Default::default())] {
+            for variant in ["cpu", "cu130", "rocm7.1", VULKAN] {
+                assert!(!needs_backend(&hayai, variant, &hw), "{variant} {hw:?}");
+            }
+            match need(&hayai, &hw) {
+                Need::Satisfied(why) => {
+                    assert!(why.contains(bunko_ocr::models::CPU_REFUSAL), "{why}")
+                }
+                n => panic!("{n:?}"),
+            }
+            assert!(!needs_backend(&processor, "cu130", &hw));
+        }
+        assert!(needs_backend(&processor, "cpu", &Default::default()));
     }
 
     #[test]
