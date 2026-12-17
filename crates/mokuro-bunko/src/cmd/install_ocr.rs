@@ -85,7 +85,34 @@ mod full {
     /// model file the wanted engines need is missing (a processor's library asked for
     /// another engine).
     pub fn models_wanted(ocr: &crate::ocr_target::OcrTarget, root: &Path) -> bool {
-        models_incomplete(root) || super::super::models::wanted_missing(ocr)
+        models_wanted_in(
+            ocr,
+            root,
+            &ocr.engine_config(bunko_engines::Backend::Auto).store(),
+            !bunko_ocr::models::cpu_runs_packs(),
+        )
+    }
+
+    /// [`models_wanted`] for `store`, once `refuse` (no backend pack runs on this CPU)
+    /// is known. Nothing for a library with no generation to run (`models download` by
+    /// hand still fetches PP-OCR), and nothing while downloads are off: no automatic
+    /// install could fetch a file then (the store refuses it, from an install folder
+    /// too), and [`MODELS_INCOMPLETE`] stays for when they are on again.
+    pub(crate) fn models_wanted_in(
+        ocr: &crate::ocr_target::OcrTarget,
+        root: &Path,
+        store: &bunko_ocr::models::ModelStore,
+        refuse: bool,
+    ) -> bool {
+        let no_rows = ocr.role == crate::ocr_target::Role::Library
+            && ocr
+                .library
+                .as_ref()
+                .is_none_or(|c| !c.ocr.generations.iter().any(|g| g.runnable()));
+        !no_rows
+            && store.can_download()
+            && (models_incomplete(root)
+                || super::super::models::wanted_missing_in(ocr, store, refuse))
     }
 
     fn events_on() -> bool {
@@ -1372,17 +1399,42 @@ mod full {
         ocr: &crate::ocr_target::OcrTarget,
         manifest_url: &str,
     ) -> crate::autoupdate::PrefetchResult {
-        prefetch_on(ocr, manifest_url, &hwdetect::detect(), &|t| {
-            super::super::models::download(t, None)
-        })
+        // The pack the running release uses: its variant is the one to bring along.
+        let current = std::env::var_os(bunko_engines::torch::PACK_ENV)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                bunko_engines::torch::discover_all(&ocr.backends_dirs())
+                    .into_iter()
+                    .next()
+            });
+        prefetch_on(
+            ocr,
+            manifest_url,
+            &hwdetect::detect(),
+            current,
+            &ocr.backends_dir(),
+            &|t| super::super::models::download(t, None),
+        )
     }
 
-    /// [`prefetch`] on hardware `hw`, `download` fetching the models where no pack is
-    /// brought along.
+    /// The variant of the pack in `dir` (its `pack.json`), or None.
+    pub(crate) fn pack_variant(dir: &Path) -> Option<String> {
+        std::fs::read(dir.join(pack::PACK_JSON))
+            .ok()
+            .and_then(|b| PackManifest::parse(&b).ok())
+            .map(|m| m.variant)
+    }
+
+    /// [`prefetch`] on hardware `hw`, with `current` the pack the running release uses
+    /// and `root` where this release's pack is staged; `download` fetches the models
+    /// where no pack is brought along.
     pub(crate) fn prefetch_on(
         ocr: &crate::ocr_target::OcrTarget,
         manifest_url: &str,
         hw: &hwdetect::Hardware,
+        current: Option<PathBuf>,
+        root: &Path,
         download: Download,
     ) -> crate::autoupdate::PrefetchResult {
         use crate::autoupdate::{PrefetchResult, StagedPackInfo};
@@ -1394,21 +1446,7 @@ mod full {
             action: f.action,
             pack: None,
         };
-        // The pack the running release uses: its variant is the one to bring along.
-        let current = std::env::var_os(bunko_engines::torch::PACK_ENV)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                bunko_engines::torch::discover_all(&ocr.backends_dirs())
-                    .into_iter()
-                    .next()
-            });
-        let variant = current.as_ref().and_then(|d| {
-            std::fs::read(d.join(pack::PACK_JSON))
-                .ok()
-                .and_then(|b| PackManifest::parse(&b).ok())
-                .map(|m| m.variant)
-        });
+        let variant = current.as_deref().and_then(pack_variant);
         let kept = current
             .as_deref()
             .and_then(|d| pack_this_release_keeps(d, version));
@@ -1478,7 +1516,6 @@ mod full {
             manifest: bunko_update::auto::release_manifest_url(manifest_url, version),
             public_key: bunko_update::auto::release_key(&key).0,
         };
-        let root = ocr.backends_dir();
         println!(
             "Staging the {variant} backend pack of {version} in {}",
             root.display()
@@ -1488,7 +1525,7 @@ mod full {
             Err(e) => return fail(PackFailure::retry(format!("{e:?}"))),
         };
         let staged = rt.block_on(stage(
-            &root,
+            root,
             &variant,
             bunko_update::TARGET,
             None,
@@ -1528,7 +1565,7 @@ mod full {
         PrefetchResult {
             ok: true,
             pack: Some(StagedPackInfo {
-                root,
+                root: root.to_path_buf(),
                 staging: staged.staging,
                 name: staged.manifest.name,
                 variant,
@@ -2261,6 +2298,18 @@ pub(crate) mod tests {
         assert!(already_fits(&roots, "rocm7.1").is_none());
     }
 
+    /// `p`, after checking it lies inside the test's own folder `tmp`: the guard a test
+    /// runs before it writes or deletes there, whatever `MOKURO_*` says.
+    pub(crate) fn inside(tmp: &Path, p: &Path) -> std::path::PathBuf {
+        assert!(
+            p.starts_with(tmp),
+            "{} is outside the test's folder {}",
+            p.display(),
+            tmp.display()
+        );
+        p.to_path_buf()
+    }
+
     /// A pack of this release for `variant` (no files: complete) in `root`.
     pub(crate) fn fake_pack(root: &Path, variant: &str) {
         let name = if variant == VULKAN {
@@ -2309,25 +2358,37 @@ pub(crate) mod tests {
             ..Default::default()
         };
         for (hw, variant) in [(old(nvidia()), "cu130"), (old(amd), "rocm7.1")] {
+            // The carried pack and the staging folder are the test's own, passed in:
+            // no `MOKURO_*` setting moves them.
             let dir = tempfile::tempdir().unwrap();
+            let backends = inside(dir.path(), &dir.path().join("backends"));
             let target = crate::ocr_target::OcrTarget {
                 role: crate::ocr_target::Role::Processor,
-                storage: dir.path().to_path_buf(),
+                storage: dir.path().join("storage"),
                 processor_config: None,
                 library: None,
                 reason: String::new(),
             };
-            fake_pack(&target.backends_dir(), variant);
+            fake_pack(&backends, variant);
+            let current = backends.join(format!("torch-{variant}-test"));
+            assert_eq!(pack_variant(&current).as_deref(), Some(variant));
             let calls = std::cell::Cell::new(0);
             let download = |_: &crate::ocr_target::OcrTarget| -> CmdResult {
                 calls.set(calls.get() + 1);
                 Ok(())
             };
-            let r = prefetch_on(&target, "http://192.0.2.1/release.json", &hw, &download);
+            let r = prefetch_on(
+                &target,
+                "http://192.0.2.1/release.json",
+                &hw,
+                Some(current),
+                &backends,
+                &download,
+            );
             assert!(r.ok && r.message.is_none(), "{variant}: {:?}", r.message);
             assert!(r.pack.is_none(), "{variant}");
             assert_eq!(calls.get(), 1, "{variant}");
-            let entries: Vec<_> = std::fs::read_dir(target.backends_dir())
+            let entries: Vec<_> = std::fs::read_dir(&backends)
                 .unwrap()
                 .flatten()
                 .map(|e| e.file_name())
@@ -2408,7 +2469,8 @@ pub(crate) mod tests {
             library: Some(crate::cfgfile::load_effective_quiet(&config).unwrap()),
             reason: String::new(),
         };
-        let backends = target().backends_dir();
+        // The guard before the first write: `MOKURO_BACKENDS_DIR` may point elsewhere.
+        let backends = inside(dir.path(), &target().backends_dir());
         fake_pack_of(&backends, gpu, "0.7.12");
         match need(&target(), &hw) {
             Need::Install { variant, .. } => assert_eq!(variant, gpu),
@@ -2454,7 +2516,8 @@ pub(crate) mod tests {
             library: Some(crate::cfgfile::load_effective_quiet(&config).unwrap()),
             reason: String::new(),
         };
-        let backends = target().backends_dir();
+        // The guard before the first write: `MOKURO_BACKENDS_DIR` may point elsewhere.
+        let backends = inside(dir.path(), &target().backends_dir());
         let name = format!("torch-{gpu}-2.13.0");
         let pack = backends.join(&name);
         std::fs::create_dir_all(pack.join("lib")).unwrap();
@@ -2541,7 +2604,8 @@ pub(crate) mod tests {
             library: Some(crate::cfgfile::load_effective_quiet(&config).unwrap()),
             reason: String::new(),
         };
-        let backends = target().backends_dir();
+        // The guard before the first write: `MOKURO_BACKENDS_DIR` may point elsewhere.
+        let backends = inside(dir.path(), &target().backends_dir());
         cu130_picked_by_hand(&backends);
         // No pack: the libtorch one is what is missing.
         match need(&target(), &hw) {
@@ -2787,23 +2851,14 @@ pub(crate) mod tests {
     /// does where the pack already fits: fetched, not with `--no-models`.
     #[test]
     fn an_old_cpu_refuses_a_hand_picked_pack_and_fetches_models_as_asked() {
+        // The install's folder is the test's own (`--dir`), and so is the storage: no
+        // config file or `MOKURO_*` setting moves the lock or the marker.
         let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("config.yaml");
-        std::fs::write(
-            &config,
-            format!(
-                "storage:\n  base_path: {}\nocr:\n  generations:\n    - {{name: g0, engine: ppocr-manga, primary: true, enabled: true}}\n",
-                dir.path().display()
-            ),
-        )
-        .unwrap();
-        let target = crate::ocr_target::OcrTarget {
-            role: crate::ocr_target::Role::Library,
-            storage: dir.path().to_path_buf(),
-            processor_config: None,
-            library: Some(crate::cfgfile::load_effective_quiet(&config).unwrap()),
-            reason: String::new(),
-        };
+        let backends = inside(dir.path(), &dir.path().join("backends"));
+        let target = crate::cmd::models::tests::library_with(
+            &dir.path().join("storage"),
+            &[(bunko_engines::models::PPOCR, None)],
+        );
         let old = crate::hwdetect::Hardware {
             cpu_below_v3: true,
             ..Default::default()
@@ -2823,12 +2878,46 @@ pub(crate) mod tests {
             let args = InstallOcrArgs {
                 variant: Some(variant.into()),
                 no_models,
+                dir: Some(backends.clone()),
                 ..Default::default()
             };
             install_for(&target, &args, &old, &download).unwrap();
             assert_eq!(calls.get(), fetched, "{variant} --no-models {no_models}");
-            assert!(bunko_update::backend::installed(&target.backends_dir()).is_empty());
+            assert!(bunko_update::backend::installed(&backends).is_empty());
         }
+    }
+
+    /// #181 item 5: with downloads off the marker of a failed models install alone
+    /// schedules nothing, since no automatic install could fetch (an install folder
+    /// supplies files only through a download), and the marker stays for when they
+    /// are on again. With downloads on, the marker alone schedules the models.
+    #[test]
+    fn with_downloads_off_the_marker_alone_schedules_no_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = inside(dir.path(), &dir.path().join("backends"));
+        let storage = dir.path().join("storage");
+        let target = crate::cmd::models::tests::library_with(
+            &storage,
+            &[(bunko_engines::models::PPOCR, None)],
+        );
+        // Every file in place: only the marker says the models are wanted.
+        let on = crate::cmd::models::tests::store_in(&storage, true);
+        let (rows, _) = crate::cmd::models::split_refused(
+            crate::cmd::models::wanted_rows(&target, None),
+            false,
+        );
+        for id in crate::cmd::models::row_files(&target, None, &rows, false) {
+            let f = on.manifest().get(id).unwrap();
+            let p = inside(dir.path(), &on.store_path(f));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::File::create(&p).unwrap().set_len(f.size).unwrap();
+        }
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(MODELS_INCOMPLETE), bunko_core::VERSION).unwrap();
+        assert!(models_wanted_in(&target, &root, &on, false));
+        let off = crate::cmd::models::tests::store_in(&storage, false);
+        assert!(!models_wanted_in(&target, &root, &off, false));
+        assert!(models_incomplete(&root), "the marker was removed");
     }
 
     /// Round 3, item 4: on a CPU without AVX2 and FMA a saved choice (cu130 picked by

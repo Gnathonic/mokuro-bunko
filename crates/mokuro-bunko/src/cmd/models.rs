@@ -948,27 +948,52 @@ pub fn planned_ids(rows: &[(String, String)], gpu: bool) -> Vec<&'static str> {
     ids
 }
 
-/// Whether a model file the wanted rows need (PP-OCR and the recognizers' host files;
-/// the compiled packages are the install's to judge) is missing from the store. Cheap:
-/// no download, no hashing, no backend. False where downloads are off
-/// (`MOKURO_MODELS_DOWNLOAD=0`): nothing could fetch them.
-pub fn wanted_missing(target: &OcrTarget) -> bool {
-    wanted_missing_in(
-        target,
-        &target.engine_config(Backend::Auto).store(),
-        !bunko_ocr::models::cpu_runs_packs(),
-    )
-}
-
-/// [`wanted_missing`] for `store`, once `refuse` ([`split_refused`]) is known. Every
-/// wanted row refused here: nothing is missing, as [`download`] fetches nothing then.
-fn wanted_missing_in(target: &OcrTarget, store: &ModelStore, refuse: bool) -> bool {
+/// Whether a model file the wanted rows need ([`row_files`]: PP-OCR, the recognizers'
+/// host files and the detectors' files; the compiled packages are the install's to
+/// judge) is missing from `store`, once `refuse` ([`split_refused`]) is known. Cheap: no
+/// download, no hashing, no backend. False where downloads are off
+/// (`MOKURO_MODELS_DOWNLOAD=0`): nothing could fetch them. Every wanted row refused
+/// here: nothing is missing, as [`download`] fetches nothing then.
+pub(crate) fn wanted_missing_in(target: &OcrTarget, store: &ModelStore, refuse: bool) -> bool {
     let (rows, refused) = split_refused(wanted_rows(target, None), refuse);
     store.can_download()
         && !(rows.is_empty() && !refused.is_empty())
-        && planned_ids(&rows, false)
+        && row_files(target, None, &rows, false)
             .iter()
             .any(|id| store.locate(id).is_none())
+}
+
+/// The detectors of `rows` (the rows that run here, [`split_refused`]):
+/// [`wanted_detectors`] without those of refused rows.
+fn retained_detectors(
+    target: &OcrTarget,
+    engine: Option<&str>,
+    rows: &[(String, String)],
+) -> Vec<(String, String, String, Option<String>)> {
+    wanted_detectors(target, engine)
+        .into_iter()
+        .filter(|(e, ..)| rows.iter().any(|(r, _)| r == e))
+        .collect()
+}
+
+/// The model files `rows` need ahead of work: [`planned_ids`] and their detectors'
+/// files (both routes of a block detector read its ONNX file). What [`download`]
+/// fetches and [`wanted_missing_in`] checks, so a missing detector alone is missed too.
+pub(crate) fn row_files(
+    target: &OcrTarget,
+    engine: Option<&str>,
+    rows: &[(String, String)],
+    gpu: bool,
+) -> Vec<&'static str> {
+    let mut ids = planned_ids(rows, gpu);
+    for (_, _, d, _) in retained_detectors(target, engine, rows) {
+        for id in models::detector_ids(&d) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
 }
 
 /// Also used by `install-ocr`.
@@ -1013,20 +1038,10 @@ fn download_in(
         .map(|(e, m)| (e.as_str(), m.as_str()))
         .collect();
     let gpu = bunko_ocr::runtime::ep_compiled().len() > 1;
-    let mut ids = planned_ids(&rows, gpu);
-    // The detectors' files (both routes of a block detector read its ONNX file), for
-    // the rows that run here only.
-    let detectors: Vec<_> = wanted_detectors(target, engine)
-        .into_iter()
-        .filter(|(e, ..)| rows.iter().any(|(r, _)| r == e))
-        .collect();
-    for (_, _, d, _) in &detectors {
-        for id in models::detector_ids(d) {
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
-        }
-    }
+    let ids = row_files(target, engine, &rows, gpu);
+    // The detectors of the rows that run here (their packages, below).
+    #[cfg_attr(not(feature = "gpl-models"), allow(unused_variables))]
+    let detectors = retained_detectors(target, engine, &rows);
     // The same plan as `models list` and the admin panel: host files and packages.
     let total = plan(target, &rows, true, gpu).total.to_download;
     println!(
@@ -1259,7 +1274,7 @@ fn verify(store: &ModelStore) -> CmdResult {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn file(id: &str, size: u64, present: bool) -> PlanFile {
@@ -1357,7 +1372,7 @@ mod tests {
     }
 
     /// A library target with these generations (enabled), in `dir`.
-    fn library_with(dir: &std::path::Path, rows: &[(&str, Option<&str>)]) -> OcrTarget {
+    pub(crate) fn library_with(dir: &std::path::Path, rows: &[(&str, Option<&str>)]) -> OcrTarget {
         let mut config = bunko_core::Config::default();
         config.ocr.generations = rows
             .iter()
@@ -1381,7 +1396,7 @@ mod tests {
     }
 
     /// A store in `dir/models` with downloads on or off.
-    fn store_in(dir: &std::path::Path, download: bool) -> ModelStore {
+    pub(crate) fn store_in(dir: &std::path::Path, download: bool) -> ModelStore {
         ModelStore::new(
             bunko_ocr::models::StoreOptions {
                 root: dir.join("models"),
@@ -1438,6 +1453,11 @@ mod tests {
             std::fs::write(&p, b"x").unwrap();
         }
         download_in(&mixed, None, &offline, true).unwrap();
+        // #181 item 2: the missing check skips it as the download does; the files of
+        // the row that runs are in place, so nothing is missing.
+        let online = store_in(tmp.path(), true);
+        assert!(!wanted_missing_in(&mixed, &online, true));
+        assert!(wanted_missing_in(&mixed, &online, false));
     }
 
     /// Without the OCR backend the rows still count the models-v1 files, say why the

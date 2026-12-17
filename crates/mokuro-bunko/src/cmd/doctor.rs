@@ -1336,7 +1336,9 @@ mod library_ocr_tests {
             library: Some(crate::cfgfile::load_effective_quiet(&config).unwrap()),
             reason: String::new(),
         };
-        crate::cmd::install_ocr::tests::fake_pack_of(&target.backends_dir(), "cpu", "0.7.12");
+        // The guard before the first write: `MOKURO_BACKENDS_DIR` may point elsewhere.
+        let backends = crate::cmd::install_ocr::tests::inside(dir.path(), &target.backends_dir());
+        crate::cmd::install_ocr::tests::fake_pack_of(&backends, "cpu", "0.7.12");
         let c = check_backend(&target);
         assert!(c.status == Status::Fail, "{}", c.detail);
         assert!(
@@ -1359,26 +1361,24 @@ mod library_ocr_tests {
     /// and a readable one is not called in use.
     #[test]
     fn an_old_cpu_refuses_a_pinned_pack_before_judging_it() {
+        use crate::cmd::install_ocr::tests::{fake_pack, inside};
+        // The pinned pack is the test's own, in its folder: no config file or
+        // `MOKURO_*` setting moves it.
         let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("config.yaml");
-        std::fs::write(
-            &config,
-            format!("storage:\n  base_path: {}\n", dir.path().display()),
-        )
-        .unwrap();
         let target = OcrTarget {
             role: Role::Library,
-            storage: dir.path().to_path_buf(),
+            storage: dir.path().join("storage"),
             processor_config: None,
-            library: Some(crate::cfgfile::load_effective_quiet(&config).unwrap()),
+            library: Some(bunko_core::Config::default()),
             reason: String::new(),
         };
         let old = crate::hwdetect::Hardware {
             cpu_below_v3: true,
             ..Default::default()
         };
-        crate::cmd::install_ocr::tests::fake_pack(&target.backends_dir(), "cpu");
-        let readable = target.backends_dir().join("torch-cpu-test");
+        let packs = inside(dir.path(), &dir.path().join("pinned"));
+        fake_pack(&packs, "cpu");
+        let readable = packs.join("torch-cpu-test");
         assert!(readable.join(bunko_update::backend::PACK_JSON).is_file());
         for pinned in [dir.path().join("gone"), readable] {
             let c = check_backend_on(&target, &old, Some(pinned.clone()));
@@ -1451,7 +1451,9 @@ mod library_ocr_tests {
             c.detail
         );
 
-        crate::cmd::install_ocr::tests::fake_pack_of(&target.backends_dir(), "cpu", "0.7.12");
+        // The guard before the first write: `MOKURO_BACKENDS_DIR` may point elsewhere.
+        let backends = crate::cmd::install_ocr::tests::inside(dir.path(), &target.backends_dir());
+        crate::cmd::install_ocr::tests::fake_pack_of(&backends, "cpu", "0.7.12");
         let c = check_backend(&target);
         assert!(c.status == Status::Warn, "{}", c.detail);
         assert!(

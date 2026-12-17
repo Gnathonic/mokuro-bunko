@@ -1734,7 +1734,7 @@ mod full {
             let dir = tempfile::tempdir().unwrap();
             let (_, worker, _) = server(dir.path());
             let config_path = dir.path().join("config.yaml");
-            let installer = crate::ocr_install::Installer::with_exe(
+            let installer = crate::ocr_install::Installer::isolated(
                 crate::ocr_install::Who::Library {
                     config_path: config_path.clone(),
                     backend: None,
@@ -1992,7 +1992,7 @@ mod full {
             let dir = tempfile::tempdir().unwrap();
             let (_, worker, root) = server(dir.path());
             let config_path = dir.path().join("config.yaml");
-            let installer = crate::ocr_install::Installer::with_exe(
+            let installer = crate::ocr_install::Installer::isolated(
                 crate::ocr_install::Who::Library {
                     config_path: config_path.clone(),
                     backend: None,
