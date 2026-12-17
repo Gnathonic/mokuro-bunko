@@ -1021,6 +1021,19 @@ impl EnginePipeline {
         .then(|| bunko_ocr::models::cpu_torch_refusal(engine))
     }
 
+    /// Why the libtorch backend does not open, as shown: without its install advice on a
+    /// CPU the packs' code does not run on ([`EngineConfig::cpu_runs_packs`]), where a
+    /// cpu pack would not help.
+    #[cfg(feature = "torch")]
+    fn torch_error(&self) -> Option<String> {
+        let e = self.torch().err()?;
+        Some(if self.config.cpu_runs_packs {
+            e
+        } else {
+            torch::without_install_hint(&e)
+        })
+    }
+
     /// Whether the libtorch backend serves the recognizers in this process.
     fn torch_loaded(&self) -> bool {
         #[cfg(feature = "torch")]
@@ -1045,7 +1058,7 @@ impl EnginePipeline {
             return None;
         }
         #[cfg(feature = "torch")]
-        let why = self.torch().err().unwrap_or_default();
+        let why = self.torch_error().unwrap_or_default();
         #[cfg(not(feature = "torch"))]
         let why = "this build has no recognizer backend".to_string();
         // Without the pack no GPU is known here, so the pack may still help (on a GPU);
@@ -1245,8 +1258,8 @@ impl EnginePipeline {
             runtime::place_runnable(None, &devices, |pl| self.textbox_formats(engine, pl));
         let tb = self.torch();
         match &tb {
-            Err(e) => {
-                fallback.get_or_insert_with(|| e.clone());
+            Err(_) => {
+                fallback.get_or_insert_with(|| self.torch_error().unwrap_or_default());
             }
             Ok(tb) => {
                 fallback = fallback.map(|why| {

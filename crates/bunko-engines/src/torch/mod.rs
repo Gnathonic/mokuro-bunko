@@ -46,6 +46,15 @@ const OLD_PACK_BUDGET_REFUSALS: &[&str] = &[
     "hayai-nova's ncnn graphs read patch budget",
 ];
 
+/// The install advice that ends the error for a missing pack. It is left out where no
+/// pack would run: on an x86-64 CPU without AVX2 and FMA ([`without_install_hint`]).
+pub const INSTALL_HINT: &str = " (install one with `mokuro-bunko install-ocr`)";
+
+/// A backend error without [`INSTALL_HINT`].
+pub fn without_install_hint(e: &str) -> String {
+    e.replace(INSTALL_HINT, "")
+}
+
 /// What the error for such a pack asks for ([`pack_budget_error`]).
 pub const PACK_UPDATE: &str = "update the OCR backend pack";
 
@@ -239,7 +248,7 @@ fn open_backend(backends_dirs: &[PathBuf], cpu_only: bool) -> Result<Arc<TorchBa
     };
     if candidates.is_empty() {
         let msg = format!(
-            "no libtorch backend pack in {} (install one with `mokuro-bunko install-ocr`)",
+            "no libtorch backend pack in {}{INSTALL_HINT}",
             backends_dirs
                 .iter()
                 .map(|d| d.display().to_string())

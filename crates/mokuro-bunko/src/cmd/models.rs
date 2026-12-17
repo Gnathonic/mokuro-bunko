@@ -370,8 +370,9 @@ fn backend_missing(cpu_runs_packs: bool, e: impl std::fmt::Display) -> String {
         format!("the OCR backend is not installed here ({e}): run 'mokuro-bunko install-ocr'")
     } else {
         format!(
-            "no OCR backend here ({e}); hayai-nova and paddle-manga {}: they need AVX2 and \
+            "no OCR backend here ({}); hayai-nova and paddle-manga {}: they need AVX2 and \
              FMA (x86-64-v3), and run here only on a supported GPU",
+            bunko_engines::torch::without_install_hint(&e.to_string()),
             bunko_ocr::models::CPU_REFUSAL
         )
     }
@@ -1449,10 +1450,19 @@ mod tests {
             "hayai-nova"
         )));
         assert!(!skipped_refusal("no compiled package"));
-        let old = backend_missing(false, "no pack found");
+        // The backend's own error for a missing pack ends with install advice too.
+        let missing = format!(
+            "no libtorch backend pack in backends{}",
+            bunko_engines::torch::INSTALL_HINT
+        );
+        let old = backend_missing(false, &missing);
         assert!(!old.contains("install-ocr"), "{old}");
+        assert!(
+            old.contains("no libtorch backend pack in backends"),
+            "{old}"
+        );
         assert!(old.contains(bunko_ocr::models::CPU_REFUSAL), "{old}");
-        assert!(backend_missing(true, "no pack found").contains("install-ocr"));
+        assert!(backend_missing(true, &missing).contains("install-ocr"));
     }
 
     /// The server plans a text-box row on its CPU route from what a worker whose

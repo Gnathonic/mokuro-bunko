@@ -665,11 +665,16 @@ fn a_cpu_without_avx2_opens_no_vulkan_pack_and_refuses_the_libtorch_rows() {
     let mut config = EngineConfig::new(tmp.path().join("models"), Backend::Auto);
     config.cpu_runs_packs = false;
     let p = EnginePipeline::new(config);
-    #[cfg(feature = "nc-models")]
-    assert_eq!(
-        p.need_for("nar-small", "auto-accuracy").unwrap().device,
-        "cpu"
-    );
+    // A text-box row reads on the CPU here; why it is not on libtorch carries no
+    // install advice, since no pack runs on this CPU.
+    #[cfg(all(feature = "nc-models", feature = "torch"))]
+    {
+        let need = p.need_for("nar-small", "auto-accuracy").unwrap();
+        assert_eq!(need.device, "cpu");
+        let why = need.fallback.unwrap_or_default();
+        assert!(why.contains("no libtorch backend pack"), "{why}");
+        assert!(!why.contains("install-ocr"), "{why}");
+    }
     let unknown = match p.need_for("no-such-engine", "auto-accuracy") {
         Err(e) => e,
         Ok(_) => panic!("an unknown engine has no need"),
@@ -684,4 +689,13 @@ fn a_cpu_without_avx2_opens_no_vulkan_pack_and_refuses_the_libtorch_rows() {
         panic!("no pack here");
     };
     assert!(!need.contains(bunko_ocr::models::CPU_REFUSAL), "{need}");
+    #[cfg(all(feature = "nc-models", feature = "torch"))]
+    {
+        let why = p
+            .need_for("nar-small", "auto-accuracy")
+            .unwrap()
+            .fallback
+            .unwrap_or_default();
+        assert!(why.contains("install-ocr"), "{why}");
+    }
 }
