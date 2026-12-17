@@ -3225,13 +3225,13 @@ exit 0"#,
         fail: bool,
     ) -> impl Fn(&OcrTarget) -> crate::out::CmdResult + '_ {
         move |t| {
-            use crate::cmd::models::{planned_ids, runnable_rows, wanted_rows};
+            use crate::cmd::models::{planned_ids, split_refused, wanted_rows};
             calls.set(calls.get() + 1);
             if fail {
                 return Err(crate::out::Fail::msg("1 model file(s) failed to download"));
             }
             let store = t.engine_config(bunko_engines::Backend::Auto).store();
-            for id in planned_ids(&runnable_rows(wanted_rows(t, None)).0, false) {
+            for id in planned_ids(&split_refused(wanted_rows(t, None), false).0, false) {
                 let f = store.manifest().get(id).unwrap();
                 let p = store.store_path(f);
                 std::fs::create_dir_all(p.parent().unwrap()).unwrap();

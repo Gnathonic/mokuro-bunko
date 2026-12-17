@@ -1372,6 +1372,19 @@ mod full {
         ocr: &crate::ocr_target::OcrTarget,
         manifest_url: &str,
     ) -> crate::autoupdate::PrefetchResult {
+        prefetch_on(ocr, manifest_url, &hwdetect::detect(), &|t| {
+            super::super::models::download(t, None)
+        })
+    }
+
+    /// [`prefetch`] on hardware `hw`, `download` fetching the models where no pack is
+    /// brought along.
+    pub(crate) fn prefetch_on(
+        ocr: &crate::ocr_target::OcrTarget,
+        manifest_url: &str,
+        hw: &hwdetect::Hardware,
+        download: Download,
+    ) -> crate::autoupdate::PrefetchResult {
         use crate::autoupdate::{PrefetchResult, StagedPackInfo};
         let version = bunko_core::VERSION;
         let fail = |f: PackFailure| PrefetchResult {
@@ -1399,7 +1412,6 @@ mod full {
         let kept = current
             .as_deref()
             .and_then(|d| pack_this_release_keeps(d, version));
-        let hw = hwdetect::detect();
         // No pack is used on a CPU without AVX2 and FMA: an installed one is not brought
         // along, as with no pack at all.
         if hw.cpu_below_v3 && variant.is_some() {
@@ -1408,7 +1420,7 @@ mod full {
         let Some(variant) = variant.filter(|_| !hw.cpu_below_v3) else {
             // No OCR backend here: only the models that need none.
             println!("No OCR backend pack installed here: fetching the models only");
-            if let Err(e) = super::super::models::download(ocr, None) {
+            if let Err(e) = download(ocr) {
                 println!("Note: {e} (no backend pack: the compiled packages are not needed)");
             }
             return PrefetchResult {
@@ -1416,7 +1428,7 @@ mod full {
                 ..Default::default()
             };
         };
-        let want = hwdetect::choose(&hw, bunko_update::TARGET);
+        let want = hwdetect::choose(hw, bunko_update::TARGET);
         if want.variant != "cpu" && want.variant != variant {
             println!(
                 "Note: this machine now fits the {} pack ({}); the update keeps the installed {variant} pack",
@@ -2281,6 +2293,47 @@ pub(crate) mod tests {
             "library": "", "bunko_version": version, "files": []
         });
         std::fs::write(pack.join("pack.json"), m.to_string()).unwrap();
+    }
+
+    /// Round 3, item 7: an update's prefetch on a CPU without AVX2 and FMA, with an
+    /// NVIDIA or AMD card and its pack carried over from a newer machine: the pack is
+    /// not brought along (neither kept, loaded nor staged); only the models are fetched.
+    #[test]
+    fn an_old_cpus_prefetch_brings_no_carried_pack_along() {
+        let old = |hw: crate::hwdetect::Hardware| crate::hwdetect::Hardware {
+            cpu_below_v3: true,
+            ..hw
+        };
+        let amd = crate::hwdetect::Hardware {
+            amd_gfx: vec!["gfx1100".into()],
+            ..Default::default()
+        };
+        for (hw, variant) in [(old(nvidia()), "cu130"), (old(amd), "rocm7.1")] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = crate::ocr_target::OcrTarget {
+                role: crate::ocr_target::Role::Processor,
+                storage: dir.path().to_path_buf(),
+                processor_config: None,
+                library: None,
+                reason: String::new(),
+            };
+            fake_pack(&target.backends_dir(), variant);
+            let calls = std::cell::Cell::new(0);
+            let download = |_: &crate::ocr_target::OcrTarget| -> CmdResult {
+                calls.set(calls.get() + 1);
+                Ok(())
+            };
+            let r = prefetch_on(&target, "http://192.0.2.1/release.json", &hw, &download);
+            assert!(r.ok && r.message.is_none(), "{variant}: {:?}", r.message);
+            assert!(r.pack.is_none(), "{variant}");
+            assert_eq!(calls.get(), 1, "{variant}");
+            let entries: Vec<_> = std::fs::read_dir(target.backends_dir())
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name())
+                .collect();
+            assert_eq!(entries.len(), 1, "something was staged: {entries:?}");
+        }
     }
 
     /// What the NEW binary's `update prefetch` decides (autoupdate.rs): an update to

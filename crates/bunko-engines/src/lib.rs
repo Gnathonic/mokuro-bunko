@@ -2299,13 +2299,14 @@ impl EnginePipeline {
     }
 }
 
-impl PagePipeline for EnginePipeline {
-    fn describe(&self) -> MachineInfo {
+impl EnginePipeline {
+    /// [`PagePipeline::describe`] once ONNX Runtime's load (`ort`) is known.
+    fn describe_with(&self, ort: Result<(), String>) -> MachineInfo {
         let devices = self.catalog_devices();
         // Every engine's rows detect lines with PP-OCR's detector on ONNX Runtime (and
         // the text-box engines read on it on the CPU): when it could not be loaded, no
         // engine is offered. The reason is in the log, doctor and the models panel.
-        let engines = if let Err(e) = bunko_ocr::runtime::library::ensure() {
+        let engines = if let Err(e) = ort {
             warn!("no OCR engine offered: {e}");
             Vec::new()
         } else {
@@ -2355,6 +2356,12 @@ impl PagePipeline for EnginePipeline {
                 devices,
             },
         }
+    }
+}
+
+impl PagePipeline for EnginePipeline {
+    fn describe(&self) -> MachineInfo {
+        self.describe_with(bunko_ocr::runtime::library::ensure().map_err(|e| e.to_string()))
     }
 
     fn open(&self, spec: &RowSpec) -> Result<Box<dyn VolumeRunner>, String> {
@@ -2616,6 +2623,42 @@ static TEXTBOX_CPU_NOTED: std::sync::LazyLock<Mutex<std::collections::HashSet<St
 #[cfg(test)]
 mod backends_dirs_tests {
     use super::*;
+
+    /// Round 3, item 7: ONNX Runtime that could not be loaded (a kernel that refuses
+    /// memory files) offers no engine and no detector, whatever the store holds; loaded,
+    /// the CPU engines are offered.
+    #[test]
+    fn a_failed_onnx_runtime_load_offers_no_engine() {
+        use bunko_ocr::models::{Manifest, StoreOptions};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut p = EnginePipeline::new(EngineConfig::new(tmp.path().join("models"), Backend::Cpu));
+        p.store = ModelStore::new(
+            StoreOptions {
+                root: tmp.path().join("models"),
+                override_dir: None,
+                download: true,
+            },
+            Manifest::builtin(),
+        );
+        let loaded = p.describe_with(Ok(()));
+        assert!(
+            loaded.catalog.engines.iter().any(|e| e == models::PPOCR),
+            "{:?}",
+            loaded.catalog.engines
+        );
+        let failed = p.describe_with(Err("memfd_create: Operation not permitted".into()));
+        assert!(
+            failed.catalog.engines.is_empty(),
+            "{:?}",
+            failed.catalog.engines
+        );
+        assert!(
+            failed.catalog.detectors.is_empty(),
+            "{:?}",
+            failed.catalog.detectors
+        );
+        assert!(failed.catalog.engine_revisions.is_empty());
+    }
 
     /// The GPU's error leads; the CPU's refusal text survives for the scheduler.
     #[test]

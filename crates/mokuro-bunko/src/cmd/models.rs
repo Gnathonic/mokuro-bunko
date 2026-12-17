@@ -895,15 +895,11 @@ pub fn wanted_detectors(
 }
 
 /// `rows` split into those this machine may run and the engines of those it cannot run
-/// at all: hayai-nova and paddle-manga on an x86-64 CPU without AVX2 and FMA, where no
-/// backend pack is used (`bunko_ocr::models::cpu_pack_refusal`). The refused ones are
-/// skipped by the model downloads (and so by the install and the update's prefetch), as
-/// a precision refusal is.
-pub fn runnable_rows(rows: Vec<(String, String)>) -> (Vec<(String, String)>, Vec<String>) {
-    split_refused(rows, !bunko_ocr::models::cpu_runs_packs())
-}
-
-/// [`runnable_rows`] once `refused` (the libtorch recognizers cannot run here) is known.
+/// at all, where `refused` (`!bunko_ocr::models::cpu_runs_packs()`): hayai-nova and
+/// paddle-manga on an x86-64 CPU without AVX2 and FMA, where no backend pack is used
+/// (`bunko_ocr::models::cpu_pack_refusal`). The refused ones are skipped by the model
+/// downloads (and so by the install and the update's prefetch), as a precision refusal
+/// is.
 pub fn split_refused(
     rows: Vec<(String, String)>,
     refused: bool,
