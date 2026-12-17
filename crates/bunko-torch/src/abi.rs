@@ -656,6 +656,28 @@ pub fn miopen_find_mode_for(current: Option<&std::ffi::OsStr>) -> Option<&'stati
         .is_none_or(|v| v.is_empty())
         .then_some(MIOPEN_FIND_MODE)
 }
+
+/// The HIP runtime's (ROCclr's) size, in MiB, from which a copy between pageable host
+/// memory and the card pins the host pages on the fly and lets the card's copy engine
+/// read them directly; smaller copies go through the runtime's own staging buffers. A
+/// `size_t` flag the runtime multiplies by 1 MiB (unset, it pins from 1 MiB).
+pub const GPU_PINNED_MIN_XFER_VAR: &str = "GPU_PINNED_MIN_XFER_SIZE";
+/// The size set when the user sets none: 1000000 MiB (about 1 TB), which no copy reaches,
+/// so every upload is staged. Times 1 MiB it is far inside a 64-bit `size_t`. Without
+/// it, a model's weights uploaded from pageable memory are read by the copy engine
+/// while `malloc_trim` (the worker trims its C heap after loading and between pages)
+/// may hand pages of that range back to the system: the card faults on an unmapped
+/// page ("Memory access fault by GPU node"), the process aborts and the OCR worker
+/// starts again. Staged copies run at the same speed.
+pub const GPU_PINNED_MIN_XFER: &str = "1000000";
+
+/// The pinning threshold [`prepare_rocm_env`] sets, given the variable's current value:
+/// None when the user set one (an empty value counts as unset).
+pub fn gpu_pinned_min_xfer_for(current: Option<&std::ffi::OsStr>) -> Option<&'static str> {
+    current
+        .is_none_or(|v| v.is_empty())
+        .then_some(GPU_PINNED_MIN_XFER)
+}
 /// The ROCm targets the packs' kernels are built for when `pack.json` does not say.
 pub const ROCM_DEFAULT_ARCHS: &[&str] = &[
     "gfx1030", "gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201",
@@ -752,6 +774,9 @@ pub struct RocmEnv {
 /// * `MIOPEN_FIND_MODE`: [`MIOPEN_FIND_MODE`] ([`miopen_find_mode_for`]): MIOpen
 ///   does not time every candidate convolution method for each new input shape (a
 ///   page size), which made the first pages over varied sizes many times slower.
+/// * `GPU_PINNED_MIN_XFER_SIZE`: [`GPU_PINNED_MIN_XFER`] ([`gpu_pinned_min_xfer_for`]):
+///   no host-to-card copy pins pageable memory on the fly, so a heap trim cannot pull a
+///   page from under the card's copy engine (a GPU memory fault that ends the process).
 /// * `TMPDIR`: see [`ensure_rocm_temp_dir`]; when no usable folder exists at all,
 ///   [`RocmEnv::gpu_off`] says why.
 ///
@@ -800,6 +825,12 @@ pub fn prepare_rocm_env(pack_dir: &Path, gpu_archs: &[String]) -> RocmEnv {
         unsafe { std::env::set_var(MIOPEN_FIND_MODE_VAR, v) };
         env.set
             .push((MIOPEN_FIND_MODE_VAR.to_string(), v.to_string()));
+    }
+    if let Some(v) = gpu_pinned_min_xfer_for(std::env::var_os(GPU_PINNED_MIN_XFER_VAR).as_deref()) {
+        // SAFETY: as above.
+        unsafe { std::env::set_var(GPU_PINNED_MIN_XFER_VAR, v) };
+        env.set
+            .push((GPU_PINNED_MIN_XFER_VAR.to_string(), v.to_string()));
     }
     match ensure_rocm_temp_dir(pack_dir) {
         TempDirFix::Usable => {}
@@ -1213,11 +1244,12 @@ mod tests {
         assert_eq!(from(&[("TEMPDIR", "/d")]).0, PathBuf::from("/d"));
     }
 
-    /// MIOpen is told not to time every candidate method for each new shape, unless the
-    /// user set a find mode: an empty value is no setting, and a value set before (the
-    /// user's, or the one set by a first call) is kept and not set again.
+    /// MIOpen is told not to time every candidate method for each new shape, and the HIP
+    /// runtime not to pin host memory for a copy, unless the user set them: an empty
+    /// value is no setting, and a value set before (the user's, or the one set by a first
+    /// call) is kept and not set again. One test, as both run [`prepare_rocm_env`].
     #[test]
-    fn miopen_does_not_search_unless_the_user_sets_a_find_mode() {
+    fn miopen_and_hip_settings_are_set_only_where_the_user_set_none() {
         use std::ffi::OsStr;
         assert_eq!(miopen_find_mode_for(None), Some("FAST"));
         assert_eq!(miopen_find_mode_for(Some(OsStr::new(""))), Some("FAST"));
@@ -1250,6 +1282,50 @@ mod tests {
         let second = prepare_rocm_env(pack.path(), &[]);
         assert_eq!(found(&second), None, "{second:?}");
         assert_eq!(std::env::var_os(MIOPEN_FIND_MODE_VAR), kept);
+        check_pinned_min_xfer(pack.path());
+    }
+
+    /// The HIP runtime pins no host memory for a copy (`GPU_PINNED_MIN_XFER_SIZE`) unless
+    /// the user set a size: the same rule as the find mode.
+    fn check_pinned_min_xfer(pack: &Path) {
+        use std::ffi::OsStr;
+        assert_eq!(gpu_pinned_min_xfer_for(None), Some("1000000"));
+        assert_eq!(
+            gpu_pinned_min_xfer_for(Some(OsStr::new(""))),
+            Some("1000000")
+        );
+        assert_eq!(gpu_pinned_min_xfer_for(Some(OsStr::new("128"))), None);
+        // In MiB, times 1 MiB in a 64-bit size_t: no overflow.
+        let mib: u64 = GPU_PINNED_MIN_XFER.parse().unwrap();
+        assert!(mib.checked_mul(1 << 20).is_some());
+        let found = |env: &RocmEnv| {
+            env.set
+                .iter()
+                .find(|(k, _)| k == GPU_PINNED_MIN_XFER_VAR)
+                .map(|(_, v)| v.clone())
+        };
+        let before = std::env::var_os(GPU_PINNED_MIN_XFER_VAR).filter(|v| !v.is_empty());
+        let first = prepare_rocm_env(pack, &[]);
+        match &before {
+            None => {
+                assert_eq!(found(&first).as_deref(), Some("1000000"), "{first:?}");
+                assert_eq!(
+                    std::env::var(GPU_PINNED_MIN_XFER_VAR).as_deref(),
+                    Ok("1000000")
+                );
+            }
+            Some(theirs) => {
+                assert_eq!(found(&first), None, "{first:?}");
+                assert_eq!(
+                    std::env::var_os(GPU_PINNED_MIN_XFER_VAR).as_ref(),
+                    Some(theirs)
+                );
+            }
+        }
+        let kept = std::env::var_os(GPU_PINNED_MIN_XFER_VAR);
+        let second = prepare_rocm_env(pack, &[]);
+        assert_eq!(found(&second), None, "{second:?}");
+        assert_eq!(std::env::var_os(GPU_PINNED_MIN_XFER_VAR), kept);
     }
 
     #[test]

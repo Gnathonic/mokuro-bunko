@@ -245,6 +245,14 @@ reading as an extra layer and can wait for it, or connect a
   CPU. `FAST` uses MIOpen's own choice for a new shape at once. Some models
   read slower this way once the card is warmed up; a value you set yourself
   (`NORMAL` to search as before) is kept.
+- The backend also sets `GPU_PINNED_MIN_XFER_SIZE=1000000` when the variable is
+  unset or empty (the log says `libtorch backend: set GPU_PINNED_MIN_XFER_SIZE=1000000`).
+  The value is in MiB, larger than any copy, so the ROCm runtime copies a model's
+  weights to the card through its own staging buffers instead of locking the
+  program's memory pages and letting the card read them directly. Without it the
+  program could hand those pages back to the system mid-copy: the card stopped with
+  `Memory access fault by GPU node`, the OCR worker restarted, and the volume was read
+  again. A value you set yourself is kept.
 
 ## `doctor`: "Compiled packages" FAIL
 

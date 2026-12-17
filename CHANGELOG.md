@@ -205,6 +205,13 @@
   you set it yourself, and the library uses its own choice for a new shape at once.
   Some models read slower this way once the card is warmed up; set
   `MIOPEN_FIND_MODE=NORMAL` to keep the search.
+- **The OCR worker no longer stops now and then on an AMD card while it loads a
+  model.** While a model was being copied to the card, the system could take back
+  memory the copy was still reading. The card then stopped the OCR worker, which
+  started again by itself; nothing was lost. The backend now sets
+  `GPU_PINNED_MIN_XFER_SIZE` unless you set it yourself, so these copies go through
+  the runtime's own buffers, as fast as before. A ROCm pack you already have gets the
+  fix too.
 - **The full program starts on older x86-64 processors again.** On a CPU without
   AVX2 (for example a Sandy Bridge or older Intel Core, or an Atom or Celeron), the
   Windows and Linux full builds stopped before printing anything, even for
