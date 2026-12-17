@@ -406,9 +406,9 @@ mod full {
         if args.if_needed && requested.is_none() && !args.force && !needs_backend(ocr, &variant, hw)
         {
             println!(
-                "No enabled OCR generation needs the OCR backend here (ppocr-manga, and on the CPU the text-box engines, run without it): nothing to install."
+                "No enabled OCR generation needs the OCR backend here (ppocr-manga, and on the CPU the text-box engines, run without it): no pack to install."
             );
-            return Ok(());
+            return models_without_pack(ocr, args, &root, download);
         }
         // The Vulkan pack beside the libtorch one (smallest first), on a machine no
         // libtorch pack covers. Never fatal: the libtorch pack serves
@@ -568,7 +568,8 @@ mod full {
         check_engines(ocr)
     }
 
-    /// The models where no pack is installed (none is used on this CPU): fetched as an
+    /// The models where no pack is installed (none is used on this CPU, or no enabled
+    /// row needs one): fetched as an
     /// install whose pack is already in place fetches them, so not with `--no-models`,
     /// and under `--if-needed` only while some are missing or the last fetch failed
     /// ([`models_wanted`]). A failure fails the install and leaves

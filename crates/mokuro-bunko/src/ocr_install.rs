@@ -3368,4 +3368,58 @@ exit 0"#,
             assert!(bunko_update::backend::installed(&backends).is_empty());
         }
     }
+
+    /// The same models-only install on a CPU that runs the packs, where no enabled row
+    /// needs one (ppocr-manga; on the CPU the text-box engines too): the child said
+    /// "nothing to install" without fetching the models, and the installer started it
+    /// again. It fetches them once, stages no pack, and then nothing is scheduled.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_library_that_needs_no_pack_fetches_the_missing_models_once() {
+        let no_gpu = crate::hwdetect::Hardware::default;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("storage");
+        let config = dir.path().join("config.yaml");
+        std::fs::write(
+            &config,
+            format!(
+                "storage:\n  base_path: {}\nocr:\n  generations:\n    - {{name: g0, engine: ppocr-manga, primary: true, enabled: true}}\n",
+                storage.display()
+            ),
+        )
+        .unwrap();
+        let who = Who::Library {
+            config_path: config,
+            backend: None,
+        };
+        let calls = dir.path().join("calls");
+        let exe = fake_exe(dir.path(), &format!("echo \"$@\" >> {}", calls.display()));
+        let inst = Installer::with_exe(who, exe).with_probe(move |t| probe_on(t, &no_gpu()));
+        let target = inst.target().unwrap();
+        let backends = target.backends_dir();
+        let args = crate::cli::InstallOcrArgs {
+            if_needed: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            inst.decide().unwrap(),
+            Decision::Install {
+                models_only: true,
+                ..
+            }
+        ));
+        let downloads = std::cell::Cell::new(0);
+        install_ocr::install_for(
+            &target,
+            &args,
+            &no_gpu(),
+            &fake_models_download(&downloads, false),
+        )
+        .unwrap();
+        assert_eq!(downloads.get(), 1);
+        assert!(bunko_update::backend::installed(&backends).is_empty());
+        assert!(inst.nothing_to_install().unwrap());
+        assert!(!inst.start_if_needed());
+        assert!(lines(&calls).is_empty());
+    }
 }
