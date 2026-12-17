@@ -1337,10 +1337,6 @@ mod library_ocr_tests {
         assert!(c.hint.as_deref().is_some_and(|h| h.contains("install-ocr")));
     }
 
-    /// A CPU-only library whose rows need no pack (a text-box engine): an old pack it
-    /// does not open is a warning that it can go, not "Run install-ocr" (which installs
-    /// nothing, or a pack nothing uses); no pack at all passes.
-    #[cfg(feature = "nc-models")]
     /// I8: a row this CPU cannot run (no AVX2 and FMA, no GPU) is a skipped note, not a
     /// "NOT RUNNABLE HERE" failure that advises installing a pack.
     #[test]
@@ -1356,6 +1352,10 @@ mod library_ocr_tests {
         ));
     }
 
+    /// A CPU-only library whose rows need no pack (a text-box engine): an old pack it
+    /// does not open is a warning that it can go, not "Run install-ocr" (which installs
+    /// nothing, or a pack nothing uses); no pack at all passes.
+    #[cfg(feature = "nc-models")]
     #[test]
     fn a_pack_no_row_needs_is_no_failure() {
         let dir = tempfile::tempdir().unwrap();

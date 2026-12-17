@@ -1419,11 +1419,6 @@ mod tests {
         assert!(wanted_detectors(&target, Some(models::PADDLE)).is_empty());
     }
 
-    /// The server plans a text-box row on its CPU route from what a worker whose
-    /// libtorch backend did not open reported (the text-box engines read without it),
-    /// as `models list` does with the backend missing; the other recognizers' compiled
-    /// packages say why not. Before any report, the text-box packages are not known.
-    #[cfg(feature = "nc-models")]
     /// I7 + I8: on a CPU without AVX2 and FMA with no GPU pack, the libtorch rows are
     /// skipped (not downloaded, not failed) and the models panel does not advise
     /// installing a pack for them.
@@ -1460,6 +1455,11 @@ mod tests {
         assert!(backend_missing(true, "no pack found").contains("install-ocr"));
     }
 
+    /// The server plans a text-box row on its CPU route from what a worker whose
+    /// libtorch backend did not open reported (the text-box engines read without it),
+    /// as `models list` does with the backend missing; the other recognizers' compiled
+    /// packages say why not. Before any report, the text-box packages are not known.
+    #[cfg(feature = "nc-models")]
     #[test]
     fn a_reported_text_box_row_is_planned_without_the_backend() {
         let tmp = tempfile::tempdir().unwrap();
