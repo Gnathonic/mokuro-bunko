@@ -957,9 +957,20 @@ pub fn planned_ids(rows: &[(String, String)], gpu: bool) -> Vec<&'static str> {
 /// no download, no hashing, no backend. False where downloads are off
 /// (`MOKURO_MODELS_DOWNLOAD=0`): nothing could fetch them.
 pub fn wanted_missing(target: &OcrTarget) -> bool {
-    let store = target.engine_config(Backend::Auto).store();
+    wanted_missing_in(
+        target,
+        &target.engine_config(Backend::Auto).store(),
+        !bunko_ocr::models::cpu_runs_packs(),
+    )
+}
+
+/// [`wanted_missing`] for `store`, once `refuse` ([`split_refused`]) is known. Every
+/// wanted row refused here: nothing is missing, as [`download`] fetches nothing then.
+fn wanted_missing_in(target: &OcrTarget, store: &ModelStore, refuse: bool) -> bool {
+    let (rows, refused) = split_refused(wanted_rows(target, None), refuse);
     store.can_download()
-        && planned_ids(&runnable_rows(wanted_rows(target, None)).0, false)
+        && !(rows.is_empty() && !refused.is_empty())
+        && planned_ids(&rows, false)
             .iter()
             .any(|id| store.locate(id).is_none())
 }
@@ -972,14 +983,33 @@ pub fn download(target: &OcrTarget, engine: Option<&str>) -> CmdResult {
             models::ENGINES.join(", ")
         )));
     }
-    let store = target.engine_config(Backend::Auto).store();
+    download_in(
+        target,
+        engine,
+        &target.engine_config(Backend::Auto).store(),
+        !bunko_ocr::models::cpu_runs_packs(),
+    )
+}
+
+/// [`download`] into `store`, once `refuse` ([`split_refused`]) is known.
+fn download_in(
+    target: &OcrTarget,
+    engine: Option<&str>,
+    store: &ModelStore,
+    refuse: bool,
+) -> CmdResult {
     bunko_engines::runtime::init();
-    let (rows, refused) = runnable_rows(wanted_rows(target, engine));
+    let (rows, refused) = split_refused(wanted_rows(target, engine), refuse);
     for e in &refused {
         println!(
             "  {e:<14} skipped: {}",
             bunko_ocr::models::cpu_torch_refusal(e)
         );
+    }
+    // Every requested row is refused here: nothing to fetch, PP-OCR neither (no row
+    // that runs reads with it). An empty request elsewhere still fetches PP-OCR.
+    if rows.is_empty() && !refused.is_empty() {
+        return Ok(());
     }
     let recognizer_rows: Vec<(&str, &str)> = rows
         .iter()
@@ -988,8 +1018,12 @@ pub fn download(target: &OcrTarget, engine: Option<&str>) -> CmdResult {
         .collect();
     let gpu = bunko_ocr::runtime::ep_compiled().len() > 1;
     let mut ids = planned_ids(&rows, gpu);
-    // The detectors' files (both routes of a block detector read its ONNX file).
-    let detectors = wanted_detectors(target, engine);
+    // The detectors' files (both routes of a block detector read its ONNX file), for
+    // the rows that run here only.
+    let detectors: Vec<_> = wanted_detectors(target, engine)
+        .into_iter()
+        .filter(|(e, ..)| rows.iter().any(|(r, _)| r == e))
+        .collect();
     for (_, _, d, _) in &detectors {
         for id in models::detector_ids(d) {
             if !ids.contains(&id) {
@@ -1324,6 +1358,90 @@ mod tests {
                 .iter()
                 .any(|l| l.starts_with("Shared: w (hayai-nova, paddle-manga)"))
         );
+    }
+
+    /// A library target with these generations (enabled), in `dir`.
+    fn library_with(dir: &std::path::Path, rows: &[(&str, Option<&str>)]) -> OcrTarget {
+        let mut config = bunko_core::Config::default();
+        config.ocr.generations = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (engine, detector))| {
+                let mut g = bunko_core::generations::default_generation(&format!("g-{i}"));
+                g.engine = engine.to_string();
+                g.name = engine.to_string();
+                g.primary = i == 0;
+                g.detector = detector.map(str::to_string);
+                g
+            })
+            .collect();
+        OcrTarget {
+            role: Role::Library,
+            storage: dir.to_path_buf(),
+            processor_config: None,
+            library: Some(config),
+            reason: String::new(),
+        }
+    }
+
+    /// A store in `dir/models` with downloads on or off.
+    fn store_in(dir: &std::path::Path, download: bool) -> ModelStore {
+        ModelStore::new(
+            bunko_ocr::models::StoreOptions {
+                root: dir.join("models"),
+                override_dir: Some(dir.join("over")),
+                download,
+            },
+            bunko_ocr::models::Manifest::builtin(),
+        )
+    }
+
+    /// Round 3, item 3: where every requested row is refused (hayai-nova, paddle-manga
+    /// on a CPU without AVX2 and FMA) the download says so and fetches nothing, PP-OCR
+    /// neither, and nothing counts as missing; with downloads off it still succeeds.
+    /// A really empty request elsewhere behaves as before: it wants PP-OCR.
+    #[test]
+    fn a_download_whose_rows_are_all_refused_fetches_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let refused = library_with(tmp.path(), &[(models::HAYAI, None), (models::PADDLE, None)]);
+        let offline = store_in(tmp.path(), false);
+        download_in(&refused, None, &offline, true).unwrap();
+        download_in(&refused, Some(models::HAYAI), &offline, true).unwrap();
+        assert!(!wanted_missing_in(
+            &refused,
+            &store_in(tmp.path(), true),
+            true
+        ));
+        assert!(!tmp.path().join("models").exists());
+        // Nothing requested, on a CPU that runs the packs: PP-OCR, as before.
+        let empty = library_with(tmp.path(), &[]);
+        assert!(wanted_missing_in(
+            &empty,
+            &store_in(tmp.path(), true),
+            false
+        ));
+        assert!(download_in(&empty, None, &offline, false).is_err());
+    }
+
+    /// Round 3, item 3: a runnable PP-OCR row beside a refused paddle-manga row on
+    /// ctd-lines: the detector of the refused row is not fetched (offline, its file
+    /// missing, the download still succeeds with PP-OCR's files in place).
+    #[cfg(feature = "gpl-models")]
+    #[test]
+    fn a_refused_rows_detector_is_not_fetched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mixed = library_with(
+            tmp.path(),
+            &[(models::PPOCR, None), (models::PADDLE, Some(models::CTD))],
+        );
+        let offline = store_in(tmp.path(), false);
+        for id in models::ppocr_ids() {
+            let f = offline.manifest().get(id).unwrap();
+            let p = tmp.path().join("over").join(&f.path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"x").unwrap();
+        }
+        download_in(&mixed, None, &offline, true).unwrap();
     }
 
     /// Without the OCR backend the rows still count the models-v1 files, say why the
