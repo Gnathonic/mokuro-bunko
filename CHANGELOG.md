@@ -5,7 +5,8 @@
 ## [0.8.0-beta.3] - 2026-12-17
 
 The full program now starts on older processors without AVX2, such as many Celeron
-and Atom boxes. AMD graphics cards no longer slow down at each new page size. A machine
+and Atom boxes. On AMD graphics cards, OCR no longer slows down at each new page size,
+and its worker no longer stops now and then while it loads a model. A machine
 starts reading after a short estimate instead of waiting for the full benchmark. A
 cloud library no longer fills a small disk. Once every model is measured, the fastest
 run first. The Vulkan pack drops WebGPU, and the server and OCR use less memory.
@@ -221,6 +222,13 @@ speed-ups inside the pack come with a new one (`mokuro-bunko install-ocr --force
   This works with the pack you have: the program sets it before it loads the ROCm
   pack, a beta.2 pack included. Some models read slower this way once the card is
   warmed up; set `MIOPEN_FIND_MODE=NORMAL` to keep the search.
+- **The OCR worker no longer stops now and then on an AMD card while it loads a
+  model.** While a model was being copied to the card, the system could take back
+  memory the copy was still reading. The card then stopped the OCR worker, which
+  started again by itself; nothing was lost. The backend now sets
+  `GPU_PINNED_MIN_XFER_SIZE` unless you set it yourself, so these copies go through
+  the runtime's own buffers, as fast as before. Like the setting above, this works
+  with the pack you have, a beta.2 pack included.
 - **The full program now starts on older x86-64 processors.** On a CPU without
   AVX2 (for example a Sandy Bridge or older Intel Core, or an Atom or Celeron), the
   Windows and Linux full builds stopped before printing anything, even for
