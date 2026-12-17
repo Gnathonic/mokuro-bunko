@@ -53,6 +53,31 @@ bunko-vlm.workspace = true
 mozjpeg = { version = "0.10", optional = true }
 ureq = { version = "3", optional = true, default-features = false, features = ["rustls"] }
 
+# x86_64 Windows and Linux: Microsoft's official ONNX Runtime, carried inside the program
+# and loaded at run time (`runtime::library`, build.rs), instead of ort-sys's static build,
+# which needs an AVX2-class CPU before `main`. The cfg must match build.rs. Builds of
+# the binary with a GPU execution provider (unreleased) get the CPU library here too.
+[target.'cfg(all(target_arch = "x86_64", any(all(target_os = "windows", target_env = "msvc"), all(target_os = "linux", target_env = "gnu"))))'.dependencies]
+ort = { workspace = true, features = ["load-dynamic"] }
+
+[target.'cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))'.dependencies]
+# memfd_create: the Linux library is loaded from memory, never written to disk.
+libc = "0.2"
+
+[target.'cfg(all(target_arch = "x86_64", target_os = "windows", target_env = "msvc"))'.dependencies]
+# The Windows library is loaded first with a restricted dependency search (LoadLibraryExW),
+# from a file held open against writes until it is loaded.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader"] }
+
+[build-dependencies]
+# Fetching and unpacking Microsoft's ONNX Runtime archive (build.rs; x86_64 Windows and
+# Linux only). ureq's features match ort-sys's own build download, so it builds once.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+sha2 = { workspace = true }
+flate2 = "1"
+tar = "0.4"
+zip = { workspace = true }
+
 [dev-dependencies]
 anyhow = { workspace = true }
 tempfile = { workspace = true }

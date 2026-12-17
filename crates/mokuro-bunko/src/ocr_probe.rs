@@ -8,6 +8,7 @@ pub struct RuntimeInfo {
 }
 
 pub fn probe() -> Result<RuntimeInfo, String> {
+    bunko_ocr::runtime::library::ensure().map_err(|e| e.to_string())?;
     let probed = std::panic::catch_unwind(|| {
         bunko_engines::runtime::init();
         let version = bunko_engines::runtime::ort_version();

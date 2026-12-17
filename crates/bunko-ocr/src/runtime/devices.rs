@@ -26,6 +26,9 @@ pub struct DeviceInfo {
 pub fn ep_compiled() -> Vec<&'static str> {
     #[allow(unused_mut)]
     let mut out = vec!["cpu"];
+    if super::library::ensure().is_err() {
+        return out;
+    }
     #[cfg(feature = "cuda")]
     if ep::CUDA::default().is_available().unwrap_or(false) {
         out.push("cuda");
@@ -74,7 +77,10 @@ pub fn device_catalog() -> Vec<DeviceInfo> {
     }];
     let compiled = ep_compiled();
     let mut seen_providers: Vec<&'static str> = Vec::new();
-    if let Ok(env) = Environment::current() {
+    let env = super::library::ensure()
+        .ok()
+        .and_then(|()| Environment::current().ok());
+    if let Some(env) = env {
         for dev in env.devices() {
             let hw = dev.hardware_device();
             if hw.ty() == DeviceType::CPU {

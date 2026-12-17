@@ -89,6 +89,11 @@ pub struct EngineConfig {
     /// [`EngineConfig::backends_dir`] (a processor also uses a pack `install-ocr` put in
     /// the library's default storage).
     pub fallback_backends: Vec<PathBuf>,
+    /// Whether this machine's CPU runs the backend packs' code
+    /// ([`bunko_ocr::models::cpu_runs_packs`], what [`EngineConfig::new`] sets). Where
+    /// it does not, no pack is opened (libtorch or Vulkan, whatever the card), so
+    /// hayai-nova and paddle-manga do not run here.
+    pub cpu_runs_packs: bool,
 }
 
 impl EngineConfig {
@@ -99,6 +104,7 @@ impl EngineConfig {
             jobs: 1,
             generator: format!("mokuro-bunko {}", env!("CARGO_PKG_VERSION")),
             fallback_backends: Vec::new(),
+            cpu_runs_packs: bunko_ocr::models::cpu_runs_packs(),
         }
     }
 
@@ -363,6 +369,11 @@ impl EnginePipeline {
     /// The libtorch backend of this process (opened on first use; see [`torch`]).
     #[cfg(feature = "torch")]
     pub fn torch(&self) -> Result<Arc<torch::TorchBackend>, String> {
+        // Its host code (the GPU packages' wrappers too) is compiled for x86-64-v3:
+        // never opened on an older CPU.
+        if !self.config.cpu_runs_packs {
+            return Err(bunko_ocr::models::cpu_pack_refusal());
+        }
         torch::backend_in(
             &self.config.backends_dirs(),
             self.config.backend == Backend::Cpu,
@@ -411,6 +422,11 @@ impl EnginePipeline {
     /// The Vulkan pack of this process, when the configured backend may use it.
     #[cfg(feature = "torch")]
     pub fn vulkan(&self) -> Result<Arc<vulkan::VulkanBackend>, String> {
+        // No pack is used on a CPU without AVX2 and FMA (`cpu_pack_refusal`), this one
+        // neither, checked before the backend so a forced Vulkan gets the same answer.
+        if !self.config.cpu_runs_packs {
+            return Err(bunko_ocr::models::cpu_pack_refusal());
+        }
         if !matches!(self.config.backend, Backend::Auto | Backend::Vulkan) {
             return Err(format!(
                 "ocr.backend {:?} does not use the Vulkan pack",
@@ -826,6 +842,9 @@ impl EnginePipeline {
     /// here or in the release. Only the torch rows' needs ask (`need_for`).
     #[cfg_attr(not(feature = "torch"), allow(dead_code))]
     fn no_package_error(&self, engine: &str, placement: &Placement, label: &str) -> String {
+        if let Some(refusal) = self.cpu_refusal(engine) {
+            return refusal;
+        }
         #[cfg(feature = "torch")]
         let wanted = self
             .torch()
@@ -850,6 +869,19 @@ impl EnginePipeline {
         )
     }
 
+    /// Why a libtorch recognizer cannot run here: an x86-64 CPU without AVX2 and FMA
+    /// ([`EngineConfig::cpu_runs_packs`]) opens no pack, whatever the card. Only
+    /// hayai-nova and paddle-manga: None for every other engine (ONNX Runtime on any
+    /// CPU), and with the ONNX recognizers of `onnx-vlm` (unreleased). The refusal
+    /// carries [`bunko_ocr::models::CPU_REFUSAL`]: callers skip such a row, as they skip
+    /// a precision refusal.
+    fn cpu_refusal(&self, engine: &str) -> Option<String> {
+        (!self.config.cpu_runs_packs
+            && !cfg!(feature = "onnx-vlm")
+            && matches!(engine, models::HAYAI | models::PADDLE))
+        .then(|| bunko_ocr::models::cpu_torch_refusal(engine))
+    }
+
     /// Whether the libtorch backend serves the recognizers in this process.
     fn torch_loaded(&self) -> bool {
         #[cfg(feature = "torch")]
@@ -872,6 +904,9 @@ impl EnginePipeline {
         #[cfg(feature = "torch")]
         if !self.vulkan_gpus().is_empty() {
             return None;
+        }
+        if let Some(refusal) = self.cpu_refusal(engine) {
+            return Some(refusal);
         }
         #[cfg(feature = "torch")]
         let why = self.torch().err().unwrap_or_default();
@@ -1002,16 +1037,17 @@ impl EnginePipeline {
         if models::textbox_engine(engine) {
             return self.textbox_need(engine, mode);
         }
-        // Without a libtorch pack the Vulkan pack's GPUs still have a plan.
-        let tb = match self.torch() {
-            Ok(tb) => Some(tb),
-            Err(_) if !self.vulkan_gpus().is_empty() => None,
-            Err(e) => return Err(e),
-        };
         let engine: &'static str = match engine {
             models::HAYAI => models::HAYAI,
             models::PADDLE => models::PADDLE,
             other => return Err(format!("{other} has no recognizer")),
+        };
+        // Without a libtorch pack the Vulkan pack's GPUs still have a plan.
+        let tb = match self.torch() {
+            Ok(tb) => Some(tb),
+            Err(_) if !self.vulkan_gpus().is_empty() => None,
+            // A CPU no pack runs on: the row's refusal, not "no pack".
+            Err(e) => return Err(self.cpu_refusal(engine).unwrap_or(e)),
         };
         let devices = self.devices();
         let (placement, fallback) =
@@ -1976,6 +2012,10 @@ impl EnginePipeline {
                 warn!("{engine}: running on the CPU: {why}");
             }
             placement = p;
+            // A CPU no pack runs on: say so rather than "no package".
+            if let Some(refusal) = self.cpu_refusal(engine) {
+                return Err(refusal);
+            }
             let runnable = self.formats(engine, &placement);
             let formats =
                 precision::auto_formats(&spec.precision, runnable, self.bf16_native(&placement));
@@ -2262,8 +2302,15 @@ impl EnginePipeline {
 impl PagePipeline for EnginePipeline {
     fn describe(&self) -> MachineInfo {
         let devices = self.catalog_devices();
-        let engines =
-            models::available_engines(&self.store, |e| self.recognizer_ready(e, &devices));
+        // Every engine's rows detect lines with PP-OCR's detector on ONNX Runtime (and
+        // the text-box engines read on it on the CPU): when it could not be loaded, no
+        // engine is offered. The reason is in the log, doctor and the models panel.
+        let engines = if let Err(e) = bunko_ocr::runtime::library::ensure() {
+            warn!("no OCR engine offered: {e}");
+            Vec::new()
+        } else {
+            models::available_engines(&self.store, |e| self.recognizer_ready(e, &devices))
+        };
         // A detector is offered like an engine: when its files are here or may be
         // downloaded (the first session on it fetches them).
         let detectors = if engines.is_empty() {
